@@ -208,6 +208,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_QUEUE_AGING` | `10` | `--queue-aging` | With `sjf`: after this many seconds of waiting, the oldest request goes first anyway, so long jobs are never starved. |
 | `XEN_QUEUE_TIMEOUT` | `0` | `--queue-timeout` | Seconds a request may wait for a slot before it is turned away with HTTP 503.<br><br>`0`  wait forever |
 | `XEN_IDLE_TIMEOUT` | `300` | `--idle-timeout` | Seconds before an idle keep-alive connection is closed.<br><br>`0`  never |
+| `XEN_SSE_KEEPALIVE_MS` | `5000` | `--sse-keepalive-ms` | Milliseconds a streaming response (chat, completions, responses) may stay silent before the server sends an SSE comment line, `: keep-alive`. A long prompt takes tens of seconds to read before the first token; a client with a read timeout would cancel and resend without it. Clients ignore comment lines; the answer is unchanged.<br><br>`0`  off<br><br>Note: only streaming requests get it, and only between whole events. |
 | `XEN_LOG_INTERVAL` | `10` | `--log-interval` | Seconds between the server's status lines in the log while it is busy: step time, prefill speed, KV pool, prefix cache, host RAM.<br><br>`0`  off<br><br>Note: the host-RAM warning and the crash report are written either way. |
 | `XEN_STUB` | `0` | `--stub` | A fake engine without GPU behind the real server, for testing clients and the API.<br><br>Note: model settings do not apply. |
 
