@@ -707,6 +707,11 @@ class Model {
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
   uint32_t wire_errors();
+  // After a call's sync: a set wait error word (comm/wait_bound.hpp, the PLE rows' words too) -> drain the cards, put
+  // the mailboxes back (Fabric::mail_restore) and throw core::WaitTimeout naming the call. No error: nothing.
+  void check_waits(const char *call);
+  // Calls that met a timed-out wait since the load.
+  int wait_recoveries() const { return wait_recoveries_; }
 
   // The last step's routing (card 0's records; both cards route identically): ids
   // [layer][rows][topk], global expert ids, descending weight.
@@ -901,6 +906,8 @@ class Model {
   // The step's PLE rows are read while it runs (kernels::ple_wait_rows): pinned words [0] the step's number (before the
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
   uint32_t *ple_words_ = nullptr;
+  int wait_recoveries_ = 0;
+  int cold_split_waits_ = 0;  // XEN_COLD_MAP: split-sum waits that ran out and were let pass (check_waits)
   uint32_t ple_seq_ = 0;
   int64_t bound_bucket(int64_t need) const;  // the QSA grid bound a graph is recorded for (>= need)
   void load_mtp(const std::string &dir);
