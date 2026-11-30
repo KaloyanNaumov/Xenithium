@@ -5,8 +5,9 @@
 // Cases: layers 3, 11, 12; steps of 1, 4 and 32 rows (shapes 4, 4, 32); 8 slots over 2 experts with different row
 // masks, slot 7 a host-pool expert (null blob: its partial must stay untouched); every lookup / sign / tile variant.
 // Also moe_rows' list path (moe_iq_rows_gate_up / down): 5 segments over the 32 rows, y (bf16 per card) vs the reference.
-// Bounds: NMSE (sum of squared differences / sum of squared reference values, over every computed row) <= 1e-5 vs
-// ref_q8 (moe_iq_ref with the kernels' int8 rounding of x and h), <= 2.5e-4 vs moe_iq_ref (see kBound).
+// Bounds (NMSE: sum of squared differences / sum of squared reference values, over every computed row): y <= 2.5e-4 vs
+// moe_iq_ref (kBound) and <= 5e-5 vs ref_q8 (moe_iq_ref with the kernels' int8 rounding of x and h; kBoundQ8); h <= 1e-6
+// vs ref_q8's h; down <= 1e-6 vs a reference of the device's own h; every variant's y <= 1e-9 vs the default's.
 // --q8-host (no GPU): the NMSE of the int8 rounding alone vs moe_iq_ref, for the device's and llama.cpp's rules.
 // No data: prints [SKIP] and passes.
 // --bench [layer]: card timing (no checks): gate_up and down, 1 row x 8 experts, 4 rows x 8 experts (every row
@@ -62,11 +63,15 @@ constexpr uint32_t kMagic = 0x45514958;
 constexpr int kHdrBytes = 128;
 // Device vs moe_iq_ref (fp32 activations). The int8 rounding of x and h alone costs 1.3-1.5e-4 on these layers
 // (--q8-host, 32 rows); llama.cpp's CPU rule (Q8_K, groups of 256) costs 3.0-3.5e-4. Above 2.5e-4 the kernels add
-// error of their own (kBoundQ8 is the kernels' own check).
+// error of their own (kBoundH, kBoundDn and kBoundVar are the kernels' own checks).
 constexpr double kBound = 2.5e-4;
-// Device vs ref_q8 (the same int8 rounding of x and h): the rest is fp32 sums and the rare bf16 flip of g, u or h
-// (one flip moves a whole h group's int8 scale). The list path's y is bf16 (2^-9 relative: about 1e-6 in NMSE).
-constexpr double kBoundQ8 = 1e-5, kBoundQ8L = 2e-5;
+// Device vs ref_q8 (the same int8 rounding of x and h, but ref_q8 makes its own h): a 1-ulp bf16 difference of an h
+// value can move its int8 code (one code step is amax / 127 of its 32-group), so this NMSE is about 1e-5 and larger for
+// fewer rows (card B, 20:47: 6.8e-6 for 32 rows, 1.2-2.1e-5 for 1 and 4 rows). The tight checks of the kernels:
+// h vs ref_q8's h (kBoundH), and down vs a reference of the device's own h (kBoundDn: the same int8 codes, only fp32
+// sums differ), and every variant vs the default (kBoundVar). The list path's y is bf16 (2^-9 relative: about 1e-6).
+constexpr double kBoundQ8 = 5e-5, kBoundQ8L = 5e-5, kBoundRows = 1e-5;
+constexpr double kBoundH = 1e-6, kBoundDn = 1e-6, kBoundVar = 1e-9;
 constexpr float kClamp = 10.f;
 
 bool read_file(const std::string &path, std::vector<uint8_t> &out) {
@@ -167,7 +172,9 @@ void quant_groups(float *v, int n, int g) {
 float bfr(float v) { return static_cast<float>(bf16(v)); }
 
 // moe_iq_ref's math (bf16 x, double sums, bf16 g / u / h, clamp kClamp) with x and h rounded to int8 in groups of g.
-void ref_q8(const k::IqBlobLayout &l, const k::IqExpertView &c0, const k::IqExpertView &c1, int rows, const float *x, float *y, int g) {
+// hout (optional): h [rows][2 Ic] before its int8 rounding.
+void ref_q8(const k::IqBlobLayout &l, const k::IqExpertView &c0, const k::IqExpertView &c1, int rows, const float *x, float *y, int g,
+            float *hout = nullptr) {
   const int I2 = 2 * Ic;
   std::vector<float> xq(static_cast<size_t>(rows) * H), h(static_cast<size_t>(rows) * I2), wg(H), wu(H), wd(I2);
   for (size_t i = 0; i < xq.size(); ++i) xq[i] = bfr(x[i]);
@@ -188,6 +195,7 @@ void ref_q8(const k::IqBlobLayout &l, const k::IqExpertView &c0, const k::IqExpe
         h[static_cast<size_t>(r) * I2 + cd * Ic + j] = bfr(static_cast<float>(gg / (1.0 + std::exp(-gg)) * uu));
       }
     }
+  if (hout) std::copy(h.begin(), h.end(), hout);
   for (int r = 0; r < rows; ++r) quant_groups(h.data() + static_cast<size_t>(r) * I2, I2, g);  // g divides Ic: no group spans the cards
   for (int n = 0; n < H; ++n) {
     k::iq_dequant_row(l.dn, c0.down + static_cast<size_t>(n) * c0.dn_stride, wd.data(), Ic);
@@ -283,13 +291,21 @@ int run_test(sycl::queue &q, const std::string &dir) {
     w.iq = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
     // reference y of both experts, all 32 rows
     // and the same math with the device's int8 rounding of x and h (groups of 32): yq8
-    std::vector<float> yref[2], yq8[2];
+    // href: ref_q8's h (before its int8 rounding); wdq: the dequantised down rows [H][2 Ic] (both cards' k halves)
+    std::vector<float> yref[2], yq8[2], href[2], wdq[2];
     for (int e = 0; e < 2; ++e) {
       const auto b0 = card_blob(ex[e], w.iq, 0), b1 = card_blob(ex[e], w.iq, 1);
+      const auto v0 = k::iq_view(w.iq, b0.data()), v1 = k::iq_view(w.iq, b1.data());
       yref[e].resize(static_cast<size_t>(kXRows) * H);
       yq8[e].resize(yref[e].size());
-      k::moe_iq_ref(w.iq, k::iq_view(w.iq, b0.data()), k::iq_view(w.iq, b1.data()), kClamp, kXRows, x.data(), yref[e].data());
-      ref_q8(w.iq, k::iq_view(w.iq, b0.data()), k::iq_view(w.iq, b1.data()), kXRows, x.data(), yq8[e].data(), 32);
+      href[e].resize(static_cast<size_t>(kXRows) * 2 * Ic);
+      k::moe_iq_ref(w.iq, v0, v1, kClamp, kXRows, x.data(), yref[e].data());
+      ref_q8(w.iq, v0, v1, kXRows, x.data(), yq8[e].data(), 32, href[e].data());
+      wdq[e].resize(static_cast<size_t>(H) * 2 * Ic);
+      for (int n = 0; n < H; ++n) {
+        k::iq_dequant_row(w.iq.dn, v0.down + static_cast<size_t>(n) * v0.dn_stride, wdq[e].data() + static_cast<size_t>(n) * 2 * Ic, Ic);
+        k::iq_dequant_row(w.iq.dn, v1.down + static_cast<size_t>(n) * v1.dn_stride, wdq[e].data() + static_cast<size_t>(n) * 2 * Ic + Ic, Ic);
+      }
     }
     // device blobs [card][expert]
     uint8_t *blob[2][2];
@@ -315,9 +331,12 @@ int run_test(sycl::queue &q, const std::string &dir) {
         rt.mask[u] = mask[u];
         rt.expert[u] = exps[u % 2];
       }
+      // hdev[c]: card c's h of the routed slots [slot][kM][Ic] (bf16 -> float), from the last run
+      std::vector<float> hdev[2];
       auto run = [&](const k::IqConfig &gc, const k::IqConfig &dc, std::vector<float> &part) {
         part.assign(d.p_elems, 0.f);
         std::vector<float> one(d.p_elems);
+        std::vector<bf16> hb(static_cast<size_t>(kSlots - 1) * kM * d.HW);
         for (int c = 0; c < 2; ++c) {
           for (int u = 0; u < kSlots; ++u) rt.blob[u] = u == kSlots - 1 ? nullptr : blob[c][u % 2];
           q.memcpy(d.sc.route, &rt, sizeof rt).wait();
@@ -327,7 +346,67 @@ int run_test(sycl::queue &q, const std::string &dir) {
           q.wait();
           q.memcpy(one.data(), d.sc.partial, d.p_elems * 4).wait();
           for (size_t i = 0; i < d.p_elems; ++i) part[i] += one[i];
+          q.memcpy(hb.data(), d.sc.h, hb.size() * sizeof(bf16)).wait();
+          hdev[c].resize(static_cast<size_t>(kSlots - 1) * kM * Ic);
+          for (size_t sr = 0; sr < static_cast<size_t>(kSlots - 1) * kM; ++sr)
+            for (int j = 0; j < Ic; ++j) hdev[c][sr * Ic + j] = static_cast<float>(hb[sr * d.HW + j]);
         }
+      };
+      // h of the routed slots vs ref_q8's h: NMSE over every computed (slot, row)
+      auto check_h = [&](const char *what) {
+        double num = 0, den = 0;
+        for (int u = 0; u < kSlots - 1; ++u)
+          for (int r = 0; r < rows; ++r) {
+            if (!(mask[u] >> r & 1u)) continue;
+            for (int c = 0; c < 2; ++c)
+              for (int j = 0; j < Ic; ++j) {
+                const double hr = href[u % 2][static_cast<size_t>(r) * 2 * Ic + c * Ic + j];
+                const double df = hdev[c][(static_cast<size_t>(u) * kM + r) * Ic + j] - hr;
+                num += df * df, den += hr * hr;
+              }
+          }
+        const double nm = den > 0 ? num / den : num;
+        CHECK(nm <= kBoundH && std::isfinite(nm), "layer %d rows %d %s: h vs the int8-activation reference's h NMSE %.3g > %.0e", layer, rows, what, nm, kBoundH);
+        return nm;
+      };
+      // down of slots 0 and 1 (both experts) vs a reference from the device's own h (int8 in groups of 32, as iq_quant)
+      auto check_down = [&](const std::vector<float> &part) {
+        double num = 0, den = 0;
+        std::vector<float> hq(2 * Ic);
+        for (int u = 0; u < 2; ++u)
+          for (int r = 0; r < rows; ++r) {
+            if (!(mask[u] >> r & 1u)) continue;
+            for (int c = 0; c < 2; ++c)
+              std::copy_n(hdev[c].data() + (static_cast<size_t>(u) * kM + r) * Ic, Ic, hq.data() + c * Ic);
+            quant_groups(hq.data(), 2 * Ic, 32);
+            const float *p = part.data() + (static_cast<size_t>(u) * kM + r) * H;
+            for (int n = 0; n < H; ++n) {
+              const float *wr = wdq[u % 2].data() + static_cast<size_t>(n) * 2 * Ic;
+              double a = 0;
+              for (int kk = 0; kk < 2 * Ic; ++kk) a += static_cast<double>(hq[kk]) * wr[kk];
+              const double df = p[n] - a;
+              num += df * df, den += a * a;
+            }
+          }
+        const double nm = den > 0 ? num / den : num;
+        CHECK(nm <= kBoundDn && std::isfinite(nm), "layer %d rows %d: down vs a reference of the device's h NMSE %.3g > %.0e", layer, rows, nm, kBoundDn);
+        return nm;
+      };
+      // a variant's y vs the default's y (the routed slots)
+      auto check_var = [&](const std::vector<float> &part, const std::vector<float> &def, const char *what) {
+        double num = 0, den = 0;
+        for (int u = 0; u < kSlots - 1; ++u)
+          for (int r = 0; r < rows; ++r) {
+            if (!(mask[u] >> r & 1u)) continue;
+            const size_t o = (static_cast<size_t>(u) * kM + r) * H;
+            for (int n = 0; n < H; ++n) {
+              const double df = static_cast<double>(part[o + n]) - def[o + n];
+              num += df * df, den += static_cast<double>(def[o + n]) * def[o + n];
+            }
+          }
+        const double nm = den > 0 ? num / den : num;
+        CHECK(nm <= kBoundVar && std::isfinite(nm), "layer %d rows %d %s: y vs the default variant's y NMSE %.3g > %.0e", layer, rows, what, nm, kBoundVar);
+        return nm;
       };
       auto score = [&](const std::vector<float> &part, const char *what) {
         double num = 0, den = 0, num8 = 0, den8 = 0;
@@ -355,16 +434,25 @@ int run_test(sycl::queue &q, const std::string &dir) {
         CHECK(pool_ok, "layer %d rows %d %s: the pool slot's partial changed", layer, rows, what);
         return std::pair<double, double>{nmse, nmse8};
       };
-      std::vector<float> part;
+      std::vector<float> part, def;
       for (const auto &gc : gu_cfgs) {
         run(gc, {}, part);
-        const auto e = score(part, ("gate_up " + cfg_name(gc)).c_str());
-        std::printf("  rows %2d  gate_up %-11s down default    NMSE %.3g (vs int8-act ref %.3g)\n", rows, cfg_name(gc).c_str(), e.first, e.second);
+        const std::string what = "gate_up " + cfg_name(gc);
+        const auto e = score(part, what.c_str());
+        const double nh = check_h(what.c_str());
+        double nd = 0, nv = 0;
+        if (def.empty()) nd = check_down(part), def = part;
+        else nv = check_var(part, def, what.c_str());
+        std::printf("  rows %2d  gate_up %-11s down default    NMSE %.3g (vs int8-act ref %.3g; h %.3g, down from the device's h %.3g, vs default %.3g)\n", rows,
+                    cfg_name(gc).c_str(), e.first, e.second, nh, nd, nv);
       }
       for (size_t i = 1; i < dn_cfgs.size(); ++i) {
         run({}, dn_cfgs[i], part);
-        const auto e = score(part, ("down " + cfg_name(dn_cfgs[i])).c_str());
-        std::printf("  rows %2d  gate_up default    down %-11s NMSE %.3g (vs int8-act ref %.3g)\n", rows, cfg_name(dn_cfgs[i]).c_str(), e.first, e.second);
+        const std::string what = "down " + cfg_name(dn_cfgs[i]);
+        const auto e = score(part, what.c_str());
+        const double nv = check_var(part, def, what.c_str());
+        std::printf("  rows %2d  gate_up default    down %-11s NMSE %.3g (vs int8-act ref %.3g; vs default %.3g)\n", rows, cfg_name(dn_cfgs[i]).c_str(), e.first,
+                    e.second, nv);
       }
     }
     // moe_rows' list path (moe_iq_rows_*): segments of <= 16 list rows of one expert, x rows by the row map.
@@ -742,7 +830,7 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
     std::printf("rows-check layer %d: moe_rows (%d rows) vs moe_decode (2 x 32 rows): NMSE %.3g; route vs moe_route: %d ids, %d weights differ; "
                 "ids vs moe_decode's own logits: %d differ (info)\n",
                 layer, M, nmse, id_diff, tw_diff, dec_diff);
-    CHECK(nmse <= kBoundQ8, "rows-check L%d: NMSE %.3g > %.0e", layer, nmse, kBoundQ8);  // the same kernels and int8 rounding
+    CHECK(nmse <= kBoundRows, "rows-check L%d: NMSE %.3g > %.0e", layer, nmse, kBoundRows);  // the same kernels and int8 rounding
   }
   // timing (no checks): the GPU span from the router's start to the combine's end
   const int iters = std::max(3, bench_iters() / 10);
