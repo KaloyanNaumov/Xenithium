@@ -117,16 +117,22 @@ void ranks_of(const std::vector<float> &Wq, int V, int H, const std::vector<floa
     for (int e = 0; e < E; ++e) rank[static_cast<size_t>(e)] += cnt[static_cast<size_t>(b) * E + e];
 }
 
+// A quantised head by rows: deq(v, out) writes row v (H floats). head4-calib's heads come this way (no V x H float copy:
+// the 27B's head is 5 GB per copy).
+using DeqRow = std::function<void(int, float *)>;
+
 // sum over eval rows and vocab of (Wq x - W x)^2 / sum (W x)^2, on a vocabulary subsample (every 16th row)
-double logit_err(const std::vector<float> &Wq, const std::vector<float> &W, int V, int H, const std::vector<float> &X, int E, int threads) {
+double logit_err_rows(const DeqRow &deq, const std::vector<float> &W, int V, int H, const std::vector<float> &X, int E, int threads) {
   const int stride = 16, nv = (V + stride - 1) / stride;
   std::vector<double> num(static_cast<size_t>(nv)), den(static_cast<size_t>(nv));
   pfor(nv, threads, [&](int i) {
     const int v = i * stride;
+    std::vector<float> wq(static_cast<size_t>(H));
+    deq(v, wq.data());
     double a = 0, b = 0;
     for (int e = 0; e < E; ++e) {
       const float *x = X.data() + static_cast<size_t>(e) * H;
-      const double r = dot16(W.data() + static_cast<size_t>(v) * H, x, H), y = dot16(Wq.data() + static_cast<size_t>(v) * H, x, H);
+      const double r = dot16(W.data() + static_cast<size_t>(v) * H, x, H), y = dot16(wq.data(), x, H);
       a += (y - r) * (y - r);
       b += r * r;
     }
@@ -135,6 +141,9 @@ double logit_err(const std::vector<float> &Wq, const std::vector<float> &W, int 
   double a = 0, b = 0;
   for (int i = 0; i < nv; ++i) a += num[static_cast<size_t>(i)], b += den[static_cast<size_t>(i)];
   return std::sqrt(a / b);
+}
+double logit_err(const std::vector<float> &Wq, const std::vector<float> &W, int V, int H, const std::vector<float> &X, int E, int threads) {
+  return logit_err_rows([&](int v, float *o) { std::memcpy(o, Wq.data() + static_cast<size_t>(v) * H, static_cast<size_t>(H) * 4); }, W, V, H, X, E, threads);
 }
 
 // Cholesky A = L L^T in place (lower), double, n x n row-major. Throws if not positive definite.
@@ -494,7 +503,7 @@ struct HeadStats {
 
 // Held-out comparison of Wq against W (both float [V][H]) on rows X [E][H], full vocabulary, one pass:
 // per (64-row vocabulary block, eval row) partials of logsumexp for both heads and of sum p_ref (zr - zq).
-HeadStats compare_heads(const std::vector<float> &W, const std::vector<float> &Wq, int V, int H, const std::vector<float> &X, int E, int threads) {
+HeadStats compare_heads_rows(const std::vector<float> &W, const DeqRow &deq, int V, int H, const std::vector<float> &X, int E, int threads) {
   const int B = 64, nb = (V + B - 1) / B;
   struct P {
     float mr, sr, a, mq, sq, br, bq;
@@ -504,12 +513,14 @@ HeadStats compare_heads(const std::vector<float> &W, const std::vector<float> &W
   pfor(nb, threads, [&](int b) {
     const int v0 = b * B, v1 = std::min(V, v0 + B);
     float zr[64], zq[64];
+    std::vector<float> wq(static_cast<size_t>(v1 - v0) * H);
+    for (int v = v0; v < v1; ++v) deq(v, wq.data() + static_cast<size_t>(v - v0) * H);
     for (int e = 0; e < E; ++e) {
       const float *x = X.data() + static_cast<size_t>(e) * H;
       P p{-INFINITY, 0, 0, -INFINITY, 0, -INFINITY, -INFINITY, v0, v0};
       for (int v = v0; v < v1; ++v) {
         zr[v - v0] = dot16(W.data() + static_cast<size_t>(v) * H, x, H);
-        zq[v - v0] = dot16(Wq.data() + static_cast<size_t>(v) * H, x, H);
+        zq[v - v0] = dot16(wq.data() + static_cast<size_t>(v - v0) * H, x, H);
         p.mr = std::max(p.mr, zr[v - v0]);
         p.mq = std::max(p.mq, zq[v - v0]);
         if (zr[v - v0] > p.br) p.br = zr[v - v0], p.ir = v;
@@ -547,6 +558,9 @@ HeadStats compare_heads(const std::vector<float> &W, const std::vector<float> &W
   }
   st.kl /= E, st.top1 = 100.0 * st.top1 / E;
   return st;
+}
+HeadStats compare_heads(const std::vector<float> &W, const std::vector<float> &Wq, int V, int H, const std::vector<float> &X, int E, int threads) {
+  return compare_heads_rows(W, [&](int v, float *o) { std::memcpy(o, Wq.data() + static_cast<size_t>(v) * H, static_cast<size_t>(H) * 4); }, V, H, X, E, threads);
 }
 
 }  // namespace
@@ -606,6 +620,8 @@ int cmd_head4_calib(const Args &a) {
   }
   std::vector<float> W(wb.size());
   for (size_t i = 0; i < W.size(); ++i) W[i] = head_f16 ? half_float(wb[i]) : bf(wb[i]);
+  wb.clear();
+  wb.shrink_to_fit();
   std::printf("capture %lld training / %lld held-out rows (report on %d), head %d x %d (%.0f s)\n", static_cast<long long>(ntr), static_cast<long long>(nev), E, V, H, secs(t0));
 
   // ---- the Hessian of the head's inputs (training rows) ----
@@ -660,31 +676,29 @@ int cmd_head4_calib(const Args &a) {
   std::printf("H^-1 Cholesky (%.0f s)\n", secs(t1));
 
   // ---- the heads ----
-  std::vector<float> Wq(W.size());
-  auto report = [&](const char *name) {
+  // (the quantised heads by rows: no second V x H float array)
+  auto report_rows = [&](const char *name, const DeqRow &dq) {
     const auto tr = clk::now();
-    const HeadStats s = compare_heads(W, Wq, V, H, Xev, E, threads);
+    const HeadStats s = compare_heads_rows(W, dq, V, H, Xev, E, threads);
     std::printf("  %-26s top-1 == BF16 %6.2f %%   KL(BF16 || q) mean %.6f max %.4f nats   logit rel. error %.4f   (%.0f s)\n", name, s.top1, s.kl, s.kl_max,
-                logit_err(Wq, W, V, H, Xev, std::min(E, 256), threads), secs(tr));
+                logit_err_rows(dq, W, V, H, Xev, std::min(E, 256), threads), secs(tr));
     std::fflush(stdout);
   };
-  {  // int8 per row (the served head today: quantize_i8_rows, clips 1)
-    pfor(V, threads, [&](int v) {
-      const float *w = W.data() + static_cast<size_t>(v) * H;
-      float amax = 0;
-      for (int i = 0; i < H; ++i) amax = std::max(amax, std::fabs(w[i]));
-      const float s = amax > 0 ? amax / 127.f : 1.f;
-      for (int i = 0; i < H; ++i) Wq[static_cast<size_t>(v) * H + i] = std::nearbyint(w[i] / s) * s;
-    });
-    report("int8 per row (served)");
-  }
+  // int8 per row (the served head today: quantize_i8_rows, clips 1)
+  report_rows("int8 per row (served)", [&](int v, float *o) {
+    const float *w = W.data() + static_cast<size_t>(v) * H;
+    float amax = 0;
+    for (int i = 0; i < H; ++i) amax = std::max(amax, std::fabs(w[i]));
+    const float s = amax > 0 ? amax / 127.f : 1.f;
+    for (int i = 0; i < H; ++i) o[i] = std::nearbyint(w[i] / s) * s;
+  });
   std::vector<int8_t> codes(static_cast<size_t>(V) * H);
   std::vector<float> scale(static_cast<size_t>(G) * V);
-  auto deq = [&] {
-    pfor(V, threads, [&](int v) {
-      for (int c = 0; c < H; ++c) Wq[static_cast<size_t>(v) * H + c] = codes[static_cast<size_t>(v) * H + c] * scale[static_cast<size_t>(c / 128) * V + v];
-    });
+  const DeqRow dq4 = [&](int v, float *o) {
+    for (int c = 0; c < H; ++c) o[c] = codes[static_cast<size_t>(v) * H + c] * scale[static_cast<size_t>(c / 128) * V + v];
   };
+  auto report = [&](const char *name) { report_rows(name, dq4); };
+  auto deq = [] {};  // the int4 heads are read from codes / scale by row (dq4)
   auto rtn = [&](bool search) {
     pfor(V, threads, [&](int v) {
       const float *w = W.data() + static_cast<size_t>(v) * H;
@@ -755,6 +769,8 @@ int cmd_head4_calib(const Args &a) {
     report("int4 GPTQ act order");
     if (wants("act")) keep["act"] = {codes, scale};
   }
+  W.clear();  // the writes need codes / scale only
+  W.shrink_to_fit();
   for (const std::string &write : writes) {
   if (!keep.count(write)) throw std::runtime_error("head4-calib: variant " + write + " was not computed (--act 0?)");
   codes = keep.at(write).first;
