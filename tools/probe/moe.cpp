@@ -347,6 +347,24 @@ int cmd_moe_run(const std::string &model, const std::string &layers_arg, int ite
       for (int i = 0; i < per; ++i) tab[i] = vram[1] + static_cast<size_t>(i) * lay.stride;
       fab.compute(1).memcpy(table_d[1], tab.data(), per * 8).wait();
     }
+    // The bf16 wire (MoeWire::bf16): both cards bit-identical, close to the fp32 wire. Two calls, so the parities
+    // still alternate (cold above: 1, these: 0 and 1, the timing below starts at 0).
+    {
+      for (int c = 0; c < 2; ++c) wire[c].bf16 = true;
+      run(0, 0, nullptr);
+      run(1, 0, nullptr);
+      for (int c = 0; c < 2; ++c) fab.compute(c).wait_and_throw();
+      for (int c = 0; c < 2; ++c) wire[c].bf16 = false;
+      std::vector<uint16_t> ob[2];
+      for (int c = 0; c < 2; ++c) {
+        ob[c].resize(o[0].size());
+        fab.compute(c).memcpy(ob[c].data(), out[c], ob[c].size() * 2).wait();
+      }
+      const Cmp cb = compare(ob[0], f32_of_bf16(o[0].data(), o[0].size()), H);
+      std::snprintf(what, sizeof what, "layer %d bf16 wire: both cards bit-identical; vs the fp32 wire worst %.2e of max(|ref|, rms), %zu / %zu differ",
+                    L, cb.scaled, cb.off, cb.n);
+      check(ob[0] == ob[1] && cb.scaled <= 1.0 / 64, what);
+    }
 
     // Floor per card: its unique experts + router + its shared half + x / out.
     double bytes[2];

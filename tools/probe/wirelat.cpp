@@ -5,7 +5,8 @@
 // (none has no peer: its value is 1.00/2.00.)
 // Every call sums 1.0 (card 0) and 2.0 (card 1): value must be 3.0 on both cards, err 0.
 // "vram" (inboxes in each card's own VRAM, written by the peer over PCIe P2P) runs only with XEN_WIRELAT_VRAM=1:
-// a card without a P2P path to its peer can fault there.
+// a card without a P2P path to its peer can fault there. "mixed" (card 0's inbox in host, card 1's in card 1's VRAM,
+// written by card 0 over P2P: card 1 polls locally) runs only with XEN_WIRELAT_P2P=1 and the driver's yes for 0 -> 1.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -44,16 +45,18 @@ int cmd_wirelat(int iters) {
   const size_t bytes = k::pair_wire_words(kN) * 4;
   struct Place {
     const char *name;
-    int kind;  // 0 none, 1 host, 2 host uncached, 3 host write-combined, 4 own VRAM
+    int kind;  // 0 none, 1 host, 2 host uncached, 3 host write-combined, 4 own VRAM, 5 mixed
   };
   std::vector<Place> places = {{"none", 0}, {"host", 1}, {"hostuc", 2}, {"hostwc", 3}};
   if (const char *v = std::getenv("XEN_WIRELAT_VRAM"); v && v[0] == '1') places.push_back({"vram", 4});
+  std::printf("wirelat: driver peer access 0 -> 1 %s, 1 -> 0 %s\n", fab.can_access(0, 1) ? "yes" : "no", fab.can_access(1, 0) ? "yes" : "no");
+  if (const char *v = std::getenv("XEN_WIRELAT_P2P"); v && v[0] == '1' && fab.can_access(0, 1)) places.push_back({"mixed", 5});
   std::printf("wirelat: %d calls chained per run, %d runs per row; us per call = steady GPU time per call on each card\n", kChain, iters);
   std::printf("place   rows wire     n  c0 us/call  c1 us/call  c0 kern  c1 kern  err  value\n");
   for (const auto &pl : places) {
     uint32_t *box[2] = {nullptr, nullptr};
     for (int c = 0; pl.kind && c < 2; ++c) {
-      box[c] = static_cast<uint32_t *>(pl.kind == 4 ? fab.alloc(c, bytes)
+      box[c] = static_cast<uint32_t *>(pl.kind == 4 || (pl.kind == 5 && c == 1) ? fab.alloc(c, bytes)
                                                     : fab.alloc_host(bytes, pl.kind == 1   ? l0::MemKind::Host
                                                                             : pl.kind == 2 ? l0::MemKind::HostUncached
                                                                                            : l0::MemKind::HostWC));
