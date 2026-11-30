@@ -189,6 +189,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
 
 class Backend final : public serve::Backend {
  public:
+  // 53df6d5d (lead 08:51 UTC): the server never read the wire error words, so a mailbox timeout gave NaN with no log
+  // line. Print them once at exit (sticky words, OR of both cards; 0 = none), so each bench row can be judged.
+  ~Backend() override {
+    try {
+      if (model_) std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout)\n", model_->wire_errors());
+    } catch (...) {
+      std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
+    }
+  }
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
