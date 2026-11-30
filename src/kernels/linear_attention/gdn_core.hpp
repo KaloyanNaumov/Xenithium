@@ -23,9 +23,10 @@ constexpr int kOutKSplit = 8;  // out_proj [hidden][val_w]: its k split
 constexpr int kAbItems = 32;
 
 // Experiment switches (WP4), read once. XEN_GDN_VR2=1: 2 value rows per item (64 items per head) for 1-row steps with
-// 1 previous row. XEN_GDN_PF=N: N more work-groups prefetch out_proj into L2 while the core runs.
+// 1 previous row. VR2 GIVES WRONG BITS (test_gdn fails): do not set it. XEN_GDN_PF=N: N more work-groups prefetch
+// out_proj into L2 while the core runs (no net gain measured on card B, 2026-11-30).
 // XEN_GDN_SWB (default 1): the committed S store goes write-back to L2; 0 = uncached (the old store, 3-5x slower core). XEN_GDN_NO2D=1: the a / b rows by
-// 1D loads even when aligned. All keep the same bits.
+// 1D loads even when aligned. SWB, PF and NO2D keep the same bits.
 struct CoreTune {
   int vr2 = 0, pf = 0, swb = 1, no2d = 0;
 };
