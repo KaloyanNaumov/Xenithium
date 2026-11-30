@@ -23,7 +23,7 @@ constexpr int kOutKSplit = 8;  // out_proj [hidden][val_w]: its k split
 constexpr int kAbItems = 32;
 
 // Experiment switches (WP4), read once. XEN_GDN_VR2=1: 2 value rows per item (64 items per head) for 1-row steps with
-// 1 previous row. XEN_GDN_PF=N: N more work-groups prefetch out_proj into L2 while the core runs (1 segment).
+// 1 previous row. XEN_GDN_PF=N: N more work-groups prefetch out_proj into L2 while the core runs.
 // XEN_GDN_SWB=1: the committed S store goes write-back to L2 instead of uncached. XEN_GDN_NO2D=1: the a / b rows by
 // 1D loads even when aligned. All keep the same bits.
 struct CoreTune {
@@ -150,10 +150,12 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         // a (segment, value head) grid: the ids come from the launch, not from a division by the run-time head count in every item
         const int sg = static_cast<int>(it.get_group(0)), hv = static_cast<int>(it.get_group(1)), i = static_cast<int>(it.get_local_id(1)), kh = hv / rep;
         if (hv >= vh) {  // a prefetch work-group (after the heads): 256-byte lines of the out matrix into L2, threads interleaved
-          const size_t step = static_cast<size_t>(npf) * kItems * 256;
-          for (size_t o = (static_cast<size_t>(hv - vh) * kItems + i) * 256; o + 256 <= pfb; o += step)
-            esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(pfp + o),
-                                          esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+          if (sg == 0) {  // (several segments: only the first segment's prefetch groups work)
+            const size_t step = static_cast<size_t>(npf) * kItems * 256;
+            for (size_t o = (static_cast<size_t>(hv - vh) * kItems + i) * 256; o + 256 <= pfb; o += step)
+              esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(pfp + o),
+                                            esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+          }
           return;
         }
         const bool abit = kItems == kAbItems || i < kAbItems;  // this item does an a / b dot (VR 2: items 0..31)
@@ -571,8 +573,7 @@ sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   const CoreTune &t = core_tune();
   CoreExtra ex;
   ex.swb = t.swb;
-  const int nseg = st.seg ? seg_count(rows, st.seg_rows) : 1;
-  if (t.pf > 0 && nseg == 1) {
+  if (t.pf > 0) {
     const size_t nk = static_cast<size_t>(w.out.n) * w.out.k;
     if (w.out4.w) {
       ex.pfp = w.out4.w, ex.pfb = nk / 2;
@@ -587,7 +588,10 @@ sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
     ex.ab2d = !t.no2d && a64(w.a) && a64(w.b) && a64(x) && (static_cast<size_t>(s.hidden) * sizeof(bf16)) % 64 == 0;
   }
   if constexpr (NR == 1 && NP == 1 && !TREE && KM == kGdnRows) {
-    if (t.vr2) return core_abi_vr<2, SWISH, NR, NP, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+    // 64 items per head: only where every (segment, head) work-group fits one wave (one per Xe-core at 128 GRF)
+    static const int xe_cores = static_cast<int>(q.get_device().get_info<sycl::info::device::max_compute_units>()) / 8;
+    const int nseg = st.seg ? seg_count(rows, st.seg_rows) : 1;
+    if (t.vr2 && nseg * s.vh() <= xe_cores) return core_abi_vr<2, SWISH, NR, NP, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
   }
   return core_abi_vr<kVR, SWISH, NR, NP, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
 }
