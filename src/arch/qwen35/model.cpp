@@ -3866,6 +3866,7 @@ void Model::pf_check_waits() {
 void Model::check_waits(const char *call) {
   const uint32_t e = wire_errors();
   if (e == 0) return;
+  if (pf_.active) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
   for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
     fab_.compute(c).wait_and_throw();
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();

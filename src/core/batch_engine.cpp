@@ -1250,7 +1250,7 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
 }
 
 void BatchEngine::wait_recover(const std::exception &x, std::vector<std::pair<size_t, Finish>> &done) {
-  // the model ended its call (prefill_abort semantics): no split or merged call is pending
+  // the model ended its call and a pending split call (wait_timeout.hpp): no split or merged call is pending
   pf_pend_.active = false;
   pf_pend_.group.clear();
   const bool kept = kv_shared_ || pc_on_ || tiers_ > 1;  // r.out holds every emitted token (finish(): the resume needs them)

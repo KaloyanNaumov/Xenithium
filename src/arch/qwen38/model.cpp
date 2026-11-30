@@ -2941,6 +2941,7 @@ void Model::check_waits(const char *call) {
   for (int c = 0; c < nc_; ++c)
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u) ple += (ple.empty() ? "" : ",") + std::to_string(c);
   if (e == 0 && ple.empty()) return;
+  if (pf_run_slot() >= 0) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
   for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
     fab_.compute(c).wait_and_throw();
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
