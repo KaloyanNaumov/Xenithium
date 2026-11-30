@@ -139,7 +139,8 @@ class IqExpertStore {
   // false: the read failed (the caller drops the exchange). Any thread.
   bool prefetch(int m, int expert) const;
   // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
-  // POSIX_FADV_DONTNEED). The bytes stay valid: a later read takes them from the drive again. Any thread.
+  // POSIX_FADV_DONTNEED). The bytes stay valid: a later read takes them from the drive again. Any thread. The kernel
+  // keeps a page that another map still maps (another process, or another store of this process).
   void drop(int m, int expert) const;
   // Writes the card blob of (m, expert, card) to host memory dst (layout(m).stride bytes; padding = 0), from the map.
   // For the exchange (a cold expert that becomes hot) and for tests.
