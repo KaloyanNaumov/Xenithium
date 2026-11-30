@@ -110,8 +110,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
     throw std::invalid_argument("deepseek41 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
   const auto mc = model::ModelConfig::load(dir);
-  const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  const int full_layers = cfg_.layers;
+  if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
   cap_ = std::max<int64_t>(k::kCsaPage, (opt.context + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage);
   if (cap_ > (int64_t{1} << 30)) throw std::invalid_argument("deepseek41 model: context too large");
   graphs_on_ = false;  // step graphs: not built yet
@@ -123,7 +124,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   p.rows = step_cap_;
   p.context = cap_;
   p.seqs = 1;
-  const auto plan = arch->dense_plan(ck_, p);
+  const auto plan = dense_plan(cfg_, ck_, p);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
@@ -273,7 +274,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
       hot = hot < 0 ? room : std::min(hot, room);
     }
-    if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, L, E);
+    if (!opt.rank_file.empty()) {
+      rank = model::read_route_counts(opt.rank_file, full_layers, E);
+      rank.resize(static_cast<size_t>(L) * E);  // a truncated trunk: the first L layers' counts
+    }
     common::IqStoreConfig sc;
     sc.first_layer = 0, sc.layers = M, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);

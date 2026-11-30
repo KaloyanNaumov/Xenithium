@@ -3,6 +3,7 @@
 // synthetic model folder made from that list as the pack writes it (shape = the GGUF dims reversed, matrices BF16,
 // vectors and small tables F32; XIQ.json with the expert types of each layer from the list). The synthetic shard is
 // one sparse file: a real header, no tensor data written.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -357,6 +358,19 @@ void synthetic_checkpoint() {
   expect(ck.size() == 882, "synthetic pack: 882 non-expert tensors of blocks 0-39 + 3 globals (" + std::to_string(ck.size()) + ", " +
                                std::to_string(pk.bytes >> 20) + " MiB of holes)");
   std::vector<std::string> warnings;
+  {  // a truncated trunk (the dev pack check): layers 0-2 plus both table layers' weights, nothing of layers 3+
+    const d::Config full = d::Config::parse(m::ModelConfig::load(pk.dir.string())), c3 = full.truncated(3);
+    const auto plan = d::dense_plan(c3, ck, m::DeployParams{});
+    int past = 0, eng = 0;
+    for (const auto &sp : plan) {
+      if (sp.name.find("engram_") != std::string::npos) ++eng;
+      else if (sp.layer >= 3) ++past;
+    }
+    expect(c3.layers == 3 && c3.ratios.size() == 3 && c3.engram.layers == full.engram.layers && past == 0 && eng == 4 &&
+               std::all_of(c3.kv_sources.begin(), c3.kv_sources.end(), [](int l) { return l < 3; }),
+           "truncated(3): 3 layers, sources cut, both table layers kept, plan has no block 3+ tensor (" + std::to_string(past) + ", " +
+               std::to_string(eng) + " engram)");
+  }
   const auto problems = arch->validate(ck, &warnings);
   expect(problems.empty() && warnings.empty(), "validate: no problems, no warnings on the full pack (" + std::to_string(problems.size()) + ")");
   for (size_t i = 0; i < problems.size() && i < 10; ++i) std::printf("    %s\n", problems[i].c_str());
