@@ -1634,6 +1634,7 @@ void Model::dec_owner_init() {
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
     K.own.mw.owner = on_card(moe_sum);
+    K.own.pw.bf16 = K.own.mw.bf16 = false;  // an owner sum takes fp32 partials (--decode-wire bf16 covers the pair wires only)
     K.own.xa = share(xa), K.own.xm = share(xm), K.own.out = share(out), K.own.feat = share(feat), K.own.res = share(res), K.own.sel = share(sel);
   }
   // The copy path (kernels::OwnerFlags; steps of kOwnerCopyMinRows rows and more): per use every card's flag lines
