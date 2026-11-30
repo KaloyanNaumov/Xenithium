@@ -35,7 +35,7 @@
 //   experts (pinned RAM, AVX-512 BF16 or AVX2 + FMA) while the cards compute the rest; auto = the best ISA the CPU
 //   has, a CPU without either leaves it off. A numerics change (the pool's summation order) and host-CPU dependent.
 // --moe-cpu-threads N [8] per card, --moe-cpu-cores A,B [0,N] first core per card (-1 = unpinned),
-//   --moe-cpu-pct P [70] of each layer's cold experts form the pool's fixed set, --moe-cpu-min-cold N [2] (per row and
+//   --moe-cpu-pct P [100] of each layer's cold experts form the pool's fixed set, --moe-cpu-min-cold N [1] (per row and
 //   layer: a row routing to fewer of the set's experts keeps them on the cards; a row's own count, so a sequence's
 //   tokens do not depend on its batch-mates), --moe-cpu-min-rows N [1] (> 1 makes them depend on the batch again),
 //   --moe-cpu-timeout-ms MS [500] (a card's wait per layer; on a timeout it computes them itself and the path goes off)
