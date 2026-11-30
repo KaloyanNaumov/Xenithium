@@ -941,7 +941,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // The CPU path's fixed set (flag 2), per layer pct % of its cold experts interleaved in ranking order
         // (most routed first; no ranking: by id), so the set carries about pct % of the cold reads. A row hands its
         // set experts to the pool by its own count (MoeCpuLink::min_cold): batch-invariant, unlike a per-step pick.
-        const int pct = cold_map_ ? 100 : std::clamp(opt.moe_cpu.pct, 0, 100);
+        // XEN_MOE_CPU_PCT1: card 1's own value (plan item 1: card B, on its x4 link, sends every cold read to its pool)
+        const char *p1 = c == 1 ? util::env_value("XEN_MOE_CPU_PCT1") : nullptr;
+        const int pct = cold_map_ ? 100 : std::clamp(p1 ? std::atoi(p1) : opt.moe_cpu.pct, 0, 100);
         for (int l = 0; l < L; ++l) {
           std::vector<int> cl;
           for (int i = 0; i < per; ++i)
@@ -2453,6 +2455,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     k::MoeCpuLink &lk = cpu_link_[c];
     lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state, lk.min_rows = std::max(1, o.min_rows), lk.wait_cycles = cycles;
     lk.min_cold = std::max(1, o.min_cold);
+    if (const char *m1 = c == 1 ? util::env_value("XEN_MOE_CPU_MIN_COLD1") : nullptr) lk.min_cold = std::max(1, std::atoi(m1));  // card 1's own
     if (cold_map_) lk.min_rows = 1, lk.min_cold = 1, lk.no_fallback = true;  // every cold read off the card
     cores += (c ? ", " : "") + (po.first_core >= 0 ? "cores " + std::to_string(po.first_core) + "-" + std::to_string(po.first_core + threads - 1) : std::string("unpinned"));
   }
@@ -2464,6 +2467,12 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
                 k::moe_cpu_isa_name(isa), threads, cores.c_str(), cold_map_ ? 100 : std::clamp(o.pct, 0, 100), cold_map_ ? 1 : std::max(1, o.min_cold),
                 cold_map_ ? 1 : std::max(1, o.min_rows), timeout_ms);
   ls_.moe_cpu = b;
+  if (!cold_map_ && nc_ == 2 && (util::env_value("XEN_MOE_CPU_PCT1") || util::env_value("XEN_MOE_CPU_MIN_COLD1"))) {
+    char c1[96];
+    std::snprintf(c1, sizeof c1, "; card 1: %d %% of the cold experts, a row's from %d", std::clamp(util::env_value("XEN_MOE_CPU_PCT1") ? std::atoi(util::env_value("XEN_MOE_CPU_PCT1")) : o.pct, 0, 100),
+                  cpu_link_[1].min_cold);
+    ls_.moe_cpu += c1;
+  }
   if (cold_map_) {
     char cm[192];
     std::snprintf(cm, sizeof cm, "; cold map: %llu MiB of cold blobs in the file map (pages read in %.1f s), wait bound %d ms, host stage %d slots per card",
