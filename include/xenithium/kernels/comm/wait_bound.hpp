@@ -31,10 +31,10 @@ inline uint64_t step_wait_ticks() {
   return t;
 }
 // A prompt call's waits (rows wire, split send, QSA pair mail, MoE rows wire): the partner can lag by a layer of a long
-// call, or by host work between the two cards' submissions. XEN_PROMPT_WAIT_MS, default 500; up to 4500 (below the job
-// timeout) when a run gives false timeouts.
+// call, or by host work between the two cards' submissions. XEN_PROMPT_WAIT_MS, default 500, at most 600 (a longer
+// bound passes the preempt timeout again; a wait that needs longer belongs on the host, as the cold-map stage wait).
 inline uint64_t prompt_wait_ticks() {
-  static const uint64_t t = wait_env_ticks("XEN_PROMPT_WAIT_MS", 500, 4500);
+  static const uint64_t t = wait_env_ticks("XEN_PROMPT_WAIT_MS", 500, 600);
   return t;
 }
 

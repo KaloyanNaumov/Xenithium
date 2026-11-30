@@ -2456,8 +2456,8 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     const char *w = util::env_value("XEN_COLD_MAP_WAIT_MS");
     timeout_ms = std::clamp(w ? std::atoi(w) : 20, 1, 100);
   }
-  // GPU timestamps at the upstream 2.8 GHz, capped at the step bound (comm/wait_bound.hpp: real time <= 500 ms)
-  const uint64_t cycles = std::min<uint64_t>(static_cast<uint64_t>(std::max(1, timeout_ms)) * 2800000ull, k::step_wait_ticks());
+  // GPU ticks for timeout_ms at the lowest measured rate, capped at the step bound (comm/wait_bound.hpp)
+  const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, timeout_ms))), k::step_wait_ticks());
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
