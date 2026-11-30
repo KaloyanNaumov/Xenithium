@@ -3,6 +3,14 @@
 // work and the load.
 // xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
 //                       [--text FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
+//                       [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-seed S]]
+// --step-cap N: rows per step at most (1..32, default 32). 1 = the prompt runs as 1-row steps (the exchange then runs from
+// the first token).
+// --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
+// rate only). Prints its setup, its statistics after the decode, and check_tables (device tables against the store) at
+// the end. --exchange-sync 1: the three stages in one boundary, and check_tables after every decode step.
+// --exchange-test N: N random exchanges per step among the experts the step read, in place of the policy (test a).
+// --exchange-cache-gib G: page cache kept for experts in VRAM (default 4; 0 = no limit).
 // --tokens FILE: whitespace-separated token ids (the prompt). --text FILE: the prompt = the file's text, tokenized with
 // DIR/tokenizer.json (no BOS). --prompt-len N: with --tokens or --text, keep the first N ids; alone, N synthetic ids
 // (default 16).
@@ -207,6 +215,9 @@ void print_split(const g53::Model &m, int cap, double plain_ms, double prof_ms) 
 int cmd_glm53(int argc, char **argv) {
   std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank;
   int profile_prompt = 0;
+  int step_cap = 32, xchg = -1, xchg_sync = 0, xchg_test = 0;
+  double xchg_cache = 4;
+  uint64_t xchg_seed = 1;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5;
@@ -219,6 +230,12 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--text") text_file = v;
     else if (a == "--save-rank") save_rank = v;
     else if (a == "--profile-prompt") profile_prompt = std::atoi(v);
+    else if (a == "--step-cap") step_cap = std::atoi(v);
+    else if (a == "--exchange") xchg = std::atoi(v);
+    else if (a == "--exchange-sync") xchg_sync = std::atoi(v);
+    else if (a == "--exchange-test") xchg_test = std::atoi(v);
+    else if (a == "--exchange-cache-gib") xchg_cache = std::atof(v);
+    else if (a == "--exchange-seed") xchg_seed = std::strtoull(v, nullptr, 10);
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
     else if (a == "--feed") feed = std::atoi(v);
@@ -233,7 +250,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-seed S]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -242,6 +259,15 @@ int cmd_glm53(int argc, char **argv) {
   mo.rank_file = rank;
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
+  mo.step_rows_cap = step_cap;
+  if (xchg >= 0) {
+    mo.exchange.on = true;
+    mo.exchange.limit = xchg;
+    mo.exchange.sync = xchg_sync != 0;
+    mo.exchange.test_random = xchg_test;
+    mo.exchange.cache_gib = xchg_cache;
+    mo.exchange.seed = xchg_seed;
+  }
   mo.dump_dir = dump;
   if (!dump.empty()) std::filesystem::create_directories(dump);
 
@@ -256,6 +282,7 @@ int cmd_glm53(int argc, char **argv) {
               static_cast<long long>(ls.hot_experts), static_cast<double>(ls.hot_bytes[0]) / 1073741824.0, static_cast<double>(ls.hot_bytes[1]) / 1073741824.0,
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("glm53: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
+  std::printf("glm53: expert exchange %s\n", ls.exchange.c_str());
 
   if (!moe_src.empty()) return moe_bench(m, moe_src, moe_steps);
 
@@ -328,6 +355,8 @@ int cmd_glm53(int argc, char **argv) {
 
   std::vector<int32_t> out, picks{next};
   std::vector<double> step_ms;
+  auto *xc = m.exchange();
+  int64_t table_bad = 0, table_checks = 0;
   for (int i = 0; i < gen; ++i) {
     if (i < feed) next = fed[static_cast<size_t>(i)];
     out.push_back(next);
@@ -337,6 +366,7 @@ int cmd_glm53(int argc, char **argv) {
     next = m.tokens(1)[0];
     count(1);
     picks.push_back(next);
+    if (xc && xchg_sync) table_bad += xc->check_tables(), ++table_checks;
   }
   out.push_back(next);
   std::printf("glm53: generated");
@@ -361,6 +391,12 @@ int cmd_glm53(int argc, char **argv) {
     g53::Model::HitStats h = m.hit_stats();
     h.prompt_steps = hit_prompt.prompt_steps, h.prompt_picks = hit_prompt.prompt_picks, h.prompt_hot = hit_prompt.prompt_hot;
     std::printf("glm53: %s\n", g53::Model::hit_line(h).c_str());
+  }
+  if (xc) {
+    std::printf("glm53: expert exchange (all 1-row steps, the prompt's too): %s\n", xc->stats_line().c_str());
+    table_bad += xc->check_tables(), ++table_checks;
+    std::printf("glm53: expert exchange tables: %lld wrong entries in %lld checks (both cards against the store)\n", static_cast<long long>(table_bad),
+                static_cast<long long>(table_checks));
   }
   // one eager step with profiling: the GPU span (embed start to pick end, card 0)
   if (dump.empty() && m.position() + 1 <= m.capacity()) {

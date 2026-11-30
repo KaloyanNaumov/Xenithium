@@ -198,6 +198,7 @@ class Model {
   void run_graph(int rows, int64_t bound);
   int64_t bound_bucket(int64_t need) const;
   void setup_moe_cpu();
+  void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);

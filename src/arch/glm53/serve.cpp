@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -56,6 +57,17 @@ ModelOptions model_options(const serve::Options &o) {
   mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
   mo.graphs = o.graphs;
   mo.threads = o.threads;
+  // The live expert exchange: env only while it is measured (docs/server-env.md). --expert-exchange is qwen38's, and
+  // start-server.sh sets it on.
+  if (const char *v = util::env_value("XEN_EXCHANGE_LIMIT")) {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < 1 || n > common::ExpertExchange::kMaxLimit)
+      throw serve::OptionError("XEN_EXCHANGE_LIMIT=" + std::string(v) + ": 1.." + std::to_string(common::ExpertExchange::kMaxLimit) + " exchanges per step (unset, empty or 0 = off)");
+    mo.exchange.on = true;
+    mo.exchange.limit = static_cast<int>(n);
+  }
+  if (const char *v = std::getenv("XEN_EXCHANGE_CACHE_GIB"); v != nullptr && v[0] != '\0') mo.exchange.cache_gib = std::atof(v);  // 0 = no limit
   return mo;
 }
 
@@ -80,6 +92,7 @@ class Backend final : public serve::Backend {
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch glm53 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
+    std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
     adapter_ = make_step_model(*model_, chunk, [this] { request_begin(); });
@@ -173,6 +186,7 @@ class Backend final : public serve::Backend {
     const auto d = Model::hit_delta(model_->hit_stats(), req0_);
     if (d.decode_steps + d.prompt_steps == 0) return;
     std::fprintf(stderr, "server: %srequest %d: glm53: %s\n", warm_ ? "warm-up " : "", req_n_, Model::hit_line(d).c_str());
+    if (auto *x = model_->exchange()) std::fprintf(stderr, "server: expert exchange since load: %s\n", x->stats_line().c_str());
   }
 
   serve::Options o_;

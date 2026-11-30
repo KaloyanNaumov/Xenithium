@@ -198,6 +198,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
+  std::vector<double> rank;  // [MoE slot][expert]
   {
     double free_now = -1;
     for (int c = 0; c < nc_; ++c) {
@@ -215,7 +216,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
       hot = hot < 0 ? room : std::min(hot, room);
     }
-    std::vector<double> rank;  // [MoE slot][expert]
     if (!opt.rank_file.empty()) {
       const auto all = model::read_route_counts(opt.rank_file, L, E);
       rank.assign(all.begin() + static_cast<std::ptrdiff_t>(cfg_.dense_layers) * E, all.end());
@@ -228,6 +228,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.hot_bytes_per_card = hot;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
+    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     ls_.cold_bytes = experts_->stats().cold_bytes;
@@ -268,12 +269,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   setup_moe_cpu();
+  if (opt.exchange.on) setup_exchange(rank);
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }
 
 Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
   graphs_.reset();
   experts_.reset();
@@ -333,6 +336,36 @@ void Model::setup_moe_cpu() {
   ls_.moe_cpu = b;
 }
 
+// The live expert exchange: card 0 counts the reads of the 1-row steps (submit_step gives them hits_), the exchange
+// changes both cards' tables at step boundaries (Model::step calls tick).
+void Model::setup_exchange(const std::vector<double> &rank) {
+  if (!cpu_on_) {
+    ls_.exchange = "off (every expert is in VRAM)";
+    return;
+  }
+  const int M = cfg_.moe_layers(), E = cfg_.experts;
+  const size_t n = static_cast<size_t>(M) * E;
+  auto &q = fab_.compute(0);
+  hits_ = static_cast<uint32_t *>(fab_.alloc(0, n * 4));
+  cards_[0]->mem.push_back(hits_);
+  q.memset(hits_, 0, n * 4).wait();
+  common::ExchangeTables t;
+  t.slots = M, t.experts = E, t.topk = cfg_.topk;
+  for (int c = 0; c < nc_; ++c) {
+    t.tab.push_back(cards_[static_cast<size_t>(c)]->tab);
+    t.cold.push_back(cards_[static_cast<size_t>(c)]->cold);
+  }
+  t.hits = hits_;
+  t.rank = rank.empty() ? nullptr : &rank;
+  common::ExchangeOptions o = opt_.exchange;
+  // the worker on the first core after the pools (card c's pool takes cores c x threads and up)
+  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  const int first_free = nc_ * std::clamp(opt_.moe_cpu.threads, 1, 64);
+  if (o.worker_cpu < 0 && first_free < hw) o.worker_cpu = first_free;
+  exchange_ = std::make_unique<common::ExpertExchange>(fab_, *experts_, t, o);
+  ls_.exchange = exchange_->setup_line();
+}
+
 void Model::begin_sequence() {
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
@@ -378,6 +411,7 @@ void Model::step(const int32_t *tokens, int rows) {
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
   count_hits(rows, pool0);
+  if (exchange_) exchange_->tick(rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (prun_) {
     part_collect(rows);
     prun_.reset();
@@ -437,6 +471,7 @@ void Model::submit_step(int rows, int64_t bound) {
       } else {
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
+        if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
         const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                       cpu_on_ ? &cpu_link_[c] : nullptr);
         if (prun_ && c == 0) {
