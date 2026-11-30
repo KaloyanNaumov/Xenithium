@@ -144,6 +144,16 @@ class Backend final : public serve::Backend {
       for (const int rows : {m.step_rows_cap(), 1}) m.record_graph(rows, need);
     std::fprintf(stderr, "server: step graphs recorded ahead: %d in %.0f ms; VRAM free %.3f -> %.3f GiB\n", m.graphs_recorded() - g0,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0, serve::vram_free_gib(*loader_, *fab_));
+    {  // per card, after the load (hot experts, the exchange's spares out of the hot budget, its tables) and the graphs
+      std::string pc;
+      for (size_t c = 0; c < fab_->size(); ++c) {
+        const auto vs = l0::vram_state(loader_->info(fab_->rank_index(c)));
+        char b[64];
+        std::snprintf(b, sizeof b, "%scard %zu %.3f GiB", c ? ", " : "", c, vs.ok ? static_cast<double>(vs.free) / 1073741824.0 : -1.0);
+        pc += b;
+      }
+      std::fprintf(stderr, "server: VRAM free per card after the load and the graphs: %s\n", pc.c_str());
+    }
     // 2. Two short requests through the engine: greedy (a whole prompt step, then decode steps), and sampled with
     //    logprobs (the host logits path). The CPU pool and the first-use costs are paid before the first user request.
     const auto para = tok.encode("The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from the farms. ");
