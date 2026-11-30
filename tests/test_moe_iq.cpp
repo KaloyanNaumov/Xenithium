@@ -1,0 +1,366 @@
+// Xenithium · gate moe-iq (GPU): the decode MoE's ESIMD IQ launches (moe_iq.cpp: gate_up and down of the routed slots)
+// against the host reference moe_iq_ref, on real GLM-5.3-Flash experts (folder $XEN_GLM_IQ_DATA, made by
+// tools/extract_iq.py of session e7f654ad). One device: it runs card 0's and card 1's blobs one after the other and
+// adds the two partials (TP: each card has half of the down k), then compares with moe_iq_ref's y.
+// Cases: layers 3, 11, 12; steps of 1, 4 and 32 rows (shapes 4, 4, 32); 8 slots over 2 experts with different row
+// masks, slot 7 a host-pool expert (null blob: its partial must stay untouched); every lookup / sign / tile variant.
+// Bound: NMSE (sum of squared differences / sum of squared reference values, over every computed row) <= 1e-4.
+// No data: prints [SKIP] and passes.
+// --bench [layer]: card timing (no checks): gate_up and down, 1 row x 8 experts, 4 rows x 8 experts (every row
+// in every slot) and 4 rows x 32 experts (one row each), over every variant. Distinct blob copies per slot and two
+// sets used in turn, so the L2 cache does not hold a step's weights. Device: the first GPU of the SYCL selector
+// (ONEAPI_DEVICE_SELECTOR / ZE_AFFINITY_MASK pick card B).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <sycl/sycl.hpp>
+
+#include "../src/kernels/moe/moe_iq_launch.hpp"
+#include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_iq.hpp"
+
+namespace k = xenithium::kernels;
+using bf16 = k::moe_bf16;
+
+namespace {
+
+int g_checks = 0, g_failures = 0;
+#define CHECK(cond, ...)                                \
+  do {                                                  \
+    ++g_checks;                                         \
+    if (!(cond)) {                                      \
+      ++g_failures;                                     \
+      std::printf("[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::printf(__VA_ARGS__);                         \
+      std::printf("\n");                                \
+    }                                                   \
+  } while (0)
+
+constexpr int H = 4096, I = 2048, Ic = I / 2, kXRows = 32, kTopk = 8, kSlots = 8;
+constexpr uint32_t kMagic = 0x45514958;
+constexpr int kHdrBytes = 128;
+constexpr double kBound = 1e-4;
+constexpr float kClamp = 10.f;
+
+bool read_file(const std::string &path, std::vector<uint8_t> &out) {
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  std::fseek(f, 0, SEEK_END);
+  const long n = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  out.resize(n > 0 ? static_cast<size_t>(n) : 0);
+  const bool ok = n > 0 && std::fread(out.data(), 1, out.size(), f) == out.size();
+  std::fclose(f);
+  return ok;
+}
+
+const char *type_name(k::IqType t) {
+  switch (t) {
+    case k::IqType::iq2_xxs: return "iq2_xxs";
+    case k::IqType::iq2_s: return "iq2_s";
+    case k::IqType::iq3_xxs: return "iq3_xxs";
+    case k::IqType::iq4_xs: return "iq4_xs";
+    default: return "?";
+  }
+}
+
+struct Expert {
+  k::IqType gu = k::IqType::none, dn = k::IqType::none;
+  std::vector<uint8_t> raw;
+  uint64_t off[3] = {0, 0, 0};
+  const uint8_t *G() const { return raw.data() + off[0]; }
+  const uint8_t *U() const { return raw.data() + off[1]; }
+  const uint8_t *D() const { return raw.data() + off[2]; }
+  int gbs() const { return k::iq_block_bytes(gu); }
+  int dbs() const { return k::iq_block_bytes(dn); }
+};
+
+bool load_expert(const std::string &dir, int layer, int e, Expert &x) {
+  char stem[64];
+  std::snprintf(stem, sizeof stem, "/L%02d_e%03d.xiq", layer, e);
+  if (!read_file(dir + stem, x.raw) || x.raw.size() < kHdrBytes) return false;
+  uint32_t h32[14];
+  uint64_t h64[9];
+  std::memcpy(h32, x.raw.data(), sizeof h32);
+  std::memcpy(h64, x.raw.data() + 56, sizeof h64);
+  if (h32[0] != kMagic || h32[10] != H || h32[11] != I) return false;
+  x.gu = static_cast<k::IqType>(h32[6]);
+  x.dn = static_cast<k::IqType>(h32[7]);
+  for (int i = 0; i < 3; ++i) x.off[i] = h64[3 + i];
+  return x.off[2] + h64[2] == x.raw.size();
+}
+
+// The card blob of card c (spec 5.2 addresses).
+std::vector<uint8_t> card_blob(const Expert &e, const k::IqBlobLayout &l, int c) {
+  std::vector<uint8_t> b(l.stride, 0);
+  const size_t gub = static_cast<size_t>(Ic) * l.gu_row_bytes();
+  std::memcpy(b.data() + l.gate, e.G() + static_cast<size_t>(c) * Ic * 16 * e.gbs(), gub);
+  std::memcpy(b.data() + l.up, e.U() + static_cast<size_t>(c) * Ic * 16 * e.gbs(), gub);
+  for (int n = 0; n < H; ++n)
+    std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), e.D() + (static_cast<size_t>(n) * 8 + 4 * c) * e.dbs(), 4 * e.dbs());
+  return b;
+}
+
+std::vector<float> read_x(const std::string &dir, int layer) {
+  char stem[32];
+  std::snprintf(stem, sizeof stem, "/L%02d.x", layer);
+  std::vector<uint8_t> b;
+  if (!read_file(dir + stem, b) || b.size() != static_cast<size_t>(kXRows) * H * 4) return {};
+  std::vector<float> x(static_cast<size_t>(kXRows) * H);
+  std::memcpy(x.data(), b.data(), b.size());
+  return x;
+}
+
+k::MoeShape glm_shape() {
+  k::MoeShape s;
+  s.hidden = H, s.inter = I, s.experts = 288, s.topk = kTopk, s.shared_inter = I;
+  s.cards = 2, s.tp = true, s.iq = true, s.act_clamp = kClamp;
+  return s;
+}
+
+std::string cfg_name(const k::IqConfig &c) {
+  char b[64];
+  std::snprintf(b, sizeof b, "%d,%d,%d,%d,%d", c.lookup, c.signs, c.rows, c.nb, c.groups);
+  return b;
+}
+
+// The device buffers of one shape.
+struct Dev {
+  sycl::queue &q;
+  int kM;
+  k::MoeScratch sc;
+  bf16 *x = nullptr;
+  size_t h_elems = 0, p_elems = 0;
+  int HW = 0;
+  Dev(sycl::queue &qq, const k::MoeShape &s, int km) : q(qq), kM(km) {
+    HW = std::max(s.inter, s.shared_inter);
+    const int slots = km * s.topk + 1;
+    h_elems = static_cast<size_t>(slots) * km * HW, p_elems = static_cast<size_t>(slots) * km * H;
+    sc.route = sycl::malloc_device<k::MoeRoute>(1, q);
+    sc.h = sycl::malloc_device<bf16>(h_elems, q);
+    sc.partial = sycl::malloc_device<float>(p_elems, q);
+    x = sycl::malloc_device<bf16>(static_cast<size_t>(km) * H, q);
+  }
+  ~Dev() {
+    sycl::free(sc.route, q), sycl::free(sc.h, q), sycl::free(sc.partial, q), sycl::free(x, q);
+  }
+};
+
+void set_x(Dev &d, const std::vector<float> &x, int rows) {
+  std::vector<bf16> xb(static_cast<size_t>(d.kM) * H, bf16(0.f));
+  for (size_t i = 0; i < static_cast<size_t>(rows) * H; ++i) xb[i] = bf16(x[i]);
+  d.q.memcpy(d.x, xb.data(), xb.size() * sizeof(bf16)).wait();
+}
+
+// ---- the test ------------------------------------------------------------------------------------------------------
+int run_test(sycl::queue &q, const std::string &dir) {
+  const int layers[3] = {3, 11, 12}, exps[2] = {0, 200}, steps[3] = {1, 4, 32};
+  const std::vector<k::IqConfig> gu_cfgs = {{}, {2, 1}, {3, 1}, {1, 2}, {2, 2}, {3, 2}, {0, 0, 16}};
+  const std::vector<k::IqConfig> dn_cfgs = {{}, {3, 1}, {1, 2}, {3, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  bool any = false;
+  for (int layer : layers) {
+    Expert ex[2];
+    const std::vector<float> x = read_x(dir, layer);
+    if (!load_expert(dir, layer, exps[0], ex[0]) || !load_expert(dir, layer, exps[1], ex[1]) || x.empty()) {
+      std::printf("[SKIP] layer %d: no test data in %s\n", layer, dir.c_str());
+      continue;
+    }
+    any = true;
+    const k::MoeShape s = glm_shape();
+    k::MoeWeights w;
+    w.iq = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
+    // reference y of both experts, all 32 rows
+    std::vector<float> yref[2];
+    for (int e = 0; e < 2; ++e) {
+      const auto b0 = card_blob(ex[e], w.iq, 0), b1 = card_blob(ex[e], w.iq, 1);
+      yref[e].resize(static_cast<size_t>(kXRows) * H);
+      k::moe_iq_ref(w.iq, k::iq_view(w.iq, b0.data()), k::iq_view(w.iq, b1.data()), kClamp, kXRows, x.data(), yref[e].data());
+    }
+    // device blobs [card][expert]
+    uint8_t *blob[2][2];
+    for (int c = 0; c < 2; ++c)
+      for (int e = 0; e < 2; ++e) {
+        const auto b = card_blob(ex[e], w.iq, c);
+        blob[c][e] = sycl::malloc_device<uint8_t>(b.size(), q);
+        q.memcpy(blob[c][e], b.data(), b.size()).wait();
+      }
+    std::printf("layer %d: gate/up %s, down %s\n", layer, type_name(w.iq.gu), type_name(w.iq.dn));
+    for (int rows : steps) {
+      const int kM = rows <= 4 ? 4 : 32;
+      Dev d(q, s, kM);
+      set_x(d, x, rows);
+      // 8 slots: expert u % 2; slot u takes row r when (r + u) % 3 != 2 (every row when rows == 1); slot 7 = pool
+      k::MoeRoute rt{};
+      rt.count = kSlots;
+      uint32_t mask[kSlots];
+      for (int u = 0; u < kSlots; ++u) {
+        mask[u] = 0;
+        for (int r = 0; r < rows; ++r)
+          if (rows == 1 || (r + u) % 3 != 2) mask[u] |= 1u << r;
+        rt.mask[u] = mask[u];
+        rt.expert[u] = exps[u % 2];
+      }
+      auto run = [&](const k::IqConfig &gc, const k::IqConfig &dc, std::vector<float> &part) {
+        part.assign(d.p_elems, 0.f);
+        std::vector<float> one(d.p_elems);
+        for (int c = 0; c < 2; ++c) {
+          for (int u = 0; u < kSlots; ++u) rt.blob[u] = u == kSlots - 1 ? nullptr : blob[c][u % 2];
+          q.memcpy(d.sc.route, &rt, sizeof rt).wait();
+          q.fill(d.sc.partial, 7.f, d.p_elems).wait();  // the pool slot must keep this
+          k::moe_iq_gate_up(q, s, kM, rows, d.x, w, d.sc, kSlots, gc);
+          k::moe_iq_down(q, s, kM, rows, w, d.sc, kSlots, dc);
+          q.wait();
+          q.memcpy(one.data(), d.sc.partial, d.p_elems * 4).wait();
+          for (size_t i = 0; i < d.p_elems; ++i) part[i] += one[i];
+        }
+      };
+      auto score = [&](const std::vector<float> &part, const char *what) {
+        double num = 0, den = 0;
+        bool pool_ok = true;
+        for (int u = 0; u < kSlots; ++u)
+          for (int r = 0; r < rows; ++r) {
+            if (!(mask[u] >> r & 1u)) continue;
+            const float *p = part.data() + (static_cast<size_t>(u) * kM + r) * H;
+            if (u == kSlots - 1) {
+              for (int n = 0; n < H; ++n) pool_ok &= p[n] == 14.f;
+              continue;
+            }
+            const float *y = yref[u % 2].data() + static_cast<size_t>(r) * H;
+            for (int n = 0; n < H; ++n) {
+              const double df = static_cast<double>(p[n]) - y[n];
+              num += df * df, den += static_cast<double>(y[n]) * y[n];
+            }
+          }
+        const double nmse = den > 0 ? num / den : num;
+        CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d rows %d %s: NMSE %.3g > %.0e", layer, rows, what, nmse, kBound);
+        CHECK(pool_ok, "layer %d rows %d %s: the pool slot's partial changed", layer, rows, what);
+        return nmse;
+      };
+      std::vector<float> part;
+      for (const auto &gc : gu_cfgs) {
+        run(gc, {}, part);
+        const double e = score(part, ("gate_up " + cfg_name(gc)).c_str());
+        std::printf("  rows %2d  gate_up %-11s down default    NMSE %.3g\n", rows, cfg_name(gc).c_str(), e);
+      }
+      for (size_t i = 1; i < dn_cfgs.size(); ++i) {
+        run({}, dn_cfgs[i], part);
+        const double e = score(part, ("down " + cfg_name(dn_cfgs[i])).c_str());
+        std::printf("  rows %2d  gate_up default    down %-11s NMSE %.3g\n", rows, cfg_name(dn_cfgs[i]).c_str(), e);
+      }
+    }
+    for (auto &bc : blob)
+      for (auto *b : bc) sycl::free(b, q);
+  }
+  if (!any) {
+    std::printf("[SKIP] moe-iq: no test data\n");
+    return 0;
+  }
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
+// ---- the bench -----------------------------------------------------------------------------------------------------
+double median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v.empty() ? 0 : v[v.size() / 2];
+}
+
+int run_bench(sycl::queue &q, const std::string &dir, int layer) {
+  Expert ex[2];
+  const std::vector<float> x = read_x(dir, layer);
+  if (!load_expert(dir, layer, 0, ex[0]) || !load_expert(dir, layer, 200, ex[1]) || x.empty()) {
+    std::printf("[SKIP] bench: no test data for layer %d\n", layer);
+    return 0;
+  }
+  k::MoeShape s = glm_shape();
+  k::MoeWeights w;
+  w.iq = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
+  std::printf("bench layer %d: gate/up %s, down %s, card blob %zu bytes\n", layer, type_name(w.iq.gu), type_name(w.iq.dn), w.iq.bytes);
+  // 2 sets x 32 distinct blobs (card 0's cut)
+  constexpr int kSets = 2, kMaxSlots = 32;
+  std::vector<uint8_t *> blobs;
+  for (int i = 0; i < kSets * kMaxSlots; ++i) {
+    const auto b = card_blob(ex[i % 2], w.iq, 0);
+    blobs.push_back(sycl::malloc_device<uint8_t>(b.size(), q));
+    q.memcpy(blobs.back(), b.data(), b.size()).wait();
+  }
+  struct Case {
+    const char *name;
+    int rows, slots;
+  };
+  const Case cases[3] = {{"1 row x 8 experts", 1, 8}, {"4 rows x 8 experts (all rows)", 4, 8}, {"4 rows x 32 experts (1 row each)", 4, 32}};
+  const std::vector<k::IqConfig> gu_cfgs = {{}, {2, 1}, {3, 1}, {1, 2}, {2, 2}, {3, 2}, {0, 0, 16}};
+  const std::vector<k::IqConfig> dn_cfgs = {{}, {3, 1}, {1, 2}, {3, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  const int iters = std::getenv("XEN_IQ_BENCH_ITERS") ? std::atoi(std::getenv("XEN_IQ_BENCH_ITERS")) : 100;
+  auto ns = [](const sycl::event &e) {
+    return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                               e.get_profiling_info<sycl::info::event_profiling::command_start>());
+  };
+  for (const Case &cs : cases) {
+    const int kM = 4;
+    Dev d(q, s, kM);
+    set_x(d, x, cs.rows);
+    k::MoeRoute rt[kSets];
+    for (int set = 0; set < kSets; ++set) {
+      rt[set] = k::MoeRoute{};
+      rt[set].count = cs.slots;
+      for (int u = 0; u < cs.slots; ++u) {
+        rt[set].blob[u] = blobs[set * kMaxSlots + u];
+        rt[set].mask[u] = cs.slots == 8 ? (1u << cs.rows) - 1u : 1u << (u / 8);
+      }
+    }
+    k::MoeRoute *drt = sycl::malloc_device<k::MoeRoute>(kSets, q);
+    q.memcpy(drt, rt, sizeof rt).wait();
+    std::printf("%s:\n", cs.name);
+    auto time = [&](const k::IqConfig &gc, const k::IqConfig &dc, double &tg, double &td) {
+      std::vector<double> g, dn;
+      for (int it = -10; it < iters; ++it) {
+        k::MoeScratch sc = d.sc;
+        sc.route = drt + (it & 1);
+        const sycl::event eg = k::moe_iq_gate_up(q, s, kM, cs.rows, d.x, w, sc, cs.slots, gc);
+        sycl::event ed = k::moe_iq_down(q, s, kM, cs.rows, w, sc, cs.slots, dc);
+        ed.wait();
+        if (it >= 0) g.push_back(ns(eg)), dn.push_back(ns(ed));
+      }
+      tg = median(g) / 1e3, td = median(dn) / 1e3;
+    };
+    double tg0 = 0, td0 = 0;
+    for (const auto &gc : gu_cfgs) {
+      double tg, td;
+      time(gc, {}, tg, td);
+      if (gc.lookup == 0 && gc.rows == 0) tg0 = tg, td0 = td;
+      std::printf("  gate_up %-11s %8.1f us   (down default %8.1f us)\n", cfg_name(gc).c_str(), tg, td);
+    }
+    for (size_t i = 1; i < dn_cfgs.size(); ++i) {
+      double tg, td;
+      time({}, dn_cfgs[i], tg, td);
+      std::printf("  down    %-11s %8.1f us\n", cfg_name(dn_cfgs[i]).c_str(), td);
+    }
+    std::printf("  default gate_up + down: %.1f us\n", tg0 + td0);
+    sycl::free(drt, q);
+  }
+  for (auto *b : blobs) sycl::free(b, q);
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  const char *env = std::getenv("XEN_GLM_IQ_DATA");
+  const std::string dir = env && *env ? env : "/srv/storage4b/coordinator-data/xen-glm-e7f654ad/testdata/iq";
+  sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}};
+  std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+  try {
+    if (argc > 1 && std::string(argv[1]) == "--bench") return run_bench(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
+    return run_test(q, dir);
+  } catch (const std::exception &e) {
+    std::printf("[FAIL] exception: %s\n", e.what());
+    return 1;
+  }
+}

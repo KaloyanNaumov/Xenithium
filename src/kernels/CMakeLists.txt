@@ -17,7 +17,7 @@ xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp
   XL      gdn_scan.cpp gdn_core8.cpp gdn_core16.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_iq.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp
   REF     moe_cpu.cpp moe_iq_ref.cpp)
 xenithium_kernel_family(residual

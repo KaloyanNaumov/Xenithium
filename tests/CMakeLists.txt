@@ -37,6 +37,7 @@ xenithium_test(kernels GPU LIBS xenithium_kernels)
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
+xenithium_test(moe-iq GPU TIMEOUT 600 LIBS xenithium_kernels)  # GLM IQ experts: the ESIMD gate_up / down vs moe_iq_ref (--bench: card timing)
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.

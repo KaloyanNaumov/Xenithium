@@ -13,6 +13,7 @@
 
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "moe/moe_iq_launch.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
@@ -1618,7 +1619,10 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     }
     // The step's live slots only (rows x topk; a 1-row step used to launch 4 x topk), and a 1- / 2-row step
     // computes 1 / 2 rows (DPAS repeat count), bit-identical.
-    const int live = std::min(rows, kM) * s.topk;
+    // MoeShape::iq: the routed slots run moe_iq.cpp's launches; gate_up and down below then run the shared slot only
+    // (live 0). Pool experts (null blob) are skipped by both, cpu_wait writes their partials as before.
+    const int live_r = std::min(rows, kM) * s.topk, live = s.iq ? 0 : live_r;
+    if (s.iq) moe_iq_gate_up(q, s, kM, rows, x, w, sc, live_r);
     // 5-7 rows on the 8-row shape likewise
     const int mc = (kM == 4 && rows <= 2) || (kM == 8 && rows >= 5 && rows <= 7) ? rows : 0;
     bool done = false;
@@ -1633,6 +1637,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     if (!done) e.gate_up = gate_up_ks<kM, false>(q, s, x, xr, w, sc, ks, live);
     if (s.rot)  // the routed slots' h, this card's inter_local columns ([slot][row][max(inter, shared_inter)])
       moe_hadamard_rows(q, hrows, s.inter_local(), HW, sc.h, sc.h, kHalf);
+    if (s.iq) moe_iq_down(q, s, kM, rows, w, sc, live_r);
     done = false;
     if constexpr (kM == 4) {
       if (mc == 1) e.down = down_ks<4, false, false, 1>(q, s, w, sc, dks, live, rows), done = true;
@@ -1680,6 +1685,9 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
                                 " (MoeShape::rows_cap)");
   if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail)))
     throw std::invalid_argument("moe_decode: a step above 32 rows runs bf16 x only (no rot, no a8) and without the CPU path");
+  if (s.iq && (!s.tp || s.rot || s.a8 || s.down_bf16 || rows > kStepRows32 || w.iq.gu == IqType::none || w.iq.dn == IqType::none ||
+               w.iq.hidden != s.hidden || w.iq.inter != s.inter || w.iq.cards != s.cards))
+    throw std::invalid_argument("moe_decode: iq needs tp, no rot / a8 / down_bf16, steps of up to 32 rows and MoeWeights::iq of this shape");
   if (s.rot && !s.a8 && (!sc.xr || s.hidden % kGroup || s.inter_local() % kHalf)) throw std::invalid_argument("moe_decode: rot needs sc.xr and 128 / 64-aligned shapes");
   if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup || s.inter_local() % kHalf))
     throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs and 128 / 64-aligned shapes");
