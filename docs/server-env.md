@@ -314,11 +314,15 @@ MoE CPU pool computes every cold expert from the GGUF page cache. The server ref
 MemAvailable. It logs the counts of each request (hit rate, decode step times, drive MB for each decode token, the
 exchange's copies, the CPU pool) when the next request starts and at exit, and MemAvailable every 10 s.
 
-| variable | meaning |
-| --- | --- |
-| `XEN_EXPERT_EXCHANGE` (`--expert-exchange`) | deepseek41: the live expert exchange. During decode the most-read cold experts move into VRAM in place of the least-read hot ones, copied while the cards generate.<br><br>`on`  the VRAM set follows the traffic (the default)<br>`off`  the set placed at load stays |
-| `XEN_EXCHANGE_LIMIT` | deepseek41 with the exchange on: exchanges per step at most.<br><br>`empty`  2<br>`0`  count the hit rate only, no exchange<br>`1`..`8`  exchanges per step |
-| `XEN_EXCHANGE_CACHE_GIB` | deepseek41 with the exchange on: page cache kept for the GGUF pages of experts that entered VRAM.<br><br>`empty`  4<br>`0`  no limit |
+The switches below are part X's live expert exchange (the launcher's rows for them come with it):
+
+- `XEN_EXPERT_EXCHANGE` (`--expert-exchange`): the live expert exchange. During decode the most-read cold experts move
+  into VRAM in place of the least-read hot ones, copied while the cards generate. `on` (the default): the VRAM set
+  follows the traffic. `off`: the set placed at load stays.
+- `XEN_EXCHANGE_LIMIT`: with the exchange on, exchanges per step at most. Empty: 2. `0`: count the hit rate only, no
+  exchange. `1`..`8`: exchanges per step.
+- `XEN_EXCHANGE_CACHE_GIB`: with the exchange on, page cache kept for the GGUF pages of experts that entered VRAM.
+  Empty: 4. `0`: no limit.
 
 ## Diagnostic switches
 

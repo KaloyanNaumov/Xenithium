@@ -4,7 +4,8 @@
 // xenithium-probe deepseek41 --model DIR [--tokens FILE | --prompt-len N | --text FILE [--chat 1 [--think 1]]] [--gen N] [--dump DIR]
 //                       [--hot-gib G] [--rank FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N]
 //                       [--graphs 0|1] [--cpu-threads N] [--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]]
-//                       [--exchange N [--exchange-cache-gib G]]
+//                       [--exchange N [--exchange-cache-gib G]] [--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G]
+//                       [--out-ids FILE]
 // --tokens FILE: whitespace-separated token ids (the prompt). --text FILE: the prompt = the file's text, tokenized with
 // DIR/tokenizer.json (no BOS). --chat 1: the file's text is one user message, rendered by the pack's chat template
 // (thinking off; --think 1: on), as the server renders it. --prompt-len N: with --tokens or --text, keep the first N ids;
@@ -14,6 +15,10 @@
 // --save-rank FILE: count the routing of every step (prompt and decode) and write it as XRC1 route counts.
 // --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
 // (golden run: 32 ids, --feed 8 --gen 8 = the same 24-row step and 8 one-row steps as llama.cpp).
+// With --feed N the probe compares each fed id with its own prediction for that position (D-M1 end-to-end check): the
+// count of fed steps where its top-1 is the fed id, the first step that differs, and for each difference its top 5 and
+// whether the fed id is in them. --out-ids FILE: the generated ids (whitespace-separated, the decode inputs then the
+// last pick); with --feed also FILE.top5, one line per fed step: step, fed id, top-5 ids.
 // --dump DIR: fp32 dumps of each layer for every step with llama.cpp's tensor names (graphs off, no profiling step).
 // --hot-gib G: VRAM for hot experts on each card (default: what is free after the rest, less the reserve).
 // --reserve-gib G: VRAM kept free on each card (default 3.5: card A drives the monitor and keeps 3 GiB free).
@@ -21,6 +26,10 @@
 // --step-cap N: rows per step at most (1..32, default 32).
 // --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
 // rate only). Default: off. --exchange-cache-gib G: page cache kept for experts in VRAM (default 4; 0 = no limit).
+// --host-attn 1: attention through the host reference csa_ref (slow; for the whole-model check before the device CSA).
+// --layers N: run only the first N layers, then the head (0 = all; the dev pack has the trunk of layers 0-2, 14, 20).
+// --min-mem-gib G: refuse to load below G GiB of MemAvailable (default 60, spec D8 rule 4; 0 = no check).
+// --warm-gib G: cold experts read into the page cache after the load, on a background thread (default 61; 0 = off).
 // --moe-bench DIR|synthetic: bench D-MB (spec D12) in place of the prompt and decode. Each step takes one row and runs only
 // the MoE stage of the 40 layers, each on its golden input (DIR/ffn_norm-L.f32, L = 0..39). --moe-steps N measured steps
 // (default: the golden rows) after --moe-warm N steps (default 2; with the exchange 256, so that it reaches its steady
@@ -28,9 +37,11 @@
 // p95), its cold part (card 0's waits for the CPU pool) and hot part, the hit rate, the drive MB for each step, the
 // exchange's copies, the anonymous memory, and with golden files the router agreement and the output error.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -41,7 +52,9 @@
 #include <string>
 #include <vector>
 
+#ifdef XEN_DS41_SERVE
 #include "xenithium/arch/common/exchange.hpp"
+#endif
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/arch/deepseek41/serve.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -56,6 +69,21 @@
 namespace ds = xenithium::arch::deepseek41;
 
 namespace {
+
+// The live expert exchange (part X, arch/common/exchange.hpp) is in the build only with XEN_DS41_SERVE (src/CMakeLists.txt).
+// Without it the probe runs with the exchange off and refuses --exchange.
+#ifdef XEN_DS41_SERVE
+using XchgStats = xenithium::arch::common::ExchangeStats;
+xenithium::arch::common::ExpertExchange *exchange_of(ds::Model &m) { return m.exchange(); }
+#else
+struct XchgStats {
+  int64_t steps = 0, picks = 0, hot_picks = 0, exchanges = 0, dropped = 0, late_worker = 0, late_copy = 0;
+};
+struct NoExchange {
+  XchgStats stats() const { return {}; }
+};
+NoExchange *exchange_of(ds::Model &) { return nullptr; }
+#endif
 
 using clk = std::chrono::steady_clock;
 
@@ -88,7 +116,7 @@ std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuSta
   return s;
 }
 
-std::string xchg_line(const xenithium::arch::common::ExchangeStats &a, const xenithium::arch::common::ExchangeStats &b) {  // b - a
+std::string xchg_line(const XchgStats &a, const XchgStats &b) {  // b - a
   const int64_t steps = b.steps - a.steps;
   char s[256];
   std::snprintf(s, sizeof s, "hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped, late boundaries %lld (worker) + %lld (copies)",
@@ -129,7 +157,7 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
       for (float &x : v) x = nd(g);
     }
   }
-  auto *xc = m.exchange();
+  auto *xc = exchange_of(m);
   if (steps <= 0) steps = rows;
   if (warm < 0) warm = xc ? 256 : 2;
   std::printf("deepseek41 moe-bench: inputs %s; %d steps of 1 row after %d warm-up steps; %d MoE layers per step, TP2; exchange %s\n",
@@ -143,7 +171,7 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
   std::vector<double> span, wall, cold, hot, err;
   int64_t picks = 0, hot_picks = 0, gpicks = 0, agree = 0;
   ds::Model::MoeCpuStats cpu0;
-  xenithium::arch::common::ExchangeStats xs0;
+  XchgStats xs0;
   ds::StepMeter meter([&m] { return m.background_read_bytes(); });
   for (int i = -warm; i < steps; ++i) {
     const int r = (i + warm) % rows;
@@ -266,13 +294,15 @@ std::string chat_prompt(const std::string &dir, const std::string &text, bool th
 }  // namespace
 
 int cmd_deepseek41(int argc, char **argv) {
-  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank;
+  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, out_ids;
   int profile_prompt = 0, chat = 0, think = 0;
   int step_cap = 32, xchg = -1;
   double xchg_cache = 4;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5;
+  int host_attn = 0, layers = 0;
+  double min_mem_gib = 60, warm_gib = 61;
   for (int i = 0; i < argc; ++i) {
     const std::string a = argv[i];
     if (i + 1 >= argc) throw std::invalid_argument("deepseek41: " + a + " needs a value");
@@ -300,17 +330,25 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--moe-bench") moe_src = v;
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else if (a == "--moe-warm") moe_warm = std::atoi(v);
+    else if (a == "--host-attn") host_attn = std::atoi(v);
+    else if (a == "--out-ids") out_ids = v;
+    else if (a == "--layers") layers = std::atoi(v);
+    else if (a == "--min-mem-gib") min_mem_gib = std::atof(v);
+    else if (a == "--warm-gib") warm_gib = std::atof(v);
     else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
     throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
                                 "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
-                                "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]]");
+                                "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
+                                "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--out-ids FILE]");
   if (chat && text_file.empty()) throw std::invalid_argument("deepseek41: --chat 1 needs --text FILE");
   if (xchg > ds::kExchangeMaxLimit) throw std::invalid_argument("deepseek41: --exchange takes 0.." + std::to_string(ds::kExchangeMaxLimit));
   const int64_t avail0 = ds::mem_available_kib();
-  if (avail0 >= 0 && avail0 < 60LL * 1024 * 1024)
-    throw std::runtime_error("deepseek41: MemAvailable " + std::to_string(avail0 / 1048576) + " GiB: the model loads at 60 GiB or more (spec D8 rule 4)");
+  if (layers < 0) throw std::invalid_argument("deepseek41: --layers takes 0 (all) or more");
+  if (min_mem_gib > 0 && avail0 >= 0 && static_cast<double>(avail0) < min_mem_gib * 1048576.0)
+    throw std::runtime_error("deepseek41: MemAvailable " + std::to_string(avail0 / 1048576) + " GiB: the model loads at " + std::to_string(static_cast<int>(min_mem_gib)) +
+                             " GiB or more (spec D8 rule 4; --min-mem-gib)");
 
   ds::ModelOptions mo;
   mo.context = context;
@@ -320,11 +358,20 @@ int cmd_deepseek41(int argc, char **argv) {
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
   mo.step_rows_cap = step_cap;
+  mo.host_attention = host_attn != 0;
+  mo.layers = layers;
+  mo.min_mem_avail_gib = min_mem_gib;
+  mo.warm_gib = warm_gib;
+#ifdef XEN_DS41_SERVE
   if (xchg >= 0) {
     mo.exchange.on = true;
     mo.exchange.limit = xchg;
     mo.exchange.cache_gib = xchg_cache;
   }
+#else
+  (void)xchg_cache;
+  if (xchg >= 0) throw std::invalid_argument("deepseek41: --exchange: this build has no expert exchange (arch/common/exchange.hpp, part X)");
+#endif
   mo.dump_dir = dump;
   if (!dump.empty()) std::filesystem::create_directories(dump);
 
@@ -339,7 +386,11 @@ int cmd_deepseek41(int argc, char **argv) {
               static_cast<long long>(ls.hot_experts), static_cast<double>(ls.hot_bytes[0]) / 1073741824.0, static_cast<double>(ls.hot_bytes[1]) / 1073741824.0,
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("deepseek41: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
+#ifdef XEN_DS41_SERVE
   std::printf("deepseek41: expert exchange %s\n", ls.exchange.c_str());
+#else
+  std::printf("deepseek41: expert exchange off (not in this build)\n");
+#endif
   std::printf("deepseek41: after the load: anon %.2f GiB; MemAvailable %.1f GiB (before the load %.1f GiB)\n", static_cast<double>(ds::anon_kib()) / 1048576.0,
               static_cast<double>(ds::mem_available_kib()) / 1048576.0, static_cast<double>(avail0) / 1048576.0);
 
@@ -386,6 +437,25 @@ int cmd_deepseek41(int argc, char **argv) {
   ds::StepMeter meter([&m] { return m.background_read_bytes(); });
   const int cap = m.step_rows_cap();
   int32_t next = 0;
+  // Fed runs: the top 5 of the prediction for each fed position (the prompt's last row, then each decode step).
+  std::vector<std::array<int32_t, 5>> top5;
+  std::vector<float> lg;
+  auto top5_of = [&](int rows) {
+    m.logits(rows, lg);
+    const size_t V = lg.size() / static_cast<size_t>(rows);
+    const float *r = lg.data() + (static_cast<size_t>(rows) - 1) * V;
+    std::array<int32_t, 5> t;
+    t.fill(-1);
+    for (size_t v = 0; v < V; ++v) {
+      int j = 5;
+      while (j > 0 && (t[j - 1] < 0 || r[v] > r[t[j - 1]])) --j;
+      if (j < 5) {
+        for (int k = 4; k > j; --k) t[k] = t[k - 1];
+        t[j] = static_cast<int32_t>(v);
+      }
+    }
+    return t;
+  };
   auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
     m.begin_sequence();
     const auto tp = clk::now();
@@ -396,10 +466,11 @@ int cmd_deepseek41(int argc, char **argv) {
       meter.after(n);
       next = m.tokens(n).back();
       if (count_routes) count(n);
+      if (feed > 0 && i + static_cast<size_t>(n) >= prompt.size()) top5.assign(1, top5_of(n));
     }
     return ms_since(tp);
   };
-  auto *xc = m.exchange();
+  auto *xc = exchange_of(m);
   m.reset_hit_stats();
   const int64_t rp0 = ds::drive_read_bytes();
   const uint64_t bp0 = m.background_read_bytes();
@@ -418,7 +489,7 @@ int cmd_deepseek41(int argc, char **argv) {
   m.reset_hit_stats();  // the decode steps' own counts from here
   meter.reset();
   const auto cpu0 = m.moe_cpu_stats();
-  xenithium::arch::common::ExchangeStats xs0;
+  XchgStats xs0;
   if (xc) xs0 = xc->stats();
 
   std::vector<int32_t> out, picks{next};
@@ -431,6 +502,7 @@ int cmd_deepseek41(int argc, char **argv) {
     next = m.tokens(1)[0];
     count(1);
     picks.push_back(next);
+    if (i + 1 < feed) top5.push_back(top5_of(1));
   }
   out.push_back(next);
   std::printf("deepseek41: generated");
@@ -440,6 +512,38 @@ int cmd_deepseek41(int argc, char **argv) {
     std::printf("deepseek41: %d decode inputs were fed; picks after the prompt and after each decode step:", feed);
     for (int32_t t : picks) std::printf(" %d", t);
     std::printf("\n");
+    // picks[i] is the prediction for the position of fed[i] (i = 0: after the prompt).
+    int same = 0, first = -1, in5 = 0;
+    for (int i = 0; i < feed; ++i) {
+      const int32_t f = fed[static_cast<size_t>(i)], p = picks[static_cast<size_t>(i)];
+      if (p == f) {
+        ++same;
+        continue;
+      }
+      if (first < 0) first = i;
+      const auto &t = top5[static_cast<size_t>(i)];
+      const bool hit = std::find(t.begin(), t.end(), f) != t.end();
+      in5 += hit ? 1 : 0;
+      std::printf("deepseek41: fed step %d: fed %d, top-1 %d; top 5 %d %d %d %d %d; fed id %s the top 5\n", i, f, p, t[0], t[1], t[2], t[3], t[4],
+                  hit ? "in" : "NOT in");
+    }
+    std::printf("deepseek41: fed check: top-1 == fed id at %d of %d steps (%.1f %%; D-M1 needs 95 %% over 512); first difference at step %d; "
+                "%d of %d differences have the fed id in the top 5\n",
+                same, feed, 100.0 * same / feed, first, in5, feed - same);
+  }
+  if (!out_ids.empty()) {
+    std::ofstream o(out_ids);
+    for (size_t i = 0; i < out.size(); ++i) o << (i ? " " : "") << out[i];
+    o << "\n";
+    if (feed > 0) {
+      std::ofstream t5(out_ids + ".top5");
+      for (int i = 0; i < feed; ++i) {
+        const auto &t = top5[static_cast<size_t>(i)];
+        t5 << i << ' ' << fed[static_cast<size_t>(i)] << ' ' << t[0] << ' ' << t[1] << ' ' << t[2] << ' ' << t[3] << ' ' << t[4] << '\n';
+      }
+    }
+    if (!o) throw std::runtime_error("deepseek41: cannot write " + out_ids);
+    std::printf("deepseek41: generated ids written to %s%s\n", out_ids.c_str(), feed > 0 ? " (top 5 of the fed steps: .top5)" : "");
   }
   if (!save_rank.empty()) {
     xenithium::model::write_route_counts(save_rank, cfg.layers, ne, counts);
