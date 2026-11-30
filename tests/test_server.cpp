@@ -4442,7 +4442,10 @@ void test_prefix_cache() {
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    // The cancel lands inside the split call on most runs, not on all (timing: 0 aborts). Then only the second request's
+    // output is checked (53df6d5d, 2026-11-30: 1 failure in 3 runs on 0 aborts).
+    if (fm.split_aborts == 0) std::printf("[NOTE] prefix cache: the cancel did not land inside the split call this run; its abort is not checked\n");
+    expect((fm.split_aborts == 0 || c.fin[1] == core::Finish::cancelled) && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
