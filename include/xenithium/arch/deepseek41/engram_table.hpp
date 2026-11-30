@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "xenithium/model/gguf.hpp"
@@ -33,6 +34,8 @@ struct EngramIds {
   std::array<uint32_t, kEngramLayers * kEngramCols> prime{}, offset{};
 
   static EngramIds from_gguf(const model::GgufModel &g);
+  // From a Xenithium model folder (xenithium-bake gguf-pack-ds41): config.json engram_* and engram_token_map.bin (int32).
+  static EngramIds from_config(const std::string &model_dir);
   // Row ids [n][48] of positions pos .. pos + n - 1 of one sequence. seq[0 .. pos + n) are its tokens from position 0.
   // Order in a token's 48: table layer, then order 2..4, then head (llama.cpp's engram_ids-<layer> column order).
   void ids(const int32_t *seq, int64_t pos, int64_t n, int64_t *out) const;
@@ -53,6 +56,8 @@ class EngramTable {
   // g: the model's GGUF set (shard 1 has the metadata, the Engram file holds per_layer_token_embd.weight).
   EngramTable(const model::GgufModel &g, Options opt);
   explicit EngramTable(const model::GgufModel &g) : EngramTable(g, Options{}) {}
+  // The table file, the file offset of row 0 and the row count (the model folder's native/XIQ.json "engram" entry).
+  EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt);
 
   const EngramIds &hash() const { return ids_; }
   void ids(const int32_t *seq, int64_t pos, int64_t n, int64_t *out) const { ids_.ids(seq, pos, n, out); }

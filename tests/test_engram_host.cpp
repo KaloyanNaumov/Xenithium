@@ -3,6 +3,7 @@
 // against page-cache reads of the same rows (4 KiB border rows, the last row), the row cache, and the ids against
 // llama.cpp's engram_ids-<layer> dumps when part V's golden set exists. Skips without the model files.
 //   XEN_DS_GGUF     shard 1 of DeepSeek-V4.1-Flash (default: the IQ2_XXS set in models-fast)
+//   XEN_DS_PACK     a Xenithium model folder (gguf-pack-ds41): its engram_* config gives the same ids (default: XEN-dev)
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json (default /srv/storage4b/coordinator-data/xen-ds-golden/full32)
 #include <sys/stat.h>
 
@@ -144,7 +145,16 @@ int main() {
     return 0;
   }
   const GgufModel g = GgufModel::open(gguf);
-  test_ids_shape(ds::EngramIds::from_gguf(g));
+  const ds::EngramIds h = ds::EngramIds::from_gguf(g);
+  test_ids_shape(h);
+  const std::string pack = env_or("XEN_DS_PACK", "/srv/storage4b/coordinator-data/models-fast/models/DeepSeek-V4.1-Flash-XEN-dev");
+  if (exists(pack + "/config.json")) {
+    const ds::EngramIds p = ds::EngramIds::from_config(pack);
+    expect(p.token_map == h.token_map && p.pad == h.pad && p.layers == h.layers && p.mult == h.mult && p.prime == h.prime && p.offset == h.offset,
+           "the model folder's engram config equals the GGUF's (" + pack + ")");
+  } else {
+    std::printf("[SKIP] no model folder %s\n", pack.c_str());
+  }
   test_rows(g, XENITHIUM_SOURCE_DIR "/tests/data/engram/iq4nl_rows.bin");
   test_cache(g);
   std::printf("%s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);

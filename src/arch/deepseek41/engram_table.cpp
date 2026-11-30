@@ -3,10 +3,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
 #include "xenithium/kernels/tile/iq_tile.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -47,6 +50,53 @@ EngramIds EngramIds::from_gguf(const model::GgufModel &g) {
     e.offset[i] = static_cast<uint32_t>(offs[i]);
   }
   e.token_map.assign(map.begin(), map.end());
+  e.pad = e.token_map[pad_id];
+  return e;
+}
+
+EngramIds EngramIds::from_config(const std::string &model_dir) {
+  std::ifstream f(model_dir + "/config.json");
+  std::stringstream ss;
+  ss << f.rdbuf();
+  json::Value c;
+  std::string err;
+  if (!f || !json::parse(ss.str(), c, &err)) throw std::runtime_error("engram: " + model_dir + "/config.json: " + err);
+  auto ints = [&](const char *k) {
+    const json::Value *a = c.get_array(k);
+    if (!a) throw std::runtime_error(std::string("engram: config.json has no ") + k);
+    std::vector<int64_t> v;
+    for (const auto &x : a->arr) v.push_back(static_cast<int64_t>(x.num));
+    return v;
+  };
+  auto num = [&](const char *k) {
+    const json::Value *x = c.get(k);
+    if (!x || !x->is_number()) throw std::runtime_error(std::string("engram: config.json has no ") + k);
+    return static_cast<int64_t>(x->num);
+  };
+  const auto layers = ints("engram_layers"), mult = ints("engram_multipliers"), offs = ints("engram_head_offsets"),
+             sizes = ints("engram_head_sizes");
+  const int64_t pad_id = num("engram_pad_id");
+  if (layers.size() != kEngramLayers || num("engram_ngram") != kEngramNgram || num("engram_heads") != kEngramHeads ||
+      num("engram_dim") != kEngramHeadDim || mult.size() != std::tuple_size<decltype(EngramIds::mult)>::value ||
+      offs.size() != std::tuple_size<decltype(EngramIds::offset)>::value || sizes.size() != offs.size())
+    throw std::runtime_error("engram: config.json engram_* does not match the DeepSeek-V4.1 layout");
+  EngramIds e;
+  for (int i = 0; i < kEngramLayers; ++i) e.layers[i] = static_cast<int>(layers[i]);
+  for (size_t i = 0; i < mult.size(); ++i) e.mult[i] = static_cast<uint64_t>(mult[i]);
+  for (size_t i = 0; i < offs.size(); ++i) {
+    if (sizes[i] < 2 || offs[i] < 0 || offs[i] + sizes[i] > INT32_MAX) throw std::runtime_error("engram: head bucket range out of range");
+    e.prime[i] = static_cast<uint32_t>(sizes[i]);
+    e.offset[i] = static_cast<uint32_t>(offs[i]);
+  }
+  const json::Value *tm = c.get("engram_token_map");
+  const std::string tm_path = model_dir + "/" + (tm && tm->is_string() ? tm->str : std::string("engram_token_map.bin"));
+  std::ifstream t(tm_path, std::ios::binary | std::ios::ate);
+  const auto bytes = static_cast<size_t>(t.tellg());
+  if (!t || bytes % 4) throw std::runtime_error("engram: cannot read " + tm_path);
+  e.token_map.resize(bytes / 4);
+  t.seekg(0);
+  t.read(reinterpret_cast<char *>(e.token_map.data()), static_cast<std::streamsize>(bytes));
+  if (pad_id < 0 || pad_id >= static_cast<int64_t>(e.token_map.size())) throw std::runtime_error("engram: pad id out of the token map");
   e.pad = e.token_map[pad_id];
   return e;
 }
@@ -101,14 +151,23 @@ void engram_decode_row_bf16(const uint8_t *row, uint16_t *out) {
   for (int i = 0; i < kEngramHeadDim; ++i) out[i] = bf16_rne(f[i]);
 }
 
-EngramTable::EngramTable(const model::GgufModel &g, Options opt) : ids_(EngramIds::from_gguf(g)), opt_(opt) {
+namespace {
+const model::GgufTensor &table_tensor(const model::GgufModel &g) {
   const model::GgufTensor &t = g.at(kTable);
   if (t.type != model::GgmlType::iq4_nl || t.row_elems() != kEngramHeadDim || t.row_bytes() != kEngramRowBytes)
     throw std::runtime_error("engram: per_layer_token_embd.weight is not IQ4_NL rows of 256");
+  return t;
+}
+}  // namespace
+
+EngramTable::EngramTable(const model::GgufModel &g, Options opt)
+    : EngramTable(EngramIds::from_gguf(g), g.shards().at(table_tensor(g).shard).path, table_tensor(g).offset, table_tensor(g).rows(), opt) {}
+
+EngramTable::EngramTable(EngramIds ids, const std::string &table_path, uint64_t offset, int64_t rows, Options opt)
+    : ids_(std::move(ids)), opt_(opt) {
   const int64_t last = static_cast<int64_t>(ids_.offset.back()) + ids_.prime.back();
-  if (last > t.rows()) throw std::runtime_error("engram: the head offsets reach past the table's rows");
-  reader_ = std::make_unique<model::RowReader>(std::vector<model::RowReader::Segment>{{g.shards().at(t.shard).path, t.offset, t.rows()}},
-                                               kEngramRowBytes, 1, opt.direct);
+  if (last > rows) throw std::runtime_error("engram: the head offsets reach past the table's rows");
+  reader_ = std::make_unique<model::RowReader>(std::vector<model::RowReader::Segment>{{table_path, offset, rows}}, kEngramRowBytes, 1, opt.direct);
   if (opt.cache_bytes >= sizeof(Slot)) {
     int bits = 0;
     while ((sizeof(Slot) << (bits + 1)) <= opt.cache_bytes) ++bits;
