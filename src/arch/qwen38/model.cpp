@@ -1626,6 +1626,14 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
         std::fprintf(stderr, "qwen38: card %d's wait for the MoE CPU pool timed out (> %d ms); it computed those experts itself and the CPU path is off "
                              "from here (cold experts on the cards)\n", c, opt_.moe_cpu.timeout_ms);
       }
+  if (cold_map_)  // no fallback on the card: a timed-out wait (or a host stage past its slots) left wrong outputs
+    for (int c = 0; c < nc_; ++c) {
+      const k::MoeStageMail *sm = cards_[static_cast<size_t>(c)]->pf.moe.hs_mail;
+      if ((cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) ||
+          (sm && __atomic_load_n(&sm->timeouts, __ATOMIC_RELAXED) != 0u))
+        throw std::runtime_error("qwen38 model: XEN_COLD_MAP: card " + std::to_string(c) +
+                                 " timed out waiting for the MoE CPU pool (decode experts or the prompt's host stage), or the host stage ran out of slots");
+    }
   batch_slots_.clear();
   for (int i = 0; i < ns; ++i) {
     const auto &g = segs[static_cast<size_t>(i)];

@@ -343,7 +343,10 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
       sycl::group_barrier(it.get_group());
       if (i == 0) {
         const int n = sycl::min(used[0], cap);
-        if (used[0] > cap) st[2] |= 1u;
+        if (used[0] > cap) {  // the host reads the mailbox's word
+          st[2] |= 1u;
+          sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>(mail->timeouts).store(2u);
+        }
         uint32_t r = 0u;
         if (n > 0) {
           mail->n = n;
