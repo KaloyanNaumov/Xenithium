@@ -45,13 +45,17 @@ struct MhcEvents {
 };
 
 // res bf16 [rows][4][hidden] (read only); norm_w fp32 [hidden] or null; x bf16 [rows][hidden]; mix [rows].
-// rows <= s.rows_cap.
+// rows <= s.rows_cap. prev [rows]: s.lag_pre only (DeepSeek-V4.1): x uses prev's pre (null = stream 0). prev may be mix
+// itself (the call reads prev before it writes mix), so a model can keep one mix buffer for the whole chain.
 MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
-                  const float *norm_w, mhc_bf16 *x, MhcMix *mix);
+                  const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev = nullptr);
 // mhc_post(res, block, mix) then mhc_pre(res, w, ..., mix) as one launch, the same bits as the two calls. The decode
 // step's sequence pre, post_pre x 89, post runs 91 launches instead of 180.
 MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
-                       const float *norm_w, mhc_bf16 *x, MhcMix *mix);
+                       const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev = nullptr);
+// The head of a lag_pre model: x = sum over s of prev.pre[s] * stream[s] (prev null = stream 0), then rmsnorm * norm_w
+// (eps norm_eps) when norm_w is given. One work-group per row.
+sycl::event mhc_collapse(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcMix *prev, const float *norm_w, mhc_bf16 *x);
 // res bf16 [rows][4][hidden] in place; block bf16 [rows][hidden]; mix [rows] from mhc_pre.
 sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix);
 
