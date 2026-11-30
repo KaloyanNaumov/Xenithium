@@ -66,6 +66,25 @@ struct IqStoreStats {
 std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
                                 const std::vector<double> *rank);
 
+// One blob of a staging batch: its destination allocation (an id, e.g. the slot m), dst and src address, bytes.
+struct IqCopyBlob {
+  int alloc;
+  uint8_t *dst;
+  const uint8_t *src;
+  size_t bytes;
+};
+// One copy op (as l0::Queue::CopyOp).
+struct IqCopy {
+  uint8_t *dst;
+  const uint8_t *src;
+  size_t bytes;
+};
+// The copy ops of one batch (blobs in job order). Neighbour blobs merge into one run only when dst and src are both
+// contiguous AND the two blobs have the same alloc. A Level Zero copy range must lie in one allocation: a range over two
+// neighbouring allocations fails at append with ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY. Each run is cut into ops of at
+// most chunk bytes.
+std::vector<IqCopy> iq_copy_ops(const std::vector<IqCopyBlob> &blobs, size_t chunk);
+
 class IqExpertStore {
  public:
   IqExpertStore(Fabric &, const IqStoreConfig &);

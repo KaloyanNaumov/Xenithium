@@ -269,10 +269,41 @@ void test_rule() {
   CHECK(std::count(h4.begin(), h4.end(), 1) == 12, "rule: -1 = all hot");
 }
 
+// Copy runs: neighbour blobs merge only inside one allocation. Two allocations next to each other in the address
+// space (as the driver places 2 MiB-rounded allocations) must give ops that never span the border between them.
+void test_copy_ops() {
+  using arch::common::IqCopy;
+  using arch::common::IqCopyBlob;
+  using arch::common::iq_copy_ops;
+  std::vector<uint8_t> dev(1000), stage(1000);
+  uint8_t *d = dev.data();
+  const uint8_t *s = stage.data();
+  // alloc 0 = dev[0, 300) (3 blobs of 100), alloc 1 = dev[300, 500) (2 blobs of 100), all contiguous in dst and src
+  const std::vector<IqCopyBlob> b{{0, d, s, 100}, {0, d + 100, s + 100, 100}, {0, d + 200, s + 200, 100}, {1, d + 300, s + 300, 100},
+                                  {1, d + 400, s + 400, 100}};
+  auto ops = iq_copy_ops(b, 1000);
+  CHECK(ops.size() == 2 && ops[0].dst == d && ops[0].bytes == 300 && ops[1].dst == d + 300 && ops[1].bytes == 200,
+        "copy ops: one run for each allocation, none over the border (%zu ops)", ops.size());
+  // chunking: chunk 128 cuts each run, no op crosses dev + 300
+  ops = iq_copy_ops(b, 128);
+  bool cross = false;
+  size_t sum = 0;
+  for (const IqCopy &o : ops) {
+    cross |= o.dst < d + 300 && o.dst + o.bytes > d + 300;
+    sum += o.bytes;
+  }
+  CHECK(!cross && sum == 500 && ops.size() == 5, "copy ops: chunk 128 gives 3 + 2 ops, none over the border");
+  // a gap in src (other staging place) or in dst (other slot) breaks a run inside one allocation
+  const std::vector<IqCopyBlob> g{{0, d, s, 100}, {0, d + 100, s + 200, 100}, {0, d + 300, s + 300, 100}};
+  ops = iq_copy_ops(g, 1000);
+  CHECK(ops.size() == 3, "copy ops: gaps in src or dst break the run (%zu ops)", ops.size());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   test_rule();
+  test_copy_ops();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");
   const std::string gguf = gd && *gd ? gd : kGgufDir;
