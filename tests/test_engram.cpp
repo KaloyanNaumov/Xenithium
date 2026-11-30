@@ -172,7 +172,7 @@ void time_model(xenithium::Fabric &f) {
   d.q->memcpy(d.sc.emb, emb.data(), emb.size() * 2).wait();
   std::vector<double> span, kv, gate;
   for (int c = 0; c < kCalls + 8; ++c) {
-    const auto ev = k::engram_add(*d.q, s, 1, nullptr, d.w[c % kCopies], d.sc, d.res);
+    auto ev = k::engram_add(*d.q, s, 1, nullptr, d.w[c % kCopies], d.sc, d.res);
     ev.gate.wait();
     if (c < 8) continue;
     span.push_back(ev_us(ev.kv, ev.gate));
