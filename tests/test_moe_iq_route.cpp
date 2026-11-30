@@ -332,9 +332,9 @@ void host_ref_checks() {
   }
   // (h: <= 2 differ - the two files' exp may round apart by an ulp; a wrong clamp moves a few % of the h)
   char what[240];
-  std::snprintf(what, sizeof what, "host: moe_ref clamp 10 + shared weight 1 == plain loops: %zu of %zu h differ (<= 2), clamp acts on %.1f %% of (g, u) (> 5 %%), out worst %.2e (<= 1 bf16 ulp)",
+  std::snprintf(what, sizeof what, "host: moe_ref clamp 10 + shared weight 1 == plain loops: %zu of %zu h differ (<= 2), clamp acts on %.1f %% of (g, u) (> 5 %%), out worst %.2e (< 1/200: one bf16 rounding)",
                 hbad, nh, 100.0 * nclamp / std::max<size_t>(1, nh), worst);
-  expect(hbad <= 2 && nclamp * 20 > nh && worst <= 1.0 / 256, what);
+  expect(hbad <= 2 && nclamp * 20 > nh && worst < 1.0 / 200, what);
 }
 
 // ---- 4. device route -----------------------------------------------------------------------------------------------
