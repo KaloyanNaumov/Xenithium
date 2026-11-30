@@ -22,6 +22,12 @@
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/fabric.hpp"
 
+#ifdef XEN_GDN_STAMP
+namespace xenithium::kernels::gdn_detail {
+extern uint64_t *g_gdn_stamp;  // gdn_core.hpp (stamp builds): 8 GPU ticks per work-group
+}
+#endif
+
 namespace {
 namespace k = xenithium::kernels;
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -249,7 +255,35 @@ struct Bench {
     const double sum = median(kt[0]) + median(kt[1]) + median(kt[2]) + median(kt[3]);
     std::printf("%-4s rows %2d | qkvz %7.2f  core %7.2f  out %7.2f  reduce %6.2f  (sum %7.2f) | span per layer %7.2f us | x%d layers %.3f ms\n", m.name,
                 m.rows(), median(kt[0]), median(kt[1]), median(kt[2]), median(kt[3]), sum, median(span), NL, median(span) * NL / 1000);
+#ifdef XEN_GDN_STAMP
+    stamps(m, median(kt[1]));
+#endif
   }
+#ifdef XEN_GDN_STAMP
+  // the last launched layer's core: ticks per work-group at the phase ends (gdn_core.hpp XEN_STAMP 0..7)
+  uint64_t *stb = nullptr;
+  void stamps(const Mode &m, double core_us) {
+    const int nwg = m.segs * s.vh();
+    std::vector<uint64_t> v(static_cast<size_t>(nwg) * 8);
+    q.memcpy(v.data(), stb, v.size() * 8).wait();
+    uint64_t s0 = ~0ull, s7 = 0;
+    for (int g = 0; g < nwg; ++g) s0 = std::min(s0, v[g * 8]), s7 = std::max(s7, v[g * 8 + 7]);
+    const double span = static_cast<double>(s7 - s0);
+    std::printf("stamps %-4s %d work-groups, first start -> last end %.0f ticks (core event %.2f us: %.2f ticks/ns)\n", m.name, nwg, span, core_us,
+                span / (core_us * 1e3));
+    const char *nm[8] = {"start", "loads+ab", "conv", "kq-norm", "gates", "state", "out-norm", "end"};
+    std::printf("stamps %-4s phase ticks (median / max over work-groups):", m.name);
+    std::vector<double> st;
+    for (int g = 0; g < nwg; ++g) st.push_back(static_cast<double>(v[g * 8] - s0));
+    std::printf(" start-skew %.0f/%.0f", median(st), *std::max_element(st.begin(), st.end()));
+    for (int p = 1; p < 8; ++p) {
+      std::vector<double> d;
+      for (int g = 0; g < nwg; ++g) d.push_back(static_cast<double>(v[g * 8 + p] - v[g * 8 + p - 1]));
+      std::printf(" | %s %.0f/%.0f", nm[p], median(d), *std::max_element(d.begin(), d.end()));
+    }
+    std::printf("\n");
+  }
+#endif
 };
 
 }  // namespace
@@ -281,6 +315,11 @@ int main(int argc, char **argv) {
     const auto loader = xenithium::l0::Loader::open();
     xenithium::Fabric f(loader, {0});
     Bench b(f, s, layers);
+#ifdef XEN_GDN_STAMP
+    b.stb = static_cast<uint64_t *>(sycl::malloc_device(64 * 1024, b.q));
+    b.q.memset(b.stb, 0, 64 * 1024).wait();
+    xenithium::kernels::gdn_detail::g_gdn_stamp = b.stb;
+#endif
     std::printf("shape %s: hidden %d, %d key / %d value heads, %s gate, int8 projections, %d layers\n", shape.c_str(), s.hidden, s.kh(), s.vh(),
                 s.swish ? "swish" : "sigmoid", layers);
     for (const auto &m : kModes) {
