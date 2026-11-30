@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -18,6 +19,33 @@ constexpr int kD = kGdnDim;  // 128
 // Value rows of S per work-item (32 items per head).
 constexpr int kVR = 4;
 constexpr int kOutKSplit = 8;  // out_proj [hidden][val_w]: its k split
+// The a / b dots always run on 32 items (k stride 32 x 16), whatever VR is: the partials and their sum order stay.
+constexpr int kAbItems = 32;
+
+// Experiment switches (WP4), read once. XEN_GDN_VR2=1: 2 value rows per item (64 items per head) for 1-row steps with
+// 1 previous row. XEN_GDN_PF=N: N more work-groups prefetch out_proj into L2 while the core runs (1 segment).
+// XEN_GDN_SWB=1: the committed S store goes write-back to L2 instead of uncached. All keep the same bits.
+struct CoreTune {
+  int vr2 = 0, pf = 0, swb = 0;
+};
+inline const CoreTune &core_tune() {
+  static const CoreTune t = [] {
+    auto g = [](const char *n) { const char *v = std::getenv(n); return v ? std::atoi(v) : 0; };
+    CoreTune c;
+    c.vr2 = g("XEN_GDN_VR2");
+    c.pf = g("XEN_GDN_PF");
+    c.swb = g("XEN_GDN_SWB");
+    return c;
+  }();
+  return t;
+}
+// Per launch: the prefetch work-groups and their range (the out matrix's packed weights), the S store's L2 hint.
+struct CoreExtra {
+  int pf = 0;
+  const void *pfp = nullptr;
+  size_t pfb = 0;
+  int swb = 0;
+};
 
 template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE>
 class GdnCoreK;
@@ -79,11 +107,12 @@ inline esimd::simd<float, VR> conv4(esimd::simd<float, VR * kGdnTaps> wt, const 
 
 template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false>
 sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
-                 bf16 *core_out) {
+                 bf16 *core_out, const CoreExtra &ex) {
   constexpr int kItems = kD / VR;
+  static_assert(kItems >= kAbItems, "the a / b dots need 32 items");
   constexpr int kM = KM, kTMax = 2 * KM;  // rows per segment this instance stages (4, or 8)
   constexpr int kAbW = 16;  // k elements per a / b load
-  constexpr int kStageF = 2 * kM * 3 * kD, kConvF = kTMax * 3 * kD, kOF = kM * kD, kAbF = kItems * 2 * kM;
+  constexpr int kStageF = 2 * kM * 3 * kD, kConvF = kTMax * 3 * kD, kOF = kM * kD, kAbF = kAbItems * 2 * kM;
   // TREE: + one saved state of the head (aux bit 48: a tree's only saved row) after the rest. Not
   // in the 16-row instance (its stage and conv rows fill the shared local memory: every saved state goes to tree_S)
   constexpr bool kSaveSlm = TREE && KM <= 8;
@@ -108,11 +137,23 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int seg_code = st.seg_rows;  // seg_het = unequal segments (records give each one's rows)
   const bf16 *conv = w.conv, *alog = w.a_log, *dtb = w.dt_bias, *nw = w.norm, *wa = w.a, *wb = w.b;
   float *treeS = st.tree_S;
+  const int npf = ex.pf;
+  const uint8_t *pfp = static_cast<const uint8_t *>(ex.pfp);
+  const size_t pfb = ex.pfb;
+  const bool swb = ex.swb != 0;
   return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE>>(
-      sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+      sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh + npf) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         // a (segment, value head) grid: the ids come from the launch, not from a division by the run-time head count in every item
         const int sg = static_cast<int>(it.get_group(0)), hv = static_cast<int>(it.get_group(1)), i = static_cast<int>(it.get_local_id(1)), kh = hv / rep;
+        if (hv >= vh) {  // a prefetch work-group (after the heads): 256-byte lines of the out matrix into L2, threads interleaved
+          const size_t step = static_cast<size_t>(npf) * kItems * 256;
+          for (size_t o = (static_cast<size_t>(hv - vh) * kItems + i) * 256; o + 256 <= pfb; o += step)
+            esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(pfp + o),
+                                          esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+          return;
+        }
+        const bool abit = kItems == kAbItems || i < kAbItems;  // this item does an a / b dot (VR 2: items 0..31)
         auto slm_off = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * sizeof(float)); };
         // the segment: rows [r0, r0 + srows) of the step; its slot's state and logs
         int r0 = sg * sr, srows = rows - r0 < sr ? rows - r0 : sr;
@@ -149,13 +190,15 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const bf16 *pwa = wa + static_cast<size_t>(hv) * H, *pwb = wb + static_cast<size_t>(hv) * H;
         esimd::simd<bf16, (ABI > 0 ? ABI : 1) * kAbW> la, lb, lx[NR];
         if constexpr (ABI > 0) {
+          if (abit) {
 #pragma unroll
           for (int j = 0; j < ABI; ++j) {
-            const int k0 = i * kAbW + j * kItems * kAbW;
+            const int k0 = i * kAbW + j * kAbItems * kAbW;
             la.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwa + k0);
             lb.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwb + k0);
 #pragma unroll
             for (int r = 0; r < NR; ++r) lx[r].template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(x + (r0 + crow(r)) * H + k0);
+          }
           }
         }
         int acc0 = 0, par = hpar;
@@ -212,7 +255,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           pa = pab.template select<kM, 1>(0);
           pb = pab.template select<kM, 1>(kM);
         }
-        {
+        if (abit) {
           esimd::simd<float, kAbW> acc[2 * kM];
 #pragma unroll
           for (int j = 0; j < 2 * kM; ++j) acc[j] = 0.f;
@@ -229,7 +272,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             }
           } else {
 #pragma unroll 4
-            for (int k0 = i * kAbW; k0 < H; k0 += kItems * kAbW) {
+            for (int k0 = i * kAbW; k0 < H; k0 += kAbItems * kAbW) {
               const esimd::simd<float, kAbW> va = esimd::block_load<bf16, kAbW>(pwa + k0), vb = esimd::block_load<bf16, kAbW>(pwb + k0);
 #pragma unroll
               for (int r = 0; r < NR; ++r) {
@@ -439,9 +482,14 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
               // nothing reads it before the next step, and the 1.5 MB per layer does not drain through L2 into the next
               // GEMM's weight stream. Same bits.
 #pragma unroll
-              for (int h = 0; h < kD; h += 64)
-                esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
-                                              esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>});
+              for (int h = 0; h < kD; h += 64) {
+                if (swb)
+                  esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
+                                                esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::write_back>});
+                else
+                  esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
+                                                esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>});
+              }
             }
           }
           if constexpr (TREE) {
@@ -491,14 +539,36 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
 }
 
 // The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 5, 8 or 10.
+template <int VR, bool SWISH, int NR, int NP, int KM, bool TREE>
+sycl::event core_abi_vr(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
+                        bf16 *core_out, const CoreExtra &ex) {
+  constexpr int kPerIter = kAbItems * 16;  // a / b elements per iteration of the work-group
+  if (s.hidden == 10 * kPerIter) return core<VR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+  if (s.hidden == 8 * kPerIter) return core<VR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+  if (s.hidden == 5 * kPerIter) return core<VR, SWISH, NR, NP, 5, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+  return core<VR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+}
 template <bool SWISH, int NR, int NP, int KM, bool TREE = false>
 sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                      bf16 *core_out) {
-  constexpr int kPerIter = (kD / kVR) * 16;  // a / b elements per iteration of the work-group
-  if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
-  if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
-  if (s.hidden == 5 * kPerIter) return core<kVR, SWISH, NR, NP, 5, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
-  return core<kVR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  const CoreTune &t = core_tune();
+  CoreExtra ex;
+  ex.swb = t.swb;
+  const int nseg = st.seg ? seg_count(rows, st.seg_rows) : 1;
+  if (t.pf > 0 && nseg == 1) {
+    const size_t nk = static_cast<size_t>(w.out.n) * w.out.k;
+    if (w.out4.w) {
+      ex.pfp = w.out4.w, ex.pfb = nk / 2;
+    } else {
+      ex.pfp = w.out.w;
+      ex.pfb = w.out.kind == DenseKind::i8 ? nk : w.out.kind == DenseKind::bf16 ? 2 * nk : nk / 4;
+    }
+    ex.pf = ex.pfp ? t.pf : 0;
+  }
+  if constexpr (NR == 1 && NP == 1 && !TREE && KM == kGdnRows) {
+    if (t.vr2) return core_abi_vr<2, SWISH, NR, NP, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
+  }
+  return core_abi_vr<kVR, SWISH, NR, NP, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
 }
 template <bool SWISH, int KM>
 sycl::event core_launch_km(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
