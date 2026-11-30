@@ -657,7 +657,7 @@ namespace {
 // its running state is the row's final one and goes straight to the pair, in merge_send's message layout: an own
 // head's (o, max, sum) to sc.pend, a partner's head's to its inbox slot (sc.pair, sc.pair_parity). No partials are
 // stored and no fold is launched; pair_combine follows.
-template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT>
+template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT, bool LINES>
 class QsaAttnK;
 
 // The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words (qsa.hpp, QsaPairMail).
@@ -669,13 +669,14 @@ inline size_t pair_slot(int parity, int rows_max, int row, int hq, int h) {
 // the merge reads ceil(tiles / TPW) partials). TPW 1 is the decode's shape and its bits (alpha = 0, beta = 1 exactly).
 // TREE: a tree row's counts from its virtual position, its path's tokens >= p0 at its ancestors'
 // row slots (decode only: TPW 1).
-template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false>
+// LINES: kLines at 12 q heads per kv head too (the heads split's decode at few rows, attn_kv_g): the same bits (above).
+template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false, bool LINES = false>
 sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc) {
   constexpr bool I8 = KV != QsaKv::bf16;  // int8 K codes (V int8 or int4) + per-token scales
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
-  constexpr bool kLines = I8 && (G == 6 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
+  constexpr bool kLines = I8 && (G == 6 || SPLIT || LINES);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
   constexpr int kLq = 4;                               // kLines: an item = 1 / kLq of the dims x 1 / kLq of the tile's tokens
   constexpr int kSubs = kTile / 16;
   static_assert(kI == kLq * kLq && kD == kLq * 64 && kSubs == kLq, "kLines: 16 items = 4 dim quarters (a 64-byte line each) x 4 x 16 tokens");
@@ -703,7 +704,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   float *part = sc.part;
   static_assert(!TREE || TPW == 1, "tree rows run in decode steps (one tile per work-group)");
   static_assert(!kWhole || kQsaSplitSel <= TPW * kTile, "kWhole: one work-group holds the half's tiles");
-  return q.parallel_for<QsaAttnK<KV, G, TPW, TREE, SPLIT>>(
+  return q.parallel_for<QsaAttnK<KV, G, TPW, TREE, SPLIT, LINES>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kI}, {1, 1, kI}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -1265,6 +1266,14 @@ sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeight
     default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
   }
 }
+constexpr int kLinesG12RowHeads = 2;  // rows x kv heads of a decode attention launch with kLines at G = 12
+bool lines_g12() {
+  static const bool on = [] {
+    const char *e = std::getenv("XEN_QSA_LINES");
+    return !(e && std::atoi(e) == 0);
+  }();
+  return on;
+}
 template <int G, bool TREE, bool SPLIT = false>
 sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw) {
   if constexpr (!TREE) {
@@ -1279,6 +1288,14 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     }
   }
   if (tpw != 1) throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(tpw) + " tiles per work-group here");
+  if constexpr (G == 12 && !TREE && !SPLIT) {
+    // kLines at G = 12 (two barriers per tile's scores instead of eight, the same bits) while its 55 KB of SLM per
+    // work-group costs no occupancy: at most kLinesG12RowHeads x 33 work-groups (two per Xe core). XEN_QSA_LINES=0: off.
+    if (rows * s.hkv() <= kLinesG12RowHeads && lines_g12()) {
+      if (s.kv == QsaKv::i8) return attn<QsaKv::i8, 12, 1, false, false, true>(q, s, rows, c, sw, sc);
+      if (s.kv == QsaKv::i8v4) return attn<QsaKv::i8v4, 12, 1, false, false, true>(q, s, rows, c, sw, sc);
+    }
+  }
   switch (s.kv) {
     case QsaKv::i8: return attn<QsaKv::i8, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
     case QsaKv::i8v4: return attn<QsaKv::i8v4, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
