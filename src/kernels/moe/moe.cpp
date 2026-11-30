@@ -50,7 +50,8 @@ template <int M, int KS, bool A8, bool FH, int MC, int PK, int TW>
 class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
 // sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
-enum class CombineSum { local, pair, quad, owner, fp32 };  // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows)
+// fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows); pair16: the pair wire with bf16 partials
+enum class CombineSum { local, pair, quad, owner, fp32, pair16 };
 template <int M, CombineSum SUM>
 class MoeCombineK;
 
@@ -1325,6 +1326,12 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
           esimd::block_store<uint32_t, COLS>(wire.inbox + at, esimd::simd<uint32_t, COLS>(kMoeMailEmpty), uc);
           const esimd::simd<float, COLS> other = got.template bit_cast_view<float>();
           acc = acc + other;
+        } else if constexpr (SUM == CombineSum::pair16) {  // bf16(own) + bf16(peer) in fp32, as pair_reduce's bf16 wire
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          const esimd::simd<bf16, COLS> mine = acc;
+          mail::mail_send<COLS / 2>(wire.peer_inbox + at, mail::pack_bf16<COLS>(mine), kMoeMailEmpty, mail::kNanPairWord);
+          const esimd::simd<uint32_t, COLS / 2> got = mail::mail_take<COLS / 2>(wire.inbox + at, kMoeMailEmpty, wire.wait_cycles, wire.error, mail::kNanPairWord);
+          acc = esimd::simd<float, COLS>(mine) + esimd::simd<float, COLS>(mail::unpack_bf16<COLS>(got));
         }
         const esimd::simd<bf16, COLS> o = acc;
         o.copy_to(out + static_cast<size_t>(r) * H + c0);
@@ -1547,6 +1554,7 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   }
   if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
   if (wire->quad.on()) return combine<kM, CombineSum::quad>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->bf16) return combine<kM, CombineSum::pair16>(q, s, rows, sc, *wire, parity & 1, out);
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
 

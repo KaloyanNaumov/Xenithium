@@ -1,0 +1,102 @@
+// xenithium-probe wirelat: the cost of one TP2 pair exchange (pair_reduce, card 0 <-> card 1) by mailbox placement,
+// rows, wire format and width. Each row chains kChain calls on both cards (interleaved submits, so the host skew is
+// paid once) and reports the steady GPU time per call on each card (calls 16 .. kChain) and one call's kernel time.
+// "none" is the same launch with no peer (launch gap + rounding): a call's exchange cost is its time minus none's.
+// (none has no peer: its value is 1.00/2.00.)
+// Every call sums 1.0 (card 0) and 2.0 (card 1): value must be 3.0 on both cards, err 0.
+// "vram" (inboxes in each card's own VRAM, written by the peer over PCIe P2P) runs only with XEN_WIRELAT_VRAM=1:
+// a card without a P2P path to its peer can fault there.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "probe.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/rt/fabric.hpp"
+
+namespace {
+namespace k = xenithium::kernels;
+namespace l0 = xenithium::l0;
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+double med(std::vector<double> v) {
+  if (v.empty()) return 0;
+  std::sort(v.begin(), v.end());
+  return v[v.size() / 2];
+}
+}  // namespace
+
+int cmd_wirelat(int iters) {
+  const auto loader = l0::Loader::open();
+  xenithium::Fabric fab(loader, {0, 1});
+  constexpr int kN = 5120, kRowsMax = 32, kChain = 96;
+  float *part[2];
+  bf16 *out[2];
+  uint32_t *err[2];
+  for (int c = 0; c < 2; ++c) {
+    part[c] = static_cast<float *>(fab.alloc(c, static_cast<size_t>(kRowsMax) * kN * 4));
+    out[c] = static_cast<bf16 *>(fab.alloc(c, static_cast<size_t>(kRowsMax) * kN * 2));
+    err[c] = static_cast<uint32_t *>(fab.alloc(c, 4096));
+    fab.compute(c).fill(part[c], static_cast<float>(c + 1), static_cast<size_t>(kRowsMax) * kN).wait();
+    fab.compute(c).memset(err[c], 0, 4).wait();
+  }
+  const size_t bytes = k::pair_wire_words(kN) * 4;
+  struct Place {
+    const char *name;
+    int kind;  // 0 none, 1 host, 2 host uncached, 3 host write-combined, 4 own VRAM
+  };
+  std::vector<Place> places = {{"none", 0}, {"host", 1}, {"hostuc", 2}, {"hostwc", 3}};
+  if (const char *v = std::getenv("XEN_WIRELAT_VRAM"); v && v[0] == '1') places.push_back({"vram", 4});
+  std::printf("wirelat: %d calls chained per run, %d runs per row; us per call = steady GPU time per call on each card\n", kChain, iters);
+  std::printf("place   rows wire     n  c0 us/call  c1 us/call  c0 kern  c1 kern  err  value\n");
+  for (const auto &pl : places) {
+    uint32_t *box[2] = {nullptr, nullptr};
+    for (int c = 0; pl.kind && c < 2; ++c) {
+      box[c] = static_cast<uint32_t *>(pl.kind == 4 ? fab.alloc(c, bytes)
+                                                    : fab.alloc_host(bytes, pl.kind == 1   ? l0::MemKind::Host
+                                                                            : pl.kind == 2 ? l0::MemKind::HostUncached
+                                                                                           : l0::MemKind::HostWC));
+      k::pair_wire_init(fab.compute(c), kN, box[c]).wait();
+    }
+    for (int rows : {1, 2, 4, 8, 16, 32})
+      for (int wf = 0; wf < (pl.kind ? 3 : 1); ++wf)
+        for (int n : {64, 2560, kN}) {
+          k::PairWire w[2];
+          for (int c = 0; c < 2; ++c) {
+            w[c].inbox = box[c];
+            w[c].peer_inbox = box[1 - c];
+            w[c].error = err[c];
+            w[c].bf16 = wf == 1;
+            w[c].i8 = wf == 2;
+          }
+          std::vector<double> per[2], kern[2];
+          for (int rep = 0; rep < iters + 2; ++rep) {
+            std::vector<sycl::event> ev[2];
+            for (int i = 0; i < kChain; ++i)
+              for (int c = 0; c < 2; ++c) ev[c].push_back(k::pair_reduce(fab.compute(c), rows, n, part[c], pl.kind ? &w[c] : nullptr, i & 1, out[c]));
+            for (int c = 0; c < 2; ++c) fab.compute(c).wait_and_throw();
+            if (rep < 2) continue;
+            namespace ip = sycl::info::event_profiling;
+            for (int c = 0; c < 2; ++c) {
+              const auto a = ev[c][15].get_profiling_info<ip::command_end>(), b = ev[c].back().get_profiling_info<ip::command_end>();
+              per[c].push_back(static_cast<double>(b - a) * 1e-3 / (kChain - 16));
+              kern[c].push_back(static_cast<double>(ev[c][50].get_profiling_info<ip::command_end>() - ev[c][50].get_profiling_info<ip::command_start>()) * 1e-3);
+            }
+          }
+          uint32_t e[2];
+          bf16 v[2];
+          for (int c = 0; c < 2; ++c) {
+            fab.compute(c).memcpy(&e[c], err[c], 4).wait();
+            fab.compute(c).memcpy(&v[c], out[c] + static_cast<size_t>(rows - 1) * n + n - 1, 2).wait();
+          }
+          std::printf("%-7s %4d %-5s %5d %11.2f %11.2f %8.2f %8.2f  %u/%u  %.2f/%.2f\n", pl.name, rows, wf == 2 ? "int8" : wf == 1 ? "bf16" : "fp32", n,
+                      med(per[0]), med(per[1]), med(kern[0]), med(kern[1]), e[0], e[1], static_cast<float>(v[0]), static_cast<float>(v[1]));
+          std::fflush(stdout);
+          for (int c = 0; c < 2; ++c) fab.compute(c).memset(err[c], 0, 4).wait();
+        }
+    for (int c = 0; c < 2; ++c)
+      if (box[c]) fab.release(box[c]);
+  }
+  return 0;
+}

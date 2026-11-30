@@ -199,6 +199,9 @@ struct MoeWire {
   // On (with owner): the owner sum of steps of kOwnerCopyMinRows rows and more goes by copies (comm/wire.hpp): the
   // combine writes every row's fp32 sum to MoeScratch::acc and kernels::pair_reduce's copy path sums the owner's rows.
   OwnerSumCopy copy{};
+  // The two-card wire with bf16 partials (as PairWire::bf16): each card sends bf16(own sum) and both write
+  // bf16(bf16(own) + bf16(peer)) (fp32 add), half the bytes. A numerics change: opt-in. Both cards must agree.
+  bool bf16 = false;
 };
 size_t moe_wire_words(const MoeShape &s);
 sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox);

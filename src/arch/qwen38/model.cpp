@@ -302,6 +302,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.mw.inbox);
     }
     K.mw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.bf16 = K.mw.bf16 = opt.decode_wire_bf16;
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
     K.gsc.core = static_cast<bf16 *>(dev(R8 * gsh.val_w() * 2));
@@ -1806,7 +1807,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya);
+        k::GdnScratch gsc = K.gsc;
+        gsc.stamps = dec_inner_stamps(c, kMarkGdn, kGdnStamped);
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya);
         mark(c, StepProfile::gdn, e.qkvz, e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }
@@ -2159,6 +2162,16 @@ void Model::dec_finish() {
       line += b;
     }
     std::fprintf(stderr, "%s\n", line.c_str());
+    static const char *moe_n[] = {"router", "route", "experts", "combine + all-reduce"}, *gdn_n[] = {"qkvz", "core", "out", "all-reduce"};
+    for (int m = 0; m < 2; ++m) {
+      line = m == 0 ? "decode stamps, MoE split (ms per step, card 0 / 1):" : "decode stamps, GDN split (ms per step, card 0 / 1):";
+      for (int j = 0; j < 4; ++j) {
+        std::snprintf(b, sizeof b, " %s %.3f / %.3f;", m == 0 ? moe_n[j] : gdn_n[j], (m == 0 ? d.moe : d.gdn)[0][j] / d.steps,
+                      (m == 0 ? d.moe : d.gdn)[1][j] / d.steps);
+        line += b;
+      }
+      std::fprintf(stderr, "%s\n", line.c_str());
+    }
     dec_profile_reset();
   }
 }
@@ -2193,6 +2206,11 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
         dp_.qsa[c][kMarkQsa - p] += v;
       } else if (p == StepProfile::qsa && prev == kMarkQsaLast) {
         dp_.qsa[c][static_cast<int>(k::QsaStage::out)] += v;
+      } else if (p <= kMarkGdn && p >= kMarkGdnLast) {  // the GDN layer's qkvz | core | out
+        dp_.ms[c][StepProfile::gdn] += v;
+        dp_.gdn[c][kMarkGdn - p] += v;
+      } else if (p == StepProfile::gdn && prev == kMarkGdnLast) {
+        dp_.gdn[c][kGdnStamped] += v;  // all-reduce
       }
     }
     dp_.span[c] += ms(0, marks[c].size() - 1);

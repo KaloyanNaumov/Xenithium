@@ -257,6 +257,9 @@ struct ModelOptions {
   // and a row's bits must not depend on the call size). A numerics change (KL-gated); false = fp32 partials. Server
   // `--prefill-wire` (qwen38's auto = fp32).
   bool prefill_wire_bf16 = false;
+  // The decode's two-card sums (GDN, QSA, MoE combine) on the bf16 wire (PairWire::bf16 / MoeWire::bf16): half the
+  // link bytes per exchange. A numerics change: opt-in, false = fp32 partials. Server `--decode-wire` (auto = fp32).
+  bool decode_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget
@@ -666,6 +669,7 @@ class Model {
     double span[kMaxCards] = {};             // first -> last stamp per step
     double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
+    double gdn[kMaxCards][4] = {};           // [card] GDN: qkvz | core | out | all-reduce
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
   };
@@ -1115,12 +1119,15 @@ class Model {
   uint32_t pf_split_seq_ = 0;  // the last sequence number on the split sums' flag lines
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
-  static constexpr int kDecStampWords = 1024;
+  static constexpr int kDecStampWords = 2048;
   // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts
-  // (kMarkMoe - j, j < kMoeStamped) and the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped).
+  // (kMarkMoe - j, j < kMoeStamped), the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped)
+  // and the GDN layer's qkvz | core | out (kMarkGdn - j, j < kGdnStamped).
   static constexpr int kMoeStamped = 3;
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
+  static constexpr int kGdnStamped = 3;
+  static constexpr int kMarkGdn = kMarkQsaLast - 1, kMarkGdnLast = kMarkGdn - (kGdnStamped - 1);
   bool dsprof_ = false;
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
