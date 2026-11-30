@@ -470,9 +470,10 @@ class Deepseek41 final : public model::Arch {
   model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override;
 
   // Placement of every non-expert tensor (delta spec D5, D10; TP over the cards by head):
-  //   CSA: q_a with kv appended (both read x), replicated int8; q_b rows split (card c: heads 32c ..), the sinks raw rows
-  //        split with them; output_a rows split (card c: groups 4c ..); output_b columns split; one pair sum after it.
-  //        The compressor and the indexer replicated bf16 (both cards make the same selection); norms raw.
+  //   CSA: q_a with kv appended (both read x), replicated int8; q_b rows split (card c: heads 32c ..), every head's sink
+  //        raw on both cards; output_a rows split (card c: groups 4c ..); output_b columns split; one pair sum after it.
+  //        The compressor and the indexer replicated bf16 (both cards make the same selection): compressor kv | gate |
+  //        indexer proj as one matrix (they all read x), indexer attn_k raw; norms raw.
   //   MoE: the router has exactly `experts` rows (the shared expert has weight 1) and exp_probs_b rides beside it raw.
   //        The shared expert as GLM: gate | up one int8 matrix and down, both replicated; the MoE kernel takes each
   //        card's fixed 1/cards of its columns.
@@ -519,20 +520,25 @@ class Deepseek41 final : public model::Arch {
       add(B("attn_q_a_norm.weight"), R, RAW, A, l);
       add(B("attn_kv_a_norm.weight"), R, RAW, A, l);
       add(B("attn_q_b.weight"), ROWS, mat, A, l);
-      add(B("attn_sinks.weight"), ROWS, RAW, A, l);
+      add(B("attn_sinks.weight"), R, RAW, A, l);  // every head's sink on both cards (csa.hpp: the card reads its own)
       add(B("attn_output_a.weight"), ROWS, mat, A, l);
       add(B("attn_output_b.weight"), COLS, mat, A, l);
-      if (c_.is_kv_source(l)) {
+      // csa_index.hpp CsaIndexWeights::x = [c_kv 512 | c_gate 512 (ratio 2) | proj 32 (index source)] x hidden, one bf16
+      // matrix on both cards; indexer.attn_k raw bf16 [128][512]
+      const bool kvs = c_.is_kv_source(l), ixs = c_.is_index_source(l);
+      if (kvs) {
         add(B("attn_compressor_kv.weight"), R, BF, A, l);
-        if (c_.ratios[static_cast<size_t>(l)] > 1) add(B("attn_compressor_gate.weight"), R, BF, A, l);
-        add(B("attn_compressor_norm.weight"), R, RAW, A, l);
-        add(B("indexer.attn_k.weight"), R, BF, A, l);
-        add(B("indexer.k_norm.weight"), R, RAW, A, l);
-      }
-      if (c_.is_index_source(l)) {
-        add(B("indexer.attn_q_b.weight"), R, BF, A, l);
+        if (c_.ratios[static_cast<size_t>(l)] > 1) append({B("attn_compressor_gate.weight")});
+        if (ixs) append({B("indexer.proj.weight")});
+      } else if (ixs) {
         add(B("indexer.proj.weight"), R, BF, A, l);
       }
+      if (kvs) {
+        add(B("attn_compressor_norm.weight"), R, RAW, A, l);
+        add(B("indexer.attn_k.weight"), R, RAW, A, l);
+        add(B("indexer.k_norm.weight"), R, RAW, A, l);
+      }
+      if (ixs) add(B("indexer.attn_q_b.weight"), R, BF, A, l);
       if (c_.is_engram(l)) {
         add(B("engram_kv.weight"), R, mat, Component::ple, l);
         add(B("engram_gate.weight"), R, RAW, Component::ple, l);
@@ -584,7 +590,7 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
   }
   {
     const double per = dense(c_.q_rank + D, H, 1) + dense(c_.q_width(), c_.q_rank, Cd) + dense(c_.o_width(), kernels::kCsaHeadGroup * D, Cd) +
-                       dense(H, c_.o_width(), Cd) + f32(c_.q_rank + D, 1) + f32(c_.heads, Cd);
+                       dense(H, c_.o_width(), Cd) + f32(c_.q_rank + D, 1) + f32(c_.heads, 1);
     row("attention (CSA) x" + std::to_string(c_.layers), per * L, per * L, "q heads and output groups split; q_a | kv replicated");
   }
   {

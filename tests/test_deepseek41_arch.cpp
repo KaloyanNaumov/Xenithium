@@ -417,13 +417,14 @@ void synthetic_checkpoint() {
     expect(is("token_embd.weight", Sp::host, St::raw, {}) && is("output.weight", Sp::rows, St::i8, {}) && is("output_norm.weight", Sp::replicate, St::raw, {}),
            "dense plan: embedding on the host, lm_head int8 rows split, output_norm raw");
     expect(is("blk.0.attn_q_a.weight", Sp::replicate, St::i8, {"blk.0.attn_kv.weight"}) && is("blk.0.attn_q_b.weight", Sp::rows, St::i8, {}) &&
-               is("blk.0.attn_sinks.weight", Sp::rows, St::raw, {}) && is("blk.0.attn_output_a.weight", Sp::rows, St::i8, {}) &&
+               is("blk.0.attn_sinks.weight", Sp::replicate, St::raw, {}) && is("blk.0.attn_output_a.weight", Sp::rows, St::i8, {}) &&
                is("blk.0.attn_output_b.weight", Sp::cols, St::i8, {}),
-           "dense plan: CSA q_a | kv int8 replicated, q_b and sinks rows by head, output_a rows by group, output_b columns (D5)");
-    expect(is("blk.2.attn_compressor_kv.weight", Sp::replicate, St::bf16, {}) && is("blk.2.attn_compressor_gate.weight", Sp::replicate, St::bf16, {}) &&
-               is("blk.20.indexer.attn_k.weight", Sp::replicate, St::bf16, {}) && is("blk.36.indexer.attn_q_b.weight", Sp::replicate, St::bf16, {}) &&
+           "dense plan: CSA q_a | kv int8 replicated, q_b rows by head, sinks on both cards, output_a rows by group, output_b columns (D5)");
+    expect(is("blk.2.attn_compressor_kv.weight", Sp::replicate, St::bf16, {"blk.2.attn_compressor_gate.weight", "blk.2.indexer.proj.weight"}) &&
+               is("blk.20.attn_compressor_kv.weight", Sp::replicate, St::bf16, {"blk.20.indexer.proj.weight"}) &&
+               is("blk.20.indexer.attn_k.weight", Sp::replicate, St::raw, {}) && is("blk.36.indexer.attn_q_b.weight", Sp::replicate, St::bf16, {}) &&
                is("blk.36.indexer.proj.weight", Sp::replicate, St::bf16, {}),
-           "dense plan: compressor and indexer bf16 replicated (D10)");
+           "dense plan: compressor kv | gate | indexer proj one bf16 matrix, indexer attn_k raw, attn_q_b bf16, replicated (D10, csa_index.hpp)");
     expect(is("blk.3.ffn_gate_inp.weight", Sp::replicate, St::bf16, {}) && is("blk.3.exp_probs_b.bias", Sp::replicate, St::raw, {}) &&
                is("blk.3.ffn_gate_shexp.weight", Sp::replicate, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
                is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
