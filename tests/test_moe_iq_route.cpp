@@ -16,6 +16,8 @@
 //      2048 / 288 / top-8 / 2048, TP, rows 1 and 4), two cards (TP2) when two are visible, and W4A8 with the clamp.
 //      Bounds of test_moe: routing exact, h within 4 bf16 ulps (<= 0.5 % off), out within 2 bf16 ulps of
 //      max(|ref|, rms) (<= 1 % off) from the device's h, run to run bit for bit, cards bit for bit.
+// `--golden` (host, desktop data): the GLM router of the GGUF (rounded to bf16) on llama.cpp's golden inputs of the 42 MoE
+// layers: ids == the golden top-8, weights within 1e-3 relative (brief 02 acceptance 1). XEN_GLM_GOLDEN, XEN_GLM_GGUF.
 // The router weights are sparse with grid values and x is on a 1/8 grid, so every fp32 router sum is exact and the
 // device's logits equal the reference's: the routing compare does not depend on the GEMM's summation order.
 #include <algorithm>
@@ -33,6 +35,7 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/model/gguf.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
@@ -948,11 +951,126 @@ void refusals(xenithium::Fabric &f, const Model &m, const char *tag) {
   free_card(f, d);
 }
 
+
+// ---- --golden: GLM's router on llama.cpp's golden data (brief 02, acceptance 1) ----------------------------------
+std::vector<char> read_bytes(const std::string &path, size_t want) {
+  std::FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) return {};
+  std::vector<char> b(want);
+  const size_t got = std::fread(b.data(), 1, want, f);
+  const bool more = std::fgetc(f) != EOF;
+  std::fclose(f);
+  return got == want && !more ? b : std::vector<char>{};
+}
+
+// The 42 MoE layers (3..44): x = ffn_norm-L [32][4096]; the router = blk.L.ffn_gate_inp.weight rounded to bf16 (as the
+// store writes it), bias = blk.L.exp_probs_b.bias; fp32 logits (double sums); moe_route_ref_logits (the device route's
+// rule). ids == ffn_moe_topk-L, weights within 1e-3 relative of ffn_moe_weights_scaled-L. Also: llama_route on the
+// golden logits (ffn_moe_logits-L) == the golden ids (the dump and the rule agree), and the max logit error vs the
+// golden logits. A row with other ids prints the golden selection-score gap of the swapped experts.
+int run_golden() {
+  const char *gd = std::getenv("XEN_GLM_GOLDEN"), *gg = std::getenv("XEN_GLM_GGUF");
+  const std::string gdir = gd && *gd ? gd : "/srv/storage4b/coordinator-data/xen-glm-c3bca911/golden";
+  const std::string gguf = gg && *gg ? gg : "/srv/storage4b/coordinator-data/models-fast/models/GLM-5.3-Flash-GGUF-UD-IQ2_XXS/UD-IQ2_XXS";
+  constexpr int T = 32, Hd = 4096, E = 288, K = 8;
+  if (read_bytes(gdir + "/ffn_moe_topk-3.i32", static_cast<size_t>(T) * K * 4).empty()) {
+    std::printf("[SKIP] golden: no %s/ffn_moe_topk-3.i32 (XEN_GLM_GOLDEN)\n", gdir.c_str());
+    return 0;
+  }
+  const auto model = xenithium::model::GgufModel::open(gguf);
+  k::MoeShape s;
+  s.hidden = Hd, s.experts = E, s.topk = K, s.shared_gate = false;
+  s.route = k::MoeRouteMode::sigmoid_norm, s.route_bias = true, s.route_scale = kGlmScale, s.route_floor = kGlmFloor;
+  int bad_layers = 0, bad_rows_total = 0, rule_bad = 0, flog_bad = 0, f32_bad = 0;
+  double tw_max = 0, lerr_max = 0;
+  for (int L = 3; L <= 44; ++L) {
+    const std::string sfx = "-" + std::to_string(L);
+    const auto xb = read_bytes(gdir + "/ffn_norm" + sfx + ".f32", static_cast<size_t>(T) * Hd * 4);
+    const auto ib = read_bytes(gdir + "/ffn_moe_topk" + sfx + ".i32", static_cast<size_t>(T) * K * 4);
+    const auto wb = read_bytes(gdir + "/ffn_moe_weights_scaled" + sfx + ".f32", static_cast<size_t>(T) * K * 4);
+    const auto lb = read_bytes(gdir + "/ffn_moe_logits" + sfx + ".f32", static_cast<size_t>(T) * E * 4);
+    const auto pb = read_bytes(gdir + "/ffn_moe_probs_biased" + sfx + ".f32", static_cast<size_t>(T) * E * 4);
+    if (xb.empty() || ib.empty() || wb.empty() || lb.empty() || pb.empty()) {
+      expect(false, "golden L" + std::to_string(L) + ": a dump is missing or has another size");
+      continue;
+    }
+    const float *x = reinterpret_cast<const float *>(xb.data()), *gw = reinterpret_cast<const float *>(wb.data());
+    const float *gl = reinterpret_cast<const float *>(lb.data()), *gsel = reinterpret_cast<const float *>(pb.data());
+    const int32_t *gid = reinterpret_cast<const int32_t *>(ib.data());
+    const std::string pre = "blk." + std::to_string(L) + ".";
+    const auto &wt = model.at(pre + "ffn_gate_inp.weight");
+    const auto &bt = model.at(pre + "exp_probs_b.bias");
+    if (wt.row_elems() != Hd || wt.rows() != E || bt.numel() != E) throw std::runtime_error("golden: router shape at layer " + std::to_string(L));
+    std::vector<float> w(static_cast<size_t>(E) * Hd), bias(E);
+    model.read_rows_f32(wt, 0, E, w.data());
+    model.read_rows_f32(bt, 0, 1, bias.data());
+    std::vector<float> logits(static_cast<size_t>(T) * E), logits32(logits.size());  // bf16 router / fp32 router
+    double lmax = 0, lss = 0;
+    for (int r = 0; r < T; ++r)
+      for (int e = 0; e < E; ++e) {
+        double acc = 0, acc32 = 0;
+        for (int i = 0; i < Hd; ++i) {
+          const float wv = w[static_cast<size_t>(e) * Hd + i], xv = x[static_cast<size_t>(r) * Hd + i];
+          acc += static_cast<double>(bfv(wv)) * xv, acc32 += static_cast<double>(wv) * xv;
+        }
+        const float v = static_cast<float>(acc), g = gl[static_cast<size_t>(r) * E + e];
+        logits[static_cast<size_t>(r) * E + e] = v, logits32[static_cast<size_t>(r) * E + e] = static_cast<float>(acc32);
+        lmax = std::max(lmax, std::fabs(static_cast<double>(v) - g));
+        lss += static_cast<double>(g) * g;
+      }
+    lerr_max = std::max(lerr_max, lmax / std::sqrt(lss / (T * E)));
+    k::MoeRefOut o;
+    k::moe_route_ref_logits(s, T, logits.data(), E, bias.data(), o);
+    int bad_rows = 0;
+    for (int r = 0; r < T; ++r) {
+      int lid[K], fid[K], f32id[K];
+      float lw[K];
+      llama_route(gl + static_cast<size_t>(r) * E, bias.data(), E, K, kGlmFloor, kGlmScale, lid, lw);
+      llama_route(logits.data() + static_cast<size_t>(r) * E, bias.data(), E, K, kGlmFloor, kGlmScale, fid, lw);
+      llama_route(logits32.data() + static_cast<size_t>(r) * E, bias.data(), E, K, kGlmFloor, kGlmScale, f32id, lw);
+      bool same = true, rule = true, fl = true, f32 = true;
+      for (int j = 0; j < K; ++j) {
+        rule &= lid[j] == gid[r * K + j];
+        same &= o.ids[r * K + j] == gid[r * K + j];
+        fl &= fid[j] == gid[r * K + j];
+        f32 &= f32id[j] == gid[r * K + j];
+      }
+      rule_bad += !rule, flog_bad += !fl, f32_bad += !f32;
+      if (same) {
+        for (int j = 0; j < K; ++j) tw_max = std::max(tw_max, rel_err(o.topw[r * K + j], gw[r * K + j]));
+        continue;
+      }
+      ++bad_rows;
+      // the golden score of the weakest golden pick vs the best one we picked instead
+      const float *sc = gsel + static_cast<size_t>(r) * E;
+      float g_low = 1e30f, o_extra = -1e30f;
+      for (int j = 0; j < K; ++j) g_low = std::min(g_low, sc[gid[r * K + j]]);
+      for (int j = 0; j < K; ++j) {
+        const int e = o.ids[r * K + j];
+        if (std::find(gid + r * K, gid + r * K + K, e) == gid + r * K + K) o_extra = std::max(o_extra, sc[e]);
+      }
+      std::printf("  L%d row %d: other ids; golden score gap %.3g (weakest golden pick %.6f, our extra pick %.6f)\n", L, r, g_low - o_extra, g_low, o_extra);
+    }
+    bad_rows_total += bad_rows;
+    bad_layers += bad_rows > 0;
+  }
+  std::printf("golden route: %d of 42 layers with other ids (%d of %d rows); max weight error %.3g (rel); max logit error %.3g x rms "
+              "(bf16 router); llama_route on the golden logits: %d rows differ\n"
+              "  without the bf16 logit rounding (llama_route on our fp32 logits): %d rows differ; and with the fp32 router: %d rows\n",
+              bad_layers, bad_rows_total, 42 * T, tw_max, lerr_max, rule_bad, flog_bad, f32_bad);
+  expect(rule_bad == 0, "golden: llama_route on the golden logits gives the golden ids (the dump and the rule agree)");
+  expect(bad_rows_total == 0, "golden: moe_route_ref_logits (bf16 router, fp32 logits) gives the golden ids in all 42 MoE layers");
+  expect(tw_max <= 1e-3, "golden: weights within 1e-3 relative of ffn_moe_weights_scaled");
+  std::printf("%s: %d failure(s) (golden route)\n", g_failures ? "FAILED" : "OK", g_failures);
+  return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   const bool host_only = argc > 1 && std::string(argv[1]) == "--host";
   try {
+    if (argc > 1 && std::string(argv[1]) == "--golden") return run_golden();
     host_route_vs_llama();
     host_ref_checks();
     if (host_only) {
