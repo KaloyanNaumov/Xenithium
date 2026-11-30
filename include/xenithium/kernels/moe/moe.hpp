@@ -57,7 +57,7 @@ inline constexpr int kMoeMaxTopk = 16;
 inline constexpr int kMoeMaxExperts = 1024;
 inline constexpr int kMoeMaxSlots = kMoeRows * kMoeMaxTopk;  // unique experts a card can get
 
-enum class MoeRouteMode : uint8_t { softmax_topk = 0, sigmoid_norm = 1 };  // 0 = the Qwen3-Next route above
+enum class MoeRouteMode : uint8_t { softmax_topk = 0, sigmoid_norm = 1, sqrt_softplus_norm = 2 };  // 0 = the Qwen3-Next route above
 
 struct MoeShape {
   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
@@ -98,6 +98,9 @@ struct MoeShape {
   // else p; the topk largest keys, ties to the lowest expert id (NaN keys last); ids in descending key order;
   // weight = p / max(sum of the topk p, route_floor) * route_scale (the sum in rank order). moe_decode and moe_route.
   // route_scale, route_floor and route_bias need sigmoid_norm (moe_decode refuses them with softmax_topk).
+  // DeepSeek-V4.1 (ds spec D4): sqrt_softplus_norm: p = sqrt(softplus(fp32 logit)), softplus(l) = log1p(exp(l)) (l > 20:
+  // l); the keys and the selection as sigmoid_norm; weight = p / (sum + route_floor) * route_scale. moe_decode and
+  // moe_route (moe_rows: not yet).
   MoeRouteMode route = MoeRouteMode::softmax_topk;
   float route_scale = 1.0f;  // GLM 2.5
   float route_floor = 0.0f;  // GLM 6.1035e-5 (llama.cpp's clamp of the sum)
