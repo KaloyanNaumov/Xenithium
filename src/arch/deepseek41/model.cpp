@@ -155,6 +155,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
   const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage);
+#if !XEN_DS_DEVICE_CSA
+  (void)cs, (void)P;
+#endif
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
