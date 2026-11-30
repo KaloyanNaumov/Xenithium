@@ -29,6 +29,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "model_internal.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -1368,8 +1369,8 @@ void Model::pf_finish() {
     static const char *names[4] = {"gdn", "qsa", "moe", "rows shared"};  // (the last: kPfSpanShared, pf_lane_wait)
     for (int kind = 0; kind < 4; ++kind)
       for (int c = 0; c < nc_; ++c) {
-        double recv = 0, rows = 0;
-        int n = 0, spun = 0;
+        double recv = 0, rows = 0, max_a = 0, max_b = 0;
+        int n = 0, spun = 0, at_a = -1, at_b = -1;
         for (const auto &s : R.split_span) {
           if (s.kind != kind) continue;
           const uint64_t *w = st[c].data() + s.at[c];
@@ -1377,12 +1378,17 @@ void Model::pf_finish() {
           recv += a;
           rows += b;
           spun += (a > 0.002) + (b > 0.002);
+          if (a > max_a) max_a = a, at_a = n;
+          if (b > max_b) max_b = b, at_b = n;
           ++n;
         }
-        if (n)
-          std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us\n", names[kind], c, n, recv, rows,
-                      (recv + rows) / n, spun, 2 * n);
+        if (n)  // the longest wait of each side, and its sum's index among this kind's sums (in layer order)
+          std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us; longest recv %.3f ms at #%d, rows %.3f ms at #%d\n",
+                      names[kind], c, n, recv, rows, (recv + rows) / n, spun, 2 * n, max_a, at_a, max_b, at_b);
       }
+    std::printf("  split error words after the call: card 0 %u, card 1 %u\n", nc_ > 0 ? k::wait_error(cards_[0]->pf.split.error) : 0u,
+                nc_ > 1 ? k::wait_error(cards_[1]->pf.split.error) : 0u);
+    std::fflush(stdout);
   }
   if (dprof && R.dmarks.size() > 1) {
     fab_.compute(0).wait();
@@ -1418,6 +1424,8 @@ void Model::pf_finish() {
   step_parity_ ^= 1;
   const size_t gdn_commits = R.lanes.empty() ? 1 : R.lanes.size();  // each lane commits its rows as a call does
   sq.gdn_par = gp0 ^ static_cast<int>(gdn_commits & 1);
+  pf_last_m_ = m;
+  pf_last_pos_ = sq.pos;
   sq.pos += m;
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now

@@ -2952,8 +2952,10 @@ void Model::check_waits(const char *call) {
     if (dflash_) rest |= dflash_->wire_error();
     if (rest == 0) {
       for (int c = 0; c < nc_; ++c) __atomic_store_n(cards_[static_cast<size_t>(c)]->pf.split.error, 0u, __ATOMIC_RELEASE);
-      if (cold_split_waits_++ == 0)
-        std::fprintf(stderr, "qwen38 model: XEN_COLD_MAP: a split-sum wait in a prompt call ran out; let pass (known: the text stays equal to the pinned path)\n");
+      if (++cold_split_waits_ <= 20)  // (diagnostic: each one, with the call's rows and the cards' words)
+        std::fprintf(stderr, "qwen38 model: XEN_COLD_MAP: a split-sum wait in a prompt call ran out (#%d; %d rows at %lld; split words %u / %u); let pass\n",
+                     cold_split_waits_, pf_last_m_, static_cast<long long>(pf_last_pos_), k::wait_error(cards_[0]->pf.split.error),
+                     nc_ > 1 ? k::wait_error(cards_[1]->pf.split.error) : 0u);
       e = 0;
     }
   }
