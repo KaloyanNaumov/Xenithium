@@ -250,6 +250,7 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
 #pragma unroll
         for (int r = 0; r < R; ++r) raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + static_cast<size_t>(r) * a.row_bytes));
         IqCtx c = iq_ctx<DEC::kIL>();
+        if constexpr (LK == 5) iq_reg_table<DEC>(c);
         const size_t hbase = LIST ? 0 : static_cast<size_t>(u) * a.kM;
         for (int p0 = 0; p0 < n; p0 += MR) {
           int idx[MR], xr[MR];
@@ -333,6 +334,7 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
 #pragma unroll
         for (int r = 0; r < R; ++r) raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + static_cast<size_t>(r) * a.row_bytes));
         IqCtx c = iq_ctx<DEC::kIL>();
+        if constexpr (LK == 5) iq_reg_table<DEC>(c);
         const size_t hbase = LIST ? 0 : static_cast<size_t>(u) * a.kM;
         const bf16 *hs = a.h + s * NB * kQK;
         for (int p0 = 0; p0 < n; p0 += MR) {
@@ -394,6 +396,8 @@ sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, 
     if (c.lookup == 3 && c.signs == 1) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 3 && c.signs == 2) return iq_gate_up<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 4 && c.signs == 2) return iq_gate_up<DEC, 4, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
+    if constexpr (std::is_same_v<DEC, DecIq2xxs>)
+      if (c.lookup == 5 && c.signs == 2) return iq_gate_up<DEC, 5, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 1 && c.signs == 2) return iq_gate_up<DEC, 1, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 1 && c.signs == 1) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
   }
@@ -405,6 +409,8 @@ sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c)
     if (c.lookup == 3 && c.signs == 1) return iq_down<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl);
     if (c.lookup == 3 && c.signs == 2) return iq_down<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl);
     if (c.lookup == 1 && c.signs == 2) return iq_down<DEC, 1, 2, NB, R, MR, false, PQ>(q, a, nl);
+    if (c.lookup == 5 && c.signs == 1) return iq_down<DEC, 5, 1, NB, R, MR, false, PQ>(q, a, nl);
+    if (c.lookup == 5 && c.signs == 2) return iq_down<DEC, 5, 2, NB, R, MR, false, PQ>(q, a, nl);
   }
   return iq_down<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl);
 }

@@ -71,12 +71,14 @@ inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB 
 
 // ---- decoders: one super-block -> 64 dwords of signed int8 weights + scales ------------------------------------------
 // LK (lookup): 1 = global 32-bit gathers, 2 = global 64-bit gathers, 3 = the table in SLM at byte 0 (32-bit gathers),
-// 4 = the table in SLM, 64-bit gathers (64-bit tables only).
+// 4 = the table in SLM, 64-bit gathers (64-bit tables only), 5 = the table in registers (IqCtx tg, indexed register
+// reads; iq2_xxs and iq3_xxs only: 2 KB and 1 KB).
 // SG (signs): 1 = 16-entry register table, 2 = multiply / mask arithmetic.
 
 struct IqCtx {
   simd<uint32_t, 16> m16;  // m16[n] = 0xFF in byte k where bit k of n is set (the signs of 4 values)
   simd<uint16_t, 256> t4;  // IQ4_XS: t4[byte] = kv[byte & 15] | kv[byte >> 4] << 8
+  simd<uint32_t, 512> tg;  // LK 5: the grid table (iq_reg_table)
 };
 template <bool IQ4>
 inline IqCtx iq_ctx() SYCL_ESIMD_FUNCTION {
@@ -149,6 +151,20 @@ inline simd<uint32_t, 64> iq_lookup64(simd<uint16_t, 32> idx, const uint64_t *ta
   return g;
 }
 
+// 64 dwords from the register table tg by index (4 indexed reads of 16).
+inline simd<uint32_t, 64> iq_reg_lookup32(simd<uint16_t, 64> idx, IqCtx &c) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, 64> g;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) g.template select<16, 1>(16 * q) = c.tg.iselect(simd<uint16_t, 16>(idx.template select<16, 1>(16 * q)));
+  return g;
+}
+// 64 dwords from the register table tg of 64-bit entries (dwords 2i, 2i + 1 = entry idx[i]).
+inline simd<uint32_t, 64> iq_reg_lookup64(simd<uint16_t, 32> idx, IqCtx &c) SYCL_ESIMD_FUNCTION {
+  simd<uint16_t, 64> i2 = idx.template replicate_vs_w_hs<32, 1, 2, 0>(0);
+  i2 = (i2 << static_cast<uint16_t>(1)) | (simd<uint16_t, 64>(0, 1) & static_cast<uint16_t>(1));
+  return iq_reg_lookup32(i2, c);
+}
+
 // IQ2_XXS: d, then per 32 values 4 grid index bytes and a dword aux (4 x 7-bit sign index, 4-bit scale).
 struct DecIq2xxs {
   static constexpr IqType kType = IqType::iq2_xxs;
@@ -173,7 +189,8 @@ struct DecIq2xxs {
     const simd<uint32_t, 32> s7 = (auxb >> (l4 * 7u)) & 127u;
     const simd<uint16_t, 32> sb = s7 | ((esimd::cbit(s7) & 1u) << 7);
     sc = (simd<float, 8>(aux >> 28u) + 0.5f) * (0.25f * d);
-    w = iq_signs<SG>(iq_lookup64<LK>(idx, iq::iq2xxs_grid), sb, c);
+    if constexpr (LK == 5) w = iq_signs<SG>(iq_reg_lookup64(idx, c), sb, c);
+    else w = iq_signs<SG>(iq_lookup64<LK>(idx, iq::iq2xxs_grid), sb, c);
   }
 };
 
@@ -218,7 +235,8 @@ struct DecIq3xxs {
     const simd<uint32_t, 32> s7 = (auxb >> sh) & 127u;
     const simd<uint16_t, 32> sb = s7 | ((esimd::cbit(s7) & 1u) << 7);
     sc = (simd<float, 8>(aux >> 28u) + 0.5f) * (0.5f * d);
-    w = iq_signs<SG>(iq_lookup32<LK == 2 ? 1 : LK>(idx, iq::iq3xxs_grid), sb, c);
+    if constexpr (LK == 5) w = iq_signs<SG>(iq_reg_lookup32(idx, c), sb, c);
+    else w = iq_signs<SG>(iq_lookup32<LK == 2 ? 1 : LK>(idx, iq::iq3xxs_grid), sb, c);
   }
 };
 
@@ -245,6 +263,16 @@ struct DecIq4xs {
     w = pr.template bit_cast_view<int32_t>();
   }
 };
+
+// LK 5: the grid table into IqCtx tg (iq2_xxs 512 dwords, iq3_xxs 256).
+template <typename DEC>
+inline void iq_reg_table(IqCtx &c) SYCL_ESIMD_FUNCTION {
+  constexpr int NW = DEC::kTableBytes / 4;
+  static_assert(NW % 64 == 0 && NW <= 512, "iq_reg_table: the table must fit tg");
+  const uint32_t *t = DEC::table32();
+#pragma unroll
+  for (int i = 0; i < NW / 64; ++i) c.tg.template select<64, 1>(64 * i) = esimd::block_load<uint32_t, 64>(t + 64 * i, esimd::properties{esimd::alignment<4>});
+}
 
 template <typename DEC>
 inline void iq_slm_table(int lid, int items) SYCL_ESIMD_FUNCTION {
