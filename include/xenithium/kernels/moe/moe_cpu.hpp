@@ -71,6 +71,8 @@ struct MoeStageMail {
   uint32_t pad1[15];
   uint32_t timeouts;  // set by the card when its wait timed out (the ring then holds stale blobs)
   uint32_t pad3[15];
+  uint32_t gen;  // the plan launch's call count (every call, also with no blob): the peer's host task waits for it
+  uint32_t pad4[15];
   int32_t n;  // blobs in this request
   int32_t pad2[15];
   uint64_t src[kMoeStageMax];  // blob k's address (the file map)

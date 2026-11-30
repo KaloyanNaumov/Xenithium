@@ -2493,6 +2493,8 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     if (cold_map_) lk.min_rows = 1, lk.min_cold = 1, lk.no_fallback = true;  // every cold read off the card
     cores += (c ? ", " : "") + (po.first_core >= 0 ? "cores " + std::to_string(po.first_core) + "-" + std::to_string(po.first_core + threads - 1) : std::string("unpinned"));
   }
+  if (cold_map_ && nc_ == 2 && cards_[0]->pf.moe.hs_mail && cards_[1]->pf.moe.hs_mail)  // each host task waits for both copies
+    cards_[0]->pf.moe.hs_peer = cards_[1]->pf.moe.hs_mail, cards_[1]->pf.moe.hs_peer = cards_[0]->pf.moe.hs_mail;
   cpu_on_ = true;
   char b[256];
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), a fixed %d %% of each layer's cold experts, a row's from %d of them, from %d rows, wait bound %d ms",

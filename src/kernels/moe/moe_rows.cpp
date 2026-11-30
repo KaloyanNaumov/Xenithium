@@ -359,6 +359,10 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
         }
         st[1] = r;
         st[3] = static_cast<uint32_t>(n);
+        const uint32_t g = st[4] + 1u;  // after req: a host that sees this call's gen sees its req
+        st[4] = g;
+        sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>(mail->gen).store(g);
       }
     });
   });
@@ -368,22 +372,33 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
 // GPU wait can end in a GT reset), and the copy launch and the rest of the call start when the task ends. hs_plan
 // raised mail->req before the task runs (n = 0: req unchanged, and done already equals it). Bounded by hs_wait_ms:
 // a timeout sets the mailbox's timeouts word, and the model stops after the call (its outputs are wrong).
+// With hs_peer (TP2), the task also waits for the peer card's copy of the same call (its gen, then its done), so the
+// peer's GPU wait in the combine covers only the GPU lag, not the pool's drive reads. No deadlock with one host-task
+// thread: the peer's plan launch and its pool need no host task (the peer is past its previous call's task, because
+// this card's combine of that call had the peer's rows), and the peer cannot be past this call (its combine needs ours).
 sycl::event hs_wait(sycl::queue &q, const MoeRowsScratch &sc) {
   MoeStageMail *mail = sc.hs_mail;
+  const MoeStageMail *peer = sc.hs_peer;
   const int ms = std::max(1, sc.hs_wait_ms);
   return q.submit([&](sycl::handler &h) {
     h.host_task([=] {
-      const uint32_t r = __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE);
       const auto t0 = std::chrono::steady_clock::now();
-      for (int k = 0; __atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != r; ++k) {
-        if ((k & 255) == 255) {
-          if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(ms)) {
-            __atomic_store_n(&mail->timeouts, 1u, __ATOMIC_RELEASE);
-            return;
+      auto until = [&](auto ok) {
+        for (int k = 0; !ok(); ++k)
+          if ((k & 255) == 255) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(ms)) return false;
+            std::this_thread::yield();
           }
-          std::this_thread::yield();
-        }
+        return true;
+      };
+      const uint32_t r = __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE), g = __atomic_load_n(&mail->gen, __ATOMIC_ACQUIRE);
+      bool ok = until([&] { return __atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) == r; });
+      if (ok && peer) {
+        ok = until([&] { return static_cast<int32_t>(__atomic_load_n(&peer->gen, __ATOMIC_ACQUIRE) - g) >= 0; });
+        const uint32_t pr = __atomic_load_n(&peer->req, __ATOMIC_ACQUIRE);
+        ok = ok && until([&] { return __atomic_load_n(&peer->done, __ATOMIC_ACQUIRE) == pr; });
       }
+      if (!ok) __atomic_store_n(&mail->timeouts, 1u, __ATOMIC_RELEASE);
     });
   });
 }
