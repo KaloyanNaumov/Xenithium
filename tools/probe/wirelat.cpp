@@ -57,7 +57,7 @@ int cmd_wirelat(int iters) {
     uint32_t *box[2] = {nullptr, nullptr};
     for (int c = 0; pl.kind && c < 2; ++c) {
       box[c] = static_cast<uint32_t *>(pl.kind == 4 || (pl.kind == 5 && c == 1) ? fab.alloc(c, bytes)
-                                                    : fab.alloc_host(bytes, pl.kind == 1   ? l0::MemKind::Host
+                                                    : fab.alloc_host(bytes, pl.kind == 1 || pl.kind == 5 ? l0::MemKind::Host
                                                                             : pl.kind == 2 ? l0::MemKind::HostUncached
                                                                                            : l0::MemKind::HostWC));
       k::pair_wire_init(fab.compute(c), kN, box[c]).wait();
