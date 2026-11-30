@@ -10,7 +10,7 @@
 //   out     per-row relative L2 <= 2e-2 (the test prints each row's value and the max abs difference)
 //   cache   latent rows and pooled keys <= 2 bf16 ulps, or <= 2^-8 x the row's rms (values near zero)
 //   select  device sel vs the reference pools. A pool in only one of the two sets must be a near-tie: its reference
-//           score is within 1e-5 relative of the 512th score. The test prints the counts.
+//           score is within 1e-5 relative of the 512th score (scale at least 1e-3 x the largest |score|).
 // XEN_MLA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire. Then both
 // cards must give bit-identical out and the same sel, also over 1,000 one-row decode steps from position 2,099.
 #include <algorithm>
@@ -514,9 +514,11 @@ void check_select(std::vector<Card> &cs, const std::vector<k::MlaRefTrace> &tr, 
     std::vector<float> srt(score.begin(), score.end());
     std::nth_element(srt.begin(), srt.begin() + (T - 1), srt.end(), std::greater<float>());
     const double kth = srt[T - 1];
+    double smax = 0;  // floor of the tie scale: a 512th score near 0 (negative head weights) is no scale
+    for (const float v : score) smax = std::max(smax, std::fabs(static_cast<double>(v)));
     diff_pools += diff.size();
     for (const int b : diff) {
-      const double rel = std::fabs(score[b] - kth) / std::max(std::fabs(kth), 1e-30);
+      const double rel = std::fabs(score[b] - kth) / std::max(std::fabs(kth), 1e-3 * smax + 1e-30);
       worst = std::max(worst, rel);
       bad_pools += rel > kTieRel;
     }

@@ -319,16 +319,15 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
         if (t0 >= ntok) return;
         const int nt = ntok - t0 < kTile ? ntok - t0 : kTile;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
-        {
-          constexpr int kPer = kTile / kI;
-          esimd::simd<int32_t, kPer> sl;
+        if (i < kTile / 4) {  // 4 slots (16 bytes) per item: the SLM block store's default alignment
+          esimd::simd<int32_t, 4> sl;
 #pragma unroll
-          for (int j = 0; j < kPer; ++j) {
-            int t = i * kPer + j;
+          for (int j = 0; j < 4; ++j) {
+            int t = i * 4 + j;
             t = t < nt ? t : nt - 1;  // dead slots repeat the last token
             sl[j] = lat_slot(pages, sel_token(every, t0 + t, nsel, nblk, sel + static_cast<size_t>(r) * kMlaTopPools));
           }
-          esimd::slm_block_store<int32_t, kPer>(so(kTokOff + i * kPer), sl);
+          esimd::slm_block_store<int32_t, 4>(so(kTokOff + i * 4), sl);
         }
         esimd::barrier();
         esimd::simd<bf16, kG * 16> qa;  // [8 heads][this item's 16 dims]
