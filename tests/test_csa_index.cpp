@@ -11,6 +11,7 @@
 //   select  device ids vs the reference ids: >= 99 % equal, and each row in one set only within 1e-4 (relative) of the
 //           512th reference score; the candidate blocks likewise against the reference blocks' scores
 //   cards   with 2 cards (XEN_CSA_CARDS, default 1) both cards run every step: ids, blocks and cache bit-identical
+//   XEN_CSA_CARD: with one card, the loader's device index (default 0).
 //   XEN_CSA_GGUF, XEN_CSA_GOLDEN as test_csa_host. XEN_CSA_TOKENS: only the first N positions of the golden test.
 #include <algorithm>
 #include <chrono>
@@ -658,8 +659,11 @@ int main() {
     if (cards != 1 && cards != 2) throw std::runtime_error("XEN_CSA_CARDS must be 1 or 2");
     const auto loader = xenithium::l0::Loader::open();
     if (loader.size() < static_cast<size_t>(cards)) throw std::runtime_error(fmt("XEN_CSA_CARDS = %d, but %zu card(s) are visible", cards, loader.size()));
-    xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
-    std::printf("csa_index: %d card(s)\n", cards);
+    const char *ke = std::getenv("XEN_CSA_CARD");  // one card: the loader's device index (ZE_ENABLE_PCI_ID_DEVICE_ORDER=1: 1 = card B)
+    const size_t card = ke && *ke ? static_cast<size_t>(std::atoi(ke)) : 0;
+    if (cards == 1 && card >= loader.size()) throw std::runtime_error("XEN_CSA_CARD out of range");
+    xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{card});
+    std::printf("csa_index: %d card(s)%s\n", cards, cards == 1 ? fmt(", device %zu", card).c_str() : "");
 
     const char *ge = std::getenv("XEN_CSA_GGUF");
     const char *gd = std::getenv("XEN_CSA_GOLDEN");

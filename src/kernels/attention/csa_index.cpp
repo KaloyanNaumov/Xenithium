@@ -176,7 +176,7 @@ sycl::event score(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
     if (e0 == 0) cnt_out[r] = cnt;
     if (cnt <= kCsaTopK || e0 >= cnt) return;
     const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
-    esimd::simd<uint32_t, 16> roff;  // element offsets of the 16 rows' index keys
+    uint32_t roff[16];  // element offsets of the 16 rows' index keys
 #pragma unroll
     for (int pp = 0; pp < 16; ++pp) {
       int e = e0 + pp;
