@@ -4,6 +4,7 @@
 // llama.cpp's engram_ids-<layer> dumps when part V's golden set exists. Skips without the model files.
 //   XEN_DS_GGUF     shard 1 of DeepSeek-V4.1-Flash (default: the IQ2_XXS set in models-fast)
 //   XEN_DS_PACK     a Xenithium model folder (gguf-pack-ds41): its engram_* config gives the same ids (default: XEN-dev)
+//   XEN_DS_ROWS     the gguf-py rows file (default: tests/data/engram/iq4nl_rows.bin in the source tree)
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json (default /srv/storage4b/coordinator-data/xen-ds-golden/full32)
 #include <sys/stat.h>
 
@@ -14,11 +15,14 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "xenithium/arch/deepseek41/engram_table.hpp"
+#include "xenithium/kernels/embed/engram_ref.hpp"
 #include "xenithium/model/gguf.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace {
 namespace ds = xenithium::arch::deepseek41;
@@ -134,6 +138,102 @@ void test_cache(const GgufModel &g) {
                                                 std::to_string(ids.size()) + " rows read again)");
 }
 
+// ---- llama.cpp golden data (part V: full32, 24 prompt + 8 generated tokens) --------------------------------------------
+std::vector<char> read_file(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<char>(std::istreambuf_iterator<char>(in), {});
+}
+template <typename T>
+std::vector<T> golden(const xenithium::json::Value &index, const std::string &dir, const std::string &name, int layer) {
+  for (const auto &f : index.get_array("files")->arr)
+    if (*f.get_string("name") == name && static_cast<int>(f.get("layer")->num) == layer) {
+      const auto b = read_file(dir + "/" + *f.get_string("file"));
+      std::vector<T> v(b.size() / sizeof(T));
+      std::memcpy(v.data(), b.data(), v.size() * sizeof(T));
+      return v;
+    }
+  return {};
+}
+
+// The ids and rows equal llama.cpp's; the host reference of the add on llama.cpp's own kv and streams gives its
+// engram_out (teacher-forced: checks the semantics of engram_ref_add, the device block is checked against it).
+void test_golden(const GgufModel &g, const ds::EngramIds &h) {
+  const std::string dir = env_or("XEN_DS_GOLDEN", "/srv/storage4b/coordinator-data/xen-ds-golden/full32");
+  std::ifstream ji(dir + "/INDEX.json");
+  if (!ji) {
+    std::printf("[SKIP] golden comparison: no %s/INDEX.json\n", dir.c_str());
+    return;
+  }
+  std::stringstream ss;
+  ss << ji.rdbuf();
+  xenithium::json::Value index;
+  std::string err;
+  if (!xenithium::json::parse(ss.str(), index, &err)) {
+    expect(false, "INDEX.json parses: " + err);
+    return;
+  }
+  std::vector<int32_t> seq;
+  for (const auto &t : index.get_array("token_ids")->arr) seq.push_back(static_cast<int32_t>(t.num));
+  const int64_t T = static_cast<int64_t>(seq.size());
+  std::vector<int64_t> ids(T * ds::kEngramRowsPerToken);
+  h.ids(seq.data(), 0, T, ids.data());
+  ds::EngramTable tab(g, ds::EngramTable::Options{true, 0, 20.0});
+  constexpr int H = 5120, S = 4, KV = 5 * H;
+  for (int e = 0; e < ds::kEngramLayers; ++e) {
+    const int L = h.layers[e];
+    const std::string tag = "layer " + std::to_string(L) + ", " + std::to_string(T) + " tokens";
+    const auto gid = golden<int32_t>(index, dir, "engram_ids", L);
+    const auto grows = golden<float>(index, dir, "engram_rows", L);
+    const auto gkv = golden<float>(index, dir, "engram_kv", L);
+    const auto gx = golden<float>(index, dir, "l_out", L - 1);
+    const auto gout = golden<float>(index, dir, "engram_out", L);
+    const auto ggate = golden<float>(index, dir, "engram_gate", L);
+    if (gid.size() != static_cast<size_t>(T * ds::kEngramCols) || grows.size() != static_cast<size_t>(T * ds::kEngramDim) ||
+        gkv.size() != static_cast<size_t>(T * KV) || gx.size() != static_cast<size_t>(T * S * H) || gout.size() != gx.size() ||
+        ggate.size() != static_cast<size_t>(T * S)) {
+      expect(false, tag + ": golden engram_ids / rows / kv / out, l_out-" + std::to_string(L - 1) + " with the expected sizes");
+      continue;
+    }
+    int bad_id = 0;
+    std::vector<int64_t> mine(T * ds::kEngramCols);
+    for (int64_t t = 0; t < T; ++t)
+      for (int c = 0; c < ds::kEngramCols; ++c) {
+        mine[t * ds::kEngramCols + c] = ids[t * ds::kEngramRowsPerToken + e * ds::kEngramCols + c];
+        bad_id += mine[t * ds::kEngramCols + c] != gid[t * ds::kEngramCols + c];
+      }
+    expect(bad_id == 0, tag + ": ids equal llama.cpp's engram_ids (" + std::to_string(bad_id) + " different)");
+    std::vector<uint8_t> raw(mine.size() * ds::kEngramRowBytes);
+    tab.reader().gather(mine.data(), mine.size(), raw.data());
+    int bad_row = 0;
+    for (size_t r = 0; r < mine.size(); ++r) {
+      float f[ds::kEngramHeadDim];
+      ds::engram_decode_row_f32(raw.data() + r * ds::kEngramRowBytes, f);
+      bad_row += std::memcmp(f, grows.data() + r * ds::kEngramHeadDim, sizeof f) != 0;
+    }
+    expect(bad_row == 0, tag + ": rows equal llama.cpp's engram_rows bit for bit (" + std::to_string(bad_row) + " rows different)");
+    std::vector<float> gate(static_cast<size_t>(S) * H);
+    g.read_rows_f32(g.at("blk." + std::to_string(L) + ".engram_gate.weight"), 0, S, gate.data());
+    double worst = 0, worst_g = 0;
+    for (int64_t t = 0; t < T; ++t) {
+      std::vector<double> x(gx.begin() + t * S * H, gx.begin() + (t + 1) * S * H);
+      double gv[S];
+      const float *kv = gkv.data() + t * KV;
+      xenithium::kernels::engram_ref_add(H, S, kv, kv + S * H, gate.data(), 1e-20, x.data(), gv);
+      for (int s = 0; s < S; ++s) {
+        double ss2 = 0;
+        for (int i = 0; i < H; ++i) ss2 += static_cast<double>(gout[(t * S + s) * H + i]) * gout[(t * S + s) * H + i];
+        const double rms = std::sqrt(ss2 / H);
+        for (int i = 0; i < H; ++i) worst = std::max(worst, std::fabs(x[s * H + i] - gout[(t * S + s) * H + i]) / rms);
+        worst_g = std::max(worst_g, std::fabs(gv[s] - ggate[t * S + s]));
+      }
+    }
+    char b[200];
+    std::snprintf(b, sizeof b, "%s: host reference on llama.cpp's kv and streams: gate within %.1e, out within %.1e of the stream rms (limit 1e-4)",
+                  tag.c_str(), worst_g, worst);
+    expect(worst <= 1e-4 && worst_g <= 1e-5, b);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -155,8 +255,9 @@ int main() {
   } else {
     std::printf("[SKIP] no model folder %s\n", pack.c_str());
   }
-  test_rows(g, XENITHIUM_SOURCE_DIR "/tests/data/engram/iq4nl_rows.bin");
+  test_rows(g, env_or("XEN_DS_ROWS", XENITHIUM_SOURCE_DIR "/tests/data/engram/iq4nl_rows.bin"));
   test_cache(g);
+  test_golden(g, h);
   std::printf("%s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
 }
