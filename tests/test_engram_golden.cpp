@@ -3,8 +3,10 @@
 // (engram_rows-L, rounded to bf16 as EngramTable gives them) and the streams before the block (l_out-(L-1), bf16);
 // weights: the pack's engram_kv (BF16 = the GGUF's Q5_K decoded) quantised to int8 per row as the engine loads it
 // (quantize_i8_rows, plain amax), and engram_gate (F32).
-//   out (engram_out-L): within 2e-2 of max(|golden|, stream rms) (the brief's check), in one call of all rows and in
-//                       one call per row (the decode shape)
+//   out (engram_out-L): relative L2 at most 1e-2 per call shape (the gate, lead b87a1596 23:16 UTC), in one call of all
+//                       rows and in one call per row (the decode shape). The worst element over max(|golden|, stream
+//                       rms) is printed for information only: int8 weights give 5.3e-2 / 4.6e-2 and no affordable weight
+//                       format reaches 2e-2 (bf16 weights 2.6-2.8e-2; llama.cpp's own kv with bf16 streams 1.0e-2).
 //   kv (engram_kv-L): relative L2 printed (llama.cpp rounds the rows to Q8_K, the engine the weights to int8)
 // Inputs (skips when absent): XEN_DS_GOLDEN = the golden folder, XEN_DS_PACK = a safetensors folder with
 // blk.{1,14}.engram_kv.weight and blk.{1,14}.engram_gate.weight (the DeepSeek pack or its dev pack).
@@ -194,15 +196,15 @@ void layer(xenithium::Fabric &f, const Golden &g, const xenithium::model::Checkp
   for (size_t i = 0; i < out.size(); ++i) dd[i] = out[i] - k::bf16_value(xb[i]), dd1[i] = out1[i] - k::bf16_value(xb[i]), dg[i] = out_g[i] - x0[i];
   char b[300];
   std::snprintf(b, sizeof b,
-                "ds41 engram device, layer %d, %d rows in one call: out worst %.2e of max(|golden|, rms) (<= 2e-2), out rel %.2e, kv rel %.2e, "
-                "added part rel %.2e",
-                L, rows, eo, ro, ek, rel(dd, dg, dd.size()));
-  expect(eo <= 2e-2, b);
+                "ds41 engram device, layer %d, %d rows in one call: out rel %.2e (<= 1e-2); info: out worst %.2e of max(|golden|, rms), kv rel "
+                "%.2e, added part rel %.2e",
+                L, rows, ro, eo, ek, rel(dd, dg, dd.size()));
+  expect(ro <= 1e-2, b);
   std::snprintf(b, sizeof b,
-                "ds41 engram device, layer %d, %d calls of 1 row: out worst %.2e of max(|golden|, rms) (<= 2e-2), out rel %.2e, kv rel %.2e, "
-                "added part rel %.2e",
-                L, rows, eo1, ro1, ek1, rel(dd1, dg, dd1.size()));
-  expect(eo1 <= 2e-2, b);
+                "ds41 engram device, layer %d, %d calls of 1 row: out rel %.2e (<= 1e-2); info: out worst %.2e of max(|golden|, rms), kv rel "
+                "%.2e, added part rel %.2e",
+                L, rows, ro1, eo1, ek1, rel(dd1, dg, dd1.size()));
+  expect(ro1 <= 1e-2, b);
 }
 
 }  // namespace
