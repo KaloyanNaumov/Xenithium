@@ -573,7 +573,7 @@ void check_cache_rows(std::vector<Card> &cs, const Model &m, const k::CsaRefSeq 
 // ---------------------------------------------------------------- golden test
 void test_golden(std::vector<Card> &cs, const Model &m, const xenithium::json::Value &index, const std::string &dir, int T) {
   const k::CsaShape &s = m.s;
-  const int NL = static_cast<int>(s.layers.size()), H = s.hidden, QR = s.q_rank, KB = s.cand_blocks;
+  const int NL = static_cast<int>(s.layers.size()), H = s.hidden, QR = s.q_rank;
   std::vector<Dump> xd(NL);
   for (int l = 0; l < NL; ++l) xd[l] = load_dump(index, dir, "attn_norm", l);
   k::CsaRefOpts opt;
@@ -751,7 +751,7 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
   // device time of one event in us (0 for an event that did not run)
   auto dur = [](const sycl::event &e) {
     try {
-      using P = sycl::info::event_profiling;
+      namespace P = sycl::info::event_profiling;
       return (e.get_profiling_info<P::command_end>() - e.get_profiling_info<P::command_start>()) * 1e-3;
     } catch (...) {
       return 0.0;
