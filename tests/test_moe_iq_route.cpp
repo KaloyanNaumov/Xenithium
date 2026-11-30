@@ -16,6 +16,11 @@
 //      2048 / 288 / top-8 / 2048, TP, rows 1 and 4), two cards (TP2) when two are visible, and W4A8 with the clamp.
 //      Bounds of test_moe: routing exact, h within 4 bf16 ulps of max(|ref|, rms) (<= 0.5 % off), out within 2 bf16 ulps of
 //      max(|ref|, rms) (<= 1 % off) from the device's h, run to run bit for bit, cards bit for bit.
+// DeepSeek-V4.1 (ds spec D4): MoeRouteMode::sqrt_softplus_norm, 384 experts, top-6, bias, floor 1e-20, scale 1.5.
+//   Host: moe_route_ref_logits == an independent copy of llama.cpp's rule (sqrt(softplus), exp_probs_b, the top k,
+//   sum + 1e-20, the scale) on rows with logits above 20 (softplus = l), near -30 (p ~ 3e-7) and equal-key pairs.
+//   Device: moe_route == moe_route_ref_logits (ids exact, weights within 1e-5 relative), rows 1, 4, 32, the record
+//   consistent, the same bits on a rerun.
 // `--golden` (host, desktop data): the GLM router of the GGUF (rounded to bf16) on llama.cpp's golden inputs of the 42 MoE
 // layers: ids == the golden top-8, weights within 1e-3 relative (brief 02 acceptance 1). XEN_GLM_GOLDEN, XEN_GLM_GGUF.
 // The router weights are sparse with grid values and x is on a 1/8 grid, so every fp32 router sum is exact and the
@@ -78,6 +83,29 @@ void llama_route(const float *l, const float *b, int E, int K, float floor, floa
     w[j] = probs[ids[j]] / s;
     if (scale != 0.f && scale != 1.f) w[j] *= scale;
   }
+}
+
+// DeepSeek: probs = sqrt(softplus(logits)) (ggml: l > 20 gives l), selection = probs + exp_probs_b, the first k of
+// argsort desc; weights = probs[ids] / (ggml_sum_rows (double) + 1e-20) * scale.
+float ds_p(float l) { return std::sqrt(l > 20.0f ? l : log1pf(expf(l))); }
+void llama_route_ds(const float *l, const float *b, int E, int K, float scale, int *ids, float *w) {
+  std::vector<float> probs(E), sel(E);
+  for (int e = 0; e < E; ++e) {
+    probs[e] = ds_p(l[e]);
+    sel[e] = b ? probs[e] + b[e] : probs[e];
+  }
+  std::vector<bool> used(E, false);
+  for (int j = 0; j < K; ++j) {
+    int best = -1;
+    for (int e = 0; e < E; ++e)
+      if (!used[e] && (best < 0 || sel[e] > sel[best])) best = e;
+    ids[j] = best;
+    used[best] = true;
+  }
+  double sum = 0;
+  for (int j = 0; j < K; ++j) sum += probs[ids[j]];
+  const float s = static_cast<float>(sum) * 1.0f + 1e-20f;
+  for (int j = 0; j < K; ++j) w[j] = probs[ids[j]] / s * scale;
 }
 
 // ---- route test data -----------------------------------------------------------------------------------------------
@@ -228,6 +256,89 @@ void host_route_vs_llama() {
     std::snprintf(what, sizeof what, "host: ties go to the lowest id (tie block -> experts 100..107; %d equal-key pairs adjacent, lower id first)", pairs);
     expect(ok && pairs >= 16, what);
   }
+}
+
+// DeepSeek route data: E 384, bias U(-0.25, 0.25) with equal-bias pairs (e, e + 1), e = 40, 60, ..., 360. Row kinds
+// by r % 4: 0 random N(0, 2); 1 the pairs at equal high logits (exact ties in the top k); 2 six experts at logits
+// 21..26 (softplus = l), the rest N(0, 2); 3 every logit near -30 (p ~ 3e-7, the sum near 2e-6). Rows are drawn again
+// until the keys of ranks 0..k differ by more than 1e-5 (relative) or are exact ties of equal (logit, bias) pairs.
+constexpr float kDsScale = 1.5f, kDsFloor = 1e-20f;
+RouteData make_route_data_ds(int E, int K, int rows, uint32_t seed) {
+  RouteData d;
+  d.E = E, d.rows = rows;
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> ub(-0.25f, 0.25f), deep(-30.5f, -29.5f);
+  std::normal_distribution<float> nd(0.f, 2.f);
+  auto pair_lo = [](int e) { return e >= 40 && e <= 360 && e % 20 == 0; };
+  d.bias.resize(E);
+  for (auto &v : d.bias) v = ub(rng);
+  for (int e = 0; e + 1 < E; ++e)
+    if (pair_lo(e)) d.bias[e + 1] = d.bias[e];
+  d.logits.assign(static_cast<size_t>(rows) * E, 0.f);
+  d.kind.resize(rows);
+  for (int r = 0; r < rows; ++r) {
+    float *l = &d.logits[static_cast<size_t>(r) * E];
+    const int kind = r % 4;
+    d.kind[r] = kind;
+    for (int tries = 0;; ++tries) {
+      for (int e = 0; e < E; ++e) l[e] = kind == 3 ? deep(rng) : std::clamp(nd(rng), -7.f, 7.f);
+      if (kind == 1)
+        for (int e = 40; e + 1 < E && e <= 360; e += 20) l[e] = l[e + 1] = 5.f + 0.25f * static_cast<float>((e / 20) % 4);
+      if (kind == 2)
+        for (int j = 0; j < 6; ++j) l[7 + 50 * j] = 21.f + static_cast<float>(j) + 0.1f * nd(rng);
+      if (kind == 3)
+        for (int e = 0; e + 1 < E; ++e)
+          if (pair_lo(e)) l[e + 1] = l[e];
+      std::vector<std::pair<float, int>> v(E);
+      for (int e = 0; e < E; ++e) v[e] = {ds_p(l[e]) + d.bias[e], e};
+      std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &c) { return a.first > c.first; });
+      bool ok = true;
+      for (int j = 0; j < K && ok; ++j) {
+        const float a = v[j].first, c = v[j + 1].first;
+        const int ia = v[j].second, ic = v[j + 1].second;
+        if (a == c) ok = l[ia] == l[ic] && d.bias[ia] == d.bias[ic];
+        else ok = std::fabs(a - c) > 1e-5f * std::max(std::fabs(a), 1e-3f);
+      }
+      if (ok) break;
+      if (tries > 200) {
+        std::printf("[FAIL] ds route data: row %d (kind %d) has no clear key gaps after 200 draws\n", r, kind);
+        ++g_failures;
+        break;
+      }
+    }
+  }
+  return d;
+}
+k::MoeShape route_shape_ds(int E, int K) {
+  k::MoeShape s = route_shape(E, K, true, kDsFloor, false);
+  s.route = k::MoeRouteMode::sqrt_softplus_norm;
+  s.route_scale = kDsScale;
+  return s;
+}
+void host_route_ds() {
+  const int E = 384, K = 6, rows = 64;
+  const RouteData d = make_route_data_ds(E, K, rows, 41u);
+  const k::MoeShape s = route_shape_ds(E, K);
+  k::MoeRefOut o;
+  k::moe_route_ref_logits(s, rows, d.logits.data(), E, d.bias.data(), o);
+  size_t bad_ids = 0;
+  double worst = 0;
+  int lin = 0, pairs = 0;
+  for (int r = 0; r < rows; ++r) {
+    int ids[k::kMoeMaxTopk];
+    float w[k::kMoeMaxTopk];
+    llama_route_ds(&d.logits[static_cast<size_t>(r) * E], d.bias.data(), E, K, kDsScale, ids, w);
+    for (int j = 0; j < K; ++j) {
+      bad_ids += o.ids[static_cast<size_t>(r) * K + j] != ids[j];
+      worst = std::max(worst, rel_err(o.topw[static_cast<size_t>(r) * K + j], w[j]));
+      lin += d.logits[static_cast<size_t>(r) * E + ids[j]] > 20.f;
+      if (j + 1 < K && ids[j + 1] == ids[j] + 1 && ids[j] >= 40 && ids[j] % 20 == 0) ++pairs;
+    }
+  }
+  char what[240];
+  std::snprintf(what, sizeof what, "host ds: moe_route_ref_logits sqrt_softplus_norm == llama.cpp's rule (384 experts, top-6, bias, + 1e-20, scale 1.5): %zu ids differ, weights worst %.2e relative (<= 1e-6); %d picks above 20, %d tie pairs",
+                bad_ids, worst, lin, pairs);
+  expect(bad_ids == 0 && worst <= 1e-6 && lin >= 16 && pairs >= 8, what);
 }
 
 // A tiny float model for the host checks of moe_route_ref and moe_ref (no quantisation: the reference takes floats).
@@ -958,6 +1069,39 @@ void refusals(xenithium::Fabric &f, const Model &m, const char *tag) {
 }
 
 
+void device_route_ds(sycl::queue &q) {
+  const int E = 384, K = 6, rows_max = 32;
+  const RouteData d = make_route_data_ds(E, K, rows_max, 43u);
+  const k::MoeShape s = route_shape_ds(E, K);
+  float *logits = sycl::malloc_device<float>(d.logits.size(), q);
+  float *bias = sycl::malloc_device<float>(E, q);
+  auto *rt_d = static_cast<k::MoeRoute *>(sycl::malloc_device(sizeof(k::MoeRoute), q));
+  q.memcpy(bias, d.bias.data(), E * 4).wait();
+  q.memcpy(logits, d.logits.data(), d.logits.size() * 4).wait();
+  k::MoeRoute rt{}, rt2{};
+  auto run = [&](int rows, k::MoeRoute &out) {
+    q.memset(rt_d, 0xff, sizeof(k::MoeRoute)).wait();
+    k::moe_route(q, s, rows, logits, E, nullptr, rt_d, bias);
+    q.wait_and_throw();
+    q.memcpy(&out, rt_d, sizeof out).wait();
+  };
+  for (int rows : {1, 4, 32}) {
+    k::MoeRefOut o;
+    k::moe_route_ref_logits(s, rows, d.logits.data(), E, d.bias.data(), o);
+    run(rows, rt);
+    const RecordCheck c = check_record(rt, s, rows, o, nullptr, 1.f);
+    run(rows, rt2);
+    const bool same = std::memcmp(&rt, &rt2, sizeof rt) == 0;
+    char what[300];
+    std::snprintf(what, sizeof what, "device route ds: 384 experts top-6 sqrt_softplus_norm, bias, floor 1e-20, scale 1.5, rows %d: ids %s (%zu differ), weights worst %.2e (<= 1e-5), record %s, rerun %s",
+                  rows, c.bad_ids ? "DIFFER" : "== reference", c.bad_ids, c.worst, c.record ? "consistent" : "INCONSISTENT", same ? "bit-identical" : "DIFFERS");
+    expect(c.bad_ids == 0 && c.worst <= 1e-5 && c.record && same, what);
+  }
+  sycl::free(logits, q);
+  sycl::free(bias, q);
+  sycl::free(rt_d, q);
+}
+
 // ---- --golden: GLM's router on llama.cpp's golden data (brief 02, acceptance 1) ----------------------------------
 std::vector<char> read_bytes(const std::string &path, size_t want) {
   std::FILE *f = std::fopen(path.c_str(), "rb");
@@ -1078,6 +1222,7 @@ int main(int argc, char **argv) {
   try {
     if (argc > 1 && std::string(argv[1]) == "--golden") return run_golden();
     host_route_vs_llama();
+    host_route_ds();
     host_ref_checks();
     if (host_only) {
       std::printf("%s: %d failure(s) (host part only)\n", g_failures ? "FAILED" : "OK", g_failures);
@@ -1087,6 +1232,7 @@ int main(int argc, char **argv) {
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
     device_route(f.compute(0));
+    device_route_ds(f.compute(0));
     {
       const Model small = make_model(512, 256, 256, 32, 4, 6, 7u);
       {
