@@ -129,17 +129,21 @@ const ByteLevel &byte_level() {
 // kSplitPattern: letters \p{L}.
 // kSplitPatternLM (newer Qwen checkpoints): letter runs [\p{L}\p{M}]+ and \p{M} out of the punctuation class; its
 // optional lead still excludes only \p{L} \p{N} (a mark there starts the run either way: same end).
+// kSplitPatternN3 (GLM-4.x / GLM-5.x, llama.cpp pre-tokenizer "glm4"): kSplitPattern with digit runs in groups of up to 3
+// (\p{N}{1,3}).
 constexpr std::string_view kSplitPattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 constexpr std::string_view kSplitPatternLM =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+constexpr std::string_view kSplitPatternN3 =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 bool is_nl(char32_t c) { return c == U'\r' || c == U'\n'; }
 
 // End of the pattern's match at c[i] (alternatives in order, each with the backtracking its
 // quantifiers imply). Every code point starts some alternative, so pieces tile the text.
-// marks: the kSplitPatternLM variant.
-size_t match_at(const char32_t *c, size_t n, size_t i, bool marks) {
+// marks: the kSplitPatternLM variant. max_digits: 1, or 3 for kSplitPatternN3 (\p{N}{1,3}).
+size_t match_at(const char32_t *c, size_t n, size_t i, bool marks, size_t max_digits = 1) {
   auto word = [&](char32_t ch) { return uni::is_letter(ch) || (marks && uni::is_mark(ch)); };
   // [^\s\p{L}\p{N}] / [^\s\p{L}\p{M}\p{N}]
   auto other = [&](char32_t ch) { return !uni::is_space(ch) && !word(ch) && !uni::is_number(ch); };
@@ -167,8 +171,12 @@ size_t match_at(const char32_t *c, size_t n, size_t i, bool marks) {
     while (j < n && word(c[j])) ++j;
     return j;
   }
-  // \p{N}
-  if (uni::is_number(x)) return i + 1;
+  // \p{N} / \p{N}{1,3} (greedy: a digit run splits in groups of max_digits from its start)
+  if (uni::is_number(x)) {
+    j = i + 1;
+    while (j < n && j - i < max_digits && uni::is_number(c[j])) ++j;
+    return j;
+  }
   // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
   j = n + 1;
   if (x == U' ' && i + 1 < n && other(c[i + 1]))
@@ -380,6 +388,7 @@ struct Tokenizer::Impl {
   };
   bool nfc = true;
   bool split_marks = false;  // the pre-tokenizer is kSplitPatternLM
+  size_t split_digits = 1;  // 3: the pre-tokenizer is kSplitPatternN3
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
@@ -459,7 +468,9 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
-  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM))) return fail("pre_tokenizer: split pattern not implemented");
+  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM && *rx != kSplitPatternN3)))
+    return fail("pre_tokenizer: split pattern not implemented");
+  split_digits = !flint && *rx == kSplitPatternN3 ? 3 : 1;
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
   // tests/data/tokenizer_golden_lm.json). So the mark-aware split applies only to a kSplitPatternLM
   // tokenizer.json whose tokenizer_config.json names another class.
@@ -835,7 +846,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     return;
   }
   for (size_t i = 0; i < cps.size();) {
-    size_t j = match_at(cps.data(), cps.size(), i, split_marks);
+    size_t j = match_at(cps.data(), cps.size(), i, split_marks, split_digits);
     if (ascii) {
       bpe(text.substr(i, j - i), out);  // code points are bytes
     } else {
