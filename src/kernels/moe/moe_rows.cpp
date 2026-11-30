@@ -306,6 +306,117 @@ sycl::event stage_copy(sycl::queue &q, const MoeWeights &w, const MoeRowsScratch
   });
 }
 
+// ---- 3c: the host stage (MoeRowsScratch::hs_mail) -------------------------------------------------
+// One work-group: rows per expert, then each cold expert with rows claims a slot k < cap: hs_mail->src[k] = its blob
+// (the file map), tab2[e] = stage slot k. Then the request (the route launch's protocol: a system fence, then req).
+sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &w, const MoeRowsScratch &sc) {
+  const int E = s.experts, A = m * s.topk, cap = sc.stage_cap;
+  const int32_t *ids = sc.ids;
+  const uint8_t *cold = w.cold;
+  const uint8_t *const *blobs = w.blobs;
+  const uint8_t **tab2 = sc.tab2;
+  uint8_t *stage = sc.stage;
+  const size_t stride = sc.stage_stride;
+  MoeStageMail *mail = sc.hs_mail;
+  uint32_t *st = sc.hs_state;
+  return q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<int32_t, 1> cnt(sycl::range<1>(kMoeMaxExperts), h);
+    sycl::local_accessor<int32_t, 1> used(sycl::range<1>(1), h);
+    h.parallel_for<class MrHostPlan>(sycl::nd_range<1>(kGroupItems, kGroupItems), [=](sycl::nd_item<1> it) {
+      const int i = static_cast<int>(it.get_local_linear_id());
+      using LA = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+      if (i < E) cnt[i] = 0;
+      if (i == 0) used[0] = 0;
+      sycl::group_barrier(it.get_group());
+      for (int a = i; a < A; a += kGroupItems) LA(cnt[ids[a]]).fetch_add(1);
+      sycl::group_barrier(it.get_group());
+      if (i < E) {
+        const uint8_t *b = blobs[i];
+        if (cnt[i] > 0 && cold[i] != 0) {
+          const int k = LA(used[0]).fetch_add(1);
+          if (k < cap) mail->src[k] = reinterpret_cast<uint64_t>(b);
+          b = stage + static_cast<size_t>(k < cap ? k : 0) * stride;
+        }
+        tab2[i] = b;
+      }
+      sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+      sycl::group_barrier(it.get_group());
+      if (i == 0) {
+        const int n = sycl::min(used[0], cap);
+        if (used[0] > cap) {  // the host reads the mailbox's word
+          st[2] |= 1u;
+          sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>(mail->timeouts).store(2u);
+        }
+        uint32_t r = 0u;
+        if (n > 0) {
+          mail->n = n;
+          r = st[0] + 1u;
+          st[0] = r;
+          sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+          sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>(mail->req).store(r);
+        }
+        st[1] = r;
+        st[3] = static_cast<uint32_t>(n);
+      }
+    });
+  });
+}
+
+// One thread polls the pool's done word (uncached loads), bounded by hs_wait_cycles. A timeout sets hs_state[2] and the
+// mailbox's timeouts word, and the copy launch then skips.
+sycl::event hs_wait(sycl::queue &q, const MoeRowsScratch &sc) {
+  MoeStageMail *mail = sc.hs_mail;
+  uint32_t *st = sc.hs_state;
+  const uint64_t cycles = sc.hs_wait_cycles;
+  return q.parallel_for<class MrHostWait>(sycl::nd_range<1>(1, 1), [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+    const uint32_t req = st[1];
+    if (req == 0u) return;
+    constexpr auto uc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                            esimd::alignment<64>};
+    esimd::simd<uint32_t, 16> d = esimd::block_load<uint32_t, 16>(&mail->done, uc64);
+    bool ok = d[0] == req;
+    if (!ok) {
+      const uint64_t t0 = esimd::rdtsc();
+      while (!ok) {
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+        d = esimd::block_load<uint32_t, 16>(&mail->done, uc64);
+        ok = d[0] == req;
+        if (!ok && esimd::rdtsc() - t0 > cycles) break;
+      }
+    }
+    if (!ok) {
+      st[2] |= 2u;
+      st[3] = 0u;
+      esimd::block_store<uint32_t, 16>(&mail->timeouts, esimd::simd<uint32_t, 16>(1u), uc64);
+    }
+  });
+}
+
+// cap x kHsParts work-groups of kHsItems threads: group (slot, part) copies its part of ring slot `slot` into the VRAM
+// stage, 256 bytes per load, uncached (the ring's previous layer must not come from a GPU cache).
+constexpr int kHsParts = 16, kHsItems = 16, kHsWords = 64;
+sycl::event hs_copy(sycl::queue &q, const MoeRowsScratch &sc) {
+  const int cap = sc.stage_cap;
+  const size_t chunks = sc.stage_stride / (kHsWords * 4), per = (chunks + kHsParts - 1) / kHsParts, stride = sc.stage_stride;
+  const uint8_t *ring = sc.hs_ring;
+  uint8_t *stage = sc.stage;
+  const uint32_t *st = sc.hs_state;
+  return q.parallel_for<class MrHostCopy>(sycl::nd_range<1>(static_cast<size_t>(cap) * kHsParts * kHsItems, kHsItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int g = static_cast<int>(it.get_group(0)), tid = static_cast<int>(it.get_local_id(0));
+    const int slot = g / kHsParts, part = g % kHsParts;
+    if (slot >= static_cast<int>(st[3])) return;
+    constexpr auto uc256 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                             esimd::alignment<256>};
+    const auto *src = reinterpret_cast<const uint32_t *>(ring + static_cast<size_t>(slot) * stride);
+    auto *dst = reinterpret_cast<uint32_t *>(stage + static_cast<size_t>(slot) * stride);
+    const size_t b = static_cast<size_t>(part) * per, e = chunks < b + per ? chunks : b + per;
+    for (size_t k = b + static_cast<size_t>(tid); k < e; k += kHsItems) {
+      const esimd::simd<uint32_t, kHsWords> v = esimd::block_load<uint32_t, kHsWords>(src + k * kHsWords, uc256);
+      v.copy_to(dst + k * kHsWords);
+    }
+  });
+}
+
 // ---- 5: down -> y -----------------------------------------------------------------------------------
 // y is written once and read once by combine, so its store streams past L1
 // (L2 write-back).
@@ -691,10 +802,21 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   const bool swiglu_early = shared_early && fuse && m > 0;
   ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc) : topk<32>(q, s, m, sc.logits, w.router.n, sc);
+  // The host stage: the plan before group, so that the pool's copy runs beside it
+  const bool host_stage = sc.hs_mail && w.cold;
+  if (host_stage) {
+    if (!sc.hs_ring || !sc.hs_state || !sc.stage || !sc.tab2 || sc.stage_cap < 1 || sc.stage_cap > kMoeStageMax || sc.stage_stride % (kHsWords * 4))
+      throw std::invalid_argument("moe_rows: the host stage needs hs_ring, hs_state, stage, tab2, 1..1024 slots and a 256-byte stride");
+    hs_plan(q, s, m, w, sc);
+  }
   ev.route = group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
-  if (sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1)) {
+  if (host_stage) {
+    hs_wait(q, sc);
+    hs_copy(q, sc);
+    ws.blobs = sc.tab2;
+  } else if (sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1)) {
     if (sc.stage_stride % 16) throw std::invalid_argument("moe_rows: stage stride");
     stage_plan(q, s, m, w, sc);
     stage_copy(q, w, sc);

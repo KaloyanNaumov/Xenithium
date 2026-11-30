@@ -1176,12 +1176,13 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
           }
           esimd::slm_block_store<uint32_t, 4>(0, esimd::simd<uint32_t, 4>(ok ? 1u : 0u));
           if (!ok) {
-            cpu.state[1] = 0u;  // the next layers keep their cold experts on the card
+            if (!cpu.no_fallback) cpu.state[1] = 0u;  // the next layers keep their cold experts on the card
             esimd::block_store<uint32_t, 16>(&cpu.mail->timeouts, esimd::simd<uint32_t, 16>(1u), uc64);
           }
         }
         esimd::barrier();
         const bool ok = esimd::slm_block_load<uint32_t, 4>(0)[0] != 0u;
+        if (!ok && cpu.no_fallback) return;
         float *pp = part + static_cast<size_t>(u) * kM * H;
         if (ok) {  // the pool's y rows -> the partial
 #pragma unroll

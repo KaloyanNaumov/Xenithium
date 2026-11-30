@@ -422,13 +422,18 @@ void nap() {
 }
 }  // namespace
 
-MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y)
-    : s_(s), o_(o), mail_(mail), x_(x), y_(y) {
+MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y, const MoeCpuStage &stage)
+    : s_(s), o_(o), mail_(mail), x_(x), y_(y), st_(stage) {
   if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) throw std::invalid_argument("MoeCpuPool: shape");
   if (o.threads < 1 || o.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
   h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * s.inter_c, 0);
   seen0_ = vload(&mail_->req);  // before the threads start: a request may arrive before the poller first runs
   vstore(&mail_->done, seen0_);
+  if (st_.mail) {
+    if (!st_.ring || st_.cap < 1 || st_.cap > kMoeStageMax || st_.stride == 0) throw std::invalid_argument("MoeCpuPool: host stage");
+    sseen0_ = vload(&st_.mail->req);
+    vstore(&st_.mail->done, sseen0_);
+  }
   for (int t = 0; t < o.threads; ++t) th_.emplace_back([this, t] { worker(t); });
 }
 
@@ -454,6 +459,41 @@ void MoeCpuPool::compute(Req &q) {
   }
 }
 
+// A host-stage request: jobs of kCopyPiece bytes over every blob, taken from next_gu like the gate_up jobs.
+namespace {
+constexpr size_t kCopyPiece = 256 << 10;
+}
+void MoeCpuPool::copy(Req &q) {
+  const size_t pieces = (st_.stride + kCopyPiece - 1) / kCopyPiece;
+  const int total = q.n * static_cast<int>(pieces);
+  for (int j; (j = q.next_gu.fetch_add(1)) < total;) {
+    const int e = j / static_cast<int>(pieces);
+    const size_t off = static_cast<size_t>(j % static_cast<int>(pieces)) * kCopyPiece;
+    std::memcpy(st_.ring + static_cast<size_t>(e) * st_.stride + off, q.blob[e] + off, std::min(kCopyPiece, st_.stride - off));
+    q.left_gu.fetch_sub(1);
+  }
+}
+
+void MoeCpuPool::serve_stage(uint32_t r) {
+  const auto t0 = clk::now();
+  const uint32_t g = gen_.load() + 1;
+  Req &q = req_[g & 1u];
+  while (q.users.load() > 0) cpu_relax();
+  const int n = std::min<int>(std::max(st_.mail->n, 0), st_.cap);
+  q.n = n;
+  q.copy = true;
+  for (int i = 0; i < n; ++i) q.blob[i] = reinterpret_cast<const uint8_t *>(st_.mail->src[i]);
+  q.next_gu.store(0);
+  q.left_gu.store(n * static_cast<int>((st_.stride + kCopyPiece - 1) / kCopyPiece));
+  gen_.store(g);
+  copy(q);
+  while (q.left_gu.load() > 0) cpu_relax();
+  vstore(&st_.mail->done, r);
+  staged_.fetch_add(1, std::memory_order_relaxed);
+  staged_blobs_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+  stage_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count()), std::memory_order_relaxed);
+}
+
 void MoeCpuPool::serve(uint32_t r) {
   const auto t0 = clk::now();
   const uint32_t g = gen_.load() + 1;
@@ -461,6 +501,7 @@ void MoeCpuPool::serve(uint32_t r) {
   while (q.users.load() > 0) cpu_relax();  // a worker still leaving request g - 2
   const int n = std::min<int>(std::max(mail_->n, 0), kMoeCpuMax);
   q.n = n;
+  q.copy = false;
   for (int i = 0; i < n; ++i) {
     q.mask[i] = mail_->mask[i];
     q.blob[i] = reinterpret_cast<const uint8_t *>(mail_->blob[i]);
@@ -489,18 +530,27 @@ void MoeCpuPool::worker(int t) {
   }
   auto last = clk::now();
   const auto spin = std::chrono::microseconds(o_.spin_us);
-  if (t == 0) {  // the poller: the card's requests
-    uint32_t seen = seen0_;
+  if (t == 0) {  // the poller: the card's requests (decode experts, and the prefill's host stage)
+    uint32_t seen = seen0_, sseen = sseen0_;
     while (!stop_.load(std::memory_order_relaxed)) {
       const uint32_t r = vload(&mail_->req);
-      if (r == seen) {
-        if (clk::now() - last > spin) nap();
-        else cpu_relax();
+      if (r != seen) {
+        seen = r;
+        serve(r);
+        last = clk::now();
         continue;
       }
-      seen = r;
-      serve(r);
-      last = clk::now();
+      if (st_.mail) {
+        const uint32_t sr = vload(&st_.mail->req);
+        if (sr != sseen) {
+          sseen = sr;
+          serve_stage(sr);
+          last = clk::now();
+          continue;
+        }
+      }
+      if (clk::now() - last > spin) nap();
+      else cpu_relax();
     }
     return;
   }
@@ -518,7 +568,7 @@ void MoeCpuPool::worker(int t) {
       q.users.fetch_sub(1);
       continue;
     }
-    compute(q);
+    run(q);
     q.users.fetch_sub(1);
     done_g = g;
     last = clk::now();

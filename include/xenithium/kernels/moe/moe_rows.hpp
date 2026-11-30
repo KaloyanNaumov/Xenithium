@@ -85,6 +85,15 @@ struct MoeRowsScratch {
   int32_t *stage_list = nullptr;
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
+  // The host stage (ExpertStoreOptions::cold_map: the cold blobs are in a file map, which no kernel can read). With hs_mail
+  // and MoeWeights:cold, every cold expert the call routes to (any m) gets a stage slot: the plan launch lists the blobs
+  // in hs_mail, the CPU pool (MoeCpuStage) copies them into hs_ring, a wait launch polls the pool's done word, and a copy
+  // launch moves the ring into `stage` (uncached loads: the ring is reused every layer). stage_cap must hold the most
+  // cold experts of a layer on this card; a call past it reads a wrong blob (never the map) and sets hs_state[2].
+  MoeStageMail *hs_mail = nullptr;
+  const uint8_t *hs_ring = nullptr;
+  uint32_t *hs_state = nullptr;  // device [16]: [0] request counter, [1] this call's request (0: none), [2] error bits, [3] blobs
+  uint64_t hs_wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz
 };
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries

@@ -191,6 +191,47 @@ int main() {
           static_cast<unsigned long long>(pool.experts()));
     std::free(mail);
   }
+
+  // 4. the host stage (MoeCpuStage): a stage request copies each listed blob into its ring slot, with decode requests
+  // between them on the same pool
+  if (best != k::MoeCpuIsa::none) {
+    k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, 4096));
+    std::memset(mail, 0, 4096);
+    auto *sm = static_cast<k::MoeStageMail *>(std::aligned_alloc(4096, (sizeof(k::MoeStageMail) + 4095) / 4096 * 4096));
+    std::memset(sm, 0, sizeof(k::MoeStageMail));
+    const size_t stride = (600u << 10) + 1024;  // three copy pieces, the last one short
+    const int cap = 7;
+    std::vector<uint8_t> ring(stride * cap, 0), src(stride * 9);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(rng() & 0xffu);
+    std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * k::kStepRows32 * H, 0.f);
+    k::MoeCpuOptions o;
+    o.isa = best, o.threads = 4, o.first_core = -1;
+    k::MoeCpuStage st{sm, ring.data(), stride, cap};
+    k::MoeCpuPool pool(s0, o, mail, x.data(), ypool.data(), st);
+    const uint32_t masks[1] = {0x3u};
+    const uint8_t *bl[1] = {blobs[2]};
+    uint64_t want_blobs = 0;
+    for (int run = 0; run < 20; ++run) {
+      const int n = 1 + run % cap;
+      want_blobs += static_cast<uint64_t>(n);
+      std::fill(ring.begin(), ring.end(), uint8_t{0});
+      for (int i = 0; i < n; ++i) sm->src[i] = reinterpret_cast<uint64_t>(src.data() + static_cast<size_t>((i * 5 + run) % 9) * stride);
+      sm->n = n;
+      const uint32_t r = __atomic_load_n(&sm->req, __ATOMIC_ACQUIRE) + 1;
+      __atomic_store_n(&sm->req, r, __ATOMIC_RELEASE);
+      while (__atomic_load_n(&sm->done, __ATOMIC_ACQUIRE) != r) {
+      }
+      bool same = true;
+      for (int i = 0; i < n && same; ++i) same = std::memcmp(ring.data() + static_cast<size_t>(i) * stride, reinterpret_cast<const uint8_t *>(sm->src[i]), stride) == 0;
+      for (size_t b = static_cast<size_t>(n) * stride; b < ring.size() && same; ++b) same = ring[b] == 0;
+      CHECK(same, "stage run %d (%d blobs): ring slot i == blob i, nothing past slot n", run, n);
+      pool.run_once(1, 16, masks, bl);
+    }
+    CHECK(pool.staged() == 20 && pool.staged_blobs() == want_blobs && pool.served() == 20, "stage counters: %llu requests, %llu blobs, %llu decode requests",
+          static_cast<unsigned long long>(pool.staged()), static_cast<unsigned long long>(pool.staged_blobs()), static_cast<unsigned long long>(pool.served()));
+    std::free(sm);
+    std::free(mail);
+  }
   for (auto p : blobs) std::free(p);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
