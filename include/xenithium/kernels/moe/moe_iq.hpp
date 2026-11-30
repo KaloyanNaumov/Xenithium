@@ -97,7 +97,8 @@ void moe_iq_ref(const IqBlobLayout &, const IqExpertView &card0, const IqExpertV
                 const float *x, float *y);
 
 // Dequantise one row of n weights (n % 256 == 0) of type t into fp32, with the values of llama.cpp's
-// dequantize_row_iq*, bit for bit. For iq2_xxs, iq2_s, iq3_xxs, iq4_xs; other types throw std::invalid_argument.
+// dequantize_row_iq*, bit for bit. For iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq4_xs, iq1_m; other types throw
+// std::invalid_argument.
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n);
 
 }  // namespace xenithium::kernels
