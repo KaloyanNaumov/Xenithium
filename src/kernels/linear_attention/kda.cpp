@@ -1,0 +1,169 @@
+// Xenithium · KDA decode block (semantics: kda.hpp).
+#include "xenithium/kernels/linear_attention/kda.hpp"
+
+#include <cmath>
+#include <stdexcept>
+
+#include <sycl/ext/intel/esimd.hpp>
+
+namespace xenithium::kernels {
+namespace {
+
+namespace esimd = sycl::ext::intel::esimd;
+using bf16 = kda_bf16;
+
+constexpr int kD = kKdaDim;       // 128
+constexpr int kVR = 4;            // value rows of S (and channels of q, k, v) per work-item
+constexpr int kItems = kD / kVR;  // 32 work-items per head
+// SLM (floats), two copies by row parity: q | k conv outputs (2 x 128), exp(g) (128), o (128).
+constexpr int kQkF = 2 * kD, kEF = kD, kOF = kD, kRowF = kQkF + kEF + kOF;
+constexpr int kSlm = 2 * kRowF * static_cast<int>(sizeof(float));
+
+class KdaCoreK;
+
+template <int N>
+inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
+  return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
+}
+inline float rsqrt_ieee(float v) SYCL_ESIMD_FUNCTION {
+  return esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(v)))[0];
+}
+// 4 dot products of 128: rows r0..r3 of a bf16 [.][128] matrix with an fp32 vector.
+inline esimd::simd<float, kVR> dot4(const bf16 *rows, const esimd::simd<float, kD> &v) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, kVR> r;
+#pragma unroll
+  for (int j = 0; j < kVR; ++j) {
+    const esimd::simd<float, kD> m = esimd::block_load<bf16, kD>(rows + j * kD);
+    r[j] = esimd::reduce<float>(m * v, std::plus<>());
+  }
+  return r;
+}
+
+// One work-group per head of this card; item i owns value rows [4i, 4i + 4) of S, channels [4i, 4i + 4) of the head's
+// q, k and v (their conv taps and tail), key dims [4i, 4i + 4) of the decay and value dims [4i, 4i + 4) of the gate.
+// Per row: conv and silu of the own channels; the own decay and gate dots (f_b, g_b rows); q, k and exp(g) through SLM
+// (one barrier); l2 norms (every item, the same values), recurrence of the own S rows, o through SLM (a second barrier);
+// gated norm, y. S and the conv tail stay in registers over the rows and are stored once after the last row.
+sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc) {
+  const int W = s.width(), CC = s.qkv_n(), R = s.rank, ldp = w.qkv.n, ldl = w.lr.n;
+  const float lb = s.gate_lower_bound, scale = 1.f / std::sqrt(static_cast<float>(kD));
+  const float *proj = sc.proj, *lrp = sc.lr, *conv = w.conv, *av = w.a, *dtb = w.dt_bias, *nw = w.norm;
+  const bf16 *fb = w.fb, *gb = w.gb;
+  float *S = st.S, *win = st.win;
+  bf16 *core_out = sc.core;
+  return q.parallel_for<KdaCoreK>(sycl::nd_range<1>(static_cast<size_t>(s.hc()) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<kSlm>();
+    const int h = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+    auto slm_off = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * sizeof(float)); };
+    const int c0 = h * kD + i * kVR;  // own channel / key dim / value dim in this card's width
+    const int ch[3] = {c0, W + c0, 2 * W + c0};
+
+    // ---- every load that does not depend on a row ----
+    float *Sp = S + static_cast<size_t>(c0) * kD;
+    esimd::simd<float, kVR * kD> Sb;
+#pragma unroll
+    for (int j = 0; j < kVR; ++j) Sb.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(Sp + j * kD);
+    esimd::simd<float, kVR * kKdaTaps> wt[3];
+    esimd::simd<float, kVR> tail[3][3];
+#pragma unroll
+    for (int G = 0; G < 3; ++G) {
+      wt[G] = esimd::block_load<float, kVR * kKdaTaps>(conv + static_cast<size_t>(ch[G]) * kKdaTaps);
+#pragma unroll
+      for (int j = 0; j < 3; ++j) tail[G][j] = esimd::block_load<float, kVR>(win + static_cast<size_t>(j) * CC + ch[G]);
+    }
+    const esimd::simd<float, kVR> dt4 = esimd::block_load<float, kVR>(dtb + c0), nw4 = esimd::block_load<float, kVR>(nw + i * kVR);
+    const float ah = av[h];
+
+    for (int t = 0; t < rows; ++t) {
+      const int pb = (t & 1) * kRowF;  // this row's SLM copy
+      const float *pr = proj + static_cast<size_t>(t) * ldp, *lr = lrp + static_cast<size_t>(t) * ldl;
+      // conv (taps oldest first) and silu of the own channels; the tail moves by one
+      esimd::simd<float, kVR> cv[3];
+#pragma unroll
+      for (int G = 0; G < 3; ++G) {
+        const esimd::simd<float, kVR> u = esimd::block_load<float, kVR>(pr + ch[G]);
+        const esimd::simd<float, kVR> w0 = wt[G].template select<kVR, kKdaTaps>(0), w1 = wt[G].template select<kVR, kKdaTaps>(1),
+                                      w2 = wt[G].template select<kVR, kKdaTaps>(2), w3 = wt[G].template select<kVR, kKdaTaps>(3);
+        const esimd::simd<float, kVR> c = w0 * tail[G][0] + w1 * tail[G][1] + w2 * tail[G][2] + w3 * u;
+        cv[G] = c * sigmoid_v<kVR>(c);
+        tail[G][0] = tail[G][1];
+        tail[G][1] = tail[G][2];
+        tail[G][2] = u;
+      }
+      esimd::slm_block_store<float, kVR>(slm_off(pb + i * kVR), cv[0]);
+      esimd::slm_block_store<float, kVR>(slm_off(pb + kD + i * kVR), cv[1]);
+      // decay of the own key dims: g = lb sigmoid(-a (fb . fa + dt_bias)); exp(g) to SLM
+      {
+        const esimd::simd<float, kD> fa = esimd::block_load<float, kD>(lr);
+        const esimd::simd<float, kVR> g1 = (dot4(fb + static_cast<size_t>(c0) * R, fa) + dt4) * ah;
+        esimd::slm_block_store<float, kVR>(slm_off(pb + kQkF + i * kVR), esimd::exp(sigmoid_v<kVR>(-g1) * lb));
+      }
+      // gate of the own value dims
+      const esimd::simd<float, kD> ga = esimd::block_load<float, kD>(lr + R);
+      const esimd::simd<float, kVR> gate = sigmoid_v<kVR>(dot4(gb + static_cast<size_t>(c0) * R, ga));
+      const float bl = lr[2 * R + h];
+      const float bt = esimd::inv(esimd::simd<float, 1>(1.f) + esimd::exp(esimd::simd<float, 1>(-bl)))[0];
+      esimd::barrier();
+
+      // l2 norms, then the recurrence of the own S rows
+      const esimd::simd<float, kD> qr = esimd::slm_block_load<float, kD>(slm_off(pb)), kr = esimd::slm_block_load<float, kD>(slm_off(pb + kD));
+      const esimd::simd<float, kD> kn = kr * rsqrt_ieee(esimd::reduce<float>(kr * kr, std::plus<>()) + kKdaL2Eps);
+      const esimd::simd<float, kD> qn = qr * (rsqrt_ieee(esimd::reduce<float>(qr * qr, std::plus<>()) + kKdaL2Eps) * scale);
+      const esimd::simd<float, kD> ev = esimd::slm_block_load<float, kD>(slm_off(pb + kQkF));
+      esimd::simd<float, kVR> ov;
+#pragma unroll
+      for (int j = 0; j < kVR; ++j) {
+        esimd::simd<float, kD> row = Sb.template select<kD, 1>(j * kD) * ev;
+        const float d = (cv[2][j] - esimd::reduce<float>(row * kn, std::plus<>())) * bt;
+        row = kn * d + row;
+        Sb.template select<kD, 1>(j * kD) = row;
+        ov[j] = esimd::reduce<float>(row * qn, std::plus<>());
+      }
+      esimd::slm_block_store<float, kVR>(slm_off(pb + kQkF + kEF + i * kVR), ov);
+      esimd::barrier();
+
+      // gated RMSNorm of the head's o
+      const esimd::simd<float, kD> of = esimd::slm_block_load<float, kD>(slm_off(pb + kQkF + kEF));
+      const float rr = rsqrt_ieee(esimd::reduce<float>(of * of, std::plus<>()) / static_cast<float>(kD) + kKdaNormEps);
+      const esimd::simd<float, kVR> y = ov * rr * nw4 * gate;
+      esimd::block_store<bf16, kVR>(core_out + static_cast<size_t>(t) * W + c0, esimd::simd<bf16, kVR>(y));
+    }
+
+    // ---- the state after the last row ----
+#pragma unroll
+    for (int j = 0; j < kVR; ++j) esimd::block_store<float, kD>(Sp + j * kD, Sb.template select<kD, 1>(j * kD));
+#pragma unroll
+    for (int G = 0; G < 3; ++G)
+#pragma unroll
+      for (int j = 0; j < 3; ++j) esimd::block_store<float, kVR>(win + static_cast<size_t>(j) * CC + ch[G], tail[G][j]);
+  });
+}
+
+}  // namespace
+
+sycl::event kda_state_reset(sycl::queue &q, const KdaShape &s, const KdaState &st) {
+  q.memset(st.S, 0, kda_S_elems(s) * sizeof(float));
+  return q.memset(st.win, 0, kda_win_elems(s) * sizeof(float));
+}
+
+KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
+                     const PairWire *wire, int wire_parity, bf16 *out) {
+  if (s.dim != kD || s.rank != kKdaRank || s.taps != kKdaTaps || s.cards < 1 || s.heads % s.cards || s.hidden % 64)
+    throw std::invalid_argument("kda_decode: head size 128, rank 128, 4 taps, heads must split over the cards, hidden % 64 == 0");
+  if (rows < 1 || rows > s.rows_cap || rows > kStepRows32) throw std::invalid_argument("kda_decode: rows 1..rows_cap (at most 32)");
+  if (w.qkv.kind != DenseKind::i8 || w.qkv.n != s.qkv_n() || w.qkv.k != s.hidden || w.lr.kind != DenseKind::bf16 || w.lr.n != s.lr_n() ||
+      w.lr.k != s.hidden || w.out.kind != DenseKind::i8 || w.out.n != s.hidden || w.out.k != s.width() || !w.fb || !w.gb || !w.conv || !w.a ||
+      !w.dt_bias || !w.norm)
+    throw std::invalid_argument("kda_decode: weight shapes do not match the shape");
+  if (!st.S || !st.win || !sc.proj || !sc.lr || !sc.core || !sc.partial) throw std::invalid_argument("kda_decode: a state or scratch buffer is null");
+  if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("kda_decode: a wire is needed exactly with more than one card");
+  KdaEvents e;
+  e.qkv = dense_gemm(q, rows, x, w.qkv, sc.proj);
+  e.lr = dense_gemm(q, rows, x, w.lr, sc.lr);
+  e.core = core(q, s, rows, w, st, sc);
+  e.out = dense_gemm(q, rows, sc.core, w.out, sc.partial);
+  e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  return e;
+}
+
+}  // namespace xenithium::kernels
