@@ -151,6 +151,25 @@ sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max, 
 MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
                    const MoeRowsWire *wire, int parity, moe_bf16 *out, bool a8 = false, bool fuse = true);
 
+// The routed experts of m rows from given picks (a prompt group: no router, no shared expert, no exchange). ids / topw:
+// device [m][topk] (topw: the final weights, as MoeRoute:topw). w.blobs: the per-expert pointer table, device [experts]
+// (a store blob, a ring blob, or nullptr: this call skips those picks); w.iq / the int4 layout as for moe_rows; w.cold is
+// not read. y: fp32 [m][hidden], this card's partial (its TP part of inter): per row, the picks of non-null entries in
+// ascending expert id, summed from 0, then stored (accumulate false) or added to y (true). So a fixed order of calls
+// (for example the hot table, then one call per ring piece) gives the same bits each run. Each pick must be in the table
+// of exactly one call per layer (not checked). Rows in passes of pass_rows: sc is moe_rows' scratch for pass_rows rows
+// (ids, topw, sg, logits, sgu, sh, sy, part are not used; blk / blk_n set: the block kernels). Each pass reads the
+// table's weights again. No a8, no rot. Events: router = the first launch, combine = the last.
+// shared_gate (device fp32 [m], as MoeRoute:shared_gate; nullptr = none): the call also adds the shared expert
+// (w.shared_gu / shared_down, sc.sgu / sh / sy; W8A8 when sc.da8) x shared_gate[r] to this card's rows
+// [m c / cards, m (c + 1) / cards) (pair_split_owner_rows), after the experts' sum and before y. So the cards' y sum has
+// it once per row and each card runs it on 1/cards of the rows. Give it to one call per layer only.
+MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows, const moe_bf16 *x, const int32_t *ids, const float *topw,
+                         const MoeWeights &w, const MoeRowsScratch &sc, float *y, bool accumulate, const float *shared_gate = nullptr);
+// Copies rows [0, rows) of a route record's ids / topw / shared_gate (moe_decode's or moe_route_group's route launch) to
+// device [rows][topk] arrays and [rows] (shared_gate nullptr: not copied), for moe_rows_picks.
+sycl::event moe_route_picks(sycl::queue &q, const MoeShape &s, const MoeRoute *rt, int rows, int32_t *ids, float *topw, float *shared_gate = nullptr);
+
 // Internal to moe_rows: the W4A16 gate_up launch -> sc.h, in moe_rows_gu.cpp. It spills at 128 GRF, so it is built in
 // the 256-GRF library (CMake xenithium_kernels_xl). The other moe_rows kernels do not spill and stay at 128.
 sycl::event moe_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
