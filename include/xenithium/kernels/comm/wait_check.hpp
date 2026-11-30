@@ -35,7 +35,9 @@ inline int fault_stall_ms() {
   }();
   static std::atomic<long> n{0};
   if (cfg.step <= 0) return 0;
-  return ++n == cfg.step ? static_cast<int>(cfg.ms) : 0;
+  if (++n != cfg.step) return 0;
+  std::fprintf(stderr, "XEN_FAULT_STALL: decode step %ld: the host sleeps %ld ms now\n", cfg.step, cfg.ms);
+  return static_cast<int>(cfg.ms);
 }
 
 }  // namespace xenithium::kernels
