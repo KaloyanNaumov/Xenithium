@@ -5,9 +5,9 @@
 // for each 32-weight sub-block, vdpbf16ps of the weights with x into 16 fresh fp32 lanes, then lanes += that x scale;
 // one weight row's 16 lanes are summed in a fixed tree (hsum16). The scalar code is a lane model of the AVX-512 code
 // (vdpbf16ps = the odd pair's product, then the even one's, each rounded): the two give the same bits on normal inputs.
-// AVX-512 needs F, BW, VL, BF16 and VBMI: the grid of IQ2_XXS and IQ3_XXS is decoded from the in-register codebooks of
+// AVX-512 needs F, BW, VL, BF16, VBMI (and BMI2 for IQ1_M): the grid of IQ2_XXS and IQ3_XXS is decoded from the in-register codebooks of
 // llama.cpp's iq-avx512-v4 patch to 2- or 3-bit codes, and a 32-entry word table gives the signed bf16 weight;
-// IQ2_S takes its 1024-entry grid by masked broadcast loads; IQ4_XS maps its nibbles through the same kind of table.
+// IQ2_S, IQ2_XS and IQ1_M take their grids (1024, 512, 2048 entries) by masked broadcast loads; IQ4_XS maps its nibbles through the same kind of table.
 #include <immintrin.h>
 
 #include <algorithm>
@@ -96,6 +96,23 @@ void scales<IqType::iq2_s>(const uint8_t *b, float *sh) {  // (2s + 1) / 8, a ni
   for (int h = 0; h < 16; ++h) sh[h] = d * static_cast<float>(2 * ((b[iq::kIq2sScales + h / 2] >> (4 * (h % 2))) & 15) + 1);
 }
 template <>
+void scales<IqType::iq2_xs>(const uint8_t *b, float *sh) {  // (2s + 1) / 8, a nibble for each 16 weights
+  const float d = half2f(ld<uint16_t>(b)) * 0.125f;
+  for (int h = 0; h < 16; ++h) sh[h] = d * static_cast<float>(2 * ((b[iq::kIq2xsScales + h / 2] >> (4 * (h % 2))) & 15) + 1);
+}
+// IQ1_M: no d field. The fp16 d is the top 4 bits of the 4 scale words; 3 bits of each word for each 16 weights.
+// The weights are 8 x (grid + delta) (weights<iq1_m>), so the scale is d (2s + 1) / 8.
+inline float iq1m_d(const uint8_t *b) {
+  const uint64_t s = ld<uint64_t>(b + iq::kIq1mScales);
+  const uint16_t h = static_cast<uint16_t>(((s >> 12) & 0x000f) | ((s >> 24) & 0x00f0) | ((s >> 36) & 0x0f00) | ((s >> 48) & 0xf000));
+  return half2f(h) * 0.125f;
+}
+template <>
+void scales<IqType::iq1_m>(const uint8_t *b, float *sh) {
+  const float d = iq1m_d(b);
+  for (int h = 0; h < 16; ++h) sh[h] = d * static_cast<float>(2 * ((ld<uint16_t>(b + iq::kIq1mScales + 2 * (h / 4)) >> (3 * (h % 4))) & 7) + 1);
+}
+template <>
 void scales<IqType::iq4_xs>(const uint8_t *b, float *sh) {  // ls - 32
   const float d = half2f(ld<uint16_t>(b));
   const uint32_t hi = ld<uint16_t>(b + iq::kIq4xsScalesH);
@@ -104,7 +121,7 @@ void scales<IqType::iq4_xs>(const uint8_t *b, float *sh) {  // ls - 32
     sh[2 * ib] = sh[2 * ib + 1] = d * static_cast<float>(static_cast<int>(((lo[ib / 2] >> (4 * (ib % 2))) & 15) | (((hi >> (2 * ib)) & 3) << 4)) - 32);
 }
 template <IqType T>
-constexpr bool split_scale = T == IqType::iq2_s;  // the two halves of a sub-block have their own scales
+constexpr bool split_scale = T == IqType::iq2_s || T == IqType::iq2_xs || T == IqType::iq1_m;  // the two halves of a sub-block have their own scales
 
 // ---- scalar: the signed integer weights of a super-block ---------------------------------------------------------------
 template <IqType T>
@@ -148,6 +165,30 @@ void weights<IqType::iq2_s>(const uint8_t *b, int8_t *w) {
       const int v = static_cast<int>((grid >> 8 * j) & 255);
       w[8 * g + j] = static_cast<int8_t>((sg[g] >> j) & 1 ? -v : v);
     }
+  }
+}
+template <>
+void weights<IqType::iq2_xs>(const uint8_t *b, int8_t *w) {  // u16 g: grid index bits 0..8, sign index bits 9..15
+  for (int g = 0; g < 32; ++g) {
+    const uint16_t q = ld<uint16_t>(b + iq::kIq2xsQs + 2 * g);
+    const uint64_t grid = iq::iq2xs_grid[q & 511];
+    const uint8_t s = iq::ksigns_iq2xs[q >> 9];
+    for (int j = 0; j < 8; ++j) {
+      const int v = static_cast<int>((grid >> 8 * j) & 255);
+      w[8 * g + j] = static_cast<int8_t>((s >> j) & 1 ? -v : v);
+    }
+  }
+}
+// IQ1_M group g of 8: index = qs[g] | 3 bits of nibble g % 2 of qh[g / 2] << 8, nibble bit 3 = negative delta.
+// w = 8 (grid + delta), delta = +-1/8: -9, -7, -1, 1, 7, 9 (exact in bf16).
+template <>
+void weights<IqType::iq1_m>(const uint8_t *b, int8_t *w) {
+  const uint8_t *qs = b + iq::kIq1mQs, *qh = b + iq::kIq1mQh;
+  for (int g = 0; g < 32; ++g) {
+    const int nib = (qh[g / 2] >> (4 * (g % 2))) & 15;
+    const uint64_t grid = iq::iq1s_grid[qs[g] | (nib & 7) << 8];
+    const int delta = nib & 8 ? -1 : 1;
+    for (int j = 0; j < 8; ++j) w[8 * g + j] = static_cast<int8_t>(8 * static_cast<int8_t>((grid >> 8 * j) & 255) + delta);
   }
 }
 template <>
@@ -196,7 +237,7 @@ void rows16_scalar(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const 
 }
 
 // ---- AVX-512 ---------------------------------------------------------------------------------------------------------
-#define XEN_IQ512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,avx512vbmi,fma")))
+#define XEN_IQ512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,avx512vbmi,fma,bmi2")))
 
 XEN_IQ512 inline __m512i ld512(const void *p) { return _mm512_loadu_si512(p); }
 
@@ -224,6 +265,25 @@ XEN_IQ512 inline __m512i word_table(const int (&v)[N]) {
 XEN_IQ512 inline void store_sh(float *sh, float d, __m512i s) {
   const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(_mm512_or_si512(s, _mm512_slli_epi64(s, 32)), 1), _mm512_set1_epi32(1));
   _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(v)));
+}
+
+// sh[h] = d x (2 n_h + 1), n_h = nibble h of sc (scales<iq2_s>, scales<iq2_xs>: same bits)
+XEN_IQ512 inline void store_sh_nib(float *sh, float d, uint64_t sc) {
+  const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(static_cast<int>(sc))), _mm256_set1_epi32(static_cast<int>(sc >> 32)), 1);
+  const __m512i n = _mm512_and_si512(_mm512_srlv_epi32(w, _mm512_set_epi32(28, 24, 20, 16, 12, 8, 4, 0, 28, 24, 20, 16, 12, 8, 4, 0)), _mm512_set1_epi32(15));
+  const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(n, 1), _mm512_set1_epi32(1));
+  _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(v)));
+}
+// qword k = g[a[k]], k = 0..7 (masked broadcast loads: the big grids of IQ2_S, IQ2_XS and IQ1_M)
+XEN_IQ512 inline __m512i grid8(const uint64_t *g, const uint16_t *a) {
+  __m512i v = _mm512_maskz_set1_epi64(0x01, static_cast<long long>(g[a[0]]));
+  v = _mm512_mask_set1_epi64(v, 0x02, static_cast<long long>(g[a[1]]));
+  v = _mm512_mask_set1_epi64(v, 0x04, static_cast<long long>(g[a[2]]));
+  v = _mm512_mask_set1_epi64(v, 0x08, static_cast<long long>(g[a[3]]));
+  v = _mm512_mask_set1_epi64(v, 0x10, static_cast<long long>(g[a[4]]));
+  v = _mm512_mask_set1_epi64(v, 0x20, static_cast<long long>(g[a[5]]));
+  v = _mm512_mask_set1_epi64(v, 0x40, static_cast<long long>(g[a[6]]));
+  return _mm512_mask_set1_epi64(v, 0x80, static_cast<long long>(g[a[7]]));
 }
 
 // IQ2_XXS / IQ3_XXS chunks: codes qword p holds the weights 8 ord[p] .. 8 ord[p] + 7 of the chunk (ord = 0, 4, 1, 5, 2, 6,
@@ -327,29 +387,76 @@ struct Dec512<IqType::iq2_s> {
     shf = _mm512_load_si512(s);
   }
   XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq2_s>: lane h = nibble h of the 8 scale bytes
-    const uint64_t sc = ld<uint64_t>(b + iq::kIq2sScales);
-    const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(static_cast<int>(sc))), _mm256_set1_epi32(static_cast<int>(sc >> 32)), 1);
-    const __m512i n = _mm512_and_si512(_mm512_srlv_epi32(w, _mm512_set_epi32(28, 24, 20, 16, 12, 8, 4, 0, 28, 24, 20, 16, 12, 8, 4, 0)), _mm512_set1_epi32(15));
-    const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(n, 1), _mm512_set1_epi32(1));
-    _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(half2f(ld<uint16_t>(b)) * 0.125f), _mm512_cvtepi32_ps(v)));
+    store_sh_nib(sh, half2f(ld<uint16_t>(b)) * 0.125f, ld<uint64_t>(b + iq::kIq2sScales));
     const __m512i lo = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + iq::kIq2sQs)));
     const __m512i qh = _mm512_permutexvar_epi16(rep4, _mm512_cvtepu8_epi16(_mm256_castsi128_si256(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + iq::kIq2sQh)))));
     const __m512i hi = _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi16(qh, shf), _mm512_set1_epi16(3)), 8);
     _mm512_store_si512(idx, _mm512_or_si512(lo, hi));
   }
   XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
-    const uint64_t *g = iq::iq2s_grid;
-    const uint16_t *a = idx + 8 * c;
-    __m512i v = _mm512_maskz_set1_epi64(0x01, static_cast<long long>(g[a[0]]));
-    v = _mm512_mask_set1_epi64(v, 0x02, static_cast<long long>(g[a[1]]));
-    v = _mm512_mask_set1_epi64(v, 0x04, static_cast<long long>(g[a[2]]));
-    v = _mm512_mask_set1_epi64(v, 0x08, static_cast<long long>(g[a[3]]));
-    v = _mm512_mask_set1_epi64(v, 0x10, static_cast<long long>(g[a[4]]));
-    v = _mm512_mask_set1_epi64(v, 0x20, static_cast<long long>(g[a[5]]));
-    v = _mm512_mask_set1_epi64(v, 0x40, static_cast<long long>(g[a[6]]));
-    v = _mm512_mask_set1_epi64(v, 0x80, static_cast<long long>(g[a[7]]));
+    const __m512i v = grid8(iq::iq2s_grid, idx + 8 * c);
     __m512i codes = _mm512_and_si512(_mm512_srli_epi16(v, 3), _mm512_set1_epi8(0x1f));
     codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(ld<uint64_t>(b + iq::kIq2sSigns + 8 * c)), codes, _mm512_set1_epi8(16));
+    to_bf16(codes, tbl, lo, hi);
+  }
+};
+
+// IQ2_XS: qs[32] u16: grid index bits 0..8, sign index bits 9..15 (ksigns_iq2xs), then scales[8]. The grid magnitudes
+// 8, 25, 43 become codes 1, 3, 5 (>> 3), as IQ2_S.
+template <>
+struct Dec512<IqType::iq2_xs> {
+  __m512i tbl, k0, k1;
+  alignas(64) uint16_t idx[32];
+  alignas(32) uint8_t sgn[32];
+  XEN_IQ512 Dec512() : tbl(word_table({0, 8, 0, 25, 0, 43})), k0(ld512(iq::ksigns_iq2xs)), k1(ld512(iq::ksigns_iq2xs + 64)) {}
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {
+    store_sh_nib(sh, half2f(ld<uint16_t>(b)) * 0.125f, ld<uint64_t>(b + iq::kIq2xsScales));
+    const __m512i q = ld512(b + iq::kIq2xsQs);
+    _mm512_store_si512(idx, _mm512_and_si512(q, _mm512_set1_epi16(511)));
+    const __m512i s = _mm512_permutex2var_epi8(k0, _mm512_srli_epi16(q, 9), k1);  // even bytes: the sign bytes
+    _mm256_store_si256(reinterpret_cast<__m256i *>(sgn), _mm512_cvtepi16_epi8(_mm512_and_si512(s, _mm512_set1_epi16(255))));
+  }
+  XEN_IQ512 void chunk(const uint8_t *, int c, __m512i &lo, __m512i &hi) const {
+    const __m512i v = grid8(iq::iq2xs_grid, idx + 8 * c);
+    __m512i codes = _mm512_and_si512(_mm512_srli_epi16(v, 3), _mm512_set1_epi8(0x1f));
+    codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(ld<uint64_t>(sgn + 8 * c)), codes, _mm512_set1_epi8(16));
+    to_bf16(codes, tbl, lo, hi);
+  }
+};
+
+// IQ1_M: qs[32] index bits 0..7, qh[16] (nibble g % 2 of byte g / 2: index bits 8..10, bit 3 = negative delta),
+// scales[8]. Grid bytes -1, 0, 1 + 1 = codes 0, 1, 2; a negative delta adds 3. Word table: 8 (grid + delta).
+template <>
+struct Dec512<IqType::iq1_m> {
+  __m512i tbl, rep2, shf;
+  alignas(64) uint16_t idx[32];
+  uint32_t neg = 0;  // bit g = group g has the negative delta
+  XEN_IQ512 Dec512() {
+    alignas(64) uint16_t t[32] = {}, r[32], s[32];
+    constexpr int v[6] = {-7, 1, 9, -9, -1, 7};
+    for (int e = 0; e < 6; ++e) t[e] = bf_int(v[e]);
+    for (int g = 0; g < 32; ++g) r[g] = static_cast<uint16_t>(g / 2), s[g] = static_cast<uint16_t>(4 * (g % 2));
+    tbl = _mm512_load_si512(t);
+    rep2 = _mm512_load_si512(r);
+    shf = _mm512_load_si512(s);
+  }
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq1_m>: lane h = bits 3 (h % 4) of scale word h / 4
+    const __m512i w = _mm512_permutexvar_epi32(_mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0),
+                                               _mm512_cvtepu16_epi32(_mm256_castsi128_si256(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + iq::kIq1mScales)))));
+    const __m512i n = _mm512_and_si512(_mm512_srlv_epi32(w, _mm512_set_epi32(9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0, 9, 6, 3, 0)), _mm512_set1_epi32(7));
+    const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(n, 1), _mm512_set1_epi32(1));
+    _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(iq1m_d(b)), _mm512_cvtepi32_ps(v)));
+    const __m512i lo = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + iq::kIq1mQs)));
+    const __m512i qh = _mm512_permutexvar_epi16(rep2, _mm512_cvtepu8_epi16(_mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b + iq::kIq1mQh)))));
+    const __m512i nib = _mm512_srlv_epi16(qh, shf);
+    _mm512_store_si512(idx, _mm512_or_si512(lo, _mm512_slli_epi16(_mm512_and_si512(nib, _mm512_set1_epi16(7)), 8)));
+    neg = _mm512_test_epi16_mask(nib, _mm512_set1_epi16(8));
+  }
+  XEN_IQ512 void chunk(const uint8_t *, int c, __m512i &lo, __m512i &hi) const {
+    const __m512i v = grid8(iq::iq1s_grid, idx + 8 * c);
+    const uint64_t m = _pdep_u64((neg >> (8 * c)) & 255u, 0x0101010101010101ull) * 255u;
+    __m512i codes = _mm512_add_epi8(v, _mm512_set1_epi8(1));
+    codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(m), codes, _mm512_set1_epi8(3));
     to_bf16(codes, tbl, lo, hi);
   }
 };
@@ -434,7 +541,8 @@ bool iq512_ok() {
   static const bool ok = [] {
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
-           __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512vbmi") && __builtin_cpu_supports("fma");
+           __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512vbmi") && __builtin_cpu_supports("fma") &&
+           __builtin_cpu_supports("bmi2");
   }();
   return ok;
 }
@@ -457,6 +565,8 @@ Rows16 pick(IqType t, bool simd, int r) {
     case IqType::iq3_xxs: return pick_r<IqType::iq3_xxs>(simd, r);
     case IqType::iq2_s: return pick_r<IqType::iq2_s>(simd, r);
     case IqType::iq4_xs: return pick_r<IqType::iq4_xs>(simd, r);
+    case IqType::iq2_xs: return pick_r<IqType::iq2_xs>(simd, r);
+    case IqType::iq1_m: return pick_r<IqType::iq1_m>(simd, r);
     default: throw std::invalid_argument("moe_cpu_iq: expert type not supported on the CPU");
   }
 }
@@ -492,7 +602,7 @@ void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, f
   for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx;
   const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
   const size_t rb = static_cast<size_t>(l.gu_row_bytes());
-  const int ic = l.inter_c(), nsb = l.hidden / kQK;
+  const int hs = l.dn_k(), nsb = l.hidden / kQK;
   const int pfb = pf ? fast_pf_bytes() : kPfBytes, k = pf && simd ? pf_rows(static_cast<int>(rb), pfb) : 0;
   alignas(64) float g[kStepRows32][kW], u[kStepRows32][kW];
   for (int j = t0; j < t1; ++j) {
@@ -501,7 +611,7 @@ void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, f
     rows16(l.gu, simd, wg, rb, nsb, xr, nr, g, j + 1 < t1 ? k : 0, pfb);
     rows16(l.gu, simd, wu, rb, nsb, xr, nr, u, 0, pfb);
     for (int i = 0; i < nr; ++i)
-      for (int n = 0; n < kW; ++n) h[static_cast<size_t>(rr[i]) * ic + j * kW + n] = h_of(g[i][n], u[i][n], act_clamp);
+      for (int n = 0; n < kW; ++n) h[static_cast<size_t>(rr[i]) * hs + j * kW + n] = h_of(g[i][n], u[i][n], act_clamp);
   }
 }
 
@@ -509,14 +619,14 @@ void down_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, cons
                bool pf) {
   int rr[kStepRows32];
   const int nr = rows_of(mask, rr);
-  const int ic = l.inter_c();
+  const int hs = l.dn_k();
   const uint16_t *hr[kStepRows32];
-  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * ic;
+  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * hs;
   const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
-  const int pfb = pf ? fast_pf_bytes() : kPfBytes, k = pf && simd ? pf_rows(ic / kQK * iq_block_bytes(l.dn), pfb) : 0;
+  const int pfb = pf ? fast_pf_bytes() : kPfBytes, k = pf && simd ? pf_rows(l.dn_row_bytes(), pfb) : 0;
   alignas(64) float o[kStepRows32][kW];
   for (int t = t0; t < t1; ++t) {
-    rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, ic / kQK, hr, nr, o, t + 1 < t1 ? k : 0, pfb);
+    rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, l.dn_nb(), hr, nr, o, t + 1 < t1 ? k : 0, pfb);
     for (int i = 0; i < nr; ++i) std::memcpy(y + static_cast<size_t>(rr[i]) * ldy + t * kW, o[i], sizeof o[i]);
   }
 }
@@ -545,7 +655,7 @@ void moe_cpu_iq_down_pf(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView
 void moe_cpu_iq_lead_in(const IqBlobLayout &l, const IqExpertView &v, bool down, int t0, int bytes) {
   if (bytes <= 0) return;
   if (down) {
-    const int rbytes = l.inter_c() / kQK * iq_block_bytes(l.dn), k = std::min(kW, std::max(1, (bytes + rbytes - 1) / rbytes));
+    const int rbytes = l.dn_row_bytes(), k = std::min(kW, std::max(1, (bytes + rbytes - 1) / rbytes));
     pf_lines(v.down + static_cast<size_t>(t0) * kW * v.dn_stride, v.dn_stride, rbytes, k, true);
   } else {
     const int rbytes = l.gu_row_bytes(), k = std::min(kW, std::max(1, (bytes + rbytes - 1) / rbytes));
