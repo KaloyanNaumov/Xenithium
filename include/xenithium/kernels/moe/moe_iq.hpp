@@ -1,0 +1,88 @@
+// Xenithium · GGUF IQ expert storage ("XIQ"): the shared types of the GLM-5.3-Flash port (spec 5.1).
+// An expert's weights stay the GGUF super-blocks, bit for bit: one super-block = 256 weights of one output row.
+// Under TP each card holds 1/cards of the inner columns: its gate and up rows, and its k range of every down row.
+// A card blob = [gate rows][up rows][down rows] at the offsets of IqBlobLayout.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace xenithium::kernels {
+
+enum class IqType : uint8_t { none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6, iq1_s = 7, iq1_m = 8 };
+
+// Bytes of one super-block (256 weights): 66, 74, 82, 98, 110, 136, 50, 56. 0 for none.
+constexpr int iq_block_bytes(IqType t) {
+  switch (t) {
+    case IqType::iq2_xxs: return 66;
+    case IqType::iq2_xs: return 74;
+    case IqType::iq2_s: return 82;
+    case IqType::iq3_xxs: return 98;
+    case IqType::iq3_s: return 110;
+    case IqType::iq4_xs: return 136;
+    case IqType::iq1_s: return 50;
+    case IqType::iq1_m: return 56;
+    case IqType::none: return 0;
+  }
+  return 0;
+}
+
+// One MoE layer's expert format, for one card of `cards` (TP: each card holds 1/cards of the inner columns).
+struct IqBlobLayout {
+  IqType gu = IqType::none, dn = IqType::none;  // gate and up have the same type
+  int hidden = 0, inter = 0, cards = 2;
+  size_t gate = 0, up = 0, down = 0;  // section offsets in a card blob (each a multiple of 64)
+  size_t bytes = 0, stride = 0;  // payload; stride = bytes rounded up to 4 KiB
+  int inter_c() const { return inter / cards; }
+  int gu_row_bytes() const { return hidden / 256 * iq_block_bytes(gu); }  // one gate or up row (k = hidden)
+  int dn_row_bytes() const { return inter_c() / 256 * iq_block_bytes(dn); }  // one card's part of a down row
+};
+
+// Requirements: hidden % 256 == 0, inter % (256 * cards) == 0.
+inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn) {
+  auto up64 = [](size_t v) { return (v + 63) / 64 * 64; };
+  IqBlobLayout l;
+  l.gu = gu;
+  l.dn = dn;
+  l.hidden = hidden;
+  l.inter = inter;
+  l.cards = cards;
+  const size_t gu_bytes = size_t(l.inter_c()) * l.gu_row_bytes();
+  l.gate = 0;
+  l.up = up64(l.gate + gu_bytes);
+  l.down = up64(l.up + gu_bytes);
+  l.bytes = l.down + size_t(hidden) * l.dn_row_bytes();
+  l.stride = (l.bytes + 4095) / 4096 * 4096;
+  return l;
+}
+
+// One card's part of one expert, wherever it is stored.
+struct IqExpertView {
+  const uint8_t *gate = nullptr;  // inter_c rows x gu_row_bytes, contiguous: this card's gate rows
+  const uint8_t *up = nullptr;  // the same for up
+  const uint8_t *down = nullptr;  // row n (n = 0..hidden-1) at down + n * dn_stride: dn_row_bytes of this card's k range
+  uint32_t dn_stride = 0;  // card blob: dn_row_bytes. GGUF in place: inter / 256 * iq_block_bytes(dn)
+};
+
+// A card blob (VRAM or host copy).
+inline IqExpertView iq_view(const IqBlobLayout &l, const uint8_t *card_blob) {
+  IqExpertView v;
+  v.gate = card_blob + l.gate;
+  v.up = card_blob + l.up;
+  v.down = card_blob + l.down;
+  v.dn_stride = uint32_t(l.dn_row_bytes());
+  return v;
+}
+
+// Host reference of the routed expert math for one expert at TP (spec 6.2), src/kernels/moe/moe_iq_ref.cpp.
+// Weights = llama.cpp's dequantize_row_iq* values in fp32. x: [rows][hidden] fp32 (rounded to bf16 inside).
+// g, u = fp32 dots of bf16 x, rounded to bf16; h = bf16(silu(min(g, c)) * clamp(u, -c, c)) (c = act_clamp; 0 = no clamp);
+// y = fp32 dot of h with the down weights, the sum of both cards' k parts. y: [rows][hidden] fp32.
+void moe_iq_ref(const IqBlobLayout &, const IqExpertView &card0, const IqExpertView &card1, float act_clamp, int rows,
+                const float *x, float *y);
+
+// Dequantise one row of n weights (n % 256 == 0) of type t into fp32, with the values of llama.cpp's
+// dequantize_row_iq*. For iq2_xxs, iq2_s, iq3_xxs, iq4_xs.
+void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n);
+
+}  // namespace xenithium::kernels
