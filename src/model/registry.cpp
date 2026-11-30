@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "xenithium/arch/flint/arch.hpp"
+#include "xenithium/arch/glm53/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -55,6 +56,7 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::qwen35::entry(),
       arch::llama::entry(),
       arch::flint::entry(),
+      arch::glm53::entry(),
   };
   return entries;
 }
