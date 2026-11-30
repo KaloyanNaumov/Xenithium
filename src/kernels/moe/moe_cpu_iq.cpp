@@ -218,6 +218,12 @@ XEN_IQ512 inline __m512i word_table(const int (&v)[N]) {
   return _mm512_load_si512(t);
 }
 
+// sh[2 q] = sh[2 q + 1] = d x (2 s_q + 1), s_q = the low dword of qword q of s (as scales<T> computes it: same bits)
+XEN_IQ512 inline void store_sh(float *sh, float d, __m512i s) {
+  const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(_mm512_or_si512(s, _mm512_slli_epi64(s, 32)), 1), _mm512_set1_epi32(1));
+  _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(v)));
+}
+
 template <IqType T>
 struct Dec512;
 
@@ -232,8 +238,9 @@ struct Dec512<IqType::iq2_xxs> {
         H2(ld512(iqt::iq2xxs_code_hi + 128)), H3(ld512(iqt::iq2xxs_code_hi + 192)), tbl(word_table({8, 25, 43, 0})),
         vctl(_mm512_set1_epi64(0x0e0c0a0806040200LL)), ctrl(_mm512_set1_epi64(0x352e2720352e2720LL)),
         bitpat(_mm512_set1_epi64(static_cast<long long>(0x8040201008040201ULL))), k0(ld512(iq::ksigns_iq2xs)), k1(ld512(iq::ksigns_iq2xs + 64)) {}
-  XEN_IQ512 void prep(const uint8_t *b) {
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq2_xxs>, in vector code
     const __m512i qv = ld512(b + iq::kIq2xxsQs);
+    store_sh(sh, half2f(ld<uint16_t>(b)) * 0.125f, _mm512_srli_epi64(qv, 60));
     signs = _mm512_permutex2var_epi8(k0, _mm512_and_si512(_mm512_multishift_epi64_epi8(ctrl, qv), _mm512_set1_epi8(0x7f)), k1);
     const __mmask64 h7 = _mm512_movepi8_mask(qv);
     clo = lut256(qv, h7, L0, L1, L2, L3);
@@ -258,9 +265,10 @@ struct Dec512<IqType::iq3_xxs> {
         H2(ld512(iqt::iq3xxs_code_hi + 128)), H3(ld512(iqt::iq3xxs_code_hi + 192)), tbl(word_table({4, 12, 20, 28, 36, 44, 52, 62})),
         vctl(_mm512_set1_epi64(0x1916131009060300LL)), ctrl(_mm512_set1_epi64(0x150e0700150e0700LL)),
         bitpat(_mm512_set1_epi64(static_cast<long long>(0x8040201008040201ULL))), k0(ld512(iq::ksigns_iq2xs)), k1(ld512(iq::ksigns_iq2xs + 64)) {}
-  XEN_IQ512 void prep(const uint8_t *b) {
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq3_xxs>, in vector code
     const __m512i qi = ld512(b + iq::kIq3xxsQs);
     const __m512i qv = _mm512_cvtepu32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + iq::kIq3xxsSs)));
+    store_sh(sh, half2f(ld<uint16_t>(b)) * 0.25f, _mm512_srli_epi64(qv, 28));
     signs = _mm512_permutex2var_epi8(k0, _mm512_and_si512(_mm512_multishift_epi64_epi8(ctrl, qv), _mm512_set1_epi8(0x7f)), k1);
     const __mmask64 h7 = _mm512_movepi8_mask(qi);
     clo = lut256(qi, h7, L0, L1, L2, L3);
@@ -286,7 +294,12 @@ struct Dec512<IqType::iq2_s> {
     rep4 = _mm512_load_si512(r);
     shf = _mm512_load_si512(s);
   }
-  XEN_IQ512 void prep(const uint8_t *b) {
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq2_s>: lane h = nibble h of the 8 scale bytes
+    const uint64_t sc = ld<uint64_t>(b + iq::kIq2sScales);
+    const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(static_cast<int>(sc))), _mm256_set1_epi32(static_cast<int>(sc >> 32)), 1);
+    const __m512i n = _mm512_and_si512(_mm512_srlv_epi32(w, _mm512_set_epi32(28, 24, 20, 16, 12, 8, 4, 0, 28, 24, 20, 16, 12, 8, 4, 0)), _mm512_set1_epi32(15));
+    const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(n, 1), _mm512_set1_epi32(1));
+    _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(half2f(ld<uint16_t>(b)) * 0.125f), _mm512_cvtepi32_ps(v)));
     const __m512i lo = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + iq::kIq2sQs)));
     const __m512i qh = _mm512_permutexvar_epi16(rep4, _mm512_cvtepu8_epi16(_mm256_castsi128_si256(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + iq::kIq2sQh)))));
     const __m512i hi = _mm512_slli_epi16(_mm512_and_si512(_mm512_srlv_epi16(qh, shf), _mm512_set1_epi16(3)), 8);
@@ -318,7 +331,14 @@ struct Dec512<IqType::iq4_xs> {
     for (int e = 0; e < 16; ++e) t[e] = bf_int(iq::kvalues_iq4nl[e]);
     tbl = _mm512_load_si512(t);
   }
-  XEN_IQ512 void prep(const uint8_t *) {}
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq4_xs>: lane j -> sub-block j / 2
+    const __m512i lo = _mm512_set1_epi32(static_cast<int>(ld<uint32_t>(b + iq::kIq4xsScalesL)));
+    const __m512i hi = _mm512_set1_epi32(static_cast<int>(ld<uint16_t>(b + iq::kIq4xsScalesH)));
+    const __m512i l4 = _mm512_and_si512(_mm512_srlv_epi32(lo, _mm512_set_epi32(28, 28, 24, 24, 20, 20, 16, 16, 12, 12, 8, 8, 4, 4, 0, 0)), _mm512_set1_epi32(15));
+    const __m512i h2 = _mm512_and_si512(_mm512_srlv_epi32(hi, _mm512_set_epi32(14, 14, 12, 12, 10, 10, 8, 8, 6, 6, 4, 4, 2, 2, 0, 0)), _mm512_set1_epi32(3));
+    const __m512i ls = _mm512_sub_epi32(_mm512_or_si512(l4, _mm512_slli_epi32(h2, 4)), _mm512_set1_epi32(32));
+    _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(half2f(ld<uint16_t>(b))), _mm512_cvtepi32_ps(ls)));
+  }
   XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
     const __m256i m4 = _mm256_set1_epi8(15);
     const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + iq::kIq4xsQs + 32 * c));
@@ -351,8 +371,7 @@ XEN_IQ512 void rows16_512(const uint8_t *w0, size_t rs, int nsb, const uint16_t 
     for (int r = 0; r < R; ++r) acc[r] = _mm512_setzero_ps();
     for (int sb = 0; sb < nsb; ++sb) {
       const uint8_t *b = w0 + i * rs + static_cast<size_t>(sb) * bb;
-      scales<T>(b, sh);
-      dec.prep(b);
+      dec.prep(b, sh);
       for (int c = 0; c < 4; ++c) {
         __m512i lo, hi;
         dec.chunk(b, c, lo, hi);
