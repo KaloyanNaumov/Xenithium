@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <random>
 #include <string>
 #include <thread>
@@ -131,6 +132,81 @@ k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
 }
 uint64_t handle(int m, int e) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(e); }
 
+// Golden data (llama.cpp's run of the model; the port lead's folder, or $XEN_MOE_GOLDEN): for layers 3, 11, 12 and
+// tokens 0, 12, 24, 31, the routed sum sum_j w[t][j] expert_{topk[t][j]}(ffn_norm[t]) with the kernels (both card parts)
+// against ffn_moe_out. llama.cpp quantises x to Q8_K for its IQ dot products, so the bound is looser: NMSE <= 1e-3. This
+// also checks the GGUF offsets and the route's semantics (weights after the 2.5 scale). Reads up to about 0.7 GB.
+bool read_raw(const std::string &p, void *dst, size_t n) {
+  FILE *f = std::fopen(p.c_str(), "rb");
+  const bool ok = f && std::fread(dst, 1, n, f) == n;
+  if (f) std::fclose(f);
+  return ok;
+}
+double mem_available_gib() {
+  FILE *f = std::fopen("/proc/meminfo", "r");
+  char line[256];
+  double kb = 0;
+  while (f && std::fgets(line, sizeof line, f))
+    if (std::sscanf(line, "MemAvailable: %lf kB", &kb) == 1) break;
+  if (f) std::fclose(f);
+  return kb / (1024.0 * 1024.0);
+}
+void golden(const std::map<std::string, xen_test_gguf::Tensor> &ix, k::MoeCpuIsa isa, float clamp) {
+  const char *env = std::getenv("XEN_MOE_GOLDEN");
+  const std::string dir = env && *env ? env : "/srv/storage4b/coordinator-data/xen-glm-c3bca911/golden";
+  struct stat st;
+  if (stat((dir + "/INDEX.json").c_str(), &st) != 0) {
+    std::printf("[SKIP] golden: no %s/INDEX.json\n", dir.c_str());
+    return;
+  }
+  if (mem_available_gib() < 30) {
+    std::printf("[SKIP] golden: MemAvailable %.1f GiB < 30\n", mem_available_gib());
+    return;
+  }
+  constexpr int T = 32, K = 8;
+  const int toks[4] = {0, 12, 24, 31};
+  for (int layer : {3, 11, 12}) {
+    const std::string L = "-" + std::to_string(layer);
+    std::vector<float> xn(static_cast<size_t>(T) * H), wt(T * K), yo(static_cast<size_t>(T) * H);
+    std::vector<int32_t> ids(T * K);
+    if (!read_raw(dir + "/ffn_norm" + L + ".f32", xn.data(), xn.size() * 4) || !read_raw(dir + "/ffn_moe_topk" + L + ".i32", ids.data(), ids.size() * 4) ||
+        !read_raw(dir + "/ffn_moe_weights_scaled" + L + ".f32", wt.data(), wt.size() * 4) ||
+        !read_raw(dir + "/ffn_moe_out" + L + ".f32", yo.data(), yo.size() * 4)) {
+      std::printf("[SKIP] golden layer %d: a file is missing or short (names of the port lead's 09:31 message)\n", layer);
+      continue;
+    }
+    std::map<int, Expert> cache;
+    double num = 0, den = 0;
+    for (int t : toks) {
+      std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+      for (int i = 0; i < H; ++i) xb[i] = f2bf(xn[static_cast<size_t>(t) * H + i]);
+      std::vector<double> y(H, 0.0);
+      for (int j = 0; j < K; ++j) {
+        const int e = ids[t * K + j];
+        if (e < 0 || e >= E) {
+          CHECK(false, "golden layer %d token %d: expert id %d", layer, t, e);
+          return;
+        }
+        if (!cache.count(e)) cache.emplace(e, load(ix, layer, e));
+        const Expert &x = cache.at(e);
+        for (int c = 0; c < C; ++c) {
+          std::vector<uint16_t> h;
+          std::vector<float> yc;
+          run_card(isa, x.l, x.gguf(c), clamp, xb, 1u, h, yc);
+          for (int i = 0; i < H; ++i) y[i] += static_cast<double>(wt[t * K + j]) * yc[i];
+        }
+      }
+      for (int i = 0; i < H; ++i) {
+        const double r = yo[static_cast<size_t>(t) * H + i];
+        num += (y[i] - r) * (y[i] - r), den += r * r;
+      }
+    }
+    const double nmse = den > 0 ? num / den : 1.0;
+    std::printf("golden layer %2d: routed sum vs llama.cpp ffn_moe_out, 4 tokens, %zu experts: NMSE %.3e\n", layer, cache.size(), nmse);
+    CHECK(nmse <= 1e-3, "golden layer %d: NMSE %.3e > 1e-3", layer, nmse);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -240,6 +316,7 @@ int main() {
     }
     std::free(mail);
   }
+  golden(ix, simd, clamp);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
