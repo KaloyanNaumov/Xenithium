@@ -95,7 +95,13 @@ struct Config {
 
   // Throws std::runtime_error naming the key or the broken invariant.
   static Config parse(const model::ModelConfig &mc);
+  // Debug: the first n layers only (layers, ratios, kv and index sources cut; engram.layers kept). For a check of the
+  // first blocks on a pack with only those trunk layers (the dev pack). The head then reads layer n-1's streams.
+  Config truncated(int n) const;
 };
+
+// The dense tensors of `c` (DeepseekArch::dense_plan for the parsed config; the model passes a truncated one).
+std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoint &ck, const model::DeployParams &p);
 
 // GGUF tensor name of block `layer`: "blk.<layer>.<rest>".
 std::string block_name(int layer, const std::string &rest);
