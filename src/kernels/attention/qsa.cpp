@@ -94,7 +94,7 @@ inline int i4_enc(float v, float inv) {
 template <QsaKv KV, bool TREE>
 sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
                  const QsaScratch &sc, int ring_from = 0) {
-  const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), units = aq + hkv + 1, ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
+  const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), units = aq + hkv + kQsaIdxHeads + 1, ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
   const int kvq = qn + s.peer_q_n();  // k's first column
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens(), tree_row0 = c.tree_row0;
   const float eps = s.eps;
@@ -212,12 +212,16 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           reinterpret_cast<bf16 *>(kp)[slot * kD + d] = bf16(kn);
           reinterpret_cast<bf16 *>(vp)[slot * kD + d] = bf16(vv);
         }
-      } else {
+      } else if (u < aq + hkv + kQsaIdxHeads) {
+        // an indexer head per work-group (they ran one after another in one work-group: the prep's critical path)
+        const int hh = u - aq - hkv;
         const float *yir = yi + static_cast<size_t>(r) * ldi;
-        for (int hh = 0; hh < kQsaIdxHeads; ++hh) {
-          const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, vpos);
-          if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
-        }
+        const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, vpos);
+        if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
+      } else {
+        // the raw index key to the ring, the row's complete blocks, and the block it closes (reads the ring at
+        // positions before the step only: no other work-group of the launch writes them)
+        const float *yir = yi + static_cast<size_t>(r) * ldi;
         if (d < kID && r >= ring_from) ring[(p % kQsaRing) * kID + d] = bf16(bfr(yir[kQsaIdxHeads * kID + d]));
         if (d == 0) nblk[r] = (vpos + 1) / kQsaCompress;
         if ((vpos + 1) % kQsaCompress == 0) {
