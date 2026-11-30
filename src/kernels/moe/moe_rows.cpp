@@ -311,7 +311,8 @@ sycl::event stage_copy(sycl::queue &q, const MoeWeights &w, const MoeRowsScratch
 // ---- 3c: the host stage (MoeRowsScratch::hs_mail) -------------------------------------------------
 // One work-group: rows per expert, then each cold expert with rows claims a slot k < cap: hs_mail->src[k] = its blob
 // (the file map), tab2[e] = stage slot k. Then the request (the route launch's protocol: a system fence, then req).
-sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &w, const MoeRowsScratch &sc) {
+// With hot (a split call): hot[e] = a hot expert's blob, nullptr for a cold one; tab2[e] = nullptr for a hot expert.
+sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &w, const MoeRowsScratch &sc, const uint8_t **hot) {
   const int E = s.experts, A = m * s.topk, cap = sc.stage_cap;
   const int32_t *ids = sc.ids;
   const uint8_t *cold = w.cold;
@@ -339,7 +340,12 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
           if (k < cap) mail->src[k] = reinterpret_cast<uint64_t>(b);
           b = stage + static_cast<size_t>(k < cap ? k : 0) * stride;
         }
-        tab2[i] = b;
+        if (hot) {
+          hot[i] = cold[i] != 0 ? nullptr : b;
+          tab2[i] = cold[i] != 0 ? b : nullptr;
+        } else {
+          tab2[i] = b;
+        }
       }
       sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
       sycl::group_barrier(it.get_group());
@@ -456,6 +462,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeigh
       const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
       const int e = sp[0], p0 = sp[1], n = sp[2];
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.dn_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
       esimd::simd<float, kSeg * kW> acc(0.f);
@@ -540,6 +547,7 @@ sycl::event gate_up8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeW
       const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
       const int e = sp[0], p0 = sp[1], n = sp[2];
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.gu_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
       const int nt = proj * tiles_i + j;
@@ -605,6 +613,7 @@ sycl::event down8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
       const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
       const int e = sp[0], p0 = sp[1], n = sp[2];
       const uint8_t *blob = blobs[e];
+      if (!blob) return;  // the other pass of a split call (MoeRowsScratch::tab_hot); e is uniform per work-group where a barrier follows
       const uint8_t *codes = blob + lay.dn_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
       esimd::simd<uint32_t, kSeg> soff;
@@ -813,17 +822,56 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   const bool swiglu_early = shared_early && fuse && m > 0;
   ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc) : topk<32>(q, s, m, sc.logits, w.router.n, sc);
+  // The routed experts from the blob table of ws: gate_up, then down. A split call runs it twice (MoeRowsScratch::tab_hot):
+  // every launch here but the in-place h rotation (W4A16 under rot, not split) gives the same bits when run again.
+  // MoeShape:rot: the routed experts read bf16(H_128 x) and bf16(H_64 h).
+  // a8 + rot: rotation and quantiser in one launch each (moe_rot_quant_rows: the same bits as
+  // moe_hadamard_rows then quant_rows, without the bf16 round trip); no rotated x copy is needed.
+  auto routed = [&](const MoeWeights &ws) {
+    if (a8) {
+      if (!quant_early) {
+        if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);
+        else quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
+      }
+      ev.gate_up = gate_up8(q, s, max_segs, ws, sc);
+      if (s.rot) moe_rot_quant_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.hq, sc.hs, kHalf, true);
+      else quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
+      ev.down = down8(q, s, max_segs, ws, sc);
+    } else {
+      const bf16 *xe = x;
+      if (s.rot && m > 0) {
+        moe_hadamard_rows(q, m, s.hidden, s.hidden, x, sc.xr, kGroup);
+        xe = sc.xr;
+      }
+      // the work-group-per-block kernels when the caller gave the block list
+      const bool blocks = sc.blk && sc.blk_n && moe_rows_blk_shape(s);
+      const int max_blks = moe_rows_max_blks(s, m);
+      ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
+      if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
+      const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
+      ev.down = blocks                ? moe_rows_down_blk(q, s, max_blks, ws, sc)
+                : s.hidden % 32 == 0 ? moe_rows_down2(q, s, max_segs, ws, sc)
+                : quarters           ? down<kQuarter>(q, s, max_segs, ws, sc)
+                                     : down<kHalf>(q, s, max_segs, ws, sc);
+    }
+  };
   // The host stage: the plan before group, so that the pool's copy runs beside it
   const bool host_stage = sc.hs_mail && w.cold;
+  const bool split = host_stage && sc.tab_hot && !(s.rot && !a8);
   if (host_stage) {
     if (!sc.hs_ring || !sc.hs_state || !sc.stage || !sc.tab2 || sc.stage_cap < 1 || sc.stage_cap > kMoeStageMax || sc.stage_stride % (kHsWords * 4))
       throw std::invalid_argument("moe_rows: the host stage needs hs_ring, hs_state, stage, tab2, 1..1024 slots and a 256-byte stride");
-    hs_plan(q, s, m, w, sc);
+    hs_plan(q, s, m, w, sc, split ? sc.tab_hot : nullptr);
   }
   ev.route = group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
   if (host_stage) {
+    if (split) {  // the hot experts first, while the pool copies the cold blobs (MoeRowsScratch::tab_hot)
+      MoeWeights wh = w;
+      wh.blobs = sc.tab_hot;
+      routed(wh);
+    }
     hs_wait(q, sc);
     hs_copy(q, sc);
     ws.blobs = sc.tab2;
@@ -833,35 +881,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     stage_copy(q, w, sc);
     ws.blobs = sc.tab2;
   }
-  // MoeShape:rot: the routed experts read bf16(H_128 x) and bf16(H_64 h).
-  // a8 + rot: rotation and quantiser in one launch each (moe_rot_quant_rows: the same bits as
-  // moe_hadamard_rows then quant_rows, without the bf16 round trip); no rotated x copy is needed.
-  if (a8) {
-    if (!quant_early) {
-      if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);
-      else quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
-    }
-    ev.gate_up = gate_up8(q, s, max_segs, ws, sc);
-    if (s.rot) moe_rot_quant_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.hq, sc.hs, kHalf, true);
-    else quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
-    ev.down = down8(q, s, max_segs, ws, sc);
-  } else {
-    const bf16 *xe = x;
-    if (s.rot && m > 0) {
-      moe_hadamard_rows(q, m, s.hidden, s.hidden, x, sc.xr, kGroup);
-      xe = sc.xr;
-    }
-    // the work-group-per-block kernels when the caller gave the block list
-    const bool blocks = sc.blk && sc.blk_n && moe_rows_blk_shape(s);
-    const int max_blks = moe_rows_max_blks(s, m);
-    ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
-    if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
-    const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
-    ev.down = blocks                ? moe_rows_down_blk(q, s, max_blks, ws, sc)
-              : s.hidden % 32 == 0 ? moe_rows_down2(q, s, max_segs, ws, sc)
-              : quarters           ? down<kQuarter>(q, s, max_segs, ws, sc)
-                                   : down<kHalf>(q, s, max_segs, ws, sc);
-  }
+  routed(ws);
   // A part's own rows on this card, as rows of the call.
   auto own_rows = [&](const MoeSplitPart &p, int *lo, int *hi) {
     pair_split_owner_rows(s.card, p.m, lo, hi, p.send->sp->cards);

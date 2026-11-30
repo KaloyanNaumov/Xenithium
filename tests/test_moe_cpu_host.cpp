@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
 #include <random>
 #include <thread>
@@ -204,12 +205,17 @@ int main() {
     std::memset(sm, 0, sizeof(k::MoeStageMail));
     const size_t stride = (600u << 10) + 1024;  // three copy pieces, the last one short
     const int cap = 7;
-    std::vector<uint8_t> ring(stride * cap, 0), src(stride * 9);
+    // the ring 4096-aligned (as the server's pinned ring: the non-temporal copy path), the blobs 8 bytes off 32 (unaligned loads)
+    const size_t ring_n = stride * cap;
+    auto *ring = static_cast<uint8_t *>(std::aligned_alloc(4096, (ring_n + 4095) / 4096 * 4096));
+    std::memset(ring, 0, ring_n);
+    std::vector<uint8_t> src(stride * 9 + 64);
+    const size_t src0 = 40 - reinterpret_cast<uintptr_t>(src.data()) % 32;  // src.data() + src0 is 8 mod 32
     for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(rng() & 0xffu);
     std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * k::kStepRows32 * H, 0.f);
     k::MoeCpuOptions o;
     o.isa = best, o.threads = 4, o.first_core = -1;
-    k::MoeCpuStage st{sm, ring.data(), stride, cap};
+    k::MoeCpuStage st{sm, ring, stride, cap};
     k::MoeCpuPool pool(s0, o, mail, x.data(), ypool.data(), st);
     const uint32_t masks[1] = {0x3u};
     const uint8_t *bl[1] = {blobs[2]};
@@ -217,21 +223,22 @@ int main() {
     for (int run = 0; run < 20; ++run) {
       const int n = 1 + run % cap;
       want_blobs += static_cast<uint64_t>(n);
-      std::fill(ring.begin(), ring.end(), uint8_t{0});
-      for (int i = 0; i < n; ++i) sm->src[i] = reinterpret_cast<uint64_t>(src.data() + static_cast<size_t>((i * 5 + run) % 9) * stride);
+      std::memset(ring, 0, ring_n);
+      for (int i = 0; i < n; ++i) sm->src[i] = reinterpret_cast<uint64_t>(src.data() + src0 + static_cast<size_t>((i * 5 + run) % 9) * stride);
       sm->n = n;
       const uint32_t r = __atomic_load_n(&sm->req, __ATOMIC_ACQUIRE) + 1;
       __atomic_store_n(&sm->req, r, __ATOMIC_RELEASE);
       while (__atomic_load_n(&sm->done, __ATOMIC_ACQUIRE) != r) {
       }
       bool same = true;
-      for (int i = 0; i < n && same; ++i) same = std::memcmp(ring.data() + static_cast<size_t>(i) * stride, reinterpret_cast<const uint8_t *>(sm->src[i]), stride) == 0;
-      for (size_t b = static_cast<size_t>(n) * stride; b < ring.size() && same; ++b) same = ring[b] == 0;
+      for (int i = 0; i < n && same; ++i) same = std::memcmp(ring + static_cast<size_t>(i) * stride, reinterpret_cast<const uint8_t *>(sm->src[i]), stride) == 0;
+      for (size_t b = static_cast<size_t>(n) * stride; b < ring_n && same; ++b) same = ring[b] == 0;
       CHECK(same, "stage run %d (%d blobs): ring slot i == blob i, nothing past slot n", run, n);
       pool.run_once(1, 16, masks, bl);
     }
     CHECK(pool.staged() == 20 && pool.staged_blobs() == want_blobs && pool.served() == 20, "stage counters: %llu requests, %llu blobs, %llu decode requests",
           static_cast<unsigned long long>(pool.staged()), static_cast<unsigned long long>(pool.staged_blobs()), static_cast<unsigned long long>(pool.served()));
+    std::free(ring);
     std::free(sm);
     std::free(mail);
   }

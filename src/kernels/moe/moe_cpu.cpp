@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -462,14 +463,44 @@ void MoeCpuPool::compute(Req &q) {
 // A host-stage request: jobs of kCopyPiece bytes over every blob, taken from next_gu like the gate_up jobs.
 namespace {
 constexpr size_t kCopyPiece = 256 << 10;
+// The ring (hundreds of MiB, read next by the card over PCIe) takes non-temporal stores: no read-for-ownership of the
+// destination lines, so the copy moves 2 bytes of DRAM traffic per byte instead of 3 (glibc's memcpy uses plain stores
+// below its non-temporal threshold, which a 256 KiB piece is). dst 32-byte aligned; an sfence ends each piece, before the
+// job counter tells the poller (which then raises done for the card). XEN_MOE_CPU_STAGE_NT=0: plain memcpy.
+XEN_AVX2 void copy_nt(uint8_t *dst, const uint8_t *src, size_t n) {
+  size_t i = 0;
+  for (; i + 128 <= n; i += 128) {
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+    const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 32));
+    const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 64));
+    const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 96));
+    _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + i), a);
+    _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + i + 32), b);
+    _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + i + 64), c);
+    _mm256_stream_si256(reinterpret_cast<__m256i *>(dst + i + 96), d);
+  }
+  if (i < n) std::memcpy(dst + i, src + i, n - i);
+  _mm_sfence();
 }
+bool stage_nt() {
+  static const bool on = [] {
+    const char *v = std::getenv("XEN_MOE_CPU_STAGE_NT");
+    return !v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+}  // namespace
 void MoeCpuPool::copy(Req &q) {
   const size_t pieces = (st_.stride + kCopyPiece - 1) / kCopyPiece;
   const int total = q.n * static_cast<int>(pieces);
+  const bool nt = o_.isa != MoeCpuIsa::none && stage_nt() && reinterpret_cast<uintptr_t>(st_.ring) % 32 == 0 && st_.stride % 32 == 0;
   for (int j; (j = q.next_gu.fetch_add(1)) < total;) {
     const int e = j / static_cast<int>(pieces);
     const size_t off = static_cast<size_t>(j % static_cast<int>(pieces)) * kCopyPiece;
-    std::memcpy(st_.ring + static_cast<size_t>(e) * st_.stride + off, q.blob[e] + off, std::min(kCopyPiece, st_.stride - off));
+    uint8_t *dst = st_.ring + static_cast<size_t>(e) * st_.stride + off;
+    const size_t len = std::min(kCopyPiece, st_.stride - off);
+    if (nt) copy_nt(dst, q.blob[e] + off, len);
+    else std::memcpy(dst, q.blob[e] + off, len);
     q.left_gu.fetch_sub(1);
   }
 }
