@@ -331,8 +331,14 @@ inline simd<float, N> iq_sigmoid(simd<float, N> x) SYCL_ESIMD_FUNCTION {
 }
 
 // ---- gate_up ---------------------------------------------------------------------------------------------------------
+// Two row sources. Decode (LIST false): work-group row 0 = slot u of the route record, rows = its mask, h at
+// (u kM + row) HW, down's out = fp32 partial at (u kM + row) H. List (LIST true, moe_rows): work-group row 0 = segment
+// u of moe_rows' expert list (expert, first list position, <= 16 rows), x row = rowmap[position], h at position x HW
+// (HW = inter_local), down's out = bf16 y at position x H.
 struct IqGuArgs {
   const MoeRoute *rt;
+  const uint8_t *const *blobs;  // list: the layer's blob table
+  const int32_t *seg, *seg_n, *rowmap;  // list
   const bf16 *x;
   bf16 *h;
   int H, HW, kM, S;
@@ -340,26 +346,56 @@ struct IqGuArgs {
   float clamp;
 };
 
-template <int T, int LK, int SG, int NB, int R, int MR>
+// The work-group's rows: blob, row count and (decode) the mask. False = no work.
+template <bool LIST>
+inline bool iq_wg_rows(const MoeRoute *rt, const uint8_t *const *blobs, const int32_t *seg, const int32_t *seg_n, int u, const uint8_t *&blob,
+                       uint32_t &mm, int &first, int &n) SYCL_ESIMD_FUNCTION {
+  if constexpr (LIST) {
+    if (u >= seg_n[0]) return false;
+    const simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(u) * 4);
+    blob = blobs[sp[0]], first = sp[1], n = sp[2], mm = 0;
+  } else {
+    if (u >= rt->count) return false;
+    blob = rt->blob[u], mm = rt->mask[u], first = 0, n = __builtin_popcount(mm);
+  }
+  return blob != nullptr && n > 0;  // null = a host-pool expert (decode) or the other pass of a split call (list)
+}
+// The pass's MR rows: idx = the h / out row index (decode: the row; list: the list position), xr = the x row.
+// Entries past the last row repeat it (computed, not stored).
+template <bool LIST, int MR>
+inline void iq_pass_rows(const int32_t *rowmap, uint32_t &mm, int first, int n, int p0, int (&idx)[MR], int (&xr)[MR]) SYCL_ESIMD_FUNCTION {
+  if constexpr (LIST) {
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+      idx[m] = first + (p0 + m < n ? p0 + m : n - 1);
+      xr[m] = rowmap ? rowmap[idx[m]] : idx[m];
+    }
+  } else {
+    iq_next_rows<MR>(mm, idx);
+#pragma unroll
+    for (int m = 0; m < MR; ++m) xr[m] = idx[m];
+  }
+}
+
+template <int T, int LK, int SG, int NB, int R, int MR, bool LIST>
 class IqGateUpK;
 
-template <typename DEC, int LK, int SG, int NB, int R, int MR>
+template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false>
 sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
   constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
   constexpr int kRed = 2 * kIqSMax * MR * R * static_cast<int>(sizeof(float));
   constexpr int NW = NB * DEC::BX / 4;
   static_assert(NB * DEC::BX % 4 == 0, "a work-item's row segment must be whole dwords");
   const int items = 2 * a.S;
-  return q.parallel_for<IqGateUpK<static_cast<int>(DEC::kType), LK, SG, NB, R, MR>>(
+  return q.parallel_for<IqGateUpK<static_cast<int>(DEC::kType), LK, SG, NB, R, MR, LIST>>(
       sycl::nd_range<2>({static_cast<size_t>(nl), static_cast<size_t>(tiles) * items}, {1, static_cast<size_t>(items)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kTab + kRed>();
         const int u = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_group(1)), lid = static_cast<int>(it.get_local_id(1));
-        const MoeRoute *rt = a.rt;
-        const int count = rt->count;
-        const uint8_t *blob = rt->blob[u];
-        uint32_t mm = rt->mask[u];
-        if (u >= count || !blob) return;  // uniform per work-group; null = the host pool's expert
+        const uint8_t *blob = nullptr;
+        uint32_t mm = 0;
+        int first = 0, n = 0;
+        if (!iq_wg_rows<LIST>(a.rt, a.blobs, a.seg, a.seg_n, u, blob, mm, first, n)) return;  // uniform per work-group
         if constexpr (LK == 3) iq_slm_table<DEC>(lid, items);
         const int g = lid >= a.S ? 1 : 0, s = lid - g * a.S;
         const uint8_t *wp = blob + (g ? a.up_off : a.gate_off) + static_cast<size_t>(j) * R * a.row_bytes + s * (NB * DEC::BX);
@@ -367,17 +403,17 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
 #pragma unroll
         for (int r = 0; r < R; ++r) raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + static_cast<size_t>(r) * a.row_bytes));
         IqCtx c = iq_ctx<DEC::kIL>();
-        const int n = __builtin_popcount(mm);
+        const size_t hbase = LIST ? 0 : static_cast<size_t>(u) * a.kM;
         for (int p0 = 0; p0 < n; p0 += MR) {
-          int row[MR];
-          iq_next_rows<MR>(mm, row);
+          int idx[MR], xr[MR];
+          iq_pass_rows<LIST, MR>(a.rowmap, mm, first, n, p0, idx, xr);
           simd<int32_t, MR * NB * 64> aq;
           simd<float, MR * NB * 8> ad;
 #pragma unroll
           for (int m = 0; m < MR; ++m) {
             simd<int32_t, NB * 64> qm;
             simd<float, NB * 8> dm;
-            iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(row[m]) * a.H + s * NB * kQK, qm, dm);
+            iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(xr[m]) * a.H + s * NB * kQK, qm, dm);
             aq.template select<NB * 64, 1>(m * NB * 64) = qm;
             ad.template select<NB * 8, 1>(m * NB * 8) = dm;
           }
@@ -399,7 +435,7 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
 #pragma unroll
             for (int m = 0; m < MR; ++m) {
               if (p0 + m >= n) break;
-              bf16 *hp = a.h + (static_cast<size_t>(u) * a.kM + row[m]) * a.HW + j * R;
+              bf16 *hp = a.h + (hbase + idx[m]) * a.HW + j * R;
               simd<bf16, R> hr = hv.template select<R, 1>(m * R);
               esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(hp), hr.template bit_cast_view<uint32_t>().read());
             }
@@ -412,32 +448,34 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
 // ---- down ------------------------------------------------------------------------------------------------------------
 struct IqDnArgs {
   const MoeRoute *rt;
+  const uint8_t *const *blobs;
+  const int32_t *seg, *seg_n;
   const bf16 *h;
-  float *partial;
+  float *partial;  // decode
+  bf16 *y;  // list
   int H, HW, kM, S, G;
   uint32_t row_bytes, down_off;
 };
 
-template <int T, int LK, int SG, int NB, int R, int MR>
+template <int T, int LK, int SG, int NB, int R, int MR, bool LIST>
 class IqDownK;
 
-template <typename DEC, int LK, int SG, int NB, int R, int MR>
+template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false>
 sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
   constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
   constexpr int kRed = kIqDnItems * MR * R * static_cast<int>(sizeof(float));
   constexpr int NW = NB * DEC::BX / 4;
   static_assert(NB * DEC::BX % 4 == 0, "a work-item's row segment must be whole dwords");
   const int items = a.G * a.S, tiles = a.H / (R * a.G);
-  return q.parallel_for<IqDownK<static_cast<int>(DEC::kType), LK, SG, NB, R, MR>>(
+  return q.parallel_for<IqDownK<static_cast<int>(DEC::kType), LK, SG, NB, R, MR, LIST>>(
       sycl::nd_range<2>({static_cast<size_t>(nl), static_cast<size_t>(tiles) * items}, {1, static_cast<size_t>(items)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kTab + kRed>();
         const int u = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_group(1)), lid = static_cast<int>(it.get_local_id(1));
-        const MoeRoute *rt = a.rt;
-        const int count = rt->count;
-        const uint8_t *blob = rt->blob[u];
-        uint32_t mm = rt->mask[u];
-        if (u >= count || !blob) return;
+        const uint8_t *blob = nullptr;
+        uint32_t mm = 0;
+        int first = 0, n = 0;
+        if (!iq_wg_rows<LIST>(a.rt, a.blobs, a.seg, a.seg_n, u, blob, mm, first, n)) return;
         if constexpr (LK == 3) iq_slm_table<DEC>(lid, items);
         const int g = lid / a.S, s = lid - g * a.S;
         const int n0 = (j * a.G + g) * R;
@@ -446,19 +484,18 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
 #pragma unroll
         for (int r = 0; r < R; ++r) raw[r] = iq_load<NW>(reinterpret_cast<const uint32_t *>(wp + static_cast<size_t>(r) * a.row_bytes));
         IqCtx c = iq_ctx<DEC::kIL>();
-        const bf16 *hs = a.h + static_cast<size_t>(u) * a.kM * a.HW + s * NB * kQK;
-        float *ps = a.partial + static_cast<size_t>(u) * a.kM * a.H + n0;
-        const int n = __builtin_popcount(mm);
+        const size_t hbase = LIST ? 0 : static_cast<size_t>(u) * a.kM;
+        const bf16 *hs = a.h + s * NB * kQK;
         for (int p0 = 0; p0 < n; p0 += MR) {
-          int row[MR];
-          iq_next_rows<MR>(mm, row);
+          int idx[MR], xr[MR];
+          iq_pass_rows<LIST, MR>(nullptr, mm, first, n, p0, idx, xr);  // (xr unused: no row map read)
           simd<int32_t, MR * NB * 64> aq;
           simd<float, MR * NB * 8> ad;
 #pragma unroll
           for (int m = 0; m < MR; ++m) {
             simd<int32_t, NB * 64> qm;
             simd<float, NB * 8> dm;
-            iq_quant<NB, DEC::kIL>(hs + static_cast<size_t>(row[m]) * a.HW, qm, dm);
+            iq_quant<NB, DEC::kIL>(hs + (hbase + idx[m]) * a.HW, qm, dm);
             aq.template select<NB * 64, 1>(m * NB * 64) = qm;
             ad.template select<NB * 8, 1>(m * NB * 8) = dm;
           }
@@ -474,7 +511,14 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
 #pragma unroll
             for (int m = 0; m < MR; ++m) {
               if (p0 + m >= n) break;
-              esimd::block_store<float, R>(ps + static_cast<size_t>(row[m]) * a.H, simd<float, R>(sums.template select<R, 1>(m * R)));
+              const simd<float, R> v = sums.template select<R, 1>(m * R);
+              if constexpr (LIST) {
+                simd<bf16, R> yb = v;
+                esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(a.y + static_cast<size_t>(idx[m]) * a.H + n0),
+                                                    yb.template bit_cast_view<uint32_t>().read());
+              } else {
+                esimd::block_store<float, R>(a.partial + (hbase + idx[m]) * a.H + n0, v);
+              }
             }
           }
           if (a.S > 1) esimd::barrier();
@@ -531,7 +575,54 @@ sycl::event dn_by_type(sycl::queue &q, IqDnArgs a, int nl, int inter_c, int rows
   return dn_by_variant<DEC, 2, 8, 4>(q, a, nl, c);
 }
 
+// moe_rows (list rows): <= 16 rows per segment, passes of 4 rows, the default lookup and signs.
+template <typename DEC>
+sycl::event gu_list(sycl::queue &q, const IqGuArgs &a, int segs, int inter_c) {
+  return iq_gate_up<DEC, 1, 1, 2, 8, 4, true>(q, a, segs, inter_c / 8);
+}
+template <typename DEC>
+sycl::event dn_list(sycl::queue &q, IqDnArgs a, int segs, int inter_c) {
+  a.S = inter_c / (2 * kQK);
+  return iq_down<DEC, 1, 1, 2, 8, 4, true>(q, a, segs);
+}
+
+void iq_rows_check(const MoeShape &s, const MoeWeights &w, const MoeRowsScratch &sc) {
+  const IqBlobLayout &l = w.iq;
+  if (!s.iq || !s.tp || s.rot || l.hidden != s.hidden || l.inter != s.inter || l.cards != s.cards || s.hidden % 512 || s.hidden / 512 > kIqSMax ||
+      l.inter_c() % 512 || 4 * (l.inter_c() / 512) > kIqDnItems || !w.blobs || !sc.seg || !sc.seg_n || !sc.row || !sc.h || !sc.y)
+    throw std::invalid_argument("moe_iq_rows: needs MoeShape iq + tp (no rot), MoeWeights::iq of this shape and blobs, the segment list, h and y");
+}
+
 }  // namespace
+
+sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
+  iq_rows_check(s, w, sc);
+  const IqBlobLayout &l = w.iq;
+  IqGuArgs a{};
+  a.blobs = w.blobs, a.seg = sc.seg, a.seg_n = sc.seg_n, a.rowmap = sc.row, a.x = x, a.h = sc.h;
+  a.H = s.hidden, a.HW = s.inter_local(), a.kM = 0, a.S = s.hidden / (2 * kQK);
+  a.row_bytes = static_cast<uint32_t>(l.gu_row_bytes()), a.gate_off = static_cast<uint32_t>(l.gate), a.up_off = static_cast<uint32_t>(l.up);
+  a.clamp = s.act_clamp;
+  switch (l.gu) {
+    case IqType::iq2_xxs: return gu_list<DecIq2xxs>(q, a, max_segs, l.inter_c());
+    case IqType::iq2_s: return gu_list<DecIq2s>(q, a, max_segs, l.inter_c());
+    default: throw std::invalid_argument("moe_iq_rows_gate_up: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_s)");
+  }
+}
+
+sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
+  iq_rows_check(s, w, sc);
+  const IqBlobLayout &l = w.iq;
+  IqDnArgs a{};
+  a.blobs = w.blobs, a.seg = sc.seg, a.seg_n = sc.seg_n, a.h = sc.h, a.y = sc.y;
+  a.H = s.hidden, a.HW = s.inter_local(), a.kM = 0, a.G = 4;
+  a.row_bytes = static_cast<uint32_t>(l.dn_row_bytes()), a.down_off = static_cast<uint32_t>(l.down);
+  switch (l.dn) {
+    case IqType::iq3_xxs: return dn_list<DecIq3xxs>(q, a, max_segs, l.inter_c());
+    case IqType::iq4_xs: return dn_list<DecIq4xs>(q, a, max_segs, l.inter_c());
+    default: throw std::invalid_argument("moe_iq_rows_down: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs)");
+  }
+}
 
 sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc, int live,
                            IqConfig cfg) {

@@ -5,6 +5,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::kernels {
 
@@ -24,5 +25,11 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
                            IqConfig cfg = {});
 // down of the routed slots [0, live): partial[slot][row][0, hidden) = h . W_down over this card's k range (fp32).
 sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, const MoeWeights &w, const MoeScratch &sc, int live, IqConfig cfg = {});
+
+// moe_rows (prompts): gate_up and down of every segment of the call's expert list (MoeRowsScratch seg / seg_n / row),
+// at most max_segs. h bf16 [list position][inter_local]; y bf16 [list position][hidden] = this card's partial of y_e
+// (rounded to bf16, as moe_rows' int4 path). An expert with a null blob in w.blobs is skipped.
+sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
+sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 
 }  // namespace xenithium::kernels

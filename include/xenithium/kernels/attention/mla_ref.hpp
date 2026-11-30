@@ -74,8 +74,13 @@ struct MlaRefTrace {
 // Options of the reference.
 //   bf16_points: round to bf16 where mla_decode rounds (mla.hpp); false = plain fp32 (llama.cpp's f32 graph).
 //   head0, nheads: the q heads whose output enters `out` (a card's half: hq c, hq); all others still run the indexer.
+//   lc_cpu: llama.cpp's CPU rounding instead (the golden dumps; GLM-5.3-Flash UD-IQ2_XXS types): the activations of the
+//     Q5_K matrices (q_a, o) round to Q8_K, those of the Q8_0 matrices (kv_a, indexer k / gate / q_b, q_b, k_b, v_b)
+//     to Q8_0, proj (F32) none; the f16 cache rounds latents, index keys, gates and pooled keys to f16; flash attention
+//     rounds q_absorbed to f16.
 struct MlaRefOpts {
   bool bf16_points = false;
+  bool lc_cpu = false;
   int head0 = 0, nheads = -1;  // -1 = all heads
 };
 

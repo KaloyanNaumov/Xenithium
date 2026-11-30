@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -318,16 +319,15 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
         if (t0 >= ntok) return;
         const int nt = ntok - t0 < kTile ? ntok - t0 : kTile;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
-        {
-          constexpr int kPer = kTile / kI;
-          esimd::simd<int32_t, kPer> sl;
+        if (i < kTile / 4) {  // 4 slots (16 bytes) per item: the SLM block store's default alignment
+          esimd::simd<int32_t, 4> sl;
 #pragma unroll
-          for (int j = 0; j < kPer; ++j) {
-            int t = i * kPer + j;
+          for (int j = 0; j < 4; ++j) {
+            int t = i * 4 + j;
             t = t < nt ? t : nt - 1;  // dead slots repeat the last token
             sl[j] = lat_slot(pages, sel_token(every, t0 + t, nsel, nblk, sel + static_cast<size_t>(r) * kMlaTopPools));
           }
-          esimd::slm_block_store<int32_t, kPer>(so(kTokOff + i * kPer), sl);
+          esimd::slm_block_store<int32_t, 4>(so(kTokOff + i * 4), sl);
         }
         esimd::barrier();
         esimd::simd<bf16, kG * 16> qa;  // [8 heads][this item's 16 dims]
@@ -443,6 +443,112 @@ sycl::event merge(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c
   });
 }
 
+// ---- head_mv, k-split form (the default; XEN_MLA_HMV=1 picks head_mv above) ---------------------------------------
+// The same products and the same bits on every card: one work-group of KS = KD / 128 threads per (head, 16 outputs);
+// thread j sums k in [128 j, 128 j + 128) for every row, in two 64-k halves (16 weight rows x 64 k per load round);
+// thread 0 adds the KS partials in thread order, scales and rounds. RB = DPAS row blocks (rows <= 8 RB, 1 or 4).
+template <bool XF, bool I8W, int KD, int RB>
+class MlaHeadMv2K;
+template <bool XF, bool I8W, int KD, int RB>
+sycl::event head_mv2(sycl::queue &q, int rows, int heads, int n, const MlaHeadWeights &w, const void *x, int x_ld, bf16 *y, int y_ld) {
+  constexpr int KC = 128, KS = KD / KC, KH = 64;
+  static_assert(KD % KC == 0 && KS >= 1 && KS <= 8, "KD = 128 .. 1024");
+  const int nb = n / 16;
+  const auto *W8 = static_cast<const int8_t *>(w.w);
+  const auto *Wb = static_cast<const bf16 *>(w.w);
+  const float *ws = w.scale;
+  return q.parallel_for<MlaHeadMv2K<XF, I8W, KD, RB>>(
+      sycl::nd_range<1>(static_cast<size_t>(heads) * nb * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<KS * RB * 128 * 4>();
+        const int g = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
+        const int h = g / nb, n0 = (g % nb) * 16, k0 = j * KC;
+        const size_t wrow0 = static_cast<size_t>(h) * n + n0;
+        esimd::simd<float, 128 * RB> c(0.f);
+#pragma unroll
+        for (int kh = 0; kh < KC; kh += KH) {
+          esimd::simd<bf16, 16 * KH> wr;  // [16 outputs][64 k]
+#pragma unroll
+          for (int nn = 0; nn < 16; ++nn) {
+            if constexpr (I8W) {
+              const esimd::simd<int8_t, KH> codes = esimd::block_load<int8_t, KH>(W8 + (wrow0 + nn) * KD + k0 + kh);
+              wr.template select<KH, 1>(nn * KH) = esimd::simd<float, KH>(codes);
+            } else {
+              wr.template select<KH, 1>(nn * KH) = esimd::block_load<bf16, KH>(Wb + (wrow0 + nn) * KD + k0 + kh);
+            }
+          }
+#pragma unroll
+          for (int kc = 0; kc < KH / 16; ++kc) {
+            esimd::simd<bf16, 256> wt;
+#pragma unroll
+            for (int nn = 0; nn < 16; ++nn) wt.template select<16, 1>(nn * 16) = wr.template select<16, 1>(nn * KH + kc * 16);
+            esimd::simd<uint32_t, 128> kd = wt.template bit_cast_view<uint32_t>();
+            esimd::simd<uint32_t, 128> bd;
+#pragma unroll
+            for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
+            const esimd::simd<bf16, 256> bk = bd.template bit_cast_view<bf16>();
+            const int kx = k0 + kh + kc * 16;
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) {
+              esimd::simd<bf16, 128> a(0.f);
+#pragma unroll
+              for (int rr = 0; rr < 8; ++rr) {
+                const int row = rb * 8 + rr;
+                if (row < rows) {
+                  const size_t off = static_cast<size_t>(row) * x_ld + static_cast<size_t>(h) * KD + kx;
+                  if constexpr (XF)
+                    a.template select<16, 1>(rr * 16) = esimd::block_load<float, 16>(static_cast<const float *>(x) + off);
+                  else
+                    a.template select<16, 1>(rr * 16) = esimd::block_load<bf16, 16>(static_cast<const bf16 *>(x) + off);
+                }
+              }
+              esimd::simd<float, 128> cb = c.template select<128, 1>(rb * 128);
+              cb = xmx::dpas<8, 8, float, float, bf16, bf16>(cb, bk, a);
+              c.template select<128, 1>(rb * 128) = cb;
+            }
+          }
+        }
+        if constexpr (KS > 1) {
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) esimd::slm_block_store<float, 128>(static_cast<uint32_t>((j * RB + rb) * 128 * 4), c.template select<128, 1>(rb * 128));
+          esimd::barrier();
+          if (j != 0) return;
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) {
+            esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(static_cast<uint32_t>(rb * 128 * 4));
+#pragma unroll
+            for (int t = 1; t < KS; ++t) sum += esimd::slm_block_load<float, 128>(static_cast<uint32_t>((t * RB + rb) * 128 * 4));
+            c.template select<128, 1>(rb * 128) = sum;
+          }
+        }
+        esimd::simd<float, 16> scale(1.f);
+        if constexpr (I8W) scale = esimd::block_load<float, 16>(ws + wrow0);
+#pragma unroll
+        for (int rb = 0; rb < RB; ++rb)
+#pragma unroll
+          for (int rr = 0; rr < 8; ++rr) {
+            const int row = rb * 8 + rr;
+            if (row < rows) {
+              const esimd::simd<float, 16> v = c.template select<16, 1>(rb * 128 + rr * 16) * scale;
+              esimd::block_store<bf16, 16>(y + static_cast<size_t>(row) * y_ld + static_cast<size_t>(h) * n + n0, esimd::simd<bf16, 16>(v));
+            }
+          }
+      });
+}
+
+// absorb (KD 256) / expand (KD 512) with the weight kind and the row count picked at run time
+template <bool XF, int KD>
+sycl::event head_product(sycl::queue &q, int rows, int heads, int n, const MlaHeadWeights &w, const void *x, int x_ld, bf16 *y, int y_ld) {
+  static const bool old = [] {
+    const char *e = std::getenv("XEN_MLA_HMV");
+    return e && *e == '1';
+  }();
+  const bool i8 = w.kind == DenseKind::i8;
+  if (old) return i8 ? head_mv<XF, true, KD>(q, rows, heads, n, w, x, x_ld, y, y_ld) : head_mv<XF, false, KD>(q, rows, heads, n, w, x, x_ld, y, y_ld);
+  if (rows <= 8)
+    return i8 ? head_mv2<XF, true, KD, 1>(q, rows, heads, n, w, x, x_ld, y, y_ld) : head_mv2<XF, false, KD, 1>(q, rows, heads, n, w, x, x_ld, y, y_ld);
+  return i8 ? head_mv2<XF, true, KD, 4>(q, rows, heads, n, w, x, x_ld, y, y_ld) : head_mv2<XF, false, KD, 4>(q, rows, heads, n, w, x, x_ld, y, y_ld);
+}
+
 void check_shape(const MlaShape &s, const MlaWeights &w, const char *who) {
   const std::string n(who);
   if (s.latent != kL || s.qk_dim != kMlaQk || s.idx_heads != kIH || s.idx_dim != kID || s.idx_pool != kMlaPool ||
@@ -510,10 +616,7 @@ MlaEvents mla_decode(sycl::queue &q, const MlaShape &s, int rows, const mla_bf16
   e.ia = dense_gemm(q, rows, x, w.ia, sc.yi);
   e.prep = prep(q, s, rows, w, c, sw, sc);
   e.qb = dense_gemm(q, rows, sc.qr, w.qb, sc.yq);
-  if (w.kb.kind == DenseKind::i8)
-    e.absorb = head_mv<true, true, kMlaQk>(q, rows, hq, kL, w.kb, sc.yq, s.q_n(), sc.qabs, hq * kL);
-  else
-    e.absorb = head_mv<true, false, kMlaQk>(q, rows, hq, kL, w.kb, sc.yq, s.q_n(), sc.qabs, hq * kL);
+  e.absorb = head_product<true, kMlaQk>(q, rows, hq, kL, w.kb, sc.yq, s.q_n(), sc.qabs, hq * kL);
   if (select) {
     const int stride = static_cast<int>(mla_score_words(c.max_tokens, kStepRows32) / kStepRows32);
     const int blk_bound = step.pos_bound / kMlaPool;
@@ -529,10 +632,7 @@ MlaEvents mla_decode(sycl::queue &q, const MlaShape &s, int rows, const mla_bf16
   }
   e.attn = attn(q, s, rows, c, sw, sc);
   e.merge = merge(q, s, rows, c, sw, sc);
-  if (w.vb.kind == DenseKind::i8)
-    e.expand = head_mv<false, true, kL>(q, rows, hq, kMlaQk, w.vb, sc.ol, hq * kL, sc.attn, s.o_k());
-  else
-    e.expand = head_mv<false, false, kL>(q, rows, hq, kMlaQk, w.vb, sc.ol, hq * kL, sc.attn, s.o_k());
+  e.expand = head_product<false, kL>(q, rows, hq, kMlaQk, w.vb, sc.ol, hq * kL, sc.attn, s.o_k());
   e.o = dense_gemm(q, rows, sc.attn, w.o, sc.partial);
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;

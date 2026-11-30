@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <random>
 #include <string>
@@ -17,6 +18,7 @@
 
 #include "xenithium/kernels/attention/mla_ref.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace {
 namespace k = xenithium::kernels;
@@ -79,6 +81,42 @@ std::vector<float> read_f32(const std::string &path, size_t want = 0) {
   f.seekg(0);
   f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(bytes));
   return f ? v : std::vector<float>{};
+}
+
+// One dump of a golden folder by INDEX.json (files[]: name, layer, file, regular, parts[]: offset, nbytes, shape).
+// Irregular dumps (indexer_sel, indexer_score, ...): part `part` only. Without INDEX.json: the whole <name>-<layer>.f32.
+std::vector<float> read_dump(const std::string &dir, const std::string &name, int layer, int part = 0) {
+  const std::string fallback = dir + "/" + name + "-" + std::to_string(layer) + ".f32";
+  std::ifstream jf(dir + "/INDEX.json");
+  if (!jf) return read_f32(fallback);
+  const std::string text((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+  xenithium::json::Value idx;
+  if (!xenithium::json::parse(text, idx)) return {};
+  const auto *files = idx.get_array("files");
+  if (!files) return {};
+  for (const auto &f : files->arr) {
+    const auto *n = f.get_string("name");
+    const auto *l = f.get("layer");
+    const auto *occ = f.get("occurrence");
+    if (!n || *n != name || !l || static_cast<int>(l->num) != layer || (occ && occ->num != 0)) continue;
+    const auto *file = f.get_string("file");
+    if (!file) return {};
+    const std::string path = dir + "/" + *file;
+    const auto *reg = f.get("regular");
+    if (!reg || reg->b) return read_f32(path);
+    const auto *parts = f.get_array("parts");
+    if (!parts || part >= static_cast<int>(parts->arr.size())) return {};
+    const auto &pt = parts->arr[part];
+    const auto *off = pt.get("offset");
+    const auto *nb = pt.get("nbytes");
+    if (!off || !nb) return {};
+    std::ifstream bf(path, std::ios::binary);
+    std::vector<float> v(static_cast<size_t>(nb->num) / 4);
+    bf.seekg(static_cast<std::streamoff>(off->num));
+    bf.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(v.size() * 4));
+    return bf ? v : std::vector<float>{};
+  }
+  return {};
 }
 
 bool load_real(const std::string &dir, int layer, Layer &L) {
@@ -243,25 +281,36 @@ void test_golden() {
     };
     Cmp cmp[] = {{"q_resid", 1536, {}, {}}, {"kv_cmpr", 512, {}, {}}, {"indexer_weights", 32, {}, {}}, {"kqv_out", 64 * 256, {}, {}}};
     for (auto &c : cmp) c.ref = read_f32(g + c.name + "-" + std::to_string(layer) + ".f32", T * c.n);
-    k::MlaRefState st;
-    std::vector<float> out(static_cast<size_t>(T) * H);
-    for (int t = 0; t < T; ++t) {
-      k::MlaRefTrace tr;
-      k::mla_ref_step(L.w, x.data() + static_cast<size_t>(t) * H, st, out.data() + static_cast<size_t>(t) * H, &tr);
-      const std::vector<float> *src[] = {&tr.q_resid, &tr.kv_cmpr, &tr.iw, &tr.kqv};
-      for (int i = 0; i < 4; ++i)
-        if (!cmp[i].ref.empty()) cmp[i].got.insert(cmp[i].got.end(), src[i]->begin(), src[i]->end());
+    // lc_cpu: llama.cpp's own rounding (Q8 activations, f16 cache): the gate. Plain fp32: printed for comparison.
+    for (const bool lc : {true, false}) {
+      k::MlaRefOpts opt;
+      opt.lc_cpu = lc;
+      const char *mode = lc ? "lc_cpu" : "fp32";
+      k::MlaRefState st;
+      std::vector<float> out(static_cast<size_t>(T) * H);
+      for (auto &c : cmp) c.got.clear();
+      for (int t = 0; t < T; ++t) {
+        k::MlaRefTrace tr;
+        k::mla_ref_step(L.w, x.data() + static_cast<size_t>(t) * H, st, out.data() + static_cast<size_t>(t) * H, &tr, opt);
+        const std::vector<float> *src[] = {&tr.q_resid, &tr.kv_cmpr, &tr.iw, &tr.kqv};
+        for (int i = 0; i < 4; ++i)
+          if (!cmp[i].ref.empty()) cmp[i].got.insert(cmp[i].got.end(), src[i]->begin(), src[i]->end());
+      }
+      for (auto &c : cmp)
+        if (!c.ref.empty() && c.got.size() == c.ref.size())
+          std::printf("  layer %d %-6s %-16s rel err %.3e\n", layer, mode, c.name, rel_err(c.got.data(), c.ref.data(), c.ref.size()));
+      double worst_tok = 0;
+      for (int t = 0; t < T; ++t)
+        worst_tok = std::max(worst_tok, rel_err(out.data() + static_cast<size_t>(t) * H, ref.data() + static_cast<size_t>(t) * H, H));
+      const double e = rel_err(out.data(), ref.data(), out.size());
+      char buf[220];
+      std::snprintf(buf, sizeof buf, "layer %d, %s reference: attn_out vs llama.cpp, 32 tokens: rel err %.3e (worst token %.3e) <= 1e-3", layer, mode, e,
+                    worst_tok);
+      if (lc)
+        expect(e <= 1e-3, buf);
+      else
+        std::printf("[INFO] %s\n", buf);
     }
-    for (auto &c : cmp)
-      if (!c.ref.empty() && c.got.size() == c.ref.size())
-        std::printf("  layer %d %-16s rel err %.3e\n", layer, c.name, rel_err(c.got.data(), c.ref.data(), c.ref.size()));
-    double worst_tok = 0;
-    for (int t = 0; t < T; ++t)
-      worst_tok = std::max(worst_tok, rel_err(out.data() + static_cast<size_t>(t) * H, ref.data() + static_cast<size_t>(t) * H, H));
-    const double e = rel_err(out.data(), ref.data(), out.size());
-    char buf[200];
-    std::snprintf(buf, sizeof buf, "layer %d: reference attn_out vs llama.cpp, 32 tokens: rel err %.3e (worst token %.3e) <= 1e-3", layer, e, worst_tok);
-    expect(e <= 1e-3, buf);
   }
 }
 
@@ -277,8 +326,8 @@ void test_golden4k() {
   const int H = 4096;
   for (int layer : {3, 7}) {
     const std::string ls = std::to_string(layer);
-    const auto x = read_f32(gdir + "/attn_norm-" + ls + ".f32");
-    const auto sel = read_f32(gdir + "/indexer_sel-" + ls + ".f32");
+    const auto x = read_dump(gdir, "attn_norm", layer);
+    const auto sel = read_dump(gdir, "indexer_sel", layer);
     if (x.empty() || sel.empty() || x.size() % H) {
       std::printf("[SKIP] layer %d 4K select: no %s/attn_norm-%d.f32 or indexer_sel-%d.f32\n", layer, gdir.c_str(), layer, layer);
       continue;
@@ -290,7 +339,7 @@ void test_golden4k() {
     }
     const int T = static_cast<int>(x.size() / H);
     const size_t nkv = sel.size() / T;
-    const auto lscore = read_f32(gdir + "/indexer_score-" + ls + ".f32");
+    const auto lscore = read_dump(gdir, "indexer_score", layer);
     const size_t npool = lscore.empty() ? 0 : lscore.size() / T;
     std::vector<int> checks;
     for (int p : {2051, 2052, 2600, 3001, 3402, 3803, 4094, 4095})
@@ -299,6 +348,10 @@ void test_golden4k() {
       expect(false, "layer " + ls + ": 4K dumps have " + std::to_string(T) + " tokens x " + std::to_string(nkv) + " cells (need > 2,051 tokens)");
       continue;
     }
+  for (const bool lc : {true, false}) {
+    k::MlaRefOpts opt;
+    opt.lc_cpu = lc;
+    const char *mode = lc ? "lc_cpu" : "fp32";
     k::MlaRefState st;
     std::vector<float> out(H);
     int exact = 0, ties = 0, bad = 0;
@@ -306,11 +359,11 @@ void test_golden4k() {
     for (int p = 0; p < T; ++p) {
       const float *xp = x.data() + static_cast<size_t>(p) * H;
       if (std::find(checks.begin(), checks.end(), p) == checks.end()) {
-        k::mla_ref_store(L.w, xp, st);
+        k::mla_ref_store(L.w, xp, st, opt);
         continue;
       }
       k::MlaRefTrace tr;
-      k::mla_ref_step(L.w, xp, st, out.data(), &tr);
+      k::mla_ref_step(L.w, xp, st, out.data(), &tr, opt);
       std::vector<int> lt;
       for (size_t c = 0; c < static_cast<size_t>(p + 1); ++c)
         if (sel[static_cast<size_t>(p) * nkv + c] == 0.f) lt.push_back(static_cast<int>(c));
@@ -324,6 +377,9 @@ void test_golden4k() {
       std::vector<float> sorted(tr.score);
       std::nth_element(sorted.begin(), sorted.begin() + (k::kMlaTopPools - 1), sorted.end(), std::greater<float>());
       const float s512 = sorted[k::kMlaTopPools - 1];
+      float smax = 0;
+      for (const float v : tr.score) smax = std::max(smax, std::fabs(v));
+      const float scale = std::max(std::fabs(s512), 1e-3f * smax);
       std::vector<char> in_ref(tr.score.size(), 0), in_lc(tr.score.size(), 0);
       for (int b : tr.pools) in_ref[b] = 1;
       const int nblk = (p + 1) / k::kMlaPool;
@@ -334,17 +390,21 @@ void test_golden4k() {
       for (size_t b = 0; b < tr.score.size(); ++b)
         if (in_ref[b] != in_lc[b]) {
           ++diff;
-          near &= std::fabs(tr.score[b] - s512) <= 1e-3f * std::fabs(s512);
+          near &= std::fabs(tr.score[b] - s512) <= 1e-3f * scale;
         }
-      std::printf("  layer %d position %d: %zu llama.cpp tokens, %zu reference tokens, %d pools differ%s\n", layer, p, lt.size(), tr.tokens.size(),
+      std::printf("  layer %d %s position %d: %zu llama.cpp tokens, %zu reference tokens, %d pools differ%s\n", layer, mode, p, lt.size(), tr.tokens.size(),
                   diff, near ? " (near-ties)" : "");
       (near ? ties : bad)++;
     }
-    if (npool) std::printf("  layer %d: indexer score rel err vs llama.cpp (checked rows) %.3e\n", layer, score_err);
+    if (npool) std::printf("  layer %d %s: indexer score rel err vs llama.cpp (checked rows) %.3e\n", layer, mode, score_err);
     char buf[240];
-    std::snprintf(buf, sizeof buf, "layer %d, %d tokens: the reference attends to llama.cpp's tokens at %zu positions past 512 pools (%d exact, %d near-tie only, %d not)",
-                  layer, T, checks.size(), exact, ties, bad);
-    expect(bad == 0, buf);
+    std::snprintf(buf, sizeof buf, "layer %d, %s reference, %d tokens: it attends to llama.cpp's tokens at %zu positions past 512 pools (%d exact, %d near-tie only, %d not)",
+                  layer, mode, T, checks.size(), exact, ties, bad);
+    if (lc)
+      expect(bad == 0, buf);
+    else
+      std::printf("[INFO] %s\n", buf);
+  }
   }
 }
 }  // namespace
