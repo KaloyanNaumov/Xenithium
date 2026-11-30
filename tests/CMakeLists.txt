@@ -69,3 +69,5 @@ xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
 # and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
 xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
+xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
