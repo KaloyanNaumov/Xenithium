@@ -196,9 +196,13 @@ class Model {
     double pass_a_ms = 0, pool_ms = 0, pass_b_ms = 0, head_ms = 0, total_ms = 0;  // host wall time, summed over the calls
     uint64_t cold_pairs = 0, served = 0, missed = 0;  // card 0's pool: (row, expert) pairs computed in groups; requests answered from the store / not
     size_t dev_bytes = 0, pinned_bytes = 0, store_bytes = 0;  // per card: VRAM and pinned host of the group buffers; the pool store (pageable)
+    // The path of each MoE layer of each call: stream (the cold experts to the card) or pool; card 0's streamed blobs and bytes,
+    // the host's time in the stream layers (after pass A: fills, copies and the card's picks), the pool's fill time
+    uint64_t stream_layers = 0, pool_layers = 0, streamed = 0, stream_bytes = 0;
+    double stream_ms = 0, fill_ms = 0;
   };
   const GroupStats &group_stats() const { return gst_; }
-  void reset_group_stats() { gst_.calls = 0, gst_.chunks = 0, gst_.pass_a_ms = gst_.pool_ms = gst_.pass_b_ms = gst_.head_ms = gst_.total_ms = 0, gst_.cold_pairs = gst_.served = gst_.missed = 0; }
+  void reset_group_stats() { gst_.calls = 0, gst_.chunks = 0, gst_.pass_a_ms = gst_.pool_ms = gst_.pass_b_ms = gst_.head_ms = gst_.total_ms = 0, gst_.cold_pairs = gst_.served = gst_.missed = 0, gst_.stream_layers = gst_.pool_layers = gst_.streamed = gst_.stream_bytes = 0, gst_.stream_ms = gst_.fill_ms = 0; }
 
  private:
   struct Card;
@@ -215,6 +219,7 @@ class Model {
   void setup_moe_cpu();
   void setup_group();
   void release_group();
+  void stream_layer(int m, int n);  // the prompt group's stream path for MoE slot m (model_group.cpp)
   void cpu_timeout_check() const;
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);

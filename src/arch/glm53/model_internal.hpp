@@ -13,6 +13,7 @@
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -86,6 +87,28 @@ struct Model::Group {
   } card[2];
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
   kernels::MoeCpuGroup pool[2];
+  // The stream path (the cold experts to the card; XEN_PROMPT_STREAM, default on): per MoE layer, when the group's cold
+  // pairs are at least `ratio` x its cold experts. Per card: the picks of the group (moe_route_picks of each chunk's
+  // record), the fp32 partial, moe_rows_picks' scratch for pass_rows rows, the hot table of each MoE slot (a cold expert:
+  // null), the ring (two halves of `slots` blobs: pinned host, which the pool fills, and VRAM, which the card copies it
+  // to), and one table per ring piece of the layer (device, and its pinned host copy).
+  bool stream = false;
+  int slots = 0, pass_rows = 512, pieces_max = 0;
+  double ratio = 12;
+  size_t stride = 0;
+  struct StreamCard {
+    float *yf = nullptr;
+    int32_t *ids = nullptr;
+    float *topw = nullptr, *sg = nullptr;
+    kernels::MoeRowsScratch rsc;
+    const uint8_t **hot = nullptr;  // device [MoE slots][experts]
+    const uint8_t **tab = nullptr;  // device [pieces_max][experts]
+    const uint8_t **tab_host = nullptr;  // pinned [pieces_max][experts]
+    uint8_t *vram[2] = {}, *pin[2] = {};
+    std::vector<uint64_t> cold;  // the layer's cold experts (handles, first-seen order)
+    kernels::MoeCpuFill fill;
+    sycl::event dma[2];
+  } st[2];
 };
 
 }  // namespace xenithium::arch::glm53

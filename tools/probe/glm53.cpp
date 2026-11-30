@@ -337,10 +337,13 @@ int cmd_glm53(int argc, char **argv) {
   if (m.prompt_group_rows() > 0) {
     const auto &gs = m.group_stats();
     std::printf("glm53: prompt group %s\n", m.load_stats().prompt_group.c_str());
-    std::printf("glm53: prompt group: %d calls, %d steps; host ms: pass A %.1f, pool groups %.1f, pass B %.1f, head %.1f, total %.1f; cold pairs %llu, "
+    std::printf("glm53: prompt group: %d calls, %d steps; host ms: pass A %.1f, pool or stream %.1f, pass B %.1f, head %.1f, total %.1f; cold pairs %llu, "
                 "requests from the store %llu, not matched %llu; pool store %.1f MiB per card\n",
                 gs.calls, gs.chunks, gs.pass_a_ms, gs.pool_ms, gs.pass_b_ms, gs.head_ms, gs.total_ms, static_cast<unsigned long long>(gs.cold_pairs),
                 static_cast<unsigned long long>(gs.served), static_cast<unsigned long long>(gs.missed), static_cast<double>(gs.store_bytes) / 1048576.0);
+    std::printf("glm53: prompt group paths: %llu MoE layers streamed, %llu by the pool; streamed %llu blobs (%.2f GB, card 0), stream host ms %.1f, pool fill ms %.1f\n",
+                static_cast<unsigned long long>(gs.stream_layers), static_cast<unsigned long long>(gs.pool_layers), static_cast<unsigned long long>(gs.streamed),
+                static_cast<double>(gs.stream_bytes) / 1e9, gs.stream_ms, gs.fill_ms);
   }
   if (profile_prompt) {
     m.set_part_profile(true);

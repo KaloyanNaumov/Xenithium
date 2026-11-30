@@ -21,6 +21,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <cstddef>
 #include <cstdint>
@@ -163,6 +164,16 @@ struct MoeCpuGroup {
   }
 };
 
+// A prompt group's stream fill (IQ path): the pool's threads write the card blob (IqBlobLayout, this card's part) of each
+// listed expert into ring slot i (at i x stride, pinned host), from the store's view (MoeCpuShape::resolve). The card then
+// copies the ring into VRAM and computes the experts there (moe_rows_picks). Padding between sections is not written.
+struct MoeCpuFill {
+  int n = 0;  // experts (at most kMoeCpuMax)
+  const uint64_t *handle = nullptr;  // [n] the mailbox words (IqExpertStore handles)
+  uint8_t *ring = nullptr;
+  size_t stride = 0;  // >= every listed expert's IqBlobLayout::bytes
+};
+
 inline constexpr int kMoeCpuSlowUs = 3000;  // MoeCpuPool::slow counts the requests that took longer
 
 struct MoeCpuOptions {
@@ -204,6 +215,13 @@ class MoeCpuPool {
   void run_group(MoeCpuGroup &g, int timeout_ms);
   // Serve the card's next requests from g's store, chunk 0 first; null = off. Set it while no request is in flight.
   void serve_group(const MoeCpuGroup *g);
+  // The stream fill (MoeCpuFill; IQ path only): start_fill returns at once (f must stay valid until wait_fill returns);
+  // wait_fill waits at most timeout_ms, then throws (the pool skips the jobs left first). One fill at a time, and no
+  // run_group meanwhile.
+  void start_fill(const MoeCpuFill &f);
+  void wait_fill(int timeout_ms);
+  uint64_t fill_blobs() const { return fill_blobs_.load(std::memory_order_relaxed); }
+  double fill_us() const { return static_cast<double>(fill_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the pool's fill time
   uint64_t group_runs() const { return group_runs_.load(std::memory_order_relaxed); }
   uint64_t group_pairs() const { return group_pairs_.load(std::memory_order_relaxed); }  // (row, expert) pairs computed in groups
   double group_us() const { return static_cast<double>(group_ns_.load(std::memory_order_relaxed)) * 1e-3; }
@@ -217,6 +235,7 @@ class MoeCpuPool {
     int n = 0;
     bool copy = false;  // a host-stage request: blob[i] -> the ring's slot i, in pieces (next_gu / left_gu count pieces)
     MoeCpuGroup *group = nullptr;  // a prompt group's compute (run_group): jobs over g's experts; left_dn counts its jobs
+    const MoeCpuFill *fill = nullptr;  // a stream fill (start_fill): kFillJobs jobs per expert; left_dn counts them
     uint32_t mask[kMoeCpuMax] = {};
     const uint8_t *blob[kMoeStageMax] = {};
     const IqBlobLayout *lay[kMoeCpuMax] = {};  // IQ path: the expert's layout and this card's part (resolve)
@@ -236,8 +255,10 @@ class MoeCpuPool {
   void copy(Req &q);
   void compute_group(Req &q);
   void serve_group_compute(MoeCpuGroup &g);  // thread 0: one run_group
+  void serve_fill(const MoeCpuFill &f);  // thread 0: one start_fill
+  void fill(Req &q);
   bool serve_from_group(uint32_t r);  // thread 0: request r from the serve group's store (false: no match)
-  void run(Req &q) { q.copy ? copy(q) : q.group ? compute_group(q) : compute(q); }
+  void run(Req &q) { q.copy ? copy(q) : q.fill ? fill(q) : q.group ? compute_group(q) : compute(q); }
   MoeCpuShape s_;
   MoeCpuOptions o_;
   MoeCpuMail *mail_;
@@ -254,6 +275,10 @@ class MoeCpuPool {
   alignas(64) std::atomic<MoeCpuGroup *> group_job_{nullptr};  // run_group -> thread 0
   alignas(64) std::atomic<uint32_t> group_seq_{0}, group_done_{0};
   alignas(64) std::atomic<bool> group_abort_{false};
+  alignas(64) std::atomic<const MoeCpuFill *> fill_job_{nullptr};  // start_fill -> thread 0
+  alignas(64) std::atomic<uint32_t> fill_seq_{0}, fill_done_{0};
+  std::chrono::steady_clock::time_point fill_t0_{};
+  std::atomic<uint64_t> fill_blobs_{0}, fill_ns_{0};
   std::atomic<const MoeCpuGroup *> serve_g_{nullptr};
   std::atomic<int> serve_c_{0};  // the next chunk serve_g_ answers
   std::atomic<uint64_t> group_runs_{0}, group_pairs_{0}, group_ns_{0}, group_served_{0}, group_missed_{0};

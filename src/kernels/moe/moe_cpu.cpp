@@ -602,6 +602,7 @@ void MoeCpuPool::serve_stage(uint32_t r) {
   q.n = n;
   q.copy = true;
   q.group = nullptr;
+  q.fill = nullptr;
   for (int i = 0; i < n; ++i) q.blob[i] = reinterpret_cast<const uint8_t *>(st_.mail->src[i]);
   q.next_gu.store(0);
   q.left_gu.store(n * static_cast<int>((st_.stride + kCopyPiece - 1) / kCopyPiece));
@@ -624,6 +625,7 @@ void MoeCpuPool::serve(uint32_t r) {
   q.n = n;
   q.copy = false;
   q.group = nullptr;
+  q.fill = nullptr;
   for (int i = 0; i < n; ++i) {
     q.mask[i] = mail_->mask[i];
     q.blob[i] = reinterpret_cast<const uint8_t *>(mail_->blob[i]);
@@ -669,7 +671,7 @@ void MoeCpuPool::worker(int t) {
   auto last = clk::now();
   const auto spin = std::chrono::microseconds(o_.spin_us);
   if (t == 0) {  // the poller: the card's requests (decode experts, and the prefill's host stage)
-    uint32_t seen = seen0_, sseen = sseen0_, gseen = 0;
+    uint32_t seen = seen0_, sseen = sseen0_, gseen = 0, fseen = 0;
     while (!stop_.load(std::memory_order_relaxed)) {
       const uint32_t r = vload(&mail_->req);
       if (r != seen) {
@@ -683,6 +685,14 @@ void MoeCpuPool::worker(int t) {
         gseen = gs;
         serve_group_compute(*group_job_.load(std::memory_order_acquire));
         group_done_.store(gs, std::memory_order_release);
+        last = clk::now();
+        continue;
+      }
+      const uint32_t fs = fill_seq_.load(std::memory_order_acquire);
+      if (fs != fseen) {
+        fseen = fs;
+        serve_fill(*fill_job_.load(std::memory_order_acquire));
+        fill_done_.store(fs, std::memory_order_release);
         last = clk::now();
         continue;
       }
@@ -812,12 +822,85 @@ void MoeCpuPool::serve_group_compute(MoeCpuGroup &g) {
   q.n = 0;
   q.copy = false;
   q.group = &g;
+  q.fill = nullptr;
   q.next_gu.store(0);
   q.left_gu.store(0);
   q.left_dn.store(E * (gj + dj));
   gen_.store(gg);  // the workers go
   compute_group(q);
   while (q.left_dn.load() > 0) cpu_relax();
+}
+
+// The stream fill: kFillJobs jobs per expert (gate halves, up halves, down row quarters), each a copy from the store's
+// view into the expert's ring slot in the card-blob layout (iq_view's sections).
+namespace {
+constexpr int kFillJobs = 8;
+}
+void MoeCpuPool::start_fill(const MoeCpuFill &f) {
+  if (!s_.iq || !s_.resolve) throw std::logic_error("MoeCpuPool::start_fill: the IQ path only");
+  if (f.n < 0 || f.n > kMoeCpuMax || (f.n > 0 && (!f.handle || !f.ring || f.stride == 0))) throw std::invalid_argument("MoeCpuPool::start_fill");
+  group_abort_.store(false);
+  fill_t0_ = clk::now();
+  fill_job_.store(&f, std::memory_order_release);
+  fill_seq_.store(fill_seq_.load() + 1, std::memory_order_release);
+}
+
+void MoeCpuPool::wait_fill(int timeout_ms) {
+  const uint32_t seq = fill_seq_.load();
+  const auto end = fill_t0_ + std::chrono::milliseconds(std::max(1, timeout_ms));
+  bool late = false;
+  while (fill_done_.load(std::memory_order_acquire) != seq) {  // after an abort the jobs left are skipped: a short wait
+    if (!late && clk::now() > end) late = true, group_abort_.store(true);
+    std::this_thread::yield();
+  }
+  if (late) throw std::runtime_error("MoeCpuPool: a stream fill took longer than " + std::to_string(timeout_ms) + " ms");
+  fill_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - fill_t0_).count()), std::memory_order_relaxed);
+}
+
+void MoeCpuPool::serve_fill(const MoeCpuFill &f) {
+  const uint32_t gg = gen_.load() + 1;
+  Req &q = req_[gg & 1u];
+  while (q.users.load() > 0) cpu_relax();
+  for (int e = 0; e < f.n; ++e) {
+    const uint64_t hd = f.handle[e];
+    q.lay[e] = &s_.iq[(hd >> 32) & 0x7fffffffu];
+    q.view[e] = s_.resolve(s_.resolve_ctx, hd, s_.card);
+    if (q.lay[e]->bytes > f.stride) throw std::logic_error("MoeCpuPool::serve_fill: a blob past the ring stride");
+  }
+  q.n = f.n;
+  q.copy = false;
+  q.group = nullptr;
+  q.fill = &f;
+  q.next_gu.store(0);
+  q.left_gu.store(0);
+  q.left_dn.store(f.n * kFillJobs);
+  gen_.store(gg);  // the workers go
+  fill(q);
+  while (q.left_dn.load() > 0) cpu_relax();
+  fill_blobs_.fetch_add(static_cast<uint64_t>(f.n), std::memory_order_relaxed);
+}
+
+void MoeCpuPool::fill(Req &q) {
+  const MoeCpuFill &f = *q.fill;
+  const int total = q.n * kFillJobs;
+  for (int j; (j = q.next_gu.fetch_add(1)) < total;) {
+    if (!group_abort_.load(std::memory_order_relaxed)) {
+      const int e = j / kFillJobs, part = j % kFillJobs;
+      const IqBlobLayout &l = *q.lay[e];
+      const IqExpertView &v = q.view[e];
+      uint8_t *dst = f.ring + static_cast<size_t>(e) * f.stride;
+      const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes(), half = gu / 2;
+      if (part < 4) {  // gate / up: contiguous rows; halves
+        const size_t off = (part & 1) ? half : 0, len = (part & 1) ? gu - half : half;
+        std::memcpy(dst + (part < 2 ? l.gate : l.up) + off, (part < 2 ? v.gate : v.up) + off, len);
+      } else {  // down: rows n of this card's k range (dn_row_bytes at v.down + n x dn_stride)
+        const int H = l.hidden, n0 = H * (part - 4) / 4, n1 = H * (part - 3) / 4;
+        const size_t rb = static_cast<size_t>(l.dn_row_bytes());
+        for (int n = n0; n < n1; ++n) std::memcpy(dst + l.down + static_cast<size_t>(n) * rb, v.down + static_cast<size_t>(n) * v.dn_stride, rb);
+      }
+    }
+    q.left_dn.fetch_sub(1);
+  }
 }
 
 // Jobs: every expert's gate_up jobs (gu_job_ tiles each), then their down jobs (dn_job_ tiles); a down job waits only for

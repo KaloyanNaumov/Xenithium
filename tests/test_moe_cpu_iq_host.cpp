@@ -423,6 +423,29 @@ int main() {
       CHECK(lbad == 0 && pool.group_missed() == 1, "serve card %d: a changed request: %d rows differ, %llu missed (want 0, 1)", card, lbad,
             static_cast<unsigned long long>(pool.group_missed()));
       pool.serve_group(nullptr);
+      // the stream fill: the 3 experts (and one twice) into ring slots = their card blobs (the sections; padding is not written)
+      {
+        const uint64_t hs[4] = {handle(2, experts[2]), handle(0, experts[0]), handle(1, experts[1]), handle(0, experts[0])};
+        size_t st = 0;
+        for (const Expert &x : xs) st = std::max(st, x.l.stride);
+        std::vector<uint8_t> ring(4 * st, 0xa5);
+        k::MoeCpuFill f;
+        f.n = 4, f.handle = hs, f.ring = ring.data(), f.stride = st;
+        pool.start_fill(f);
+        pool.wait_fill(20000);
+        int fbad = 0;
+        for (int i = 0; i < 4; ++i) {
+          const Expert &x = xs[static_cast<size_t>((hs[i] >> 32) & 0x7fffffffu)];
+          const std::vector<uint8_t> b = x.blob(card);
+          const size_t gb = static_cast<size_t>(Ic) * x.l.gu_row_bytes(), db = static_cast<size_t>(H) * x.l.dn_row_bytes();
+          const uint8_t *r = ring.data() + static_cast<size_t>(i) * st;
+          fbad += std::memcmp(r + x.l.gate, b.data() + x.l.gate, gb) != 0;
+          fbad += std::memcmp(r + x.l.up, b.data() + x.l.up, gb) != 0;
+          fbad += std::memcmp(r + x.l.down, b.data() + x.l.down, db) != 0;
+        }
+        CHECK(fbad == 0 && pool.fill_blobs() == 4, "fill card %d: %d sections differ from the card blobs, %llu blobs", card, fbad,
+              static_cast<unsigned long long>(pool.fill_blobs()));
+      }
       std::printf("group card %d (fast %d): %d chunks, %d experts, %d pairs, most rows %d; per-chunk %.1f ms, group %.1f ms; store %.1f MB\n", card,
                   card == 1, kChunks, g.experts(), g.pairs(), most, chunk_ms, group_ms, static_cast<double>(g.bytes()) / 1e6);
     }
