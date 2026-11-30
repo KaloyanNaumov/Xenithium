@@ -316,6 +316,120 @@ int main() {
     }
     std::free(mail);
   }
+  // Check 3 of the prompt group (MoeCpuGroup): 7 chunks (the last one 13 rows), each chunk's list of the 3 experts with
+  // random row masks, so an expert has more than 32 rows in the group. run_group's store = the per-chunk requests' y
+  // (same bits); serve_group answers the same requests from the store; a request that does not match is computed live.
+  // Card 0 with the plain schedule, card 1 with XEN_MOE_CPU_FAST=1.
+  {
+    constexpr int kChunks = 7, kLast = 13;
+    const std::vector<float> xin = inputs(kChunks * 32);
+    std::vector<uint16_t> gx(static_cast<size_t>(kChunks) * 32 * H);
+    for (size_t i = 0; i < xin.size(); ++i) gx[i] = f2bf(xin[i]);
+    std::vector<k::IqBlobLayout> lays;
+    for (const Expert &x : xs) lays.push_back(x.l);
+    FakeStore fs{&xs};
+    const size_t mb = (sizeof(k::MoeCpuMail) + 4095) & ~size_t(4095);
+    auto *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, mb));
+    auto *gm = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, ((kChunks * sizeof(k::MoeCpuMail)) + 4095) & ~size_t(4095)));
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
+    std::memset(static_cast<void *>(gm), 0, kChunks * sizeof(k::MoeCpuMail));
+    std::mt19937 rng(11);
+    for (int c = 0; c < kChunks; ++c) {
+      const int rows = c == kChunks - 1 ? kLast : 32, n = 1 + c % 3;
+      const uint32_t full = rows == 32 ? ~0u : (1u << rows) - 1u;
+      gm[c].n = n, gm[c].rows = rows;
+      for (int i = 0; i < n; ++i) {
+        const int m = (c + i) % 3;  // first-seen order differs from slot order
+        uint32_t mk = static_cast<uint32_t>(rng()) & full;
+        if (c == 2 && i == 0) mk = full;
+        gm[c].mask[i] = mk ? mk : 1u;
+        gm[c].blob[i] = handle(m, experts[m]);
+      }
+    }
+    std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+    std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
+    for (int card = 0; card < C; ++card) {
+      setenv("XEN_MOE_CPU_FAST", card == 1 ? "1" : "0", 1);
+      k::MoeCpuShape s;
+      s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
+      s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+      k::MoeCpuOptions o;
+      o.isa = simd, o.threads = 4;
+      k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      // the per-chunk requests (today's path): ref[c] = y rows of (slot i, row r) in mask order
+      std::vector<std::vector<float>> ref(kChunks);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int c = 0; c < kChunks; ++c) {
+        std::memcpy(xb.data(), gx.data() + static_cast<size_t>(c) * 32 * H, xb.size() * 2);
+        pool.run_once(gm[c].n, gm[c].rows, gm[c].mask, gm[c].blob);
+        for (int i = 0; i < gm[c].n; ++i)
+          for (uint32_t mk = gm[c].mask[i]; mk; mk &= mk - 1) {
+            const float *yr = ypool.data() + (static_cast<size_t>(i) * 32 + __builtin_ctz(mk)) * H;
+            ref[c].insert(ref[c].end(), yr, yr + H);
+          }
+      }
+      const double chunk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      k::MoeCpuGroup g;
+      g.chunks = kChunks, g.mail = gm, g.x = gx.data();
+      const auto t1 = std::chrono::steady_clock::now();
+      pool.run_group(g, 20000);
+      const double group_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+      int most = 0;
+      for (int e = 0; e < g.experts(); ++e) most = std::max(most, g.pair0[static_cast<size_t>(e) + 1] - g.pair0[static_cast<size_t>(e)]);
+      CHECK(g.experts() == 3 && most > 32, "group card %d: %d experts, at most %d rows (want 3, > 32)", card, g.experts(), most);
+      int bad = 0;
+      for (int c = 0; c < kChunks; ++c) {
+        const int k0 = g.chunk0[static_cast<size_t>(c)], np = g.chunk0[static_cast<size_t>(c) + 1] - k0;
+        if (static_cast<size_t>(np) * H != ref[c].size()) {
+          ++bad;
+          continue;
+        }
+        for (int p = 0; p < np; ++p)
+          if (std::memcmp(g.y.data() + static_cast<size_t>(g.at[static_cast<size_t>(k0 + p)]) * H, ref[c].data() + static_cast<size_t>(p) * H, H * 4) != 0)
+            ++bad;
+      }
+      CHECK(bad == 0, "group card %d: %d of the store's rows differ from the per-chunk requests", card, bad);
+      // serve: the same requests, answered from the store
+      pool.serve_group(&g);
+      int sbad = 0;
+      for (int c = 0; c < kChunks; ++c) {
+        std::fill(ypool.begin(), ypool.end(), 0.f);
+        std::fill(xb.begin(), xb.end(), uint16_t(0));  // the store answers: x is not read
+        pool.run_once(gm[c].n, gm[c].rows, gm[c].mask, gm[c].blob);
+        size_t q = 0;
+        for (int i = 0; i < gm[c].n; ++i)
+          for (uint32_t mk = gm[c].mask[i]; mk; mk &= mk - 1, q += H)
+            if (std::memcmp(ypool.data() + (static_cast<size_t>(i) * 32 + __builtin_ctz(mk)) * H, ref[c].data() + q, H * 4) != 0) ++sbad;
+      }
+      CHECK(sbad == 0 && pool.group_served() == kChunks && pool.group_missed() == 0, "serve card %d: %d rows differ, %llu served, %llu missed", card, sbad,
+            static_cast<unsigned long long>(pool.group_served()), static_cast<unsigned long long>(pool.group_missed()));
+      // a request that does not match chunk 0's list: computed live
+      pool.serve_group(&g);
+      std::memcpy(xb.data(), gx.data(), xb.size() * 2);
+      uint32_t mk2[k::kMoeCpuMax];
+      std::memcpy(mk2, gm[0].mask, sizeof mk2);
+      mk2[0] ^= 0x10u;
+      if (!mk2[0]) mk2[0] = 1u;
+      pool.run_once(gm[0].n, gm[0].rows, mk2, gm[0].blob);
+      std::vector<float> want;
+      std::vector<uint16_t> h;
+      const int m0 = static_cast<int>((gm[0].blob[0] >> 32) & 0x7fffffffu);
+      run_card(simd, xs[m0].l, xs[m0].gguf(card), clamp, xb, mk2[0], h, want);
+      int lbad = 0;
+      for (uint32_t mk = mk2[0]; mk; mk &= mk - 1) {
+        const size_t off = static_cast<size_t>(__builtin_ctz(mk)) * H;
+        if (std::memcmp(ypool.data() + off, want.data() + off, H * 4) != 0) ++lbad;
+      }
+      CHECK(lbad == 0 && pool.group_missed() == 1, "serve card %d: a changed request: %d rows differ, %llu missed (want 0, 1)", card, lbad,
+            static_cast<unsigned long long>(pool.group_missed()));
+      pool.serve_group(nullptr);
+      std::printf("group card %d (fast %d): %d chunks, %d experts, %d pairs, most rows %d; per-chunk %.1f ms, group %.1f ms; store %.1f MB\n", card,
+                  card == 1, kChunks, g.experts(), g.pairs(), most, chunk_ms, group_ms, static_cast<double>(g.bytes()) / 1e6);
+    }
+    unsetenv("XEN_MOE_CPU_FAST");
+    std::free(gm);
+    std::free(mail);
+  }
   golden(ix, simd, clamp);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

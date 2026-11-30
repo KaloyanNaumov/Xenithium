@@ -484,41 +484,63 @@ inline void pf_lines(const uint8_t *w, size_t rs, int rbytes, int k, bool l2) {
     }
 }
 
-void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask, int t0,
-                  int t1, uint16_t *h, bool pf) {
-  int rr[kStepRows32];
-  const int nr = rows_of(mask, rr);
-  const uint16_t *xr[kStepRows32];
-  for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx;
+// Row lists (any count, in batches of kStepRows32 per tile): x row xr[i] -> h row hr[i]; the mask forms below build the lists.
+// A row's sums do not depend on the other rows (rows16: one fp32 sum per row in the same order for 1-4 rows), so the
+// bits are the same in any batch.
+void gate_up_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *const *xr, int nr, int t0,
+                       int t1, uint16_t *const *hr, bool pf) {
   const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
   const size_t rb = static_cast<size_t>(l.gu_row_bytes());
-  const int ic = l.inter_c(), nsb = l.hidden / kQK;
+  const int nsb = l.hidden / kQK;
   const int pfb = pf ? fast_pf_bytes() : kPfBytes, k = pf && simd ? pf_rows(static_cast<int>(rb), pfb) : 0;
   alignas(64) float g[kStepRows32][kW], u[kStepRows32][kW];
   for (int j = t0; j < t1; ++j) {
     const uint8_t *wg = v.gate + static_cast<size_t>(j) * kW * rb, *wu = v.up + static_cast<size_t>(j) * kW * rb;
-    if (k) pf_lines(wu, rb, static_cast<int>(rb), k, false);  // the up rows' start, while the gate rows run
-    rows16(l.gu, simd, wg, rb, nsb, xr, nr, g, j + 1 < t1 ? k : 0, pfb);
-    rows16(l.gu, simd, wu, rb, nsb, xr, nr, u, 0, pfb);
-    for (int i = 0; i < nr; ++i)
-      for (int n = 0; n < kW; ++n) h[static_cast<size_t>(rr[i]) * ic + j * kW + n] = h_of(g[i][n], u[i][n], act_clamp);
+    for (int b0 = 0; b0 < nr; b0 += kStepRows32) {
+      const int nb = std::min(kStepRows32, nr - b0);
+      const bool last = b0 + nb >= nr;
+      if (k && b0 == 0) pf_lines(wu, rb, static_cast<int>(rb), k, false);  // the up rows' start, while the gate rows run
+      rows16(l.gu, simd, wg, rb, nsb, xr + b0, nb, g, last && j + 1 < t1 ? k : 0, pfb);
+      rows16(l.gu, simd, wu, rb, nsb, xr + b0, nb, u, 0, pfb);
+      for (int i = 0; i < nb; ++i)
+        for (int n = 0; n < kW; ++n) hr[b0 + i][j * kW + n] = h_of(g[i][n], u[i][n], act_clamp);
+    }
   }
+}
+
+void down_rows_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *const *hr, int nr, int t0, int t1,
+                    float *const *yr, bool pf) {
+  const int ic = l.inter_c();
+  const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
+  const int pfb = pf ? fast_pf_bytes() : kPfBytes, k = pf && simd ? pf_rows(ic / kQK * iq_block_bytes(l.dn), pfb) : 0;
+  alignas(64) float o[kStepRows32][kW];
+  for (int t = t0; t < t1; ++t)
+    for (int b0 = 0; b0 < nr; b0 += kStepRows32) {
+      const int nb = std::min(kStepRows32, nr - b0);
+      const bool last = b0 + nb >= nr;
+      rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, ic / kQK, hr + b0, nb, o, last && t + 1 < t1 ? k : 0, pfb);
+      for (int i = 0; i < nb; ++i) std::memcpy(yr[b0 + i] + t * kW, o[i], sizeof o[i]);
+    }
+}
+
+void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask, int t0,
+                  int t1, uint16_t *h, bool pf) {
+  int rr[kStepRows32];
+  const int nr = rows_of(mask, rr), ic = l.inter_c();
+  const uint16_t *xr[kStepRows32];
+  uint16_t *hr[kStepRows32];
+  for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx, hr[i] = h + static_cast<size_t>(rr[i]) * ic;
+  gate_up_rows_impl(isa, l, v, act_clamp, xr, nr, t0, t1, hr, pf);
 }
 
 void down_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy,
                bool pf) {
   int rr[kStepRows32];
-  const int nr = rows_of(mask, rr);
-  const int ic = l.inter_c();
+  const int nr = rows_of(mask, rr), ic = l.inter_c();
   const uint16_t *hr[kStepRows32];
-  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * ic;
-  const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
-  const int pfb = pf ? fast_pf_bytes() : kPfBytes, k = pf && simd ? pf_rows(ic / kQK * iq_block_bytes(l.dn), pfb) : 0;
-  alignas(64) float o[kStepRows32][kW];
-  for (int t = t0; t < t1; ++t) {
-    rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, ic / kQK, hr, nr, o, t + 1 < t1 ? k : 0, pfb);
-    for (int i = 0; i < nr; ++i) std::memcpy(y + static_cast<size_t>(rr[i]) * ldy + t * kW, o[i], sizeof o[i]);
-  }
+  float *yr[kStepRows32];
+  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * ic, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
+  down_rows_impl(isa, l, v, hr, nr, t0, t1, yr, pf);
 }
 
 }  // namespace
@@ -541,6 +563,14 @@ void moe_cpu_iq_gate_up_pf(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertV
 void moe_cpu_iq_down_pf(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
                         int ldy) {
   down_impl(isa, l, v, h, mask, t0, t1, y, ldy, true);
+}
+void moe_cpu_iq_gate_up_rows(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *const *xr, int nr,
+                             int t0, int t1, uint16_t *const *hr, bool pf) {
+  gate_up_rows_impl(isa, l, v, act_clamp, xr, nr, t0, t1, hr, pf);
+}
+void moe_cpu_iq_down_rows(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *const *hr, int nr, int t0, int t1,
+                          float *const *yr, bool pf) {
+  down_rows_impl(isa, l, v, hr, nr, t0, t1, yr, pf);
 }
 void moe_cpu_iq_lead_in(const IqBlobLayout &l, const IqExpertView &v, bool down, int t0, int bytes) {
   if (bytes <= 0) return;
