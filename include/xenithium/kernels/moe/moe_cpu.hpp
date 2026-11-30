@@ -108,9 +108,10 @@ struct MoeCpuShape {
 void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h);
 void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
 
-// The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq2_xxs, iq2_s, iq3_xxs, iq4_xs):
-// gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride inter_c
-// down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part), row stride ldy
+// The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq4_xs):
+// gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride l.dn_k()
+//   (with h_pad, the caller passes h + card x h_pad, and the other dn_k() - inter_c values of each row stay 0)
+// down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part: dn_nb() super-blocks), row stride ldy
 // The dots take x and h as bf16 (no quantisation): the weights are exact bf16 integers, d x sub-scale an exact fp32 factor
 // for each 16 weights, the sums fp32 (vdpbf16ps lanes). isa avx512bf16: the AVX-512 kernels
 // (they need VBMI too; without it, and for avx2 and none, the scalar code, which gives the same bits).
@@ -147,6 +148,9 @@ class MoeCpuPool {
   double busy_us() const { return static_cast<double>(busy_ns_.load(std::memory_order_relaxed)) * 1e-3; }
   double max_us() const { return static_cast<double>(max_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the longest request
   uint64_t slow() const { return slow_.load(std::memory_order_relaxed); }  // requests above kMoeCpuSlowUs (late reads, G14a)
+  // The longest request since the last call, and a reset: the step code calls it once for each step (a drive read of a
+  // cold expert outside the page cache shows here, spec D8).
+  double take_step_max_us() { return static_cast<double>(step_max_ns_.exchange(0, std::memory_order_relaxed)) * 1e-3; }
   // The host stage's requests, blobs copied and busy time.
   uint64_t staged() const { return staged_.load(std::memory_order_relaxed); }
   uint64_t staged_blobs() const { return staged_blobs_.load(std::memory_order_relaxed); }
@@ -185,7 +189,8 @@ class MoeCpuPool {
   const uint16_t *x_;
   float *y_;
   std::vector<std::thread> th_;
-  std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][inter_c]
+  std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][hs_]
+  int hs_ = 0, hoff_ = 0;  // h row stride (IQ: IqBlobLayout::dn_k, else inter_c), this card's offset in a row (card x h_pad)
   Req req_[2];
   MoeCpuStage st_;
   uint32_t seen0_ = 0, sseen0_ = 0;  // the mailboxes' request numbers when the pool started
@@ -194,7 +199,7 @@ class MoeCpuPool {
   std::vector<int> pin_;  // env XEN_MOE_CPU_PIN<card> (a core list): thread t on pin_[t], threads = its size
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0}, slow_{0};
+  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0}, slow_{0}, step_max_ns_{0};
 };
 
 }  // namespace xenithium:kernels

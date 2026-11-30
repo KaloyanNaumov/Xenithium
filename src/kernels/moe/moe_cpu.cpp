@@ -463,12 +463,16 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
   pin_ = core_list(("XEN_MOE_CPU_PIN" + std::to_string(s.card)).c_str());  // e.g. card 0 "0-7,16-19", card 1 "8-15,24-27"
   if (!pin_.empty()) o_.threads = static_cast<int>(pin_.size());
   if (s.iq) {
-    if (!s.resolve || s.hidden % 256 || s.inter_c % 256) throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
+    if (!s.resolve || s.hidden % 256 || s.inter_c % kW || s.iq[0].inter_c() != s.inter_c)
+      throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
+    hs_ = s.iq[0].dn_k();  // DeepSeek: 1,280 = this card's 1,152 h values at card x 128, the rest 0 (spec D3)
+    hoff_ = s.card * s.iq[0].h_pad;
   } else if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) {
     throw std::invalid_argument("MoeCpuPool: shape");
   }
   if (o_.threads < 1 || o_.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
-  h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * s.inter_c, 0);
+  if (!s.iq) hs_ = s.inter_c;
+  h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * hs_, 0);
   seen0_ = vload(&mail_->req);  // before the threads start: a request may arrive before the poller first runs
   vstore(&mail_->done, seen0_);
   if (st_.mail) {
@@ -498,13 +502,13 @@ void MoeCpuPool::compute_fast(Req &q) {
     if (jn < total && lead_ > 0) lead_in(jn);
     if (j < ng) {
       const int e = j / gj, t0 = (j % gj) * gu_job_, t1 = std::min(tic, t0 + gu_job_);
-      uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+      uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * hs_ + hoff_;
       moe_cpu_iq_gate_up_pf(o_.isa, *q.lay[e], q.view[e], s_.act_clamp, x_, s_.hidden, q.mask[e], t0, t1, h);
       q.left_e[e].fetch_sub(1);
     } else {
       const int e = (j - ng) / dj, t0 = ((j - ng) % dj) * dn_job_, t1 = std::min(hc, t0 + dn_job_);
       while (q.left_e[e].load() > 0) cpu_relax();  // this expert's h written
-      const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+      const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * hs_;
       float *y = y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden;
       moe_cpu_iq_down_pf(o_.isa, *q.lay[e], q.view[e], h, q.mask[e], t0, t1, y, s_.hidden);
       q.left_dn.fetch_sub(1);
@@ -520,7 +524,7 @@ void MoeCpuPool::compute(Req &q) {
   const bool iq = s_.iq != nullptr;
   for (int j; (j = q.next_gu.fetch_add(1)) < gu_total;) {
     const int e = j / tic, tile = j % tic;
-    uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+    uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * hs_ + hoff_;
     if (iq) moe_cpu_iq_gate_up(o_.isa, *q.lay[e], q.view[e], s_.act_clamp, x_, s_.hidden, q.mask[e], tile, tile + 1, h);
     else moe_cpu_gate_up(o_.isa, s_, q.blob[e], x_, s_.hidden, q.mask[e], tile, tile + 1, h);
     q.left_gu.fetch_sub(1);
@@ -528,7 +532,7 @@ void MoeCpuPool::compute(Req &q) {
   while (q.left_gu.load() > 0) cpu_relax();  // every h written
   for (int j; (j = q.next_dn.fetch_add(1)) < dn_total;) {
     const int e = j / dn_jobs, t0 = (j % dn_jobs) * kDnChunk;
-    const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+    const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * hs_;
     float *y = y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden;
     if (iq) moe_cpu_iq_down(o_.isa, *q.lay[e], q.view[e], h, q.mask[e], t0, t0 + kDnChunk, y, s_.hidden);
     else moe_cpu_down(o_.isa, s_, q.blob[e], h, q.mask[e], t0, t0 + kDnChunk, y, s_.hidden);
@@ -642,6 +646,8 @@ void MoeCpuPool::serve(uint32_t r) {
   busy_ns_.fetch_add(ns, std::memory_order_relaxed);
   if (ns > max_ns_.load(std::memory_order_relaxed)) max_ns_.store(ns, std::memory_order_relaxed);  // only the poller writes it
   if (ns > static_cast<uint64_t>(kMoeCpuSlowUs) * 1000u) slow_.fetch_add(1, std::memory_order_relaxed);
+  for (uint64_t m = step_max_ns_.load(std::memory_order_relaxed); ns > m && !step_max_ns_.compare_exchange_weak(m, ns, std::memory_order_relaxed);) {
+  }
 }
 
 void MoeCpuPool::worker(int t) {
