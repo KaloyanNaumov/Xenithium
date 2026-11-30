@@ -20,7 +20,8 @@
 // Launches: qkv GEMM (int8), lr GEMM (bf16: fa | ga | beta), core (conv, decay, recurrence, gated norm; one work-group
 // per head), out GEMM (int8, fp32 partials), pair_reduce. The core reads its head's f_b and g_b rows itself (2 x 32 KB per
 // head) instead of through two more launches.
-// Rounding: the projections stay fp32 from the GEMMs; the only bf16 points are y (the out GEMM's input) and out.
+// Rounding: the projections stay fp32 from the GEMMs, except fa and ga, which round to bf16 before the f_b and g_b dots
+// (the prompt path runs those dots as bf16 GEMMs). The other bf16 points are y (the out GEMM's input) and out.
 #pragma once
 
 #include <cstddef>
@@ -72,5 +73,12 @@ struct KdaEvents {
 // wire: null with one card. wire_parity alternates per call on the wire's inbox.
 KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
                      const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out);
+
+// Many rows (a prompt chunk): kda_decode's semantics and rounding points for m consecutive rows of one sequence, after
+// the state's history. The GEMMs run on pf_dense (XMX), so the projections differ from kda_decode's by the fp32 summation
+// order only; the core is kda_decode's (one work-group per head, the rows in order). sc holds m rows (row_shape(m) for
+// x); wire: null with one card, else the row wire (no split). The state after the call is the state after row m - 1.
+KdaEvents kda_rows(sycl::queue &q, const KdaShape &s, int m, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
+                   const KdaScratch &sc, const PairRowsWire *wire, int wire_parity, kda_bf16 *out);
 
 }  // namespace xenithium::kernels
