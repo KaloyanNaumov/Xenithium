@@ -2452,11 +2452,12 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
   // cold map: a timeout cannot fall back to the card, so it stops the model. The bound stays far below the xe driver's
   // preempt timeout (640 ms on desktop's B70s): a GPU kernel that waits long can end in a GT reset. XEN_COLD_MAP_WAIT_MS
-  // (1..100, default 20); a request takes 0.1-3 ms when its pages are in memory.
+  // (1..200, default 100: well below the 640 ms preempt timeout and the 500 ms step cap; 20 ms stopped 2 of 4 x5 runs with
+  // the game VM on, 06:30 UTC 2026-11-30); a request takes 0.1-3 ms when its pages are in memory.
   int timeout_ms = o.timeout_ms;
   if (cold_map_) {
     const char *w = util::env_value("XEN_COLD_MAP_WAIT_MS");
-    timeout_ms = std::clamp(w ? std::atoi(w) : 20, 1, 100);
+    timeout_ms = std::clamp(w ? std::atoi(w) : 100, 1, 200);
   }
   // GPU ticks for timeout_ms at the lowest measured rate, capped at the step bound (comm/wait_bound.hpp)
   const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, timeout_ms))), k::step_wait_ticks());
@@ -2496,7 +2497,10 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     if (cold_map_) lk.min_rows = 1, lk.min_cold = 1, lk.no_fallback = true;  // every cold read off the card
     cores += (c ? ", " : "") + (po.first_core >= 0 ? "cores " + std::to_string(po.first_core) + "-" + std::to_string(po.first_core + threads - 1) : std::string("unpinned"));
   }
-  if (cold_map_ && nc_ == 2 && cards_[0]->pf.moe.hs_mail && cards_[1]->pf.moe.hs_mail)  // each host task waits for both copies
+  // XEN_COLD_MAP_PEER_WAIT=1: each host task also waits for the peer's copy. Opt-in: the first GPU run (06:15 UTC) timed
+  // out in the prompt's host stage on card 0 with it on (cause not found yet; the split prompt path may order the peer's
+  // plan after this card's send).
+  if (cold_map_ && nc_ == 2 && util::env_flag("XEN_COLD_MAP_PEER_WAIT") && cards_[0]->pf.moe.hs_mail && cards_[1]->pf.moe.hs_mail)
     cards_[0]->pf.moe.hs_peer = cards_[1]->pf.moe.hs_mail, cards_[1]->pf.moe.hs_peer = cards_[0]->pf.moe.hs_mail;
   cpu_on_ = true;
   char b[256];
