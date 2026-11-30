@@ -17,6 +17,8 @@
 #include <tuple>
 
 #include "xenithium/util/env.hpp"
+#include "xenithium/core/wait_timeout.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -281,7 +283,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::pair_wire_words(H, nc_) * 4));
       K.mem.push_back(K.pw.inbox);
     }
-    K.pw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.error = static_cast<uint32_t *>(fab.alloc_mailbox(c, 64));  // wait_check.hpp
+    K.mem.push_back(K.pw.error);
+    q.memset(K.pw.error, 0, 64);
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
     const auto msh = ms_.shape_of(c);
@@ -305,7 +309,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::moe_wire_words(msh) * 4));
       K.mem.push_back(K.mw.inbox);
     }
-    K.mw.error = static_cast<uint32_t *>(dev(64));
+    K.mw.error = static_cast<uint32_t *>(fab.alloc_mailbox(c, 64));  // wait_check.hpp
+    K.mem.push_back(K.mw.error);
+    q.memset(K.mw.error, 0, 64);
     K.pw.bf16 = K.mw.bf16 = opt.decode_wire_bf16;
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
@@ -986,6 +992,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     use_slot(s);
     begin_sequence();
   }
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
+  fab_.mail_seal();  // the mailboxes' load contents, for check_waits
 }
 
 Model::~Model() {
@@ -1630,6 +1638,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     } catch (...) {
       err = std::current_exception();
     }
+    // tests only (XEN_FAULT_STALL): the rows late, as from a drive that slept (the cards' PLE waits time out)
+    if (const int ms = k::fault_stall_ms(); ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
     t_.ple_read = since_ms(t2);
@@ -1639,9 +1649,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
   }
   head_->wait();
-  for (int c = 0; c < nc_; ++c)
-    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
-      throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
+  check_waits("decode step");  // a pair sum's or the PLE rows' wait timed out: no output of this step is used
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
@@ -2922,12 +2930,29 @@ uint32_t Model::wire_errors() {
   for (int c = 0; c < nc_; ++c) {
     e |= head_->wire_error(c);
     const Card &K = *cards_[static_cast<size_t>(c)];
-    uint32_t w[2] = {0, 0};
-    fab_.compute(c).memcpy(&w[0], K.pw.error, 4);
-    fab_.compute(c).memcpy(&w[1], K.mw.error, 4).wait();
-    e |= w[0] | w[1];
+    e |= k::wait_error(K.pw.error) | k::wait_error(K.mw.error);
   }
   return e;
+}
+
+void Model::check_waits(const char *call) {
+  uint32_t e = wire_errors();
+  std::string ple;  // the cards that gave up waiting for the step's PLE rows (the host reads them from the drive)
+  for (int c = 0; c < nc_; ++c)
+    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u) ple += (ple.empty() ? "" : ",") + std::to_string(c);
+  if (e == 0 && ple.empty()) return;
+  for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
+    fab_.compute(c).wait_and_throw();
+    if (cards_[c]->side) cards_[c]->side->wait_and_throw();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a peer store may still be on the link after its kernel ended
+  fab_.mail_restore();
+  for (int c = 0; c < nc_; ++c) __atomic_store_n(&ple_words_[32 + 16 * c], 0u, __ATOMIC_RELEASE);
+  ++wait_recoveries_;
+  std::string what = std::string("qwen38 model: a wait timed out in a ") + call + " (";
+  what += e ? "wire error words " + std::to_string(e) : std::string();
+  what += ple.empty() ? std::string() : std::string(e ? "; " : "") + "card " + ple + " waited too long for the step's PLE rows";
+  throw core::WaitTimeout(what + "); its sequences must be computed again");
 }
 
 }  // namespace xenithium::arch::qwen38

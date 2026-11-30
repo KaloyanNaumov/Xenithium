@@ -1,4 +1,5 @@
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/wait_timeout.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 
@@ -1248,6 +1249,41 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
   return true;
 }
 
+void BatchEngine::wait_recover(const std::exception &x, std::vector<std::pair<size_t, Finish>> &done) {
+  // the model ended its call (prefill_abort semantics): no split or merged call is pending
+  pf_pend_.active = false;
+  pf_pend_.group.clear();
+  const bool kept = kv_shared_ || pc_on_ || tiers_ > 1;  // r.out holds every emitted token (finish(): the resume needs them)
+  int again = 0, failed = 0;
+  for (size_t i = 0; i < active_.size(); ++i) {
+    Req &r = *active_[i];
+    if (std::any_of(done.begin(), done.end(), [&](const auto &d) { return d.first == i; })) continue;  // its last call was checked
+    if (++r.wait_timeouts >= kWaitTimeoutsMax || (!kept && r.generated > 0)) {
+      if (r.preempt) {  // (preempted in kv_ensure: its pages are back already) retire() frees the slot
+        r.preempt = false;
+        r.pc_dropped = true;
+      }
+      Event e;
+      e.id = r.id;
+      e.finish = Finish::error;
+      e.error = r.wait_timeouts >= kWaitTimeoutsMax ? "the model's two-card waits timed out " + std::to_string(r.wait_timeouts) + " times (the host stalls)"
+                                                     : "a two-card wait of the model timed out and this server cannot recompute the output (no KV pool)";
+      events_.push_back(std::move(e));
+      done.push_back({i, Finish::error});
+      ++failed;
+    } else {
+      if (!r.preempt) {  // (preempted in kv_ensure: its pages are back already)
+        if (pc_on_) pc_evict(r.slot);  // its snapshots, history and pages
+        else m_.kv_release(r.slot);
+      }
+      r.preempt = true;
+      ++again;
+    }
+  }
+  if (pc_on_) pc_clear();
+  std::fprintf(stderr, "batch engine: %s: %d request(s) computed again, %d ended with an error\n", x.what(), again, failed);
+}
+
 void BatchEngine::preempt_now(size_t i) {
   Req &r = *active_[i];
   if (pf_group_leave(r.id)) {
@@ -2068,7 +2104,9 @@ void BatchEngine::loop() {
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
     //    admitted); sized to the stall budget while other requests decode
-    {
+    // (a timed-out two-card wait in stage 3 or 4: wait_recover, then stage 5)
+    bool recovered = false;
+    try {
       size_t best = active_.size();
       bool decoding = false;
       for (size_t i = 0; i < active_.size(); ++i) {
@@ -2413,10 +2451,13 @@ void BatchEngine::loop() {
         }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
+    } catch (const WaitTimeout &x) {
+      wait_recover(x, done);
+      recovered = true;
     }
 
     // 4. one decode step over every request with a token to feed
-    {
+    if (!recovered) try {
       std::vector<size_t> dec;
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
@@ -2533,6 +2574,8 @@ void BatchEngine::loop() {
         }
         publish_early(now);
       }
+    } catch (const WaitTimeout &x) {
+      wait_recover(x, done);
     }
 
     // 5. retire (highest index first so the others stay valid), stats, hand off; the preempted requests leave

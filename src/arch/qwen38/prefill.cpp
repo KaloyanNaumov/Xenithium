@@ -98,6 +98,10 @@ bool Model::prefill_advance(int layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    if (wire_errors() != 0) {
+      prefill_abort();
+      check_waits("prompt call");
+    }
     return false;
   }
   pf_finish();
@@ -1421,6 +1425,10 @@ void Model::pf_finish() {
   if (cold_map_) {  // a host stage that timed out or ran out of slots left wrong outputs (model.cpp cold_map_check)
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
     cold_map_check();
+  }
+  if (wire_errors() != 0) {  // (the heads above waited: their picks' inputs are covered)
+    sq.broken = true;
+    check_waits("prompt call");
   }
 }
 
