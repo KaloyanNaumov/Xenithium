@@ -494,8 +494,10 @@ int main(int argc, char **argv) {
       CHECK(x.guard_bad == 0, "exchange: %d spare_put misuses not refused", x.guard_bad);
       CHECK(x.mixed > 0, "exchange: a slot took a larger spare");
       CHECK(x.bg_bad == 0 && x.bg_calls > 0, "exchange: second thread: %d bad of %ld calls", x.bg_bad, x.bg_calls);
-      // drop and prefetch: the pages of an expert leave the page cache and come back (mincore on the map)
-      const int m = x.slots[0], e = 0;
+      // drop and prefetch: the pages of an expert leave the page cache and come back (mincore on the map). An expert
+      // that no other map of this process touched (the kernel keeps pages that another map still maps): the last id.
+      const int m = x.slots[0], e = E - 1;
+      CHECK(sx.prefetch(m, e), "prefetch");
       sx.drop(m, e);
       const auto v = sx.cold_view(m, e, 0);
       auto resident = [&](const uint8_t *p, size_t n) {
@@ -512,6 +514,7 @@ int main(int argc, char **argv) {
       const int after_pf = resident(v.gate, gu);
       std::printf("iq_store_host: drop/prefetch: gate pages in the cache %d %% after drop, %d %% after prefetch\n", after_drop, after_pf);
       CHECK(pf && after_drop <= 10 && after_pf == 100, "drop then prefetch (%d %%, %d %%)", after_drop, after_pf);
+      sx.drop(m, e);
       for (int mm : x.slots)
         for (int ee = 0; ee < 16; ++ee) sx.drop(mm, ee);  // give the page cache back
     }

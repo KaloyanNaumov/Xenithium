@@ -4,7 +4,7 @@
 // slot can take a spare of a larger size. After each exchange: the blob at card_blob equals gather (read back with
 // `read`), hot_bytes and the free blob count are as before. Each 100 exchanges: all hot blobs are distinct, the hot
 // counts are as at the start. A second thread calls gather and prefetch all the time. The entering experts come from
-// the first `slots` slots that have hot experts (the largest blob size always among them) and expert ids below `ids`,
+// the first `slots` slots that have hot experts (the one with the largest stride first) and expert ids below `ids`,
 // so that the run reads a bounded part of the GGUF.
 #pragma once
 
