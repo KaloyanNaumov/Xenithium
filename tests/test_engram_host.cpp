@@ -6,6 +6,7 @@
 //   XEN_DS_PACK     a Xenithium model folder (gguf-pack-ds41): its engram_* config gives the same ids (default: XEN-dev)
 //   XEN_DS_ROWS     the gguf-py rows file (default: tests/data/engram/iq4nl_rows.bin in the source tree)
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json (default /srv/storage4b/coordinator-data/xen-ds-golden/full32)
+//   XEN_DS_GOLDEN_IDS  ids and rows of 4 texts x ~200 tokens (default /srv/storage4b/coordinator-data/xen-ds-golden/engram4x200)
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -157,8 +158,8 @@ std::vector<T> golden(const xenithium::json::Value &index, const std::string &di
 
 // The ids and rows equal llama.cpp's; the host reference of the add on llama.cpp's own kv and streams gives its
 // engram_out (teacher-forced: checks the semantics of engram_ref_add, the device block is checked against it).
-void test_golden(const GgufModel &g, const ds::EngramIds &h) {
-  const std::string dir = env_or("XEN_DS_GOLDEN", "/srv/storage4b/coordinator-data/xen-ds-golden/full32");
+// dir: full32 (all stages), or engram4x200 (ids and rows only: 4 texts of about 200 tokens, special tokens).
+void test_golden(const GgufModel &g, const ds::EngramIds &h, const std::string &dir) {
   std::ifstream ji(dir + "/INDEX.json");
   if (!ji) {
     std::printf("[SKIP] golden comparison: no %s/INDEX.json\n", dir.c_str());
@@ -188,12 +189,12 @@ void test_golden(const GgufModel &g, const ds::EngramIds &h) {
     const auto gx = golden<float>(index, dir, "l_out", L - 1);
     const auto gout = golden<float>(index, dir, "engram_out", L);
     const auto ggate = golden<float>(index, dir, "engram_gate", L);
-    if (gid.size() != static_cast<size_t>(T * ds::kEngramCols) || grows.size() != static_cast<size_t>(T * ds::kEngramDim) ||
-        gkv.size() != static_cast<size_t>(T * KV) || gx.size() != static_cast<size_t>(T * S * H) || gout.size() != gx.size() ||
-        ggate.size() != static_cast<size_t>(T * S)) {
-      expect(false, tag + ": golden engram_ids / rows / kv / out, l_out-" + std::to_string(L - 1) + " with the expected sizes");
+    if (gid.size() != static_cast<size_t>(T * ds::kEngramCols) || grows.size() != static_cast<size_t>(T * ds::kEngramDim)) {
+      expect(false, tag + ": golden engram_ids and engram_rows with the expected sizes in " + dir);
       continue;
     }
+    const bool stages = gkv.size() == static_cast<size_t>(T * KV) && gx.size() == static_cast<size_t>(T * S * H) && gout.size() == gx.size() &&
+                        ggate.size() == static_cast<size_t>(T * S);
     int bad_id = 0;
     std::vector<int64_t> mine(T * ds::kEngramCols);
     for (int64_t t = 0; t < T; ++t)
@@ -211,6 +212,7 @@ void test_golden(const GgufModel &g, const ds::EngramIds &h) {
       bad_row += std::memcmp(f, grows.data() + r * ds::kEngramHeadDim, sizeof f) != 0;
     }
     expect(bad_row == 0, tag + ": rows equal llama.cpp's engram_rows bit for bit (" + std::to_string(bad_row) + " rows different)");
+    if (!stages) continue;
     std::vector<float> gate(static_cast<size_t>(S) * H);
     g.read_rows_f32(g.at("blk." + std::to_string(L) + ".engram_gate.weight"), 0, S, gate.data());
     double worst = 0, worst_g = 0;
@@ -257,7 +259,8 @@ int main() {
   }
   test_rows(g, env_or("XEN_DS_ROWS", XENITHIUM_SOURCE_DIR "/tests/data/engram/iq4nl_rows.bin"));
   test_cache(g);
-  test_golden(g, h);
+  test_golden(g, h, env_or("XEN_DS_GOLDEN", "/srv/storage4b/coordinator-data/xen-ds-golden/full32"));
+  test_golden(g, h, env_or("XEN_DS_GOLDEN_IDS", "/srv/storage4b/coordinator-data/xen-ds-golden/engram4x200"));
   std::printf("%s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
 }
