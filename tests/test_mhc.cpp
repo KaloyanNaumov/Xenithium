@@ -6,6 +6,9 @@
 //   values off the reference's bf16)
 //   a second call with the same inputs: the same bits (the slice counter is left at zero)
 //   mhc_post_pre == mhc_post then mhc_pre, bit for bit (streams, x, mix)
+// DeepSeek-V4.1 (MhcShape::lag_pre, hidden 5120, eps 1e-6, norm_eps 1e-20): the same, and
+//   pre within 1e-5; first call prev = null (x = stream 0), second call prev = the mix buffer itself (x from the first
+//   call's pre); mhc_collapse (the head) against mhc_collapse_ref on the device's mix
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -64,9 +67,10 @@ std::vector<T> down(xenithium::Fabric &f, const T *p, size_t n) {
   return v;
 }
 
-void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed) {
+void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed, bool ds) {
   k::MhcShape s;
   s.rows_cap = std::max(rows, 32);
+  if (ds) s.hidden = 5120, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
   const int H = s.hidden, K = s.width();
   std::mt19937 rng(seed);
   std::normal_distribution<float> n01(0.f, 1.f);
@@ -106,10 +110,10 @@ void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed) {
   mem.push_back(xd);
   mem.push_back(mixd);
 
-  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd).done.wait();
+  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd, nullptr).done.wait();
   const auto x1 = down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H);
   const auto m1 = down(f, mixd, rows);
-  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd).done.wait();
+  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd, mixd).done.wait();  // lag: prev = the buffer it writes
   const auto x2 = down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H);
   const auto m2 = down(f, mixd, rows);
   k::mhc_post(q, s, rows, resd, blockd, mixd).wait();
@@ -122,6 +126,7 @@ void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed) {
   for (int r = 0; r < rows; ++r)
     for (int i = 0; i < 4; ++i) {
       dp = std::max(dp, static_cast<double>(std::fabs(m1[r].post[i] - mr[r].post[i])));
+      dp = std::max(dp, static_cast<double>(std::fabs(m1[r].pre[i] - mr[r].pre[i])));
       for (int j = 0; j < 4; ++j) dc = std::max(dc, static_cast<double>(std::fabs(m1[r].comb[i * 4 + j] - mr[r].comb[i * 4 + j])));
     }
   BoundCmp cx(1.0 / 256);
@@ -133,24 +138,43 @@ void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed) {
   for (int r = 0; r < rows * 4; ++r) ca.add_row(r1.data() + static_cast<size_t>(r) * H, after.data() + static_cast<size_t>(r) * H, H);
 
   char tag[64];
-  std::snprintf(tag, sizeof tag, "rows %d%s", rows, norm ? ", norm" : "");
+  std::snprintf(tag, sizeof tag, "%srows %d%s", ds ? "ds41 lag, hidden 5120, " : "", rows, norm ? ", norm" : "");
   char b[160];
-  std::snprintf(b, sizeof b, "%s: post max diff %.2e, comb max diff %.2e (<= 1e-5)", tag, dp, dc);
+  std::snprintf(b, sizeof b, "%s: pre and post max diff %.2e, comb max diff %.2e (<= 1e-5)", tag, dp, dc);
   expect(dp <= 1e-5 && dc <= 1e-5, b);
   expect(cx.ok(), std::string(tag) + ": x " + cx.text());
   expect(ca.ok(), std::string(tag) + ": streams after post " + ca.text());
-  expect(x1 == x2 && std::memcmp(m1.data(), m2.data(), rows * sizeof(k::MhcMix)) == 0, std::string(tag) + ": second call, same bits");
+  expect(std::memcmp(m1.data(), m2.data(), rows * sizeof(k::MhcMix)) == 0 && (ds || x1 == x2), std::string(tag) + ": second call, same mix bits");
+  if (ds) {  // the second call's x: prev = the first call's mix (read before the call rewrote the buffer)
+    std::vector<float> xr2(xr.size());
+    std::vector<k::MhcMix> mr2(rows);
+    k::mhc_pre_ref(s, rows, resf.data(), fnf.data(), base.data(), scale.data(), norm ? nw.data() : nullptr, xr2.data(), mr2.data(), nullptr, m1.data());
+    BoundCmp c2(1.0 / 256);
+    for (int r = 0; r < rows; ++r) c2.add_row(x2.data() + static_cast<size_t>(r) * H, xr2.data() + static_cast<size_t>(r) * H, H);
+    expect(c2.ok(), std::string(tag) + ": x with prev = the mix buffer itself " + c2.text());
+    // the head: collapse the streams after post with the device's mix
+    auto *xc = static_cast<k::mhc_bf16 *>(f.alloc(0, static_cast<size_t>(rows) * H * 2));
+    mem.push_back(xc);
+    k::mhc_collapse(q, s, rows, resd, mixd, nwd, xc).wait();
+    const auto xcv = down(f, reinterpret_cast<const uint16_t *>(xc), static_cast<size_t>(rows) * H);
+    std::vector<float> r1f(r1.size()), xcr(xr.size());
+    for (size_t i = 0; i < r1.size(); ++i) r1f[i] = k::bf16_value(r1[i]);
+    k::mhc_collapse_ref(s, rows, r1f.data(), m2.data(), norm ? nw.data() : nullptr, xcr.data());
+    BoundCmp cc(1.0 / 256);
+    for (int r = 0; r < rows; ++r) cc.add_row(xcv.data() + static_cast<size_t>(r) * H, xcr.data() + static_cast<size_t>(r) * H, H);
+    expect(cc.ok(), std::string(tag) + ": collapse " + cc.text());
+  }
 
   // fused: from r1 (after post), run pre -> mix, then (post, pre) as two calls on one copy and as one call on another
   auto *res2 = reinterpret_cast<k::mhc_bf16 *>(up(f, r1, mem));
-  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd);
+  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd, nullptr);
   k::mhc_post(q, s, rows, resd, blockd, mixd);
-  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd).done.wait();
+  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd, mixd).done.wait();
   const auto ra = down(f, reinterpret_cast<const uint16_t *>(resd), res.size());
   const auto xa = down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H);
   const auto ma = down(f, mixd, rows);
-  k::mhc_pre(q, s, rows, res2, w, sc, nwd, xd, mixd);
-  k::mhc_post_pre(q, s, rows, res2, blockd, w, sc, nwd, xd, mixd).done.wait();
+  k::mhc_pre(q, s, rows, res2, w, sc, nwd, xd, mixd, nullptr);
+  k::mhc_post_pre(q, s, rows, res2, blockd, w, sc, nwd, xd, mixd, mixd).done.wait();
   const auto rb = down(f, reinterpret_cast<const uint16_t *>(res2), res.size());
   const auto xb = down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H);
   const auto mb = down(f, mixd, rows);
@@ -166,8 +190,9 @@ int main() {
     const auto loader = xenithium::l0::Loader::open();
     xenithium::Fabric f(loader, {0});
     unsigned seed = 1;
-    for (int rows : {1, 4, 32, 300})
-      for (bool norm : {false, true}) run(f, rows, norm, seed++);
+    for (bool ds : {false, true})
+      for (int rows : {1, 4, 32, 300})
+        for (bool norm : {false, true}) run(f, rows, norm, seed++, ds);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;
