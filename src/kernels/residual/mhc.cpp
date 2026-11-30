@@ -1,0 +1,201 @@
+#include "xenithium/kernels/residual/mhc.hpp"
+
+#include <stdexcept>
+
+namespace xenithium::kernels {
+namespace {
+
+constexpr int S = kMhcStreams;
+constexpr int NP = kMhcMixes + 1;          // a slice's partials: the 24 dots, then the sum of squares
+constexpr int kPreItems = kMhcKChunk / 2;  // an item takes 2 adjacent k values
+constexpr int kSg = 16;
+constexpr int kSgs = kPreItems / kSg;
+
+template <bool NORM>
+class MhcPre;
+class MhcPost;
+
+inline float sigmoidf(float v) { return 1.f / (1.f + sycl::exp(-v)); }
+inline float lo_bf16(uint32_t two) { return sycl::bit_cast<float>(two << 16); }
+inline float hi_bf16(uint32_t two) { return sycl::bit_cast<float>(two & 0xffff0000u); }
+inline uint32_t pack_bf16(float lo, float hi) {
+  return static_cast<uint32_t>(sycl::bit_cast<uint16_t>(mhc_bf16(lo))) | static_cast<uint32_t>(sycl::bit_cast<uint16_t>(mhc_bf16(hi))) << 16;
+}
+
+template <bool NORM>
+sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
+                       const float *norm_w, mhc_bf16 *x, MhcMix *mix) {
+  const int H = s.hidden, K = s.width(), KC = mhc_kchunks(s), iters = s.sinkhorn;
+  const float eps = s.eps, neps = s.norm_eps;
+  const uint32_t *fn = reinterpret_cast<const uint32_t *>(w.fn);
+  const uint32_t *rs = reinterpret_cast<const uint32_t *>(res);
+  const float *base = w.base, *scale = w.scale;
+  float *part = sc.part;
+  uint32_t *count = sc.count;
+  return q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(kSgs * NP), h);
+    sycl::local_accessor<float, 1> co(sycl::range<1>(NP + S), h);  // the row's sums, then pre
+    sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
+    h.parallel_for<MhcPre<NORM>>(
+        sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(KC) * kPreItems}, {1, kPreItems}),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const auto g = it.get_group();
+          const auto sg = it.get_sub_group();
+          const int row = static_cast<int>(it.get_group(0)), kc = static_cast<int>(it.get_group(1)), lid = static_cast<int>(it.get_local_id(1));
+          const int sgid = static_cast<int>(sg.get_group_linear_id()), lane = static_cast<int>(sg.get_local_linear_id());
+          const size_t rrow = static_cast<size_t>(row) * K / 2;  // in pairs
+          const int kp = (kc * kMhcKChunk) / 2 + lid;              // this item's pair
+
+          // ---- the slice: 24 dots and the sum of squares
+          const uint32_t rv = rs[rrow + kp];
+          const float r0 = lo_bf16(rv), r1 = hi_bf16(rv);
+          float acc[NP];
+#pragma unroll
+          for (int j = 0; j < kMhcMixes; ++j) {
+            const uint32_t wv = fn[static_cast<size_t>(j) * (K / 2) + kp];
+            acc[j] = sycl::fma(lo_bf16(wv), r0, hi_bf16(wv) * r1);
+          }
+          acc[kMhcMixes] = sycl::fma(r0, r0, r1 * r1);
+#pragma unroll
+          for (int j = 0; j < NP; ++j) {
+            const float v = sycl::reduce_over_group(sg, acc[j], sycl::plus<float>());
+            if (lane == 0) red[sgid * NP + j] = v;
+          }
+          sycl::group_barrier(g);
+          float *mine = part + (static_cast<size_t>(row) * KC + kc) * NP;
+          if (lid < NP) {
+            float v = 0.f;
+            for (int i = 0; i < kSgs; ++i) v += red[i * NP + lid];
+            sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(mine[lid])
+                .store(v);
+          }
+          sycl::group_barrier(g, sycl::memory_scope::device);
+          if (lid == 0) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device, sycl::access::address_space::global_space> c(
+                count[row]);
+            last[0] = c.fetch_add(1u) == static_cast<uint32_t>(KC - 1);
+          }
+          sycl::group_barrier(g);
+          if (!last[0]) return;
+
+          // ---- the row's last work-group: sum the slices in order
+          sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+          if (lid < NP) {
+            float v = 0.f;
+            for (int i = 0; i < KC; ++i)
+              v += sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(
+                       part[(static_cast<size_t>(row) * KC + i) * NP + lid])
+                       .load();
+            co[lid] = v;
+          }
+          if (lid == 0)
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(count[row])
+                .store(0u);
+          sycl::group_barrier(g);
+
+          // ---- coefficients: sub-group 0, lane l = llama.cpp's comb index d + 4 s
+          if (sgid == 0) {
+            const float rinv = sycl::rsqrt(co[kMhcMixes] / static_cast<float>(K) + neps);
+            float c = sycl::fma(co[2 * S + lane] * rinv, scale[2], base[2 * S + lane]);
+            auto sum_d = [&](float v) {  // over d, for this lane's s (lanes xor 1, 2)
+              v += sycl::permute_group_by_xor(sg, v, 1);
+              return v + sycl::permute_group_by_xor(sg, v, 2);
+            };
+            auto sum_s = [&](float v) {  // over s, for this lane's d (lanes xor 4, 8)
+              v += sycl::permute_group_by_xor(sg, v, 4);
+              return v + sycl::permute_group_by_xor(sg, v, 8);
+            };
+            float mx = sycl::fmax(c, sycl::permute_group_by_xor(sg, c, 1));
+            mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, 2));
+            const float e = sycl::exp(c - mx);
+            c = e * (1.f / sum_d(e)) + eps;
+            c *= 1.f / (eps + sum_s(c));
+            for (int i = 1; i < iters; ++i) {
+              c *= 1.f / (eps + sum_d(c));
+              c *= 1.f / (eps + sum_s(c));
+            }
+            MhcMix &m = mix[row];
+            m.comb[(lane & 3) * S + (lane >> 2)] = c;
+            if (lane < S)
+              co[NP + lane] = sigmoidf(sycl::fma(co[lane] * rinv, scale[0], base[lane])) + eps;
+            else if (lane < 2 * S)
+              m.post[lane - S] = 2.f * sigmoidf(sycl::fma(co[lane] * rinv, scale[1], base[lane]));
+          }
+          sycl::group_barrier(g);
+
+          // ---- block input: x = sum of pre[s] * stream[s] (pairs of h), then the norm
+          const float p0 = co[NP], p1 = co[NP + 1], p2 = co[NP + 2], p3 = co[NP + 3];
+          const int HP = H / 2;
+          uint32_t *xo = reinterpret_cast<uint32_t *>(x) + static_cast<size_t>(row) * HP;
+          auto mixed = [&](int hp, float &a, float &b) {
+            const uint32_t v0 = rs[rrow + hp], v1 = rs[rrow + HP + hp], v2 = rs[rrow + 2 * HP + hp], v3 = rs[rrow + 3 * HP + hp];
+            a = sycl::fma(p3, lo_bf16(v3), sycl::fma(p2, lo_bf16(v2), sycl::fma(p1, lo_bf16(v1), p0 * lo_bf16(v0))));
+            b = sycl::fma(p3, hi_bf16(v3), sycl::fma(p2, hi_bf16(v2), sycl::fma(p1, hi_bf16(v1), p0 * hi_bf16(v0))));
+          };
+          if constexpr (NORM) {
+            float ss = 0.f;
+            for (int hp = lid; hp < HP; hp += kPreItems) {
+              float a, b;
+              mixed(hp, a, b);
+              ss = sycl::fma(a, a, sycl::fma(b, b, ss));
+            }
+            ss = sycl::reduce_over_group(g, ss, sycl::plus<float>());
+            const float xr = sycl::rsqrt(ss / static_cast<float>(H) + neps);
+            for (int hp = lid; hp < HP; hp += kPreItems) {
+              float a, b;
+              mixed(hp, a, b);
+              xo[hp] = pack_bf16(a * xr * norm_w[2 * hp], b * xr * norm_w[2 * hp + 1]);
+            }
+          } else {
+            for (int hp = lid; hp < HP; hp += kPreItems) {
+              float a, b;
+              mixed(hp, a, b);
+              xo[hp] = pack_bf16(a, b);
+            }
+          }
+        });
+  });
+}
+
+}  // namespace
+
+MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
+                  const float *norm_w, mhc_bf16 *x, MhcMix *mix) {
+  if (s.streams != S || s.width() % kMhcKChunk != 0 || s.hidden % 2 != 0) throw std::invalid_argument("mhc_pre: shape");
+  if (rows < 1 || rows > s.rows_cap) throw std::invalid_argument("mhc_pre: rows");
+  if (!w.fn || !w.base || !w.scale || !sc.part || !sc.count) throw std::invalid_argument("mhc_pre: weights or scratch");
+  return {norm_w ? pre_launch<true>(q, s, rows, res, w, sc, norm_w, x, mix) : pre_launch<false>(q, s, rows, res, w, sc, nullptr, x, mix)};
+}
+
+sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix) {
+  if (s.streams != S || s.hidden % 2 != 0) throw std::invalid_argument("mhc_post: shape");
+  const int HP = s.hidden / 2;
+  uint32_t *rs = reinterpret_cast<uint32_t *>(res);
+  const uint32_t *bs = reinterpret_cast<const uint32_t *>(block);
+  return q.parallel_for<MhcPost>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(HP)), [=](sycl::item<2> it) {
+    const int row = static_cast<int>(it[0]), hp = static_cast<int>(it[1]);
+    const MhcMix &m = mix[row];
+    uint32_t *st = rs + static_cast<size_t>(row) * S * HP + hp;
+    const uint32_t bv = bs[static_cast<size_t>(row) * HP + hp];
+    const float b0 = lo_bf16(bv), b1 = hi_bf16(bv);
+    float a[S], b[S];
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+      const uint32_t v = st[static_cast<size_t>(i) * HP];
+      a[i] = lo_bf16(v);
+      b[i] = hi_bf16(v);
+    }
+#pragma unroll
+    for (int d = 0; d < S; ++d) {
+      float va = b0 * m.post[d], vb = b1 * m.post[d];
+#pragma unroll
+      for (int i = 0; i < S; ++i) {
+        va = sycl::fma(m.comb[d * S + i], a[i], va);
+        vb = sycl::fma(m.comb[d * S + i], b[i], vb);
+      }
+      st[static_cast<size_t>(d) * HP] = pack_bf16(va, vb);
+    }
+  });
+}
+
+}  // namespace xenithium::kernels
