@@ -53,7 +53,7 @@ xenithium_tool(xenithium-quant HOST SOURCES quant/main.cpp LIBS xenithium_model)
 
 # Offline bake (docs: references/offline-bake.md in the engine skill).
 xenithium_tool(xenithium-bake
-  SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp
+  SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp bake/gguf_pack.cpp
   LIBS xenithium_quant_gpu xenithium_quant xenithium_arch xenithium_model xenithium_eval)
 
 # Host reference of the MTP drafter, scored on the target's hiddens (probe --hidden-out).
