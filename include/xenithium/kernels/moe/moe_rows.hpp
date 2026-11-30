@@ -92,8 +92,9 @@ struct MoeRowsScratch {
   // cold experts of a layer on this card; a call past it reads a wrong blob (never the map) and sets hs_state[2].
   MoeStageMail *hs_mail = nullptr;
   const uint8_t *hs_ring = nullptr;
-  uint32_t *hs_state = nullptr;  // device [16]: [0] request counter, [1] this call's request (0: none), [2] error bits, [3] blobs
-  int hs_wait_ms = 2000;  // the host task's bound on the pool's copy (evicted pages come from the drive); below the peer's 4 s MoeRowsWire bound
+  uint32_t *hs_state = nullptr;  // device [16]: [0] request counter, [1] this call's request (0: none), [2] error bits, [3] blobs, [4] calls
+  const MoeStageMail *hs_peer = nullptr;  // TP2: the peer card's mailbox; the host task waits for both cards' copies of the call
+  int hs_wait_ms = 2000;  // the host task's bound on both pools' copies (evicted pages come from the drive)
 };
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries

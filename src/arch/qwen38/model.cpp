@@ -2418,7 +2418,9 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     const char *w = util::env_value("XEN_COLD_MAP_WAIT_MS");
     timeout_ms = std::clamp(w ? std::atoi(w) : 20, 1, 100);
   }
-  const uint64_t cycles = static_cast<uint64_t>(std::max(1, timeout_ms)) * 2800000ull;  // GPU timestamps, ~2.8 GHz
+  // GPU timestamps: 53df6d5d measured 1.2-1.35 GHz on card B (idle), not 2.8. 1.35e6 per ms keeps the real bound <= the
+  // written ms (20 ms -> 20-22.5 ms; the default 500 ms was ~1.1 s, past the preempt timeout, and is now <= 500 ms).
+  const uint64_t cycles = static_cast<uint64_t>(std::max(1, timeout_ms)) * 1350000ull;
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -2454,6 +2456,8 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     if (cold_map_) lk.min_rows = 1, lk.min_cold = 1, lk.no_fallback = true;  // every cold read off the card
     cores += (c ? ", " : "") + (po.first_core >= 0 ? "cores " + std::to_string(po.first_core) + "-" + std::to_string(po.first_core + threads - 1) : std::string("unpinned"));
   }
+  if (cold_map_ && nc_ == 2 && cards_[0]->pf.moe.hs_mail && cards_[1]->pf.moe.hs_mail)  // each host task waits for both copies
+    cards_[0]->pf.moe.hs_peer = cards_[1]->pf.moe.hs_mail, cards_[1]->pf.moe.hs_peer = cards_[0]->pf.moe.hs_mail;
   cpu_on_ = true;
   char b[256];
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), a fixed %d %% of each layer's cold experts, a row's from %d of them, from %d rows, wait bound %d ms",
