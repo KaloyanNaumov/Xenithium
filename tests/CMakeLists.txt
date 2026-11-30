@@ -30,6 +30,7 @@ xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-iq-ds-host LIBS xenithium_pack)  # DeepSeek IQ experts (iq1_m, iq2_xxs, iq2_xs, inter 2304): dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-cpu-iq-host LIBS xenithium_pack)  # the CPU cold path's IQ kernels: AVX-512 == scalar bits, NMSE vs moe_iq_ref on GGUF experts
+xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack)  # the same on DeepSeek-V4.1-Flash experts (IQ1_M, IQ2_XS, inner 2,304)
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -111,5 +112,8 @@ xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
 # and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
 xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
+xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
 # The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
 xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
