@@ -118,48 +118,88 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         int r0 = sg * sr, srows = rows - r0 < sr ? rows - r0 : sr;
         if (segm && seg_code < 0) seg_span(seg_code, rows, sg, r0, srows);  // unequal segments
         const int32_t *sgr = rec + sg * kSegRec;
-        const int acc0 = segm ? sgr[kSegAccept] : accept[0];
-        const int par = segm ? (sgr[kSegParity] & 1) : hpar;
-        const size_t slot = segm ? static_cast<size_t>(sgr[kSegSlot]) : 0;
-        // the tree word and the previous step's accepted-row mask (0 / 0: a chain)
-        const uint64_t tw = TREE ? rec_word(sgr, kSegTree, kSegTreeHi) : 0ull, pmask = TREE ? rec_word(sgr, kSegPath, kSegPathHi) : 0ull;
-        auto prow = [&](int r) SYCL_ESIMD_FUNCTION { return TREE ? path_row(pmask, r) : r; };
         const float *ycur = yst + static_cast<size_t>(r0) * ldy;
-        const float *yprev = (par ? y0 : y1) + slot * sY;
-        float *ylog = (par ? y1 : y0) + slot * sY;  // this step's rows, for the sequence's next step
-        const float *abprev = (par ? ab0 : ab1) + slot * sA;
-        float *abcur = (par ? ab1 : ab0) + slot * sA;
-        const bf16 *winR = (par ? wn0 : wn1) + slot * sW;
-        bf16 *winW = (par ? wn1 : wn0) + slot * sW;
         // a current row j of the segment (rows past it repeat its last row: finite, never kept)
         auto crow = [&](int j) SYCL_ESIMD_FUNCTION { return static_cast<size_t>(j < srows ? j : srows - 1); };
 
         // ---- 0: every global load ----
-        float *Sp = S + slot * sS + (static_cast<size_t>(hv) * kD + i * VR) * kD;
-        esimd::simd<float, VR * kD> Sb;
-#pragma unroll
-        for (int j = 0; j < VR; ++j) Sb.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(Sp + j * kD);
+        // First the loads that do not depend on the segment's record, so that they overlap its round trip: the conv taps,
+        // this step's projection rows, z, the norm weight, the head's scalars and (ABI) x and the a / b weights. Then the
+        // record (one block load) and what it selects: S, the window, the previous step's rows and a / b. The staged rows
+        // stay in registers until every load is out (an SLM store waits for its load: one store between two loads costs
+        // a round trip); the 16-row instance stores them as they come (its registers are full).
+        constexpr bool kRegStage = KM <= 8;
         int ch0[3];
         esimd::simd<float, VR * kGdnTaps> wt[3];
-        esimd::simd<float, VR> win[3][3];
+        esimd::simd<float, VR> cst[3][kRegStage ? NR : 1];  // this step's rows (raw fp32), staged after the loads
 #pragma unroll
         for (int G = 0; G < 3; ++G) {
           ch0[G] = (G == 0 ? kh * kD : (G == 1 ? KW + kh * kD : 2 * KW + hv * kD)) + i * VR;
           wt[G] = esimd::block_load<bf16, VR * kGdnTaps>(conv + static_cast<size_t>(ch0[G]) * kGdnTaps);
+          if constexpr (kRegStage) {
 #pragma unroll
-          for (int j = 0; j < 3; ++j) win[G][j] = esimd::block_load<bf16, VR>(winR + j * CC + ch0[G]);
-          // staged rows: [0, NP) of the previous step's [0, 4), [4, 4 + NR) this step; raw fp32
-#pragma unroll
-          for (int r = 0; r < kM + NR; ++r) {
-            if (r >= NP && r < kM) continue;  // past the host's accept bound: never read
-            const float *src = r < kM ? yprev + static_cast<size_t>(prow(r)) * ldy + ch0[G] : ycur + crow(r - kM) * ldy + ch0[G];
-            esimd::slm_block_store<float, VR>(slm_off((r * 3 + G) * kD + i * VR), esimd::block_load<float, VR>(src));
+            for (int r = 0; r < NR; ++r) cst[G][r] = esimd::block_load<float, VR>(ycur + crow(r) * ldy + ch0[G]);
           }
         }
         esimd::simd<float, VR> zr[kM];
 #pragma unroll
         for (int r = 0; r < NR; ++r) zr[r] = esimd::block_load<float, VR>(ycur + crow(r) * ldy + CC + hv * kD + i * VR);
         const esimd::simd<float, VR> wn = esimd::block_load<bf16, VR>(nw + i * VR);
+        const float al = static_cast<float>(alog[hv]), db = static_cast<float>(dtb[hv]);
+        const bf16 *pwa = wa + static_cast<size_t>(hv) * H, *pwb = wb + static_cast<size_t>(hv) * H;
+        esimd::simd<bf16, (ABI > 0 ? ABI : 1) * kAbW> la, lb, lx[NR];
+        if constexpr (ABI > 0) {
+#pragma unroll
+          for (int j = 0; j < ABI; ++j) {
+            const int k0 = i * kAbW + j * kItems * kAbW;
+            la.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwa + k0);
+            lb.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwb + k0);
+#pragma unroll
+            for (int r = 0; r < NR; ++r) lx[r].template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(x + (r0 + crow(r)) * H + k0);
+          }
+        }
+        int acc0 = 0, par = hpar;
+        size_t slot = 0;
+        if (segm) {
+          const esimd::simd<int32_t, 8> rw = esimd::block_load<int32_t, 8>(sgr);
+          acc0 = rw[kSegAccept];
+          par = rw[kSegParity] & 1;
+          slot = static_cast<size_t>(rw[kSegSlot]);
+        } else {
+          acc0 = accept[0];
+        }
+        // the tree word and the previous step's accepted-row mask (0 / 0: a chain)
+        const uint64_t tw = TREE ? rec_word(sgr, kSegTree, kSegTreeHi) : 0ull, pmask = TREE ? rec_word(sgr, kSegPath, kSegPathHi) : 0ull;
+        auto prow = [&](int r) SYCL_ESIMD_FUNCTION { return TREE ? path_row(pmask, r) : r; };
+        const float *yprev = (par ? y0 : y1) + slot * sY;
+        float *ylog = (par ? y1 : y0) + slot * sY;  // this step's rows, for the sequence's next step
+        const float *abprev = (par ? ab0 : ab1) + slot * sA;
+        float *abcur = (par ? ab1 : ab0) + slot * sA;
+        const bf16 *winR = (par ? wn0 : wn1) + slot * sW;
+        bf16 *winW = (par ? wn1 : wn0) + slot * sW;
+
+        float *Sp = S + slot * sS + (static_cast<size_t>(hv) * kD + i * VR) * kD;
+        esimd::simd<float, VR * kD> Sb;
+#pragma unroll
+        for (int j = 0; j < VR; ++j) Sb.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(Sp + j * kD);
+        esimd::simd<float, VR> win[3][3];
+        esimd::simd<float, VR> pst[3][kRegStage ? NP : 1];  // the previous step's rows [0, NP)
+#pragma unroll
+        for (int G = 0; G < 3; ++G) {
+#pragma unroll
+          for (int j = 0; j < 3; ++j) win[G][j] = esimd::block_load<bf16, VR>(winR + j * CC + ch0[G]);
+          // staged rows: [0, NP) of the previous step's [0, kM), [kM, kM + NR) this step; raw fp32
+#pragma unroll
+          for (int r = 0; r < kM + NR; ++r) {
+            if (r >= NP && r < kM) continue;  // past the host's accept bound: never read
+            if constexpr (kRegStage) {
+              if (r < kM) pst[G][r] = esimd::block_load<float, VR>(yprev + static_cast<size_t>(prow(r)) * ldy + ch0[G]);
+            } else {
+              const float *src = r < kM ? yprev + static_cast<size_t>(prow(r)) * ldy + ch0[G] : ycur + crow(r - kM) * ldy + ch0[G];
+              esimd::slm_block_store<float, VR>(slm_off((r * 3 + G) * kD + i * VR), esimd::block_load<float, VR>(src));
+            }
+          }
+        }
         esimd::simd<float, kM> pa, pb;
         {
           esimd::simd<uint32_t, 2 * kM> off;
@@ -172,22 +212,11 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           pa = pab.template select<kM, 1>(0);
           pb = pab.template select<kM, 1>(kM);
         }
-        const float al = static_cast<float>(alog[hv]), db = static_cast<float>(dtb[hv]);
         {
           esimd::simd<float, kAbW> acc[2 * kM];
 #pragma unroll
           for (int j = 0; j < 2 * kM; ++j) acc[j] = 0.f;
-          const bf16 *pwa = wa + static_cast<size_t>(hv) * H, *pwb = wb + static_cast<size_t>(hv) * H;
-          if constexpr (ABI > 0) {  // every load first, then the FMAs in the loop's order
-            esimd::simd<bf16, ABI * kAbW> la, lb, lx[NR];
-#pragma unroll
-            for (int j = 0; j < ABI; ++j) {
-              const int k0 = i * kAbW + j * kItems * kAbW;
-              la.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwa + k0);
-              lb.template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(pwb + k0);
-#pragma unroll
-              for (int r = 0; r < NR; ++r) lx[r].template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(x + (r0 + crow(r)) * H + k0);
-            }
+          if constexpr (ABI > 0) {  // every load first (above), then the FMAs in the loop's order
 #pragma unroll
             for (int j = 0; j < ABI; ++j) {
               const esimd::simd<float, kAbW> va = la.template select<kAbW, 1>(j * kAbW), vb = lb.template select<kAbW, 1>(j * kAbW);
@@ -214,6 +243,15 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
 #pragma unroll
           for (int j = 0; j < 2 * kM; ++j) part[j] = esimd::reduce<float>(acc[j], std::plus<>());
           esimd::slm_block_store<float, 2 * kM>(slm_off(kAbBase + i * 2 * kM), part);
+        }
+        if constexpr (kRegStage) {
+#pragma unroll
+          for (int G = 0; G < 3; ++G) {
+#pragma unroll
+            for (int r = 0; r < NP && r < kM; ++r) esimd::slm_block_store<float, VR>(slm_off((r * 3 + G) * kD + i * VR), pst[G][r]);
+#pragma unroll
+            for (int r = 0; r < NR; ++r) esimd::slm_block_store<float, VR>(slm_off(((kM + r) * 3 + G) * kD + i * VR), cst[G][r]);
+          }
         }
         const int A = acc0 < 0 ? 0 : (acc0 > kM ? kM : acc0);
         const int T = A + srows;
@@ -308,10 +346,18 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
 
         // ---- 2: gates ----
         esimd::simd<float, 2 * kM> abn(0.f);  // new rows: a0..a3 | b0..b3 (bf16 values)
+        {  // the items' partials in 512-byte blocks (one SLM message each, not one per item), summed in item order
+          constexpr int kBlk = 128, kPer = kBlk / (2 * kM);
+          static_assert(kAbF % kBlk == 0 && kBlk % (2 * kM) == 0, "a / b partial blocks");
 #pragma unroll
-        for (int p = 0; p < kItems; ++p) abn += esimd::slm_block_load<float, 2 * kM>(slm_off(kAbBase + p * 2 * kM));
+          for (int c = 0; c < kAbF / kBlk; ++c) {
+            esimd::simd<float, kBlk> blk = esimd::slm_block_load<float, kBlk>(slm_off(kAbBase + c * kBlk));
+#pragma unroll
+            for (int p = 0; p < kPer; ++p) abn += blk.template select<2 * kM, 1>(p * 2 * kM);
+          }
+        }
         abn = round_bf16<2 * kM>(abn);
-        if (i == 0) {
+        if (i == 0 && !commit_new) {  // the log (a committed step's log is never replayed: the next step accepts 0)
 #pragma unroll
           for (int r = 0; r < kM; ++r) {
             abcur[static_cast<size_t>(r) * ldab + hv] = abn[r];
@@ -431,8 +477,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           esimd::block_store<bf16, VR>(core_out + static_cast<size_t>(r0 + r) * VW + hv * kD + i * VR, esimd::simd<bf16, VR>(y));
         }
         // ---- 5: several sequences: this step's q | k | v rows into the slot's log (from the SLM stage;
-        // last, so no store waits on a load) ----
-        if (segm) {
+        // last, so no store waits on a load). Not after a committing step: its next step replays nothing. ----
+        if (segm && !commit_new) {
 #pragma unroll
           for (int G = 0; G < 3; ++G) {
             if (!(G == 2 || hv % rep == 0)) continue;  // q / k: the first value head of each key head keeps them
@@ -444,13 +490,14 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
       });
 }
 
-// The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 8 or 10.
+// The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 5, 8 or 10.
 template <bool SWISH, int NR, int NP, int KM, bool TREE = false>
 sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                      bf16 *core_out) {
   constexpr int kPerIter = (kD / kVR) * 16;  // a / b elements per iteration of the work-group
   if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  if (s.hidden == 5 * kPerIter) return core<kVR, SWISH, NR, NP, 5, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   return core<kVR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 template <bool SWISH, int KM>
