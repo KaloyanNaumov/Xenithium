@@ -1450,8 +1450,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   }
   for (const auto &g : segs) kv_need(g.slot, seqs_[static_cast<size_t>(g.slot)].pos + g.rows);  // the rows' KV pages
   // The PLE row ids: each segment's from its own n-gram context, which advances only at commit (rejected rows must
-  // not enter it). The rows themselves are read from the drive after the step is submitted, while its first layers
-  // run (the PLE layer's kernels::ple_wait_rows waits for them).
+  // not enter it). The rows' reads start just before the step's submission and run while it is submitted and its
+  // first layers run (the PLE layer's kernels::ple_wait_rows waits for them).
   int32_t tokens[Head::kRows];
   const int heads = ple_tab_->heads();
   std::vector<int64_t> ple_ids(static_cast<size_t>(rows) * heads);
@@ -1522,17 +1522,26 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // (a lone sequence drafts chains, tree_step_seqs: its steps keep the chain kernels)
   const bool tree_kind = drafts_trees() && sr >= 2 && tree_step_seqs(ns) != arch::DFlash::kChainsOnly;
   const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
-  if (t_.replayed)
-    run_graph(rows, sk, need);
-  else
-    submit_step(rows, sk, static_cast<int>(need));
+  std::vector<uint8_t> ple_codes(ple_ids.size() * ple_tab_->row_bytes());
+  ple_tab_->reader().start(ple_ids.data(), ple_ids.size(), ple_codes.data());
+  try {
+    if (t_.replayed)
+      run_graph(rows, sk, need);
+    else
+      submit_step(rows, sk, static_cast<int>(need));
+  } catch (...) {
+    try {
+      ple_tab_->reader().finish();  // the drive must not write into ple_codes after it is freed
+    } catch (...) {
+    }
+    throw;
+  }
   const auto t2 = std::chrono::steady_clock::now();
   {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
     std::exception_ptr err;
     try {
-      std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
-      ple_tab_->read(ple_ids.data(), rows, codes.data());
-      ple_tab_->dequant(codes.data(), rows, ple_pinned_);
+      ple_tab_->reader().finish();
+      ple_tab_->dequant(ple_codes.data(), rows, ple_pinned_);
     } catch (...) {
       err = std::current_exception();
     }
