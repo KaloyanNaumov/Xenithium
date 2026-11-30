@@ -62,11 +62,14 @@ target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithi
 add_library(xenithium_gpu_engine STATIC ${XENITHIUM_ARCH_SERVE} serve/backend.cpp serve/registry.cpp)
 xenithium_sycl(xenithium_gpu_engine)
 target_link_libraries(xenithium_gpu_engine PUBLIC xenithium_arch xenithium_serve)
-# deepseek41's backend is in the build only when its gates are open (src/arch/deepseek41/sources.cmake):
-# then the registry and the probe take it in too.
+# deepseek41 is in the build only when its gates are open (src/arch/deepseek41/sources.cmake). The device model
+# (model.cpp) gives the probe subcommand. The backend (serve.cpp, needs part X's exchange.hpp) gives the registry entry
+# and the probe's exchange: XEN_DS41_SERVE reaches every target that links xenithium_gpu_engine.
+if(XENITHIUM_ARCH_DEVICE MATCHES "deepseek41/model.cpp")
+  set_property(GLOBAL PROPERTY XEN_DS41_MODEL ON)
+endif()
 if(XENITHIUM_ARCH_SERVE MATCHES "deepseek41/serve.cpp")
   target_compile_definitions(xenithium_gpu_engine PUBLIC XEN_DS41_SERVE=1)
-  set_property(GLOBAL PROPERTY XEN_DS41_SERVE ON)
 endif()
 
 # ---- offline bake ----------------------------------------------------------------------------------------------------

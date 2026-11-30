@@ -68,7 +68,7 @@ target_compile_options(xenithium-lookahead PRIVATE -O3)
 xenithium_tool(xenithium-xchg-replay HOST SOURCES probe/xchg_replay.cpp LIBS xenithium_model)
 
 # Benchmarks and gates on the cards: one subcommand per op / model (tools/probe/main.cpp lists them).
-get_property(_xen_ds41 GLOBAL PROPERTY XEN_DS41_SERVE)
+get_property(_xen_ds41 GLOBAL PROPERTY XEN_DS41_MODEL)
 set(_xen_ds41_probe)
 if(_xen_ds41)
   set(_xen_ds41_probe probe/deepseek41.cpp)
@@ -78,3 +78,6 @@ xenithium_tool(xenithium-probe
           probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp probe/glm53.cpp ${_xen_ds41_probe}
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)
+if(_xen_ds41)
+  target_compile_definitions(xenithium-probe PRIVATE XEN_DS41_MODEL=1)
+endif()

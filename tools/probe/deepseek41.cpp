@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -41,7 +42,9 @@
 #include <string>
 #include <vector>
 
+#ifdef XEN_DS41_SERVE
 #include "xenithium/arch/common/exchange.hpp"
+#endif
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/arch/deepseek41/serve.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -56,6 +59,21 @@
 namespace ds = xenithium::arch::deepseek41;
 
 namespace {
+
+// The live expert exchange (part X, arch/common/exchange.hpp) is in the build only with XEN_DS41_SERVE (src/CMakeLists.txt).
+// Without it the probe runs with the exchange off and refuses --exchange.
+#ifdef XEN_DS41_SERVE
+using XchgStats = xenithium::arch::common::ExchangeStats;
+xenithium::arch::common::ExpertExchange *exchange_of(ds::Model &m) { return m.exchange(); }
+#else
+struct XchgStats {
+  int64_t steps = 0, picks = 0, hot_picks = 0, exchanges = 0, dropped = 0, late_worker = 0, late_copy = 0;
+};
+struct NoExchange {
+  XchgStats stats() const { return {}; }
+};
+NoExchange *exchange_of(ds::Model &) { return nullptr; }
+#endif
 
 using clk = std::chrono::steady_clock;
 
@@ -88,7 +106,7 @@ std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuSta
   return s;
 }
 
-std::string xchg_line(const xenithium::arch::common::ExchangeStats &a, const xenithium::arch::common::ExchangeStats &b) {  // b - a
+std::string xchg_line(const XchgStats &a, const XchgStats &b) {  // b - a
   const int64_t steps = b.steps - a.steps;
   char s[256];
   std::snprintf(s, sizeof s, "hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped, late boundaries %lld (worker) + %lld (copies)",
@@ -129,7 +147,7 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
       for (float &x : v) x = nd(g);
     }
   }
-  auto *xc = m.exchange();
+  auto *xc = exchange_of(m);
   if (steps <= 0) steps = rows;
   if (warm < 0) warm = xc ? 256 : 2;
   std::printf("deepseek41 moe-bench: inputs %s; %d steps of 1 row after %d warm-up steps; %d MoE layers per step, TP2; exchange %s\n",
@@ -143,7 +161,7 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
   std::vector<double> span, wall, cold, hot, err;
   int64_t picks = 0, hot_picks = 0, gpicks = 0, agree = 0;
   ds::Model::MoeCpuStats cpu0;
-  xenithium::arch::common::ExchangeStats xs0;
+  XchgStats xs0;
   ds::StepMeter meter([&m] { return m.background_read_bytes(); });
   for (int i = -warm; i < steps; ++i) {
     const int r = (i + warm) % rows;
@@ -320,11 +338,16 @@ int cmd_deepseek41(int argc, char **argv) {
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
   mo.step_rows_cap = step_cap;
+#ifdef XEN_DS41_SERVE
   if (xchg >= 0) {
     mo.exchange.on = true;
     mo.exchange.limit = xchg;
     mo.exchange.cache_gib = xchg_cache;
   }
+#else
+  (void)xchg_cache;
+  if (xchg >= 0) throw std::invalid_argument("deepseek41: --exchange: this build has no expert exchange (arch/common/exchange.hpp, part X)");
+#endif
   mo.dump_dir = dump;
   if (!dump.empty()) std::filesystem::create_directories(dump);
 
@@ -339,7 +362,11 @@ int cmd_deepseek41(int argc, char **argv) {
               static_cast<long long>(ls.hot_experts), static_cast<double>(ls.hot_bytes[0]) / 1073741824.0, static_cast<double>(ls.hot_bytes[1]) / 1073741824.0,
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("deepseek41: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
+#ifdef XEN_DS41_SERVE
   std::printf("deepseek41: expert exchange %s\n", ls.exchange.c_str());
+#else
+  std::printf("deepseek41: expert exchange off (not in this build)\n");
+#endif
   std::printf("deepseek41: after the load: anon %.2f GiB; MemAvailable %.1f GiB (before the load %.1f GiB)\n", static_cast<double>(ds::anon_kib()) / 1048576.0,
               static_cast<double>(ds::mem_available_kib()) / 1048576.0, static_cast<double>(avail0) / 1048576.0);
 
@@ -399,7 +426,7 @@ int cmd_deepseek41(int argc, char **argv) {
     }
     return ms_since(tp);
   };
-  auto *xc = m.exchange();
+  auto *xc = exchange_of(m);
   m.reset_hit_stats();
   const int64_t rp0 = ds::drive_read_bytes();
   const uint64_t bp0 = m.background_read_bytes();
@@ -418,7 +445,7 @@ int cmd_deepseek41(int argc, char **argv) {
   m.reset_hit_stats();  // the decode steps' own counts from here
   meter.reset();
   const auto cpu0 = m.moe_cpu_stats();
-  xenithium::arch::common::ExchangeStats xs0;
+  XchgStats xs0;
   if (xc) xs0 = xc->stats();
 
   std::vector<int32_t> out, picks{next};

@@ -1685,7 +1685,7 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
-#ifdef XEN_DS41_SERVE
+#ifdef XEN_DS41_MODEL
   if (argc >= 2 && std::string(argv[1]) == "deepseek41") {  // the DeepSeek-V4.1-Flash device model (deepseek41.cpp)
     try {
       return cmd_deepseek41(argc - 2, argv + 2);
