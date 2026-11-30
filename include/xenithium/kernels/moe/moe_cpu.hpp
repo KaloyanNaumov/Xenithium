@@ -170,9 +170,11 @@ class MoeCpuPool {
     alignas(64) std::atomic<int> left_gu{0};
     alignas(64) std::atomic<int> left_dn{0};
     alignas(64) std::atomic<int> users{0};
+    alignas(64) std::atomic<int> left_e[kMoeCpuMax];  // fast schedule: expert e's gate_up jobs not yet done
   };
   void worker(int t);
   void compute(Req &q);
+  void compute_fast(Req &q);  // XEN_MOE_CPU_FAST=1 (IQ path): see moe_cpu.cpp
   void serve(uint32_t r);  // thread 0: one request of the mailbox
   void serve_stage(uint32_t r);  // thread 0: one request of the stage mailbox
   void copy(Req &q);
@@ -187,6 +189,9 @@ class MoeCpuPool {
   Req req_[2];
   MoeCpuStage st_;
   uint32_t seen0_ = 0, sseen0_ = 0;  // the mailboxes' request numbers when the pool started
+  bool fast_ = false;  // the fast schedule (env XEN_MOE_CPU_FAST=1; IQ path only)
+  int gu_job_ = 1, dn_job_ = 4, lead_ = 2048;  // fast schedule: tiles per gate_up / down job, lead-in bytes per stream
+  std::vector<int> pin_;  // env XEN_MOE_CPU_PIN<card> (a core list): thread t on pin_[t], threads = its size
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
   std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0}, slow_{0};
