@@ -5,7 +5,8 @@
 //   graph span / N   = the replay's GPU time (its event) per launch;
 //   graph stamps / N = rdtsc distance from the first to the last stamp per launch (stamp kernel only);
 //   eager stamps / N = the same for N stamps submitted one by one.
-// The decode profile adds about 270 stamps per Flash-Next step; this says what each one costs.
+// The decode profile adds about 270 stamps per Flash-Next step; this says what each one costs. First the counter rate
+// that every mailbox wait bound counts in (a 1 ms spin at the assumed 2.8 GHz).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -53,6 +54,21 @@ int cmd_launch(int iters) {
       q.memcpy(cw, st + kMaxN, 16).wait();
       const double ns = static_cast<double>(b.get_profiling_info<ip::command_end>() - a.get_profiling_info<ip::command_end>());
       if (ns > 0 && cw[1] > cw[0]) ns_per = ns / static_cast<double>(cw[1] - cw[0]);
+    }
+    // The counter rate as the mailbox bounds see it: spin 2.8e6 counts (1 ms at the assumed 2.8 GHz; 100 ms if the
+    // counter were 100 times slower, still far below the 640 ms preempt timeout), timed by the kernel's event.
+    {
+      std::vector<double> ghz;
+      for (int r = 0; r < 5; ++r) {
+        const sycl::event e = k::spin_cycles(q, 2800000ull, st + kMaxN);
+        e.wait();
+        uint64_t seen = 0;
+        q.memcpy(&seen, st + kMaxN, 8).wait();
+        const double ns = static_cast<double>(e.get_profiling_info<ip::command_end>() - e.get_profiling_info<ip::command_start>());
+        if (ns > 0) ghz.push_back(static_cast<double>(seen) / ns);
+      }
+      std::printf("card %d: mailbox-bound counter %.3f GHz (spin of 2.8e6 counts, median of 5; bounds assume 2.8): a 2.8e9 bound = %.2f s\n", c, med(ghz),
+                  med(ghz) > 0 ? 2.8 / med(ghz) : 0.0);
     }
     auto grid = [&](sycl::queue &qq) {
       return qq.parallel_for(sycl::nd_range<1>(kGroups * kItems, kItems), [=](sycl::nd_item<1> it) { buf[it.get_global_id(0)] += 1.f; });

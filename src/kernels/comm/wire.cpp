@@ -258,6 +258,17 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
   });
 }
 
+class SpinK;
+sycl::event spin_cycles(sycl::queue &q, uint64_t cycles, uint64_t *out) {
+  return q.parallel_for<SpinK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    const uint64_t t0 = esimd::rdtsc();
+    uint64_t t = t0;
+    while (t - t0 < cycles) t = esimd::rdtsc();
+    esimd::simd<uint64_t, 1> v(t - t0);
+    v.copy_to(out);
+  });
+}
+
 namespace {
 }  // namespace
 
