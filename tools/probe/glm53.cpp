@@ -2,8 +2,12 @@
 // up to 32 rows, then greedy decode steps of one row, and prints the step times, the wire errors, the MoE CPU pool's
 // work and the load.
 // xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
-//                       [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
-// --tokens FILE: whitespace-separated token ids (the prompt). --prompt-len N: N synthetic ids (default 16).
+//                       [--text FILE] [--save-rank FILE] [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
+// --tokens FILE: whitespace-separated token ids (the prompt). --text FILE: the prompt = the file's text, tokenized with
+// DIR/tokenizer.json (no BOS). --prompt-len N: with --tokens or --text, keep the first N ids; alone, N synthetic ids
+// (default 16).
+// --save-rank FILE: count the routing of every step (prompt and decode) and write it as XRC1 route counts (the input
+// of --rank and of the server's --hot-rank).
 // --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
 // (golden run: 32 ids, --feed 8 --gen 8 = the same 24-row step and 8 one-row steps as llama.cpp).
 // --dump DIR: per-layer fp32 dumps of every step with llama.cpp's tensor names (graphs off, no extra profiling step).
@@ -23,6 +27,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -30,8 +35,10 @@
 
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/text/tokenizer.hpp"
 
 #include "probe.hpp"
 
@@ -169,8 +176,8 @@ int moe_bench(g53::Model &m, const std::string &src, int steps) {
 }  // namespace
 
 int cmd_glm53(int argc, char **argv) {
-  std::string dir, tokens_file, dump, rank, moe_src;
-  int prompt_len = 16, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
+  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank;
+  int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5;
   for (int i = 0; i < argc; ++i) {
@@ -179,6 +186,8 @@ int cmd_glm53(int argc, char **argv) {
     const char *v = argv[++i];
     if (a == "--model") dir = v;
     else if (a == "--tokens") tokens_file = v;
+    else if (a == "--text") text_file = v;
+    else if (a == "--save-rank") save_rank = v;
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
     else if (a == "--feed") feed = std::atoi(v);
@@ -193,7 +202,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -224,16 +233,40 @@ int cmd_glm53(int argc, char **argv) {
     std::ifstream f(tokens_file);
     if (!f) throw std::runtime_error("glm53: cannot read " + tokens_file);
     for (long long t; f >> t;) prompt.push_back(static_cast<int32_t>(t));
+  } else if (!text_file.empty()) {
+    std::ifstream f(text_file, std::ios::binary);
+    if (!f) throw std::runtime_error("glm53: cannot read " + text_file);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    xenithium::text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(dir, err)) throw std::runtime_error("glm53: tokenizer: " + err);
+    prompt = tok.encode(text);
+    std::printf("glm53: %s: %zu tokens\n", text_file.c_str(), prompt.size());
   } else {
+    if (prompt_len < 0) prompt_len = 16;
     for (int i = 0; i < prompt_len; ++i) prompt.push_back(static_cast<int32_t>((100 + 7919LL * i) % cfg.vocab));
     if (cfg.bos >= 0 && !prompt.empty()) prompt[0] = static_cast<int32_t>(cfg.bos);
   }
+  if (prompt_len > 0 && static_cast<size_t>(prompt_len) < prompt.size()) prompt.resize(static_cast<size_t>(prompt_len));
   if (feed < 0 || feed > gen || (feed > 0 && tokens_file.empty())) throw std::invalid_argument("glm53: --feed needs --tokens and 0 <= N <= --gen");
   if (static_cast<size_t>(feed) >= prompt.size()) throw std::invalid_argument("glm53: --feed leaves no prompt");
   const std::vector<int32_t> fed(prompt.end() - feed, prompt.end());
   prompt.resize(prompt.size() - static_cast<size_t>(feed));
   if (prompt.empty()) throw std::invalid_argument("glm53: empty prompt");
   if (static_cast<int64_t>(prompt.size()) + gen + 1 > m.capacity()) throw std::invalid_argument("glm53: prompt + gen past the context");
+
+  std::vector<double> counts;  // [layer][expert], XRC1 (dense layers: zero rows)
+  std::vector<int32_t> ids;
+  const int dl = cfg.dense_layers, ne = cfg.experts, nk = cfg.topk;
+  auto count = [&](int rows) {
+    if (save_rank.empty()) return;
+    if (counts.empty()) counts.assign(static_cast<size_t>(cfg.layers) * ne, 0.0);
+    m.route_ids(rows, ids);  // [MoE slot][rows][topk]
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const int slot = static_cast<int>(i / (static_cast<size_t>(rows) * nk)), e = ids[i];
+      if (e >= 0 && e < ne) counts[static_cast<size_t>(dl + slot) * ne + e] += 1;
+    }
+  };
 
   m.begin_sequence();
   const int cap = m.step_rows_cap();
@@ -243,6 +276,7 @@ int cmd_glm53(int argc, char **argv) {
     const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
     m.step(prompt.data() + i, n);
     next = m.tokens(n).back();
+    count(n);
   }
   const double prompt_ms = ms_since(tp);
   std::printf("glm53: prompt %zu tokens in %.1f ms (%.1f tok/s), %d graphs recorded\n", prompt.size(), prompt_ms,
@@ -257,6 +291,7 @@ int cmd_glm53(int argc, char **argv) {
     m.step(&next, 1);
     step_ms.push_back(ms_since(t0));
     next = m.tokens(1)[0];
+    count(1);
     picks.push_back(next);
   }
   out.push_back(next);
@@ -267,6 +302,11 @@ int cmd_glm53(int argc, char **argv) {
     std::printf("glm53: %d decode inputs were fed; picks after the prompt and after each decode step:", feed);
     for (int32_t t : picks) std::printf(" %d", t);
     std::printf("\n");
+  }
+  if (!save_rank.empty()) {
+    xenithium::model::write_route_counts(save_rank, cfg.layers, ne, counts);
+    std::printf("glm53: route counts of %zu tokens (%d MoE layers x top %d) written to %s\n", prompt.size() + static_cast<size_t>(gen),
+                cfg.layers - dl, nk, save_rank.c_str());
   }
   if (!step_ms.empty()) {
     const double med = pct(step_ms, 0.5);
