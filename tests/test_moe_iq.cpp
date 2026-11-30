@@ -10,12 +10,18 @@
 // in every slot) and 4 rows x 32 experts (one row each), over every variant. Distinct blob copies per slot and two
 // sets used in turn, so the L2 cache does not hold a step's weights. Device: the first GPU of the SYCL selector
 // (ONEAPI_DEVICE_SELECTOR / ZE_AFFINITY_MASK pick card B).
+// --bench-decode [layer]: the whole moe_decode of one card's TP2 half on one device: cards = 1 with inter = 1024 (a
+// TP2 card blob is bit-equal to a 1-card blob of half the inter), 288 distinct expert blobs (copies of the 2 test
+// experts), bf16 router of random weights (GLM route: sigmoid_norm, no shared gate, scale 2.5), int8 shared expert of
+// 2048 columns (replicated: the whole shared expert per card), local combine (no wire: the 2-card all-reduce is not
+// in this number). Timing: the GPU span from the router's start to the combine's end, 1 and 4 rows.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -24,6 +30,7 @@
 #include "../src/kernels/moe/moe_iq_launch.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/kernels/pack.hpp"
 
 namespace k = xenithium::kernels;
 using bf16 = k::moe_bf16;
@@ -349,6 +356,101 @@ int run_bench(sycl::queue &q, const std::string &dir, int layer) {
   return 0;
 }
 
+
+// ---- the whole moe_decode (one card's TP2 half) --------------------------------------------------------------------
+int run_bench_decode(sycl::queue &q, const std::string &dir, int layer) {
+  Expert ex[2];
+  const std::vector<float> x = read_x(dir, layer);
+  if (!load_expert(dir, layer, 0, ex[0]) || !load_expert(dir, layer, 200, ex[1]) || x.empty()) {
+    std::printf("[SKIP] bench-decode: no test data for layer %d\n", layer);
+    return 0;
+  }
+  constexpr int E = 288, SI = 2048, Ih = I / 2;
+  k::MoeShape s;
+  s.hidden = H, s.inter = Ih, s.experts = E, s.topk = kTopk, s.shared_inter = SI;
+  s.cards = 1, s.card = 0, s.tp = true, s.iq = true;
+  s.route = k::MoeRouteMode::sigmoid_norm, s.route_scale = 2.5f, s.shared_gate = false;
+  std::vector<void *> mem;
+  auto dev = [&](size_t bytes) {
+    void *p = sycl::malloc_device(std::max<size_t>(bytes, 64), q);
+    mem.push_back(p);
+    return p;
+  };
+  auto up = [&](const void *src, size_t bytes) {
+    void *p = dev(bytes);
+    q.memcpy(p, src, bytes).wait();
+    return p;
+  };
+  k::MoeWeights w;
+  w.iq = k::iq_tp_layout(H, Ih, 1, ex[0].gu, ex[0].dn);
+  // a TP2 card-0 blob is a 1-card blob of half the inter
+  const k::IqBlobLayout l2 = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
+  if (l2.gate != w.iq.gate || l2.up != w.iq.up || l2.down != w.iq.down || l2.bytes != w.iq.bytes) {
+    std::printf("[FAIL] bench-decode: the TP2 half layout differs from the 1-card layout\n");
+    return 1;
+  }
+  std::vector<const uint8_t *> table(E);
+  for (int e = 0; e < E; ++e) {
+    const auto b = card_blob(ex[e % 2], l2, 0);
+    table[e] = static_cast<const uint8_t *>(up(b.data(), b.size()));
+  }
+  w.blobs = static_cast<const uint8_t *const *>(up(table.data(), E * sizeof(void *)));
+  std::mt19937 rng(1234);
+  std::normal_distribution<float> nd(0.f, 0.02f);
+  std::vector<uint16_t> rbits(static_cast<size_t>(E) * H);
+  for (auto &v : rbits) {
+    const bf16 b(nd(rng));
+    std::memcpy(&v, &b, 2);
+  }
+  std::vector<uint16_t> rp(k::dense_packed_elems(E, H));
+  k::pack_dense_bf16(rbits.data(), E, H, rp.data());
+  w.router = k::DenseWeights{up(rp.data(), rp.size() * 2), nullptr, k::DenseKind::bf16, E, H};
+  auto i8 = [&](int n, int kk) {
+    std::uniform_int_distribution<int> uc(-127, 127);
+    std::vector<int8_t> codes(static_cast<size_t>(n) * kk), packed(k::dense_packed_elems(n, kk));
+    for (auto &v : codes) v = static_cast<int8_t>(uc(rng));
+    k::pack_dense_i8(codes.data(), n, kk, packed.data());
+    std::vector<float> sc(n, 0.0006f);
+    return k::DenseWeights{up(packed.data(), packed.size()), static_cast<const float *>(up(sc.data(), sc.size() * 4)), k::DenseKind::i8, n, kk};
+  };
+  w.shared_gu = i8(2 * SI, H);
+  w.shared_down = i8(H, SI);
+  k::MoeScratch sc;
+  sc.logits = static_cast<float *>(dev(static_cast<size_t>(kXRows) * E * 4));
+  sc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
+  sc.h = static_cast<bf16 *>(dev(k::moe_h_elems(s) * 2));
+  sc.partial = static_cast<float *>(dev(k::moe_partial_elems(s) * 4));
+  bf16 *dx = static_cast<bf16 *>(dev(static_cast<size_t>(kXRows) * H * 2));
+  bf16 *out = static_cast<bf16 *>(dev(static_cast<size_t>(kXRows) * H * 2));
+  {
+    std::vector<bf16> xb(static_cast<size_t>(kXRows) * H);
+    for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16(x[i]);
+    q.memcpy(dx, xb.data(), xb.size() * 2).wait();
+  }
+  const int iters = std::getenv("XEN_IQ_BENCH_ITERS") ? std::atoi(std::getenv("XEN_IQ_BENCH_ITERS")) : 100;
+  auto t0 = [](const sycl::event &e) { return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_start>()); };
+  auto t1 = [](const sycl::event &e) { return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>()); };
+  std::printf("bench-decode layer %d: one card's TP2 half (cards 1, inter %d), 288 blobs, shared %d, local combine\n", layer, Ih, SI);
+  for (int rows : {1, 4}) {
+    std::vector<double> span, router, route, comb;
+    for (int it = -10; it < iters; ++it) {
+      // a different x row each step, so the route changes
+      const bf16 *xi = dx + static_cast<size_t>((it + 10) % (kXRows - rows + 1)) * H;
+      const k::MoeEvents e = k::moe_decode(q, s, rows, xi, w, sc, nullptr, 0, out, 0, 0, nullptr);
+      q.wait();
+      if (it < 0) continue;
+      span.push_back(t1(e.combine) - t0(e.router));
+      router.push_back(t1(e.router) - t0(e.router));
+      route.push_back(t1(e.route) - t0(e.route));
+      comb.push_back(t1(e.combine) - t0(e.combine));
+    }
+    std::printf("  rows %d: span %.1f us (router %.1f, route %.1f, combine %.1f; medians)\n", rows, median(span) / 1e3, median(router) / 1e3,
+                median(route) / 1e3, median(comb) / 1e3);
+  }
+  for (void *p : mem) sycl::free(p, q);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -357,6 +459,7 @@ int main(int argc, char **argv) {
   sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}};
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
   try {
+    if (argc > 1 && std::string(argv[1]) == "--bench-decode") return run_bench_decode(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
     if (argc > 1 && std::string(argv[1]) == "--bench") return run_bench(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
     return run_test(q, dir);
   } catch (const std::exception &e) {
