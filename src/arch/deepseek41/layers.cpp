@@ -107,6 +107,8 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
       w.qb = mat(dense, c, B("attn_q_b.weight"), hq * D, R);
 #if XEN_DS_DEVICE_CSA  // A1's csa.hpp with oa as one packed DenseWeights (ds41-csa-core 64d31b5) comes with csa.cpp
       w.oa = mat(dense, c, B("attn_output_a.weight"), oa_n, oa_k);
+#else
+      (void)oa_k;
 #endif
       w.ob = mat(dense, c, B("attn_output_b.weight"), H, oa_n);
       w.q_norm = f32(dense, c, B("attn_q_a_norm.weight"), static_cast<size_t>(R));

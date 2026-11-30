@@ -275,6 +275,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.hot_bytes_per_card = hot;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
+    so.populate = false;  // part S: MADV_POPULATE_READ reads only 1.3 GB/s; the warm read after load is faster
+    so.warm_gib = opt.warm_gib;
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     ls_.cold_bytes = experts_->stats().cold_bytes;
@@ -453,6 +455,12 @@ void Model::step(const int32_t *tokens, int rows) {
     std::vector<float> lg;
     logits(rows, lg);
     dump_host("result_output", -1, lg.data(), lg.size());
+    std::vector<int32_t> ids;  // ffn_moe_topk-L.i32: int32 [rows][topk] per layer, descending weight (golden name)
+    route_ids(rows, ids);
+    const size_t per = static_cast<size_t>(rows) * cfg_.topk;
+    for (int l = 0; l < cfg_.layers; ++l)
+      if (const int m = cfg_.moe_slot(l); m >= 0)
+        dump_host("ffn_moe_topk", l, reinterpret_cast<const float *>(ids.data() + static_cast<size_t>(m) * per), per, ".i32");
   }
 }
 
@@ -759,7 +767,12 @@ bool Model::expert_hot(int slot, int expert) const { return experts_->hot(slot, 
 
 // The table's drive reads (each row a 4 KiB direct read; 8 KiB at a page border is not counted). The expert store's
 // background reads join when its counters land (part S).
-uint64_t Model::background_read_bytes() const { return table_ ? static_cast<uint64_t>(table_->rows_read()) * 4096u : 0; }
+uint64_t Model::background_read_bytes() const {
+  const uint64_t table = table_ ? static_cast<uint64_t>(table_->rows_read()) * 4096u : 0;
+  if (!experts_) return table;
+  const auto st = experts_->stats();
+  return table + st.warm_bytes + st.prefetch_bytes;
+}
 
 Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
   if (rows < 1 || rows > k::kStepRows32) throw std::invalid_argument("deepseek41 moe_only: rows 1..32");
@@ -826,8 +839,8 @@ void Model::cpu_timeout_check() const {
 
 // ---- debug dumps (llama.cpp tensor names, golden NAMES.md; card 0; the steps run eagerly) ------------------------------
 
-void Model::dump_host(const std::string &name, int layer, const float *v, size_t n) {
-  const std::string file = opt_.dump_dir + "/" + name + (layer >= 0 ? "-" + std::to_string(layer) : std::string()) + ".f32";
+void Model::dump_host(const std::string &name, int layer, const float *v, size_t n, const char *ext) {
+  const std::string file = opt_.dump_dir + "/" + name + (layer >= 0 ? "-" + std::to_string(layer) : std::string()) + ext;
   const bool first = dumped_.insert(file).second;
   std::FILE *f = std::fopen(file.c_str(), first ? "wb" : "ab");
   if (!f) throw std::runtime_error("deepseek41 model: cannot write " + file);

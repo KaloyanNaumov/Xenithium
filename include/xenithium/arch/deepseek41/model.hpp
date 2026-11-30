@@ -66,6 +66,8 @@ struct ModelOptions {
   bool graphs = true;                // record each step shape once, replay it after (not built yet: steps run eagerly)
   std::string dump_dir;              // debug: per-layer f32 dumps of every step (llama.cpp names); turns graphs off
   int threads = 16;                  // dense load threads, the expert store's readers, the host attention's readers
+  double warm_gib = 61;              // cold experts read into the page cache after load, on a background thread (part S:
+                                     // buffered pread, 8 threads, about 3.6 GB/s); no populate at load. 0 = off
 };
 
 struct ModelLoadStats {
@@ -187,7 +189,7 @@ class Model {
   void setup_moe_cpu();
   void cpu_timeout_check() const;
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
-  void dump_host(const std::string &name, int layer, const float *v, size_t n);
+  void dump_host(const std::string &name, int layer, const float *v, size_t n, const char *ext = ".f32");
 
   Fabric &fab_;
   ModelOptions opt_;
