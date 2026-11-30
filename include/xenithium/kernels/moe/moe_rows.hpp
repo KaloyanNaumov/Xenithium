@@ -76,6 +76,12 @@ struct MoeRowsScratch {
   PfA8 da8;  // set = the shared expert's gate|up and down GEMMs run W8A8 (its own
                              // quantisation of the plain x: xq is the routed experts' input, rotated under rot)
   float *part = nullptr;  // [rows_max][hidden]: the card's expert sum, split mode only
+  // moe_rows_picks' expert passes (optional; all three set): one sorted list of the call's picks (here rows_max = the
+  // call's most rows m, not pass_rows), then passes of pass_rows x topk list positions (h / y / blk as for pass_rows rows),
+  // so each expert's weights are decoded about once per call (twice when it crosses a pass end). Null: row passes.
+  int32_t *pk_slot = nullptr;  // [rows_max][topk]
+  int32_t *pk_row = nullptr;  // [rows_max * topk]
+  int32_t *pk_eo = nullptr;  // [2 * experts]: each expert's first list position and count
   // A cold expert is read over PCIe once per 16-row segment. With stage_cap > 0
   // and MoeWeights:cold, every cold expert with >= stage_min_segs segments (most segments first, at
   // most stage_cap) is copied into `stage` once per call and gate_up / down read it there (the same

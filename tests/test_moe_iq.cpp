@@ -27,7 +27,7 @@
 // --picks [layer]: moe_rows_picks (a prompt group's routed experts + shared expert from given picks, per-expert
 // pointer tables) on 200 rows in passes of 64, both cards' calls into one y, vs topw x moe_iq_ref + the shared expert's
 // host reference: one table; the hot table + 2 ring-piece tables (accumulate); one pass. NMSE <= 5e-5 (kBoundDp). Also
-// moe_route_picks bit for bit. Also the 64-row blocks (XEN_PICKS_BLK=64).
+// moe_route_picks bit for bit. Also the 64-row blocks (XEN_PICKS_BLK=64) and the expert passes (MoeRowsScratch pk_*).
 // --picks-bench [layer]: the card model above: moe_rows_picks at G = 512, 1024, 4096 vs moe_decode in 32-row steps.
 #include <algorithm>
 #include <cmath>
@@ -946,7 +946,8 @@ struct PicksScratch {
   sycl::queue &q;
   std::vector<void *> mem;
   k::MoeRowsScratch rs;
-  PicksScratch(sycl::queue &qq, const k::MoeShape &s, int p) : q(qq) {
+  // m > 0: also the expert passes' list of m rows (pk_slot, pk_row, pk_eo)
+  PicksScratch(sycl::queue &qq, const k::MoeShape &s, int p, int m = 0) : q(qq) {
     const auto z = k::moe_rows_sizes(s, p, s.experts);
     auto dev = [&](size_t bytes) {
       void *v = sycl::malloc_device(std::max<size_t>(bytes, 64), q);
@@ -964,7 +965,18 @@ struct PicksScratch {
     rs.sgu = static_cast<float *>(dev(z.sgu * 4));
     rs.sh = static_cast<bf16 *>(dev(z.sh * 2));
     rs.sy = static_cast<float *>(dev(z.sy * 4));
+    if (m > 0) {
+      rs.pk_slot = static_cast<int32_t *>(dev(static_cast<size_t>(m) * s.topk * 4));
+      rs.pk_row = static_cast<int32_t *>(dev(static_cast<size_t>(m) * s.topk * 4));
+      rs.pk_eo = static_cast<int32_t *>(dev(static_cast<size_t>(2) * s.experts * 4));
+    }
   }
+  void xp(bool on) {  // expert passes on / off (the arrays stay allocated)
+    if (on && !saved[0]) return;
+    if (!on && rs.pk_slot) saved[0] = rs.pk_slot, saved[1] = rs.pk_row, saved[2] = rs.pk_eo, rs.pk_slot = rs.pk_row = rs.pk_eo = nullptr;
+    if (on) rs.pk_slot = saved[0], rs.pk_row = saved[1], rs.pk_eo = saved[2];
+  }
+  int32_t *saved[3] = {nullptr, nullptr, nullptr};
   ~PicksScratch() {
     for (void *v : mem) sycl::free(v, q);
   }
@@ -1092,8 +1104,8 @@ int run_picks(sycl::queue &q, const std::string &dir, int layer) {
     return den > 0 ? num / den : 1.0;
   };
   // tables: the splits to run per card, in order; the first call of each card has the shared gate
-  auto run = [&](const std::vector<int> &splits, int p) {
-    PicksScratch ps(q, s, p);
+  auto run = [&](const std::vector<int> &splits, int p, bool xpass = false) {
+    PicksScratch ps(q, s, p, xpass ? G : 0);
     q.fill(dy, 7.f, static_cast<size_t>(G) * H).wait();  // stale values: the first call must store, not add
     bool first = true;
     for (int c = 0; c < 2; ++c) {
@@ -1111,11 +1123,22 @@ int run_picks(sycl::queue &q, const std::string &dir, int layer) {
   };
   const std::vector<float> y1 = run({0}, P), y3 = run({1, 2, 3}, P), yw = run({0}, G);
   setenv("XEN_PICKS_BLK", "64", 1);
-  const std::vector<float> y64 = run({1, 2, 3}, G);
+  const std::vector<float> y64 = run({1, 2, 3}, G), yx64 = run({1, 2, 3}, P, true);
   unsetenv("XEN_PICKS_BLK");
+  const std::vector<float> yx1 = run({0}, P, true), yx3 = run({1, 2, 3}, P, true), yx3w = run({1, 2, 3}, G, true);
   const double n1 = nmse_ref(y1), n3 = nmse_ref(y3), nw = nmse_ref(yw), n64 = nmse_ref(y64);
-  int pass_diff = 0, b64_diff = 0;
-  for (size_t i = 0; i < y1.size(); ++i) pass_diff += std::memcmp(&y1[i], &yw[i], 4) != 0, b64_diff += std::memcmp(&y3[i], &y64[i], 4) != 0;
+  const double nx1 = nmse_ref(yx1), nx3 = nmse_ref(yx3), nx64 = nmse_ref(yx64);
+  int pass_diff = 0, b64_diff = 0, xw_diff = 0, x64_diff = 0;
+  for (size_t i = 0; i < y1.size(); ++i) {
+    pass_diff += std::memcmp(&y1[i], &yw[i], 4) != 0, b64_diff += std::memcmp(&y3[i], &y64[i], 4) != 0;
+    xw_diff += std::memcmp(&yx3w[i], &y3[i], 4) != 0, x64_diff += std::memcmp(&yx3[i], &yx64[i], 4) != 0;
+  }
+  std::printf("picks layer %d expert passes (%d positions each): NMSE one table %.3g, hot + 2 pieces %.3g, 64-row blocks %.3g; one expert pass vs row passes "
+              "%d differ, 64- vs 32-row blocks %d differ (of %zu; info)\n",
+              layer, P * K, nx1, nx3, nx64, xw_diff, x64_diff, y1.size());
+  CHECK(nx1 <= kBoundDp && std::isfinite(nx1), "picks L%d: expert passes, one table NMSE %.3g > %.0e", layer, nx1, kBoundDp);
+  CHECK(nx3 <= kBoundDp && std::isfinite(nx3), "picks L%d: expert passes, hot + 2 pieces NMSE %.3g > %.0e", layer, nx3, kBoundDp);
+  CHECK(nx64 <= kBoundDp && std::isfinite(nx64), "picks L%d: expert passes, 64-row blocks NMSE %.3g > %.0e", layer, nx64, kBoundDp);
   std::printf("picks layer %d (%d rows, top-%d of %d, shared %d, 2 cards on one device): NMSE one table %.3g, hot + 2 pieces %.3g, one pass of %d rows %.3g, "
               "hot + 2 pieces on 64-row blocks (one pass) %.3g; passes of %d vs one pass: %d of %zu values differ; 64- vs 32-row blocks: %d differ (info)\n",
               layer, G, K, E, SI, n1, n3, G, nw, n64, P, pass_diff, y1.size(), b64_diff);
@@ -1197,13 +1220,17 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
     }
     for (int P : {512, 1024, 4096}) {
       if (P > G) continue;
-      PicksScratch ps(q, hc.s, P);
-      for (int mode = 0; mode < 4; ++mode) {  // 0: one table + shared; 1: one table, no shared; 2: 3 tables, shared in the first; 3: 0 on 64-row blocks
-        if (mode == 3) setenv("XEN_PICKS_BLK", "64", 1);
+      PicksScratch ps(q, hc.s, P, G);
+      // 0: one table + shared; 1: one table, no shared; 2: 3 tables, shared in the first; 3: 0 on 64-row blocks;
+      // 4-6: 0, 2, 3 on expert passes
+      for (int mode = 0; mode < 7; ++mode) {
+        if (mode >= 4 && P == G) continue;  // one pass either way
+        if (mode == 3 || mode == 6) setenv("XEN_PICKS_BLK", "64", 1);
+        ps.xp(mode >= 4);
         std::vector<double> span;
         for (int it = -1; it < iters; ++it) {
           sycl::event first, last;
-          if (mode != 2) {
+          if (mode != 2 && mode != 5) {
             const k::MoeEvents e = k::moe_rows_picks(q, hc.s, G, P, xm, rs.ids, rs.topw, hc.w, ps.rs, y, false, mode != 1 ? rs.sg : nullptr);
             first = e.router, last = e.combine;
           } else {
@@ -1220,7 +1247,9 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
         }
         unsetenv("XEN_PICKS_BLK");
         std::printf("  G %4d  moe_rows_picks passes of %4d, %-36s span %.2f ms, %.1f us per row\n", G, P,
-                    mode == 0 ? "one table + shared:" : mode == 1 ? "one table, no shared:" : mode == 2 ? "hot + 2 pieces + shared:" : "one table + shared, 64-row blocks:",
+                    mode == 0 ? "one table + shared:" : mode == 1 ? "one table, no shared:" : mode == 2 ? "hot + 2 pieces + shared:"
+                    : mode == 3 ? "one table + shared, 64-row blocks:" : mode == 4 ? "XP one table + shared:" : mode == 5 ? "XP hot + 2 pieces + shared:"
+                                : "XP one table + shared, 64-row blocks:",
                     median(span) / 1e6, median(span) / 1e3 / G);
       }
     }
