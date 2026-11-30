@@ -459,6 +459,22 @@ void Model::record_step_graph(int rows, int64_t bound) {
   t_.record = since_ms(t0);
 }
 
+// Recording runs nothing and changes no host state but the parities, which record_step_graph puts back.
+int Model::record_graph(int rows, int64_t need) {
+  if (!graphs_on_ || profiling_) return 0;
+  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
+  if (!graphs_) graphs_ = std::make_unique<Graphs>();
+  const int64_t bound = bound_bucket(std::clamp<int64_t>(need, 1, cap_));
+  if (graphs_->map.count(std::make_tuple(rows, pair_parity_, moe_parity_, bound))) return 0;
+  try {
+    record_step_graph(rows, bound);
+  } catch (const GraphRecordError &x) {
+    std::fprintf(stderr, "glm53: %s; this shape records on its first use\n", x.what());
+    return 0;
+  }
+  return 1;
+}
+
 void Model::run_graph(int rows, int64_t need) {
   if (!graphs_) graphs_ = std::make_unique<Graphs>();
   const int64_t bound = bound_bucket(need);

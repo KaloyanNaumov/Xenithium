@@ -123,6 +123,11 @@ class Model {
   void set_profiling(bool on) { profiling_ = on; }
   void set_graphs(bool on) { graphs_on_ = on && opt_.dump_dir.empty(); }
   int graphs_recorded() const { return graphs_n_; }
+  // Records the step graph of `rows` rows (1..step_rows_cap) for a step that ends at position need - 1 (the graph of its
+  // MLA bound bucket). The graph does not run, so the first step of that shape replays it at once (the serving
+  // warm-up). Returns 1 when it recorded a graph. Returns 0 when that graph exists, when graphs are off or profiling is
+  // on, or when the finalize failed (that shape then records on its first use).
+  int record_graph(int rows, int64_t need);
 
  private:
   struct Card;

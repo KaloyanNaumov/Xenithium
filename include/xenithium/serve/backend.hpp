@@ -55,6 +55,10 @@ class Backend {
   // Image input (--vision 1 on a checkpoint with a vision tower): the hook the server hands decoded images to;
   // nullptr = text only (image parts answer 400).
   virtual server::MediaHook *media() { return nullptr; }
+  // Token ids that also end a reply, added to the server's EOS ids (generation_config.json, else <|im_end|> /
+  // <|endoftext|>). Default: none. glm53 gives its config's eos, eot and eom ids: its model folder has no
+  // generation_config.json, and a turn ends at <|user|> or <|observation|>.
+  virtual std::vector<int32_t> stop_ids() const { return {}; }
 };
 
 struct BackendEntry {
