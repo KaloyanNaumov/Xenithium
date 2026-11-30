@@ -42,6 +42,7 @@
 #include "xenithium/kernels/comm/wire.hpp"  // WireQuad
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/comm/wait_bound.hpp"
 
 namespace xenithium::kernels {
 
@@ -150,7 +151,7 @@ struct MoeCpuLink {
   int min_rows = 1;  // steps with fewer rows keep every expert on the card (> 1 makes a row's bits depend on the batch)
   int min_cold = 2;  // per row: a row routing to fewer of the layer's pool experts keeps them on the card (one cold
                                // read hides behind the hot ones; a row's own count, so batch-invariant)
-  uint64_t wait_cycles = 1400000000ull;  // the wait launch's bound (GPU timestamp cycles, ~2.8 GHz: 500 ms)
+  uint64_t wait_cycles = kStepWaitTicks;  // the wait launch's bound (comm/wait_bound.hpp; the model sets it from timeout_ms)
 };
 
 struct MoeScratch {
@@ -189,7 +190,7 @@ struct MoeWire {
   uint32_t *inbox = nullptr;
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = 2800000000ull;  // >= 1 s at 2.8 GHz
+  uint64_t wait_cycles = kStepWaitTicks;  // comm/wait_bound.hpp
   // TP4: four cards (comm/wire.hpp WireQuad: two hops, every card ((p0 + p1) + (p2 + p3)); the inbox
   // then holds a slot region per hop: moe_wire_words with MoeShape:cards 4). inbox / peer_inbox unused.
   WireQuad quad{};
