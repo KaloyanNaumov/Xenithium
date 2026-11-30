@@ -122,6 +122,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   cold_map_ = util::env_flag("XEN_COLD_MAP");
   if (cold_map_ && opt.prefill_graphs)  // the host stage waits in a host task, which a recorded graph cannot hold
     throw std::invalid_argument("qwen38 model: XEN_COLD_MAP does not work with --prefill-graphs 1");
+  // The host stage's host tasks (moe_rows hs_wait), one per card per MoE layer. The SYCL runtime runs host tasks on one
+  // thread unless SYCL_QUEUE_THREAD_POOL_SIZE says more (read when the first host task is submitted, after this): a
+  // thread per card, so that one card's task does not wait behind the other's.
+  if (cold_map_) setenv("SYCL_QUEUE_THREAD_POOL_SIZE", std::to_string(std::max(4, nc_)).c_str(), 0);
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
