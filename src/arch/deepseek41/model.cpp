@@ -22,6 +22,7 @@
 #include "xenithium/model/gguf.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::arch::deepseek41 {
@@ -100,6 +101,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 #if !XEN_DS_DEVICE_CSA
   if (!opt.host_attention) throw std::invalid_argument("deepseek41 model: this build has no device attention (csa, csa_index); use host_attention");
 #endif
+  if (opt.min_mem_avail_gib > 0) {
+    const double avail = static_cast<double>(util::host_mem().available) / (1ull << 30);
+    if (avail < opt.min_mem_avail_gib)
+      throw std::runtime_error("deepseek41 model: MemAvailable " + std::to_string(avail) + " GiB is below " +
+                               std::to_string(opt.min_mem_avail_gib) + " GiB (spec D8 rule 4; min_mem_avail_gib = 0 skips the check)");
+  }
   if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
     throw std::invalid_argument("deepseek41 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
   const auto mc = model::ModelConfig::load(dir);
