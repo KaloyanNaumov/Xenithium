@@ -559,9 +559,6 @@ HeadStats compare_heads_rows(const std::vector<float> &W, const DeqRow &deq, int
   st.kl /= E, st.top1 = 100.0 * st.top1 / E;
   return st;
 }
-HeadStats compare_heads(const std::vector<float> &W, const std::vector<float> &Wq, int V, int H, const std::vector<float> &X, int E, int threads) {
-  return compare_heads_rows(W, [&](int v, float *o) { std::memcpy(o, Wq.data() + static_cast<size_t>(v) * H, static_cast<size_t>(H) * 4); }, V, H, X, E, threads);
-}
 
 }  // namespace
 
