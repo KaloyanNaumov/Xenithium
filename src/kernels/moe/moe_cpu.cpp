@@ -1,6 +1,7 @@
 // Xenithium · the decode MoE's optional CPU path for cold experts (moe_cpu.hpp).
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the rows a request can carry
+#include "moe_cpu_iq_pf.hpp"  // the fast schedule's kernel variants
 
 #include <immintrin.h>
 #include <pthread.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -421,16 +423,51 @@ void nap() {
   const timespec ts{0, 50000};
   nanosleep(&ts, nullptr);
 }
+int env_int(const char *name, int def, int lo, int hi) {
+  const char *v = std::getenv(name);
+  return v && *v ? std::clamp(std::atoi(v), lo, hi) : def;
+}
+// "0-7,16-19" -> {0..7, 16..19}; empty or unset -> {}; a bad list throws
+std::vector<int> core_list(const char *name) {
+  std::vector<int> out;
+  const char *v = std::getenv(name);
+  if (!v) return out;
+  const std::string t(v);
+  size_t i = 0;
+  while (i < t.size()) {
+    size_t j = t.find(',', i);
+    if (j == std::string::npos) j = t.size();
+    const std::string part = t.substr(i, j - i);
+    int a = -1, b = -1;
+    const int got = std::sscanf(part.c_str(), "%d-%d", &a, &b);
+    if (got == 1) b = a;
+    if (got < 1 || a < 0 || b < a || b > 1023) throw std::invalid_argument(std::string("MoeCpuPool: bad core list in ") + name);
+    for (int c = a; c <= b; ++c) out.push_back(c);
+    i = j + 1;
+  }
+  return out;
+}
 }  // namespace
 
 MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y, const MoeCpuStage &stage)
     : s_(s), o_(o), mail_(mail), x_(x), y_(y), st_(stage) {
+  // The fast schedule (IQ path; default off = the code above it): one job list per request, gate_up jobs of every
+  // expert, then their down jobs; a down job waits only for its own expert's gate_up jobs (no barrier over all experts);
+  // a thread takes its next job before it runs the present one and prefetches that job's start into L2; inside a job the
+  // prefetch runs across the tiles. Same tiles, same sums: the bits do not change. Knobs: XEN_MOE_CPU_GU_TILES (1),
+  // XEN_MOE_CPU_DN_TILES (4), XEN_MOE_CPU_LEAD (lead-in bytes per stream, 2048; 0 = none).
+  fast_ = s.iq && env_int("XEN_MOE_CPU_FAST", 0, 0, 1) == 1;
+  gu_job_ = env_int("XEN_MOE_CPU_GU_TILES", 1, 1, 64);
+  dn_job_ = env_int("XEN_MOE_CPU_DN_TILES", 4, 1, 256);
+  lead_ = env_int("XEN_MOE_CPU_LEAD", 2048, 0, 1 << 16);
+  pin_ = core_list(("XEN_MOE_CPU_PIN" + std::to_string(s.card)).c_str());  // e.g. card 0 "0-7,16-19", card 1 "8-15,24-27"
+  if (!pin_.empty()) o_.threads = static_cast<int>(pin_.size());
   if (s.iq) {
     if (!s.resolve || s.hidden % 256 || s.inter_c % 256) throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
   } else if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) {
     throw std::invalid_argument("MoeCpuPool: shape");
   }
-  if (o.threads < 1 || o.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
+  if (o_.threads < 1 || o_.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
   h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * s.inter_c, 0);
   seen0_ = vload(&mail_->req);  // before the threads start: a request may arrive before the poller first runs
   vstore(&mail_->done, seen0_);
@@ -439,7 +476,7 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
     sseen0_ = vload(&st_.mail->req);
     vstore(&st_.mail->done, sseen0_);
   }
-  for (int t = 0; t < o.threads; ++t) th_.emplace_back([this, t] { worker(t); });
+  for (int t = 0; t < o_.threads; ++t) th_.emplace_back([this, t] { worker(t); });
 }
 
 MoeCpuPool::~MoeCpuPool() {
@@ -447,7 +484,37 @@ MoeCpuPool::~MoeCpuPool() {
   for (auto &t : th_) t.join();
 }
 
+void MoeCpuPool::compute_fast(Req &q) {
+  const int tic = s_.inter_c / kW, hc = s_.hidden / kW;
+  const int gj = (tic + gu_job_ - 1) / gu_job_, dj = (hc + dn_job_ - 1) / dn_job_;
+  const int n = q.n, ng = n * gj, total = ng + n * dj;
+  auto lead_in = [&](int j) {
+    if (j < ng) moe_cpu_iq_lead_in(*q.lay[j / gj], q.view[j / gj], false, (j % gj) * gu_job_, lead_);
+    else moe_cpu_iq_lead_in(*q.lay[(j - ng) / dj], q.view[(j - ng) / dj], true, ((j - ng) % dj) * dn_job_, lead_);
+  };
+  int j = q.next_gu.fetch_add(1);
+  while (j < total) {
+    const int jn = q.next_gu.fetch_add(1);  // the next job now: its start loads into L2 while this one runs
+    if (jn < total && lead_ > 0) lead_in(jn);
+    if (j < ng) {
+      const int e = j / gj, t0 = (j % gj) * gu_job_, t1 = std::min(tic, t0 + gu_job_);
+      uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+      moe_cpu_iq_gate_up_pf(o_.isa, *q.lay[e], q.view[e], s_.act_clamp, x_, s_.hidden, q.mask[e], t0, t1, h);
+      q.left_e[e].fetch_sub(1);
+    } else {
+      const int e = (j - ng) / dj, t0 = ((j - ng) % dj) * dn_job_, t1 = std::min(hc, t0 + dn_job_);
+      while (q.left_e[e].load() > 0) cpu_relax();  // this expert's h written
+      const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+      float *y = y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden;
+      moe_cpu_iq_down_pf(o_.isa, *q.lay[e], q.view[e], h, q.mask[e], t0, t1, y, s_.hidden);
+      q.left_dn.fetch_sub(1);
+    }
+    j = jn;
+  }
+}
+
 void MoeCpuPool::compute(Req &q) {
+  if (fast_) return compute_fast(q);
   const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   const int n = q.n, gu_total = n * tic, dn_total = n * dn_jobs;
   const bool iq = s_.iq != nullptr;
@@ -556,8 +623,15 @@ void MoeCpuPool::serve(uint32_t r) {
   const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   q.next_gu.store(0);
   q.next_dn.store(0);
-  q.left_gu.store(n * tic);
-  q.left_dn.store(n * dn_jobs);
+  if (fast_) {
+    const int gj = (tic + gu_job_ - 1) / gu_job_, dj = (s_.hidden / kW + dn_job_ - 1) / dn_job_;
+    for (int i = 0; i < n; ++i) q.left_e[i].store(gj, std::memory_order_relaxed);
+    q.left_gu.store(0);
+    q.left_dn.store(n * dj);
+  } else {
+    q.left_gu.store(n * tic);
+    q.left_dn.store(n * dn_jobs);
+  }
   gen_.store(g);  // the workers go
   compute(q);
   while (q.left_dn.load() > 0) cpu_relax();
@@ -571,10 +645,10 @@ void MoeCpuPool::serve(uint32_t r) {
 }
 
 void MoeCpuPool::worker(int t) {
-  if (o_.first_core >= 0) {
+  if (!pin_.empty() || o_.first_core >= 0) {
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(o_.first_core + t, &set);
+    CPU_SET(pin_.empty() ? o_.first_core + t : pin_[static_cast<size_t>(t)], &set);
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
   }
   auto last = clk::now();

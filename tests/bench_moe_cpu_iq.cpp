@@ -5,7 +5,9 @@
 // of --threads threads each serve every request at the same time, as the two cards' pools do.
 // GB/s = expert bytes the pools read (all pools' parts) / wall time from the post to the last pool's done.
 // Usage: xenithium-bench-moe-cpu-iq [--pools 2] [--threads 8] [--cores 0,8 | -1] [--set-gb 22] [--requests 2000]
-//                                   [--experts 4] [--rows 1] [--isa auto|avx512|avx2|none] [--dir GGUF_DIR]
+//                                   [--experts 4] [--rows 1] [--isa auto|avx512|avx2|none] [--dir GGUF_DIR] [--synthetic SLOTS]
+// --synthetic N: no GGUF; N MoE slots of random IQ2_XXS / IQ3_XXS experts in RAM (2.16 GB each; computers without the GGUF).
+// The pool's env knobs (XEN_MOE_CPU_FAST, XEN_MOE_CPU_PIN0/1, ...) apply; with a PIN list, --threads and --cores are ignored.
 // Rules on desktop: at most 24 threads, under nice, when no other session loads the CPU; a set over 2 GB needs a slot.
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -96,7 +98,7 @@ inline void vstore(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RE
 }  // namespace
 
 int main(int argc, char **argv) {
-  int pools = 2, threads = 8, requests = 2000, nexp = 4, rows = 1;
+  int pools = 2, threads = 8, requests = 2000, nexp = 4, rows = 1, synth = 0;
   double set_gb = 22;
   std::string cores = "0,8", isa_s = "auto", dir = xen_test_gguf::kGlmDir;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -110,6 +112,7 @@ int main(int argc, char **argv) {
     else if (a == "--rows") rows = std::atoi(v.c_str());
     else if (a == "--isa") isa_s = v;
     else if (a == "--dir") dir = v;
+    else if (a == "--synthetic") synth = std::atoi(v.c_str());
     else {
       std::fprintf(stderr, "unknown argument %s\n", a.c_str());
       return 2;
@@ -120,14 +123,19 @@ int main(int argc, char **argv) {
     return 2;
   }
   const double avail = mem_available_gib();
-  if (set_gb > 2 && avail < 30 + set_gb) {
+  if (synth > 0 && avail < 8 + 2.2 * synth) {
+    std::fprintf(stderr, "MemAvailable %.1f GiB < 8 + 2.2 x %d slots: not run\n", avail, synth);
+    return 3;
+  }
+  if (synth == 0 && set_gb > 2 && avail < 30 + set_gb) {
     std::fprintf(stderr, "MemAvailable %.1f GiB < 30 + set %.1f GB: not run\n", avail, set_gb);
     return 3;
   }
   const k::MoeCpuIsa isa = k::moe_cpu_detect(isa_s);
 
   // the maps and the MoE slots
-  const auto ix = xen_test_gguf::read_index(dir);
+  std::vector<std::unique_ptr<uint8_t[]>> fake;  // --synthetic: the slots' tensors
+  const auto ix = synth > 0 ? decltype(xen_test_gguf::read_index(dir)){} : xen_test_gguf::read_index(dir);
   std::map<std::string, const uint8_t *> maps;
   auto map_of = [&](const std::string &file) {
     auto it = maps.find(file);
@@ -162,6 +170,28 @@ int main(int argc, char **argv) {
     s.down = map_of(td.file) + td.offset;
     s.gbytes = tg.bytes / E;
     s.dbytes = td.bytes / E;
+    store.slots.push_back(s);
+  }
+  for (int m = 0; m < synth; ++m) {  // random codes, d = 2^-10 in every super-block (any code byte is a valid grid index)
+    Slot s;
+    s.layer = m;
+    s.l = k::iq_tp_layout(H, I, store.cards, k::IqType::iq2_xxs, k::IqType::iq3_xxs);
+    s.gbytes = static_cast<size_t>(I) * (H / 256) * k::iq_block_bytes(k::IqType::iq2_xxs);
+    s.dbytes = static_cast<size_t>(H) * (I / 256) * k::iq_block_bytes(k::IqType::iq3_xxs);
+    uint64_t z = 0x9e3779b97f4a7c15ull * static_cast<uint64_t>(m + 1);
+    auto make = [&](size_t bytes, int bb) {
+      fake.emplace_back(new uint8_t[bytes]);
+      uint8_t *p = fake.back().get();
+      for (size_t i = 0; i + 8 <= bytes; i += 8) {
+        z ^= z << 13, z ^= z >> 7, z ^= z << 17;
+        std::memcpy(p + i, &z, 8);
+      }
+      for (size_t i = 0; i + static_cast<size_t>(bb) <= bytes; i += static_cast<size_t>(bb)) p[i] = 0x00, p[i + 1] = 0x14;
+      return static_cast<const uint8_t *>(p);
+    };
+    s.gate = make(s.gbytes * E, k::iq_block_bytes(k::IqType::iq2_xxs));
+    s.up = make(s.gbytes * E, k::iq_block_bytes(k::IqType::iq2_xxs));
+    s.down = make(s.dbytes * E, k::iq_block_bytes(k::IqType::iq3_xxs));
     store.slots.push_back(s);
   }
   const int nslots = static_cast<int>(store.slots.size());
