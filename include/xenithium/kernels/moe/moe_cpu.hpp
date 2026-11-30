@@ -27,6 +27,7 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/kernels/moe/moe_iq.hpp"  // IqBlobLayout, IqExpertView (the IQ path)
 #include "xenithium/kernels/rows.hpp"  // kStepRows32 (kMoeCpuRows)
 
 
@@ -91,6 +92,13 @@ struct MoeCpuShape {
   int card = 0, cards = 1;
   int gu_ks = 8, dn_ks = 2;  // the GPU path's k splits (the parts are summed in the same order)
   size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0;  // MoeBlobLayout's offsets (moe_tp_layout)
+  // GGUF IQ experts (GLM): table [MoE slots] of layouts; null = the int4 path above. MoeCpuMail:blob[i] then holds a
+  // handle (IqExpertStore:handle: bit 63 set, MoE slot in bits 32-62, expert in bits 0-31) and the pool asks `resolve`
+  // for the bytes of this card's part. inter_c = the layouts' inter_c().
+  const IqBlobLayout *iq = nullptr;
+  IqExpertView (*resolve)(void *ctx, uint64_t handle, int card) = nullptr;
+  void *resolve_ctx = nullptr;
+  float act_clamp = 0.0f;  // h = silu(min(g, c)) clamp(u, -c, c); 0 = no clamp
 };
 
 // The expert math on one blob, for the rows set in `mask` (bit r -> x row r, y row r):
@@ -99,6 +107,16 @@ struct MoeCpuShape {
 // x, h: bf16 bits. isa none = the scalar code (tests; same summation order as avx2).
 void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h);
 void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
+
+// The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq2_xxs, iq2_s, iq3_xxs, iq4_xs):
+// gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride inter_c
+// down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part), row stride ldy
+// x and h are quantised to int8 inside, one fp32 scale for each 32 values (spec 6.2). isa avx512bf16: the AVX-512 kernels
+// (they need VBMI too; without it, and for avx2 and none, the scalar code, which gives the same bits).
+void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask,
+                        int t0, int t1, uint16_t *h);
+void moe_cpu_iq_down(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
+                     int ldy);
 
 struct MoeCpuOptions {
   MoeCpuIsa isa = MoeCpuIsa::none;
@@ -131,6 +149,7 @@ class MoeCpuPool {
   double stage_us() const { return static_cast<double>(stage_ns_.load(std::memory_order_relaxed)) * 1e-3; }
   // Runs one request now on the calling thread plus the pool (tests and the micro: no card involved).
   void run_once(int n, int rows, const uint32_t *mask, const uint8_t *const *blob);
+  void run_once(int n, int rows, const uint32_t *mask, const uint64_t *blob);  // the mailbox words as given (IQ: handles)
 
  private:
   // One request; two of them (by the generation's parity) so a worker that is still leaving request G - 1 never reads

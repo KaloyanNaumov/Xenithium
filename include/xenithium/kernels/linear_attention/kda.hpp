@@ -1,0 +1,84 @@
+// Xenithium · Kimi Delta Attention (KDA) decode block, one card's heads (GLM-5.3-Flash `kda` layers).
+// Semantics (LC/src/models/glm5-next.cpp build_kda_layer and its ggml-cpu ops), per token, per head h (64 heads of 128):
+//   q|k|v = x . Wqkv^T                        (attn_q, attn_k, attn_v: hidden -> 64 x 128 each)
+//   conv c = silu(sum_i w[ch][i] u[t-3+i])    per channel of q|k|v, taps oldest first, over the last 3 inputs
+//                                             (the conv tail, zero at the start) and this one
+//   q, k l2-normalised: q / sqrt(sum q^2 + 1e-6)
+//   fa = x . Wfa^T, ga = x . Wga^T            (ssm_f_a, ssm_g_a: hidden -> rank 128, shared by all heads)
+//   g[h][i] = lb sigmoid(-a[h] (fb[h][i] . fa + dt_bias[h][i]))   one log-decay per key dim i; fb = ssm_f_b rows,
+//                                             a = ssm_a, lb = gate_lower_bound (-5), so g is in (lb, 0)
+//   beta = sigmoid(x . Wbeta^T)               (ssm_beta: one per head)
+//   S fp32 [V][K] per head (S[v][i]: value v, key dim i):
+//     S[v][i] *= exp(g[i]); d = (v - S k) beta; S += d k^T; o = (S q) / sqrt(128)
+//   y = bf16(o rsqrt(mean(o^2) + 1e-5) w_norm sigmoid(gb[h] . ga))   (ssm_norm; gb = ssm_g_b rows)
+//   out = y . Wout^T                          (attn_output: 64 x 128 -> hidden)
+// TP over C cards: card c holds heads [c hc, c hc + hc) (hc = heads / C): its rows of q, k, v, f_b, g_b, beta, its conv
+// channels, dt_bias entries and its k slice of attn_output; f_a and g_a on every card. Each card computes its fp32
+// out partial; the entry ends with the two-card sum (wire.hpp), so both cards hold the same bf16 out.
+// Rows: a call carries 1..rows_cap consecutive tokens of ONE sequence, all final (no speculative rows: this build runs
+// without speculative decoding). The state after the call is the state after its last row.
+// Launches: qkv GEMM (int8), lr GEMM (bf16: fa | ga | beta), core (conv, decay, recurrence, gated norm; one work-group
+// per head), out GEMM (int8, fp32 partials), pair_reduce. The core reads its head's f_b and g_b rows itself (2 x 32 KB per
+// head) instead of through two more launches.
+// Rounding: the projections stay fp32 from the GEMMs, except fa and ga, which round to bf16 before the f_b and g_b dots
+// (the prompt path runs those dots as bf16 GEMMs). The other bf16 points are y (the out GEMM's input) and out.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+#include <sycl/sycl.hpp>
+
+#include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/linear_attention/kda_ref.hpp"
+#include "xenithium/kernels/rows.hpp"
+
+namespace xenithium::kernels {
+
+using kda_bf16 = sycl::ext::oneapi::bfloat16;
+
+struct KdaWeights {
+  DenseWeights qkv;  // int8 [q | k | v][hidden]: this card's rows (n = qkv_n())
+  DenseWeights lr;   // bf16 [fa (rank) | ga (rank) | beta (hc) | zero rows to lr_n()][hidden]
+  const kda_bf16 *fb = nullptr, *gb = nullptr;  // bf16 [width][rank]: this card's rows of ssm_f_b, ssm_g_b
+  DenseWeights out;  // int8 [hidden][width]: this card's k slice of attn_output
+  const float *conv = nullptr;     // fp32 [3 width][taps]: q | k | v channels of this card
+  const float *a = nullptr;        // fp32 [hc]: ssm_a
+  const float *dt_bias = nullptr;  // fp32 [width]: ssm_dt.bias
+  const float *norm = nullptr;     // fp32 [dim]: ssm_norm
+};
+
+// One sequence's state for one layer on this card (device). Zeroed = empty history.
+struct KdaState {
+  float *S = nullptr;    // [hc][dim][dim]: S[h][v][i]
+  float *win = nullptr;  // [taps - 1][3 width]: the conv tail (the last 3 inputs of each channel), oldest first
+};
+// Zero S and the conv tail (a fresh sequence).
+sycl::event kda_state_reset(sycl::queue &q, const KdaShape &s, const KdaState &st);
+
+// Every buffer holds row_shape(rows_cap) rows (the GEMMs' row shape).
+struct KdaScratch {
+  float *proj = nullptr;      // [rows][qkv_n]
+  float *lr = nullptr;        // [rows][lr_n]
+  kda_bf16 *core = nullptr;   // [rows][width]: y
+  float *partial = nullptr;   // [rows][hidden]
+};
+
+struct KdaEvents {
+  sycl::event qkv, lr, core, out, reduce;
+};
+
+// x bf16 [row_shape(rows)][hidden] (rows past `rows` readable, never used); out bf16 [rows][hidden].
+// wire: null with one card. wire_parity alternates per call on the wire's inbox.
+KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
+                     const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out);
+
+// Many rows (a prompt chunk): kda_decode's semantics and rounding points for m consecutive rows of one sequence, after
+// the state's history. The GEMMs run on pf_dense (XMX), so the projections differ from kda_decode's by the fp32 summation
+// order only; the core is kda_decode's (one work-group per head, the rows in order). sc holds m rows (row_shape(m) for
+// x); wire: null with one card, else the row wire (no split). The state after the call is the state after row m - 1.
+KdaEvents kda_rows(sycl::queue &q, const KdaShape &s, int m, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
+                   const KdaScratch &sc, const PairRowsWire *wire, int wire_parity, kda_bf16 *out);
+
+}  // namespace xenithium::kernels

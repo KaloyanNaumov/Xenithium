@@ -42,6 +42,7 @@
 #include "xenithium/kernels/comm/wire.hpp"  // WireQuad
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/comm/wait_bound.hpp"
 
 namespace xenithium::kernels {
@@ -55,6 +56,8 @@ inline constexpr int kMoeRows = kMaxShape;
 inline constexpr int kMoeMaxTopk = 16;
 inline constexpr int kMoeMaxExperts = 1024;
 inline constexpr int kMoeMaxSlots = kMoeRows * kMoeMaxTopk;  // unique experts a card can get
+
+enum class MoeRouteMode : uint8_t { softmax_topk = 0, sigmoid_norm = 1 };  // 0 = the Qwen3-Next route above
 
 struct MoeShape {
   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
@@ -90,6 +93,19 @@ struct MoeShape {
   // moe_partial_elems: [slot][row] blocks, so 64 rows take four times the bytes of 32); moe_decode refuses more rows.
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
+  // GLM-5.3-Flash (spec 6.1). The defaults keep the path above.
+  // sigmoid_norm: p = sigmoid(fp32 of the bf16 logit); select the topk largest of p (+ MoeWeights::route_bias when
+  // route_bias), ties to the lowest id; weight = p / max(sum of the topk p, route_floor) * route_scale.
+  MoeRouteMode route = MoeRouteMode::softmax_topk;
+  float route_scale = 1.0f;
+  float route_floor = 0.0f;
+  bool route_bias = false;
+  // false: no shared gate (the router has exactly `experts` rows); the shared expert has weight 1.
+  bool shared_gate = true;
+  // > 0: g = min(g, c), u = clamp(u, -c, c) before silu(g) * u, in the routed and the shared experts. 0 = off.
+  float act_clamp = 0.0f;
+  // The routed experts are GGUF IQ card blobs (MoeWeights::iq, moe_iq.hpp). Needs tp.
+  bool iq = false;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
@@ -111,6 +127,8 @@ struct MoeWeights {
   DenseWeights shared_down;  // int8 [hidden][shared_inter]
   const uint8_t *cold = nullptr;  // device [per_card]: != 0 = the blob is cold (pinned host); moe_rows staging; 2 = the
                                         // decode CPU path's set (MoeCpuLink)
+  const float *route_bias = nullptr;  // device fp32 [experts] (MoeShape::route_bias)
+  IqBlobLayout iq;  // the layer's card-blob layout (MoeShape::iq); blobs[] then point at IQ card blobs
 };
 
 // Written by the route launch (device memory). Slots [0, count) are this card's unique experts.
