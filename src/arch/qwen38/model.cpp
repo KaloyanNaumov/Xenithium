@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -1517,7 +1518,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   }
   for (const auto &g : segs) kv_need(g.slot, seqs_[static_cast<size_t>(g.slot)].pos + g.rows);  // the rows' KV pages
   // The PLE row ids: each segment's from its own n-gram context, which advances only at commit (rejected rows must
-  // not enter it). The rows themselves are read from the drive after the step is submitted, while its first layers
+  // not enter it). The rows are read from the drive while the step is submitted (see ple_early) and its first layers
   // run (the PLE layer's kernels::ple_wait_rows waits for them).
   int32_t tokens[Head::kRows];
   const int heads = ple_tab_->heads();
@@ -1589,17 +1590,35 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // (a lone sequence drafts chains, tree_step_seqs: its steps keep the chain kernels)
   const bool tree_kind = drafts_trees() && sr >= 2 && tree_step_seqs(ns) != arch::DFlash::kChainsOnly;
   const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
-  if (t_.replayed)
-    run_graph(rows, sk, need);
-  else
-    submit_step(rows, sk, static_cast<int>(need));
+  // Queuing a read costs the host ~1 us for a page-cache hit and ~10 us for a miss (CPU test, bc126423). A step of many
+  // rows starts its reads before the submission (the drive's queue fills sooner). A step of few rows starts them after
+  // it (the GPU starts sooner). XEN_PLE_EARLY_MIN: the fewest reads that start before (default 128 = 8 rows).
+  static const size_t ple_early_min = [] {
+    const char *v = std::getenv("XEN_PLE_EARLY_MIN");
+    return v ? std::strtoull(v, nullptr, 10) : size_t{128};
+  }();
+  const bool ple_early = ple_ids.size() >= ple_early_min;
+  std::vector<uint8_t> ple_codes(ple_ids.size() * ple_tab_->row_bytes());
+  if (ple_early) ple_tab_->reader().start(ple_ids.data(), ple_ids.size(), ple_codes.data());
+  try {
+    if (t_.replayed)
+      run_graph(rows, sk, need);
+    else
+      submit_step(rows, sk, static_cast<int>(need));
+  } catch (...) {
+    try {
+      if (ple_early) ple_tab_->reader().finish();  // the drive must not write into ple_codes after it is freed
+    } catch (...) {
+    }
+    throw;
+  }
   const auto t2 = std::chrono::steady_clock::now();
   {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
     std::exception_ptr err;
     try {
-      std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
-      ple_tab_->read(ple_ids.data(), rows, codes.data());
-      ple_tab_->dequant(codes.data(), rows, ple_pinned_);
+      if (!ple_early) ple_tab_->reader().start(ple_ids.data(), ple_ids.size(), ple_codes.data());
+      ple_tab_->reader().finish();
+      ple_tab_->dequant(ple_codes.data(), rows, ple_pinned_);
     } catch (...) {
       err = std::current_exception();
     }
