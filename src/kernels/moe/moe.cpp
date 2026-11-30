@@ -1228,7 +1228,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
 template <int M>
 class MoeCpuWaitK;
 constexpr int kWaitItems = 16;
-constexpr int kWaitHMax = 1024;  // inter_local columns the fallback's SLM h holds
+constexpr int kWaitHMax = 1280;  // inter_local columns the fallback's SLM h holds (DeepSeek: 1,152)
 template <int kM>
 sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, MoeCpuLink cpu) {
   const int H = s.hidden, Ic = s.inter_local(), tic = Ic / kW, tiles = H / kW, NH = Ic / kHalf, G = H / kGroup, hg0 = s.card * NH;
@@ -1852,7 +1852,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (cpu && cpu->mail &&
       (!s.tp || s.rot || s.a8 || !w.cold || !cpu->x || !cpu->y || !cpu->state || s.inter_local() > kWaitHMax || s.inter_local() % kHalf || s.hidden % 64 ||
        kMoeCpuRows * s.topk > kMoeCpuMax))
-    throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1024 and 8 x topk <= kMoeCpuMax");
+    throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1280 and 8 x topk <= kMoeCpuMax");
   const int sh = row_shape(rows);
   if (sh == 4) return decode_shape<4>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == 8) return decode_shape<8>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);

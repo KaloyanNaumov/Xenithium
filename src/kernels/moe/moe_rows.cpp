@@ -868,6 +868,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     throw std::invalid_argument("moe_rows: W4A8 and rot need 64-column cards (TP4's 160 columns per card run W4A16 without rot)");
   if (a8 && (!sc.xq || !sc.xs || !sc.hq || !sc.hs)) throw std::invalid_argument("moe_rows: W4A8 without its scratch");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
+  if (s.route != MoeRouteMode::softmax_topk && s.route != MoeRouteMode::sigmoid_norm)  // sqrt_softplus_norm (DeepSeek): ds/02 package 5
+    throw std::invalid_argument("moe_rows: MoeShape::route must be softmax_topk or sigmoid_norm (sqrt_softplus_norm is not implemented here)");
   if (s.route == MoeRouteMode::softmax_topk && (s.route_bias || s.route_scale != 1.f || s.route_floor != 0.f))
     throw std::invalid_argument("moe_rows: route_bias, route_scale and route_floor need MoeRouteMode::sigmoid_norm");
   if (s.route_bias && !w.route_bias) throw std::invalid_argument("moe_rows: MoeShape::route_bias needs MoeWeights::route_bias");
