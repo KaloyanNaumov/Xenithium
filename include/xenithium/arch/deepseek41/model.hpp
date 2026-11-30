@@ -28,6 +28,12 @@
 #include <vector>
 
 #include "xenithium/arch/deepseek41/arch.hpp"
+#if __has_include("xenithium/arch/common/exchange.hpp")  // part X; until it is merged, the model has no exchange
+#include "xenithium/arch/common/exchange.hpp"
+#define XEN_DS_EXCHANGE 1
+#else
+#define XEN_DS_EXCHANGE 0
+#endif
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -62,12 +68,21 @@ struct ModelOptions {
   double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card)
   std::string rank_file;             // XRC1 route counts [layers][experts]: the hot set's order
   MoeCpuOptions moe_cpu;
+#if XEN_DS_EXCHANGE
+  // The live expert exchange (arch/common/exchange.hpp): off unless exchange.on. On: card 0 counts the experts each
+  // 1-row step reads, and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
+  common::ExchangeOptions exchange;
+#endif
   bool host_attention = false;       // attention through the host reference csa_ref (slow; about 20 GB of fp32 weights)
   bool graphs = true;                // record each step shape once, replay it after (not built yet: steps run eagerly)
   std::string dump_dir;              // debug: per-layer f32 dumps of every step (llama.cpp names); turns graphs off
   int threads = 16;                  // dense load threads, the expert store's readers, the host attention's readers
   double warm_gib = 61;              // cold experts read into the page cache after load, on a background thread (part S:
                                      // buffered pread, 8 threads, about 3.6 GB/s); no populate at load. 0 = off
+  int layers = 0;                    // debug: run only the first n layers, then the head (Config::truncated); 0 = all.
+                                     // For a first card check on the dev pack (trunk of layers 0-2, 14, 20)
+  double min_mem_avail_gib = 60;     // refuse to load below this MemAvailable (spec D8 rule 4: the page cache for the cold
+                                     // experts would be under 40 GiB). 0 = no check (tests, the dev pack)
 };
 
 struct ModelLoadStats {
@@ -79,6 +94,7 @@ struct ModelLoadStats {
   double free_after_dense_gib = 0;         // the tighter card, before the experts
   std::string moe_cpu;                     // "off (why)" or the pool's setup
   std::string attention;                   // "device" or "host (csa_ref)"
+  std::string exchange = "off";            // the expert exchange's setup line
 };
 
 // Wall-clock pieces of the last step (host side), ms.
@@ -129,6 +145,10 @@ class Model {
   };
   MoeCpuStats moe_cpu_stats() const;
   bool moe_cpu_on() const { return cpu_on_; }
+#if XEN_DS_EXCHANGE
+  // The live expert exchange; null when ModelOptions::exchange.on is false.
+  common::ExpertExchange *exchange() { return exchange_.get(); }
+#endif
 
   // The routed-expert picks of the steps (rows x top-k per MoE layer), hot (a card computes it) or cold (the CPU pool
   // does). A step of 1 row counts as decode, a step of more rows as prompt (as glm53::Model).
@@ -216,6 +236,11 @@ class Model {
   int pair_parity_ = 0, moe_parity_ = 0;
   // the MoE CPU pool
   bool cpu_on_ = false;
+  uint32_t *hits_ = nullptr;  // card 0, device [slots][experts]: the 1-row steps' reads (the exchange's ranking)
+#if XEN_DS_EXCHANGE
+  std::unique_ptr<common::ExpertExchange> exchange_;
+  void setup_exchange(const std::vector<double> &rank);
+#endif
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
   kernels::MoeCpuLink cpu_link_[2];

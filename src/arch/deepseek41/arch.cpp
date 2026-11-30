@@ -46,6 +46,18 @@ int64_t EngramDims::rows_of_layer(int i) const {
   return head_offsets[last] + head_sizes[last] - head_offsets[first];
 }
 
+Config Config::truncated(int n) const {
+  if (n < 1 || n > layers) throw std::invalid_argument("deepseek41: truncated layers " + std::to_string(n) + " (want 1.." + std::to_string(layers) + ")");
+  Config c = *this;
+  c.layers = n;
+  c.ratios.resize(static_cast<size_t>(n));
+  auto cut = [n](std::vector<int> &v) { v.erase(std::remove_if(v.begin(), v.end(), [n](int l) { return l >= n; }), v.end()); };
+  cut(c.kv_sources);
+  cut(c.index_sources);
+  if (!c.is_index_source(c.cand_src)) c.cand_src = c.index_sources.empty() ? -1 : c.index_sources.front();
+  return c;  // engram.layers stays whole: the table and its weights do not depend on the trunk's length
+}
+
 bool Config::is_kv_source(int layer) const { return has(kv_sources, layer); }
 bool Config::is_index_source(int layer) const { return has(index_sources, layer); }
 bool Config::is_engram(int layer) const { return has(engram.layers, layer); }
@@ -480,80 +492,88 @@ class Deepseek41 final : public model::Arch {
   //   n-gram add: engram_kv int8 replicated, engram_gate raw.
   //   mHC: hc_*_fn raw (bf16 row-major: mhc.hpp reads it so) replicated, base / scale raw; norms raw replicated.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
-    using S = model::DenseSpec;
-    std::vector<S> out;
-    const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
-    auto need = [&](const std::string &name) {
-      if (!ck.find(name)) throw std::runtime_error("deepseek41 dense plan: missing " + name);
-      return name;
-    };
-    auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer) {
-      S sp;
-      sp.name = need(name);
-      sp.split = split;
-      sp.store = store;
-      sp.comp = comp;
-      sp.layer = layer;
-      out.push_back(std::move(sp));
-    };
-    auto append = [&](std::initializer_list<std::string> names) {
-      for (const auto &n : names) out.back().append.push_back(need(n));
-    };
-    const auto R = S::Split::replicate, ROWS = S::Split::rows, COLS = S::Split::cols;
-    const auto RAW = S::Store::raw, BF = S::Store::bf16;
-    const auto A = Component::attention;
-    add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
-    add("output.weight", ROWS, mat, Component::lm_head, -1);
-    add("output_norm.weight", R, RAW, Component::norm, -1);
-    for (int l = 0; l < c_.layers; ++l) {
-      auto B = [&](const char *rest) { return block_name(l, rest); };
-      add(B("attn_norm.weight"), R, RAW, Component::norm, l);
-      add(B("ffn_norm.weight"), R, RAW, Component::norm, l);
-      for (const char *hc : {"hc_attn_", "hc_ffn_"}) {
-        const std::string h = hc;
-        add(block_name(l, h + "fn.weight"), R, RAW, Component::hyper_connection, l);
-        add(block_name(l, h + "base.weight"), R, RAW, Component::hyper_connection, l);
-        add(block_name(l, h + "scale.weight"), R, RAW, Component::hyper_connection, l);
-      }
-      add(B("attn_q_a.weight"), R, mat, A, l);
-      append({B("attn_kv.weight")});
-      add(B("attn_q_a_norm.weight"), R, RAW, A, l);
-      add(B("attn_kv_a_norm.weight"), R, RAW, A, l);
-      add(B("attn_q_b.weight"), ROWS, mat, A, l);
-      add(B("attn_sinks.weight"), R, RAW, A, l);  // every head's sink on both cards (csa.hpp: the card reads its own)
-      add(B("attn_output_a.weight"), ROWS, mat, A, l);
-      add(B("attn_output_b.weight"), COLS, mat, A, l);
-      // csa_index.hpp CsaIndexWeights::x = [c_kv 512 | c_gate 512 (ratio 2) | proj 32 (index source)] x hidden, one bf16
-      // matrix on both cards; indexer.attn_k raw bf16 [128][512]
-      const bool kvs = c_.is_kv_source(l), ixs = c_.is_index_source(l);
-      if (kvs) {
-        add(B("attn_compressor_kv.weight"), R, BF, A, l);
-        if (c_.ratios[static_cast<size_t>(l)] > 1) append({B("attn_compressor_gate.weight")});
-        if (ixs) append({B("indexer.proj.weight")});
-      } else if (ixs) {
-        add(B("indexer.proj.weight"), R, BF, A, l);
-      }
-      if (kvs) {
-        add(B("attn_compressor_norm.weight"), R, RAW, A, l);
-        add(B("indexer.attn_k.weight"), R, RAW, A, l);
-        add(B("indexer.k_norm.weight"), R, RAW, A, l);
-      }
-      if (ixs) add(B("indexer.attn_q_b.weight"), R, BF, A, l);
-      if (c_.is_engram(l)) {
-        add(B("engram_kv.weight"), R, mat, Component::ple, l);
-        add(B("engram_gate.weight"), R, RAW, Component::ple, l);
-      }
-      add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
-      add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
-      add(B("ffn_gate_shexp.weight"), R, mat, Component::shared_expert, l);
-      append({B("ffn_up_shexp.weight")});
-      add(B("ffn_down_shexp.weight"), R, mat, Component::shared_expert, l);
-    }
-    return out;
+    return deepseek41::dense_plan(c_, ck, p);
   }
 
   Config c_;
 };
+
+}  // namespace
+
+std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoint &ck, const model::DeployParams &p) {
+  using S = model::DenseSpec;
+  std::vector<S> out;
+  const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
+  auto need = [&](const std::string &name) {
+    if (!ck.find(name)) throw std::runtime_error("deepseek41 dense plan: missing " + name);
+    return name;
+  };
+  auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer) {
+    S sp;
+    sp.name = need(name);
+    sp.split = split;
+    sp.store = store;
+    sp.comp = comp;
+    sp.layer = layer;
+    out.push_back(std::move(sp));
+  };
+  auto append = [&](std::initializer_list<std::string> names) {
+    for (const auto &n : names) out.back().append.push_back(need(n));
+  };
+  const auto R = S::Split::replicate, ROWS = S::Split::rows, COLS = S::Split::cols;
+  const auto RAW = S::Store::raw, BF = S::Store::bf16;
+  const auto A = Component::attention;
+  add("token_embd.weight", S::Split::host, RAW, Component::embedding, -1);
+  add("output.weight", ROWS, mat, Component::lm_head, -1);
+  add("output_norm.weight", R, RAW, Component::norm, -1);
+  for (int l = 0; l < c_.layers; ++l) {
+    auto B = [&](const char *rest) { return block_name(l, rest); };
+    add(B("attn_norm.weight"), R, RAW, Component::norm, l);
+    add(B("ffn_norm.weight"), R, RAW, Component::norm, l);
+    for (const char *hc : {"hc_attn_", "hc_ffn_"}) {
+      const std::string h = hc;
+      add(block_name(l, h + "fn.weight"), R, RAW, Component::hyper_connection, l);
+      add(block_name(l, h + "base.weight"), R, RAW, Component::hyper_connection, l);
+      add(block_name(l, h + "scale.weight"), R, RAW, Component::hyper_connection, l);
+    }
+    add(B("attn_q_a.weight"), R, mat, A, l);
+    append({B("attn_kv.weight")});
+    add(B("attn_q_a_norm.weight"), R, RAW, A, l);
+    add(B("attn_kv_a_norm.weight"), R, RAW, A, l);
+    add(B("attn_q_b.weight"), ROWS, mat, A, l);
+    add(B("attn_sinks.weight"), R, RAW, A, l);  // every head's sink on both cards (csa.hpp: the card reads its own)
+    add(B("attn_output_a.weight"), ROWS, mat, A, l);
+    add(B("attn_output_b.weight"), COLS, mat, A, l);
+    // csa_index.hpp CsaIndexWeights::x = [c_kv 512 | c_gate 512 (ratio 2) | proj 32 (index source)] x hidden, one bf16
+    // matrix on both cards; indexer.attn_k raw bf16 [128][512]
+    const bool kvs = c_.is_kv_source(l), ixs = c_.is_index_source(l);
+    if (kvs) {
+      add(B("attn_compressor_kv.weight"), R, BF, A, l);
+      if (c_.ratios[static_cast<size_t>(l)] > 1) append({B("attn_compressor_gate.weight")});
+      if (ixs) append({B("indexer.proj.weight")});
+    } else if (ixs) {
+      add(B("indexer.proj.weight"), R, BF, A, l);
+    }
+    if (kvs) {
+      add(B("attn_compressor_norm.weight"), R, RAW, A, l);
+      add(B("indexer.attn_k.weight"), R, RAW, A, l);
+      add(B("indexer.k_norm.weight"), R, RAW, A, l);
+    }
+    if (ixs) add(B("indexer.attn_q_b.weight"), R, BF, A, l);
+    add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
+    add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
+    add(B("ffn_gate_shexp.weight"), R, mat, Component::shared_expert, l);
+    append({B("ffn_up_shexp.weight")});
+    add(B("ffn_down_shexp.weight"), R, mat, Component::shared_expert, l);
+  }
+  for (const int l : c_.engram.layers) {  // every table layer, also past a truncated trunk (Config::truncated)
+    add(block_name(l, "engram_kv.weight"), R, mat, Component::ple, l);
+    add(block_name(l, "engram_gate.weight"), R, RAW, Component::ple, l);
+  }
+  return out;
+}
+
+namespace {
 
 // ---------------------------------------------------------------- budget
 // Per-card bytes (delta spec D8): TP over the cards for the attention heads and the vocab; the compressor, indexer,

@@ -22,6 +22,7 @@
 #include "xenithium/model/gguf.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::arch::deepseek41 {
@@ -100,11 +101,18 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 #if !XEN_DS_DEVICE_CSA
   if (!opt.host_attention) throw std::invalid_argument("deepseek41 model: this build has no device attention (csa, csa_index); use host_attention");
 #endif
+  if (opt.min_mem_avail_gib > 0) {
+    const double avail = static_cast<double>(util::host_mem().available) / (1ull << 30);
+    if (avail < opt.min_mem_avail_gib)
+      throw std::runtime_error("deepseek41 model: MemAvailable " + std::to_string(avail) + " GiB is below " +
+                               std::to_string(opt.min_mem_avail_gib) + " GiB (spec D8 rule 4; min_mem_avail_gib = 0 skips the check)");
+  }
   if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
     throw std::invalid_argument("deepseek41 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
   const auto mc = model::ModelConfig::load(dir);
-  const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  const int full_layers = cfg_.layers;
+  if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
   cap_ = std::max<int64_t>(k::kCsaPage, (opt.context + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage);
   if (cap_ > (int64_t{1} << 30)) throw std::invalid_argument("deepseek41 model: context too large");
   graphs_on_ = false;  // step graphs: not built yet
@@ -116,7 +124,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   p.rows = step_cap_;
   p.context = cap_;
   p.seqs = 1;
-  const auto plan = arch->dense_plan(ck_, p);
+  const auto plan = dense_plan(cfg_, ck_, p);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
@@ -248,6 +256,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
+  std::vector<double> rank;  // [MoE slot][expert] (every layer is a slot)
   {
     double free_now = -1;
     for (int c = 0; c < nc_; ++c) {
@@ -265,8 +274,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
       hot = hot < 0 ? room : std::min(hot, room);
     }
-    std::vector<double> rank;  // [MoE slot][expert] (every layer is a slot)
-    if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, L, E);
+    if (!opt.rank_file.empty()) {
+      rank = model::read_route_counts(opt.rank_file, full_layers, E);
+      rank.resize(static_cast<size_t>(L) * E);  // a truncated trunk: the first L layers' counts
+    }
     common::IqStoreConfig sc;
     sc.first_layer = 0, sc.layers = M, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
@@ -277,6 +288,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.threads = opt.threads;
     so.populate = false;  // part S: MADV_POPULATE_READ reads only 1.3 GB/s; the warm read after load is faster
     so.warm_gib = opt.warm_gib;
+#if XEN_DS_EXCHANGE
+    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
+#endif
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     ls_.cold_bytes = experts_->stats().cold_bytes;
@@ -317,6 +331,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   setup_moe_cpu();
+#if XEN_DS_EXCHANGE
+  if (opt.exchange.on) setup_exchange(rank);
+#endif
 
   // ---- the n-gram table (direct reads from its GGUF shard) and the host attention ----
   table_ = std::make_unique<EngramTable>(model::GgufModel::open(table_gguf(dir)));
@@ -332,6 +349,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
 Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+#if XEN_DS_EXCHANGE
+  exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
+#endif
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
   experts_.reset();
   head_.reset();
@@ -341,6 +361,38 @@ Model::~Model() {
   if (seg_pin_) fab_.release(seg_pin_);
   if (eng_pin_) fab_.release(eng_pin_);
 }
+
+#if XEN_DS_EXCHANGE
+// The live expert exchange: card 0 counts the reads of the 1-row steps (submit gives them hits_), the exchange changes
+// both cards' tables at step boundaries (step calls tick after the CPU timeout check).
+void Model::setup_exchange(const std::vector<double> &rank) {
+  if (!cpu_on_) {
+    ls_.exchange = "off (every expert is in VRAM)";
+    return;
+  }
+  const int M = cfg_.moe_layers(), E = cfg_.experts;
+  const size_t n = static_cast<size_t>(M) * E;
+  auto &q = fab_.compute(0);
+  hits_ = static_cast<uint32_t *>(fab_.alloc(0, n * 4));
+  cards_[0]->mem.push_back(hits_);
+  q.memset(hits_, 0, n * 4).wait();
+  common::ExchangeTables t;
+  t.slots = M, t.experts = E, t.topk = cfg_.topk;
+  for (int c = 0; c < nc_; ++c) {
+    t.tab.push_back(cards_[static_cast<size_t>(c)]->tab);
+    t.cold.push_back(cards_[static_cast<size_t>(c)]->cold);
+  }
+  t.hits = hits_;
+  t.rank = rank.empty() ? nullptr : &rank;
+  common::ExchangeOptions o = opt_.exchange;
+  // the worker on the first core after the pools (card c's pool takes cores c x threads and up)
+  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  const int first_free = nc_ * std::clamp(opt_.moe_cpu.threads, 1, 64);
+  if (o.worker_cpu < 0 && first_free < hw) o.worker_cpu = first_free;
+  exchange_ = std::make_unique<common::ExpertExchange>(fab_, *experts_, t, o);
+  ls_.exchange = exchange_->setup_line();
+}
+#endif
 
 void Model::setup_moe_cpu() {
   const auto &o = opt_.moe_cpu;
@@ -447,6 +499,9 @@ void Model::step(const int32_t *tokens, int rows) {
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
   count_hits(rows, pool0);
+#if XEN_DS_EXCHANGE
+  if (exchange_) exchange_->tick(rows);  // after count_hits: a prompt step's picks count against this step's placement
+#endif
   if (prun_) {
     part_collect(rows);
     prun_.reset();
@@ -565,6 +620,7 @@ void Model::submit_step(int rows, int64_t bound) {
       if (prun_ && c == 0) part_mark(kPartMhc);
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
+      if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
       const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
       if (prun_ && c == 0) {
