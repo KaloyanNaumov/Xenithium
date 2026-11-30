@@ -1,7 +1,7 @@
 // Gate for MLA + DSA decode (kernels/attention/mla.hpp) against the host reference mla_ref_step with bf16_points.
 // Weights: GLM-5.3-Flash layer 3 from $XEN_MLA_WTS (default below: weights.json + L3/*.f32). When the folder has no
 // weights.json, the test uses synthetic random weights (scale 1 / sqrt(k)).
-// The device weights: Wa, Wqb and Wo int8 per row, Wia and Wiqb bf16, attn_k_b and attn_v_b int8 per (head, row).
+// The device weights: Wa, Wqb and Wo int8 per row, Wia and Wiqb bf16, attn_k_b and attn_v_b int8 per (head, row). XEN_MLA_KVB16=1: attn_k_b / attn_v_b raw bf16 (the G1 store plan).
 // The reference uses the same dequantised and bf16 values.
 // One sequence. The block input of position p is x = bf16(N(0, 1) attn_norm), from a seed that is a function of p.
 // Context N: the first checked row is at position N - 1 (it sees N tokens). N = 100, 2,051 (the last context without a
@@ -10,7 +10,7 @@
 //   out     per-row relative L2 <= 2e-2 (the test prints each row's value and the max abs difference)
 //   cache   latent rows and pooled keys <= 2 bf16 ulps, or <= 2^-8 x the row's rms (values near zero)
 //   select  device sel vs the reference pools. A pool in only one of the two sets must be a near-tie: its reference
-//           score is within 1e-5 relative of the 512th score. The test prints the counts.
+//           score is within 1e-5 relative of the 512th score (scale at least 1e-3 x the largest |score|).
 // XEN_MLA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire. Then both
 // cards must give bit-identical out and the same sel, also over 1,000 one-row decode steps from position 2,099.
 #include <algorithm>
@@ -190,11 +190,17 @@ void round_bf16(std::vector<float> &v) {
   for (auto &x : v) x = bfr(x);
 }
 
+bool kvb16() {
+  static const bool v = std::getenv("XEN_MLA_KVB16") && std::atoi(std::getenv("XEN_MLA_KVB16")) == 1;
+  return v;
+}
+
 // The device weights of every card on the host. prepare() changes L to the values that the device holds.
 struct Host {
   std::vector<int8_t> a, qb, kb, vb;  // a [2048][H], qb [64 x 256][QR], kb [64 x 512][256], vb [64 x 256][512]
   std::vector<float> a_s, qb_s, kb_s, vb_s;
   std::vector<uint16_t> ia, iqb;               // ia [288][H], iqb [4096][QR]
+  std::vector<uint16_t> kb16, vb16;            // XEN_MLA_KVB16=1: attn_k_b / attn_v_b as raw bf16 (no scale)
   std::vector<std::vector<int8_t>> o;          // per card: the k slice [H][o_k]
   std::vector<std::vector<float>> o_s;
 };
@@ -217,12 +223,19 @@ Host prepare(Layer &L, int cards) {
   quant_rows(L.q_b.data(), kHeads * kQk, kQR, h.qb.data(), h.qb_s.data());
   round_bf16(L.iq_b);
   h.iqb = bits(L.iq_b);
-  h.kb.resize(L.k_b.size());
-  h.kb_s.resize(kHeads * kLat);
-  quant_rows(L.k_b.data(), kHeads * kLat, kQk, h.kb.data(), h.kb_s.data());
-  h.vb.resize(L.v_b.size());
-  h.vb_s.resize(kHeads * kQk);
-  quant_rows(L.v_b.data(), kHeads * kQk, kLat, h.vb.data(), h.vb_s.data());
+  if (kvb16()) {
+    round_bf16(L.k_b);
+    round_bf16(L.v_b);
+    h.kb16 = bits(L.k_b);
+    h.vb16 = bits(L.v_b);
+  } else {
+    h.kb.resize(L.k_b.size());
+    h.kb_s.resize(kHeads * kLat);
+    quant_rows(L.k_b.data(), kHeads * kLat, kQk, h.kb.data(), h.kb_s.data());
+    h.vb.resize(L.v_b.size());
+    h.vb_s.resize(kHeads * kQk);
+    quant_rows(L.v_b.data(), kHeads * kQk, kLat, h.vb.data(), h.vb_s.data());
+  }
   // Wo: each card quantises its own k slice. The reference takes the slices' dequantised values side by side.
   const int ok = kHeads * kQk / cards, OK = kHeads * kQk;
   for (int c = 0; c < cards; ++c) {
@@ -308,10 +321,15 @@ Card make_card(xenithium::Fabric &f, int c, int cards, const Host &h, const Laye
   d.w.qb = dense_i8(f, c, h.qb.data() + static_cast<size_t>(c) * s.q_n() * kQR, h.qb_s.data() + static_cast<size_t>(c) * s.q_n(), s.q_n(), kQR, m);
   d.w.iqb = dense_bf16(f, c, h.iqb.data(), s.iq_n(), kQR, m);
   const size_t hk = static_cast<size_t>(hq) * kLat * kQk;  // codes per card of attn_k_b (and of attn_v_b)
-  d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb.data() + c * hk, hk, m), upn(f, c, h.kb_s.data() + static_cast<size_t>(c) * hq * kLat, static_cast<size_t>(hq) * kLat, m),
-                             k::DenseKind::i8, kLat, kQk};
-  d.w.vb = k::MlaHeadWeights{upn(f, c, h.vb.data() + c * hk, hk, m), upn(f, c, h.vb_s.data() + static_cast<size_t>(c) * hq * kQk, static_cast<size_t>(hq) * kQk, m),
-                             k::DenseKind::i8, kQk, kLat};
+  if (kvb16()) {
+    d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb16.data() + c * hk, hk, m), nullptr, k::DenseKind::bf16, kLat, kQk};
+    d.w.vb = k::MlaHeadWeights{upn(f, c, h.vb16.data() + c * hk, hk, m), nullptr, k::DenseKind::bf16, kQk, kLat};
+  } else {
+    d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb.data() + c * hk, hk, m), upn(f, c, h.kb_s.data() + static_cast<size_t>(c) * hq * kLat, static_cast<size_t>(hq) * kLat, m),
+                               k::DenseKind::i8, kLat, kQk};
+    d.w.vb = k::MlaHeadWeights{upn(f, c, h.vb.data() + c * hk, hk, m), upn(f, c, h.vb_s.data() + static_cast<size_t>(c) * hq * kQk, static_cast<size_t>(hq) * kQk, m),
+                               k::DenseKind::i8, kQk, kLat};
+  }
   d.w.o = dense_i8(f, c, h.o[c].data(), h.o_s[c].data(), kH, s.o_k(), m);
   d.w.q_norm = upn(f, c, L.q_norm.data(), L.q_norm.size(), m);
   d.w.kv_norm = upn(f, c, L.kv_norm.data(), L.kv_norm.size(), m);
@@ -514,9 +532,11 @@ void check_select(std::vector<Card> &cs, const std::vector<k::MlaRefTrace> &tr, 
     std::vector<float> srt(score.begin(), score.end());
     std::nth_element(srt.begin(), srt.begin() + (T - 1), srt.end(), std::greater<float>());
     const double kth = srt[T - 1];
+    double smax = 0;  // floor of the tie scale: a 512th score near 0 (negative head weights) is no scale
+    for (const float v : score) smax = std::max(smax, std::fabs(static_cast<double>(v)));
     diff_pools += diff.size();
     for (const int b : diff) {
-      const double rel = std::fabs(score[b] - kth) / std::max(std::fabs(kth), 1e-30);
+      const double rel = std::fabs(score[b] - kth) / std::max(std::fabs(kth), 1e-3 * smax + 1e-30);
       worst = std::max(worst, rel);
       bad_pools += rel > kTieRel;
     }
