@@ -28,6 +28,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -58,6 +59,9 @@ constexpr int H = 4096, I = 2048, Ic = I / 2, kXRows = 32, kTopk = 8, kSlots = 8
 constexpr uint32_t kMagic = 0x45514958;
 constexpr int kHdrBytes = 128;
 constexpr double kBound = 1e-4;
+// Device vs ref_q8 (the same int8 rounding of x and h): the rest is fp32 sums and the rare bf16 flip of g, u or h
+// (one flip moves a whole h group's int8 scale). The list path's y is bf16 (2^-9 relative: about 1e-6 in NMSE).
+constexpr double kBoundQ8 = 1e-5, kBoundQ8L = 2e-5;
 constexpr float kClamp = 10.f;
 
 bool read_file(const std::string &path, std::vector<uint8_t> &out) {
@@ -142,6 +146,91 @@ std::string cfg_name(const k::IqConfig &c) {
   return b;
 }
 
+// ---- moe_iq_ref with int8 activations ------------------------------------------------------------------------------
+// A quantised matmul rounds its activations to int8 in groups of g values: scale amax / 127, q = round-to-nearest-
+// even(v * 127 / amax). g = 32: the device kernels' rule (iq_quant, llama.cpp's quantize_q8_1). g = 256: llama.cpp's
+// CPU rule for IQ weights (Q8_K: the rounding inside the golden data).
+void quant_groups(float *v, int n, int g) {
+  for (int b = 0; b < n; b += g) {
+    float amax = 0.f;
+    for (int i = 0; i < g; ++i) amax = std::max(amax, std::fabs(v[b + i]));
+    if (amax == 0.f) continue;
+    const float d = amax * (1.f / 127.f), id = 127.f / amax;
+    for (int i = 0; i < g; ++i) v[b + i] = d * std::nearbyint(v[b + i] * id);
+  }
+}
+float bfr(float v) { return static_cast<float>(bf16(v)); }
+
+// moe_iq_ref's math (bf16 x, double sums, bf16 g / u / h, clamp kClamp) with x and h rounded to int8 in groups of g.
+void ref_q8(const k::IqBlobLayout &l, const k::IqExpertView &c0, const k::IqExpertView &c1, int rows, const float *x, float *y, int g) {
+  const int I2 = 2 * Ic;
+  std::vector<float> xq(static_cast<size_t>(rows) * H), h(static_cast<size_t>(rows) * I2), wg(H), wu(H), wd(I2);
+  for (size_t i = 0; i < xq.size(); ++i) xq[i] = bfr(x[i]);
+  for (int r = 0; r < rows; ++r) quant_groups(xq.data() + static_cast<size_t>(r) * H, H, g);
+  const k::IqExpertView *v[2] = {&c0, &c1};
+  const size_t gub = static_cast<size_t>(l.gu_row_bytes());
+  const double c = kClamp;
+  for (int cd = 0; cd < 2; ++cd)
+    for (int j = 0; j < Ic; ++j) {
+      k::iq_dequant_row(l.gu, v[cd]->gate + j * gub, wg.data(), H);
+      k::iq_dequant_row(l.gu, v[cd]->up + j * gub, wu.data(), H);
+      for (int r = 0; r < rows; ++r) {
+        const float *xr = xq.data() + static_cast<size_t>(r) * H;
+        double ag = 0, au = 0;
+        for (int kk = 0; kk < H; ++kk) ag += static_cast<double>(xr[kk]) * wg[kk], au += static_cast<double>(xr[kk]) * wu[kk];
+        double gg = bfr(static_cast<float>(ag)), uu = bfr(static_cast<float>(au));
+        gg = std::min(gg, c), uu = std::min(std::max(uu, -c), c);
+        h[static_cast<size_t>(r) * I2 + cd * Ic + j] = bfr(static_cast<float>(gg / (1.0 + std::exp(-gg)) * uu));
+      }
+    }
+  for (int r = 0; r < rows; ++r) quant_groups(h.data() + static_cast<size_t>(r) * I2, I2, g);  // g divides Ic: no group spans the cards
+  for (int n = 0; n < H; ++n) {
+    k::iq_dequant_row(l.dn, c0.down + static_cast<size_t>(n) * c0.dn_stride, wd.data(), Ic);
+    k::iq_dequant_row(l.dn, c1.down + static_cast<size_t>(n) * c1.dn_stride, wd.data() + Ic, Ic);
+    for (int r = 0; r < rows; ++r) {
+      const float *hr = h.data() + static_cast<size_t>(r) * I2;
+      double a = 0;
+      for (int kk = 0; kk < I2; ++kk) a += static_cast<double>(hr[kk]) * wd[kk];
+      y[static_cast<size_t>(r) * H + n] = static_cast<float>(a);
+    }
+  }
+}
+
+double nmse_of(const float *a, const float *ref, size_t n) {
+  double num = 0, den = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const double d = static_cast<double>(a[i]) - ref[i];
+    num += d * d, den += static_cast<double>(ref[i]) * ref[i];
+  }
+  return den > 0 ? num / den : num;
+}
+
+// --q8-host (no GPU): the NMSE that int8 activations alone cause against moe_iq_ref, for the device rule (groups of 32)
+// and for llama.cpp's CPU rule (groups of 256), on the test experts of layers 3, 11 and 12 (32 rows).
+int run_q8_host(const std::string &dir) {
+  for (int layer : {3, 11, 12}) {
+    const std::vector<float> x = read_x(dir, layer);
+    for (int e : {0, 200}) {
+      Expert ex;
+      if (!load_expert(dir, layer, e, ex) || x.empty()) {
+        std::printf("[SKIP] q8-host: no test data for layer %d\n", layer);
+        return 0;
+      }
+      const k::IqBlobLayout l = k::iq_tp_layout(H, I, 2, ex.gu, ex.dn);
+      const auto b0 = card_blob(ex, l, 0), b1 = card_blob(ex, l, 1);
+      const auto v0 = k::iq_view(l, b0.data()), v1 = k::iq_view(l, b1.data());
+      const size_t n = static_cast<size_t>(kXRows) * H;
+      std::vector<float> yref(n), y32(n), y256(n);
+      k::moe_iq_ref(l, v0, v1, kClamp, kXRows, x.data(), yref.data());
+      ref_q8(l, v0, v1, kXRows, x.data(), y32.data(), 32);
+      ref_q8(l, v0, v1, kXRows, x.data(), y256.data(), 256);
+      std::printf("q8-host layer %d expert %d (%s / %s): NMSE vs moe_iq_ref: int8 x, h in groups of 32 (device) %.3g, of 256 (llama.cpp CPU, Q8_K) %.3g\n",
+                  layer, e, type_name(ex.gu), type_name(ex.dn), nmse_of(y32.data(), yref.data(), n), nmse_of(y256.data(), yref.data(), n));
+    }
+  }
+  return 0;
+}
+
 // The device buffers of one shape.
 struct Dev {
   sycl::queue &q;
@@ -188,11 +277,14 @@ int run_test(sycl::queue &q, const std::string &dir) {
     k::MoeWeights w;
     w.iq = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
     // reference y of both experts, all 32 rows
-    std::vector<float> yref[2];
+    // and the same math with the device's int8 rounding of x and h (groups of 32): yq8
+    std::vector<float> yref[2], yq8[2];
     for (int e = 0; e < 2; ++e) {
       const auto b0 = card_blob(ex[e], w.iq, 0), b1 = card_blob(ex[e], w.iq, 1);
       yref[e].resize(static_cast<size_t>(kXRows) * H);
+      yq8[e].resize(yref[e].size());
       k::moe_iq_ref(w.iq, k::iq_view(w.iq, b0.data()), k::iq_view(w.iq, b1.data()), kClamp, kXRows, x.data(), yref[e].data());
+      ref_q8(w.iq, k::iq_view(w.iq, b0.data()), k::iq_view(w.iq, b1.data()), kXRows, x.data(), yq8[e].data(), 32);
     }
     // device blobs [card][expert]
     uint8_t *blob[2][2];
@@ -233,7 +325,7 @@ int run_test(sycl::queue &q, const std::string &dir) {
         }
       };
       auto score = [&](const std::vector<float> &part, const char *what) {
-        double num = 0, den = 0;
+        double num = 0, den = 0, num8 = 0, den8 = 0;
         bool pool_ok = true;
         for (int u = 0; u < kSlots; ++u)
           for (int r = 0; r < rows; ++r) {
@@ -244,26 +336,30 @@ int run_test(sycl::queue &q, const std::string &dir) {
               continue;
             }
             const float *y = yref[u % 2].data() + static_cast<size_t>(r) * H;
+            const float *y8 = yq8[u % 2].data() + static_cast<size_t>(r) * H;
             for (int n = 0; n < H; ++n) {
-              const double df = static_cast<double>(p[n]) - y[n];
+              const double df = static_cast<double>(p[n]) - y[n], d8 = static_cast<double>(p[n]) - y8[n];
               num += df * df, den += static_cast<double>(y[n]) * y[n];
+              num8 += d8 * d8, den8 += static_cast<double>(y8[n]) * y8[n];
             }
           }
-        const double nmse = den > 0 ? num / den : num;
+        const double nmse = den > 0 ? num / den : num, nmse8 = den8 > 0 ? num8 / den8 : num8;
+        CHECK(nmse8 <= kBoundQ8 && std::isfinite(nmse8), "layer %d rows %d %s: NMSE vs the int8-activation reference %.3g > %.0e", layer, rows, what, nmse8,
+              kBoundQ8);
         CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d rows %d %s: NMSE %.3g > %.0e", layer, rows, what, nmse, kBound);
         CHECK(pool_ok, "layer %d rows %d %s: the pool slot's partial changed", layer, rows, what);
-        return nmse;
+        return std::pair<double, double>{nmse, nmse8};
       };
       std::vector<float> part;
       for (const auto &gc : gu_cfgs) {
         run(gc, {}, part);
-        const double e = score(part, ("gate_up " + cfg_name(gc)).c_str());
-        std::printf("  rows %2d  gate_up %-11s down default    NMSE %.3g\n", rows, cfg_name(gc).c_str(), e);
+        const auto e = score(part, ("gate_up " + cfg_name(gc)).c_str());
+        std::printf("  rows %2d  gate_up %-11s down default    NMSE %.3g (vs int8-act ref %.3g)\n", rows, cfg_name(gc).c_str(), e.first, e.second);
       }
       for (size_t i = 1; i < dn_cfgs.size(); ++i) {
         run({}, dn_cfgs[i], part);
-        const double e = score(part, ("down " + cfg_name(dn_cfgs[i])).c_str());
-        std::printf("  rows %2d  gate_up default    down %-11s NMSE %.3g\n", rows, cfg_name(dn_cfgs[i]).c_str(), e);
+        const auto e = score(part, ("down " + cfg_name(dn_cfgs[i])).c_str());
+        std::printf("  rows %2d  gate_up default    down %-11s NMSE %.3g (vs int8-act ref %.3g)\n", rows, cfg_name(dn_cfgs[i]).c_str(), e.first, e.second);
       }
     }
     // moe_rows' list path (moe_iq_rows_*): segments of <= 16 list rows of one expert, x rows by the row map.
@@ -312,7 +408,7 @@ int run_test(sycl::queue &q, const std::string &dir) {
         q.memcpy(yb.data(), rs.y, yb.size() * 2).wait();
         for (size_t i = 0; i < yb.size(); ++i) ysum[i] += static_cast<float>(yb[i]);
       }
-      double num = 0, den = 0;
+      double num = 0, den = 0, num8 = 0, den8 = 0;
       bool skip_ok = true;
       int pos = 0;
       for (const Seg &g : segs)
@@ -322,16 +418,18 @@ int run_test(sycl::queue &q, const std::string &dir) {
             for (int n = 0; n < H; ++n) skip_ok &= py[n] == 14.f;
             continue;
           }
-          const float *y = yref[g.e].data() + static_cast<size_t>(r) * H;
+          const float *y = yref[g.e].data() + static_cast<size_t>(r) * H, *y8 = yq8[g.e].data() + static_cast<size_t>(r) * H;
           for (int n = 0; n < H; ++n) {
-            const double df = static_cast<double>(py[n]) - y[n];
+            const double df = static_cast<double>(py[n]) - y[n], d8 = static_cast<double>(py[n]) - y8[n];
             num += df * df, den += static_cast<double>(y[n]) * y[n];
+            num8 += d8 * d8, den8 += static_cast<double>(y8[n]) * y8[n];
           }
         }
-      const double nmse = den > 0 ? num / den : num;
+      const double nmse = den > 0 ? num / den : num, nmse8 = den8 > 0 ? num8 / den8 : num8;
+      CHECK(nmse8 <= kBoundQ8L && std::isfinite(nmse8), "layer %d moe_rows list: NMSE vs the int8-activation reference %.3g > %.0e", layer, nmse8, kBoundQ8L);
       CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d moe_rows list: NMSE %.3g > %.0e", layer, nmse, kBound);
       CHECK(skip_ok, "layer %d moe_rows list: the null-blob segment's y changed", layer);
-      std::printf("  moe_rows list (5 segments, %d positions)  NMSE %.3g\n", npos, nmse);
+      std::printf("  moe_rows list (5 segments, %d positions)  NMSE %.3g (vs int8-act ref %.3g)\n", npos, nmse, nmse8);
       sycl::free(tab, q);
       sycl::free(rs.seg, q), sycl::free(rs.seg_n, q), sycl::free(rs.row, q), sycl::free(rs.h, q), sycl::free(rs.y, q);
     }
@@ -668,6 +766,7 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
 int main(int argc, char **argv) {
   const char *env = std::getenv("XEN_GLM_IQ_DATA");
   const std::string dir = env && *env ? env : "/srv/storage4b/coordinator-data/xen-glm-e7f654ad/testdata/iq";
+  if (argc > 1 && std::string(argv[1]) == "--q8-host") return run_q8_host(dir);  // before the queue: no GPU
   sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}};
   std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
   try {

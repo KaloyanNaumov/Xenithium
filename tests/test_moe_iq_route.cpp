@@ -14,7 +14,7 @@
 //   5. moe_decode on int4 synthetic experts (test_moe's), sigmoid_norm + bias, shared_gate false, act_clamp 10, inputs
 //      large enough that the clamp acts: a small shape (EP and TP, rows 1 .. 32, two k splits), GLM's dims (4096 /
 //      2048 / 288 / top-8 / 2048, TP, rows 1 and 4), two cards (TP2) when two are visible, and W4A8 with the clamp.
-//      Bounds of test_moe: routing exact, h within 4 bf16 ulps (<= 0.5 % off), out within 2 bf16 ulps of
+//      Bounds of test_moe: routing exact, h within 4 bf16 ulps of max(|ref|, rms) (<= 0.5 % off), out within 2 bf16 ulps of
 //      max(|ref|, rms) (<= 1 % off) from the device's h, run to run bit for bit, cards bit for bit.
 // `--golden` (host, desktop data): the GLM router of the GGUF (rounded to bf16) on llama.cpp's golden inputs of the 42 MoE
 // layers: ids == the golden top-8, weights within 1e-3 relative (brief 02 acceptance 1). XEN_GLM_GOLDEN, XEN_GLM_GGUF.
@@ -746,6 +746,7 @@ void read_h(sycl::queue &q, const k::MoeShape &s, int rows, const k::MoeScratch 
 struct HCmp {
   size_t n = 0, off = 0;
   double worst = 0;
+  float wref = 0, wdev = 0;  // the worst element's reference and device values
   bool keys = true;
 };
 HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref) {
@@ -757,15 +758,19 @@ HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref) {
       c.keys = false;
       continue;
     }
+    // the distance in bf16 ulps of max(|ref|, the key's rms): an h near 0 (g or u summed to about 0, its sign
+    // set by the sum order) counts against the vector's scale, as the outputs do
+    double ss = 0;
+    for (const float x : v) ss += static_cast<double>(x) * x;
+    const double rms = v.empty() ? 0.0 : std::sqrt(ss / static_cast<double>(v.size()));
     for (size_t i = 0; i < v.size(); ++i) {
       ++c.n;
       if (it->second[i] != v[i]) {
         ++c.off;
-        auto lin = [](float f) {
-          const int b = k::bf16_bits(f);
-          return (b & 0x8000) ? -(b & 0x7fff) : b;
-        };
-        c.worst = std::max(c.worst, static_cast<double>(std::abs(lin(it->second[i]) - lin(v[i]))));
+        const double a = std::max(std::fabs(static_cast<double>(v[i])), rms);
+        const double ulp = a > 0 ? std::ldexp(1.0, std::ilogb(a) - 7) : 1.0;
+        const double d = std::fabs(static_cast<double>(it->second[i]) - v[i]) / ulp;
+        if (d > c.worst) c.worst = d, c.wref = v[i], c.wdev = it->second[i];
       }
     }
   }
@@ -773,8 +778,9 @@ HCmp compare_h(const k::MoeRefH &dev, const k::MoeRefH &ref) {
 }
 bool h_ok(const HCmp &c) { return c.keys && c.worst <= 4 && c.off * 200 <= c.n; }
 std::string h_text(const HCmp &c) {
-  char b[128];
-  std::snprintf(b, sizeof b, "%zu / %zu h differ (%.3f %%), worst %.0f ulp%s", c.off, c.n, 100.0 * c.off / std::max<size_t>(1, c.n), c.worst, c.keys ? "" : ", KEYS DIFFER");
+  char b[192];
+  std::snprintf(b, sizeof b, "%zu / %zu h differ (%.3f %%), worst %.2f ulp of max(|ref|, rms) (ref %.3g, device %.3g)%s", c.off, c.n,
+                100.0 * c.off / std::max<size_t>(1, c.n), c.worst, c.wref, c.wdev, c.keys ? "" : ", KEYS DIFFER");
   return b;
 }
 // ids exact, weights within 1e-6 relative, shared weight 1 (the device's logits equal the reference's: exact router).
