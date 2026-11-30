@@ -567,6 +567,7 @@ void MoeCpuPool::serve(uint32_t r) {
   const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count());
   busy_ns_.fetch_add(ns, std::memory_order_relaxed);
   if (ns > max_ns_.load(std::memory_order_relaxed)) max_ns_.store(ns, std::memory_order_relaxed);  // only the poller writes it
+  if (ns > static_cast<uint64_t>(kMoeCpuSlowUs) * 1000u) slow_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void MoeCpuPool::worker(int t) {

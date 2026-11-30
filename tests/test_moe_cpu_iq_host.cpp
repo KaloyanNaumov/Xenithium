@@ -6,12 +6,14 @@
 // the GGUF is absent.
 #include <sys/stat.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "test_moe_cpu_iq_gguf.hpp"
@@ -217,6 +219,24 @@ int main() {
       CHECK(bad == 0, "pool card %d: %d of the experts' y differ from the direct calls", card, bad);
       std::printf("pool card %d: %llu requests, %llu experts, max %.0f us\n", card, static_cast<unsigned long long>(pool.served()),
                   static_cast<unsigned long long>(pool.experts()), pool.max_us());
+    }
+    // G14a: a stalled pool (stall_us 5 ms) still completes every request; slow() counts each one
+    {
+      k::MoeCpuShape s;
+      s.hidden = H, s.inter_c = Ic, s.card = 0, s.cards = C;
+      s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+      k::MoeCpuOptions o;
+      o.isa = simd, o.threads = 3, o.stall_us = 5000;
+      k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      std::vector<float> want;
+      std::vector<uint16_t> h;
+      run_card(simd, xs[0].l, xs[0].gguf(0), clamp, xb, masks[0], h, want);
+      const uint64_t hd = handle(0, experts[0]);
+      for (int i = 0; i < 3; ++i) pool.run_once(1, 8, masks, &hd);
+      for (int i = 0; i < 100 && pool.slow() < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // counted after done
+      CHECK(pool.served() == 3 && pool.slow() == 3 && pool.max_us() >= 5000, "stalled pool: served %llu, slow %llu, max %.0f us (want 3, 3, >= 5000)",
+            static_cast<unsigned long long>(pool.served()), static_cast<unsigned long long>(pool.slow()), pool.max_us());
+      CHECK(std::memcmp(ypool.data(), want.data(), want.size() * sizeof(float)) == 0, "stalled pool: y differs from the direct calls");
     }
     std::free(mail);
   }
