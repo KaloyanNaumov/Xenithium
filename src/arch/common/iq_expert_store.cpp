@@ -188,6 +188,27 @@ std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int exper
   return hot;
 }
 
+std::vector<IqCopy> iq_copy_ops(const std::vector<IqCopyBlob> &blobs, size_t chunk) {
+  if (chunk == 0) fail("iq_copy_ops: chunk 0");
+  std::vector<IqCopy> ops;
+  auto flush = [&](uint8_t *dst, const uint8_t *src, size_t bytes) {
+    for (size_t off = 0; off < bytes; off += chunk) ops.push_back({dst + off, src + off, std::min(chunk, bytes - off)});
+  };
+  size_t i = 0;
+  while (i < blobs.size()) {
+    const IqCopyBlob &a = blobs[i];
+    size_t run = a.bytes, k = i + 1;
+    for (; k < blobs.size(); ++k) {
+      const IqCopyBlob &b = blobs[k];
+      if (b.alloc != a.alloc || b.dst != a.dst + run || b.src != a.src + run) break;
+      run += b.bytes;
+    }
+    flush(a.dst, a.src, run);
+    i = k;
+  }
+  return ops;
+}
+
 IqExpertStore::IqExpertStore(Fabric &fab, const IqStoreConfig &cfg) : fab_(&fab), cfg_(cfg), cards_(static_cast<int>(fab.size())) {
   if (cards_ != cfg.cards) fail("the fabric has " + std::to_string(cards_) + " cards, the config " + std::to_string(cfg.cards));
 }
@@ -505,21 +526,14 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
         stats_.h2d_bytes += static_cast<uint64_t>(cards_) * slots_[static_cast<size_t>(jobs[i].m)].lay.stride;
       if (host) continue;
       for (int c = 0; c < cards_; ++c) {
-        std::vector<l0::Queue::CopyOp> ops;
-        uint8_t *run_dst = nullptr, *run_src = nullptr;
-        size_t run = 0;
+        // one run never spans two (card, slot) allocations, also when the driver put them next to each other
+        std::vector<IqCopyBlob> blobs;
         for (size_t i = first[static_cast<size_t>(b)]; i < first[static_cast<size_t>(b) + 1]; ++i) {
           const Job &j = jobs[i];
-          const size_t S = slots_[static_cast<size_t>(j.m)].lay.stride;
-          uint8_t *dst = loc_[loc_idx(c, j.m, j.e)], *src = dst_of(j, c);
-          if (run > 0 && run_dst + run == dst && run_src + run == src) {
-            run += S;
-            continue;
-          }
-          if (run > 0) add_chunked(ops, run_dst, run_src, run);
-          run_dst = dst, run_src = src, run = S;
+          blobs.push_back({j.m, loc_[loc_idx(c, j.m, j.e)], dst_of(j, c), slots_[static_cast<size_t>(j.m)].lay.stride});
         }
-        if (run > 0) add_chunked(ops, run_dst, run_src, run);
+        std::vector<l0::Queue::CopyOp> ops;
+        for (const IqCopy &o : iq_copy_ops(blobs, kChunk)) ops.push_back({o.dst, o.src, o.bytes});
         const auto t0 = clk::now();
         settle(fab_->copy(static_cast<size_t>(c)), "staging copy of the previous batch");
         stats_.h2d_wait_s += secs(t0);
