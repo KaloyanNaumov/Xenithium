@@ -1955,9 +1955,11 @@ void Model::submit_step(int rows, int seg_key, int bound) {
 // step's start, and the QSA grid bound (score work-groups, select chunks). The bound is a bucket >=
 // every segment's pos + rows: the kernels read the true positions from the device and skip the
 // rest, and the select is exact either way (direct or chunked), so a bucket changes no result.
-// One bucket up to 65,536 tokens (the direct select's range): the extra score work-groups return
-// at once, so the powers of two below it would only cost graph recordings (and their VRAM). Past
-// 65,536 the bucket is a 64K multiple (chunked select: a larger bound means more work-groups).
+// Buckets: 2,048 (no score, no select), 16,384 (the one-launch select's range, kQsaMinChunk blocks: the
+// select is one radix pass without the merge launch, and the score grid is 16 work-groups), 65,536,
+// then 64K multiples (chunked select: a larger bound means more work-groups). At a 4K context the
+// 16,384 bucket takes the merge (a 2,048-candidate radix pass) off every QSA layer of the step; more
+// powers of two would only cost graph recordings (and their VRAM).
 
 int64_t Model::bound_bucket(int64_t need) const {
   // A first bucket at the selection's size (kDecEveryBound = 2,048 tokens = 512 blocks). A step whose rows all sit below
@@ -1965,6 +1967,8 @@ int64_t Model::bound_bucket(int64_t need) const {
   // QSA layer's eight. The same bits (the attention never reads a selection there). Cost: every recorded shape gets
   // this bucket's graph too.
   if (need <= kDecEveryBound) return std::min<int64_t>(kDecEveryBound, cap_);
+  constexpr int64_t kShortBound = static_cast<int64_t>(k::kQsaMinChunk) * k::kQsaCompress;  // 16,384 tokens: a one-launch select
+  if (need <= kShortBound) return std::min<int64_t>(kShortBound, cap_);
   const int64_t b = need <= 65536 ? 65536 : (need + 65535) / 65536 * 65536;  // one select chunk (16,384 blocks) per bucket past 64K
   return std::min(b, cap_);
 }

@@ -30,8 +30,11 @@ constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned row
 constexpr int kSelItems = 1024;       // select work-group
 constexpr int kSelStride = 8, kSelFiltMin = 8192, kSelFiltMax = 8192;  // the select's pre-filter
 constexpr int kScoreItems = 16, kScoreBlocks = 64;  // blocks per score work-item (8 DPAS groups of 8)
-// Up to 4,096 blocks (16K tokens) an item takes 16 blocks; above it 64.
-constexpr int kScoreBlocksShort = 16, kScoreShortBound = 4096;
+// Up to 16,384 blocks (64K tokens) an item takes 16 blocks; above it 64. An item scores its blocks in independent
+// groups of 8 (the same DPAS and sum per group whatever the item), so the split changes no bit; at a short context in a
+// 64K bound bucket (4K tokens: about 1,150 real blocks) 16 blocks per item give 72 active items of 2 passes instead of
+// 18 items of 8 dependent passes.
+constexpr int kScoreBlocksShort = 16, kScoreShortBound = 16384;
 
 inline float bfr(float v) { return static_cast<float>(bf16(v)); }
 
