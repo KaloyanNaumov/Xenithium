@@ -2,9 +2,20 @@
 #include "xenithium/model/placement.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace xenithium::model {
+
+PlacementOptions PlacementOptions::per_step(int limit, double half_life) {
+  PlacementOptions o;
+  o.budget = 1;
+  o.max_swaps = limit;
+  o.decay = std::exp2(-1.0 / half_life);
+  o.hysteresis = 1.0;
+  o.margin = 0.0;
+  return o;
+}
 
 Placement::Placement(int layers, int experts, std::vector<uint8_t> hot, const std::vector<double> *prior, const PlacementOptions &o,
                      double prior_reads)
@@ -38,18 +49,23 @@ void Placement::add_counts(const std::vector<double> &delta) {
   for (size_t i = 0; i < delta.size(); ++i) score_[i] += delta[i];
 }
 
-std::vector<Placement::Swap> Placement::round(const std::vector<uint8_t> *no_enter) {
+std::vector<Placement::Swap> Placement::round(const std::vector<uint8_t> *no_enter, const std::vector<uint8_t> *no_leave) {
   std::vector<Swap> cand;
   std::vector<int> hot_e, cold_e;
   if (no_enter && no_enter->size() != hot_.size()) throw std::invalid_argument("placement: no_enter of another shape");
+  if (no_leave && no_leave->size() != hot_.size()) throw std::invalid_argument("placement: no_leave of another shape");
   for (int l = 0; l < L_ && o_.budget > 0 && o_.max_swaps > 0; ++l) {
     const double *s = score_.data() + idx(l, 0);
     const uint8_t *h = hot_.data() + idx(l, 0);
     const uint8_t *ne = no_enter ? no_enter->data() + idx(l, 0) : nullptr;
+    const uint8_t *nl = no_leave ? no_leave->data() + idx(l, 0) : nullptr;
     hot_e.clear(), cold_e.clear();
     for (int e = 0; e < E_; ++e)
-      if (h[e]) hot_e.push_back(e);
-      else if (!ne || !ne[e]) cold_e.push_back(e);
+      if (h[e]) {
+        if (!nl || !nl[e]) hot_e.push_back(e);
+      } else if (!ne || !ne[e]) {
+        cold_e.push_back(e);
+      }
     const size_t k = std::min<size_t>(static_cast<size_t>(o_.budget), std::min(hot_e.size(), cold_e.size()));
     if (k == 0) continue;
     // the k weakest hot and the k strongest cold (ties: lower id first)
