@@ -1,7 +1,7 @@
 // Gate for MLA + DSA decode (kernels/attention/mla.hpp) against the host reference mla_ref_step with bf16_points.
 // Weights: GLM-5.3-Flash layer 3 from $XEN_MLA_WTS (default below: weights.json + L3/*.f32). When the folder has no
 // weights.json, the test uses synthetic random weights (scale 1 / sqrt(k)).
-// The device weights: Wa, Wqb and Wo int8 per row, Wia and Wiqb bf16, attn_k_b and attn_v_b int8 per (head, row).
+// The device weights: Wa, Wqb and Wo int8 per row, Wia and Wiqb bf16, attn_k_b and attn_v_b int8 per (head, row). XEN_MLA_KVB16=1: attn_k_b / attn_v_b raw bf16 (the G1 store plan).
 // The reference uses the same dequantised and bf16 values.
 // One sequence. The block input of position p is x = bf16(N(0, 1) attn_norm), from a seed that is a function of p.
 // Context N: the first checked row is at position N - 1 (it sees N tokens). N = 100, 2,051 (the last context without a
@@ -190,11 +190,17 @@ void round_bf16(std::vector<float> &v) {
   for (auto &x : v) x = bfr(x);
 }
 
+bool kvb16() {
+  static const bool v = std::getenv("XEN_MLA_KVB16") && std::atoi(std::getenv("XEN_MLA_KVB16")) == 1;
+  return v;
+}
+
 // The device weights of every card on the host. prepare() changes L to the values that the device holds.
 struct Host {
   std::vector<int8_t> a, qb, kb, vb;  // a [2048][H], qb [64 x 256][QR], kb [64 x 512][256], vb [64 x 256][512]
   std::vector<float> a_s, qb_s, kb_s, vb_s;
   std::vector<uint16_t> ia, iqb;               // ia [288][H], iqb [4096][QR]
+  std::vector<uint16_t> kb16, vb16;            // XEN_MLA_KVB16=1: attn_k_b / attn_v_b as raw bf16 (no scale)
   std::vector<std::vector<int8_t>> o;          // per card: the k slice [H][o_k]
   std::vector<std::vector<float>> o_s;
 };
@@ -217,12 +223,19 @@ Host prepare(Layer &L, int cards) {
   quant_rows(L.q_b.data(), kHeads * kQk, kQR, h.qb.data(), h.qb_s.data());
   round_bf16(L.iq_b);
   h.iqb = bits(L.iq_b);
-  h.kb.resize(L.k_b.size());
-  h.kb_s.resize(kHeads * kLat);
-  quant_rows(L.k_b.data(), kHeads * kLat, kQk, h.kb.data(), h.kb_s.data());
-  h.vb.resize(L.v_b.size());
-  h.vb_s.resize(kHeads * kQk);
-  quant_rows(L.v_b.data(), kHeads * kQk, kLat, h.vb.data(), h.vb_s.data());
+  if (kvb16()) {
+    round_bf16(L.k_b);
+    round_bf16(L.v_b);
+    h.kb16 = bits(L.k_b);
+    h.vb16 = bits(L.v_b);
+  } else {
+    h.kb.resize(L.k_b.size());
+    h.kb_s.resize(kHeads * kLat);
+    quant_rows(L.k_b.data(), kHeads * kLat, kQk, h.kb.data(), h.kb_s.data());
+    h.vb.resize(L.v_b.size());
+    h.vb_s.resize(kHeads * kQk);
+    quant_rows(L.v_b.data(), kHeads * kQk, kLat, h.vb.data(), h.vb_s.data());
+  }
   // Wo: each card quantises its own k slice. The reference takes the slices' dequantised values side by side.
   const int ok = kHeads * kQk / cards, OK = kHeads * kQk;
   for (int c = 0; c < cards; ++c) {
@@ -308,10 +321,15 @@ Card make_card(xenithium::Fabric &f, int c, int cards, const Host &h, const Laye
   d.w.qb = dense_i8(f, c, h.qb.data() + static_cast<size_t>(c) * s.q_n() * kQR, h.qb_s.data() + static_cast<size_t>(c) * s.q_n(), s.q_n(), kQR, m);
   d.w.iqb = dense_bf16(f, c, h.iqb.data(), s.iq_n(), kQR, m);
   const size_t hk = static_cast<size_t>(hq) * kLat * kQk;  // codes per card of attn_k_b (and of attn_v_b)
-  d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb.data() + c * hk, hk, m), upn(f, c, h.kb_s.data() + static_cast<size_t>(c) * hq * kLat, static_cast<size_t>(hq) * kLat, m),
-                             k::DenseKind::i8, kLat, kQk};
-  d.w.vb = k::MlaHeadWeights{upn(f, c, h.vb.data() + c * hk, hk, m), upn(f, c, h.vb_s.data() + static_cast<size_t>(c) * hq * kQk, static_cast<size_t>(hq) * kQk, m),
-                             k::DenseKind::i8, kQk, kLat};
+  if (kvb16()) {
+    d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb16.data() + c * hk, hk, m), nullptr, k::DenseKind::bf16, kLat, kQk};
+    d.w.vb = k::MlaHeadWeights{upn(f, c, h.vb16.data() + c * hk, hk, m), nullptr, k::DenseKind::bf16, kQk, kLat};
+  } else {
+    d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb.data() + c * hk, hk, m), upn(f, c, h.kb_s.data() + static_cast<size_t>(c) * hq * kLat, static_cast<size_t>(hq) * kLat, m),
+                               k::DenseKind::i8, kLat, kQk};
+    d.w.vb = k::MlaHeadWeights{upn(f, c, h.vb.data() + c * hk, hk, m), upn(f, c, h.vb_s.data() + static_cast<size_t>(c) * hq * kQk, static_cast<size_t>(hq) * kQk, m),
+                               k::DenseKind::i8, kQk, kLat};
+  }
   d.w.o = dense_i8(f, c, h.o[c].data(), h.o_s[c].data(), kH, s.o_k(), m);
   d.w.q_norm = upn(f, c, L.q_norm.data(), L.q_norm.size(), m);
   d.w.kv_norm = upn(f, c, L.kv_norm.data(), L.kv_norm.size(), m);
