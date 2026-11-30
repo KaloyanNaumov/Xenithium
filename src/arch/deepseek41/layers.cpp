@@ -82,9 +82,10 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
     throw std::runtime_error("deepseek41 csa: head_dim 512 and whole groups of 8 heads per card");
   const int oa_n = hq / k::kCsaHeadGroup * cfg.o_rank, oa_k = k::kCsaHeadGroup * D;
   // the two rope tables [positions][32 cos | 32 sin] on each card
+  std::vector<const float *> rope_plain(static_cast<size_t>(cards)), rope_comp(static_cast<size_t>(cards));
+#if XEN_DS_DEVICE_CSA  // csa_rope_table is in csa.cpp (part A1); the host attention makes its own tables
   const std::vector<float> plain = k::csa_rope_table(s.shape.rope_plain, positions);
   const std::vector<float> comp = k::csa_rope_table(s.shape.rope_comp, positions);
-  std::vector<const float *> rope_plain(static_cast<size_t>(cards)), rope_comp(static_cast<size_t>(cards));
   for (int c = 0; c < cards; ++c) {
     auto &q = fab.compute(static_cast<size_t>(c));
     for (auto [src, dst] : {std::pair{&plain, &rope_plain}, std::pair{&comp, &rope_comp}}) {
@@ -94,6 +95,9 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
     }
     q.wait();
   }
+#else
+  (void)fab, (void)alloc;
+#endif
   s.w.assign(static_cast<size_t>(cards), std::vector<k::CsaWeights>(static_cast<size_t>(cfg.layers)));
 #if XEN_DS_DEVICE_CSA
   s.iw.assign(static_cast<size_t>(cards), std::vector<k::CsaIndexWeights>(static_cast<size_t>(cfg.layers)));

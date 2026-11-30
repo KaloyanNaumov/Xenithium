@@ -155,6 +155,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     max_rows_all = std::max(max_rows_all, static_cast<int>(rows));
   }
   const size_t P = static_cast<size_t>(max_rows_all / k::kCsaPage);
+#if !XEN_DS_DEVICE_CSA
+  (void)cs, (void)P;
+#endif
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -181,6 +184,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.win.resize(static_cast<size_t>(L));
     K.kv.resize(static_cast<size_t>(L));
     K.sel.resize(static_cast<size_t>(L));
+#if XEN_DS_DEVICE_CSA  // the size helpers are in csa.cpp (part A1); without it the model runs only the host attention
     if (!opt.host_attention) {
       const k::CsaTp tp = S.csa.tp_of(c);
       const int hq = tp.hq(cs);
@@ -231,6 +235,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       is.cand_n = static_cast<int32_t *>(dev(R * 16 * 4));
 #endif
     }
+#endif
     // the n-gram add
     K.esc.emb = static_cast<bf16 *>(dev(R * S.eng.shape.emb * 2));
     K.esc.kv = static_cast<float *>(dev(R * S.eng.shape.kv_n() * 4));
