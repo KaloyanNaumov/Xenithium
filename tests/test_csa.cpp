@@ -22,6 +22,7 @@
 // XEN_CSA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire; both
 // cards' out must be bit-identical.
 //   XEN_CSA_CHECKS  "12" (default): the checks to run
+//   XEN_CSA_DRY=1   the host part alone (no device)
 //   XEN_CSA_GGUF    the test GGUF (default /srv/storage4b/coordinator-data/xen-ds-f67f47b7/mini/ds41-csa-mini.gguf)
 //   XEN_CSA_GOLDEN  check 1's golden folder (default /srv/storage4b/coordinator-data/xen-ds-f67f47b7/golden)
 //   XEN_CSA_REAL    the real GGUF (default: the IQ2_XXS set in models-fast)
@@ -434,7 +435,7 @@ bool checked(int t) {
   return false;
 }
 
-void check1(xenithium::Fabric &f, int cards) {
+void check1(xenithium::Fabric *fp, int cards) {
   const char *ge = std::getenv("XEN_CSA_GGUF");
   const char *gd = std::getenv("XEN_CSA_GOLDEN");
   const std::string gguf = ge ? ge : "/srv/storage4b/coordinator-data/xen-ds-f67f47b7/mini/ds41-csa-mini.gguf";
@@ -476,7 +477,8 @@ void check1(xenithium::Fabric &f, int cards) {
       }
     }
   std::printf("  reference done\n");
-
+  if (!fp) return;
+  xenithium::Fabric &f = *fp;
   std::vector<Card> cs = make_cards(f, cards, s, kTmax);
   for (int l = 0; l < NL; ++l)
     if (s.layers[l].ratio && s.layers[l].kv_src == l)
@@ -585,7 +587,7 @@ std::vector<float> real_rows(const std::string &dir, const std::string &json, co
   return rows;
 }
 
-void check2(xenithium::Fabric &f, int cards) {
+void check2(xenithium::Fabric *fp, int cards) {
   const char *re = std::getenv("XEN_CSA_REAL");
   const char *ae = std::getenv("XEN_CSA_ATTN3K");
   const std::string gguf = re ? re
@@ -601,8 +603,9 @@ void check2(xenithium::Fabric &f, int cards) {
   const auto g = GgufModel::open(gguf);
   const k::CsaShape s = load_model(g, -2).s;
   const int H = s.hidden, QR = s.q_rank;
-  std::printf("check 2: %s, layers 2 8 14 20 24, %d card(s)\n", gguf.c_str(), cards);
-  std::vector<Card> cs = make_cards(f, cards, s, kRealTokens);
+  std::printf("check 2: %s, layers 2 8 14 20 24, %d card(s)%s\n", gguf.c_str(), cards, fp ? "" : ", host part only");
+  std::vector<Card> cs;
+  if (fp) cs = make_cards(*fp, cards, s, kRealTokens);
   std::vector<int> uploaded;
   struct Ctx {
     int P, R;
@@ -632,10 +635,13 @@ void check2(xenithium::Fabric &f, int cards) {
       if (std::find(uploaded.begin(), uploaded.end(), L.kv_src) == uploaded.end()) {
         int n_rows = 0;
         const auto rows = real_rows(dir, json, s, L.kv_src, n_rows);
-        for (int c = 0; c < cards; ++c) upload_kv(f, c, cs[c], L.kv_src, rows.data(), n_rows, kD);
+        std::printf("  layer %d: kv source %d, %d compressed rows, %zu selected at row 3007\n", l, L.kv_src, n_rows, ids_at[3007].size());
+        for (int c = 0; c < cards && fp; ++c) upload_kv(*fp, c, cs[c], L.kv_src, rows.data(), n_rows, kD);
         uploaded.push_back(L.kv_src);
       }
     }
+    if (!fp) continue;
+    xenithium::Fabric &f = *fp;
     std::vector<LayerDev> lw = upload_layers(f, cs, s, l, m.w[l], cd);
     for (const Ctx &cx : ctxs) {
       const int P = cx.P, R = cx.R;
@@ -680,7 +686,7 @@ void check2(xenithium::Fabric &f, int cards) {
     }
     release_layers(f, lw);
   }
-  release_cards(f, cs);
+  if (fp) release_cards(*fp, cs);
 }
 
 }  // namespace
@@ -692,11 +698,17 @@ int main() {
     if (cards != 1 && cards != 2) throw std::runtime_error("XEN_CSA_CARDS must be 1 or 2");
     const char *ke = std::getenv("XEN_CSA_CHECKS");
     const std::string checks = ke && *ke ? ke : "12";
-    const auto loader = xenithium::l0::Loader::open();
-    if (loader.size() < static_cast<size_t>(cards)) throw std::runtime_error(fmt("XEN_CSA_CARDS = %d, but %zu card(s) are visible", cards, loader.size()));
-    xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
-    if (checks.find('1') != std::string::npos) check1(f, cards);
-    if (checks.find('2') != std::string::npos) check2(f, cards);
+    const char *de = std::getenv("XEN_CSA_DRY");
+    if (de && *de == '1') {  // the host part alone (no device is opened): the reference, the golden files
+      if (checks.find('1') != std::string::npos) check1(nullptr, cards);
+      if (checks.find('2') != std::string::npos) check2(nullptr, cards);
+    } else {
+      const auto loader = xenithium::l0::Loader::open();
+      if (loader.size() < static_cast<size_t>(cards)) throw std::runtime_error(fmt("XEN_CSA_CARDS = %d, but %zu card(s) are visible", cards, loader.size()));
+      xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
+      if (checks.find('1') != std::string::npos) check1(&f, cards);
+      if (checks.find('2') != std::string::npos) check2(&f, cards);
+    }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;
