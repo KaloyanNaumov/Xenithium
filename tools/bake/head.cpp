@@ -436,7 +436,7 @@ int cmd_head_calib(const Args &a) {
 // xenithium-bake head4-calib --capture FILE --src BF16_DIR --base SERVED_DIR --out NEW_DIR
 // [--eval-rows 1024] [--damp 0.01] [--threads N] [--write gptq|act|rtn|mse|none]
 // FILE = an XHI1 capture of the final-normed hidden states (`probe model35 --head-x-out`): training rows (the
-// Hessian) then held-out rows (the report). The BF16 head is `lm_head.weight` of --src (checked byte-equal to
+// Hessian) then held-out rows (the report). The BF16 / F16 head is `lm_head.weight` of --src (checked byte-equal to
 // --base's). Heads reported on the held-out rows (every n-th, --eval-rows of them) against the BF16 head: top-1
 // agreement, full-vocabulary KL(BF16 || quantised) in nats, relative logit error; for int8 per row (today's served
 // head), RTN int4 (the group's largest |w| on code -8, the AutoRound sign convention), RTN int4 with a
@@ -454,6 +454,12 @@ uint16_t half_bits(float x) {
   uint16_t b;
   std::memcpy(&b, &h, 2);
   return b;
+}
+// fp16 bits -> float (exact): heads stored as F16 (the Qwen3.8-27B GPTQ checkpoint's lm_head)
+float half_float(uint16_t b) {
+  _Float16 h;
+  std::memcpy(&h, &b, 2);
+  return static_cast<float>(h);
 }
 
 // The signed scale of a 128-group by weighted MSE: s = -extreme / 8 x alpha (alpha 1 = the plain AutoRound / RTN
@@ -583,7 +589,9 @@ int cmd_head4_calib(const Args &a) {
   // ---- the BF16 head (the full checkpoint's, == the served directory's) ----
   const auto ck = m::Checkpoint::open(src);
   const auto &tl = ck.at("lm_head.weight");
-  if (tl.dtype != m::DType::bf16 || tl.shape.size() != 2 || tl.dim(1) != H) throw std::runtime_error("head4-calib: lm_head.weight is not BF16 [vocab, hidden]");
+  if ((tl.dtype != m::DType::bf16 && tl.dtype != m::DType::f16) || tl.shape.size() != 2 || tl.dim(1) != H)
+    throw std::runtime_error("head4-calib: lm_head.weight is not BF16 / F16 [vocab, hidden]");
+  const bool head_f16 = tl.dtype == m::DType::f16;
   const int V = static_cast<int>(tl.dim(0)), G = H / 128;
   std::vector<uint16_t> wb(static_cast<size_t>(V) * H);
   read_tensor_range(ck, tl, 0, tl.bytes, wb.data());
@@ -597,7 +605,7 @@ int cmd_head4_calib(const Args &a) {
     std::printf("lm_head.weight of %s %s that of %s\n", src.c_str(), same ? "is byte-identical to" : "DIFFERS from", base.c_str());
   }
   std::vector<float> W(wb.size());
-  for (size_t i = 0; i < W.size(); ++i) W[i] = bf(wb[i]);
+  for (size_t i = 0; i < W.size(); ++i) W[i] = head_f16 ? half_float(wb[i]) : bf(wb[i]);
   std::printf("capture %lld training / %lld held-out rows (report on %d), head %d x %d (%.0f s)\n", static_cast<long long>(ntr), static_cast<long long>(nev), E, V, H, secs(t0));
 
   // ---- the Hessian of the head's inputs (training rows) ----
