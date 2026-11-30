@@ -1,0 +1,28 @@
+// Xenithium · the decode MoE's routed-expert launches over GGUF IQ card blobs (MoeShape::iq; moe_iq.cpp).
+// Private to the moe family: moe.cpp calls them from moe_decode, the tests and the bench call them alone.
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include "xenithium/kernels/moe/moe.hpp"
+
+namespace xenithium::kernels {
+
+// One configuration of the IQ launches. 0 = the default. The bench sweeps them (env XEN_IQ_GU / XEN_IQ_DN).
+// lookup: grid-table reads, 1 = global 32-bit gathers (V2's), 2 = global 64-bit gathers, 3 = the table in SLM.
+// signs: 1 = 16-entry register table (V2's), 2 = multiply / mask arithmetic.
+// rows: weight rows per work-item (8 or 16). nb: super-blocks per work-item along k (down: 2 or 4).
+struct IqConfig {
+  int lookup = 0, signs = 0, rows = 0, nb = 0, groups = 0;
+};
+IqConfig iq_config_from_env(const char *name, IqConfig def);
+
+// gate_up of the routed slots [0, live) of the route record: h[slot][row][0, inter_c) = bf16(silu(min(g, c)) clamp(u, -c, c)),
+// rows packed by the slot's mask. The shared slot is not computed. kM: the step's row shape (h layout [slot][kM][HW]).
+// x bf16 [kM][hidden].
+sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc, int live,
+                           IqConfig cfg = {});
+// down of the routed slots [0, live): partial[slot][row][0, hidden) = h . W_down over this card's k range (fp32).
+sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, const MoeWeights &w, const MoeScratch &sc, int live, IqConfig cfg = {});
+
+}  // namespace xenithium::kernels
