@@ -82,11 +82,12 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
-    adapter_ = make_step_model(*model_, chunk);
+    adapter_ = make_step_model(*model_, chunk, [this] { request_begin(); });
     if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch glm53 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
     std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; one decode row per step\n",
                  m.step_rows_cap(), adapter_->prefill_chunk());
     std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
+    std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
     const auto &c = m.config();
     std::fprintf(stderr, "server: stop ids %lld (eos), %lld (eot), %lld (eom) beside the tokenizer's EOS; no BOS is added (the chat template writes [gMASK]<sop>)\n",
                  static_cast<long long>(c.eos), static_cast<long long>(c.eot), static_cast<long long>(c.eom));
@@ -95,6 +96,8 @@ class Backend final : public serve::Backend {
   // The wire error words (sticky, OR of both cards; 0 = none) and the CPU pool's counts, once at exit.
   ~Backend() override {
     if (!model_) return;
+    request_end();
+    std::fprintf(stderr, "server: all requests: glm53: %s\n", Model::hit_line(model_->hit_stats()).c_str());
     try {
       const auto cs = model_->moe_cpu_stats();
       std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout); MoE CPU pool: %llu requests, %llu experts, %llu timeouts, longest %.0f us\n",
@@ -147,16 +150,39 @@ class Backend final : public serve::Backend {
     s.params.max_tokens = 4;
     s.params.logprobs = 2;
     const int g1 = m.graphs_recorded();
+    warm_ = true;
     const double ms = be.warm_up({{g}, {s}});
+    request_end();
+    warm_ = false;
+    m.reset_hit_stats();  // the totals count the user requests only
+    req_n_ = 0;
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d)\n", ms, m.graphs_recorded() - g1);
   }
 
  private:
+  // The hit counts of one request: from its begin to the next request's begin (or the exit).
+  void request_begin() {
+    request_end();
+    req0_ = model_->hit_stats();
+    req_open_ = true;
+    ++req_n_;
+  }
+  void request_end() {
+    if (!req_open_) return;
+    req_open_ = false;
+    const auto d = Model::hit_delta(model_->hit_stats(), req0_);
+    if (d.decode_steps + d.prompt_steps == 0) return;
+    std::fprintf(stderr, "server: %srequest %d: glm53: %s\n", warm_ ? "warm-up " : "", req_n_, Model::hit_line(d).c_str());
+  }
+
   serve::Options o_;
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;
   std::unique_ptr<core::StepModel> adapter_;
+  Model::HitStats req0_;  // the model's counts at the open request's begin
+  int req_n_ = 0;
+  bool req_open_ = false, warm_ = false;
 };
 
 }  // namespace

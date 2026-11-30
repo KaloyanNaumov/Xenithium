@@ -120,6 +120,43 @@ class Model {
   };
   MoeCpuStats moe_cpu_stats() const;
   bool moe_cpu_on() const { return cpu_on_; }
+
+  // The routed-expert picks of the steps (rows x top-k per MoE layer), hot (a card computes it) or cold (the CPU pool
+  // does). A step of 1 row counts as decode, a step of more rows as prompt. Exact, from two sources:
+  //   1-row steps: cold picks = the experts card 0's CPU pool computed during the step (a row picks an expert once, and
+  //     the pool computes every cold pick). Host counters only: no device read.
+  //   more rows: the step's top-k ids, read back from card 0 after the step's own wait (ids only, 42 x rows x 8 ints),
+  //     against the hot set.
+  struct HitStats {
+    uint64_t decode_steps = 0, decode_picks = 0, decode_hot = 0;
+    uint64_t prompt_steps = 0, prompt_picks = 0, prompt_hot = 0;
+  };
+  const HitStats &hit_stats() const { return hit_; }
+  void reset_hit_stats() { hit_ = HitStats{}; }
+  static HitStats hit_delta(const HitStats &now, const HitStats &before);
+  // "hit rate decode 61.2 % (hot 105,000 of 172,032 picks, 512 steps), prompt 58.0 % (hot ... of ... picks, 119 steps)"
+  static std::string hit_line(const HitStats &h);
+
+  // The prompt-time split (probe --profile-prompt). On: every step runs eagerly with a barrier on card 0's in-order queue
+  // after each part; the device time between two barriers goes to that part (card 0's time: its waits for card 1 in the
+  // exchanges are in the part that exchanges). Needs a profiling Fabric. The parts:
+  enum Part : int { kPartMoe, kPartDenseFfn, kPartMla, kPartKda, kPartMhc, kPartRest, kParts };
+  struct PartProfile {
+    int steps = 0;
+    int64_t rows = 0;
+    double ms[kParts] = {};  // device ms per part, summed over the steps
+    // of ms[kPartMoe], card 0's launch spans: router + route; the shared expert (with IQ experts moe_decode's gate_up
+    // and down launches run the shared slot only, moe.cpp decode_shape); the wait launch for the CPU pool (the part of
+    // the cold experts' time the card's own work did not hide); combine (with the card exchange). The routed hot experts
+    // (moe_iq launches, no events) = ms[kPartMoe] less these four.
+    double moe_route = 0, moe_shared = 0, moe_cpu_wait = 0, moe_combine = 0;
+    double total = 0;  // the first barrier to the last, summed over the steps
+  };
+  void set_part_profile(bool on);
+  // full = only the steps of step_rows_cap rows; else every profiled step
+  const PartProfile &part_profile(bool full) const { return full ? prof_full_ : prof_all_; }
+  void reset_part_profile() { prof_full_ = PartProfile{}, prof_all_ = PartProfile{}; }
+  static const char *part_name(int part);
   // Profiling: eager steps (no graph), so gpu_span_ms has its events.
   void set_profiling(bool on) { profiling_ = on; }
   void set_graphs(bool on) { graphs_on_ = on && opt_.dump_dir.empty(); }
@@ -145,7 +182,11 @@ class Model {
   struct Card;
   struct Sets;
   struct Graphs;
+  struct PartRun;
   void submit_step(int rows, int64_t bound);
+  void count_hits(int rows, uint64_t pool_experts);
+  void part_mark(int part);
+  void part_collect(int rows);
   void record_step_graph(int rows, int64_t bound);
   void run_graph(int rows, int64_t bound);
   int64_t bound_bucket(int64_t need) const;
@@ -184,6 +225,12 @@ class Model {
   std::unique_ptr<Graphs> graphs_;
   int graphs_n_ = 0, graphs_eager_ = 0;
   std::set<std::string> dumped_;  // dump files written by this model (the first write truncates)
+  // hit counts and the prompt-time split
+  HitStats hit_;
+  std::vector<int32_t> ids_host_;
+  bool part_prof_ = false;
+  std::unique_ptr<PartRun> prun_;  // the marks of the step being profiled (null: not marking)
+  PartProfile prof_all_, prof_full_;
 };
 
 }  // namespace xenithium::arch::glm53

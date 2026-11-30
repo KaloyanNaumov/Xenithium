@@ -2,10 +2,13 @@
 // up to 32 rows, then greedy decode steps of one row, and prints the step times, the wire errors, the MoE CPU pool's
 // work and the load.
 // xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
-//                       [--text FILE] [--save-rank FILE] [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
+//                       [--text FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
 // --tokens FILE: whitespace-separated token ids (the prompt). --text FILE: the prompt = the file's text, tokenized with
 // DIR/tokenizer.json (no BOS). --prompt-len N: with --tokens or --text, keep the first N ids; alone, N synthetic ids
 // (default 16).
+// --profile-prompt 1: after the prompt, run it once more on a fresh sequence with the prompt-time split
+// (Model::set_part_profile: eager steps, a barrier on card 0 after each part) and print the device time per part (mean
+// per 32-row step, prompt total), and the wall time against the first run. The decode then continues after it.
 // --save-rank FILE: count the routing of every step (prompt and decode) and write it as XRC1 route counts (the input
 // of --rank and of the server's --hot-rank).
 // --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
@@ -173,10 +176,37 @@ int moe_bench(g53::Model &m, const std::string &src, int steps) {
   return 0;
 }
 
+// The prompt-time split of the profiled prompt run (probe --profile-prompt).
+void print_split(const g53::Model &m, int cap, double plain_ms, double prof_ms) {
+  const auto &a = m.part_profile(false), &f = m.part_profile(true);
+  std::printf("glm53: prompt split, card 0 device time (eager steps, a barrier after each part): %d steps, %d of them of %d rows, %lld rows\n", a.steps,
+              f.steps, cap, static_cast<long long>(a.rows));
+  std::printf("glm53:   %-40s %16s %12s %7s\n", "part", "ms per 32-row step", "prompt ms", "share");
+  auto line = [&](const char *name, double fv, double av) {
+    char per[32] = "-";
+    if (f.steps > 0) std::snprintf(per, sizeof per, "%.2f", fv / f.steps);
+    std::printf("glm53:   %-40s %16s %12.1f %6.1f %%\n", name, per, av, a.total > 0 ? 100.0 * av / a.total : 0.0);
+  };
+  using M = g53::Model;
+  // the routed MoE = the MoE part less the shared expert's launches; its hot experts on the card = the rest of it
+  const double fr = f.ms[M::kPartMoe] - f.moe_shared, ar = a.ms[M::kPartMoe] - a.moe_shared;
+  line("routed MoE", fr, ar);
+  line("  hot experts on the card (+ launch gaps)", fr - f.moe_cpu_wait - f.moe_route - f.moe_combine, ar - a.moe_cpu_wait - a.moe_route - a.moe_combine);
+  line("  wait for the CPU pool (cold experts)", f.moe_cpu_wait, a.moe_cpu_wait);
+  line("  router + route", f.moe_route, a.moe_route);
+  line("  combine (+ card exchange)", f.moe_combine, a.moe_combine);
+  line("shared expert", f.moe_shared, a.moe_shared);
+  for (int p = M::kPartDenseFfn; p < M::kParts; ++p) line(M::part_name(p), f.ms[p], a.ms[p]);
+  line("total (first barrier to last)", f.total, a.total);
+  std::printf("glm53: profiled prompt %.1f ms wall; the first run %.1f ms (%+.1f %%: eager launches, barriers, event reads)\n", prof_ms, plain_ms,
+              plain_ms > 0 ? 100.0 * (prof_ms / plain_ms - 1.0) : 0.0);
+}
+
 }  // namespace
 
 int cmd_glm53(int argc, char **argv) {
   std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank;
+  int profile_prompt = 0;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5;
@@ -188,6 +218,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--tokens") tokens_file = v;
     else if (a == "--text") text_file = v;
     else if (a == "--save-rank") save_rank = v;
+    else if (a == "--profile-prompt") profile_prompt = std::atoi(v);
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
     else if (a == "--feed") feed = std::atoi(v);
@@ -202,7 +233,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -268,19 +299,32 @@ int cmd_glm53(int argc, char **argv) {
     }
   };
 
-  m.begin_sequence();
   const int cap = m.step_rows_cap();
-  const auto tp = clk::now();
   int32_t next = 0;
-  for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
-    const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
-    m.step(prompt.data() + i, n);
-    next = m.tokens(n).back();
-    count(n);
-  }
-  const double prompt_ms = ms_since(tp);
+  auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
+    m.begin_sequence();
+    const auto tp = clk::now();
+    for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
+      const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
+      m.step(prompt.data() + i, n);
+      next = m.tokens(n).back();
+      if (count_routes) count(n);
+    }
+    return ms_since(tp);
+  };
+  m.reset_hit_stats();
+  const double prompt_ms = run_prompt(true);
   std::printf("glm53: prompt %zu tokens in %.1f ms (%.1f tok/s), %d graphs recorded\n", prompt.size(), prompt_ms,
               static_cast<double>(prompt.size()) * 1e3 / prompt_ms, m.graphs_recorded());
+  const g53::Model::HitStats hit_prompt = m.hit_stats();
+  if (profile_prompt) {
+    m.set_part_profile(true);
+    m.reset_part_profile();
+    const double prof_ms = run_prompt(false);
+    m.set_part_profile(false);
+    print_split(m, cap, prompt_ms, prof_ms);
+  }
+  m.reset_hit_stats();  // the decode steps' own counts from here
 
   std::vector<int32_t> out, picks{next};
   std::vector<double> step_ms;
@@ -312,6 +356,11 @@ int cmd_glm53(int argc, char **argv) {
     const double med = pct(step_ms, 0.5);
     std::printf("glm53: decode %d steps: median %.2f ms, p90 %.2f ms, %.2f tok/s (median); first step %.2f ms (graph recording %s)\n", gen, med,
                 pct(step_ms, 0.9), 1e3 / med, step_ms[0], m.graphs_recorded() > 0 ? "inside" : "none");
+  }
+  {  // decode: the steps above; prompt: the first prompt run (a 1-row last prompt step counts as decode, so it is not in either)
+    g53::Model::HitStats h = m.hit_stats();
+    h.prompt_steps = hit_prompt.prompt_steps, h.prompt_picks = hit_prompt.prompt_picks, h.prompt_hot = hit_prompt.prompt_hot;
+    std::printf("glm53: %s\n", g53::Model::hit_line(h).c_str());
   }
   // one eager step with profiling: the GPU span (embed start to pick end, card 0)
   if (dump.empty() && m.position() + 1 <= m.capacity()) {
