@@ -5,7 +5,9 @@
 // Cases: layers 3, 11, 12; steps of 1, 4 and 32 rows (shapes 4, 4, 32); 8 slots over 2 experts with different row
 // masks, slot 7 a host-pool expert (null blob: its partial must stay untouched); every lookup / sign / tile variant.
 // Also moe_rows' list path (moe_iq_rows_gate_up / down): 5 segments over the 32 rows, y (bf16 per card) vs the reference.
-// Bound: NMSE (sum of squared differences / sum of squared reference values, over every computed row) <= 1e-4.
+// Bounds: NMSE (sum of squared differences / sum of squared reference values, over every computed row) <= 1e-5 vs
+// ref_q8 (moe_iq_ref with the kernels' int8 rounding of x and h), <= 2.5e-4 vs moe_iq_ref (see kBound).
+// --q8-host (no GPU): the NMSE of the int8 rounding alone vs moe_iq_ref, for the device's and llama.cpp's rules.
 // No data: prints [SKIP] and passes.
 // --bench [layer]: card timing (no checks): gate_up and down, 1 row x 8 experts, 4 rows x 8 experts (every row
 // in every slot) and 4 rows x 32 experts (one row each), over every variant. Distinct blob copies per slot and two
@@ -17,7 +19,7 @@
 // 2048 columns (replicated: the whole shared expert per card), local combine (no wire: the 2-card all-reduce is not
 // in this number). Timing: the GPU span from the router's start to the combine's end, 1 and 4 rows.
 // --rows-check [layer]: the same card model, act_clamp 10. moe_rows (64 rows: the 32 test rows, then test rows plus
-// noise): its top-k == moe_route on its own logits bit for bit; output vs moe_decode in 2 steps of 32 rows, NMSE <= 1e-4.
+// noise): its top-k == moe_route on its own logits bit for bit; output vs moe_decode in 2 steps of 32 rows, NMSE <= 1e-5.
 // Then the moe_rows timing for 512 and 4096 rows (no checks). The card model has GLM's route bias and floor.
 #include <algorithm>
 #include <cmath>
@@ -58,7 +60,10 @@ int g_checks = 0, g_failures = 0;
 constexpr int H = 4096, I = 2048, Ic = I / 2, kXRows = 32, kTopk = 8, kSlots = 8;
 constexpr uint32_t kMagic = 0x45514958;
 constexpr int kHdrBytes = 128;
-constexpr double kBound = 1e-4;
+// Device vs moe_iq_ref (fp32 activations). The int8 rounding of x and h alone costs 1.3-1.5e-4 on these layers
+// (--q8-host, 32 rows); llama.cpp's CPU rule (Q8_K, groups of 256) costs 3.0-3.5e-4. Above 2.5e-4 the kernels add
+// error of their own (kBoundQ8 is the kernels' own check).
+constexpr double kBound = 2.5e-4;
 // Device vs ref_q8 (the same int8 rounding of x and h): the rest is fp32 sums and the rare bf16 flip of g, u or h
 // (one flip moves a whole h group's int8 scale). The list path's y is bf16 (2^-9 relative: about 1e-6 in NMSE).
 constexpr double kBoundQ8 = 1e-5, kBoundQ8L = 2e-5;
@@ -737,7 +742,7 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
     std::printf("rows-check layer %d: moe_rows (%d rows) vs moe_decode (2 x 32 rows): NMSE %.3g; route vs moe_route: %d ids, %d weights differ; "
                 "ids vs moe_decode's own logits: %d differ (info)\n",
                 layer, M, nmse, id_diff, tw_diff, dec_diff);
-    CHECK(nmse <= kBound, "rows-check L%d: NMSE %.3g > %.0e", layer, nmse, kBound);
+    CHECK(nmse <= kBoundQ8, "rows-check L%d: NMSE %.3g > %.0e", layer, nmse, kBoundQ8);  // the same kernels and int8 rounding
   }
   // timing (no checks): the GPU span from the router's start to the combine's end
   const int iters = std::max(3, bench_iters() / 10);
