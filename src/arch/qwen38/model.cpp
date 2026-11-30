@@ -448,7 +448,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           mr.stage_list = static_cast<int32_t *>(dev(static_cast<size_t>(k::kMoeStageMax + 1) * 4));
           mr.hs_state = static_cast<uint32_t *>(dev(64));
           // The hot experts run while the pool copies the cold blobs (MoeRowsScratch::tab_hot). XEN_COLD_MAP_SPLIT=0: one pass.
-          const char *sp = util::env_value("XEN_COLD_MAP_SPLIT");
+          const char *sp = std::getenv("XEN_COLD_MAP_SPLIT");  // not util::env_value: it maps "0" to nullptr (= on)
           if (!sp || std::strcmp(sp, "0") != 0) mr.tab_hot = static_cast<const uint8_t **>(dev(static_cast<size_t>(cfg_.experts) * 8));
         } else if (opt.prefill_cold_stage > 0) {
           size_t st = ExpertLayout::of(cfg_).stride;
