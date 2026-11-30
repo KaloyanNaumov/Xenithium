@@ -288,21 +288,25 @@ sycl::event score(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c
 // Scores on DPAS: A = qabs of the 8 heads (this item's 16 dims), B = 16 tokens' rows (VNNI), partials summed over the 32
 // items in SLM in item order; softmax per head over the tile; P V on DPAS with P = hi + lo (two bf16 parts); the tile's
 // (o, max, sum) per head to `part`.
+// NB = 8-head blocks per work-group (1 or 2): with 2, a work-group reads each latent value once for 16 heads (half the
+// work-groups and half the latent reads; the part layout stays per 8-head group). XEN_MLA_AG=16 picks NB = 2.
+template <int NB>
 class MlaAttnK;
-sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
-  constexpr int kI = kAttnItems;
-  constexpr int kTokOff = 0, kSpOff = kTokOff + kTile, kScOff = kSpOff + kI * kG * 16, kPvOff = kScOff + kG * kTile;
-  constexpr int kSlm = (kPvOff + kG * kTile) * 4;
+template <int NB>
+sycl::event attn_t(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
+  constexpr int kI = kAttnItems, kH = NB * kG, kO = NB * 4;  // heads per work-group, score outputs per item and sub-tile
+  constexpr int kTokOff = 0, kSpOff = kTokOff + kTile, kScOff = kSpOff + kI * NB * 128, kPvOff = kScOff + kH * kTile;
+  constexpr int kSlm = (kPvOff + kH * kTile) * 4;
   const int hq = s.hq(), hgn = hq / kG;
   const bf16 *latp = c.lat, *qabs = sc.qabs;
   const int32_t *pages0 = c.pages, *sel = sc.sel, *sel_n = sc.sel_n, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   float *part = sc.part;
-  return q.parallel_for<MlaAttnK>(
-      sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hgn), static_cast<size_t>(kT) * kI}, {1, 1, kI}),
+  return q.parallel_for<MlaAttnK<NB>>(
+      sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hgn / NB), static_cast<size_t>(kT) * kI}, {1, 1, kI}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
-        const int r = static_cast<int>(it.get_group(0)), hg = static_cast<int>(it.get_group(1)), tile = static_cast<int>(it.get_group(2));
+        const int r = static_cast<int>(it.get_group(0)), hg0 = static_cast<int>(it.get_group(1)) * NB, tile = static_cast<int>(it.get_group(2));
         const int i = static_cast<int>(it.get_local_id(2));
         const SegRow srw = seg_row(rec, rstride, seg_rows, r);
         const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
@@ -325,10 +329,10 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
           esimd::slm_block_store<int32_t, 4>(so(kTokOff + i * 4), sl);
         }
         esimd::barrier();
-        esimd::simd<bf16, kG * 16> qa;  // [8 heads][this item's 16 dims]
+        esimd::simd<bf16, NB * kG * 16> qa;  // [NB x 8 heads][this item's 16 dims]
 #pragma unroll
-        for (int hh = 0; hh < kG; ++hh)
-          qa.template select<16, 1>(hh * 16) = esimd::block_load<bf16, 16>(qabs + (static_cast<size_t>(r) * hq + hg * kG + hh) * kL + i * 16);
+        for (int hh = 0; hh < kH; ++hh)
+          qa.template select<16, 1>(hh * 16) = esimd::block_load<bf16, 16>(qabs + (static_cast<size_t>(r) * hq + hg0 * kG + hh) * kL + i * 16);
         constexpr int kSubs = kTile / 16;
         esimd::simd<bf16, 256> lt[kSubs];  // [16 tokens][this item's 16 dims] per sub-tile
 #pragma unroll
@@ -351,21 +355,25 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
               for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
             }
             const esimd::simd<bf16, 256> bk = bd.template bit_cast_view<bf16>();
-            esimd::simd<float, 128> c8(0.f);
-            c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bk, qa);
-            esimd::slm_block_store<float, 128>(so(kSpOff + i * 128), c8);
-            esimd::barrier();
-            // item i: outputs 4i .. 4i + 3 (head i / 4, tokens (i % 4) x 4 ..) summed over the 32 dim groups in order
-            esimd::simd<float, 4> acc(0.f);
 #pragma unroll
-            for (int dg = 0; dg < kI; ++dg) acc += esimd::slm_block_load<float, 4>(so(kSpOff + dg * 128 + i * 4));
-            esimd::slm_block_store<float, 4>(so(kScOff + (i / 4) * kTile + sub * 16 + (i % 4) * 4), acc * kmul);
+            for (int nb = 0; nb < NB; ++nb) {
+              esimd::simd<float, 128> c8(0.f);
+              c8 = xmx::dpas<8, 8, float, float, bf16, bf16>(c8, bk, esimd::simd<bf16, 128>(qa.template select<128, 1>(nb * 128)));
+              esimd::slm_block_store<float, 128>(so(kSpOff + (i * NB + nb) * 128), c8);
+            }
+            esimd::barrier();
+            // item i: outputs kO i .. kO i + kO - 1 of [NB x 8 heads][16 tokens], summed over the 32 dim groups in order
+            esimd::simd<float, kO> acc(0.f);
+#pragma unroll
+            for (int dg = 0; dg < kI; ++dg) acc += esimd::slm_block_load<float, kO>(so(kSpOff + dg * NB * 128 + i * kO));
+            const int o0 = i * kO;
+            esimd::slm_block_store<float, kO>(so(kScOff + (o0 / 16) * kTile + sub * 16 + o0 % 16), acc * kmul);
             esimd::barrier();
           }
         }
         // ---- softmax per head over the tile ----
         float Mh = 0.f, Lh = 0.f;
-        if (i < kG) {
+        if (i < kH) {
           esimd::simd<float, kTile> sv = esimd::slm_block_load<float, kTile>(so(kScOff + i * kTile));
           const esimd::simd<int32_t, kTile> ti(0, 1);
           sv.merge(esimd::simd<float, kTile>(-INFINITY), ti >= nt);
@@ -377,7 +385,7 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
         }
         esimd::barrier();
         // ---- P V ----
-        esimd::simd<float, 128> o8(0.f);  // [8 heads][this item's 16 dims]
+        esimd::simd<float, NB * 128> o8(0.f);  // [NB x 8 heads][this item's 16 dims]
 #pragma unroll
         for (int sub = 0; sub < kSubs; ++sub) {
           if (sub * 16 < nt) {
@@ -387,25 +395,43 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
               bv.template select<16, 2>(qq * 32) = lt[sub].template select<16, 1>(2 * qq * 16);
               bv.template select<16, 2>(qq * 32 + 1) = lt[sub].template select<16, 1>((2 * qq + 1) * 16);
             }
-            esimd::simd<float, 128> pw;
 #pragma unroll
-            for (int hh = 0; hh < kG; ++hh) pw.template select<16, 1>(hh * 16) = esimd::slm_block_load<float, 16>(so(kPvOff + hh * kTile + sub * 16));
-            const esimd::simd<bf16, 128> ph = pw;
-            const esimd::simd<bf16, 128> pl = pw - esimd::simd<float, 128>(ph);
-            o8 = xmx::dpas<8, 8, float, float, bf16, bf16>(o8, bv, ph);
-            o8 = xmx::dpas<8, 8, float, float, bf16, bf16>(o8, bv, pl);
+            for (int nb = 0; nb < NB; ++nb) {
+              esimd::simd<float, 128> pw;
+#pragma unroll
+              for (int hh = 0; hh < kG; ++hh)
+                pw.template select<16, 1>(hh * 16) = esimd::slm_block_load<float, 16>(so(kPvOff + (nb * kG + hh) * kTile + sub * 16));
+              const esimd::simd<bf16, 128> ph = pw;
+              const esimd::simd<bf16, 128> pl = pw - esimd::simd<float, 128>(ph);
+              esimd::simd<float, 128> ob = o8.template select<128, 1>(nb * 128);
+              ob = xmx::dpas<8, 8, float, float, bf16, bf16>(ob, bv, ph);
+              ob = xmx::dpas<8, 8, float, float, bf16, bf16>(ob, bv, pl);
+              o8.template select<128, 1>(nb * 128) = ob;
+            }
           }
         }
-        float *pb = part + ((static_cast<size_t>(r) * hgn + hg) * kT + tile) * kG * kPS;
 #pragma unroll
-        for (int hh = 0; hh < kG; ++hh) esimd::block_store<float, 16>(pb + hh * kPS + i * 16, o8.template select<16, 1>(hh * 16));
-        if (i < kG) {
+        for (int nb = 0; nb < NB; ++nb) {
+          float *pb = part + ((static_cast<size_t>(r) * hgn + hg0 + nb) * kT + tile) * kG * kPS;
+#pragma unroll
+          for (int hh = 0; hh < kG; ++hh) esimd::block_store<float, 16>(pb + hh * kPS + i * 16, o8.template select<16, 1>(nb * 128 + hh * 16));
+        }
+        if (i < kH) {
           esimd::simd<float, 2> ml;
           ml[0] = Mh;
           ml[1] = Lh;
-          esimd::block_store<float, 2>(pb + i * kPS + kL, ml);
+          float *pb = part + ((static_cast<size_t>(r) * hgn + hg0 + i / kG) * kT + tile) * kG * kPS;
+          esimd::block_store<float, 2>(pb + (i % kG) * kPS + kL, ml);
         }
       });
+}
+sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
+  static const bool ag16 = [] {
+    const char *e = std::getenv("XEN_MLA_AG");
+    return e && std::atoi(e) == 16;
+  }();
+  if (ag16 && (s.hq() / kG) % 2 == 0) return attn_t<2>(q, s, rows, c, sw, sc);
+  return attn_t<1>(q, s, rows, c, sw, sc);
 }
 
 // ---- merge: LSE over the tiles -> the attended latent (SIMT, one work-group of 512 items per (row, q head)) ---------
