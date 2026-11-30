@@ -140,7 +140,6 @@ class Model {
   void dump_attn(int layer, int rows);
   void dump_ffn(int layer, int rows);
 
-  const l0::Loader *loader_;
   Fabric &fab_;
   ModelOptions opt_;
   Config cfg_;

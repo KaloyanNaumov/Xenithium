@@ -43,7 +43,7 @@ k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
 }  // namespace
 
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
-    : loader_(&loader), fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
+    : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
   if (fab.size() != 2) throw std::runtime_error("glm53 model: runs on two cards (TP2)");
   nc_ = 2;
