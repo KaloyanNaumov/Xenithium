@@ -1217,8 +1217,9 @@ int run_golden() {
 }
 
 // ---- --golden-ds: DeepSeek's router on llama.cpp's golden data (brief ds/02, package 2) ---------------------------
-// The 40 MoE layers: x = ffn_norm-L [32][5120]; the router = blk.L.ffn_gate_inp.weight rounded to bf16 (moe_decode's
-// router is bf16), bias = blk.L.exp_probs_b.bias; fp32 logits (double sums); moe_route_ref_logits sqrt_softplus_norm.
+// The 40 MoE layers: x = ffn_norm-L [32][5120] rounded to bf16, the router blk.L.ffn_gate_inp.weight (BF16 in the GGUF),
+// bias = blk.L.exp_probs_b.bias; fp32 logits (double sums); moe_route_ref_logits sqrt_softplus_norm. moe_decode's router
+// and llama.cpp's CPU product (vec_dot_type BF16) both round x to bf16. "fp32 x" counts the rows the rounding changes.
 // ids == ffn_moe_topk-L, weights within 1e-3 relative of ffn_moe_weights_scaled-L. Also: llama_route_ds on the golden
 // logits == the golden ids (the dump and the rule agree). XEN_DS_GOLDEN, XEN_DS_GGUF.
 int run_golden_ds() {
@@ -1258,14 +1259,14 @@ int run_golden_ds() {
     std::vector<float> w(static_cast<size_t>(E) * Hd), bias(E);
     model.read_rows_f32(wt, 0, E, w.data());
     model.read_rows_f32(bt, 0, 1, bias.data());
-    std::vector<float> logits(static_cast<size_t>(T) * E), logits32(logits.size());  // bf16 router / fp32 router
+    std::vector<float> logits(static_cast<size_t>(T) * E), logits32(logits.size());  // bf16 x / fp32 x
     double lmax = 0, lss = 0;
     for (int r = 0; r < T; ++r)
       for (int e = 0; e < E; ++e) {
         double acc = 0, acc32 = 0;
         for (int i = 0; i < Hd; ++i) {
           const float wv = w[static_cast<size_t>(e) * Hd + i], xv = x[static_cast<size_t>(r) * Hd + i];
-          acc += static_cast<double>(bfv(wv)) * xv, acc32 += static_cast<double>(wv) * xv;
+          acc += static_cast<double>(wv) * bfv(xv), acc32 += static_cast<double>(wv) * xv;
         }
         const float v = static_cast<float>(acc), g = gl[static_cast<size_t>(r) * E + e];
         logits[static_cast<size_t>(r) * E + e] = v, logits32[static_cast<size_t>(r) * E + e] = static_cast<float>(acc32);
@@ -1300,10 +1301,10 @@ int run_golden_ds() {
     bad_layers += bad_rows > 0;
   }
   std::printf("golden-ds route: %d of %d layers with other ids (%d of %d rows); max weight error %.3g (rel); max logit error %.3g x rms "
-              "(bf16 router); llama_route_ds on the golden logits: %d rows differ; with the fp32 router: %d rows\n",
+              "(bf16 x); llama_route_ds on the golden logits: %d rows differ; with fp32 x: %d rows\n",
               bad_layers, NL, bad_rows_total, NL * T, tw_max, lerr_max, rule_bad, f32_bad);
   expect(rule_bad == 0, "golden-ds: llama_route_ds on the golden logits gives the golden ids (the dump and the rule agree)");
-  expect(bad_rows_total == 0, "golden-ds: moe_route_ref_logits (bf16 router, fp32 logits) gives the golden ids in all 40 layers");
+  expect(bad_rows_total == 0, "golden-ds: moe_route_ref_logits (bf16 x, fp32 logits) gives the golden ids in all 40 layers");
   expect(tw_max <= 1e-3, "golden-ds: weights within 1e-3 relative of ffn_moe_weights_scaled");
   std::printf("%s: %d failure(s) (golden-ds route)\n", g_failures ? "FAILED" : "OK", g_failures);
   return g_failures ? 1 : 0;
