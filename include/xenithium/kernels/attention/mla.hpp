@@ -28,9 +28,10 @@
 // written before they are read (prep runs first). A rejected speculative row's state is rewritten when the real token at
 // its position comes.
 //
-// Launches: Wa GEMM (int8), Wia GEMM (bf16), prep (norms, cache writes, pooling), Wqb GEMM, Wiqb GEMM, absorb (q_h ->
-// qabs_h, iq to bf16), score + select (only when a row has more than 512 complete pools), attn (64-token tiles x 8 heads,
-// DPAS), merge (LSE over tiles), expand (Wvb), Wo GEMM, pair_reduce.
+// Launches: Wa GEMM (int8), Wia GEMM (bf16), prep (norms, cache writes, pooling), Wqb GEMM, absorb (q_h -> qabs_h),
+// Wiqb GEMM + score (iq rounds to bf16 there) + select (only when a row can have more than 512 complete pools), attn
+// (64-token tiles x 8 heads, DPAS), merge (LSE over tiles; also the ring copy of the step's key | gate rows), expand (Wvb),
+// Wo GEMM, pair_reduce.
 #pragma once
 
 #include <cstddef>
@@ -103,7 +104,7 @@ struct MlaScratch {
   float *yq = nullptr;        // [R][q_n]
   float *yiq = nullptr;       // [R][iq_n]
   mla_bf16 *qabs = nullptr;   // [R][hq][512]
-  mla_bf16 *iq = nullptr;     // [R][32][128]
+  mla_bf16 *kg = nullptr;     // [R][256] the step rows' key | gate (copied to the ring after prep)
   float *iw = nullptr;        // [R][32]
   int32_t *nblk = nullptr;    // [R] complete pools per row
   uint32_t *score = nullptr;  // [R][mla_score_words(max_tokens) / R] order keys (mla_score_key)

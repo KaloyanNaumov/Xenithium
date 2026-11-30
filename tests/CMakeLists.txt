@@ -5,6 +5,7 @@
 # ---- host --------------------------------------------------------------------------------------------------------------
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
 xenithium_test(qsa-host LIBS xenithium_pack)
+xenithium_test(mla-host LIBS xenithium_pack)
 xenithium_test(ple-host LIBS xenithium_model)
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
