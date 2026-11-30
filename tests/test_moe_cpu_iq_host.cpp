@@ -1,0 +1,171 @@
+// Xenithium · gate moe-cpu-iq-host: the CPU cold path's IQ kernels (moe_cpu_iq_gate_up / moe_cpu_iq_down) on real GLM-5.3
+// experts, read in place from the GGUF (layers 3, 11, 12: IQ2_XXS + IQ3_XXS, IQ2_S + IQ4_XS, IQ2_XXS + IQ4_XS).
+// Host only. For 1 and 8 rows and both cards' parts: AVX-512 and scalar give the same bits (h and y); a card blob gives
+// the same bits as the GGUF in place (dn_stride differs); y (both cards summed) is within NMSE 1e-4 of the fp32 reference
+// (moe_iq_ref, spec 6.2). Inputs: XEN_MOE_IN (raw fp32 [rows][4096] file) if set, else heavy-tailed random rows. Skips (exit 0) when
+// the GGUF is absent.
+#include <sys/stat.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "test_moe_cpu_iq_gguf.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_iq.hpp"
+
+namespace k = xenithium::kernels;
+
+namespace {
+
+int g_checks = 0, g_failures = 0;
+#define CHECK(cond, ...)                                 \
+  do {                                                   \
+    ++g_checks;                                          \
+    if (!(cond)) {                                       \
+      ++g_failures;                                      \
+      std::printf("[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::printf(__VA_ARGS__);                          \
+      std::printf("\n");                                 \
+    }                                                    \
+  } while (0)
+
+constexpr int H = 4096, I = 2048, C = 2, Ic = I / C, E = 288;
+
+uint16_t f2bf(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+k::IqType iq_of(uint32_t ggml) {
+  switch (ggml) {
+    case 16: return k::IqType::iq2_xxs;
+    case 18: return k::IqType::iq3_xxs;
+    case 22: return k::IqType::iq2_s;
+    case 23: return k::IqType::iq4_xs;
+    default: return k::IqType::none;
+  }
+}
+
+struct Expert {
+  k::IqBlobLayout l;
+  std::vector<uint8_t> gate, up, down;  // the whole expert, GGUF order
+  k::IqExpertView gguf(int c) const {
+    k::IqExpertView v;
+    const size_t rb = static_cast<size_t>(l.gu_row_bytes());
+    v.gate = gate.data() + static_cast<size_t>(c) * Ic * rb;
+    v.up = up.data() + static_cast<size_t>(c) * Ic * rb;
+    v.down = down.data() + static_cast<size_t>(c) * l.dn_row_bytes();
+    v.dn_stride = static_cast<uint32_t>(2 * l.dn_row_bytes());
+    return v;
+  }
+  std::vector<uint8_t> blob(int c) const {  // a card blob: [gate rows][up rows][down rows]
+    std::vector<uint8_t> b(l.stride, 0);
+    const k::IqExpertView v = gguf(c);
+    const size_t gb = static_cast<size_t>(Ic) * l.gu_row_bytes();
+    std::memcpy(b.data() + l.gate, v.gate, gb);
+    std::memcpy(b.data() + l.up, v.up, gb);
+    for (int n = 0; n < H; ++n) std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), v.down + static_cast<size_t>(n) * v.dn_stride, l.dn_row_bytes());
+    return b;
+  }
+};
+
+Expert load(const std::map<std::string, xen_test_gguf::Tensor> &ix, int layer, int e) {
+  const auto &tg = ix.at("blk." + std::to_string(layer) + ".ffn_gate_exps.weight");
+  const auto &tu = ix.at("blk." + std::to_string(layer) + ".ffn_up_exps.weight");
+  const auto &td = ix.at("blk." + std::to_string(layer) + ".ffn_down_exps.weight");
+  Expert x;
+  x.l = k::iq_tp_layout(H, I, C, iq_of(tg.type), iq_of(td.type));
+  const size_t gbytes = tg.bytes / E, dbytes = td.bytes / E;
+  x.gate.resize(gbytes);
+  x.up.resize(gbytes);
+  x.down.resize(dbytes);
+  xen_test_gguf::read_bytes(tg.file, tg.offset + static_cast<uint64_t>(e) * gbytes, x.gate.data(), gbytes);
+  xen_test_gguf::read_bytes(tu.file, tu.offset + static_cast<uint64_t>(e) * gbytes, x.up.data(), gbytes);
+  xen_test_gguf::read_bytes(td.file, td.offset + static_cast<uint64_t>(e) * dbytes, x.down.data(), dbytes);
+  return x;
+}
+
+// One card's part with the kernels: h [32][Ic] and y [32][H] for the rows of `mask`
+void run_card(k::MoeCpuIsa isa, const k::IqBlobLayout &l, const k::IqExpertView &v, float clamp, const std::vector<uint16_t> &xb, uint32_t mask,
+              std::vector<uint16_t> &h, std::vector<float> &y) {
+  h.assign(static_cast<size_t>(32) * Ic, 0);
+  y.assign(static_cast<size_t>(32) * H, 0.f);
+  k::moe_cpu_iq_gate_up(isa, l, v, clamp, xb.data(), H, mask, 0, Ic / 16, h.data());
+  k::moe_cpu_iq_down(isa, l, v, h.data(), mask, 0, H / 16, y.data(), H);
+}
+
+std::vector<float> inputs(int rows) {
+  std::vector<float> x(static_cast<size_t>(rows) * H);
+  if (const char *p = std::getenv("XEN_MOE_IN")) {
+    FILE *f = std::fopen(p, "rb");
+    if (!f || std::fread(x.data(), sizeof(float), x.size(), f) != x.size()) {
+      std::printf("[FAIL] XEN_MOE_IN %s: cannot read %d rows\n", p, rows);
+      std::exit(1);
+    }
+    std::fclose(f);
+    return x;
+  }
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (int r = 0; r < rows; ++r)
+    for (int i = 0; i < H; ++i) x[static_cast<size_t>(r) * H + i] = nd(rng) * (i % 509 == 3 ? 25.f : 1.f) * 0.08f;
+  return x;
+}
+
+}  // namespace
+
+int main() {
+  struct stat st;
+  if (stat(xen_test_gguf::kGlmDir, &st) != 0) {
+    std::printf("[SKIP] no GGUF at %s\n", xen_test_gguf::kGlmDir);
+    return 0;
+  }
+  const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
+  std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));
+  const auto ix = xen_test_gguf::read_index(xen_test_gguf::kGlmDir);
+  const float clamp = 10.f;
+  const int layers[3] = {3, 11, 12}, experts[3] = {0, 141, 287};
+  for (int li = 0; li < 3; ++li) {
+    const Expert x = load(ix, layers[li], experts[li]);
+    for (int rows : {1, 8}) {
+      const std::vector<float> xin = inputs(rows);
+      std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+      for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+      const uint32_t mask = rows == 32 ? ~0u : (1u << rows) - 1u;
+      std::vector<float> yref(static_cast<size_t>(rows) * H);
+      k::moe_iq_ref(x.l, x.gguf(0), x.gguf(1), clamp, rows, xin.data(), yref.data());
+      std::vector<float> ysum(static_cast<size_t>(rows) * H, 0.f);
+      for (int c = 0; c < C; ++c) {
+        std::vector<uint16_t> hs, hv, hb;
+        std::vector<float> ys, yv, yb;
+        run_card(k::MoeCpuIsa::none, x.l, x.gguf(c), clamp, xb, mask, hs, ys);
+        if (simd != k::MoeCpuIsa::none) {
+          run_card(simd, x.l, x.gguf(c), clamp, xb, mask, hv, yv);
+          CHECK(hv == hs && yv == ys, "layer %d rows %d card %d: AVX-512 differs from scalar", layers[li], rows, c);
+        }
+        const std::vector<uint8_t> blob = x.blob(c);
+        run_card(simd, x.l, k::iq_view(x.l, blob.data()), clamp, xb, mask, hb, yb);
+        CHECK(hb == hs && yb == ys, "layer %d rows %d card %d: card blob differs from GGUF in place", layers[li], rows, c);
+        for (size_t i = 0; i < ysum.size(); ++i) ysum[i] += ys[i];
+      }
+      double num = 0, den = 0;
+      for (size_t i = 0; i < ysum.size(); ++i) {
+        num += (static_cast<double>(ysum[i]) - yref[i]) * (static_cast<double>(ysum[i]) - yref[i]);
+        den += static_cast<double>(yref[i]) * yref[i];
+      }
+      const double nmse = den > 0 ? num / den : 1.0;
+      std::printf("layer %2d expert %3d (gu %d, dn %d) rows %d: NMSE %.3e  |y| rms %.3e\n", layers[li], experts[li], static_cast<int>(x.l.gu),
+                  static_cast<int>(x.l.dn), rows, nmse, std::sqrt(den / ysum.size()));
+      CHECK(nmse <= 1e-4, "layer %d rows %d: NMSE %.3e > 1e-4", layers[li], rows, nmse);
+    }
+  }
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
