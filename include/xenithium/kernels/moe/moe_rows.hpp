@@ -96,6 +96,11 @@ struct MoeRowsScratch {
   uint32_t *hs_state = nullptr;  // device [16]: [0] request counter, [1] this call's request (0: none), [2] error bits, [3] blobs, [4] calls
   const MoeStageMail *hs_peer = nullptr;  // TP2: the peer card's mailbox; the host task waits for both cards' copies of the call
   int hs_wait_ms = 2000;  // the host task's bound on both pools' copies (evicted pages come from the drive)
+  // With hs_mail: device [experts] (nullptr: off). The hot experts' gate_up / down run before the host task, from this table
+  // (a cold expert: nullptr, which the kernels skip), while the pool copies the cold blobs; after the copy, the same
+  // launches run the cold experts from tab2 (a hot expert: nullptr). The same bits: each expert's rows are computed once.
+  // Not with MoeShape::rot under W4A16 (the h rotation runs in place, twice would be wrong): there the call runs as one pass.
+  const uint8_t **tab_hot = nullptr;
 };
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries

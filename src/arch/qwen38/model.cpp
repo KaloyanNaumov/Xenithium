@@ -449,6 +449,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           mr.tab2 = static_cast<const uint8_t **>(dev(static_cast<size_t>(cfg_.experts) * 8));
           mr.stage_list = static_cast<int32_t *>(dev(static_cast<size_t>(k::kMoeStageMax + 1) * 4));
           mr.hs_state = static_cast<uint32_t *>(dev(64));
+          // The hot experts run while the pool copies the cold blobs (MoeRowsScratch::tab_hot). XEN_COLD_MAP_SPLIT=0: one pass.
+          const char *sp = util::env_value("XEN_COLD_MAP_SPLIT");
+          if (!sp || std::strcmp(sp, "0") != 0) mr.tab_hot = static_cast<const uint8_t **>(dev(static_cast<size_t>(cfg_.experts) * 8));
         } else if (opt.prefill_cold_stage > 0) {
           size_t st = ExpertLayout::of(cfg_).stride;
           k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &st);
@@ -2515,9 +2518,10 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     ls_.moe_cpu += c1;
   }
   if (cold_map_) {
-    char cm[192];
-    std::snprintf(cm, sizeof cm, "; cold map: %llu MiB of cold blobs in the file map (pages read in %.1f s), wait bound %d ms, host stage %d slots per card",
-                  static_cast<unsigned long long>(experts_->stats().mapped_bytes >> 20), experts_->stats().populate_s, timeout_ms, cards_[0]->pf.moe.stage_cap);
+    char cm[256];
+    std::snprintf(cm, sizeof cm, "; cold map: %llu MiB of cold blobs in the file map (pages read in %.1f s), wait bound %d ms, host stage %d slots per card, %s",
+                  static_cast<unsigned long long>(experts_->stats().mapped_bytes >> 20), experts_->stats().populate_s, timeout_ms, cards_[0]->pf.moe.stage_cap,
+                  cards_[0]->pf.moe.tab_hot ? "hot experts before the copy wait" : "one pass (XEN_COLD_MAP_SPLIT=0)");
     ls_.moe_cpu += cm;
   }
 }
