@@ -115,16 +115,22 @@ struct CsaRefTrace {
 };
 
 // head0, nheads: the q heads whose output enters `out` (a card's half); multiples of 8. The selection runs in full.
+// bf16_points: round to bf16 where the device kernels round (csa.hpp, csa_index.hpp): qr; the window row and the
+// compressed latent and index key after the rope; iq after the rope; q_h after the rope; the attended o after the
+// inverse rope; wo_a's output; out when all heads run. false = plain fp32 (llama.cpp's f32 graph).
 struct CsaRefOpts {
   int head0 = 0, nheads = -1;  // -1 = all heads
+  bool bf16_points = false;
 };
 
 // The cache writes of one layer at position st.win[layer].n: the window row; on kv sources the compressor and, when
 // the block closes, the compressed row. Call it for every layer in order at each position, or call csa_ref_step.
-void csa_ref_store(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace = nullptr);
+void csa_ref_store(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace = nullptr,
+                   const CsaRefOpts &opt = {});
 // After csa_ref_store of this layer at this position: the selection of an index source (st.sel[layer]). No-op on
 // other layers. The candidate source must run before the later index sources at the same position.
-void csa_ref_select(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace = nullptr);
+void csa_ref_select(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace = nullptr,
+                    const CsaRefOpts &opt = {});
 // csa_ref_store + csa_ref_select + attention: out[hidden] is the attention block output before the residual.
 void csa_ref_step(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, float *out,
                   CsaRefTrace *trace = nullptr, const CsaRefOpts &opt = {});
