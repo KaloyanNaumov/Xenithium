@@ -363,7 +363,10 @@ void test_case(xenithium::Fabric &f, const Layer &m, int C, float scale, const R
   std::vector<Card> cards;
   for (int c = 0; c < C; ++c) cards.push_back(make_card(f, c, m, C));
   for (int c = 0; c < C; ++c)
-    if (C == 2) cards[c].wire.peer_inbox = cards[1 - c].wire.inbox;
+    if (C == 2) {
+      cards[c].wire.peer_inbox = cards[1 - c].wire.inbox;
+      cards[c].rwire.peer_inbox = cards[1 - c].rwire.inbox;
+    }
   char tag[128];
   std::snprintf(tag, sizeof tag, "layer 0, %d card(s), x scale %g", C, scale);
   char what[256];
