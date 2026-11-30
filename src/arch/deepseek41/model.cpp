@@ -230,6 +230,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       is.cand_key = static_cast<uint32_t *>(dev(R * 16 * 512 * 4));
       is.cand_id = static_cast<int32_t *>(dev(R * 16 * 512 * 4));
       is.cand_n = static_cast<int32_t *>(dev(R * 16 * 4));
+#endif
     }
 #endif
     // the n-gram add
