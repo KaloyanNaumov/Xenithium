@@ -119,6 +119,16 @@ std::vector<float> inputs(int rows) {
   return x;
 }
 
+// The pool's fake store: slot m = experts[m], handle as IqExpertStore::handle, this card's part in place in the GGUF.
+struct FakeStore {
+  const std::vector<Expert> *x;
+};
+k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
+  const FakeStore &f = *static_cast<const FakeStore *>(ctx);
+  return (*f.x)[(hd >> 32) & 0x7fffffffu].gguf(card);
+}
+uint64_t handle(int m, int e) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(e); }
+
 }  // namespace
 
 int main() {
@@ -132,8 +142,10 @@ int main() {
   const auto ix = xen_test_gguf::read_index(xen_test_gguf::kGlmDir);
   const float clamp = 10.f;
   const int layers[3] = {3, 11, 12}, experts[3] = {0, 141, 287};
+  std::vector<Expert> xs;
+  for (int li = 0; li < 3; ++li) xs.push_back(load(ix, layers[li], experts[li]));
   for (int li = 0; li < 3; ++li) {
-    const Expert x = load(ix, layers[li], experts[li]);
+    const Expert &x = xs[li];
     for (int rows : {1, 8}) {
       const std::vector<float> xin = inputs(rows);
       std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
@@ -165,6 +177,48 @@ int main() {
                   static_cast<int>(x.l.dn), rows, nmse, std::sqrt(den / ysum.size()));
       CHECK(nmse <= 1e-4, "layer %d rows %d: NMSE %.3e > 1e-4", layers[li], rows, nmse);
     }
+  }
+
+  // The pool (S4c): mailbox words = handles, resolve gives this card's part; y = the direct calls' y, every run.
+  {
+    const std::vector<float> xin = inputs(8);
+    std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+    for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+    std::vector<k::IqBlobLayout> lays;
+    for (const Expert &x : xs) lays.push_back(x.l);
+    FakeStore fs{&xs};
+    k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, (sizeof(k::MoeCpuMail) + 4095) & ~size_t(4095)));
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
+    std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
+    const uint32_t masks[4] = {0x1u, 0xffu, 0x24u, 0x8u};
+    const int slot[4] = {0, 1, 2, 1};
+    for (int card = 0; card < C; ++card) {
+      k::MoeCpuShape s;
+      s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
+      s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+      k::MoeCpuOptions o;
+      o.isa = simd, o.threads = 3;
+      k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      std::vector<std::vector<float>> want(4);
+      for (int e = 0; e < 4; ++e) {
+        std::vector<uint16_t> h;
+        run_card(simd, xs[slot[e]].l, xs[slot[e]].gguf(card), clamp, xb, masks[e], h, want[e]);
+      }
+      int bad = 0;
+      for (int run = 0; run < 20; ++run) {
+        std::fill(ypool.begin(), ypool.end(), 0.f);
+        const int n = 1 + run % 4;
+        uint64_t hd[4];
+        for (int e = 0; e < n; ++e) hd[e] = handle(slot[e], experts[slot[e]]);
+        pool.run_once(n, 8, masks, hd);
+        for (int e = 0; e < n; ++e)
+          if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want[e].data(), want[e].size() * sizeof(float)) != 0) ++bad;
+      }
+      CHECK(bad == 0, "pool card %d: %d of the experts' y differ from the direct calls", card, bad);
+      std::printf("pool card %d: %llu requests, %llu experts, max %.0f us\n", card, static_cast<unsigned long long>(pool.served()),
+                  static_cast<unsigned long long>(pool.experts()), pool.max_us());
+    }
+    std::free(mail);
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

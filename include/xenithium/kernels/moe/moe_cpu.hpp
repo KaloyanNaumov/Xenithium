@@ -160,6 +160,8 @@ class MoeCpuPool {
     bool copy = false;  // a host-stage request: blob[i] -> the ring's slot i, in pieces (next_gu / left_gu count pieces)
     uint32_t mask[kMoeCpuMax] = {};
     const uint8_t *blob[kMoeStageMax] = {};
+    const IqBlobLayout *lay[kMoeCpuMax] = {};  // IQ path: the expert's layout and this card's part (resolve)
+    IqExpertView view[kMoeCpuMax] = {};
     alignas(64) std::atomic<int> next_gu{0};
     alignas(64) std::atomic<int> next_dn{0};
     alignas(64) std::atomic<int> left_gu{0};

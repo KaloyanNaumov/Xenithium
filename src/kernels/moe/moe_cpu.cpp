@@ -425,7 +425,11 @@ void nap() {
 
 MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y, const MoeCpuStage &stage)
     : s_(s), o_(o), mail_(mail), x_(x), y_(y), st_(stage) {
-  if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) throw std::invalid_argument("MoeCpuPool: shape");
+  if (s.iq) {
+    if (!s.resolve || s.hidden % 256 || s.inter_c % 256) throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
+  } else if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) {
+    throw std::invalid_argument("MoeCpuPool: shape");
+  }
   if (o.threads < 1 || o.threads > 64) throw std::invalid_argument("MoeCpuPool: threads");
   h_.assign(static_cast<size_t>(kMoeCpuMax) * kStepRows32 * s.inter_c, 0);
   seen0_ = vload(&mail_->req);  // before the threads start: a request may arrive before the poller first runs
@@ -446,16 +450,21 @@ MoeCpuPool::~MoeCpuPool() {
 void MoeCpuPool::compute(Req &q) {
   const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   const int n = q.n, gu_total = n * tic, dn_total = n * dn_jobs;
+  const bool iq = s_.iq != nullptr;
   for (int j; (j = q.next_gu.fetch_add(1)) < gu_total;) {
     const int e = j / tic, tile = j % tic;
-    moe_cpu_gate_up(o_.isa, s_, q.blob[e], x_, s_.hidden, q.mask[e], tile, tile + 1, h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c);
+    uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+    if (iq) moe_cpu_iq_gate_up(o_.isa, *q.lay[e], q.view[e], s_.act_clamp, x_, s_.hidden, q.mask[e], tile, tile + 1, h);
+    else moe_cpu_gate_up(o_.isa, s_, q.blob[e], x_, s_.hidden, q.mask[e], tile, tile + 1, h);
     q.left_gu.fetch_sub(1);
   }
   while (q.left_gu.load() > 0) cpu_relax();  // every h written
   for (int j; (j = q.next_dn.fetch_add(1)) < dn_total;) {
     const int e = j / dn_jobs, t0 = (j % dn_jobs) * kDnChunk;
-    moe_cpu_down(o_.isa, s_, q.blob[e], h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c, q.mask[e], t0, t0 + kDnChunk,
-                 y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden, s_.hidden);
+    const uint16_t *h = h_.data() + static_cast<size_t>(e) * kStepRows32 * s_.inter_c;
+    float *y = y_ + static_cast<size_t>(e) * kStepRows32 * s_.hidden;
+    if (iq) moe_cpu_iq_down(o_.isa, *q.lay[e], q.view[e], h, q.mask[e], t0, t0 + kDnChunk, y, s_.hidden);
+    else moe_cpu_down(o_.isa, s_, q.blob[e], h, q.mask[e], t0, t0 + kDnChunk, y, s_.hidden);
     q.left_dn.fetch_sub(1);
   }
 }
@@ -537,6 +546,12 @@ void MoeCpuPool::serve(uint32_t r) {
     q.mask[i] = mail_->mask[i];
     q.blob[i] = reinterpret_cast<const uint8_t *>(mail_->blob[i]);
   }
+  if (s_.iq)  // IQ: blob[i] is a handle (IqExpertStore::handle); a bad handle throws in resolve (a bug: it ends the process)
+    for (int i = 0; i < n; ++i) {
+      const uint64_t hd = mail_->blob[i];
+      q.lay[i] = &s_.iq[(hd >> 32) & 0x7fffffffu];
+      q.view[i] = s_.resolve(s_.resolve_ctx, hd, s_.card);
+    }
   if (o_.stall_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(o_.stall_us));
   const int tic = s_.inter_c / kW, dn_jobs = s_.hidden / kW / kDnChunk;
   q.next_gu.store(0);
@@ -609,12 +624,19 @@ void MoeCpuPool::worker(int t) {
 }
 
 void MoeCpuPool::run_once(int n, int rows, const uint32_t *mask, const uint8_t *const *blob) {
+  uint64_t w[kMoeCpuMax];
+  n = std::min(n, kMoeCpuMax);
+  for (int i = 0; i < n; ++i) w[i] = reinterpret_cast<uint64_t>(blob[i]);
+  run_once(n, rows, mask, w);
+}
+
+void MoeCpuPool::run_once(int n, int rows, const uint32_t *mask, const uint64_t *blob) {
   n = std::min(n, kMoeCpuMax);
   mail_->n = n;
   mail_->rows = rows;
   for (int i = 0; i < n; ++i) {
     mail_->mask[i] = mask[i];
-    mail_->blob[i] = reinterpret_cast<uint64_t>(blob[i]);
+    mail_->blob[i] = blob[i];
   }
   const uint32_t r = vload(&mail_->req) + 1;
   vstore(&mail_->req, r);
