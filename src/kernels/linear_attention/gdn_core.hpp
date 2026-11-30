@@ -108,6 +108,15 @@ inline esimd::simd<float, VR> conv4(esimd::simd<float, VR * kGdnTaps> wt, const 
   return esimd::simd<float, VR>(__builtin_elementwise_fma(w3.data(), u.data(), r.data()));
 }
 
+#ifdef XEN_GDN_STAMP
+// Bench builds only (-DXEN_GDN_STAMP): 8 GPU ticks (esimd::rdtsc) per work-group at the phase ends, item 0's, into
+// g_gdn_stamp[(segment * heads + head) * 8]. Not in the served build.
+inline uint64_t *g_gdn_stamp = nullptr;
+#define XEN_STAMP(k) stv[k] = esimd::rdtsc()
+#else
+#define XEN_STAMP(k) (void)0
+#endif
+
 template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false>
 sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                  bf16 *core_out, const CoreExtra &ex) {
@@ -137,6 +146,9 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int32_t *accept = st.accept, *rec = st.seg;
   const int hpar = parity;
   const bool commit_new = st.commit;
+#ifdef XEN_GDN_STAMP
+  uint64_t *stp = g_gdn_stamp;
+#endif
   const int seg_code = st.seg_rows;  // seg_het = unequal segments (records give each one's rows)
   const bf16 *conv = w.conv, *alog = w.a_log, *dtb = w.dt_bias, *nw = w.norm, *wa = w.a, *wb = w.b;
   float *treeS = st.tree_S;
@@ -158,6 +170,10 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           }
           return;
         }
+#ifdef XEN_GDN_STAMP
+        uint64_t stv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#endif
+        XEN_STAMP(0);
         const bool abit = kItems == kAbItems || i < kAbItems;  // this item does an a / b dot (VR 2: items 0..31)
         auto slm_off = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * sizeof(float)); };
         // the segment: rows [r0, r0 + srows) of the step; its slot's state and logs
@@ -308,6 +324,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           for (int j = 0; j < 2 * kM; ++j) part[j] = esimd::reduce<float>(acc[j], std::plus<>());
           esimd::slm_block_store<float, 2 * kM>(slm_off(kAbBase + i * 2 * kM), part);
         }
+        XEN_STAMP(1);  // the loads used, the a / b dots done
         if constexpr (kRegStage && !kRegOnly) {
 #pragma unroll
           for (int G = 0; G < 3; ++G) {
@@ -387,6 +404,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           }
         }
         esimd::barrier();
+        XEN_STAMP(2);  // conv + staging barrier
         // ---- 1b: the step's k and q rows normalised once: item i < T takes k row i, item T + j the
         // q row of new row j; each writes its row back into the conv stage. This keeps the two 128-wide reductions and two
         // IEEE rsqrt per row off every item's dependent state chain; the same
@@ -410,6 +428,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           }
           esimd::barrier();
         }
+        XEN_STAMP(3);  // k / q norms
 
         // ---- 2: gates ----
         esimd::simd<float, 2 * kM> abn(0.f);  // new rows: a0..a3 | b0..b3 (bf16 values)
@@ -440,6 +459,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const esimd::simd<float, kTMax> decay = esimd::exp(sp * (-ea));
         const esimd::simd<float, kTMax> beta = sigmoid_v<kTMax>(bv);
 
+        XEN_STAMP(4);  // gates
         // ---- 3: state ----
         // TREE: row j's saved state (a branch row: a later row is its child) in tree_S, per (step row, head)
         auto tree_slot = [&](int j) SYCL_ESIMD_FUNCTION { return treeS + ((static_cast<size_t>(r0 + j) * vh + hv) * kD + i * VR) * kD; };
@@ -538,6 +558,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           }
         }
         esimd::barrier();
+        XEN_STAMP(5);  // state rows (S store issued) + barrier
 
         // ---- 4: gated norm ----
 #pragma unroll
@@ -552,6 +573,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           const esimd::simd<float, VR> y = om * rr * wn * gate;
           esimd::block_store<bf16, VR>(core_out + static_cast<size_t>(r0 + r) * VW + hv * kD + i * VR, esimd::simd<bf16, VR>(y));
         }
+        XEN_STAMP(6);  // gated norm, out rows issued
         // ---- 5: several sequences: this step's q | k | v rows into the slot's log (from the SLM stage;
         // last, so no store waits on a load). Not after a committing step: its next step replays nothing. ----
         if (segm && !commit_new) {
@@ -567,6 +589,15 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             }
           }
         }
+#ifdef XEN_GDN_STAMP
+        XEN_STAMP(7);
+        if (i == 0 && stp) {
+          esimd::simd<uint64_t, 8> sv;
+#pragma unroll
+          for (int k = 0; k < 8; ++k) sv.template select<1, 1>(k) = stv[k];
+          esimd::block_store<uint64_t, 8>(stp + (static_cast<size_t>(sg) * vh + hv) * 8, sv);
+        }
+#endif
       });
 }
 
