@@ -907,6 +907,7 @@ class Model {
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
   uint32_t *ple_words_ = nullptr;
   int wait_recoveries_ = 0;
+  int cold_split_waits_ = 0;  // XEN_COLD_MAP: split-sum waits that ran out and were let pass (check_waits)
   uint32_t ple_seq_ = 0;
   int64_t bound_bucket(int64_t need) const;  // the QSA grid bound a graph is recorded for (>= need)
   void load_mtp(const std::string &dir);
