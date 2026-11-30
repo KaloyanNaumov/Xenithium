@@ -1,0 +1,318 @@
+// DeepSeek-V4.1-Flash serving gate (host only): deepseek41::StepAdapter (include/xenithium/arch/deepseek41/serve.hpp)
+// over a fake model with deepseek41::Model's step interface, alone and behind core::BatchEngine, and the server option
+// checks. The fake's pick after each row is a hash of every token before it, so a lost, repeated or reordered row
+// changes every later token.
+// Checks: prompt calls split into steps of up to step_rows_cap rows; the first output token is the pick of the prompt's
+// last row; one decode row per step; requests on the one slot start a fresh sequence; sampling and logprobs on the host
+// logits; prompt logprobs line up with their rows across steps and calls; the refused options; the exchange switches.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/deepseek41/serve.hpp"
+#include "xenithium/core/batch_engine.hpp"
+
+namespace core = xenithium::core;
+namespace d = xenithium::arch::deepseek41;
+namespace serve = xenithium::serve;
+
+namespace {
+
+int g_fail = 0, g_pass = 0;
+void expect(bool ok, const std::string &what) {
+  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+  ok ? ++g_pass : ++g_fail;
+}
+bool throws(const std::function<void()> &f) {
+  try {
+    f();
+  } catch (const std::exception &) {
+    return true;
+  }
+  return false;
+}
+
+constexpr int kVocab = 1000;
+constexpr int kRowsCap = 32;
+constexpr float kTop = 8.0f;  // the pick's logit; every other logit is 0
+constexpr uint64_t kSeed = 0x1234567;
+
+uint64_t mix(uint64_t h, int32_t t) {
+  h ^= static_cast<uint64_t>(t) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+  return h * 0xff51afd7ed558ccdull;
+}
+int32_t pick_of(uint64_t h) { return 1 + static_cast<int32_t>((h >> 17) % static_cast<uint64_t>(kVocab - 1)); }  // never 0 (the EOS here)
+
+// deepseek41::Model's interface as the adapter uses it.
+struct FakeConfig {
+  int64_t vocab = 0;
+};
+struct FakeModel {
+  FakeConfig cfg;
+  int64_t cap = 4096;
+  int64_t pos = 0;
+  bool begun = false;
+  uint64_t h = kSeed;
+  std::vector<int32_t> picks;  // the last step's picks
+  std::vector<int> steps;      // rows of every step
+  int errors = 0;
+  FakeModel() { cfg.vocab = kVocab; }
+  int64_t capacity() const { return cap; }
+  const FakeConfig &config() const { return cfg; }
+  int step_rows_cap() const { return kRowsCap; }
+  void begin_sequence() {
+    pos = 0, h = kSeed, begun = true;
+  }
+  void step(const int32_t *t, int rows) {
+    if (!begun || rows < 1 || rows > kRowsCap || pos + rows > cap) ++errors;
+    steps.push_back(rows);
+    picks.assign(static_cast<size_t>(rows), 0);
+    for (int r = 0; r < rows; ++r) {
+      if (t[r] < 0 || t[r] >= kVocab) ++errors;
+      h = mix(h, t[r]);
+      picks[static_cast<size_t>(r)] = pick_of(h);
+    }
+    pos += rows;
+  }
+  std::vector<int32_t> tokens(int rows) {
+    if (rows < 1 || rows > static_cast<int>(picks.size())) ++errors;
+    return std::vector<int32_t>(picks.begin(), picks.begin() + std::min<size_t>(static_cast<size_t>(rows), picks.size()));
+  }
+  void logits(int rows, std::vector<float> &out) {
+    if (rows < 1 || rows > static_cast<int>(picks.size())) ++errors;
+    out.assign(static_cast<size_t>(rows) * kVocab, 0.0f);
+    for (int r = 0; r < rows && r < static_cast<int>(picks.size()); ++r) out[static_cast<size_t>(r) * kVocab + picks[static_cast<size_t>(r)]] = kTop;
+  }
+};
+
+// The greedy reply of a fresh sequence: n tokens after the prompt.
+std::vector<int32_t> reference(const std::vector<int32_t> &prompt, int n) {
+  uint64_t h = kSeed;
+  for (int32_t t : prompt) h = mix(h, t);
+  std::vector<int32_t> out;
+  for (int i = 0; i < n; ++i) {
+    out.push_back(pick_of(h));
+    h = mix(h, out.back());
+  }
+  return out;
+}
+
+std::vector<int32_t> prompt_of(int i, int len) {
+  std::vector<int32_t> p(static_cast<size_t>(len));
+  for (int k = 0; k < len; ++k) p[static_cast<size_t>(k)] = 1 + (i * 131 + k * 7) % 200;
+  return p;
+}
+
+// Steps a fresh request makes: its prompt in steps of up to kRowsCap rows (calls are whole steps: the chunk is a
+// multiple of kRowsCap), then n - 1 decode steps of one row.
+std::vector<int> expected_steps(int len, int n) {
+  std::vector<int> s;
+  for (int i = 0; i < len; i += kRowsCap) s.push_back(std::min(kRowsCap, len - i));
+  for (int i = 1; i < n; ++i) s.push_back(1);
+  return s;
+}
+
+struct Collect final : core::EventSink {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::map<uint64_t, std::vector<int32_t>> toks;
+  std::map<uint64_t, core::Finish> fin;
+  std::map<uint64_t, std::string> err;
+  std::map<uint64_t, int> lps;
+  std::map<uint64_t, std::vector<core::TokenLogprob>> prompt_lps;
+  void on_events(const core::Event *e, size_t n) override {
+    std::lock_guard<std::mutex> lk(mu);
+    for (size_t i = 0; i < n; ++i) {
+      auto &t = toks[e[i].id];
+      t.insert(t.end(), e[i].tokens, e[i].tokens + e[i].n);
+      lps[e[i].id] += static_cast<int>(e[i].logprobs.size());
+      if (!e[i].prompt_logprobs.empty()) prompt_lps[e[i].id] = e[i].prompt_logprobs;
+      if (e[i].finish != core::Finish::none) {
+        fin[e[i].id] = e[i].finish;
+        err[e[i].id] = e[i].error;
+      }
+    }
+    cv.notify_all();
+  }
+  bool wait(size_t n, double s = 20) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::duration<double>(s), [&] { return fin.size() >= n; });
+  }
+};
+
+core::BatchConfig batch_config() {
+  core::BatchConfig bc;
+  bc.model.name = "deepseek41-fake";
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  return bc;
+}
+
+void adapter_alone() {
+  FakeModel fm;
+  d::StepAdapter<FakeModel> a(fm, 100);
+  expect(a.slots() == 1 && a.max_rows() == 1 && a.capacity() == 4096 && a.vocab() == kVocab, "adapter: 1 slot, 1 decode row, the model's capacity and vocabulary");
+  expect(a.prefill_chunk() == 128, "adapter: a prefill chunk of 100 rounds up to whole 32-row steps (128)");
+  expect(a.draft_depth(1) == 0 && a.snap_capacity() == 0 && a.kv_pool_tokens() == 0 && a.prefill_layers() == 0,
+         "adapter: no drafter, no prefix cache, no KV pool, no split prompt calls");
+  const auto p = prompt_of(1, 100);
+  a.begin(0);
+  a.prefill(0, p.data(), 100, -1);
+  expect(fm.steps == std::vector<int>({32, 32, 32, 4}), "adapter: 100 prompt tokens run as steps of 32, 32, 32, 4 rows");
+  const int32_t first = a.prefill_pick();
+  expect(first == reference(p, 1)[0], "adapter: prefill_pick is the pick of the prompt's last row");
+  std::vector<float> row;
+  a.prefill_logits(row);
+  expect(row.size() == static_cast<size_t>(kVocab) && row[static_cast<size_t>(first)] == kTop, "adapter: prefill_logits is the last row's logits");
+  const std::vector<int> s0 = {0};
+  a.step(s0, &first);
+  int32_t second = -1;
+  a.picks(1, &second);
+  expect(fm.steps.back() == 1 && second == reference(p, 2)[1], "adapter: a decode step is one row, its pick follows the history");
+  expect(throws([&] { a.begin(1); }), "adapter: slot 1 is refused (one sequence)");
+  const std::vector<int> s01 = {0, 1};
+  const int32_t two[2] = {5, 6};
+  expect(throws([&] { a.step(s01, two); }), "adapter: a step of two sequences is refused");
+  expect(throws([&] { a.prefill(0, p.data(), 0, -1); }) && throws([&] { a.prefill(0, p.data(), 129, -1); }), "adapter: prefill calls of 0 or more than the chunk are refused");
+  a.begin(0);
+  a.prefill(0, p.data(), 1, -1);
+  expect(a.prefill_pick() == reference({p[0]}, 1)[0], "adapter: begin starts a fresh sequence");
+  expect(fm.errors == 0, "adapter: the model saw no bad call");
+}
+
+// One request alone on a fresh engine: the reply and every step.
+void engine_greedy() {
+  const int lens[] = {1, 31, 32, 33, 100, 300};
+  for (int i = 0; i < 6; ++i) {
+    FakeModel fm;
+    d::StepAdapter<FakeModel> a(fm, 128);
+    core::BatchEngine e(a, batch_config());
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 10 + i;
+    const auto pr = prompt_of(i, lens[i]);
+    e.submit(1, pr, p);
+    const bool done = c.wait(1);
+    e.stop();
+    const std::string tag = "engine greedy, prompt " + std::to_string(lens[i]) + ": ";
+    expect(done && c.fin[1] == core::Finish::length && c.toks[1] == reference(pr, 10 + i), tag + "the reply is the model's greedy continuation, max_tokens long");
+    expect(fm.steps == expected_steps(lens[i], 10 + i) && fm.errors == 0, tag + "prompt steps of up to 32 rows, then one row per decode step");
+  }
+}
+
+// Sampled with logprobs (the host logits path), and greedy with prompt logprobs across steps and calls.
+void engine_host_paths() {
+  FakeModel fm;
+  d::StepAdapter<FakeModel> a(fm, 128);
+  core::BatchEngine e(a, batch_config());
+  Collect c;
+  e.start(&c);
+  core::SamplingParams s;
+  s.temperature = 0.8f;
+  s.has_seed = true;
+  s.seed = 7;
+  s.max_tokens = 6;
+  s.logprobs = 2;
+  e.submit(1, prompt_of(3, 50), s);
+  // the prompt is the model's own greedy text after its first token, so row j's pick is prompt token j + 1: every
+  // prompt logprob is log(e^8 / (e^8 + 999)) with rank 1, where a row off by one would score about -8
+  std::vector<int32_t> pr = {5};
+  const auto cont = reference(pr, 149);
+  pr.insert(pr.end(), cont.begin(), cont.end());
+  core::SamplingParams q;
+  q.temperature = 0;
+  q.max_tokens = 4;
+  q.prompt_logprobs = 0;
+  e.submit(2, pr, q);
+  const bool done = c.wait(2);
+  e.stop();
+  expect(done && c.fin[1] == core::Finish::length && c.toks[1].size() == 6 && c.lps[1] == 6, "engine: a sampled request runs to max_tokens with a logprob per token");
+  const double want = kTop - std::log(std::exp(static_cast<double>(kTop)) + (kVocab - 1));
+  const auto &pl = c.prompt_lps[2];
+  bool rows_ok = pl.size() == pr.size() && std::isnan(pl[0].logprob);
+  for (size_t j = 1; rows_ok && j < pl.size(); ++j) rows_ok = std::fabs(pl[j].logprob - want) < 1e-3 && pl[j].rank == 1;
+  expect(done && c.fin[2] == core::Finish::length && rows_ok,
+         "engine: 150 prompt logprobs (calls of 128 + 22 rows, steps of 32) each score its own row (" + std::to_string(pl.size()) + " returned)");
+  expect(c.toks[2] == reference(pr, 4) && fm.errors == 0, "engine: the prompt-logprob request's reply is the greedy continuation");
+}
+
+// The step meter behind the adapter: it times the decode steps (1 row) only, and reads this process's counters.
+void meter() {
+  FakeModel fm;
+  d::StepAdapter<FakeModel> a(fm, 128);
+  d::StepMeter m;
+  a.meter(&m);
+  const auto p = prompt_of(2, 70);
+  a.begin(0);
+  a.prefill(0, p.data(), 70, -1);
+  const std::vector<int> s0 = {0};
+  int32_t t = a.prefill_pick();
+  for (int i = 0; i < 5; ++i) {
+    a.step(s0, &t);
+    a.picks(1, &t);
+  }
+  expect(m.steps() == 5, "meter: 5 decode steps timed, the 3 prompt steps not (" + std::to_string(m.steps()) + ")");
+  expect(d::drive_read_bytes() >= 0 && d::anon_kib() > 0 && d::mem_available_kib() > 0, "meter: /proc/self/io, RssAnon and MemAvailable read");
+  const std::string l = m.line();
+  expect(l.find("decode 5 steps") == 0 && l.find("drive MB per decode token") != std::string::npos, "meter: line \"" + l.substr(0, 60) + "...\"");
+}
+
+// The server options: the ones the arch takes, and the refusals.
+void options() {
+  serve::Options o;
+  o.step_rows = 0;
+  const auto s = d::check_options(o);
+  expect(s.step_rows == 32 && s.moe_cpu == "auto", "options: defaults give 32-row steps and the CPU pool on auto (--moe-cpu off taken as auto)");
+  o.moe_cpu = "avx2";
+  expect(d::check_options(o).moe_cpu == "avx2", "options: --moe-cpu avx2 is kept");
+  auto refused = [](void (*set)(serve::Options &)) {
+    serve::Options x;
+    set(x);
+    return throws([&] { d::check_options(x); });
+  };
+  expect(refused([](serve::Options &x) { x.hot = 100; }), "options: --hot N is refused (the hot set fills the free VRAM)");
+  expect(refused([](serve::Options &x) { x.mtp = "/m"; }) && refused([](serve::Options &x) { x.drafter_model = "/m"; }), "options: a drafter is refused");
+  expect(refused([](serve::Options &x) { x.vision = 1; }), "options: --vision 1 is refused");
+  expect(refused([](serve::Options &x) { x.step_rows = 33; }), "options: --step-rows 33 is refused");
+  expect(refused([](serve::Options &x) { x.moe_cpu_pct = 70; }) && refused([](serve::Options &x) { x.moe_cpu_min_cold = 2; }),
+         "options: a CPU pool share under 100 or a cold minimum over 1 is refused (the pool computes every cold expert)");
+  expect(refused([](serve::Options &x) { x.moe_cpu_cores = "0,8"; }), "options: --moe-cpu-cores is refused");
+  expect(refused([](serve::Options &x) { x.hot_rank = "/no/such/rank.xrc"; }), "options: a --hot-rank file that does not exist is refused");
+}
+
+void exchange() {
+  expect(d::exchange_limit("on", nullptr) == 2 && d::exchange_limit("on", "") == 2, "exchange: on by default at a limit of 2");
+  expect(d::exchange_limit("on", "0") == 0 && d::exchange_limit("on", "8") == 8, "exchange: XEN_EXCHANGE_LIMIT 0 (count only) and 8 are taken");
+  expect(d::exchange_limit("off", "4") == -1, "exchange: --expert-exchange off turns it off whatever the limit");
+  expect(throws([] { d::exchange_limit("on", "9"); }) && throws([] { d::exchange_limit("on", "2x"); }) && throws([] { d::exchange_limit("maybe", nullptr); }),
+         "exchange: a limit over 8, a limit that is not a number, and a switch other than on|off are refused");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    adapter_alone();
+    engine_greedy();
+    meter();
+    options();
+    exchange();
+    engine_host_paths();
+  } catch (const std::exception &e) {
+    std::printf("[FAIL] exception: %s\n", e.what());
+    return 1;
+  }
+  std::printf("%s: %d passed, %d failed\n", g_fail ? "FAILED" : "OK", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}

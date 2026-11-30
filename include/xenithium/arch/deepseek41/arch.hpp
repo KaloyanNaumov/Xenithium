@@ -1,0 +1,115 @@
+// Xenithium · arch module "deepseek41": DeepSeek-V4.1-Flash (model_type deepseek41), served from the GGUF IQ2_XXS files.
+//
+// The model folder (`xenithium-bake gguf-pack`, delta spec D10): config.json, trunk-NN.safetensors with every non-expert
+// tensor under its GGUF name (shape = the GGUF dims reversed = [out][in]; matrices BF16, vectors and small tables F32),
+// engram_token_map.bin (int32 x vocab), and native/XIQ.json: the manifest of the routed experts and of the n-gram table,
+// which both stay in the GGUF shards.
+//
+// Model: 40 layers, all MoE, hidden 5120, vocab 129,280. Residual: mHC, 4 streams, the collapse lags one sublayer.
+// Attention (every layer): CSA, 64 heads x 512 on one latent row per token, window 128; layers 2-39 add up to 512
+// selected compressed rows. FFN: 384 experts top-6, inner 2,304, 1 ungated shared expert; router s = sqrt(softplus).
+// The n-gram table ("Engram") adds to the 4 streams before layers 1 and 14.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "xenithium/kernels/attention/csa_ref.hpp"  // CsaShape (host-only header)
+#include "xenithium/model/arch.hpp"
+
+namespace xenithium::arch::deepseek41 {
+
+// The kernels' shape fields as plain values. Field names = the kernel structs' names. The deployment fields (cards,
+// card, rows_cap, tp) are not here: the model code sets them.
+struct MoeDims {
+  int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
+  float route_scale = 0, route_floor = 0, act_clamp = 0;
+  bool route_bias = true;    // select by s + exp_probs_b
+  bool shared_gate = false;  // the shared expert has weight 1 (the router has `experts` rows)
+  // MoeShape::route = MoeRouteMode::sqrt_softplus_norm, MoeShape::iq = true for every layer.
+};
+struct MhcDims {
+  int hidden = 0, streams = 0, sinkhorn = 0;
+  float eps = 0;       // Sinkhorn / pre eps (hc_eps)
+  float norm_eps = 0;  // the RMSNorm of the block input (rms_norm_eps)
+  bool lag_pre = true;  // the block input uses the pre weights of the mix before it (delta spec D6)
+};
+struct EngramDims {
+  std::vector<int> layers;     // the layers whose input gets the table (1, 14)
+  int ngram = 0, heads = 0, dim = 0;  // orders 2..ngram, heads per order, values per row
+  int64_t pad_id = 0;          // the mapped id before the first token
+  std::vector<int64_t> multipliers;   // [ngram x 2]: the rolling-hash constants
+  std::vector<int64_t> head_offsets;  // [layers x (ngram - 1) x heads]: the first table row of each head
+  std::vector<int64_t> head_sizes;    // the same shape: the rows of each head (the hash modulus)
+  int rows_per_token() const { return static_cast<int>(head_offsets.size()); }                 // 48
+  int64_t rows_of_layer(int i) const;                                                           // table rows of engram layer i
+  int width() const { return (ngram - 1) * heads * dim; }                                       // e of one layer: 6,144
+};
+
+struct Config {
+  // trunk
+  int hidden = 0, layers = 0;
+  int64_t vocab = 0;
+  double rms_eps = 0;
+
+  // MoE (every layer; MoE slot m = layer)
+  int experts = 0, topk = 0, moe_inter = 0, shared_experts = 0;
+  double route_scale = 0, route_floor = 0, act_clamp = 0;
+
+  // mHC residual
+  int hc = 0, hc_sinkhorn = 0;
+  double hc_eps = 0;
+  bool hc_lag_pre = false;
+
+  // attention (CSA)
+  int heads = 0, head_dim = 0, q_rank = 0, o_groups = 0, o_rank = 0, window = 0;
+  int rope_dims = 0;
+  double rope_base = 0, comp_rope_base = 0, yarn_factor = 0, yarn_beta_fast = 0, yarn_beta_slow = 0;
+  int yarn_orig_ctx = 0;
+  std::vector<int> ratios;                      // per layer: 0 window only, 1 or 2 tokens per compressed row
+  std::vector<int> kv_sources, index_sources;  // the layers that write compressed rows / make the selection
+  int idx_heads = 0, idx_dim = 0, idx_topk = 0;
+  int cand_src = -1, cand_blocks = 0, cand_block = 0;
+
+  EngramDims engram;
+  std::string engram_token_map;  // file in the model folder: int32 x vocab
+
+  int64_t bos = -1, eos = -1;
+
+  int dense_layers = 0;  // no dense-FFN layer: the GLM-shaped code (probe, server) reads it
+  int moe_slot(int layer) const { return layer >= 0 && layer < layers ? layer : -1; }
+  int moe_layers() const { return layers; }
+  int shared_inter() const { return shared_experts * moe_inter; }
+  int q_width() const { return heads * head_dim; }       // attn_q_b rows (32,768)
+  int o_width() const { return o_groups * o_rank; }      // attn_output_a rows = attn_output_b columns (8,192)
+  int hc_width() const { return hc * hidden; }           // the streams as one vector (20,480)
+  int hc_mixes() const { return hc * (hc + 2); }         // hc_*_fn rows: pre (hc) + post (hc) + comb (hc x hc) = 24
+  bool is_kv_source(int layer) const;
+  bool is_index_source(int layer) const;
+  bool is_engram(int layer) const;
+
+  MoeDims moe_dims() const;
+  MhcDims mhc_dims() const;
+  kernels::CsaShape csa_shape() const;  // every layer's role (kernels::csa_layers), both ropes
+
+  // Throws std::runtime_error naming the key or the broken invariant.
+  static Config parse(const model::ModelConfig &mc);
+};
+
+// GGUF tensor name of block `layer`: "blk.<layer>.<rest>".
+std::string block_name(int layer, const std::string &rest);
+
+// The expert and table manifest of the model folder, relative to the folder.
+inline constexpr const char *kXiqManifest = "native/XIQ.json";
+
+// One layer's expert types, from XIQ.json (the pack writes them from the GGUF; no table in the code).
+struct LayerTypes {
+  std::string gu, dn;  // "iq1_m", "iq2_xxs", "iq2_xs"
+};
+// Reads `layers` entries of XIQ.json in the folder `dir`. Throws naming the file and the key.
+std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers);
+
+model::ArchEntry entry();
+
+}  // namespace xenithium::arch::deepseek41

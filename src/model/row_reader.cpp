@@ -12,12 +12,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <stdexcept>
 
 namespace xenithium::model {
 
 namespace {
 
+constexpr size_t kAlign = 4096;  // O_DIRECT offset, length and buffer alignment
 constexpr unsigned kRingEntries = 512;  // reads in flight at most (a 32-row step reads 512 rows)
 
 int uring_setup(unsigned entries, io_uring_params *p) { return static_cast<int>(::syscall(__NR_io_uring_setup, entries, p)); }
@@ -27,13 +29,15 @@ int uring_enter(int fd, unsigned submit, unsigned min_complete, unsigned flags) 
 
 }  // namespace
 
-RowReader::RowReader(std::vector<Segment> segs, size_t row_bytes, int threads) : row_bytes_(row_bytes) {
+RowReader::RowReader(std::vector<Segment> segs, size_t row_bytes, int threads, bool direct)
+    : row_bytes_(row_bytes), direct_(direct) {
   if (row_bytes == 0) throw std::runtime_error("row reader: row_bytes is 0");
+  slot_bytes_ = (row_bytes + 2 * kAlign - 2) / kAlign * kAlign;
   std::map<std::string, int> fds;  // one descriptor per file
   for (auto &s : segs) {
     auto it = fds.find(s.path);
     if (it == fds.end()) {
-      const int fd = ::open(s.path.c_str(), O_RDONLY | O_CLOEXEC);
+      const int fd = ::open(s.path.c_str(), O_RDONLY | O_CLOEXEC | (direct ? O_DIRECT : 0));
       if (fd < 0) throw std::runtime_error("row reader: open " + s.path + ": " + std::strerror(errno));
       it = fds.emplace(s.path, fd).first;
       paths_.push_back(s.path);
@@ -45,6 +49,10 @@ RowReader::RowReader(std::vector<Segment> segs, size_t row_bytes, int threads) :
   if (!(u && std::strcmp(u, "0") == 0)) ring_open();
   if (uring()) {
     for (const auto &[path, fd] : fds) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    if (direct_) {
+      bounce_ = static_cast<uint8_t *>(std::aligned_alloc(kAlign, sq_entries_ * slot_bytes_));
+      for (unsigned k = sq_entries_; k-- > 0;) free_slots_.push_back(k);
+    }
   } else {
     for (int t = 1; t < std::max(1, threads); ++t) workers_.emplace_back([this] { work(); });
   }
@@ -89,6 +97,7 @@ RowReader::~RowReader() {
   if (waker_.joinable()) waker_.join();
   if (wake_fd_ >= 0) ::close(wake_fd_);
   ring_close();
+  std::free(bounce_);
   std::vector<int> closed;
   for (const auto &s : segs_)
     if (std::find(closed.begin(), closed.end(), s.fd) == closed.end()) {
@@ -180,7 +189,47 @@ void RowReader::read_rest(size_t i, size_t got) {
   }
 }
 
-void RowReader::read_one(size_t i) { read_rest(i, 0); }
+// direct: the row's file offset and the aligned span [a, a + len) that holds it.
+bool RowReader::row_span(int64_t id, const Seg *&s, uint64_t &off, uint64_t &a, size_t &len) {
+  s = seg_of(id);
+  if (!s) return false;
+  off = s->offset + static_cast<uint64_t>(id - s->first) * row_bytes_;
+  a = off / kAlign * kAlign;
+  len = (off + row_bytes_ - a + kAlign - 1) / kAlign * kAlign;
+  return true;
+}
+
+// direct: row i with pread of its aligned span into `bounce` (slot_bytes_, aligned). A read that
+// ends at the end of the file is short, which is fine when it holds the row.
+void RowReader::read_direct(size_t i, uint8_t *bounce) {
+  const Seg *s;
+  uint64_t off, a;
+  size_t len;
+  if (!row_span(ids_[i], s, off, a, len)) return;
+  const size_t need = off - a + row_bytes_;
+  size_t got = 0;
+  while (got < need) {
+    const ssize_t r = ::pread(s->fd, bounce + got, len - got, static_cast<off_t>(a + got));
+    if (r <= 0) {
+      if (r < 0 && errno == EINTR) continue;
+      if (!failed_.exchange(true)) error_ = "row reader: short direct read of row " + std::to_string(ids_[i]);
+      return;
+    }
+    got += static_cast<size_t>(r);
+  }
+  std::memcpy(out_ + i * row_bytes_, bounce + (off - a), row_bytes_);
+}
+
+void RowReader::read_one(size_t i) {
+  if (!direct_) return read_rest(i, 0);
+  thread_local std::unique_ptr<uint8_t, decltype(&std::free)> buf{nullptr, &std::free};
+  thread_local size_t buf_bytes = 0;
+  if (buf_bytes < slot_bytes_) {
+    buf.reset(static_cast<uint8_t *>(std::aligned_alloc(kAlign, slot_bytes_)));
+    buf_bytes = slot_bytes_;
+  }
+  read_direct(i, buf.get());
+}
 
 // Queues the job's next reads (at most kRingEntries in flight) and submits them. Page-cache hits
 // complete inside the enter call.
@@ -203,6 +252,15 @@ void RowReader::ring_submit() {
     e->addr = reinterpret_cast<uint64_t>(out_ + i * row_bytes_);
     e->len = static_cast<unsigned>(row_bytes_);
     e->user_data = i;
+    if (direct_) {
+      const unsigned slot = free_slots_.back();
+      free_slots_.pop_back();
+      const uint64_t a = e->off / kAlign * kAlign;
+      e->len = static_cast<unsigned>((e->off + row_bytes_ - a + kAlign - 1) / kAlign * kAlign);
+      e->off = a;
+      e->addr = reinterpret_cast<uint64_t>(bounce_ + slot * slot_bytes_);
+      e->user_data = static_cast<uint64_t>(slot) << 32 | i;
+    }
     sq_array_[idx] = idx;
     ++tail;
     ++added;
@@ -226,7 +284,23 @@ size_t RowReader::ring_reap() {
   size_t got = 0;
   for (; head != tail; ++head, ++got) {
     const auto &c = static_cast<const io_uring_cqe *>(cqes_)[head & *cq_mask_];
-    const size_t i = static_cast<size_t>(c.user_data);
+    const size_t i = static_cast<size_t>(c.user_data & 0xffffffffu);
+    if (direct_) {
+      const unsigned slot = static_cast<unsigned>(c.user_data >> 32);
+      uint8_t *b = bounce_ + slot * slot_bytes_;
+      const Seg *s;
+      uint64_t off, a;
+      size_t len;
+      if (c.res < 0) {
+        if (!failed_.exchange(true)) error_ = "row reader: read of row " + std::to_string(ids_[i]) + ": " + std::strerror(-c.res);
+      } else if (row_span(ids_[i], s, off, a, len) && static_cast<size_t>(c.res) >= off - a + row_bytes_) {
+        std::memcpy(out_ + i * row_bytes_, b + (off - a), row_bytes_);
+      } else {
+        read_direct(i, b);
+      }
+      free_slots_.push_back(slot);
+      continue;
+    }
     if (c.res < 0) {
       if (!failed_.exchange(true)) error_ = "row reader: read of row " + std::to_string(ids_[i]) + ": " + std::strerror(-c.res);
     } else if (static_cast<size_t>(c.res) < row_bytes_) {

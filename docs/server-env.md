@@ -307,6 +307,19 @@ switches; [trained-k8v4-qsa.md](trained-k8v4-qsa.md) has the details and measure
 | `XEN_TRAINED_QSA_SHARE_SCRATCH` | The selector's work buffers (projections, scores, candidates) each have their own VRAM by default. This lays them over one another, sized for the largest stage at a time.<br><br>`1`  one shared buffer<br>`0`  separate buffers (the default)<br><br>Gives (1): + VRAM headroom (room for a larger KV pool or another slot).<br>Takes (1): nothing.<br>Output: the same. |
 | `XEN_TRAINED_QSA_STREAM_PROJECTION` | Keeps the scorer's projection weights (three matrices per trained layer) in pinned host memory and copies a layer's matrices to the card when that layer runs, instead of holding all of them on every card.<br><br>`1`  copy from the host as needed<br>`0`  all weights in VRAM (the default)<br><br>Gives (1): + VRAM headroom: the weights of every trained layer but one.<br>Takes (1): - decode and prompt speed (a host-to-card copy for each trained layer of every step); - pinned host RAM.<br>Output: the same. |
 
+## DeepSeek-V4.1-Flash (arch deepseek41)
+
+The deepseek41 server runs TP2 on cards 0 and 1 with one slot. The hot experts fill the free VRAM less `--reserve`. The
+MoE CPU pool computes every cold expert from the GGUF page cache. The server refuses to load below 60 GiB of
+MemAvailable. It logs the counts of each request (hit rate, decode step times, drive MB for each decode token, the
+exchange's copies, the CPU pool) when the next request starts and at exit, and MemAvailable every 10 s.
+
+| variable | meaning |
+| --- | --- |
+| `XEN_EXPERT_EXCHANGE` (`--expert-exchange`) | deepseek41: the live expert exchange. During decode the most-read cold experts move into VRAM in place of the least-read hot ones, copied while the cards generate.<br><br>`on`  the VRAM set follows the traffic (the default)<br>`off`  the set placed at load stays |
+| `XEN_EXCHANGE_LIMIT` | deepseek41 with the exchange on: exchanges per step at most.<br><br>`empty`  2<br>`0`  count the hit rate only, no exchange<br>`1`..`8`  exchanges per step |
+| `XEN_EXCHANGE_CACHE_GIB` | deepseek41 with the exchange on: page cache kept for the GGUF pages of experts that entered VRAM.<br><br>`empty`  4<br>`0`  no limit |
+
 ## Diagnostic switches
 
 Read by the server itself like the switches above. Leave them unset in production: most slow the server down.
