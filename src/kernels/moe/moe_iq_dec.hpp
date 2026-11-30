@@ -70,7 +70,8 @@ inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB 
 }
 
 // ---- decoders: one super-block -> 64 dwords of signed int8 weights + scales ------------------------------------------
-// LK (lookup): 1 = global 32-bit gathers, 2 = global 64-bit gathers, 3 = the table in SLM at byte 0 (32-bit gathers).
+// LK (lookup): 1 = global 32-bit gathers, 2 = global 64-bit gathers, 3 = the table in SLM at byte 0 (32-bit gathers),
+// 4 = the table in SLM, 64-bit gathers (64-bit tables only).
 // SG (signs): 1 = 16-entry register table, 2 = multiply / mask arithmetic.
 
 struct IqCtx {
@@ -133,6 +134,12 @@ inline simd<uint32_t, 64> iq_lookup64(simd<uint16_t, 32> idx, const uint64_t *ta
     for (int q = 0; q < 2; ++q) {
       const simd<uint32_t, 16> offs = simd<uint32_t, 16>(idx.template select<16, 1>(16 * q)) * 8u;
       g.template bit_cast_view<uint64_t>().template select<16, 1>(16 * q) = esimd::gather<uint64_t, 16>(tab, offs);
+    }
+  } else if constexpr (LK == 4) {
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const simd<uint32_t, 16> offs = simd<uint32_t, 16>(idx.template select<16, 1>(16 * q)) * 8u;
+      g.template bit_cast_view<uint64_t>().template select<16, 1>(16 * q) = esimd::slm_gather<uint64_t, 16>(offs);
     }
   } else {
     simd<uint16_t, 64> i2 = idx.template replicate_vs_w_hs<32, 1, 2, 0>(0);

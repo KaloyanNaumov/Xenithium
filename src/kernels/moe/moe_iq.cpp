@@ -229,7 +229,7 @@ class IqGateUpK;
 
 template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false, bool PQ = false>
 sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
-  constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
+  constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
   constexpr int kRed = 2 * kIqSMax * MR * R * static_cast<int>(sizeof(float));
   constexpr int NW = NB * DEC::BX / 4;
   static_assert(NB * DEC::BX % 4 == 0, "a work-item's row segment must be whole dwords");
@@ -243,7 +243,7 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
         uint32_t mm = 0;
         int first = 0, n = 0;
         if (!iq_wg_rows<LIST>(a.rt, a.blobs, a.seg, a.seg_n, u, blob, mm, first, n)) return;  // uniform per work-group
-        if constexpr (LK == 3) iq_slm_table<DEC>(lid, items);
+        if constexpr (LK >= 3) iq_slm_table<DEC>(lid, items);
         const int g = lid >= a.S ? 1 : 0, s = lid - g * a.S;
         const uint8_t *wp = blob + (g ? a.up_off : a.gate_off) + static_cast<size_t>(j) * R * a.row_bytes + s * (NB * DEC::BX);
         simd<uint32_t, NW> raw[R];
@@ -311,7 +311,7 @@ class IqDownK;
 
 template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false, bool PQ = false>
 sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
-  constexpr int kTab = LK == 3 ? DEC::kTableBytes : 0;
+  constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
   constexpr int kRed = kIqDnItems * MR * R * static_cast<int>(sizeof(float));
   constexpr int NW = NB * DEC::BX / 4;
   static_assert(NB * DEC::BX % 4 == 0, "a work-item's row segment must be whole dwords");
@@ -325,7 +325,7 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
         uint32_t mm = 0;
         int first = 0, n = 0;
         if (!iq_wg_rows<LIST>(a.rt, a.blobs, a.seg, a.seg_n, u, blob, mm, first, n)) return;
-        if constexpr (LK == 3) iq_slm_table<DEC>(lid, items);
+        if constexpr (LK >= 3) iq_slm_table<DEC>(lid, items);
         const int g = lid / a.S, s = lid - g * a.S;
         const int n0 = (j * a.G + g) * R;
         const uint8_t *wp = blob + a.down_off + static_cast<size_t>(n0) * a.row_bytes + s * (NB * DEC::BX);
@@ -385,21 +385,19 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
 }
 
 // Pre-quantised activations (PQ): every lookup and sign variant for the sweep. Work-items quantise (XEN_IQ_PREQ=0):
-// the default variant only. The default lookup and signs: iq2_xxs 2,2 (card B, 21:04: gate_up 111 us against 187 us
-// for 1,1 at L3, 1 row; the same bits), else 1,1.
+// the default variant only. The default lookup and signs: gate_up 2,2 (card B, 21:04, iq2_xxs L3 1 row: 111 us
+// against 187 us for 1,1; the same bits); down 1,1.
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, IqConfig c) {
-  if constexpr (std::is_same_v<DEC, DecIq2xxs>) {  // the common layers' gate_up
-    if constexpr (PQ) {
-      if (c.lookup == 2 && c.signs == 1) return iq_gate_up<DEC, 2, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
-      if (c.lookup == 3 && c.signs == 1) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
-      if (c.lookup == 3 && c.signs == 2) return iq_gate_up<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
-      if (c.lookup == 1 && c.signs == 2) return iq_gate_up<DEC, 1, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
-      if (c.lookup == 1 && c.signs == 1) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
-    }
-    return iq_gate_up<DEC, 2, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
+  if constexpr (PQ) {
+    if (c.lookup == 2 && c.signs == 1) return iq_gate_up<DEC, 2, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
+    if (c.lookup == 3 && c.signs == 1) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
+    if (c.lookup == 3 && c.signs == 2) return iq_gate_up<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
+    if (c.lookup == 4 && c.signs == 2) return iq_gate_up<DEC, 4, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
+    if (c.lookup == 1 && c.signs == 2) return iq_gate_up<DEC, 1, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
+    if (c.lookup == 1 && c.signs == 1) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
   }
-  return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
+  return iq_gate_up<DEC, 2, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
 }
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c) {
@@ -414,10 +412,9 @@ sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c)
 template <typename DEC>
 sycl::event gu_by_type(sycl::queue &q, const IqGuArgs &a, int nl, int inter_c, int rows, IqConfig c) {
   if (c.rows == 16) {  // the default lookup and signs; pre-quantised x only (the work-items' own quantising spilled)
-    constexpr int LK = std::is_same_v<DEC, DecIq2xxs> ? 2 : 1;
     if (!a.pq.base) throw std::invalid_argument("moe_iq_gate_up: rows 16 needs the pre-quantised x (XEN_IQ_PREQ)");
-    if (rows == 1) return iq_gate_up<DEC, LK, LK, 2, 16, 1, false, true>(q, a, nl, inter_c / 16);
-    return iq_gate_up<DEC, LK, LK, 2, 16, 4, false, true>(q, a, nl, inter_c / 16);
+    if (rows == 1) return iq_gate_up<DEC, 2, 2, 2, 16, 1, false, true>(q, a, nl, inter_c / 16);
+    return iq_gate_up<DEC, 2, 2, 2, 16, 4, false, true>(q, a, nl, inter_c / 16);
   }
   if (a.pq.base) {
     if (rows == 1) return gu_by_variant<DEC, 2, 8, 1, true>(q, a, nl, inter_c / 8, c);

@@ -10,8 +10,8 @@
 namespace xenithium::kernels {
 
 // One configuration of the IQ launches. 0 = the default. The bench sweeps them (env XEN_IQ_GU / XEN_IQ_DN).
-// lookup: grid-table reads, 1 = global 32-bit gathers (V2's), 2 = global 64-bit gathers, 3 = the table in SLM.
-// Default: iq2_xxs gate_up 2,2; the rest 1,1.
+// lookup: grid-table reads, 1 = global 32-bit gathers (V2's), 2 = global 64-bit gathers, 3 = the table in SLM,
+// 4 = the table in SLM with 64-bit gathers (gate_up only). Default: gate_up 2,2; down 1,1.
 // signs: 1 = 16-entry register table (V2's), 2 = multiply / mask arithmetic.
 // rows: weight rows per work-item (8 or 16). nb: super-blocks per work-item along k (down: 2 or 4).
 struct IqConfig {
