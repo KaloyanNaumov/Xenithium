@@ -16,6 +16,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "moe_cpu_iq_pf.hpp"
 #include "moe_cpu_iq_tables.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/rows.hpp"  // kStepRows32
@@ -168,7 +169,7 @@ inline float hsum16_scalar(const float *a) {
 
 // 16 weight rows (row i at w0 + i rs, nsb super-blocks each) . R bf16 activation rows xr[r] -> out[r][i]
 template <IqType T, int R>
-void rows16_scalar(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, float (*out)[kW]) {
+void rows16_scalar(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, float (*out)[kW], int /*tail*/) {
   constexpr int bb = iq_block_bytes(T);
   int8_t w[kQK];
   float sh[16];
@@ -392,18 +393,20 @@ XEN_IQ512 inline __m512 scale_of(const float *sh, int q) {
 }
 
 template <IqType T, int R>
-XEN_IQ512 void rows16_512(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, float (*out)[kW]) {
+XEN_IQ512 void rows16_512(const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, float (*out)[kW], int tail) {
   constexpr int bb = iq_block_bytes(T);
   Dec512<T> dec;
   alignas(64) float sh[16];
   // Prefetch the rows about kPfBytes ahead, inside this tile only (the next tile is another job, often on another core).
   // The pool reads cold experts from DRAM: +15% on 1 thread, +20% on 8 (bench, 1 row); 1 KB and 4 KB were slower.
+  // tail > 0 (the pool's fast schedule, XEN_MOE_CPU_FAST): the next tile follows in the same job, so the prefetch runs on
+  // into its first `tail` rows (rows 16.. at the same stride). Prefetches only: the sums are the same.
   constexpr int kPfBytes = 2048;
   const int rbytes = nsb * bb, pf = std::max(1, (kPfBytes + rbytes - 1) / rbytes);
   for (int k = 1; k < std::min(pf, kW); ++k)
     for (int o = 0; o < rbytes; o += 64) _mm_prefetch(reinterpret_cast<const char *>(w0 + k * rs + o), _MM_HINT_T0);
   for (int i = 0; i < kW; ++i) {
-    if (i + pf < kW)
+    if (i + pf < kW + tail)
       for (int o = 0; o < rbytes; o += 64) _mm_prefetch(reinterpret_cast<const char *>(w0 + (i + pf) * rs + o), _MM_HINT_T0);
     __m512 acc[R];
     for (int r = 0; r < R; ++r) acc[r] = _mm512_setzero_ps();
@@ -437,7 +440,7 @@ bool iq512_ok() {
 }
 
 // ---- dispatch ------------------------------------------------------------------------------------------------------
-using Rows16 = void (*)(const uint8_t *, size_t, int, const uint16_t *const *, float (*)[kW]);
+using Rows16 = void (*)(const uint8_t *, size_t, int, const uint16_t *const *, float (*)[kW], int);
 template <IqType T>
 Rows16 pick_r(bool simd, int r) {
   switch (r) {
@@ -458,14 +461,22 @@ Rows16 pick(IqType t, bool simd, int r) {
 }
 
 // out[n][16] for the rows xr[0..n): chunks of up to 4 rows (the register budget)
-void rows16(IqType t, bool simd, const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, int n, float (*out)[kW]) {
-  for (int c = 0; c < n; c += 4) pick(t, simd, std::min(4, n - c))(w0, rs, nsb, xr + c, out + c);
+void rows16(IqType t, bool simd, const uint8_t *w0, size_t rs, int nsb, const uint16_t *const *xr, int n, float (*out)[kW], int tail = 0) {
+  for (int c = 0; c < n; c += 4) pick(t, simd, std::min(4, n - c))(w0, rs, nsb, xr + c, out + c, tail);
 }
 
-}  // namespace
+// The rows a prefetch covers for kPfBytes of one stream (rows16_512's pf), and a prefetch of rows [0, k) at stride rs.
+inline int pf_rows(int rbytes) { return std::max(1, (2048 + rbytes - 1) / rbytes); }
+inline void pf_lines(const uint8_t *w, size_t rs, int rbytes, int k, bool l2) {
+  for (int i = 0; i < k; ++i)
+    for (int o = 0; o < rbytes; o += 64) {
+      if (l2) _mm_prefetch(reinterpret_cast<const char *>(w + i * rs + o), _MM_HINT_T1);
+      else _mm_prefetch(reinterpret_cast<const char *>(w + i * rs + o), _MM_HINT_T0);
+    }
+}
 
-void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask,
-                        int t0, int t1, uint16_t *h) {
+void gate_up_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask, int t0,
+                  int t1, uint16_t *h, bool pf) {
   int rr[kStepRows32];
   const int nr = rows_of(mask, rr);
   const uint16_t *xr[kStepRows32];
@@ -473,27 +484,64 @@ void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView
   const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
   const size_t rb = static_cast<size_t>(l.gu_row_bytes());
   const int ic = l.inter_c(), nsb = l.hidden / kQK;
+  const int k = pf && simd ? pf_rows(static_cast<int>(rb)) : 0;
   alignas(64) float g[kStepRows32][kW], u[kStepRows32][kW];
   for (int j = t0; j < t1; ++j) {
-    rows16(l.gu, simd, v.gate + static_cast<size_t>(j) * kW * rb, rb, nsb, xr, nr, g);
-    rows16(l.gu, simd, v.up + static_cast<size_t>(j) * kW * rb, rb, nsb, xr, nr, u);
+    const uint8_t *wg = v.gate + static_cast<size_t>(j) * kW * rb, *wu = v.up + static_cast<size_t>(j) * kW * rb;
+    if (k) pf_lines(wu, rb, static_cast<int>(rb), k, false);  // the up rows' start, while the gate rows run
+    rows16(l.gu, simd, wg, rb, nsb, xr, nr, g, j + 1 < t1 ? k : 0);
+    rows16(l.gu, simd, wu, rb, nsb, xr, nr, u, 0);
     for (int i = 0; i < nr; ++i)
       for (int n = 0; n < kW; ++n) h[static_cast<size_t>(rr[i]) * ic + j * kW + n] = h_of(g[i][n], u[i][n], act_clamp);
   }
 }
 
-void moe_cpu_iq_down(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
-                     int ldy) {
+void down_impl(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy,
+               bool pf) {
   int rr[kStepRows32];
   const int nr = rows_of(mask, rr);
   const int ic = l.inter_c();
   const uint16_t *hr[kStepRows32];
   for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * ic;
   const bool simd = isa == MoeCpuIsa::avx512bf16 && iq512_ok();
+  const int k = pf && simd ? pf_rows(ic / kQK * iq_block_bytes(l.dn)) : 0;
   alignas(64) float o[kStepRows32][kW];
   for (int t = t0; t < t1; ++t) {
-    rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, ic / kQK, hr, nr, o);
+    rows16(l.dn, simd, v.down + static_cast<size_t>(t) * kW * v.dn_stride, v.dn_stride, ic / kQK, hr, nr, o, t + 1 < t1 ? k : 0);
     for (int i = 0; i < nr; ++i) std::memcpy(y + static_cast<size_t>(rr[i]) * ldy + t * kW, o[i], sizeof o[i]);
+  }
+}
+
+}  // namespace
+
+void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask,
+                        int t0, int t1, uint16_t *h) {
+  gate_up_impl(isa, l, v, act_clamp, x, ldx, mask, t0, t1, h, false);
+}
+
+void moe_cpu_iq_down(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
+                     int ldy) {
+  down_impl(isa, l, v, h, mask, t0, t1, y, ldy, false);
+}
+
+// The pool's fast schedule (moe_cpu_iq_pf.hpp): the same sums, more prefetch.
+void moe_cpu_iq_gate_up_pf(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask,
+                           int t0, int t1, uint16_t *h) {
+  gate_up_impl(isa, l, v, act_clamp, x, ldx, mask, t0, t1, h, true);
+}
+void moe_cpu_iq_down_pf(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
+                        int ldy) {
+  down_impl(isa, l, v, h, mask, t0, t1, y, ldy, true);
+}
+void moe_cpu_iq_lead_in(const IqBlobLayout &l, const IqExpertView &v, bool down, int t0, int bytes) {
+  if (bytes <= 0) return;
+  if (down) {
+    const int rbytes = l.inter_c() / kQK * iq_block_bytes(l.dn), k = std::min(kW, std::max(1, (bytes + rbytes - 1) / rbytes));
+    pf_lines(v.down + static_cast<size_t>(t0) * kW * v.dn_stride, v.dn_stride, rbytes, k, true);
+  } else {
+    const int rbytes = l.gu_row_bytes(), k = std::min(kW, std::max(1, (bytes + rbytes - 1) / rbytes));
+    pf_lines(v.gate + static_cast<size_t>(t0) * kW * rbytes, static_cast<size_t>(rbytes), rbytes, k, true);
+    pf_lines(v.up + static_cast<size_t>(t0) * kW * rbytes, static_cast<size_t>(rbytes), rbytes, k, true);
   }
 }
 
