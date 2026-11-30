@@ -151,6 +151,9 @@ struct MoeCpuLink {
   int min_cold = 2;  // per row: a row routing to fewer of the layer's pool experts keeps them on the card (one cold
                                // read hides behind the hot ones; a row's own count, so batch-invariant)
   uint64_t wait_cycles = 1400000000ull;  // the wait launch's bound (GPU timestamp cycles, ~2.8 GHz: 500 ms)
+  // A timeout neither computes the expert on the card nor turns the path off (ExpertStoreOptions::cold_map: no kernel
+  // can read the blob): the expert's partial keeps stale values and the mailbox's timeouts word tells the host.
+  bool no_fallback = false;
 };
 
 struct MoeScratch {

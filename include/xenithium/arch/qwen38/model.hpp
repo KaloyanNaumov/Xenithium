@@ -1150,6 +1150,11 @@ class Model {
   std::unique_ptr<model::RouteRecord> rec_;
   // the CPU path per card (the pool reads the link's host buffers: destroyed before them)
   bool cpu_on_ = false, cpu_timeout_seen_ = false;
+  // XEN_COLD_MAP=1: the cold experts stay in a file map of the baked blobs (ExpertStoreOptions::cold_map), not in pinned
+  // host memory. Every decode read of one goes to the CPU path (no fallback on the card), every prefill read through the
+  // host stage (MoeRowsScratch::hs_mail), every lend copy through lend_bounce_.
+  bool cold_map_ = false;
+  uint8_t *lend_bounce_[kMaxCards] = {};
   kernels::MoeCpuLink cpu_link_[kMaxCards];
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[kMaxCards];
   void setup_moe_cpu(const ModelOptions &opt);
