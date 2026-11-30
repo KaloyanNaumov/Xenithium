@@ -94,3 +94,9 @@ target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="$
 xenithium_test(vision-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text)  # the 27B's M-RoPE (decode == prefill after images, snapshots)
 target_compile_definitions(xenithium-test-vision-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
+# The GGUF IQ expert store in host mode (no card is used; a SYCL target because xenithium_arch is): placement, card blobs
+# and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
+xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
+xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
