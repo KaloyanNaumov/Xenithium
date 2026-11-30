@@ -354,10 +354,10 @@ void synthetic_checkpoint() {
     expect(is("token_embd.weight", Sp::host, St::raw, {}) && is("output.weight", Sp::rows, St::i8, {}) && is("output_norm.weight", Sp::replicate, St::raw, {}),
            "dense plan: embedding on the host, lm_head int8 rows split, output_norm raw");
     expect(is("blk.0.attn_q.weight", Sp::rows, St::i8, {"blk.0.attn_k.weight", "blk.0.attn_v.weight"}) && is("blk.0.attn_output.weight", Sp::cols, St::i8, {}) &&
-               is("blk.0.ssm_f_a.weight", Sp::replicate, St::bf16, {"blk.0.ssm_g_a.weight"}) && is("blk.0.ssm_f_b.weight", Sp::rows, St::bf16, {}) &&
+               is("blk.0.ssm_f_a.weight", Sp::replicate, St::bf16, {"blk.0.ssm_g_a.weight"}) && is("blk.0.ssm_f_b.weight", Sp::rows, St::raw, {}) && is("blk.0.ssm_g_b.weight", Sp::rows, St::raw, {}) &&
                is("blk.0.ssm_beta.weight", Sp::rows, St::bf16, {}) && is("blk.0.ssm_conv1d_v.weight", Sp::rows, St::raw, {}) &&
                is("blk.0.ssm_a", Sp::rows, St::raw, {}) && is("blk.0.ssm_norm.weight", Sp::replicate, St::raw, {}),
-           "dense plan: KDA q | k | v int8 rows by head, output columns, f_a | g_a bf16 replicated, f_b / beta bf16 rows, conv / A raw rows");
+           "dense plan: KDA q | k | v int8 rows by head, output columns, f_a | g_a bf16 replicated, beta bf16 rows, f_b / g_b / conv / A raw rows");
     expect(is("blk.3.attn_q_a.weight", Sp::replicate, St::i8, {"blk.3.attn_kv_a_mqa.weight"}) && is("blk.3.attn_q_b.weight", Sp::rows, St::i8, {}) &&
                is("blk.3.attn_k_b.weight", Sp::rows, St::raw, {}) && is("blk.3.attn_v_b.weight", Sp::rows, St::raw, {}) &&
                is("blk.3.attn_output.weight", Sp::cols, St::i8, {}) && is("blk.3.indexer.attn_q_b.weight", Sp::replicate, St::bf16, {}) &&
@@ -366,9 +366,9 @@ void synthetic_checkpoint() {
     expect(is("blk.1.ffn_gate.weight", Sp::rows, St::i8, {"blk.1.ffn_up.weight"}) && is("blk.1.ffn_down.weight", Sp::cols, St::i8, {}) &&
                is("blk.3.ffn_gate_inp.weight", Sp::replicate, St::bf16, {}) && is("blk.3.exp_probs_b.bias", Sp::replicate, St::raw, {}) &&
                is("blk.3.ffn_gate_shexp.weight", Sp::replicate, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
-               is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::bf16, {}) &&
+               is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
                is("blk.9.hc_attn_base.weight", Sp::replicate, St::raw, {}),
-           "dense plan: dense FFN gate | up rows, down columns; router bf16 + exp_probs_b raw; shared expert int8 replicated (as qwen38); mHC fn bf16");
+           "dense plan: dense FFN gate | up rows, down columns; router bf16 + exp_probs_b raw; shared expert int8 replicated (as qwen38); mHC fn raw");
   }
 
   // ---- the budget (2 cards, defaults: 8K context, 1 slot, int8 dense) ----
