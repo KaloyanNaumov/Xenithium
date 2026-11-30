@@ -3,8 +3,11 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 #include <sycl/ext/intel/esimd.hpp>
+
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -44,6 +47,7 @@ inline esimd::simd<float, kVR> dot4(const bf16 *rows, const esimd::simd<float, k
 // Per row: conv and silu of the own channels; the own decay and gate dots (f_b, g_b rows); q, k and exp(g) through SLM
 // (one barrier); l2 norms (every item, the same values), recurrence of the own S rows, o through SLM (a second barrier);
 // gated norm, y. S and the conv tail stay in registers over the rows and are stored once after the last row.
+// rows: any count (kda_decode up to 32, kda_rows a prompt chunk); proj [rows][qkv_n], lr [rows][lr_n] fp32 in, y [rows][width] out.
 sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc) {
   const int W = s.width(), CC = s.qkv_n(), R = s.rank, ldp = w.qkv.n, ldl = w.lr.n;
   const float lb = s.gate_lower_bound, scale = 1.f / std::sqrt(static_cast<float>(kD));
@@ -94,12 +98,12 @@ sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &
       esimd::slm_block_store<float, kVR>(slm_off(pb + kD + i * kVR), cv[1]);
       // decay of the own key dims: g = lb sigmoid(-a (fb . fa + dt_bias)); exp(g) to SLM
       {
-        const esimd::simd<float, kD> fa = esimd::block_load<float, kD>(lr);
+        const esimd::simd<float, kD> fa = esimd::simd<bf16, kD>(esimd::block_load<float, kD>(lr));  // bf16, as kda_rows
         const esimd::simd<float, kVR> g1 = (dot4(fb + static_cast<size_t>(c0) * R, fa) + dt4) * ah;
         esimd::slm_block_store<float, kVR>(slm_off(pb + kQkF + i * kVR), esimd::exp(sigmoid_v<kVR>(-g1) * lb));
       }
       // gate of the own value dims
-      const esimd::simd<float, kD> ga = esimd::block_load<float, kD>(lr + R);
+      const esimd::simd<float, kD> ga = esimd::simd<bf16, kD>(esimd::block_load<float, kD>(lr + R));
       const esimd::simd<float, kVR> gate = sigmoid_v<kVR>(dot4(gb + static_cast<size_t>(c0) * R, ga));
       const float bl = lr[2 * R + h];
       const float bt = esimd::inv(esimd::simd<float, 1>(1.f) + esimd::exp(esimd::simd<float, 1>(-bl)))[0];
@@ -146,23 +150,44 @@ sycl::event kda_state_reset(sycl::queue &q, const KdaShape &s, const KdaState &s
   return q.memset(st.win, 0, kda_win_elems(s) * sizeof(float));
 }
 
-KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
-                     const PairWire *wire, int wire_parity, bf16 *out) {
+namespace {
+void check_args(const char *fn, const KdaShape &s, const KdaWeights &w, const KdaState &st, const KdaScratch &sc, bool has_wire) {
+  const std::string f(fn);
   if (s.dim != kD || s.rank != kKdaRank || s.taps != kKdaTaps || s.cards < 1 || s.heads % s.cards || s.hidden % 64)
-    throw std::invalid_argument("kda_decode: head size 128, rank 128, 4 taps, heads must split over the cards, hidden % 64 == 0");
-  if (rows < 1 || rows > s.rows_cap || rows > kStepRows32) throw std::invalid_argument("kda_decode: rows 1..rows_cap (at most 32)");
+    throw std::invalid_argument(f + ": head size 128, rank 128, 4 taps, heads must split over the cards, hidden % 64 == 0");
   if (w.qkv.kind != DenseKind::i8 || w.qkv.n != s.qkv_n() || w.qkv.k != s.hidden || w.lr.kind != DenseKind::bf16 || w.lr.n != s.lr_n() ||
       w.lr.k != s.hidden || w.out.kind != DenseKind::i8 || w.out.n != s.hidden || w.out.k != s.width() || !w.fb || !w.gb || !w.conv || !w.a ||
       !w.dt_bias || !w.norm)
-    throw std::invalid_argument("kda_decode: weight shapes do not match the shape");
-  if (!st.S || !st.win || !sc.proj || !sc.lr || !sc.core || !sc.partial) throw std::invalid_argument("kda_decode: a state or scratch buffer is null");
-  if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("kda_decode: a wire is needed exactly with more than one card");
+    throw std::invalid_argument(f + ": weight shapes do not match the shape");
+  if (!st.S || !st.win || !sc.proj || !sc.lr || !sc.core || !sc.partial) throw std::invalid_argument(f + ": a state or scratch buffer is null");
+  if ((s.cards > 1) != has_wire) throw std::invalid_argument(f + ": a wire is needed exactly with more than one card");
+}
+}  // namespace
+
+KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
+                     const PairWire *wire, int wire_parity, bf16 *out) {
+  if (rows < 1 || rows > s.rows_cap || rows > kStepRows32) throw std::invalid_argument("kda_decode: rows 1..rows_cap (at most 32)");
+  check_args("kda_decode", s, w, st, sc, wire != nullptr);
   KdaEvents e;
   e.qkv = dense_gemm(q, rows, x, w.qkv, sc.proj);
   e.lr = dense_gemm(q, rows, x, w.lr, sc.lr);
   e.core = core(q, s, rows, w, st, sc);
   e.out = dense_gemm(q, rows, sc.core, w.out, sc.partial);
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  return e;
+}
+
+KdaEvents kda_rows(sycl::queue &q, const KdaShape &s, int m, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
+                   const PairRowsWire *wire, int wire_parity, bf16 *out) {
+  if (m < 1) throw std::invalid_argument("kda_rows: rows");
+  check_args("kda_rows", s, w, st, sc, wire != nullptr);
+  if (wire && wire->split) throw std::invalid_argument("kda_rows: no split sum");
+  KdaEvents e;
+  e.qkv = pf_dense(q, m, w.qkv, x, s.hidden, PfOut{sc.proj, nullptr, 0});
+  e.lr = pf_dense(q, m, w.lr, x, s.hidden, PfOut{sc.lr, nullptr, 0});
+  e.core = core(q, s, m, w, st, sc);
+  e.out = pf_dense(q, m, w.out, sc.core, s.width(), PfOut{sc.partial, nullptr, 0});
+  e.reduce = pair_reduce_rows(q, m, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
 

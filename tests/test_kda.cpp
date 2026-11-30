@@ -2,8 +2,12 @@
 // dump of kda_dump.py, $XEN_KDA_DATA/L0; skipped without it), packed as the arch packs them: int8 qkv and out (per row),
 // bf16 lr (fa | ga | beta), fb and gb. 64 tokens of one sequence from a zero state, at two input scales (1 and 30 x the
 // attn_norm weights: at 30 the output norm's sum counts and the decay and beta saturate), on one card (64 heads) and on
-// two cards (32 heads each and the pair sum). Each case runs as 64 steps of 1 row, 16 of 4 rows and 2 of 32 rows.
-// - steps: the three runs give the same bits (row r's bits do not depend on the step's rows).
+// two cards (32 heads each and the pair sum). Each case runs as 64 steps of 1 row, 16 of 4 rows and 2 of 32 rows of
+// kda_decode, and through kda_rows (the prompt path) as one call of 64 rows, as 40 + 24 rows, and as 40 rows then 24
+// decode steps of 1 row.
+// - steps: the three decode runs give the same bits (row r's bits do not depend on the step's rows); so do the 64 and
+//   the 40 + 24 kda_rows runs (pf_dense: a row's result does not depend on the chunk). kda_rows is not compared bit for
+//   bit with kda_decode (the GEMMs sum in another order): every run is checked against the reference.
 // - against the host reference on the same quantised weights (fp64, free-running from x; each head's y does not depend
 //   on the card count, so one reference serves both):
 //   y (bf16): within 2^-7 of max(|ref|, head rms), <= 1 % of the elements differ;
@@ -100,6 +104,8 @@ Layer load_layer(int layer) {
 }
 
 // ---- one card's buffers ----
+constexpr int kTokens = 64;
+
 struct Card {
   sycl::queue *q = nullptr;
   k::KdaShape s;
@@ -108,6 +114,7 @@ struct Card {
   k::KdaState st;
   k::KdaScratch sc;
   k::PairWire wire;
+  k::PairRowsWire rwire;  // kda_rows' sum
   bf16 *x = nullptr, *out = nullptr;
   std::vector<void *> mem;
 };
@@ -198,7 +205,7 @@ Card make_card(xenithium::Fabric &f, int c, const Layer &m, int cards) {
     d.mem.push_back(p);
     return p;
   };
-  constexpr size_t kR = k::kStepRows32;
+  constexpr size_t kR = kTokens;  // kda_rows takes up to all the tokens in one call
   d.st.S = static_cast<float *>(dev(k::kda_S_elems(s) * 4));
   d.st.win = static_cast<float *>(dev(k::kda_win_elems(s) * 4));
   d.sc.proj = static_cast<float *>(dev(kR * s.qkv_n() * 4));
@@ -213,6 +220,12 @@ Card make_card(xenithium::Fabric &f, int c, const Layer &m, int cards) {
     d.wire.error = static_cast<uint32_t *>(dev(4096));
     k::pair_wire_init(*d.q, H, d.wire.inbox, cards).wait();
     d.q->memset(d.wire.error, 0, 4).wait();
+    d.rwire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::pair_rows_wire_words(kTokens, H, cards) * 4));
+    d.mem.push_back(d.rwire.inbox);
+    d.rwire.error = d.wire.error;
+    d.rwire.rows_max = kTokens;
+    d.rwire.n_max = H;
+    k::pair_rows_wire_init(*d.q, kTokens, H, d.rwire.inbox, cards).wait();
   }
   return d;
 }
@@ -234,7 +247,6 @@ std::vector<float> rd16(sycl::queue &q, const bf16 *p, size_t n) {
   return v;
 }
 
-constexpr int kTokens = 64;
 // x [kTokens][hidden]: N(0, 1) x attn_norm weight x scale, bf16 values
 std::vector<float> make_x(const Layer &m, float scale, uint32_t seed) {
   std::mt19937 rng(seed);
@@ -250,17 +262,29 @@ std::vector<float> make_x(const Layer &m, float scale, uint32_t seed) {
 struct Trace {
   std::vector<std::vector<float>> y, out, S;
 };
-Trace run(std::vector<Card> &cards, const std::vector<float> &x, int step_rows) {
+// One call of a run: `rows` tokens through kda_rows (prompt) or kda_decode.
+struct Step {
+  int rows;
+  bool prompt;
+};
+std::vector<Step> decode_steps(int rows) { return std::vector<Step>(kTokens / rows, Step{rows, false}); }
+
+Trace run(std::vector<Card> &cards, const std::vector<float> &x, const std::vector<Step> &steps) {
   const int C = static_cast<int>(cards.size()), H = cards[0].s.hidden, W = cards[0].s.width();
   Trace t;
   t.y.assign(C, std::vector<float>(static_cast<size_t>(kTokens) * W));
   t.out.assign(C, std::vector<float>(static_cast<size_t>(kTokens) * H));
   for (auto &d : cards) k::kda_state_reset(*d.q, d.s, d.st).wait();
-  int parity = 0;
-  for (int t0 = 0; t0 < kTokens; t0 += step_rows, parity ^= 1) {
+  int parity = 0, rparity = 0, t0 = 0;
+  for (const Step &st : steps) {
+    const int step_rows = st.rows;
     const auto xb = bits(std::vector<float>(x.begin() + static_cast<size_t>(t0) * H, x.begin() + static_cast<size_t>(t0 + step_rows) * H));
     for (auto &d : cards) d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
-    for (auto &d : cards) k::kda_decode(*d.q, d.s, step_rows, d.x, d.w, d.st, d.sc, C > 1 ? &d.wire : nullptr, parity, d.out);
+    for (auto &d : cards) {
+      if (st.prompt) k::kda_rows(*d.q, d.s, step_rows, d.x, d.w, d.st, d.sc, C > 1 ? &d.rwire : nullptr, rparity, d.out);
+      else k::kda_decode(*d.q, d.s, step_rows, d.x, d.w, d.st, d.sc, C > 1 ? &d.wire : nullptr, parity, d.out);
+    }
+    (st.prompt ? rparity : parity) ^= 1;
     for (int c = 0; c < C; ++c) {
       cards[c].q->wait_and_throw();
       const auto y = rd16(*cards[c].q, cards[c].sc.core, static_cast<size_t>(step_rows) * W);
@@ -268,6 +292,7 @@ Trace run(std::vector<Card> &cards, const std::vector<float> &x, int step_rows) 
       std::copy(y.begin(), y.end(), t.y[c].begin() + static_cast<size_t>(t0) * W);
       std::copy(o.begin(), o.end(), t.out[c].begin() + static_cast<size_t>(t0) * H);
     }
+    t0 += step_rows;
   }
   for (auto &d : cards) t.S.push_back(rd(*d.q, d.st.S, k::kda_S_elems(d.s)));
   for (auto &d : cards)
@@ -290,6 +315,7 @@ Ref run_ref(const Card &one, const std::vector<float> &x) {
   std::vector<float> qkv(s.qkv_n()), lr(2 * s.rank + s.hc()), o(W), y(W);
   for (int t = 0; t < kTokens; ++t) {
     k::kda_ref_proj(s, one.ref, &x[static_cast<size_t>(t) * H], qkv.data(), lr.data());
+    for (int i = 0; i < 2 * s.rank; ++i) lr[i] = bfr(lr[i]);  // the core rounds fa and ga to bf16 (kda.hpp)
     k::kda_ref_core(s, one.ref, st, qkv.data(), lr.data(), o.data(), y.data(), false);
     for (int i = 0; i < W; ++i) r.y[static_cast<size_t>(t) * W + i] = y[i];
   }
@@ -340,14 +366,24 @@ void test_case(xenithium::Fabric &f, const Layer &m, int C, float scale, const R
     if (C == 2) cards[c].wire.peer_inbox = cards[1 - c].wire.inbox;
   char tag[128];
   std::snprintf(tag, sizeof tag, "layer 0, %d card(s), x scale %g", C, scale);
-  const Trace t1 = run(cards, x, 1);
+  char what[256];
+  const Trace t1 = run(cards, x, decode_steps(1));
   check(tag, cards, ref, t1);
   for (int R : {4, 32}) {
-    const Trace tr = run(cards, x, R);
-    char what[256];
+    const Trace tr = run(cards, x, decode_steps(R));
     std::snprintf(what, sizeof what, "%s: steps of %d rows give the bits of 1-row steps (y, out, S)", tag, R);
     expect(tr.y == t1.y && tr.out == t1.out && tr.S == t1.S, what);
   }
+  std::snprintf(what, sizeof what, "%s, kda_rows 64", tag);
+  const Trace p1 = run(cards, x, {{kTokens, true}});
+  check(what, cards, ref, p1);
+  const Trace p2 = run(cards, x, {{40, true}, {24, true}});
+  std::snprintf(what, sizeof what, "%s: kda_rows 40 + 24 gives the bits of kda_rows 64 (y, out, S)", tag);
+  expect(p2.y == p1.y && p2.out == p1.out && p2.S == p1.S, what);
+  std::vector<Step> mixed{{40, true}};
+  mixed.insert(mixed.end(), 24, Step{1, false});
+  std::snprintf(what, sizeof what, "%s, kda_rows 40 then 24 decode steps", tag);
+  check(what, cards, ref, run(cards, x, mixed));
   for (auto &d : cards) free_card(f, d);
 }
 

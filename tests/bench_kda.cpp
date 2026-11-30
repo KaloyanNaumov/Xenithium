@@ -1,5 +1,6 @@
 // xenithium-bench-kda: the KDA decode block (kda_decode) on one card, the TP2 half of a GLM-5.3-Flash layer (32 heads,
-// hidden 4096), synthetic weights. xenithium-bench-kda [--rows R] [--layers N] [--reps M]
+// hidden 4096), synthetic weights. xenithium-bench-kda [--rows R] [--layers N] [--reps M] [--prompt 1]
+// --prompt 1: kda_rows (the prompt path) with R rows per call instead of kda_decode.
 // N layers chained (distinct weights and state per layer, so the weights do not stay in the cache), M steps. No wire:
 // the pair sum runs as its one-card form (the bf16 conversion), so the exchange is not in these numbers.
 // Prints the median GPU time of each launch, the step span per layer, the bytes one layer reads and the share of the
@@ -41,11 +42,13 @@ struct LayerBufs {
 
 int main(int argc, char **argv) {
   int rows = 1, NL = 8, reps = 50;
+  bool prompt = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string a = argv[i];
     if (a == "--rows") rows = std::atoi(argv[i + 1]);
     else if (a == "--layers") NL = std::atoi(argv[i + 1]);
     else if (a == "--reps") reps = std::atoi(argv[i + 1]);
+    else if (a == "--prompt") prompt = std::atoi(argv[i + 1]) != 0;
   }
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric f(loader, {0});
@@ -106,7 +109,7 @@ int main(int argc, char **argv) {
     l.st.win = static_cast<float *>(dev(k::kda_win_elems(s) * 4));
     k::kda_state_reset(q, s, l.st).wait();
   }
-  constexpr size_t kR = k::kStepRows32;
+  const size_t kR = std::max(rows, k::kStepRows32);
   k::KdaScratch sc;
   sc.proj = static_cast<float *>(dev(kR * s.qkv_n() * 4));
   sc.lr = static_cast<float *>(dev(kR * s.lr_n() * 4));
@@ -119,7 +122,8 @@ int main(int argc, char **argv) {
   std::vector<double> tq, tl, tc, to, tr, span;
   std::vector<k::KdaEvents> ev(NL);
   for (int r = 0; r < reps + 3; ++r) {
-    for (int l = 0; l < NL; ++l) ev[l] = k::kda_decode(q, s, rows, x, L[l].w, L[l].st, sc, nullptr, 0, out);
+    for (int l = 0; l < NL; ++l)
+      ev[l] = prompt ? k::kda_rows(q, s, rows, x, L[l].w, L[l].st, sc, nullptr, 0, out) : k::kda_decode(q, s, rows, x, L[l].w, L[l].st, sc, nullptr, 0, out);
     q.wait_and_throw();
     if (r < 3) continue;  // warm-up
     for (int l = 1; l < NL; ++l) {
@@ -136,7 +140,7 @@ int main(int argc, char **argv) {
   const double bytes = static_cast<double>(L[0].w.qkv.bytes() + L[0].w.lr.bytes() + L[0].w.out.bytes()) + 2.0 * W * s.rank * 2 +
                        2.0 * k::kda_S_elems(s) * 4 + 2.0 * k::kda_win_elems(s) * 4;
   const double sp = median(span), floor_us = bytes / 590e9 * 1e6;
-  std::printf("kda_decode, TP2 half (32 heads, hidden 4096), %d row(s), %d layers, %d reps (median us)\n", rows, NL, reps);
+  std::printf("%s, TP2 half (32 heads, hidden 4096), %d row(s), %d layers, %d reps (median us)\n", prompt ? "kda_rows" : "kda_decode", rows, NL, reps);
   std::printf("  qkv %.1f  lr %.1f  core %.1f  out %.1f  reduce %.1f  | sum %.1f  span/layer %.1f\n", median(tq), median(tl), median(tc), median(to),
               median(tr), median(tq) + median(tl) + median(tc) + median(to) + median(tr), sp);
   std::printf("  bytes/layer %.2f MB, 590 GB/s floor %.1f us, share of floor %.0f %%\n", bytes / 1e6, floor_us, 100.0 * floor_us / sp);
