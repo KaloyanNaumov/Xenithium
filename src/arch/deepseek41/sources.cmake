@@ -1,3 +1,4 @@
-# deepseek41: DeepSeek-V4.1-Flash. engram_table.cpp: the n-gram table on the host (part E).
+# deepseek41: DeepSeek-V4.1-Flash (CSA attention, 384-expert MoE with GGUF IQ experts, mHC with a lagged collapse, n-gram
+# table; TP2). The arch module only, so far.
 xenithium_arch_sources(
-  HOST   engram_table.cpp)
+  HOST   arch.cpp engram_table.cpp)
