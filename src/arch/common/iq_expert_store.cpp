@@ -122,6 +122,10 @@ kernels::IqType type_of(const std::string &s) {
 }
 
 // MemAvailable of /proc/meminfo in bytes (0 when it cannot be read).
+uint64_t ns_since(clk::time_point t0) {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count());
+}
+
 uint64_t mem_available() {
   std::ifstream f("/proc/meminfo");
   std::string k;
@@ -140,7 +144,7 @@ void cut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_
 void cut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t row = static_cast<size_t>(l.dn_row_bytes());
   const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
-  const uint8_t *s = src + static_cast<size_t>(card) * row;
+  const uint8_t *s = src + static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
   for (int n = 0; n < l.hidden; ++n) std::memcpy(dst + static_cast<size_t>(n) * row, s + static_cast<size_t>(n) * full, row);
 }
 // Zero the bytes of a card blob that no section covers (the 64-byte gaps, the tail up to the stride).
@@ -218,6 +222,7 @@ IqExpertStore::IqExpertStore(const IqStoreConfig &cfg) : cfg_(cfg), cards_(cfg.c
 IqExpertStore::~IqExpertStore() { release_all(); }
 
 void IqExpertStore::release_all() {
+  stop_warm();
   if (fab_ != nullptr)
     for (int c = 0; c < cards_; ++c) try {
         settle(fab_->copy(static_cast<size_t>(c)), "store teardown");
@@ -258,7 +263,11 @@ void IqExpertStore::read_manifest(const std::string &path) {
   want("inter", cfg_.inter);
   want("experts", cfg_.experts);
   want("first_layer", cfg_.first_layer);
-  if (cfg_.hidden % 256 != 0 || cfg_.inter % (256 * cards_) != 0) fail("needs hidden % 256 == 0 and inter % (256 x cards) == 0");
+  // DS D3: an inter_c of 1,152 (4.5 super-blocks) is allowed on 2 cards; each card then takes 5 whole down super-blocks
+  const int ic = cfg_.inter / cards_;
+  const bool split_ok = cfg_.inter % 256 == 0 && cfg_.inter % cards_ == 0 && (ic % 256 == 0 || (cards_ == 2 && ic % 256 == 128));
+  if (cfg_.hidden % 256 != 0 || !split_ok)
+    fail("needs hidden % 256 == 0, inter % 256 == 0, and inter / cards % 256 == 0 (or 128 on 2 cards)");
 
   const json::Value *sh = v.get_array("shards");
   if (sh == nullptr || sh->arr.empty()) fail(path + ": no shards");
@@ -419,6 +428,63 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   }
   loaded_ = true;
   stats_.load_s = secs(t_all);
+  if (opt.warm_gib > 0) start_warm(opt);
+}
+
+// DS spec D8 rule 3: the cold experts (as at load), best rank first (else by m, expert), read into the page cache by
+// warm_threads threads, each taking the next whole expert, until warm_gib (or MemAvailable - 4 GiB) is taken.
+void IqExpertStore::start_warm(const IqStoreOptions &opt) {
+  std::vector<size_t> cold;
+  for (size_t i = 0; i < is_hot_.size(); ++i)
+    if (!is_hot_[i]) cold.push_back(i);
+  if (!order_key_.empty())
+    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+  const uint64_t avail = mem_available(), keep = 4ull << 30;
+  const uint64_t budget = std::min(static_cast<uint64_t>(opt.warm_gib * static_cast<double>(1ull << 30)), avail > keep ? avail - keep : 0);
+  auto list = std::make_shared<std::vector<size_t>>();
+  uint64_t total = 0;
+  for (const size_t i : cold) {
+    const Slot &s = slots_[i / static_cast<size_t>(cfg_.experts)];
+    const uint64_t n = 2 * s.gu_expert + s.dn_expert;
+    if (total + n > budget) break;
+    total += n;
+    list->push_back(i);
+  }
+  const int threads = std::max(1, std::min<int>(opt.warm_threads, static_cast<int>(list->size())));
+  auto next = std::make_shared<std::atomic<size_t>>(0);
+  const auto t0 = clk::now();
+  warm_stop_ = false;
+  warm_left_ = threads;
+  for (int t = 0; t < threads; ++t)
+    warm_.emplace_back([this, list, next, t0] {
+      for (size_t k; !warm_stop_ && (k = next->fetch_add(1)) < list->size();) {
+        const size_t i = (*list)[k];
+        const int m = static_cast<int>(i / static_cast<size_t>(cfg_.experts)), e = static_cast<int>(i % static_cast<size_t>(cfg_.experts));
+        const Slot &s = slots_[static_cast<size_t>(m)];
+        read_ahead(m, e);
+        warm_bytes_ += 2 * s.gu_expert + s.dn_expert;
+        warm_ns_ = ns_since(t0);
+      }
+      --warm_left_;
+    });
+}
+
+void IqExpertStore::stop_warm() {
+  warm_stop_ = true;
+  for (auto &t : warm_) t.join();
+  warm_.clear();
+}
+
+IqStoreStats IqExpertStore::stats() const {
+  IqStoreStats s = stats_;
+  s.warm_bytes = warm_bytes_;
+  s.warm_s = static_cast<double>(warm_ns_) / 1e9;
+  s.warm_done = warm_left_ == 0;
+  s.prefetch_bytes = prefetch_bytes_;
+  s.prefetch_s = static_cast<double>(prefetch_ns_) / 1e9;
+  s.dropped_bytes = dropped_bytes_;
+  s.drop_s = static_cast<double>(drop_ns_) / 1e9;
+  return s;
 }
 
 // The hot experts, in (m, expert) order. Each reader thread takes the next expert: it reads the expert's gate, up and
@@ -700,7 +766,8 @@ kernels::IqExpertView IqExpertStore::cold_view(int m, int e, int card) const {
   kernels::IqExpertView v;
   v.gate = shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert + card * gu_card;
   v.up = shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert + card * gu_card;
-  v.down = shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert + static_cast<size_t>(card) * l.dn_row_bytes();
+  v.down = shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert +
+           static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
   v.dn_stride = static_cast<uint32_t>(l.inter / 256 * kernels::iq_block_bytes(l.dn));
   return v;
 }
@@ -792,21 +859,39 @@ int IqExpertStore::spares_free(int64_t stride) const {
 
 bool IqExpertStore::prefetch(int m, int e) const {
   check(m, e, 0);
-  constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
+  const auto t0 = clk::now();
+  const bool ok = read_ahead(m, e);
+  const Slot &s = slots_[static_cast<size_t>(m)];
+  prefetch_bytes_ += 2 * s.gu_expert + s.dn_expert;
+  prefetch_ns_ += ns_since(t0);
+  return ok;
+}
+
+// Buffered pread into a scratch buffer: the pages land in the page cache. Measured on the DeepSeek drive (nvme1n1,
+// 9.1 MB experts): pread 3.8 ms for one expert and 4.0 GB/s with 8 threads; MADV_POPULATE_READ 7.4 ms and 1.3 GB/s at
+// any thread count.
+bool IqExpertStore::read_ahead(int m, int e) const {
+  constexpr size_t kBuf = 4u << 20;
+  thread_local std::vector<uint8_t> buf(kBuf);
   const Slot &s = slots_[static_cast<size_t>(m)];
   const Part *parts[3] = {&s.gate, &s.up, &s.down};
   const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
-  bool ok = true;
   for (int k = 0; k < 3; ++k) {
-    const uint8_t *p = shards_[static_cast<size_t>(parts[k]->shard)].map + parts[k]->offset + e * per[k];
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p), lo = a & ~uintptr_t(kPage - 1), hi = a + per[k];
-    if (::madvise(reinterpret_cast<void *>(lo), hi - lo, kPopulateRead) != 0) ok = false;
+    const int fd = shards_[static_cast<size_t>(parts[k]->shard)].fd;
+    const uint64_t a = parts[k]->offset + e * per[k];
+    for (uint64_t d = 0; d < per[k];) {
+      const ssize_t r = ::pread(fd, buf.data(), std::min<uint64_t>(kBuf, per[k] - d), static_cast<off_t>(a + d));
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) return false;
+      d += static_cast<uint64_t>(r);
+    }
   }
-  return ok;
+  return true;
 }
 
 void IqExpertStore::drop(int m, int e) const {
   check(m, e, 0);
+  const auto t0 = clk::now();
   const Slot &s = slots_[static_cast<size_t>(m)];
   const Part *parts[3] = {&s.gate, &s.up, &s.down};
   const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
@@ -818,6 +903,8 @@ void IqExpertStore::drop(int m, int e) const {
     ::madvise(sh.map + lo, hi - lo, MADV_DONTNEED);
     ::posix_fadvise(sh.fd, static_cast<off_t>(lo), static_cast<off_t>(hi - lo), POSIX_FADV_DONTNEED);
   }
+  dropped_bytes_ += 2 * s.gu_expert + s.dn_expert;
+  drop_ns_ += ns_since(t0);
 }
 
 int64_t IqExpertStore::verify(int threads) const {
