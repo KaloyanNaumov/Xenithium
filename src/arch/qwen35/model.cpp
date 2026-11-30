@@ -3839,9 +3839,7 @@ std::vector<uint16_t> Model::final_hidden(int card, int rows) {
 uint32_t Model::wire_errors() {
   uint32_t e = 0;
   for (size_t c = 0; c < cards_.size(); ++c) {
-    uint32_t w = 0;
-    fab_.compute(c).memcpy(&w, cards_[c]->wire.error, 4).wait();
-    e |= w | mlp_->wire_error(static_cast<int>(c)) | head_->wire_error(static_cast<int>(c)) | (moe_ ? moe_->wire_error(static_cast<int>(c)) : 0u);
+    e |= kernels::wait_error(cards_[c]->wire.error) | mlp_->wire_error(static_cast<int>(c)) | head_->wire_error(static_cast<int>(c)) | (moe_ ? moe_->wire_error(static_cast<int>(c)) : 0u);
   }
   if (mtp_) e |= mtp_->wire_error();
   if (dflash_) e |= dflash_->wire_error();
@@ -3866,6 +3864,19 @@ void Model::pf_check_waits() {
 void Model::check_waits(const char *call) {
   const uint32_t e = wire_errors();
   if (e == 0) return;
+  std::string parts;  // which waits ran out (the words are read again: the log line names them)
+  auto part = [&](const char *name, int c, uint32_t w) {
+    if (w) parts += (parts.empty() ? "" : ",") + std::string(name) + (c >= 0 ? std::to_string(c) : std::string()) + "=" + std::to_string(w);
+  };
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    const int ci = static_cast<int>(c);
+    part("layers", ci, kernels::wait_error(cards_[c]->wire.error));
+    part("mlp", ci, mlp_->wire_error(ci));
+    part("head", ci, head_->wire_error(ci));
+    if (moe_) part("moe", ci, moe_->wire_error(ci));
+  }
+  if (mtp_) part("mtp", -1, mtp_->wire_error());
+  if (dflash_) part("dflash", -1, dflash_->wire_error());
   if (pf_.active) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
   for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
     fab_.compute(c).wait_and_throw();
@@ -3876,7 +3887,7 @@ void Model::check_waits(const char *call) {
   std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a peer store may still be on the link after its kernel ended
   fab_.mail_restore();
   ++wait_recoveries_;
-  throw core::WaitTimeout(std::string("qwen35 model: a two-card wait timed out in a ") + call + " (wire error words " + std::to_string(e) +
+  throw core::WaitTimeout(std::string("qwen35 model: a two-card wait timed out in a ") + call + " (wire error words " + parts +
                           "); its sequences must be computed again");
 }
 
