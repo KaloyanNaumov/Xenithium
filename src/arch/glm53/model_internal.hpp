@@ -4,6 +4,7 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "ffn.hpp"
@@ -59,6 +60,12 @@ struct Model::Graphs {
     int end_pair = 0, end_moe = 0;  // parities after the recorded step
   };
   std::map<std::tuple<int, int, int, int64_t>, Entry> map;  // rows, pair parity, MoE parity, MLA bound
+};
+
+// The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.
+struct Model::PartRun {
+  std::vector<std::pair<int, sycl::event>> marks;  // (part, barrier); marks[0] = the step's start (part -1)
+  std::vector<kernels::MoeEvents> moe;             // card 0's moe_decode events
 };
 
 }  // namespace xenithium::arch::glm53

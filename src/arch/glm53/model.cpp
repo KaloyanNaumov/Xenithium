@@ -35,6 +35,22 @@ double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) *
 
 constexpr double kGiB = 1073741824.0;
 
+std::string grouped(uint64_t v) {  // 172032 -> "172,032"
+  std::string s = std::to_string(v);
+  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(static_cast<size_t>(i), ",");
+  return s;
+}
+
+// A launch's device span (ms); 0 for an event without profiling info (a part that did not launch).
+double span_ms(const sycl::event &e) {
+  try {
+    namespace ep = sycl::info::event_profiling;
+    return static_cast<double>(static_cast<int64_t>(e.get_profiling_info<ep::command_end>() - e.get_profiling_info<ep::command_start>())) * 1e-6;
+  } catch (const sycl::exception &) {
+    return 0;
+  }
+}
+
 // The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
 k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
@@ -336,12 +352,23 @@ void Model::step(const int32_t *tokens, int rows) {
   seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_);
   const int64_t need = pos_ + rows;
   t_ = StepTimes{};
+  prun_.reset();
+  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->experts() : 0;  // the pool is idle between steps
   const auto t1 = std::chrono::steady_clock::now();
-  if (graphs_on_ && !profiling_) {
+  if (graphs_on_ && !profiling_ && !part_prof_) {
     t_.replayed = true;
     run_graph(rows, need);
   } else {
-    submit_step(rows, bound_bucket(need));
+    if (part_prof_) {
+      prun_ = std::make_unique<PartRun>();
+      part_mark(-1);
+    }
+    try {
+      submit_step(rows, bound_bucket(need));
+    } catch (...) {
+      prun_.reset();
+      throw;
+    }
   }
   const auto t2 = std::chrono::steady_clock::now();
   head_->wait();
@@ -350,6 +377,11 @@ void Model::step(const int32_t *tokens, int rows) {
   pos_ += rows;
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+  count_hits(rows, pool0);
+  if (prun_) {
+    part_collect(rows);
+    prun_.reset();
+  }
   if (!opt_.dump_dir.empty()) {
     std::vector<float> lg;
     logits(rows, lg);
@@ -366,6 +398,7 @@ void Model::submit_step(int rows, int64_t bound) {
   for (int c = 0; c < nc_; ++c)  // the position record (recorded in a graph: the replay copies the pinned word again)
     fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, k::kSegRec * 4);
   head_->embed(rows);
+  if (prun_) part_mark(kPartRest);
   for (int l = 0; l < L; ++l) {
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
@@ -376,6 +409,7 @@ void Model::submit_step(int rows, int64_t bound) {
         k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
       else  // the previous layer's FFN post, then this layer's attention pre
         k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
+      if (prun_ && c == 0) part_mark(kPartMhc);
       if (cfg_.is_mla(l)) {
         k::MlaStep st;
         st.pos = K.seg;
@@ -386,6 +420,7 @@ void Model::submit_step(int rows, int64_t bound) {
       } else {
         k::kda_decode(q, S.kda.shape_of(c), rows, K.x, S.kda.w[cs][ls], K.kst[ls], K.ksc, &K.pw, pair_parity_, K.y);
       }
+      if (prun_ && c == 0) part_mark(cfg_.is_mla(l) ? kPartMla : kPartKda);
     }
     pair_parity_ ^= 1;
     if (!opt_.dump_dir.empty()) dump_attn(l, rows);
@@ -395,13 +430,19 @@ void Model::submit_step(int rows, int64_t bound) {
       Card &K = *cards_[static_cast<size_t>(c)];
       const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
       k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix);
+      if (prun_ && c == 0) part_mark(kPartMhc);
       if (m < 0) {
         ffn_decode(q, rows, K.x, S.ffn.w[cs][ls], S.ffn.inter_c, S.ffn.act_clamp, K.fsc, &K.pw, pair_parity_, K.y);
+        if (prun_ && c == 0) part_mark(kPartDenseFfn);
       } else {
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
-        k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
-                      cpu_on_ ? &cpu_link_[c] : nullptr);
+        const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
+                                      cpu_on_ ? &cpu_link_[c] : nullptr);
+        if (prun_ && c == 0) {
+          prun_->moe.push_back(ev);
+          part_mark(kPartMoe);
+        }
       }
     }
     if (m < 0) pair_parity_ ^= 1;
@@ -410,10 +451,12 @@ void Model::submit_step(int rows, int64_t bound) {
   }
   for (int c = 0; c < nc_; ++c)
     k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), cards_[static_cast<size_t>(c)]->y, cards_[static_cast<size_t>(c)]->mix);
+  if (prun_) part_mark(kPartMhc);
   if (!opt_.dump_dir.empty())
     dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
   head_->final_norm(rows);
   head_->lm_pick(rows);
+  if (prun_) part_mark(kPartRest);
 }
 
 // ---- step graphs ------------------------------------------------------------------------------------------------------
@@ -433,6 +476,7 @@ void Model::record_step_graph(int rows, int64_t bound) {
   namespace sx = sycl::ext::oneapi::experimental;
   const auto t0 = std::chrono::steady_clock::now();
   const auto key = std::make_tuple(rows, pair_parity_, moe_parity_, bound);
+  prun_.reset();  // no profiling marks in a graph
   std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
   for (int c = 0; c < nc_; ++c) g.emplace_back(fab_.compute(static_cast<size_t>(c)).get_context(), fab_.compute(static_cast<size_t>(c)).get_device());
   const int pp = pair_parity_, mp = moe_parity_;
@@ -461,7 +505,7 @@ void Model::record_step_graph(int rows, int64_t bound) {
 
 // Recording runs nothing and changes no host state but the parities, which record_step_graph puts back.
 int Model::record_graph(int rows, int64_t need) {
-  if (!graphs_on_ || profiling_) return 0;
+  if (!graphs_on_ || profiling_ || part_prof_) return 0;
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
   if (!graphs_) graphs_ = std::make_unique<Graphs>();
   const int64_t bound = bound_bucket(std::clamp<int64_t>(need, 1, cap_));
@@ -514,13 +558,113 @@ void Model::logits(int rows, std::vector<float> &out) {
 }
 
 void Model::route_ids(int rows, std::vector<int32_t> &ids) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk;
-  std::vector<k::MoeRoute> rec(static_cast<size_t>(M));
-  fab_.compute(0).memcpy(rec.data(), cards_[0]->msc.route, rec.size() * sizeof(k::MoeRoute)).wait();
+  const int M = cfg_.moe_layers(), K = cfg_.topk, T = k::kMoeMaxTopk;
+  // only the ids field of each layer's route record (rows x kMoeMaxTopk ints), not the whole records
+  std::vector<int32_t> raw(static_cast<size_t>(M) * rows * T);
+  auto &q = fab_.compute(0);
+  const auto *base = reinterpret_cast<const char *>(cards_[0]->msc.route);
+  for (int m = 0; m < M; ++m)
+    q.memcpy(raw.data() + static_cast<size_t>(m) * rows * T, base + static_cast<size_t>(m) * sizeof(k::MoeRoute) + offsetof(k::MoeRoute, ids),
+             static_cast<size_t>(rows) * T * sizeof(int32_t));
+  q.wait();
   ids.resize(static_cast<size_t>(M) * rows * K);
   for (int m = 0; m < M; ++m)
     for (int r = 0; r < rows; ++r)
-      for (int j = 0; j < K; ++j) ids[(static_cast<size_t>(m) * rows + r) * K + j] = rec[static_cast<size_t>(m)].ids[r][j];
+      for (int j = 0; j < K; ++j) ids[(static_cast<size_t>(m) * rows + r) * K + j] = raw[(static_cast<size_t>(m) * rows + r) * T + j];
+}
+
+// ---- hit counts and the prompt-time split ------------------------------------------------------------------------------
+
+void Model::count_hits(int rows, uint64_t pool0) {
+  const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
+  const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
+  if (rows == 1 && cpu_on_ && cpu_pool_[0]) {
+    // the pool's counter moves after its done word; the step's later launches (combine, mHC, head, pick) and the
+    // host's wake-up give its poller far more time than that
+    const uint64_t cold = std::min(cpu_pool_[0]->experts() - pool0, picks);
+    ++hit_.decode_steps;
+    hit_.decode_picks += picks;
+    hit_.decode_hot += picks - cold;
+    return;
+  }
+  route_ids(rows, ids_host_);
+  uint64_t hot = 0;
+  for (int m = 0; m < M; ++m)
+    for (size_t i = 0; i < static_cast<size_t>(rows) * K; ++i) {
+      const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
+      hot += e >= 0 && e < E && experts_->hot(m, e);
+    }
+  if (rows == 1) {
+    ++hit_.decode_steps;
+    hit_.decode_picks += picks;
+    hit_.decode_hot += hot;
+  } else {
+    ++hit_.prompt_steps;
+    hit_.prompt_picks += picks;
+    hit_.prompt_hot += hot;
+  }
+}
+
+Model::HitStats Model::hit_delta(const HitStats &a, const HitStats &b) {
+  HitStats d;
+  d.decode_steps = a.decode_steps - b.decode_steps, d.decode_picks = a.decode_picks - b.decode_picks, d.decode_hot = a.decode_hot - b.decode_hot;
+  d.prompt_steps = a.prompt_steps - b.prompt_steps, d.prompt_picks = a.prompt_picks - b.prompt_picks, d.prompt_hot = a.prompt_hot - b.prompt_hot;
+  return d;
+}
+
+std::string Model::hit_line(const HitStats &h) {
+  auto one = [](const char *name, uint64_t hot, uint64_t picks, uint64_t steps) {
+    char b[192];
+    if (picks == 0) std::snprintf(b, sizeof b, "%s - (no steps)", name);
+    else
+      std::snprintf(b, sizeof b, "%s %.1f %% (hot %s of %s picks, %s steps)", name, 100.0 * static_cast<double>(hot) / static_cast<double>(picks),
+                    grouped(hot).c_str(), grouped(picks).c_str(), grouped(steps).c_str());
+    return std::string(b);
+  };
+  return "hit rate " + one("decode", h.decode_hot, h.decode_picks, h.decode_steps) + ", " + one("prompt", h.prompt_hot, h.prompt_picks, h.prompt_steps);
+}
+
+const char *Model::part_name(int part) {
+  // each block's card exchange runs inside its own launches, so it is in that block's part; the attention and FFN norms
+  // run inside the mHC launches
+  static const char *const names[kParts] = {"routed MoE",          "dense FFN (layers 0-2, + exchange)", "MLA attention (+ exchange)",
+                                            "KDA attention (+ exchange)", "mHC (+ the attn and ffn norms)", "rest (embed, final norm, head, pick)"};
+  return part >= 0 && part < kParts ? names[part] : "?";
+}
+
+void Model::set_part_profile(bool on) {
+  if (on && !fab_.profiling()) throw std::runtime_error("glm53 model: the prompt-time split needs a Fabric with queue profiling");
+  part_prof_ = on;
+}
+
+void Model::part_mark(int part) { prun_->marks.emplace_back(part, fab_.compute(0).ext_oneapi_submit_barrier()); }
+
+void Model::part_collect(int rows) {
+  namespace ep = sycl::info::event_profiling;
+  const auto &mk = prun_->marks;
+  if (mk.size() < 2) return;
+  std::vector<uint64_t> t(mk.size());
+  for (size_t i = 0; i < mk.size(); ++i) t[i] = mk[i].second.get_profiling_info<ep::command_end>();
+  PartProfile one;
+  one.steps = 1;
+  one.rows = rows;
+  for (size_t i = 1; i < mk.size(); ++i) one.ms[mk[i].first] += static_cast<double>(static_cast<int64_t>(t[i] - t[i - 1])) * 1e-6;
+  one.total = static_cast<double>(static_cast<int64_t>(t.back() - t.front())) * 1e-6;
+  for (const auto &e : prun_->moe) {
+    one.moe_route += span_ms(e.router) + span_ms(e.route);
+    one.moe_shared += span_ms(e.gate_up) + span_ms(e.down);
+    one.moe_cpu_wait += span_ms(e.cpu_wait);
+    one.moe_combine += span_ms(e.combine);
+  }
+  auto add = [&](PartProfile &p) {
+    p.steps += one.steps;
+    p.rows += one.rows;
+    for (int i = 0; i < kParts; ++i) p.ms[i] += one.ms[i];
+    p.moe_route += one.moe_route, p.moe_shared += one.moe_shared, p.moe_cpu_wait += one.moe_cpu_wait, p.moe_combine += one.moe_combine;
+    p.total += one.total;
+  };
+  add(prof_all_);
+  if (rows == step_cap_) add(prof_full_);
 }
 
 bool Model::cards_agree() {

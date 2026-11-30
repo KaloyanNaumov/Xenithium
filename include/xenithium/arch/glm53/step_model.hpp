@@ -18,9 +18,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xenithium/arch/glm53/arch.hpp"
@@ -43,8 +45,11 @@ class StepAdapter final : public core::StepModel {
   int64_t vocab() const override { return m_.config().vocab; }
   int max_rows() const override { return 1; }
   int prefill_chunk() const override { return chunk_; }
+  // Called at the start of each sequence, before the model's begin_sequence (the server's per-request counts).
+  void on_begin(std::function<void()> f) { on_begin_ = std::move(f); }
   void begin(int slot) override {
     check_slot(slot);
+    if (on_begin_) on_begin_();
     m_.begin_sequence();
   }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
@@ -99,9 +104,10 @@ class StepAdapter final : public core::StepModel {
   int chunk_ = 0;
   int last_ = 0;            // row of the last prompt token in the last step of the last prefill call
   std::vector<float> all_;  // logits of one step [rows][vocab]
+  std::function<void()> on_begin_;
 };
 
-// The server's adapter over the device model (step_model.cpp).
-std::unique_ptr<core::StepModel> make_step_model(Model &m, int prefill_chunk);
+// The server's adapter over the device model (step_model.cpp). on_begin (optional): StepAdapter::on_begin.
+std::unique_ptr<core::StepModel> make_step_model(Model &m, int prefill_chunk, std::function<void()> on_begin = {});
 
 }  // namespace xenithium::arch::glm53
