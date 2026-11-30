@@ -43,7 +43,7 @@ constexpr int kRouteLanes = 16;
 constexpr int kGateUpKSplit = 8;
 constexpr int kDownKSplit = 2;  // (TP4's quarters: 1, moe_decode)
 
-template <int M, int PER, bool CPU, bool FULL>
+template <int M, int PER, bool CPU, bool FULL, bool SIG>
 class MoeRouteK;
 template <int M, int KS, bool A8, int MC>
 class MoeGateUpK;
@@ -62,10 +62,28 @@ inline uint32_t ordered16(uint32_t b) {  // Selects only (the early return cost 
   const uint32_t o = (b & 0x8000u) ? (~b & 0xffffu) : (b | 0x8000u);
   return (b & 0x7fffu) > 0x7f80u ? 0u : o;
 }
+// Order-preserving 32-bit image of fp32 bits (MoeRouteMode::sigmoid_norm's keys): -0 -> +0, NaN -> 1 (below every
+// number, -inf = 0x007fffff), so 0 is free for "taken" and for the padding past the experts.
+inline uint32_t ordered32(uint32_t b) {
+  b = b == 0x80000000u ? 0u : b;
+  const uint32_t o = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+  return (b & 0x7fffffffu) > 0x7f800000u ? 1u : o;
+}
+// The route's sigmoid (sigmoid_norm's p and the shared gate): one expression, so equal inputs give equal bits.
+inline float route_sigmoid(float l) { return 1.f / (1.f + sycl::exp(-l)); }
 
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
+}
+// MoeShape::act_clamp c > 0 (GLM 10): g = min(g, c), u = clamp(u, -c, c), on the bf16-rounded g and u, before
+// silu(g) * u. c = 0: no change (a uniform branch; the h arithmetic after it is the same).
+template <int N>
+inline void act_clamp(esimd::simd<float, N> &g, esimd::simd<float, N> &u, float c) SYCL_ESIMD_FUNCTION {
+  if (c > 0.f) {
+    g = esimd::min(g, esimd::simd<float, N>(c));
+    u = esimd::max(esimd::min(u, esimd::simd<float, N>(c)), esimd::simd<float, N>(-c));
+  }
 }
 
 // The rows a slot computes, packed into dense kR-row blocks. At 16-32 rows a routed expert gets
@@ -318,10 +336,20 @@ inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, con
 // pool's rows of its partial). Then x's rows to cpu.x and the request number (a device counter: unique per graph replay)
 // to the mailbox after a system-scope release fence. A per-row rule keeps a sequence's bits from depending on its
 // batch-mates' routes.
-template <int kM, int PER, bool kCpu, bool kFull>
+// kSig (MoeRouteMode::sigmoid_norm, GLM): lane keys = ordered32(p + bias[e]) with p = sigmoid(bf16 logit) in fp32 (bias
+// null = p alone). A pass takes the sub-group max of the keys, then the sub-group min of the expert ids at that key
+// (the lowest id wins a tie; a lane's experts ascend, so its first match is its lowest). After the K passes lane j < K
+// reloads its expert's logit and computes p again (the same expression: the same bits); every lane sums the K p in
+// rank order (select_from_group, a fixed order on every card); w = p / max(sum, route_floor) * route_scale.
+// shared_gate false: rt->shared_gate = 1 and column E is not read (the router has `experts` rows).
+template <int kM, int PER, bool kCpu, bool kFull, bool kSig = false>
 sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
-                  uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, MoeCpuLink cpu = {}) {
+                  uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, MoeCpuLink cpu = {},
+                  const float *bias = nullptr) {
+  static_assert(!kSig || !kFull, "moe route: sigmoid_norm takes the guarded key load");
   const int H = s.hidden;
+  const bool sg_on = s.shared_gate;  // false: the shared expert's weight is 1
+  const float r_scale = s.route_scale, r_floor = s.route_floor;
   const int E = s.experts, K = s.topk, card = s.card, cards = s.cards, per_ep = E / s.cards;
   const int l0 = s.tp ? 0 : card * per_ep, l1 = s.tp ? E : (card + 1) * per_ep;  // the list's experts
   const int T = s.shared_inter / kW;
@@ -339,7 +367,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
     // The list's experts x kM (32 rows x 1,024 experts would be all of the SLM)
     sycl::local_accessor<float, 1> wt(sycl::range<1>(kWide ? 1 : static_cast<size_t>(m1 - m0) * kM), h);
     sycl::local_accessor<int16_t, 1> slot_of(sycl::range<1>(kMoeMaxExperts), h);  // A listed expert's slot
-    h.parallel_for<MoeRouteK<kM, PER, kCpu, kFull>>(
+    h.parallel_for<MoeRouteK<kM, PER, kCpu, kFull, kSig>>(
         sycl::nd_range<1>(kItems, kItems), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kRouteLanes)]] {
           const auto sg = it.get_sub_group();
           const int r = static_cast<int>(sg.get_group_linear_id());
@@ -356,7 +384,23 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
           }
           uint32_t key[PER];
           const float *lr = logits + static_cast<size_t>(r) * ld + lane * PER;
-          if constexpr (kFull) {  // E == kRouteLanes x PER, every lane's PER keys exist: no guards, -1.7 us per launch
+          if constexpr (kSig) {  // fp32 keys p + bias (or p): the 32-bit order; the ids stay implicit (lane PER + x)
+#pragma unroll
+            for (int x = 0; x < PER; x += 4) {
+              const int e0 = lane * PER + x;
+              sycl::vec<float, 4> v4(0.f), b4(0.f);
+              if (e0 + 3 < E) {
+                v4 = *reinterpret_cast<const sycl::vec<float, 4> *>(lr + x);
+                if (bias) b4 = *reinterpret_cast<const sycl::vec<float, 4> *>(bias + e0);
+              }
+#pragma unroll
+              for (int c = 0; c < 4; ++c) {
+                const float p = route_sigmoid(static_cast<float>(bf16(v4[c])));
+                const float kv = p + b4[c];  // + 0 without a bias: p >= +0, so the same bits
+                key[x + c] = e0 + c < E ? ordered32(sycl::bit_cast<uint32_t>(kv)) : 0u;
+              }
+            }
+          } else if constexpr (kFull) {  // E == kRouteLanes x PER, every lane's PER keys exist: no guards, -1.7 us per launch
 #pragma unroll
             for (int x = 0; x < PER; x += 4) {
               const sycl::vec<float, 4> v4 = *reinterpret_cast<const sycl::vec<float, 4> *>(lr + x);
@@ -379,33 +423,61 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             }
           }
           int my_e = 0;
-          float my_v = 0.f, top = 0.f;
-          for (int j = 0; j < K; ++j) {
-            uint32_t m = 0;
+          float wv = 0.f;
+          if constexpr (kSig) {
+            constexpr int kNone = 0x7fffffff;
+            for (int j = 0; j < K; ++j) {
+              uint32_t m = 0;
 #pragma unroll
-            for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
-            m = sycl::reduce_over_group(sg, m, sycl::maximum<uint32_t>());
+              for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
+              m = sycl::reduce_over_group(sg, m, sycl::maximum<uint32_t>());
+              int xi = PER;  // this lane's first expert at the key (its lowest id)
 #pragma unroll
-            for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
-            const uint32_t o = m >> 16;
-            const uint16_t vb = static_cast<uint16_t>((o & 0x8000u) ? (o ^ 0x8000u) : (~o & 0xffffu));
-            const float v = static_cast<float>(sycl::bit_cast<bf16>(vb));
-            if (j == 0) top = v;
-            if (lane == j) {
-              my_e = static_cast<int>(0xffffu - (m & 0xffffu));
-              my_v = v;
+              for (int x = PER - 1; x >= 0; --x) xi = key[x] == m ? x : xi;
+              const int win = sycl::reduce_over_group(sg, xi < PER ? lane * PER + xi : kNone, sycl::minimum<int>());
+              const int wx = win - lane * PER;
+#pragma unroll
+              for (int x = 0; x < PER; ++x) key[x] = x == wx ? 0u : key[x];
+              if (lane == j) my_e = win == kNone ? 0 : win;  // (kNone: topk > experts, refused by the callers)
             }
+            const float pv = lane < K ? route_sigmoid(static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + my_e]))) : 0.f;
+            float z = 0.f;  // rank order on every lane: the same bits on every lane and card
+            for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
+            const float d = z < r_floor ? r_floor : z;
+            wv = pv / d * r_scale;
+          } else {
+            float my_v = 0.f, top = 0.f;
+            for (int j = 0; j < K; ++j) {
+              uint32_t m = 0;
+#pragma unroll
+              for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
+              m = sycl::reduce_over_group(sg, m, sycl::maximum<uint32_t>());
+#pragma unroll
+              for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
+              const uint32_t o = m >> 16;
+              const uint16_t vb = static_cast<uint16_t>((o & 0x8000u) ? (o ^ 0x8000u) : (~o & 0xffffu));
+              const float v = static_cast<float>(sycl::bit_cast<bf16>(vb));
+              if (j == 0) top = v;
+              if (lane == j) {
+                my_e = static_cast<int>(0xffffu - (m & 0xffffu));
+                my_v = v;
+              }
+            }
+            const float ex = lane < K ? sycl::exp(my_v - top) : 0.f;
+            const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
+            wv = ex / z;
           }
-          const float ex = lane < K ? sycl::exp(my_v - top) : 0.f;
-          const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
-          const float wv = ex / z;
           if (lane < K) {
             rt->ids[r][lane] = my_e;
             rt->topw[r][lane] = wv;
           }
           if (lane == 0) {
-            const float g = static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + E]));
-            rt->shared_gate[r] = 1.f / (1.f + sycl::exp(-g));
+            if (sg_on) {
+              const float g = static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + E]));
+              rt->shared_gate[r] = 1.f / (1.f + sycl::exp(-g));
+            } else {
+              rt->shared_gate[r] = 1.f;  // MoeShape::shared_gate false: no gate row, weight 1
+            }
           }
           sycl::group_barrier(it.get_group());  // mask zeroed
           // the CPU path (uniform: every item reads the same words)
@@ -557,6 +629,7 @@ inline esimd::simd<uint8_t, kW4BlockBytes> wload_block(const uint8_t *p) SYCL_ES
 // The operands of one gate_up launch, shared by its work-group bodies.
 struct GateUpArgs {
   int H, I, SI, slots, tiles, tiles_i, HW, G, sgu_tiles;
+  float clamp;  // MoeShape::act_clamp (0 = off)
   const MoeRoute *rt;
   bf16 *h;
   MoeBlobLayout lay;
@@ -660,8 +733,9 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
         us.template select<kW, 1>(r * kW) *= su16;
       }
     }
-    const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
-    const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
+    esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
+    esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
+    act_clamp<kAcc>(gb, ub, a.clamp);  // routed and shared alike
     esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
     bf16 *hp = a.h + static_cast<size_t>(u) * kM * a.HW + col;
 #pragma unroll
@@ -683,6 +757,7 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
   constexpr int kAcc = kR * kW;
   GateUpArgs a{};
   a.H = s.hidden, a.I = s.inter_local(), a.SI = s.shared_inter, a.slots = kM * s.topk;
+  a.clamp = s.act_clamp;
   // A card's shared tiles come from the route record: a fixed 1/cards.
   const int tps_max = a.SI / kW / s.cards;
   a.tiles_i = a.I / kW, a.tiles = std::max(a.tiles_i, tps_max);
@@ -764,6 +839,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
   int8_t *hq = sc.hq;
   float *hs = sc.hs;
   const bool rot = s.rot;
+  const float clamp = s.act_clamp;
   const MoeBlobLayout lay = w.blob;
   const int8_t *sgu = static_cast<const int8_t *>(w.shared_gu.w);
   const float *sgu_scale = w.shared_gu.scale;
@@ -848,8 +924,9 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
                 us.template select<kW, 1>(r * kW) *= su16;
               }
             }
-            const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
-            const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
+            esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
+            esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
+            act_clamp<kAcc>(gb, ub, clamp);
             esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
             if (shared) {
               bf16 *hp = hbuf + (static_cast<size_t>(u) * kM + hh * kR) * HW + (s_lo + j) * kW;
@@ -1149,6 +1226,7 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
   const MoeRoute *rt = sc.route;
   float *part = sc.partial;
   const MoeBlobLayout lay = w.blob;
+  const float clamp = s.act_clamp;
   return q.parallel_for<MoeCpuWaitK<kM>>(
       sycl::nd_range<1>(static_cast<size_t>(kMoeCpuMax) * kWaitItems, kWaitItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         constexpr uint32_t kHAt = 64;  // SLM: [0] the poll's verdict, [64...) h [kM][kWaitHMax] bf16
@@ -1214,8 +1292,9 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
               w4::apply_scale<kR>(ag, w4::group_dot<kR>(rg, a), sg);
               w4::apply_scale<kR>(au, w4::group_dot<kR>(ru, a), su);
             }
-            const esimd::simd<float, kR * kW> gb = esimd::simd<bf16, kR * kW>(ag);
-            const esimd::simd<float, kR * kW> ub = esimd::simd<bf16, kR * kW>(au);
+            esimd::simd<float, kR * kW> gb = esimd::simd<bf16, kR * kW>(ag);
+            esimd::simd<float, kR * kW> ub = esimd::simd<bf16, kR * kW>(au);
+            act_clamp<kR * kW>(gb, ub, clamp);
             esimd::simd<bf16, kR * kW> hv = gb * sigmoid_v<kR * kW>(gb) * ub;
 #pragma unroll
             for (int r = 0; r < kR; ++r) {
@@ -1394,7 +1473,8 @@ void moe_split_tp(const MoeBlobLayout &fl, int hidden, int inter, int cards, int
 namespace {
 template <int kM>
 sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
-                        uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, const MoeCpuLink &cpu = {}) {
+                        uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, const MoeCpuLink &cpu = {},
+                        const float *bias = nullptr) {
   // The CPU path and the key guards compiled only where needed; with the select-only ordered16 the 512-expert
   constexpr int kBig = kMoeMaxExperts / kRouteLanes;
   const bool full = s.experts == 32 * kRouteLanes || s.experts == kBig * kRouteLanes;
@@ -1405,6 +1485,16 @@ sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float
   using F = std::false_type;
   using P32 = std::integral_constant<int, 32>;
   using PB = std::integral_constant<int, kBig>;
+  if (s.route == MoeRouteMode::sigmoid_norm) {  // the guarded key load only (GLM's 288 experts are not a full lane set)
+    const float *b = s.route_bias ? bias : nullptr;
+    auto sig = [&](auto per, auto cpu_t) {
+      return route<kM, decltype(per)::value, decltype(cpu_t)::value, false, true>(q, s, rows, logits, ld, blobs, rt, hits, xin, cold, cpu, b);
+    };
+    if constexpr (kM <= kMoeCpuRows) {
+      if (cpu.mail) return s.experts <= 32 * kRouteLanes ? sig(P32{}, T{}) : sig(PB{}, T{});
+    }
+    return s.experts <= 32 * kRouteLanes ? sig(P32{}, F{}) : sig(PB{}, F{});
+  }
   if constexpr (kM <= kMoeCpuRows) {  // the CPU path's launches
     if (cpu.mail) {
       if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, T{}, T{}) : go(P32{}, T{}, F{});
@@ -1422,12 +1512,32 @@ sycl::event moe_cpu_state_init(sycl::queue &q, uint32_t *state) {
   });
 }
 
-sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt) {
+namespace {
+// The route fields of MoeShape (spec 6.1), checked by moe_decode and moe_route. bias: MoeWeights::route_bias.
+void check_route(const MoeShape &s, const float *bias, int ld, const char *who) {
+  const std::string w = who;
+  if (s.route != MoeRouteMode::softmax_topk && s.route != MoeRouteMode::sigmoid_norm) throw std::invalid_argument(w + ": unknown MoeShape::route");
+  if (s.route == MoeRouteMode::softmax_topk && (s.route_bias || s.route_scale != 1.f || s.route_floor != 0.f))
+    throw std::invalid_argument(w + ": route_bias, route_scale and route_floor need MoeRouteMode::sigmoid_norm");
+  if (s.route_bias && !bias) throw std::invalid_argument(w + ": MoeShape::route_bias needs MoeWeights::route_bias (device fp32 [experts])");
+  if (!(s.route_floor >= 0.f) || !std::isfinite(s.route_scale)) throw std::invalid_argument(w + ": route_floor must be >= 0 and route_scale finite");
+  if (s.topk < 1 || s.topk > kMoeMaxTopk || s.topk > s.experts || s.experts > kMoeMaxExperts || s.experts % 4)
+    throw std::invalid_argument(w + ": topk 1..min(16, experts), experts a multiple of 4 up to 1024");
+  if (ld < s.experts + (s.shared_gate ? 1 : 0) || ld % 4) throw std::invalid_argument(w + ": logits ld must be >= experts (+ 1 with the shared gate) and a multiple of 4");
+}
+}  // namespace
+
+sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
+                      const float *route_bias) {
   if (rows < 1 || rows > kMoeRows) throw std::invalid_argument("moe_route: rows");
+  if (s.route != MoeRouteMode::softmax_topk) check_route(s, route_bias, ld, "moe_route");  // (the softmax path: unchecked, as before)
+  const float *b = route_bias;
   const int sh = row_shape(rows);
-  if (sh == kMaxShape) return route_shape<kMaxShape>(q, s, rows, logits, ld, blobs, rt);  // 64 rows
-  if (sh == 32) return route_shape<32>(q, s, rows, logits, ld, blobs, rt);
-  return sh == 4 ? route_shape<4>(q, s, rows, logits, ld, blobs, rt) : sh == 8 ? route_shape<8>(q, s, rows, logits, ld, blobs, rt) : route_shape<16>(q, s, rows, logits, ld, blobs, rt);
+  if (sh == kMaxShape) return route_shape<kMaxShape>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b);  // 64 rows
+  if (sh == 32) return route_shape<32>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b);
+  return sh == 4   ? route_shape<4>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b)
+         : sh == 8 ? route_shape<8>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b)
+                   : route_shape<16>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b);
 }
 
 // [slot][row] blocks at the model's largest step (MoeShape:rows_cap; a launch lays them out by its own shape)
@@ -1574,7 +1684,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   }
   if (sc.stamps) stamp(q, sc.stamps);
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
-  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link);
+  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link, w.route_bias);
   if (sc.stamps) stamp(q, sc.stamps + 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
@@ -1665,7 +1775,7 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
   MoeEvents e;
   e.router = dense_gemm(q, rows, x, w.router, sc.logits);
   if (sc.stamps) stamp(q, sc.stamps);
-  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits);
+  e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, nullptr, nullptr, {}, w.route_bias);
   if (sc.stamps) stamp(q, sc.stamps + 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
@@ -1698,8 +1808,13 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (s.hidden % kGroup || s.inter % kGroup || s.shared_inter % (kKCall * s.cards) || (s.shared_inter / kW) % s.cards ||
       s.hidden % kCombineCols)
     throw std::invalid_argument("moe_decode: hidden and inter must be multiples of 128 (shared inter split by 16-k calls)");
-  if (w.router.n < s.experts + 1 || w.router.k != s.hidden || w.router.kind != DenseKind::bf16)
-    throw std::invalid_argument("moe_decode: router must be bf16 [experts + 1][hidden]");
+  // The router: [experts][hidden] + the shared gate's row E (MoeShape::shared_gate), padded to a multiple of 16 rows
+  // (dense_gemm); the logits' row stride is router.n.
+  if (w.router.n < s.experts + (s.shared_gate ? 1 : 0) || w.router.k != s.hidden || w.router.kind != DenseKind::bf16)
+    throw std::invalid_argument(s.shared_gate ? "moe_decode: router must be bf16 [experts + 1][hidden] (row experts = the shared gate)"
+                                              : "moe_decode: router must be bf16 [experts][hidden] (MoeShape::shared_gate false)");
+  check_route(s, w.route_bias, w.router.n, "moe_decode");
+  if (!(s.act_clamp >= 0.f) || std::isinf(s.act_clamp)) throw std::invalid_argument("moe_decode: act_clamp must be finite and >= 0 (0 = off)");
   if (w.shared_gu.kind != DenseKind::i8 || w.shared_gu.n != 2 * s.shared_inter || w.shared_gu.k != s.hidden ||
       w.shared_down.kind != DenseKind::i8 || w.shared_down.n != s.hidden || w.shared_down.k != s.shared_inter)
     throw std::invalid_argument("moe_decode: shared expert must be int8 gate|up [2 si][hidden] and down [hidden][si]");
@@ -1732,17 +1847,54 @@ float bf(float v) { return static_cast<float>(bf16(v)); }
 }  // namespace
 
 void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o) {
-  const int E = s.experts, H = s.hidden, K = s.topk;
+  const int E = s.experts, H = s.hidden;
+  std::vector<float> lg(static_cast<size_t>(rows) * E);
+  for (int r = 0; r < rows; ++r)
+    for (int e = 0; e < E; ++e) {
+      double acc = 0;
+      for (int k = 0; k < H; ++k) acc += static_cast<double>(x[static_cast<size_t>(r) * H + k]) * w.router[static_cast<size_t>(e) * H + k];
+      lg[static_cast<size_t>(r) * E + e] = bf(static_cast<float>(acc));
+    }
+  if (s.route_bias && w.route_bias.size() != static_cast<size_t>(E)) throw std::invalid_argument("moe_route_ref: MoeShape::route_bias needs MoeRefWeights::route_bias [experts]");
+  moe_route_ref_logits(s, rows, lg.data(), E, s.route_bias ? w.route_bias.data() : nullptr, o);
+}
+
+void moe_route_ref_logits(const MoeShape &s, int rows, const float *logits, int ld, const float *route_bias, MoeRefOut &o) {
+  const int E = s.experts, K = s.topk;
+  if (s.route_bias && !route_bias) throw std::invalid_argument("moe_route_ref_logits: MoeShape::route_bias needs the bias");
   o.ids.assign(static_cast<size_t>(rows) * K, 0);
   o.topw.assign(static_cast<size_t>(rows) * K, 0.f);
   o.logits.assign(static_cast<size_t>(rows) * E, 0.f);
   for (int r = 0; r < rows; ++r) {
+    for (int e = 0; e < E; ++e) o.logits[static_cast<size_t>(r) * E + e] = bf(logits[static_cast<size_t>(r) * ld + e]);
+    const float *lr = &o.logits[static_cast<size_t>(r) * E];
+    if (s.route == MoeRouteMode::sigmoid_norm) {
+      // p = sigmoid(bf16 logit) fp32; key = p + bias (fp32); the topk largest keys, ties to the lowest id (NaN keys last);
+      // w = p / max(sum of the topk p in rank order, floor) * scale
+      std::vector<float> p(E);
+      std::vector<std::pair<float, int>> v(E);
+      for (int e = 0; e < E; ++e) {
+        p[e] = 1.f / (1.f + std::exp(-lr[e]));
+        const float kv = s.route_bias ? p[e] + route_bias[e] : p[e];
+        v[e] = {kv == 0.f ? 0.f : kv, e};  // -0 == +0
+      }
+      std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
+        const bool an = std::isnan(a.first), bn = std::isnan(b.first);
+        if (an != bn) return bn;  // NaN last
+        return a.first > b.first;
+      });
+      float z = 0.f;
+      for (int j = 0; j < K; ++j) z += p[v[j].second];
+      const float d = z < s.route_floor ? s.route_floor : z;
+      for (int j = 0; j < K; ++j) {
+        o.ids[static_cast<size_t>(r) * K + j] = v[j].second;
+        o.topw[static_cast<size_t>(r) * K + j] = p[v[j].second] / d * s.route_scale;
+      }
+      continue;
+    }
     std::vector<std::pair<float, int>> v(E);
     for (int e = 0; e < E; ++e) {
-      double acc = 0;
-      for (int k = 0; k < H; ++k) acc += static_cast<double>(x[static_cast<size_t>(r) * H + k]) * w.router[static_cast<size_t>(e) * H + k];
-      const float l = bf(static_cast<float>(acc));
-      o.logits[static_cast<size_t>(r) * E + e] = l;
+      const float l = lr[e];
       v[e] = {l == 0.f ? 0.f : l, e};  // -0 == +0
     }
     std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
@@ -1769,6 +1921,16 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
   const int H = s.hidden, I = s.inter, SI = s.shared_inter, K = s.topk, C = s.cards, per = s.experts / s.cards;
   o.out.assign(static_cast<size_t>(rows) * H, 0.f);
   auto silu = [](float g) { return g / (1.f + std::exp(-g)); };
+  // h from the bf16 g and u: MoeShape::act_clamp c > 0 clamps g to <= c and u to [-c, c] first
+  const float cl = s.act_clamp;
+  auto act = [&](float gb, float ub) {
+    if (cl > 0.f) {
+      gb = std::min(gb, cl);
+      ub = std::min(std::max(ub, -cl), cl);
+    }
+    return bf(silu(gb) * ub);
+  };
+  if (s.shared_gate && w.shared_gate.size() != static_cast<size_t>(H)) throw std::invalid_argument("moe_ref: MoeShape::shared_gate needs MoeRefWeights::shared_gate [hidden]");
   // block Hadamard (host), bf16-rounded like the device
   auto hadamard_bf = [](float *v, int len, int n) {
     for (int b = 0; b < len; b += n) {
@@ -1792,9 +1954,12 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
       hadamard_bf(xrot.data(), H, 128);
       xe = xrot.data();
     }
-    double sgl = 0;
-    for (int k = 0; k < H; ++k) sgl += static_cast<double>(xr[k]) * w.shared_gate[k];
-    const float sgate = 1.f / (1.f + std::exp(-bf(static_cast<float>(sgl))));
+    float sgate = 1.f;  // MoeShape::shared_gate false: weight 1
+    if (s.shared_gate) {
+      double sgl = 0;
+      for (int k = 0; k < H; ++k) sgl += static_cast<double>(xr[k]) * w.shared_gate[k];
+      sgate = 1.f / (1.f + std::exp(-bf(static_cast<float>(sgl))));
+    }
     std::vector<float> total(H, 0.f);
     for (int c = 0; c < C; ++c) {
       std::vector<float> p(H, 0.f);
@@ -1821,7 +1986,7 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
             u += static_cast<double>(xe[k]) * ex->up[static_cast<size_t>(k) * I + n];
           }
           const float gb = bf(static_cast<float>(g)), ub = bf(static_cast<float>(u));
-          h[n] = bf(silu(gb) * ub);
+          h[n] = act(gb, ub);
         }
         if (s.rot) hadamard_bf(h.data(), I, 64);  // 64-blocks: each card's TP slice is block-aligned
         o.h[{r, e}] = h;
@@ -1844,7 +2009,7 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
           g += static_cast<double>(xr[k]) * w.s_gate[static_cast<size_t>(n) * H + k];
           u += static_cast<double>(xr[k]) * w.s_up[static_cast<size_t>(n) * H + k];
         }
-        h[n] = bf(silu(bf(static_cast<float>(g))) * bf(static_cast<float>(u)));
+        h[n] = act(bf(static_cast<float>(g)), bf(static_cast<float>(u)));
       }
       o.h[{r, -1 - c}] = h;
       if (force) h = force->at({r, -1 - c});
