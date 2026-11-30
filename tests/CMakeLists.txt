@@ -38,6 +38,7 @@ xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layou
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
 xenithium_test(gdn GPU LIBS xenithium_kernels)
+xenithium_test(kda GPU LIBS xenithium_kernels)  # the KDA decode block on real GLM layer 0 weights (skips without the weight dump)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.
 add_executable(xenithium-check-trained-qsa-storage check_trained_qsa_storage.cpp)
@@ -52,6 +53,10 @@ target_link_libraries(xenithium-xrv-qsa-trained-score PRIVATE xenithium_kernels)
 add_executable(xenithium-bench-gdn-core bench_gdn_core.cpp)
 xenithium_sycl(xenithium-bench-gdn-core)
 target_link_libraries(xenithium-bench-gdn-core PRIVATE xenithium_kernels)
+# The KDA decode block's launch times on one card (TP2 half of a GLM-5.3-Flash layer, synthetic weights). Not a ctest.
+add_executable(xenithium-bench-kda bench_kda.cpp)
+xenithium_sycl(xenithium-bench-kda)
+target_link_libraries(xenithium-bench-kda PRIVATE xenithium_kernels)
 xenithium_test(gqa GPU LIBS xenithium_kernels)
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
