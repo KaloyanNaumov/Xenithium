@@ -33,12 +33,21 @@ struct IqBlobLayout {
   int hidden = 0, inter = 0, cards = 2;
   size_t gate = 0, up = 0, down = 0;  // section offsets in a card blob (each a multiple of 64)
   size_t bytes = 0, stride = 0;  // payload; stride = bytes rounded up to 4 KiB
+  // An inter_c that is not a multiple of 256 (DeepSeek: 1,152 = 4.5 super-blocks). Card c takes the whole super-blocks
+  // dn_first(c) .. dn_first(c) + dn_nb() - 1 of every down row (DeepSeek: card 0 blocks 0..4, card 1 blocks 4..8).
+  // Its down input is a buffer of dn_k() values: its inter_c h values at offset c * h_pad, the other values 0.
+  int dn_blocks = 0;  // super-blocks of one card's part of a down row. 0 = inter_c() / 256 (GLM). DeepSeek: 5
+  int h_pad = 0;  // dn_k() - inter_c(). 0 (GLM). DeepSeek: 128
   int inter_c() const { return inter / cards; }
+  int dn_nb() const { return dn_blocks ? dn_blocks : inter_c() / 256; }
+  int dn_k() const { return dn_nb() * 256; }  // k of one card's part of a down row
+  int dn_first(int card) const { return card * inter_c() / 256; }  // first super-block of the card's part of a down row
   int gu_row_bytes() const { return hidden / 256 * iq_block_bytes(gu); }  // one gate or up row (k = hidden)
-  int dn_row_bytes() const { return inter_c() / 256 * iq_block_bytes(dn); }  // one card's part of a down row
+  int dn_row_bytes() const { return dn_nb() * iq_block_bytes(dn); }  // one card's part of a down row
 };
 
-// Requirements: hidden % 256 == 0, inter % (256 * cards) == 0.
+// Requirements: hidden % 256 == 0, inter % cards == 0, and inter_c % 256 == 0 (GLM) or cards == 2 and
+// inter_c % 256 == 128 (DeepSeek: dn_blocks = inter_c / 256 + 1, h_pad = 128).
 inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn) {
   auto up64 = [](size_t v) { return (v + 63) / 64 * 64; };
   IqBlobLayout l;
@@ -47,6 +56,10 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
   l.hidden = hidden;
   l.inter = inter;
   l.cards = cards;
+  if (l.inter_c() % 256) {
+    l.dn_blocks = l.inter_c() / 256 + 1;
+    l.h_pad = l.dn_k() - l.inter_c();
+  }
   const size_t gu_bytes = size_t(l.inter_c()) * l.gu_row_bytes();
   l.gate = 0;
   l.up = up64(l.gate + gu_bytes);
@@ -61,6 +74,7 @@ struct IqExpertView {
   const uint8_t *gate = nullptr;  // inter_c rows x gu_row_bytes, contiguous: this card's gate rows
   const uint8_t *up = nullptr;  // the same for up
   const uint8_t *down = nullptr;  // row n (n = 0..hidden-1) at down + n * dn_stride: dn_row_bytes of this card's k range
+  // (GGUF in place: the row's super-blocks from dn_first(card))
   uint32_t dn_stride = 0;  // card blob: dn_row_bytes. GGUF in place: inter / 256 * iq_block_bytes(dn)
 };
 
