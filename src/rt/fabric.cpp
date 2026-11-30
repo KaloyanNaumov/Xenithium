@@ -70,7 +70,7 @@ void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
   // Host USM is coherent behind the system-scope fence in mail_take (cf. PR #2).
   (void)r;
   void *p = alloc_host(bytes);
-  mail_.push_back({p, bytes});
+  mail_.push_back({p, bytes, {}});
   return p;
 }
 
