@@ -1940,6 +1940,7 @@ int bench(int iters, int pos0) {
   for (const int R : {1, 4}) {
     uint64_t ref[4] = {};
     for (const int bound : {pos0 + R, 16384, 65536}) {
+      if (bound < pos0 + R) continue;  // a bucket below the position: not a bound
       const k::QsaStep st{d.pos, bound};
       auto run = [&] { return k::qsa_decode(q, s, R, d.x, d.w, d.c, d.rope, st, d.sc, nullptr, 0, d.out); };
       for (int i = 0; i < 50; ++i) run();
