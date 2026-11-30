@@ -9,8 +9,8 @@
 // written by card 0 over P2P: card 1 polls locally) runs only with XEN_WIRELAT_P2P=1 and the driver's yes for 0 -> 1.
 //
 // Safety (a killed probe with a kernel still polling its mailbox reset card B's GT, 2026-11-30): every mailbox wait
-// is short (XEN_WIRELAT_WAIT_CYCLES, default 2.8e7 rdtsc cycles), each placement starts with a 4-call dry run, a
-// placement stops at its first mailbox error, and SIGTERM / SIGINT stop the probe after the calls in flight drain.
+// is short (XEN_WIRELAT_WAIT_CYCLES, default 2.8e7 rdtsc cycles), each placement starts with a 4-call dry run, the
+// probe stops at its first mailbox error (lead, 02:45: no retry), and SIGTERM / SIGINT stop the probe after the calls in flight drain.
 // Each stage prints a line on stderr, so a hang shows where it is.
 #include <algorithm>
 #include <csignal>
@@ -75,8 +75,9 @@ int cmd_wirelat(int iters) {
   if (const char *v = std::getenv("XEN_WIRELAT_P2P"); v && v[0] == '1' && fab.can_access(0, 1)) places.push_back({"mixed", 5});
   std::printf("wirelat: %d calls chained per run, %d runs per row; us per call = steady GPU time per call on each card\n", kChain, iters);
   std::printf("place   rows wire     n  c0 us/call  c1 us/call  c0 kern  c1 kern  err  value\n");
+  bool failed = false;
   for (const auto &pl : places) {
-    if (g_stop) break;
+    if (g_stop || failed) break;
     std::fprintf(stderr, "wirelat: place %s\n", pl.name);
     uint32_t *box[2] = {nullptr, nullptr};
     for (int c = 0; pl.kind && c < 2; ++c) {
@@ -103,11 +104,12 @@ int cmd_wirelat(int iters) {
       for (int c = 0; c < 2; ++c) fab.compute(c).wait_and_throw();
     };
     uint32_t e[2];
+    bool broken = false;
     chain(1, 64, 4, nullptr);
     if (read_err(e)) {
-      std::printf("%-7s dry run (4 calls, 1 row, n 64): mailbox error %u/%u; placement skipped\n", pl.name, e[0], e[1]);
+      std::printf("%-7s dry run (4 calls, 1 row, n 64): mailbox error %u/%u; probe stopped\n", pl.name, e[0], e[1]);
+      failed = true;
     } else {
-      bool broken = false;
       for (int rows : {1, 2, 4, 8, 16, 32})
         for (int wf = 0; wf < (pl.kind ? 3 : 1); ++wf)
           for (int n : {64, 2560, kN}) {
@@ -130,17 +132,19 @@ int cmd_wirelat(int iters) {
                                   1e-3);
               }
             }
-            if (!broken) read_err(e);
+            if (!broken && read_err(e)) broken = true;
             bf16 v[2];
             for (int c = 0; c < 2; ++c) fab.compute(c).memcpy(&v[c], out[c] + static_cast<size_t>(rows - 1) * n + n - 1, 2).wait();
             std::printf("%-7s %4d %-5s %5d %11.2f %11.2f %8.2f %8.2f  %u/%u  %.2f/%.2f%s\n", pl.name, rows, wf == 2 ? "int8" : wf == 1 ? "bf16" : "fp32", n,
                         med(per[0]), med(per[1]), med(kern[0]), med(kern[1]), e[0], e[1], static_cast<float>(v[0]), static_cast<float>(v[1]),
-                        broken ? "  (mailbox error: rest of this placement skipped)" : "");
+                        broken ? "  (mailbox error: probe stopped)" : "");
           }
     }
     for (int c = 0; c < 2; ++c)
       if (box[c]) fab.release(box[c]);
+    failed = failed || broken;
   }
   if (g_stop) std::printf("wirelat: stopped by a signal after the calls in flight drained\n");
-  return g_stop ? 1 : 0;
+  if (failed) std::printf("wirelat: FAIL mailbox error\n");
+  return g_stop || failed ? 1 : 0;
 }
