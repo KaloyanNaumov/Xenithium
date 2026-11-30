@@ -224,6 +224,34 @@ XEN_IQ512 inline void store_sh(float *sh, float d, __m512i s) {
   _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(v)));
 }
 
+// IQ2_XXS / IQ3_XXS chunks: codes qword p holds the weights 8 ord[p] .. 8 ord[p] + 7 of the chunk (ord = 0, 4, 1, 5, 2, 6,
+// 3, 7), so the in-lane unpacks give weights 0..31 (lo) and 32..63 (hi) in order. p2 / p3: the code permutations with
+// their qwords in that order; spread: iq_sign_spread in the same order.
+struct XxsTabs {
+  alignas(64) uint8_t p2[4][64], p3[4][64], spread[4][64];
+};
+const XxsTabs &xxs_tabs() {
+  static const XxsTabs t = [] {
+    XxsTabs r{};
+    constexpr int ord[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+    for (int c = 0; c < 4; ++c)
+      for (int p = 0; p < 8; ++p) {
+        for (int k = 0; k < 8; ++k) {
+          r.p2[c][8 * p + k] = iqt::iq2xxs_cperm[c][8 * ord[p] + k];
+          r.p3[c][8 * p + k] = iqt::iq3xxs_cperm[c][8 * ord[p] + k];
+        }
+        for (int k = 0; k < 8; ++k) r.spread[c][8 * p + k] = iqt::iq_sign_spread[c][8 * ord[p] + k];
+      }
+    return r;
+  }();
+  return t;
+}
+XEN_IQ512 inline void to_bf16_ilv(__m512i codes, __m512i tbl, __m512i &lo, __m512i &hi) {
+  const __m512i z = _mm512_setzero_si512();
+  lo = _mm512_permutexvar_epi16(_mm512_unpacklo_epi8(codes, z), tbl);
+  hi = _mm512_permutexvar_epi16(_mm512_unpackhi_epi8(codes, z), tbl);
+}
+
 template <IqType T>
 struct Dec512;
 
@@ -232,6 +260,7 @@ template <>
 struct Dec512<IqType::iq2_xxs> {
   __m512i L0, L1, L2, L3, H0, H1, H2, H3, tbl, vctl, ctrl, bitpat, k0, k1;
   __m512i clo, chi, signs;
+  const XxsTabs *tabs = &xxs_tabs();
   XEN_IQ512 Dec512()
       : L0(ld512(iqt::iq2xxs_code_lo)), L1(ld512(iqt::iq2xxs_code_lo + 64)), L2(ld512(iqt::iq2xxs_code_lo + 128)),
         L3(ld512(iqt::iq2xxs_code_lo + 192)), H0(ld512(iqt::iq2xxs_code_hi)), H1(ld512(iqt::iq2xxs_code_hi + 64)),
@@ -247,10 +276,10 @@ struct Dec512<IqType::iq2_xxs> {
     chi = lut256(qv, h7, H0, H1, H2, H3);
   }
   XEN_IQ512 void chunk(const uint8_t *, int c, __m512i &lo, __m512i &hi) const {
-    __m512i codes = _mm512_and_si512(_mm512_multishift_epi64_epi8(vctl, _mm512_permutex2var_epi8(clo, ld512(iqt::iq2xxs_cperm[c]), chi)), _mm512_set1_epi8(3));
-    const __mmask64 neg = _mm512_test_epi8_mask(_mm512_permutexvar_epi8(ld512(iqt::iq_sign_spread[c]), signs), bitpat);
+    __m512i codes = _mm512_and_si512(_mm512_multishift_epi64_epi8(vctl, _mm512_permutex2var_epi8(clo, ld512(tabs->p2[c]), chi)), _mm512_set1_epi8(3));
+    const __mmask64 neg = _mm512_test_epi8_mask(_mm512_permutexvar_epi8(ld512(tabs->spread[c]), signs), bitpat);
     codes = _mm512_mask_add_epi8(codes, neg, codes, _mm512_set1_epi8(16));
-    to_bf16(codes, tbl, lo, hi);
+    to_bf16_ilv(codes, tbl, lo, hi);
   }
 };
 
@@ -259,6 +288,7 @@ template <>
 struct Dec512<IqType::iq3_xxs> {
   __m512i L0, L1, L2, L3, H0, H1, H2, H3, tbl, vctl, ctrl, bitpat, k0, k1;
   __m512i clo, chi, signs;
+  const XxsTabs *tabs = &xxs_tabs();
   XEN_IQ512 Dec512()
       : L0(ld512(iqt::iq3xxs_code_lo)), L1(ld512(iqt::iq3xxs_code_lo + 64)), L2(ld512(iqt::iq3xxs_code_lo + 128)),
         L3(ld512(iqt::iq3xxs_code_lo + 192)), H0(ld512(iqt::iq3xxs_code_hi)), H1(ld512(iqt::iq3xxs_code_hi + 64)),
@@ -275,10 +305,10 @@ struct Dec512<IqType::iq3_xxs> {
     chi = lut256(qi, h7, H0, H1, H2, H3);
   }
   XEN_IQ512 void chunk(const uint8_t *, int c, __m512i &lo, __m512i &hi) const {
-    __m512i codes = _mm512_and_si512(_mm512_multishift_epi64_epi8(vctl, _mm512_permutex2var_epi8(clo, ld512(iqt::iq3xxs_cperm[c]), chi)), _mm512_set1_epi8(7));
-    const __mmask64 neg = _mm512_test_epi8_mask(_mm512_permutexvar_epi8(ld512(iqt::iq_sign_spread[c]), signs), bitpat);
+    __m512i codes = _mm512_and_si512(_mm512_multishift_epi64_epi8(vctl, _mm512_permutex2var_epi8(clo, ld512(tabs->p3[c]), chi)), _mm512_set1_epi8(7));
+    const __mmask64 neg = _mm512_test_epi8_mask(_mm512_permutexvar_epi8(ld512(tabs->spread[c]), signs), bitpat);
     codes = _mm512_mask_add_epi8(codes, neg, codes, _mm512_set1_epi8(16));
-    to_bf16(codes, tbl, lo, hi);
+    to_bf16_ilv(codes, tbl, lo, hi);
   }
 };
 
