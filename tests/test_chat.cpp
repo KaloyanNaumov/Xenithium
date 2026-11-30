@@ -295,6 +295,33 @@ int main(int argc, char **argv) {
     }
   }
 
+  // GLM-5.3-Flash (arch glm53): llama.cpp's renders of its template, its parser (GLM-4.7-style, reasoning always open),
+  // and the Jinja renderer over the same template (tests/data/glm53_chat_template.jinja) against the same renders.
+  size_t glm_render = 0, glm_parser = 0;
+  {
+    json::Value gl;
+    auto fmt_gl = text::open_chat_format("glm53");
+    if (check(fmt_gl != nullptr, "open_chat_format(glm53)") && load_golden(default_golden("chat_golden_glm53.json"), gl)) {
+      auto named = [](const json::Value &c, const std::string &prefix) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string(prefix + *c.get_string("name")));
+        return cc;
+      };
+      const auto &r = gl.get_array("render")->arr;
+      for (const auto &c : r) render_case(*fmt_gl, named(c, "glm53/"));
+      const auto &pc = gl.get_array("parser")->arr;
+      for (const auto &c : pc) parser_case(*fmt_gl, named(c, "glm53/"));
+      glm_render = r.size(), glm_parser = pc.size();
+      std::string note;
+      auto jf = text::open_chat_format("glm53", "", default_golden("glm53_chat_template.jinja"), &note);
+      if (check(jf != nullptr, "jinja glm53: " + note)) {
+        for (const auto &c : r) render_case(*jf, named(c, "jinja-glm53/"));
+      }
+    } else {
+      check(false, "chat_golden_glm53.json");
+    }
+  }
+
   // The Jinja renderer (text/jinja.hpp) over each checkpoint's own template against the same golden renders: the
   // interpreter's gate. A checkpoint that is not on this machine is skipped.
   size_t jinja_cases = 0;
@@ -329,8 +356,8 @@ int main(int argc, char **argv) {
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
-              "jinja %zu render cases\n",
-              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, jinja_cases);
+              "glm53 %zu render (+ jinja), %zu parser; jinja %zu render cases\n",
+              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, glm_render, glm_parser, jinja_cases);
   std::printf("chat: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
