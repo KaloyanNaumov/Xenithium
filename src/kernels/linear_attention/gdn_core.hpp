@@ -176,6 +176,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         // every load is out (an SLM store waits for its load: one store between two loads costs a round trip); the 16-row
         // instance stores them as they come (its registers are full).
         constexpr bool kRegStage = KM <= 8;
+        // 1 current row, 1 previous row (the decode step): the conv reads both rows from registers, nothing is staged
+        constexpr bool kRegOnly = kRegStage && NR == 1 && NP == 1 && !TREE;
         int acc0 = 0, par = hpar;
         size_t slot = 0;
         if (segm) {
@@ -306,7 +308,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           for (int j = 0; j < 2 * kM; ++j) part[j] = esimd::reduce<float>(acc[j], std::plus<>());
           esimd::slm_block_store<float, 2 * kM>(slm_off(kAbBase + i * 2 * kM), part);
         }
-        if constexpr (kRegStage) {
+        if constexpr (kRegStage && !kRegOnly) {
 #pragma unroll
           for (int G = 0; G < 3; ++G) {
 #pragma unroll
@@ -343,7 +345,10 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           const bool tconv = TREE && (tw & kTreeFlag);  // a chain record runs the chain loop over every row
           for (int t = 0; t < (tconv ? A : T); ++t) {
             const int sr = t < A ? t : kM + t - A;
-            const esimd::simd<float, VR> u = round_bf16<VR>(esimd::slm_block_load<float, VR>(slm_off((sr * 3 + G) * kD + i * VR)));
+            esimd::simd<float, VR> raw;
+            if constexpr (kRegOnly) raw = t < A ? pst[G][0] : cst[G][0];  // A <= accept_max = 1; one current row
+            else raw = esimd::slm_block_load<float, VR>(slm_off((sr * 3 + G) * kD + i * VR));
+            const esimd::simd<float, VR> u = round_bf16<VR>(raw);
             esimd::simd<float, VR * kGdnTaps> wtt = wt[G];
             const esimd::simd<float, VR> c = conv4<VR>(wtt, w0, w1, w2, u);
             const esimd::simd<float, VR> o = round_bf16<VR>(c * sigmoid_v<VR>(c));
@@ -447,6 +452,11 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const uint64_t aux = TREE ? rec_word(sgr, kSegTreeAux, kSegTreeAux2) : 0ull;  // side / save / restore rows (rows.hpp)
         esimd::simd<float, TREE ? VR * kD : 16> Shold;  // the holder's state around a side leaf
         const bool save_reg = kSaveSlm && ((aux >> 48) & 1u);  // a tree's only saved state: in SLM (kSaveBase)
+        // each row's k, v and q rows come from SLM one row ahead (all rows are final after the barriers above), so a row's
+        // loads overlap the previous row's update instead of heading its own chain
+        esimd::simd<float, kD> krn = esimd::slm_block_load<float, kD>(slm_off(kConvBase + 1 * kD));
+        esimd::simd<float, kD> qrn = esimd::slm_block_load<float, kD>(slm_off(kConvBase + 0 * kD));
+        esimd::simd<float, VR> vvn = esimd::slm_block_load<float, VR>(slm_off(kConvBase + 2 * kD + i * VR));
         for (int t = 0; t < T; ++t) {
           bool side = false;  // a side leaf (its update in temporaries: the holder's state stays)
           if constexpr (TREE) {
@@ -465,8 +475,13 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
               side = (aux >> j) & 1u;
             }
           }
-          const esimd::simd<float, kD> kr = esimd::slm_block_load<float, kD>(slm_off(kConvBase + (t * 3 + 1) * kD));
-          const esimd::simd<float, VR> vv = esimd::slm_block_load<float, VR>(slm_off(kConvBase + (t * 3 + 2) * kD + i * VR));
+          const esimd::simd<float, kD> kr = krn, qrc = qrn;
+          const esimd::simd<float, VR> vv = vvn;
+          if (t + 1 < T) {
+            krn = esimd::slm_block_load<float, kD>(slm_off(kConvBase + ((t + 1) * 3 + 1) * kD));
+            qrn = esimd::slm_block_load<float, kD>(slm_off(kConvBase + ((t + 1) * 3 + 0) * kD));
+            vvn = esimd::slm_block_load<float, VR>(slm_off(kConvBase + ((t + 1) * 3 + 2) * kD + i * VR));
+          }
           esimd::simd<float, kD> kn = kr;  // normalised in 1b
           if (!pre) kn = kr * rsqrt_ieee(esimd::reduce<float>(kr * kr, std::plus<>()) + 1e-6f);
           const float dc = decay[t], bt = beta[t];
@@ -483,7 +498,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             Sb.template select<kD, 1>(j * kD) = kn * d + row;
           }
           if (t >= A) {
-            const esimd::simd<float, kD> qr = esimd::slm_block_load<float, kD>(slm_off(kConvBase + (t * 3 + 0) * kD));
+            const esimd::simd<float, kD> qr = qrc;
             esimd::simd<float, kD> qn = qr;  // normalised and scaled in 1b
             if (!pre) qn = qr * (rsqrt_ieee(esimd::reduce<float>(qr * qr, std::plus<>()) + 1e-6f) * scale);
             esimd::simd<float, VR> ov;
@@ -549,9 +564,13 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
 #pragma unroll
           for (int G = 0; G < 3; ++G) {
             if (!(G == 2 || hv % rep == 0)) continue;  // q / k: the first value head of each key head keeps them
-            for (int r = 0; r < srows; ++r)
-              esimd::block_store<float, VR>(ylog + static_cast<size_t>(r) * ldy + ch0[G],
-                                            esimd::slm_block_load<float, VR>(slm_off(((kM + r) * 3 + G) * kD + i * VR)));
+            if constexpr (kRegOnly) {
+              esimd::block_store<float, VR>(ylog + ch0[G], cst[G][0]);
+            } else {
+              for (int r = 0; r < srows; ++r)
+                esimd::block_store<float, VR>(ylog + static_cast<size_t>(r) * ldy + ch0[G],
+                                              esimd::slm_block_load<float, VR>(slm_off(((kM + r) * 3 + G) * kD + i * VR)));
+            }
           }
         }
       });
