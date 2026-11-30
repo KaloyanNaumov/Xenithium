@@ -25,8 +25,8 @@ xenithium_kernel_family(residual
   SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp mhc.cpp
   REF     mhc_ref.cpp)
 xenithium_kernel_family(embed
-  SOURCES embed_aff.cpp ple.cpp
-  REF     ple_ref.cpp)
+  SOURCES embed_aff.cpp ple.cpp engram.cpp
+  REF     ple_ref.cpp engram_ref.cpp)
 xenithium_kernel_family(head
   SOURCES head.cpp logprob.cpp)
 xenithium_kernel_family(drafter

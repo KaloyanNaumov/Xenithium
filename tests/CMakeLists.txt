@@ -8,6 +8,8 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
 xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: ids, IQ4_NL rows vs gguf-py, direct reads (skips without the model)
+target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 xenithium_test(chat LIBS xenithium_text)
@@ -74,6 +76,10 @@ target_link_libraries(xenithium-bench-gdn-core PRIVATE xenithium_kernels)
 add_executable(xenithium-bench-moe-cpu-iq bench_moe_cpu_iq.cpp)
 xenithium_host(xenithium-bench-moe-cpu-iq)
 target_link_libraries(xenithium-bench-moe-cpu-iq PRIVATE xenithium_pack)
+# DeepSeek-V4.1 n-gram table: read time of 48 rows (direct reads), idle gaps, a second reader, a 4K prompt. Not a ctest.
+add_executable(xenithium-bench-engram bench_engram.cpp)
+xenithium_host(xenithium-bench-engram)
+target_link_libraries(xenithium-bench-engram PRIVATE xenithium_model)
 # The KDA decode block's launch times on one card (TP2 half of a GLM-5.3-Flash layer, synthetic weights). Not a ctest.
 add_executable(xenithium-bench-kda bench_kda.cpp)
 xenithium_sycl(xenithium-bench-kda)
@@ -84,6 +90,7 @@ xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)
+xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
 xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
 xenithium_test(mhc GPU LIBS xenithium_kernels)  # GLM-5.3 mHC pre / post vs the host reference
 # The mHC pair's launch times on one card (GLM shape, 1 row). Not a ctest.
