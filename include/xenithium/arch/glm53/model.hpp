@@ -1,0 +1,173 @@
+// Xenithium · glm53 (GLM-5.3-Flash) whole model on two cards (TP2): the load, one sequence's state and one decode step
+// through every layer.
+//
+// A step carries 1..32 rows of one sequence at consecutive positions pos .. pos + rows - 1 (prompt or decode rows; all
+// final, no speculative rows):
+//
+//   embed                                         ids -> the 4 residual streams (Head)
+//   per layer l:
+//     mHC pre (hc_attn, attn_norm) -> x           KDA (34 layers) or MLA + DSA (11 layers) on x -> y   two-card sum inside
+//     mHC post + pre (hc_ffn, ffn_norm) -> x      dense SwiGLU (layers 0-2) or MoE (3-44) on x -> y    two-card sum inside
+//     mHC post (one launch with the next layer's pre)
+//   mean of the streams -> output_norm -> lm_head -> greedy pick       (Head)
+//
+// 91 mailbox exchanges per step (45 attention sums, 45 FFN sums, 1 pick); every wait is bounded (comm/wait_bound.hpp).
+//
+// Placement: the arch's dense plan, the states, the MLA caches and the scratch come first; the hot experts get the VRAM
+// that is left (ModelOptions::hot_bytes_per_card). Cold experts stay in the GGUF page cache (IqExpertStore) and the
+// MoE CPU pool computes every cold expert a row routes to: no kernel reads a cold expert.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/model/checkpoint.hpp"
+#include "xenithium/rt/fabric.hpp"
+
+namespace xenithium::load {
+class DenseStore;
+}
+namespace xenithium::arch::common {
+class IqExpertStore;
+}
+
+namespace xenithium::arch::glm53 {
+
+class Head;
+
+// The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
+// pool computes all of them: pct must be 100 and min_cold 1.
+struct MoeCpuOptions {
+  std::string mode = "auto";  // auto, avx512, avx2 (the IQ kernels give the same bits on every path)
+  int threads = 8;            // per card, the poller included
+  int pct = 100;
+  int min_cold = 1;
+  int timeout_ms = 100;       // the card's wait bound per MoE layer (capped by the step bound); a timeout stops the model
+};
+
+struct ModelOptions {
+  int64_t context = 4096;            // tokens of the sequence (rounded up to 64)
+  int step_rows_cap = 32;            // rows a step may carry, 1..32
+  int64_t hot_bytes_per_card = -1;   // VRAM for hot expert blobs per card; -1 = the free VRAM after the rest, minus reserve_gib
+  double reserve_gib = 0.5;          // VRAM kept free per card with hot_bytes_per_card = -1 (step graphs, driver)
+  std::string rank_file;             // XRC1 route counts [layers][experts] (dense layers: zero rows): the hot set's order
+  MoeCpuOptions moe_cpu;
+  bool graphs = true;                // record each step shape once, replay it after
+  std::string dump_dir;              // debug: per-layer f32 dumps of every step (llama.cpp names); turns graphs off
+  int threads = 16;                  // dense load threads and the expert store's readers
+};
+
+struct ModelLoadStats {
+  double dense_s = 0, experts_s = 0, total_s = 0;
+  std::array<uint64_t, 2> dense_bytes{};   // [card] VRAM of the dense store
+  std::array<int64_t, 2> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on both cards or cold on both
+  uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
+  double free_after_dense_gib = 0;         // the tighter card, before the experts
+  std::string moe_cpu;                     // "off (why)" or the pool's setup
+};
+
+// Wall-clock pieces of the last step (host side), ms.
+struct StepTimes {
+  double submit = 0;      // host submission of every launch
+  double wait = 0;        // waiting for both cards after the submission
+  double record = 0;      // recording + finalizing a new step graph (first use of a shape)
+  bool replayed = false;  // the step ran as a recorded graph
+};
+
+class Model {
+ public:
+  // loader: the one the fabric was opened from (live free VRAM per card for the hot fit).
+  Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt);
+  Model(const Model &) = delete;
+  Model &operator=(const Model &) = delete;
+  ~Model();
+
+  const Config &config() const { return cfg_; }
+  const ModelLoadStats &load_stats() const { return ls_; }
+  int64_t capacity() const { return cap_; }
+  int64_t position() const { return pos_; }
+  int step_rows_cap() const { return step_cap_; }
+
+  // A fresh sequence: KDA states zero, position 0 (the MLA cache is rewritten as the positions come).
+  void begin_sequence();
+  // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
+  void step(const int32_t *tokens, int rows);
+
+  // The greedy token of each row of the last step (both cards agree; card 0's copy).
+  std::vector<int32_t> tokens(int rows);
+  // The last step's logits, fp32 sums, [rows][vocab] (both cards' halves joined).
+  void logits(int rows, std::vector<float> &out);
+  // The last step's routing (card 0): ids [MoE slot][rows][topk], descending weight.
+  void route_ids(int rows, std::vector<int32_t> &ids);
+  // Do both cards hold bit-identical streams and head inputs now?
+  bool cards_agree();
+  // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
+  uint32_t wire_errors();
+  // Card 0's kernel time of the last step, embed start to pick end (ms); -1 when the step was a graph replay (no events).
+  double gpu_span_ms() const;
+  const StepTimes &times() const { return t_; }
+  struct MoeCpuStats {
+    uint64_t requests = 0, experts = 0, timeouts = 0;
+    double busy_us = 0, max_us = 0;
+  };
+  MoeCpuStats moe_cpu_stats() const;
+  bool moe_cpu_on() const { return cpu_on_; }
+  // Profiling: eager steps (no graph), so gpu_span_ms has its events.
+  void set_profiling(bool on) { profiling_ = on; }
+  void set_graphs(bool on) { graphs_on_ = on && opt_.dump_dir.empty(); }
+  int graphs_recorded() const { return graphs_n_; }
+
+ private:
+  struct Card;
+  struct Sets;
+  struct Graphs;
+  void submit_step(int rows, int64_t bound);
+  void record_step_graph(int rows, int64_t bound);
+  void run_graph(int rows, int64_t bound);
+  int64_t bound_bucket(int64_t need) const;
+  void setup_moe_cpu();
+  void cpu_timeout_check() const;
+  // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
+  void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
+  void dump_host(const std::string &name, int layer, const float *v, size_t n);
+  void dump_attn(int layer, int rows);
+  void dump_ffn(int layer, int rows);
+
+  const l0::Loader *loader_;
+  Fabric &fab_;
+  ModelOptions opt_;
+  Config cfg_;
+  model::Checkpoint ck_;
+  ModelLoadStats ls_;
+  StepTimes t_;
+  int nc_ = 2;
+  int64_t cap_ = 0, pos_ = 0;
+  int step_cap_ = 32;
+  std::unique_ptr<load::DenseStore> dense_;
+  std::unique_ptr<Head> head_;
+  std::unique_ptr<Sets> sets_;
+  std::unique_ptr<common::IqExpertStore> experts_;
+  std::vector<std::unique_ptr<Card>> cards_;
+  std::vector<void *> set_mem_;  // device buffers the layer sets made (KDA lr, conv)
+  int32_t *seg_pin_ = nullptr;   // pinned: the step's segment record (position); the step's first command copies it
+  int pair_parity_ = 0, moe_parity_ = 0;
+  // the MoE CPU pool
+  bool cpu_on_ = false;
+  std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
+  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
+  kernels::MoeCpuLink cpu_link_[2];
+  // step graphs
+  bool graphs_on_ = true, profiling_ = false;
+  std::unique_ptr<Graphs> graphs_;
+  int graphs_n_ = 0, graphs_eager_ = 0;
+  std::set<std::string> dumped_;  // dump files written by this model (the first write truncates)
+};
+
+}  // namespace xenithium::arch::glm53
