@@ -4,7 +4,8 @@
 // adds the two partials (TP: each card has half of the down k), then compares with moe_iq_ref's y.
 // Cases: layers 3, 11, 12; steps of 1, 4 and 32 rows (shapes 4, 4, 32); 8 slots over 2 experts with different row
 // masks, slot 7 a host-pool expert (null blob: its partial must stay untouched); every lookup / sign / tile variant.
-// Also moe_rows' list path (moe_iq_rows_gate_up / down): 5 segments over the 32 rows, y (bf16 per card) vs the reference.
+// Also moe_rows' list paths (moe_iq_rows_gate_up / down): dp4a and DPAS on 5 segments, DPAS on 3 blocks over the 32
+// rows, y (bf16 per card) vs the reference.
 // Bounds (NMSE: sum of squared differences / sum of squared reference values, over every computed row): y <= 2.5e-4 vs
 // moe_iq_ref (kBound) and <= 5e-5 vs ref_q8 (moe_iq_ref with the kernels' int8 rounding of x and h; kBoundQ8); h <= 1e-6
 // vs ref_q8's h; down <= 1e-6 vs a reference of the device's own h; every variant's y <= 1e-9 vs the default's.
@@ -20,7 +21,8 @@
 // 2048 columns (replicated: the whole shared expert per card), local combine (no wire: the 2-card all-reduce is not
 // in this number). Timing: the GPU span from the router's start to the combine's end, 1 and 4 rows.
 // --rows-check [layer]: the same card model, act_clamp 10. moe_rows (64 rows: the 32 test rows, then test rows plus
-// noise): its top-k == moe_route on its own logits bit for bit; output vs moe_decode in 2 steps of 32 rows, NMSE <= 1e-5.
+// noise): its top-k == moe_route on its own logits bit for bit; output vs moe_decode in 2 steps of 32 rows: the dp4a list
+// path (XEN_IQ_ROWS=dp4a) NMSE <= 1e-5, the DPAS path <= 2.5e-4 (the decode's int8 rounding), DPAS blocks == segments.
 // Then the moe_rows timing for 512 and 4096 rows (no checks). The card model has GLM's route bias and floor.
 #include <algorithm>
 #include <cmath>
@@ -70,8 +72,13 @@ constexpr double kBound = 2.5e-4;
 // fewer rows (card B, 20:47: 6.8e-6 for 32 rows, 1.2-2.1e-5 for 1 and 4 rows). The tight checks of the kernels:
 // h vs ref_q8's h (kBoundH), and down vs a reference of the device's own h (kBoundDn: the same int8 codes, only fp32
 // sums differ), and every variant vs the default (kBoundVar). The list path's y is bf16 (2^-9 relative: about 1e-6).
+// kBoundH: the kernel rounds g and u to bf16 before the activation (as the bf16 path does) and then h; ref_q8 rounds
+// only h. Three bf16 roundings: card B, 21:04: 1.4e-6 to 4.6e-6.
 constexpr double kBoundQ8 = 5e-5, kBoundQ8L = 5e-5, kBoundRows = 1e-5;
-constexpr double kBoundH = 1e-6, kBoundDn = 1e-6, kBoundVar = 1e-9;
+constexpr double kBoundH = 1e-5, kBoundDn = 1e-6, kBoundVar = 1e-9;
+// moe_rows' DPAS path vs moe_iq_ref: bf16 activations; bf16 rounding of the scaled weights, h and y (2^-9 relative each:
+// about 1.3e-6 in NMSE each, plus bf16 x and the bf16 g and u). Card B, 21:04: 1.98e-5 to 2.11e-5.
+constexpr double kBoundDp = 5e-5;
 constexpr float kClamp = 10.f;
 
 bool read_file(const std::string &path, std::vector<uint8_t> &out) {
@@ -455,76 +462,94 @@ int run_test(sycl::queue &q, const std::string &dir) {
                     e.second, nv);
       }
     }
-    // moe_rows' list path (moe_iq_rows_*): segments of <= 16 list rows of one expert, x rows by the row map.
-    // Segments: expert 0 rows 0-15 and 16-31; expert 1 the odd rows (16) and rows 2, 7, 11, 20, 29; an expert of
-    // the other pass (null blob). y (bf16, one per card) summed over the cards vs moe_iq_ref.
+    // moe_rows' list paths (moe_iq_rows_*), x rows by the row map. y (bf16, one per card) summed over the cards vs
+    // moe_iq_ref. Three passes:
+    // - dp4a (XEN_IQ_ROWS=dp4a, int8 activations as moe_decode), segments of <= 16 rows: expert 0 rows 0-15 and 16-31;
+    //   expert 1 the odd rows (16) and rows 2, 7, 11, 20, 29; an expert of the other pass (null blob).
+    // - DPAS (the default, bf16 activations) on the same segments (a work-group per segment).
+    // - DPAS on blocks of <= 32 rows (MoeRowsScratch blk): expert 0 rows 0-31; expert 1 the odd rows and rows 2, 7, 11,
+    //   20, 29 (21 rows); the null-blob expert.
     {
       struct Seg {
         int e;
         std::vector<int> rows;
       };
-      std::vector<Seg> segs;
-      Seg a{0, {}}, b{0, {}}, c{1, {}}, d{1, {2, 7, 11, 20, 29}}, z{2, {0, 1, 2}};
+      Seg a{0, {}}, b{0, {}}, c{1, {}}, d{1, {2, 7, 11, 20, 29}}, z{2, {0, 1, 2}}, ab{0, {}}, cd{1, {}};
       for (int r = 0; r < 16; ++r) a.rows.push_back(r), b.rows.push_back(16 + r), c.rows.push_back(2 * r + 1);
-      segs = {a, b, c, d, z};
-      std::vector<int32_t> seg, rowmap;
-      for (const Seg &g : segs) {
-        seg.insert(seg.end(), {g.e, static_cast<int32_t>(rowmap.size()), static_cast<int32_t>(g.rows.size()), 0});
-        rowmap.insert(rowmap.end(), g.rows.begin(), g.rows.end());
-      }
-      const int npos = static_cast<int>(rowmap.size()), max_segs = static_cast<int>(segs.size()) + 3;
-      std::vector<int32_t> segn(16, 0);
-      segn[0] = static_cast<int32_t>(segs.size());
-      k::MoeRowsScratch rs;
-      rs.seg = sycl::malloc_device<int32_t>(static_cast<size_t>(max_segs) * 4, q);
-      rs.seg_n = sycl::malloc_device<int32_t>(16, q);
-      rs.row = sycl::malloc_device<int32_t>(npos, q);
-      rs.h = sycl::malloc_device<bf16>(static_cast<size_t>(npos) * Ic, q);
-      rs.y = sycl::malloc_device<bf16>(static_cast<size_t>(npos) * H, q);
-      q.memcpy(rs.seg, seg.data(), seg.size() * 4).wait();
-      q.memcpy(rs.seg_n, segn.data(), 64).wait();
-      q.memcpy(rs.row, rowmap.data(), rowmap.size() * 4).wait();
+      for (int r = 0; r < 32; ++r) ab.rows.push_back(r);
+      cd.rows = c.rows, cd.rows.insert(cd.rows.end(), d.rows.begin(), d.rows.end());
+      const std::vector<Seg> segs = {a, b, c, d, z}, blks = {ab, cd, z};
       Dev d32(q, s, 32);
       set_x(d32, x, kXRows);
       const uint8_t **tab = sycl::malloc_device<const uint8_t *>(3, q);
-      std::vector<float> ysum(static_cast<size_t>(npos) * H, 0.f);
-      std::vector<bf16> yb(static_cast<size_t>(npos) * H);
-      for (int cc = 0; cc < 2; ++cc) {
-        const uint8_t *t[3] = {blob[cc][0], blob[cc][1], nullptr};
-        q.memcpy(tab, t, sizeof t).wait();
-        k::MoeWeights wl = w;
-        wl.blobs = tab;
-        q.fill(rs.y, bf16(7.f), static_cast<size_t>(npos) * H).wait();
-        k::moe_iq_rows_gate_up(q, s, max_segs, d32.x, wl, rs);
-        k::moe_iq_rows_down(q, s, max_segs, wl, rs);
-        q.wait();
-        q.memcpy(yb.data(), rs.y, yb.size() * 2).wait();
-        for (size_t i = 0; i < yb.size(); ++i) ysum[i] += static_cast<float>(yb[i]);
-      }
-      double num = 0, den = 0, num8 = 0, den8 = 0;
-      bool skip_ok = true;
-      int pos = 0;
-      for (const Seg &g : segs)
-        for (int r : g.rows) {
-          const float *py = ysum.data() + static_cast<size_t>(pos++) * H;
-          if (g.e == 2) {
-            for (int n = 0; n < H; ++n) skip_ok &= py[n] == 14.f;
-            continue;
-          }
-          const float *y = yref[g.e].data() + static_cast<size_t>(r) * H, *y8 = yq8[g.e].data() + static_cast<size_t>(r) * H;
-          for (int n = 0; n < H; ++n) {
-            const double df = static_cast<double>(py[n]) - y[n], d8 = static_cast<double>(py[n]) - y8[n];
-            num += df * df, den += static_cast<double>(y[n]) * y[n];
-            num8 += d8 * d8, den8 += static_cast<double>(y8[n]) * y8[n];
-          }
+      auto pass = [&](const std::vector<Seg> &lst, bool blocks, bool dp4a, const char *what) {
+        std::vector<int32_t> ent, rowmap;
+        for (const Seg &g : lst) {
+          ent.insert(ent.end(), {g.e, static_cast<int32_t>(rowmap.size()), static_cast<int32_t>(g.rows.size()), 0});
+          rowmap.insert(rowmap.end(), g.rows.begin(), g.rows.end());
         }
-      const double nmse = den > 0 ? num / den : num, nmse8 = den8 > 0 ? num8 / den8 : num8;
-      CHECK(nmse8 <= kBoundQ8L && std::isfinite(nmse8), "layer %d moe_rows list: NMSE vs the int8-activation reference %.3g > %.0e", layer, nmse8, kBoundQ8L);
-      CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d moe_rows list: NMSE %.3g > %.0e", layer, nmse, kBound);
-      CHECK(skip_ok, "layer %d moe_rows list: the null-blob segment's y changed", layer);
-      std::printf("  moe_rows list (5 segments, %d positions)  NMSE %.3g (vs int8-act ref %.3g)\n", npos, nmse, nmse8);
+        const int npos = static_cast<int>(rowmap.size()), max_lst = static_cast<int>(lst.size()) + 3;
+        std::vector<int32_t> lstn(16, 0);
+        lstn[0] = static_cast<int32_t>(lst.size());
+        k::MoeRowsScratch rs;
+        rs.seg = sycl::malloc_device<int32_t>(static_cast<size_t>(max_lst) * 4, q);
+        rs.seg_n = sycl::malloc_device<int32_t>(16, q);
+        rs.row = sycl::malloc_device<int32_t>(npos, q);
+        rs.h = sycl::malloc_device<bf16>(static_cast<size_t>(npos) * Ic, q);
+        rs.y = sycl::malloc_device<bf16>(static_cast<size_t>(npos) * H, q);
+        q.memcpy(rs.seg, ent.data(), ent.size() * 4).wait();
+        q.memcpy(rs.seg_n, lstn.data(), 64).wait();
+        q.memcpy(rs.row, rowmap.data(), rowmap.size() * 4).wait();
+        if (blocks) rs.blk = rs.seg, rs.blk_n = rs.seg_n;  // the same entries as the block list
+        if (dp4a) setenv("XEN_IQ_ROWS", "dp4a", 1);
+        std::vector<float> ysum(static_cast<size_t>(npos) * H, 0.f);
+        std::vector<bf16> yb(static_cast<size_t>(npos) * H);
+        for (int cc = 0; cc < 2; ++cc) {
+          const uint8_t *t[3] = {blob[cc][0], blob[cc][1], nullptr};
+          q.memcpy(tab, t, sizeof t).wait();
+          k::MoeWeights wl = w;
+          wl.blobs = tab;
+          q.fill(rs.y, bf16(7.f), static_cast<size_t>(npos) * H).wait();
+          k::moe_iq_rows_gate_up(q, s, max_lst, d32.x, wl, rs, blocks ? max_lst : 0);
+          k::moe_iq_rows_down(q, s, max_lst, wl, rs, blocks ? max_lst : 0);
+          q.wait();
+          q.memcpy(yb.data(), rs.y, yb.size() * 2).wait();
+          for (size_t i = 0; i < yb.size(); ++i) ysum[i] += static_cast<float>(yb[i]);
+        }
+        if (dp4a) unsetenv("XEN_IQ_ROWS");
+        double num = 0, den = 0, num8 = 0, den8 = 0;
+        bool skip_ok = true;
+        int pos = 0;
+        for (const Seg &g : lst)
+          for (int r : g.rows) {
+            const float *py = ysum.data() + static_cast<size_t>(pos++) * H;
+            if (g.e == 2) {
+              for (int n = 0; n < H; ++n) skip_ok &= py[n] == 14.f;
+              continue;
+            }
+            const float *y = yref[g.e].data() + static_cast<size_t>(r) * H, *y8 = yq8[g.e].data() + static_cast<size_t>(r) * H;
+            for (int n = 0; n < H; ++n) {
+              const double df = static_cast<double>(py[n]) - y[n], d8 = static_cast<double>(py[n]) - y8[n];
+              num += df * df, den += static_cast<double>(y[n]) * y[n];
+              num8 += d8 * d8, den8 += static_cast<double>(y8[n]) * y8[n];
+            }
+          }
+        const double nmse = den > 0 ? num / den : num, nmse8 = den8 > 0 ? num8 / den8 : num8;
+        if (dp4a) {
+          CHECK(nmse8 <= kBoundQ8L && std::isfinite(nmse8), "layer %d moe_rows %s: NMSE vs the int8-activation reference %.3g > %.0e", layer, what, nmse8,
+                kBoundQ8L);
+          CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d moe_rows %s: NMSE %.3g > %.0e", layer, what, nmse, kBound);
+        } else {
+          CHECK(nmse <= kBoundDp && std::isfinite(nmse), "layer %d moe_rows %s: NMSE %.3g > %.0e", layer, what, nmse, kBoundDp);
+        }
+        CHECK(skip_ok, "layer %d moe_rows %s: the null-blob entry's y changed", layer, what);
+        std::printf("  moe_rows %-22s (%zu entries, %d positions)  NMSE %.3g (vs int8-act ref %.3g)\n", what, lst.size(), npos, nmse, nmse8);
+        sycl::free(rs.seg, q), sycl::free(rs.seg_n, q), sycl::free(rs.row, q), sycl::free(rs.h, q), sycl::free(rs.y, q);
+      };
+      pass(segs, false, true, "dp4a segments");
+      pass(segs, false, false, "DPAS segments");
+      pass(blks, true, false, "DPAS blocks");
       sycl::free(tab, q);
-      sycl::free(rs.seg, q), sycl::free(rs.seg_n, q), sycl::free(rs.row, q), sycl::free(rs.h, q), sycl::free(rs.y, q);
     }
     for (auto &bc : blob)
       for (auto *b : bc) sycl::free(b, q);
@@ -728,6 +753,8 @@ struct HalfCard {
     rs.row = static_cast<int32_t *>(dev(z.row * 4));
     rs.seg = static_cast<int32_t *>(dev(z.seg * 4));
     rs.seg_n = static_cast<int32_t *>(dev(64));
+    rs.blk = static_cast<int32_t *>(dev(std::max<size_t>(z.blk * 4, 64)));  // the block list (moe_rows' DPAS path: blocks of <= 32 rows)
+    rs.blk_n = static_cast<int32_t *>(dev(64));
     rs.h = static_cast<bf16 *>(dev(z.h * 2));
     rs.y = static_cast<k::moe_bf16 *>(dev(z.y * 2));
     rs.sgu = static_cast<float *>(dev(z.sgu * 4));
@@ -793,7 +820,10 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
         }
     }
     const k::MoeRowsScratch rs = hc.rows_scratch(M);
+    setenv("XEN_IQ_ROWS", "dp4a", 1);  // first the dp4a path: the decode path's kernels and int8 rounding
     k::moe_rows(q, hc.s, M, dx, hc.w, rs, nullptr, 0, orow);
+    q.wait();
+    unsetenv("XEN_IQ_ROWS");
     q.memcpy(rids.data(), rs.ids, rids.size() * 4);
     q.memcpy(rtw.data(), rs.topw, rtw.size() * 4).wait();
     // moe_rows' topk vs the decode route launch on moe_rows' own logits (the two routers' GEMMs sum in another
@@ -818,26 +848,49 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
     }
     CHECK(id_diff == 0 && tw_diff == 0, "rows-check L%d: moe_rows' topk vs moe_route on the same logits: %d ids, %d weights differ (of %d)", layer,
           id_diff, tw_diff, M * K);
-    std::vector<bf16> a(static_cast<size_t>(M) * H), b(a.size());
-    q.memcpy(a.data(), orow, a.size() * 2);
-    q.memcpy(b.data(), odec, b.size() * 2).wait();
-    double num = 0, den = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-      const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-      num += d * d, den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
-    }
-    const double nmse = den > 0 ? num / den : 1.0;
-    std::printf("rows-check layer %d: moe_rows (%d rows) vs moe_decode (2 x 32 rows): NMSE %.3g; route vs moe_route: %d ids, %d weights differ; "
+    auto rd = [&](const bf16 *p) {
+      std::vector<bf16> v(static_cast<size_t>(M) * H);
+      q.memcpy(v.data(), p, v.size() * 2).wait();
+      return v;
+    };
+    auto nmse_bf = [](const std::vector<bf16> &a, const std::vector<bf16> &b) {
+      double num = 0, den = 0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        num += d * d, den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+      }
+      return den > 0 ? num / den : 1.0;
+    };
+    const std::vector<bf16> ydec = rd(odec), y8 = rd(orow);
+    const double nmse = nmse_bf(y8, ydec);
+    std::printf("rows-check layer %d: moe_rows dp4a (%d rows) vs moe_decode (2 x 32 rows): NMSE %.3g; route vs moe_route: %d ids, %d weights differ; "
                 "ids vs moe_decode's own logits: %d differ (info)\n",
                 layer, M, nmse, id_diff, tw_diff, dec_diff);
-    CHECK(nmse <= kBoundRows, "rows-check L%d: NMSE %.3g > %.0e", layer, nmse, kBoundRows);  // the same kernels and int8 rounding
+    CHECK(nmse <= kBoundRows, "rows-check L%d: dp4a NMSE %.3g > %.0e", layer, nmse, kBoundRows);  // the same kernels and int8 rounding
+    // the DPAS path (the default; bf16 activations): blocks of <= 32 rows, then segments of <= 16 (bit for bit the same)
+    k::moe_rows(q, hc.s, M, dx, hc.w, rs, nullptr, 0, orow);
+    const std::vector<bf16> yb = rd(orow);
+    k::MoeRowsScratch rs2 = rs;
+    rs2.blk = nullptr, rs2.blk_n = nullptr;
+    k::moe_rows(q, hc.s, M, dx, hc.w, rs2, nullptr, 0, orow);
+    const std::vector<bf16> ys = rd(orow);
+    int bs_diff = 0;
+    for (size_t i = 0; i < yb.size(); ++i) bs_diff += std::memcmp(&yb[i], &ys[i], 2) != 0;
+    const double nd = nmse_bf(yb, ydec), n8 = nmse_bf(yb, y8);
+    std::printf("rows-check layer %d: moe_rows DPAS vs moe_decode NMSE %.3g, vs moe_rows dp4a %.3g; blocks vs segments: %d of %zu differ\n", layer, nd, n8,
+                bs_diff, yb.size());
+    CHECK(nd <= kBound && std::isfinite(nd), "rows-check L%d: DPAS vs moe_decode NMSE %.3g > %.0e", layer, nd, kBound);  // the decode's int8 rounding
+    CHECK(bs_diff == 0, "rows-check L%d: DPAS blocks vs segments: %d values differ", layer, bs_diff);
   }
   // timing (no checks): the GPU span from the router's start to the combine's end
   const int iters = std::max(3, bench_iters() / 10);
+  for (int mode = 0; mode < 3; ++mode)  // DPAS blocks (the default), DPAS segments, dp4a
   for (int m : {512, 4096}) {
     bf16 *xm = hc.rows_x(m);
     bf16 *om = static_cast<bf16 *>(hc.dev(static_cast<size_t>(m) * H * 2));
-    const k::MoeRowsScratch rs = hc.rows_scratch(m);
+    k::MoeRowsScratch rs = hc.rows_scratch(m);
+    if (mode > 0) rs.blk = nullptr, rs.blk_n = nullptr;
+    if (mode == 2) setenv("XEN_IQ_ROWS", "dp4a", 1);
     std::vector<double> span, gu, dn;
     for (int it = -2; it < iters; ++it) {
       const k::MoeEvents e = k::moe_rows(q, hc.s, m, xm, hc.w, rs, nullptr, 0, om);
@@ -847,8 +900,10 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
       gu.push_back(ev_t1(e.gate_up) - ev_t0(e.gate_up));
       dn.push_back(ev_t1(e.down) - ev_t0(e.down));
     }
-    std::printf("  moe_rows %d rows: span %.2f ms (iq gate_up %.2f, down %.2f; medians of %d), %.1f us per row\n", m, median(span) / 1e6, median(gu) / 1e6,
-                median(dn) / 1e6, iters, median(span) / 1e3 / m);
+    unsetenv("XEN_IQ_ROWS");
+    std::printf("  moe_rows %-14s %4d rows: span %.2f ms (iq gate_up %.2f, down %.2f; medians of %d), %.1f us per row\n",
+                mode == 0 ? "DPAS blocks" : mode == 1 ? "DPAS segments" : "dp4a", m, median(span) / 1e6, median(gu) / 1e6, median(dn) / 1e6, iters,
+                median(span) / 1e3 / m);
   }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

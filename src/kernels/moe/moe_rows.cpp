@@ -924,8 +924,9 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   // moe_hadamard_rows then quant_rows, without the bf16 round trip); no rotated x copy is needed.
   auto routed = [&](const MoeWeights &ws) {
     if (s.iq) {  // GGUF IQ card blobs (moe_iq.cpp): h and the bf16 y partials at the list positions, as the int4 kernels
-      ev.gate_up = moe_iq_rows_gate_up(q, s, max_segs, x, ws, sc);
-      ev.down = moe_iq_rows_down(q, s, max_segs, ws, sc);
+      const int max_blks = moe_rows_max_blks(s, m);  // the DPAS kernels take the block list when sc.blk is set
+      ev.gate_up = moe_iq_rows_gate_up(q, s, max_segs, x, ws, sc, max_blks);
+      ev.down = moe_iq_rows_down(q, s, max_segs, ws, sc, max_blks);
     } else if (a8) {
       if (!quant_early) {
         if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);

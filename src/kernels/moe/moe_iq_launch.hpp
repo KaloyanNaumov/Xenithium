@@ -26,10 +26,18 @@ sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, 
 // down of the routed slots [0, live): partial[slot][row][0, hidden) = h . W_down over this card's k range (fp32).
 sycl::event moe_iq_down(sycl::queue &q, const MoeShape &s, int kM, int rows, const MoeWeights &w, const MoeScratch &sc, int live, IqConfig cfg = {});
 
-// moe_rows (prompts): gate_up and down of every segment of the call's expert list (MoeRowsScratch seg / seg_n / row),
-// at most max_segs. h bf16 [list position][inter_local]; y bf16 [list position][hidden] = this card's partial of y_e
-// (rounded to bf16, as moe_rows' int4 path). An expert with a null blob in w.blobs is skipped.
-sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
-sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
+// moe_rows (prompts): gate_up and down of every entry of the call's expert list (MoeRowsScratch seg / seg_n / row: at
+// most max_segs segments; with max_blks > 0 and sc.blk / blk_n set, the block list: at most max_blks blocks).
+// h bf16 [list position][inter_local]; y bf16 [list position][hidden] = this card's partial of y_e (rounded to bf16, as
+// moe_rows' int4 path). An expert with a null blob in w.blobs is skipped.
+// Default: the DPAS kernels (moe_iq_rows.cpp, bf16 activations), a work-group per block, else per segment.
+// XEN_IQ_ROWS=dp4a: the decode kernels' list form (int8 activations, segments only).
+sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
+                                int max_blks = 0);
+sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc, int max_blks = 0);
+// The DPAS kernels (xenithium_kernels_xl): max_lst entries of the block list (blocks) or the segment list.
+sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
+                                     bool blocks);
+sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks);
 
 }  // namespace xenithium::kernels
