@@ -2,6 +2,7 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <thread>
 #include <stdexcept>
@@ -871,6 +872,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     throw std::invalid_argument("moe_rows: route_bias, route_scale and route_floor need MoeRouteMode::sigmoid_norm");
   if (s.route_bias && !w.route_bias) throw std::invalid_argument("moe_rows: MoeShape::route_bias needs MoeWeights::route_bias");
   if (w.router.n < s.experts + (s.shared_gate ? 1 : 0)) throw std::invalid_argument("moe_rows: the router has too few rows");
+  if (!(s.route_floor >= 0.f) || !std::isfinite(s.route_scale) || s.topk < 1 || s.topk > s.experts)
+    throw std::invalid_argument("moe_rows: route_floor >= 0, route_scale finite, topk 1..experts");
   if (s.iq && (a8 || s.rot || s.cards != w.iq.cards || w.iq.gu == IqType::none || w.iq.dn == IqType::none))
     throw std::invalid_argument("moe_rows: iq needs no a8, no rot and MoeWeights::iq of this shape");
   if (s.act_clamp > 0.f && !s.iq) throw std::invalid_argument("moe_rows: act_clamp in the int4 routed experts is not implemented (iq only)");
