@@ -534,7 +534,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             q.memset(sets, 0, kSetStride * kPfGraphsMax);
             for (int i = 0; i < kPfGraphsMax; ++i) K.pf.flag_lines[1 + i] = reinterpret_cast<uint32_t *>(sets + kSetStride * static_cast<size_t>(i));
           }
-          K.pf.split.error = K.pw.error;
+          K.pf.split.error = static_cast<uint32_t *>(fab.alloc_mailbox(c, 64));  // its own word: the log names it (check_waits)
+          K.mem.push_back(K.pf.split.error);
+          std::memset(K.pf.split.error, 0, 64);
           if (opt.prefill_wire_bf16) {  // the bf16 wire's stage (the peer's rows converted before the copy)
             K.pf.split.bf16 = true;
             K.pf.split.stage = static_cast<bf16 *>(dev(k::pair_split_stage_elems(R, H, nc_) * 2));
@@ -2930,7 +2932,7 @@ uint32_t Model::wire_errors() {
   for (int c = 0; c < nc_; ++c) {
     e |= head_->wire_error(c);
     const Card &K = *cards_[static_cast<size_t>(c)];
-    e |= k::wait_error(K.pw.error) | k::wait_error(K.mw.error);
+    e |= k::wait_error(K.pw.error) | k::wait_error(K.mw.error) | (K.pf.split.error != K.pw.error ? k::wait_error(K.pf.split.error) : 0u);
   }
   return e;
 }
@@ -2941,6 +2943,18 @@ void Model::check_waits(const char *call) {
   for (int c = 0; c < nc_; ++c)
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u) ple += (ple.empty() ? "" : ",") + std::to_string(c);
   if (e == 0 && ple.empty()) return;
+  std::string parts;  // which waits ran out (the log names them)
+  auto part = [&](const char *name, int c, uint32_t w) {
+    if (w) parts += (parts.empty() ? "" : ",") + std::string(name) + (c >= 0 ? std::to_string(c) : std::string()) + "=" + std::to_string(w);
+  };
+  for (int c = 0; c < nc_; ++c) {
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    part("head", c, head_->wire_error(c));
+    part("pair", c, k::wait_error(K.pw.error));
+    part("moe", c, k::wait_error(K.mw.error));
+    if (K.pf.split.error != K.pw.error) part("split", c, k::wait_error(K.pf.split.error));
+  }
+  if (dflash_) part("dflash", -1, dflash_->wire_error());
   if (pf_run_slot() >= 0) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
   for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
     fab_.compute(c).wait_and_throw();
@@ -2951,7 +2965,7 @@ void Model::check_waits(const char *call) {
   for (int c = 0; c < nc_; ++c) __atomic_store_n(&ple_words_[32 + 16 * c], 0u, __ATOMIC_RELEASE);
   ++wait_recoveries_;
   std::string what = std::string("qwen38 model: a wait timed out in a ") + call + " (";
-  what += e ? "wire error words " + std::to_string(e) : std::string();
+  what += e ? "wire error words " + parts : std::string();
   what += ple.empty() ? std::string() : std::string(e ? "; " : "") + "card " + ple + " waited too long for the step's PLE rows";
   throw core::WaitTimeout(what + "); its sequences must be computed again");
 }
