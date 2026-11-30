@@ -99,10 +99,7 @@ bool Model::prefill_advance(int layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
-    if (wire_errors() != 0) {
-      prefill_abort();
-      check_waits("prompt call");
-    }
+    if (wire_errors() != 0) check_waits("prompt call");  // (it ends the pending call before it throws)
     return false;
   }
   pf_finish();
@@ -1424,8 +1421,6 @@ void Model::pf_finish() {
   step_parity_ ^= 1;
   const size_t gdn_commits = R.lanes.empty() ? 1 : R.lanes.size();  // each lane commits its rows as a call does
   sq.gdn_par = gp0 ^ static_cast<int>(gdn_commits & 1);
-  pf_last_m_ = m;
-  pf_last_pos_ = sq.pos;
   sq.pos += m;
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now

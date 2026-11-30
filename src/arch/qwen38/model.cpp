@@ -124,7 +124,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("qwen38 model: XEN_COLD_MAP does not work with --prefill-graphs 1");
   // The host stage's host tasks (moe_rows hs_wait), one per card per MoE layer. The SYCL runtime runs host tasks on one
   // thread unless SYCL_QUEUE_THREAD_POOL_SIZE says more (read when the first host task is submitted, after this): a
-  // thread per card, so that one card's task does not wait behind the other's.
+  // thread per card, so that one card's task does not wait behind the other's. With one thread, card 0's split-sum wait
+  // ran out (split0) in prompt calls whose host thread also blocks on a queue (the prompt-logprobs head, the
+  // XEN_PF_PROFILE=3 read-back): the peer's rows came after the bound. 3976cf2b, 2026-11-30 GPU rows: with 4 threads,
+  // no timeout in the warm-up and the same texts.
   if (cold_map_) setenv("SYCL_QUEUE_THREAD_POOL_SIZE", std::to_string(std::max(4, nc_)).c_str(), 0);
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
@@ -2943,26 +2946,6 @@ uint32_t Model::wire_errors() {
 
 void Model::check_waits(const char *call) {
   uint32_t e = wire_errors();
-  // XEN_COLD_MAP: card 0's split-sum wait runs out in every long prompt call (3976cf2b, 2026-11-30: 5K and 7.8K-token
-  // prompts give text equal to the pinned path bit for bit, so the peer's rows land before they are read). Cause not
-  // found yet (the cold map's host stage). Let only that word pass, as before this check, so that a cold-map server
-  // can start; every other word recovers.
-  if (cold_map_ && e != 0 && std::string(call) == "prompt call") {
-    uint32_t rest = 0;
-    for (int c = 0; c < nc_; ++c) {
-      const Card &K = *cards_[static_cast<size_t>(c)];
-      rest |= head_->wire_error(c) | k::wait_error(K.pw.error) | k::wait_error(K.mw.error);
-    }
-    if (dflash_) rest |= dflash_->wire_error();
-    if (rest == 0) {
-      for (int c = 0; c < nc_; ++c) __atomic_store_n(cards_[static_cast<size_t>(c)]->pf.split.error, 0u, __ATOMIC_RELEASE);
-      if (++cold_split_waits_ <= 20)  // (diagnostic: each one, with the call's rows and the cards' words)
-        std::fprintf(stderr, "qwen38 model: XEN_COLD_MAP: a split-sum wait in a prompt call ran out (#%d; %d rows at %lld; split words %u / %u); let pass\n",
-                     cold_split_waits_, pf_last_m_, static_cast<long long>(pf_last_pos_), k::wait_error(cards_[0]->pf.split.error),
-                     nc_ > 1 ? k::wait_error(cards_[1]->pf.split.error) : 0u);
-      e = 0;
-    }
-  }
   std::string ple;  // the cards that gave up waiting for the step's PLE rows (the host reads them from the drive)
   for (int c = 0; c < nc_; ++c)
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u) ple += (ple.empty() ? "" : ",") + std::to_string(c);
