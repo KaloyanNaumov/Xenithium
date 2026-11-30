@@ -1852,6 +1852,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
 void BatchEngine::loop() {
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
+  std::string wait_pending;  // a timed-out wait in stage 1 (a cancel ran a shared prompt call to its end): stage 3 recovers
   log_at_ = clock::now();
   while (true) {
     {
@@ -1901,7 +1902,16 @@ void BatchEngine::loop() {
       } else {
         for (size_t i = 0; i < active_.size(); ++i)
           if (active_[i]->id == id) {
-            if (pf_group_leave(id)) {
+            bool left = false;
+            try {
+              left = pf_group_leave(id);
+            } catch (const WaitTimeout &x) {  // the shared call's end timed out (the model ended it): stage 3 recovers
+              wait_pending = x.what();
+              pf_pend_.active = false;
+              pf_pend_.group.clear();
+              left = true;
+            }
+            if (left) {
             } else if (pf_pend_.active && pf_pend_.id == id) {  // its split prefill call ends here
               m_.prefill_abort();
               pf_pend_.active = false;
@@ -2105,9 +2115,14 @@ void BatchEngine::loop() {
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
     //    admitted); sized to the stall budget while other requests decode
-    // (a timed-out two-card wait in stage 3 or 4: wait_recover, then stage 5)
+    // (a timed-out two-card wait in stage 1, 3 or 4: wait_recover, then stage 5)
     bool recovered = false;
-    try {
+    if (!wait_pending.empty()) {
+      wait_recover(WaitTimeout(wait_pending), done);
+      wait_pending.clear();
+      recovered = true;
+    }
+    if (!recovered) try {
       size_t best = active_.size();
       bool decoding = false;
       for (size_t i = 0; i < active_.size(); ++i) {
