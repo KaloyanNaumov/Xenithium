@@ -1,6 +1,8 @@
 // Xenithium · DeepSeek-V4.1 CSA decode (see csa.hpp for the semantics and the states).
 #include "xenithium/kernels/attention/csa.hpp"
 
+#include "attention/csa_proj.hpp"
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -21,7 +23,6 @@ constexpr int kRot0 = kL - kCsaRot;         // 448: the first rotary dim
 constexpr int kRope = kCsaRot;              // floats per rope table row: cos[32] | sin[32]
 constexpr int kPrepItems = 128;             // prep work-group: kv dims 4i .. 4i + 3 per item
 constexpr int kAttnItems = kL / 16;         // attention work-group: one item per 16 dims
-constexpr int kOaK = kG * kL;               // Woa's k: the 8 heads of a group
 constexpr float kScale = 0.044194173824159216f;  // 1 / sqrt(512)
 static_assert(kCsaMaxKeys % kCsaTile == 0 && kPrepItems * 4 == kL, "csa tile / prep geometry");
 
@@ -272,73 +273,6 @@ sycl::event merge(sycl::queue &q, const CsaShape &s, const CsaTp &tp, bool comp,
   });
 }
 
-// ---- Woa: y[r][o] = bf16(scale[o] sum_k W[o][k] ol[r][(o / o_rank) 4096 + k]): each group of o_rank rows reads the
-// attended values of its own 8 heads (DPAS) ------------------------------------------------------------------------------
-// W packed as dense.hpp: block (128-k group gk, 16-row tile t) = 8 calls of 16 k x 16 rows in VNNI order, which widen to
-// the DPAS B operand as they are. One work-group of KS threads per tile: thread j sums the 128-k groups
-// [j 32 / KS, (j + 1) 32 / KS) for every row; thread 0 adds the KS partials in thread order, scales and rounds.
-// RB = DPAS row blocks (rows <= 8 RB). The split is fixed: the same bits on every card.
-template <int RB>
-class CsaGroupMvK;
-template <int RB>
-sycl::event group_mv(sycl::queue &q, int rows, const DenseWeights &w, int o_rank, const bf16 *x, int x_ld, bf16 *y) {
-  constexpr int KD = kOaK, KS = 16, GK = KD / 128, CE = kDenseCallElems;
-  const int tiles = w.n / 16, tpg = o_rank / 16, y_ld = w.n;
-  const int8_t *W8 = static_cast<const int8_t *>(w.w);
-  const float *ws = w.scale;
-  return q.parallel_for<CsaGroupMvK<RB>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    esimd::slm_init<KS * RB * 128 * 4>();
-    const int t = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
-    const bf16 *xg = x + static_cast<size_t>(t / tpg) * KD;
-    esimd::simd<float, 128 * RB> c(0.f);
-#pragma unroll 1
-    for (int gk = j * GK / KS; gk < (j + 1) * GK / KS; ++gk) {
-      const int8_t *blk = W8 + (static_cast<size_t>(gk) * tiles + t) * (kDenseCalls * CE);
-#pragma unroll
-      for (int cl = 0; cl < kDenseCalls; ++cl) {
-        const esimd::simd<int8_t, CE> codes = esimd::block_load<int8_t, CE>(blk + cl * CE);
-        const esimd::simd<float, CE> f = codes;  // exact
-        const esimd::simd<bf16, CE> bk = f;
-        const int kx = gk * 128 + cl * 16;
-#pragma unroll
-        for (int rb = 0; rb < RB; ++rb) {
-          esimd::simd<bf16, 128> a(0.f);
-#pragma unroll
-          for (int rr = 0; rr < 8; ++rr) {
-            const int row = rb * 8 + rr;
-            if (row < rows) a.template select<16, 1>(rr * 16) = esimd::block_load<bf16, 16>(xg + static_cast<size_t>(row) * x_ld + kx);
-          }
-          esimd::simd<float, 128> cb = c.template select<128, 1>(rb * 128);
-          cb = xmx::dpas<8, 8, float, float, bf16, bf16>(cb, bk, a);
-          c.template select<128, 1>(rb * 128) = cb;
-        }
-      }
-    }
-#pragma unroll
-    for (int rb = 0; rb < RB; ++rb) esimd::slm_block_store<float, 128>(static_cast<uint32_t>((j * RB + rb) * 128 * 4), c.template select<128, 1>(rb * 128));
-    esimd::barrier();
-    if (j != 0) return;
-#pragma unroll
-    for (int rb = 0; rb < RB; ++rb) {
-      esimd::simd<float, 128> sum = esimd::slm_block_load<float, 128>(static_cast<uint32_t>(rb * 128 * 4));
-#pragma unroll
-      for (int p = 1; p < KS; ++p) sum += esimd::slm_block_load<float, 128>(static_cast<uint32_t>((p * RB + rb) * 128 * 4));
-      c.template select<128, 1>(rb * 128) = sum;
-    }
-    const esimd::simd<float, 16> scale = esimd::block_load<float, 16>(ws + t * 16);
-#pragma unroll
-    for (int rb = 0; rb < RB; ++rb)
-#pragma unroll
-      for (int rr = 0; rr < 8; ++rr) {
-        const int row = rb * 8 + rr;
-        if (row < rows) {
-          const esimd::simd<float, 16> v = c.template select<16, 1>(rb * 128 + rr * 16) * scale;
-          esimd::block_store<bf16, 16>(y + static_cast<size_t>(row) * y_ld + t * 16, esimd::simd<bf16, 16>(v));
-        }
-      }
-  });
-}
-
 void check_common(const CsaShape &s, const CsaTp &tp, int layer, int rows, const CsaWeights &w, const CsaWin &win, const CsaStep &step,
                   const CsaScratch &sc, const char *who) {
   const std::string n(who);
@@ -350,8 +284,7 @@ void check_common(const CsaShape &s, const CsaTp &tp, int layer, int rows, const
     throw std::invalid_argument(n + ": segments need records (stride >= kSegRec)");
   if (step.pos_bound < rows || step.pos_bound > w.rope_positions || !w.rope)
     throw std::invalid_argument(n + ": pos_bound must lie in [rows, the rope table's positions]");
-  if (w.a.n != s.q_rank + kL || w.a.k != s.hidden || !w.q_norm || !w.kv_norm || !win.rows || !sc.ya || !sc.qr)
-    throw std::invalid_argument(n + ": Wa shape, norm weights, window or scratch missing");
+  if (!w.q_norm || !w.kv_norm || !win.rows || !sc.ya || !sc.qr) throw std::invalid_argument(n + ": norm weights, window or scratch missing");
 }
 
 }  // namespace
@@ -371,7 +304,7 @@ CsaEvents csa_prep(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int layer
                    const CsaWin &win, const CsaStep &step, const CsaScratch &sc) {
   check_common(s, tp, layer, rows, w, win, step, sc, "csa_prep");
   CsaEvents e;
-  e.a = dense_gemm(q, rows, x, w.a, sc.ya);
+  e.a = csa_proj_a(q, s, rows, x, w, sc);
   e.prep = prep(q, s, rows, w, win, SegW{step.pos, step.stride, step.seg_rows}, sc);
   return e;
 }
@@ -382,24 +315,22 @@ CsaEvents csa_decode(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int lay
   check_common(s, tp, layer, rows, w, win, step, sc, "csa_decode");
   const CsaLayer &L = s.layers[layer];
   const bool comp = L.ratio > 0;
-  const int hq = tp.hq(s), ng = hq / kG;
-  if (w.qb.n != hq * kL || w.qb.k != s.q_rank || w.oa.kind != DenseKind::i8 || !w.oa.valid() || w.oa.n != ng * s.o_rank || w.oa.k != kOaK ||
-      s.o_rank % 16 || w.ob.n != s.hidden || w.ob.k != ng * s.o_rank || !w.sinks)
-    throw std::invalid_argument("csa_decode: Wqb / Woa / Wob shapes or sinks do not match the shape");
+  if (!w.sinks) throw std::invalid_argument("csa_decode: sinks missing");
   if (comp && (!kv || !sel || !kv->lat || !kv->pages || !sel->ids || !sel->n || s.top_k > kCsaMaxKeys - kCsaWin))
     throw std::invalid_argument("csa_decode: a compressed layer needs the CsaKv and CsaSel of its sources (top_k <= 512)");
   if ((tp.cards > 1) != (wire != nullptr)) throw std::invalid_argument("csa_decode: a wire is needed exactly with more than one card");
-  if (!sc.yq || !sc.part || !sc.ol || !sc.oa || !sc.partial) throw std::invalid_argument("csa_decode: missing scratch buffers");
+  if (!sc.yq || !sc.part || !sc.ol) throw std::invalid_argument("csa_decode: missing scratch buffers");
   const SegW sw{step.pos, step.stride, step.seg_rows};
   const int keys = std::min(kCsaWin, step.pos_bound) + (comp ? std::min(s.top_k, step.pos_bound / L.ratio) : 0);
   const int tiles = (keys + kTile - 1) / kTile;
   CsaEvents e;
-  e.qb = dense_gemm(q, rows, sc.qr, w.qb, sc.yq);
+  e.qb = csa_proj_q(q, s, tp, rows, w, sc);
   e.attn = attn(q, s, tp, comp, rows, tiles, w, win, kv, sel, sw, sc);
   e.merge = merge(q, s, tp, comp, rows, w, sel, sw, sc);
-  e.oa = rows <= 8 ? group_mv<1>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa) : group_mv<4>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa);
-  e.ob = dense_gemm(q, rows, sc.oa, w.ob, sc.partial);
-  e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  const CsaProjOut po = csa_proj_out(q, s, tp, rows, w, sc, wire, wire_parity, out);
+  e.oa = po.oa;
+  e.ob = po.ob;
+  e.reduce = po.reduce;
   return e;
 }
 
