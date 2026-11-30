@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <numeric>
@@ -42,6 +44,7 @@ constexpr int kR = k::kStepRows32;
 constexpr int kLat = k::kCsaLat, kID = k::kCsaIdxDim, kIH = k::kCsaIdxHeads, kRow = k::kCsaRow;
 constexpr int kUlps = 2;
 constexpr double kTieRel = 1e-4;
+constexpr double kScoreRel = 2e-2;  // device scores vs csa_ref, relative rms per row (bf16 index keys: rounding flips)
 
 int g_failures = 0;
 void expect(bool ok, const std::string &what) {
@@ -308,27 +311,38 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cap_pos) {
 }
 
 // One step of `rows` rows at p0 on every card: x and qr of every layer, then csa_index layer by layer.
-void run_step(std::vector<Card> &cs, const Model &m, int p0, int rows, const std::vector<uint16_t> &xb, const std::vector<uint16_t> &qb) {
+// after(l): called once every card has finished layer l (the scratch still holds layer l's scores).
+void run_step(std::vector<Card> &cs, const Model &m, int p0, int rows, const std::vector<uint16_t> &xb, const std::vector<uint16_t> &qb,
+              const std::function<void(int)> &after = {}) {
   const int NL = static_cast<int>(m.s.layers.size());
   for (auto &d : cs) {
     d.q->memcpy(d.x, xb.data(), xb.size() * 2);
     d.q->memcpy(d.qr, qb.data(), qb.size() * 2);
     d.q->memcpy(d.pos, &p0, 4);
-    const k::CsaStep st{d.pos, p0 + rows, 0, 0};
-    for (int l = 0; l < NL; ++l)
+  }
+  for (int l = 0; l < NL; ++l) {
+    for (auto &d : cs) {
+      const k::CsaStep st{d.pos, p0 + rows, 0, 0};
       k::csa_index(*d.q, m.s, l, rows, d.x + static_cast<size_t>(l) * kR * m.s.hidden, d.qr + static_cast<size_t>(l) * kR * m.s.q_rank, d.w[l],
                    d.kv.data(), d.sel.data(), st, d.sc);
+    }
+    if (after) {
+      for (auto &d : cs) d.q->wait_and_throw();
+      after(l);
+    }
   }
   for (auto &d : cs) d.q->wait_and_throw();
 }
 
 // ---------------------------------------------------------------- checks
-// Selection sums: rows compared, ids equal, ids in one set only and how many of them are near-ties.
 struct SelAcc {
-  int64_t sets = 0, exact = 0, ids = 0, eq = 0, diff = 0, near = 0, bad_rows = 0;
+  int64_t sets = 0, exact = 0, ids = 0, eq = 0, diff = 0, near = 0, bad_rows = 0, knock = 0;
   double worst = 0;
-  // got: device ids (ascending); ref: reference ids; score: the reference scores of the candidates (by id)
-  void add(const int32_t *got, int n, const std::vector<int> &ref, const std::vector<float> &score, int nv) {
+  // got: device ids (ascending); ref: reference ids; score: the reference scores (by id); tol: the row's measured score
+  // difference (device vs reference), absolute. An id in one set only is a near-tie when its reference score is within
+  // 2 tol + 1e-4 |kth| of the 512th reference score kth: the measured difference explains the swap. ties = false (a
+  // candidate user whose candidate blocks differ from the reference's): a difference only counts as a knock-on set.
+  void add(const int32_t *got, int n, const std::vector<int> &ref, const std::vector<float> &score, int nv, double tol = 0, bool ties = true) {
     ++sets;
     std::vector<int> dv(got, got + n);
     bool ok = n == static_cast<int>(ref.size());
@@ -346,6 +360,10 @@ struct SelAcc {
       ++exact;
       return;
     }
+    if (!ties) {
+      ++knock;
+      return;
+    }
     if (score.size() < static_cast<size_t>(nv)) {  // no reference scores to judge the difference by
       if (bad_rows < 5) std::printf("  selection differs and no reference scores (nv %d)\n", nv);
       ++bad_rows;
@@ -354,21 +372,153 @@ struct SelAcc {
     float kth = INFINITY;
     for (int r : ref) kth = std::min(kth, score[r]);
     std::set_symmetric_difference(dv.begin(), dv.end(), ref.begin(), ref.end(), std::back_inserter(d));
+    const double ak = std::max(1e-30, std::fabs(static_cast<double>(kth)));
     for (int r : d) {
-      const double rel = std::fabs(static_cast<double>(score[r]) - kth) / std::max(1e-30, std::fabs(static_cast<double>(kth)));
+      const double gap = std::fabs(static_cast<double>(score[r]) - kth);
       ++diff;
-      near += rel <= kTieRel;
-      worst = std::max(worst, rel);
+      near += gap <= 2 * tol + kTieRel * ak;
+      worst = std::max(worst, gap / ak);
     }
   }
-  bool pass() const { return sets > 0 && bad_rows == 0 && (ids == 0 || static_cast<double>(eq) / ids >= 0.99) && near == diff; }
+  bool pass() const {
+    return sets > 0 && bad_rows == 0 && (ids == 0 || static_cast<double>(eq) / ids >= 0.99) && near == diff && knock * 100 <= sets;
+  }
   std::string text() const {
-    return fmt("%lld sets (%lld exact), %lld of %lld ids equal (%.4f %%), %lld in one set only, %lld of them within 1e-4 of the 512th score "
-               "(worst rel %.2e), %lld bad sets",
+    return fmt("%lld sets (%lld exact), %lld of %lld ids equal (%.4f %%), %lld in one set only, %lld of them near-ties (worst gap %.2e of the "
+               "512th score), %lld knock-on sets, %lld bad sets",
                static_cast<long long>(sets), static_cast<long long>(exact), static_cast<long long>(eq), static_cast<long long>(ids),
-               ids ? 100.0 * eq / ids : 100.0, static_cast<long long>(diff), static_cast<long long>(near), worst, static_cast<long long>(bad_rows));
+               ids ? 100.0 * eq / ids : 100.0, static_cast<long long>(diff), static_cast<long long>(near), worst, static_cast<long long>(knock),
+               static_cast<long long>(bad_rows));
   }
 };
+
+// The reference's selection of one (row, layer).
+struct RefSel {
+  std::vector<int> ids, blocks;
+  std::vector<float> score, bscore;
+  int nv = 0;
+};
+
+// An order key of the score kernel back to the float.
+float key_float(uint32_t k) {
+  const uint32_t b = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+// The exact top-k of keys (ties: lowest index), ascending indices; every index when there are k or fewer.
+std::vector<int> topk_keys(const std::vector<uint32_t> &key, int k) {
+  std::vector<int> idx(key.size());
+  std::iota(idx.begin(), idx.end(), 0);
+  if (static_cast<int>(idx.size()) > k) {
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int b) { return key[a] != key[b] ? key[a] > key[b] : a < b; });
+    idx.resize(k);
+  }
+  std::sort(idx.begin(), idx.end());
+  return idx;
+}
+
+// The sums of one index layer over a test.
+struct LayerAcc {
+  SelAcc ids, blocks;
+  int64_t sets = 0, topk_bad = 0, btopk_bad = 0, scored = 0;
+  double worst_rel = 0, worst_abs = 0;
+  bool pass() const { return sets > 0 && topk_bad == 0 && btopk_bad == 0 && worst_rel <= kScoreRel && ids.pass() && (blocks.sets == 0 || blocks.pass()); }
+};
+
+// One index layer l of one step, right after its csa_index (sc.score still holds this layer's scores). ref[r]: the
+// reference of row r at layer l; cref[r]: at the candidate source (candidate users). Checks:
+//   exact   the device's ids (and blocks) are the exact top-k of the device's own scores, bit for bit
+//   scores  the device's scores vs the reference's: relative rms per row <= kScoreRel
+//   ref     the device's ids (and blocks) vs the reference's (SelAcc, near-ties within the row's measured difference)
+//   cards   every card's ids, n, blocks bit-identical with card 0's
+void judge(std::vector<Card> &cs, const k::CsaShape &s, int l, int rows, const std::vector<const RefSel *> &ref, const std::vector<const RefSel *> &cref,
+           LayerAcc &a, int64_t &card_diff) {
+  const bool csrc = l == s.cand_src, cuse = s.cand_src >= 0 && l > s.cand_src;
+  const int KB = s.cand_blocks, T = k::kCsaTopK, stride = cs[0].sc.score_stride;
+  std::vector<std::vector<int32_t>> ids, n, blk, nb;
+  for (auto &d : cs) {
+    ids.push_back(rd(*d.q, d.sel[l].ids, static_cast<size_t>(rows) * T));
+    n.push_back(rd(*d.q, d.sel[l].n, rows));
+    if (csrc) {
+      blk.push_back(rd(*d.q, d.sel[l].blocks, static_cast<size_t>(rows) * KB));
+      nb.push_back(rd(*d.q, d.sel[l].nblocks, rows));
+    }
+  }
+  for (size_t c = 1; c < cs.size(); ++c) card_diff += ids[c] != ids[0] || n[c] != n[0] || (csrc && (blk[c] != blk[0] || nb[c] != nb[0]));
+  const auto cnt = rd(*cs[0].q, cs[0].sc.cnt, rows);
+  const auto keys = rd(*cs[0].q, cs[0].sc.score, static_cast<size_t>(rows) * stride);
+  std::vector<int32_t> cb, cnb;
+  if (cuse) {
+    cb = rd(*cs[0].q, cs[0].sel[s.cand_src].blocks, static_cast<size_t>(rows) * KB);
+    cnb = rd(*cs[0].q, cs[0].sel[s.cand_src].nblocks, rows);
+  }
+  for (int r = 0; r < rows; ++r) {
+    const RefSel &rs = *ref[r];
+    const int nv = rs.nv;
+    std::vector<int> idmap;  // scored entry -> row id
+    if (cuse) {
+      for (int i = 0; i < cnb[r]; ++i) {
+        const int b = cb[static_cast<size_t>(r) * KB + i];
+        for (int j = b * k::kCsaBlock; j < std::min(nv, (b + 1) * k::kCsaBlock); ++j) idmap.push_back(j);
+      }
+    } else {
+      idmap.resize(nv);
+      std::iota(idmap.begin(), idmap.end(), 0);
+    }
+    const int C = static_cast<int>(idmap.size());
+    const bool scored = C > T;
+    std::vector<uint32_t> kk(C, 0u);
+    double err = 0, num = 0, den = 0;
+    if (scored) {
+      ++a.scored;
+      for (int e = 0; e < C; ++e) {
+        kk[e] = keys[static_cast<size_t>(r) * stride + e];
+        const double rv = rs.score[idmap[e]], dd = key_float(kk[e]) - rv;
+        err = std::max(err, std::fabs(dd));
+        num += dd * dd;
+        den += rv * rv;
+      }
+      a.worst_rel = std::max(a.worst_rel, den > 0 ? std::sqrt(num / den) : std::sqrt(num));
+      a.worst_abs = std::max(a.worst_abs, err);
+    }
+    ++a.sets;
+    std::vector<int32_t> want;
+    for (int e : topk_keys(kk, T)) want.push_back(idmap[e]);
+    const int32_t *got = &ids[0][static_cast<size_t>(r) * T];
+    if (cnt[r] != C || n[0][r] != static_cast<int>(want.size()) || !std::equal(want.begin(), want.end(), got)) {
+      if (a.topk_bad < 3) std::printf("  layer %d nv %d: device ids are not the top-k of the device scores (cnt %d / %d, n %d / %zu)\n", l, nv, cnt[r], C, n[0][r], want.size());
+      ++a.topk_bad;
+    }
+    const bool same_cand = !cuse || std::vector<int>(cb.begin() + static_cast<size_t>(r) * KB, cb.begin() + static_cast<size_t>(r) * KB + cnb[r]) == cref[r]->blocks;
+    a.ids.add(got, n[0][r], rs.ids, rs.score, nv, err, same_cand);
+    if (csrc && nv > 0) {
+      const int nbk = (nv + k::kCsaBlock - 1) / k::kCsaBlock;
+      std::vector<uint32_t> bk(nbk, 0u);
+      if (nbk > KB)
+        for (int b = 0; b < nbk; ++b) {
+          if (b == nbk - 1) {
+            bk[b] = 0xFFFFFFFFu;
+            continue;
+          }
+          for (int j = 0; j < k::kCsaBlock; ++j) bk[b] = std::max(bk[b], kk[b * k::kCsaBlock + j]);
+        }
+      const auto wb = topk_keys(bk, KB);
+      const int32_t *gb = &blk[0][static_cast<size_t>(r) * KB];
+      if (nb[0][r] != static_cast<int>(wb.size()) || !std::equal(wb.begin(), wb.end(), gb)) {
+        if (a.btopk_bad < 3) std::printf("  layer %d nv %d: device blocks are not the top blocks of the device scores\n", l, nv);
+        ++a.btopk_bad;
+      }
+      a.blocks.add(gb, nb[0][r], rs.blocks, rs.bscore, nbk, err);
+    }
+  }
+}
+std::string layer_text(const LayerAcc &a) {
+  return fmt("%lld sets, %lld scored: exact top-k of the device scores: %lld ids / %lld blocks wrong; scores vs csa_ref: worst row rel rms "
+             "%.2e (bound %.0e), worst abs %.2e; ids vs csa_ref: %s",
+             static_cast<long long>(a.sets), static_cast<long long>(a.scored), static_cast<long long>(a.topk_bad), static_cast<long long>(a.btopk_bad),
+             a.worst_rel, kScoreRel, a.worst_abs, a.ids.text().c_str());
+}
 
 struct UlpCmp {
   size_t n = 0, bad = 0;
@@ -429,18 +579,12 @@ void test_golden(std::vector<Card> &cs, const Model &m, const xenithium::json::V
   k::CsaRefOpts opt;
   opt.bf16_points = true;
   k::CsaRefSeq st(NL);
-  std::vector<SelAcc> acc(NL), bacc(NL);
+  std::vector<LayerAcc> acc(NL);
   int64_t card_diff = 0;
   const int cycle[] = {32, 1, 7, 32, 3, 32, 2};
   std::vector<uint16_t> xb(static_cast<size_t>(NL) * kR * H), qb(static_cast<size_t>(NL) * kR * QR);
   std::vector<float> xf(H);
-  // the reference's selection of each (row, layer) of a step
-  struct RefSel {
-    std::vector<int> ids, blocks;
-    std::vector<float> score, bscore;
-    int nv = 0;
-  };
-  std::vector<RefSel> ref(static_cast<size_t>(kR) * NL);
+  std::vector<RefSel> ref(static_cast<size_t>(kR) * NL);  // the reference's selection of each (row, layer) of a step
   int steps = 0;
   for (int p0 = 0; p0 < T; ++steps) {
     const int rows = std::min(cycle[steps % 7], T - p0);
@@ -469,42 +613,25 @@ void test_golden(std::vector<Card> &cs, const Model &m, const xenithium::json::V
         rs.nv = (p + 1) / L.ratio;
       }
     }
-    run_step(cs, m, p0, rows, xb, qb);
-    for (int l = 0; l < NL; ++l) {
-      const k::CsaLayer &L = s.layers[l];
-      if (L.ratio == 0 || L.topk_src != l) continue;
-      std::vector<std::vector<int32_t>> ids, n, blk, nb;
-      for (auto &d : cs) {
-        ids.push_back(rd(*d.q, d.sel[l].ids, static_cast<size_t>(rows) * k::kCsaTopK));
-        n.push_back(rd(*d.q, d.sel[l].n, rows));
-        if (l == s.cand_src) {
-          blk.push_back(rd(*d.q, d.sel[l].blocks, static_cast<size_t>(rows) * KB));
-          nb.push_back(rd(*d.q, d.sel[l].nblocks, rows));
-        }
-      }
-      for (size_t c = 1; c < cs.size(); ++c) card_diff += ids[c] != ids[0] || n[c] != n[0] || (l == s.cand_src && (blk[c] != blk[0] || nb[c] != nb[0]));
+    run_step(cs, m, p0, rows, xb, qb, [&](int l) {
+      if (s.layers[l].ratio == 0 || s.layers[l].topk_src != l) return;
+      std::vector<const RefSel *> rr(rows), cr(rows);
       for (int r = 0; r < rows; ++r) {
-        const RefSel &rs = ref[static_cast<size_t>(r) * NL + l];
-        // a reference selection inside candidates: its scores by row id are the full row scores (tr.score)
-        acc[l].add(&ids[0][static_cast<size_t>(r) * k::kCsaTopK], n[0][r], rs.ids, rs.score, rs.nv);
-        if (l == s.cand_src && rs.nv > 0) {
-          // the blocks against the reference blocks, near-ties by the block scores (the pinned block's + 1e30 dropped)
-          std::vector<float> bs = rs.bscore;
-          if (bs.empty()) bs.assign((rs.nv + 7) / 8, 0.f);
-          bacc[l].add(&blk[0][static_cast<size_t>(r) * KB], nb[0][r], rs.blocks, bs, static_cast<int>(bs.size()));
-        }
+        rr[r] = &ref[static_cast<size_t>(r) * NL + l];
+        cr[r] = s.cand_src >= 0 ? &ref[static_cast<size_t>(r) * NL + s.cand_src] : nullptr;
       }
-    }
+      judge(cs, s, l, rows, rr, cr, acc[l], card_diff);
+    });
     p0 += rows;
   }
   std::printf("  golden: %d positions in %d steps, %d layers\n", T, steps, NL);
   check_cache(cs, m, st, "golden");
   for (int l = 0; l < NL; ++l) {
     if (s.layers[l].ratio == 0 || s.layers[l].topk_src != l) continue;
-    expect(acc[l].pass(), fmt("golden layer %d (ratio %d%s): selection vs csa_ref: %s", l, s.layers[l].ratio,
+    expect(acc[l].pass(), fmt("golden layer %d (ratio %d%s): %s", l, s.layers[l].ratio,
                               l == s.cand_src ? ", candidate source" : s.cand_src >= 0 && l > s.cand_src ? ", in the candidates" : "",
-                              acc[l].text().c_str()));
-    if (l == s.cand_src) expect(bacc[l].pass(), fmt("golden layer %d: candidate blocks vs csa_ref: %s", l, bacc[l].text().c_str()));
+                              layer_text(acc[l]).c_str()));
+    if (l == s.cand_src) std::printf("  golden layer %d: candidate blocks vs csa_ref: %s\n", l, acc[l].blocks.text().c_str());
   }
   if (cs.size() > 1) expect(card_diff == 0, fmt("golden: both cards' selections bit-identical (%lld differ)", static_cast<long long>(card_diff)));
 }
@@ -574,10 +701,6 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
     }
   }
   std::vector<uint16_t> xb(static_cast<size_t>(NL) * kR * H, 0), qb(static_cast<size_t>(NL) * kR * QR, 0);
-  struct RefSel {
-    std::vector<int> ids, blocks;
-    std::vector<float> score, bscore;
-  };
   std::vector<RefSel> ref(static_cast<size_t>(R) * NL);
   k::CsaRefOpts opt;
   opt.bf16_points = true;
@@ -592,59 +715,69 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
       if (s.layers[l].ratio == 0 || s.layers[l].topk_src != l) continue;
       const auto qrb = bits(tr.qr.data(), QR);
       std::copy(qrb.begin(), qrb.end(), &qb[(static_cast<size_t>(l) * kR + r) * QR]);
-      ref[static_cast<size_t>(r) * NL + l] = {st.sel[l].ids, st.sel[l].blocks, tr.score, tr.bscore};
+      ref[static_cast<size_t>(r) * NL + l] = {st.sel[l].ids, st.sel[l].blocks, tr.score, tr.bscore, (P + r + 1) / s.layers[l].ratio};
     }
   }
-  run_step(cs, m, P, R, xb, qb);
+  std::vector<LayerAcc> acc(NL);
+  int64_t card_diff = 0, outside = 0;
+  run_step(cs, m, P, R, xb, qb, [&](int l) {
+    if (s.layers[l].ratio == 0 || s.layers[l].topk_src != l) return;
+    std::vector<const RefSel *> rr(R), cr(R);
+    for (int r = 0; r < R; ++r) rr[r] = &ref[static_cast<size_t>(r) * NL + l], cr[r] = &ref[static_cast<size_t>(r) * NL + 3];
+    judge(cs, s, l, R, rr, cr, acc[l], card_diff);
+    if (l == 4) {  // every selected row inside the candidate source's device blocks (this step's)
+      const auto ids = rd(*cs[0].q, cs[0].sel[4].ids, static_cast<size_t>(R) * k::kCsaTopK);
+      const auto n = rd(*cs[0].q, cs[0].sel[4].n, R);
+      const auto bl = rd(*cs[0].q, cs[0].sel[3].blocks, static_cast<size_t>(R) * KB);
+      const auto nbk = rd(*cs[0].q, cs[0].sel[3].nblocks, R);
+      for (int r = 0; r < R; ++r)
+        for (int i = 0; i < n[r]; ++i)
+          outside += !std::binary_search(bl.begin() + static_cast<size_t>(r) * KB, bl.begin() + static_cast<size_t>(r) * KB + nbk[r],
+                                         ids[static_cast<size_t>(r) * k::kCsaTopK + i] / k::kCsaBlock);
+    }
+  });
   check_cache_rows(cs, m, st, P, fmt("long %d", N).c_str());
-  int64_t card_diff = 0;
   for (int l : {1, 3, 4}) {
-    SelAcc a, b;
-    std::vector<std::vector<int32_t>> ids, n, blk, nb;
-    for (auto &d : cs) {
-      ids.push_back(rd(*d.q, d.sel[l].ids, static_cast<size_t>(R) * k::kCsaTopK));
-      n.push_back(rd(*d.q, d.sel[l].n, R));
-      if (l == 3) {
-        blk.push_back(rd(*d.q, d.sel[l].blocks, static_cast<size_t>(R) * KB));
-        nb.push_back(rd(*d.q, d.sel[l].nblocks, R));
-      }
-    }
-    for (size_t c = 1; c < cs.size(); ++c) card_diff += ids[c] != ids[0] || n[c] != n[0] || (l == 3 && (blk[c] != blk[0] || nb[c] != nb[0]));
-    int outside = 0;
-    for (int r = 0; r < R; ++r) {
-      const RefSel &rs = ref[static_cast<size_t>(r) * NL + l];
-      const int nv = (P + r + 1) / s.layers[l].ratio;
-      a.add(&ids[0][static_cast<size_t>(r) * k::kCsaTopK], n[0][r], rs.ids, rs.score, nv);
-      if (l == 3) b.add(&blk[0][static_cast<size_t>(r) * KB], nb[0][r], rs.blocks, rs.bscore, static_cast<int>(rs.bscore.size()));
-      if (l == 4) {  // every selected row inside the candidate source's device blocks
-        const auto bl = rd(*cs[0].q, cs[0].sel[3].blocks + static_cast<size_t>(r) * KB, KB);
-        const int nbk = rd(*cs[0].q, cs[0].sel[3].nblocks + r, 1)[0];
-        for (int i = 0; i < n[0][r]; ++i) outside += !std::binary_search(bl.begin(), bl.begin() + nbk, ids[0][static_cast<size_t>(r) * k::kCsaTopK + i] / 8);
-      }
-    }
-    expect(a.pass(), fmt("long %d, layer %d (%s): selection vs csa_ref: %s", N, l, l == 1 ? "ratio 2" : l == 3 ? "candidate source" : "in the candidates",
-                         a.text().c_str()));
-    if (l == 3) expect(b.pass(), fmt("long %d, layer 3: candidate blocks vs csa_ref: %s", N, b.text().c_str()));
-    if (l == 4) expect(outside == 0, fmt("long %d, layer 4: every selected row inside the candidate blocks (%d outside)", N, outside));
+    expect(acc[l].pass(), fmt("long %d, layer %d (%s): %s", N, l, l == 1 ? "ratio 2" : l == 3 ? "candidate source" : "in the candidates",
+                              layer_text(acc[l]).c_str()));
+    if (l == 3) std::printf("  long %d, layer 3: candidate blocks vs csa_ref: %s\n", N, acc[l].blocks.text().c_str());
   }
+  expect(outside == 0, fmt("long %d, layer 4: every selected row inside the candidate blocks (%lld outside)", N, static_cast<long long>(outside)));
   if (cards > 1) expect(card_diff == 0, fmt("long %d: both cards' selections bit-identical (%lld differ)", N, static_cast<long long>(card_diff)));
   // time of one 1-row csa_index at position P on card 0 (wall time over `reps` calls; it rewrites the same values)
   Card &d = cs[0];
   d.q->memcpy(d.pos, &P, 4).wait();
   const k::CsaStep stp{d.pos, P + 1, 0, 0};
+  // device time of one event in us (0 for an event that did not run)
+  auto dur = [](const sycl::event &e) {
+    try {
+      using P = sycl::info::event_profiling;
+      return (e.get_profiling_info<P::command_end>() - e.get_profiling_info<P::command_start>()) * 1e-3;
+    } catch (...) {
+      return 0.0;
+    }
+  };
   for (int l : {1, 3, 4}) {
+    std::vector<k::CsaIndexEvents> ev;
     auto run = [&] {
-      k::csa_index(*d.q, s, l, 1, d.x + static_cast<size_t>(l) * kR * H, d.qr + static_cast<size_t>(l) * kR * QR, d.w[l], d.kv.data(), d.sel.data(), stp,
-                   d.sc);
+      return k::csa_index(*d.q, s, l, 1, d.x + static_cast<size_t>(l) * kR * H, d.qr + static_cast<size_t>(l) * kR * QR, d.w[l], d.kv.data(), d.sel.data(),
+                          stp, d.sc);
     };
     run();
     d.q->wait();
     const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < reps; ++i) run();
+    for (int i = 0; i < reps; ++i) ev.push_back(run());
     d.q->wait();
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    std::printf("  time: context %d, layer %d (%s), 1 row: %.1f us per csa_index\n", N, l,
-                l == 1 ? "ratio 2, kv + index source" : l == 3 ? "ratio 1, kv + candidate source (old layer 20)" : "index source in the candidates", us);
+    double t[6] = {0, 0, 0, 0, 0, 0};
+    for (const auto &e : ev) {
+      t[0] += dur(e.x), t[1] += dur(e.store), t[2] += dur(e.iqb), t[3] += dur(e.score), t[4] += dur(e.select), t[5] += dur(e.chunked);
+    }
+    for (double &v : t) v /= reps;
+    std::printf("  time: context %d, layer %d (%s), 1 row: %.1f us per csa_index (wall); device: x GEMM %.1f, store %.1f, iqb GEMM %.1f, "
+                "score %.1f, select %.1f, chunked select %.1f = %.1f us\n",
+                N, l, l == 1 ? "ratio 2, kv + index source" : l == 3 ? "ratio 1, kv + candidate source (old layer 20)" : "index source in the candidates", us,
+                t[0], t[1], t[2], t[3], t[4], t[5], t[0] + t[1] + t[2] + t[3] + t[4] + t[5]);
   }
   for (auto &c : cs)
     for (void *p : c.mem) f.release(p);
