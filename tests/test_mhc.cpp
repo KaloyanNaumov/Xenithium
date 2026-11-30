@@ -5,6 +5,7 @@
 //   x (block input) and the streams after post: bf16 rounding only (within 2^-8 of max(|ref|, row rms), <= 1 % of the
 //   values off the reference's bf16)
 //   a second call with the same inputs: the same bits (the slice counter is left at zero)
+//   mhc_post_pre == mhc_post then mhc_pre, bit for bit (streams, x, mix)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -25,7 +26,6 @@ void expect(bool ok, const std::string &what) {
   std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
   if (!ok) ++g_failures;
 }
-float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
 
 struct BoundCmp {
   double scaled = 0, lim = 0;
@@ -140,6 +140,22 @@ void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed) {
   expect(cx.ok(), std::string(tag) + ": x " + cx.text());
   expect(ca.ok(), std::string(tag) + ": streams after post " + ca.text());
   expect(x1 == x2 && std::memcmp(m1.data(), m2.data(), rows * sizeof(k::MhcMix)) == 0, std::string(tag) + ": second call, same bits");
+
+  // fused: from r1 (after post), run pre -> mix, then (post, pre) as two calls on one copy and as one call on another
+  auto *res2 = reinterpret_cast<k::mhc_bf16 *>(up(f, r1, mem));
+  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd);
+  k::mhc_post(q, s, rows, resd, blockd, mixd);
+  k::mhc_pre(q, s, rows, resd, w, sc, nwd, xd, mixd).done.wait();
+  const auto ra = down(f, reinterpret_cast<const uint16_t *>(resd), res.size());
+  const auto xa = down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H);
+  const auto ma = down(f, mixd, rows);
+  k::mhc_pre(q, s, rows, res2, w, sc, nwd, xd, mixd);
+  k::mhc_post_pre(q, s, rows, res2, blockd, w, sc, nwd, xd, mixd).done.wait();
+  const auto rb = down(f, reinterpret_cast<const uint16_t *>(res2), res.size());
+  const auto xb = down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H);
+  const auto mb = down(f, mixd, rows);
+  expect(ra == rb && xa == xb && std::memcmp(ma.data(), mb.data(), rows * sizeof(k::MhcMix)) == 0,
+         std::string(tag) + ": post_pre == post then pre, bit for bit");
   for (auto *p : mem) f.release(p);
 }
 

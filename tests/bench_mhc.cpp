@@ -88,8 +88,27 @@ int main(int argc, char **argv) {
         if (post) post->push_back(b);
       }
     };
+    // the decode step's sequence with the fused launch: pre, post_pre x (NC - 1), post
+    auto fused = [&](std::vector<sycl::event> *ev) {
+      sycl::event e = k::mhc_pre(q, s, rows, resd, w[0], sc, nwd, xd, mixd).done;
+      if (ev) ev->push_back(e);
+      for (int c = 1; c < NC; ++c) {
+        e = k::mhc_post_pre(q, s, rows, resd, blockd, w[c], sc, nwd, xd, mixd).done;
+        if (ev) ev->push_back(e);
+      }
+      e = k::mhc_post(q, s, rows, resd, blockd, mixd);
+      if (ev) ev->push_back(e);
+    };
     chain(nullptr, nullptr);
+    fused(nullptr);
     q.wait();
+    std::vector<double> tfused;
+    for (int r = 0; r < reps; ++r) {
+      std::vector<sycl::event> e;
+      fused(&e);
+      q.wait();
+      for (int c = 1; c < NC; ++c) tfused.push_back(ev_us(e[c]));
+    }
     std::vector<double> tpre, tpost, span;
     for (int r = 0; r < reps; ++r) {
       std::vector<sycl::event> a, b;
@@ -113,6 +132,15 @@ int main(int argc, char **argv) {
     std::vector<double> gspan;
     for (int r = 0; r < reps; ++r) gspan.push_back(ev_us(q.ext_oneapi_graph(exec)) / NC);
     q.wait();
+    sx::command_graph<sx::graph_state::modifiable> g2(q.get_context(), q.get_device());
+    g2.begin_recording(q);
+    fused(nullptr);
+    g2.end_recording();
+    auto exec2 = g2.finalize({sx::property::graph::enable_profiling{}});
+    q.ext_oneapi_graph(exec2).wait();
+    std::vector<double> fspan;
+    for (int r = 0; r < reps; ++r) fspan.push_back(ev_us(q.ext_oneapi_graph(exec2)) / NC);
+    q.wait();
 
     const double mp = median(tpre), mq = median(tpost);
     const double floor_us = (static_cast<double>(k::kMhcMixes) * K * 2 + rows * (2.0 * K * 2 + H * 2) + rows * (2.0 * K * 2 + H * 2)) / 590e3;
@@ -120,7 +148,9 @@ int main(int argc, char **argv) {
     std::printf("pre %.2f us  post %.2f us  (sum %.2f) | span per pair: host-submitted %.2f us, graph %.2f us | read floor %.2f us (%.0f %% of the "
                 "pair's kernel time)\n",
                 mp, mq, mp + mq, median(span), median(gspan), floor_us, 100.0 * floor_us / (mp + mq));
-    std::printf("target 13 us, pass 20 us (graph span per pair): %s\n", median(gspan) <= 20.0 ? "PASS" : "FAIL");
+    std::printf("fused: post_pre %.2f us | graph span per mixer (pre, post_pre x %d, post) %.2f us\n", median(tfused), NC - 1, median(fspan));
+    const double best = std::min(median(gspan), median(fspan));
+    std::printf("target 13 us, pass 20 us (graph span per pair, best of the two sequences: %.2f us): %s\n", best, best <= 20.0 ? "PASS" : "FAIL");
     for (auto *p : mem) f.release(p);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

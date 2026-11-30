@@ -10,8 +10,9 @@ constexpr int NP = kMhcMixes + 1;          // a slice's partials: the 24 dots, t
 constexpr int kPreItems = kMhcKChunk / 2;  // an item takes 2 adjacent k values
 constexpr int kSg = 16;
 constexpr int kSgs = kPreItems / kSg;
+constexpr int kSlicePairs = kPreItems / S;  // h pairs of one slice
 
-template <bool NORM>
+template <bool NORM, bool POST>
 class MhcPre;
 class MhcPost;
 
@@ -22,13 +23,14 @@ inline uint32_t pack_bf16(float lo, float hi) {
   return static_cast<uint32_t>(sycl::bit_cast<uint16_t>(mhc_bf16(lo))) | static_cast<uint32_t>(sycl::bit_cast<uint16_t>(mhc_bf16(hi))) << 16;
 }
 
-template <bool NORM>
-sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
+template <bool NORM, bool POST>
+sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
                        const float *norm_w, mhc_bf16 *x, MhcMix *mix) {
   const int H = s.hidden, K = s.width(), KC = mhc_kchunks(s), iters = s.sinkhorn;
   const float eps = s.eps, neps = s.norm_eps;
   const uint32_t *fn = reinterpret_cast<const uint32_t *>(w.fn);
-  const uint32_t *rs = reinterpret_cast<const uint32_t *>(res);
+  uint32_t *rs = reinterpret_cast<uint32_t *>(res);
+  const uint32_t *bs = reinterpret_cast<const uint32_t *>(block);
   const float *base = w.base, *scale = w.scale;
   float *part = sc.part;
   uint32_t *count = sc.count;
@@ -36,18 +38,42 @@ sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf
     sycl::local_accessor<float, 1> red(sycl::range<1>(kSgs * NP), h);
     sycl::local_accessor<float, 1> co(sycl::range<1>(NP + S), h);  // the row's sums, then pre
     sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
-    h.parallel_for<MhcPre<NORM>>(
+    h.parallel_for<MhcPre<NORM, POST>>(
         sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(KC) * kPreItems}, {1, kPreItems}),
         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSg)]] {
           const auto g = it.get_group();
           const auto sg = it.get_sub_group();
           const int row = static_cast<int>(it.get_group(0)), kc = static_cast<int>(it.get_group(1)), lid = static_cast<int>(it.get_local_id(1));
           const int sgid = static_cast<int>(sg.get_group_linear_id()), lane = static_cast<int>(sg.get_local_linear_id());
+          const int HP = H / 2;
           const size_t rrow = static_cast<size_t>(row) * K / 2;  // in pairs
-          const int kp = (kc * kMhcKChunk) / 2 + lid;              // this item's pair
+          // slice kc = h pairs [kc * kSlicePairs, +kSlicePairs) of all 4 streams; this item: one pair of one stream
+          const int st = lid / kSlicePairs, hp = kc * kSlicePairs + lid % kSlicePairs, kp = st * HP + hp;
 
           // ---- the slice: 24 dots and the sum of squares
-          const uint32_t rv = rs[rrow + kp];
+          uint32_t rv;
+          if constexpr (POST) {  // the previous block's post (mhc_post's arithmetic) on this pair of the 4 streams
+            float a[S], b[S];
+#pragma unroll
+            for (int i = 0; i < S; ++i) {
+              const uint32_t v = rs[rrow + i * HP + hp];
+              a[i] = lo_bf16(v);
+              b[i] = hi_bf16(v);
+            }
+            const uint32_t bv = bs[static_cast<size_t>(row) * HP + hp];
+            const MhcMix &m = mix[row];  // read before this work-group counts in: the row's last work-group rewrites it
+            float va = lo_bf16(bv) * m.post[st], vb = hi_bf16(bv) * m.post[st];
+#pragma unroll
+            for (int i = 0; i < S; ++i) {
+              va = sycl::fma(m.comb[st * S + i], a[i], va);
+              vb = sycl::fma(m.comb[st * S + i], b[i], vb);
+            }
+            rv = pack_bf16(va, vb);
+            sycl::group_barrier(g);  // every item has read the old pair before any writes it
+            rs[rrow + kp] = rv;
+          } else {
+            rv = rs[rrow + kp];
+          }
           const float r0 = lo_bf16(rv), r1 = hi_bf16(rv);
           float acc[NP];
 #pragma unroll
@@ -125,7 +151,6 @@ sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf
 
           // ---- block input: x = sum of pre[s] * stream[s] (pairs of h), then the norm
           const float p0 = co[NP], p1 = co[NP + 1], p2 = co[NP + 2], p3 = co[NP + 3];
-          const int HP = H / 2;
           uint32_t *xo = reinterpret_cast<uint32_t *>(x) + static_cast<size_t>(row) * HP;
           auto mixed = [&](int hp, float &a, float &b) {
             const uint32_t v0 = rs[rrow + hp], v1 = rs[rrow + HP + hp], v2 = rs[rrow + 2 * HP + hp], v3 = rs[rrow + 3 * HP + hp];
@@ -157,14 +182,27 @@ sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf
   });
 }
 
+void check(const MhcShape &s, int rows, const MhcWeights &w, const MhcScratch &sc) {
+  if (s.streams != S || s.hidden % (2 * kSlicePairs) != 0) throw std::invalid_argument("mhc: shape");
+  if (rows < 1 || rows > s.rows_cap) throw std::invalid_argument("mhc: rows");
+  if (!w.fn || !w.base || !w.scale || !sc.part || !sc.count) throw std::invalid_argument("mhc: weights or scratch");
+}
+
 }  // namespace
 
 MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
                   const float *norm_w, mhc_bf16 *x, MhcMix *mix) {
-  if (s.streams != S || s.width() % kMhcKChunk != 0 || s.hidden % 2 != 0) throw std::invalid_argument("mhc_pre: shape");
-  if (rows < 1 || rows > s.rows_cap) throw std::invalid_argument("mhc_pre: rows");
-  if (!w.fn || !w.base || !w.scale || !sc.part || !sc.count) throw std::invalid_argument("mhc_pre: weights or scratch");
-  return {norm_w ? pre_launch<true>(q, s, rows, res, w, sc, norm_w, x, mix) : pre_launch<false>(q, s, rows, res, w, sc, nullptr, x, mix)};
+  check(s, rows, w, sc);
+  auto *r = const_cast<mhc_bf16 *>(res);  // only POST writes it
+  return {norm_w ? pre_launch<true, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix)
+                 : pre_launch<false, false>(q, s, rows, r, nullptr, w, sc, nullptr, x, mix)};
+}
+
+MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
+                       const float *norm_w, mhc_bf16 *x, MhcMix *mix) {
+  check(s, rows, w, sc);
+  return {norm_w ? pre_launch<true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix)
+                 : pre_launch<false, true>(q, s, rows, res, block, w, sc, nullptr, x, mix)};
 }
 
 sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix) {

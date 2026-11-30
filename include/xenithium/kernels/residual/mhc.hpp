@@ -1,8 +1,8 @@
 // Xenithium · mHC residual mixer of GLM-5.3 on the card (the math: mhc_ref.hpp).
 // Both cards hold all 4 streams and run the same code: no exchange.
 //
-// mhc_pre is one launch: rows x kchunks work-groups, each a slice of the 24-row GEMM (fn . flat) plus the slice's
-// sum of squares, partials to scratch in a fixed slot. The last work-group of a row to finish (a device-scope
+// mhc_pre is one launch: rows x kchunks work-groups, each a slice of the 24-row GEMM (fn . flat: 128 h of each
+// stream) plus the slice's sum of squares, partials to scratch in a fixed slot. The last work-group of a row to finish (a device-scope
 // counter, reset by that work-group) sums the partials in slice order, runs the sigmoids and the Sinkhorn (one
 // sub-group, a lane per comb element), writes the row's MhcMix, then the block input. The bits do not depend on the
 // order the work-groups finish in.
@@ -28,7 +28,7 @@ struct MhcWeights {
   const float *scale = nullptr;   // [3]
 };
 
-// k values of one pre work-group's GEMM slice; width() % kMhcKChunk == 0.
+// k values of one pre work-group's GEMM slice (128 h of each of the 4 streams); hidden % 128 == 0.
 inline constexpr int kMhcKChunk = 512;
 inline int mhc_kchunks(const MhcShape &s) { return s.width() / kMhcKChunk; }
 
@@ -48,6 +48,10 @@ struct MhcEvents {
 // rows <= s.rows_cap.
 MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
                   const float *norm_w, mhc_bf16 *x, MhcMix *mix);
+// mhc_post(res, block, mix) then mhc_pre(res, w, ..., mix) as one launch, the same bits as the two calls. The decode
+// step's sequence pre, post_pre x 89, post runs 91 launches instead of 180.
+MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
+                       const float *norm_w, mhc_bf16 *x, MhcMix *mix);
 // res bf16 [rows][4][hidden] in place; block bf16 [rows][hidden]; mix [rows] from mhc_pre.
 sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix);
 
