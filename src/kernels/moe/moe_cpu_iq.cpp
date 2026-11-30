@@ -396,7 +396,15 @@ XEN_IQ512 void rows16_512(const uint8_t *w0, size_t rs, int nsb, const uint16_t 
   constexpr int bb = iq_block_bytes(T);
   Dec512<T> dec;
   alignas(64) float sh[16];
+  // Prefetch the rows about kPfBytes ahead, inside this tile only (the next tile is another job, often on another core).
+  // The pool reads cold experts from DRAM: +15% on 1 thread, +20% on 8 (bench, 1 row); 1 KB and 4 KB were slower.
+  constexpr int kPfBytes = 2048;
+  const int rbytes = nsb * bb, pf = std::max(1, (kPfBytes + rbytes - 1) / rbytes);
+  for (int k = 1; k < std::min(pf, kW); ++k)
+    for (int o = 0; o < rbytes; o += 64) _mm_prefetch(reinterpret_cast<const char *>(w0 + k * rs + o), _MM_HINT_T0);
   for (int i = 0; i < kW; ++i) {
+    if (i + pf < kW)
+      for (int o = 0; o < rbytes; o += 64) _mm_prefetch(reinterpret_cast<const char *>(w0 + (i + pf) * rs + o), _MM_HINT_T0);
     __m512 acc[R];
     for (int r = 0; r < R; ++r) acc[r] = _mm512_setzero_ps();
     for (int sb = 0; sb < nsb; ++sb) {
