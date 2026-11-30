@@ -33,6 +33,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/comm/wait_bound.hpp"
 
 namespace xenithium::kernels {
 
@@ -115,7 +116,7 @@ struct MoeRowsWire {
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
   int rows_max = 0;
-  uint64_t wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz (a chunk's launches are long)
+  uint64_t wait_cycles = kPromptWaitTicks;  // comm/wait_bound.hpp (a chunk's launches are long)
   bool split = false;  // no exchange here; combine leaves the card's fp32 sum in MoeRowsScratch:part
   // Split only: the peer's rows of part are combined first and sent (pair_split_send) while
   // the shared expert and the own rows run; the caller then calls pair_split_finish.
