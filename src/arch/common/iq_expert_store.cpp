@@ -227,6 +227,11 @@ void IqExpertStore::release_all() {
   for (auto *p : dev_)
     if (p != nullptr) fab_ != nullptr ? fab_->release(p) : std::free(p);
   dev_.clear();
+  for (auto &sp : spare_pools_)
+    for (auto *p : sp.base)
+      if (p != nullptr) fab_ != nullptr ? fab_->release(p) : std::free(p);
+  spare_pools_.clear();
+  free_.clear();
   for (auto &s : shards_) {
     if (s.map != nullptr) ::munmap(s.map, s.size);
     if (s.fd >= 0) ::close(s.fd);
@@ -334,7 +339,21 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   // ---- placement ----
   std::vector<size_t> bb(static_cast<size_t>(L));
   for (int m = 0; m < L; ++m) bb[static_cast<size_t>(m)] = slots_[static_cast<size_t>(m)].lay.stride;
-  is_hot_ = iq_hot_set(bb, E, cards_, opt.hot_bytes_per_card, opt.rank);
+  // live exchange: `spares` free blobs of each distinct blob size, out of the hot budget
+  std::vector<size_t> sizes(bb);
+  std::sort(sizes.begin(), sizes.end());
+  sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+  if (opt.spares < 0) fail("spares < 0");
+  int64_t budget = opt.hot_bytes_per_card;
+  if (opt.spares > 0) {
+    int64_t spare_bytes = 0;
+    for (const size_t z : sizes) spare_bytes += static_cast<int64_t>(opt.spares) * static_cast<int64_t>(z);
+    if (budget >= 0 && budget < spare_bytes)
+      fail("hot budget " + std::to_string(budget) + " B is smaller than the spares (" + std::to_string(spare_bytes) + " B)");
+    if (budget >= 0) budget -= spare_bytes;
+    stats_.spare_bytes = spare_bytes;
+  }
+  is_hot_ = iq_hot_set(bb, E, cards_, budget, opt.rank);
   if (opt.rank != nullptr) {
     order_key_.resize(is_hot_.size());
     for (size_t i = 0; i < order_key_.size(); ++i) order_key_[i] = (*opt.rank)[i] / (static_cast<double>(cards_) * bb[i / E]);
@@ -355,6 +374,27 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
       void *p = fab_ != nullptr ? fab_->alloc(static_cast<size_t>(c), n) : std::aligned_alloc(kPage, n);
       if (p == nullptr) fail("cannot allocate " + std::to_string(n) + " bytes of hot blobs");
       dev_[static_cast<size_t>(c) * L + m] = static_cast<uint8_t *>(p);
+    }
+  alloc_n_ = hot_;
+  if (opt.spares > 0)
+    for (const size_t z : sizes) {
+      SparePool sp;
+      sp.stride = z;
+      sp.count = opt.spares;
+      const size_t n = static_cast<size_t>(opt.spares) * z;
+      for (int c = 0; c < cards_; ++c) {
+        void *p = fab_ != nullptr ? fab_->alloc(static_cast<size_t>(c), n) : std::aligned_alloc(kPage, n);
+        if (p == nullptr) fail("cannot allocate " + std::to_string(n) + " bytes of spare blobs");
+        sp.base.push_back(static_cast<uint8_t *>(p));
+      }
+      spare_pools_.push_back(std::move(sp));
+      const SparePool &q = spare_pools_.back();
+      for (int i = 0; i < q.count; ++i) {
+        FreeBlob f;
+        f.stride = z;
+        for (int c = 0; c < cards_; ++c) f.p.push_back(q.base[static_cast<size_t>(c)] + static_cast<size_t>(i) * z);
+        free_.push_back(std::move(f));
+      }
     }
   stats_.alloc_s = secs(t_alloc);
   loc_.assign(static_cast<size_t>(cards_) * L * E, nullptr);
@@ -688,6 +728,96 @@ void IqExpertStore::gather(int m, int e, int card, uint8_t *dst) const {
   cut_gu(l, card, shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert, dst + l.up);
   cut_dn(l, card, shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert, dst + l.down);
   zero_pad(l, dst);
+}
+
+// The blob of this store that starts at p on this card: its stride, its index in its allocation, and an id that is the
+// same for the same blob on every card. false: p is not the start of a blob.
+bool IqExpertStore::blob_of(const uint8_t *p, int card, size_t *stride, size_t *index, int64_t *id) const {
+  const int L = cfg_.layers;
+  auto in = [&](const uint8_t *base, size_t z, int n, int64_t group) {
+    if (base == nullptr || p < base || p >= base + static_cast<size_t>(n) * z) return false;
+    const size_t off = static_cast<size_t>(p - base);
+    if (off % z != 0) return false;
+    *stride = z, *index = off / z, *id = (group << 32) | static_cast<int64_t>(off / z);
+    return true;
+  };
+  for (int m = 0; m < L; ++m)
+    if (in(dev_[static_cast<size_t>(card) * L + m], slots_[static_cast<size_t>(m)].lay.stride, alloc_n_[static_cast<size_t>(m)], m)) return true;
+  for (size_t k = 0; k < spare_pools_.size(); ++k)
+    if (in(spare_pools_[k].base[static_cast<size_t>(card)], spare_pools_[k].stride, spare_pools_[k].count, L + static_cast<int64_t>(k))) return true;
+  return false;
+}
+
+bool IqExpertStore::spare_take(int m, uint8_t **to) {
+  check(m, 0, 0);
+  if (to == nullptr) fail("spare_take: to is null");
+  const size_t S = slots_[static_cast<size_t>(m)].lay.stride;
+  size_t best = free_.size();
+  for (size_t i = 0; i < free_.size(); ++i)
+    if (free_[i].stride >= S && (best == free_.size() || free_[i].stride < free_[best].stride)) best = i;
+  if (best == free_.size()) return false;
+  for (int c = 0; c < cards_; ++c) to[c] = free_[best].p[static_cast<size_t>(c)];
+  free_.erase(free_.begin() + static_cast<std::ptrdiff_t>(best));
+  return true;
+}
+
+void IqExpertStore::spare_put(int m, uint8_t *const *blobs) {
+  check(0, 0, 0);
+  const std::string where = "spare_put (m " + std::to_string(m) + "): ";
+  if (blobs == nullptr) fail(where + "blobs is null");
+  FreeBlob f;
+  int64_t id0 = -1;
+  for (int c = 0; c < cards_; ++c) {
+    size_t z = 0, idx = 0;
+    int64_t id = 0;
+    if (!blob_of(blobs[c], c, &z, &idx, &id)) fail(where + "card " + std::to_string(c) + ": not the start of a blob of this store");
+    if (c == 0) id0 = id, f.stride = z;
+    else if (id != id0) fail(where + "the cards' blobs are not the same blob index");
+    f.p.push_back(blobs[c]);
+  }
+  for (const FreeBlob &x : free_)
+    if (x.p[0] == f.p[0]) fail(where + "the blob is free already");
+  for (size_t i = 0; i < is_hot_.size(); ++i)
+    if (loc_[i] == f.p[0]) fail(where + "a hot expert uses the blob (m " + std::to_string(i / cfg_.experts) + ", expert " +
+                                std::to_string(i % cfg_.experts) + ")");
+  free_.push_back(std::move(f));
+}
+
+int IqExpertStore::spares_free(int64_t stride) const {
+  int n = 0;
+  for (const FreeBlob &x : free_)
+    if (stride < 0 || x.stride == static_cast<size_t>(stride)) ++n;
+  return n;
+}
+
+bool IqExpertStore::prefetch(int m, int e) const {
+  check(m, e, 0);
+  constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
+  const Slot &s = slots_[static_cast<size_t>(m)];
+  const Part *parts[3] = {&s.gate, &s.up, &s.down};
+  const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
+  bool ok = true;
+  for (int k = 0; k < 3; ++k) {
+    const uint8_t *p = shards_[static_cast<size_t>(parts[k]->shard)].map + parts[k]->offset + e * per[k];
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p), lo = a & ~uintptr_t(kPage - 1), hi = a + per[k];
+    if (::madvise(reinterpret_cast<void *>(lo), hi - lo, kPopulateRead) != 0) ok = false;
+  }
+  return ok;
+}
+
+void IqExpertStore::drop(int m, int e) const {
+  check(m, e, 0);
+  const Slot &s = slots_[static_cast<size_t>(m)];
+  const Part *parts[3] = {&s.gate, &s.up, &s.down};
+  const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
+  for (int k = 0; k < 3; ++k) {
+    const Shard &sh = shards_[static_cast<size_t>(parts[k]->shard)];
+    const uint64_t a = parts[k]->offset + e * per[k];
+    const uint64_t lo = (a + kPage - 1) & ~(kPage - 1), hi = (a + per[k]) & ~(kPage - 1);  // whole pages inside
+    if (hi <= lo) continue;
+    ::madvise(sh.map + lo, hi - lo, MADV_DONTNEED);
+    ::posix_fadvise(sh.fd, static_cast<off_t>(lo), static_cast<off_t>(hi - lo), POSIX_FADV_DONTNEED);
+  }
 }
 
 int64_t IqExpertStore::verify(int threads) const {

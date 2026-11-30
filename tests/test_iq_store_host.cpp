@@ -7,6 +7,7 @@
 // tables itself and writes its own XIQ.json to a temporary folder. GGUF folder: XEN_GGUF_DIR, else the default below.
 // Skips (exit 0) when the GGUF folder is absent or MemAvailable < 30 GiB. Reads about 1 GB of tensor data.
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "iq_exchange_check.hpp"
 
 namespace {
 
@@ -461,6 +463,61 @@ int main(int argc, char **argv) {
       bad_handle = true;
     }
     CHECK(bad_handle, "resolve refuses a value without the handle bit");
+
+    // live exchange (X2): 1,000 random exchanges in host mode, spares = 1 of each blob size (so that a slot must at
+    // times take a larger size), a second thread on gather and prefetch. Reads at most 6 slots x 16 ids of the GGUF.
+    {
+      IqExpertStore sx(cfg);
+      IqStoreOptions ox;
+      ox.model_dir = model_dir;
+      ox.hot_bytes_per_card = 128ll << 20;
+      ox.rank = &rank;
+      ox.populate = false;
+      ox.spares = 1;
+      sx.load(ox);
+      const int64_t spare_want = 3768320ll + 4390912ll + 4915200ll;
+      CHECK(sx.stats().spare_bytes == spare_want && sx.spares_free() == 3 && sx.spares_free(4915200) == 1,
+            "spares: %lld B, %d free", (long long)sx.stats().spare_bytes, sx.spares_free());
+      CHECK(sx.hot_bytes(0) + spare_want <= ox.hot_bytes_per_card, "spares: inside the hot budget");
+      auto write = [&](int m, int e, uint8_t *const *to) {
+        for (int c = 0; c < sx.cards(); ++c) sx.gather(m, e, c, to[c]);
+      };
+      auto read = [&](int m, int e, int c, uint8_t *dst) { std::memcpy(dst, sx.card_blob(m, e, c), sx.layout(m).stride); };
+      const xchg::Result x = xchg::run(sx, L, E, 1000, 77, 6, 16, write, read);
+      std::printf("iq_store_host: exchange: %d exchanges (%d double steps, %d on a larger blob, %d takes refused), slots", x.exchanges,
+                  x.doubles, x.mixed, x.take_fail);
+      for (int m : x.slots) std::printf(" %d", m);
+      std::printf("; second thread: %ld calls\n", x.bg_calls);
+      CHECK(x.exchanges == 1000 && x.blob_bad == 0, "exchange: %d of %d blobs differ from gather", x.blob_bad, x.exchanges);
+      CHECK(x.bytes_bad == 0 && x.count_bad == 0, "exchange: hot bytes changed %d times, hot counts %d times", x.bytes_bad, x.count_bad);
+      CHECK(x.free_bad == 0 && x.distinct_bad == 0, "exchange: free count wrong %d times, shared blobs %d times", x.free_bad, x.distinct_bad);
+      CHECK(x.guard_bad == 0, "exchange: %d spare_put misuses not refused", x.guard_bad);
+      CHECK(x.mixed > 0, "exchange: a slot took a larger spare");
+      CHECK(x.bg_bad == 0 && x.bg_calls > 0, "exchange: second thread: %d bad of %ld calls", x.bg_bad, x.bg_calls);
+      // drop and prefetch: the pages of an expert leave the page cache and come back (mincore on the map). An expert
+      // that no other map of this process touched (the kernel keeps pages that another map still maps): the last id.
+      const int m = x.slots[0], e = E - 1;
+      CHECK(sx.prefetch(m, e), "prefetch");
+      sx.drop(m, e);
+      const auto v = sx.cold_view(m, e, 0);
+      auto resident = [&](const uint8_t *p, size_t n) {
+        const uintptr_t pg = 4096, a = (reinterpret_cast<uintptr_t>(p) + pg - 1) & ~(pg - 1), b = (reinterpret_cast<uintptr_t>(p) + n) & ~(pg - 1);
+        std::vector<unsigned char> vec((b - a) / pg);
+        if (b <= a || ::mincore(reinterpret_cast<void *>(a), b - a, vec.data()) != 0) return -1;
+        int in = 0;
+        for (unsigned char q : vec) in += q & 1;
+        return in * 100 / static_cast<int>(vec.size());
+      };
+      const size_t gu = static_cast<size_t>(sx.layout(m).inter_c()) * sx.layout(m).gu_row_bytes();
+      const int after_drop = resident(v.gate, gu);
+      const bool pf = sx.prefetch(m, e);
+      const int after_pf = resident(v.gate, gu);
+      std::printf("iq_store_host: drop/prefetch: gate pages in the cache %d %% after drop, %d %% after prefetch\n", after_drop, after_pf);
+      CHECK(pf && after_drop <= 10 && after_pf == 100, "drop then prefetch (%d %%, %d %%)", after_drop, after_pf);
+      sx.drop(m, e);
+      for (int mm : x.slots)
+        for (int ee = 0; ee < 16; ++ee) sx.drop(mm, ee);  // give the page cache back
+    }
 
     // even split (no rank), a smaller budget
     {

@@ -11,6 +11,16 @@
 // An expert is hot on all cards or cold on all cards (TP). A kernel on a card never reads a cold expert: the CPU pool
 // reads it through resolve(handle) or cold_view, which point into the map.
 //
+// Live exchange (default off: spares = 0). load() keeps `spares` free card blobs for each distinct blob size, inside
+// hot_bytes_per_card. One exchange in slot m (the engine moves the bytes, the store keeps the books):
+//   spare_take(m, to) -> gather/copy the entering expert's card blobs to to[c] -> relocate(m, in, to, true)
+//   -> old = card_blob(m, out, c) for each c -> relocate(m, out, nullptr, false) -> spare_put(m, old)
+//
+// THREAD RULE. relocate, spare_take, spare_put, and every call that reads the placement (hot, hot_count, hot_bytes,
+// max_cold, card_blob, spares_free, verify) run on one thread only (the engine thread), at a step boundary, when no
+// CPU pool request is active. gather, prefetch, drop, cold_view, resolve, layout and handle read only the manifest and
+// the GGUF map (which never changes): any thread may call them at any time, also during a relocate.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
@@ -40,6 +50,8 @@ struct IqStoreOptions {
   bool populate = true;                       // read the cold experts' pages into the page cache at load
   double lock_gib = 0;                        // > 0: mlock the cold experts (package G14). Not done yet: load throws
   bool hash = false;                          // keep a hash of each hot card blob (for verify())
+  int spares = 0;                             // live exchange: free card blobs for each distinct blob size, on each
+                                              // card, taken out of hot_bytes_per_card before the placement. 0 = none
 };
 
 struct IqStoreStats {
@@ -55,6 +67,7 @@ struct IqStoreStats {
   uint64_t populated_bytes = 0;     // of cold_bytes: the bytes given to MADV_POPULATE_READ
   uint64_t locked_bytes = 0;        // mlock (always 0 now)
   int buffered_reads = 0;           // reads that O_DIRECT refused and that were done buffered
+  int64_t spare_bytes = 0;          // spare blobs on each card (live exchange), inside hot_bytes_per_card
 };
 
 // The placement rule alone (no I/O). blob_bytes[m] = one card blob of slot m (IqBlobLayout::stride); experts per slot;
@@ -112,6 +125,23 @@ class IqExpertStore {
   // wrote it there, for example with gather). hot = false: the expert is cold (to is not used; it may be null).
   // The hot counts follow. verify() refuses after a move.
   void relocate(int m, int expert, uint8_t *const *to, bool hot);
+  // Live exchange (engine thread). spare_take: a free card blob on each card whose stride fits slot m (the smallest
+  // such size that has a free blob; the same index on every card), to to[0 .. cards-1]. false: none free.
+  bool spare_take(int m, uint8_t **to);
+  // Gives back one card blob on each card (blobs[c]): a blob from spare_take, or a blob that card_blob gave for an
+  // expert of any slot before that expert became cold. It goes to the free list of its own size. Throws on a pointer
+  // that is not the start of a blob of this store, on a blob that is free already, on a blob that a hot expert uses,
+  // and when the cards' blobs are not the same index. m: for the message only.
+  void spare_put(int m, uint8_t *const *blobs);
+  // Free card blobs on each card now: all sizes (stride < 0), or the size `stride` only.
+  int spares_free(int64_t stride = -1) const;
+  // Reads the expert's 3 GGUF ranges into the page cache (MADV_POPULATE_READ; a drive read if they are not there).
+  // false: the read failed (the caller drops the exchange). Any thread.
+  bool prefetch(int m, int expert) const;
+  // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
+  // POSIX_FADV_DONTNEED). The bytes stay valid: a later read takes them from the drive again. Any thread. The kernel
+  // keeps a page that another map still maps (another process, or another store of this process).
+  void drop(int m, int expert) const;
   // Writes the card blob of (m, expert, card) to host memory dst (layout(m).stride bytes; padding = 0), from the map.
   // For the exchange (a cold expert that becomes hot) and for tests.
   void gather(int m, int expert, int card, uint8_t *dst) const;
@@ -161,6 +191,19 @@ class IqExpertStore {
   std::vector<uint8_t *> loc_;       // [card][m][expert] where the hot blob is now; null when cold
   std::vector<uint64_t> hash_;       // [m][expert][card], hot experts at load
   std::vector<double> order_key_;    // [m][expert] rank / expert bytes (for the populate order); empty = no rank
+  struct SparePool {  // the spare blobs of one size: one allocation for each card
+    size_t stride = 0;
+    int count = 0;
+    std::vector<uint8_t *> base;  // [card]
+  };
+  struct FreeBlob {  // a free blob: its size, and its pointer on each card
+    size_t stride = 0;
+    std::vector<uint8_t *> p;  // [card]
+  };
+  bool blob_of(const uint8_t *p, int card, size_t *stride, size_t *index, int64_t *id) const;
+  std::vector<int> alloc_n_;         // [m] blobs in dev_[card][m] (the hot count at load)
+  std::vector<SparePool> spare_pools_;
+  std::vector<FreeBlob> free_;       // the free list (all sizes)
   bool moved_ = false;
   IqStoreStats stats_;
 };

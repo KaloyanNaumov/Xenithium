@@ -1,8 +1,11 @@
 // Xenithium · the GGUF IQ expert store on the cards (brief 03, acceptance 3).
 // xenithium-test-iq-store [--model DIR] [--hot-gib 19.1] [--rank XRC1] [--cards 0,1] [--populate 1] [--min-avail-gib 54]
+//                         [--exchanges 0] [--spares 2]
 // Loads the store with a Fabric over the cards, prints the load report (seconds, bytes to each card, mapped bytes,
 // populate seconds, MemAvailable before and after), runs verify() (hash of every hot blob read back), and compares 32
 // random hot card blobs, copied back from VRAM, with gather() from the GGUF map.
+// --exchanges N (X2): then N random live exchanges (tests/iq_exchange_check.hpp): gather into pinned staging, copy to
+// the spare blob on each card, relocate, spare_put; each new blob is read back from VRAM and compared with gather().
 // Without --model (ctest): skip. It needs a slot: it maps the whole GGUF and fills the page cache with the cold experts.
 #include <unistd.h>
 
@@ -18,6 +21,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "iq_exchange_check.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/fabric.hpp"
 
@@ -34,7 +38,7 @@ double mem_available_gib() {
   return 0;
 }
 
-// D2H copy with a time bound (l0::Queue waits have none).
+// Copy with a time bound (l0::Queue waits have none).
 void copy_back(xenithium::l0::Queue &q, void *dst, const void *src, size_t bytes) {
   q.copy(dst, src, bytes, false);
   const auto t0 = std::chrono::steady_clock::now();
@@ -50,6 +54,7 @@ int main(int argc, char **argv) {
   std::string model, rank_path, cards = "0,1";
   double hot_gib = 19.1, min_avail = 54;
   bool populate = true;
+  int exchanges = 0, spares = 2;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string k = argv[i], v = argv[i + 1];
     if (k == "--model") model = v;
@@ -58,6 +63,8 @@ int main(int argc, char **argv) {
     else if (k == "--cards") cards = v;
     else if (k == "--populate") populate = v != "0";
     else if (k == "--min-avail-gib") min_avail = std::stod(v);
+    else if (k == "--exchanges") exchanges = std::stoi(v);
+    else if (k == "--spares") spares = std::stoi(v);
     else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
@@ -77,7 +84,8 @@ int main(int argc, char **argv) {
   for (std::string t; std::getline(ss, t, ',');) ranks.push_back(std::stoul(t));
 
   namespace c = xenithium::arch::common;
-  const c::IqStoreConfig cfg;
+  c::IqStoreConfig cfg;
+  cfg.cards = static_cast<int>(ranks.size());
   std::vector<double> rank;
   if (!rank_path.empty()) rank = xenithium::model::read_route_counts(rank_path, cfg.layers, cfg.experts);
 
@@ -90,6 +98,7 @@ int main(int argc, char **argv) {
   opt.rank = rank.empty() ? nullptr : &rank;
   opt.populate = populate;
   opt.hash = true;
+  opt.spares = exchanges > 0 ? spares : 0;
   store.load(opt);
   const double avail1 = mem_available_gib();
   const auto &st = store.stats();
@@ -124,9 +133,33 @@ int main(int argc, char **argv) {
     if (std::memcmp(bounce, ref.data(), store.layout(m).bytes) != 0) ++bad;
     ++checked;
   }
-  fab.release(bounce);
   std::printf("iq_store: %d random hot blobs read back from VRAM, %d differ from gather()\n", checked, bad);
-  const bool ok = mism == 0 && bad == 0 && checked > 0;
+  bool xok = true;
+  if (exchanges > 0) {
+    const auto tx = std::chrono::steady_clock::now();
+    auto write = [&](int m, int e, uint8_t *const *to) {
+      for (int k = 0; k < store.cards(); ++k) {
+        store.gather(m, e, k, static_cast<uint8_t *>(bounce));
+        copy_back(fab.copy(static_cast<size_t>(k)), to[k], bounce, store.layout(m).stride);
+      }
+    };
+    auto read = [&](int m, int e, int k, uint8_t *dst) {
+      copy_back(fab.copy(static_cast<size_t>(k)), bounce, store.card_blob(m, e, k), store.layout(m).stride);
+      std::memcpy(dst, bounce, store.layout(m).stride);
+    };
+    const xchg::Result x = xchg::run(store, cfg.layers, cfg.experts, exchanges, 77, 6, 16, write, read);
+    std::printf("iq_store: exchange: %d exchanges in %.1f s (%d double steps, %d on a larger blob, %d takes refused), spares %d; "
+                "%d blobs differ, hot bytes changed %d, free count wrong %d, shared blobs %d, hot counts %d, misuse not refused %d; "
+                "second thread %ld calls, %d bad\n",
+                x.exchanges, std::chrono::duration<double>(std::chrono::steady_clock::now() - tx).count(), x.doubles, x.mixed, x.take_fail,
+                spares, x.blob_bad, x.bytes_bad, x.free_bad, x.distinct_bad, x.count_bad, x.guard_bad, x.bg_calls, x.bg_bad);
+    xok = x.exchanges == exchanges && x.blob_bad == 0 && x.bytes_bad == 0 && x.free_bad == 0 && x.distinct_bad == 0 && x.count_bad == 0 &&
+          x.guard_bad == 0 && x.bg_bad == 0;
+    for (int m : x.slots)
+      for (int e = 0; e < 16; ++e) store.drop(m, e);
+  }
+  fab.release(bounce);
+  const bool ok = mism == 0 && bad == 0 && checked > 0 && xok;
   std::printf("iq_store: %s\n", ok ? "ok" : "FAILED");
   return ok ? 0 : 1;
 }
