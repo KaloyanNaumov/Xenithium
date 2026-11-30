@@ -76,13 +76,14 @@ inline IqExpertView iq_view(const IqBlobLayout &l, const uint8_t *card_blob) {
 
 // Host reference of the routed expert math for one expert at TP (spec 6.2), src/kernels/moe/moe_iq_ref.cpp.
 // Weights = llama.cpp's dequantize_row_iq* values in fp32. x: [rows][hidden] fp32 (rounded to bf16 inside).
-// g, u = fp32 dots of bf16 x, rounded to bf16; h = bf16(silu(min(g, c)) * clamp(u, -c, c)) (c = act_clamp; 0 = no clamp);
-// y = fp32 dot of h with the down weights, the sum of both cards' k parts. y: [rows][hidden] fp32.
+// g, u = dots of bf16 x (double sums, stored as fp32), rounded to bf16; h = bf16(silu(min(g, c)) * clamp(u, -c, c))
+// (c = act_clamp; 0 = no clamp; silu in double); y = dot of h with the down weights: one double sum over both cards'
+// k parts (card 0's columns first), stored as fp32. y: [rows][hidden] fp32. Needs cards == 2.
 void moe_iq_ref(const IqBlobLayout &, const IqExpertView &card0, const IqExpertView &card1, float act_clamp, int rows,
                 const float *x, float *y);
 
 // Dequantise one row of n weights (n % 256 == 0) of type t into fp32, with the values of llama.cpp's
-// dequantize_row_iq*. For iq2_xxs, iq2_s, iq3_xxs, iq4_xs.
+// dequantize_row_iq*, bit for bit. For iq2_xxs, iq2_s, iq3_xxs, iq4_xs; other types throw std::invalid_argument.
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n);
 
 }  // namespace xenithium::kernels
