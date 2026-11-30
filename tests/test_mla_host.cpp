@@ -3,12 +3,14 @@
 // llama.cpp golden dumps of layers 3 and 7 (fp32 weights from scripts/dump_mla_weights.py, relative error <= 1e-3).
 //   XEN_MLA_WTS     folder with L3/, L7/ (default /srv/storage4b/coordinator-data/xen-glm-f24c265c/wts)
 //   XEN_MLA_GOLDEN  golden folder with INDEX.json (default /srv/storage4b/coordinator-data/xen-glm-c3bca911/golden)
+//   XEN_MLA_GOLDEN4K the 4,096-token dumps: attn_norm-L, indexer_sel-L, indexer_score-L (default .../golden4k)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -263,12 +265,95 @@ void test_golden() {
   }
 }
 
+
+// The indexer against llama.cpp at 4,096 positions (a 4,096-token prompt, layers 3 and 7): the attended tokens of 8
+// rows past 512 pools. llama.cpp's indexer_sel is the mask [T][n_kv] (0 = kept, -inf = not), one cell per position.
+// A pool in only one of the two sets must be a near-tie: its reference score within 1e-3 relative of the 512th score.
+void test_golden4k() {
+  const char *we = std::getenv("XEN_MLA_WTS");
+  const char *ge = std::getenv("XEN_MLA_GOLDEN4K");
+  const std::string wdir = we ? we : "/srv/storage4b/coordinator-data/xen-glm-f24c265c/wts";
+  const std::string gdir = ge ? ge : "/srv/storage4b/coordinator-data/xen-glm-c3bca911/golden4k";
+  const int H = 4096;
+  for (int layer : {3, 7}) {
+    const std::string ls = std::to_string(layer);
+    const auto x = read_f32(gdir + "/attn_norm-" + ls + ".f32");
+    const auto sel = read_f32(gdir + "/indexer_sel-" + ls + ".f32");
+    if (x.empty() || sel.empty() || x.size() % H) {
+      std::printf("[SKIP] layer %d 4K select: no %s/attn_norm-%d.f32 or indexer_sel-%d.f32\n", layer, gdir.c_str(), layer, layer);
+      continue;
+    }
+    Layer L;
+    if (!load_real(wdir, layer, L)) {
+      expect(false, "layer " + ls + ": weights in " + wdir);
+      continue;
+    }
+    const int T = static_cast<int>(x.size() / H);
+    const size_t nkv = sel.size() / T;
+    const auto lscore = read_f32(gdir + "/indexer_score-" + ls + ".f32");
+    const size_t npool = lscore.empty() ? 0 : lscore.size() / T;
+    std::vector<int> checks;
+    for (int p : {2051, 2052, 2600, 3001, 3402, 3803, 4094, 4095})
+      if (p < T) checks.push_back(p);
+    if (checks.empty() || nkv < static_cast<size_t>(T) || sel.size() % T) {
+      expect(false, "layer " + ls + ": 4K dumps have " + std::to_string(T) + " tokens x " + std::to_string(nkv) + " cells (need > 2,051 tokens)");
+      continue;
+    }
+    k::MlaRefState st;
+    std::vector<float> out(H);
+    int exact = 0, ties = 0, bad = 0;
+    double score_err = 0;
+    for (int p = 0; p < T; ++p) {
+      const float *xp = x.data() + static_cast<size_t>(p) * H;
+      if (std::find(checks.begin(), checks.end(), p) == checks.end()) {
+        k::mla_ref_store(L.w, xp, st);
+        continue;
+      }
+      k::MlaRefTrace tr;
+      k::mla_ref_step(L.w, xp, st, out.data(), &tr);
+      std::vector<int> lt;
+      for (size_t c = 0; c < static_cast<size_t>(p + 1); ++c)
+        if (sel[static_cast<size_t>(p) * nkv + c] == 0.f) lt.push_back(static_cast<int>(c));
+      if (npool >= tr.score.size())
+        score_err = std::max(score_err, rel_err(tr.score.data(), lscore.data() + static_cast<size_t>(p) * npool, tr.score.size()));
+      if (lt == tr.tokens) {
+        ++exact;
+        continue;
+      }
+      // pools in one set only: near-ties of the 512th score?
+      std::vector<float> sorted(tr.score);
+      std::nth_element(sorted.begin(), sorted.begin() + (k::kMlaTopPools - 1), sorted.end(), std::greater<float>());
+      const float s512 = sorted[k::kMlaTopPools - 1];
+      std::vector<char> in_ref(tr.score.size(), 0), in_lc(tr.score.size(), 0);
+      for (int b : tr.pools) in_ref[b] = 1;
+      const int nblk = (p + 1) / k::kMlaPool;
+      for (int t : lt)
+        if (t < nblk * k::kMlaPool) in_lc[t / k::kMlaPool] = 1;
+      bool near = true;
+      int diff = 0;
+      for (size_t b = 0; b < tr.score.size(); ++b)
+        if (in_ref[b] != in_lc[b]) {
+          ++diff;
+          near &= std::fabs(tr.score[b] - s512) <= 1e-3f * std::fabs(s512);
+        }
+      std::printf("  layer %d position %d: %zu llama.cpp tokens, %zu reference tokens, %d pools differ%s\n", layer, p, lt.size(), tr.tokens.size(),
+                  diff, near ? " (near-ties)" : "");
+      (near ? ties : bad)++;
+    }
+    if (npool) std::printf("  layer %d: indexer score rel err vs llama.cpp (checked rows) %.3e\n", layer, score_err);
+    char buf[240];
+    std::snprintf(buf, sizeof buf, "layer %d, %d tokens: the reference attends to llama.cpp's tokens at %zu positions past 512 pools (%d exact, %d near-tie only, %d not)",
+                  layer, T, checks.size(), exact, ties, bad);
+    expect(bad == 0, buf);
+  }
+}
 }  // namespace
 
 int main() {
   test_basics();
   test_reference();
   test_golden();
+  test_golden4k();
   std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);
   return g_failures ? 1 : 0;
 }
