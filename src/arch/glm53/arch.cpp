@@ -351,7 +351,9 @@ class Glm53 final : public model::Arch {
   // Placement of every non-expert tensor (spec 8.3; TP over the cards by head, spec 7.1 / 7.2). What differs from qwen38:
   //   KDA: q, k, v are three tensors: q with k and v appended under a rows split = this card's q | k | v heads, one
   //        int8 matrix (qwen38's GDN in_proj_qkv sections give the same rows). f_a with g_a appended (both read x),
-  //        replicated bf16; f_b, g_b, beta bf16 rows split by head; conv q / k / v, dt bias and A raw rows split by head.
+  //        replicated bf16, and beta bf16 rows split by head: the model joins them on the card into the kernel's one lr
+  //        matrix (the store cannot append row-split rows to a replicated matrix). f_b, g_b raw (bf16 row-major) rows
+  //        split by head; conv q / k / v, dt bias and A raw rows split by head (the model joins the three convs).
   //   MLA: q_a with kv_a_mqa appended (both read x), replicated int8; q_b rows split by head; k_b / v_b raw (bf16) rows
   //        split by head: they are 3-D [heads][..][..] and the dense store sees a matrix as [d0][rest], so an int8
   //        matrix would get one scale per head. The whole indexer replicated bf16, its three x projections one matrix
@@ -360,7 +362,7 @@ class Glm53 final : public model::Arch {
   //        rides beside it raw. The shared expert as qwen38: gate | up one int8 matrix and down, both replicated; the
   //        MoE kernel takes each card's fixed 1/cards of its columns (MoeRoute::shared_lo / shared_hi).
   //   Dense FFN (layers 0-2): gate | up rows split, down columns split (the qwen35 dense MLP).
-  //   mHC: hc_*_fn bf16 replicated, base / scale raw; norms raw replicated.
+  //   mHC: hc_*_fn raw (bf16 row-major) replicated, base / scale raw; norms raw replicated.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
     std::vector<S> out;
@@ -392,7 +394,7 @@ class Glm53 final : public model::Arch {
       add(B("ffn_norm.weight"), R, RAW, Component::norm, l);
       for (const char *hc : {"hc_attn_", "hc_ffn_"}) {
         const std::string h = hc;
-        add(block_name(l, h + "fn.weight"), R, BF, Component::hyper_connection, l);
+        add(block_name(l, h + "fn.weight"), R, RAW, Component::hyper_connection, l);  // mhc.hpp reads it row-major
         add(block_name(l, h + "base.weight"), R, RAW, Component::hyper_connection, l);
         add(block_name(l, h + "scale.weight"), R, RAW, Component::hyper_connection, l);
       }
@@ -422,8 +424,8 @@ class Glm53 final : public model::Arch {
         add(B("ssm_conv1d_v.weight"), ROWS, RAW, LA, l);
         add(B("ssm_f_a.weight"), R, BF, LA, l);
         append({B("ssm_g_a.weight")});
-        add(B("ssm_f_b.weight"), ROWS, BF, LA, l);
-        add(B("ssm_g_b.weight"), ROWS, BF, LA, l);
+        add(B("ssm_f_b.weight"), ROWS, RAW, LA, l);  // kda.hpp: fb / gb raw row-major bf16 [width][rank]
+        add(B("ssm_g_b.weight"), ROWS, RAW, LA, l);
         add(B("ssm_beta.weight"), ROWS, BF, LA, l);
         add(B("ssm_dt.bias"), ROWS, RAW, LA, l);
         add(B("ssm_a"), ROWS, RAW, LA, l);
