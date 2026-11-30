@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
   };
   std::vector<Ref> set;
   const int total = nslots * E;
-  const int step = std::max(1, static_cast<int>(static_cast<double>(all_bytes) / (set_gb * 1e9)));
+  const int step = std::max(1, static_cast<int>(std::ceil(static_cast<double>(all_bytes) / (set_gb * 1e9))));  // the set is at most --set-gb
   size_t set_bytes = 0;
   for (int g = 0; g < total; g += step) {
     set.push_back({g / E, g % E});

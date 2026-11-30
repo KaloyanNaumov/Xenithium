@@ -274,7 +274,16 @@ XEN_IQ512 inline void store_sh_nib(float *sh, float d, uint64_t sc) {
   const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(n, 1), _mm512_set1_epi32(1));
   _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(v)));
 }
-// qword k = g[a[k]], k = 0..7 (masked broadcast loads: the big grids of IQ2_S, IQ2_XS and IQ1_M)
+// qword k = g[a[k]], k = 0..7, built as a tree of inserts (depth 3, not a chain of 8 masked broadcasts): IQ2_XS, IQ1_M
+XEN_IQ512 inline __m512i grid8t(const uint64_t *g, const uint16_t *a) {
+  const __m128i p0 = _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(g[a[0]])), static_cast<long long>(g[a[1]]), 1);
+  const __m128i p1 = _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(g[a[2]])), static_cast<long long>(g[a[3]]), 1);
+  const __m128i p2 = _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(g[a[4]])), static_cast<long long>(g[a[5]]), 1);
+  const __m128i p3 = _mm_insert_epi64(_mm_cvtsi64_si128(static_cast<long long>(g[a[6]])), static_cast<long long>(g[a[7]]), 1);
+  const __m256i lo = _mm256_inserti128_si256(_mm256_castsi128_si256(p0), p1, 1), hi = _mm256_inserti128_si256(_mm256_castsi128_si256(p2), p3, 1);
+  return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+// qword k = g[a[k]], k = 0..7 (masked broadcast loads: IQ2_S's grid)
 XEN_IQ512 inline __m512i grid8(const uint64_t *g, const uint16_t *a) {
   __m512i v = _mm512_maskz_set1_epi64(0x01, static_cast<long long>(g[a[0]]));
   v = _mm512_mask_set1_epi64(v, 0x02, static_cast<long long>(g[a[1]]));
@@ -417,7 +426,7 @@ struct Dec512<IqType::iq2_xs> {
     _mm256_store_si256(reinterpret_cast<__m256i *>(sgn), _mm512_cvtepi16_epi8(_mm512_and_si512(s, _mm512_set1_epi16(255))));
   }
   XEN_IQ512 void chunk(const uint8_t *, int c, __m512i &lo, __m512i &hi) const {
-    const __m512i v = grid8(iq::iq2xs_grid, idx + 8 * c);
+    const __m512i v = grid8t(iq::iq2xs_grid, idx + 8 * c);
     __m512i codes = _mm512_and_si512(_mm512_srli_epi16(v, 3), _mm512_set1_epi8(0x1f));
     codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(ld<uint64_t>(sgn + 8 * c)), codes, _mm512_set1_epi8(16));
     to_bf16(codes, tbl, lo, hi);
@@ -453,7 +462,7 @@ struct Dec512<IqType::iq1_m> {
     neg = _mm512_test_epi16_mask(nib, _mm512_set1_epi16(8));
   }
   XEN_IQ512 void chunk(const uint8_t *, int c, __m512i &lo, __m512i &hi) const {
-    const __m512i v = grid8(iq::iq1s_grid, idx + 8 * c);
+    const __m512i v = grid8t(iq::iq1s_grid, idx + 8 * c);
     const uint64_t m = _pdep_u64((neg >> (8 * c)) & 255u, 0x0101010101010101ull) * 255u;
     __m512i codes = _mm512_add_epi8(v, _mm512_set1_epi8(1));
     codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(m), codes, _mm512_set1_epi8(3));
