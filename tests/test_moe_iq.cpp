@@ -283,7 +283,7 @@ void set_x(Dev &d, const std::vector<float> &x, int rows) {
 int run_test(sycl::queue &q, const std::string &dir) {
   const int layers[3] = {3, 11, 12}, exps[2] = {0, 200}, steps[3] = {1, 4, 32};
   const std::vector<k::IqConfig> gu_cfgs = {{}, {1, 1}, {2, 1}, {3, 1}, {1, 2}, {3, 2}, {4, 2}, {5, 2}, {0, 0, 16}};
-  const std::vector<k::IqConfig> dn_cfgs = {{}, {3, 1}, {1, 2}, {3, 2}, {5, 1}, {5, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  const std::vector<k::IqConfig> dn_cfgs = {{}, {1, 1}, {3, 1}, {1, 2}, {5, 1}, {5, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
   bool any = false;
   for (int layer : layers) {
     Expert ex[2];
@@ -601,7 +601,7 @@ int run_bench(sycl::queue &q, const std::string &dir, int layer) {
   };
   const Case cases[3] = {{"1 row x 8 experts", 1, 8}, {"4 rows x 8 experts (all rows)", 4, 8}, {"4 rows x 32 experts (1 row each)", 4, 32}};
   const std::vector<k::IqConfig> gu_cfgs = {{}, {1, 1}, {2, 1}, {3, 1}, {1, 2}, {3, 2}, {4, 2}, {5, 2}, {0, 0, 16}};
-  const std::vector<k::IqConfig> dn_cfgs = {{}, {3, 1}, {1, 2}, {3, 2}, {5, 1}, {5, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  const std::vector<k::IqConfig> dn_cfgs = {{}, {1, 1}, {3, 1}, {1, 2}, {5, 1}, {5, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
   const int iters = std::getenv("XEN_IQ_BENCH_ITERS") ? std::atoi(std::getenv("XEN_IQ_BENCH_ITERS")) : 100;
   // a launch's time from the start of its pre-quant launch (XEN_IQ_PREQ) to the end of its kernel
   auto span = [](const sycl::event &e0, const sycl::event &e1) {

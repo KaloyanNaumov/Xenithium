@@ -388,7 +388,8 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
 
 // Pre-quantised activations (PQ): every lookup and sign variant for the sweep. Work-items quantise (XEN_IQ_PREQ=0):
 // the default variant only. The default lookup and signs: gate_up 2,2 (card B, 21:04, iq2_xxs L3 1 row: 111 us
-// against 187 us for 1,1; the same bits); down 1,1.
+// against 187 us for 1,1; the same bits); down: iq3_xxs 3,2 (card B, 22:05, L3 1 row: 55.1 us against 85.8 us for
+// 1,1), iq4_xs its one form.
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, IqConfig c) {
   if constexpr (PQ) {
@@ -405,12 +406,15 @@ sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, 
 }
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event dn_by_variant(sycl::queue &q, const IqDnArgs &a, int nl, IqConfig c) {
-  if constexpr (std::is_same_v<DEC, DecIq3xxs> && PQ) {
-    if (c.lookup == 3 && c.signs == 1) return iq_down<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl);
-    if (c.lookup == 3 && c.signs == 2) return iq_down<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl);
-    if (c.lookup == 1 && c.signs == 2) return iq_down<DEC, 1, 2, NB, R, MR, false, PQ>(q, a, nl);
-    if (c.lookup == 5 && c.signs == 1) return iq_down<DEC, 5, 1, NB, R, MR, false, PQ>(q, a, nl);
-    if (c.lookup == 5 && c.signs == 2) return iq_down<DEC, 5, 2, NB, R, MR, false, PQ>(q, a, nl);
+  if constexpr (std::is_same_v<DEC, DecIq3xxs>) {
+    if constexpr (PQ) {
+      if (c.lookup == 3 && c.signs == 1) return iq_down<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl);
+      if (c.lookup == 1 && c.signs == 1) return iq_down<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl);
+      if (c.lookup == 1 && c.signs == 2) return iq_down<DEC, 1, 2, NB, R, MR, false, PQ>(q, a, nl);
+      if (c.lookup == 5 && c.signs == 1) return iq_down<DEC, 5, 1, NB, R, MR, false, PQ>(q, a, nl);
+      if (c.lookup == 5 && c.signs == 2) return iq_down<DEC, 5, 2, NB, R, MR, false, PQ>(q, a, nl);
+    }
+    return iq_down<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl);
   }
   return iq_down<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl);
 }
