@@ -2,6 +2,7 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <thread>
 #include <stdexcept>
@@ -14,6 +15,7 @@
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "moe/moe_iq_launch.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -44,6 +46,25 @@ inline uint32_t ordered16(uint32_t b) {  // as moe.cpp: order-preserving image o
   if ((b & 0x7fffu) > 0x7f80u) return 0u;
   if (b == 0x8000u) b = 0u;
   return (b & 0x8000u) ? (~b & 0xffffu) : (b | 0x8000u);
+}
+// MoeRouteMode::sigmoid_norm (GLM), as moe.cpp's route: the same expressions, so the same ids and weight bits.
+inline uint32_t ordered32(uint32_t b) {
+  b = b == 0x80000000u ? 0u : b;
+  const uint32_t o = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+  return (b & 0x7fffffffu) > 0x7f800000u ? 1u : o;
+}
+inline float route_sigmoid(float l) { return 1.f / (1.f + sycl::exp(-l)); }
+// The route fields of MoeShape (spec 6.1) for topk.
+struct RowsRoute {
+  bool sig = false, sg_on = true;
+  const float *bias = nullptr;  // sigmoid_norm with route_bias: device fp32 [experts]
+  float scale = 1.f, floor = 0.f;
+};
+inline RowsRoute rows_route(const MoeShape &s, const MoeWeights &w) {
+  RowsRoute r;
+  r.sig = s.route == MoeRouteMode::sigmoid_norm, r.sg_on = s.shared_gate;
+  r.bias = s.route_bias ? w.route_bias : nullptr, r.scale = s.route_scale, r.floor = s.route_floor;
+  return r;
 }
 
 template <int N>
@@ -84,7 +105,13 @@ inline esimd::simd<float, 8 * kW> piece_dot8(esimd::simd<uint8_t, kPieceBytes<PK
 // gathers); the keys sit in two halves with their maxima, and only the lane holding a pick
 // rescans the half it came from (one 16-key pass per pick instead of two 32-key passes in every lane).
 template <int PER>
-inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float *logits, int ld, int32_t *ids, float *topw, float *sgo) {
+inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const float *logits, int ld, int32_t *ids, float *topw, float *sgo, RowsRoute rp);
+template <int PER>
+inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float *logits, int ld, int32_t *ids, float *topw, float *sgo, RowsRoute rp) {
+  if (rp.sig) {
+    topk_row_sig<PER>(sg, r, E, K, logits, ld, ids, topw, sgo, rp);
+    return;
+  }
   namespace syex = sycl::ext::oneapi::experimental;
   constexpr int kHalfK = PER / 2;
   const int lane = static_cast<int>(sg.get_local_linear_id());
@@ -142,26 +169,83 @@ inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float
     topw[static_cast<size_t>(r) * K + lane] = ex / z;
   }
   if (lane == 0) {
-    const float g = static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + E]));
-    sgo[r] = 1.f / (1.f + sycl::exp(-g));
+    float sv = 1.f;  // shared_gate false: weight 1, column E is not read (the router has `experts` rows)
+    if (rp.sg_on) {
+      const float g = static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + E]));
+      sv = 1.f / (1.f + sycl::exp(-g));
+    }
+    sgo[r] = sv;
+  }
+}
+// sigmoid_norm: keys ordered32(p + bias) with p = sigmoid(fp32 logit); a lane holds experts x * 16 + lane. A
+// pass takes the sub-group max key, then the lowest expert id at it (ties: the lowest id; a lane's experts ascend, so
+// its first match is its lowest). Lane j < K then computes p of its expert again (the same bits), every lane sums the
+// K p in rank order, w = p / max(sum, floor) * scale (moe.cpp route's arithmetic).
+template <int PER>
+inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const float *logits, int ld, int32_t *ids, float *topw, float *sgo, RowsRoute rp) {
+  const int lane = static_cast<int>(sg.get_local_linear_id());
+  const float *lr = logits + static_cast<size_t>(r) * ld;
+  uint32_t key[PER];
+#pragma unroll
+  for (int x = 0; x < PER; ++x) {
+    const int e = x * kLanes + lane;
+    uint32_t k = 0u;
+    if (e < E) {
+      const float p = route_sigmoid(lr[e]);
+      k = ordered32(sycl::bit_cast<uint32_t>(rp.bias ? p + rp.bias[e] : p));
+    }
+    key[x] = k;
+  }
+  constexpr int kNone = 0x7fffffff;
+  int my_e = 0;
+  for (int j = 0; j < K; ++j) {
+    uint32_t m = 0;
+#pragma unroll
+    for (int x = 0; x < PER; ++x) m = key[x] > m ? key[x] : m;
+    m = sycl::reduce_over_group(sg, m, sycl::maximum<uint32_t>());
+    int xi = PER;
+#pragma unroll
+    for (int x = PER - 1; x >= 0; --x) xi = key[x] == m ? x : xi;
+    const int win = sycl::reduce_over_group(sg, xi < PER ? xi * kLanes + lane : kNone, sycl::minimum<int>());
+#pragma unroll
+    for (int x = 0; x < PER; ++x) key[x] = x * kLanes + lane == win ? 0u : key[x];
+    if (lane == j) my_e = win == kNone ? 0 : win;
+  }
+  const float pv = lane < K ? route_sigmoid(lr[my_e]) : 0.f;
+  float z = 0.f;
+  for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
+  const float d = z < rp.floor ? rp.floor : z;
+  if (lane < K) {
+    ids[static_cast<size_t>(r) * K + lane] = my_e;
+    topw[static_cast<size_t>(r) * K + lane] = pv / d * rp.scale;
+  }
+  if (lane == 0) {
+    float sv = 1.f;
+    if (rp.sg_on) sv = route_sigmoid(static_cast<float>(bf16(lr[E])));
+    sgo[r] = sv;
   }
 }
 
-// The shared expert's h for one (row, column): bf16(silu(bf16 g) * bf16 u).
-inline void swiglu_item(const float *sgu, bf16 *sh, int SI, size_t id) {
-  const int r = static_cast<int>(id / SI), c = static_cast<int>(id % SI);
-  const float g = static_cast<float>(bf16(sgu[static_cast<size_t>(r) * 2 * SI + c]));
-  const float u = static_cast<float>(bf16(sgu[static_cast<size_t>(r) * 2 * SI + SI + c]));
-  sh[static_cast<size_t>(r) * SI + c] = bf16(g * (1.f / (1.f + sycl::exp(-g))) * u);
+// The shared expert's h for one (row, column): bf16(silu(bf16 g) * bf16 u); act_clamp c > 0: g = min(g, c),
+// u = clamp(u, -c, c) first.
+inline void swiglu_item(const float *sgu, bf16 *sh, int SI, size_t id, float c) {
+  const int r = static_cast<int>(id / SI), cc = static_cast<int>(id % SI);
+  float g = static_cast<float>(bf16(sgu[static_cast<size_t>(r) * 2 * SI + cc]));
+  float u = static_cast<float>(bf16(sgu[static_cast<size_t>(r) * 2 * SI + SI + cc]));
+  if (c > 0.f) {
+    g = g < c ? g : c;
+    u = u < c ? (u > -c ? u : -c) : c;
+  }
+  sh[static_cast<size_t>(r) * SI + cc] = bf16(g * (1.f / (1.f + sycl::exp(-g))) * u);
 }
 
 template <int PER>
-sycl::event topk(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc) {
+sycl::event topk(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc, RowsRoute rp) {
   const int E = s.experts, K = s.topk;
   int32_t *ids = sc.ids;
   float *topw = sc.topw, *sgo = sc.sg;
   return q.parallel_for<MrTopk>(sycl::nd_range<1>(static_cast<size_t>(m) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
-    topk_row<PER>(it.get_sub_group(), static_cast<int>(it.get_group(0)), E, K, logits, ld, ids, topw, sgo);
+    topk_row<PER>(it.get_sub_group(), static_cast<int>(it.get_group(0)), E, K, logits, ld, ids, topw, sgo, rp);
   });
 }
 
@@ -169,8 +253,9 @@ sycl::event topk(sycl::queue &q, const MoeShape &s, int m, const float *logits, 
 // (both read only that launch's outputs). Work-groups [0, m) run topk, the rest the swiglu items, 16
 // per work-group (uniform per work-group).
 template <int PER>
-sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc) {
+sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc, RowsRoute rp) {
   const int E = s.experts, K = s.topk, SI = s.shared_inter;
+  const float clamp = s.act_clamp;
   int32_t *ids = sc.ids;
   float *topw = sc.topw, *sgo = sc.sg;
   const float *sgu = sc.sgu;
@@ -179,11 +264,11 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
   return q.parallel_for<MrTopkSwiglu>(sycl::nd_range<1>((static_cast<size_t>(m) + wsw) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
     const int g = static_cast<int>(it.get_group(0));
     if (g < m) {
-      topk_row<PER>(it.get_sub_group(), g, E, K, logits, ld, ids, topw, sgo);
+      topk_row<PER>(it.get_sub_group(), g, E, K, logits, ld, ids, topw, sgo, rp);
       return;
     }
     const size_t id = static_cast<size_t>(g - m) * kLanes + it.get_local_id(0);
-    if (id < nsw) swiglu_item(sgu, sh, SI, id);
+    if (id < nsw) swiglu_item(sgu, sh, SI, id, clamp);
   });
 }
 
@@ -783,6 +868,15 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     throw std::invalid_argument("moe_rows: W4A8 and rot need 64-column cards (TP4's 160 columns per card run W4A16 without rot)");
   if (a8 && (!sc.xq || !sc.xs || !sc.hq || !sc.hs)) throw std::invalid_argument("moe_rows: W4A8 without its scratch");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
+  if (s.route == MoeRouteMode::softmax_topk && (s.route_bias || s.route_scale != 1.f || s.route_floor != 0.f))
+    throw std::invalid_argument("moe_rows: route_bias, route_scale and route_floor need MoeRouteMode::sigmoid_norm");
+  if (s.route_bias && !w.route_bias) throw std::invalid_argument("moe_rows: MoeShape::route_bias needs MoeWeights::route_bias");
+  if (w.router.n < s.experts + (s.shared_gate ? 1 : 0)) throw std::invalid_argument("moe_rows: the router has too few rows");
+  if (!(s.route_floor >= 0.f) || !std::isfinite(s.route_scale) || s.topk < 1 || s.topk > s.experts)
+    throw std::invalid_argument("moe_rows: route_floor >= 0, route_scale finite, topk 1..experts");
+  if (s.iq && (a8 || s.rot || s.cards != w.iq.cards || w.iq.gu == IqType::none || w.iq.dn == IqType::none))
+    throw std::invalid_argument("moe_rows: iq needs no a8, no rot and MoeWeights::iq of this shape");
+  if (s.act_clamp > 0.f && !s.iq) throw std::invalid_argument("moe_rows: act_clamp in the int4 routed experts is not implemented (iq only)");
   if (wire && m > wire->rows_max) throw std::invalid_argument("moe_rows: more rows than the wire holds");
   if (wire && wire->split && !sc.part) throw std::invalid_argument("moe_rows: split mode without its partial buffer");
   if (wire && wire->quad.on() && (s.cards != kWireCardsMax || !wire->quad.complete()))
@@ -821,14 +915,19 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     ev.router = pf_dense(q, m, w.router, x, s.hidden, PfOut{sc.logits, nullptr, w.router.n});
   }
   const bool swiglu_early = shared_early && fuse && m > 0;
-  ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc) : topk<32>(q, s, m, sc.logits, w.router.n, sc);
+  const RowsRoute rp = rows_route(s, w);
+  ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc, rp) : topk<32>(q, s, m, sc.logits, w.router.n, sc, rp);
   // The routed experts from the blob table of ws: gate_up, then down. A split call runs it twice (MoeRowsScratch::tab_hot):
   // every launch here but the in-place h rotation (W4A16 under rot, not split) gives the same bits when run again.
   // MoeShape:rot: the routed experts read bf16(H_128 x) and bf16(H_64 h).
   // a8 + rot: rotation and quantiser in one launch each (moe_rot_quant_rows: the same bits as
   // moe_hadamard_rows then quant_rows, without the bf16 round trip); no rotated x copy is needed.
   auto routed = [&](const MoeWeights &ws) {
-    if (a8) {
+    if (s.iq) {  // GGUF IQ card blobs (moe_iq.cpp): h and the bf16 y partials at the list positions, as the int4 kernels
+      const int max_blks = moe_rows_max_blks(s, m);  // the DPAS kernels take the block list when sc.blk is set
+      ev.gate_up = moe_iq_rows_gate_up(q, s, max_segs, x, ws, sc, max_blks);
+      ev.down = moe_iq_rows_down(q, s, max_segs, ws, sc, max_blks);
+    } else if (a8) {
       if (!quant_early) {
         if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);
         else quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
@@ -907,7 +1006,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     bf16 *sh = sc.sh + static_cast<size_t>(s0) * SI;
     if (!shared_early) ev.shared_gu = pf_dense(q, mc, w.shared_gu, x + static_cast<size_t>(s0) * s.hidden, s.hidden, PfOut{sc.sgu + static_cast<size_t>(s0) * 2 * SI, nullptr, 2 * SI}, sc.da8.on());
     sycl::event sw;
-    if (!swiglu_early) sw = q.parallel_for<MrSwiglu>(sycl::range<1>(static_cast<size_t>(mc) * SI), [=](sycl::id<1> id) { swiglu_item(sgu, sh, SI, id[0]); });
+    const float clamp = s.act_clamp;
+    if (!swiglu_early) sw = q.parallel_for<MrSwiglu>(sycl::range<1>(static_cast<size_t>(mc) * SI), [=](sycl::id<1> id) { swiglu_item(sgu, sh, SI, id[0], clamp); });
     ev.shared_down = pf_dense(q, mc, w.shared_down, sh, SI, PfOut{sc.sy + static_cast<size_t>(s0) * s.hidden, nullptr, s.hidden}, sc.da8.on());
     // profile: the paired gate|up counts under the router; shared = swiglu.. down (swiglu in
     // the topk launch: shared = down only, the swiglu counts under topk)

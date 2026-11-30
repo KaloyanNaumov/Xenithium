@@ -25,6 +25,7 @@ xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's pol
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference on real GLM layers vs numpy and llama.cpp golden data (skips without the files)
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
+xenithium_test(moe-cpu-iq-host LIBS xenithium_pack)  # the CPU cold path's IQ kernels: AVX-512 == scalar bits, NMSE vs moe_iq_ref on GGUF experts
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -43,6 +44,9 @@ xenithium_test(kernels GPU LIBS xenithium_kernels)
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
+xenithium_test(moe-iq GPU TIMEOUT 600 LIBS xenithium_kernels)  # GLM IQ experts: the ESIMD gate_up / down vs moe_iq_ref (--bench: card timing)
+xenithium_test(moe-cpu-iq GPU TIMEOUT 900 LIBS xenithium_kernels)  # GLM cold IQ experts on the CPU pool in moe_decode: vs all hot, 10k steps, stall
+xenithium_test(moe-iq-route GPU TIMEOUT 600 LIBS xenithium_kernels xenithium_model)  # GLM-5.3 route (sigmoid_norm), no shared gate, act_clamp; `--host`: host part only
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(kda GPU LIBS xenithium_kernels)  # the KDA decode block on real GLM layer 0 weights (skips without the weight dump)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
@@ -64,6 +68,10 @@ target_link_libraries(xenithium-xrv-qsa-trained-score PRIVATE xenithium_kernels)
 add_executable(xenithium-bench-gdn-core bench_gdn_core.cpp)
 xenithium_sycl(xenithium-bench-gdn-core)
 target_link_libraries(xenithium-bench-gdn-core PRIVATE xenithium_kernels)
+# The CPU cold path's speed on GLM's GGUF IQ experts (brief 04: both pools, experts spread over the GGUF map). Not a ctest.
+add_executable(xenithium-bench-moe-cpu-iq bench_moe_cpu_iq.cpp)
+xenithium_host(xenithium-bench-moe-cpu-iq)
+target_link_libraries(xenithium-bench-moe-cpu-iq PRIVATE xenithium_pack)
 # The KDA decode block's launch times on one card (TP2 half of a GLM-5.3-Flash layer, synthetic weights). Not a ctest.
 add_executable(xenithium-bench-kda bench_kda.cpp)
 xenithium_sycl(xenithium-bench-kda)
@@ -86,3 +94,9 @@ target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="$
 xenithium_test(vision-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text)  # the 27B's M-RoPE (decode == prefill after images, snapshots)
 target_compile_definitions(xenithium-test-vision-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
+# The GGUF IQ expert store in host mode (no card is used; a SYCL target because xenithium_arch is): placement, card blobs
+# and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
+xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
+xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)

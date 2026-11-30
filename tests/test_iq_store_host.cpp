@@ -1,0 +1,570 @@
+// Xenithium · the GGUF IQ expert store in host mode (no card): brief 03, acceptance 2.
+//   - The placement rule (iq_hot_set) on small synthetic cases.
+//   - The real GLM-5.3-Flash GGUF: 50 random hot (m, expert, card): the card blob the store gathered equals the bytes at
+//     the GGUF addresses of spec 5.2 (read here with pread). 50 random (m, expert, card) of all experts: resolve(handle)
+//     and gather() give the same bytes. With a synthetic rank the hot set is the best by count / bytes and fits the budget.
+// XIQ.json: from XEN_XIQ_DIR (a model folder with native/XIQ.json, or argv[1]); else this test parses the GGUF tensor
+// tables itself and writes its own XIQ.json to a temporary folder. GGUF folder: XEN_GGUF_DIR, else the default below.
+// Skips (exit 0) when the GGUF folder is absent or MemAvailable < 30 GiB. Reads about 1 GB of tensor data.
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/common/iq_expert_store.hpp"
+#include "iq_exchange_check.hpp"
+
+namespace {
+
+int g_checks = 0, g_failures = 0;
+#define CHECK(cond, ...)                                 \
+  do {                                                   \
+    ++g_checks;                                          \
+    if (!(cond)) {                                       \
+      ++g_failures;                                      \
+      std::printf("[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::printf(__VA_ARGS__);                          \
+      std::printf("\n");                                 \
+    }                                                    \
+  } while (0)
+
+using namespace xenithium;
+using arch::common::IqExpertStore;
+using arch::common::IqStoreConfig;
+using arch::common::IqStoreOptions;
+using kernels::IqType;
+
+const char *kGgufDir = "/srv/storage4b/coordinator-data/models-fast/models/GLM-5.3-Flash-GGUF-UD-IQ2_XXS/UD-IQ2_XXS";
+
+uint64_t mem_available() {
+  std::ifstream f("/proc/meminfo");
+  std::string k, unit;
+  uint64_t v = 0;
+  while (f >> k >> v >> unit)
+    if (k == "MemAvailable:") return v * 1024;
+  return 0;
+}
+
+// ---- a small GGUF tensor-table reader (independent of src/model/gguf*) ----
+struct TensorRec {
+  std::string file;
+  uint64_t offset = 0;  // absolute, in the file
+  uint32_t type = 0;
+  std::vector<uint64_t> dims;
+};
+
+struct Rd {
+  FILE *f;
+  template <typename T>
+  T get() {
+    T v{};
+    if (std::fread(&v, sizeof v, 1, f) != 1) throw std::runtime_error("gguf: short header");
+    return v;
+  }
+  std::string str() {
+    const uint64_t n = get<uint64_t>();
+    std::string s(n, '\0');
+    if (n && std::fread(s.data(), 1, n, f) != n) throw std::runtime_error("gguf: short string");
+    return s;
+  }
+  void skip(uint32_t t) {
+    static const int sz[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    if (t == 8) {
+      const uint64_t n = get<uint64_t>();
+      std::fseek(f, static_cast<long>(n), SEEK_CUR);
+    } else if (t == 9) {
+      const uint32_t et = get<uint32_t>();
+      const uint64_t n = get<uint64_t>();
+      if (et == 8 || et == 9)
+        for (uint64_t i = 0; i < n; ++i) skip(et);
+      else
+        std::fseek(f, static_cast<long>(n * sz[et]), SEEK_CUR);
+    } else if (t < 13) {
+      std::fseek(f, sz[t], SEEK_CUR);
+    } else {
+      throw std::runtime_error("gguf: bad kv type");
+    }
+  }
+};
+
+void read_gguf(const std::string &path, std::map<std::string, TensorRec> &out) {
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) throw std::runtime_error("cannot open " + path);
+  Rd r{f};
+  if (r.get<uint32_t>() != 0x46554747u) throw std::runtime_error(path + ": not GGUF");
+  r.get<uint32_t>();  // version
+  const uint64_t nt = r.get<uint64_t>(), nkv = r.get<uint64_t>();
+  uint64_t align = 32;
+  for (uint64_t i = 0; i < nkv; ++i) {
+    const std::string k = r.str();
+    const uint32_t t = r.get<uint32_t>();
+    if (k == "general.alignment" && t == 4) align = r.get<uint32_t>();
+    else r.skip(t);
+  }
+  std::vector<TensorRec> ts;
+  std::vector<std::string> names;
+  for (uint64_t i = 0; i < nt; ++i) {
+    TensorRec t;
+    names.push_back(r.str());
+    const uint32_t nd = r.get<uint32_t>();
+    for (uint32_t d = 0; d < nd; ++d) t.dims.push_back(r.get<uint64_t>());
+    t.type = r.get<uint32_t>();
+    t.offset = r.get<uint64_t>();
+    t.file = path;
+    ts.push_back(t);
+  }
+  const uint64_t data = (static_cast<uint64_t>(std::ftell(f)) + align - 1) / align * align;
+  std::fclose(f);
+  for (size_t i = 0; i < ts.size(); ++i) {
+    ts[i].offset += data;
+    out[names[i]] = ts[i];
+  }
+}
+
+const char *type_name(uint32_t g) {
+  switch (g) {
+    case 16: return "iq2_xxs";
+    case 17: return "iq2_xs";
+    case 22: return "iq2_s";
+    case 18: return "iq3_xxs";
+    case 21: return "iq3_s";
+    case 23: return "iq4_xs";
+    case 19: return "iq1_s";
+    case 29: return "iq1_m";
+  }
+  return nullptr;
+}
+IqType type_of(const std::string &s) {
+  const std::pair<const char *, IqType> t[] = {{"iq2_xxs", IqType::iq2_xxs}, {"iq2_xs", IqType::iq2_xs}, {"iq2_s", IqType::iq2_s}, {"iq3_xxs", IqType::iq3_xxs},
+                                               {"iq3_s", IqType::iq3_s},     {"iq4_xs", IqType::iq4_xs}, {"iq1_s", IqType::iq1_s}, {"iq1_m", IqType::iq1_m}};
+  for (const auto &[n, v] : t)
+    if (s == n) return v;
+  return IqType::none;
+}
+
+// One slot's tensors, as the test knows them (from its own GGUF read).
+struct SlotRec {
+  IqType gu = IqType::none, dn = IqType::none;
+  TensorRec gate, up, down;
+};
+
+// Writes <dir>/native/XIQ.json for 42 slots from the GGUF tensor tables.
+std::vector<SlotRec> make_xiq(const std::string &gguf, const std::string &dir) {
+  std::vector<std::string> files;
+  for (const auto &e : std::filesystem::directory_iterator(gguf))
+    if (e.path().extension() == ".gguf") files.push_back(e.path().string());
+  std::sort(files.begin(), files.end());
+  std::map<std::string, TensorRec> ts;
+  for (const auto &f : files) read_gguf(f, ts);
+  std::string j = "{\"format\": \"XIQ1\", \"hidden\": 4096, \"inter\": 2048, \"experts\": 288, \"topk\": 8, \"first_layer\": 3,\n \"shards\": [";
+  for (size_t i = 0; i < files.size(); ++i) {
+    struct stat st {};
+    ::stat(files[i].c_str(), &st);
+    j += (i ? ",\n  " : "\n  ") + std::string("{\"file\": \"") + files[i] + "\", \"size\": " + std::to_string(st.st_size) +
+         ", \"mtime\": " + std::to_string(static_cast<long long>(st.st_mtime)) + "}";
+  }
+  j += "],\n \"layers\": [";
+  std::vector<SlotRec> slots;
+  for (int m = 0; m < 42; ++m) {
+    const std::string p = "blk." + std::to_string(m + 3) + ".ffn_";
+    SlotRec s;
+    s.gate = ts.at(p + "gate_exps.weight");
+    s.up = ts.at(p + "up_exps.weight");
+    s.down = ts.at(p + "down_exps.weight");
+    s.gu = type_of(type_name(s.gate.type));
+    s.dn = type_of(type_name(s.down.type));
+    auto part = [&](const char *n, const TensorRec &t) {
+      const uint64_t el = t.dims[0] * t.dims[1] * t.dims[2];
+      const uint64_t bytes = el / 256 * kernels::iq_block_bytes(type_of(type_name(t.type)));
+      return std::string("\"") + n + "\": {\"file\": \"" + t.file + "\", \"offset\": " + std::to_string(t.offset) + ", \"bytes\": " + std::to_string(bytes) + "}";
+    };
+    j += (m ? ",\n  " : "\n  ") + std::string("{\"m\": ") + std::to_string(m) + ", \"layer\": " + std::to_string(m + 3) + ", \"gu\": \"" +
+         type_name(s.gate.type) + "\", \"dn\": \"" + type_name(s.down.type) + "\", " + part("gate", s.gate) + ", " + part("up", s.up) + ", " +
+         part("down", s.down) + "}";
+    slots.push_back(s);
+  }
+  j += "]}\n";
+  std::filesystem::create_directories(dir + "/native");
+  std::ofstream(dir + "/native/XIQ.json") << j;
+  return slots;
+}
+
+std::vector<uint8_t> pread_all(const std::string &file, uint64_t off, uint64_t n) {
+  std::vector<uint8_t> b(n);
+  const int fd = ::open(file.c_str(), O_RDONLY);
+  uint64_t done = 0;
+  while (fd >= 0 && done < n) {
+    const ssize_t r = ::pread(fd, b.data() + done, n - done, static_cast<off_t>(off + done));
+    if (r <= 0) break;
+    done += static_cast<uint64_t>(r);
+  }
+  if (fd >= 0) ::close(fd);
+  if (done != n) throw std::runtime_error("pread failed on " + file);
+  return b;
+}
+
+// The card part of (m, e, c) read straight from the GGUF at the addresses of spec 5.2.
+struct CardBytes {
+  std::vector<uint8_t> gate, up, down_full;  // down_full: the whole expert's down data (hidden rows x inter/256 blocks)
+};
+CardBytes read_card(const SlotRec &s, int e, int c) {
+  const int bg = kernels::iq_block_bytes(s.gu), bd = kernels::iq_block_bytes(s.dn);
+  const uint64_t gu_card = 1024ull * 16 * bg;
+  CardBytes r;
+  r.gate = pread_all(s.gate.file, s.gate.offset + (static_cast<uint64_t>(e) * 2048 + c * 1024) * 16 * bg, gu_card);
+  r.up = pread_all(s.up.file, s.up.offset + (static_cast<uint64_t>(e) * 2048 + c * 1024) * 16 * bg, gu_card);
+  r.down_full = pread_all(s.down.file, s.down.offset + static_cast<uint64_t>(e) * 4096 * 8 * bd, 4096ull * 8 * bd);
+  return r;
+}
+
+// Compares a view (gate, up, down rows with its dn_stride) with the GGUF bytes. Returns true when equal.
+bool same_view(const kernels::IqExpertView &v, const SlotRec &s, int c, const CardBytes &want) {
+  const int bd = kernels::iq_block_bytes(s.dn);
+  if (std::memcmp(v.gate, want.gate.data(), want.gate.size()) != 0) return false;
+  if (std::memcmp(v.up, want.up.data(), want.up.size()) != 0) return false;
+  for (int n = 0; n < 4096; ++n)  // row n, k blocks 4c .. 4c + 3
+    if (std::memcmp(v.down + static_cast<size_t>(n) * v.dn_stride, want.down_full.data() + (static_cast<size_t>(n) * 8 + 4 * c) * bd, 4ull * bd) != 0)
+      return false;
+  return true;
+}
+
+void test_rule() {
+  using arch::common::iq_hot_set;
+  // 3 slots, 4 experts, blob bytes 10, 10, 20, budget 40 for each card
+  const std::vector<size_t> bb{10, 10, 20};
+  const std::vector<double> rank{
+      1, 5, 0, 2,   // m 0
+      5, 0, 0, 1,   // m 1: (1, 0) ties (0, 1); (0, 1) goes first (lower m)
+      30, 9, 0, 0,  // m 2: 30 / 20 = 1.5 per byte unit, 9 / 20 = 0.45
+  };
+  // keys (count / (2 x bytes)): (2,0) .75, (0,1) .25, (1,0) .25, (2,1) .225, (0,3) .1, ...
+  // take (2,0) 20, (0,1) 30, (1,0) 40; (2,1) does not fit: stop
+  const auto h = iq_hot_set(bb, 4, 2, 40, &rank);
+  std::vector<uint8_t> want(12, 0);
+  want[8] = want[1] = want[4] = 1;
+  CHECK(h == want, "rule: rank order with ties and the budget");
+  // stop at the first expert that does not fit: budget 25 takes (2,0) only, not (0,1) after it (20 + 10 > 25)
+  const auto h2 = iq_hot_set(bb, 4, 2, 25, &rank);
+  std::vector<uint8_t> want2(12, 0);
+  want2[8] = 1;
+  CHECK(h2 == want2, "rule: stops at the first expert that does not fit");
+  // even split: round robin, budget 50 = (0,0) (1,0) (2,0) then (0,1); (1,1) does not fit (60 > 50): stop
+  const auto h3 = iq_hot_set(bb, 4, 2, 50, nullptr);
+  std::vector<uint8_t> want3(12, 0);
+  want3[0] = want3[4] = want3[8] = want3[1] = 1;
+  CHECK(h3 == want3, "rule: even split");
+  const auto h4 = iq_hot_set(bb, 4, 2, -1, nullptr);
+  CHECK(std::count(h4.begin(), h4.end(), 1) == 12, "rule: -1 = all hot");
+}
+
+// Copy runs: neighbour blobs merge only inside one allocation. Two allocations next to each other in the address
+// space (as the driver places 2 MiB-rounded allocations) must give ops that never span the border between them.
+void test_copy_ops() {
+  using arch::common::IqCopy;
+  using arch::common::IqCopyBlob;
+  using arch::common::iq_copy_ops;
+  std::vector<uint8_t> dev(1000), stage(1000);
+  uint8_t *d = dev.data();
+  const uint8_t *s = stage.data();
+  // alloc 0 = dev[0, 300) (3 blobs of 100), alloc 1 = dev[300, 500) (2 blobs of 100), all contiguous in dst and src
+  const std::vector<IqCopyBlob> b{{0, d, s, 100}, {0, d + 100, s + 100, 100}, {0, d + 200, s + 200, 100}, {1, d + 300, s + 300, 100},
+                                  {1, d + 400, s + 400, 100}};
+  auto ops = iq_copy_ops(b, 1000);
+  CHECK(ops.size() == 2 && ops[0].dst == d && ops[0].bytes == 300 && ops[1].dst == d + 300 && ops[1].bytes == 200,
+        "copy ops: one run for each allocation, none over the border (%zu ops)", ops.size());
+  // chunking: chunk 128 cuts each run, no op crosses dev + 300
+  ops = iq_copy_ops(b, 128);
+  bool cross = false;
+  size_t sum = 0;
+  for (const IqCopy &o : ops) {
+    cross |= o.dst < d + 300 && o.dst + o.bytes > d + 300;
+    sum += o.bytes;
+  }
+  CHECK(!cross && sum == 500 && ops.size() == 5, "copy ops: chunk 128 gives 3 + 2 ops, none over the border");
+  // a gap in src (other staging place) or in dst (other slot) breaks a run inside one allocation
+  const std::vector<IqCopyBlob> g{{0, d, s, 100}, {0, d + 100, s + 200, 100}, {0, d + 300, s + 300, 100}};
+  ops = iq_copy_ops(g, 1000);
+  CHECK(ops.size() == 3, "copy ops: gaps in src or dst break the run (%zu ops)", ops.size());
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  test_rule();
+  test_copy_ops();
+
+  const char *gd = std::getenv("XEN_GGUF_DIR");
+  const std::string gguf = gd && *gd ? gd : kGgufDir;
+  if (!std::filesystem::is_directory(gguf)) {
+    std::printf("iq_store_host: skip the GGUF checks (no %s)\n", gguf.c_str());
+    std::printf("iq_store_host: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+  }
+  const uint64_t avail = mem_available();
+  if (avail < (30ull << 30)) {
+    std::printf("iq_store_host: skip the GGUF checks (MemAvailable %.1f GiB < 30 GiB)\n", avail / double(1ull << 30));
+    std::printf("iq_store_host: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+  }
+
+  // the test's own XIQ.json (always: it also gives the test the tensor addresses); XEN_XIQ_DIR / argv[1]: load that
+  char tmpl[] = "/tmp/iq-store-test-XXXXXX";
+  if (::mkdtemp(tmpl) == nullptr) {
+    std::printf("[FAIL] mkdtemp\n");
+    return 1;
+  }
+  const std::string tmp = tmpl;
+  int rc = 0;
+  try {
+    const std::vector<SlotRec> slots = make_xiq(gguf, tmp);
+    const char *xd = argc > 1 ? argv[1] : std::getenv("XEN_XIQ_DIR");
+    const std::string model_dir = xd && *xd ? xd : tmp;
+    std::printf("iq_store_host: XIQ.json from %s\n", model_dir.c_str());
+
+    // the real values of the brief
+    CHECK(slots[0].gate.offset == 2365808480ull && slots[0].gate.file.find("00002-of") != std::string::npos, "layer 3 gate offset %llu",
+          (unsigned long long)slots[0].gate.offset);
+    CHECK(slots[0].down.offset == 1434083168ull && slots[0].dn == IqType::iq3_xxs, "layer 3 down offset %llu", (unsigned long long)slots[0].down.offset);
+    CHECK(slots[8].gu == IqType::iq2_s && slots[8].dn == IqType::iq4_xs, "layer 11 types");
+
+    const IqStoreConfig cfg;
+    const int L = cfg.layers, E = cfg.experts;
+    // synthetic rank: small integers (many equal counts, so the tie rule matters), a few large ones
+    std::mt19937_64 rng(1234);
+    std::vector<double> rank(static_cast<size_t>(L) * E);
+    for (auto &x : rank) x = static_cast<double>(rng() % 40) + (rng() % 50 == 0 ? 1000.0 : 0.0);
+    const int64_t budget = 256ll << 20;
+
+    IqExpertStore st(cfg);
+    IqStoreOptions opt;
+    opt.model_dir = model_dir;
+    opt.hot_bytes_per_card = budget;
+    opt.rank = &rank;
+    opt.populate = false;
+    opt.hash = true;
+    st.load(opt);
+    const auto &S = st.stats();
+    std::printf("iq_store_host: load %.2f s, gather %.2f s, read %.1f MB, to blobs %.1f MB, mapped %.1f GB, cold %.1f GB, buffered reads %d\n",
+                S.load_s, S.gather_s, S.read_bytes / 1e6, S.h2d_bytes / 1e6, S.mapped_bytes / 1e9, S.cold_bytes / 1e9, S.buffered_reads);
+
+    // layouts of spec 5.2
+    uint64_t all = 0;
+    for (int m = 0; m < L; ++m) all += 2ull * E * st.layout(m).stride;
+    CHECK(all == 92541026304ull, "all trunk experts: %llu B", (unsigned long long)all);
+    CHECK(st.layout(0).stride == 3768320 && st.layout(0).up == 1081344 && st.layout(0).down == 2162688, "layer 3 layout");
+    CHECK(st.layout(9).stride == 4390912 && st.layout(41).stride == 4390912, "layers 12, 44 layout");
+    CHECK(st.layout(8).stride == 4915200 && st.layout(8).up == 1343488 && st.layout(8).down == 2686976, "layer 11 layout");
+
+    // placement: the hot set = the best prefix by count / bytes (ties: lower m, then lower expert), within the budget
+    std::vector<int> order(static_cast<size_t>(L) * E);
+    std::iota(order.begin(), order.end(), 0);
+    auto kf = [&](int i) { return rank[static_cast<size_t>(i)] / (2.0 * st.layout(i / E).stride); };
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return kf(a) != kf(b) ? kf(a) > kf(b) : a < b; });
+    int64_t used = 0;
+    int nhot = 0, wrong = 0;
+    bool stopped = false;  // the first expert that does not fit ends the hot set
+    for (const int i : order) {
+      const int64_t b = static_cast<int64_t>(st.layout(i / E).stride);
+      if (!stopped && used + b > budget) stopped = true;
+      const bool want = !stopped;
+      if (want) used += b, ++nhot;
+      if (st.hot(i / E, i % E) != want) ++wrong;
+    }
+    int counted = 0;
+    for (int m = 0; m < L; ++m) counted += st.hot_count(m);
+    CHECK(wrong == 0, "placement: %d experts differ from the best-by-count/bytes prefix", wrong);
+    CHECK(counted == nhot && nhot > 0, "placement: hot count %d, want %d", counted, nhot);
+    CHECK(st.hot_bytes(0) == used && st.hot_bytes(1) == used && used <= budget, "placement: hot bytes %lld (want %lld, budget %lld)",
+          (long long)st.hot_bytes(0), (long long)used, (long long)budget);
+    std::printf("iq_store_host: placement %d hot experts, %lld of %lld bytes for each card\n", nhot, (long long)used, (long long)budget);
+    int mc_m = -1;
+    const int mc = st.max_cold(&mc_m);
+    CHECK(mc == E - st.hot_count(mc_m), "max_cold");
+    CHECK(st.verify(8) == 0, "verify");
+
+    // 50 random hot (m, expert, card): the gathered card blob equals the GGUF bytes
+    std::vector<int> hot_list;
+    for (int i = 0; i < L * E; ++i)
+      if (st.hot(i / E, i % E)) hot_list.push_back(i);
+    int blob_bad = 0, view_bad = 0, gather_bad = 0, pad_bad = 0;
+    std::vector<uint8_t> buf;
+    for (int t = 0; t < 50; ++t) {
+      const int i = hot_list[rng() % hot_list.size()], m = i / E, e = i % E, c = static_cast<int>(rng() % 2);
+      const auto &l = st.layout(m);
+      const CardBytes want = read_card(slots[static_cast<size_t>(m)], e, c);
+      const uint8_t *blob = st.card_blob(m, e, c);
+      if (blob == nullptr || !same_view(kernels::iq_view(l, blob), slots[static_cast<size_t>(m)], c, want)) ++blob_bad;
+      if (blob != nullptr && std::any_of(blob + l.bytes, blob + l.stride, [](uint8_t x) { return x != 0; })) ++pad_bad;
+    }
+    CHECK(blob_bad == 0 && pad_bad == 0, "hot card blobs: %d of 50 differ from the GGUF, %d with non-zero padding", blob_bad, pad_bad);
+    // 50 random (m, expert, card) of all experts: resolve(handle) and gather() give the GGUF bytes
+    for (int t = 0; t < 50; ++t) {
+      const int m = static_cast<int>(rng() % L), e = static_cast<int>(rng() % E), c = static_cast<int>(rng() % 2);
+      const auto &l = st.layout(m);
+      const CardBytes want = read_card(slots[static_cast<size_t>(m)], e, c);
+      const kernels::IqExpertView v = st.resolve(IqExpertStore::handle(m, e), c);
+      const uint32_t want_stride = 2048 / 256 * kernels::iq_block_bytes(l.dn);
+      if (v.dn_stride != want_stride || !same_view(v, slots[static_cast<size_t>(m)], c, want)) ++view_bad;
+      buf.assign(l.stride, 0xAB);
+      st.gather(m, e, c, buf.data());
+      if (!same_view(kernels::iq_view(l, buf.data()), slots[static_cast<size_t>(m)], c, want)) ++gather_bad;
+      const uint8_t *blob = st.card_blob(m, e, c);
+      if (blob != nullptr && std::memcmp(blob, buf.data(), l.stride) != 0) ++gather_bad;
+    }
+    CHECK(view_bad == 0, "resolve: %d of 50 differ from the GGUF", view_bad);
+    CHECK(gather_bad == 0, "gather: %d of 50 differ from the GGUF or from the hot blob", gather_bad);
+
+    // relocate: a hot and a cold expert of one slot change places
+    {
+      int m = -1, eh = -1, ec = -1;
+      for (int i = 0; i < L * E && m < 0; ++i)
+        if (st.hot(i / E, i % E)) {
+          for (int e2 = 0; e2 < E; ++e2)
+            if (!st.hot(i / E, e2)) {
+              m = i / E, eh = i % E, ec = e2;
+              break;
+            }
+        }
+      if (m >= 0) {
+        const int before = st.hot_count(m);
+        uint8_t *to[2] = {const_cast<uint8_t *>(st.card_blob(m, eh, 0)), const_cast<uint8_t *>(st.card_blob(m, eh, 1))};
+        st.relocate(m, eh, nullptr, false);
+        for (int c = 0; c < 2; ++c) st.gather(m, ec, c, to[c]);
+        st.relocate(m, ec, to, true);
+        CHECK(st.hot(m, ec) && !st.hot(m, eh) && st.hot_count(m) == before && st.card_blob(m, eh, 0) == nullptr && st.card_blob(m, ec, 1) == to[1],
+              "relocate");
+        bool threw = false;
+        try {
+          st.verify(4);
+        } catch (const std::logic_error &) {
+          threw = true;
+        }
+        CHECK(threw, "verify refuses after relocate");
+      }
+    }
+    bool bad_handle = false;
+    try {
+      st.resolve(5, 0);
+    } catch (const std::runtime_error &) {
+      bad_handle = true;
+    }
+    CHECK(bad_handle, "resolve refuses a value without the handle bit");
+
+    // live exchange (X2): 1,000 random exchanges in host mode, spares = 1 of each blob size (so that a slot must at
+    // times take a larger size), a second thread on gather and prefetch. Reads at most 6 slots x 16 ids of the GGUF.
+    {
+      IqExpertStore sx(cfg);
+      IqStoreOptions ox;
+      ox.model_dir = model_dir;
+      ox.hot_bytes_per_card = 128ll << 20;
+      ox.rank = &rank;
+      ox.populate = false;
+      ox.spares = 1;
+      sx.load(ox);
+      const int64_t spare_want = 3768320ll + 4390912ll + 4915200ll;
+      CHECK(sx.stats().spare_bytes == spare_want && sx.spares_free() == 3 && sx.spares_free(4915200) == 1,
+            "spares: %lld B, %d free", (long long)sx.stats().spare_bytes, sx.spares_free());
+      CHECK(sx.hot_bytes(0) + spare_want <= ox.hot_bytes_per_card, "spares: inside the hot budget");
+      auto write = [&](int m, int e, uint8_t *const *to) {
+        for (int c = 0; c < sx.cards(); ++c) sx.gather(m, e, c, to[c]);
+      };
+      auto read = [&](int m, int e, int c, uint8_t *dst) { std::memcpy(dst, sx.card_blob(m, e, c), sx.layout(m).stride); };
+      const xchg::Result x = xchg::run(sx, L, E, 1000, 77, 6, 16, write, read);
+      std::printf("iq_store_host: exchange: %d exchanges (%d double steps, %d on a larger blob, %d takes refused), slots", x.exchanges,
+                  x.doubles, x.mixed, x.take_fail);
+      for (int m : x.slots) std::printf(" %d", m);
+      std::printf("; second thread: %ld calls\n", x.bg_calls);
+      CHECK(x.exchanges == 1000 && x.blob_bad == 0, "exchange: %d of %d blobs differ from gather", x.blob_bad, x.exchanges);
+      CHECK(x.bytes_bad == 0 && x.count_bad == 0, "exchange: hot bytes changed %d times, hot counts %d times", x.bytes_bad, x.count_bad);
+      CHECK(x.free_bad == 0 && x.distinct_bad == 0, "exchange: free count wrong %d times, shared blobs %d times", x.free_bad, x.distinct_bad);
+      CHECK(x.guard_bad == 0, "exchange: %d spare_put misuses not refused", x.guard_bad);
+      CHECK(x.mixed > 0, "exchange: a slot took a larger spare");
+      CHECK(x.bg_bad == 0 && x.bg_calls > 0, "exchange: second thread: %d bad of %ld calls", x.bg_bad, x.bg_calls);
+      // drop and prefetch: the pages of an expert leave the page cache and come back (mincore on the map). An expert
+      // that no other map of this process touched (the kernel keeps pages that another map still maps): the last id.
+      const int m = x.slots[0], e = E - 1;
+      CHECK(sx.prefetch(m, e), "prefetch");
+      sx.drop(m, e);
+      const auto v = sx.cold_view(m, e, 0);
+      auto resident = [&](const uint8_t *p, size_t n) {
+        const uintptr_t pg = 4096, a = (reinterpret_cast<uintptr_t>(p) + pg - 1) & ~(pg - 1), b = (reinterpret_cast<uintptr_t>(p) + n) & ~(pg - 1);
+        std::vector<unsigned char> vec((b - a) / pg);
+        if (b <= a || ::mincore(reinterpret_cast<void *>(a), b - a, vec.data()) != 0) return -1;
+        int in = 0;
+        for (unsigned char q : vec) in += q & 1;
+        return in * 100 / static_cast<int>(vec.size());
+      };
+      const size_t gu = static_cast<size_t>(sx.layout(m).inter_c()) * sx.layout(m).gu_row_bytes();
+      const int after_drop = resident(v.gate, gu);
+      const bool pf = sx.prefetch(m, e);
+      const int after_pf = resident(v.gate, gu);
+      std::printf("iq_store_host: drop/prefetch: gate pages in the cache %d %% after drop, %d %% after prefetch\n", after_drop, after_pf);
+      CHECK(pf && after_drop <= 10 && after_pf == 100, "drop then prefetch (%d %%, %d %%)", after_drop, after_pf);
+      sx.drop(m, e);
+      for (int mm : x.slots)
+        for (int ee = 0; ee < 16; ++ee) sx.drop(mm, ee);  // give the page cache back
+    }
+
+    // even split (no rank), a smaller budget
+    {
+      IqExpertStore s2(cfg);
+      IqStoreOptions o2;
+      o2.model_dir = model_dir;
+      o2.hot_bytes_per_card = 64ll << 20;
+      o2.populate = false;
+      s2.load(o2);
+      int lo = E, hi = 0, total = 0, not_low = 0;
+      for (int m = 0; m < L; ++m) {
+        const int h = s2.hot_count(m);
+        lo = std::min(lo, h), hi = std::max(hi, h), total += h;
+        for (int e = 0; e < E; ++e) not_low += s2.hot(m, e) != (e < h) ? 1 : 0;
+      }
+      CHECK(hi - lo <= 1 && total > 0 && not_low == 0 && s2.hot_bytes(0) <= o2.hot_bytes_per_card, "even split: hot %d..%d for each slot, %d lowest-id errors",
+            lo, hi, not_low);
+      const int m = 8, e = 0, c = 1;  // layer 11 (IQ2_S, IQ4_XS), hot
+      const CardBytes want = read_card(slots[m], e, c);
+      CHECK(s2.hot(m, e) && same_view(kernels::iq_view(s2.layout(m), s2.card_blob(m, e, c)), slots[m], c, want), "even split: layer 11 blob");
+    }
+
+    // a changed shard (other mtime in XIQ.json) is refused (the test's own XIQ.json, changed)
+    {
+      std::ifstream in(tmp + "/native/XIQ.json");
+      std::string j((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      const size_t p = j.find("\"mtime\": ");
+      j.insert(p + 9, "1");
+      std::ofstream(tmp + "/native/XIQ.json") << j;
+      bool refused = false;
+      try {
+        IqExpertStore s3(cfg);
+        IqStoreOptions o3;
+        o3.model_dir = tmp;
+        o3.hot_bytes_per_card = 0;
+        o3.populate = false;
+        s3.load(o3);
+      } catch (const std::runtime_error &e) {
+        refused = std::string(e.what()).find("changed") != std::string::npos;
+      }
+      CHECK(refused, "a shard with another mtime is refused");
+    }
+  } catch (const std::exception &e) {
+    std::printf("[FAIL] %s\n", e.what());
+    rc = 1;
+  }
+  std::filesystem::remove_all(tmp);
+  std::printf("iq_store_host: %d checks, %d failures\n", g_checks, g_failures);
+  return (rc || g_failures) ? 1 : 0;
+}

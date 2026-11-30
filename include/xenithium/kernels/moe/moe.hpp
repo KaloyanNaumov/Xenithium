@@ -94,15 +94,20 @@ struct MoeShape {
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
   // GLM-5.3-Flash (spec 6.1). The defaults keep the path above.
-  // sigmoid_norm: p = sigmoid(fp32 of the bf16 logit); select the topk largest of p (+ MoeWeights::route_bias when
-  // route_bias), ties to the lowest id; weight = p / max(sum of the topk p, route_floor) * route_scale.
+  // sigmoid_norm: p = sigmoid(fp32 logit); key = p + MoeWeights::route_bias[e] in fp32 when route_bias,
+  // else p; the topk largest keys, ties to the lowest expert id (NaN keys last); ids in descending key order;
+  // weight = p / max(sum of the topk p, route_floor) * route_scale (the sum in rank order). moe_decode and moe_route.
+  // route_scale, route_floor and route_bias need sigmoid_norm (moe_decode refuses them with softmax_topk).
   MoeRouteMode route = MoeRouteMode::softmax_topk;
-  float route_scale = 1.0f;
-  float route_floor = 0.0f;
-  bool route_bias = false;
-  // false: no shared gate (the router has exactly `experts` rows); the shared expert has weight 1.
+  float route_scale = 1.0f;  // GLM 2.5
+  float route_floor = 0.0f;  // GLM 6.1035e-5 (llama.cpp's clamp of the sum)
+  bool route_bias = false;  // GLM true (exp_probs_b): select by p + bias; the weights use p
+  // false: no shared gate (the router has exactly `experts` rows, padded to 16 for dense_gemm; column E is not read);
+  // the shared expert has weight 1 (MoeRoute::shared_gate = 1).
   bool shared_gate = true;
-  // > 0: g = min(g, c), u = clamp(u, -c, c) before silu(g) * u, in the routed and the shared experts. 0 = off.
+  // > 0 (GLM 10): g = min(g, c), u = clamp(u, -c, c) on the bf16-rounded g and u, then h = bf16(silu(g) * u); in the
+  // routed experts (every gate_up launch of moe_decode, W4A16 and W4A8, and the CPU path's on-card fallback) and in the
+  // shared expert. 0 = off. Not in moe_rows yet.
   float act_clamp = 0.0f;
   // The routed experts are GGUF IQ card blobs (MoeWeights::iq, moe_iq.hpp). Needs tp.
   bool iq = false;
@@ -120,7 +125,7 @@ struct MoeBlobLayout {
 };
 
 struct MoeWeights {
-  DenseWeights router;  // bf16 [E + 1 -> padded][hidden]; row E = the shared gate
+  DenseWeights router;  // bf16 [E + 1 -> padded][hidden]; row E = the shared gate ([E -> padded] when !MoeShape::shared_gate)
   const uint8_t *const *blobs = nullptr;  // device array [per_card]: this card's experts' blobs
   MoeBlobLayout blob;
   DenseWeights shared_gu;  // int8 [2 shared_inter][hidden]: gate rows, then up rows
@@ -267,8 +272,10 @@ inline int moe_tp_scale_rows(int inter, int cards) {
 void moe_split_tp(const MoeBlobLayout &full_lay, int hidden, int inter, int cards, int card, const uint8_t *full, const MoeBlobLayout &tp_lay,
                   uint8_t *out);
 
-// Launch 2 alone (tests): logits fp32 [4][ld] (column E = the shared gate logit).
-sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt);
+// Launch 2 alone (tests): logits fp32 [row_shape(rows)][ld] (column E = the shared gate logit when MoeShape::shared_gate).
+// route_bias: device fp32 [experts], read when MoeShape::route_bias (sigmoid_norm).
+sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
+                      const float *route_bias = nullptr);
 
 // ---- host reference ----------------------------------------------------------------------------
 // One expert as the checkpoint stores it, dequantised: w[k][n] = (q - 8) * scale (float).
@@ -278,7 +285,8 @@ struct MoeRefExpert {
 };
 struct MoeRefWeights {
   std::vector<float> router;  // [E][hidden] (bf16 values)
-  std::vector<float> shared_gate;  // [hidden]
+  std::vector<float> shared_gate;  // [hidden]; may be empty when !MoeShape::shared_gate
+  std::vector<float> route_bias;  // [E] fp32 (MoeShape::route_bias); empty = none
   std::vector<float> s_gate, s_up;  // [shared_inter][hidden] (dequantised int8)
   std::vector<float> s_down;  // [hidden][shared_inter]
   // expert(e) -> dequantised expert (fetched lazily; only routed experts are needed)
@@ -294,8 +302,11 @@ struct MoeRefOut {
   std::vector<float> out;  // [rows][hidden] (bf16 values)
   MoeRefH h;  // the reference's own h (bf16 values)
 };
-// Routing only (needs router + shared gate): fills ids / topw / logits.
+// Routing only (needs the router, and route_bias when MoeShape::route_bias): fills ids / topw / logits.
 void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o);
+// The same from given logits (fp32 [rows][ld], rounded to bf16 inside, as the route launch does); route_bias fp32
+// [experts] or null (needed when MoeShape::route_bias).
+void moe_route_ref_logits(const MoeShape &s, int rows, const float *logits, int ld, const float *route_bias, MoeRefOut &o);
 // The whole block with the same EP grouping as the device (cards from s.cards); the experts
 // named by the routing must be present in w.experts. force (optional): use these h vectors
 // instead of computing them (teacher forcing at the h rounding point: one bf16 flip of h moves
