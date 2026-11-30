@@ -1,0 +1,58 @@
+// Xenithium · deepseek41 Model internals (model.cpp). Not a public header.
+#pragma once
+
+#include <utility>
+#include <vector>
+
+#include "layers.hpp"
+#include "moe.hpp"
+#include "xenithium/arch/deepseek41/model.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
+
+namespace xenithium::arch::deepseek41 {
+
+struct Model::Sets {
+  MhcSet mhc;
+  CsaSet csa;
+  EngramSet eng;
+  MoeSet moe;
+};
+
+// One card's per-step buffers, the sequence's states and the wires. Step buffers hold kStepRows32 rows, zeroed, so rows
+// past a step's live rows stay finite for the GEMMs' row shapes.
+struct Model::Card {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  std::vector<void *> mem;               // every allocation below (released by the model)
+  bf16 *x = nullptr;                     // [rows][hidden]: a block's input (mHC pre)
+  bf16 *y = nullptr;                     // [rows][hidden]: a block's output (both cards the same)
+  kernels::MhcMix *mix = nullptr;        // [rows]: one mix buffer for the whole lagged chain (mhc.hpp: prev may be mix)
+  kernels::MhcScratch hsc;
+  int32_t *seg = nullptr;                // the step's segment record (rows.hpp): [kSegPos] = position of row 0
+  uint32_t *err = nullptr;               // the wires' error words: [0] pw, [16] mw
+  kernels::PairWire pw;                  // the attention two-card sums
+  // CSA (device attention)
+  kernels::CsaScratch csc;
+  std::vector<kernels::CsaWin> win;      // [layer]
+  std::vector<kernels::CsaKv> kv;        // [layer]: set at the kv sources
+  std::vector<kernels::CsaSel> sel;      // [layer]: set at the index sources
+  int32_t *pages = nullptr;              // the compressed rows' page table: identity
+#if XEN_DS_DEVICE_CSA
+  kernels::CsaIndexScratch isc;
+#endif
+  // the n-gram add
+  kernels::EngramScratch esc;
+  // MoE
+  kernels::MoeScratch msc;               // msc.route: one record per MoE slot
+  kernels::MoeWire mw;
+  const uint8_t **tab = nullptr;         // [slot][experts]: hot = the card blob, cold = IqExpertStore::handle
+  uint8_t *cold = nullptr;               // [slot][experts]: 0 hot, 2 cold (the CPU pool's)
+  bf16 *bx = nullptr, *by = nullptr;     // bench D-MB (moe_only): [slot][32][hidden] inputs and outputs, made on first use
+};
+
+// The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.
+struct Model::PartRun {
+  std::vector<std::pair<int, sycl::event>> marks;  // (part, barrier); marks[0] = the step's start (part -1)
+  std::vector<kernels::MoeEvents> moe;             // card 0's moe_decode events
+};
+
+}  // namespace xenithium::arch::deepseek41

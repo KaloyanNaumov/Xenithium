@@ -14,6 +14,10 @@
 // idle, ~0.55 ms after 10 ms idle, and a decode step is ~10.6 ms. So a thread reads one 4 KiB block
 // (O_DIRECT: no page-cache change) every XEN_PLE_WAKE_MS ms (default 4, 0 = off) while gathers
 // come (the last one less than 1 s ago).
+// direct (default off): the rows are read with O_DIRECT, so the table adds no page-cache pages (the
+// DeepSeek n-gram table must not push the cold experts out of the page cache). Each read is the
+// aligned 4 KiB span of the row (8 KiB when the row crosses a 4 KiB border) into a bounce slot; the
+// row is copied to out at completion.
 #pragma once
 
 #include <atomic>
@@ -34,7 +38,7 @@ class RowReader {
     uint64_t offset = 0;  // absolute file offset of row 0 of the segment
     int64_t rows = 0;
   };
-  RowReader(std::vector<Segment> segs, size_t row_bytes, int threads);
+  RowReader(std::vector<Segment> segs, size_t row_bytes, int threads, bool direct = false);
   RowReader(const RowReader &) = delete;
   RowReader &operator=(const RowReader &) = delete;
   ~RowReader();
@@ -43,6 +47,7 @@ class RowReader {
   size_t row_bytes() const { return row_bytes_; }
   int threads() const { return static_cast<int>(workers_.size()) + 1; }
   bool uring() const { return ring_fd_ >= 0; }
+  bool direct() const { return direct_; }
   // out[i * row_bytes] = row ids[i]. Throws on an id out of range or a short read.
   void gather(const int64_t *ids, size_t n, uint8_t *out) {
     start(ids, n, out);
@@ -66,6 +71,8 @@ class RowReader {
   const Seg *seg_of(int64_t id);  // null (and the job failed) for an id out of range
   void read_one(size_t i);
   void read_rest(size_t i, size_t got);
+  bool row_span(int64_t id, const Seg *&s, uint64_t &off, uint64_t &a, size_t &len);
+  void read_direct(size_t i, uint8_t *bounce);
   void wake_loop(int period_ms);
   void ring_open();
   void ring_close();
@@ -76,6 +83,10 @@ class RowReader {
   std::vector<std::string> paths_;
   int64_t rows_ = 0;
   size_t row_bytes_ = 0;
+  bool direct_ = false;
+  size_t slot_bytes_ = 0;           // direct: the largest aligned span of one row
+  uint8_t *bounce_ = nullptr;       // direct + io_uring: one slot of slot_bytes_ per ring entry
+  std::vector<unsigned> free_slots_;
 
   std::vector<std::thread> workers_;
   std::mutex mu_;
