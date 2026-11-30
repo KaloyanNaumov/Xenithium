@@ -55,7 +55,8 @@ struct ModelOptions {
   int64_t context = 4096;            // tokens of the sequence (rounded up to 64)
   int step_rows_cap = 32;            // rows a step may carry, 1..32
   int64_t hot_bytes_per_card = -1;   // VRAM for hot expert blobs per card; -1 = the free VRAM after the rest, minus reserve_gib
-  double reserve_gib = 0.5;          // VRAM kept free per card with hot_bytes_per_card = -1 (step graphs, driver)
+  double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card): card A drives the monitor and
+                                     // must keep 3 GiB free (spec section 1), + 0.5 GiB for step graphs and the driver
   std::string rank_file;             // XRC1 route counts [layers][experts] (dense layers: zero rows): the hot set's order
   MoeCpuOptions moe_cpu;
   bool graphs = true;                // record each step shape once, replay it after

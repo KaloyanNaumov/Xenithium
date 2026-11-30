@@ -2,10 +2,13 @@
 // up to 32 rows, then greedy decode steps of one row, and prints the step times, the wire errors, the MoE CPU pool's
 // work and the load.
 // xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
-//                       [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
+//                       [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
 // --tokens FILE: whitespace-separated token ids (the prompt). --prompt-len N: N synthetic ids (default 16).
-// --dump DIR: per-layer fp32 dumps of every step with llama.cpp's tensor names (graphs off).
-// --hot-gib G: VRAM for hot experts per card (default: what is free after the rest, minus 0.5 GiB).
+// --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
+// (golden run: 32 ids, --feed 8 --gen 8 = the same 24-row step and 8 one-row steps as llama.cpp).
+// --dump DIR: per-layer fp32 dumps of every step with llama.cpp's tensor names (graphs off, no extra profiling step).
+// --hot-gib G: VRAM for hot experts per card (default: what is free after the rest, minus the reserve).
+// --reserve-gib G: VRAM kept free per card (default 3.5: card A drives the monitor and keeps 3 GiB free).
 // --rank FILE: XRC1 route counts, the hot set's order.
 // --moe-bench DIR|synthetic [--moe-steps N]: bench M1 (spec 10) in place of the prompt and decode. Each step takes one row
 // and runs only the MoE stage of the 42 MoE layers, each on its golden input (DIR/ffn_norm-L.f32, L = 3..44); default
@@ -167,9 +170,9 @@ int moe_bench(g53::Model &m, const std::string &src, int steps) {
 
 int cmd_glm53(int argc, char **argv) {
   std::string dir, tokens_file, dump, rank, moe_src;
-  int prompt_len = 16, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0;
+  int prompt_len = 16, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
   int64_t context = 4096;
-  double hot_gib = -1;
+  double hot_gib = -1, reserve_gib = 3.5;
   for (int i = 0; i < argc; ++i) {
     const std::string a = argv[i];
     if (i + 1 >= argc) throw std::invalid_argument("glm53: " + a + " needs a value");
@@ -178,8 +181,10 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--tokens") tokens_file = v;
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
+    else if (a == "--feed") feed = std::atoi(v);
     else if (a == "--dump") dump = v;
     else if (a == "--hot-gib") hot_gib = std::atof(v);
+    else if (a == "--reserve-gib") reserve_gib = std::atof(v);
     else if (a == "--rank") rank = v;
     else if (a == "--context") context = std::atoll(v);
     else if (a == "--graphs") graphs = std::atoi(v);
@@ -188,11 +193,12 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
 
   g53::ModelOptions mo;
   mo.context = context;
   mo.hot_bytes_per_card = hot_gib < 0 ? -1 : static_cast<int64_t>(hot_gib * 1073741824.0);
+  mo.reserve_gib = reserve_gib;
   mo.rank_file = rank;
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
@@ -222,6 +228,10 @@ int cmd_glm53(int argc, char **argv) {
     for (int i = 0; i < prompt_len; ++i) prompt.push_back(static_cast<int32_t>((100 + 7919LL * i) % cfg.vocab));
     if (cfg.bos >= 0 && !prompt.empty()) prompt[0] = static_cast<int32_t>(cfg.bos);
   }
+  if (feed < 0 || feed > gen || (feed > 0 && tokens_file.empty())) throw std::invalid_argument("glm53: --feed needs --tokens and 0 <= N <= --gen");
+  if (static_cast<size_t>(feed) >= prompt.size()) throw std::invalid_argument("glm53: --feed leaves no prompt");
+  const std::vector<int32_t> fed(prompt.end() - feed, prompt.end());
+  prompt.resize(prompt.size() - static_cast<size_t>(feed));
   if (prompt.empty()) throw std::invalid_argument("glm53: empty prompt");
   if (static_cast<int64_t>(prompt.size()) + gen + 1 > m.capacity()) throw std::invalid_argument("glm53: prompt + gen past the context");
 
@@ -238,26 +248,33 @@ int cmd_glm53(int argc, char **argv) {
   std::printf("glm53: prompt %zu tokens in %.1f ms (%.1f tok/s), %d graphs recorded\n", prompt.size(), prompt_ms,
               static_cast<double>(prompt.size()) * 1e3 / prompt_ms, m.graphs_recorded());
 
-  std::vector<int32_t> out;
+  std::vector<int32_t> out, picks{next};
   std::vector<double> step_ms;
   for (int i = 0; i < gen; ++i) {
+    if (i < feed) next = fed[static_cast<size_t>(i)];
     out.push_back(next);
     const auto t0 = clk::now();
     m.step(&next, 1);
     step_ms.push_back(ms_since(t0));
     next = m.tokens(1)[0];
+    picks.push_back(next);
   }
   out.push_back(next);
   std::printf("glm53: generated");
   for (int32_t t : out) std::printf(" %d", t);
   std::printf("\n");
+  if (feed > 0) {  // the inputs above hold the fed ids; these are the model's own picks after each step
+    std::printf("glm53: %d decode inputs were fed; picks after the prompt and after each decode step:", feed);
+    for (int32_t t : picks) std::printf(" %d", t);
+    std::printf("\n");
+  }
   if (!step_ms.empty()) {
     const double med = pct(step_ms, 0.5);
     std::printf("glm53: decode %d steps: median %.2f ms, p90 %.2f ms, %.2f tok/s (median); first step %.2f ms (graph recording %s)\n", gen, med,
                 pct(step_ms, 0.9), 1e3 / med, step_ms[0], m.graphs_recorded() > 0 ? "inside" : "none");
   }
   // one eager step with profiling: the GPU span (embed start to pick end, card 0)
-  if (m.position() + 1 <= m.capacity()) {
+  if (dump.empty() && m.position() + 1 <= m.capacity()) {
     m.set_profiling(true);
     const auto t0 = clk::now();
     m.step(&next, 1);
