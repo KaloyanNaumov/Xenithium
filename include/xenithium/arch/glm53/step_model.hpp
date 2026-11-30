@@ -1,0 +1,107 @@
+// Xenithium · core::StepModel over the glm53 Model: the serving engine's view of GLM-5.3-Flash.
+//
+// One slot (the Model holds one sequence). Every row goes through Model::step, the decode entries:
+//   prompt   each prefill call runs in steps of up to Model::step_rows_cap rows (32) at consecutive positions; the
+//            many-row prompt kernels come later (package G8)
+//   decode   one row per step
+// No drafter (spec decode off), no prefix cache, no KV pool (the slot owns the whole context). Greedy requests read the
+// device picks. Sampling, penalties, logprobs and prompt logprobs read the logits on the host (core::Sampler).
+//
+// StepAdapter is a template so that a host test can drive it with a fake model (tests/test_glm53_serve.cpp). M has
+// these members, as glm53::Model has them:
+//   int64_t capacity() const;  const Config &config() const;  int step_rows_cap() const;
+//   void begin_sequence();  void step(const int32_t *tokens, int rows);
+//   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
+// The server makes its adapter with make_step_model (step_model.cpp).
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/core/batch_engine.hpp"
+
+namespace xenithium::arch::glm53 {
+
+class Model;
+
+template <class M>
+class StepAdapter final : public core::StepModel {
+ public:
+  // prefill_chunk: the most prompt tokens one prefill call takes; rounded up to whole steps.
+  StepAdapter(M &m, int prefill_chunk) : m_(m) {
+    const int cap = std::max(1, m_.step_rows_cap());
+    chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
+  }
+  int slots() const override { return 1; }
+  int64_t capacity() const override { return m_.capacity(); }
+  int64_t vocab() const override { return m_.config().vocab; }
+  int max_rows() const override { return 1; }
+  int prefill_chunk() const override { return chunk_; }
+  void begin(int slot) override {
+    check_slot(slot);
+    m_.begin_sequence();
+  }
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
+    (void)next;
+    run_prompt(slot, tokens, n, nullptr);
+  }
+  bool prompt_logprobs() const override { return true; }
+  void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override {
+    (void)next;
+    run_prompt(slot, tokens, n, &on_rows);
+  }
+  int32_t prefill_pick() override { return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
+  void prefill_logits(std::vector<float> &row) override {
+    m_.logits(last_ + 1, all_);
+    const auto v = static_cast<size_t>(m_.config().vocab);
+    row.assign(all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_) * v),
+               all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
+  }
+  void step(const std::vector<int> &slots, const int32_t *tokens) override {
+    if (slots.size() != 1) throw std::invalid_argument("glm53 adapter: a decode step carries one sequence, not " + std::to_string(slots.size()));
+    check_slot(slots[0]);
+    m_.step(tokens, 1);
+  }
+  void picks(int rows, int32_t *out) override {
+    const auto t = m_.tokens(rows);
+    std::copy(t.begin(), t.begin() + rows, out);
+  }
+  void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+
+ private:
+  static void check_slot(int slot) {
+    if (slot != 0) throw std::invalid_argument("glm53 adapter: slot " + std::to_string(slot) + " (the model holds one sequence: slot 0)");
+  }
+  // n prompt tokens after the sequence's position, in steps of up to step_rows_cap rows. on_rows (prompt logprobs) gets
+  // each step's logits, rows counted from tokens[0].
+  void run_prompt(int slot, const int32_t *tokens, int n, const RowsFn *on_rows) {
+    check_slot(slot);
+    if (n < 1 || n > chunk_) throw std::invalid_argument("glm53 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
+    const int cap = m_.step_rows_cap();
+    for (int i = 0; i < n; i += cap) {
+      const int rows = std::min(cap, n - i);
+      m_.step(tokens + i, rows);
+      last_ = rows - 1;
+      if (on_rows) {
+        m_.logits(rows, all_);
+        (*on_rows)(i, rows, all_.data());
+      }
+    }
+  }
+
+  M &m_;
+  int chunk_ = 0;
+  int last_ = 0;            // row of the last prompt token in the last step of the last prefill call
+  std::vector<float> all_;  // logits of one step [rows][vocab]
+};
+
+// The server's adapter over the device model (step_model.cpp).
+std::unique_ptr<core::StepModel> make_step_model(Model &m, int prefill_chunk);
+
+}  // namespace xenithium::arch::glm53
