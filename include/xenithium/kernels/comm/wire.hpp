@@ -297,5 +297,8 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
 // rdtsc; it runs at the GT frequency, so convert with a calibration over a known span) into *at, in
 // order on q. No event or barrier is needed to read it.
 sycl::event stamp(sycl::queue &q, uint64_t *at);
+// Diagnostic: one work-item spins until the counter has moved `cycles` (the unit of every mailbox wait bound), then
+// writes the cycles it saw into *out. Its event time / cycles = the counter's rate, as the bounds see it.
+sycl::event spin_cycles(sycl::queue &q, uint64_t cycles, uint64_t *out);
 
 }  // namespace xenithium::kernels
