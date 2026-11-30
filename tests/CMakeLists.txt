@@ -39,6 +39,11 @@ xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
+xenithium_test(mla GPU TIMEOUT 900 LIBS xenithium_kernels)  # MLA + DSA decode vs mla_ref (XEN_MLA_CARDS, XEN_MLA_WTS)
+# MLA + DSA decode times on one card (TP2 half: 32 q heads, no two-card pair_reduce; XEN_BENCH_CARD). Not a ctest.
+add_executable(xenithium-bench-mla bench_mla.cpp)
+xenithium_sycl(xenithium-bench-mla)
+target_link_libraries(xenithium-bench-mla PRIVATE xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.
 add_executable(xenithium-check-trained-qsa-storage check_trained_qsa_storage.cpp)
 xenithium_sycl(xenithium-check-trained-qsa-storage)

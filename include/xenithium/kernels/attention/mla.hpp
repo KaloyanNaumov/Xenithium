@@ -26,7 +26,9 @@
 // its 64 tokens. The ring holds the raw [key | gate] rows of each slot's last 16 positions (by position % 16): a pool
 // reads its first members from it when they are older than the step. A row reads only positions <= its own, all
 // written before they are read (prep runs first). A rejected speculative row's state is rewritten when the real token at
-// its position comes.
+// its position comes. The ring is right for a step that starts at position p only when no earlier write reached
+// position (p & ~3) + 16 or later (a step that starts inside a longer earlier step, e.g. after rejected speculative rows):
+// else call mla_store from p & ~3 first.
 //
 // Launches: Wa GEMM (int8), Wia GEMM (bf16), prep (norms, cache writes, pooling), Wqb GEMM, absorb (q_h -> qabs_h),
 // Wiqb GEMM + score (iq rounds to bf16 there) + select (only when a row can have more than 512 complete pools), attn
