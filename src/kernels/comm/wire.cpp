@@ -332,7 +332,7 @@ sycl::event to_bf16(sycl::queue &q, const float *part, bf16 *st, int lo, int hi,
 }
 // a source card's slot in a four-card recv
 size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src) * ((sp.rows_max + sp.cards - 1) / sp.cards) * sp.n_max; }
-// XEN_SPLIT_FLUSH=1 (default 0 = upstream): before a flag that follows a copy into another card's VRAM, read 4 bytes of
+// XEN_SPLIT_FLUSH (default 1 since 2026-11-30; 0 = upstream): before a flag that follows a copy into another card's VRAM, read 4 bytes of
 // that copy back on the same queue. The flag lines are in host memory (the hostmail patch: alloc_mailbox) and the
 // data is in the peer's VRAM, so the two writes take different PCIe paths and nothing orders them: the receiver can
 // see the flag before the data has landed. A read is non-posted and does not pass the earlier posted writes on its
@@ -340,7 +340,7 @@ size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src)
 bool split_flush() {
   static const bool on = [] {
     const char *e = std::getenv("XEN_SPLIT_FLUSH");
-    return e && *e == '1';
+    return !(e && *e == '0');  // lead 08:51 UTC: on by default (27B TP2 dumps bit-equal with it)
   }();
   return on;
 }
