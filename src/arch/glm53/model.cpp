@@ -268,7 +268,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   setup_moe_cpu();
-  setup_group();
+  setup_group(loader);
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }

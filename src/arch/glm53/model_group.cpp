@@ -20,6 +20,7 @@
 
 #include "head.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "xenithium/rt/l0.hpp"
 #include "model_internal.hpp"
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
@@ -41,7 +42,7 @@ int env_int(const char *name, int def) {
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request (a P1 layer takes about 0.5 s)
 }  // namespace
 
-void Model::setup_group() {
+void Model::setup_group(const l0::Loader &loader) {
   const int want = env_int("XEN_PROMPT_GROUP", 0);
   if (want <= 0) {
     ls_.prompt_group = "off";
@@ -54,7 +55,40 @@ void Model::setup_group() {
   const int H = cfg_.hidden, cap = step_cap_;
   const size_t W = sets_->mhc.shape.width();
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix), per_chunk = k::kSegRec * 4 + sizeof(k::MoeRoute);
-  const size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_GROUP_MIB", 400))) << 20;
+  size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_GROUP_MIB", 400))) << 20;
+  // The floor: each card keeps XEN_PROMPT_GROUP_FLOOR_GIB (3.0) of VRAM free after the group buffers and the ring (card 0 can
+  // drive a monitor). The budget is cut to the free VRAM now less the floor less 64 MiB for the allocation rounding.
+  const char *fv = std::getenv("XEN_PROMPT_GROUP_FLOOR_GIB");
+  const double floor_gib = fv && fv[0] ? std::atof(fv) : 3.0;
+  auto free_gib = [&](int c) {
+    const auto v = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
+    return v.ok ? static_cast<double>(v.free) / 1073741824.0 : -1.0;
+  };
+  double free_min = -1;
+  for (int c = 0; c < nc_; ++c) {
+    const double f = free_gib(c);
+    if (f < 0) {
+      free_min = -1;
+      break;
+    }
+    free_min = c == 0 ? f : std::min(free_min, f);
+  }
+  std::string floor_note = "; free VRAM unknown (no sysman): no floor check";
+  if (free_min >= 0) {
+    const double room = (free_min - floor_gib) * 1073741824.0 - 64.0 * 1048576.0;
+    char b[160];
+    std::snprintf(b, sizeof b, "; free VRAM before it %.2f GiB (lowest card), floor %.2f GiB", free_min, floor_gib);
+    floor_note = b;
+    if (room < static_cast<double>(budget)) {
+      budget = room > 0 ? static_cast<size_t>(room) : 0;
+      floor_note += ": budget cut";
+    }
+  }
+  if (budget < 4096 + per_row * cap + per_chunk) {
+    ls_.prompt_group = "off (no VRAM room for one step above the floor" + floor_note + ")";
+    std::fprintf(stderr, "glm53: prompt group %s\n", ls_.prompt_group.c_str());
+    return;
+  }
   const int fit = static_cast<int>((budget - 4096) / (per_row * cap + per_chunk)) * cap;
   const int G = std::min(want / cap * cap < cap ? cap : want / cap * cap, fit);
   if (G < cap) {
@@ -179,7 +213,16 @@ void Model::setup_group() {
   char b[256];
   std::snprintf(b, sizeof b, "on: %d rows (%d steps of %d; asked %d), VRAM %.1f MiB per card (budget %.0f MiB), pinned host %.1f MiB per card; ", G, G / cap,
                 cap, want, static_cast<double>(dev_bytes) / 1048576.0, static_cast<double>(budget) / 1048576.0, static_cast<double>(pin_bytes) / 1048576.0);
-  ls_.prompt_group = b + stream_note;
+  ls_.prompt_group = b + stream_note + floor_note;
+  {
+    std::string after = "; VRAM free after it:";
+    for (int c = 0; c < nc_; ++c) {
+      char f[48];
+      std::snprintf(f, sizeof f, " card %d %.2f GiB", c, free_gib(c));
+      after += f;
+    }
+    ls_.prompt_group += after;
+  }
   std::fprintf(stderr, "glm53: prompt group %s\n", ls_.prompt_group.c_str());
 }
 

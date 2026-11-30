@@ -217,7 +217,7 @@ class Model {
   void run_graph(int rows, int64_t bound);
   int64_t bound_bucket(int64_t need) const;
   void setup_moe_cpu();
-  void setup_group();
+  void setup_group(const l0::Loader &loader);  // loader: the free VRAM per card (the floor XEN_PROMPT_GROUP_FLOOR_GIB)
   void release_group();
   void stream_layer(int m, int n);  // the prompt group's stream path for MoE slot m (model_group.cpp)
   void cpu_timeout_check() const;
