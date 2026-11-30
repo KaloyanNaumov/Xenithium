@@ -282,8 +282,8 @@ void set_x(Dev &d, const std::vector<float> &x, int rows) {
 // ---- the test ------------------------------------------------------------------------------------------------------
 int run_test(sycl::queue &q, const std::string &dir) {
   const int layers[3] = {3, 11, 12}, exps[2] = {0, 200}, steps[3] = {1, 4, 32};
-  const std::vector<k::IqConfig> gu_cfgs = {{}, {2, 1}, {3, 1}, {1, 2}, {2, 2}, {3, 2}, {0, 0, 16}};
-  const std::vector<k::IqConfig> dn_cfgs = {{}, {3, 1}, {1, 2}, {3, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  const std::vector<k::IqConfig> gu_cfgs = {{}, {1, 1}, {2, 1}, {3, 1}, {1, 2}, {3, 2}, {4, 2}, {5, 2}, {0, 0, 16}};
+  const std::vector<k::IqConfig> dn_cfgs = {{}, {1, 1}, {3, 1}, {1, 2}, {5, 1}, {5, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
   bool any = false;
   for (int layer : layers) {
     Expert ex[2];
@@ -461,6 +461,14 @@ int run_test(sycl::queue &q, const std::string &dir) {
         std::printf("  rows %2d  gate_up default    down %-11s NMSE %.3g (vs int8-act ref %.3g; vs default %.3g)\n", rows, cfg_name(dn_cfgs[i]).c_str(), e.first,
                     e.second, nv);
       }
+      {  // XEN_IQ_PREQ=0: the work-items quantise x and h themselves; the same rule, so the same bits as the default
+        setenv("XEN_IQ_PREQ", "0", 1);
+        run({}, {}, part);
+        unsetenv("XEN_IQ_PREQ");
+        const auto e = score(part, "XEN_IQ_PREQ=0");
+        const double nv = check_var(part, def, "XEN_IQ_PREQ=0");
+        std::printf("  rows %2d  XEN_IQ_PREQ=0 (work-items quantise)  NMSE %.3g (vs int8-act ref %.3g; vs default %.3g)\n", rows, e.first, e.second, nv);
+      }
     }
     // moe_rows' list paths (moe_iq_rows_*), x rows by the row map. y (bf16, one per card) summed over the cards vs
     // moe_iq_ref. Three passes:
@@ -592,12 +600,13 @@ int run_bench(sycl::queue &q, const std::string &dir, int layer) {
     int rows, slots;
   };
   const Case cases[3] = {{"1 row x 8 experts", 1, 8}, {"4 rows x 8 experts (all rows)", 4, 8}, {"4 rows x 32 experts (1 row each)", 4, 32}};
-  const std::vector<k::IqConfig> gu_cfgs = {{}, {2, 1}, {3, 1}, {1, 2}, {2, 2}, {3, 2}, {0, 0, 16}};
-  const std::vector<k::IqConfig> dn_cfgs = {{}, {3, 1}, {1, 2}, {3, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  const std::vector<k::IqConfig> gu_cfgs = {{}, {1, 1}, {2, 1}, {3, 1}, {1, 2}, {3, 2}, {4, 2}, {5, 2}, {0, 0, 16}};
+  const std::vector<k::IqConfig> dn_cfgs = {{}, {1, 1}, {3, 1}, {1, 2}, {5, 1}, {5, 2}, {0, 0, 0, 4}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
   const int iters = std::getenv("XEN_IQ_BENCH_ITERS") ? std::atoi(std::getenv("XEN_IQ_BENCH_ITERS")) : 100;
-  auto ns = [](const sycl::event &e) {
-    return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() -
-                               e.get_profiling_info<sycl::info::event_profiling::command_start>());
+  // a launch's time from the start of its pre-quant launch (XEN_IQ_PREQ) to the end of its kernel
+  auto span = [](const sycl::event &e0, const sycl::event &e1) {
+    return static_cast<double>(e1.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                               e0.get_profiling_info<sycl::info::event_profiling::command_start>());
   };
   for (const Case &cs : cases) {
     const int kM = 4;
@@ -620,10 +629,11 @@ int run_bench(sycl::queue &q, const std::string &dir, int layer) {
       for (int it = -10; it < iters; ++it) {
         k::MoeScratch sc = d.sc;
         sc.route = drt + (it & 1);
-        const sycl::event eg = k::moe_iq_gate_up(q, s, kM, cs.rows, d.x, w, sc, cs.slots, gc);
-        sycl::event ed = k::moe_iq_down(q, s, kM, cs.rows, w, sc, cs.slots, dc);
+        sycl::event pg, pd;
+        const sycl::event eg = k::moe_iq_gate_up(q, s, kM, cs.rows, d.x, w, sc, cs.slots, gc, &pg);
+        sycl::event ed = k::moe_iq_down(q, s, kM, cs.rows, w, sc, cs.slots, dc, &pd);
         ed.wait();
-        if (it >= 0) g.push_back(ns(eg)), dn.push_back(ns(ed));
+        if (it >= 0) g.push_back(span(pg, eg)), dn.push_back(span(pd, ed));
       }
       tg = median(g) / 1e3, td = median(dn) / 1e3;
     };
@@ -639,7 +649,14 @@ int run_bench(sycl::queue &q, const std::string &dir, int layer) {
       time({}, dn_cfgs[i], tg, td);
       std::printf("  down    %-11s %8.1f us\n", cfg_name(dn_cfgs[i]).c_str(), td);
     }
-    std::printf("  default gate_up + down: %.1f us\n", tg0 + td0);
+    std::printf("  default gate_up + down: %.1f us (each with its pre-quant launch)\n", tg0 + td0);
+    {
+      setenv("XEN_IQ_PREQ", "0", 1);
+      double tg, td;
+      time({}, {}, tg, td);
+      unsetenv("XEN_IQ_PREQ");
+      std::printf("  XEN_IQ_PREQ=0 (work-items quantise): gate_up %.1f + down %.1f = %.1f us\n", tg, td, tg + td);
+    }
     sycl::free(drt, q);
   }
   for (auto *b : blobs) sycl::free(b, q);
@@ -778,7 +795,7 @@ int run_bench_decode(sycl::queue &q, const std::string &dir, int layer) {
   const int iters = bench_iters();
   std::printf("bench-decode layer %d: one card's TP2 half (cards 1, inter %d), 288 blobs, shared %d, local combine\n", layer, HalfCard::Ih, HalfCard::SI);
   for (int rows : {1, 4}) {
-    std::vector<double> span, router, route, comb;
+    std::vector<double> span, router, route, comb, rgu, sgu, rdn, sdn;
     for (int it = -10; it < iters; ++it) {
       // a different x row each step, so the route changes
       const bf16 *xi = dx + static_cast<size_t>((it + 10) % (kXRows - rows + 1)) * H;
@@ -789,9 +806,16 @@ int run_bench_decode(sycl::queue &q, const std::string &dir, int layer) {
       router.push_back(ev_t1(e.router) - ev_t0(e.router));
       route.push_back(ev_t1(e.route) - ev_t0(e.route));
       comb.push_back(ev_t1(e.combine) - ev_t0(e.combine));
+      // iq: e.gate_up / e.down are the shared slot's launches; the routed IQ launches (with their pre-quant) run before each
+      rgu.push_back(ev_t0(e.gate_up) - ev_t1(e.route));
+      sgu.push_back(ev_t1(e.gate_up) - ev_t0(e.gate_up));
+      rdn.push_back(ev_t0(e.down) - ev_t1(e.gate_up));
+      sdn.push_back(ev_t1(e.down) - ev_t0(e.down));
     }
     std::printf("  rows %d: span %.1f us (router %.1f, route %.1f, combine %.1f; medians)\n", rows, median(span) / 1e3, median(router) / 1e3,
                 median(route) / 1e3, median(comb) / 1e3);
+    std::printf("          routed gate_up %.1f, shared gate_up %.1f, routed down %.1f, shared down %.1f (routed: with pre-quant and gaps)\n",
+                median(rgu) / 1e3, median(sgu) / 1e3, median(rdn) / 1e3, median(sdn) / 1e3);
   }
   return 0;
 }
