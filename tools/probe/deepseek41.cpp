@@ -4,7 +4,7 @@
 // xenithium-probe deepseek41 --model DIR [--tokens FILE | --prompt-len N | --text FILE [--chat 1 [--think 1]]] [--gen N] [--dump DIR]
 //                       [--hot-gib G] [--rank FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N]
 //                       [--graphs 0|1] [--cpu-threads N] [--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]]
-//                       [--exchange N [--exchange-cache-gib G]]
+//                       [--exchange N [--exchange-cache-gib G]] [--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G]
 // --tokens FILE: whitespace-separated token ids (the prompt). --text FILE: the prompt = the file's text, tokenized with
 // DIR/tokenizer.json (no BOS). --chat 1: the file's text is one user message, rendered by the pack's chat template
 // (thinking off; --think 1: on), as the server renders it. --prompt-len N: with --tokens or --text, keep the first N ids;
@@ -21,6 +21,10 @@
 // --step-cap N: rows per step at most (1..32, default 32).
 // --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
 // rate only). Default: off. --exchange-cache-gib G: page cache kept for experts in VRAM (default 4; 0 = no limit).
+// --host-attn 1: attention through the host reference csa_ref (slow; for the whole-model check before the device CSA).
+// --layers N: run only the first N layers, then the head (0 = all; the dev pack has the trunk of layers 0-2, 14, 20).
+// --min-mem-gib G: refuse to load below G GiB of MemAvailable (default 60, spec D8 rule 4; 0 = no check).
+// --warm-gib G: cold experts read into the page cache after the load, on a background thread (default 61; 0 = off).
 // --moe-bench DIR|synthetic: bench D-MB (spec D12) in place of the prompt and decode. Each step takes one row and runs only
 // the MoE stage of the 40 layers, each on its golden input (DIR/ffn_norm-L.f32, L = 0..39). --moe-steps N measured steps
 // (default: the golden rows) after --moe-warm N steps (default 2; with the exchange 256, so that it reaches its steady
@@ -291,6 +295,8 @@ int cmd_deepseek41(int argc, char **argv) {
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5;
+  int host_attn = 0, layers = 0;
+  double min_mem_gib = 60, warm_gib = 61;
   for (int i = 0; i < argc; ++i) {
     const std::string a = argv[i];
     if (i + 1 >= argc) throw std::invalid_argument("deepseek41: " + a + " needs a value");
@@ -318,17 +324,24 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--moe-bench") moe_src = v;
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else if (a == "--moe-warm") moe_warm = std::atoi(v);
+    else if (a == "--host-attn") host_attn = std::atoi(v);
+    else if (a == "--layers") layers = std::atoi(v);
+    else if (a == "--min-mem-gib") min_mem_gib = std::atof(v);
+    else if (a == "--warm-gib") warm_gib = std::atof(v);
     else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
     throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
                                 "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
-                                "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]]");
+                                "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
+                                "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G]");
   if (chat && text_file.empty()) throw std::invalid_argument("deepseek41: --chat 1 needs --text FILE");
   if (xchg > ds::kExchangeMaxLimit) throw std::invalid_argument("deepseek41: --exchange takes 0.." + std::to_string(ds::kExchangeMaxLimit));
   const int64_t avail0 = ds::mem_available_kib();
-  if (avail0 >= 0 && avail0 < 60LL * 1024 * 1024)
-    throw std::runtime_error("deepseek41: MemAvailable " + std::to_string(avail0 / 1048576) + " GiB: the model loads at 60 GiB or more (spec D8 rule 4)");
+  if (layers < 0) throw std::invalid_argument("deepseek41: --layers takes 0 (all) or more");
+  if (min_mem_gib > 0 && avail0 >= 0 && static_cast<double>(avail0) < min_mem_gib * 1048576.0)
+    throw std::runtime_error("deepseek41: MemAvailable " + std::to_string(avail0 / 1048576) + " GiB: the model loads at " + std::to_string(static_cast<int>(min_mem_gib)) +
+                             " GiB or more (spec D8 rule 4; --min-mem-gib)");
 
   ds::ModelOptions mo;
   mo.context = context;
@@ -338,6 +351,10 @@ int cmd_deepseek41(int argc, char **argv) {
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
   mo.step_rows_cap = step_cap;
+  mo.host_attention = host_attn != 0;
+  mo.layers = layers;
+  mo.min_mem_avail_gib = min_mem_gib;
+  mo.warm_gib = warm_gib;
 #ifdef XEN_DS41_SERVE
   if (xchg >= 0) {
     mo.exchange.on = true;
