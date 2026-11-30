@@ -4076,12 +4076,10 @@ void test_wait_timeouts() {
   for (const int depth : {0, 3}) {
     const std::string tag = std::string("wait timeouts (") + (depth ? "drafter" : "plain") + "): ";
     const Out ref = run(128, depth, {}, false);
-    // a prompt call, decode steps, two in a row (a 3rd timeout with no token emitted since the 1st ends a request: the
-    // calls are far enough apart that each request emits between them)
-    const Out got = run(128, depth, {2, 9, 30, 31}, false);
+    const Out got = run(128, depth, {2, 9, 30, 31, 47}, false);  // a prompt call, decode steps, two in a row
     expect(all_len(ref) && all_len(got), tag + "every request runs to max_tokens");
     expect(got.toks == ref.toks, tag + "every output == the run without timeouts (" + std::to_string(got.timeouts) + " timeouts)");
-    expect(got.timeouts == 4 && got.errors == 0 && ref.errors == 0, tag + "4 timeouts, no model misuse");
+    expect(got.timeouts == 5 && got.errors == 0 && ref.errors == 0, tag + "5 timeouts, no model misuse");
   }
   {
     const Out o = run(128, 0, {}, true);
