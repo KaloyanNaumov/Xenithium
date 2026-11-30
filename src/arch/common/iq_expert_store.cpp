@@ -1,0 +1,714 @@
+// The GGUF IQ expert store: see include/xenithium/arch/common/iq_expert_store.hpp.
+#include "xenithium/arch/common/iq_expert_store.hpp"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <stdexcept>
+#include <thread>
+
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/util/json.hpp"
+
+namespace xenithium::arch::common {
+
+namespace {
+
+using clk = std::chrono::steady_clock;
+double secs(clk::time_point t0) { return std::chrono::duration<double>(clk::now() - t0).count(); }
+
+[[noreturn]] void fail(const std::string &what) { throw std::runtime_error("iq expert store: " + what); }
+
+constexpr uint64_t kPage = 4096;
+constexpr size_t kStage = 512ull << 20;  // one staging slot of one card (2 slots for each card)
+constexpr size_t kChunk = 64ull << 20;   // one copy op
+
+// Runs f(i) for i in [0, n) on `threads` threads; rethrows the first error.
+template <typename F>
+void parallel_for(int64_t n, int threads, F &&f) {
+  threads = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(threads, n)));
+  std::atomic<int64_t> next{0};
+  std::vector<std::string> err(static_cast<size_t>(threads));
+  std::vector<std::thread> th;
+  for (int t = 0; t < threads; ++t)
+    th.emplace_back([&, t] {
+      try {
+        for (int64_t i; (i = next.fetch_add(1)) < n;) f(i);
+      } catch (const std::exception &e) {
+        err[static_cast<size_t>(t)] = e.what();
+        next = n;
+      }
+    });
+  for (auto &x : th) x.join();
+  for (const auto &e : err)
+    if (!e.empty()) throw std::runtime_error(e);
+}
+
+// 64-bit hash of a byte range (the same mixing as qwen38::blob_hash); for load checks, not for security.
+uint64_t blob_hash(const uint8_t *p, size_t n) {
+  uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h = (h ^ (w * 0xBF58476D1CE4E5B9ull)) * 0x94D049BB133111EBull;
+    h ^= h >> 29;
+  }
+  for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+  return h;
+}
+
+// The time bound of each copy-engine wait. l0::Queue waits with no bound, so the store polls Queue::done() and throws
+// at the bound. XEN_STORE_COPY_WAIT_MS, default 10000 (a staging slot of 512 MiB takes about 25 ms), at most 600000.
+double copy_wait_s() {
+  static const double s = [] {
+    const char *v = std::getenv("XEN_STORE_COPY_WAIT_MS");
+    const long ms = (v != nullptr && v[0] != '\0') ? std::strtol(v, nullptr, 10) : 10000;
+    return static_cast<double>(std::clamp(ms, 1L, 600000L)) / 1000.0;
+  }();
+  return s;
+}
+
+void settle(l0::Queue &q, const char *what) {
+  const auto t0 = clk::now();
+  while (!q.done()) {
+    if (secs(t0) > copy_wait_s()) fail(std::string("copy engine wait passed its bound (XEN_STORE_COPY_WAIT_MS): ") + what);
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+  }
+}
+
+void add_chunked(std::vector<l0::Queue::CopyOp> &ops, void *dst, const void *src, size_t bytes) {
+  for (size_t off = 0; off < bytes; off += kChunk)
+    ops.push_back({static_cast<uint8_t *>(dst) + off, static_cast<const uint8_t *>(src) + off, std::min(kChunk, bytes - off)});
+}
+
+int64_t json_int(const json::Value *v, const std::string &what) {
+  if (v == nullptr || !v->is_number() || !v->is_int()) fail("XIQ.json: " + what + " is not an integer");
+  char *end = nullptr;
+  const long long x = std::strtoll(v->str.c_str(), &end, 10);
+  if (end == nullptr || *end != '\0') fail("XIQ.json: " + what + " is not an integer");
+  return x;
+}
+
+const std::string &json_str(const json::Value &o, const char *key, const std::string &where) {
+  const std::string *s = o.get_string(key);
+  if (s == nullptr) fail("XIQ.json: " + where + " has no string \"" + key + "\"");
+  return *s;
+}
+
+kernels::IqType type_of(const std::string &s) {
+  using kernels::IqType;
+  static const std::pair<const char *, IqType> names[] = {{"iq2_xxs", IqType::iq2_xxs}, {"iq2_xs", IqType::iq2_xs}, {"iq2_s", IqType::iq2_s},
+                                                          {"iq3_xxs", IqType::iq3_xxs}, {"iq3_s", IqType::iq3_s},   {"iq4_xs", IqType::iq4_xs},
+                                                          {"iq1_s", IqType::iq1_s},     {"iq1_m", IqType::iq1_m}};
+  for (const auto &[n, t] : names)
+    if (s == n) return t;
+  fail("XIQ.json: unknown type \"" + s + "\"");
+}
+
+// MemAvailable of /proc/meminfo in bytes (0 when it cannot be read).
+uint64_t mem_available() {
+  std::ifstream f("/proc/meminfo");
+  std::string k;
+  uint64_t v = 0;
+  std::string unit;
+  while (f >> k >> v >> unit)
+    if (k == "MemAvailable:") return v * 1024;
+  return 0;
+}
+
+// The card parts of one expert, cut from the expert's full tensor data (src = the expert's first byte in the tensor).
+void cut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
+  const size_t n = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
+  std::memcpy(dst, src + static_cast<size_t>(card) * n, n);
+}
+void cut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
+  const size_t row = static_cast<size_t>(l.dn_row_bytes());
+  const size_t full = static_cast<size_t>(l.inter / 256) * kernels::iq_block_bytes(l.dn);
+  const uint8_t *s = src + static_cast<size_t>(card) * row;
+  for (int n = 0; n < l.hidden; ++n) std::memcpy(dst + static_cast<size_t>(n) * row, s + static_cast<size_t>(n) * full, row);
+}
+// Zero the bytes of a card blob that no section covers (the 64-byte gaps, the tail up to the stride).
+void zero_pad(const kernels::IqBlobLayout &l, uint8_t *blob) {
+  const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
+  std::memset(blob + l.gate + gu, 0, l.up - (l.gate + gu));
+  std::memset(blob + l.up + gu, 0, l.down - (l.up + gu));
+  std::memset(blob + l.bytes, 0, l.stride - l.bytes);
+}
+
+}  // namespace
+
+std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
+                                const std::vector<double> *rank) {
+  const int L = static_cast<int>(blob_bytes.size());
+  const size_t LE = static_cast<size_t>(L) * experts;
+  const uint64_t cap = budget < 0 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(budget);
+  std::vector<uint8_t> hot(LE, 0);
+  uint64_t used = 0;
+  if (rank == nullptr) {  // even split: round robin over the slots, lowest expert ids first
+    for (int e = 0; e < experts; ++e)
+      for (int m = 0; m < L; ++m) {
+        if (used + blob_bytes[static_cast<size_t>(m)] > cap) return hot;
+        used += blob_bytes[static_cast<size_t>(m)];
+        hot[static_cast<size_t>(m) * experts + e] = 1;
+      }
+    return hot;
+  }
+  if (rank->size() != LE) fail("route counts must be [" + std::to_string(L) + "][" + std::to_string(experts) + "]");
+  std::vector<double> key(LE);
+  for (size_t i = 0; i < LE; ++i) {
+    const double k = (*rank)[i] / (static_cast<double>(cards) * static_cast<double>(blob_bytes[i / experts]));
+    key[i] = k == k ? k : -std::numeric_limits<double>::infinity();  // NaN goes last
+  }
+  std::vector<size_t> order(LE);
+  std::iota(order.begin(), order.end(), size_t{0});
+  // index order = (m, e) order: a tie goes to the lower m, then to the lower expert id
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return key[a] != key[b] ? key[a] > key[b] : a < b; });
+  for (const size_t i : order) {
+    const size_t b = blob_bytes[i / experts];
+    if (used + b > cap) break;
+    used += b;
+    hot[i] = 1;
+  }
+  return hot;
+}
+
+IqExpertStore::IqExpertStore(Fabric &fab, const IqStoreConfig &cfg) : fab_(&fab), cfg_(cfg), cards_(static_cast<int>(fab.size())) {
+  if (cards_ != cfg.cards) fail("the fabric has " + std::to_string(cards_) + " cards, the config " + std::to_string(cfg.cards));
+}
+
+IqExpertStore::IqExpertStore(const IqStoreConfig &cfg) : cfg_(cfg), cards_(cfg.cards) {}
+
+IqExpertStore::~IqExpertStore() { release_all(); }
+
+void IqExpertStore::release_all() {
+  if (fab_ != nullptr)
+    for (int c = 0; c < cards_; ++c) try {
+        settle(fab_->copy(static_cast<size_t>(c)), "store teardown");
+      } catch (const std::exception &e) {
+        std::fprintf(stderr, "%s\n", e.what());
+      }
+  for (auto *p : dev_)
+    if (p != nullptr) fab_ != nullptr ? fab_->release(p) : std::free(p);
+  dev_.clear();
+  for (auto &s : shards_) {
+    if (s.map != nullptr) ::munmap(s.map, s.size);
+    if (s.fd >= 0) ::close(s.fd);
+    if (s.fd_direct >= 0) ::close(s.fd_direct);
+    s.map = nullptr;
+    s.fd = s.fd_direct = -1;
+  }
+}
+
+void IqExpertStore::read_manifest(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) fail("cannot read " + path);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  json::Value v;
+  std::string err;
+  if (!json::parse(text, v, &err) || !v.is_object()) fail(path + ": " + (err.empty() ? "not a JSON object" : err));
+  const std::string *fmt = v.get_string("format");
+  if (fmt == nullptr || *fmt != "XIQ1") fail(path + ": format is not XIQ1");
+  auto want = [&](const char *k, int x) {
+    const int64_t got = json_int(v.get(k), k);
+    if (got != x) fail(path + ": " + k + " = " + std::to_string(got) + ", the config has " + std::to_string(x));
+  };
+  want("hidden", cfg_.hidden);
+  want("inter", cfg_.inter);
+  want("experts", cfg_.experts);
+  want("first_layer", cfg_.first_layer);
+  if (cfg_.hidden % 256 != 0 || cfg_.inter % (256 * cards_) != 0) fail("needs hidden % 256 == 0 and inter % (256 x cards) == 0");
+
+  const json::Value *sh = v.get_array("shards");
+  if (sh == nullptr || sh->arr.empty()) fail(path + ": no shards");
+  for (const auto &s : sh->arr) {
+    if (!s.is_object()) fail(path + ": a shard is not an object");
+    Shard d;
+    d.path = json_str(s, "file", "a shard");
+    d.size = static_cast<uint64_t>(json_int(s.get("size"), d.path + " size"));
+    d.mtime = json_int(s.get("mtime"), d.path + " mtime");
+    shards_.push_back(std::move(d));
+  }
+  auto shard_of = [&](const std::string &file) {
+    for (size_t i = 0; i < shards_.size(); ++i)
+      if (shards_[i].path == file) return static_cast<int>(i);
+    fail(path + ": " + file + " is not in the shard list");
+  };
+
+  const json::Value *ls = v.get_array("layers");
+  if (ls == nullptr || static_cast<int>(ls->arr.size()) != cfg_.layers)
+    fail(path + ": wants " + std::to_string(cfg_.layers) + " layers entries");
+  slots_.assign(static_cast<size_t>(cfg_.layers), Slot{});
+  std::vector<uint8_t> seen(static_cast<size_t>(cfg_.layers), 0);
+  for (const auto &o : ls->arr) {
+    if (!o.is_object()) fail(path + ": a layers entry is not an object");
+    const int64_t m = json_int(o.get("m"), "m");
+    if (m < 0 || m >= cfg_.layers || seen[static_cast<size_t>(m)]) fail(path + ": bad or repeated m " + std::to_string(m));
+    seen[static_cast<size_t>(m)] = 1;
+    const std::string where = "m " + std::to_string(m);
+    if (json_int(o.get("layer"), where + " layer") != cfg_.first_layer + m) fail(path + ": " + where + " is not layer first_layer + m");
+    Slot &s = slots_[static_cast<size_t>(m)];
+    s.lay = kernels::iq_tp_layout(cfg_.hidden, cfg_.inter, cards_, type_of(json_str(o, "gu", where)), type_of(json_str(o, "dn", where)));
+    s.gu_expert = static_cast<uint64_t>(cfg_.inter) * s.lay.gu_row_bytes();
+    s.dn_expert = static_cast<uint64_t>(cfg_.hidden) * (cfg_.inter / 256) * kernels::iq_block_bytes(s.lay.dn);
+    auto part = [&](const char *name, uint64_t per_expert) {
+      const json::Value *p = o.get_object(name);
+      if (p == nullptr) fail(path + ": " + where + " has no " + name);
+      Part r;
+      r.shard = shard_of(json_str(*p, "file", where + " " + name));
+      r.offset = static_cast<uint64_t>(json_int(p->get("offset"), where + " " + name + " offset"));
+      r.bytes = static_cast<uint64_t>(json_int(p->get("bytes"), where + " " + name + " bytes"));
+      if (r.bytes != per_expert * cfg_.experts)
+        fail(path + ": " + where + " " + name + " has " + std::to_string(r.bytes) + " bytes, the types give " + std::to_string(per_expert * cfg_.experts));
+      if (r.offset + r.bytes > shards_[static_cast<size_t>(r.shard)].size) fail(path + ": " + where + " " + name + " ends after its shard");
+      return r;
+    };
+    s.gate = part("gate", s.gu_expert);
+    s.up = part("up", s.gu_expert);
+    s.down = part("down", s.dn_expert);
+  }
+}
+
+void IqExpertStore::open_shards() {
+  for (auto &s : shards_) {
+    struct stat st {};
+    if (::stat(s.path.c_str(), &st) != 0) fail("cannot stat " + s.path);
+    if (static_cast<uint64_t>(st.st_size) != s.size || static_cast<int64_t>(st.st_mtime) != s.mtime)
+      fail(s.path + " changed: size " + std::to_string(st.st_size) + " mtime " + std::to_string(st.st_mtime) + ", XIQ.json has size " +
+           std::to_string(s.size) + " mtime " + std::to_string(s.mtime) + " (pack the model again)");
+    s.fd = ::open(s.path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (s.fd < 0) fail("cannot open " + s.path);
+    s.fd_direct = ::open(s.path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);  // -1: buffered reads (then the pages are dropped)
+    void *p = ::mmap(nullptr, s.size, PROT_READ, MAP_SHARED, s.fd, 0);
+    if (p == MAP_FAILED) fail("cannot map " + s.path);
+    s.map = static_cast<uint8_t *>(p);
+    stats_.mapped_bytes += s.size;
+  }
+}
+
+void IqExpertStore::load(const IqStoreOptions &opt) {
+  if (loaded_ || !slots_.empty()) fail("load() runs once");
+  if (opt.lock_gib > 0) fail("lock_gib > 0 is not done yet (package G14)");
+  const auto t_all = clk::now();
+  stats_ = {};
+  const int L = cfg_.layers, E = cfg_.experts;
+  read_manifest(opt.model_dir + "/native/XIQ.json");
+  open_shards();
+
+  // ---- placement ----
+  std::vector<size_t> bb(static_cast<size_t>(L));
+  for (int m = 0; m < L; ++m) bb[static_cast<size_t>(m)] = slots_[static_cast<size_t>(m)].lay.stride;
+  is_hot_ = iq_hot_set(bb, E, cards_, opt.hot_bytes_per_card, opt.rank);
+  if (opt.rank != nullptr) {
+    order_key_.resize(is_hot_.size());
+    for (size_t i = 0; i < order_key_.size(); ++i) order_key_[i] = (*opt.rank)[i] / (static_cast<double>(cards_) * bb[i / E]);
+  }
+  hot_.assign(static_cast<size_t>(L), 0);
+  slot_.assign(is_hot_.size(), -1);
+  for (int m = 0; m < L; ++m)
+    for (int e = 0; e < E; ++e)
+      if (is_hot_[key(m, e)]) slot_[key(m, e)] = hot_[static_cast<size_t>(m)]++;
+
+  // ---- memory for the hot blobs: one allocation for each (card, slot) ----
+  const auto t_alloc = clk::now();
+  dev_.assign(static_cast<size_t>(cards_) * L, nullptr);
+  for (int c = 0; c < cards_; ++c)
+    for (int m = 0; m < L; ++m) {
+      const size_t n = static_cast<size_t>(hot_[static_cast<size_t>(m)]) * bb[static_cast<size_t>(m)];
+      if (n == 0) continue;
+      void *p = fab_ != nullptr ? fab_->alloc(static_cast<size_t>(c), n) : std::aligned_alloc(kPage, n);
+      if (p == nullptr) fail("cannot allocate " + std::to_string(n) + " bytes of hot blobs");
+      dev_[static_cast<size_t>(c) * L + m] = static_cast<uint8_t *>(p);
+    }
+  stats_.alloc_s = secs(t_alloc);
+  loc_.assign(static_cast<size_t>(cards_) * L * E, nullptr);
+  for (int c = 0; c < cards_; ++c)
+    for (int m = 0; m < L; ++m)
+      for (int e = 0; e < E; ++e)
+        if (is_hot_[key(m, e)])
+          loc_[loc_idx(c, m, e)] = dev_[static_cast<size_t>(c) * L + m] + static_cast<size_t>(slot_[key(m, e)]) * bb[static_cast<size_t>(m)];
+  if (opt.hash) hash_.assign(is_hot_.size() * cards_, 0);
+
+  const auto t_g = clk::now();
+  gather_hot(opt);
+  stats_.gather_s = secs(t_g);
+  for (int m = 0; m < L; ++m) {
+    const Slot &s = slots_[static_cast<size_t>(m)];
+    stats_.cold_bytes += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * (2 * s.gu_expert + s.dn_expert);
+  }
+  if (opt.populate) {
+    const auto t_p = clk::now();
+    populate_cold(opt);
+    stats_.populate_s = secs(t_p);
+  }
+  loaded_ = true;
+  stats_.load_s = secs(t_all);
+}
+
+// The hot experts, in (m, expert) order. Each reader thread takes the next expert: it reads the expert's gate, up and
+// down data (whole, for all cards) with O_DIRECT into its bounce buffer, drops those pages from the page cache, and cuts
+// one card blob for each card into its place: the staging slot of its batch (cards), or the final host blob (host mode).
+// Cards: a batch = the experts that fill one staging slot (kStage bytes for each card). The load thread waits for a
+// batch's reads, then copies its staging to each card (one copy batch for each card, not blocking). Batch b + 1 reuses
+// the slot of batch b - 1, so its reads start only after the copy of batch b - 1 is done (the copy of batch b waits
+// for it). As qwen38's load_native.
+void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
+  const int L = cfg_.layers, E = cfg_.experts;
+  const bool host = fab_ == nullptr;
+  struct Job {
+    int m, e, batch;
+    size_t stage_off;
+  };
+  std::vector<Job> jobs;
+  std::vector<size_t> first{0};  // first job of each batch
+  size_t fill = 0, stage_bytes = 0;
+  for (int m = 0; m < L; ++m)
+    for (int e = 0; e < E; ++e) {
+      if (!is_hot_[key(m, e)]) continue;
+      const size_t S = slots_[static_cast<size_t>(m)].lay.stride;
+      if (!host && fill + S > kStage && fill > 0) {
+        first.push_back(jobs.size());
+        fill = 0;
+      }
+      jobs.push_back({m, e, static_cast<int>(first.size()) - 1, fill});
+      fill += S;
+      stage_bytes = std::max(stage_bytes, fill);
+    }
+  if (jobs.empty()) return;
+  first.push_back(jobs.size());
+  const int batches = static_cast<int>(first.size()) - 1;
+
+  std::vector<uint8_t *> stage;  // [card][2]
+  if (!host) {
+    stage.assign(static_cast<size_t>(cards_) * 2, nullptr);
+    for (auto &p : stage) p = static_cast<uint8_t *>(fab_->alloc_host(stage_bytes));
+  }
+  auto dst_of = [&](const Job &j, int c) {
+    return host ? loc_[loc_idx(c, j.m, j.e)] : stage[static_cast<size_t>(c) * 2 + j.batch % 2] + j.stage_off;
+  };
+  uint64_t bounce_bytes = 0;
+  for (const Slot &s : slots_) bounce_bytes = std::max({bounce_bytes, s.gu_expert, s.dn_expert});
+  bounce_bytes = (bounce_bytes + 2 * kPage + kPage - 1) / kPage * kPage;
+
+  std::mutex mu;
+  std::condition_variable cv_slot, cv_done;
+  int freed_upto = 1;  // jobs of batch b may start when b <= freed_upto (batches 0 and 1: free)
+  std::vector<int> left(static_cast<size_t>(batches), 0);
+  for (const Job &j : jobs) ++left[static_cast<size_t>(j.batch)];
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> read_bytes{0};
+  std::atomic<int> buffered{0};
+  std::string err;
+  std::atomic<size_t> next{0};
+
+  // Reads [off, off + len) of shard sh into bounce (4 KiB aligned range); returns the pointer to off.
+  auto read_range = [&](const Shard &sh, uint64_t off, uint64_t len, uint8_t *bounce) {
+    const uint64_t a0 = off & ~(kPage - 1), a1 = std::min<uint64_t>((off + len + kPage - 1) & ~(kPage - 1), (sh.size + kPage - 1) & ~(kPage - 1));
+    const uint64_t need = off + len - a0;
+    int fd = sh.fd_direct >= 0 ? sh.fd_direct : sh.fd;
+    uint64_t done = 0;
+    while (done < need) {
+      const ssize_t r = ::pread(fd, bounce + done, a1 - a0 - done, static_cast<off_t>(a0 + done));
+      if (r < 0 && errno == EINTR) continue;
+      if (r < 0 && fd == sh.fd_direct) {  // O_DIRECT refused here: buffered
+        fd = sh.fd;
+        buffered.fetch_add(1);
+        continue;
+      }
+      if (r <= 0) fail("short read of " + sh.path + " at " + std::to_string(a0 + done));
+      done += static_cast<uint64_t>(r);
+    }
+    // Hot pages must not stay in the page cache: drop them (also when they were there before the load).
+    ::posix_fadvise(sh.fd, static_cast<off_t>(a0), static_cast<off_t>(a1 - a0), POSIX_FADV_DONTNEED);
+    read_bytes.fetch_add(done);
+    return bounce + (off - a0);
+  };
+  auto do_job = [&](const Job &j, uint8_t *bounce) {
+    const Slot &s = slots_[static_cast<size_t>(j.m)];
+    const kernels::IqBlobLayout &l = s.lay;
+    const uint8_t *g = read_range(shards_[static_cast<size_t>(s.gate.shard)], s.gate.offset + j.e * s.gu_expert, s.gu_expert, bounce);
+    for (int c = 0; c < cards_; ++c) cut_gu(l, c, g, dst_of(j, c) + l.gate);
+    const uint8_t *u = read_range(shards_[static_cast<size_t>(s.up.shard)], s.up.offset + j.e * s.gu_expert, s.gu_expert, bounce);
+    for (int c = 0; c < cards_; ++c) cut_gu(l, c, u, dst_of(j, c) + l.up);
+    const uint8_t *d = read_range(shards_[static_cast<size_t>(s.down.shard)], s.down.offset + j.e * s.dn_expert, s.dn_expert, bounce);
+    for (int c = 0; c < cards_; ++c) {
+      uint8_t *dst = dst_of(j, c);
+      cut_dn(l, c, d, dst + l.down);
+      zero_pad(l, dst);
+      if (!hash_.empty()) hash_[key(j.m, j.e) * cards_ + c] = blob_hash(dst, l.stride);
+    }
+  };
+  auto reader = [&] {
+    std::unique_ptr<uint8_t, decltype(&std::free)> bounce(static_cast<uint8_t *>(std::aligned_alloc(kPage, bounce_bytes)), &std::free);
+    try {
+      if (!bounce) fail("cannot allocate the read buffer");
+      for (size_t i; !stop && (i = next.fetch_add(1)) < jobs.size();) {
+        const Job &j = jobs[i];
+        if (!host) {
+          std::unique_lock<std::mutex> lk(mu);
+          cv_slot.wait(lk, [&] { return stop || j.batch <= freed_upto; });
+          if (stop) return;
+        }
+        do_job(j, bounce.get());
+        std::lock_guard<std::mutex> lk(mu);
+        if (--left[static_cast<size_t>(j.batch)] == 0) cv_done.notify_all();
+      }
+    } catch (const std::exception &e) {
+      std::lock_guard<std::mutex> lk(mu);
+      if (err.empty()) err = e.what();
+      stop = true;
+      cv_done.notify_all();
+      cv_slot.notify_all();
+    }
+  };
+
+  std::vector<std::thread> pool;
+  auto shutdown = [&] {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+    }
+    cv_slot.notify_all();
+    for (auto &t : pool) t.join();
+    pool.clear();
+  };
+  auto free_stage = [&] {
+    for (auto *p : stage)
+      if (p != nullptr) fab_->release(p);
+    stage.clear();
+  };
+  try {
+    const int threads = std::max(1, std::min<int>(opt.threads, static_cast<int>(jobs.size())));
+    for (int t = 0; t < threads; ++t) pool.emplace_back(reader);
+    for (int b = 0; b < batches; ++b) {
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return !err.empty() || left[static_cast<size_t>(b)] == 0; });
+        if (!err.empty()) fail(err);
+      }
+      for (size_t i = first[static_cast<size_t>(b)]; i < first[static_cast<size_t>(b) + 1]; ++i)
+        stats_.h2d_bytes += static_cast<uint64_t>(cards_) * slots_[static_cast<size_t>(jobs[i].m)].lay.stride;
+      if (host) continue;
+      for (int c = 0; c < cards_; ++c) {
+        std::vector<l0::Queue::CopyOp> ops;
+        uint8_t *run_dst = nullptr, *run_src = nullptr;
+        size_t run = 0;
+        for (size_t i = first[static_cast<size_t>(b)]; i < first[static_cast<size_t>(b) + 1]; ++i) {
+          const Job &j = jobs[i];
+          const size_t S = slots_[static_cast<size_t>(j.m)].lay.stride;
+          uint8_t *dst = loc_[loc_idx(c, j.m, j.e)], *src = dst_of(j, c);
+          if (run > 0 && run_dst + run == dst && run_src + run == src) {
+            run += S;
+            continue;
+          }
+          if (run > 0) add_chunked(ops, run_dst, run_src, run);
+          run_dst = dst, run_src = src, run = S;
+        }
+        if (run > 0) add_chunked(ops, run_dst, run_src, run);
+        const auto t0 = clk::now();
+        settle(fab_->copy(static_cast<size_t>(c)), "staging copy of the previous batch");
+        stats_.h2d_wait_s += secs(t0);
+        fab_->copy(static_cast<size_t>(c)).copy_batch(ops, false);
+      }
+      {  // the copies of batch b - 1 are done (settled above): its slot is free for batch b + 1
+        std::lock_guard<std::mutex> lk(mu);
+        freed_upto = b + 1;
+      }
+      cv_slot.notify_all();
+    }
+    if (!host) {
+      const auto t0 = clk::now();
+      for (int c = 0; c < cards_; ++c) settle(fab_->copy(static_cast<size_t>(c)), "last staging copy");
+      stats_.h2d_wait_s += secs(t0);
+    }
+    shutdown();
+  } catch (...) {
+    shutdown();
+    if (!host) {
+      try {
+        for (int c = 0; c < cards_; ++c) settle(fab_->copy(static_cast<size_t>(c)), "staging copy after an error");
+        free_stage();
+      } catch (...) {
+        stage.clear();  // a copy may still read the staging: leave it allocated
+      }
+    }
+    throw;
+  }
+  free_stage();
+  stats_.read_bytes = read_bytes.load();
+  stats_.buffered_reads = buffered.load();
+}
+
+// The cold experts' pages into the page cache (MADV_POPULATE_READ: read from the drive when not there), on many
+// threads, so that the CPU pool's first use takes no page faults. Order: best rank first (else by m, expert). Stops
+// when the populated bytes would leave less than 4 GiB of MemAvailable.
+void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
+  constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
+  const int E = cfg_.experts;
+  std::vector<size_t> cold;
+  for (size_t i = 0; i < is_hot_.size(); ++i)
+    if (!is_hot_[i]) cold.push_back(i);
+  if (!order_key_.empty())
+    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+  const uint64_t avail = mem_available(), keep = 4ull << 30;
+  const uint64_t budget = avail > keep ? avail - keep : 0;
+  struct Range {
+    const uint8_t *p;
+    uint64_t n;
+  };
+  std::vector<Range> ranges;
+  uint64_t total = 0;
+  for (const size_t i : cold) {
+    const int m = static_cast<int>(i / E), e = static_cast<int>(i % E);
+    const Slot &s = slots_[static_cast<size_t>(m)];
+    const uint64_t n = 2 * s.gu_expert + s.dn_expert;
+    if (total + n > budget) break;
+    total += n;
+    ranges.push_back({shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert, s.gu_expert});
+    ranges.push_back({shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert, s.gu_expert});
+    ranges.push_back({shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert, s.dn_expert});
+  }
+  std::atomic<int> errors{0};
+  parallel_for(static_cast<int64_t>(ranges.size()), std::max(1, opt.threads), [&](int64_t k) {
+    const Range &r = ranges[static_cast<size_t>(k)];
+    const uintptr_t a = reinterpret_cast<uintptr_t>(r.p), lo = a & ~uintptr_t(kPage - 1), hi = a + r.n;
+    if (::madvise(reinterpret_cast<void *>(lo), hi - lo, kPopulateRead) != 0) errors.fetch_add(1);
+  });
+  if (errors.load() > 0) std::fprintf(stderr, "iq expert store: MADV_POPULATE_READ failed on %d of %zu ranges\n", errors.load(), ranges.size());
+  if (total < stats_.cold_bytes)
+    std::fprintf(stderr, "iq expert store: populated %.2f of %.2f GB of cold experts (MemAvailable %.2f GB)\n", total / 1e9,
+                 stats_.cold_bytes / 1e9, avail / 1e9);
+  stats_.populated_bytes = total;
+}
+
+void IqExpertStore::check(int m, int e, int card) const {
+  if (!loaded_) fail("not loaded");
+  if (m < 0 || m >= cfg_.layers || e < 0 || e >= cfg_.experts || card < 0 || card >= cards_)
+    fail("bad (m, expert, card) = (" + std::to_string(m) + ", " + std::to_string(e) + ", " + std::to_string(card) + ")");
+}
+
+const kernels::IqBlobLayout &IqExpertStore::layout(int m) const {
+  if (m < 0 || m >= static_cast<int>(slots_.size())) fail("bad m " + std::to_string(m));
+  return slots_[static_cast<size_t>(m)].lay;
+}
+
+int IqExpertStore::hot_count(int m) const {
+  check(m, 0, 0);
+  return hot_[static_cast<size_t>(m)];
+}
+
+int64_t IqExpertStore::hot_bytes(int card) const {
+  check(0, 0, card);
+  int64_t s = 0;
+  for (int m = 0; m < cfg_.layers; ++m) s += static_cast<int64_t>(hot_[static_cast<size_t>(m)]) * static_cast<int64_t>(slots_[static_cast<size_t>(m)].lay.stride);
+  return s;
+}
+
+int IqExpertStore::max_cold(int *mp) const {
+  check(0, 0, 0);
+  int most = -1, at = 0;
+  for (int m = 0; m < cfg_.layers; ++m)
+    if (cfg_.experts - hot_[static_cast<size_t>(m)] > most) most = cfg_.experts - hot_[static_cast<size_t>(m)], at = m;
+  if (mp != nullptr) *mp = at;
+  return most;
+}
+
+bool IqExpertStore::hot(int m, int e) const {
+  check(m, e, 0);
+  return is_hot_[key(m, e)] != 0;
+}
+
+const uint8_t *IqExpertStore::card_blob(int m, int e, int card) const {
+  check(m, e, card);
+  return loc_[loc_idx(card, m, e)];
+}
+
+kernels::IqExpertView IqExpertStore::cold_view(int m, int e, int card) const {
+  check(m, e, card);
+  const Slot &s = slots_[static_cast<size_t>(m)];
+  const kernels::IqBlobLayout &l = s.lay;
+  const size_t gu_card = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
+  kernels::IqExpertView v;
+  v.gate = shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert + card * gu_card;
+  v.up = shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert + card * gu_card;
+  v.down = shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert + static_cast<size_t>(card) * l.dn_row_bytes();
+  v.dn_stride = static_cast<uint32_t>(l.inter / 256 * kernels::iq_block_bytes(l.dn));
+  return v;
+}
+
+kernels::IqExpertView IqExpertStore::resolve(uint64_t h, int card) const {
+  if ((h >> 63) == 0) fail("resolve: not an expert handle");
+  return cold_view(static_cast<int>((h >> 32) & 0x7FFFFFFFu), static_cast<int>(h & 0xFFFFFFFFu), card);
+}
+
+void IqExpertStore::relocate(int m, int e, uint8_t *const *to, bool hot) {
+  check(m, e, 0);
+  if (hot && to == nullptr) fail("relocate: a hot expert needs its card blobs");
+  for (int c = 0; c < cards_; ++c) loc_[loc_idx(c, m, e)] = hot ? to[c] : nullptr;
+  uint8_t &f = is_hot_[key(m, e)];
+  if ((f != 0) != hot) hot_[static_cast<size_t>(m)] += hot ? 1 : -1;
+  f = hot ? 1 : 0;
+  moved_ = true;
+}
+
+void IqExpertStore::gather(int m, int e, int card, uint8_t *dst) const {
+  check(m, e, card);
+  const Slot &s = slots_[static_cast<size_t>(m)];
+  const kernels::IqBlobLayout &l = s.lay;
+  cut_gu(l, card, shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert, dst + l.gate);
+  cut_gu(l, card, shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert, dst + l.up);
+  cut_dn(l, card, shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert, dst + l.down);
+  zero_pad(l, dst);
+}
+
+int64_t IqExpertStore::verify(int threads) const {
+  if (!loaded_) fail("not loaded");
+  if (hash_.empty()) fail("verify() needs load(..., hash = true)");
+  if (moved_) throw std::logic_error("iq expert store: verify() after the live exchange moved blobs");
+  const int L = cfg_.layers, E = cfg_.experts;
+  std::atomic<int64_t> bad{0};
+  std::vector<uint8_t> back;
+  for (int c = 0; c < cards_; ++c)
+    for (int m = 0; m < L; ++m) {
+      const int h = hot_[static_cast<size_t>(m)];
+      if (h == 0) continue;
+      const size_t S = slots_[static_cast<size_t>(m)].lay.stride;
+      const uint8_t *base = dev_[static_cast<size_t>(c) * L + m];
+      if (fab_ != nullptr) {
+        back.resize(static_cast<size_t>(h) * S);
+        std::vector<l0::Queue::CopyOp> ops;
+        add_chunked(ops, back.data(), base, back.size());
+        l0::Queue &q = fab_->copy(static_cast<size_t>(c));
+        settle(q, "verify");
+        q.copy_batch(ops, false);
+        settle(q, "verify read back");
+        base = back.data();
+      }
+      parallel_for(E, threads, [&](int64_t e) {
+        const size_t k = key(m, static_cast<int>(e));
+        if (is_hot_[k] && blob_hash(base + static_cast<size_t>(slot_[k]) * S, S) != hash_[k * cards_ + c]) bad.fetch_add(1);
+      });
+    }
+  for (const auto &s : shards_) {
+    struct stat st {};
+    if (::stat(s.path.c_str(), &st) != 0 || static_cast<uint64_t>(st.st_size) != s.size || static_cast<int64_t>(st.st_mtime) != s.mtime) bad.fetch_add(1);
+  }
+  return bad.load();
+}
+
+}  // namespace xenithium::arch::common

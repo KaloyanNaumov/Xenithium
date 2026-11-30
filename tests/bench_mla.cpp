@@ -187,6 +187,12 @@ struct Bench {
     return k::MlaHeadWeights{up(codes.data(), codes.size()), up(scale.data(), scale.size()), k::DenseKind::i8, n, kk};
   }
 
+  k::MlaHeadWeights head_bf16(const float *wf, int n, int kk) {
+    std::vector<uint16_t> b(static_cast<size_t>(kHq) * n * kk);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = k::bf16_bits(wf[i]);
+    return k::MlaHeadWeights{up(b.data(), b.size()), nullptr, k::DenseKind::bf16, n, kk};
+  }
+
   Bench(xenithium::Fabric &fab, const Layer &L) : f(fab), q(fab.compute(0)) {
     s.heads = kHq;  // card 0's half of the 64 heads at TP2
     s.cards = 1;
@@ -199,9 +205,13 @@ struct Bench {
     }
     w.ia = dense_bf16({&L.ik, &L.gate, &L.proj}, s.ia_n(), kH);
     w.qb = dense_i8(L.q_b.data(), s.q_n(), kQR);  // heads 0 .. 31
-    w.iqb = dense_bf16({&L.iq_b}, s.iq_n(), kQR);
-    w.kb = head_i8(L.k_b.data(), kLat, kQk);
-    w.vb = head_i8(L.v_b.data(), kQk, kLat);
+    // A/B: XEN_MLA_IQB8=1 stores Wiqb int8 per row (6.3 MB less); XEN_MLA_KVB16=1 stores attn_k_b / attn_v_b as raw bf16
+    const bool iqb8 = std::getenv("XEN_MLA_IQB8") && std::atoi(std::getenv("XEN_MLA_IQB8")) == 1;
+    const bool kvb16 = std::getenv("XEN_MLA_KVB16") && std::atoi(std::getenv("XEN_MLA_KVB16")) == 1;
+    w.iqb = iqb8 ? dense_i8(L.iq_b.data(), s.iq_n(), kQR) : dense_bf16({&L.iq_b}, s.iq_n(), kQR);
+    w.kb = kvb16 ? head_bf16(L.k_b.data(), kLat, kQk) : head_i8(L.k_b.data(), kLat, kQk);
+    w.vb = kvb16 ? head_bf16(L.v_b.data(), kQk, kLat) : head_i8(L.v_b.data(), kQk, kLat);
+    std::printf("weight formats: Wiqb %s, attn_k_b / attn_v_b %s\n", iqb8 ? "int8" : "bf16", kvb16 ? "bf16" : "int8");
     {
       const int ok = s.o_k(), OK = kHeads * kQk;
       std::vector<float> o(static_cast<size_t>(kH) * ok);
