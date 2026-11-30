@@ -60,7 +60,7 @@ int cmd_launch(int iters) {
     {
       std::vector<double> ghz;
       for (int r = 0; r < 5; ++r) {
-        const sycl::event e = k::spin_cycles(q, 2800000ull, st + kMaxN);
+        sycl::event e = k::spin_cycles(q, 2800000ull, st + kMaxN);
         e.wait();
         uint64_t seen = 0;
         q.memcpy(&seen, st + kMaxN, 8).wait();
@@ -91,7 +91,7 @@ int cmd_launch(int iters) {
         std::vector<double> span, wall, stamp_v, eager_v;
         for (int r = 0; r < iters + 3; ++r) {
           const auto t0 = std::chrono::steady_clock::now();
-          const sycl::event e = q.ext_oneapi_graph(exec);
+          sycl::event e = q.ext_oneapi_graph(exec);
           e.wait();
           const double w = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
           if (r < 3) continue;
