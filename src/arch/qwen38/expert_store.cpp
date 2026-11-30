@@ -324,8 +324,12 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   for (auto *p : stage)
     if (p) fab_.release(p);
   stats_.pinned_bytes -= max_hot ? static_cast<uint64_t>(max_hot) * S * stage.size() : 0;  // staging is gone
+  if (!map_.empty()) {
+    const auto t_pop = clock_t_::now();
+    populate_cold();
+    stats_.populate_s = secs(t_pop);
+  }
   stats_.total_s = secs(t_all);
-  if (!map_.empty()) populate_cold();
 }
 
 // The native files mapped read-only, whole (a cold blob's address does not depend on the placement). The blobs stay in
@@ -349,11 +353,11 @@ void ExpertStore::map_cold(const std::string &dir) {
     for (int l = 0; l < layers_; ++l) stats_.mapped_bytes += static_cast<uint64_t>(per_card_ - hot_[idx(c, l)]) * stride_;
 }
 
-// After the load, one low-priority thread maps every cold blob's pages (MADV_POPULATE_READ: read from the drive when
-// they are not in the page cache), so that the CPU path's first use of a blob takes no page faults.
+// At the end of the load, map every cold blob's pages (MADV_POPULATE_READ: read from the drive when they are not in the
+// page cache), so that the CPU path's first use of a blob takes no page faults. Inline, not beside the serving: a CPU
+// request that waits for the drive can pass the cards' short wait bound (XEN_COLD_MAP_WAIT_MS), which stops the model.
 void ExpertStore::populate_cold() {
-  populate_ = std::thread([this] {
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
+  {
     constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
     const size_t S = stride_, page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     for (int l = 0; l < layers_ && !stop_populate_; ++l)
@@ -371,7 +375,7 @@ void ExpertStore::populate_cold() {
           ::madvise(reinterpret_cast<void *>(lo), hi - lo, kPopulateRead);
           e += n;
         }
-  });
+  }
 }
 
 // The bake's per-card TP blobs, read straight into their destinations: each run of experts

@@ -3,11 +3,14 @@
 // two cards): the three ISAs agree bit for bit (h and y, cards 0 / 1, 1 / 2 / 8 rows); the result is within 1e-4 (rel L2)
 // of a double reference with the same rounding points; the pool (mailbox request -> done) gives exactly the direct calls'
 // y for several experts and rows, run after run; the ISA detection names what the CPU has.
+#include <chrono>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_cpu.hpp"
@@ -231,6 +234,95 @@ int main() {
           static_cast<unsigned long long>(pool.staged()), static_cast<unsigned long long>(pool.staged_blobs()), static_cast<unsigned long long>(pool.served()));
     std::free(sm);
     std::free(mail);
+  }
+  // 5. opt-in micro (XEN_MOE_CPU_BENCH=<threads>): the pool's us per request on blobs spread over ~620 MB (DRAM, not
+  // cache), 3 blocks of 100 requests; then the read floor: plain reads of the same bytes by as many threads.
+  if (const char *bt = std::getenv("XEN_MOE_CPU_BENCH"); bt && best == k::MoeCpuIsa::avx512bf16) {
+    const int T = std::max(1, std::atoi(bt)), NBIG = 480;
+    const size_t bb = blob_bytes(s0);
+    auto *big = static_cast<uint8_t *>(std::aligned_alloc(4096, bb * NBIG));
+    for (int i = 0; i < NBIG; ++i) std::memcpy(big + static_cast<size_t>(i) * bb, blobs[static_cast<size_t>(i) % blobs.size()], bb);
+    k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, 4096));
+    std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * k::kStepRows32 * H, 0.f);
+    struct Cfg { int n; uint32_t mask; const char *name; };
+    const Cfg cfgs[3] = {{3, 0x1u, "3 experts x 1 row"}, {8, 0x1u, "8 experts x 1 row"}, {3, 0xfu, "3 experts x 4 rows"}};
+    std::mt19937 pick(7);
+    for (const Cfg &cf : cfgs) {
+      double us[1] = {0};
+      int cnt[1] = {0};
+      for (int block = 0; block < 3; ++block) {
+        const int m = 0;
+        std::memset(mail, 0, 4096);
+        k::MoeCpuOptions o;
+        o.isa = best, o.threads = T, o.first_core = -1;
+        k::MoeCpuPool pool(s0, o, mail, x.data(), ypool.data());
+        for (int it = 0; it < 110; ++it) {
+          const uint8_t *bl[8];
+          uint32_t mk[8];
+          for (int i = 0; i < cf.n; ++i) bl[i] = big + static_cast<size_t>(pick() % NBIG) * bb, mk[i] = cf.mask;
+          const auto t0 = std::chrono::steady_clock::now();
+          pool.run_once(cf.n, 16, mk, bl);
+          const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+          if (it >= 10) us[m] += d, ++cnt[m];
+        }
+      }
+      for (int m = 0; m < 1; ++m) {
+        const double per = us[m] / cnt[m];
+        std::printf("bench %d threads, %s, pool: %.1f us per request, %.1f us per half-expert, %.1f GB/s\n", T, cf.name, per,
+                    per / cf.n, static_cast<double>(bb) * cf.n / per * 1e-3);
+      }
+    }
+    // the read floor: T threads read the same bytes per request (contiguous slices of each blob), spin-synchronized
+    {
+      std::atomic<int> go{0}, done{0};
+      std::atomic<bool> quit{false};
+      const uint8_t *cur[8] = {};
+      int curn = 0;
+      std::atomic<uint64_t> sink{0};
+      std::vector<std::thread> th;
+      for (int t = 0; t < T; ++t)
+        th.emplace_back([&, t] {
+          int seen = 0;
+          uint64_t acc = 0;
+          for (;;) {
+            int g;
+            while ((g = go.load(std::memory_order_acquire)) == seen)
+              if (quit.load(std::memory_order_relaxed)) {
+                sink.fetch_add(acc);
+                return;
+              }
+            seen = g;
+            const size_t w = bb / 8, lo = w * t / T, hi = w * (t + 1) / T;
+            for (int i = 0; i < curn; ++i) {
+              const uint64_t *q = reinterpret_cast<const uint64_t *>(cur[i]);
+              for (size_t k = lo; k < hi; ++k) acc += q[k];
+            }
+            done.fetch_add(1, std::memory_order_acq_rel);
+          }
+        });
+      for (const Cfg &cf : cfgs) {
+        if (cf.mask != 0x1u) continue;
+        double us = 0;
+        int cnt = 0;
+        for (int it = 0; it < 330; ++it) {
+          for (int i = 0; i < cf.n; ++i) cur[i] = big + static_cast<size_t>(pick() % NBIG) * bb;
+          curn = cf.n;
+          done.store(0);
+          const auto t0 = std::chrono::steady_clock::now();
+          go.fetch_add(1, std::memory_order_acq_rel);
+          while (done.load(std::memory_order_acquire) < T) {
+          }
+          const double d = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+          if (it >= 30) us += d, ++cnt;
+        }
+        std::printf("bench %d threads, %s, read floor: %.1f us per request, %.1f us per half-expert, %.1f GB/s\n", T, cf.name, us / cnt, us / cnt / cf.n,
+                    static_cast<double>(bb) * cf.n / (us / cnt) * 1e-3);
+      }
+      quit.store(true);
+      for (auto &t : th) t.join();
+    }
+    std::free(mail);
+    std::free(big);
   }
   for (auto p : blobs) std::free(p);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

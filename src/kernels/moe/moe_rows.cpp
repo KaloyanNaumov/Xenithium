@@ -2,6 +2,8 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -362,33 +364,27 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
   });
 }
 
-// One thread polls the pool's done word (uncached loads), bounded by hs_wait_cycles. A timeout sets hs_state[2] and the
-// mailbox's timeouts word, and the copy launch then skips.
+// The wait for the pool's copy runs on the host, as a host task in the card's in-order queue: no GPU kernel spins (a long
+// GPU wait can end in a GT reset), and the copy launch and the rest of the call start when the task ends. hs_plan
+// raised mail->req before the task runs (n = 0: req unchanged, and done already equals it). Bounded by hs_wait_ms:
+// a timeout sets the mailbox's timeouts word, and the model stops after the call (its outputs are wrong).
 sycl::event hs_wait(sycl::queue &q, const MoeRowsScratch &sc) {
   MoeStageMail *mail = sc.hs_mail;
-  uint32_t *st = sc.hs_state;
-  const uint64_t cycles = sc.hs_wait_cycles;
-  return q.parallel_for<class MrHostWait>(sycl::nd_range<1>(1, 1), [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
-    const uint32_t req = st[1];
-    if (req == 0u) return;
-    constexpr auto uc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
-                                            esimd::alignment<64>};
-    esimd::simd<uint32_t, 16> d = esimd::block_load<uint32_t, 16>(&mail->done, uc64);
-    bool ok = d[0] == req;
-    if (!ok) {
-      const uint64_t t0 = esimd::rdtsc();
-      while (!ok) {
-        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-        d = esimd::block_load<uint32_t, 16>(&mail->done, uc64);
-        ok = d[0] == req;
-        if (!ok && esimd::rdtsc() - t0 > cycles) break;
+  const int ms = std::max(1, sc.hs_wait_ms);
+  return q.submit([&](sycl::handler &h) {
+    h.host_task([=] {
+      const uint32_t r = __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int k = 0; __atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != r; ++k) {
+        if ((k & 255) == 255) {
+          if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(ms)) {
+            __atomic_store_n(&mail->timeouts, 1u, __ATOMIC_RELEASE);
+            return;
+          }
+          std::this_thread::yield();
+        }
       }
-    }
-    if (!ok) {
-      st[2] |= 2u;
-      st[3] = 0u;
-      esimd::block_store<uint32_t, 16>(&mail->timeouts, esimd::simd<uint32_t, 16>(1u), uc64);
-    }
+    });
   });
 }
 
