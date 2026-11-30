@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "xenithium/text/jinja.hpp"
+#include "chat/chat_internal.hpp"
 
 namespace xenithium::text {
 
@@ -24,6 +25,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   if (arch_id == "llama") return make_chat_format(ChatTemplate::nanbeige43);
   // Recursive Flint: its own role-marker template and the GLM-4.7-style tool-call parser
   if (arch_id == "flint") return make_chat_format(ChatTemplate::flint);
+  // GLM-5.3-Flash: [gMASK]<sop> + role markers, reasoning always open, GLM-4.7-style tool calls
+  if (arch_id == "glm53") return make_glm53_chat_format();
   return nullptr;
 }
 

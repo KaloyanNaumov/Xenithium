@@ -62,5 +62,6 @@ int cmd_prompts(const Args &a);
 int cmd_head4_calib(const Args &a);
 int cmd_gdn4_calib(const Args &a);
 int cmd_kld(const Args &a);
+int cmd_gguf_pack(const Args &a);  // gguf_pack.cpp
 
 }  // namespace xenithium:bake

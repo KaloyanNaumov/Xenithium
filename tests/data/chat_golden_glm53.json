@@ -1,0 +1,1369 @@
+{
+ "about": "GLM-5.3-Flash (arch glm53) chat format. render: each prompt is llama.cpp's own render (common_chat_templates_apply, llama.cpp b70-merged 66f88db0f, common/jinja) of the checkpoint's tokenizer.chat_template (glm53_chat_template.jinja), chat_template_kwargs = the options but add_generation_prompt; Python jinja2 3.1.6 gives the same bytes. parser: expected = the GLM-4.7 parser's rules (reasoning / content stripped of trailing whitespace, arguments typed by the schema, Python json.dumps form); llama_cpp = llama.cpp's autoparser result for the same output (reasoning_format deepseek), for reference: the same split, but it keeps trailing whitespace and prints compact JSON.",
+ "render": [
+  {
+   "name": "system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>You are a helpful assistant.<|user|>Hello<|assistant|><think>"
+  },
+  {
+   "name": "tools",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "What's the weather in Paris?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the web — returns results.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filters\": {\"type\": \"object\"}, \"limit\": {\"type\": \"integer\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"safe\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\"}}, \"required\": [\"query\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>You are a helpful assistant.<|user|>What's the weather in Paris?<|assistant|><think>"
+  },
+  {
+   "name": "tool-results",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris and Rome?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       },
+       {
+        "id": "call_2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Rome\", \"days\": 2}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "Rome: 25C sunny"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "Paris: 18C cloudy"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the web — returns results.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filters\": {\"type\": \"object\"}, \"limit\": {\"type\": \"integer\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"safe\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\"}}, \"required\": [\"query\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Paris and Rome?<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>Rome</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call><|observation|><tool_response>Paris: 18C cloudy</tool_response><tool_response>Rome: 25C sunny</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "tool-results-unmatched-ids",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris and Rome?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking.",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\"}"
+        }
+       },
+       {
+        "id": "call_2",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Rome\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "x_2",
+      "content": "Rome: 25C sunny"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "x_1",
+      "content": "Paris: 18C cloudy"
+     },
+     {
+      "role": "user",
+      "content": "And Oslo?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the web — returns results.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filters\": {\"type\": \"object\"}, \"limit\": {\"type\": \"integer\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"safe\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\"}}, \"required\": [\"query\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Paris and Rome?<|assistant|><think></think>Checking.<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call><|observation|><tool_response>Rome: 25C sunny</tool_response><tool_response>Paris: 18C cloudy</tool_response><|user|>And Oslo?<|assistant|><think>"
+  },
+  {
+   "name": "multi-turn",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Hi, who are you?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "The user greets me.",
+      "content": "  I am an assistant.\n"
+     },
+     {
+      "role": "user",
+      "content": "Search rust jinja engines."
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "search",
+         "arguments": "{\"query\": \"rust jinja\", \"filters\": {\"lang\": \"en\", \"year\": 2024, \"note\": \"naïve – ok\"}, \"limit\": 5, \"tags\": [\"a\", \"b\"], \"safe\": true, \"ratio\": 0.5, \"none\": null}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "[{\"title\": \"minijinja\"}]"
+     },
+     {
+      "role": "assistant",
+      "content": "<think>inline reasoning</think>\n\nFound minijinja."
+     },
+     {
+      "role": "user",
+      "content": "Thanks"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get the weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the web — returns results.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"filters\": {\"type\": \"object\"}, \"limit\": {\"type\": \"integer\"}, \"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}, \"safe\": {\"type\": \"boolean\"}, \"ratio\": {\"type\": \"number\"}}, \"required\": [\"query\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>You are a helpful assistant.<|user|>Hi, who are you?<|assistant|><think>The user greets me.</think>I am an assistant.<|user|>Search rust jinja engines.<|assistant|><think></think><tool_call>search<arg_key>query</arg_key><arg_value>rust jinja</arg_value><arg_key>filters</arg_key><arg_value>{\"lang\": \"en\", \"year\": 2024, \"note\": \"naïve – ok\"}</arg_value><arg_key>limit</arg_key><arg_value>5</arg_value><arg_key>tags</arg_key><arg_value>[\"a\", \"b\"]</arg_value><arg_key>safe</arg_key><arg_value>true</arg_value><arg_key>ratio</arg_key><arg_value>0.5</arg_value><arg_key>none</arg_key><arg_value>null</arg_value></tool_call><|observation|><tool_response>[{\"title\": \"minijinja\"}]</tool_response><|assistant|><think>inline reasoning</think>Found minijinja.<|user|>Thanks<|assistant|><think>"
+  },
+  {
+   "name": "thinking-on",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Prove that sqrt(2) is irrational."
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true,
+    "enable_thinking": true,
+    "reasoning_effort": "high"
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Prove that sqrt(2) is irrational.<|assistant|><think>"
+  },
+  {
+   "name": "thinking-off-low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a helpful assistant."
+     },
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true,
+    "enable_thinking": false,
+    "reasoning_effort": "low"
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>You are a helpful assistant.<|user|>Say hi.<|assistant|><think>"
+  },
+  {
+   "name": "effort-medium-is-max",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hi"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true,
+    "reasoning_effort": "medium"
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>"
+  },
+  {
+   "name": "clear-thinking",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r1",
+      "content": "a1"
+     },
+     {
+      "role": "user",
+      "content": "q2"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r2",
+      "content": "a2"
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": false,
+    "clear_thinking": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>q1<|assistant|><think></think>a1<|user|>q2<|assistant|><think>r2</think>a2"
+  },
+  {
+   "name": "reasoning-then-none",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q1"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "r1",
+      "content": "a1"
+     },
+     {
+      "role": "assistant",
+      "content": "a2"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "part one "
+       },
+       {
+        "type": "text",
+        "text": "part two"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "add_generation_prompt": true
+   },
+   "prompt": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>q1<|assistant|><think>r1</think>a1<|assistant|><think></think>a2<|user|>part one part two<|assistant|><think>"
+  }
+ ],
+ "parser": [
+  {
+   "name": "thinking-content",
+   "output": "Let me think.\nOK.\n</think>The answer is 4.",
+   "thinking": true,
+   "tools": null,
+   "expected": {
+    "reasoning": "Let me think.\nOK.",
+    "content": "The answer is 4.",
+    "tool_calls": []
+   },
+   "reference_tools_called": false,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "Let me think.\nOK.\n",
+    "content": "The answer is 4.",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "empty-thinking-content",
+   "output": "</think>Hello there.",
+   "thinking": true,
+   "tools": null,
+   "expected": {
+    "reasoning": "",
+    "content": "Hello there.",
+    "tool_calls": []
+   },
+   "reference_tools_called": false,
+   "enable_thinking": false,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "",
+    "content": "Hello there.",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "one-call-thinking",
+   "output": "I need the weather.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
+   "thinking": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web — returns results.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object"
+        },
+        "limit": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "safe": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "expected": {
+    "reasoning": "I need the weather.",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\", \"days\": 3}"
+     }
+    ]
+   },
+   "reference_tools_called": true,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "I need the weather.",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\",\"days\":3}"
+     }
+    ]
+   }
+  },
+  {
+   "name": "two-calls-json-args",
+   "output": "</think>Let me check.\n<tool_call>search<arg_key>query</arg_key><arg_value>rust {jinja}</arg_value><arg_key>filters</arg_key><arg_value>{\"lang\": \"en\", \"year\": 2024}</arg_value><arg_key>tags</arg_key><arg_value>[\"a\", \"b\"]</arg_value><arg_key>safe</arg_key><arg_value>true</arg_value><arg_key>ratio</arg_key><arg_value>0.5</arg_value></tool_call>\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>New York</arg_value></tool_call>",
+   "thinking": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web — returns results.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object"
+        },
+        "limit": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "safe": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "expected": {
+    "reasoning": "",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "name": "search",
+      "arguments": "{\"query\": \"rust {jinja}\", \"filters\": {\"lang\": \"en\", \"year\": 2024}, \"tags\": [\"a\", \"b\"], \"safe\": true, \"ratio\": 0.5}"
+     },
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"New York\"}"
+     }
+    ]
+   },
+   "reference_tools_called": true,
+   "enable_thinking": false,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "",
+    "content": "Let me check.\n",
+    "tool_calls": [
+     {
+      "name": "search",
+      "arguments": "{\"query\":\"rust {jinja}\",\"filters\":{\"lang\": \"en\", \"year\": 2024},\"tags\":[\"a\", \"b\"],\"safe\":true,\"ratio\":0.5}"
+     },
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"New York\"}"
+     }
+    ]
+   }
+  },
+  {
+   "name": "no-call-with-tools",
+   "output": "The user wants a joke.</think>Why did the chicken cross the road?",
+   "thinking": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web — returns results.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object"
+        },
+        "limit": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "safe": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "expected": {
+    "reasoning": "The user wants a joke.",
+    "content": "Why did the chicken cross the road?",
+    "tool_calls": []
+   },
+   "reference_tools_called": false,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "The user wants a joke.",
+    "content": "Why did the chicken cross the road?",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "truncated-reasoning",
+   "output": "Still thinking about the",
+   "thinking": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web — returns results.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object"
+        },
+        "limit": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "safe": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "expected": {
+    "reasoning": "Still thinking about the",
+    "content": "",
+    "tool_calls": []
+   },
+   "reference_tools_called": false,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "Still thinking about the",
+    "content": "",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "string-arg-multiline",
+   "output": "ok</think><tool_call>search<arg_key>query</arg_key><arg_value>line 1\nline \"2\"</arg_value><arg_key>limit</arg_key><arg_value>10</arg_value></tool_call>",
+   "thinking": true,
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the web — returns results.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string"
+        },
+        "filters": {
+         "type": "object"
+        },
+        "limit": {
+         "type": "integer"
+        },
+        "tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "safe": {
+         "type": "boolean"
+        },
+        "ratio": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "expected": {
+    "reasoning": "ok",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "search",
+      "arguments": "{\"query\": \"line 1\\nline \\\"2\\\"\", \"limit\": 10}"
+     }
+    ]
+   },
+   "reference_tools_called": true,
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "q"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string",
+          "description": "City name"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "search",
+       "description": "Search the web — returns results.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "query": {
+          "type": "string"
+         },
+         "filters": {
+          "type": "object"
+         },
+         "limit": {
+          "type": "integer"
+         },
+         "tags": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "safe": {
+          "type": "boolean"
+         },
+         "ratio": {
+          "type": "number"
+         }
+        },
+        "required": [
+         "query"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "llama_cpp": {
+    "reasoning": "ok",
+    "content": "",
+    "tool_calls": [
+     {
+      "name": "search",
+      "arguments": "{\"query\":\"line 1\\nline \\\"2\\\"\",\"limit\":10}"
+     }
+    ]
+   }
+  }
+ ]
+}
