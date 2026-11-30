@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <thread>
 #include <stdexcept>
@@ -277,7 +278,8 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
 
 // ---- 3: group by expert ---------------------------------------------------------------------------
 // tab (moe_rows_picks): a pick whose expert has a null entry is not listed and gets slot -1. nullptr = every pick.
-sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch &sc, const uint8_t *const *tab = nullptr) {
+// blk_rows: the block list's most rows per block (kMoeBlkRows; moe_rows_picks: 32 or 64).
+sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch &sc, const uint8_t *const *tab = nullptr, int blk_rows = kMoeBlkRows) {
   const int E = s.experts, K = s.topk, A = m * s.topk;
   const int32_t *ids = sc.ids;
   int32_t *slot = sc.slot, *row = sc.row, *seg = sc.seg, *seg_n = sc.seg_n;
@@ -312,13 +314,13 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
       }
       if (i == kGroupItems - 1) seg_n[0] = so + ns;
       if (blk) {
-        const int nb = (c + kMoeBlkRows - 1) / kMoeBlkRows;
+        const int nb = (c + blk_rows - 1) / blk_rows;
         const int bo = sycl::exclusive_scan_over_group(it.get_group(), nb, sycl::plus<int>());
         for (int j = 0; j < nb; ++j) {
           int32_t *bp = blk + static_cast<size_t>(bo + j) * 4;
           bp[0] = i;
-          bp[1] = o + j * kMoeBlkRows;
-          bp[2] = sycl::min(kMoeBlkRows, c - j * kMoeBlkRows);
+          bp[1] = o + j * blk_rows;
+          bp[2] = sycl::min(blk_rows, c - j * blk_rows);
         }
         if (i == kGroupItems - 1) blk_n[0] = bo + nb;
       }
@@ -1117,6 +1119,10 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
   if (m < 0 || pass_rows < 1 || !w.blobs || !ids || !topw || !y || (m > 0 && !x)) throw std::invalid_argument("moe_rows_picks: arguments");
   if (!sc.slot || !sc.row || !sc.seg || !sc.seg_n || !sc.h || !sc.y) throw std::invalid_argument("moe_rows_picks: scratch");
   if (shared_gate && (!sc.sgu || !sc.sh || !sc.sy || s.shared_inter <= 0 || s.shared_inter % kW)) throw std::invalid_argument("moe_rows_picks: the shared expert's scratch");
+  // XEN_PICKS_BLK=64 (iq with the block list only): blocks of <= 64 rows (the DPAS kernel on 4 row tiles), so an expert's
+  // weights are decoded once per 64 of its rows. Default 32 (moe_rows' blocks).
+  const char *eb = std::getenv("XEN_PICKS_BLK");
+  const int blk_rows = s.iq && sc.blk && sc.blk_n && eb && std::atoi(eb) == 64 ? 64 : kMoeBlkRows;
   MoeEvents ev;
   const int K = s.topk, SI = s.shared_inter;
   int own_lo = 0, own_hi = 0;  // the card's rows of the shared term: [m c / cards, m (c + 1) / cards)
@@ -1128,9 +1134,12 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     sp.topw = const_cast<float *>(topw + static_cast<size_t>(r0) * K);
     const bf16 *xp = x + static_cast<size_t>(r0) * s.hidden;
     const int max_segs = moe_rows_max_segs(s, mp), max_blks = moe_rows_max_blks(s, mp);
-    ev.route = group(q, s, mp, sp, w.blobs);
+    ev.route = group(q, s, mp, sp, w.blobs, blk_rows);
     if (r0 == 0) ev.router = ev.route;  // the call's first launch
-    if (s.iq) {
+    if (blk_rows != kMoeBlkRows) {  // (fewer blocks than max_blks: the rest return at once)
+      ev.gate_up = moe_iq_rows_gate_up_dpas(q, s, max_blks, xp, w, sp, true, blk_rows);
+      ev.down = moe_iq_rows_down_dpas(q, s, max_blks, w, sp, true, blk_rows);
+    } else if (s.iq) {
       ev.gate_up = moe_iq_rows_gate_up(q, s, max_segs, xp, w, sp, max_blks);
       ev.down = moe_iq_rows_down(q, s, max_segs, w, sp, max_blks);
     } else {

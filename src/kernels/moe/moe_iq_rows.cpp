@@ -200,14 +200,15 @@ sycl::event iq_dp(sycl::queue &q, const IqDpArgs a, int nl, int tiles) {
 }
 
 template <typename DEC, bool DOWN>
-sycl::event iq_dp_nt(sycl::queue &q, const IqDpArgs &a, int nl, int tiles, bool blocks) {
-  return blocks ? iq_dp<DEC, DOWN, 2>(q, a, nl, tiles) : iq_dp<DEC, DOWN, 1>(q, a, nl, tiles);
+sycl::event iq_dp_nt(sycl::queue &q, const IqDpArgs &a, int nl, int tiles, bool blocks, int blk_rows) {
+  if (blocks && blk_rows != 32 && blk_rows != 64) throw std::invalid_argument("moe_iq_rows dpas: blocks of 32 or 64 rows");
+  return !blocks ? iq_dp<DEC, DOWN, 1>(q, a, nl, tiles) : blk_rows == 64 ? iq_dp<DEC, DOWN, 4>(q, a, nl, tiles) : iq_dp<DEC, DOWN, 2>(q, a, nl, tiles);
 }
 
 }  // namespace
 
 sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
-                                     bool blocks) {
+                                     bool blocks, int blk_rows) {
   const IqBlobLayout &l = w.iq;
   IqDpArgs a{};
   a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = sc.row;
@@ -217,13 +218,13 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
   if (l.inter_c() % (kTi * 8)) throw std::invalid_argument("moe_iq_rows_gate_up_dpas: inter / cards must be a multiple of 128");
   const int tiles = l.inter_c() / (kTi * 8);
   switch (l.gu) {
-    case IqType::iq2_xxs: return iq_dp_nt<DecIq2xxs, false>(q, a, max_lst, tiles, blocks);
-    case IqType::iq2_s: return iq_dp_nt<DecIq2s, false>(q, a, max_lst, tiles, blocks);
+    case IqType::iq2_xxs: return iq_dp_nt<DecIq2xxs, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq2_s: return iq_dp_nt<DecIq2s, false>(q, a, max_lst, tiles, blocks, blk_rows);
     default: throw std::invalid_argument("moe_iq_rows_gate_up_dpas: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_s)");
   }
 }
 
-sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks) {
+sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks, int blk_rows) {
   const IqBlobLayout &l = w.iq;
   IqDpArgs a{};
   a.blobs = w.blobs, a.lst = blocks ? sc.blk : sc.seg, a.lst_n = blocks ? sc.blk_n : sc.seg_n, a.rowmap = nullptr;
@@ -232,8 +233,8 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   if (s.hidden % (kTi * 16)) throw std::invalid_argument("moe_iq_rows_down_dpas: hidden must be a multiple of 256");
   const int tiles = s.hidden / (kTi * 16);
   switch (l.dn) {
-    case IqType::iq3_xxs: return iq_dp_nt<DecIq3xxs, true>(q, a, max_lst, tiles, blocks);
-    case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, true>(q, a, max_lst, tiles, blocks);
+    case IqType::iq3_xxs: return iq_dp_nt<DecIq3xxs, true>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, true>(q, a, max_lst, tiles, blocks, blk_rows);
     default: throw std::invalid_argument("moe_iq_rows_down_dpas: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs)");
   }
 }
