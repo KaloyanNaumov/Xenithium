@@ -1,0 +1,196 @@
+// Xenithium · GLM-5.3-Flash's serving backend (arch glm53): TP2 on cards 0 and 1, one sequence at a time.
+// The hot experts fill the VRAM that the dense weights, the states and --reserve leave; the MoE CPU pool computes every
+// cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp). No drafter, no prefix
+// cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
+#include "xenithium/arch/glm53/serve.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/glm53/model.hpp"
+#include "xenithium/arch/glm53/step_model.hpp"
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
+#include "xenithium/util/env.hpp"
+
+namespace xenithium::arch::glm53 {
+
+namespace {
+
+constexpr double kGiB = 1073741824.0;
+// Prompt tokens per prefill call when --prefill-chunk is 0. With one slot no request decodes beside a prompt, so the
+// size only sets how often the engine looks at cancels and new submits between calls (16 steps of 32 rows).
+constexpr int kDefaultPrefillChunk = 512;
+
+// The server's settings as the device model's options. Throws serve::OptionError for a setting this arch cannot honour.
+ModelOptions model_options(const serve::Options &o) {
+  if (o.hot > 0)
+    throw serve::OptionError("--hot " + std::to_string(o.hot) + ": arch glm53 takes no hot-expert count. The hot experts fill the free VRAM less --reserve GIB");
+  if (!o.mtp.empty() || !o.drafter_model.empty())
+    throw serve::OptionError("--mtp / --drafter-model: arch glm53 runs without a drafter (speculative decoding is off)");
+  if (o.vision != 0) throw serve::OptionError("--vision 1: arch glm53 has no vision tower");
+  const ModelOptions def{};
+  const int rows = o.step_rows_or(def.step_rows_cap);
+  if (rows < 1 || rows > def.step_rows_cap)
+    throw serve::OptionError("--step-rows " + std::to_string(o.step_rows) + ": arch glm53 steps carry 1.." + std::to_string(def.step_rows_cap) + " rows");
+  if (o.moe_cpu_pct != 100 || o.moe_cpu_min_cold != 1 || o.moe_cpu_min_rows != 1)
+    throw serve::OptionError("--moe-cpu-pct / --moe-cpu-min-cold / --moe-cpu-min-rows: arch glm53 needs 100 / 1 / 1. No kernel reads a cold expert, so the CPU pool computes every one");
+  if (!o.moe_cpu_cores.empty())
+    throw serve::OptionError("--moe-cpu-cores: arch glm53 places its CPU pools itself (card c on cores c x --moe-cpu-threads and up)");
+  if (!o.hot_rank.empty() && !std::filesystem::is_regular_file(o.hot_rank))
+    throw serve::OptionError("--hot-rank " + o.hot_rank + ": no such file. Arch glm53 reads the ranking at load and records none while serving");
+  ModelOptions mo;
+  mo.context = o.context;
+  mo.step_rows_cap = rows;
+  mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
+  mo.reserve_gib = o.reserve_gib;
+  mo.rank_file = o.hot_rank;
+  // the cold experts need the pool: off (the server's default) is taken as auto
+  mo.moe_cpu.mode = o.moe_cpu == "off" ? "auto" : o.moe_cpu;
+  mo.moe_cpu.threads = o.moe_cpu_threads;
+  mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
+  mo.graphs = o.graphs;
+  mo.threads = o.threads;
+  return mo;
+}
+
+class Backend final : public serve::Backend {
+ public:
+  Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
+    (void)cfg;  // the model reads config.json itself
+    const ModelOptions mo = model_options(o_);
+    loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "glm53", false);  // TP2 only
+    // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
+    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
+    model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
+    const Model &m = *model_;
+    const auto &ls = m.load_stats();
+    std::fprintf(stderr,
+                 "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
+                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; graphs %s\n",
+                 ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
+                 static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
+                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, o_.graphs ? "on" : "off");
+    if (o_.moe_cpu == "off" && m.moe_cpu_on())
+      std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch glm53 computes every cold expert on the CPU pool\n");
+    std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
+    std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
+    const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
+    adapter_ = make_step_model(*model_, chunk, [this] { request_begin(); });
+    if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch glm53 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
+    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; one decode row per step\n",
+                 m.step_rows_cap(), adapter_->prefill_chunk());
+    std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
+    std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
+    const auto &c = m.config();
+    std::fprintf(stderr, "server: stop ids %lld (eos), %lld (eot), %lld (eom) beside the tokenizer's EOS; no BOS is added (the chat template writes [gMASK]<sop>)\n",
+                 static_cast<long long>(c.eos), static_cast<long long>(c.eot), static_cast<long long>(c.eom));
+  }
+
+  // The wire error words (sticky, OR of both cards; 0 = none) and the CPU pool's counts, once at exit.
+  ~Backend() override {
+    if (!model_) return;
+    request_end();
+    std::fprintf(stderr, "server: all requests: glm53: %s\n", Model::hit_line(model_->hit_stats()).c_str());
+    try {
+      const auto cs = model_->moe_cpu_stats();
+      std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout); MoE CPU pool: %llu requests, %llu experts, %llu timeouts, longest %.0f us\n",
+                   model_->wire_errors(), static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
+                   static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+    } catch (...) {
+      std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
+    }
+  }
+
+  core::StepModel &step_model() override { return *adapter_; }
+  int64_t vocab() const override { return model_->config().vocab; }
+  double prefill_part_ms() const override { return 0; }  // prompt calls never split (one slot, prefill_layers 0)
+  std::vector<int32_t> stop_ids() const override {
+    const auto &c = model_->config();
+    std::vector<int32_t> ids;
+    for (const int64_t id : {c.eos, c.eot, c.eom})
+      if (id >= 0 && id < c.vocab) ids.push_back(static_cast<int32_t>(id));
+    return ids;
+  }
+
+  void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    if (!warmup) return;
+    Model &m = *model_;
+    // 1. The step graphs of a whole prompt step and of a decode step, at both MLA bound buckets (positions up to 2,051,
+    //    and the rest of the context), recorded without running. A prompt's last step of other rows records on first use.
+    const int g0 = m.graphs_recorded();
+    const double v0 = serve::vram_free_gib(*loader_, *fab_);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const int64_t need : {int64_t{1}, m.capacity()})
+      for (const int rows : {m.step_rows_cap(), 1}) m.record_graph(rows, need);
+    std::fprintf(stderr, "server: step graphs recorded ahead: %d in %.0f ms; VRAM free %.3f -> %.3f GiB\n", m.graphs_recorded() - g0,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0, serve::vram_free_gib(*loader_, *fab_));
+    // 2. Two short requests through the engine: greedy (a whole prompt step, then decode steps), and sampled with
+    //    logprobs (the host logits path). The CPU pool and the first-use costs are paid before the first user request.
+    const auto para = tok.encode("The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from the farms. ");
+    std::vector<int32_t> text;
+    while (!para.empty() && static_cast<int>(text.size()) < m.step_rows_cap()) text.insert(text.end(), para.begin(), para.end());
+    text.resize(static_cast<size_t>(std::min<int64_t>(m.step_rows_cap(), m.capacity() / 2)));
+    core::WarmRequest g;
+    g.prompt = text;
+    g.params.temperature = 0;
+    g.params.max_tokens = 8;
+    g.params.ignore_eos = true;
+    core::WarmRequest s = g;
+    s.params.temperature = 0.7f;
+    s.params.top_p = 0.9f;
+    s.params.has_seed = true;
+    s.params.seed = 1;
+    s.params.max_tokens = 4;
+    s.params.logprobs = 2;
+    const int g1 = m.graphs_recorded();
+    warm_ = true;
+    const double ms = be.warm_up({{g}, {s}});
+    request_end();
+    warm_ = false;
+    m.reset_hit_stats();  // the totals count the user requests only
+    req_n_ = 0;
+    std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d)\n", ms, m.graphs_recorded() - g1);
+  }
+
+ private:
+  // The hit counts of one request: from its begin to the next request's begin (or the exit).
+  void request_begin() {
+    request_end();
+    req0_ = model_->hit_stats();
+    req_open_ = true;
+    ++req_n_;
+  }
+  void request_end() {
+    if (!req_open_) return;
+    req_open_ = false;
+    const auto d = Model::hit_delta(model_->hit_stats(), req0_);
+    if (d.decode_steps + d.prompt_steps == 0) return;
+    std::fprintf(stderr, "server: %srequest %d: glm53: %s\n", warm_ ? "warm-up " : "", req_n_, Model::hit_line(d).c_str());
+  }
+
+  serve::Options o_;
+  std::unique_ptr<l0::Loader> loader_;
+  std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<Model> model_;
+  std::unique_ptr<core::StepModel> adapter_;
+  Model::HitStats req0_;  // the model's counts at the open request's begin
+  int req_n_ = 0;
+  bool req_open_ = false, warm_ = false;
+};
+
+}  // namespace
+
+serve::BackendEntry serve_entry() {
+  return {"glm53", {"glm53"},
+          [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view) -> std::unique_ptr<serve::Backend> { return std::make_unique<Backend>(o, cfg); },
+          nullptr};
+}
+
+}  // namespace xenithium::arch::glm53
