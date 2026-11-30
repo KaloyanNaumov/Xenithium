@@ -63,6 +63,7 @@ struct ExpertStoreStats {
   uint64_t h2d_bytes = 0;      // to the cards, all cards
   uint64_t pinned_bytes = 0;   // cold blobs + staging
   uint64_t mapped_bytes = 0;   // cold_map: the cold blobs' bytes in the file map
+  double populate_s = 0;       // cold_map: mapping the cold blobs' pages before the load returns
 };
 
 class ExpertStore {
@@ -135,7 +136,7 @@ class ExpertStore {
   std::vector<uint8_t *> cold_;          // [card][layer] pinned host allocation (cold blobs), may be null
   std::vector<uint8_t *> map_;           // cold_map: [layer] read-only map of the native file (card c at c * stride * experts)
   size_t map_bytes_ = 0;                 // one layer file's bytes
-  std::thread populate_;                 // cold_map: maps the cold blobs' pages after the load (no first-touch faults)
+  std::thread populate_;                 // unused (populate_cold runs inline)
   std::atomic<bool> stop_populate_{false};
   std::vector<uint64_t> hash_;           // [layer][expert]
   std::vector<uint8_t *> loc_;           // [card][layer][expert]: where its blob is now (load: slot_'s place)

@@ -518,7 +518,9 @@ void MoeCpuPool::serve(uint32_t r) {
   vstore(&mail_->done, r);
   served_.fetch_add(1, std::memory_order_relaxed);
   experts_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
-  busy_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count()), std::memory_order_relaxed);
+  const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count());
+  busy_ns_.fetch_add(ns, std::memory_order_relaxed);
+  if (ns > max_ns_.load(std::memory_order_relaxed)) max_ns_.store(ns, std::memory_order_relaxed);  // only the poller writes it
 }
 
 void MoeCpuPool::worker(int t) {

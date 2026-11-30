@@ -122,6 +122,7 @@ class MoeCpuPool {
   uint64_t served() const { return served_.load(std::memory_order_relaxed); }
   uint64_t experts() const { return experts_.load(std::memory_order_relaxed); }
   double busy_us() const { return static_cast<double>(busy_ns_.load(std::memory_order_relaxed)) * 1e-3; }
+  double max_us() const { return static_cast<double>(max_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the longest request
   // The host stage's requests, blobs copied and busy time.
   uint64_t staged() const { return staged_.load(std::memory_order_relaxed); }
   uint64_t staged_blobs() const { return staged_blobs_.load(std::memory_order_relaxed); }
@@ -161,7 +162,7 @@ class MoeCpuPool {
   uint32_t seen0_ = 0, sseen0_ = 0;  // the mailboxes' request numbers when the pool started
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0};
+  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0};
 };
 
 }  // namespace xenithium:kernels

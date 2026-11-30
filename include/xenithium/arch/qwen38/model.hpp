@@ -721,6 +721,7 @@ class Model {
     double busy_us = 0;
   };
   MoeCpuStats moe_cpu_stats() const;
+  void cold_map_check() const;  // XEN_COLD_MAP: throws after a timed-out CPU wait or host stage (no fallback on the card)
   void set_learning(bool on);
   void save_ranking();
 

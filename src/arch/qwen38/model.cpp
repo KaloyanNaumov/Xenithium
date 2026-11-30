@@ -117,6 +117,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32 or 64");
   step_cap_ = opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32;
   cold_map_ = util::env_flag("XEN_COLD_MAP");
+  if (cold_map_ && opt.prefill_graphs)  // the host stage waits in a host task, which a recorded graph cannot hold
+    throw std::invalid_argument("qwen38 model: XEN_COLD_MAP does not work with --prefill-graphs 1");
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
@@ -997,7 +999,8 @@ Model::~Model() {
                  st.timed_out ? (cold_map_ ? "; a wait TIMED OUT (cold map: those outputs are wrong)" : "; switched off after a timeout") : "");
     for (int c = 0; c < nc_ && cold_map_; ++c)
       if (cpu_pool_[c])
-        std::fprintf(stderr, "qwen38: cold map host stage, card %d: %llu requests, %llu blobs, %.1f ms\n", c, static_cast<unsigned long long>(cpu_pool_[c]->staged()),
+        std::fprintf(stderr, "qwen38: cold map, card %d: decode requests %llu (longest %.0f us), host stage %llu requests, %llu blobs, %.1f ms\n", c,
+                     static_cast<unsigned long long>(cpu_pool_[c]->served()), cpu_pool_[c]->max_us(), static_cast<unsigned long long>(cpu_pool_[c]->staged()),
                      static_cast<unsigned long long>(cpu_pool_[c]->staged_blobs()), cpu_pool_[c]->stage_us() * 1e-3);
   }
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers K.mem frees below
@@ -1619,21 +1622,14 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
-  if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
+  if (cpu_on_ && !cpu_timeout_seen_ && !cold_map_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
       if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u && !cpu_timeout_seen_) {
         cpu_timeout_seen_ = true;
         std::fprintf(stderr, "qwen38: card %d's wait for the MoE CPU pool timed out (> %d ms); it computed those experts itself and the CPU path is off "
                              "from here (cold experts on the cards)\n", c, opt_.moe_cpu.timeout_ms);
       }
-  if (cold_map_)  // no fallback on the card: a timed-out wait (or a host stage past its slots) left wrong outputs
-    for (int c = 0; c < nc_; ++c) {
-      const k::MoeStageMail *sm = cards_[static_cast<size_t>(c)]->pf.moe.hs_mail;
-      if ((cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) ||
-          (sm && __atomic_load_n(&sm->timeouts, __ATOMIC_RELAXED) != 0u))
-        throw std::runtime_error("qwen38 model: XEN_COLD_MAP: card " + std::to_string(c) +
-                                 " timed out waiting for the MoE CPU pool (decode experts or the prompt's host stage), or the host stage ran out of slots");
-    }
+  if (cold_map_) cold_map_check();
   batch_slots_.clear();
   for (int i = 0; i < ns; ++i) {
     const auto &g = segs[static_cast<size_t>(i)];
@@ -2414,8 +2410,14 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
-  // cold map: a timeout cannot fall back to the card, so the bound is long enough for drive reads of evicted pages
-  const int timeout_ms = cold_map_ ? std::max(o.timeout_ms, 4000) : o.timeout_ms;
+  // cold map: a timeout cannot fall back to the card, so it stops the model. The bound stays far below the xe driver's
+  // preempt timeout (640 ms on desktop's B70s): a GPU kernel that waits long can end in a GT reset. XEN_COLD_MAP_WAIT_MS
+  // (1..100, default 20); a request takes 0.1-3 ms when its pages are in memory.
+  int timeout_ms = o.timeout_ms;
+  if (cold_map_) {
+    const char *w = util::env_value("XEN_COLD_MAP_WAIT_MS");
+    timeout_ms = std::clamp(w ? std::atoi(w) : 20, 1, 100);
+  }
   const uint64_t cycles = static_cast<uint64_t>(std::max(1, timeout_ms)) * 2800000ull;  // GPU timestamps, ~2.8 GHz
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
@@ -2458,9 +2460,26 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
                 k::moe_cpu_isa_name(isa), threads, cores.c_str(), cold_map_ ? 100 : std::clamp(o.pct, 0, 100), cold_map_ ? 1 : std::max(1, o.min_cold),
                 cold_map_ ? 1 : std::max(1, o.min_rows), timeout_ms);
   ls_.moe_cpu = b;
-  if (cold_map_)
-    ls_.moe_cpu += "; cold map: " + std::to_string(experts_->stats().mapped_bytes >> 20) + " MiB of cold blobs in the file map, host stage " +
-                   std::to_string(cards_[0]->pf.moe.stage_cap) + " slots per card";
+  if (cold_map_) {
+    char cm[192];
+    std::snprintf(cm, sizeof cm, "; cold map: %llu MiB of cold blobs in the file map (pages read in %.1f s), wait bound %d ms, host stage %d slots per card",
+                  static_cast<unsigned long long>(experts_->stats().mapped_bytes >> 20), experts_->stats().populate_s, timeout_ms, cards_[0]->pf.moe.stage_cap);
+    ls_.moe_cpu += cm;
+  }
+}
+
+// XEN_COLD_MAP has no fallback on the card: a timed-out wait (or a host stage past its slots) left wrong outputs, so the
+// model stops. After each step and each prompt call (prefill.cpp pf_finish), with the cards' queues done.
+void Model::cold_map_check() const {
+  for (int c = 0; c < nc_; ++c) {
+    const k::MoeStageMail *sm = cards_[static_cast<size_t>(c)]->pf.moe.hs_mail;
+    const uint32_t dec = cpu_link_[c].mail ? __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) : 0u;
+    const uint32_t hs = sm ? __atomic_load_n(&sm->timeouts, __ATOMIC_RELAXED) : 0u;
+    if (dec != 0u || hs != 0u)
+      throw std::runtime_error("qwen38 model: XEN_COLD_MAP: card " + std::to_string(c) +
+                               (dec ? " timed out waiting for the MoE CPU pool (decode experts)" : hs == 2u ? " had more cold experts in a prompt layer than host-stage slots"
+                                                                                                         : " timed out waiting for the prompt's host stage"));
+  }
 }
 
 Model::MoeCpuStats Model::moe_cpu_stats() const {
