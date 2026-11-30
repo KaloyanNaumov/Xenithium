@@ -1,7 +1,7 @@
 // Xenithium · gate placement: the live expert exchange's policy (model/placement.hpp). Written for this engine. Host
 // only: a layer's hot count never changes, the strongest cold expert replaces the weakest hot one only past the
 // hysteresis, the per-layer budget and the round's cap hold (largest gaps first), no_enter keeps an expert out, undo
-// restores the flags, the decay runs once a round, the prior seeds the scores per layer.
+// restores the flags, the decay runs once a round, the prior seeds the scores per layer, no_leave keeps an expert in.
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -80,6 +80,20 @@ int main() {
     }
     CHECK(!p.hot(2, 5), "no_enter held");
     for (int l = 0; l < L; ++l) CHECK(hot_count(p, l, E) == 4, "layer %d keeps 4 hot", l);
+  }
+  {  // per_step's values; no_leave keeps a hot expert whose entry is in flight
+    const PlacementOptions o = PlacementOptions::per_step(2, 64);
+    CHECK(o.budget == 1 && o.max_swaps == 2 && o.hysteresis == 1.0 && o.margin == 0.0, "per_step: budget 1, cap 2, no hysteresis");
+    CHECK(std::fabs(std::pow(o.decay, 64) - 0.5) < 1e-12, "per_step: half-life of 64 rounds, decay %g", o.decay);
+    Placement p(L, E, hot, nullptr, o);
+    std::vector<double> d(static_cast<size_t>(L) * E, 0.0);
+    d[0 * E + 0] = 1, d[0 * E + 1] = 2, d[0 * E + 2] = 3, d[0 * E + 3] = 4, d[0 * E + 6] = 9;
+    p.add_counts(d);
+    std::vector<uint8_t> nl(static_cast<size_t>(L) * E, 0);
+    nl[0 * E + 0] = 1;  // the weakest hot expert entered, and its copy is in flight
+    const auto sw = p.round(nullptr, &nl);
+    CHECK(sw.size() == 1 && sw[0].layer == 0 && sw[0].hot == 1 && sw[0].cold == 6, "1 leaves, not the expert in flight");
+    CHECK(p.hot(0, 0), "no_leave held");
   }
   {  // the prior: per layer, scaled to prior_reads
     std::vector<double> prior(static_cast<size_t>(L) * E, 0.0);

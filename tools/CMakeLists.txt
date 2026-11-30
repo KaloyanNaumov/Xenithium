@@ -64,6 +64,9 @@ target_compile_options(xenithium-mtp-ref PRIVATE -O3)
 xenithium_tool(xenithium-lookahead HOST SOURCES lookahead/main.cpp LIBS xenithium_model)
 target_compile_options(xenithium-lookahead PRIVATE -O3)
 
+# Replays recorded decode routes through the live exchange's policy (model::Placement): the hit rate for each copy limit.
+xenithium_tool(xenithium-xchg-replay HOST SOURCES probe/xchg_replay.cpp LIBS xenithium_model)
+
 # Benchmarks and gates on the cards: one subcommand per op / model (tools/probe/main.cpp lists them).
 xenithium_tool(xenithium-probe
   SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/wirelat.cpp probe/launch.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
