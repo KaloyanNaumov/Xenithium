@@ -53,6 +53,7 @@ xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(kda GPU LIBS xenithium_kernels)  # the KDA decode block on real GLM layer 0 weights (skips without the weight dump)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
 xenithium_test(mla GPU TIMEOUT 900 LIBS xenithium_kernels)  # MLA + DSA decode vs mla_ref (XEN_MLA_CARDS, XEN_MLA_WTS)
+xenithium_test(csa GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA decode vs csa_ref on the 6-layer test model (XEN_CSA_CARDS)
 # MLA + DSA decode times on one card (TP2 half: 32 q heads, no two-card pair_reduce; XEN_BENCH_CARD). Not a ctest.
 add_executable(xenithium-bench-mla bench_mla.cpp)
 xenithium_sycl(xenithium-bench-mla)
