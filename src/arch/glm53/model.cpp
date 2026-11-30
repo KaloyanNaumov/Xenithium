@@ -551,6 +551,60 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
   return st;
 }
 
+bool Model::expert_hot(int slot, int expert) const { return experts_->hot(slot, expert); }
+
+Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
+  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 moe_only: rows 1.." + std::to_string(step_cap_));
+  if (!fab_.profiling()) throw std::runtime_error("glm53 moe_only: needs a fabric with profiling queues");
+  Sets &S = *sets_;
+  const int M = cfg_.moe_layers(), H = cfg_.hidden;
+  const size_t slot = static_cast<size_t>(k::kStepRows32) * H, part = static_cast<size_t>(rows) * H;
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    if (!K.bx) {
+      for (bf16 **b : {&K.bx, &K.by}) {
+        *b = static_cast<bf16 *>(fab_.alloc(static_cast<size_t>(c), M * slot * 2));
+        K.mem.push_back(*b);
+        q.memset(*b, 0, M * slot * 2);
+      }
+    }
+    for (int m = 0; m < M; ++m) q.memcpy(K.bx + m * slot, x + m * part, part * 2);
+    q.wait();
+  }
+  std::vector<k::MoeEvents> ev(static_cast<size_t>(M));  // card 0's
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int m = 0; m < M; ++m) {
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      k::MoeScratch sc = K.msc;
+      sc.route = K.msc.route + m;
+      const auto e = k::moe_decode(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), rows, K.bx + m * slot, S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)],
+                                   sc, &K.mw, moe_parity_, K.by + m * slot, 0, 0, cpu_on_ ? &cpu_link_[c] : nullptr);
+      if (c == 0) ev[static_cast<size_t>(m)] = e;
+    }
+    moe_parity_ ^= 1;
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+  MoeOnlyTimes t;
+  t.wall_ms = since_ms(t0);
+  namespace event_profiling = sycl::info::event_profiling;
+  auto ns = [](const sycl::event &e, bool end) {
+    return static_cast<double>(end ? e.get_profiling_info<event_profiling::command_end>() : e.get_profiling_info<event_profiling::command_start>());
+  };
+  t.span_ms = (ns(ev.back().combine, true) - ns(ev.front().router, false)) / 1e6;
+  if (cpu_on_)
+    for (const auto &e : ev) t.cpu_wait_ms += (ns(e.cpu_wait, true) - ns(e.cpu_wait, false)) / 1e6;
+  cpu_timeout_check();
+  if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 moe_only: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+  if (out) {
+    auto &q = fab_.compute(0);
+    for (int m = 0; m < M; ++m) q.memcpy(out + m * part, cards_[0]->by + m * slot, part * 2);
+    q.wait();
+  }
+  return t;
+}
+
 // no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).
 void Model::cpu_timeout_check() const {
   for (int c = 0; c < nc_ && cpu_on_; ++c)

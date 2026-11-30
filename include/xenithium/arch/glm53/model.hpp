@@ -124,6 +124,17 @@ class Model {
   void set_graphs(bool on) { graphs_on_ = on && opt_.dump_dir.empty(); }
   int graphs_recorded() const { return graphs_n_; }
 
+  // Bench M1 (spec 10): the MoE stage alone. MoE slot m runs on its own rows: x = host bf16 bits [moe_layers][rows][hidden];
+  // out (null = not read back) = the layers' outputs, the same layout. Eager and profiled. The sequence (KDA states, MLA
+  // caches, position) is not touched. The routing after the call: route_ids. Throws on a wire or CPU-pool timeout.
+  struct MoeOnlyTimes {
+    double wall_ms = 0;      // host: first submission to both cards done
+    double span_ms = 0;      // card 0: the first router launch's start to the last combine's end
+    double cpu_wait_ms = 0;  // card 0: the time its wait launches waited for the CPU pool (the cold experts)
+  };
+  MoeOnlyTimes moe_only(const uint16_t *x, int rows, uint16_t *out);
+  bool expert_hot(int slot, int expert) const;
+
  private:
   struct Card;
   struct Sets;

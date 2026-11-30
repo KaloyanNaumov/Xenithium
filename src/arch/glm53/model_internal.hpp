@@ -49,6 +49,7 @@ struct Model::Card {
   kernels::MoeWire mw;
   const uint8_t **tab = nullptr;         // [slot][experts]: hot = the card blob, cold = IqExpertStore::handle
   uint8_t *cold = nullptr;               // [slot][experts]: 0 hot, 2 cold (the CPU pool's)
+  bf16 *bx = nullptr, *by = nullptr;     // bench M1 (moe_only): [slot][32][hidden] inputs and outputs, made on first use
 };
 
 struct Model::Graphs {

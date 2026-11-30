@@ -2,22 +2,31 @@
 // up to 32 rows, then greedy decode steps of one row, and prints the step times, the wire errors, the MoE CPU pool's
 // work and the load.
 // xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
-//                       [--context N] [--graphs 0|1] [--cpu-threads N]
+//                       [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
 // --tokens FILE: whitespace-separated token ids (the prompt). --prompt-len N: N synthetic ids (default 16).
 // --dump DIR: per-layer fp32 dumps of every step with llama.cpp's tensor names (graphs off).
 // --hot-gib G: VRAM for hot experts per card (default: what is free after the rest, minus 0.5 GiB).
 // --rank FILE: XRC1 route counts, the hot set's order.
+// --moe-bench DIR|synthetic [--moe-steps N]: bench M1 (spec 10) in place of the prompt and decode. Each step takes one row
+// and runs only the MoE stage of the 42 MoE layers, each on its golden input (DIR/ffn_norm-L.f32, L = 3..44); default
+// steps = the golden rows. "synthetic" = N(0,1) rows (no real routing). Prints the device time of the stage per step
+// (mean, p50, p95), its cold part (card 0's waits for the CPU pool) and hot part, the hot-expert hit rate, and with
+// golden files the router agreement (ffn_moe_topk-L.i32) and the output error (ffn_out-L.f32).
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "xenithium/arch/glm53/model.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 
@@ -37,11 +46,128 @@ double pct(std::vector<double> v, double p) {
   return v[std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size() - 1) + 0.5))];
 }
 
+template <typename T>
+std::vector<T> read_file(const std::string &path) {  // empty when the file is missing
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return {};
+  std::vector<T> v(static_cast<size_t>(f.tellg()) / sizeof(T));
+  f.seekg(0);
+  f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(T)));
+  return v;
+}
+
+void print_dist(const char *what, const std::vector<double> &v) {
+  double sum = 0;
+  for (double x : v) sum += x;
+  std::printf("  %-44s mean %6.2f  p50 %6.2f  p95 %6.2f ms\n", what, v.empty() ? 0.0 : sum / static_cast<double>(v.size()), pct(v, 0.5), pct(v, 0.95));
+}
+
+// Bench M1 (spec 10): the MoE stage of every MoE layer, one row per step.
+int moe_bench(g53::Model &m, const std::string &src, int steps) {
+  namespace k = xenithium::kernels;
+  const auto &cfg = m.config();
+  const int M = cfg.moe_layers(), H = cfg.hidden, T = cfg.topk, D = cfg.dense_layers;
+  const bool golden = src != "synthetic";
+  std::vector<std::vector<float>> in(static_cast<size_t>(M)), ref(static_cast<size_t>(M));
+  std::vector<std::vector<int32_t>> gid(static_cast<size_t>(M));
+  int rows = 32;
+  if (golden) {
+    for (int s = 0; s < M; ++s) {
+      const std::string l = std::to_string(D + s);
+      in[static_cast<size_t>(s)] = read_file<float>(src + "/ffn_norm-" + l + ".f32");
+      const size_t n = in[static_cast<size_t>(s)].size();
+      if (n == 0 || n % static_cast<size_t>(H)) throw std::runtime_error("glm53 moe-bench: " + src + "/ffn_norm-" + l + ".f32 missing or not [rows][hidden] f32");
+      if (s == 0) rows = static_cast<int>(n / static_cast<size_t>(H));
+      if (n != static_cast<size_t>(rows) * H) throw std::runtime_error("glm53 moe-bench: the ffn_norm files hold different row counts");
+      ref[static_cast<size_t>(s)] = read_file<float>(src + "/ffn_out-" + l + ".f32");
+      gid[static_cast<size_t>(s)] = read_file<int32_t>(src + "/ffn_moe_topk-" + l + ".i32");
+      if (ref[static_cast<size_t>(s)].size() != n) ref[static_cast<size_t>(s)].clear();
+      if (gid[static_cast<size_t>(s)].size() != static_cast<size_t>(rows) * T) gid[static_cast<size_t>(s)].clear();
+    }
+  } else {
+    std::mt19937 g(53);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (auto &v : in) {
+      v.resize(static_cast<size_t>(rows) * H);
+      for (float &x : v) x = nd(g);
+    }
+  }
+  if (steps <= 0) steps = rows;
+  std::printf("glm53 moe-bench: inputs %s; %d steps of 1 row after 2 warm-up steps; %d MoE layers per step, TP2\n",
+              golden ? ("golden ffn_norm-" + std::to_string(D) + ".." + std::to_string(D + M - 1) + " from " + src + " (" + std::to_string(rows) + " rows)").c_str()
+                     : "SYNTHETIC (N(0,1) rows, no golden dir: the routing is not a real one)",
+              steps, M);
+  std::vector<uint16_t> x(static_cast<size_t>(M) * H), out(x.size());
+  std::vector<int32_t> ids;
+  std::vector<double> span, wall, cold, hot, err;
+  int64_t picks = 0, hot_picks = 0, gpicks = 0, agree = 0;
+  g53::Model::MoeCpuStats cpu0;
+  for (int i = -2; i < steps; ++i) {
+    const int r = (i + 2) % rows;
+    for (int s = 0; s < M; ++s)
+      for (int h = 0; h < H; ++h) x[static_cast<size_t>(s) * H + h] = k::bf16_bits(in[static_cast<size_t>(s)][static_cast<size_t>(r) * H + h]);
+    const auto t = m.moe_only(x.data(), 1, out.data());
+    if (i < 0) {
+      cpu0 = m.moe_cpu_stats();
+      continue;
+    }
+    span.push_back(t.span_ms);
+    wall.push_back(t.wall_ms);
+    cold.push_back(t.cpu_wait_ms);
+    hot.push_back(t.span_ms - t.cpu_wait_ms);
+    m.route_ids(1, ids);
+    for (int s = 0; s < M; ++s) {
+      const auto &gs = gid[static_cast<size_t>(s)];
+      for (int j = 0; j < T; ++j) {
+        const int32_t e = ids[static_cast<size_t>(s) * T + j];
+        ++picks;
+        hot_picks += m.expert_hot(s, e) ? 1 : 0;
+        if (!gs.empty()) {
+          ++gpicks;
+          const auto row = gs.begin() + static_cast<std::ptrdiff_t>(r) * T;
+          agree += std::find(row, row + T, e) != row + T ? 1 : 0;
+        }
+      }
+      const auto &rf = ref[static_cast<size_t>(s)];
+      if (rf.empty()) continue;
+      double d = 0, n = 0;
+      for (int h = 0; h < H; ++h) {
+        const double a = k::bf16_value(out[static_cast<size_t>(s) * H + h]), b = rf[static_cast<size_t>(r) * H + h];
+        d += (a - b) * (a - b);
+        n += b * b;
+      }
+      err.push_back(n > 0 ? std::sqrt(d / n) : 0.0);
+    }
+  }
+  const auto cpu1 = m.moe_cpu_stats();
+  std::printf("glm53 moe-bench: per step (%d layers):\n", M);
+  print_dist("MoE stage, card 0 device span", span);
+  print_dist("  cold part: card 0's waits for the CPU pool", cold);
+  print_dist("  hot part: span minus those waits", hot);
+  print_dist("host wall (submission to both cards done)", wall);
+  const uint64_t req = cpu1.requests - cpu0.requests;
+  std::printf("  hit rate %.1f %% (%lld of %lld picks hot); %.1f cold picks per step\n", picks ? 100.0 * static_cast<double>(hot_picks) / static_cast<double>(picks) : 0.0,
+              static_cast<long long>(hot_picks), static_cast<long long>(picks), static_cast<double>(picks - hot_picks) / static_cast<double>(steps));
+  std::printf("  CPU pool: %llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu timeouts\n", static_cast<unsigned long long>(req),
+              static_cast<unsigned long long>(cpu1.experts - cpu0.experts), req ? (cpu1.busy_us - cpu0.busy_us) / static_cast<double>(req) : 0.0, cpu1.max_us,
+              static_cast<unsigned long long>(cpu1.timeouts));
+  if (gpicks) std::printf("  router: %.1f %% of the picks are in llama.cpp's top-%d\n", 100.0 * static_cast<double>(agree) / static_cast<double>(gpicks), T);
+  if (!err.empty())
+    std::printf("  output vs golden ffn_out: rel L2 p50 %.2e, p95 %.2e, max %.2e over %zu (step, layer) pairs (spec 9: 2e-2)\n", pct(err, 0.5), pct(err, 0.95),
+                *std::max_element(err.begin(), err.end()), err.size());
+  double mean = 0;
+  for (double v : span) mean += v;
+  mean /= static_cast<double>(span.size());
+  std::printf("glm53 moe-bench: M1 %s (mean %.2f ms per step; pass <= 12 ms, stop above 25 ms)%s\n",
+              mean <= 12.0 ? "PASS" : mean > 25.0 ? "STOP" : "NOT PASSED", mean, golden ? "" : " [synthetic inputs]");
+  return 0;
+}
+
 }  // namespace
 
 int cmd_glm53(int argc, char **argv) {
-  std::string dir, tokens_file, dump, rank;
-  int prompt_len = 16, gen = 32, graphs = 1, cpu_threads = 8;
+  std::string dir, tokens_file, dump, rank, moe_src;
+  int prompt_len = 16, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0;
   int64_t context = 4096;
   double hot_gib = -1;
   for (int i = 0; i < argc; ++i) {
@@ -58,9 +184,11 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--context") context = std::atoll(v);
     else if (a == "--graphs") graphs = std::atoi(v);
     else if (a == "--cpu-threads") cpu_threads = std::atoi(v);
+    else if (a == "--moe-bench") moe_src = v;
+    else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -82,6 +210,8 @@ int cmd_glm53(int argc, char **argv) {
               static_cast<long long>(ls.hot_experts), static_cast<double>(ls.hot_bytes[0]) / 1073741824.0, static_cast<double>(ls.hot_bytes[1]) / 1073741824.0,
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("glm53: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
+
+  if (!moe_src.empty()) return moe_bench(m, moe_src, moe_steps);
 
   std::vector<int32_t> prompt;
   if (!tokens_file.empty()) {
