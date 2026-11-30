@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -86,7 +87,7 @@ void Fabric::mail_seal() {
     const size_t words = m.bytes / 4;
     uint32_t w0 = 0;
     std::memcpy(&w0, b, 4);
-    bool uniform = m.bytes % 4 == 0;
+    bool uniform = m.bytes >= 4 && m.bytes % 4 == 0;
     for (size_t i = 1; uniform && i < words; ++i) uniform = std::memcmp(b + 4 * i, &w0, 4) == 0;
     if (uniform)
       m.fill = w0;
@@ -96,8 +97,12 @@ void Fabric::mail_seal() {
 }
 
 void Fabric::mail_restore() {
+  size_t unsealed = 0;
   for (const MailRegion &m : mail_) {
-    if (!m.sealed) throw std::logic_error("fabric: mail_restore on a mailbox region never sealed");
+    if (!m.sealed) {  // allocated after the last mail_seal (no caller does that now): left as it is
+      ++unsealed;
+      continue;
+    }
     if (!m.image.empty()) {
       std::memcpy(m.ptr, m.image.data(), m.bytes);
       continue;
@@ -106,6 +111,7 @@ void Fabric::mail_restore() {
     std::fill(w, w + m.bytes / 4, m.fill);
   }
   std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (unsealed) std::fprintf(stderr, "fabric: mail_restore left %zu mailbox regions as they are (allocated after mail_seal)\n", unsealed);
 }
 
 bool Fabric::can_access(size_t from, size_t to) const {

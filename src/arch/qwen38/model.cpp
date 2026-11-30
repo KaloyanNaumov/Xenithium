@@ -2944,7 +2944,7 @@ void Model::check_waits(const char *call) {
   if (pf_run_slot() >= 0) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
   for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
     fab_.compute(c).wait_and_throw();
-    if (cards_[c]->side) cards_[c]->side->wait_and_throw();
+    if (cards_[c]->pf.side) cards_[c]->pf.side->wait_and_throw();
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a peer store may still be on the link after its kernel ended
   fab_.mail_restore();
