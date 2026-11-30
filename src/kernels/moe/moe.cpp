@@ -336,7 +336,7 @@ inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, con
 // pool's rows of its partial). Then x's rows to cpu.x and the request number (a device counter: unique per graph replay)
 // to the mailbox after a system-scope release fence. A per-row rule keeps a sequence's bits from depending on its
 // batch-mates' routes.
-// kSig (MoeRouteMode::sigmoid_norm, GLM): lane keys = ordered32(p + bias[e]) with p = sigmoid(bf16 logit) in fp32 (bias
+// kSig (MoeRouteMode::sigmoid_norm, GLM): lane keys = ordered32(p + bias[e]) with p = sigmoid(fp32 logit) (bias
 // null = p alone). A pass takes the sub-group max of the keys, then the sub-group min of the expert ids at that key
 // (the lowest id wins a tie; a lane's experts ascend, so its first match is its lowest). After the K passes lane j < K
 // reloads its expert's logit and computes p again (the same expression: the same bits); every lane sums the K p in
@@ -395,7 +395,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
               }
 #pragma unroll
               for (int c = 0; c < 4; ++c) {
-                const float p = route_sigmoid(static_cast<float>(bf16(v4[c])));
+                const float p = route_sigmoid(v4[c]);  // fp32 logit, as llama.cpp (a bf16 logit moved near-tie picks: golden)
                 const float kv = p + b4[c];  // + 0 without a bias: p >= +0, so the same bits
                 key[x + c] = e0 + c < E ? ordered32(sycl::bit_cast<uint32_t>(kv)) : 0u;
               }
@@ -440,7 +440,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
               for (int x = 0; x < PER; ++x) key[x] = x == wx ? 0u : key[x];
               if (lane == j) my_e = win == kNone ? 0 : win;  // (kNone: topk > experts, refused by the callers)
             }
-            const float pv = lane < K ? route_sigmoid(static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + my_e]))) : 0.f;
+            const float pv = lane < K ? route_sigmoid(logits[static_cast<size_t>(r) * ld + my_e]) : 0.f;
             float z = 0.f;  // rank order on every lane: the same bits on every lane and card
             for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
             const float d = z < r_floor ? r_floor : z;
@@ -1853,7 +1853,7 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
     for (int e = 0; e < E; ++e) {
       double acc = 0;
       for (int k = 0; k < H; ++k) acc += static_cast<double>(x[static_cast<size_t>(r) * H + k]) * w.router[static_cast<size_t>(e) * H + k];
-      lg[static_cast<size_t>(r) * E + e] = bf(static_cast<float>(acc));
+      lg[static_cast<size_t>(r) * E + e] = static_cast<float>(acc);  // fp32: sigmoid_norm uses it; softmax rounds to bf16 below
     }
   if (s.route_bias && w.route_bias.size() != static_cast<size_t>(E)) throw std::invalid_argument("moe_route_ref: MoeShape::route_bias needs MoeRefWeights::route_bias [experts]");
   moe_route_ref_logits(s, rows, lg.data(), E, s.route_bias ? w.route_bias.data() : nullptr, o);
@@ -1869,12 +1869,12 @@ void moe_route_ref_logits(const MoeShape &s, int rows, const float *logits, int 
     for (int e = 0; e < E; ++e) o.logits[static_cast<size_t>(r) * E + e] = bf(logits[static_cast<size_t>(r) * ld + e]);
     const float *lr = &o.logits[static_cast<size_t>(r) * E];
     if (s.route == MoeRouteMode::sigmoid_norm) {
-      // p = sigmoid(bf16 logit) fp32; key = p + bias (fp32); the topk largest keys, ties to the lowest id (NaN keys last);
-      // w = p / max(sum of the topk p in rank order, floor) * scale
+      // p = sigmoid(fp32 logit), as llama.cpp; key = p + bias (fp32); the topk largest keys, ties to the lowest id (NaN
+      // keys last); w = p / max(sum of the topk p in rank order, floor) * scale. (o.logits stays bf16: the softmax keys.)
       std::vector<float> p(E);
       std::vector<std::pair<float, int>> v(E);
       for (int e = 0; e < E; ++e) {
-        p[e] = 1.f / (1.f + std::exp(-lr[e]));
+        p[e] = 1.f / (1.f + std::exp(-logits[static_cast<size_t>(r) * ld + e]));
         const float kv = s.route_bias ? p[e] + route_bias[e] : p[e];
         v[e] = {kv == 0.f ? 0.f : kv, e};  // -0 == +0
       }

@@ -94,7 +94,7 @@ struct MoeShape {
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
   // GLM-5.3-Flash (spec 6.1). The defaults keep the path above.
-  // sigmoid_norm: p = sigmoid(fp32 of the bf16 logit) in fp32; key = p + MoeWeights::route_bias[e] in fp32 when route_bias,
+  // sigmoid_norm: p = sigmoid(fp32 logit); key = p + MoeWeights::route_bias[e] in fp32 when route_bias,
   // else p; the topk largest keys, ties to the lowest expert id (NaN keys last); ids in descending key order;
   // weight = p / max(sum of the topk p, route_floor) * route_scale (the sum in rank order). moe_decode and moe_route.
   // route_scale, route_floor and route_bias need sigmoid_norm (moe_decode refuses them with softmax_topk).

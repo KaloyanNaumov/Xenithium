@@ -177,7 +177,7 @@ inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float
     sgo[r] = sv;
   }
 }
-// sigmoid_norm: keys ordered32(p + bias) with p = sigmoid(bf16 logit) in fp32; a lane holds experts x * 16 + lane. A
+// sigmoid_norm: keys ordered32(p + bias) with p = sigmoid(fp32 logit); a lane holds experts x * 16 + lane. A
 // pass takes the sub-group max key, then the lowest expert id at it (ties: the lowest id; a lane's experts ascend, so
 // its first match is its lowest). Lane j < K then computes p of its expert again (the same bits), every lane sums the
 // K p in rank order, w = p / max(sum, floor) * scale (moe.cpp route's arithmetic).
@@ -191,7 +191,7 @@ inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const f
     const int e = x * kLanes + lane;
     uint32_t k = 0u;
     if (e < E) {
-      const float p = route_sigmoid(static_cast<float>(bf16(lr[e])));
+      const float p = route_sigmoid(lr[e]);
       k = ordered32(sycl::bit_cast<uint32_t>(rp.bias ? p + rp.bias[e] : p));
     }
     key[x] = k;
@@ -211,7 +211,7 @@ inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const f
     for (int x = 0; x < PER; ++x) key[x] = x * kLanes + lane == win ? 0u : key[x];
     if (lane == j) my_e = win == kNone ? 0 : win;
   }
-  const float pv = lane < K ? route_sigmoid(static_cast<float>(bf16(lr[my_e]))) : 0.f;
+  const float pv = lane < K ? route_sigmoid(lr[my_e]) : 0.f;
   float z = 0.f;
   for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
   const float d = z < rp.floor ? rp.floor : z;
