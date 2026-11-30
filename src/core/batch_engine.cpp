@@ -1258,9 +1258,7 @@ void BatchEngine::wait_recover(const std::exception &x, std::vector<std::pair<si
   for (size_t i = 0; i < active_.size(); ++i) {
     Req &r = *active_[i];
     if (std::any_of(done.begin(), done.end(), [&](const auto &d) { return d.first == i; })) continue;  // its last call was checked
-    if (r.pos > 0) r.wait_timeouts = 0;  // a call of its was done since the last timeout preempted it (pos starts at 0)
-    ++r.wait_total;
-    if (++r.wait_timeouts >= kWaitTimeoutsMax || r.wait_total >= kWaitTimeoutsTotal || (!kept && r.generated > 0)) {
+    if (++r.wait_timeouts >= kWaitTimeoutsMax || (!kept && r.generated > 0)) {
       if (r.preempt) {  // (preempted in kv_ensure: its pages are back already) retire() frees the slot
         r.preempt = false;
         r.pc_dropped = true;
@@ -1268,8 +1266,8 @@ void BatchEngine::wait_recover(const std::exception &x, std::vector<std::pair<si
       Event e;
       e.id = r.id;
       e.finish = Finish::error;
-      e.error = r.wait_timeouts >= kWaitTimeoutsMax || r.wait_total >= kWaitTimeoutsTotal
-                    ? "the model's two-card waits timed out " + std::to_string(r.wait_total) + " times (the host stalls)"
+      e.error = r.wait_timeouts >= kWaitTimeoutsMax
+                    ? "the model's two-card waits timed out " + std::to_string(r.wait_timeouts) + " times (the host stalls)"
                     : "a two-card wait of the model timed out and this server cannot recompute the output (no KV pool)";
       events_.push_back(std::move(e));
       done.push_back({i, Finish::error});

@@ -445,8 +445,7 @@ class BatchEngine final : public Engine {
     int64_t snap_armed = -1;  // the cut position its current prefill call captures a snapshot at (snap_arm)
     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
-    int wait_timeouts = 0;  // timed-out two-card waits with no call of its done between them (wait_recover)
-    int wait_total = 0;     // all of them
+    int wait_timeouts = 0;  // timed-out two-card waits while it ran (wait_recover)
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
@@ -498,12 +497,12 @@ class BatchEngine final : public Engine {
   void preempt_now(size_t i);  // mark + release the pages (+ abort its split prefill)
   // A model call threw core::WaitTimeout (a two-card wait timed out; the model drained the cards and reset its
   // mailboxes): every running request not in `done` recomputes its sequence (preempted: re-prefill of prompt + output),
-  // or ends with Finish::error at its kWaitTimeoutsMax-th timeout with none of its calls done between them (a stall that
-  // does not stop), at its kWaitTimeoutsTotal-th timeout (stalls that come back faster than it can catch up), or when its
-  // output was not kept. The prefix cache is
+  // or ends with Finish::error at its kWaitTimeoutsMax-th timeout (stalls that do not stop, or that come back faster than
+  // it can catch up) or when its output was not kept. (A count of timeouts with no progress between them is not used: a
+  // request waiting at position 0 behind the other prompts makes none, and is not in the failed calls.) The prefix cache is
   // dropped (its snapshots may hold the call's state).
   void wait_recover(const std::exception &x, std::vector<std::pair<size_t, Finish>> &done);
-  static constexpr int kWaitTimeoutsMax = 3, kWaitTimeoutsTotal = 10;
+  static constexpr int kWaitTimeoutsMax = 8;
   void kv_stats();
   void sample_rows(std::vector<Pick> &picks);   // host picks of a step, rows in parallel
   void parallel(size_t n, const std::function<void(size_t)> &fn);
