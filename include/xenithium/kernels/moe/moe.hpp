@@ -276,6 +276,11 @@ void moe_split_tp(const MoeBlobLayout &full_lay, int hidden, int inter, int card
 // route_bias: device fp32 [experts], read when MoeShape::route_bias (sigmoid_norm).
 sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                       const float *route_bias = nullptr);
+// The prompt group's pass A (moe_cpu.hpp MoeCpuGroup): moe_decode's router and route launches for one chunk of 1..32 rows,
+// nothing more. The route writes sc.route and, through `cpu` (the chunk's own mailbox, its x rows in the group's host x,
+// a device state of its own), the chunk's pool list and x rows, as moe_decode's route does; no pool polls that mailbox.
+// sc.hits is not counted. bf16 x only (no a8, no rot), tp, MoeWeights::cold.
+MoeEvents moe_route_group(sycl::queue &q, const MoeShape &s, int rows, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeCpuLink &cpu);
 
 // ---- host reference ----------------------------------------------------------------------------
 // One expert as the checkpoint stores it, dequantised: w[k][n] = (q - 8) * scale (float).

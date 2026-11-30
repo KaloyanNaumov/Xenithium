@@ -268,6 +268,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   setup_moe_cpu();
+  setup_group();
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }
@@ -275,6 +276,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
+  release_group();
   graphs_.reset();
   experts_.reset();
   head_.reset();

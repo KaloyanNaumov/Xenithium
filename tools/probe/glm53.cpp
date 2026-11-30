@@ -205,7 +205,7 @@ void print_split(const g53::Model &m, int cap, double plain_ms, double prof_ms) 
 }  // namespace
 
 int cmd_glm53(int argc, char **argv) {
-  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank;
+  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, logits_out;
   int profile_prompt = 0;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
   int64_t context = 4096;
@@ -218,6 +218,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--tokens") tokens_file = v;
     else if (a == "--text") text_file = v;
     else if (a == "--save-rank") save_rank = v;
+    else if (a == "--logits-out") logits_out = v;
     else if (a == "--profile-prompt") profile_prompt = std::atoi(v);
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
@@ -233,7 +234,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--logits-out FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -304,6 +305,13 @@ int cmd_glm53(int argc, char **argv) {
   auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
     m.begin_sequence();
     const auto tp = clk::now();
+    if (const int g = m.prompt_group_rows(); g > 0 && prompt.size() > static_cast<size_t>(cap)) {  // XEN_PROMPT_GROUP
+      for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(g)) {
+        const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(g)));
+        m.prefill_group(prompt.data() + i, n, false, [&](int, int r) { next = m.tokens(r).back(); });
+      }
+      return ms_since(tp);  // (no route counts: the route records hold the last chunk only)
+    }
     for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
       const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
       m.step(prompt.data() + i, n);
@@ -317,6 +325,23 @@ int cmd_glm53(int argc, char **argv) {
   std::printf("glm53: prompt %zu tokens in %.1f ms (%.1f tok/s), %d graphs recorded\n", prompt.size(), prompt_ms,
               static_cast<double>(prompt.size()) * 1e3 / prompt_ms, m.graphs_recorded());
   const g53::Model::HitStats hit_prompt = m.hit_stats();
+  if (!logits_out.empty()) {  // the last prompt step's logits, fp32 [rows][vocab] (rows = the last step's), for A/B checks
+    const int lr = static_cast<int>((prompt.size() - 1) % static_cast<size_t>(cap)) + 1;
+    std::vector<float> lg;
+    m.logits(lr, lg);
+    FILE *f = std::fopen(logits_out.c_str(), "wb");
+    if (!f || std::fwrite(lg.data(), sizeof(float), lg.size(), f) != lg.size()) throw std::runtime_error("glm53: cannot write " + logits_out);
+    std::fclose(f);
+    std::printf("glm53: logits of the last %d prompt rows (%d x %lld fp32) -> %s\n", lr, lr, static_cast<long long>(cfg.vocab), logits_out.c_str());
+  }
+  if (m.prompt_group_rows() > 0) {
+    const auto &gs = m.group_stats();
+    std::printf("glm53: prompt group %s\n", m.load_stats().prompt_group.c_str());
+    std::printf("glm53: prompt group: %d calls, %d steps; host ms: pass A %.1f, pool groups %.1f, pass B %.1f, head %.1f, total %.1f; cold pairs %llu, "
+                "requests from the store %llu, not matched %llu; pool store %.1f MiB per card\n",
+                gs.calls, gs.chunks, gs.pass_a_ms, gs.pool_ms, gs.pass_b_ms, gs.head_ms, gs.total_ms, static_cast<unsigned long long>(gs.cold_pairs),
+                static_cast<unsigned long long>(gs.served), static_cast<unsigned long long>(gs.missed), static_cast<double>(gs.store_bytes) / 1048576.0);
+  }
   if (profile_prompt) {
     m.set_part_profile(true);
     m.reset_part_profile();

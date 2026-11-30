@@ -12,6 +12,7 @@
 #include "moe.hpp"
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -66,6 +67,25 @@ struct Model::Graphs {
 struct Model::PartRun {
   std::vector<std::pair<int, sycl::event>> marks;  // (part, barrier); marks[0] = the step's start (part -1)
   std::vector<kernels::MoeEvents> moe;             // card 0's moe_decode events
+};
+
+// The group's buffers. Device, per card: each chunk's residual streams, block input / output and mHC mix (the step
+// buffers' layout, chunk c at rows [c x step_cap, ...)), the chunks' position records, pass A's request counter. Pinned
+// host, per card: the chunks' mailboxes and the group's x rows (the route launch writes both).
+struct Model::Group {
+  int rows = 0, chunks = 0;
+  struct PerCard {
+    sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
+    kernels::MhcMix *mix = nullptr;
+    int32_t *seg = nullptr;    // [chunks][kSegRec]
+    kernels::MoeRoute *route = nullptr;  // [chunks]: pass A's route records of the layer (the group kernel's picks)
+    uint32_t *state = nullptr;  // pass A's route state (moe_cpu_state_init: on)
+    kernels::MoeCpuMail *mail = nullptr;  // pinned [chunks]
+    sycl::ext::oneapi::bfloat16 *xh = nullptr;         // pinned [chunks x kMoeCpuRows][hidden]
+    std::vector<void *> mem;
+  } card[2];
+  int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
+  kernels::MoeCpuGroup pool[2];
 };
 
 }  // namespace xenithium::arch::glm53
