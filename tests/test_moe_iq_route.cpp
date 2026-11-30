@@ -981,7 +981,7 @@ int run_golden() {
   k::MoeShape s;
   s.hidden = Hd, s.experts = E, s.topk = K, s.shared_gate = false;
   s.route = k::MoeRouteMode::sigmoid_norm, s.route_bias = true, s.route_scale = kGlmScale, s.route_floor = kGlmFloor;
-  int bad_layers = 0, bad_rows_total = 0, rule_bad = 0;
+  int bad_layers = 0, bad_rows_total = 0, rule_bad = 0, flog_bad = 0, f32_bad = 0;
   double tw_max = 0, lerr_max = 0;
   for (int L = 3; L <= 44; ++L) {
     const std::string sfx = "-" + std::to_string(L);
@@ -1004,15 +1004,17 @@ int run_golden() {
     std::vector<float> w(static_cast<size_t>(E) * Hd), bias(E);
     model.read_rows_f32(wt, 0, E, w.data());
     model.read_rows_f32(bt, 0, 1, bias.data());
-    for (auto &v : w) v = bfv(v);
-    std::vector<float> logits(static_cast<size_t>(T) * E);
+    std::vector<float> logits(static_cast<size_t>(T) * E), logits32(logits.size());  // bf16 router / fp32 router
     double lmax = 0, lss = 0;
     for (int r = 0; r < T; ++r)
       for (int e = 0; e < E; ++e) {
-        double acc = 0;
-        for (int i = 0; i < Hd; ++i) acc += static_cast<double>(w[static_cast<size_t>(e) * Hd + i]) * x[static_cast<size_t>(r) * Hd + i];
+        double acc = 0, acc32 = 0;
+        for (int i = 0; i < Hd; ++i) {
+          const float wv = w[static_cast<size_t>(e) * Hd + i], xv = x[static_cast<size_t>(r) * Hd + i];
+          acc += static_cast<double>(bfv(wv)) * xv, acc32 += static_cast<double>(wv) * xv;
+        }
         const float v = static_cast<float>(acc), g = gl[static_cast<size_t>(r) * E + e];
-        logits[static_cast<size_t>(r) * E + e] = v;
+        logits[static_cast<size_t>(r) * E + e] = v, logits32[static_cast<size_t>(r) * E + e] = static_cast<float>(acc32);
         lmax = std::max(lmax, std::fabs(static_cast<double>(v) - g));
         lss += static_cast<double>(g) * g;
       }
@@ -1021,15 +1023,19 @@ int run_golden() {
     k::moe_route_ref_logits(s, T, logits.data(), E, bias.data(), o);
     int bad_rows = 0;
     for (int r = 0; r < T; ++r) {
-      int lid[K];
+      int lid[K], fid[K], f32id[K];
       float lw[K];
       llama_route(gl + static_cast<size_t>(r) * E, bias.data(), E, K, kGlmFloor, kGlmScale, lid, lw);
-      bool same = true, rule = true;
+      llama_route(logits.data() + static_cast<size_t>(r) * E, bias.data(), E, K, kGlmFloor, kGlmScale, fid, lw);
+      llama_route(logits32.data() + static_cast<size_t>(r) * E, bias.data(), E, K, kGlmFloor, kGlmScale, f32id, lw);
+      bool same = true, rule = true, fl = true, f32 = true;
       for (int j = 0; j < K; ++j) {
         rule &= lid[j] == gid[r * K + j];
         same &= o.ids[r * K + j] == gid[r * K + j];
+        fl &= fid[j] == gid[r * K + j];
+        f32 &= f32id[j] == gid[r * K + j];
       }
-      rule_bad += !rule;
+      rule_bad += !rule, flog_bad += !fl, f32_bad += !f32;
       if (same) {
         for (int j = 0; j < K; ++j) tw_max = std::max(tw_max, rel_err(o.topw[r * K + j], gw[r * K + j]));
         continue;
@@ -1049,8 +1055,9 @@ int run_golden() {
     bad_layers += bad_rows > 0;
   }
   std::printf("golden route: %d of 42 layers with other ids (%d of %d rows); max weight error %.3g (rel); max logit error %.3g x rms "
-              "(bf16 router); llama_route on the golden logits: %d rows differ\n",
-              bad_layers, bad_rows_total, 42 * T, tw_max, lerr_max, rule_bad);
+              "(bf16 router); llama_route on the golden logits: %d rows differ\n"
+              "  without the bf16 logit rounding (llama_route on our fp32 logits): %d rows differ; and with the fp32 router: %d rows\n",
+              bad_layers, bad_rows_total, 42 * T, tw_max, lerr_max, rule_bad, flog_bad, f32_bad);
   expect(rule_bad == 0, "golden: llama_route on the golden logits gives the golden ids (the dump and the rule agree)");
   expect(bad_rows_total == 0, "golden: moe_route_ref_logits (bf16 router, fp32 logits) gives the golden ids in all 42 MoE layers");
   expect(tw_max <= 1e-3, "golden: weights within 1e-3 relative of ffn_moe_weights_scaled");
