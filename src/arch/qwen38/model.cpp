@@ -2357,7 +2357,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
   // GPU timestamps at the upstream 2.8 GHz, capped at the step bound (comm/wait_bound.hpp: real time <= 500 ms)
-  const uint64_t cycles = std::min<uint64_t>(static_cast<uint64_t>(std::max(1, o.timeout_ms)) * 2800000ull, k::kStepWaitTicks);
+  const uint64_t cycles = std::min<uint64_t>(static_cast<uint64_t>(std::max(1, o.timeout_ms)) * 2800000ull, k::step_wait_ticks());
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];

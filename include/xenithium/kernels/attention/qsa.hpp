@@ -181,7 +181,7 @@ struct QsaPairMail {
   uint32_t *inbox = nullptr;       // this card's (the partner writes it), qsa_pair_words(rows_max, hq) words
   uint32_t *peer_inbox = nullptr;  // the partner's (card ^ 1)
   uint32_t *error = nullptr;       // device word, 1 after a timed-out wait
-  uint64_t wait_cycles = kPromptWaitTicks;  // comm/wait_bound.hpp (a prefill call's partner may still be selecting)
+  uint64_t wait_cycles = prompt_wait_ticks();  // comm/wait_bound.hpp (a prefill call's partner may still be selecting)
   int rows_max = 0;                // rows per parity
 };
 size_t qsa_pair_words(int rows_max, int hq);
