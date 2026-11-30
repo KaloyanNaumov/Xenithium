@@ -24,9 +24,10 @@ constexpr int kAbItems = 32;
 
 // Experiment switches (WP4), read once. XEN_GDN_VR2=1: 2 value rows per item (64 items per head) for 1-row steps with
 // 1 previous row. XEN_GDN_PF=N: N more work-groups prefetch out_proj into L2 while the core runs (1 segment).
-// XEN_GDN_SWB=1: the committed S store goes write-back to L2 instead of uncached. All keep the same bits.
+// XEN_GDN_SWB=1: the committed S store goes write-back to L2 instead of uncached. XEN_GDN_NO2D=1: the a / b rows by
+// 1D loads even when aligned. All keep the same bits.
 struct CoreTune {
-  int vr2 = 0, pf = 0, swb = 0;
+  int vr2 = 0, pf = 0, swb = 0, no2d = 0;
 };
 inline const CoreTune &core_tune() {
   static const CoreTune t = [] {
@@ -35,6 +36,7 @@ inline const CoreTune &core_tune() {
     c.vr2 = g("XEN_GDN_VR2");
     c.pf = g("XEN_GDN_PF");
     c.swb = g("XEN_GDN_SWB");
+    c.no2d = g("XEN_GDN_NO2D");
     return c;
   }();
   return t;
@@ -45,6 +47,7 @@ struct CoreExtra {
   const void *pfp = nullptr;
   size_t pfb = 0;
   int swb = 0;
+  int ab2d = 0;  // a / b rows and x 64-byte aligned (hidden x 2 bytes a multiple of 64): 2D block loads, one message per row set
 };
 
 template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE>
@@ -140,7 +143,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int npf = ex.pf;
   const uint8_t *pfp = static_cast<const uint8_t *>(ex.pfp);
   const size_t pfb = ex.pfb;
-  const bool swb = ex.swb != 0;
+  const bool swb = ex.swb != 0, ab2d = ex.ab2d != 0;
   return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE>>(
       sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh + npf) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -164,12 +167,23 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         auto crow = [&](int j) SYCL_ESIMD_FUNCTION { return static_cast<size_t>(j < srows ? j : srows - 1); };
 
         // ---- 0: every global load ----
-        // First the loads that do not depend on the segment's record, so that they overlap its round trip: the conv taps,
-        // this step's projection rows, z, the norm weight, the head's scalars and (ABI) x and the a / b weights. Then the
-        // record (one block load) and what it selects: S, the window, the previous step's rows and a / b. The staged rows
-        // stay in registers until every load is out (an SLM store waits for its load: one store between two loads costs
-        // a round trip); the 16-row instance stores them as they come (its registers are full).
+        // The segment's record first (its round trip heads the longest chain; a load issued behind 16 others waits for a
+        // free scoreboard id). Then the loads that do not depend on it, so that they overlap its round trip: the conv taps,
+        // this step's projection rows, z, the norm weight, the head's scalars and (ABI) x and the a / b weights. Then what
+        // the record selects: S, the window, the previous step's rows and a / b. The staged rows stay in registers until
+        // every load is out (an SLM store waits for its load: one store between two loads costs a round trip); the 16-row
+        // instance stores them as they come (its registers are full).
         constexpr bool kRegStage = KM <= 8;
+        int acc0 = 0, par = hpar;
+        size_t slot = 0;
+        if (segm) {
+          const esimd::simd<int32_t, 8> rw = esimd::block_load<int32_t, 8>(sgr);
+          acc0 = rw[kSegAccept];
+          par = rw[kSegParity] & 1;
+          slot = static_cast<size_t>(rw[kSegSlot]);
+        } else {
+          acc0 = accept[0];
+        }
         int ch0[3];
         esimd::simd<float, VR * kGdnTaps> wt[3];
         esimd::simd<float, VR> cst[3][kRegStage ? NR : 1];  // this step's rows (raw fp32), staged after the loads
@@ -190,7 +204,19 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         const bf16 *pwa = wa + static_cast<size_t>(hv) * H, *pwb = wb + static_cast<size_t>(hv) * H;
         esimd::simd<bf16, (ABI > 0 ? ABI : 1) * kAbW> la, lb, lx[NR];
         if constexpr (ABI > 0) {
-          if (abit) {
+          if (abit && ab2d) {  // [ABI][512] views of the rows: item i's 16 columns, all ABI iterations in one message
+            constexpr unsigned kPitch = kAbItems * kAbW * sizeof(bf16) - 1;
+            esimd::simd<uint16_t, ABI * kAbW> ta = esimd::load_2d<uint16_t, kAbW, ABI>(reinterpret_cast<const uint16_t *>(pwa), kPitch, ABI - 1, kPitch, i * kAbW, 0);
+            esimd::simd<uint16_t, ABI * kAbW> tb = esimd::load_2d<uint16_t, kAbW, ABI>(reinterpret_cast<const uint16_t *>(pwb), kPitch, ABI - 1, kPitch, i * kAbW, 0);
+            la = ta.template bit_cast_view<bf16>();
+            lb = tb.template bit_cast_view<bf16>();
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+              esimd::simd<uint16_t, ABI * kAbW> tx =
+                  esimd::load_2d<uint16_t, kAbW, ABI>(reinterpret_cast<const uint16_t *>(x + (r0 + crow(r)) * H), kPitch, ABI - 1, kPitch, i * kAbW, 0);
+              lx[r] = tx.template bit_cast_view<bf16>();
+            }
+          } else if (abit) {
 #pragma unroll
           for (int j = 0; j < ABI; ++j) {
             const int k0 = i * kAbW + j * kAbItems * kAbW;
@@ -200,16 +226,6 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
             for (int r = 0; r < NR; ++r) lx[r].template select<kAbW, 1>(j * kAbW) = esimd::block_load<bf16, kAbW>(x + (r0 + crow(r)) * H + k0);
           }
           }
-        }
-        int acc0 = 0, par = hpar;
-        size_t slot = 0;
-        if (segm) {
-          const esimd::simd<int32_t, 8> rw = esimd::block_load<int32_t, 8>(sgr);
-          acc0 = rw[kSegAccept];
-          par = rw[kSegParity] & 1;
-          slot = static_cast<size_t>(rw[kSegSlot]);
-        } else {
-          acc0 = accept[0];
         }
         // the tree word and the previous step's accepted-row mask (0 / 0: a chain)
         const uint64_t tw = TREE ? rec_word(sgr, kSegTree, kSegTreeHi) : 0ull, pmask = TREE ? rec_word(sgr, kSegPath, kSegPathHi) : 0ull;
@@ -224,7 +240,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
         float *Sp = S + slot * sS + (static_cast<size_t>(hv) * kD + i * VR) * kD;
         esimd::simd<float, VR * kD> Sb;
 #pragma unroll
-        for (int j = 0; j < VR; ++j) Sb.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(Sp + j * kD);
+        for (int j = 0; j < VR; ++j)  // 512-byte messages (d64 x 64): half the scoreboard ids of 256-byte d32 loads
+          Sb.template bit_cast_view<uint64_t>().template select<kD / 2, 1>(j * kD / 2) = esimd::block_load<uint64_t, kD / 2>(reinterpret_cast<const uint64_t *>(Sp + j * kD));
         esimd::simd<float, VR> win[3][3];
         esimd::simd<float, VR> pst[3][kRegStage ? NP : 1];  // the previous step's rows [0, NP)
 #pragma unroll
@@ -564,6 +581,10 @@ sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
       ex.pfb = w.out.kind == DenseKind::i8 ? nk : w.out.kind == DenseKind::bf16 ? 2 * nk : nk / 4;
     }
     ex.pf = ex.pfp ? t.pf : 0;
+  }
+  {
+    const auto a64 = [](const void *p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; };
+    ex.ab2d = !t.no2d && a64(w.a) && a64(w.b) && a64(x) && (static_cast<size_t>(s.hidden) * sizeof(bf16)) % 64 == 0;
   }
   if constexpr (NR == 1 && NP == 1 && !TREE && KM == kGdnRows) {
     if (t.vr2) return core_abi_vr<2, SWISH, NR, NP, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out, ex);
