@@ -151,7 +151,7 @@ struct MoeCpuLink {
   int min_rows = 1;  // steps with fewer rows keep every expert on the card (> 1 makes a row's bits depend on the batch)
   int min_cold = 2;  // per row: a row routing to fewer of the layer's pool experts keeps them on the card (one cold
                                // read hides behind the hot ones; a row's own count, so batch-invariant)
-  uint64_t wait_cycles = kStepWaitTicks;  // the wait launch's bound (comm/wait_bound.hpp; the model sets it from timeout_ms)
+  uint64_t wait_cycles = step_wait_ticks();  // the wait launch's bound (comm/wait_bound.hpp; the model sets it from timeout_ms)
   // A timeout neither computes the expert on the card nor turns the path off (ExpertStoreOptions::cold_map: no kernel
   // can read the blob): the expert's partial keeps stale values and the mailbox's timeouts word tells the host.
   bool no_fallback = false;
@@ -193,7 +193,7 @@ struct MoeWire {
   uint32_t *inbox = nullptr;
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = kStepWaitTicks;  // comm/wait_bound.hpp
+  uint64_t wait_cycles = step_wait_ticks();  // comm/wait_bound.hpp
   // TP4: four cards (comm/wire.hpp WireQuad: two hops, every card ((p0 + p1) + (p2 + p3)); the inbox
   // then holds a slot region per hop: moe_wire_words with MoeShape:cards 4). inbox / peer_inbox unused.
   WireQuad quad{};
