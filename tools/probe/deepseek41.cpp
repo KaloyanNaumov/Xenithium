@@ -84,7 +84,7 @@ using XchgStats = xenithium::arch::common::ExchangeStats;
 xenithium::arch::common::ExpertExchange *exchange_of(ds::Model &m) { return m.exchange(); }
 #else
 struct XchgStats {
-  int64_t steps = 0, picks = 0, hot_picks = 0, exchanges = 0, dropped = 0, late_worker = 0, late_copy = 0;
+  int64_t steps = 0, picks = 0, hot_picks = 0, exchanges = 0, dropped = 0, skipped_cold = 0, late_worker = 0, late_copy = 0, page_drops = 0;
 };
 struct NoExchange {
   XchgStats stats() const { return {}; }
@@ -126,12 +126,13 @@ std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuSta
 
 std::string xchg_line(const XchgStats &a, const XchgStats &b) {  // b - a
   const int64_t steps = b.steps - a.steps;
-  char s[256];
-  std::snprintf(s, sizeof s, "hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped, late boundaries %lld (worker) + %lld (copies)",
+  char s[320];
+  std::snprintf(s, sizeof s, "hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped (%lld not in the page cache), late boundaries %lld (worker) + %lld (copies), %lld page drops",
                 b.picks > a.picks ? 100.0 * static_cast<double>(b.hot_picks - a.hot_picks) / static_cast<double>(b.picks - a.picks) : 0.0,
                 static_cast<long long>(steps), static_cast<long long>(b.exchanges - a.exchanges),
                 steps > 0 ? static_cast<double>(b.exchanges - a.exchanges) / static_cast<double>(steps) : 0.0, static_cast<long long>(b.dropped - a.dropped),
-                static_cast<long long>(b.late_worker - a.late_worker), static_cast<long long>(b.late_copy - a.late_copy));
+                static_cast<long long>(b.skipped_cold - a.skipped_cold), static_cast<long long>(b.late_worker - a.late_worker),
+                static_cast<long long>(b.late_copy - a.late_copy), static_cast<long long>(b.page_drops - a.page_drops));
   return s;
 }
 
