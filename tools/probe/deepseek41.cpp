@@ -19,6 +19,10 @@
 // count of fed steps where its top-1 is the fed id, the first step that differs, and for each difference its top 5 and
 // whether the fed id is in them. --out-ids FILE: the generated ids (whitespace-separated, the decode inputs then the
 // last pick); with --feed also FILE.top5, one line per fed step: step, fed id, top-5 ids.
+// --ppl N: perplexity of the first N ids of --tokens, scored as llama-perplexity scores one chunk of n_ctx = N: the logits
+// at position i predict id i+1 for i in [N/2, N-1), NLL from the fp32 log-softmax of the full vocabulary, PPL = exp(mean
+// NLL). The run is the --feed path: the prompt is ids 0..N/2, then ids N/2+1..N-2 are fed one row per step (it sets --feed
+// and --gen). With --out-ids also FILE.nll, one line per scored position: position, id, NLL.
 // --dump DIR: fp32 dumps of each layer for every step with llama.cpp's tensor names (graphs off, no profiling step).
 // --hot-gib G: VRAM for hot experts on each card (default: what is free after the rest, less the reserve).
 // --reserve-gib G: VRAM kept free on each card (default 3.5: card A drives the monitor and keeps 3 GiB free).
@@ -113,9 +117,10 @@ void print_dist(const char *what, const std::vector<double> &v) {
 std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuStats &b) {  // b - a
   const uint64_t req = b.requests - a.requests;
   char s[256];
-  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu timeouts",
+  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu over 100 ms, %llu timeouts",
                 static_cast<unsigned long long>(req), static_cast<unsigned long long>(b.experts - a.experts), req ? (b.busy_us - a.busy_us) / static_cast<double>(req) : 0.0,
-                b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.timeouts - a.timeouts));
+                b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.late - a.late),
+                static_cast<unsigned long long>(b.timeouts - a.timeouts));
   return s;
 }
 
@@ -317,7 +322,7 @@ int cmd_deepseek41(int argc, char **argv) {
   int profile_prompt = 0, chat = 0, think = 0;
   int step_cap = 32, xchg = -1;
   double xchg_cache = 4;
-  int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0;
+  int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0, ppl = 0;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5, reserve_gib_b = -1;
   int host_attn = 0, layers = 0;
@@ -339,6 +344,7 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
     else if (a == "--feed") feed = std::atoi(v);
+    else if (a == "--ppl") ppl = std::atoi(v);
     else if (a == "--dump") dump = v;
     else if (a == "--hot-gib") hot_gib = std::atof(v);
     else if (a == "--reserve-gib") reserve_gib = std::atof(v);
@@ -358,7 +364,7 @@ int cmd_deepseek41(int argc, char **argv) {
     else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
-    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
+    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
                                 "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--out-ids FILE]");
@@ -435,6 +441,15 @@ int cmd_deepseek41(int argc, char **argv) {
     if (cfg.bos >= 0 && !prompt.empty()) prompt[0] = static_cast<int32_t>(cfg.bos);
   }
   if (prompt_len > 0 && static_cast<size_t>(prompt_len) < prompt.size()) prompt.resize(static_cast<size_t>(prompt_len));
+  const int ppl_first = ppl / 2;
+  std::vector<int32_t> ppl_ids;  // the scored chunk
+  if (ppl > 0) {
+    if (tokens_file.empty() || ppl < 4 || prompt.size() < static_cast<size_t>(ppl))
+      throw std::invalid_argument("deepseek41: --ppl N needs --tokens with N >= 4 ids or more (the file has " + std::to_string(prompt.size()) + ")");
+    ppl_ids.assign(prompt.begin(), prompt.begin() + ppl);
+    prompt.assign(ppl_ids.begin(), ppl_ids.end() - 1);  // id N-1 is only a target
+    feed = gen = ppl - 2 - ppl_first;
+  }
   if (feed < 0 || feed > gen || (feed > 0 && tokens_file.empty())) throw std::invalid_argument("deepseek41: --feed needs --tokens and 0 <= N <= --gen");
   if (static_cast<size_t>(feed) >= prompt.size()) throw std::invalid_argument("deepseek41: --feed leaves no prompt");
   const std::vector<int32_t> fed(prompt.end() - feed, prompt.end());
@@ -477,6 +492,20 @@ int cmd_deepseek41(int argc, char **argv) {
     }
     return t;
   };
+  // --ppl: the NLL of each scored position (fp32 log-softmax of the full vocabulary, summed in double).
+  std::vector<double> nll;
+  auto score = [&](int rows) {
+    if (ppl == 0) return;
+    m.logits(rows, lg);
+    const size_t V = lg.size() / static_cast<size_t>(rows);
+    const float *r = lg.data() + (static_cast<size_t>(rows) - 1) * V;
+    const int32_t target = ppl_ids[static_cast<size_t>(ppl_first) + 1 + nll.size()];
+    float mx = r[0];
+    for (size_t v = 1; v < V; ++v) mx = std::max(mx, r[v]);
+    double sum = 0;
+    for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(r[v] - mx));
+    nll.push_back(std::log(sum) - static_cast<double>(r[target] - mx));
+  };
   auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
     m.begin_sequence();
     const auto tp = clk::now();
@@ -487,7 +516,10 @@ int cmd_deepseek41(int argc, char **argv) {
       meter.after(n);
       next = m.tokens(n).back();
       if (count_routes) count(n);
-      if (feed > 0 && i + static_cast<size_t>(n) >= prompt.size()) top5.assign(1, top5_of(n));
+      if (feed > 0 && i + static_cast<size_t>(n) >= prompt.size()) {
+        top5.assign(1, top5_of(n));
+        if (count_routes) score(n);
+      }
     }
     return ms_since(tp);
   };
@@ -524,6 +556,7 @@ int cmd_deepseek41(int argc, char **argv) {
     count(1);
     picks.push_back(next);
     if (i + 1 < feed) top5.push_back(top5_of(1));
+    if (i < feed) score(1);
   }
   out.push_back(next);
   std::printf("deepseek41: generated");
@@ -551,6 +584,18 @@ int cmd_deepseek41(int argc, char **argv) {
     std::printf("deepseek41: fed check: top-1 == fed id at %d of %d steps (%.1f %%; D-M1 needs 95 %% over 512); first difference at step %d; "
                 "%d of %d differences have the fed id in the top 5\n",
                 same, feed, 100.0 * same / feed, first, in5, feed - same);
+  }
+  if (ppl > 0) {
+    double sum = 0;
+    for (double x : nll) sum += x;
+    const double mean = sum / static_cast<double>(nll.size());
+    std::printf("deepseek41: perplexity: n_ctx %d, first %d, %zu scored positions, mean NLL %.6f, PPL %.4f (llama-perplexity scoring of one chunk)\n", ppl,
+                ppl_first, nll.size(), mean, std::exp(mean));
+    if (!out_ids.empty()) {
+      std::ofstream o(out_ids + ".nll");
+      for (size_t i = 0; i < nll.size(); ++i) o << ppl_first + static_cast<int>(i) << ' ' << ppl_ids[static_cast<size_t>(ppl_first) + 1 + i] << ' ' << nll[i] << '\n';
+      if (!o) throw std::runtime_error("deepseek41: cannot write " + out_ids + ".nll");
+    }
   }
   if (!out_ids.empty()) {
     std::ofstream o(out_ids);
@@ -589,8 +634,8 @@ int cmd_deepseek41(int argc, char **argv) {
     m.set_profiling(false);
   }
   const auto cs = m.moe_cpu_stats();
-  std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu timeouts, longest %.0f us\n",
+  std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu over 100 ms, %llu timeouts, longest %.0f us\n",
               m.wire_errors(), m.cards_agree() ? "yes" : "NO", static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
-              static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+              static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.late), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
   return 0;
 }

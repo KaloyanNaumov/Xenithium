@@ -646,6 +646,7 @@ void MoeCpuPool::serve(uint32_t r) {
   busy_ns_.fetch_add(ns, std::memory_order_relaxed);
   if (ns > max_ns_.load(std::memory_order_relaxed)) max_ns_.store(ns, std::memory_order_relaxed);  // only the poller writes it
   if (ns > static_cast<uint64_t>(kMoeCpuSlowUs) * 1000u) slow_.fetch_add(1, std::memory_order_relaxed);
+  if (ns > static_cast<uint64_t>(kMoeCpuLateUs) * 1000u) late_.fetch_add(1, std::memory_order_relaxed);
   for (uint64_t m = step_max_ns_.load(std::memory_order_relaxed); ns > m && !step_max_ns_.compare_exchange_weak(m, ns, std::memory_order_relaxed);) {
   }
 }
