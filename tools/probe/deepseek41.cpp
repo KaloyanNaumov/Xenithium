@@ -113,9 +113,10 @@ void print_dist(const char *what, const std::vector<double> &v) {
 std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuStats &b) {  // b - a
   const uint64_t req = b.requests - a.requests;
   char s[256];
-  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu timeouts",
+  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu over 100 ms, %llu timeouts",
                 static_cast<unsigned long long>(req), static_cast<unsigned long long>(b.experts - a.experts), req ? (b.busy_us - a.busy_us) / static_cast<double>(req) : 0.0,
-                b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.timeouts - a.timeouts));
+                b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.late - a.late),
+                static_cast<unsigned long long>(b.timeouts - a.timeouts));
   return s;
 }
 
@@ -589,8 +590,8 @@ int cmd_deepseek41(int argc, char **argv) {
     m.set_profiling(false);
   }
   const auto cs = m.moe_cpu_stats();
-  std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu timeouts, longest %.0f us\n",
+  std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu over 100 ms, %llu timeouts, longest %.0f us\n",
               m.wire_errors(), m.cards_agree() ? "yes" : "NO", static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
-              static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+              static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.late), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
   return 0;
 }

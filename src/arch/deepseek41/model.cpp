@@ -825,6 +825,7 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
     st.requests += cpu_pool_[c]->served();
     st.experts += cpu_pool_[c]->experts();
     st.slow += cpu_pool_[c]->slow();
+    st.late += cpu_pool_[c]->late();
     st.busy_us += cpu_pool_[c]->busy_us();
     st.max_us = std::max(st.max_us, cpu_pool_[c]->max_us());
     st.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);

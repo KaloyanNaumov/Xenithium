@@ -142,6 +142,7 @@ class Model {
   struct MoeCpuStats {
     uint64_t requests = 0, experts = 0, timeouts = 0;
     uint64_t slow = 0;  // requests above 3 ms (MoeCpuPool::slow)
+    uint64_t late = 0;  // requests above 100 ms (MoeCpuPool::late)
     double busy_us = 0, max_us = 0;
   };
   MoeCpuStats moe_cpu_stats() const;
