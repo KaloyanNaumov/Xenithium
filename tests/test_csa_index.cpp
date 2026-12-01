@@ -448,6 +448,10 @@ void judge(std::vector<Card> &cs, const k::CsaShape &s, int l, int rows, const s
   for (size_t c = 1; c < cs.size(); ++c) card_diff += ids[c] != ids[0] || n[c] != n[0] || (csrc && (blk[c] != blk[0] || nb[c] != nb[0]));
   const auto cnt = rd(*cs[0].q, cs[0].sc.cnt, rows);
   const auto keys = rd(*cs[0].q, cs[0].sc.score, static_cast<size_t>(rows) * stride);
+  // the score kernel runs (and writes cnt) only when a row of the step sees more than 512 rows
+  int max_nv = 0;
+  for (int r = 0; r < rows; ++r) max_nv = std::max(max_nv, ref[r]->nv);
+  const bool launched = max_nv > T;
   std::vector<int32_t> cb, cnb;
   if (cuse) {
     cb = rd(*cs[0].q, cs[0].sel[s.cand_src].blocks, static_cast<size_t>(rows) * KB);
@@ -486,7 +490,7 @@ void judge(std::vector<Card> &cs, const k::CsaShape &s, int l, int rows, const s
     std::vector<int32_t> want;
     for (int e : topk_keys(kk, T)) want.push_back(idmap[e]);
     const int32_t *got = &ids[0][static_cast<size_t>(r) * T];
-    if (cnt[r] != C || n[0][r] != static_cast<int>(want.size()) || !std::equal(want.begin(), want.end(), got)) {
+    if ((launched && cnt[r] != C) || n[0][r] != static_cast<int>(want.size()) || !std::equal(want.begin(), want.end(), got)) {
       if (a.topk_bad < 3) std::printf("  layer %d nv %d: device ids are not the top-k of the device scores (cnt %d / %d, n %d / %zu)\n", l, nv, cnt[r], C, n[0][r], want.size());
       ++a.topk_bad;
     }
@@ -744,8 +748,9 @@ void test_long(xenithium::Fabric &f, int cards, int N, int reps) {
   }
   expect(outside == 0, fmt("long %d, layer 4: every selected row inside the candidate blocks (%lld outside)", N, static_cast<long long>(outside)));
   if (cards > 1) expect(card_diff == 0, fmt("long %d: both cards' selections bit-identical (%lld differ)", N, static_cast<long long>(card_diff)));
-  // time of one 1-row csa_index at position P on card 0 (wall time over `reps` calls; it rewrites the same values)
-  Card &d = cs[0];
+  // time of one 1-row csa_index at position P on the last card (2 cards: card B with ZE_ENABLE_PCI_ID_DEVICE_ORDER=1), wall time
+  // over `reps` calls (it rewrites the same values) and the device time of each kernel
+  Card &d = cs.back();
   d.q->memcpy(d.pos, &P, 4).wait();
   const k::CsaStep stp{d.pos, P + 1, 0, 0};
   // device time of one event in us (0 for an event that did not run)
