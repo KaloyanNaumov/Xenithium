@@ -368,6 +368,129 @@ sycl::event score_fast(sycl::queue &q, const CsaShape &s, const Role &ro, int ro
   });
 }
 
+// ---- score_mt (A1b): score() for long rows. score() forms A (the 32 q heads, fp32 -> rope -> bf16) again in every
+// thread, 16 KB of fp32 reads and the rope per 16 scored rows, 4 times the key bytes. Here the W threads of a work-group
+// form A once into SLM (8 KB bf16, each (head block, chunk) as the 128-value DPAS operand), then each thread scores MT
+// tiles of 16 rows (tile = (group x MT + m) x W + t) with all 4 head blocks, as score_fast<1> does: the same A values,
+// the same DPAS chain per head block, the same head-order sum: the same bits.
+template <int W>
+class CsaScoreMtK;
+template <int W>
+sycl::event score_mt(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const CsaSel *cand,
+                     const SegW &sw, int bound, int MT, const CsaIndexScratch &sc) {
+  static_assert(32 % W == 0, "score_mt: the 32 A pieces split evenly over the threads");
+  constexpr int PPT = 32 / W;  // A pieces (head block, chunk) per thread
+  const float *yiq = sc.yiq, *yx = sc.yx, *rope = w.rope;
+  const bf16 *ikc = kv.ik;
+  const int32_t *pages0 = kv.pages, *rec = sw.rec;
+  const int32_t *cblk = cand ? cand->blocks : nullptr, *cnb = cand ? cand->nblocks : nullptr;
+  uint32_t *out = sc.score;
+  int32_t *cnt_out = sc.cnt;
+  const int slot_pages = kv.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows, R = ro.ratio, xn = w.x.n, xw = ro.xw;
+  const int stride = sc.score_stride, cbs = s.cand_blocks;
+  const int nchunk = (bound + 15) / 16, ngrp = (nchunk + W * MT - 1) / (W * MT);
+  return q.parallel_for<CsaScoreMtK<W>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(ngrp) * W}, {1, W}),
+                                        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<32 * 256>();
+    const int r = static_cast<int>(it.get_global_id(0)), g = static_cast<int>(it.get_group(1)), t = static_cast<int>(it.get_local_id(1));
+    const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+    const int p = srw.pos, nv = (p + 1) / R;
+    const int32_t *bl = cblk ? cblk + static_cast<size_t>(r) * cbs : nullptr;
+    int cnt = nv;
+    if (bl) {
+      const int nb = cnb[r];
+      cnt = nb ? kBS * (nb - 1) + nv - kBS * bl[nb - 1] : 0;
+    }
+    if (g == 0 && t == 0) cnt_out[r] = cnt;
+    if (cnt <= kCsaTopK || g * W * MT * 16 >= cnt) return;  // the same for every thread of the work-group
+    const float *qrow = yiq + static_cast<size_t>(r) * kIH * kID;
+    const float *cr = rope + static_cast<size_t>(p) * kCsaRot;
+    // A into SLM: piece pc = hb * 8 + kq, formed as score_fast forms a
+#pragma unroll
+    for (int pi = 0; pi < PPT; ++pi) {
+      const int pc = t * PPT + pi, hb = pc / 8, kq = pc % 8;
+      const bool rot = kq >= (kID - kCsaRot) / 16;
+      esimd::simd<float, 8> rc(1.f), rs(0.f);
+      if (rot) {
+        const int m0 = kq * 8 - (kID - kCsaRot) / 2;
+        rc = esimd::block_load<float, 8>(cr + m0);
+        rs = esimd::block_load<float, 8>(cr + kCsaRot / 2 + m0);
+      }
+      esimd::simd<bf16, 128> a;
+#pragma unroll
+      for (int rr = 0; rr < 8; ++rr) {
+        esimd::simd<float, 16> v = esimd::block_load<float, 16>(qrow + (hb * 8 + rr) * kID + kq * 16);
+        if (rot) {
+          const esimd::simd<float, 8> x0 = v.template select<8, 2>(0), x1 = v.template select<8, 2>(1);
+          v.template select<8, 2>(0) = x0 * rc - x1 * rs;
+          v.template select<8, 2>(1) = x0 * rs + x1 * rc;
+        }
+        a.template select<16, 1>(rr * 16) = v;
+      }
+      esimd::simd<uint32_t, 64> au = a.template bit_cast_view<uint32_t>();
+      esimd::slm_block_store<uint32_t, 64>(static_cast<uint32_t>(pc * 256), au);
+    }
+    esimd::barrier();
+    const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
+    const esimd::simd<float, 32> wv = esimd::block_load<float, 32>(yx + static_cast<size_t>(r) * xn + xw) * kCsaIdxScale;
+#pragma unroll 1
+    for (int m = 0; m < MT; ++m) {
+      const int e0 = ((g * MT + m) * W + t) * 16;
+      if (e0 >= cnt) break;
+      uint32_t roff[16];
+#pragma unroll
+      for (int pp = 0; pp < 16; ++pp) {
+        int e = e0 + pp;
+        e = e < cnt ? e : cnt - 1;
+        const int row = bl ? bl[e / kBS] * kBS + e % kBS : e;
+        roff[pp] = static_cast<uint32_t>(phys_row(pages, row) * kID);
+      }
+      esimd::simd<float, 512> c(0.f);
+#pragma unroll 1
+      for (int h = 0; h < 2; ++h) {
+        esimd::simd<bf16, 1024> kt;  // [16 rows][64 dims]
+#pragma unroll
+        for (int pp = 0; pp < 16; ++pp) kt.template select<64, 1>(pp * 64) = esimd::block_load<bf16, 64>(ikc + roff[pp] + h * 64);
+        esimd::simd<uint32_t, 512> kd = kt.template bit_cast_view<uint32_t>();  // [16 rows][32 dim pairs]
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int kq = h * 4 + j;
+          esimd::simd<uint32_t, 128> bd;
+#pragma unroll
+          for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 32>(j * 8 + pp);
+          const esimd::simd<bf16, 256> bk = bd.template bit_cast_view<bf16>();
+#pragma unroll
+          for (int hb = 0; hb < 4; ++hb) {
+            esimd::simd<uint32_t, 64> au = esimd::slm_block_load<uint32_t, 64>(static_cast<uint32_t>((hb * 8 + kq) * 256));
+            const esimd::simd<bf16, 128> a = au.template bit_cast_view<bf16>();
+            esimd::simd<float, 128> cc = c.template select<128, 1>(hb * 128);
+            cc = xmx::dpas<8, 8, float, float, bf16, bf16>(cc, bk, a);
+            c.template select<128, 1>(hb * 128) = cc;
+          }
+        }
+      }
+      esimd::simd<float, 16> acc(0.f);
+#pragma unroll
+      for (int hb = 0; hb < 4; ++hb) {
+        esimd::simd<float, 128> cc = c.template select<128, 1>(hb * 128);
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+          esimd::simd<float, 16> v = cc.template select<16, 1>(rr * 16);
+          v.merge(esimd::simd<float, 16>(0.f), v < 0.f);
+          acc += v * static_cast<float>(wv[hb * 8 + rr]);
+        }
+      }
+      const esimd::simd<uint32_t, 16> bits = acc.template bit_cast_view<uint32_t>();
+      esimd::simd<uint32_t, 16> key = bits | 0x80000000u;
+      key.merge(~bits, (bits & 0x80000000u) != 0u);
+      const esimd::simd<uint32_t, 16> idx(0u, 1u);
+      uint32_t *dst = out + static_cast<size_t>(r) * stride + e0;
+      if (e0 + 16 <= cnt) esimd::block_store<uint32_t, 16>(dst, key);
+      else esimd::scatter<uint32_t, 16>(dst, idx * 4u, key, idx < static_cast<uint32_t>(cnt - e0));
+    }
+  });
+}
+
 int env_int(const char *name, int dflt) {
   const char *e = std::getenv(name);
   return e && *e ? std::atoi(e) : dflt;
@@ -379,12 +502,21 @@ int env_int(const char *name, int dflt) {
 // long context its extra key reads cost more than the extra threads give. XEN_CSA_SCORE_OLD=1 or XEN_CSA_SCORE_NT
 // (1, 2, 4) fix the form.
 constexpr long kScoreNt4Max = 512, kScoreNt2Max = 1536;  // work-groups
+constexpr long kScoreMtThreads = 2048;  // score_mt: the threads it aims at (8 per XVE at 128 GRF, 32 Xe cores)
 sycl::event score_any(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const CsaSel *cand,
                       const SegW &sw, int bound, const CsaIndexScratch &sc) {
   static const bool old = env_int("XEN_CSA_SCORE_OLD", 0) != 0;
   static const int nt_env = env_int("XEN_CSA_SCORE_NT", 0);
   const long wg = static_cast<long>(rows) * ((bound + 15) / 16);
-  if (old || (!nt_env && wg > kScoreNt2Max)) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+  if (old) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+  if (!nt_env && wg > kScoreNt2Max) {
+    // A1b: score_mt in place of score() (XEN_CSA_SCORE_MT=0: score()); MT tiles per thread for about kScoreMtThreads
+    // threads (8 per work-group).
+    static const bool mt_on = env_int("XEN_CSA_SCORE_MT", 1) != 0;
+    if (!mt_on) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+    const int mt = static_cast<int>(std::min<long>(16, std::max<long>(1, (wg + kScoreMtThreads - 1) / kScoreMtThreads)));
+    return score_mt<8>(q, s, ro, rows, w, kv, cand, sw, bound, mt, sc);
+  }
   const int nt = nt_env ? nt_env : wg <= kScoreNt4Max ? 4 : 2;
   if (nt == 1) return score_fast<1>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
   if (nt == 2) return score_fast<2>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
