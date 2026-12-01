@@ -22,6 +22,7 @@
 // --dump DIR: fp32 dumps of each layer for every step with llama.cpp's tensor names (graphs off, no profiling step).
 // --hot-gib G: VRAM for hot experts on each card (default: what is free after the rest, less the reserve).
 // --reserve-gib G: VRAM kept free on each card (default 3.5: card A drives the monitor and keeps 3 GiB free).
+// --reserve-gib-b G: VRAM kept free on card B in place of --reserve-gib (room for the owner's gemma server to load).
 // --rank FILE: XRC1 route counts, the hot set's order.
 // --step-cap N: rows per step at most (1..32, default 32).
 // --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
@@ -318,7 +319,7 @@ int cmd_deepseek41(int argc, char **argv) {
   double xchg_cache = 4;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0;
   int64_t context = 4096;
-  double hot_gib = -1, reserve_gib = 3.5;
+  double hot_gib = -1, reserve_gib = 3.5, reserve_gib_b = -1;
   int host_attn = 0, layers = 0;
   double min_mem_gib = 60, warm_gib = 61;
   for (int i = 0; i < argc; ++i) {
@@ -341,6 +342,7 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--dump") dump = v;
     else if (a == "--hot-gib") hot_gib = std::atof(v);
     else if (a == "--reserve-gib") reserve_gib = std::atof(v);
+    else if (a == "--reserve-gib-b") reserve_gib_b = std::atof(v);
     else if (a == "--rank") rank = v;
     else if (a == "--context") context = std::atoll(v);
     else if (a == "--graphs") graphs = std::atoi(v);
@@ -357,7 +359,7 @@ int cmd_deepseek41(int argc, char **argv) {
   }
   if (dir.empty())
     throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
-                                "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
+                                "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--out-ids FILE]");
   if (chat && text_file.empty()) throw std::invalid_argument("deepseek41: --chat 1 needs --text FILE");
@@ -372,6 +374,7 @@ int cmd_deepseek41(int argc, char **argv) {
   mo.context = context;
   mo.hot_bytes_per_card = hot_gib < 0 ? -1 : static_cast<int64_t>(hot_gib * 1073741824.0);
   mo.reserve_gib = reserve_gib;
+  mo.reserve_gib_b = reserve_gib_b;
   mo.rank_file = rank;
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;

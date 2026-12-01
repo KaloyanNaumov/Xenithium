@@ -263,20 +263,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
   std::vector<double> rank;  // [MoE slot][expert] (every layer is a slot)
   {
-    double free_now = -1;
+    // A hot expert is on every card (TP), so the card with the least room after its reserve sets the hot budget.
+    double free_now = -1, room_now = -1;
     for (int c = 0; c < nc_; ++c) {
       const auto v = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
       if (!v.ok) {
         free_now = -1;
         break;
       }
+      const double reserve = (c == 1 && opt.reserve_gib_b >= 0 ? opt.reserve_gib_b : opt.reserve_gib) * kGiB;
       free_now = free_now < 0 ? static_cast<double>(v.free) : std::min(free_now, static_cast<double>(v.free));
+      room_now = room_now < 0 ? v.free - reserve : std::min(room_now, v.free - reserve);
     }
     if (free_now < 0 && opt.hot_bytes_per_card < 0) throw std::runtime_error("deepseek41 model: sysman free VRAM unavailable; set hot_bytes_per_card");
     int64_t hot = opt.hot_bytes_per_card;
     if (free_now >= 0) {
       ls_.free_after_dense_gib = free_now / kGiB;
-      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
+      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(room_now));
       hot = hot < 0 ? room : std::min(hot, room);
     }
     if (!opt.rank_file.empty()) {
