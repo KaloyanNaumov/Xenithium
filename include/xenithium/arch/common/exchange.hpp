@@ -153,8 +153,7 @@ class ExpertExchange {
   void choose();
   void choose_random(std::vector<Move> &mv);
   void run_worker_job(Batch &b);  // page reads + gather (worker thread; inline in sync mode)
-  int64_t pages_out(int m, int e);  // GGUF pages of the expert not in the page cache (mincore); worker thread only
-  void will_need(int m, int e) const;
+  int64_t read_pages(int m, int e);  // GGUF pages of the expert not in the page cache; asks the kernel to read them
   bool start_copies(Batch &b);    // false: nothing left to copy
   bool copies_done();
   void finish(Batch &b);
