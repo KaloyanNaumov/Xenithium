@@ -82,6 +82,8 @@ struct ModelOptions {
                                      // buffered pread, 8 threads, about 3.6 GB/s); no populate at load. 0 = off
   int layers = 0;                    // debug: run only the first n layers, then the head (Config::truncated); 0 = all.
                                      // For a first card check on the dev pack (trunk of layers 0-2, 14, 20)
+  int dense_bytes = 1;                // debug: 2 = bf16 dense matrices (q_a | kv, q_b, Wob, head, engram kv) in place of
+                                     // int8; Woa and the shared expert stay int8 (their kernels take int8 only)
   double min_mem_avail_gib = 60;     // refuse to load below this MemAvailable (spec D8 rule 4: the page cache for the cold
                                      // experts would be under 40 GiB). 0 = no check (tests, the dev pack)
 };

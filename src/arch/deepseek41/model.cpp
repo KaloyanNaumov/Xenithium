@@ -125,6 +125,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   p.rows = step_cap_;
   p.context = cap_;
   p.seqs = 1;
+  p.dense_bytes = opt.dense_bytes;
+  if (const char *e = std::getenv("XEN_DS_DENSE_BYTES")) p.dense_bytes = std::atoi(e);  // debug: the probe has no flag yet
+  if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::invalid_argument("deepseek41 model: dense_bytes must be 1 or 2");
   const auto plan = dense_plan(cfg_, ck_, p);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);

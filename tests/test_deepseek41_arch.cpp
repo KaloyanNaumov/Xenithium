@@ -403,7 +403,8 @@ void synthetic_checkpoint() {
         if (!mat || at.dtype != t.dtype || at.numel() / at.dim(0) != cols || (sp.split == m::DenseSpec::Split::rows && at.dim(0) % 2))
           bad(a + ": does not append to " + sp.name);
       }
-      if (sp.store == m::DenseSpec::Store::i8 && db != 1) bad(sp.name + ": int8 at dense_bytes 2");
+      const bool i8_only = sp.name.find("attn_output_a") != std::string::npos || sp.name.find("_shexp") != std::string::npos;
+      if (sp.store == m::DenseSpec::Store::i8 && db != 1 && !i8_only) bad(sp.name + ": int8 at dense_bytes 2");
       if (arch->classify(sp.name).comp != sp.comp || arch->classify(sp.name).layer != sp.layer) bad(sp.name + ": comp / layer differ from classify");
     }
     int once = 0, missing = 0;
