@@ -131,6 +131,11 @@ class Model {
 
   // A fresh sequence: position 0, no tokens (the attention states are rewritten as the positions come).
   void begin_sequence();
+  // After a step or prompt call threw on a CPU-pool timeout (the server's request then ends with an error): waits for the
+  // cards' queues and for each pool to answer the card's last request (the late job writes y and done; no step reads them
+  // after this wait), clears the group serve and the mailboxes' timeouts words, then begin_sequence. false = it cannot
+  // recover (a wire error, a device error, or a pool still busy after wait_ms): the caller stops.
+  bool recover_after_pool_timeout(int wait_ms);
   // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
   void step(const int32_t *tokens, int rows);
   // A prompt of n tokens at the sequence's position: the prompt group pass when it is on (below), else steps of
@@ -284,6 +289,7 @@ class Model {
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
   kernels::MoeCpuLink cpu_link_[2];
+  uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
   bool graphs_on_ = false, profiling_ = false;
   int graphs_n_ = 0;
   std::set<std::string> dumped_;

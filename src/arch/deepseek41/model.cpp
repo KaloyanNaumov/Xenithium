@@ -860,6 +860,7 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
     st.max_us = std::max(st.max_us, cpu_pool_[c]->max_us());
     st.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);
   }
+  st.timeouts += timeouts_cleared_;  // the words recover_after_pool_timeout cleared
   return st;
 }
 
@@ -931,6 +932,36 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
     q.wait();
   }
   return t;
+}
+
+bool Model::recover_after_pool_timeout(int wait_ms) {
+  try {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (wire_errors() != 0u) return false;
+  } catch (...) {
+    return false;
+  }
+  bool timed_out = false;  // only the mailbox's timeout: any other error stops as before
+  for (int c = 0; c < nc_ && cpu_on_; ++c)
+    timed_out = timed_out || (cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_ACQUIRE) != 0u);
+  if (!timed_out) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    k::MoeCpuMail *mail = cpu_link_[c].mail;
+    if (!cpu_pool_[c] || !mail) continue;
+    // the cards are idle, so req is the last request; the poller serves the newest req and then writes done = req
+    while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
+      if (since_ms(t0) > wait_ms) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    if (cpu_pool_[c]) cpu_pool_[c]->serve_group(nullptr);  // a group call that threw before its end left it set
+    if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
+  }
+  std::fprintf(stderr, "deepseek41 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
+  begin_sequence();
+  return true;
 }
 
 // no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).
