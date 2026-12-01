@@ -992,6 +992,7 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
   }
   std::fprintf(stderr, "deepseek41 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
   begin_sequence();
+  ++recoveries_;
   return true;
 }
 

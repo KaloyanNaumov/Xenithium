@@ -175,7 +175,7 @@ class Backend final : public serve::Backend {
     s.params.logprobs = 2;
     const int g1 = m.graphs_recorded();
     warm_ = true;
-    const double ms = be.warm_up({{g}, {s}});
+    const double ms = warm_up_or_recover(be, m, {{g}, {s}});  // a pool timeout in it: the model recovers, the server goes on
     request_end();
     warm_ = false;
     m.reset_hit_stats();  // the totals count the user requests only

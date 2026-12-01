@@ -89,6 +89,7 @@ struct FakeModel {
     begin_sequence();
     return true;
   }
+  uint64_t pool_recoveries() const { return static_cast<uint64_t>(recovered); }
   int64_t capacity() const { return cap; }
   const FakeConfig &config() const { return cfg; }
   int step_rows_cap() const { return kRowsCap; }
@@ -318,6 +319,46 @@ void engine_pool_timeout() {
   }
 }
 
+// The server's warm-up (warm_up_or_recover, as serve.cpp start calls it): a pool timeout in a warm-up request (a cold
+// page cache at start) is not fatal: the call returns, the server starts, and the engine then serves a request as a
+// fresh sequence. Without a timeout the call returns the warm-up's time.
+void warm_up_pool_timeout() {
+  FakeModel fm;
+  fm.fail_step = 1;  // the first warm-up request's second prompt step
+  d::StepAdapter<FakeModel> a(fm, 128);
+  core::BatchEngine e(a, batch_config());
+  core::WarmRequest w;
+  w.prompt = prompt_of(5, 40);
+  w.params.temperature = 0;
+  w.params.max_tokens = 4;
+  w.params.ignore_eos = true;
+  bool threw = false;
+  double ms = 0;
+  try {
+    ms = d::warm_up_or_recover(e, fm, {{w}, {w}});
+  } catch (const std::exception &x) {
+    threw = true;
+    std::printf("  warm-up threw: %s\n", x.what());
+  }
+  expect(!threw && ms < 0 && fm.recovered == 1, "warm-up: a pool timeout in a warm-up request: the model recovered once, the warm-up returns (the server starts)");
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.max_tokens = 10;
+  const auto p1 = prompt_of(6, 50);
+  e.submit(1, p1, p);
+  const bool done = c.wait(1);
+  e.stop();
+  expect(done && c.fin[1] == core::Finish::length && c.toks[1] == reference(p1, 10) && fm.errors == 0,
+         "warm-up: after it, a request gives the greedy reply of a fresh sequence");
+  FakeModel f2;
+  d::StepAdapter<FakeModel> a2(f2, 128);
+  core::BatchEngine e2(a2, batch_config());
+  const double ms2 = d::warm_up_or_recover(e2, f2, {{w}});
+  expect(ms2 >= 0 && f2.recovered == 0 && f2.errors == 0, "warm-up: without a timeout it returns its wall time and no recovery runs");
+}
+
 // The step meter behind the adapter: it times the decode steps (1 row) only, and reads this process's counters.
 void meter() {
   FakeModel fm;
@@ -381,6 +422,7 @@ int main() {
     exchange();
     engine_host_paths();
     engine_pool_timeout();
+    warm_up_pool_timeout();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;
