@@ -518,7 +518,7 @@ int cmd_deepseek41(int argc, char **argv) {
     nll.push_back(std::log(sum) - static_cast<double>(r[target] - mx));
   };
   // A fresh sequence, the prompt in steps of up to cap rows; wall ms. The main run (count_routes) takes the prompt group
-  // pass when it is on (XEN_DS_PROMPT_GROUP=1) and --save-rank is not given (count() reads the routes of each step).
+  // pass when it is on (the default; XEN_DS_PROMPT_GROUP=0 turns it off) and --save-rank is not given (count() reads the routes of each step).
   auto run_prompt = [&](bool count_routes) {
     m.begin_sequence();
     const auto tp = clk::now();

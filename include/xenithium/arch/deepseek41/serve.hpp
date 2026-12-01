@@ -111,6 +111,7 @@ class StepMeter {
   explicit StepMeter(std::function<uint64_t()> background = {}) : background_(std::move(background)) { reset(); }
   void reset() {
     ms_.clear(), mb_.clear();
+    first_ = false;
     avail0_ = avail_min_ = mem_available_kib();
     n_ = 0;
   }
@@ -125,6 +126,8 @@ class StepMeter {
       const int64_t r = drive_read_bytes();
       const uint64_t b = background_ ? background_() : 0;
       const double bytes = r < 0 || r0_ < 0 ? 0.0 : static_cast<double>(r - r0_) - static_cast<double>(b - b0_);
+      if (!first_) first_ = true, w0_ = t0_;
+      w1_ = Clock::now();
       ms_.push_back(ms);
       mb_.push_back(std::max(0.0, bytes) / 1e6);
     }
@@ -139,7 +142,10 @@ class StepMeter {
     std::sort(v.begin(), v.end());
     return v[std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size() - 1) + 0.5))];
   }
-  // "decode 512 steps: 23.10 tok/s (median 43.29 ms, p90 47.01 ms, longest 81.20 ms at step 17); drive MB per decode
+  // The first tok/s is 1000 / the median step (the D-MB/D-M1 numbers). "mean" is steps / the sum of the step times; "wall"
+  // is steps / (end of the last 1-row step - start of the first): it also holds the host work between the steps.
+  // "decode 512 steps: 23.10 tok/s (median 43.29 ms, p90 47.01 ms, longest 81.20 ms at step 17); mean 21.9 tok/s, wall
+  //  21.5 tok/s; drive MB per decode
   //  token mean 17.1, p95 50.0, 301 steps with a drive read; anon 9.12 GiB; MemAvailable 84.1 GiB at the start, lowest 79.0 GiB"
   std::string line() const {
     double mean = 0;
@@ -151,11 +157,16 @@ class StepMeter {
       if (ms_[i] > ms_[longest]) longest = i;
     }
     const double med = pct(ms_, 0.5);
-    char b[512];
+    double sum = 0;
+    for (double v : ms_) sum += v;
+    const double wall = first_ ? std::chrono::duration<double, std::milli>(w1_ - w0_).count() : 0.0;
+    const double n = static_cast<double>(ms_.size());
+    char b[640];
     std::snprintf(b, sizeof b,
-                  "decode %zu steps: %.2f tok/s (median %.2f ms, p90 %.2f ms, longest %.2f ms at step %zu); drive MB per decode token mean %.1f, p95 %.1f, "
+                  "decode %zu steps: %.2f tok/s (median %.2f ms, p90 %.2f ms, longest %.2f ms at step %zu); mean %.2f tok/s, wall %.2f tok/s; drive MB per decode token mean %.1f, p95 %.1f, "
                   "%zu steps with a drive read; anon %.2f GiB; MemAvailable %.1f GiB at the start, lowest %.1f GiB",
-                  ms_.size(), med > 0 ? 1e3 / med : 0.0, med, pct(ms_, 0.9), ms_.empty() ? 0.0 : ms_[longest], longest, mean, pct(mb_, 0.95), with,
+                  ms_.size(), med > 0 ? 1e3 / med : 0.0, med, pct(ms_, 0.9), ms_.empty() ? 0.0 : ms_[longest], longest,
+                  sum > 0 ? 1e3 * n / sum : 0.0, wall > 0 ? 1e3 * n / wall : 0.0, mean, pct(mb_, 0.95), with,
                   static_cast<double>(anon_kib()) / 1048576.0, static_cast<double>(avail0_) / 1048576.0, static_cast<double>(avail_min_) / 1048576.0);
     return b;
   }
@@ -163,7 +174,8 @@ class StepMeter {
  private:
   std::function<uint64_t()> background_;
   std::vector<double> ms_, mb_;
-  Clock::time_point t0_;
+  Clock::time_point t0_, w0_, w1_;
+  bool first_ = false;
   int64_t r0_ = 0, avail0_ = -1, avail_min_ = -1;
   uint64_t b0_ = 0, n_ = 0;
 };
@@ -227,7 +239,7 @@ class StepAdapter final : public core::StepModel {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek41 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
     if constexpr (requires { m_.prompt_group_rows(); }) {
-      if (m_.prompt_group_rows() > 0) {  // the prompt group pass (XEN_DS_PROMPT_GROUP=1); one call takes the n tokens
+      if (m_.prompt_group_rows() > 0) {  // the prompt group pass (on by default; XEN_DS_PROMPT_GROUP=0 = off); one call takes the n tokens
         if (meter_) meter_->before();
         m_.prompt(tokens, n, on_rows != nullptr, [&](int i, int rows) {
           last_ = rows - 1;
