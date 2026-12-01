@@ -255,7 +255,7 @@ sycl::event score(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
 // t 4 / NT .. (t + 1) 4 / NT. Each thread reads the 16 key rows in two halves of 64 dims (16 x 128 B block loads, the
 // VNNI order built in registers) and runs the same DPAS chain per head block as score() (8 chunks of 16 dims in order),
 // so C is the same. relu(C) of each block goes to SLM; thread 0 forms sum_h relu(C[h]) iw[h] in head order as score()
-// does: the same bits. XEN_CSA_SCORE_NT = 1, 2 or 4 (default 4); XEN_CSA_SCORE_OLD=1 runs score() instead.
+// does: the same bits. score_any() below chooses the form.
 template <int NT>
 class CsaScoreFastK;
 template <int NT>
@@ -373,11 +373,19 @@ int env_int(const char *name, int dflt) {
   return e && *e ? std::atoi(e) : dflt;
 }
 
+// The score form by the launch's work-groups, rows x 16-row chunks (all forms give the same bits). Card B, 2026-12-01
+// 05:56, 1 row, device us: 128-256 chunks: NT 4 7.1-7.7, NT 2 10.4-12.5, score() 14.4-18.1; 1024: NT 4 16.6, NT 2 13.8,
+// score() 15.4; 2188-4375: NT 4 35.4-62.0, NT 2 31.6-53.3, score() 30.3-52.3. NT 4 fills the card at short context; at
+// long context its extra key reads cost more than the extra threads give. XEN_CSA_SCORE_OLD=1 or XEN_CSA_SCORE_NT
+// (1, 2, 4) fix the form.
+constexpr long kScoreNt4Max = 512, kScoreNt2Max = 1536;  // work-groups
 sycl::event score_any(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const CsaSel *cand,
                       const SegW &sw, int bound, const CsaIndexScratch &sc) {
   static const bool old = env_int("XEN_CSA_SCORE_OLD", 0) != 0;
-  static const int nt = env_int("XEN_CSA_SCORE_NT", 4);
-  if (old) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+  static const int nt_env = env_int("XEN_CSA_SCORE_NT", 0);
+  const long wg = static_cast<long>(rows) * ((bound + 15) / 16);
+  if (old || (!nt_env && wg > kScoreNt2Max)) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+  const int nt = nt_env ? nt_env : wg <= kScoreNt4Max ? 4 : 2;
   if (nt == 1) return score_fast<1>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
   if (nt == 2) return score_fast<2>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
   return score_fast<4>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
@@ -511,12 +519,138 @@ void topk_l(sycl::nd_item<1> it, const topk::SelSlm &m, int N, Valid valid, Key 
   if (li == 0) *out_n = all ? nv : K;
 }
 
+// ---- topk_f: topk_l with fewer group-wide steps (A1b), the same result. (1) No valid count: every key is valid.
+// (2) One 64-bit OR reduction gives the OR and the AND of the keys. The highest bit where they differ is the highest bit
+// where kmax and kmin differ, and every key has the same bits above it, so the start prefix is the same. The caller
+// forms the item's part v (its keys i = li, li + L, ...) while it fills the SLM keys. (3) One barrier per radix pass:
+// every sub-group finds the digit itself (no shared digit), with three histogram buffers H3 (3 x 256; pass p clears the
+// buffer of pass p + 2, which the scans of pass p - 1 read before this pass's barrier).
+template <int L, bool AGG, class Key, class Id>
+void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id, int K, int32_t *out, int32_t *out_n) {
+  const auto grp = it.get_group();
+  const auto sg = it.get_sub_group();
+  const int li = static_cast<int>(it.get_local_id(0));
+  const bool all = N <= K;
+  uint32_t T = 0;
+  int need = 0;
+  if (!all) {
+    v = sycl::reduce_over_group(grp, v, sycl::bit_or<uint64_t>());
+    const uint32_t kor = static_cast<uint32_t>(v >> 32), kand = ~static_cast<uint32_t>(v);
+    const uint32_t diff = kor ^ kand;
+    need = K;
+    for (int i = li; i < 512; i += L) H3[i] = 0;
+    sycl::group_barrier(grp);  // the SLM keys and the cleared buffers 0 and 1
+    if (diff == 0) {
+      T = kor;
+    } else {
+      int left = 32 - sycl::clz(diff);
+      uint32_t prefix = left == 32 ? 0u : (kor >> left) << left;
+      const int SG = static_cast<int>(sg.get_local_linear_range()), ln = static_cast<int>(sg.get_local_linear_id());
+      bool stop = false;
+      for (int p = 0; left > 0; ++p) {
+        const int wdt = left < 8 ? left : 8, shift = left - wdt;
+        const uint32_t dmask = (1u << wdt) - 1u;
+        const uint32_t himask = left == 32 ? 0u : ~((1u << left) - 1u);
+        uint32_t *H = H3 + (p % 3) * 256;
+        using slm_add = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+        if constexpr (AGG) {
+          // The keys share their top bits, so in the first pass most keys hit one or two bins, and the SLM adds to one
+          // bin wait for each other. Each sub-group first adds up its lanes of the same digit (two rounds: the largest
+          // remaining digit, one add by lane 0), and the lanes still left add 1 each. The same histogram.
+          for (int b0 = 0; b0 < N; b0 += L) {
+            const int i = b0 + li;
+            int d = -1;
+            if (i < N) {
+              const uint32_t k = key(i);
+              if ((k & himask) == prefix) d = static_cast<int>((k >> shift) & dmask);
+            }
+#pragma unroll
+            for (int rr = 0; rr < 2; ++rr) {
+              const int ld = sycl::reduce_over_group(sg, d, sycl::maximum<int>());
+              if (ld < 0) break;
+              const bool mine = d == ld;
+              const int c = sycl::reduce_over_group(sg, mine ? 1 : 0, sycl::plus<int>());
+              if (ln == 0) slm_add(H[ld]).fetch_add(static_cast<uint32_t>(c));
+              if (mine) d = -1;
+            }
+            if (d >= 0) slm_add(H[d]).fetch_add(1u);
+          }
+        } else {
+          for (int i = li; i < N; i += L) {
+            const uint32_t k = key(i);
+            if ((k & himask) == prefix) slm_add(H[(k >> shift) & dmask]).fetch_add(1u);
+          }
+        }
+        sycl::group_barrier(grp);
+        // the digit: the bins from the top, SG at a time, to the bin where the count reaches need (one lane, h > 0)
+        const int nbin = static_cast<int>(dmask) + 1;
+        int base = 0, dsel = 0, csel = 0, esel = 0;
+        for (int j0 = 0; j0 < nbin; j0 += SG) {
+          const int dg = static_cast<int>(dmask) - (j0 + ln);
+          const int h = dg >= 0 ? static_cast<int>(H[dg]) : 0;
+          const int cum = base + sycl::inclusive_scan_over_group(sg, h, sycl::plus<int>());
+          const int hl = sycl::reduce_over_group(sg, cum >= need && cum - h < need ? ln : SG, sycl::minimum<int>());
+          if (hl < SG) {
+            dsel = sycl::select_from_group(sg, dg, hl);
+            csel = sycl::select_from_group(sg, cum - h, hl);
+            esel = sycl::select_from_group(sg, cum == need ? 1 : 0, hl);
+            break;
+          }
+          base = sycl::select_from_group(sg, cum, SG - 1);
+        }
+        uint32_t *Hc = H3 + ((p + 2) % 3) * 256;
+        for (int i = li; i < 256; i += L) Hc[i] = 0;
+        need -= csel;
+        prefix |= static_cast<uint32_t>(dsel) << shift;
+        left = shift;
+        stop = esel != 0;
+        if (stop) break;
+      }
+      if (stop && left > 0) {
+        T = prefix - 1u;  // prefix > 0: a zero floor would take every key, more than K
+        need = 0;
+      } else {
+        T = prefix;
+      }
+    }
+  }
+  // ordered compaction as in topk_l
+  const int per = (N + L - 1) / L, i0 = std::min(N, li * per), i1 = std::min(N, i0 + per);
+  int ceq = 0, cgt = 0;
+  for (int i = i0; i < i1; ++i) {
+    if (all) {
+      ++cgt;
+      continue;
+    }
+    const uint32_t k = key(i);
+    cgt += k > T;
+    ceq += k == T;
+  }
+  const int packed = sycl::exclusive_scan_over_group(grp, (ceq << 16) | cgt, sycl::plus<int>());
+  const int eq_before = packed >> 16, gt_before = packed & 0xFFFF;
+  int o = gt_before + (eq_before < need ? eq_before : need);
+  {
+    int e = eq_before;
+    for (int i = i0; i < i1; ++i) {
+      bool take = all;
+      if (!all) {
+        const uint32_t k = key(i);
+        take = k > T || (k == T && e++ < need);
+      }
+      if (take) out[o++] = id(i);
+    }
+  }
+  if (li == 0) *out_n = all ? N : K;
+}
+
+inline uint64_t orand_part(uint32_t k) { return (static_cast<uint64_t>(k) << 32) | static_cast<uint64_t>(~k); }
+
 // ---- select: one work-group of 1024 items per (row, job). Job rows: the top 512 of the row's scored rows (every one
 // when there are 512 or fewer), mapped to row ids. Job blocks (candidate source): the top cand_blocks blocks by their
 // best key, the newest block pinned above all. Both: exact, ties to the lowest index, ascending (topk_wg).
-template <int L>
+template <int L, int FAST>
 class CsaSelectK;
-template <int L>
+template <int L, int FAST>
 sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, bool do_rows, bool do_blocks, const CsaSel &out,
                    const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
   const uint32_t *keys0 = sc.score;
@@ -536,10 +670,10 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
   }();
   const int slm_keys = slm_keys_host;  // a copy the kernel captures
   return q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
+    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(768), h);  // topk_l: 2 x 256, topk_f: 3 x 256
     sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
     sycl::local_accessor<uint32_t, 1> sk(sycl::range<1>(std::max(1, slm_keys)), h);
-    h.parallel_for<CsaSelectK<L>>(sycl::nd_range<1>(static_cast<size_t>(rows) * jobs * L, L),
+    h.parallel_for<CsaSelectK<L, FAST>>(sycl::nd_range<1>(static_cast<size_t>(rows) * jobs * L, L),
                                [=](sycl::nd_item<1> it) {
       const int g = static_cast<int>(it.get_group(0)), r = g / jobs, job = g % jobs, li = static_cast<int>(it.get_local_id(0));
       const bool rows_job = do_rows && job == 0;
@@ -555,13 +689,24 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
           cnt = nb ? kBS * (nb - 1) + nv - kBS * bl[nb - 1] : 0;
         }
         const bool big = cnt > kCsaTopK, in_slm = big && cnt <= slm_keys;  // the same for the whole work-group
-        if (in_slm) {
-          for (int i = li; i < cnt; i += L) sk[i] = keys[i];
-          sycl::group_barrier(it.get_group());
+        auto rkey = [&](int i) { return in_slm ? static_cast<uint32_t>(sk[i]) : big ? keys[i] : 0u; };
+        auto rid = [&](int i) { return bl ? bl[i / kBS] * kBS + i % kBS : i; };
+        if constexpr (FAST != 0) {
+          uint64_t v = 0;
+          if (big)
+            for (int i = li; i < cnt; i += L) {
+              const uint32_t k = keys[i];
+              if (in_slm) sk[i] = k;
+              v |= orand_part(k);
+            }
+          topk_f<L, FAST == 2>(it, &hist[0], cnt, v, rkey, rid, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r);
+        } else {
+          if (in_slm) {
+            for (int i = li; i < cnt; i += L) sk[i] = keys[i];
+            sycl::group_barrier(it.get_group());
+          }
+          topk_l<L>(it, m, cnt, [](int) { return true; }, rkey, rid, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r);
         }
-        topk_l<L>(
-            it, m, cnt, [](int) { return true; }, [&](int i) { return in_slm ? static_cast<uint32_t>(sk[i]) : big ? keys[i] : 0u; },
-            [&](int i) { return bl ? bl[i / kBS] * kBS + i % kBS : i; }, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r);
       } else {
         const int nb = (nv + kBS - 1) / kBS;
         const bool big = nb > KB;
@@ -574,25 +719,40 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
           return k;
         };
         const bool in_slm = big && nb <= slm_keys;
-        if (in_slm) {
-          for (int b = li; b < nb; b += L) sk[b] = bkey(b);
-          sycl::group_barrier(it.get_group());
+        auto skey = [&](int b) { return in_slm ? static_cast<uint32_t>(sk[b]) : bkey(b); };
+        if constexpr (FAST != 0) {
+          uint64_t v = 0;
+          if (big)
+            for (int b = li; b < nb; b += L) {
+              const uint32_t k = bkey(b);
+              if (in_slm) sk[b] = k;
+              v |= orand_part(k);
+            }
+          topk_f<L, FAST == 2>(it, &hist[0], nb, v, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * cbs, nblk + r);
+        } else {
+          if (in_slm) {
+            for (int b = li; b < nb; b += L) sk[b] = bkey(b);
+            sycl::group_barrier(it.get_group());
+          }
+          topk_l<L>(it, m, nb, [](int) { return true; }, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * cbs, nblk + r);
         }
-        topk_l<L>(
-            it, m, nb, [](int) { return true; }, [&](int b) { return in_slm ? static_cast<uint32_t>(sk[b]) : bkey(b); }, [](int b) { return b; }, KB,
-            blk + static_cast<size_t>(r) * cbs, nblk + r);
       }
     });
   });
 }
 
-// XEN_CSA_SEL_ITEMS = 256, 512 or 1024 (default 1024): the select work-group size (the same selection).
+// XEN_CSA_SEL_ITEMS = 256, 512 or 1024 (default 1024): the select work-group size (the same selection). At 1024,
+// XEN_CSA_SEL_FAST: 2 (default) = topk_f with sub-group aggregated histogram adds, 1 = topk_f, 0 = topk_l (the same
+// selection in all three).
 sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, bool do_rows, bool do_blocks, const CsaSel &out,
                    const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
   static const int items = env_int("XEN_CSA_SEL_ITEMS", 1024);
-  if (items <= 256) return select_l<256>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
-  if (items <= 512) return select_l<512>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
-  return select_l<1024>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  static const int fast = env_int("XEN_CSA_SEL_FAST", 2);
+  if (items <= 256) return select_l<256, 0>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  if (items <= 512) return select_l<512, 0>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  if (fast >= 2) return select_l<1024, 2>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  if (fast == 1) return select_l<1024, 1>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  return select_l<1024, 0>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
 }
 
 void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaIndexWeights &w, const CsaKv *kv, const CsaSel *sel,
