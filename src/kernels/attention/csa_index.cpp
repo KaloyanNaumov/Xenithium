@@ -255,8 +255,7 @@ sycl::event score(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
 // t 4 / NT .. (t + 1) 4 / NT. Each thread reads the 16 key rows in two halves of 64 dims (16 x 128 B block loads, the
 // VNNI order built in registers) and runs the same DPAS chain per head block as score() (8 chunks of 16 dims in order),
 // so C is the same. relu(C) of each block goes to SLM; thread 0 forms sum_h relu(C[h]) iw[h] in head order as score()
-// does: the same bits. XEN_CSA_SCORE_NT = 1, 2 or 4 forces NT (default 0: auto, see score_any); XEN_CSA_SCORE_OLD=1 runs
-// score() instead.
+// does: the same bits. score_any() below chooses the form.
 template <int NT>
 class CsaScoreFastK;
 template <int NT>
@@ -374,22 +373,19 @@ int env_int(const char *name, int dflt) {
   return e && *e ? std::atoi(e) : dflt;
 }
 
-// The work-item count up to which score_any adds threads per tile (auto NT): about the card's resident thread count.
-constexpr long kScoreThreads = 1024;
-
+// The score form by the launch's work-groups, rows x 16-row chunks (all forms give the same bits). Card B, 2026-12-01
+// 05:56, 1 row, device us: 128-256 chunks: NT 4 7.1-7.7, NT 2 10.4-12.5, score() 14.4-18.1; 1024: NT 4 16.6, NT 2 13.8,
+// score() 15.4; 2188-4375: NT 4 35.4-62.0, NT 2 31.6-53.3, score() 30.3-52.3. NT 4 fills the card at short context; at
+// long context its extra key reads cost more than the extra threads give. XEN_CSA_SCORE_OLD=1 or XEN_CSA_SCORE_NT
+// (1, 2, 4) fix the form.
+constexpr long kScoreNt4Max = 512, kScoreNt2Max = 1536;  // work-groups
 sycl::event score_any(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const CsaSel *cand,
                       const SegW &sw, int bound, const CsaIndexScratch &sc) {
   static const bool old = env_int("XEN_CSA_SCORE_OLD", 0) != 0;
   static const int nt_env = env_int("XEN_CSA_SCORE_NT", 0);
-  if (old) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
-  int nt = nt_env;
-  if (nt <= 0) {
-    // auto: more threads per tile only while the card has idle threads. Measured on card B (layer-20 shape, 1 row,
-    // A2 06:08): 4K (64 tiles) NT 4 7.1, NT 2 10.4, old 14.4 us; 70K (1094 tiles) NT 4 62.0, NT 2 53.3, old 52.3 us.
-    const long tiles = static_cast<long>(rows) * ((bound + 15) / 16);
-    nt = tiles * 4 <= kScoreThreads ? 4 : tiles * 2 <= kScoreThreads ? 2 : 0;
-    if (nt == 0) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
-  }
+  const long wg = static_cast<long>(rows) * ((bound + 15) / 16);
+  if (old || (!nt_env && wg > kScoreNt2Max)) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
+  const int nt = nt_env ? nt_env : wg <= kScoreNt4Max ? 4 : 2;
   if (nt == 1) return score_fast<1>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
   if (nt == 2) return score_fast<2>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
   return score_fast<4>(q, s, ro, rows, w, kv, cand, sw, bound, sc);
