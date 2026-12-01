@@ -1,14 +1,14 @@
 // Gate for MLA + DSA decode (kernels/attention/mla.hpp) against the host reference mla_ref_step with bf16_points.
 // Weights: GLM-5.3-Flash layer 3 from $XEN_MLA_WTS (default below: weights.json + L3/*.f32). When the folder has no
 // weights.json, the test uses synthetic random weights (scale 1 / sqrt(k)).
-// The device weights: Wa, Wqb and Wo int8 per row, Wia and Wiqb bf16, attn_k_b and attn_v_b int8 per (head, row). XEN_MLA_KVB16=1: attn_k_b / attn_v_b raw bf16 (the G1 store plan).
+// The device weights: Wa, Wqb, Wiqb and Wo int8 per row (XEN_MLA_IQB16=1: Wiqb bf16), Wia bf16, attn_k_b and attn_v_b int8 per (head, row). XEN_MLA_KVB16=1: attn_k_b / attn_v_b raw bf16 (the G1 store plan).
 // The reference uses the same dequantised and bf16 values.
 // One sequence. The block input of position p is x = bf16(N(0, 1) attn_norm), from a seed that is a function of p.
 // Context N: the first checked row is at position N - 1 (it sees N tokens). N = 100, 2,051 (the last context without a
 // selection), 2,052 (the first context with a selection) and 8,192. mla_store fills the cache in 32-row steps. Then
 // decode steps of 1, 4 and 32 rows at position N - 1 are compared with the reference:
 //   out     per-row relative L2 <= 2e-2 (the test prints each row's value and the max abs difference)
-//   cache   latent rows and pooled keys <= 2 bf16 ulps, or <= 2^-8 x the row's rms (values near zero)
+//   cache   latent rows <= 2 bf16 ulps, pooled keys <= 4 (at most 1 in 10^4 over 2), or <= 2^-8 x the row's rms (values near zero)
 //   select  device sel vs the reference pools. A pool in only one of the two sets must be a near-tie: its reference
 //           score is within 1e-5 relative of the 512th score (scale at least 1e-3 x the largest |score|).
 // XEN_MLA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire. Then both
@@ -190,6 +190,10 @@ void round_bf16(std::vector<float> &v) {
   for (auto &x : v) x = bfr(x);
 }
 
+bool iqb16() {
+  static const bool v = std::getenv("XEN_MLA_IQB16") && std::atoi(std::getenv("XEN_MLA_IQB16")) == 1;
+  return v;
+}
 bool kvb16() {
   static const bool v = std::getenv("XEN_MLA_KVB16") && std::atoi(std::getenv("XEN_MLA_KVB16")) == 1;
   return v;
@@ -200,7 +204,9 @@ struct Host {
   std::vector<int8_t> a, qb, kb, vb;  // a [2048][H], qb [64 x 256][QR], kb [64 x 512][256], vb [64 x 256][512]
   std::vector<float> a_s, qb_s, kb_s, vb_s;
   std::vector<uint16_t> ia, iqb;               // ia [288][H], iqb [4096][QR]
-  std::vector<uint16_t> kb16, vb16;            // XEN_MLA_KVB16=1: attn_k_b / attn_v_b as raw bf16 (no scale)
+  std::vector<uint16_t> kb16, vb16;
+  std::vector<int8_t> iqb8;                    // Wiqb int8 per row (the default; XEN_MLA_IQB16=1: bf16 in iqb)
+  std::vector<float> iqb8_s;            // XEN_MLA_KVB16=1: attn_k_b / attn_v_b as raw bf16 (no scale)
   std::vector<std::vector<int8_t>> o;          // per card: the k slice [H][o_k]
   std::vector<std::vector<float>> o_s;
 };
@@ -221,8 +227,14 @@ Host prepare(Layer &L, int cards) {
   h.qb.resize(L.q_b.size());
   h.qb_s.resize(kHeads * kQk);
   quant_rows(L.q_b.data(), kHeads * kQk, kQR, h.qb.data(), h.qb_s.data());
-  round_bf16(L.iq_b);
-  h.iqb = bits(L.iq_b);
+  if (iqb16()) {
+    round_bf16(L.iq_b);
+    h.iqb = bits(L.iq_b);
+  } else {
+    h.iqb8.resize(L.iq_b.size());
+    h.iqb8_s.resize(kIH * kID);
+    quant_rows(L.iq_b.data(), kIH * kID, kQR, h.iqb8.data(), h.iqb8_s.data());
+  }
   if (kvb16()) {
     round_bf16(L.k_b);
     round_bf16(L.v_b);
@@ -319,7 +331,7 @@ Card make_card(xenithium::Fabric &f, int c, int cards, const Host &h, const Laye
   d.w.a = dense_i8(f, c, h.a.data(), h.a_s.data(), s.a_n(), kH, m);
   d.w.ia = dense_bf16(f, c, h.ia.data(), s.ia_n(), kH, m);
   d.w.qb = dense_i8(f, c, h.qb.data() + static_cast<size_t>(c) * s.q_n() * kQR, h.qb_s.data() + static_cast<size_t>(c) * s.q_n(), s.q_n(), kQR, m);
-  d.w.iqb = dense_bf16(f, c, h.iqb.data(), s.iq_n(), kQR, m);
+  d.w.iqb = iqb16() ? dense_bf16(f, c, h.iqb.data(), s.iq_n(), kQR, m) : dense_i8(f, c, h.iqb8.data(), h.iqb8_s.data(), s.iq_n(), kQR, m);
   const size_t hk = static_cast<size_t>(hq) * kLat * kQk;  // codes per card of attn_k_b (and of attn_v_b)
   if (kvb16()) {
     d.w.kb = k::MlaHeadWeights{upn(f, c, h.kb16.data() + c * hk, hk, m), nullptr, k::DenseKind::bf16, kLat, kQk};
@@ -444,8 +456,8 @@ void truncate(k::MlaRefState &st, int n) {
 
 // ---------------------------------------------------------------- checks
 struct UlpCmp {
-  size_t n = 0, u1 = 0, u2 = 0, bad = 0;
-  int worst = 0;
+  size_t n = 0, u1 = 0, u2 = 0, over2 = 0, bad = 0;
+  int worst = 0, bound = kUlps;
   void add_row(const uint16_t *dv, const float *ref, int len) {
     double ss = 0;
     for (int i = 0; i < len; ++i) ss += static_cast<double>(ref[i]) * ref[i];
@@ -456,7 +468,8 @@ struct UlpCmp {
       worst = std::max(worst, u);
       u1 += u == 1;
       u2 += u == 2;
-      if (u > kUlps && !(std::fabs(static_cast<double>(k::bf16_value(dv[i])) - ref[i]) <= floor)) ++bad;
+      over2 += u > 2 && !(std::fabs(static_cast<double>(k::bf16_value(dv[i])) - ref[i]) <= floor);
+      if (u > bound && !(std::fabs(static_cast<double>(k::bf16_value(dv[i])) - ref[i]) <= floor)) ++bad;
     }
   }
   std::string text() const {
@@ -558,6 +571,7 @@ void check_cache(std::vector<Card> &cs, const k::MlaRefState &st, int N) {
     const auto lat = rd16(*d.q, d.cache.lat, P * k::mla_page_lat_elems());
     const auto kc = rd16(*d.q, d.cache.kc, P * k::mla_page_kc_elems());
     UlpCmp cl, ck;
+    ck.bound = 4;  // a pooled key = softmax-weighted sum of 4 keys: the device exp differs from the host's in the last fp32 bits
     for (int p = 0; p < n; ++p) {
       const size_t row = static_cast<size_t>(d.pages[p / k::kMlaPage]) * k::kMlaPage + p % k::kMlaPage;
       cl.add_row(&lat[row * kLat], &st.lat[static_cast<size_t>(p) * kLat], kLat);
@@ -567,7 +581,8 @@ void check_cache(std::vector<Card> &cs, const k::MlaRefState &st, int N) {
       ck.add_row(&kc[row * kID], &st.pooled[static_cast<size_t>(b) * kID], kID);
     }
     expect(cl.bad == 0, fmt("context %d, card %zu: latent rows 0 .. %d <= %d ulps: %s", N, c, n - 1, kUlps, cl.text().c_str()));
-    expect(ck.bad == 0, fmt("context %d, card %zu: pooled keys 0 .. %d <= %d ulps: %s", N, c, n / k::kMlaPool - 1, kUlps, ck.text().c_str()));
+    expect(ck.bad == 0 && ck.over2 * 10000 <= ck.n, fmt("context %d, card %zu: pooled keys 0 .. %d <= 4 ulps, at most 1 in 10^4 over 2: %s", N, c,
+                                                       n / k::kMlaPool - 1, ck.text().c_str()));
   }
 }
 

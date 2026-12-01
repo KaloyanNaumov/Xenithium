@@ -144,12 +144,17 @@ std::string cfg_name(const k::IqConfig &c) {
 
 // The variants of a type (lookup 1 / 3 only for iq1_m: it has no sign bits).
 std::vector<k::IqConfig> gu_cfgs(k::IqType t) {
-  if (t == k::IqType::iq1_m) return {{}, {3, 1}, {0, 0, 16}};
+  if (t == k::IqType::iq1_m) return {{}, {1, 1}, {0, 0, 16}};
   return {{}, {1, 1}, {2, 1}, {3, 1}, {1, 2}, {3, 2}, {4, 2}, {0, 0, 16}};
 }
 std::vector<k::IqConfig> dn_cfgs(k::IqType t) {
-  if (t == k::IqType::iq1_m) return {{}, {3, 1}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
-  return {{}, {1, 1}, {1, 2}, {2, 1}, {3, 1}, {3, 2}, {4, 2}, {0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}};
+  std::vector<k::IqConfig> v = t == k::IqType::iq1_m ? std::vector<k::IqConfig>{{}, {3, 1}}
+                                                     : std::vector<k::IqConfig>{{}, {1, 1}, {1, 2}, {2, 1}, {3, 1}, {3, 2}, {4, 2}};
+  // The lookup / sign variants run 8 rows per work-item. Geometry: rows 2 (default) / 4 / 8, groups 4 (default) / 2 / 8 / 16.
+  const std::vector<k::IqConfig> geo = {{0, 0, 0, 0, 2}, {0, 0, 0, 0, 8}, {0, 0, 0, 0, 16}, {0, 0, 4}, {0, 0, 4, 0, 8},
+                                        {0, 0, 8}, {0, 0, 8, 0, 2}, {0, 0, 8, 0, 8}};
+  v.insert(v.end(), geo.begin(), geo.end());
+  return v;
 }
 
 // ---- moe_iq_ref with int8 activations (groups of 32: the kernels' rule) --------------------------------------------

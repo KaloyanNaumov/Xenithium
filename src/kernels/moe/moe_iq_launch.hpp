@@ -14,7 +14,8 @@ namespace xenithium::kernels {
 // 4 = the table in SLM with 64-bit gathers (gate_up only), 5 = the table in registers (iq2_xxs gate_up, iq3_xxs down).
 // Default: gate_up 2,2; down iq3_xxs 3,2 (iq4_xs has one form).
 // signs: 1 = 16-entry register table (V2's), 2 = multiply / mask arithmetic.
-// rows: weight rows per work-item (8 or 16). nb: super-blocks per work-item along k (down: 2 or 4).
+// rows: weight rows per work-item (gate_up 8 or 16; DeepSeek's 5-block down 2, 4 or 8). nb: super-blocks per
+// work-item along k (down: 2 or 4).
 struct IqConfig {
   int lookup = 0, signs = 0, rows = 0, nb = 0, groups = 0;
 };
@@ -42,8 +43,10 @@ sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs,
                                 int max_blks = 0);
 sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc, int max_blks = 0);
 // The DPAS kernels (xenithium_kernels_xl): max_lst entries of the block list (blocks) or the segment list.
+// blk_rows: the block list's most rows per block, 32 (kMoeBlkRows) or 64 (moe_rows_picks' XEN_PICKS_BLK=64).
 sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
-                                     bool blocks);
-sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks);
+                                     bool blocks, int blk_rows = kMoeBlkRows);
+sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks,
+                                  int blk_rows = kMoeBlkRows);
 
 }  // namespace xenithium::kernels
