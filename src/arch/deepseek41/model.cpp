@@ -871,6 +871,7 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
       Card &K = *cards_[static_cast<size_t>(c)];
       k::MoeScratch sc = K.msc;
       sc.route = K.msc.route + m;
+      if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads, as in a step
       const auto e = k::moe_decode(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), rows, K.bx + m * slot,
                                    S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.by + m * slot, 0, 0,
                                    cpu_on_ ? &cpu_link_[c] : nullptr);
@@ -891,6 +892,9 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 moe_only: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
   count_hits(rows, pool0);  // R: the probe's hit rate counts these picks
+#if XEN_DS_EXCHANGE
+  if (exchange_) exchange_->tick(rows);  // D-MB's exchange row: the exchange learns from these steps as from decode steps
+#endif
   if (out) {
     auto &q = fab_.compute(0);
     for (int m = 0; m < M; ++m) q.memcpy(out + m * part, cards_[0]->by + m * slot, part * 2);
