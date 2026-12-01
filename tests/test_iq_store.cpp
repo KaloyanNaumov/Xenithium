@@ -12,6 +12,7 @@
 // Without --model (ctest): skip. It needs a slot: it maps the whole GGUF and fills the page cache with the cold experts.
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +100,22 @@ int main(int argc, char **argv) {
 
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, ranks, false);
+  auto vram_free = [&](const char *when) {  // free VRAM of each card (GiB); the lowest is returned
+    double lo = 1e30;
+    std::printf("iq_store: VRAM free %s:", when);
+    for (size_t k = 0; k < fab.size(); ++k) {
+      const auto vs = xenithium::l0::vram_state(loader.info(fab.rank_index(k)));
+      const double f = vs.ok ? vs.free / 1073741824.0 : -1.0;
+      std::printf(" card %zu %.2f GiB", k, f);
+      if (vs.ok) lo = std::min(lo, f);
+    }
+    std::printf("\n");
+    return lo;
+  };
+  if (const double f0 = vram_free("before load"); f0 < 1e29 && f0 < hot_gib + 3.5) {
+    std::fprintf(stderr, "iq_store: free VRAM %.2f GiB < hot %.2f + 3.5 GiB: not started\n", f0, hot_gib);
+    return 1;
+  }
   c::IqExpertStore store(fab, cfg);
   c::IqStoreOptions opt;
   opt.model_dir = model;
@@ -111,6 +128,7 @@ int main(int argc, char **argv) {
   const double cached0 = meminfo_gib("Cached:");
   store.load(opt);
   const double avail1 = mem_available_gib(), cached1 = meminfo_gib("Cached:");
+  vram_free("after load");
   const auto &st = store.stats();
   int hot = 0;
   for (int m = 0; m < cfg.layers; ++m) hot += store.hot_count(m);
