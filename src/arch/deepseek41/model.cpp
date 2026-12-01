@@ -279,12 +279,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
       hot = hot < 0 ? room : std::min(hot, room);
     }
-    if (!opt.rank_file.empty()) {
-      rank = model::read_route_counts(opt.rank_file, full_layers, E);
-      rank.resize(static_cast<size_t>(L) * E);  // a truncated trunk: the first L layers' counts
+    if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, full_layers, E);
+    if (L < full_layers) {  // a truncated trunk: the store keeps every layer of XIQ.json; the first L layers rank first
+      if (rank.empty()) rank.assign(static_cast<size_t>(full_layers) * E, 0.0);
+      for (size_t i = 0; i < rank.size(); ++i) rank[i] = i < static_cast<size_t>(L) * E ? rank[i] + 1e12 : 0.0;
     }
     common::IqStoreConfig sc;
-    sc.first_layer = 0, sc.layers = M, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
+    sc.first_layer = 0, sc.layers = full_layers, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
     common::IqStoreOptions so;
     so.model_dir = dir;
