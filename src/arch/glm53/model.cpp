@@ -271,6 +271,21 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   setup_moe_cpu();
   if (opt.exchange.on) setup_exchange(rank);
+  setup_group(loader);  // after the exchange: the group budget sees the final free VRAM
+  {  // each card's VRAM after the whole load (sysman; the used figure counts every process on the card)
+    std::string v = "glm53: VRAM after the load:";
+    for (int c = 0; c < nc_; ++c) {
+      const auto st = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
+      char b[96];
+      if (st.ok)
+        std::snprintf(b, sizeof b, " card %d used %.2f GiB free %.2f GiB of %.2f GiB;", c, static_cast<double>(st.size - st.free) / kGiB,
+                      static_cast<double>(st.free) / kGiB, static_cast<double>(st.size) / kGiB);
+      else
+        std::snprintf(b, sizeof b, " card %d unknown (no sysman);", c);
+      v += b;
+    }
+    std::fprintf(stderr, "%s\n", v.c_str());
+  }
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }
@@ -279,6 +294,7 @@ Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
+  release_group();
   graphs_.reset();
   experts_.reset();
   head_.reset();

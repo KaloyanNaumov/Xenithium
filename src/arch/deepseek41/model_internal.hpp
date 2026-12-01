@@ -8,6 +8,7 @@
 #include "moe.hpp"
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -47,6 +48,28 @@ struct Model::Card {
   const uint8_t **tab = nullptr;         // [slot][experts]: hot = the card blob, cold = IqExpertStore::handle
   uint8_t *cold = nullptr;               // [slot][experts]: 0 hot, 2 cold (the CPU pool's)
   bf16 *bx = nullptr, *by = nullptr;     // bench D-MB (moe_only): [slot][32][hidden] inputs and outputs, made on first use
+};
+
+// The prompt group's buffers (model_group.cpp). Device, per card: each chunk's residual streams, block input / output
+// and mHC mix (the step buffers' layout, chunk c at rows [c x step_cap, ...)), the chunks' position records, route records
+// and CSA selections (an index source's selection is read by later layers of the same chunk), pass A's route state.
+// Pinned host: per card the chunks' mailboxes and the group's x rows (the route launch writes both); the chunks' n-gram rows.
+struct Model::Group {
+  int rows = 0, chunks = 0;
+  struct PerCard {
+    sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
+    kernels::MhcMix *mix = nullptr;
+    int32_t *seg = nullptr;                          // [chunks][kSegRec]
+    kernels::MoeRoute *route = nullptr;              // [chunks]
+    uint32_t *state = nullptr;                       // pass A's route state (moe_cpu_state_init)
+    kernels::MoeCpuMail *mail = nullptr;             // pinned [chunks]
+    sycl::ext::oneapi::bfloat16 *xh = nullptr;       // pinned [chunks x kMoeCpuRows][hidden]
+    std::vector<std::vector<kernels::CsaSel>> sel;   // [chunks][layer]: set at the index sources
+    std::vector<void *> mem;
+  } card[2];
+  int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
+  uint16_t *eng = nullptr;      // pinned [chunks][table layer][step_cap][6144]
+  kernels::MoeCpuGroup pool[2];
 };
 
 // The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.

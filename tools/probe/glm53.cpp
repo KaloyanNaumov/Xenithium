@@ -22,6 +22,10 @@
 // per 32-row step, prompt total), and the wall time against the first run. The decode then continues after it.
 // --save-rank FILE: count the routing of every step (prompt and decode) and write it as XRC1 route counts (the input
 // of --rank and of the server's --hot-rank).
+// --ids-out FILE: the prompt ids, then the generated ids (the decode inputs and the last pick), whitespace separated (a
+// --tokens file: with --feed N, a fed run of another build on the same prompt; the fed check below).
+// Fed runs print "fed check": how many of the picks after decode steps 0..N-2 equal the next fed id, and for each miss
+// the fed id's rank in the step's top 5 (the logits are read only at a miss).
 // --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
 // (golden run: 32 ids, --feed 8 --gen 8 = the same 24-row step and 8 one-row steps as llama.cpp).
 // --dump DIR: per-layer fp32 dumps of every step with llama.cpp's tensor names (graphs off, no extra profiling step).
@@ -216,7 +220,7 @@ void print_split(const g53::Model &m, int cap, double plain_ms, double prof_ms) 
 }  // namespace
 
 int cmd_glm53(int argc, char **argv) {
-  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, feed_text;
+  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, logits_out, feed_text, ids_out;
   int profile_prompt = 0;
   int step_cap = 32, xchg = -1, xchg_sync = 0, xchg_test = 0;
   double xchg_cache = 4;
@@ -233,6 +237,8 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--tokens") tokens_file = v;
     else if (a == "--text") text_file = v;
     else if (a == "--save-rank") save_rank = v;
+    else if (a == "--logits-out") logits_out = v;
+    else if (a == "--ids-out") ids_out = v;
     else if (a == "--profile-prompt") profile_prompt = std::atoi(v);
     else if (a == "--step-cap") step_cap = std::atoi(v);
     else if (a == "--feed-text") feed_text = v;
@@ -256,7 +262,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--logits-out FILE] [--ids-out FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -355,6 +361,13 @@ int cmd_glm53(int argc, char **argv) {
   auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
     m.begin_sequence();
     const auto tp = clk::now();
+    if (const int g = m.prompt_group_rows(); g > 0 && prompt.size() > static_cast<size_t>(cap)) {  // XEN_PROMPT_GROUP
+      for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(g)) {
+        const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(g)));
+        m.prefill_group(prompt.data() + i, n, false, [&](int, int r) { next = m.tokens(r).back(); });
+      }
+      return ms_since(tp);  // (no route counts: the route records hold the last chunk only)
+    }
     for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
       const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
       m.step(prompt.data() + i, n);
@@ -368,6 +381,36 @@ int cmd_glm53(int argc, char **argv) {
   std::printf("glm53: prompt %zu tokens in %.1f ms (%.1f tok/s), %d graphs recorded\n", prompt.size(), prompt_ms,
               static_cast<double>(prompt.size()) * 1e3 / prompt_ms, m.graphs_recorded());
   const g53::Model::HitStats hit_prompt = m.hit_stats();
+  if (!logits_out.empty()) {  // the last prompt step's logits, fp32 [rows][vocab] (rows = the last step's), for A/B checks
+    const int lr = static_cast<int>((prompt.size() - 1) % static_cast<size_t>(cap)) + 1;
+    std::vector<float> lg;
+    m.logits(lr, lg);
+    FILE *f = std::fopen(logits_out.c_str(), "wb");
+    if (!f || std::fwrite(lg.data(), sizeof(float), lg.size(), f) != lg.size()) throw std::runtime_error("glm53: cannot write " + logits_out);
+    std::fclose(f);
+    std::printf("glm53: logits of the last %d prompt rows (%d x %lld fp32) -> %s\n", lr, lr, static_cast<long long>(cfg.vocab), logits_out.c_str());
+  }
+  if (m.prompt_group_rows() > 0) {
+    const auto &gs = m.group_stats();
+    std::printf("glm53: prompt group %s\n", m.load_stats().prompt_group.c_str());
+    std::printf("glm53: prompt group: %d calls, %d steps; host ms: pass A %.1f, pool or stream %.1f, pass B %.1f, head %.1f, total %.1f; cold pairs %llu, "
+                "requests from the store %llu, not matched %llu; pool store %.1f MiB per card\n",
+                gs.calls, gs.chunks, gs.pass_a_ms, gs.pool_ms, gs.pass_b_ms, gs.head_ms, gs.total_ms, static_cast<unsigned long long>(gs.cold_pairs),
+                static_cast<unsigned long long>(gs.served), static_cast<unsigned long long>(gs.missed), static_cast<double>(gs.store_bytes) / 1048576.0);
+    std::printf("glm53: prompt group paths: %llu MoE layers streamed, %llu by the pool; streamed %llu blobs (%.2f GB, card 0), stream host ms %.1f, pool fill ms %.1f\n",
+                static_cast<unsigned long long>(gs.stream_layers), static_cast<unsigned long long>(gs.pool_layers), static_cast<unsigned long long>(gs.streamed),
+                static_cast<double>(gs.stream_bytes) / 1e9, gs.stream_ms, gs.fill_ms);
+    if (gs.stream_layers > 0) {
+      std::printf("glm53: prompt group streamed experts by pairs (card 0, experts/pairs):");
+      const char *bin[5] = {"1-3", "4-7", "8-15", "16-31", "32+"};
+      for (int i = 0; i < 5; ++i)
+        std::printf(" %s %llu/%llu", bin[i], static_cast<unsigned long long>(gs.few_experts[i]), static_cast<unsigned long long>(gs.few_pairs[i]));
+      std::printf("\n");
+      if (gs.few_pool_experts > 0)
+        std::printf("glm53: prompt group few-row experts on the pool (XEN_PROMPT_STREAM_FEW, card 0): %llu experts, %llu pairs, host ms %.1f\n",
+                    static_cast<unsigned long long>(gs.few_pool_experts), static_cast<unsigned long long>(gs.few_pool_pairs), gs.few_pool_ms);
+    }
+  }
   if (profile_prompt) {
     m.set_part_profile(true);
     m.reset_part_profile();
@@ -381,6 +424,9 @@ int cmd_glm53(int argc, char **argv) {
   std::vector<double> step_ms;
   auto *xc = m.exchange();
   int64_t table_bad = 0, table_checks = 0;
+  int fed_n = 0, fed_eq = 0, fed_top5 = 0;
+  std::string fed_miss;
+  std::vector<float> lg1;
   for (int i = 0; i < gen; ++i) {
     if (i < feed) next = fed[static_cast<size_t>(i)];
     out.push_back(next);
@@ -388,6 +434,26 @@ int cmd_glm53(int argc, char **argv) {
     m.step(&next, 1);
     step_ms.push_back(ms_since(t0));
     next = m.tokens(1)[0];
+    if (i + 1 < feed) {  // the fed check: this step's pick against the next fed id
+      const int32_t want = fed[static_cast<size_t>(i + 1)];
+      ++fed_n;
+      if (next == want) {
+        ++fed_eq;
+      } else {
+        m.logits(1, lg1);
+        std::vector<int32_t> top(lg1.size());
+        for (size_t v = 0; v < top.size(); ++v) top[v] = static_cast<int32_t>(v);
+        std::partial_sort(top.begin(), top.begin() + 5, top.end(), [&](int32_t a, int32_t b) { return lg1[static_cast<size_t>(a)] > lg1[static_cast<size_t>(b)]; });
+        int rank = -1;
+        for (int r = 0; r < 5; ++r)
+          if (top[static_cast<size_t>(r)] == want) rank = r + 1;
+        if (rank > 0) ++fed_top5;
+        char b[200];
+        std::snprintf(b, sizeof b, " [step %d: pick %d, fed %d %s; top5 %d %d %d %d %d]", i, next, want, rank > 0 ? ("rank " + std::to_string(rank)).c_str() : "not in top 5",
+                      top[0], top[1], top[2], top[3], top[4]);
+        fed_miss += b;
+      }
+    }
     count(1);
     picks.push_back(next);
     if (xc && xchg_sync) table_bad += xc->check_tables(), ++table_checks;
@@ -396,6 +462,17 @@ int cmd_glm53(int argc, char **argv) {
   std::printf("glm53: generated");
   for (int32_t t : out) std::printf(" %d", t);
   std::printf("\n");
+  if (fed_n > 0)
+    std::printf("glm53: fed check: %d of %d picks equal the next fed id (decode steps 0..%d); misses %d, %d of them with the fed id in the top 5;%s\n", fed_eq,
+                fed_n, fed_n - 1, fed_n - fed_eq, fed_top5, fed_miss.c_str());
+  if (!ids_out.empty()) {
+    FILE *f = std::fopen(ids_out.c_str(), "w");
+    if (!f) throw std::runtime_error("glm53: cannot write " + ids_out);
+    for (int32_t t : prompt) std::fprintf(f, "%d\n", t);
+    for (int32_t t : out) std::fprintf(f, "%d\n", t);
+    std::fclose(f);
+    std::printf("glm53: %zu prompt ids and %zu generated ids -> %s\n", prompt.size(), out.size(), ids_out.c_str());
+  }
   if (feed > 0) {  // the inputs above hold the fed ids; these are the model's own picks after each step
     std::printf("glm53: %d decode inputs were fed; picks after the prompt and after each decode step:", feed);
     for (int32_t t : picks) std::printf(" %d", t);

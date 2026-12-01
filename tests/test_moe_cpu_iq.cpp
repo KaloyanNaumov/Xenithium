@@ -8,6 +8,8 @@
 // Gates:
 //  1. 1 and 4 rows, 10 steps each: the output with the pool is within 3e-3 (rel L2 per row) of the all-hot output (all
 //     288 experts on the card; the pool sums in another order); the pool served each step; no timeout.
+//  1b. A call with the link but only hot picks, after a call with pool picks: the mailbox's n is 0 (not the earlier
+//     list), no request is posted, and the output is within the gate 1 bound of the call without the link.
 //  2. XEN_CPU_IQ_STEPS (default 10000) steps of 1 row: no timeout (the mailbox's timeouts word, the state word), the
 //     pool served each step. Prints the whole call time (GPU span from the router's start to the combine's end, and the
 //     host time of a call up to its wait), all hot against 2 cold, and the pool's busy, max and slow counts.
@@ -320,6 +322,35 @@ int run(sycl::queue &q, const std::string &dir) {
     CHECK(worst <= kBound, "rows %d: pool vs all hot %.2e > %.0e", rows, worst, kBound);
     CHECK(pool->served() - s0 == 10, "rows %d: pool served %llu of 10 requests", rows, static_cast<unsigned long long>(pool->served() - s0));
     CHECK(to.first == 0 && to.second == 0, "rows %d: timeouts (mailbox %u, state %u)", rows, to.first, to.second);
+  }
+
+  // ---- gate 1b: a call with the link but no pool picks, after one with pool picks, sets the mailbox's n to 0 (a host
+  // reader of the mailbox, as prefill_group, must not take the earlier call's list) and posts no request
+  {
+    const uint64_t s0 = pool->served();
+    step(3, 4, true, nullptr, nullptr);
+    wait_pool(s0 + 1);
+    const int n_before = __atomic_load_n(&mail->n, __ATOMIC_ACQUIRE);
+    const uint32_t req_before = __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE);
+    std::fill(bias.begin(), bias.end(), 0.f);
+    for (int j = 0; j < 8; ++j) bias[hot_set[static_cast<size_t>(j) % hot_set.size()]] = 100.f;
+    q.memcpy(bias_dev, bias.data(), E * 4);
+    w.blobs = tab_mixed, w.cold = cold_dev;
+    k::moe_decode(q, s, 4, dx, w, sc, nullptr, 0, out, 0, 0, &link);
+    q.wait_and_throw();
+    const auto o_link = read_out(4);
+    w.blobs = tab_hot, w.cold = nullptr;
+    k::moe_decode(q, s, 4, dx, w, sc, nullptr, 0, out, 0, 0, nullptr);
+    q.wait_and_throw();
+    const double rel = worst_rel(o_link, read_out(4));
+    const int n_after = __atomic_load_n(&mail->n, __ATOMIC_ACQUIRE);
+    const uint32_t req_after = __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE);
+    std::printf("gate 1b: mailbox n %d after pool picks, %d after a call without; req %u -> %u; rel L2 vs no link %.2e\n", n_before, n_after,
+                req_before, req_after, rel);
+    CHECK(n_before > 0, "gate 1b: the call with pool picks left n %d", n_before);
+    CHECK(n_after == 0, "gate 1b: a call without pool picks left n %d (an earlier call's list)", n_after);
+    CHECK(req_after == req_before, "gate 1b: a call without pool picks posted a request (%u -> %u)", req_before, req_after);
+    CHECK(rel <= kBound, "gate 1b: all-hot call with the link vs without it %.2e > %.0e", rel, kBound);
   }
 
   // ---- gate 2: many steps of 1 row, timing

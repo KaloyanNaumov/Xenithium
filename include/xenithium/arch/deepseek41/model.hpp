@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -37,6 +38,10 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
+
+namespace xenithium::kernels {
+struct CsaSel;
+}
 
 namespace xenithium::load {
 class DenseStore;
@@ -82,6 +87,8 @@ struct ModelOptions {
                                      // buffered pread, 8 threads, about 3.6 GB/s); no populate at load. 0 = off
   int layers = 0;                    // debug: run only the first n layers, then the head (Config::truncated); 0 = all.
                                      // For a first card check on the dev pack (trunk of layers 0-2, 14, 20)
+  int dense_bytes = 1;                // debug: 2 = bf16 dense matrices (q_a | kv, q_b, Wob, head, engram kv) in place of
+                                     // int8; Woa and the shared expert stay int8 (their kernels take int8 only)
   double min_mem_avail_gib = 60;     // refuse to load below this MemAvailable (spec D8 rule 4: the page cache for the cold
                                      // experts would be under 40 GiB). 0 = no check (tests, the dev pack)
 };
@@ -96,6 +103,7 @@ struct ModelLoadStats {
   std::string moe_cpu;                     // "off (why)" or the pool's setup
   std::string attention;                   // "device" or "host (csa_ref)"
   std::string exchange = "off";            // the expert exchange's setup line
+  std::string prompt_group = "off";        // XEN_DS_PROMPT_GROUP: "off (why)" or the group's size and bytes
 };
 
 // Wall-clock pieces of the last step (host side), ms.
@@ -125,6 +133,25 @@ class Model {
   void begin_sequence();
   // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
   void step(const int32_t *tokens, int rows);
+  // A prompt of n tokens at the sequence's position: the prompt group pass when it is on (below), else steps of
+  // step_rows_cap rows. each(i, rows) is called after the head of the chunk at prompt row i ran (tokens() and logits()
+  // then read that chunk, as after a step of `rows` rows); all_heads false: only for the last chunk.
+  void prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
+  // The prompt group pass (glm53's, model_group.cpp). Env XEN_DS_PROMPT_GROUP=1 turns it on (default off: the step path);
+  // off with the host attention, a dump or no CPU pool. XEN_DS_PROMPT_GROUP_ROWS (4096): the group's rows, lowered to
+  // whole steps that fit XEN_DS_PROMPT_GROUP_MIB (512) of VRAM per card above the floor XEN_DS_PROMPT_GROUP_FLOOR_GIB
+  // (3.0). Per layer: every chunk's attention and router (moe_route_group: the chunk's cold list into its own mailbox),
+  // ONE pool request per card with all the chunks' rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests
+  // are answered from that store. The step path's bits. prefill_group takes 1..prompt_group_rows tokens.
+  int prompt_group_rows() const { return group_rows_; }
+  void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
+  struct GroupStats {
+    int calls = 0, chunks = 0;
+    double pass_a_ms = 0, pool_ms = 0, pass_b_ms = 0, head_ms = 0, total_ms = 0;  // host wall time, summed over the calls
+    uint64_t cold_pairs = 0, served = 0, missed = 0;  // card 0's pool: pairs computed in groups; requests from the store / not
+    size_t dev_bytes = 0, pinned_bytes = 0, store_bytes = 0;  // per card
+  };
+  const GroupStats &group_stats() const { return gst_; }
 
   // The greedy token of each row of the last step (both cards agree; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -203,8 +230,12 @@ class Model {
   struct PartRun;
   void submit_step(int rows, int64_t bound);
   void submit_attention(int l, int rows, int64_t bound);
+  void submit_attention(int l, int rows, int64_t bound, sycl::ext::oneapi::bfloat16 *const *x, sycl::ext::oneapi::bfloat16 *const *y,
+                        int32_t *const *seg, kernels::CsaSel *const *sel);
+  void setup_group(const l0::Loader &loader);
+  void release_group();
   void host_attention(int l);
-  void table_rows(const int32_t *tokens, int rows);
+  void table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows = 32);
   void count_hits(int rows, uint64_t pool_experts);
   void part_mark(int part);
   void part_collect(int rows);
@@ -254,6 +285,11 @@ class Model {
   bool part_prof_ = false;
   std::unique_ptr<PartRun> prun_;
   PartProfile prof_all_, prof_full_;
+  // the prompt group pass
+  struct Group;
+  std::unique_ptr<Group> group_;
+  int group_rows_ = 0;
+  GroupStats gst_;
 };
 
 }  // namespace xenithium::arch::deepseek41

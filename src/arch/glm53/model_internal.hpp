@@ -12,6 +12,8 @@
 #include "moe.hpp"
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -66,6 +68,62 @@ struct Model::Graphs {
 struct Model::PartRun {
   std::vector<std::pair<int, sycl::event>> marks;  // (part, barrier); marks[0] = the step's start (part -1)
   std::vector<kernels::MoeEvents> moe;             // card 0's moe_decode events
+};
+
+// The group's buffers. Device, per card: each chunk's residual streams, block input / output and mHC mix (the step
+// buffers' layout, chunk c at rows [c x step_cap, ...)), the chunks' position records, pass A's request counter. Pinned
+// host, per card: the chunks' mailboxes and the group's x rows (the route launch writes both).
+struct Model::Group {
+  int rows = 0, chunks = 0;
+  struct PerCard {
+    sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
+    kernels::MhcMix *mix = nullptr;
+    int32_t *seg = nullptr;    // [chunks][kSegRec]
+    kernels::MoeRoute *route = nullptr;  // [chunks]: pass A's route records of the layer (the group kernel's picks)
+    uint32_t *state = nullptr;  // pass A's route state (moe_cpu_state_init: on)
+    kernels::MoeCpuMail *mail = nullptr;  // pinned [chunks]
+    sycl::ext::oneapi::bfloat16 *xh = nullptr;         // pinned [chunks x kMoeCpuRows][hidden]
+    std::vector<void *> mem;
+  } card[2];
+  int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
+  kernels::MoeCpuGroup pool[2];
+  // The stream path (the cold experts to the card; XEN_PROMPT_STREAM, default on): per MoE layer, when the group's cold
+  // pairs are at least `ratio` x its cold experts. Per card: the picks of the group (moe_route_picks of each chunk's
+  // record), the fp32 partial, moe_rows_picks' scratch for pass_rows rows, the hot table of each MoE slot (a cold expert:
+  // null), the ring (two halves of `slots` blobs: pinned host, which the pool fills, and VRAM, which the card copies it
+  // to), and one table per ring piece of the layer (device, and its pinned host copy).
+  bool stream = false;
+  // XEN_PROMPT_STREAM_OVERLAP=1: the ring copies run on the card's copy engine (Fabric::copy), so piece k + 1's copy runs
+  // while piece k's call runs on the compute queue. 0 (the default for now): the copies run on the compute queue.
+  bool overlap = false;
+  // XEN_PROMPT_STREAM_FEW=N (0 = off, the default): in a stream layer, each card's cold experts with fewer than N pairs
+  // in the group (at most few_cap pairs, fewest first) go to the CPU pool (run_group); the rest stream. The pool's
+  // outputs go to the card in one copy (few_pin -> ring half 1) and moe_pairs_add adds them after the hot experts' call.
+  int few = 0, few_cap = 0;
+  // XEN_PROMPT_STREAM_XCHG=1 with the live expert exchange: the stream path stays on and prefill_group rebuilds each
+  // card's hot tables at its start (the exchange changes the hot sets only at decode step boundaries)
+  bool rehot = false;
+  int slots = 0, pass_rows = 512, pieces_max = 0;
+  double ratio = 12;
+  size_t stride = 0;
+  struct StreamCard {
+    float *yf = nullptr;
+    int32_t *ids = nullptr;
+    float *topw = nullptr, *sg = nullptr;
+    kernels::MoeRowsScratch rsc;
+    const uint8_t **hot = nullptr;  // device [MoE slots][experts]
+    const uint8_t **tab = nullptr;  // device [pieces_max][experts]
+    const uint8_t **tab_host = nullptr;  // pinned [pieces_max][experts]
+    uint8_t *vram[2] = {}, *pin[2] = {};
+    std::vector<uint64_t> cold;  // the layer's cold experts (handles, first-seen order)
+    kernels::MoeCpuFill fill;
+    sycl::event dma[2];
+    sycl::event cmp[2];  // overlap: the compute queue's barrier after the call that read vram[h]
+    // few: pinned [few_cap][hidden] fp32 outputs, then int32 pe [few_cap], urow [few_cap], uoff [few_cap + 1] (the same
+    // layout at vram[1]); the layer's pairs and rows (0: none)
+    uint8_t *few_pin = nullptr;
+    int few_n = 0, few_u = 0;
+  } st[2];
 };
 
 }  // namespace xenithium::arch::glm53

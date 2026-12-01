@@ -461,8 +461,8 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
           sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>(mail->timeouts).store(2u);
         }
         uint32_t r = 0u;
+        mail->n = n;  // also 0: a host reader of the mailbox must not take an earlier call's list (the pool reads n only at a new req)
         if (n > 0) {
-          mail->n = n;
           r = st[0] + 1u;
           st[0] = r;
           sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);

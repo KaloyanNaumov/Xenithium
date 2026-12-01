@@ -112,7 +112,7 @@ inline void vstore(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RE
 }  // namespace
 
 int main(int argc, char **argv) {
-  int pools = 2, threads = 8, requests = 2000, nexp = 4, rows = 1, synth = 0;
+  int pools = 2, threads = 8, requests = 2000, nexp = 4, rows = 1, synth = 0, thp = 0;
   double set_gb = 22;
   std::string cores = "0,8", isa_s = "auto", dir, model = "glm", type_s;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -129,6 +129,7 @@ int main(int argc, char **argv) {
     else if (a == "--synthetic") synth = std::atoi(v.c_str());
     else if (a == "--model") model = v;
     else if (a == "--type") type_s = v;
+    else if (a == "--thp") thp = std::atoi(v.c_str());
     else {
       std::fprintf(stderr, "unknown argument %s\n", a.c_str());
       return 2;
@@ -158,7 +159,7 @@ int main(int argc, char **argv) {
   }
 
   // the maps and the MoE slots
-  std::vector<std::unique_ptr<uint8_t[]>> fake;  // --synthetic: the slots' tensors
+  std::vector<std::pair<void *, size_t>> fake;  // --synthetic: the slots' tensors (anonymous maps; --thp 1: MADV_HUGEPAGE)
   const auto ix = synth > 0 ? decltype(xen_test_gguf::read_index(dir)){} : ds ? xen_test_gguf::read_files(xen_test_gguf::ds_files(dir)) : xen_test_gguf::read_index(dir);
   std::map<std::string, const uint8_t *> maps;
   auto map_of = [&](const std::string &file) {
@@ -205,8 +206,14 @@ int main(int argc, char **argv) {
     s.dbytes = static_cast<size_t>(H) * (I / 256) * k::iq_block_bytes(k::IqType::iq3_xxs);
     uint64_t z = 0x9e3779b97f4a7c15ull * static_cast<uint64_t>(m + 1);
     auto make = [&](size_t bytes, int bb) {
-      fake.emplace_back(new uint8_t[bytes]);
-      uint8_t *p = fake.back().get();
+      void *mp = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (mp == MAP_FAILED) {
+        std::fprintf(stderr, "mmap failed\n");
+        std::exit(1);
+      }
+      if (thp) madvise(mp, bytes, MADV_HUGEPAGE);
+      fake.emplace_back(mp, bytes);
+      uint8_t *p = static_cast<uint8_t *>(mp);
       for (size_t i = 0; i + 8 <= bytes; i += 8) {
         z ^= z << 13, z ^= z >> 7, z ^= z << 17;
         std::memcpy(p + i, &z, 8);
@@ -324,5 +331,6 @@ int main(int argc, char **argv) {
                 pool[c]->busy_us() / std::max<uint64_t>(1, pool[c]->served()), pool[c]->max_us());
   pool.clear();
   for (auto *m : mail) std::free(m);
+  for (auto &f : fake) munmap(f.first, f.second);
   return 0;
 }

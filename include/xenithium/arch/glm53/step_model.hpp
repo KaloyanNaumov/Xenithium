@@ -1,8 +1,9 @@
 // Xenithium · core::StepModel over the glm53 Model: the serving engine's view of GLM-5.3-Flash.
 //
 // One slot (the Model holds one sequence). Every row goes through Model::step, the decode entries:
-//   prompt   each prefill call runs in steps of up to Model::step_rows_cap rows (32) at consecutive positions; the
-//            many-row prompt kernels come later (package G8)
+//   prompt   each prefill call runs in steps of up to Model::step_rows_cap rows (32) at consecutive positions; with
+//            XEN_PROMPT_GROUP on (Model::prompt_group_rows > 0), a call of more rows runs as prompt groups
+//            (Model::prefill_group: layer-major, one CPU-pool request per layer); the many-row prompt kernels come later
 //   decode   one row per step
 // No drafter (spec decode off), no prefix cache, no KV pool (the slot owns the whole context). Greedy requests read the
 // device picks. Sampling, penalties, logprobs and prompt logprobs read the logits on the host (core::Sampler).
@@ -89,6 +90,22 @@ class StepAdapter final : public core::StepModel {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("glm53 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
     const int cap = m_.step_rows_cap();
+    if constexpr (requires(M &m) { m.prompt_group_rows(); }) {  // the prompt group pass (XEN_PROMPT_GROUP; a fake model has none)
+      const int g = m_.prompt_group_rows();
+      if (g > 0 && n > cap) {
+        for (int i = 0; i < n; i += g) {
+          const int rows = std::min(g, n - i);
+          m_.prefill_group(tokens + i, rows, on_rows != nullptr, [&](int r0, int r) {
+            last_ = r - 1;
+            if (on_rows) {
+              m_.logits(r, all_);
+              (*on_rows)(i + r0, r, all_.data());
+            }
+          });
+        }
+        return;
+      }
+    }
     for (int i = 0; i < n; i += cap) {
       const int rows = std::min(cap, n - i);
       m_.step(tokens + i, rows);

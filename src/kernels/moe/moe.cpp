@@ -583,7 +583,13 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             }
           }
           n_cpu = sycl::min(n_cpu, kMoeCpuMax);
-          if (cpu.mail && i == 0) rt->cpu_n = n_cpu;
+          if (cpu.mail && i == 0) {
+            rt->cpu_n = n_cpu;
+            // No request: still clear the list count, so a host reader of the mailbox (prefill_group) does not take an
+            // earlier layer's list. Safe for the pool: it reads n only when it sees a new req, and serve() copies n,
+            // mask and blob at its start (a late serve of a timed-out request then serves 0 experts).
+            if (n_cpu == 0) cpu.mail->n = 0;
+          }
           if (kCpu && n_cpu > 0) {  // uniform: x's rows to the pool, then the request
             using v4 = sycl::vec<uint32_t, 4>;
             const int chunks = rows * (H / 8);  // 16-byte chunks of the bf16 rows
@@ -1558,6 +1564,26 @@ sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *
   return sh == 4   ? route_shape<4>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b)
          : sh == 8 ? route_shape<8>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b)
                    : route_shape<16>(q, s, rows, logits, ld, blobs, rt, nullptr, nullptr, nullptr, {}, b);
+}
+
+MoeEvents moe_route_group(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeCpuLink &cpu) {
+  if (rows < 1 || rows > kMoeCpuRows || rows > s.rows_cap) throw std::invalid_argument("moe_route_group: rows 1..32 (and MoeShape::rows_cap)");
+  if (s.a8 || s.rot || !s.tp || !w.cold || !cpu.mail || !cpu.x || !cpu.state || kMoeCpuRows * s.topk > kMoeCpuMax)
+    throw std::invalid_argument("moe_route_group: bf16 x (no a8 / rot), tp, MoeWeights::cold, the link's mail / x / state, 32 x topk <= kMoeCpuMax");
+  if (w.router.n < s.experts + (s.shared_gate ? 1 : 0) || w.router.k != s.hidden || w.router.kind != DenseKind::bf16)
+    throw std::invalid_argument("moe_route_group: router must be bf16 [experts (+ 1)][hidden]");
+  check_route(s, w.route_bias, w.router.n, "moe_route_group");
+  MoeEvents e;
+  e.router = dense_gemm(q, rows, x, w.router, sc.logits);  // moe_decode's router (bf16 x)
+  auto go = [&](auto m) {
+    return route_shape<decltype(m)::value>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, nullptr, x, w.cold, cpu, w.route_bias);
+  };
+  const int sh = row_shape(rows);
+  e.route = sh == 4   ? go(std::integral_constant<int, 4>{})
+            : sh == 8 ? go(std::integral_constant<int, 8>{})
+            : sh == 16 ? go(std::integral_constant<int, 16>{})
+                       : go(std::integral_constant<int, 32>{});
+  return e;
 }
 
 // [slot][row] blocks at the model's largest step (MoeShape:rows_cap; a launch lays them out by its own shape)
