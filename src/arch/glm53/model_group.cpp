@@ -140,7 +140,11 @@ void Model::setup_group(const l0::Loader &loader) {
     for (int m = 0; m < M; ++m) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
     const auto z = k::moe_rows_sizes(sets_->moe.shape_of(0), PR, sets_->moe.w[0][0].router.n);
     const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
-    const size_t fixed = R * H * 4 + R * K * 8 + R * 4 + scratch + static_cast<size_t>(M) * E * 8;
+    // XEN_PROMPT_STREAM_EXPERTS=1: moe_rows_picks' expert passes (one sort of the call's picks; each expert decoded about once
+    // per call): 3 more index arrays per card, sized for the group's rows. 0 (the default for now): row passes.
+    const bool xp = env_int("XEN_PROMPT_STREAM_EXPERTS", 0) != 0;
+    const size_t xpb = xp ? R * K * 4 * 2 + static_cast<size_t>(E) * 8 : 0;
+    const size_t fixed = R * H * 4 + R * K * 8 + R * 4 + scratch + static_cast<size_t>(M) * E * 8 + xpb;
     const size_t used = dev_bytes + fixed + static_cast<size_t>(E) * 8 * 16;  // + the piece tables (at most E / 4 + 1 of E pointers; about)
     const size_t ring = budget > used ? budget - used : 0;
     const int slots = grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
@@ -179,6 +183,11 @@ void Model::setup_group(const l0::Loader &loader) {
         r.seg_n = static_cast<int32_t *>(dev(64));
         r.blk = static_cast<int32_t *>(dev(z.blk * 4));
         r.blk_n = static_cast<int32_t *>(dev(64));
+        if (xp) {
+          r.pk_slot = static_cast<int32_t *>(dev(R * K * 4));
+          r.pk_row = static_cast<int32_t *>(dev(R * K * 4));
+          r.pk_eo = static_cast<int32_t *>(dev(static_cast<size_t>(E) * 8));
+        }
         r.h = static_cast<bf16 *>(dev(z.h * 2));
         r.y = static_cast<bf16 *>(dev(z.y * 2));
         r.sgu = static_cast<float *>(dev(z.sgu * 4));
@@ -199,9 +208,9 @@ void Model::setup_group(const l0::Loader &loader) {
         }
         T.cold.reserve(static_cast<size_t>(E));
       }
-      char b[200];
-      std::snprintf(b, sizeof b, "stream on: ring 2 x %d blobs of %.2f MiB per card, pass %d rows, a layer streams when its cold pairs >= %.1f x its cold experts", slots,
-                    static_cast<double>(grp->stride) / 1048576.0, PR, grp->ratio);
+      char b[240];
+      std::snprintf(b, sizeof b, "stream on: ring 2 x %d blobs of %.2f MiB per card, pass %d rows (%s), a layer streams when its cold pairs >= %.1f x its cold experts", slots,
+                    static_cast<double>(grp->stride) / 1048576.0, PR, xp ? "expert passes" : "row passes", grp->ratio);
       stream_note = b;
     }
   }
