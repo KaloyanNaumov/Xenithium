@@ -9,6 +9,8 @@
 // Bounds (NMSE over every computed row): y <= 2.5e-4 vs moe_iq_ref and <= 5e-5 vs ref_q8 (the same math with the
 // kernels' int8 rounding of x and h). The brief's 1e-4 is below the int8 floor: --q8-host gives 1.31e-4 to 1.67e-4
 // for the rounding alone (GLM's moe-iq uses 2.5e-4 too). Every variant's y <= 1e-9 vs the default's.
+// Also moe_rows' list paths (moe_iq_rows_*, DPAS, bf16 activations) on segments and blocks over the 32 x rows: y <= 5e-5
+// vs moe_iq_ref (32 rows), the h pad zeroed, a null-blob entry untouched; XEN_IQ_ROWS=dp4a refuses the layout.
 // --q8-host (no GPU): the NMSE of the int8 rounding alone vs moe_iq_ref.
 // --bench [layer]: gate_up + down (each with its pre-quant launch), 1 row x 6 experts, every variant. Two sets of 6
 // distinct blob copies used in turn, so the L2 cache does not hold a step's weights.
@@ -16,6 +18,8 @@
 // 0's TP2 blob is bit-equal to a 1-card blob of inter 1152), 384 distinct expert blobs (copies of the 2 test experts),
 // bf16 router of random weights (sqrt_softplus_norm, bias, scale 1.5, floor 1e-20), int8 shared expert of 2,304
 // columns (the whole shared expert: at TP2 a card computes 1,152 of them), local combine (no wire).
+// --rows-check [layer]: moe_rows (the prompt path) on the bench-decode card model: topk vs moe_route bit for bit, y vs
+// moe_decode, blocks vs segments; then moe_rows' timing for 512 and 4096 rows.
 // Device: the first GPU of the SYCL selector (ZE_AFFINITY_MASK picks card B). No data: prints [SKIP] and passes.
 #include <algorithm>
 #include <cmath>
@@ -57,6 +61,9 @@ constexpr int H = 5120, I = 2304, Ic = I / 2, GB = H / 256, DB = I / 256, kXRows
 constexpr uint32_t kMagic = 0x45514958;  // "XIQE"
 constexpr int kHdrBytes = 128;
 constexpr double kBound = 2.5e-4, kBoundQ8 = 5e-5, kBoundVar = 1e-9;
+// moe_rows' DPAS path (bf16 activations) vs moe_iq_ref: bf16 rounding of the scaled weights, g, u, h and the card's y
+// (GLM's test_moe_iq kBoundDp).
+constexpr double kBoundDp = 5e-5;
 constexpr float kClamp = 10.f;
 
 bool read_file(const std::string &path, std::vector<uint8_t> &out) {
@@ -267,6 +274,130 @@ void set_x(Dev &d, const std::vector<float> &x, int rows) {
   d.q.memcpy(d.x, xb.data(), xb.size() * sizeof(bf16)).wait();
 }
 
+// ---- moe_rows' list paths (moe_iq_rows_*: the prompt path, DPAS) --------------------------------------------------
+// x rows by the row map; y (bf16, one per card: MoeShape::card 0, then 1) summed over the cards vs moe_iq_ref.
+// - segments of <= 16 rows (a work-group per segment): expert 0 rows 0-15 and 16-31; expert 1 the odd rows (16) and
+//   rows 2, 7, 11, 20, 29; an expert of the other pass (null blob: its y must stay 7 + 7).
+// - blocks of <= 32 rows (MoeRowsScratch blk), 32-row tiles: expert 0 rows 0-31; expert 1 the odd rows and rows 2, 7,
+//   11, 20, 29 (21 rows); the null-blob expert.
+// - blocks of 64 rows (moe_iq_rows_*_dpas, blk_rows 64: XEN_PICKS_BLK=64's kernel): the same blocks.
+// h (dn_k = 1,280 columns) is filled with 7 first: the pad columns of every computed row must be 0 after gate_up.
+// XEN_IQ_ROWS=dp4a has no DeepSeek kernel: it must throw.
+void run_rows(sycl::queue &q, k::MoeShape s, const k::MoeWeights &w, const std::vector<float> &x, const std::vector<float> (&yref)[2], uint8_t *(&blob)[2][2],
+              int layer) {
+  struct Seg {
+    int e;
+    std::vector<int> rows;
+  };
+  Seg a{0, {}}, b{0, {}}, c{1, {}}, d{1, {2, 7, 11, 20, 29}}, z{2, {0, 1, 2}}, ab{0, {}}, cd{1, {}};
+  for (int r = 0; r < 16; ++r) a.rows.push_back(r), b.rows.push_back(16 + r), c.rows.push_back(2 * r + 1);
+  for (int r = 0; r < 32; ++r) ab.rows.push_back(r);
+  cd.rows = c.rows, cd.rows.insert(cd.rows.end(), d.rows.begin(), d.rows.end());
+  const std::vector<Seg> segs = {a, b, c, d, z}, blks = {ab, cd, z};
+  const int HK = w.iq.dn_k();
+  bf16 *x32 = sycl::malloc_device<bf16>(static_cast<size_t>(kXRows) * H, q);
+  {
+    std::vector<bf16> xb(static_cast<size_t>(kXRows) * H);
+    for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16(x[i]);
+    q.memcpy(x32, xb.data(), xb.size() * sizeof(bf16)).wait();
+  }
+  const uint8_t **tab = sycl::malloc_device<const uint8_t *>(3, q);
+  // mode 0: moe_iq_rows_* (segments or blocks of 32); 1: moe_iq_rows_*_dpas with blocks of 64 rows; 2: dp4a (must throw)
+  auto pass = [&](const std::vector<Seg> &lst, bool blocks, int mode, const char *what) {
+    std::vector<int32_t> ent, rowmap;
+    for (const Seg &g : lst) {
+      ent.insert(ent.end(), {g.e, static_cast<int32_t>(rowmap.size()), static_cast<int32_t>(g.rows.size()), 0});
+      rowmap.insert(rowmap.end(), g.rows.begin(), g.rows.end());
+    }
+    const int npos = static_cast<int>(rowmap.size()), max_lst = static_cast<int>(lst.size()) + 3;
+    std::vector<int32_t> lstn(16, 0);
+    lstn[0] = static_cast<int32_t>(lst.size());
+    k::MoeRowsScratch rs;
+    rs.seg = sycl::malloc_device<int32_t>(static_cast<size_t>(max_lst) * 4, q);
+    rs.seg_n = sycl::malloc_device<int32_t>(16, q);
+    rs.row = sycl::malloc_device<int32_t>(npos, q);
+    rs.h = sycl::malloc_device<bf16>(static_cast<size_t>(npos) * HK, q);
+    rs.y = sycl::malloc_device<bf16>(static_cast<size_t>(npos) * H, q);
+    q.memcpy(rs.seg, ent.data(), ent.size() * 4).wait();
+    q.memcpy(rs.seg_n, lstn.data(), 64).wait();
+    q.memcpy(rs.row, rowmap.data(), rowmap.size() * 4).wait();
+    if (blocks) rs.blk = rs.seg, rs.blk_n = rs.seg_n;  // the same entries as the block list
+    std::vector<float> ysum(static_cast<size_t>(npos) * H, 0.f);
+    std::vector<bf16> yb(static_cast<size_t>(npos) * H), hb(static_cast<size_t>(npos) * HK);
+    int pad_bad = 0;
+    bool threw = false;
+    for (int cc = 0; cc < 2; ++cc) {
+      s.card = cc;
+      const uint8_t *t[3] = {blob[cc][0], blob[cc][1], nullptr};
+      q.memcpy(tab, t, sizeof t).wait();
+      k::MoeWeights wl = w;
+      wl.blobs = tab;
+      q.fill(rs.y, bf16(7.f), static_cast<size_t>(npos) * H).wait();
+      q.fill(rs.h, bf16(7.f), static_cast<size_t>(npos) * HK).wait();
+      if (mode == 2) {
+        setenv("XEN_IQ_ROWS", "dp4a", 1);
+        try {
+          k::moe_iq_rows_gate_up(q, s, max_lst, x32, wl, rs, 0);
+        } catch (const std::invalid_argument &) {
+          threw = true;
+        }
+        unsetenv("XEN_IQ_ROWS");
+        break;
+      }
+      if (mode == 1) {
+        k::moe_iq_rows_gate_up_dpas(q, s, max_lst, x32, wl, rs, true, 64);
+        k::moe_iq_rows_down_dpas(q, s, max_lst, wl, rs, true, 64);
+      } else {
+        k::moe_iq_rows_gate_up(q, s, max_lst, x32, wl, rs, blocks ? max_lst : 0);
+        k::moe_iq_rows_down(q, s, max_lst, wl, rs, blocks ? max_lst : 0);
+      }
+      q.wait();
+      q.memcpy(yb.data(), rs.y, yb.size() * 2).wait();
+      for (size_t i = 0; i < yb.size(); ++i) ysum[i] += static_cast<float>(yb[i]);
+      q.memcpy(hb.data(), rs.h, hb.size() * 2).wait();
+      const int pad_at = cc == 0 ? Ic : 0;
+      int pos = 0;
+      for (const Seg &g : lst)
+        for (size_t i = 0; i < g.rows.size(); ++i, ++pos)
+          if (g.e != 2)
+            for (int j = 0; j < w.iq.h_pad; ++j) pad_bad += static_cast<float>(hb[static_cast<size_t>(pos) * HK + pad_at + j]) != 0.f;
+    }
+    s.card = 0;
+    if (mode == 2) {
+      CHECK(threw, "layer %d moe_rows %s: XEN_IQ_ROWS=dp4a must refuse the DeepSeek layout", layer, what);
+      std::printf("  moe_rows %-26s refused: %s\n", what, threw ? "yes" : "NO");
+    } else {
+      double num = 0, den = 0;
+      bool skip_ok = true;
+      int pos = 0;
+      for (const Seg &g : lst)
+        for (int r : g.rows) {
+          const float *py = ysum.data() + static_cast<size_t>(pos++) * H;
+          if (g.e == 2) {
+            for (int n = 0; n < H; ++n) skip_ok &= py[n] == 14.f;
+            continue;
+          }
+          const float *y = yref[g.e].data() + static_cast<size_t>(r) * H;
+          for (int n = 0; n < H; ++n) {
+            const double df = static_cast<double>(py[n]) - y[n];
+            num += df * df, den += static_cast<double>(y[n]) * y[n];
+          }
+        }
+      const double nmse = den > 0 ? num / den : num;
+      CHECK(nmse <= kBoundDp && std::isfinite(nmse), "layer %d moe_rows %s: NMSE %.3g > %.0e", layer, what, nmse, kBoundDp);
+      CHECK(skip_ok, "layer %d moe_rows %s: the null-blob entry's y changed", layer, what);
+      CHECK(pad_bad == 0, "layer %d moe_rows %s: %d h pad values are not 0", layer, what, pad_bad);
+      std::printf("  moe_rows %-26s (%zu entries, %d positions)  NMSE %.3g, h pad values not 0: %d\n", what, lst.size(), npos, nmse, pad_bad);
+    }
+    sycl::free(rs.seg, q), sycl::free(rs.seg_n, q), sycl::free(rs.row, q), sycl::free(rs.h, q), sycl::free(rs.y, q);
+  };
+  pass(segs, false, 0, "DPAS segments");
+  pass(blks, true, 0, "DPAS blocks");
+  pass(blks, true, 1, "DPAS blocks of 64 rows");
+  pass(segs, false, 2, "XEN_IQ_ROWS=dp4a");
+  sycl::free(tab, q), sycl::free(x32, q);
+}
+
 // ---- the test ------------------------------------------------------------------------------------------------------
 int run_test(sycl::queue &q, const std::string &dir) {
   const int exps[2] = {0, 200}, steps[2] = {1, 8};
@@ -286,9 +417,9 @@ int run_test(sycl::queue &q, const std::string &dir) {
     for (int e = 0; e < 2; ++e) {
       const auto b0 = card_blob(ex[e], w.iq, 0), b1 = card_blob(ex[e], w.iq, 1);
       const auto v0 = k::iq_view(w.iq, b0.data()), v1 = k::iq_view(w.iq, b1.data());
-      yref[e].resize(static_cast<size_t>(8) * H);
-      yq8[e].resize(yref[e].size());
-      k::moe_iq_ref(w.iq, v0, v1, kClamp, 8, x.data(), yref[e].data());
+      yref[e].resize(static_cast<size_t>(kXRows) * H);  // 32 rows: moe_rows' list paths (the first 8: the decode steps)
+      yq8[e].resize(static_cast<size_t>(8) * H);
+      k::moe_iq_ref(w.iq, v0, v1, kClamp, kXRows, x.data(), yref[e].data());
       ref_q8(w.iq, v0, v1, 8, x.data(), yq8[e].data());
     }
     uint8_t *blob[2][2];
@@ -410,6 +541,7 @@ int run_test(sycl::queue &q, const std::string &dir) {
         std::printf("  rows %d  XEN_IQ_PREQ=0 (work-items quantise)  NMSE %.3g (vs int8-act ref %.3g; vs default %.3g)\n", rows, e.first, e.second, nv);
       }
     }
+    run_rows(q, s, w, x, yref, blob, layer);
     for (auto &bc : blob)
       for (auto *b : bc) sycl::free(b, q);
   }
@@ -503,73 +635,131 @@ int run_bench(sycl::queue &q, const std::string &dir, int layer) {
 }
 
 // The whole moe_decode of card 0's TP2 half on one device (see the header).
-int run_bench_decode(sycl::queue &q, const std::string &dir, int layer) {
-  Expert ex[2];
-  const std::vector<float> x = read_x(dir, layer);
-  if (!load_expert(dir, layer, 0, ex[0]) || !load_expert(dir, layer, 200, ex[1]) || x.empty()) {
-    std::printf("[SKIP] bench-decode: no test data for layer %d\n", layer);
-    return 0;
-  }
+// Card 0's TP2 half on one device: cards = 1 with inter = 1152 (card 0's TP2 blob is bit-equal to a 1-card blob of inter
+// 1152), 384 distinct expert blobs (copies of the 2 test experts), bf16 router of random weights (sqrt_softplus_norm,
+// bias, scale 1.5, floor 1e-20), int8 shared expert of 2,304 columns (the whole shared expert).
+struct HalfCard {
+  sycl::queue &q;
   std::vector<void *> mem;
-  auto dev = [&](size_t bytes) {
+  k::MoeShape s;
+  k::MoeWeights w;
+  std::vector<float> x;
+  static constexpr int SI = I;
+  explicit HalfCard(sycl::queue &qq) : q(qq) {}
+  ~HalfCard() {
+    for (void *p : mem) sycl::free(p, q);
+  }
+  void *dev(size_t bytes) {
     void *p = sycl::malloc_device(std::max<size_t>(bytes, 64), q);
     mem.push_back(p);
     return p;
-  };
-  auto up = [&](const void *src, size_t bytes) {
+  }
+  void *up(const void *src, size_t bytes) {
     void *p = dev(bytes);
     q.memcpy(p, src, bytes).wait();
     return p;
-  };
-  constexpr int SI = I;
-  k::MoeShape s;
-  s.hidden = H, s.inter = Ic, s.experts = kE, s.topk = kTopk, s.shared_inter = SI;
-  s.cards = 1, s.card = 0, s.tp = true, s.iq = true, s.act_clamp = kClamp;
-  s.route = k::MoeRouteMode::sqrt_softplus_norm, s.route_scale = 1.5f, s.route_floor = 1e-20f, s.route_bias = true, s.shared_gate = false;
-  k::MoeWeights w;
-  w.iq = k::iq_tp_layout(H, Ic, 1, ex[0].gu, ex[0].dn);
-  const k::IqBlobLayout l2 = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
-  if (l2.gate != w.iq.gate || l2.up != w.iq.up || l2.down != w.iq.down || l2.bytes != w.iq.bytes || l2.dn_nb() != w.iq.dn_nb() || l2.h_pad != w.iq.h_pad)
-    throw std::runtime_error("card 0's TP2 layout differs from the 1-card layout of inter 1152");
-  std::vector<const uint8_t *> table(kE);
-  for (int e = 0; e < kE; ++e) {
-    const auto b = card_blob(ex[e % 2], l2, 0);
-    table[e] = static_cast<const uint8_t *>(up(b.data(), b.size()));
   }
-  w.blobs = static_cast<const uint8_t *const *>(up(table.data(), kE * sizeof(void *)));
-  std::mt19937 rng(1234);
-  std::normal_distribution<float> nd(0.f, 0.02f);
-  std::vector<uint16_t> rbits(static_cast<size_t>(kE) * H);
-  for (auto &v : rbits) {
-    const bf16 b(nd(rng));
-    std::memcpy(&v, &b, 2);
+  // false: no test data (prints [SKIP]); throws on a layout mismatch
+  bool build(const std::string &dir, int layer, const char *tag) {
+    Expert ex[2];
+    x = read_x(dir, layer);
+    if (!load_expert(dir, layer, 0, ex[0]) || !load_expert(dir, layer, 200, ex[1]) || x.empty()) {
+      std::printf("[SKIP] %s: no test data for layer %d\n", tag, layer);
+      return false;
+    }
+    s.hidden = H, s.inter = Ic, s.experts = kE, s.topk = kTopk, s.shared_inter = SI;
+    s.cards = 1, s.card = 0, s.tp = true, s.iq = true, s.act_clamp = kClamp;
+    s.route = k::MoeRouteMode::sqrt_softplus_norm, s.route_scale = 1.5f, s.route_floor = 1e-20f, s.route_bias = true, s.shared_gate = false;
+    w.iq = k::iq_tp_layout(H, Ic, 1, ex[0].gu, ex[0].dn);
+    const k::IqBlobLayout l2 = k::iq_tp_layout(H, I, 2, ex[0].gu, ex[0].dn);
+    if (l2.gate != w.iq.gate || l2.up != w.iq.up || l2.down != w.iq.down || l2.bytes != w.iq.bytes || l2.dn_nb() != w.iq.dn_nb() || l2.h_pad != w.iq.h_pad)
+      throw std::runtime_error("card 0's TP2 layout differs from the 1-card layout of inter 1152");
+    std::vector<const uint8_t *> table(kE);
+    for (int e = 0; e < kE; ++e) {
+      const auto b = card_blob(ex[e % 2], l2, 0);
+      table[e] = static_cast<const uint8_t *>(up(b.data(), b.size()));
+    }
+    w.blobs = static_cast<const uint8_t *const *>(up(table.data(), kE * sizeof(void *)));
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.f, 0.02f);
+    std::vector<uint16_t> rbits(static_cast<size_t>(kE) * H);
+    for (auto &v : rbits) {
+      const bf16 b(nd(rng));
+      std::memcpy(&v, &b, 2);
+    }
+    std::vector<uint16_t> rp(k::dense_packed_elems(kE, H));
+    k::pack_dense_bf16(rbits.data(), kE, H, rp.data());
+    w.router = k::DenseWeights{up(rp.data(), rp.size() * 2), nullptr, k::DenseKind::bf16, kE, H};
+    std::uniform_real_distribution<float> ub(0.f, 0.05f);
+    std::vector<float> bias(kE);
+    for (auto &v : bias) v = ub(rng);
+    w.route_bias = static_cast<const float *>(up(bias.data(), kE * 4));
+    auto i8 = [&](int n, int kk) {
+      std::uniform_int_distribution<int> uc(-127, 127);
+      std::vector<int8_t> codes(static_cast<size_t>(n) * kk), packed(k::dense_packed_elems(n, kk));
+      for (auto &v : codes) v = static_cast<int8_t>(uc(rng));
+      k::pack_dense_i8(codes.data(), n, kk, packed.data());
+      std::vector<float> sc(n, 0.0006f);
+      return k::DenseWeights{up(packed.data(), packed.size()), static_cast<const float *>(up(sc.data(), sc.size() * 4)), k::DenseKind::i8, n, kk};
+    };
+    w.shared_gu = i8(2 * SI, H);
+    w.shared_down = i8(H, SI);
+    return true;
   }
-  std::vector<uint16_t> rp(k::dense_packed_elems(kE, H));
-  k::pack_dense_bf16(rbits.data(), kE, H, rp.data());
-  w.router = k::DenseWeights{up(rp.data(), rp.size() * 2), nullptr, k::DenseKind::bf16, kE, H};
-  std::uniform_real_distribution<float> ub(0.f, 0.05f);
-  std::vector<float> bias(kE);
-  for (auto &v : bias) v = ub(rng);
-  w.route_bias = static_cast<const float *>(up(bias.data(), kE * 4));
-  auto i8 = [&](int n, int kk) {
-    std::uniform_int_distribution<int> uc(-127, 127);
-    std::vector<int8_t> codes(static_cast<size_t>(n) * kk), packed(k::dense_packed_elems(n, kk));
-    for (auto &v : codes) v = static_cast<int8_t>(uc(rng));
-    k::pack_dense_i8(codes.data(), n, kk, packed.data());
-    std::vector<float> sc(n, 0.0006f);
-    return k::DenseWeights{up(packed.data(), packed.size()), static_cast<const float *>(up(sc.data(), sc.size() * 4)), k::DenseKind::i8, n, kk};
-  };
-  w.shared_gu = i8(2 * SI, H);
-  w.shared_down = i8(H, SI);
-  k::MoeScratch sc;
-  sc.logits = static_cast<float *>(dev(static_cast<size_t>(kXRows) * kE * 4));
-  sc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
-  sc.h = static_cast<bf16 *>(dev(k::moe_h_elems(s) * 2));
-  sc.partial = static_cast<float *>(dev(k::moe_partial_elems(s) * 4));
-  std::vector<bf16> xb(static_cast<size_t>(kXRows) * H);
-  for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16(x[i]);
-  const bf16 *dx = static_cast<const bf16 *>(up(xb.data(), xb.size() * 2));
-  bf16 *out = static_cast<bf16 *>(dev(static_cast<size_t>(kXRows) * H * 2));
+  // m bf16 rows on the device: the 32 test rows first, then test rows plus noise (distinct routes)
+  bf16 *rows_x(int m) {
+    std::vector<bf16> xb(static_cast<size_t>(m) * H);
+    std::mt19937 rng(77);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (int r = 0; r < m; ++r) {
+      const float *xr = x.data() + static_cast<size_t>(r % kXRows) * H;
+      double ss = 0;
+      for (int i = 0; i < H; ++i) ss += static_cast<double>(xr[i]) * xr[i];
+      const float sd = r < kXRows ? 0.f : 0.5f * static_cast<float>(std::sqrt(ss / H));
+      for (int i = 0; i < H; ++i) xb[static_cast<size_t>(r) * H + i] = bf16(xr[i] + sd * nd(rng));
+    }
+    return static_cast<bf16 *>(up(xb.data(), xb.size() * 2));
+  }
+  k::MoeScratch decode_scratch() {
+    k::MoeScratch sc;
+    sc.logits = static_cast<float *>(dev(static_cast<size_t>(kXRows) * kE * 4));
+    sc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
+    sc.h = static_cast<bf16 *>(dev(k::moe_h_elems(s) * 2));
+    sc.partial = static_cast<float *>(dev(k::moe_partial_elems(s) * 4));
+    return sc;
+  }
+  // moe_rows' scratch for m rows: the IQ path reads no xq / xs / hq / hs / xr
+  k::MoeRowsScratch rows_scratch(int m) {
+    const auto z = k::moe_rows_sizes(s, m, w.router.n);
+    k::MoeRowsScratch rs;
+    rs.logits = static_cast<float *>(dev(z.logits * 4));
+    rs.ids = static_cast<int32_t *>(dev(z.ids * 4));
+    rs.topw = static_cast<float *>(dev(z.ids * 4));
+    rs.sg = static_cast<float *>(dev(z.sg * 4));
+    rs.slot = static_cast<int32_t *>(dev(z.ids * 4));
+    rs.row = static_cast<int32_t *>(dev(z.row * 4));
+    rs.seg = static_cast<int32_t *>(dev(z.seg * 4));
+    rs.seg_n = static_cast<int32_t *>(dev(64));
+    rs.blk = static_cast<int32_t *>(dev(std::max<size_t>(z.blk * 4, 64)));
+    rs.blk_n = static_cast<int32_t *>(dev(64));
+    rs.h = static_cast<bf16 *>(dev(z.h * 2));
+    rs.y = static_cast<bf16 *>(dev(z.y * 2));
+    rs.sgu = static_cast<float *>(dev(z.sgu * 4));
+    rs.sh = static_cast<bf16 *>(dev(z.sh * 2));
+    rs.sy = static_cast<float *>(dev(z.sy * 4));
+    return rs;
+  }
+};
+
+int run_bench_decode(sycl::queue &q, const std::string &dir, int layer) {
+  HalfCard hc(q);
+  if (!hc.build(dir, layer, "bench-decode")) return 0;
+  const k::MoeShape &s = hc.s;
+  const k::MoeWeights &w = hc.w;
+  constexpr int SI = HalfCard::SI;
+  k::MoeScratch sc = hc.decode_scratch();
+  const bf16 *dx = hc.rows_x(kXRows);
+  bf16 *out = static_cast<bf16 *>(hc.dev(static_cast<size_t>(kXRows) * H * 2));
   const int iters = bench_iters();
   std::printf("bench-decode layer %d (%s / %s): card 0's TP2 half (cards 1, inter %d), %d blobs, shared %d (whole), local combine\n", layer,
               type_name(w.iq.gu), type_name(w.iq.dn), Ic, kE, SI);
@@ -595,8 +785,103 @@ int run_bench_decode(sycl::queue &q, const std::string &dir, int layer) {
     std::printf("          routed gate_up %.1f, shared gate_up %.1f, routed down %.1f, shared down %.1f (routed: with pre-quant and gaps)\n",
                 median(rgu) / 1e3, median(sgu) / 1e3, median(rdn) / 1e3, median(sdn) / 1e3);
   }
-  for (void *p : mem) sycl::free(p, q);
   return 0;
+}
+
+// ---- --rows-check [layer]: moe_rows with iq (the prompt path, DPAS) on the half card vs moe_decode, and its timing ----
+// 64 rows (the 32 test rows, then test rows plus noise). moe_rows' topk vs moe_route on moe_rows' own logits: ids and
+// weights bit for bit (sqrt_softplus_norm, bias, scale, floor). y vs moe_decode in steps of 8 rows: NMSE <= 2.5e-4 (the
+// decode's int8 rounding). Blocks vs segments: bit for bit. Then the timing for 512 and 4096 rows (no checks).
+int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
+  HalfCard hc(q);
+  if (!hc.build(dir, layer, "rows-check")) return 0;
+  constexpr int M = 64, K = kTopk, St = 8;
+  bf16 *dx = hc.rows_x(M);
+  bf16 *odec = static_cast<bf16 *>(hc.dev(static_cast<size_t>(M) * H * 2));
+  bf16 *orow = static_cast<bf16 *>(hc.dev(static_cast<size_t>(M) * H * 2));
+  std::printf("rows-check layer %d (%s / %s): card 0's TP2 half, %d rows\n", layer, type_name(hc.w.iq.gu), type_name(hc.w.iq.dn), M);
+  {
+    k::MoeScratch sc = hc.decode_scratch();
+    std::vector<int32_t> dids(static_cast<size_t>(M) * K), rids(dids.size()), lids(dids.size());
+    std::vector<float> rtw(dids.size()), ltw(dids.size());
+    for (int r0 = 0; r0 < M; r0 += St) {
+      k::moe_decode(q, hc.s, St, dx + static_cast<size_t>(r0) * H, hc.w, sc, nullptr, 0, odec + static_cast<size_t>(r0) * H, 0, 0, nullptr);
+      k::MoeRoute rt;
+      q.memcpy(&rt, sc.route, sizeof rt).wait();
+      for (int r = 0; r < St; ++r)
+        for (int j = 0; j < K; ++j) dids[static_cast<size_t>(r0 + r) * K + j] = rt.ids[r][j];
+    }
+    const k::MoeRowsScratch rs = hc.rows_scratch(M);
+    k::moe_rows(q, hc.s, M, dx, hc.w, rs, nullptr, 0, orow);  // DPAS, blocks of <= 32 rows (the default)
+    q.wait();
+    q.memcpy(rids.data(), rs.ids, rids.size() * 4);
+    q.memcpy(rtw.data(), rs.topw, rtw.size() * 4).wait();
+    for (int r0 = 0; r0 < M; r0 += St) {
+      k::moe_route(q, hc.s, St, rs.logits + static_cast<size_t>(r0) * hc.w.router.n, hc.w.router.n, hc.w.blobs, sc.route, hc.w.route_bias);
+      k::MoeRoute rt;
+      q.memcpy(&rt, sc.route, sizeof rt).wait();
+      for (int r = 0; r < St; ++r)
+        for (int j = 0; j < K; ++j) {
+          lids[static_cast<size_t>(r0 + r) * K + j] = rt.ids[r][j];
+          ltw[static_cast<size_t>(r0 + r) * K + j] = rt.topw[r][j];
+        }
+    }
+    int id_diff = 0, dec_diff = 0, tw_diff = 0;
+    for (size_t i = 0; i < rids.size(); ++i) {
+      id_diff += rids[i] != lids[i];
+      tw_diff += std::memcmp(&rtw[i], &ltw[i], 4) != 0;
+      dec_diff += rids[i] != dids[i];
+    }
+    CHECK(id_diff == 0 && tw_diff == 0, "rows-check L%d: moe_rows' topk vs moe_route on the same logits: %d ids, %d weights differ (of %d)", layer,
+          id_diff, tw_diff, M * K);
+    auto rd = [&](const bf16 *p) {
+      std::vector<bf16> v(static_cast<size_t>(M) * H);
+      q.memcpy(v.data(), p, v.size() * 2).wait();
+      return v;
+    };
+    auto nmse_bf = [](const std::vector<bf16> &a, const std::vector<bf16> &b) {
+      double num = 0, den = 0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        num += d * d, den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+      }
+      return den > 0 ? num / den : 1.0;
+    };
+    const std::vector<bf16> ydec = rd(odec), yb = rd(orow);
+    k::MoeRowsScratch rs2 = rs;
+    rs2.blk = nullptr, rs2.blk_n = nullptr;
+    k::moe_rows(q, hc.s, M, dx, hc.w, rs2, nullptr, 0, orow);  // segments of <= 16 rows
+    const std::vector<bf16> ys = rd(orow);
+    int bs_diff = 0;
+    for (size_t i = 0; i < yb.size(); ++i) bs_diff += std::memcmp(&yb[i], &ys[i], 2) != 0;
+    const double nd = nmse_bf(yb, ydec);
+    std::printf("rows-check layer %d: moe_rows DPAS vs moe_decode (%d x %d rows) NMSE %.3g; route vs moe_route: %d ids, %d weights differ (of %d); "
+                "ids vs moe_decode's own logits: %d differ (info); blocks vs segments: %d of %zu differ\n",
+                layer, M / St, St, nd, id_diff, tw_diff, M * K, dec_diff, bs_diff, yb.size());
+    CHECK(nd <= kBound && std::isfinite(nd), "rows-check L%d: DPAS vs moe_decode NMSE %.3g > %.0e", layer, nd, kBound);
+    CHECK(bs_diff == 0, "rows-check L%d: DPAS blocks vs segments: %d values differ", layer, bs_diff);
+  }
+  const int iters = std::max(3, bench_iters() / 10);
+  for (int mode = 0; mode < 2; ++mode)  // DPAS blocks (the default), DPAS segments
+    for (int m : {512, 4096}) {
+      bf16 *xm = hc.rows_x(m);
+      bf16 *om = static_cast<bf16 *>(hc.dev(static_cast<size_t>(m) * H * 2));
+      k::MoeRowsScratch rs = hc.rows_scratch(m);
+      if (mode > 0) rs.blk = nullptr, rs.blk_n = nullptr;
+      std::vector<double> span, gu, dn;
+      for (int it = -2; it < iters; ++it) {
+        const k::MoeEvents e = k::moe_rows(q, hc.s, m, xm, hc.w, rs, nullptr, 0, om);
+        q.wait();
+        if (it < 0) continue;
+        span.push_back(ev_t1(e.combine) - ev_t0(e.router));
+        gu.push_back(ev_t1(e.gate_up) - ev_t0(e.gate_up));
+        dn.push_back(ev_t1(e.down) - ev_t0(e.down));
+      }
+      std::printf("  moe_rows %-14s %4d rows: span %.2f ms (iq gate_up %.2f, down %.2f; medians of %d), %.1f us per row\n",
+                  mode == 0 ? "DPAS blocks" : "DPAS segments", m, median(span) / 1e6, median(gu) / 1e6, median(dn) / 1e6, iters, median(span) / 1e3 / m);
+    }
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
 }
 
 }  // namespace
@@ -610,6 +895,7 @@ int main(int argc, char **argv) {
   try {
     if (argc > 1 && std::string(argv[1]) == "--bench-decode") return run_bench_decode(q, dir, argc > 2 ? std::atoi(argv[2]) : 0);
     if (argc > 1 && std::string(argv[1]) == "--bench") return run_bench(q, dir, argc > 2 ? std::atoi(argv[2]) : 39);
+    if (argc > 1 && std::string(argv[1]) == "--rows-check") return run_rows_check(q, dir, argc > 2 ? std::atoi(argv[2]) : 0);
     return run_test(q, dir);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

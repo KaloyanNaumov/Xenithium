@@ -46,6 +46,9 @@ struct IqBlobLayout {
   int dn_row_bytes() const { return dn_nb() * iq_block_bytes(dn); }  // one card's part of a down row
 };
 
+// Columns of one h row for an IQ layout of inter_c columns per card: dn_k() (inter_c rounded up to 256; GLM: inter_c).
+inline int iq_h_cols(int inter_c) { return (inter_c + 255) / 256 * 256; }
+
 // Requirements: hidden % 256 == 0, inter % cards == 0, and inter_c % 256 == 0 (GLM) or cards == 2 and
 // inter_c % 256 == 128 (DeepSeek: dn_blocks = inter_c / 256 + 1, h_pad = 128).
 inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn) {
