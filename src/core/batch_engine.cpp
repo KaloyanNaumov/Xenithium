@@ -1200,6 +1200,35 @@ void BatchEngine::retire(size_t i, Finish f) {
   active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
 }
 
+// The model recovered from an error (StepModel::recover): every running request ends with Finish::error (one finish
+// event each, on the last event this loop made for it, so its tokens so far still go out), the slots' states are dropped
+// (a fresh sequence at the next admission) and the queue goes on.
+void BatchEngine::fail_active(const std::string &what) {
+  std::fprintf(stderr, "engine: model error, %zu running request(s) end with an error, the engine goes on: %s\n", active_.size(), what.c_str());
+  pf_pend_ = PfPending{};
+  for (size_t i = active_.size(); i-- > 0;) {
+    Req &r = *active_[i];
+    r.aborted = true;
+    auto ev = std::find_if(events_.rbegin(), events_.rend(), [&](const Event &e) { return e.id == r.id; });
+    if (ev == events_.rend()) {
+      Event e;
+      e.id = r.id;
+      events_.push_back(std::move(e));
+      ev = events_.rbegin();
+    }
+    ev->finish = Finish::error;
+    ev->error = "model error: " + what;
+    retire(i, Finish::error);
+  }
+  const int slots = std::min(m_.slots(), m_.max_rows());
+  if (pc_on_)
+    for (int s = 0; s < slots; ++s) pc_evict(s);
+  free_slots_.clear();  // also a slot that an admission took before the throw
+  for (int s = slots - 1; s >= 0; --s) free_slots_.push_back(s);
+  if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
+  events_.clear();
+}
+
 void BatchEngine::kv_stats() {
   const int64_t pool = m_.kv_pool_tokens();
   std::lock_guard<std::mutex> lk(stats_mu_);
@@ -1848,6 +1877,7 @@ void BatchEngine::loop() {
       cancels.swap(cancels_);
     }
     events_.clear();
+    try {  // (not indented: the loop body as before) a model error the model recovers from ends the running requests
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();
 
@@ -2623,6 +2653,10 @@ void BatchEngine::loop() {
         log_prefill_calls_ = 0;
         log_at_ = now;
       }
+    }
+    } catch (const std::exception &e) {
+      if (!m_.recover(e)) throw;
+      fail_active(e.what());
     }
   }
 }

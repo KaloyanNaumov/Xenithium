@@ -13,6 +13,8 @@
 //   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
 // Optional: int prompt_group_rows() const and prompt(tokens, n, all_heads, each): a prefill call takes the prompt group
 // pass when prompt_group_rows() > 0.
+// Optional: bool recover_after_pool_timeout(int wait_ms): after a call threw on a CPU-pool timeout, true = the model is
+// idle and ready for a fresh sequence. The engine then ends the request with an error and the server goes on.
 #pragma once
 
 #include <algorithm>
@@ -39,6 +41,7 @@ serve::BackendEntry serve_entry();
 constexpr int kStepRowsCap = 32;    // rows a step may carry (the decode entries' limit)
 constexpr int kExchangeMaxLimit = 8;  // common::ExpertExchange::kMaxLimit
 constexpr int kExchangeDefaultLimit = 2;
+constexpr int kRecoverWaitMs = 10000;  // the most a recovery waits for the CPU pools' late jobs
 
 // The settings that check_options passes on to the model.
 struct ServeSettings {
@@ -228,6 +231,17 @@ class StepAdapter final : public core::StepModel {
     std::copy(t.begin(), t.begin() + rows, out);
   }
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  // A CPU-pool timeout ends the request, not the server: the model waits for the pools' late jobs (they write only
+  // before this returns) and drops the sequence; the engine ends the running request with Finish::error.
+  bool recover(const std::exception &e) override {
+    if constexpr (requires { m_.recover_after_pool_timeout(0); }) {
+      if (!m_.recover_after_pool_timeout(kRecoverWaitMs)) return false;
+      std::fprintf(stderr, "server: the request ends with an error, the server goes on: %s\n", e.what());
+      return true;
+    }
+    (void)e;
+    return false;
+  }
 
  private:
   static void check_slot(int slot) {
