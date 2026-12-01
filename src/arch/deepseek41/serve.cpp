@@ -41,6 +41,8 @@ ModelOptions model_options(const serve::Options &o) {
   mo.step_rows_cap = s.step_rows;
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   mo.reserve_gib = o.reserve_gib;
+  // Card B's own reserve (the owner's gemma server loads there): XEN_RESERVE_GIB_B, else --reserve for both cards.
+  if (const char *v = util::env_value("XEN_RESERVE_GIB_B")) mo.reserve_gib_b = std::atof(v);
   mo.rank_file = o.hot_rank;
   mo.moe_cpu.mode = s.moe_cpu;
   mo.moe_cpu.threads = o.moe_cpu_threads;
@@ -72,14 +74,16 @@ class Backend final : public serve::Backend {
     const auto &ls = m.load_stats();
     std::fprintf(stderr,
                  "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
-                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; graphs %s\n",
+                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB (card B %.2f GiB); graphs %s\n",
                  ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
                  static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
-                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, o_.graphs ? "on" : "off");
+                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib,
+                 mo.reserve_gib_b < 0 ? mo.reserve_gib : mo.reserve_gib_b, o_.graphs ? "on" : "off");
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch deepseek41 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());
+    std::fprintf(stderr, "server: prompt group pass %s\n", ls.prompt_group.c_str());
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
     std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,
                  static_cast<double>(mem_available_kib()) / 1048576.0);
@@ -206,13 +210,14 @@ class Backend final : public serve::Backend {
     if (model_->exchange()) {
       const auto &x1 = now.xchg, &x0 = req0_.xchg;
       const int64_t steps = x1.steps - x0.steps;
-      std::fprintf(stderr, "server: %srequest %d: expert exchange: hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped, "
-                   "late boundaries %lld (worker) + %lld (copies)\n", w, req_n_,
+      std::fprintf(stderr, "server: %srequest %d: expert exchange: hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped (%lld not in "
+                   "the page cache), late boundaries %lld (worker) + %lld (copies), %lld page drops\n", w, req_n_,
                    x1.picks > x0.picks ? 100.0 * static_cast<double>(x1.hot_picks - x0.hot_picks) / static_cast<double>(x1.picks - x0.picks) : 0.0,
                    static_cast<long long>(steps), static_cast<long long>(x1.exchanges - x0.exchanges),
                    steps > 0 ? static_cast<double>(x1.exchanges - x0.exchanges) / static_cast<double>(steps) : 0.0,
-                   static_cast<long long>(x1.dropped - x0.dropped), static_cast<long long>(x1.late_worker - x0.late_worker),
-                   static_cast<long long>(x1.late_copy - x0.late_copy));
+                   static_cast<long long>(x1.dropped - x0.dropped), static_cast<long long>(x1.skipped_cold - x0.skipped_cold),
+                   static_cast<long long>(x1.late_worker - x0.late_worker), static_cast<long long>(x1.late_copy - x0.late_copy),
+                   static_cast<long long>(x1.page_drops - x0.page_drops));
     }
   }
   // MemAvailable every 10 s (spec D8 rule 6: the VM can grow and take page cache from the engine).
