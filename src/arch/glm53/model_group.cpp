@@ -44,7 +44,7 @@ constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group reque
 }  // namespace
 
 void Model::setup_group(const l0::Loader &loader) {
-  const int want = env_int("XEN_PROMPT_GROUP", 0);
+  const int want = env_int("XEN_PROMPT_GROUP", opt_.prompt_group.rows);
   if (want <= 0) {
     ls_.prompt_group = "off";
     return;
@@ -132,7 +132,7 @@ void Model::setup_group(const l0::Loader &loader) {
   }
   // The stream path: what is left of the budget after the group buffers and the stream's own buffers is the ring.
   // The stream path builds each MoE slot's hot table once, here: with the live expert exchange on (hot sets change), off.
-  const bool xchg_stream = env_int("XEN_PROMPT_STREAM_XCHG", 0) != 0;
+  const bool xchg_stream = env_int("XEN_PROMPT_STREAM_XCHG", opt_.prompt_group.stream_xchg ? 1 : 0) != 0;
   std::string stream_note = opt_.exchange.on && !xchg_stream ? "stream off (the live expert exchange is on; XEN_PROMPT_STREAM_XCHG=1 keeps it on)" : "stream off (XEN_PROMPT_STREAM=0)";
   if (env_int("XEN_PROMPT_STREAM", 1) != 0 && (!opt_.exchange.on || xchg_stream)) {
     const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
@@ -144,8 +144,8 @@ void Model::setup_group(const l0::Loader &loader) {
     const auto z = k::moe_rows_sizes(sets_->moe.shape_of(0), PR, sets_->moe.w[0][0].router.n);
     const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
     // XEN_PROMPT_STREAM_EXPERTS=1: moe_rows_picks' expert passes (one sort of the call's picks; each expert decoded about once
-    // per call): 3 more index arrays per card, sized for the group's rows. 0 (the default for now): row passes.
-    const bool xp = env_int("XEN_PROMPT_STREAM_EXPERTS", 0) != 0;
+    // per call): 3 more index arrays per card, sized for the group's rows. 0 (the model's default; the server's is 1): row passes.
+    const bool xp = env_int("XEN_PROMPT_STREAM_EXPERTS", opt_.prompt_group.stream_experts ? 1 : 0) != 0;
     const size_t xpb = xp ? R * K * 4 * 2 + static_cast<size_t>(E) * 8 : 0;
     const size_t fixed = R * H * 4 + R * K * 8 + R * 4 + scratch + static_cast<size_t>(M) * E * 8 + xpb;
     const size_t used = dev_bytes + fixed + static_cast<size_t>(E) * 8 * 16;  // + the piece tables (at most E / 4 + 1 of E pointers; about)
@@ -158,9 +158,9 @@ void Model::setup_group(const l0::Loader &loader) {
       stream_note = b;
     } else {
       grp->stream = true, grp->slots = slots, grp->pieces_max = (E + slots - 1) / slots;
-      grp->overlap = env_int("XEN_PROMPT_STREAM_OVERLAP", 0) != 0;
+      grp->overlap = env_int("XEN_PROMPT_STREAM_OVERLAP", opt_.prompt_group.stream_overlap ? 1 : 0) != 0;
       grp->rehot = opt_.exchange.on;
-      grp->few = std::max(0, env_int("XEN_PROMPT_STREAM_FEW", 0));
+      grp->few = std::max(0, env_int("XEN_PROMPT_STREAM_FEW", opt_.prompt_group.stream_few));
       if (grp->few > 0) {  // the outputs and the lists fit in ring half 1 (VRAM)
         const size_t per = static_cast<size_t>(H) * 4 + 12;
         grp->few_cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_STREAM_FEW_PAIRS", 1024))),

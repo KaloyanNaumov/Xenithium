@@ -53,6 +53,16 @@ struct MoeCpuOptions {
   int timeout_ms = 100;       // the card's wait bound per MoE layer (capped by the step bound); a timeout stops the model
 };
 
+// The prompt group pass (model_group.cpp): the model's defaults, all off. Each XEN_PROMPT_* env value that is set and not
+// empty overrides its field (XEN_PROMPT_GROUP=0 turns the group off). The glm53 server sets its own defaults (serve.cpp).
+struct PromptGroupOptions {
+  int rows = 0;                 // XEN_PROMPT_GROUP: prompt rows per group call; 0 = off (the step path)
+  bool stream_experts = false;  // XEN_PROMPT_STREAM_EXPERTS: expert passes (else row passes)
+  bool stream_overlap = false;  // XEN_PROMPT_STREAM_OVERLAP: ring copies on the copy engine
+  bool stream_xchg = false;     // XEN_PROMPT_STREAM_XCHG: keep the stream path on with the live exchange
+  int stream_few = 0;           // XEN_PROMPT_STREAM_FEW: cold experts with fewer pairs go to the CPU pool; 0 = off
+};
+
 struct ModelOptions {
   int64_t context = 4096;            // tokens of the sequence (rounded up to 64)
   int step_rows_cap = 32;            // rows a step may carry, 1..32
@@ -67,6 +77,7 @@ struct ModelOptions {
   // The live expert exchange (arch/common/exchange.hpp): off unless exchange.on. On: card 0 counts the experts each
   // 1-row step reads, and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
   common::ExchangeOptions exchange;
+  PromptGroupOptions prompt_group;
 };
 
 struct ModelLoadStats {
@@ -188,7 +199,7 @@ class Model {
   MoeOnlyTimes moe_only(const uint16_t *x, int rows, uint16_t *out);
   bool expert_hot(int slot, int expert) const;
 
-  // The prompt group pass (env XEN_PROMPT_GROUP=<rows>; unset or 0 = off, the step path). prompt_group_rows: the group's
+  // The prompt group pass (ModelOptions::prompt_group.rows, or env XEN_PROMPT_GROUP=<rows>; 0 = off, the step path). prompt_group_rows: the group's
   // size in rows (whole steps of step_rows_cap, lowered to fit the VRAM budget XEN_PROMPT_GROUP_MIB, default 400 MiB per
   // card), 0 = off (also without the CPU pool). prefill_group runs n tokens (1..prompt_group_rows) at the sequence's
   // position, layer by layer over their chunks of step_rows_cap rows: per layer, every chunk's attention and router

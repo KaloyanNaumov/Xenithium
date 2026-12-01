@@ -73,6 +73,14 @@ ModelOptions model_options(const serve::Options &o) {
   // Rows that compare the exchange on and off need the same hot budget, whatever the free VRAM (docs/server-env.md).
   if (const char *v = std::getenv("XEN_HOT_GIB"); v != nullptr && v[0] != '\0') mo.hot_bytes_per_card = static_cast<int64_t>(std::atof(v) * kGiB);
   if (const char *v = std::getenv("XEN_EXCHANGE_READ_MS"); v != nullptr && v[0] != '\0') mo.exchange.read_ms = std::atoi(v);
+  // The prompt group pass, on by default in the server (slot 16, P1 request, exchange at limit 4: TTFT 10.8 s against 56.7 s
+  // with the step path; the fed check passes). Each XEN_PROMPT_* env value overrides its field; XEN_PROMPT_GROUP=0 = off.
+  // The probe keeps the model's defaults (all off): it is the measuring tool.
+  mo.prompt_group.rows = 4096;
+  mo.prompt_group.stream_experts = true;
+  mo.prompt_group.stream_overlap = true;
+  mo.prompt_group.stream_xchg = true;
+  mo.prompt_group.stream_few = 0;
   return mo;
 }
 
@@ -99,7 +107,12 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
-    const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
+    // With the prompt group on, a prefill call of the group's rows runs as one group call (step_model.hpp): the default
+    // chunk is the group's rows. A smaller --prefill-chunk runs the group in pieces of that size.
+    const int g = m.prompt_group_rows();
+    const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : std::max(kDefaultPrefillChunk, g);
+    std::fprintf(stderr, "server: prompt group %s%s\n", ls.prompt_group.c_str(),
+                 g > 0 && chunk < g ? (" (--prefill-chunk " + std::to_string(chunk) + " < the group's rows: groups of " + std::to_string(chunk) + ")").c_str() : "");
     adapter_ = make_step_model(*model_, chunk, [this] { request_begin(); });
     if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch glm53 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
     std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; one decode row per step\n",
