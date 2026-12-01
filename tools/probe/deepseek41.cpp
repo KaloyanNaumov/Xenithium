@@ -121,11 +121,11 @@ void print_dist(const char *what, const std::vector<double> &v) {
 
 std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuStats &b) {  // b - a
   const uint64_t req = b.requests - a.requests;
-  char s[256];
-  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu over 100 ms, %llu timeouts",
+  char s[320];
+  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu over 100 ms, %llu timeouts; steal %s, %llu jobs stolen",
                 static_cast<unsigned long long>(req), static_cast<unsigned long long>(b.experts - a.experts), req ? (b.busy_us - a.busy_us) / static_cast<double>(req) : 0.0,
                 b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.late - a.late),
-                static_cast<unsigned long long>(b.timeouts - a.timeouts));
+                static_cast<unsigned long long>(b.timeouts - a.timeouts), b.steal ? "on" : "off", static_cast<unsigned long long>(b.stolen - a.stolen));
   return s;
 }
 

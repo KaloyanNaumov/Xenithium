@@ -194,6 +194,14 @@ struct MoeCpuOptions {
 // A card's pool: `threads` threads; thread 0 polls the mailbox, all of them compute (gate_up jobs, a barrier, down
 // jobs; jobs = (expert, 16-column tile) pairs taken from a shared counter). Host buffers (x, y, the mailbox) are given
 // by the caller: pinned host USM the card reads and writes.
+// Work stealing (env XEN_MOE_CPU_STEAL=1, default off; the default schedule only, not XEN_MOE_CPU_FAST): a pool thread
+// that loses its core to another process while it holds a job holds up the phase, and so the step, until the scheduler
+// gives the core back (many ms for a nice-10 thread against a nice-0 one). With the switch on, each job computes into the
+// thread's own scratch and then claims the job (a CAS on the job's state, tagged with the request's generation); only the
+// winner writes h / y and counts the job. A thread with no new job left recomputes a job that another thread took more
+// than XEN_MOE_CPU_STEAL_US (30) us ago and has not finished. A thread that comes back after its request ended sees a
+// new tag and drops its result; the poller does not wait for such threads before it reuses a request slot. Same tiles and
+// sums: the same bits as the switch off. A busy core under thread 0 (the poller) is not covered.
 class MoeCpuPool {
  public:
   MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail *mail, const uint16_t *x, float *y, const MoeCpuStage &stage = {});
@@ -210,6 +218,8 @@ class MoeCpuPool {
   // The longest request since the last call, and a reset: the step code calls it once for each step (a drive read of a
   // cold expert outside the page cache shows here, spec D8).
   double take_step_max_us() { return static_cast<double>(step_max_ns_.exchange(0, std::memory_order_relaxed)) * 1e-3; }
+  bool steal() const { return steal_; }  // XEN_MOE_CPU_STEAL=1 is in force
+  uint64_t stolen() const { return stolen_.load(std::memory_order_relaxed); }  // jobs a helper finished first (work stealing)
   // The host stage's requests, blobs copied and busy time.
   uint64_t staged() const { return staged_.load(std::memory_order_relaxed); }
   uint64_t staged_blobs() const { return staged_blobs_.load(std::memory_order_relaxed); }
@@ -254,10 +264,16 @@ class MoeCpuPool {
     alignas(64) std::atomic<int> left_dn{0};
     alignas(64) std::atomic<int> users{0};
     alignas(64) std::atomic<int> left_e[kMoeCpuMax];  // fast schedule: expert e's gate_up jobs not yet done
+    // Work stealing: per job (gate_up jobs, then down jobs) the state (generation << 2 | 0 free, 1 taken, 2 done) and
+    // the time it was taken (steady clock ns). Allocated only with the switch on.
+    std::unique_ptr<std::atomic<uint32_t>[]> st;
+    std::unique_ptr<std::atomic<int64_t>[]> ts;
   };
   void worker(int t);
-  void compute(Req &q);
+  void compute(Req &q, uint32_t g);
   void compute_fast(Req &q);  // XEN_MOE_CPU_FAST=1 (IQ path): see moe_cpu.cpp
+  void compute_steal(Req &q, uint32_t g);  // XEN_MOE_CPU_STEAL=1: see the class comment
+  bool steal_job(Req &q, uint32_t g, int j);  // computes job j into scratch; true = this thread won the claim
   void serve(uint32_t r);  // thread 0: one request of the mailbox
   void serve_stage(uint32_t r);  // thread 0: one request of the stage mailbox
   void copy(Req &q);
@@ -266,7 +282,7 @@ class MoeCpuPool {
   void serve_fill(const MoeCpuFill &f);  // thread 0: one start_fill
   void fill(Req &q);
   bool serve_from_group(uint32_t r);  // thread 0: request r from the serve group's store (false: no match)
-  void run(Req &q) { q.copy ? copy(q) : q.fill ? fill(q) : q.group ? compute_group(q) : compute(q); }
+  void run(Req &q, uint32_t g) { q.copy ? copy(q) : q.fill ? fill(q) : q.group ? compute_group(q) : compute(q, g); }
   MoeCpuShape s_;
   MoeCpuOptions o_;
   MoeCpuMail *mail_;
@@ -279,6 +295,9 @@ class MoeCpuPool {
   MoeCpuStage st_;
   uint32_t seen0_ = 0, sseen0_ = 0;  // the mailboxes' request numbers when the pool started
   bool fast_ = false;  // the fast schedule (env XEN_MOE_CPU_FAST=1; IQ path only)
+  bool steal_ = false;  // work stealing (env XEN_MOE_CPU_STEAL=1; not with fast_)
+  int64_t steal_ns_ = 30000;  // env XEN_MOE_CPU_STEAL_US: a job taken this long ago and not done may be recomputed
+  std::atomic<uint64_t> stolen_{0};
   int gu_job_ = 1, dn_job_ = 4, lead_ = 2048;  // fast schedule: tiles per gate_up / down job, lead-in bytes per stream
   std::vector<int> pin_;  // env XEN_MOE_CPU_PIN<card> (a core list): thread t on pin_[t], threads = its size
   alignas(64) std::atomic<MoeCpuGroup *> group_job_{nullptr};  // run_group -> thread 0

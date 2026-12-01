@@ -9,7 +9,7 @@
 //                                   [--experts 4] [--rows 1] [--isa auto|avx512|avx2|none] [--dir GGUF_DIR] [--synthetic SLOTS]
 //                                   [--model glm|ds] [--type iq1_m|iq2_xxs|iq2_xs|...: only layers whose gate, up and down have it]
 // --synthetic N: no GGUF; N MoE slots of random IQ2_XXS / IQ3_XXS experts in RAM (2.16 GB each; computers without the GGUF).
-// The pool's env knobs (XEN_MOE_CPU_FAST, XEN_MOE_CPU_PIN0/1, ...) apply; with a PIN list, --threads and --cores are ignored.
+// The pool's env knobs (XEN_MOE_CPU_FAST, XEN_MOE_CPU_STEAL, XEN_MOE_CPU_PIN0/1, ...) apply; with a PIN list, --threads and --cores are ignored.
 // Rules on desktop: at most 24 threads, under nice, when no other session loads the CPU; a set over 2 GB needs a slot.
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -327,8 +327,9 @@ int main(int argc, char **argv) {
   std::printf("requests %d: mean %.0f us, p50 %.0f, p90 %.0f, p99 %.0f, max %.0f; expert bytes %.2f MB per request; %.1f GB/s\n", requests,
               t_sum / requests, pct(0.5), pct(0.9), pct(0.99), us.back(), bytes_sum / requests / 1e6, bytes_sum / (t_sum * 1e-6) / 1e9);
   for (int c = 0; c < pools; ++c)
-    std::printf("pool %d: served %llu, busy %.0f us/request, max %.0f us\n", c, static_cast<unsigned long long>(pool[c]->served()),
-                pool[c]->busy_us() / std::max<uint64_t>(1, pool[c]->served()), pool[c]->max_us());
+    std::printf("pool %d: served %llu, busy %.0f us/request, max %.0f us, steal %s, stolen %llu jobs\n", c,
+                static_cast<unsigned long long>(pool[c]->served()), pool[c]->busy_us() / std::max<uint64_t>(1, pool[c]->served()), pool[c]->max_us(),
+                pool[c]->steal() ? "on" : "off", static_cast<unsigned long long>(pool[c]->stolen()));
   pool.clear();
   for (auto *m : mail) std::free(m);
   for (auto &f : fake) munmap(f.first, f.second);
