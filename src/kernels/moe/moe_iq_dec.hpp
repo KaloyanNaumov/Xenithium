@@ -1,4 +1,4 @@
-// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_S, IQ3_XXS, IQ4_XS card blobs):
+// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_XS, IQ1_M card blobs):
 // private to the moe family. moe_iq.cpp (the decode launches and moe_rows' dp4a list path) and moe_iq_rows.cpp (moe_rows'
 // DPAS path) use them.
 #pragma once
@@ -115,12 +115,12 @@ inline simd<int32_t, 64> iq_signs(simd<uint32_t, 64> g, simd<uint16_t, 32> sb, I
   return w.template bit_cast_view<int32_t>();
 }
 
-// 64 dwords from a table of 32-bit words, by index (64 lanes).
-template <int LK>
-inline simd<uint32_t, 64> iq_lookup32(simd<uint16_t, 64> idx, const uint32_t *tab) SYCL_ESIMD_FUNCTION {
-  simd<uint32_t, 64> g;
+// N dwords from a table of 32-bit words, by index (N lanes).
+template <int LK, int N>
+inline simd<uint32_t, N> iq_lookup32(simd<uint16_t, N> idx, const uint32_t *tab) SYCL_ESIMD_FUNCTION {
+  simd<uint32_t, N> g;
 #pragma unroll
-  for (int q = 0; q < 4; ++q) {
+  for (int q = 0; q < N / 16; ++q) {
     const simd<uint32_t, 16> offs = simd<uint32_t, 16>(idx.template select<16, 1>(16 * q)) * 4u;
     if constexpr (LK == 3) g.template select<16, 1>(16 * q) = esimd::slm_gather<uint32_t, 16>(offs);
     else g.template select<16, 1>(16 * q) = esimd::gather<uint32_t, 16>(tab, offs);
@@ -194,6 +194,27 @@ struct DecIq2xxs {
   }
 };
 
+// IQ2_XS: d, qs[32] u16 (9-bit grid index, 7-bit sign index), scales[8] (4 bits per 16 values).
+struct DecIq2xs {
+  static constexpr IqType kType = IqType::iq2_xs;
+  static constexpr int BX = 74, NS = 16, kTableBytes = 512 * 8;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return reinterpret_cast<const uint32_t *>(iq::iq2xs_grid); }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &c, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    static_assert(LK != 5, "iq2_xs: the 4 KB table does not fit tg");
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2])));
+    const simd<uint16_t, 32> qv = x16.template select<32, 1>(o / 2 + 1);
+    const simd<uint16_t, 32> idx = qv & static_cast<uint16_t>(511);
+    const simd<uint32_t, 32> s7 = simd<uint32_t, 32>(qv >> static_cast<uint16_t>(9));
+    const simd<uint16_t, 32> sb = s7 | ((esimd::cbit(s7) & 1u) << 7);
+    const simd<uint32_t, 8> ls = simd<uint8_t, 8>(x8.template select<8, 1>(o + 66));
+    sc.template select<8, 2>(0) = (simd<float, 8>(ls & 15u) + 0.5f) * (0.25f * d);
+    sc.template select<8, 2>(1) = (simd<float, 8>(ls >> 4u) + 0.5f) * (0.25f * d);
+    w = iq_signs<SG>(iq_lookup64<LK>(idx, iq::iq2xs_grid), sb, c);
+  }
+};
+
 // IQ2_S: d, qs[32] grid index low bits, signs[32], qh[8] (2 high index bits each), scales[8] (4 bits per 16 values).
 struct DecIq2s {
   static constexpr IqType kType = IqType::iq2_s;
@@ -261,6 +282,43 @@ struct DecIq4xs {
 #pragma unroll
     for (int q = 0; q < 8; ++q) pr.template select<16, 1>(16 * q) = c.t4.iselect(simd<uint16_t, 16>(x8.template select<16, 1>(o + 8 + 16 * q)));
     w = pr.template bit_cast_view<int32_t>();
+  }
+};
+
+// IQ1_M: qs[32] (grid index bits 0-7 of each 8 values), qh[16] (a nibble per 8 values: index bits 8-10, bit 3 =
+// delta sign), scales[8] as 4 u16 (3 bits per 16 values; the top nibbles of the 4 u16 = fp16 d). No sign bits.
+// w = dl (grid + delta), grid in {-1, 0, 1}, delta +-1/8, dl = d (2 s + 1): the decoder gives the integer 8 (grid + delta)
+// (8 grid +- 1, one of -9, -7, -1, 1, 7, 9) and the scale dl / 8, so the dot products stay exact. iq1s_grid_gpu holds
+// grid + 1 as nibbles: values 0-3 in the low nibbles, 4-7 in the high nibbles. Per byte: 8 nibble + (0x79 or 0x77),
+// then ^ 0x80 = 8 nibble - 7 or - 9 as int8, and no carry crosses a byte (8 nibble <= 16). LK: 1 (2 = 1), 3 (4 = 3).
+struct DecIq1m {
+  static constexpr IqType kType = IqType::iq1_m;
+  static constexpr int BX = 56, NS = 16, kTableBytes = 2048 * 4;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return iq::iq1s_grid_gpu; }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &c, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    static_assert(LK != 5, "iq1_m: the 8 KB table does not fit tg");
+    const simd<uint32_t, 4> s4 = simd<uint16_t, 4>(x16.template select<4, 1>(o / 2 + iq::kIq1mScales / 2));
+    const uint32_t du = (s4[0] >> 12) | ((s4[1] >> 8) & 0xF0u) | ((s4[2] >> 4) & 0xF00u) | (s4[3] & 0xF000u);
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(du)));
+    // scale of 16-group k: bits 3 (k % 4) of u16 k / 4
+    const simd<uint32_t, 16> s16 = s4.template replicate_vs_w_hs<4, 1, 4, 0>(0);
+    const simd<uint32_t, 16> ls = (s16 >> ((simd<uint32_t, 16>(0, 1) & 3u) * 3u)) & 7u;
+    sc = (simd<float, 16>(ls) * 2.f + 1.f) * (0.125f * d);
+    // 8-group i: index = qs[i] | (nibble & 7) << 8, nibble = qh[i / 2] >> 4 (i % 2)
+    const simd<uint16_t, 32> qs = simd<uint8_t, 32>(x8.template select<32, 1>(o + iq::kIq1mQs));
+    const simd<uint16_t, 16> qh = simd<uint8_t, 16>(x8.template select<16, 1>(o + iq::kIq1mQh));
+    const simd<uint16_t, 32> qhb = qh.template replicate_vs_w_hs<16, 1, 2, 0>(0);
+    const simd<uint16_t, 32> nib = (qhb >> ((simd<uint16_t, 32>(0, 1) & static_cast<uint16_t>(1)) << static_cast<uint16_t>(2))) & static_cast<uint16_t>(15);
+    const simd<uint16_t, 32> idx = qs | ((nib & static_cast<uint16_t>(7)) << static_cast<uint16_t>(8));
+    const simd<uint32_t, 32> g = iq_lookup32<LK == 3 || LK == 4 ? 3 : 1>(idx, iq::iq1s_grid_gpu);
+    const simd<uint32_t, 32> c7 = 0x79797979u - simd<uint32_t, 32>(nib >> static_cast<uint16_t>(3)) * 0x02020202u;
+    simd<uint32_t, 64> v;
+    v.template select<32, 2>(0) = ((g << 3) & 0x78787878u) + c7;
+    v.template select<32, 2>(1) = ((g >> 1) & 0x78787878u) + c7;
+    v ^= 0x80808080u;
+    w = v.template bit_cast_view<int32_t>();
   }
 };
 

@@ -8,6 +8,8 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
 xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: ids, IQ4_NL rows vs gguf-py, direct reads (skips without the model)
+target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 xenithium_test(chat LIBS xenithium_text)
@@ -26,7 +28,9 @@ xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's pol
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference on real GLM layers vs numpy and llama.cpp golden data (skips without the files)
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
+xenithium_test(moe-iq-ds-host LIBS xenithium_pack)  # DeepSeek IQ experts (iq1_m, iq2_xxs, iq2_xs, inter 2304): dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-cpu-iq-host LIBS xenithium_pack)  # the CPU cold path's IQ kernels: AVX-512 == scalar bits, NMSE vs moe_iq_ref on GGUF experts
+xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack)  # the same on DeepSeek-V4.1-Flash experts (IQ1_M, IQ2_XS, inner 2,304)
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -38,7 +42,10 @@ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize,
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-arch LIBS xenithium_model)  # GLM-5.3-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
 target_compile_definitions(xenithium-test-glm53-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(deepseek41-arch LIBS xenithium_model)  # DeepSeek-V4.1-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
+target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
+xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
@@ -47,12 +54,15 @@ xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layou
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
 xenithium_test(moe-iq GPU TIMEOUT 600 LIBS xenithium_kernels)  # GLM IQ experts: the ESIMD gate_up / down vs moe_iq_ref (--bench: card timing)
+xenithium_test(moe-iq-ds GPU TIMEOUT 600 LIBS xenithium_kernels)  # DeepSeek IQ experts (5-block down, padded h): ESIMD gate_up / down vs moe_iq_ref (--bench, --bench-decode)
 xenithium_test(moe-cpu-iq GPU TIMEOUT 900 LIBS xenithium_kernels)  # GLM cold IQ experts on the CPU pool in moe_decode: vs all hot, 10k steps, stall
+xenithium_test(moe-cpu-iq-ds GPU TIMEOUT 1200 LIBS xenithium_kernels)  # DeepSeek cold IQ experts (layers 0, 10) on the CPU pool in moe_decode: vs all hot, 10k steps, stall
 xenithium_test(moe-iq-route GPU TIMEOUT 600 LIBS xenithium_kernels xenithium_model)  # GLM-5.3 route (sigmoid_norm), no shared gate, act_clamp; `--host`: host part only
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(kda GPU LIBS xenithium_kernels)  # the KDA decode block on real GLM layer 0 weights (skips without the weight dump)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
 xenithium_test(mla GPU TIMEOUT 900 LIBS xenithium_kernels)  # MLA + DSA decode vs mla_ref (XEN_MLA_CARDS, XEN_MLA_WTS)
+xenithium_test(csa GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA decode vs csa_ref on the 6-layer test model (XEN_CSA_CARDS)
 xenithium_test(csa-index GPU TIMEOUT 1800 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA part A2 (compressor, indexer, selection) vs csa_ref (XEN_CSA_CARDS, XEN_CSA_GGUF, XEN_CSA_GOLDEN)
 # MLA + DSA decode times on one card (TP2 half: 32 q heads, no two-card pair_reduce; XEN_BENCH_CARD). Not a ctest.
 add_executable(xenithium-bench-mla bench_mla.cpp)
@@ -75,6 +85,10 @@ target_link_libraries(xenithium-bench-gdn-core PRIVATE xenithium_kernels)
 add_executable(xenithium-bench-moe-cpu-iq bench_moe_cpu_iq.cpp)
 xenithium_host(xenithium-bench-moe-cpu-iq)
 target_link_libraries(xenithium-bench-moe-cpu-iq PRIVATE xenithium_pack)
+# DeepSeek-V4.1 n-gram table: read time of 48 rows (direct reads), idle gaps, a second reader, a 4K prompt. Not a ctest.
+add_executable(xenithium-bench-engram bench_engram.cpp)
+xenithium_host(xenithium-bench-engram)
+target_link_libraries(xenithium-bench-engram PRIVATE xenithium_model)
 # The KDA decode block's launch times on one card (TP2 half of a GLM-5.3-Flash layer, synthetic weights). Not a ctest.
 add_executable(xenithium-bench-kda bench_kda.cpp)
 xenithium_sycl(xenithium-bench-kda)
@@ -85,6 +99,8 @@ xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(dflash GPU LIBS xenithium_kernels)
 xenithium_test(ple GPU LIBS xenithium_kernels)
+xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
+xenithium_test(engram-golden GPU LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 n-gram table block on the card with the real weights vs the golden llama.cpp states (skips without them)
 xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
 xenithium_test(mhc GPU LIBS xenithium_kernels)  # GLM-5.3 mHC pre / post vs the host reference
 # The mHC pair's launch times on one card (GLM shape, 1 row). Not a ctest.
@@ -101,5 +117,8 @@ xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
 # and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
 xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
+xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
 # The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
 xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)

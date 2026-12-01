@@ -91,19 +91,13 @@ struct CsaSel {
   int32_t *nblocks = nullptr;  // [rows_cap]
 };
 
-// Per-group matrices [groups][n][k] row-major int8, one fp32 scale per (group, row): attn_output_a's rows of this
-// card's groups (group g = rows g n .. of the GGUF matrix in the [out][in] order).
-struct CsaGroupWeights {
-  const int8_t *w = nullptr;
-  const float *scale = nullptr;
-  int groups = 0, n = 0, k = 0;
-};
-
+// Dense matrices are packed int8 tiles (pack.hpp, one fp32 scale per row), in the GGUF's [out][in] row order.
 struct CsaWeights {
-  DenseWeights a;       // [q_a 1280 | kv 512] x hidden, int8 (replicated)
-  DenseWeights qb;      // [hq x 512] x q_rank: this card's heads of attn_q_b, int8
-  CsaGroupWeights oa;   // [hq / 8][o_rank][8 x 512]: this card's groups of attn_output_a
-  DenseWeights ob;      // [hidden][hq / 8 x o_rank]: this card's k slice of attn_output_b, int8
+  DenseWeights a;       // [q_a 1280 | kv 512] x hidden (replicated)
+  DenseWeights qb;      // [hq x 512] x q_rank: this card's heads of attn_q_b
+  DenseWeights oa;      // [hq / 8 x o_rank] x 4096: this card's groups of attn_output_a; rows g o_rank .. = group g,
+                        // which reads the 8 x 512 attended values of its own heads
+  DenseWeights ob;      // [hidden] x [hq / 8 x o_rank]: this card's k slice of attn_output_b
   const float *q_norm = nullptr, *kv_norm = nullptr;  // [q_rank], [512]
   const float *sinks = nullptr;                       // [heads]: every head's sink logit (the card reads its own)
   const float *rope = nullptr;                        // [rope_positions][32 cos | 32 sin]: this layer's table
