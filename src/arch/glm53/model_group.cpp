@@ -161,7 +161,7 @@ void Model::setup_group(const l0::Loader &loader) {
       grp->overlap = env_int("XEN_PROMPT_STREAM_OVERLAP", 0) != 0;
       grp->rehot = opt_.exchange.on;
       grp->few = std::max(0, env_int("XEN_PROMPT_STREAM_FEW", 0));
-      if (grp->few > 0) {  // the outputs and the lists fit in ring half 0 (VRAM)
+      if (grp->few > 0) {  // the outputs and the lists fit in ring half 1 (VRAM)
         const size_t per = static_cast<size_t>(H) * 4 + 12;
         grp->few_cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_STREAM_FEW_PAIRS", 1024))),
                                                          (static_cast<size_t>(slots) * grp->stride - 4) / per));
@@ -295,14 +295,14 @@ void Model::stream_layer(int m, int n) {
       prun_->moe.push_back(ev);
       part_mark(kPartMoe);
     }
-    if (T.few_n > 0) {  // XEN_PROMPT_STREAM_FEW: the pool's outputs (few_split) -> ring half 0 -> added to the partial
+    if (T.few_n > 0) {  // XEN_PROMPT_STREAM_FEW: the pool's outputs (few_split) -> ring half 1 -> added to the partial
       auto &q = fab_.compute(static_cast<size_t>(c));
       const size_t cp = static_cast<size_t>(G.few_cap), H = static_cast<size_t>(cfg_.hidden);
-      q.memcpy(T.vram[0], T.few_pin, static_cast<size_t>(T.few_n) * H * 4);
-      q.memcpy(T.vram[0] + cp * H * 4, T.few_pin + cp * H * 4, (3 * cp + 1) * 4);
-      const auto *li = reinterpret_cast<const int32_t *>(T.vram[0] + cp * H * 4);  // pe, urow, uoff
-      k::moe_pairs_add(q, T.few_u, cfg_.hidden, cfg_.topk, li + cp, li + 2 * cp, li, reinterpret_cast<const float *>(T.vram[0]), T.ids, T.topw, T.yf);
-      T.cmp[0] = q.ext_oneapi_submit_barrier();  // overlap: piece 0's copy into ring half 0 waits for it
+      q.memcpy(T.vram[1], T.few_pin, static_cast<size_t>(T.few_n) * H * 4);
+      q.memcpy(T.vram[1] + cp * H * 4, T.few_pin + cp * H * 4, (3 * cp + 1) * 4);
+      const auto *li = reinterpret_cast<const int32_t *>(T.vram[1] + cp * H * 4);  // pe, urow, uoff
+      k::moe_pairs_add(q, T.few_u, cfg_.hidden, cfg_.topk, li + cp, li + 2 * cp, li, reinterpret_cast<const float *>(T.vram[1]), T.ids, T.topw, T.yf);
+      T.cmp[1] = q.ext_oneapi_submit_barrier();  // overlap: piece 1's copy into ring half 1 waits for it
       T.few_n = T.few_u = 0;
     }
   }
@@ -486,13 +486,21 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
   const auto t_all = std::chrono::steady_clock::now();
-  if (G.stream && G.rehot) {  // the live exchange: each card's hot tables as the store places the experts now
+  // The live exchange: each card's hot tables as the store places the experts now. This needs two facts of today's code:
+  // the exchange changes the store and the cards' tables only in tick(), at a decode step boundary, and prefill_group
+  // calls no tick. (The exchange and the overlap mode also share Fabric::copy: wait_copy waits for a batch in flight.)
+  if (G.stream && G.rehot) {
     const int E = cfg_.experts, M = cfg_.moe_layers();
     std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E);
     for (int c = 0; c < nc_; ++c) {
       for (int m = 0; m < M; ++m)
         for (int e = 0; e < E; ++e) hot[static_cast<size_t>(m) * E + e] = experts_->hot(m, e) ? experts_->card_blob(m, e, c) : nullptr;
-      fab_.compute(static_cast<size_t>(c)).memcpy(G.st[c].hot, hot.data(), hot.size() * 8).wait();
+      sycl::event ev = fab_.compute(static_cast<size_t>(c)).memcpy(G.st[c].hot, hot.data(), hot.size() * 8);
+      const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGroupWaitMs);
+      while (ev.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {
+        if (std::chrono::steady_clock::now() > end) throw std::runtime_error("glm53 model: the hot table copy took longer than " + std::to_string(kGroupWaitMs) + " ms");
+        std::this_thread::yield();
+      }
     }
   }
   Sets &S = *sets_;
@@ -606,8 +614,12 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
         for (int i = 0; i < nm; ++i) {
           const int pc = __builtin_popcount(ml.mask[i]);
-          if (c == 0) pairs0 += static_cast<uint64_t>(pc);
-          if (G.stream) {
+          const bool here = static_cast<int>((ml.blob[i] >> 32) & 0x7fffffffu) == m;
+          if (c == 0 && here) pairs0 += static_cast<uint64_t>(pc);
+          // moe_route_group writes a chunk's mailbox only when the chunk has cold picks: a chunk with none keeps the list of
+          // an earlier layer. The stream path skips those handles (their layer is not m); the pool path's run_group still
+          // computes them (wasted work, and pass B's match fails, so the card's own fallback keeps the rows right).
+          if (G.stream && here) {
             auto it = std::find_if(pe[c].begin(), pe[c].end(), [&](const auto &p) { return p.first == ml.blob[i]; });
             if (it == pe[c].end()) pe[c].emplace_back(ml.blob[i], pc);
             else it->second += pc;
