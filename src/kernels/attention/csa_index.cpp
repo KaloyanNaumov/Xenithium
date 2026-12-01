@@ -659,7 +659,7 @@ void topk_l(sycl::nd_item<1> it, const topk::SelSlm &m, int N, Valid valid, Key 
 // every sub-group finds the digit itself (no shared digit), with three histogram buffers H3 (3 x 256; pass p clears the
 // buffer of pass p + 2, which the scans of pass p - 1 read before this pass's barrier).
 template <int L, bool AGG, class Key, class Id>
-void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id, int K, int32_t *out, int32_t *out_n) {
+void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id, int K, int32_t *out, int32_t *out_n, int reps = 1) {
   const auto grp = it.get_group();
   const auto sg = it.get_sub_group();
   const int li = static_cast<int>(it.get_local_id(0));
@@ -676,10 +676,19 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
     if (diff == 0) {
       T = kor;
     } else {
-      int left = 32 - sycl::clz(diff);
-      uint32_t prefix = left == 32 ? 0u : (kor >> left) << left;
+      const int left0 = 32 - sycl::clz(diff);
+      const uint32_t prefix0 = left0 == 32 ? 0u : (kor >> left0) << left0;
+      int left = left0;
+      uint32_t prefix = prefix0;
       const int SG = static_cast<int>(sg.get_local_linear_range()), ln = static_cast<int>(sg.get_local_linear_id());
       bool stop = false;
+      for (int rep = 0; rep < reps; ++rep) {
+      if (rep > 0) {  // timing only (XEN_CSA_SEL_REP > 1): the same passes again from a clean start, the same result
+        sycl::group_barrier(grp);
+        for (int i = li; i < 768; i += L) H3[i] = 0;
+        sycl::group_barrier(grp);
+        left = left0, prefix = prefix0, need = K, stop = false;
+      }
       for (int p = 0; left > 0; ++p) {
         const int wdt = left < 8 ? left : 8, shift = left - wdt;
         const uint32_t dmask = (1u << wdt) - 1u;
@@ -738,6 +747,7 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
         left = shift;
         stop = esel != 0;
         if (stop) break;
+      }
       }
       if (stop && left > 0) {
         T = prefix - 1u;  // prefix > 0: a zero floor would take every key, more than K
@@ -802,6 +812,8 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
     return static_cast<int>(std::max(0L, std::min(16384L, cap)));
   }();
   const int slm_keys = slm_keys_host;  // a copy the kernel captures
+  static const int sel_reps_host = std::max(1, env_int("XEN_CSA_SEL_REP", 1));  // timing only: radix passes run N times
+  const int sel_reps = sel_reps_host;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(768), h);  // topk_l: 2 x 256, topk_f: 3 x 256
     sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
@@ -832,7 +844,7 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
               if (in_slm) sk[i] = k;
               v |= orand_part(k);
             }
-          topk_f<L, FAST == 2>(it, &hist[0], cnt, v, rkey, rid, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r);
+          topk_f<L, FAST == 2>(it, &hist[0], cnt, v, rkey, rid, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r, sel_reps);
         } else {
           if (in_slm) {
             for (int i = li; i < cnt; i += L) sk[i] = keys[i];
@@ -861,7 +873,7 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
               if (in_slm) sk[b] = k;
               v |= orand_part(k);
             }
-          topk_f<L, FAST == 2>(it, &hist[0], nb, v, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * cbs, nblk + r);
+          topk_f<L, FAST == 2>(it, &hist[0], nb, v, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * cbs, nblk + r, sel_reps);
         } else {
           if (in_slm) {
             for (int b = li; b < nb; b += L) sk[b] = bkey(b);
