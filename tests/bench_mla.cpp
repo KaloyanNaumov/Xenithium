@@ -205,8 +205,8 @@ struct Bench {
     }
     w.ia = dense_bf16({&L.ik, &L.gate, &L.proj}, s.ia_n(), kH);
     w.qb = dense_i8(L.q_b.data(), s.q_n(), kQR);  // heads 0 .. 31
-    // A/B: XEN_MLA_IQB8=1 stores Wiqb int8 per row (6.3 MB less); XEN_MLA_KVB16=1 stores attn_k_b / attn_v_b as raw bf16
-    const bool iqb8 = std::getenv("XEN_MLA_IQB8") && std::atoi(std::getenv("XEN_MLA_IQB8")) == 1;
+    // A/B: Wiqb int8 per row (default; XEN_MLA_IQB16=1: bf16, 6.3 MB more); XEN_MLA_KVB16=1 stores attn_k_b / attn_v_b as raw bf16
+    const bool iqb8 = !(std::getenv("XEN_MLA_IQB16") && std::atoi(std::getenv("XEN_MLA_IQB16")) == 1);
     const bool kvb16 = std::getenv("XEN_MLA_KVB16") && std::atoi(std::getenv("XEN_MLA_KVB16")) == 1;
     w.iqb = iqb8 ? dense_i8(L.iq_b.data(), s.iq_n(), kQR) : dense_bf16({&L.iq_b}, s.iq_n(), kQR);
     w.kb = kvb16 ? head_bf16(L.k_b.data(), kLat, kQk) : head_i8(L.k_b.data(), kLat, kQk);
