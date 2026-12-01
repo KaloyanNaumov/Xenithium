@@ -1,4 +1,5 @@
-// Xenithium · deepseek41 Model: the prompt group pass (XEN_DS_PROMPT_GROUP, model.hpp prefill_group). A port of glm53's
+// Xenithium · deepseek41 Model: the prompt group pass (on by default; XEN_DS_PROMPT_GROUP=0 turns it off; model.hpp
+// prefill_group). A port of glm53's
 // pool path (src/arch/glm53/model_group.cpp, glm53-prompt-group 6a39207 + the layer guard of 3088d68); not its stream path.
 //
 // Why: at up to 32 rows per step the CPU pool reads each cold expert for about 1 row, so a long prompt reads the cold
@@ -45,7 +46,10 @@ constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group reque
 }  // namespace
 
 void Model::setup_group(const l0::Loader &loader) {
-  if (env_int("XEN_DS_PROMPT_GROUP", 0) <= 0) return;  // ls_.prompt_group "off"
+  if (env_int("XEN_DS_PROMPT_GROUP", 1) <= 0) {  // the default is on (the DeepSeek prompt path); 0 = the step path
+    ls_.prompt_group = "off (XEN_DS_PROMPT_GROUP=0)";
+    return;
+  }
   if (!cpu_on_) {
     ls_.prompt_group = "off (no CPU pool: every expert is in VRAM)";
     return;
@@ -163,7 +167,7 @@ void Model::setup_group(const l0::Loader &loader) {
   group_rows_ = G;
   group_ = std::move(grp);
   char b[256];
-  std::snprintf(b, sizeof b, "on: %d rows (%d steps of %d), VRAM %.1f MiB per card (budget %.0f MiB), pinned host %.1f MiB per card", G, G / cap, cap,
+  std::snprintf(b, sizeof b, "on (default): %d rows (%d steps of %d), VRAM %.1f MiB per card (budget %.0f MiB), pinned host %.1f MiB per card", G, G / cap, cap,
                 static_cast<double>(dev_bytes) / 1048576.0, static_cast<double>(budget) / 1048576.0, static_cast<double>(pin_bytes) / 1048576.0);
   ls_.prompt_group = b + floor_note;
   std::fprintf(stderr, "deepseek41: prompt group %s\n", ls_.prompt_group.c_str());

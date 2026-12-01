@@ -137,8 +137,8 @@ class Model {
   // step_rows_cap rows. each(i, rows) is called after the head of the chunk at prompt row i ran (tokens() and logits()
   // then read that chunk, as after a step of `rows` rows); all_heads false: only for the last chunk.
   void prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
-  // The prompt group pass (glm53's, model_group.cpp). Env XEN_DS_PROMPT_GROUP=1 turns it on (default off: the step path);
-  // off with the host attention, a dump or no CPU pool. XEN_DS_PROMPT_GROUP_ROWS (4096): the group's rows, lowered to
+  // The prompt group pass (glm53's, model_group.cpp). On by default; env XEN_DS_PROMPT_GROUP=0 turns it off (the step
+  // path). Also off with the host attention, a dump or no CPU pool. XEN_DS_PROMPT_GROUP_ROWS (4096): the group's rows, lowered to
   // whole steps that fit XEN_DS_PROMPT_GROUP_MIB (512) of VRAM per card above the floor XEN_DS_PROMPT_GROUP_FLOOR_GIB
   // (3.0). Per layer: every chunk's attention and router (moe_route_group: the chunk's cold list into its own mailbox),
   // ONE pool request per card with all the chunks' rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests
