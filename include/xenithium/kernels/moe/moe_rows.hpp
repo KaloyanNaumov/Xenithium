@@ -166,7 +166,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const moe_bf16 *x, 
 // row passes or expert passes. Each pick must be in the table
 // of exactly one call per layer (not checked). Rows in passes of pass_rows: sc is moe_rows' scratch for pass_rows rows
 // (ids, topw, sg, logits, sgu, sh, sy, part are not used; blk / blk_n set: the block kernels). Each pass reads the
-// table's weights again. No a8, no rot. Events: router = the first launch, combine = the last.
+// table's weights again. No a8, no rot. Events: router = the first launch, combine = the last. iq: 64-row blocks when a
+// pass's list has >= 64 picks per expert on average (XEN_PICKS_BLK=32 / 64 sets it).
 // shared_gate (device fp32 [m], as MoeRoute:shared_gate; nullptr = none): the call also adds the shared expert
 // (w.shared_gu / shared_down, sc.sgu / sh / sy; W8A8 when sc.da8) x shared_gate[r] to this card's rows
 // [m c / cards, m (c + 1) / cards) (pair_split_owner_rows), after the experts' sum and before y. So the cards' y sum has

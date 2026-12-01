@@ -1246,7 +1246,7 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
       // 4-6: 0, 2, 3 on expert passes
       for (int mode = 0; mode < 7; ++mode) {
         if (mode >= 4 && P == G) continue;  // one pass either way
-        if (mode == 3 || mode == 6) setenv("XEN_PICKS_BLK", "64", 1);
+        setenv("XEN_PICKS_BLK", mode == 3 || mode == 6 ? "64" : "32", 1);  // (unset: the automatic choice)
         ps.xp(mode >= 4);
         std::vector<double> span;
         for (int it = -1; it < iters; ++it) {

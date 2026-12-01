@@ -1167,10 +1167,15 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
   if (m < 0 || pass_rows < 1 || !w.blobs || !ids || !topw || !y || (m > 0 && !x)) throw std::invalid_argument("moe_rows_picks: arguments");
   if (!sc.slot || !sc.row || !sc.seg || !sc.seg_n || !sc.h || !sc.y) throw std::invalid_argument("moe_rows_picks: scratch");
   if (shared_gate && (!sc.sgu || !sc.sh || !sc.sy || s.shared_inter <= 0 || s.shared_inter % kW)) throw std::invalid_argument("moe_rows_picks: the shared expert's scratch");
-  // XEN_PICKS_BLK=64 (iq with the block list only): blocks of <= 64 rows (the DPAS kernel on 4 row tiles), so an expert's
-  // weights are decoded once per 64 of its rows. Default 32 (moe_rows' blocks).
+  // iq with the block list: blocks of <= 64 rows (the DPAS kernel on 4 row tiles: an expert's weights decoded once per 64
+  // of its rows) when a pass's sorted list has 64 or more picks per expert on average, else <= 32 (card B, L3, one card:
+  // G 4096 expert passes of 512: 34.5 vs 38.2 ms; G 1024: 14.8 vs 12.6 ms). The same bits either way.
+  // XEN_PICKS_BLK=32 or 64 sets it.
+  const bool xpass = sc.pk_slot && sc.pk_row && sc.pk_eo;
   const char *eb = std::getenv("XEN_PICKS_BLK");
-  const int blk_rows = s.iq && sc.blk && sc.blk_n && eb && std::atoi(eb) == 64 ? 64 : kMoeBlkRows;
+  const long list_rows = static_cast<long>(xpass ? m : std::min(m, pass_rows)) * s.topk;
+  const int want = eb && *eb ? std::atoi(eb) : list_rows >= 64L * s.experts ? 64 : kMoeBlkRows;
+  const int blk_rows = s.iq && sc.blk && sc.blk_n && want == 64 ? 64 : kMoeBlkRows;
   MoeEvents ev;
   const int K = s.topk, SI = s.shared_inter;
   int own_lo = 0, own_hi = 0;  // the card's rows of the shared term: [m c / cards, m (c + 1) / cards)
@@ -1184,7 +1189,7 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
     ev.shared_down = pf_dense(q, mc, w.shared_down, sc.sh, SI, PfOut{sc.sy, nullptr, s.hidden}, sc.da8.on());
   };
   if (m == 0) return ev;
-  if (sc.pk_slot && sc.pk_row && sc.pk_eo) {
+  if (xpass) {
     // Expert passes: one sorted list of the call's picks, then passes of cap list positions (h / y hold cap rows)
     if (!sc.blk || !sc.blk_n || (!s.iq && !moe_rows_blk_shape(s))) throw std::invalid_argument("moe_rows_picks: expert passes need the block kernels");
     MoeRowsScratch g = sc;
