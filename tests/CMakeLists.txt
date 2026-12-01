@@ -122,3 +122,6 @@ xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
 # The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
 xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
+# The live expert exchange on the cards with recorded routes (DeepSeek brief 09, packages 1 and 4): blob bytes at each
+# table change, check_tables, hit rate vs the replay, tick never waits. Skips without --model / --routes (needs a slot).
+xenithium_test(exchange GPU TIMEOUT 600 LIBS xenithium_arch)
