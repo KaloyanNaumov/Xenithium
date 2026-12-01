@@ -289,6 +289,7 @@ class Model {
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
   kernels::MoeCpuLink cpu_link_[2];
+  std::string test_stall_file_;  // XEN_DS_TEST_POOL_STALL_FILE (test only; empty = off)
   uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
   bool graphs_on_ = false, profiling_ = false;
   int graphs_n_ = 0;

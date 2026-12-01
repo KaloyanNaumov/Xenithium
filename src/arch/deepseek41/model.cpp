@@ -3,6 +3,7 @@
 #include "xenithium/arch/deepseek41/warm_hold.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -11,6 +12,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+
+#include <unistd.h>
 
 #include "attn_host.hpp"
 #include "head.hpp"
@@ -59,7 +62,13 @@ double span_ms(const sycl::event &e) {
 }
 
 // The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
+// The card test of the server's pool-timeout recovery (XEN_DS_TEST_POOL_STALL_FILE, off by default): ms the next pool
+// request sleeps before its first expert, once (the card's wait then times out, the late job ends after it).
+std::atomic<int> g_test_stall_ms{0};
+
 k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
+  if (g_test_stall_ms.load(std::memory_order_relaxed) != 0)
+    if (const int ms = g_test_stall_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
 }
 
@@ -441,6 +450,8 @@ void Model::setup_moe_cpu() {
   if (const char *e = std::getenv("XEN_DS_CPU_TIMEOUT_MS"))  // debug: a cold page cache (first full-pack runs) reads the drive
     o.timeout_ms = std::max(1, std::atoi(e));
   opt_.moe_cpu.timeout_ms = o.timeout_ms;  // the timeout message names the bound in force
+  if (const char *e = std::getenv("XEN_DS_TEST_POOL_STALL_FILE"); e && e[0])  // test only: Model::step's one-shot pool stall
+    test_stall_file_ = e;
   const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms))), k::step_wait_ticks());
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
   iq_lay_.clear();
@@ -474,6 +485,7 @@ void Model::setup_moe_cpu() {
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
                 2 * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
   ls_.moe_cpu = b;
+  if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
 
 // The attention states need no reset: a row reads only positions <= its own, all written in this sequence (csa.hpp).
@@ -504,6 +516,10 @@ void Model::table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *d
 
 void Model::step(const int32_t *tokens, int rows) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("deepseek41 model: rows 1.." + std::to_string(step_cap_));
+  if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
+    g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
+    std::fprintf(stderr, "deepseek41 model: TEST: %s found: the next pool request sleeps %d ms\n", test_stall_file_.c_str(), 2 * opt_.moe_cpu.timeout_ms + 100);
+  }
   if (pos_ + rows > cap_) throw std::runtime_error("deepseek41 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < rows; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
