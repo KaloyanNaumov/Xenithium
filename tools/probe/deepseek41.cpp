@@ -507,9 +507,23 @@ int cmd_deepseek41(int argc, char **argv) {
     for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(r[v] - mx));
     nll.push_back(std::log(sum) - static_cast<double>(r[target] - mx));
   };
-  auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
+  // A fresh sequence, the prompt in steps of up to cap rows; wall ms. The main run (count_routes) takes the prompt group
+  // pass when it is on (XEN_DS_PROMPT_GROUP=1) and --save-rank is not given (count() reads the routes of each step).
+  auto run_prompt = [&](bool count_routes) {
     m.begin_sequence();
     const auto tp = clk::now();
+    if (count_routes && save_rank.empty() && m.prompt_group_rows() > 0) {
+      meter.before();
+      m.prompt(prompt.data(), static_cast<int>(prompt.size()), false, [&](int, int n) {  // the last chunk only
+        next = m.tokens(n).back();
+        if (feed > 0) {
+          top5.assign(1, top5_of(n));
+          score(n);
+        }
+      });
+      meter.after(static_cast<int>(prompt.size()));
+      return ms_since(tp);
+    }
     for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
       const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
       meter.before();
@@ -533,6 +547,12 @@ int cmd_deepseek41(int argc, char **argv) {
   const double drive_gb = static_cast<double>(ds::drive_read_bytes() - rp0) / 1e9, bg_gb = static_cast<double>(m.background_read_bytes() - bp0) / 1e9;
   std::printf("deepseek41: prompt %zu tokens in %.1f ms (%.1f tok/s, TTFT %.2f s), %d graphs recorded; drive %.1f GB read, background reader %.1f GB asked (cached bytes included)\n", prompt.size(), prompt_ms,
               static_cast<double>(prompt.size()) * 1e3 / prompt_ms, prompt_ms / 1e3, m.graphs_recorded(), drive_gb, bg_gb);
+  std::printf("deepseek41: prompt group pass %s\n", m.load_stats().prompt_group.c_str());
+  if (const auto &g = m.group_stats(); g.calls > 0)
+    std::printf("deepseek41: prompt group: %d calls, %d chunks; pass A %.1f ms, pool %.1f ms, pass B %.1f ms, head %.1f ms, total %.1f ms; "
+                "card 0 pool: %llu cold pairs, %llu requests served from the store, %llu missed\n",
+                g.calls, g.chunks, g.pass_a_ms, g.pool_ms, g.pass_b_ms, g.head_ms, g.total_ms, static_cast<unsigned long long>(g.cold_pairs),
+                static_cast<unsigned long long>(g.served), static_cast<unsigned long long>(g.missed));
   const ds::Model::HitStats hit_prompt = m.hit_stats();
   if (profile_prompt) {
     m.set_part_profile(true);

@@ -11,6 +11,8 @@
 //   int64_t capacity() const;  const Config &config() const (with .vocab);  int step_rows_cap() const;
 //   void begin_sequence();  void step(const int32_t *tokens, int rows);
 //   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
+// Optional: int prompt_group_rows() const and prompt(tokens, n, all_heads, each): a prefill call takes the prompt group
+// pass when prompt_group_rows() > 0.
 #pragma once
 
 #include <algorithm>
@@ -223,6 +225,20 @@ class StepAdapter final : public core::StepModel {
   void run_prompt(int slot, const int32_t *tokens, int n, const RowsFn *on_rows) {
     check_slot(slot);
     if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek41 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
+    if constexpr (requires { m_.prompt_group_rows(); }) {
+      if (m_.prompt_group_rows() > 0) {  // the prompt group pass (XEN_DS_PROMPT_GROUP=1); one call takes the n tokens
+        if (meter_) meter_->before();
+        m_.prompt(tokens, n, on_rows != nullptr, [&](int i, int rows) {
+          last_ = rows - 1;
+          if (on_rows) {
+            m_.logits(rows, all_);
+            (*on_rows)(i, rows, all_.data());
+          }
+        });
+        if (meter_) meter_->after(n);
+        return;
+      }
+    }
     const int cap = m_.step_rows_cap();
     for (int i = 0; i < n; i += cap) {
       const int rows = std::min(cap, n - i);
