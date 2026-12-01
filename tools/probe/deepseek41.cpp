@@ -529,9 +529,10 @@ int cmd_deepseek41(int argc, char **argv) {
   const int64_t rp0 = ds::drive_read_bytes();
   const uint64_t bp0 = m.background_read_bytes();
   const double prompt_ms = run_prompt(true);
-  const double prompt_gb = (static_cast<double>(ds::drive_read_bytes() - rp0) - static_cast<double>(m.background_read_bytes() - bp0)) / 1e9;
-  std::printf("deepseek41: prompt %zu tokens in %.1f ms (%.1f tok/s, TTFT %.2f s), %d graphs recorded; drive %.1f GB on the step path\n", prompt.size(), prompt_ms,
-              static_cast<double>(prompt.size()) * 1e3 / prompt_ms, prompt_ms / 1e3, m.graphs_recorded(), prompt_gb);
+  // The background reader counts the bytes it asks for, also the ones already in the page cache: print both, no difference.
+  const double drive_gb = static_cast<double>(ds::drive_read_bytes() - rp0) / 1e9, bg_gb = static_cast<double>(m.background_read_bytes() - bp0) / 1e9;
+  std::printf("deepseek41: prompt %zu tokens in %.1f ms (%.1f tok/s, TTFT %.2f s), %d graphs recorded; drive %.1f GB read, background reader %.1f GB asked (cached bytes included)\n", prompt.size(), prompt_ms,
+              static_cast<double>(prompt.size()) * 1e3 / prompt_ms, prompt_ms / 1e3, m.graphs_recorded(), drive_gb, bg_gb);
   const ds::Model::HitStats hit_prompt = m.hit_stats();
   if (profile_prompt) {
     m.set_part_profile(true);
