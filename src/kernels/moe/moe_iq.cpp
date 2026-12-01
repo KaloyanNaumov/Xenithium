@@ -527,11 +527,18 @@ bool iq_rows_dp4a() {
   return e && std::string(e) == "dp4a";
 }
 
+// GLM (h_pad 0): inter_c a multiple of 512, both paths. DeepSeek (h_pad > 0: 5 down super-blocks, h rows of dn_k
+// columns): the DPAS path only (inter_c a multiple of 128); XEN_IQ_ROWS=dp4a refuses it.
 void iq_rows_check(const MoeShape &s, const MoeWeights &w, const MoeRowsScratch &sc) {
   const IqBlobLayout &l = w.iq;
-  if (!s.iq || !s.tp || s.rot || l.hidden != s.hidden || l.inter != s.inter || l.cards != s.cards || s.hidden % 512 || s.hidden / 512 > kIqSMax ||
-      l.inter_c() % 512 || 4 * (l.inter_c() / 512) > kIqDnItems || !w.blobs || !sc.seg || !sc.seg_n || !sc.row || !sc.h || !sc.y)
+  const int ic = l.inter_c();
+  const bool k_ok = l.h_pad == 0 ? ic % 512 == 0 && 4 * (ic / 512) <= kIqDnItems
+                                 : ic % 128 == 0 && l.dn_nb() == 5 && l.dn_k() == ic + l.h_pad;
+  if (!s.iq || !s.tp || s.rot || l.hidden != s.hidden || l.inter != s.inter || l.cards != s.cards || s.hidden % 512 || s.hidden / 512 > kIqSMax || !k_ok ||
+      !w.blobs || !sc.seg || !sc.seg_n || !sc.row || !sc.h || !sc.y)
     throw std::invalid_argument("moe_iq_rows: needs MoeShape iq + tp (no rot), MoeWeights::iq of this shape and blobs, the segment list, h and y");
+  if (l.h_pad > 0 && iq_rows_dp4a())
+    throw std::invalid_argument("moe_iq_rows: XEN_IQ_ROWS=dp4a has no kernel for the DeepSeek down layout (h_pad > 0); unset it for the DPAS path");
 }
 
 }  // namespace
