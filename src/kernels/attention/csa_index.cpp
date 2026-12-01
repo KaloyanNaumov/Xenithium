@@ -18,7 +18,7 @@ namespace xmx = esimd::xmx;
 using bf16 = csa_bf16;
 
 constexpr int kL = kCsaLat, kID = kCsaIdxDim, kIH = kCsaIdxHeads, kBS = kCsaBlock;
-constexpr int kStoreItems = 128;            // store work-group: one item per index-key dim, 4 latent dims each
+constexpr int kStoreItems = 512;            // store work-group: one item per latent dim
 constexpr int kDirectMax = 16384;           // rows a one-work-group select takes (topk_wg: counts < 32,768)
 constexpr int kOpenRow = 2 * kL;            // floats per open entry: v | g
 
@@ -53,16 +53,17 @@ Role role_of(const CsaShape &s, int layer) {
 
 inline int phys_row(const int32_t *pages, int row) { return pages[row / kCsaPage] * kCsaPage + row % kCsaPage; }
 
-// ---- store: the compressor of a kv source (SIMT; one work-group of 128 items per row) ------------------------------
+// ---- store: the compressor of a kv source (SIMT; one work-group of 512 items per row, one item per latent dim) -------
 // A ratio-2 row at an even position keeps its v | g in the open ring; a row that closes a block pools it (the first
 // member from the step's previous row when that row is in the step, else from the ring: no work-group reads an entry
 // that another one writes in this launch, because a step of <= 32 rows writes entries of blocks b0 + 1 .. b0 + 16 only),
-// normalises, makes the index key and stores both roped values as bf16.
+// normalises, makes the index key (sub-group s: outputs 4s .. 4s + 3, coalesced bf16 pairs) and stores both roped
+// values as bf16.
 class CsaStoreK;
 sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, const CsaIndexWeights &w, const CsaKv &kv, const SegW &sw,
                   const CsaIndexScratch &sc) {
   const float *yx = sc.yx, *cn = w.c_norm, *ikn = w.ik_norm, *rope = w.rope;
-  const bf16 *wik = w.ik;
+  const uint32_t *wik = reinterpret_cast<const uint32_t *>(w.ik);  // bf16 pairs
   bf16 *lat = kv.lat, *ikc = kv.ik;
   float *open = kv.open;
   const int32_t *pages0 = kv.pages, *rec = sw.rec;
@@ -70,60 +71,65 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
   const float eps = s.eps;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> cs(sycl::range<1>(kL), h);
+    sycl::local_accessor<float, 1> kr(sycl::range<1>(kID), h);
     sycl::local_accessor<float, 1> ks(sycl::range<1>(kID), h);
-    h.parallel_for<CsaStoreK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kStoreItems, kStoreItems), [=](sycl::nd_item<1> it) {
+    h.parallel_for<CsaStoreK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kStoreItems, kStoreItems),
+                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
       const int r = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
       const auto g = it.get_group();
+      const auto sg = it.get_sub_group();
       const SegRow srw = seg_row(rec, rstride, seg_rows, r);
       const int p = srw.pos;
       const float *y = yx + static_cast<size_t>(r) * xn;
       if (R == 2 && p % 2 == 0) {
         float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + (p / 2) % kCsaOpen) * kOpenRow;
-        for (int d = i; d < kL; d += kStoreItems) {
-          o[d] = y[d];
-          o[kL + d] = y[xg + d];
-        }
+        o[i] = y[i];
+        o[kL + i] = y[xg + i];
       }
       if ((p + 1) % R) return;  // the whole work-group: one row
-      float a[kL / kStoreItems], ss = 0.f;
-#pragma unroll
-      for (int j = 0; j < kL / kStoreItems; ++j) {
-        const int d = i + j * kStoreItems;
-        if (R == 1) {
-          a[j] = y[d];
+      float a;
+      if (R == 1) {
+        a = y[i];
+      } else {
+        float v0, g0;
+        if (srw.j >= 1) {
+          const float *y0 = y - xn;
+          v0 = y0[i];
+          g0 = y0[xg + i];
         } else {
-          float v0, g0;
-          if (srw.j >= 1) {
-            const float *y0 = y - xn;
-            v0 = y0[d];
-            g0 = y0[xg + d];
-          } else {
-            const float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + ((p - 1) / 2) % kCsaOpen) * kOpenRow;
-            v0 = o[d];
-            g0 = o[kL + d];
-          }
-          const float v1 = y[d], g1 = y[xg + d];
-          const float mx = sycl::fmax(g0, g1);
-          const float e0 = sycl::exp(g0 - mx), e1 = sycl::exp(g1 - mx);
-          a[j] = (e0 * v0 + e1 * v1) / (e0 + e1);
+          const float *o = open + (static_cast<size_t>(srw.slot) * kCsaOpen + ((p - 1) / 2) % kCsaOpen) * kOpenRow;
+          v0 = o[i];
+          g0 = o[kL + i];
         }
-        ss += a[j] * a[j];
+        const float v1 = y[i], g1 = y[xg + i];
+        const float mx = sycl::fmax(g0, g1);
+        const float e0 = sycl::exp(g0 - mx), e1 = sycl::exp(g1 - mx);
+        a = (e0 * v0 + e1 * v1) / (e0 + e1);
       }
-      ss = sycl::reduce_over_group(g, ss, sycl::plus<float>());
-      const float inv = sycl::rsqrt(ss / kL + eps);
+      const float ss = sycl::reduce_over_group(g, a * a, sycl::plus<float>());
+      cs[i] = a * sycl::rsqrt(ss / kL + eps) * cn[i];
+      sycl::group_barrier(g);
+      const int sgi = static_cast<int>(sg.get_group_linear_id()), ln = static_cast<int>(sg.get_local_linear_id());
 #pragma unroll
-      for (int j = 0; j < kL / kStoreItems; ++j) {
-        const int d = i + j * kStoreItems;
-        cs[d] = a[j] * inv * cn[d];
+      for (int jj = 0; jj < kID / (kStoreItems / 16); ++jj) {
+        const int j = sgi * (kID / (kStoreItems / 16)) + jj;
+        const uint32_t *wr = wik + static_cast<size_t>(j) * (kL / 2);
+        float acc = 0.f;
+#pragma unroll
+        for (int t = 0; t < kL / 32; ++t) {
+          const int qd = ln + 16 * t;
+          const uint32_t w2 = wr[qd];
+          acc += sycl::bit_cast<float>(w2 << 16) * cs[2 * qd] + sycl::bit_cast<float>(w2 & 0xFFFF0000u) * cs[2 * qd + 1];
+        }
+        acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (ln == 0) kr[j] = acc;
       }
       sycl::group_barrier(g);
-      float k = 0.f;
-      const bf16 *wr = wik + static_cast<size_t>(i) * kL;
-      for (int d = 0; d < kL; ++d) k += static_cast<float>(wr[d]) * cs[d];
-      const float kss = sycl::reduce_over_group(g, k * k, sycl::plus<float>());
-      ks[i] = k * sycl::rsqrt(kss / kID + eps) * ikn[i];
+      const float kv0 = i < kID ? kr[i] : 0.f;
+      const float kss = sycl::reduce_over_group(g, kv0 * kv0, sycl::plus<float>());
+      if (i < kID) ks[i] = kv0 * sycl::rsqrt(kss / kID + eps) * ikn[i];
       sycl::group_barrier(g);
-      // rope at the block's first position, then bf16 stores (item i: latent dims i + 128 j, index-key dim i)
+      // rope at the block's first position, then bf16 stores (item i: latent dim i; index-key dim i for i < 128)
       const int b = p / R;
       const float *cr = rope + static_cast<size_t>(b * R) * kCsaRot;
       const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
@@ -134,13 +140,8 @@ sycl::event store(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, c
         const float x0 = v[d & ~1], x1 = v[d | 1], c = cr[m], sn = cr[kCsaRot / 2 + m];
         return (d & 1) ? x0 * sn + x1 * c : x0 * c - x1 * sn;
       };
-      bf16 *ld = lat + pr * kL;
-#pragma unroll
-      for (int j = 0; j < kL / kStoreItems; ++j) {
-        const int d = i + j * kStoreItems;
-        ld[d] = bf16(roped(&cs[0], d, kL - kCsaRot));
-      }
-      ikc[pr * kID + i] = bf16(roped(&ks[0], i, kID - kCsaRot));
+      lat[pr * kL + i] = bf16(roped(&cs[0], i, kL - kCsaRot));
+      if (i < kID) ikc[pr * kID + i] = bf16(roped(&ks[0], i, kID - kCsaRot));
     });
   });
 }
