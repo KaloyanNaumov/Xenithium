@@ -33,7 +33,8 @@
 // --moe-bench DIR|synthetic: bench D-MB (spec D12) in place of the prompt and decode. Each step takes one row and runs only
 // the MoE stage of the 40 layers, each on its golden input (DIR/ffn_norm-L.f32, L = 0..39). --moe-steps N measured steps
 // (default: the golden rows) after --moe-warm N steps (default 2; with the exchange 256, so that it reaches its steady
-// state). "synthetic" = N(0,1) rows (no real routing). Prints the device time of the stage for each step (mean, p50,
+// state). "synthetic" = N(0,1) rows (no real routing). Before the steps it waits (240 s at most) until the background warm
+// read after the load has ended. Prints the device time of the stage for each step (mean, p50,
 // p95), its cold part (card 0's waits for the CPU pool) and hot part, the hit rate, the drive MB for each step, the
 // exchange's copies, the anonymous memory, and with golden files the router agreement and the output error.
 #include <algorithm>
@@ -50,6 +51,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef XEN_DS41_SERVE
@@ -166,6 +168,22 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
               steps, warm, M, xc ? "on" : "off");
   if (xc && rows < warm + steps)
     std::printf("deepseek41 moe-bench: NOTE the %d input rows repeat. The exchange learns their experts, so its hit rate here is higher than in a real decode\n", rows);
+  {  // D-MB measures the steady state: wait for the warm read after the load (--warm-gib) to end. It reads the drive
+     // that also gives the cold experts. End: no new background bytes for 3 s (after 15 s if none came yet), 240 s at most.
+    const auto t0 = clk::now();
+    uint64_t last = m.background_read_bytes();
+    int still = 0;
+    while (ms_since(t0) < 240e3) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      const uint64_t b = m.background_read_bytes();
+      still = b == last ? still + 1 : 0;
+      last = b;
+      if (still >= 3 && (b > 0 || ms_since(t0) >= 15e3)) break;
+    }
+    std::printf("deepseek41 moe-bench: background reads %.1f GB after the load; waited %.0f s for them to end%s; MemAvailable %.1f GiB\n",
+                static_cast<double>(last) / 1e9, ms_since(t0) / 1e3, still >= 3 ? "" : " (NOT ended: 240 s limit)",
+                static_cast<double>(ds::mem_available_kib()) / 1048576.0);
+  }
   std::vector<uint16_t> x(static_cast<size_t>(M) * H), out(x.size());
   std::vector<int32_t> ids;
   std::vector<double> span, wall, cold, hot, err;
