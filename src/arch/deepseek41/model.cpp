@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -263,28 +264,32 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
   std::vector<double> rank;  // [MoE slot][expert] (every layer is a slot)
   {
-    double free_now = -1;
+    // A hot expert is on every card (TP), so the card with the least room after its reserve sets the hot budget.
+    double free_now = -1, room_now = -1;
     for (int c = 0; c < nc_; ++c) {
       const auto v = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
       if (!v.ok) {
         free_now = -1;
         break;
       }
+      const double reserve = (c == 1 && opt.reserve_gib_b >= 0 ? opt.reserve_gib_b : opt.reserve_gib) * kGiB;
       free_now = free_now < 0 ? static_cast<double>(v.free) : std::min(free_now, static_cast<double>(v.free));
+      room_now = room_now < 0 ? v.free - reserve : std::min(room_now, v.free - reserve);
     }
     if (free_now < 0 && opt.hot_bytes_per_card < 0) throw std::runtime_error("deepseek41 model: sysman free VRAM unavailable; set hot_bytes_per_card");
     int64_t hot = opt.hot_bytes_per_card;
     if (free_now >= 0) {
       ls_.free_after_dense_gib = free_now / kGiB;
-      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
+      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(room_now));
       hot = hot < 0 ? room : std::min(hot, room);
     }
-    if (!opt.rank_file.empty()) {
-      rank = model::read_route_counts(opt.rank_file, full_layers, E);
-      rank.resize(static_cast<size_t>(L) * E);  // a truncated trunk: the first L layers' counts
+    if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, full_layers, E);
+    if (L < full_layers) {  // a truncated trunk: the store keeps every layer of XIQ.json; the first L layers rank first
+      if (rank.empty()) rank.assign(static_cast<size_t>(full_layers) * E, 0.0);
+      for (size_t i = 0; i < rank.size(); ++i) rank[i] = i < static_cast<size_t>(L) * E ? rank[i] + 1e12 : 0.0;
     }
     common::IqStoreConfig sc;
-    sc.first_layer = 0, sc.layers = M, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
+    sc.first_layer = 0, sc.layers = full_layers, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
     experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
     common::IqStoreOptions so;
     so.model_dir = dir;
@@ -400,7 +405,7 @@ void Model::setup_exchange(const std::vector<double> &rank) {
 #endif
 
 void Model::setup_moe_cpu() {
-  const auto &o = opt_.moe_cpu;
+  MoeCpuOptions o = opt_.moe_cpu;
   if (ls_.cold_experts == 0) {
     ls_.moe_cpu = "off (every expert is in VRAM)";
     return;
@@ -412,6 +417,9 @@ void Model::setup_moe_cpu() {
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  if (const char *e = std::getenv("XEN_DS_CPU_TIMEOUT_MS"))  // debug: a cold page cache (first full-pack runs) reads the drive
+    o.timeout_ms = std::max(1, std::atoi(e));
+  opt_.moe_cpu.timeout_ms = o.timeout_ms;  // the timeout message names the bound in force
   const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms))), k::step_wait_ticks());
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
   iq_lay_.clear();
@@ -817,6 +825,7 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
     st.requests += cpu_pool_[c]->served();
     st.experts += cpu_pool_[c]->experts();
     st.slow += cpu_pool_[c]->slow();
+    st.late += cpu_pool_[c]->late();
     st.busy_us += cpu_pool_[c]->busy_us();
     st.max_us = std::max(st.max_us, cpu_pool_[c]->max_us());
     st.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);

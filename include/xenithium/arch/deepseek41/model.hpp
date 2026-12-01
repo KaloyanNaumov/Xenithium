@@ -66,6 +66,7 @@ struct ModelOptions {
   int step_rows_cap = 32;            // rows a step may carry, 1..32 (host_attention: 1)
   int64_t hot_bytes_per_card = -1;   // VRAM for hot expert blobs per card; -1 = the free VRAM after the rest, minus reserve_gib
   double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card)
+  double reserve_gib_b = -1;         // VRAM kept free on card B (card 1): the owner's gemma server loads there; -1 = reserve_gib
   std::string rank_file;             // XRC1 route counts [layers][experts]: the hot set's order
   MoeCpuOptions moe_cpu;
 #if XEN_DS_EXCHANGE
@@ -141,6 +142,7 @@ class Model {
   struct MoeCpuStats {
     uint64_t requests = 0, experts = 0, timeouts = 0;
     uint64_t slow = 0;  // requests above 3 ms (MoeCpuPool::slow)
+    uint64_t late = 0;  // requests above 100 ms (MoeCpuPool::late)
     double busy_us = 0, max_us = 0;
   };
   MoeCpuStats moe_cpu_stats() const;

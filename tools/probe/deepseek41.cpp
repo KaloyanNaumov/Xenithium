@@ -22,6 +22,7 @@
 // --dump DIR: fp32 dumps of each layer for every step with llama.cpp's tensor names (graphs off, no profiling step).
 // --hot-gib G: VRAM for hot experts on each card (default: what is free after the rest, less the reserve).
 // --reserve-gib G: VRAM kept free on each card (default 3.5: card A drives the monitor and keeps 3 GiB free).
+// --reserve-gib-b G: VRAM kept free on card B in place of --reserve-gib (room for the owner's gemma server to load).
 // --rank FILE: XRC1 route counts, the hot set's order.
 // --step-cap N: rows per step at most (1..32, default 32).
 // --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
@@ -33,7 +34,8 @@
 // --moe-bench DIR|synthetic: bench D-MB (spec D12) in place of the prompt and decode. Each step takes one row and runs only
 // the MoE stage of the 40 layers, each on its golden input (DIR/ffn_norm-L.f32, L = 0..39). --moe-steps N measured steps
 // (default: the golden rows) after --moe-warm N steps (default 2; with the exchange 256, so that it reaches its steady
-// state). "synthetic" = N(0,1) rows (no real routing). Prints the device time of the stage for each step (mean, p50,
+// state). "synthetic" = N(0,1) rows (no real routing). Before the steps it waits (240 s at most) until the background warm
+// read after the load has ended. Prints the device time of the stage for each step (mean, p50,
 // p95), its cold part (card 0's waits for the CPU pool) and hot part, the hit rate, the drive MB for each step, the
 // exchange's copies, the anonymous memory, and with golden files the router agreement and the output error.
 #include <algorithm>
@@ -50,6 +52,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef XEN_DS41_SERVE
@@ -110,9 +113,10 @@ void print_dist(const char *what, const std::vector<double> &v) {
 std::string cpu_line(const ds::Model::MoeCpuStats &a, const ds::Model::MoeCpuStats &b) {  // b - a
   const uint64_t req = b.requests - a.requests;
   char s[256];
-  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu timeouts",
+  std::snprintf(s, sizeof s, "%llu requests, %llu experts, %.1f us per request (longest since load %.0f us), %llu slow (over 3 ms), %llu over 100 ms, %llu timeouts",
                 static_cast<unsigned long long>(req), static_cast<unsigned long long>(b.experts - a.experts), req ? (b.busy_us - a.busy_us) / static_cast<double>(req) : 0.0,
-                b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.timeouts - a.timeouts));
+                b.max_us, static_cast<unsigned long long>(b.slow - a.slow), static_cast<unsigned long long>(b.late - a.late),
+                static_cast<unsigned long long>(b.timeouts - a.timeouts));
   return s;
 }
 
@@ -166,6 +170,22 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
               steps, warm, M, xc ? "on" : "off");
   if (xc && rows < warm + steps)
     std::printf("deepseek41 moe-bench: NOTE the %d input rows repeat. The exchange learns their experts, so its hit rate here is higher than in a real decode\n", rows);
+  {  // D-MB measures the steady state: wait for the warm read after the load (--warm-gib) to end. It reads the drive
+     // that also gives the cold experts. End: no new background bytes for 3 s (after 15 s if none came yet), 240 s at most.
+    const auto t0 = clk::now();
+    uint64_t last = m.background_read_bytes();
+    int still = 0;
+    while (ms_since(t0) < 240e3) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      const uint64_t b = m.background_read_bytes();
+      still = b == last ? still + 1 : 0;
+      last = b;
+      if (still >= 3 && (b > 0 || ms_since(t0) >= 15e3)) break;
+    }
+    std::printf("deepseek41 moe-bench: background reads %.1f GB after the load; waited %.0f s for them to end%s; MemAvailable %.1f GiB\n",
+                static_cast<double>(last) / 1e9, ms_since(t0) / 1e3, still >= 3 ? "" : " (NOT ended: 240 s limit)",
+                static_cast<double>(ds::mem_available_kib()) / 1048576.0);
+  }
   std::vector<uint16_t> x(static_cast<size_t>(M) * H), out(x.size());
   std::vector<int32_t> ids;
   std::vector<double> span, wall, cold, hot, err;
@@ -300,7 +320,7 @@ int cmd_deepseek41(int argc, char **argv) {
   double xchg_cache = 4;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0;
   int64_t context = 4096;
-  double hot_gib = -1, reserve_gib = 3.5;
+  double hot_gib = -1, reserve_gib = 3.5, reserve_gib_b = -1;
   int host_attn = 0, layers = 0;
   double min_mem_gib = 60, warm_gib = 61;
   for (int i = 0; i < argc; ++i) {
@@ -323,6 +343,7 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--dump") dump = v;
     else if (a == "--hot-gib") hot_gib = std::atof(v);
     else if (a == "--reserve-gib") reserve_gib = std::atof(v);
+    else if (a == "--reserve-gib-b") reserve_gib_b = std::atof(v);
     else if (a == "--rank") rank = v;
     else if (a == "--context") context = std::atoll(v);
     else if (a == "--graphs") graphs = std::atoi(v);
@@ -339,7 +360,7 @@ int cmd_deepseek41(int argc, char **argv) {
   }
   if (dir.empty())
     throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
-                                "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
+                                "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--out-ids FILE]");
   if (chat && text_file.empty()) throw std::invalid_argument("deepseek41: --chat 1 needs --text FILE");
@@ -354,6 +375,7 @@ int cmd_deepseek41(int argc, char **argv) {
   mo.context = context;
   mo.hot_bytes_per_card = hot_gib < 0 ? -1 : static_cast<int64_t>(hot_gib * 1073741824.0);
   mo.reserve_gib = reserve_gib;
+  mo.reserve_gib_b = reserve_gib_b;
   mo.rank_file = rank;
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
@@ -568,8 +590,8 @@ int cmd_deepseek41(int argc, char **argv) {
     m.set_profiling(false);
   }
   const auto cs = m.moe_cpu_stats();
-  std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu timeouts, longest %.0f us\n",
+  std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu over 100 ms, %llu timeouts, longest %.0f us\n",
               m.wire_errors(), m.cards_agree() ? "yes" : "NO", static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
-              static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+              static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.late), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
   return 0;
 }
