@@ -1142,17 +1142,19 @@ int run_picks(sycl::queue &q, const std::string &dir, int layer) {
   setenv("XEN_PICKS_BLK", "64", 1);
   const std::vector<float> y64 = run({1, 2, 3}, G), yx64 = run({1, 2, 3}, P, true);
   unsetenv("XEN_PICKS_BLK");
-  const std::vector<float> yx1 = run({0}, P, true), yx3 = run({1, 2, 3}, P, true), yx3w = run({1, 2, 3}, G, true);
+  const std::vector<float> yx1 = run({0}, P, true), yx3 = run({1, 2, 3}, P, true), yx3w = run({1, 2, 3}, G, true), yx3b = run({1, 2, 3}, P, true);
   const double n1 = nmse_ref(y1), n3 = nmse_ref(y3), nw = nmse_ref(yw), n64 = nmse_ref(y64);
   const double nx1 = nmse_ref(yx1), nx3 = nmse_ref(yx3), nx64 = nmse_ref(yx64);
-  int pass_diff = 0, b64_diff = 0, xw_diff = 0, x64_diff = 0;
+  int pass_diff = 0, b64_diff = 0, xw_diff = 0, x64_diff = 0, rerun_diff = 0;
   for (size_t i = 0; i < y1.size(); ++i) {
     pass_diff += std::memcmp(&y1[i], &yw[i], 4) != 0, b64_diff += std::memcmp(&y3[i], &y64[i], 4) != 0;
     xw_diff += std::memcmp(&yx3w[i], &y3[i], 4) != 0, x64_diff += std::memcmp(&yx3[i], &yx64[i], 4) != 0;
+    rerun_diff += std::memcmp(&yx3[i], &yx3b[i], 4) != 0;
   }
-  std::printf("picks layer %d expert passes (%d positions each): NMSE one table %.3g, hot + 2 pieces %.3g, 64-row blocks %.3g; one expert pass vs row passes "
-              "%d differ, 64- vs 32-row blocks %d differ (of %zu; info)\n",
-              layer, P * K, nx1, nx3, nx64, xw_diff, x64_diff, y1.size());
+  std::printf("picks layer %d expert passes (%d positions each): NMSE one table %.3g, hot + 2 pieces %.3g, 64-row blocks %.3g; differ (of %zu): "
+              "64- vs 32-row blocks %d, a second run %d, one expert pass vs row passes %d (info)\n",
+              layer, P * K, nx1, nx3, nx64, y1.size(), x64_diff, rerun_diff, xw_diff);
+  CHECK(x64_diff == 0 && rerun_diff == 0, "picks L%d: expert passes change bits: 64- vs 32-row blocks %d, a second run %d", layer, x64_diff, rerun_diff);
   CHECK(nx1 <= kBoundDp && std::isfinite(nx1), "picks L%d: expert passes, one table NMSE %.3g > %.0e", layer, nx1, kBoundDp);
   CHECK(nx3 <= kBoundDp && std::isfinite(nx3), "picks L%d: expert passes, hot + 2 pieces NMSE %.3g > %.0e", layer, nx3, kBoundDp);
   CHECK(nx64 <= kBoundDp && std::isfinite(nx64), "picks L%d: expert passes, 64-row blocks NMSE %.3g > %.0e", layer, nx64, kBoundDp);

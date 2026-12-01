@@ -161,8 +161,9 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const moe_bf16 *x, 
 // device [m][topk] (topw: the final weights, as MoeRoute:topw). w.blobs: the per-expert pointer table, device [experts]
 // (a store blob, a ring blob, or nullptr: this call skips those picks); w.iq / the int4 layout as for moe_rows; w.cold is
 // not read. y: fp32 [m][hidden], this card's partial (its TP part of inter): per row, the picks of non-null entries in
-// ascending expert id, summed from 0, then stored (accumulate false) or added to y (true). So a fixed order of calls
-// (for example the hot table, then one call per ring piece) gives the same bits each run. Each pick must be in the table
+// ascending expert id, each added in turn to one running value that starts at 0 (accumulate false) or at y (true). So
+// a fixed order of calls (for example the hot table, then one call per ring piece) gives the same bits each run, with
+// row passes or expert passes. Each pick must be in the table
 // of exactly one call per layer (not checked). Rows in passes of pass_rows: sc is moe_rows' scratch for pass_rows rows
 // (ids, topw, sg, logits, sgu, sh, sy, part are not used; blk / blk_n set: the block kernels). Each pass reads the
 // table's weights again. No a8, no rot. Events: router = the first launch, combine = the last.

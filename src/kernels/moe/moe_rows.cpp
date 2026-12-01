@@ -881,19 +881,22 @@ sycl::event combine_picks(sycl::queue &q, const MoeShape &s, int rows, const Moe
           pi[x] = p;
           wi[x] = wv;
         }
+        // One chain per row: the running value (0, or y with acc_on) + each pick in ascending expert id. Expert
+        // passes split a row's picks at a list position, which depends on the order of an expert's rows in the list
+        // (group's atomics); the chain gives the same bits wherever the split falls.
+        const bool sh_on = r >= r0 && r < r1;
+        if (acc_on && n == 0 && !sh_on) return;
+        float *o = yo + static_cast<size_t>(r) * H + c0;
         esimd::simd<float, kCombineCols> acc(0.f);
+        if (acc_on) acc = esimd::block_load<float, kCombineCols>(o);
         for (int j = 0; j < n; ++j) {
           const esimd::simd<float, kCombineCols> v = esimd::block_load<bf16, kCombineCols>(y + static_cast<size_t>(pi[j]) * H + c0);
           acc = v * wi[j] + acc;
         }
-        const bool sh_on = r >= r0 && r < r1;
-        if (acc_on && n == 0 && !sh_on) return;
         if (sh_on) {
           const esimd::simd<float, kCombineCols> p = esimd::block_load<float, kCombineCols>(sy + static_cast<size_t>(r - r0) * H + c0);
           acc = p * sg[r] + acc;
         }
-        float *o = yo + static_cast<size_t>(r) * H + c0;
-        if (acc_on) acc = esimd::block_load<float, kCombineCols>(o) + acc;
         acc.copy_to(o);
       });
 }
