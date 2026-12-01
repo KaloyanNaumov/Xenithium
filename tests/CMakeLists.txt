@@ -68,6 +68,11 @@ xenithium_test(csa-index GPU TIMEOUT 1800 LIBS xenithium_kernels xenithium_model
 add_executable(xenithium-bench-mla bench_mla.cpp)
 xenithium_sycl(xenithium-bench-mla)
 target_link_libraries(xenithium-bench-mla PRIVATE xenithium_kernels)
+# The CSA weight projections (csa_proj.hpp) on one card, the TP2 half: k split sweep and the projection chain. Not a ctest.
+add_executable(xenithium-bench-csa-proj bench_csa_proj.cpp)
+xenithium_sycl(xenithium-bench-csa-proj)
+target_include_directories(xenithium-bench-csa-proj PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels)
+target_link_libraries(xenithium-bench-csa-proj PRIVATE xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.
 add_executable(xenithium-check-trained-qsa-storage check_trained_qsa_storage.cpp)
 xenithium_sycl(xenithium-check-trained-qsa-storage)

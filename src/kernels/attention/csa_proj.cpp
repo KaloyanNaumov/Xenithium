@@ -1,6 +1,7 @@
 // Xenithium · DeepSeek-V4.1 CSA: the weight projections (csa_proj.hpp).
 #include "attention/csa_proj.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -17,21 +18,35 @@ using bf16 = csa_bf16;
 constexpr int kL = kCsaLat, kG = kCsaHeadGroup;
 constexpr int kOaK = kG * kL;  // Woa's k: the 8 heads of a group
 
+// Tuning switches, read once (the same value on every card, so the same bits): the k split of each dense_gemm
+// (0 = dense_auto_ksplit), the items per tile of the Woa group product (8, 16 or 32; 4 with the prefetch) and its
+// prefetch of the next 128-k group (XEN_CSA_OA_PF=1).
+int env_int(const char *name, int dflt) {
+  const char *e = std::getenv(name);
+  return e && *e ? std::atoi(e) : dflt;
+}
+int ks_a() { static const int v = env_int("XEN_CSA_KS_A", 0); return v; }
+int ks_q() { static const int v = env_int("XEN_CSA_KS_Q", 0); return v; }
+int ks_ob() { static const int v = env_int("XEN_CSA_KS_OB", 0); return v; }
+int oa_ks() { static const int v = env_int("XEN_CSA_OA_KS", 8); return v; }  // card B, 1 row: KS 8 30.8 us, 16 32.2, 32 31.8
+bool oa_pf() { static const bool v = env_int("XEN_CSA_OA_PF", 0) != 0; return v; }
+
 // ---- Woa: y[r][o] = bf16(scale[o] sum_k W[o][k] ol[r][(o / o_rank) 4096 + k]): each group of o_rank rows reads the
 // attended values of its own 8 heads (DPAS) ------------------------------------------------------------------------------
 // W packed as dense.hpp: block (128-k group gk, 16-row tile t) = 8 calls of 16 k x 16 rows in VNNI order, which widen to
 // the DPAS B operand as they are. One work-group of KS threads per tile: thread j sums the 128-k groups
 // [j 32 / KS, (j + 1) 32 / KS) for every row; thread 0 adds the KS partials in thread order, scales and rounds.
 // RB = DPAS row blocks (rows <= 8 RB). The split is fixed: the same bits on every card.
-template <int RB>
+template <int RB, int KS, bool PF>
 class CsaGroupMvK;
-template <int RB>
+template <int RB, int KS, bool PF>
 sycl::event group_mv(sycl::queue &q, int rows, const DenseWeights &w, int o_rank, const bf16 *x, int x_ld, bf16 *y) {
-  constexpr int KD = kOaK, KS = 16, GK = KD / 128, CE = kDenseCallElems;
+  constexpr int KD = kOaK, GK = KD / 128, CE = kDenseCallElems;
+  static_assert(GK % KS == 0, "csa group_mv: KS divides the 128-k groups");
   const int tiles = w.n / 16, tpg = o_rank / 16, y_ld = w.n;
   const int8_t *W8 = static_cast<const int8_t *>(w.w);
   const float *ws = w.scale;
-  return q.parallel_for<CsaGroupMvK<RB>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<CsaGroupMvK<RB, KS, PF>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<KS * RB * 128 * 4>();
     const int t = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
     const bf16 *xg = x + static_cast<size_t>(t / tpg) * KD;
@@ -39,6 +54,15 @@ sycl::event group_mv(sycl::queue &q, int rows, const DenseWeights &w, int o_rank
 #pragma unroll 1
     for (int gk = j * GK / KS; gk < (j + 1) * GK / KS; ++gk) {
       const int8_t *blk = W8 + (static_cast<size_t>(gk) * tiles + t) * (kDenseCalls * CE);
+      if constexpr (PF) {  // the next 128-k group's tile into L1 / L2 while this one computes (as dense_gemm)
+        if (gk + 1 < (j + 1) * GK / KS) {
+          const int8_t *nb = blk + static_cast<size_t>(tiles) * (kDenseCalls * CE);
+#pragma unroll
+          for (int b = 0; b < kDenseCalls * CE / 256; ++b)
+            esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nb + b * 256),
+                                          esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>});
+        }
+      }
 #pragma unroll
       for (int cl = 0; cl < kDenseCalls; ++cl) {
         const esimd::simd<int8_t, CE> codes = esimd::block_load<int8_t, CE>(blk + cl * CE);
@@ -84,16 +108,30 @@ sycl::event group_mv(sycl::queue &q, int rows, const DenseWeights &w, int o_rank
   });
 }
 
+template <int RB>
+sycl::event group_mv_ks(sycl::queue &q, int rows, const DenseWeights &w, int o_rank, const bf16 *x, int x_ld, bf16 *y) {
+  const int ks = oa_ks();
+  if (oa_pf()) {
+    if (ks >= 32) return group_mv<RB, 32, true>(q, rows, w, o_rank, x, x_ld, y);
+    if (ks <= 4) return group_mv<RB, 4, true>(q, rows, w, o_rank, x, x_ld, y);
+    if (ks <= 8) return group_mv<RB, 8, true>(q, rows, w, o_rank, x, x_ld, y);
+    return group_mv<RB, 16, true>(q, rows, w, o_rank, x, x_ld, y);
+  }
+  if (ks >= 32) return group_mv<RB, 32, false>(q, rows, w, o_rank, x, x_ld, y);
+  if (ks <= 8) return group_mv<RB, 8, false>(q, rows, w, o_rank, x, x_ld, y);
+  return group_mv<RB, 16, false>(q, rows, w, o_rank, x, x_ld, y);
+}
+
 }  // namespace
 
 sycl::event csa_proj_a(sycl::queue &q, const CsaShape &s, int rows, const csa_bf16 *x, const CsaWeights &w, const CsaScratch &sc) {
   if (w.a.n != s.q_rank + kL || w.a.k != s.hidden || !sc.ya) throw std::invalid_argument("csa_proj_a: Wa shape or ya missing");
-  return dense_gemm(q, rows, x, w.a, sc.ya);
+  return dense_gemm(q, rows, x, w.a, sc.ya, ks_a());
 }
 
 sycl::event csa_proj_q(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int rows, const CsaWeights &w, const CsaScratch &sc) {
   if (w.qb.n != tp.hq(s) * kL || w.qb.k != s.q_rank || !sc.qr || !sc.yq) throw std::invalid_argument("csa_proj_q: Wqb shape or scratch missing");
-  return dense_gemm(q, rows, sc.qr, w.qb, sc.yq);
+  return dense_gemm(q, rows, sc.qr, w.qb, sc.yq, ks_q());
 }
 
 CsaProjOut csa_proj_out(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int rows, const CsaWeights &w, const CsaScratch &sc,
@@ -104,8 +142,8 @@ CsaProjOut csa_proj_out(sycl::queue &q, const CsaShape &s, const CsaTp &tp, int 
     throw std::invalid_argument("csa_proj_out: Woa / Wob shapes do not match the shape");
   if (!sc.ol || !sc.oa || !sc.partial || !out) throw std::invalid_argument("csa_proj_out: missing scratch buffers");
   CsaProjOut e;
-  e.oa = rows <= 8 ? group_mv<1>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa) : group_mv<4>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa);
-  e.ob = dense_gemm(q, rows, sc.oa, w.ob, sc.partial);
+  e.oa = rows <= 8 ? group_mv_ks<1>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa) : group_mv_ks<4>(q, rows, w.oa, s.o_rank, sc.ol, hq * kL, sc.oa);
+  e.ob = dense_gemm(q, rows, sc.oa, w.ob, sc.partial, ks_ob());
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
