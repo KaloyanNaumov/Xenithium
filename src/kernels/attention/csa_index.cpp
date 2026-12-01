@@ -510,8 +510,10 @@ sycl::event score_any(sycl::queue &q, const CsaShape &s, const Role &ro, int row
   const long wg = static_cast<long>(rows) * ((bound + 15) / 16);
   if (old) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
   // A1b: score_mt in place of score(); MT tiles per thread for about kScoreMtThreads threads (8 per work-group).
-  // XEN_CSA_SCORE_MT: 1 (default) = above kScoreNt2Max, 2 = also in place of NT 2 (above kScoreNt4Max), 0 = score().
-  static const int mt_mode = env_int("XEN_CSA_SCORE_MT", 1);
+  // XEN_CSA_SCORE_MT: 2 (default) = above kScoreNt4Max (in place of NT 2 and score()), 1 = above kScoreNt2Max only,
+  // 0 = score(). Card B, 2026-12-01 07:32, 1 row, device us: 70K layer 3 (4375 chunks) score() 50.7, score_mt 28.7
+  // (MT 1: 34.2, MT 4: 29.7); layer 1 (2188) 30.0 -> 15.3; layer 4 (1024) NT 2 14.1, score_mt 8.6.
+  static const int mt_mode = env_int("XEN_CSA_SCORE_MT", 2);
   if (!nt_env && wg > (mt_mode >= 2 ? kScoreNt4Max : kScoreNt2Max)) {
     if (mt_mode == 0) return score(q, s, ro, rows, w, kv, cand, sw, bound, sc);
     static const int mt_env = env_int("XEN_CSA_SCORE_MTN", 0);  // > 0: fix MT (A/B)
