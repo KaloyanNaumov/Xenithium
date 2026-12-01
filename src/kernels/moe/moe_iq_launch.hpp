@@ -42,8 +42,10 @@ sycl::event moe_iq_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs,
                                 int max_blks = 0);
 sycl::event moe_iq_rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc, int max_blks = 0);
 // The DPAS kernels (xenithium_kernels_xl): max_lst entries of the block list (blocks) or the segment list.
+// blk_rows: the block list's most rows per block, 32 (kMoeBlkRows) or 64 (moe_rows_picks' XEN_PICKS_BLK=64).
 sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
-                                     bool blocks);
-sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks);
+                                     bool blocks, int blk_rows = kMoeBlkRows);
+sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst, const MoeWeights &w, const MoeRowsScratch &sc, bool blocks,
+                                  int blk_rows = kMoeBlkRows);
 
 }  // namespace xenithium::kernels
