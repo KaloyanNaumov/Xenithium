@@ -150,6 +150,12 @@ class Model {
     double pass_a_ms = 0, pool_ms = 0, pass_b_ms = 0, head_ms = 0, total_ms = 0;  // host wall time, summed over the calls
     uint64_t cold_pairs = 0, served = 0, missed = 0;  // card 0's pool: pairs computed in groups; requests from the store / not
     size_t dev_bytes = 0, pinned_bytes = 0, store_bytes = 0;  // per card
+    // The stream path (XEN_DS_PROMPT_STREAM=1, prompt_stream.hpp): layers that streamed / that used the pool, card 0's
+    // streamed experts and bytes, the stream's host wall time and the pool's fill time; the ring's VRAM per card.
+    int stream_layers = 0, pool_layers = 0;
+    uint64_t streamed = 0, stream_bytes = 0;
+    double stream_ms = 0, fill_ms = 0;
+    size_t ring_bytes = 0;
   };
   const GroupStats &group_stats() const { return gst_; }
 
@@ -234,6 +240,7 @@ class Model {
                         int32_t *const *seg, kernels::CsaSel *const *sel);
   void setup_group(const l0::Loader &loader);
   void release_group();
+  void stream_layer(int m, int n);
   void host_attention(int l);
   void table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows = 32);
   void count_hits(int rows, uint64_t pool_experts);
@@ -289,6 +296,7 @@ class Model {
   struct Group;
   std::unique_ptr<Group> group_;
   int group_rows_ = 0;
+  int64_t stream_reserve_ = 0;  // the VRAM per card the load kept out of the hot set for the stream (0: stream off)
   GroupStats gst_;
 };
 

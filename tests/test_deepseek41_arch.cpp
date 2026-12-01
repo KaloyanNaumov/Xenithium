@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "xenithium/arch/deepseek41/arch.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -539,6 +540,31 @@ void synthetic_checkpoint() {
   }
 }
 
+// The prompt stream switches (prompt_stream.hpp): unset = off and no VRAM taken from the hot set (so the load and the
+// group pass are those of the code before the stream path); each switch reads as documented.
+void prompt_stream_switches() {
+  namespace ds = xenithium::arch::deepseek41;
+  const char *names[] = {"XEN_DS_PROMPT_STREAM", "XEN_DS_PROMPT_STREAM_MIB", "XEN_DS_PROMPT_STREAM_EXPERTS", "XEN_DS_PROMPT_STREAM_OVERLAP",
+                         "XEN_DS_PROMPT_STREAM_XCHG", "XEN_DS_PROMPT_STREAM_PASS", "XEN_DS_PROMPT_STREAM_RATIO"};
+  for (const char *n : names) unsetenv(n);
+  ds::PromptStreamEnv e = ds::prompt_stream_env();
+  expect(!e.on && !e.experts && !e.overlap && !e.xchg && e.reserve_bytes() == 0, "prompt stream: every switch off by default, no VRAM kept");
+  setenv("XEN_DS_PROMPT_STREAM", "0", 1);
+  setenv("XEN_DS_PROMPT_STREAM_MIB", "2048", 1);
+  expect(ds::prompt_stream_env().reserve_bytes() == 0, "prompt stream: =0 keeps no VRAM, whatever the MiB");
+  setenv("XEN_DS_PROMPT_STREAM", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_EXPERTS", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_OVERLAP", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_XCHG", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_PASS", "8", 1);
+  e = ds::prompt_stream_env();
+  expect(e.on && e.experts && e.overlap && e.xchg && e.reserve_bytes() == (int64_t{2048} << 20) && e.pass_rows == 32 && e.ratio == 12.0,
+         "prompt stream: =1 with its options (MiB, passes, overlap, exchange; pass rows at least 32)");
+  unsetenv("XEN_DS_PROMPT_STREAM_MIB");
+  expect(ds::prompt_stream_env().reserve_bytes() == (int64_t{1536} << 20), "prompt stream: 1536 MiB per card by default");
+  for (const char *n : names) unsetenv(n);
+}
+
 }  // namespace
 
 int main() {
@@ -547,6 +573,7 @@ int main() {
     parse_broken();
     classify_real();
     synthetic_checkpoint();
+    prompt_stream_switches();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

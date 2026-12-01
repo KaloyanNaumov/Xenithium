@@ -9,6 +9,7 @@
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -70,6 +71,31 @@ struct Model::Group {
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
   uint16_t *eng = nullptr;      // pinned [chunks][table layer][step_cap][6144]
   kernels::MoeCpuGroup pool[2];
+  // The stream path (glm53's; XEN_DS_PROMPT_STREAM=1, default off): per MoE layer, when the group's cold pairs are at
+  // least `ratio` x its cold experts. Per card: the group's picks (moe_route_picks of each chunk's record), the fp32
+  // partial, moe_rows_picks' scratch for pass_rows rows, the hot table of each MoE slot (a cold expert: null), the ring
+  // (two halves of `slots` blobs: pinned host, which the pool fills, and VRAM, which the card copies it to), and one
+  // table per ring piece of the layer (device, and its pinned host copy).
+  bool stream = false;
+  bool overlap = false;  // XEN_DS_PROMPT_STREAM_OVERLAP: the ring copies on the copy engine (Fabric::copy)
+  bool rehot = false;    // the live exchange is on (XEN_DS_PROMPT_STREAM_XCHG): the hot tables are rebuilt per call
+  int slots = 0, pass_rows = 512, pieces_max = 0;
+  double ratio = 12;
+  size_t stride = 0;
+  struct StreamCard {
+    float *yf = nullptr;
+    int32_t *ids = nullptr;
+    float *topw = nullptr, *sg = nullptr;
+    kernels::MoeRowsScratch rsc;
+    const uint8_t **hot = nullptr;       // device [MoE slots][experts]
+    const uint8_t **tab = nullptr;       // device [pieces_max][experts]
+    const uint8_t **tab_host = nullptr;  // pinned [pieces_max][experts]
+    uint8_t *vram[2] = {}, *pin[2] = {};
+    std::vector<uint64_t> cold;  // the layer's cold experts (handles, first-seen order)
+    kernels::MoeCpuFill fill;
+    sycl::event dma[2];
+    sycl::event cmp[2];  // overlap: the compute queue's barrier after the call that read vram[h]
+  } st[2];
 };
 
 // The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.
