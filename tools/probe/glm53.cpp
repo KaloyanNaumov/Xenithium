@@ -400,6 +400,13 @@ int cmd_glm53(int argc, char **argv) {
     std::printf("glm53: prompt group paths: %llu MoE layers streamed, %llu by the pool; streamed %llu blobs (%.2f GB, card 0), stream host ms %.1f, pool fill ms %.1f\n",
                 static_cast<unsigned long long>(gs.stream_layers), static_cast<unsigned long long>(gs.pool_layers), static_cast<unsigned long long>(gs.streamed),
                 static_cast<double>(gs.stream_bytes) / 1e9, gs.stream_ms, gs.fill_ms);
+    if (gs.stream_layers > 0) {
+      std::printf("glm53: prompt group streamed experts by pairs (card 0, experts/pairs):");
+      const char *bin[5] = {"1-3", "4-7", "8-15", "16-31", "32+"};
+      for (int i = 0; i < 5; ++i)
+        std::printf(" %s %llu/%llu", bin[i], static_cast<unsigned long long>(gs.few_experts[i]), static_cast<unsigned long long>(gs.few_pairs[i]));
+      std::printf("\n");
+    }
   }
   if (profile_prompt) {
     m.set_part_profile(true);

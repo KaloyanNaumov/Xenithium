@@ -208,9 +208,12 @@ class Model {
     // the host's time in the stream layers (after pass A: fills, copies and the card's picks), the pool's fill time
     uint64_t stream_layers = 0, pool_layers = 0, streamed = 0, stream_bytes = 0;
     double stream_ms = 0, fill_ms = 0;
+    // card 0's streamed experts by their pairs in the call: [1, 4), [4, 8), [8, 16), [16, 32), [32, ...): experts, pairs
+    uint64_t few_experts[5] = {}, few_pairs[5] = {};
   };
   const GroupStats &group_stats() const { return gst_; }
-  void reset_group_stats() { gst_.calls = 0, gst_.chunks = 0, gst_.pass_a_ms = gst_.pool_ms = gst_.pass_b_ms = gst_.head_ms = gst_.total_ms = 0, gst_.cold_pairs = gst_.served = gst_.missed = 0, gst_.stream_layers = gst_.pool_layers = gst_.streamed = gst_.stream_bytes = 0, gst_.stream_ms = gst_.fill_ms = 0; }
+  void reset_group_stats() { gst_.calls = 0, gst_.chunks = 0, gst_.pass_a_ms = gst_.pool_ms = gst_.pass_b_ms = gst_.head_ms = gst_.total_ms = 0, gst_.cold_pairs = gst_.served = gst_.missed = 0, gst_.stream_layers = gst_.pool_layers = gst_.streamed = gst_.stream_bytes = 0, gst_.stream_ms = gst_.fill_ms = 0;
+    for (int i = 0; i < 5; ++i) gst_.few_experts[i] = gst_.few_pairs[i] = 0; }
 
  private:
   struct Card;
