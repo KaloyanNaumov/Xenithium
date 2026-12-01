@@ -11,7 +11,8 @@
 //   - tick() never waits for the worker: its longest call is under --tick-max-ms;
 //   - without --slow: the hit rate is within 0.02 of a replay of the same routes through model::Placement, with the same
 //     start placement and a delay of 2 (tools/probe/xchg_replay.cpp);
-//   - --slow 1 (a run in a scope with IOReadBandwidthMax on the GGUF drive, package 4): late_worker > 0.
+//   - --slow 1 (a run in a scope with IOReadBandwidthMax on the GGUF drive, package 4): skipped_cold + late_worker > 0
+//     (moves whose pages were not in the cache within read_ms, or boundaries where the copy stage waited).
 // The start hot set's pages are dropped after their checksums, so an expert that leaves VRAM needs a drive read (the
 // case with the VM on). The rank (and so the start hot set) is the decode picks of the other prompts of --routes.
 // xenithium-test-exchange --model DIR --routes G0DIR [--prompt ID] [--ds41 1] [--cards 0] [--hot-gib 2] [--limit 2]
@@ -336,7 +337,7 @@ int main(int argc, char **argv) {
                 static_cast<long long>(ptr_bad), static_cast<long long>(tab_bad), x.hit_rate(), table_rate, pred);
     bool ok = blob_bad == 0 && ptr_bad == 0 && tab_bad == 0 && xchg.on() && x.exchanges > 0 && tick_max < tick_max_ms &&
               std::fabs(x.hit_rate() - table_rate) < 1e-9;
-    if (slow) ok = ok && x.late_worker > 0;
+    if (slow) ok = ok && x.skipped_cold + x.late_worker > 0;  // the page-read bound (or a late worker) took the slow reads
     else ok = ok && std::fabs(x.hit_rate() - pred) <= 0.02;
     for (int k = 0; k < C; ++k) fab.release(out[static_cast<size_t>(k)]);
     fab.release(picks), fab.release(strides);
