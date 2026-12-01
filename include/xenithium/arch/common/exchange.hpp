@@ -1,0 +1,201 @@
+// Xenithium · the live expert exchange beside the MoE CPU path (design 09-expert-exchange-design.md, sections 3-4).
+//
+// During decode, experts move between the cold set of an IqExpertStore (the GGUF map: the MoE CPU pool computes them)
+// and its hot set (card blobs in VRAM), so that the hot set follows the traffic. Only the entering expert moves: the
+// bytes of a cold expert are always in the map, so the leaving expert needs no copy.
+//
+// Model-neutral: the caller gives the slot and expert counts, top-k, the device tables (MoeWeights::blobs and ::cold,
+// cold flag 2 = the CPU pool's) and the read counters (MoeScratch::hits). The store gives the blob sizes. glm53 uses
+// it now; a DeepSeek model on the same store and CPU pool can use it as it is.
+//
+// One batch (at most `limit` exchanges, at most one in a slot) goes through three stages, one step boundary apart:
+//   boundary k    choose: the reads of step k go to the policy (model::Placement); Placement::round gives the
+//                 exchanges; each takes a spare blob on each card (spare_take). The worker thread then asks the kernel
+//                 to read the GGUF pages of both experts of each exchange (MADV_WILLNEED) and polls mincore() until
+//                 they are in the page cache, for at most ExchangeOptions::read_ms. An exchange whose pages are not in
+//                 the cache by then is skipped (Placement::undo: a later round can choose it again, and the kernel
+//                 continues the reads). For the others it maps the leaving expert's pages (prefetch: the CPU pool
+//                 reads it next) and cuts the card blobs of the entering expert into pinned staging (gather).
+//   boundary k+1  copy: when the worker is done, one copy_batch on the copy queue of each card. No wait.
+//   boundary k+2  finish: when the copies are done on all cards, one table launch on the compute queue of each card
+//                 (in order: it runs before step k+3), relocate in the store, the old blobs back to the spares.
+// So an exchange chosen after step k is in the tables from step k+3 (the delay 2 of X1's replay). A late stage stays
+// where it is and the stages behind it wait. The tables did not change, so each step stays correct. A step with more
+// than 1 row adds no reads and starts no batch. The batches in flight continue.
+//
+// Why each step is correct (design 3.3): a table entry points to a blob only after its copy is done on all cards. A
+// copy writes only to a spare blob. A blob becomes a spare at a boundary, after the last step that read it. Both cards
+// change their tables at the same boundary. The CPU pool reads only the map, which never changes.
+//
+// THREADS. The constructor, tick(), check_tables() and the destructor run on the engine thread, at a step boundary: the
+// step before is complete on all cards and no CPU pool request is active (the thread rule of IqExpertStore). The worker
+// thread calls only IqExpertStore::prefetch, gather and drop.
+//
+// No GPU-side wait: the copies are polled with l0::Queue::done(). The sync mode and the destructor poll with a time
+// bound (ExchangeOptions::sync_wait_ms).
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace xenithium {
+class Fabric;
+}
+namespace xenithium::model {
+class Placement;
+}
+
+namespace xenithium::arch::common {
+
+class IqExpertStore;
+
+struct ExchangeOptions {
+  bool on = false;
+  int limit = 2;               // exchanges in one batch (so at most per step), 0..8. 0 = count only: the hit rate, no
+                               // exchange, no spare blob. The design starts at 2; X4's link bench sets 1, 2 or 4
+  double half_life = 64;       // score half-life in decode steps (PlacementOptions::per_step)
+  double prior_tokens = 64;    // the ranking's weight at the start: prior_tokens x topk reads per slot (X1's replay)
+  double cache_gib = 4;        // page cache that the exchange keeps for experts in VRAM; 0 = no limit (design 3.4)
+  bool sync = false;           // test: the three stages in one boundary, each one waits. The placement then depends on
+                               // the tokens only (an exchange chosen after step k is in the tables from step k+1)
+  int test_random = 0;         // test (a): in place of the policy, this many exchanges per decode step, at random among
+                               // the experts that the step read (enter: a cold one; leave: a hot one of the same slot)
+  uint64_t seed = 1;           // test_random
+  int late_limit = 64;         // copies not done after this many boundaries: the exchange turns itself off
+  int sync_wait_ms = 2000;     // host wait bound for the copies (sync mode, destructor) and for the page reads (sync mode)
+  int read_ms = 25;            // worker: wait bound for the page reads of one batch (no sync mode). Keep it under one
+                               // decode step, or the copy stage waits for the worker
+  int worker_cpu = -1;         // CPU of the worker thread; -1 = not pinned
+};
+
+// What the exchange changes and reads on the cards.
+struct ExchangeTables {
+  int slots = 0, experts = 0, topk = 0;
+  std::vector<const uint8_t **> tab;  // [card] device [slots][experts]: hot = the card blob, cold = IqExpertStore::handle
+  std::vector<uint8_t *> cold;        // [card] device [slots][experts]: 0 = hot, 2 = cold (the CPU pool's)
+  uint32_t *hits = nullptr;           // card 0, device [slots][experts]: += 1 for each 1-row step that reads the expert
+                                      // (MoeScratch::hits; the model gives it to 1-row steps only)
+  const std::vector<double> *rank = nullptr;  // [slots][experts]: the ranking of the hot set at load, or null
+};
+
+struct ExchangeStats {
+  int64_t steps = 0;                  // 1-row steps counted
+  uint64_t picks = 0, hot_picks = 0;  // their picks (each expert once per step), and the picks of hot experts
+  int64_t batches = 0, exchanges = 0; // done: in the tables of all cards
+  int64_t dropped = 0;                // chosen, not done: no spare blob, pages not in the cache, or a failed prefetch
+  int64_t skipped_cold = 0;           // of dropped: the pages were not in the page cache within read_ms
+  int64_t late_worker = 0;            // boundaries where the copy stage waited for the worker
+  int64_t late_copy = 0;              // boundaries where the finish stage waited for the copies
+  int64_t page_drops = 0;             // experts in VRAM whose pages the worker dropped (cache_gib)
+  double tick_ms = 0;                 // engine thread, all ticks
+  double worker_ms = 0, prefetch_ms = 0;  // worker thread: all its work, and the page reads part (wait + prefetch)
+  double hit_rate() const { return picks ? static_cast<double>(hot_picks) / static_cast<double>(picks) : 0.0; }
+};
+
+class ExpertExchange {
+ public:
+  static constexpr int kMaxLimit = 8;
+  // Spare blobs for each blob size that IqStoreOptions::spares must give for `limit`: two batches hold spares at a time.
+  static int spares_for(int limit) { return 2 * limit; }
+
+  // The store is loaded (with spares_for(o.limit) spares) and the tables hold its placement. Throws on a bad option.
+  ExpertExchange(Fabric &fab, IqExpertStore &store, const ExchangeTables &t, const ExchangeOptions &o);
+  ExpertExchange(const ExpertExchange &) = delete;
+  ExpertExchange &operator=(const ExpertExchange &) = delete;
+  // Stops the worker and polls the copy queues (bound sync_wait_ms) before it frees the staging.
+  ~ExpertExchange();
+
+  // At each step boundary, after the step of `rows` rows is complete on all cards.
+  void tick(int rows);
+
+  bool on() const { return on_; }
+  const std::string &off_reason() const { return off_reason_; }  // empty while on
+  const ExchangeStats &stats() const { return st_; }
+  std::string setup_line() const;  // "on: limit 2, ..." for the load log
+  std::string stats_line() const;  // "hit rate 74.1 % (...), 1,020 exchanges, ..."
+  // Reads the tables back from every card and compares them with the store's placement (hot: card_blob and flag 0;
+  // cold: handle and flag 2). Returns the wrong entries (0 = all agree).
+  int64_t check_tables();
+
+ private:
+  struct Move {
+    int m = 0, in = 0, out = 0;     // slot, entering expert, leaving expert
+    double gain = 0;                // Placement::Swap::gain (for undo)
+    std::vector<uint8_t *> to;      // [card] the spare blob
+    std::vector<uint8_t *> stage;   // [card] the pinned staging
+    bool ok = true;                 // false: the pages were not in the cache in time, or the prefetch failed
+    bool cold = false;              // the pages were not in the cache in time
+  };
+  struct Batch {
+    std::vector<Move> moves;
+    std::vector<std::pair<int, int>> drops;  // (slot, expert): pages to drop first (cache_gib)
+    std::vector<uint8_t *> staging;          // limit x cards blobs of the largest stride
+    int age = 0;                             // boundaries in the copy stage
+    double worker_ms = 0, prefetch_ms = 0;   // the worker's time on this batch
+  };
+  struct Entry {  // one table entry for the launch (by value: no host buffer to keep)
+    uint32_t idx, flag;
+    const uint8_t *ptr;
+  };
+
+  size_t idx(int m, int e) const { return static_cast<size_t>(m) * static_cast<size_t>(E_) + static_cast<size_t>(e); }
+  void count();
+  void choose();
+  void choose_random(std::vector<Move> &mv);
+  void run_worker_job(Batch &b);  // page reads + gather (worker thread; inline in sync mode)
+  int64_t pages_out(int m, int e);  // GGUF pages of the expert not in the page cache (mincore); worker thread only
+  void will_need(int m, int e) const;
+  bool start_copies(Batch &b);    // false: nothing left to copy
+  bool copies_done();
+  void finish(Batch &b);
+  void drop_move(const Move &mv);
+  void forget_pages(int m, int e);
+  void turn_off(const std::string &why);
+  void worker_main();
+
+  Fabric &fab_;
+  IqExpertStore &store_;
+  ExchangeTables t_;
+  ExchangeOptions o_;
+  int M_ = 0, E_ = 0, C_ = 0;
+  size_t max_stride_ = 0;
+  bool on_ = false;
+  std::string off_reason_;
+  ExchangeStats st_;
+
+  std::unique_ptr<model::Placement> pl_;  // null: limit 0 or test_random
+  std::vector<uint8_t> target_;           // [slots][experts] the target placement: hot now + entries in flight - exits
+  std::vector<uint8_t> no_enter_, no_leave_;  // [slots][experts] exits in flight, entries in flight
+  std::vector<uint32_t> seen_;            // [slots][experts] the counters at the last read
+  std::vector<uint32_t> last_;            // [slots][experts] the reads of the last 1-row step
+  std::mt19937_64 rng_;
+
+  std::array<Batch, 2> batch_;            // the worker's and the copy stage's (they swap)
+  Batch *work_ = nullptr;                 // in the worker stage (given to the worker), or null
+  Batch *copy_ = nullptr;                 // in the copy stage, or null
+  std::vector<void *> staging_mem_;
+
+  std::vector<unsigned char> resident_;    // mincore buffer (worker thread)
+  std::deque<std::pair<int, int>> cache_; // experts that entered VRAM, oldest first: their pages may be in the cache
+  int64_t cache_bytes_ = 0;
+  std::vector<std::pair<int, int>> pending_drops_;  // popped from cache_, for the next batch
+
+  std::thread worker_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  Batch *job_ = nullptr;                  // given to the worker, not started
+  std::atomic<bool> job_done_{false};
+  bool stop_ = false;
+};
+
+}  // namespace xenithium::arch::common

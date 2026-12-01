@@ -130,8 +130,9 @@ void Model::setup_group(const l0::Loader &loader) {
     q.wait();
   }
   // The stream path: what is left of the budget after the group buffers and the stream's own buffers is the ring.
-  std::string stream_note = "stream off (XEN_PROMPT_STREAM=0)";
-  if (env_int("XEN_PROMPT_STREAM", 1) != 0) {
+  // The stream path builds each MoE slot's hot table once, here: with the live expert exchange on (hot sets change), off.
+  std::string stream_note = opt_.exchange.on ? "stream off (the live expert exchange is on)" : "stream off (XEN_PROMPT_STREAM=0)";
+  if (env_int("XEN_PROMPT_STREAM", 1) != 0 && !opt_.exchange.on) {
     const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
     const int PR = std::max(32, env_int("XEN_PROMPT_STREAM_PASS", 512));
     const char *rv = std::getenv("XEN_PROMPT_STREAM_RATIO");

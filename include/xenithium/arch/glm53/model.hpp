@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/exchange.hpp"
 #include "xenithium/arch/glm53/arch.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -63,17 +64,22 @@ struct ModelOptions {
   bool graphs = true;                // record each step shape once, replay it after
   std::string dump_dir;              // debug: per-layer f32 dumps of every step (llama.cpp names); turns graphs off
   int threads = 16;                  // dense load threads and the expert store's readers
+  // The live expert exchange (arch/common/exchange.hpp): off unless exchange.on. On: card 0 counts the experts each
+  // 1-row step reads, and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
+  common::ExchangeOptions exchange;
 };
 
 struct ModelLoadStats {
   double dense_s = 0, experts_s = 0, total_s = 0;
   std::array<uint64_t, 2> dense_bytes{};   // [card] VRAM of the dense store
   std::array<int64_t, 2> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  int64_t hot_budget = 0;                  // VRAM per card given to the store: the hot blobs and the exchange's spares
   int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on both cards or cold on both
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
   double free_after_dense_gib = 0;         // the tighter card, before the experts
   std::string moe_cpu;                     // "off (why)" or the pool's setup
   std::string prompt_group;                // XEN_PROMPT_GROUP: "off" or the group's size and bytes
+  std::string exchange = "off";            // the expert exchange's setup line
 };
 
 // Wall-clock pieces of the last step (host side), ms.
@@ -122,6 +128,8 @@ class Model {
   };
   MoeCpuStats moe_cpu_stats() const;
   bool moe_cpu_on() const { return cpu_on_; }
+  // The live expert exchange; null when ModelOptions::exchange.on is false.
+  common::ExpertExchange *exchange() { return exchange_.get(); }
 
   // The routed-expert picks of the steps (rows x top-k per MoE layer), hot (a card computes it) or cold (the CPU pool
   // does). A step of 1 row counts as decode, a step of more rows as prompt. Exact, from two sources:
@@ -220,6 +228,7 @@ class Model {
   void setup_group(const l0::Loader &loader);  // loader: the free VRAM per card (the floor XEN_PROMPT_GROUP_FLOOR_GIB)
   void release_group();
   void stream_layer(int m, int n);  // the prompt group's stream path for MoE slot m (model_group.cpp)
+  void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
@@ -249,6 +258,9 @@ class Model {
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
   kernels::MoeCpuLink cpu_link_[2];
+  // the live expert exchange
+  uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the 1-row steps (MoeScratch::hits); null = off
+  std::unique_ptr<common::ExpertExchange> exchange_;
   // step graphs
   bool graphs_on_ = true, profiling_ = false;
   std::unique_ptr<Graphs> graphs_;
