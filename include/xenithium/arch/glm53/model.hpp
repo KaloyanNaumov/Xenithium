@@ -123,6 +123,7 @@ class Model {
   // begin_sequence. false = it cannot recover (a wire error, a device error, no pool timeout, or a pool still busy after
   // wait_ms): the caller stops.
   bool recover_after_pool_timeout(int wait_ms);
+  uint64_t pool_recoveries() const { return recoveries_; }  // successful recover_after_pool_timeout calls
   // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
   void step(const int32_t *tokens, int rows);
 
@@ -286,6 +287,7 @@ class Model {
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
   kernels::MoeCpuLink cpu_link_[2];
   uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
+  uint64_t recoveries_ = 0;        // successful recover_after_pool_timeout calls
   std::string test_stall_file_;    // XEN_GLM_TEST_POOL_STALL_FILE (test only; empty = off)
   // the live expert exchange
   uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the 1-row steps (MoeScratch::hits); null = off

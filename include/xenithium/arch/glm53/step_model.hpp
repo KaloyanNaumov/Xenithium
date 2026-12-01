@@ -141,6 +141,21 @@ class StepAdapter final : public core::StepModel {
   std::function<void()> on_begin_;
 };
 
+// The server's warm-up (serve.cpp start): be.warm_up(waves). A warm-up request that ended with an error is not fatal
+// when the model recovered from a CPU-pool timeout during it (m.pool_recoveries() grew; a cold page cache can stall the
+// first requests): logs it and returns -1. Any other error throws as before (the server stops).
+template <class M>
+double warm_up_or_recover(core::BatchEngine &be, M &m, const std::vector<std::vector<core::WarmRequest>> &waves) {
+  const uint64_t r0 = m.pool_recoveries();
+  try {
+    return be.warm_up(waves);
+  } catch (const std::exception &e) {
+    if (m.pool_recoveries() == r0) throw;
+    std::fprintf(stderr, "server: warm-up: %s; the model recovered, the server goes on\n", e.what());
+    return -1;
+  }
+}
+
 // The server's adapter over the device model (step_model.cpp). on_begin (optional): StepAdapter::on_begin.
 std::unique_ptr<core::StepModel> make_step_model(Model &m, int prefill_chunk, std::function<void()> on_begin = {});
 
