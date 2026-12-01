@@ -764,11 +764,14 @@ void check2(xenithium::Fabric *fp, int cards) {
 // The real model's shape (XEN_CSA_REAL's header) with one card's part at TP2 on one device: 32 q heads, 4 output groups,
 // the k slice of attn_output_b. The one-card pair_reduce (fp32 -> bf16) stands for the two-card sum (as bench_mla).
 // Random weights (the times do not depend on the values): int8 attention matrices, bf16 index weights (spec D10). One
-// row at position 4095 (context 4,096) with a full window and every compressed row of the context in the caches.
-//   layer 10  ratio 2, no source (kv and selection of layer 8: 512 random rows of 2,048): csa_prep + csa_decode
+// row at position N - 1 (context N = 4,096 and 70,000) with a full window and every compressed row of the context in the
+// caches:
+//   layer 10  ratio 2, no source (kv and selection of layer 8: 512 random rows of N / 2): csa_prep + csa_decode
 //   layer 20  ratio 1, kv, index and candidate source: csa_prep + csa_index (part A2) + csa_decode
-// Per layer: 20 warm-up calls, then 200 timed calls. Gate (brief 05, card B, caps 200 W): the wall time per call
-// <= 220 us (layer 10), <= 270 us (layer 20). Also printed: the median device span and the median of each kernel.
+// Per layer and context: 20 warm-up calls, then 200 timed calls. Gate (brief 05, card B, caps 200 W), context 4,096:
+// the wall time per call <= 220 us (layer 10), <= 270 us (layer 20). Check 3 (time part): layer 10 at 70,000 <= its time
+// at 4,096 x 1.1 + 5 us (no growth at a layer that is no source). Printed: the median device span, the median of each
+// kernel.
 double ev_us(const sycl::event &e, double &start) {
   try {
     const auto a = e.get_profiling_info<sycl::info::event_profiling::command_start>();
@@ -793,13 +796,13 @@ void bench(xenithium::Fabric &f) {
   k::CsaShape s = load_model(g, -2).s;
   s.heads /= 2;  // one card's part at TP2
   s.groups /= 2;
-  constexpr int kN = 4096, kWarm = 20, kReps = 200;
+  constexpr int kMaxN = 70000, kWarm = 20, kReps = 200;
   constexpr int kIH = k::kCsaIdxHeads, kID = k::kCsaIdxDim;
-  const int H = s.hidden, QR = s.q_rank, P = kN - 1, NL = static_cast<int>(s.layers.size());
+  const int H = s.hidden, QR = s.q_rank, NL = static_cast<int>(s.layers.size());
   const int ng = s.groups, OK = k::kCsaHeadGroup * kD;
-  std::printf("bench: %s, hidden %d, q_rank %d, %d q heads, %d groups x %d (one card at TP2), context %d, 1 row\n", gguf.c_str(), H, QR, s.heads, ng,
-              s.o_rank, kN);
-  Card d = make_card(f, 0, 1, s, kN + kR);
+  std::printf("bench: %s, hidden %d, q_rank %d, %d q heads, %d groups x %d (one card at TP2), 1 row\n", gguf.c_str(), H, QR, s.heads, ng,
+              s.o_rank);
+  Card d = make_card(f, 0, 1, s, kMaxN + kR);
   auto &m = d.mem;
   std::mt19937 rng(77);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -837,13 +840,12 @@ void bench(xenithium::Fabric &f) {
   {
     const auto x = bits(static_cast<size_t>(kR) * H, 1.f), win = bits(k::csa_win_elems(), 1.f);
     d.q->memcpy(d.x, x.data(), x.size() * 2);
-    d.q->memcpy(d.win.rows, win.data(), win.size() * 2);
-    d.q->memcpy(d.pos, &P, 4).wait();
+    d.q->memcpy(d.win.rows, win.data(), win.size() * 2).wait();
   }
-  // the caches of the kv sources 8 and 20: kN / ratio rows (+ 1 page), pages shuffled into a pool of twice that
+  // the caches of the kv sources 8 and 20: kMaxN / ratio rows (+ 1 page), pages shuffled into a pool of twice that
   std::vector<k::CsaKv> kvs(NL);
   for (const int l : {8, 20}) {
-    const int lp = kN / s.layers[l].ratio / k::kCsaPage + 1, pp = 2 * lp;
+    const int lp = kMaxN / s.layers[l].ratio / k::kCsaPage + 1, pp = 2 * lp;
     std::vector<int32_t> all(pp);
     std::iota(all.begin(), all.end(), 0);
     std::shuffle(all.begin(), all.end(), rng);
@@ -860,19 +862,8 @@ void bench(xenithium::Fabric &f) {
       d.q->memset(kv.open, 0, of * 4).wait();
     }
   }
-  // layer 8's selection for layer 10: 512 random rows of the 2,048 visible, ascending
   std::vector<k::CsaSel> sels(NL);
-  {
-    std::vector<int32_t> ids(2048);
-    std::iota(ids.begin(), ids.end(), 0);
-    std::shuffle(ids.begin(), ids.end(), rng);
-    ids.resize(s.top_k);
-    std::sort(ids.begin(), ids.end());
-    const int32_t n = s.top_k;
-    sels[8] = d.sel;
-    d.q->memcpy(sels[8].ids, ids.data(), ids.size() * 4);
-    d.q->memcpy(sels[8].n, &n, 4).wait();
-  }
+  sels[8] = d.sel;
   // part A2's weights and scratch for layer 20
   k::CsaIndexWeights iw;
   iw.x = bf(k::csa_index_x_rows(s, 20), H);
@@ -901,7 +892,6 @@ void bench(xenithium::Fabric &f) {
   isc.cand_id = static_cast<int32_t *>(dev(f, 0, static_cast<size_t>(kR) * 16 * 512 * 4, m));
   isc.cand_n = static_cast<int32_t *>(dev(f, 0, kR * 16 * 4, m));
 
-  const k::CsaStep st{d.pos, P + 1, 0, 0};
   struct Ev {
     k::CsaEvents p, c;
     k::CsaIndexEvents i;
@@ -914,58 +904,81 @@ void bench(xenithium::Fabric &f) {
                                              {"ix.select", &k::CsaIndexEvents::select}, {"ix.chunked", &k::CsaIndexEvents::chunked}};
   const std::pair<const char *, EP> cst[] = {{"qb", &k::CsaEvents::qb}, {"attn", &k::CsaEvents::attn}, {"merge", &k::CsaEvents::merge},
                                              {"oa", &k::CsaEvents::oa}, {"ob", &k::CsaEvents::ob},     {"reduce", &k::CsaEvents::reduce}};
-  for (const int l : {10, 20}) {
-    const k::CsaLayer &L = s.layers[l];
-    const bool idx = k::csa_index_x_rows(s, l) > 0;
-    auto run = [&] {
-      Ev e;
-      e.p = k::csa_prep(*d.q, s, d.tp, l, 1, d.x, w, d.win, st, d.sc);
-      if (idx) e.i = k::csa_index(*d.q, s, l, 1, d.x, d.sc.qr, iw, kvs.data(), sels.data(), st, isc);
-      e.c = k::csa_decode(*d.q, s, d.tp, l, 1, w, d.win, &kvs[L.kv_src], &sels[L.topk_src], st, d.sc, nullptr, 0, d.out);
-      return e;
-    };
-    for (int i = 0; i < kWarm; ++i) run();
-    d.q->wait_and_throw();
-    std::vector<Ev> ev(kReps);
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kReps; ++i) ev[i] = run();
-    d.q->wait_and_throw();
-    const double wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kReps;
-    std::vector<std::string> names;
-    std::vector<std::vector<double>> per(std::size(pst) + std::size(ist) + std::size(cst));
-    std::vector<double> span;
-    for (int i = 0; i < kReps; ++i) {
-      std::vector<sycl::event> es;
-      for (const auto &x : pst) es.push_back(ev[i].p.*(x.second));
-      for (const auto &x : ist) es.push_back(ev[i].i.*(x.second));
-      for (const auto &x : cst) es.push_back(ev[i].c.*(x.second));
-      double lo = 1e300, hi = -1e300;
-      for (size_t j = 0; j < es.size(); ++j) {
-        double start = 0;
-        const double us = ev_us(es[j], start);
-        if (us < 0) continue;
-        per[j].push_back(us);
-        lo = std::min(lo, start);
-        hi = std::max(hi, start + us);
+  double wall10_4k = 0;
+  for (const int N : {4096, kMaxN}) {
+    const int P = N - 1;
+    const k::CsaStep st{d.pos, P + 1, 0, 0};
+    {  // layer 8's selection for layer 10: 512 random rows of the N / 2 visible, ascending
+      std::vector<int32_t> ids(N / 2);
+      std::iota(ids.begin(), ids.end(), 0);
+      std::shuffle(ids.begin(), ids.end(), rng);
+      ids.resize(s.top_k);
+      std::sort(ids.begin(), ids.end());
+      const int32_t n = s.top_k;
+      d.q->memcpy(sels[8].ids, ids.data(), ids.size() * 4);
+      d.q->memcpy(sels[8].n, &n, 4);
+      d.q->memcpy(d.pos, &P, 4).wait();
+    }
+    for (const int l : {10, 20}) {
+      const k::CsaLayer &L = s.layers[l];
+      const bool idx = k::csa_index_x_rows(s, l) > 0;
+      auto run = [&] {
+        Ev e;
+        e.p = k::csa_prep(*d.q, s, d.tp, l, 1, d.x, w, d.win, st, d.sc);
+        if (idx) e.i = k::csa_index(*d.q, s, l, 1, d.x, d.sc.qr, iw, kvs.data(), sels.data(), st, isc);
+        e.c = k::csa_decode(*d.q, s, d.tp, l, 1, w, d.win, &kvs[L.kv_src], &sels[L.topk_src], st, d.sc, nullptr, 0, d.out);
+        return e;
+      };
+      for (int i = 0; i < kWarm; ++i) run();
+      d.q->wait_and_throw();
+      std::vector<Ev> ev(kReps);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kReps; ++i) ev[i] = run();
+      d.q->wait_and_throw();
+      const double wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kReps;
+      std::vector<std::string> names;
+      std::vector<std::vector<double>> per(std::size(pst) + std::size(ist) + std::size(cst));
+      std::vector<double> span;
+      for (int i = 0; i < kReps; ++i) {
+        std::vector<sycl::event> es;
+        for (const auto &x : pst) es.push_back(ev[i].p.*(x.second));
+        for (const auto &x : ist) es.push_back(ev[i].i.*(x.second));
+        for (const auto &x : cst) es.push_back(ev[i].c.*(x.second));
+        double lo = 1e300, hi = -1e300;
+        for (size_t j = 0; j < es.size(); ++j) {
+          double start = 0;
+          const double us = ev_us(es[j], start);
+          if (us < 0) continue;
+          per[j].push_back(us);
+          lo = std::min(lo, start);
+          hi = std::max(hi, start + us);
+        }
+        if (hi > lo) span.push_back(hi - lo);
       }
-      if (hi > lo) span.push_back(hi - lo);
+      for (const auto &x : pst) names.push_back(x.first);
+      for (const auto &x : ist) names.push_back(x.first);
+      for (const auto &x : cst) names.push_back(x.first);
+      std::string line;
+      for (size_t j = 0; j < per.size(); ++j) {
+        const double md = median(per[j]);
+        if (md >= 0) line += fmt(" %s %.1f", names[j].c_str(), md);
+      }
+      const int sel_rows = std::min(s.top_k, (P + 1) / L.ratio);
+      const size_t cbytes = static_cast<size_t>(k::kCsaWin + sel_rows) * kD * 2 + (idx ? static_cast<size_t>((P + 1) / L.ratio) * kID * 2 : 0);
+      const size_t bytes = wbytes + (idx ? ibytes : 0) + cbytes;
+      const double limit = l == 10 ? 220 : 270;
+      const char *role = idx ? ", kv + index + candidate source, csa_index included" : ", no source";
+      std::printf("  context %d, layer %d: %.1f us per call (wall); device span median %.1f us; bytes per call %.2f MB (590 GB/s floor %.1f us); kernel "
+                  "medians (us):%s\n", N, l, wall, median(span), bytes / 1e6, bytes / 590e9 * 1e6, line.c_str());
+      if (N == 4096) {
+        expect(wall <= limit, fmt("gate: layer %d (ratio %d%s), context %d, 1 row: %.1f us per call (wall, %d calls) <= %.0f us", l, L.ratio, role, N,
+                                  wall, kReps, limit));
+        if (l == 10) wall10_4k = wall;
+      } else if (l == 10) {
+        expect(wall <= wall10_4k * 1.1 + 5, fmt("check 3: layer 10 (no source), context %d: %.1f us per call <= %.1f us (its time at 4,096 x 1.1 + 5)", N,
+                                                wall, wall10_4k * 1.1 + 5));
+      }
     }
-    for (const auto &x : pst) names.push_back(x.first);
-    for (const auto &x : ist) names.push_back(x.first);
-    for (const auto &x : cst) names.push_back(x.first);
-    std::string line;
-    for (size_t j = 0; j < per.size(); ++j) {
-      const double md = median(per[j]);
-      if (md >= 0) line += fmt(" %s %.1f", names[j].c_str(), md);
-    }
-    const int sel_rows = std::min(s.top_k, (P + 1) / L.ratio);
-    const size_t cbytes = static_cast<size_t>(k::kCsaWin + sel_rows) * kD * 2 + (idx ? static_cast<size_t>((P + 1) / L.ratio) * kID * 2 : 0);
-    const size_t bytes = wbytes + (idx ? ibytes : 0) + cbytes;
-    const double limit = l == 10 ? 220 : 270;
-    std::printf("  layer %d: device span median %.1f us; bytes per call %.2f MB (590 GB/s floor %.1f us); kernel medians (us):%s\n", l, median(span),
-                bytes / 1e6, bytes / 590e9 * 1e6, line.c_str());
-    expect(wall <= limit, fmt("gate: layer %d (ratio %d%s), context %d, 1 row: %.1f us per call (wall, %d calls) <= %.0f us", l, L.ratio,
-                              idx ? ", kv + index + candidate source, csa_index included" : ", no source", kN, wall, kReps, limit));
   }
   for (void *p : d.mem) f.release(p);
 }
