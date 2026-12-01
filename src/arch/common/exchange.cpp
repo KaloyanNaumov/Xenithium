@@ -262,20 +262,28 @@ void ExpertExchange::choose_random(std::vector<Move> &mv) {
   }
 }
 
-int64_t ExpertExchange::pages_out(int m, int e) {
+// The GGUF pages of the expert not in the page cache (mincore), and MADV_WILLNEED for each 128 KiB piece that has
+// one. One MADV_WILLNEED call reads at most max(read_ahead_kb, max_sectors_kb) of its range (the kernel caps it: 128 KiB
+// on desktop's nvme1n1, so one 3 MiB call read 32 of 768 pages), so the pieces are of that size, and their reads all run
+// at once. A piece's read can be lost (the drive's queue is full): the next call gives it again. Desktop check
+// (scripts/willneed_check.py, 30 MiB in 12 ranges): all in the cache 6-8 ms after the first call.
+int64_t ExpertExchange::read_pages(int m, int e) {
   static const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  constexpr uintptr_t kPiece = 128 * 1024;
   int64_t out = 0;
   for (const Span &r : gguf_spans(store_, m, e)) {
     const size_t n = (r.hi - r.lo + page - 1) / page;
     resident_.resize(std::max(resident_.size(), n));
     if (::mincore(reinterpret_cast<void *>(r.lo), r.hi - r.lo, resident_.data()) != 0) return static_cast<int64_t>(n);
-    for (size_t i = 0; i < n; ++i) out += (resident_[i] & 1) ? 0 : 1;
+    for (uintptr_t a = r.lo; a < r.hi; a += kPiece) {
+      const size_t i0 = (a - r.lo) / page, i1 = std::min(n, i0 + kPiece / page);
+      int64_t miss = 0;
+      for (size_t i = i0; i < i1; ++i) miss += (resident_[i] & 1) ? 0 : 1;
+      if (miss > 0) ::madvise(reinterpret_cast<void *>(a), std::min(kPiece, r.hi - a), MADV_WILLNEED);
+      out += miss;
+    }
   }
   return out;
-}
-
-void ExpertExchange::will_need(int m, int e) const {
-  for (const Span &r : gguf_spans(store_, m, e)) ::madvise(reinterpret_cast<void *>(r.lo), r.hi - r.lo, MADV_WILLNEED);
 }
 
 // Worker thread (inline in sync mode): drop the pages over the cache limit; get the pages of both experts of each
@@ -288,18 +296,15 @@ void ExpertExchange::run_worker_job(Batch &b) {
   const auto tp = clk::now();
   bool waiting = false;
   for (Move &x : b.moves) {
-    x.cold = pages_out(x.m, x.out) + pages_out(x.m, x.in) > 0;
-    if (!x.cold) continue;
-    will_need(x.m, x.out);
-    will_need(x.m, x.in);
-    waiting = true;
+    x.cold = read_pages(x.m, x.out) + read_pages(x.m, x.in) > 0;
+    waiting = waiting || x.cold;
   }
   const double bound = o_.sync ? o_.sync_wait_ms : o_.read_ms;
   while (waiting && ms_since(tp) < bound) {
     std::this_thread::sleep_for(std::chrono::microseconds(500));
     waiting = false;
     for (Move &x : b.moves) {
-      if (x.cold) x.cold = pages_out(x.m, x.out) + pages_out(x.m, x.in) > 0;
+      if (x.cold) x.cold = read_pages(x.m, x.out) + read_pages(x.m, x.in) > 0;
       waiting = waiting || x.cold;
     }
   }
