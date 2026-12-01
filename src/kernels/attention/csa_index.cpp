@@ -525,7 +525,7 @@ void topk_l(sycl::nd_item<1> it, const topk::SelSlm &m, int N, Valid valid, Key 
 // forms the item's part v (its keys i = li, li + L, ...) while it fills the SLM keys. (3) One barrier per radix pass:
 // every sub-group finds the digit itself (no shared digit), with three histogram buffers H3 (3 x 256; pass p clears the
 // buffer of pass p + 2, which the scans of pass p - 1 read before this pass's barrier).
-template <int L, class Key, class Id>
+template <int L, bool AGG, class Key, class Id>
 void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id, int K, int32_t *out, int32_t *out_n) {
   const auto grp = it.get_group();
   const auto sg = it.get_sub_group();
@@ -552,12 +552,34 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
         const uint32_t dmask = (1u << wdt) - 1u;
         const uint32_t himask = left == 32 ? 0u : ~((1u << left) - 1u);
         uint32_t *H = H3 + (p % 3) * 256;
-        for (int i = li; i < N; i += L) {
-          const uint32_t k = key(i);
-          if ((k & himask) == prefix)
-            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
-                H[(k >> shift) & dmask])
-                .fetch_add(1u);
+        using slm_add = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+        if constexpr (AGG) {
+          // The keys share their top bits, so in the first pass most keys hit one or two bins, and the SLM adds to one
+          // bin wait for each other. Each sub-group first adds up its lanes of the same digit (two rounds: the largest
+          // remaining digit, one add by lane 0), and the lanes still left add 1 each. The same histogram.
+          for (int b0 = 0; b0 < N; b0 += L) {
+            const int i = b0 + li;
+            int d = -1;
+            if (i < N) {
+              const uint32_t k = key(i);
+              if ((k & himask) == prefix) d = static_cast<int>((k >> shift) & dmask);
+            }
+#pragma unroll
+            for (int rr = 0; rr < 2; ++rr) {
+              const int ld = sycl::reduce_over_group(sg, d, sycl::maximum<int>());
+              if (ld < 0) break;
+              const bool mine = d == ld;
+              const int c = sycl::reduce_over_group(sg, mine ? 1 : 0, sycl::plus<int>());
+              if (ln == 0) slm_add(H[ld]).fetch_add(static_cast<uint32_t>(c));
+              if (mine) d = -1;
+            }
+            if (d >= 0) slm_add(H[d]).fetch_add(1u);
+          }
+        } else {
+          for (int i = li; i < N; i += L) {
+            const uint32_t k = key(i);
+            if ((k & himask) == prefix) slm_add(H[(k >> shift) & dmask]).fetch_add(1u);
+          }
         }
         sycl::group_barrier(grp);
         // the digit: the bins from the top, SG at a time, to the bin where the count reaches need (one lane, h > 0)
@@ -626,9 +648,9 @@ inline uint64_t orand_part(uint32_t k) { return (static_cast<uint64_t>(k) << 32)
 // ---- select: one work-group of 1024 items per (row, job). Job rows: the top 512 of the row's scored rows (every one
 // when there are 512 or fewer), mapped to row ids. Job blocks (candidate source): the top cand_blocks blocks by their
 // best key, the newest block pinned above all. Both: exact, ties to the lowest index, ascending (topk_wg).
-template <int L, bool FAST>
+template <int L, int FAST>
 class CsaSelectK;
-template <int L, bool FAST>
+template <int L, int FAST>
 sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, bool do_rows, bool do_blocks, const CsaSel &out,
                    const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
   const uint32_t *keys0 = sc.score;
@@ -669,7 +691,7 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
         const bool big = cnt > kCsaTopK, in_slm = big && cnt <= slm_keys;  // the same for the whole work-group
         auto rkey = [&](int i) { return in_slm ? static_cast<uint32_t>(sk[i]) : big ? keys[i] : 0u; };
         auto rid = [&](int i) { return bl ? bl[i / kBS] * kBS + i % kBS : i; };
-        if constexpr (FAST) {
+        if constexpr (FAST != 0) {
           uint64_t v = 0;
           if (big)
             for (int i = li; i < cnt; i += L) {
@@ -677,7 +699,7 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
               if (in_slm) sk[i] = k;
               v |= orand_part(k);
             }
-          topk_f<L>(it, &hist[0], cnt, v, rkey, rid, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r);
+          topk_f<L, FAST == 2>(it, &hist[0], cnt, v, rkey, rid, kCsaTopK, ids + static_cast<size_t>(r) * kCsaTopK, nids + r);
         } else {
           if (in_slm) {
             for (int i = li; i < cnt; i += L) sk[i] = keys[i];
@@ -698,7 +720,7 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
         };
         const bool in_slm = big && nb <= slm_keys;
         auto skey = [&](int b) { return in_slm ? static_cast<uint32_t>(sk[b]) : bkey(b); };
-        if constexpr (FAST) {
+        if constexpr (FAST != 0) {
           uint64_t v = 0;
           if (big)
             for (int b = li; b < nb; b += L) {
@@ -706,7 +728,7 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
               if (in_slm) sk[b] = k;
               v |= orand_part(k);
             }
-          topk_f<L>(it, &hist[0], nb, v, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * cbs, nblk + r);
+          topk_f<L, FAST == 2>(it, &hist[0], nb, v, skey, [](int b) { return b; }, KB, blk + static_cast<size_t>(r) * cbs, nblk + r);
         } else {
           if (in_slm) {
             for (int b = li; b < nb; b += L) sk[b] = bkey(b);
@@ -720,15 +742,17 @@ sycl::event select_l(sycl::queue &q, const CsaShape &s, const Role &ro, int rows
 }
 
 // XEN_CSA_SEL_ITEMS = 256, 512 or 1024 (default 1024): the select work-group size (the same selection). At 1024,
-// XEN_CSA_SEL_FAST (default 1) uses topk_f (fewer group-wide steps, the same selection); 0 = topk_l.
+// XEN_CSA_SEL_FAST: 2 (default) = topk_f with sub-group aggregated histogram adds, 1 = topk_f, 0 = topk_l (the same
+// selection in all three).
 sycl::event select(sycl::queue &q, const CsaShape &s, const Role &ro, int rows, bool do_rows, bool do_blocks, const CsaSel &out,
                    const CsaSel *cand, const SegW &sw, const CsaIndexScratch &sc) {
   static const int items = env_int("XEN_CSA_SEL_ITEMS", 1024);
-  static const bool fast = env_int("XEN_CSA_SEL_FAST", 1) != 0;
-  if (items <= 256) return select_l<256, false>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
-  if (items <= 512) return select_l<512, false>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
-  if (fast) return select_l<1024, true>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
-  return select_l<1024, false>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  static const int fast = env_int("XEN_CSA_SEL_FAST", 2);
+  if (items <= 256) return select_l<256, 0>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  if (items <= 512) return select_l<512, 0>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  if (fast >= 2) return select_l<1024, 2>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  if (fast == 1) return select_l<1024, 1>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
+  return select_l<1024, 0>(q, s, ro, rows, do_rows, do_blocks, out, cand, sw, sc);
 }
 
 void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaIndexWeights &w, const CsaKv *kv, const CsaSel *sel,
