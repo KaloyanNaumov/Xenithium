@@ -12,6 +12,9 @@
 // alone, N synthetic ids (default 16).
 // --profile-prompt 1: after the prompt, run it once more on a fresh sequence with the prompt-time split
 // (Model::set_part_profile: eager steps, a barrier on card 0 after each part) and print the device time of each part.
+// --profile-decode N: after the decode steps (and after their prints, so the speed and the ids do not change), run N more
+// 1-row steps with the part profiler on (as --profile-prompt) and print the decode split per step. N is cut to the room
+// left in the context (raise --context by N for all N).
 // --save-rank FILE: count the routing of every step (prompt and decode) and write it as XRC1 route counts.
 // --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
 // (golden run: 32 ids, --feed 8 --gen 8 = the same 24-row step and 8 one-row steps as llama.cpp).
@@ -294,6 +297,35 @@ void print_split(const ds::Model &m, int cap, double plain_ms, double prof_ms) {
               plain_ms > 0 ? 100.0 * (prof_ms / plain_ms - 1.0) : 0.0);
 }
 
+// The decode split of the profiled 1-row steps (probe --profile-decode). walls = host ms of each profiled step.
+void print_decode_split(const ds::Model &m, const std::vector<double> &walls) {
+  const auto &a = m.part_profile(false);
+  if (a.steps <= 0 || walls.empty()) return;
+  const double n = a.steps;
+  double wsum = 0;
+  for (double w : walls) wsum += w;
+  std::printf("deepseek41: decode split, card 0 device time (eager steps, a barrier after each part): %d steps of 1 row\n", a.steps);
+  std::printf("deepseek41:   %-40s %12s %7s\n", "part", "ms per step", "share");
+  auto line = [&](const char *name, double v) { std::printf("deepseek41:   %-40s %12.3f %6.1f %%\n", name, v / n, a.total > 0 ? 100.0 * v / a.total : 0.0); };
+  using M = ds::Model;
+  const double r = a.ms[M::kPartMoe] - a.moe_shared;
+  line("routed MoE", r);
+  line("  hot experts on the card (+ launch gaps)", r - a.moe_cpu_wait - a.moe_route - a.moe_combine);
+  line("  wait for the CPU pool (cold experts)", a.moe_cpu_wait);
+  line("  router + route", a.moe_route);
+  line("  combine (+ card exchange)", a.moe_combine);
+  line("shared expert", a.moe_shared);
+  double parts = a.ms[M::kPartMoe];
+  for (int p = 0; p < M::kParts; ++p)
+    if (p != M::kPartMoe) line(M::part_name(p), a.ms[p]), parts += a.ms[p];
+  line("parts sum", parts);
+  line("total (first barrier to last)", a.total);
+  line("  total less the parts (gaps between parts)", a.total - parts);
+  std::printf("deepseek41: profiled decode steps: wall mean %.3f ms, median %.3f ms, p95 %.3f ms; wall less the device total %.3f ms per step "
+              "(host work, waits outside the parts)\n",
+              wsum / static_cast<double>(walls.size()), pct(walls, 50), pct(walls, 95), wsum / static_cast<double>(walls.size()) - a.total / n);
+}
+
 std::string read_text(const std::string &path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("deepseek41: cannot read " + path);
@@ -325,7 +357,7 @@ std::string chat_prompt(const std::string &dir, const std::string &text, bool th
 
 int cmd_deepseek41(int argc, char **argv) {
   std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, out_ids;
-  int profile_prompt = 0, chat = 0, think = 0;
+  int profile_prompt = 0, profile_decode = 0, chat = 0, think = 0;
   int step_cap = 32, xchg = -1;  // -1 = not given
   double xchg_cache = 4;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0, ppl = 0;
@@ -345,6 +377,7 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--think") think = std::atoi(v);
     else if (a == "--save-rank") save_rank = v;
     else if (a == "--profile-prompt") profile_prompt = std::atoi(v);
+    else if (a == "--profile-decode") profile_decode = std::atoi(v);
     else if (a == "--step-cap") step_cap = std::atoi(v);
     else if (a == "--exchange") xchg = std::atoi(v);
     else if (a == "--exchange-cache-gib") xchg_cache = std::atof(v);
@@ -373,7 +406,7 @@ int cmd_deepseek41(int argc, char **argv) {
   }
   if (dir.empty())
     throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
-                                "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
+                                "[--profile-prompt 1] [--profile-decode N] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--prompt-wait-warm 0|1] [--out-ids FILE]");
   if (chat && text_file.empty()) throw std::invalid_argument("deepseek41: --chat 1 needs --text FILE");
@@ -657,6 +690,32 @@ int cmd_deepseek41(int argc, char **argv) {
   }
   if (xc) std::printf("deepseek41: expert exchange (decode steps): %s\n", xchg_line(xs0, xc->stats()).c_str());
   std::printf("deepseek41: MoE CPU pool (decode steps): %s\n", cpu_line(cpu0, m.moe_cpu_stats()).c_str());
+  if (profile_decode > 0 && dump.empty()) {
+    const int room = static_cast<int>(m.capacity() - m.position()) - 1;  // keep one position for the eager step below
+    const int n = std::max(0, std::min(profile_decode, room));
+    if (n < profile_decode) std::printf("deepseek41: --profile-decode %d: %d steps fit in the context (raise --context)\n", profile_decode, n);
+    if (n > 0) {
+      std::vector<double> walls;
+      bool on = false;
+      try {
+        m.set_part_profile(true);
+        on = true;
+      } catch (const std::exception &e) {
+        std::printf("deepseek41: --profile-decode: %s\n", e.what());
+      }
+      if (on) {
+        m.reset_part_profile();
+        for (int i = 0; i < n; ++i) {
+          const auto t0 = clk::now();
+          m.step(&next, 1);
+          next = m.tokens(1)[0];
+          walls.push_back(ms_since(t0));
+        }
+        m.set_part_profile(false);
+        print_decode_split(m, walls);
+      }
+    }
+  }
   // one eager step with profiling: the GPU span (embed start to pick end, card 0)
   if (dump.empty() && m.position() + 1 <= m.capacity()) {
     m.set_profiling(true);
