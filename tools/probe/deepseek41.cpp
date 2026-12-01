@@ -35,6 +35,7 @@
 // --layers N: run only the first N layers, then the head (0 = all; the dev pack has the trunk of layers 0-2, 14, 20).
 // --min-mem-gib G: refuse to load below G GiB of MemAvailable (default 60, spec D8 rule 4; 0 = no check).
 // --warm-gib G: cold experts read into the page cache after the load, on a background thread (default 61; 0 = off).
+// --prompt-wait-warm 1: wait for that read to end before the first prompt step (default 0; the moe-bench always waits).
 // --moe-bench DIR|synthetic: bench D-MB (spec D12) in place of the prompt and decode. Each step takes one row and runs only
 // the MoE stage of the 40 layers, each on its golden input (DIR/ffn_norm-L.f32, L = 0..39). --moe-steps N measured steps
 // (default: the golden rows) after --moe-warm N steps (default 2; with the exchange 256, so that it reaches its steady
@@ -137,6 +138,24 @@ std::string xchg_line(const XchgStats &a, const XchgStats &b) {  // b - a
 }
 
 // Bench D-MB (spec D12): the MoE stage of every layer, one row per step.
+// Wait for the warm read after the load (--warm-gib) to end: it reads the drive that also gives the cold experts. End: no
+// new background bytes for 3 s (after 15 s if none came yet), 240 s at most.
+void wait_warm_read(ds::Model &m, const char *who) {
+  const auto t0 = clk::now();
+  uint64_t last = m.background_read_bytes();
+  int still = 0;
+  while (ms_since(t0) < 240e3) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const uint64_t b = m.background_read_bytes();
+    still = b == last ? still + 1 : 0;
+    last = b;
+    if (still >= 3 && (b > 0 || ms_since(t0) >= 15e3)) break;
+  }
+  std::printf("%s: background reads %.1f GB after the load; waited %.0f s for them to end%s; MemAvailable %.1f GiB\n", who,
+              static_cast<double>(last) / 1e9, ms_since(t0) / 1e3, still >= 3 ? "" : " (NOT ended: 240 s limit)",
+              static_cast<double>(ds::mem_available_kib()) / 1048576.0);
+}
+
 int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
   namespace k = xenithium::kernels;
   const auto &cfg = m.config();
@@ -175,22 +194,7 @@ int moe_bench(ds::Model &m, const std::string &src, int steps, int warm) {
               steps, warm, M, xc ? "on" : "off");
   if (xc && rows < warm + steps)
     std::printf("deepseek41 moe-bench: NOTE the %d input rows repeat. The exchange learns their experts, so its hit rate here is higher than in a real decode\n", rows);
-  {  // D-MB measures the steady state: wait for the warm read after the load (--warm-gib) to end. It reads the drive
-     // that also gives the cold experts. End: no new background bytes for 3 s (after 15 s if none came yet), 240 s at most.
-    const auto t0 = clk::now();
-    uint64_t last = m.background_read_bytes();
-    int still = 0;
-    while (ms_since(t0) < 240e3) {
-      std::this_thread::sleep_for(std::chrono::seconds(1));
-      const uint64_t b = m.background_read_bytes();
-      still = b == last ? still + 1 : 0;
-      last = b;
-      if (still >= 3 && (b > 0 || ms_since(t0) >= 15e3)) break;
-    }
-    std::printf("deepseek41 moe-bench: background reads %.1f GB after the load; waited %.0f s for them to end%s; MemAvailable %.1f GiB\n",
-                static_cast<double>(last) / 1e9, ms_since(t0) / 1e3, still >= 3 ? "" : " (NOT ended: 240 s limit)",
-                static_cast<double>(ds::mem_available_kib()) / 1048576.0);
-  }
+  wait_warm_read(m, "deepseek41 moe-bench");  // D-MB measures the steady state
   std::vector<uint16_t> x(static_cast<size_t>(M) * H), out(x.size());
   std::vector<int32_t> ids;
   std::vector<double> span, wall, cold, hot, err;
@@ -328,6 +332,7 @@ int cmd_deepseek41(int argc, char **argv) {
   double hot_gib = -1, reserve_gib = 3.5, reserve_gib_b = -1;
   int host_attn = 0, layers = 0;
   double min_mem_gib = 60, warm_gib = 61;
+  int prompt_wait_warm = 0;
   for (int i = 0; i < argc; ++i) {
     const std::string a = argv[i];
     if (i + 1 >= argc) throw std::invalid_argument("deepseek41: " + a + " needs a value");
@@ -362,13 +367,14 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--layers") layers = std::atoi(v);
     else if (a == "--min-mem-gib") min_mem_gib = std::atof(v);
     else if (a == "--warm-gib") warm_gib = std::atof(v);
+    else if (a == "--prompt-wait-warm") prompt_wait_warm = std::atoi(v);
     else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
     throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
                                 "[--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
-                                "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--out-ids FILE]");
+                                "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--prompt-wait-warm 0|1] [--out-ids FILE]");
   if (chat && text_file.empty()) throw std::invalid_argument("deepseek41: --chat 1 needs --text FILE");
   if (xchg > ds::kExchangeMaxLimit) throw std::invalid_argument("deepseek41: --exchange takes 0.." + std::to_string(ds::kExchangeMaxLimit));
   const int64_t avail0 = ds::mem_available_kib();
@@ -507,9 +513,23 @@ int cmd_deepseek41(int argc, char **argv) {
     for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(r[v] - mx));
     nll.push_back(std::log(sum) - static_cast<double>(r[target] - mx));
   };
-  auto run_prompt = [&](bool count_routes) {  // a fresh sequence, the prompt in steps of up to cap rows; wall ms
+  // A fresh sequence, the prompt in steps of up to cap rows; wall ms. The main run (count_routes) takes the prompt group
+  // pass when it is on (XEN_DS_PROMPT_GROUP=1) and --save-rank is not given (count() reads the routes of each step).
+  auto run_prompt = [&](bool count_routes) {
     m.begin_sequence();
     const auto tp = clk::now();
+    if (count_routes && save_rank.empty() && m.prompt_group_rows() > 0) {
+      meter.before();
+      m.prompt(prompt.data(), static_cast<int>(prompt.size()), false, [&](int, int n) {  // the last chunk only
+        next = m.tokens(n).back();
+        if (feed > 0) {
+          top5.assign(1, top5_of(n));
+          score(n);
+        }
+      });
+      meter.after(static_cast<int>(prompt.size()));
+      return ms_since(tp);
+    }
     for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
       const int n = static_cast<int>(std::min(prompt.size() - i, static_cast<size_t>(cap)));
       meter.before();
@@ -526,6 +546,7 @@ int cmd_deepseek41(int argc, char **argv) {
   };
   auto *xc = exchange_of(m);
   m.reset_hit_stats();
+  if (prompt_wait_warm) wait_warm_read(m, "deepseek41");
   const int64_t rp0 = ds::drive_read_bytes();
   const uint64_t bp0 = m.background_read_bytes();
   const double prompt_ms = run_prompt(true);
@@ -533,6 +554,12 @@ int cmd_deepseek41(int argc, char **argv) {
   const double drive_gb = static_cast<double>(ds::drive_read_bytes() - rp0) / 1e9, bg_gb = static_cast<double>(m.background_read_bytes() - bp0) / 1e9;
   std::printf("deepseek41: prompt %zu tokens in %.1f ms (%.1f tok/s, TTFT %.2f s), %d graphs recorded; drive %.1f GB read, background reader %.1f GB asked (cached bytes included)\n", prompt.size(), prompt_ms,
               static_cast<double>(prompt.size()) * 1e3 / prompt_ms, prompt_ms / 1e3, m.graphs_recorded(), drive_gb, bg_gb);
+  std::printf("deepseek41: prompt group pass %s\n", m.load_stats().prompt_group.c_str());
+  if (const auto &g = m.group_stats(); g.calls > 0)
+    std::printf("deepseek41: prompt group: %d calls, %d chunks; pass A %.1f ms, pool %.1f ms, pass B %.1f ms, head %.1f ms, total %.1f ms; "
+                "card 0 pool: %llu cold pairs, %llu requests served from the store, %llu missed\n",
+                g.calls, g.chunks, g.pass_a_ms, g.pool_ms, g.pass_b_ms, g.head_ms, g.total_ms, static_cast<unsigned long long>(g.cold_pairs),
+                static_cast<unsigned long long>(g.served), static_cast<unsigned long long>(g.missed));
   const ds::Model::HitStats hit_prompt = m.hit_stats();
   if (profile_prompt) {
     m.set_part_profile(true);

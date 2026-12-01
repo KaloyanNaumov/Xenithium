@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -77,6 +78,7 @@ struct ModelLoadStats {
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
   double free_after_dense_gib = 0;         // the tighter card, before the experts
   std::string moe_cpu;                     // "off (why)" or the pool's setup
+  std::string prompt_group;                // XEN_PROMPT_GROUP: "off" or the group's size and bytes
   std::string exchange = "off";            // the expert exchange's setup line
 };
 
@@ -186,6 +188,37 @@ class Model {
   MoeOnlyTimes moe_only(const uint16_t *x, int rows, uint16_t *out);
   bool expert_hot(int slot, int expert) const;
 
+  // The prompt group pass (env XEN_PROMPT_GROUP=<rows>; unset or 0 = off, the step path). prompt_group_rows: the group's
+  // size in rows (whole steps of step_rows_cap, lowered to fit the VRAM budget XEN_PROMPT_GROUP_MIB, default 400 MiB per
+  // card), 0 = off (also without the CPU pool). prefill_group runs n tokens (1..prompt_group_rows) at the sequence's
+  // position, layer by layer over their chunks of step_rows_cap rows: per layer, every chunk's attention and router
+  // (moe_route_group: the chunk's cold list into its own mailbox), then ONE pool request per card with all the chunks'
+  // rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests are answered from that group's store. The
+  // results are the step path's bits. each(i, rows) is called after the head of the chunk at prompt row i ran (tokens()
+  // and logits() then read that chunk, as after a step of `rows` rows); all_heads false: the last chunk's head only.
+  // Throws on a wire or CPU-pool timeout, as step does.
+  int prompt_group_rows() const { return group_rows_; }
+  void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
+  struct GroupStats {
+    int calls = 0, chunks = 0;
+    double pass_a_ms = 0, pool_ms = 0, pass_b_ms = 0, head_ms = 0, total_ms = 0;  // host wall time, summed over the calls
+    uint64_t cold_pairs = 0, served = 0, missed = 0;  // card 0's pool: (row, expert) pairs computed in groups; requests answered from the store / not
+    size_t dev_bytes = 0, pinned_bytes = 0, store_bytes = 0;  // per card: VRAM and pinned host of the group buffers; the pool store (pageable)
+    // The path of each MoE layer of each call: stream (the cold experts to the card) or pool; card 0's streamed blobs and bytes,
+    // the host's time in the stream layers (after pass A: fills, copies and the card's picks), the pool's fill time
+    uint64_t stream_layers = 0, pool_layers = 0, streamed = 0, stream_bytes = 0;
+    double stream_ms = 0, fill_ms = 0;
+    // card 0's streamed experts by their pairs in the call: [1, 4), [4, 8), [8, 16), [16, 32), [32, ...): experts, pairs
+    uint64_t few_experts[5] = {}, few_pairs[5] = {};
+    // XEN_PROMPT_STREAM_FEW: card 0's cold experts and pairs the pool computed in stream layers; the host ms of those runs
+    uint64_t few_pool_experts = 0, few_pool_pairs = 0;
+    double few_pool_ms = 0;
+  };
+  const GroupStats &group_stats() const { return gst_; }
+  void reset_group_stats() { gst_.calls = 0, gst_.chunks = 0, gst_.pass_a_ms = gst_.pool_ms = gst_.pass_b_ms = gst_.head_ms = gst_.total_ms = 0, gst_.cold_pairs = gst_.served = gst_.missed = 0, gst_.stream_layers = gst_.pool_layers = gst_.streamed = gst_.stream_bytes = 0, gst_.stream_ms = gst_.fill_ms = 0;
+    for (int i = 0; i < 5; ++i) gst_.few_experts[i] = gst_.few_pairs[i] = 0;
+    gst_.few_pool_experts = gst_.few_pool_pairs = 0, gst_.few_pool_ms = 0; }
+
  private:
   struct Card;
   struct Sets;
@@ -199,6 +232,12 @@ class Model {
   void run_graph(int rows, int64_t bound);
   int64_t bound_bucket(int64_t need) const;
   void setup_moe_cpu();
+  void setup_group(const l0::Loader &loader);  // loader: the free VRAM per card (the floor XEN_PROMPT_GROUP_FLOOR_GIB)
+  void release_group();
+  void stream_layer(int m, int n);  // the prompt group's stream path for MoE slot m (model_group.cpp)
+  // XEN_PROMPT_STREAM_FEW: before stream_layer, the pool computes each card's few-row cold experts (pe: per card, the
+  // layer's cold experts and their pairs)
+  void few_split(int m, int chunks, int cap, const std::vector<std::pair<uint64_t, int>> *pe);
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
@@ -243,6 +282,11 @@ class Model {
   bool part_prof_ = false;
   std::unique_ptr<PartRun> prun_;  // the marks of the step being profiled (null: not marking)
   PartProfile prof_all_, prof_full_;
+  // the prompt group pass
+  struct Group;
+  std::unique_ptr<Group> group_;
+  int group_rows_ = 0;
+  GroupStats gst_;
 };
 
 }  // namespace xenithium::arch::glm53

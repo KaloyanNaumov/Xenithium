@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
 
 namespace xenithium::kernels {
 namespace {
@@ -374,12 +376,8 @@ const char *moe_cpu_isa_name(MoeCpuIsa isa) {
   }
 }
 
-void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h) {
-  int rr[kStepRows32];
-  const int nr = rows_of(mask, rr);
-  const uint16_t *xr[kStepRows32];
-  uint16_t *hr[kStepRows32];
-  for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx, hr[i] = h + static_cast<size_t>(rr[i]) * s.inter_c;
+void moe_cpu_gate_up_rows(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *xr, int nr, int t0, int t1,
+                          uint16_t *const *hr) {
   for (int j = t0; j < t1; ++j) {
     if (isa == MoeCpuIsa::avx512bf16)
       by_rows(nr, [&](int c) { gu_tile_512<1>(s, blob, xr + c, j, hr + c); }, [&](int c) { gu_tile_512<2>(s, blob, xr + c, j, hr + c); },
@@ -393,12 +391,8 @@ void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, c
   }
 }
 
-void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy) {
-  int rr[kStepRows32];
-  const int nr = rows_of(mask, rr);
-  const uint16_t *hr[kStepRows32];
-  float *yr[kStepRows32];
-  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * s.inter_c, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
+void moe_cpu_down_rows(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *hr, int nr, int t0, int t1,
+                       float *const *yr) {
   for (int t = t0; t < t1; ++t) {
     if (isa == MoeCpuIsa::avx512bf16)
       by_rows(nr, [&](int c) { dn_tile_512<1>(s, blob, hr + c, t, yr + c); }, [&](int c) { dn_tile_512<2>(s, blob, hr + c, t, yr + c); },
@@ -410,6 +404,24 @@ void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, cons
       by_rows(nr, [&](int c) { dn_tile_scalar<1>(s, blob, hr + c, t, yr + c); }, [&](int c) { dn_tile_scalar<2>(s, blob, hr + c, t, yr + c); },
               [&](int c) { dn_tile_scalar<3>(s, blob, hr + c, t, yr + c); }, [&](int c) { dn_tile_scalar<4>(s, blob, hr + c, t, yr + c); });
   }
+}
+
+void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h) {
+  int rr[kStepRows32];
+  const int nr = rows_of(mask, rr);
+  const uint16_t *xr[kStepRows32];
+  uint16_t *hr[kStepRows32];
+  for (int i = 0; i < nr; ++i) xr[i] = x + static_cast<size_t>(rr[i]) * ldx, hr[i] = h + static_cast<size_t>(rr[i]) * s.inter_c;
+  moe_cpu_gate_up_rows(isa, s, blob, xr, nr, t0, t1, hr);
+}
+
+void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy) {
+  int rr[kStepRows32];
+  const int nr = rows_of(mask, rr);
+  const uint16_t *hr[kStepRows32];
+  float *yr[kStepRows32];
+  for (int i = 0; i < nr; ++i) hr[i] = h + static_cast<size_t>(rr[i]) * s.inter_c, yr[i] = y + static_cast<size_t>(rr[i]) * ldy;
+  moe_cpu_down_rows(isa, s, blob, hr, nr, t0, t1, yr);
 }
 
 // ---- the pool ------------------------------------------------------------------------------------------------------
@@ -593,6 +605,8 @@ void MoeCpuPool::serve_stage(uint32_t r) {
   const int n = std::min<int>(std::max(st_.mail->n, 0), st_.cap);
   q.n = n;
   q.copy = true;
+  q.group = nullptr;
+  q.fill = nullptr;
   for (int i = 0; i < n; ++i) q.blob[i] = reinterpret_cast<const uint8_t *>(st_.mail->src[i]);
   q.next_gu.store(0);
   q.left_gu.store(n * static_cast<int>((st_.stride + kCopyPiece - 1) / kCopyPiece));
@@ -606,6 +620,7 @@ void MoeCpuPool::serve_stage(uint32_t r) {
 }
 
 void MoeCpuPool::serve(uint32_t r) {
+  if (serve_from_group(r)) return;
   const auto t0 = clk::now();
   const uint32_t g = gen_.load() + 1;
   Req &q = req_[g & 1u];
@@ -613,6 +628,8 @@ void MoeCpuPool::serve(uint32_t r) {
   const int n = std::min<int>(std::max(mail_->n, 0), kMoeCpuMax);
   q.n = n;
   q.copy = false;
+  q.group = nullptr;
+  q.fill = nullptr;
   for (int i = 0; i < n; ++i) {
     q.mask[i] = mail_->mask[i];
     q.blob[i] = reinterpret_cast<const uint8_t *>(mail_->blob[i]);
@@ -661,12 +678,28 @@ void MoeCpuPool::worker(int t) {
   auto last = clk::now();
   const auto spin = std::chrono::microseconds(o_.spin_us);
   if (t == 0) {  // the poller: the card's requests (decode experts, and the prefill's host stage)
-    uint32_t seen = seen0_, sseen = sseen0_;
+    uint32_t seen = seen0_, sseen = sseen0_, gseen = 0, fseen = 0;
     while (!stop_.load(std::memory_order_relaxed)) {
       const uint32_t r = vload(&mail_->req);
       if (r != seen) {
         seen = r;
         serve(r);
+        last = clk::now();
+        continue;
+      }
+      const uint32_t gs = group_seq_.load(std::memory_order_acquire);
+      if (gs != gseen) {
+        gseen = gs;
+        serve_group_compute(*group_job_.load(std::memory_order_acquire));
+        group_done_.store(gs, std::memory_order_release);
+        last = clk::now();
+        continue;
+      }
+      const uint32_t fs = fill_seq_.load(std::memory_order_acquire);
+      if (fs != fseen) {
+        fseen = fs;
+        serve_fill(*fill_job_.load(std::memory_order_acquire));
+        fill_done_.store(fs, std::memory_order_release);
         last = clk::now();
         continue;
       }
@@ -703,6 +736,249 @@ void MoeCpuPool::worker(int t) {
     done_g = g;
     last = clk::now();
   }
+}
+
+// ---- the prompt group (MoeCpuGroup) -------------------------------------------------------------------------------
+namespace {
+// The group's plan: each expert once (first-seen order), its pairs (rows) together; the chunks' pairs in the mailboxes'
+// order map to their rows in the store (at).
+// h rows: hs values each (IQ: dn_k; DeepSeek: this card's inter_c values at hoff = card x h_pad, the rest stay 0).
+void plan_group(MoeCpuGroup &g, int hidden, int hs, int hoff) {
+  if (g.chunks < 1 || g.mail == nullptr || g.x == nullptr) throw std::invalid_argument("MoeCpuPool::run_group: chunks, mail, x");
+  g.handle.clear();
+  g.chunk0.assign(static_cast<size_t>(g.chunks) + 1, 0);
+  std::unordered_map<uint64_t, int> id;
+  id.reserve(2048);
+  std::vector<int> cnt, pe, prow;  // per expert: pairs; per pair (chunk order): expert, x row
+  pe.reserve(static_cast<size_t>(g.chunks) * 64), prow.reserve(static_cast<size_t>(g.chunks) * 64);
+  for (int c = 0; c < g.chunks; ++c) {
+    const MoeCpuMail &m = g.mail[c];
+    g.chunk0[static_cast<size_t>(c)] = static_cast<int>(pe.size());
+    const int n = std::min<int>(std::max(m.n, 0), kMoeCpuMax);
+    for (int i = 0; i < n; ++i) {
+      const auto [it, fresh] = id.try_emplace(m.blob[i], static_cast<int>(g.handle.size()));
+      if (fresh) g.handle.push_back(m.blob[i]), cnt.push_back(0);
+      const int e = it->second;
+      for (uint32_t mk = m.mask[i]; mk; mk &= mk - 1) {
+        pe.push_back(e);
+        prow.push_back(c * kMoeCpuRows + __builtin_ctz(mk));
+        ++cnt[static_cast<size_t>(e)];
+      }
+    }
+  }
+  const int P = static_cast<int>(pe.size()), E = static_cast<int>(g.handle.size());
+  g.chunk0[static_cast<size_t>(g.chunks)] = P;
+  g.pair0.assign(static_cast<size_t>(E) + 1, 0);
+  for (int e = 0; e < E; ++e) g.pair0[static_cast<size_t>(e) + 1] = g.pair0[static_cast<size_t>(e)] + cnt[static_cast<size_t>(e)];
+  const size_t ny = static_cast<size_t>(P) * hidden, nh = static_cast<size_t>(P) * hs;
+  if (g.y.size() < ny) g.y.resize(ny);  // grows only (no zero fill per layer)
+  if (g.h.size() < nh) g.h.resize(nh);
+  g.xr.resize(static_cast<size_t>(P)), g.hr.resize(static_cast<size_t>(P)), g.yr.resize(static_cast<size_t>(P)), g.at.resize(static_cast<size_t>(P));
+  g.hg.resize(static_cast<size_t>(P));
+  std::vector<int> cur(g.pair0.begin(), g.pair0.end() - 1);
+  for (int k = 0; k < P; ++k) {
+    const int a = cur[static_cast<size_t>(pe[static_cast<size_t>(k)])]++;
+    g.at[static_cast<size_t>(k)] = a;
+    g.xr[static_cast<size_t>(a)] = g.x + static_cast<size_t>(prow[static_cast<size_t>(k)]) * hidden;
+    g.hr[static_cast<size_t>(a)] = g.h.data() + static_cast<size_t>(a) * hs;
+    g.hg[static_cast<size_t>(a)] = g.hr[static_cast<size_t>(a)] + hoff;
+    g.yr[static_cast<size_t>(a)] = g.y.data() + static_cast<size_t>(a) * hidden;
+  }
+}
+}  // namespace
+
+void MoeCpuPool::run_group(MoeCpuGroup &g, int timeout_ms) {
+  const auto t0 = clk::now();
+  plan_group(g, s_.hidden, hs_, hoff_);
+  if (g.experts() > 0) {
+    group_abort_.store(false);
+    group_job_.store(&g, std::memory_order_release);
+    const uint32_t seq = group_seq_.load() + 1;
+    group_seq_.store(seq, std::memory_order_release);
+    const auto end = t0 + std::chrono::milliseconds(std::max(1, timeout_ms));
+    bool late = false;
+    while (group_done_.load(std::memory_order_acquire) != seq) {  // after an abort the jobs left are skipped: a short wait
+      if (!late && clk::now() > end) late = true, group_abort_.store(true);
+      std::this_thread::yield();
+    }
+    if (late) throw std::runtime_error("MoeCpuPool: a prompt group took longer than " + std::to_string(timeout_ms) + " ms");
+  }
+  group_runs_.fetch_add(1, std::memory_order_relaxed);
+  group_pairs_.fetch_add(static_cast<uint64_t>(g.pairs()), std::memory_order_relaxed);
+  group_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count()), std::memory_order_relaxed);
+}
+
+void MoeCpuPool::serve_group(const MoeCpuGroup *g) {
+  serve_c_.store(0, std::memory_order_relaxed);
+  serve_g_.store(g, std::memory_order_release);
+}
+
+void MoeCpuPool::serve_group_compute(MoeCpuGroup &g) {
+  const uint32_t gg = gen_.load() + 1;
+  Req &q = req_[gg & 1u];
+  while (q.users.load() > 0) cpu_relax();
+  const int E = g.experts(), tic = s_.inter_c / kW, hc = s_.hidden / kW;
+  const int gj = (tic + gu_job_ - 1) / gu_job_, dj = (hc + dn_job_ - 1) / dn_job_;
+  if (s_.iq) {
+    g.lay.resize(static_cast<size_t>(E)), g.view.resize(static_cast<size_t>(E));
+    for (int e = 0; e < E; ++e) {
+      const uint64_t hd = g.handle[static_cast<size_t>(e)];
+      g.lay[static_cast<size_t>(e)] = &s_.iq[(hd >> 32) & 0x7fffffffu];
+      g.view[static_cast<size_t>(e)] = s_.resolve(s_.resolve_ctx, hd, s_.card);
+    }
+  }
+  if (g.left_cap < E) g.left.reset(new std::atomic<int>[static_cast<size_t>(E)]), g.left_cap = E;
+  for (int e = 0; e < E; ++e) g.left[static_cast<size_t>(e)].store(gj, std::memory_order_relaxed);
+  q.n = 0;
+  q.copy = false;
+  q.group = &g;
+  q.fill = nullptr;
+  q.next_gu.store(0);
+  q.left_gu.store(0);
+  q.left_dn.store(E * (gj + dj));
+  gen_.store(gg);  // the workers go
+  compute_group(q);
+  while (q.left_dn.load() > 0) cpu_relax();
+}
+
+// The stream fill: kFillJobs jobs per expert (gate halves, up halves, down row quarters), each a copy from the store's
+// view into the expert's ring slot in the card-blob layout (iq_view's sections).
+namespace {
+constexpr int kFillJobs = 8;
+}
+void MoeCpuPool::start_fill(const MoeCpuFill &f) {
+  if (!s_.iq || !s_.resolve) throw std::logic_error("MoeCpuPool::start_fill: the IQ path only");
+  if (f.n < 0 || f.n > kMoeCpuMax || (f.n > 0 && (!f.handle || !f.ring || f.stride == 0))) throw std::invalid_argument("MoeCpuPool::start_fill");
+  group_abort_.store(false);
+  fill_t0_ = clk::now();
+  fill_job_.store(&f, std::memory_order_release);
+  fill_seq_.store(fill_seq_.load() + 1, std::memory_order_release);
+}
+
+void MoeCpuPool::wait_fill(int timeout_ms) {
+  const uint32_t seq = fill_seq_.load();
+  const auto end = fill_t0_ + std::chrono::milliseconds(std::max(1, timeout_ms));
+  bool late = false;
+  while (fill_done_.load(std::memory_order_acquire) != seq) {  // after an abort the jobs left are skipped: a short wait
+    if (!late && clk::now() > end) late = true, group_abort_.store(true);
+    std::this_thread::yield();
+  }
+  if (late) throw std::runtime_error("MoeCpuPool: a stream fill took longer than " + std::to_string(timeout_ms) + " ms");
+  fill_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - fill_t0_).count()), std::memory_order_relaxed);
+}
+
+void MoeCpuPool::serve_fill(const MoeCpuFill &f) {
+  const uint32_t gg = gen_.load() + 1;
+  Req &q = req_[gg & 1u];
+  while (q.users.load() > 0) cpu_relax();
+  for (int e = 0; e < f.n; ++e) {
+    const uint64_t hd = f.handle[e];
+    q.lay[e] = &s_.iq[(hd >> 32) & 0x7fffffffu];
+    q.view[e] = s_.resolve(s_.resolve_ctx, hd, s_.card);
+    if (q.lay[e]->bytes > f.stride) throw std::logic_error("MoeCpuPool::serve_fill: a blob past the ring stride");
+  }
+  q.n = f.n;
+  q.copy = false;
+  q.group = nullptr;
+  q.fill = &f;
+  q.next_gu.store(0);
+  q.left_gu.store(0);
+  q.left_dn.store(f.n * kFillJobs);
+  gen_.store(gg);  // the workers go
+  fill(q);
+  while (q.left_dn.load() > 0) cpu_relax();
+  fill_blobs_.fetch_add(static_cast<uint64_t>(f.n), std::memory_order_relaxed);
+}
+
+void MoeCpuPool::fill(Req &q) {
+  const MoeCpuFill &f = *q.fill;
+  const int total = q.n * kFillJobs;
+  for (int j; (j = q.next_gu.fetch_add(1)) < total;) {
+    if (!group_abort_.load(std::memory_order_relaxed)) {
+      const int e = j / kFillJobs, part = j % kFillJobs;
+      const IqBlobLayout &l = *q.lay[e];
+      const IqExpertView &v = q.view[e];
+      uint8_t *dst = f.ring + static_cast<size_t>(e) * f.stride;
+      const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes(), half = gu / 2;
+      if (part < 4) {  // gate / up: contiguous rows; halves
+        const size_t off = (part & 1) ? half : 0, len = (part & 1) ? gu - half : half;
+        std::memcpy(dst + (part < 2 ? l.gate : l.up) + off, (part < 2 ? v.gate : v.up) + off, len);
+      } else {  // down: rows n of this card's k range (dn_row_bytes at v.down + n x dn_stride)
+        const int H = l.hidden, n0 = H * (part - 4) / 4, n1 = H * (part - 3) / 4;
+        const size_t rb = static_cast<size_t>(l.dn_row_bytes());
+        for (int n = n0; n < n1; ++n) std::memcpy(dst + l.down + static_cast<size_t>(n) * rb, v.down + static_cast<size_t>(n) * v.dn_stride, rb);
+      }
+    }
+    q.left_dn.fetch_sub(1);
+  }
+}
+
+// Jobs: every expert's gate_up jobs (gu_job_ tiles each), then their down jobs (dn_job_ tiles); a down job waits only for
+// its own expert's gate_up jobs. All the expert's rows in each job (the row-list forms, in batches of kStepRows32).
+void MoeCpuPool::compute_group(Req &q) {
+  MoeCpuGroup &g = *q.group;
+  const int tic = s_.inter_c / kW, hc = s_.hidden / kW, E = g.experts();
+  const int gj = (tic + gu_job_ - 1) / gu_job_, dj = (hc + dn_job_ - 1) / dn_job_, ng = E * gj, total = ng + E * dj;
+  const bool iq = s_.iq != nullptr;
+  for (int j; (j = q.next_gu.fetch_add(1)) < total;) {
+    const bool skip = group_abort_.load(std::memory_order_relaxed);
+    if (j < ng) {
+      const int e = j / gj, t0 = (j % gj) * gu_job_, t1 = std::min(tic, t0 + gu_job_);
+      const int p0 = g.pair0[static_cast<size_t>(e)], n = g.pair0[static_cast<size_t>(e) + 1] - p0;
+      if (!skip) {
+        if (iq)
+          moe_cpu_iq_gate_up_rows(o_.isa, *g.lay[static_cast<size_t>(e)], g.view[static_cast<size_t>(e)], s_.act_clamp, g.xr.data() + p0, n, t0, t1,
+                                  g.hg.data() + p0, fast_);
+        else
+          moe_cpu_gate_up_rows(o_.isa, s_, reinterpret_cast<const uint8_t *>(g.handle[static_cast<size_t>(e)]), g.xr.data() + p0, n, t0, t1,
+                               g.hg.data() + p0);
+      }
+      g.left[static_cast<size_t>(e)].fetch_sub(1);
+    } else {
+      const int e = (j - ng) / dj, t0 = ((j - ng) % dj) * dn_job_, t1 = std::min(hc, t0 + dn_job_);
+      const int p0 = g.pair0[static_cast<size_t>(e)], n = g.pair0[static_cast<size_t>(e) + 1] - p0;
+      while (g.left[static_cast<size_t>(e)].load() > 0) cpu_relax();  // this expert's h written
+      if (!skip) {
+        if (iq)
+          moe_cpu_iq_down_rows(o_.isa, *g.lay[static_cast<size_t>(e)], g.view[static_cast<size_t>(e)], g.hr.data() + p0, n, t0, t1, g.yr.data() + p0,
+                               fast_);
+        else
+          moe_cpu_down_rows(o_.isa, s_, reinterpret_cast<const uint8_t *>(g.handle[static_cast<size_t>(e)]), g.hr.data() + p0, n, t0, t1,
+                            g.yr.data() + p0);
+      }
+    }
+    q.left_dn.fetch_sub(1);
+  }
+}
+
+bool MoeCpuPool::serve_from_group(uint32_t r) {
+  const MoeCpuGroup *g = serve_g_.load(std::memory_order_acquire);
+  if (g == nullptr) return false;
+  const int c = serve_c_.load(std::memory_order_relaxed);
+  if (c >= g->chunks) return false;
+  serve_c_.store(c + 1, std::memory_order_relaxed);
+  const auto t0 = clk::now();
+  const MoeCpuMail &m = g->mail[c];
+  const int n = std::min<int>(std::max(mail_->n, 0), kMoeCpuMax);
+  bool ok = n == std::min<int>(std::max(m.n, 0), kMoeCpuMax);
+  for (int i = 0; ok && i < n; ++i) ok = mail_->mask[i] == m.mask[i] && mail_->blob[i] == m.blob[i];
+  if (!ok) {
+    group_missed_.fetch_add(1, std::memory_order_relaxed);
+    return false;  // computed as before
+  }
+  const size_t H = static_cast<size_t>(s_.hidden);
+  int k = g->chunk0[static_cast<size_t>(c)];
+  for (int i = 0; i < n; ++i)
+    for (uint32_t mk = m.mask[i]; mk; mk &= mk - 1) {
+      const int rr = __builtin_ctz(mk);
+      std::memcpy(y_ + (static_cast<size_t>(i) * kMoeCpuRows + rr) * H, g->y.data() + static_cast<size_t>(g->at[static_cast<size_t>(k++)]) * H, H * 4);
+    }
+  vstore(&mail_->done, r);
+  group_served_.fetch_add(1, std::memory_order_relaxed);
+  served_.fetch_add(1, std::memory_order_relaxed);
+  experts_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+  busy_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count()), std::memory_order_relaxed);
+  return true;
 }
 
 void MoeCpuPool::run_once(int n, int rows, const uint32_t *mask, const uint8_t *const *blob) {
