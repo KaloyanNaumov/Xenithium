@@ -180,6 +180,7 @@ int moe_bench(g53::Model &m, const std::string &src, int steps) {
               static_cast<unsigned long long>(cpu1.experts - cpu0.experts), req ? (cpu1.busy_us - cpu0.busy_us) / static_cast<double>(req) : 0.0, cpu1.max_us,
               static_cast<unsigned long long>(cpu1.timeouts));
   if (gpicks) std::printf("  router: %.1f %% of the picks are in llama.cpp's top-%d\n", 100.0 * static_cast<double>(agree) / static_cast<double>(gpicks), T);
+  if (auto *xc = m.exchange()) std::printf("  expert exchange: %s\n", xc->stats_line().c_str());
   if (!err.empty())
     std::printf("  output vs golden ffn_out: rel L2 p50 %.2e, p95 %.2e, max %.2e over %zu (step, layer) pairs (spec 9: 2e-2)\n", pct(err, 0.5), pct(err, 0.95),
                 *std::max_element(err.begin(), err.end()), err.size());
