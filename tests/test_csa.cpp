@@ -23,13 +23,14 @@
 //   e2e     the device's own qr and window: out against attn_out (printed only)
 // XEN_CSA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire; both
 // cards' out must be bit-identical.
-//   XEN_CSA_CHECKS  "12" (default): the checks to run
+//   XEN_CSA_CHECKS  "12" (default): the checks to run; "b": the gate bench (one card, XEN_CSA_CARDS=1)
 //   XEN_CSA_DRY=1   the host part alone (no device)
 //   XEN_CSA_GGUF    the test GGUF (default /srv/storage4b/coordinator-data/xen-ds-f67f47b7/mini/ds41-csa-mini.gguf)
 //   XEN_CSA_GOLDEN  check 1's golden folder (default /srv/storage4b/coordinator-data/xen-ds-f67f47b7/golden)
 //   XEN_CSA_REAL    the real GGUF (default: the IQ2_XXS set in models-fast)
 //   XEN_CSA_ATTN3K  check 2's golden folder (default /srv/storage4b/coordinator-data/xen-ds-golden/attn3k)
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,7 @@
 #include <vector>
 
 #include "xenithium/kernels/attention/csa.hpp"
+#include "xenithium/kernels/attention/csa_index.hpp"
 #include "xenithium/kernels/attention/csa_ref.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -65,6 +67,8 @@ constexpr int kUlps = 2;
 constexpr int kRealLayers[] = {2, 8, 14, 20, 24};
 constexpr int kRealTokens = 3008;
 constexpr double kCoreRel = 5e-2;
+const char *kRealGguf =
+    "/srv/storage4b/coordinator-data/models-fast/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf";
 
 int g_failures = 0;
 int g_parity = 0;
@@ -646,9 +650,7 @@ double host_qr_err(const float *W, const float *qn, const std::vector<float> &x,
 void check2(xenithium::Fabric *fp, int cards) {
   const char *re = std::getenv("XEN_CSA_REAL");
   const char *ae = std::getenv("XEN_CSA_ATTN3K");
-  const std::string gguf = re ? re
-                              : "/srv/storage4b/coordinator-data/models-fast/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/"
-                                "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf";
+  const std::string gguf = re ? re : kRealGguf;
   const std::string dir = ae ? ae : "/srv/storage4b/coordinator-data/xen-ds-golden/attn3k";
   std::ifstream ji(dir + "/INDEX.json");
   if (!std::ifstream(gguf) || !ji) {
@@ -758,6 +760,229 @@ void check2(xenithium::Fabric *fp, int cards) {
   if (fp) release_cards(*fp, cs);
 }
 
+// ---------------------------------------------------------------- bench: the gate times (XEN_CSA_CHECKS with "b", 1 card)
+// The real model's shape (XEN_CSA_REAL's header) with one card's part at TP2 on one device: 32 q heads, 4 output groups,
+// the k slice of attn_output_b. The one-card pair_reduce (fp32 -> bf16) stands for the two-card sum (as bench_mla).
+// Random weights (the times do not depend on the values): int8 attention matrices, bf16 index weights (spec D10). One
+// row at position N - 1 (context N = 4,096 and 70,000) with a full window and every compressed row of the context in the
+// caches:
+//   layer 10  ratio 2, no source (kv and selection of layer 8: 512 random rows of N / 2): csa_prep + csa_decode
+//   layer 20  ratio 1, kv, index and candidate source: csa_prep + csa_index (part A2) + csa_decode
+// Per layer and context: 20 warm-up calls, then 200 timed calls. Gate (brief 05, card B, caps 200 W), context 4,096:
+// the wall time per call <= 220 us (layer 10), <= 270 us (layer 20). Check 3 (time part): layer 10 at 70,000 <= its time
+// at 4,096 x 1.1 + 5 us (no growth at a layer that is no source). Printed: the median device span, the median of each
+// kernel.
+double ev_us(const sycl::event &e, double &start) {
+  try {
+    const auto a = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+    const auto b = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+    if (a == 0 && b == 0) return -1;
+    start = static_cast<double>(a) * 1e-3;
+    return static_cast<double>(b - a) * 1e-3;
+  } catch (const std::exception &) {
+    return -1;  // a launch that did not run
+  }
+}
+double median(std::vector<double> v) {
+  if (v.empty()) return -1;
+  std::sort(v.begin(), v.end());
+  return v[v.size() / 2];
+}
+
+void bench(xenithium::Fabric &f) {
+  const char *re = std::getenv("XEN_CSA_REAL");
+  const std::string gguf = re ? re : kRealGguf;
+  const auto g = GgufModel::open(gguf);
+  k::CsaShape s = load_model(g, -2).s;
+  s.heads /= 2;  // one card's part at TP2
+  s.groups /= 2;
+  constexpr int kMaxN = 70000, kWarm = 20, kReps = 200;
+  constexpr int kIH = k::kCsaIdxHeads, kID = k::kCsaIdxDim;
+  const int H = s.hidden, QR = s.q_rank, NL = static_cast<int>(s.layers.size());
+  const int ng = s.groups, OK = k::kCsaHeadGroup * kD;
+  std::printf("bench: %s, hidden %d, q_rank %d, %d q heads, %d groups x %d (one card at TP2), 1 row\n", gguf.c_str(), H, QR, s.heads, ng,
+              s.o_rank);
+  Card d = make_card(f, 0, 1, s, kMaxN + kR);
+  auto &m = d.mem;
+  std::mt19937 rng(77);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  auto i8 = [&](int n, int kk) {
+    std::vector<int8_t> c(static_cast<size_t>(n) * kk);
+    std::uniform_int_distribution<int> u(-127, 127);
+    for (auto &v : c) v = static_cast<int8_t>(u(rng));
+    const std::vector<float> sc(n, 1.f / (127.f * std::sqrt(static_cast<float>(kk))));
+    return dense_i8(f, 0, c.data(), sc.data(), n, kk, m);
+  };
+  auto bits = [&](size_t n, float sd) {
+    std::vector<uint16_t> b(n);
+    for (auto &v : b) v = k::bf16_bits(sd * nd(rng));
+    return b;
+  };
+  auto bf = [&](int n, int kk) {
+    const auto b = bits(static_cast<size_t>(n) * kk, 1.f / std::sqrt(static_cast<float>(kk)));
+    std::vector<uint16_t> packed(k::dense_packed_elems(n, kk));
+    k::pack_dense_bf16(b.data(), n, kk, packed.data());
+    return k::DenseWeights{upn(f, 0, packed.data(), packed.size(), m), nullptr, k::DenseKind::bf16, n, kk};
+  };
+  const std::vector<float> ones(std::max(QR, kD), 1.f), zeros(s.heads, 0.f);
+  k::CsaWeights w;
+  w.a = i8(QR + kD, H);
+  w.qb = i8(s.heads * kD, QR);
+  w.oa = i8(ng * s.o_rank, OK);
+  w.ob = i8(H, ng * s.o_rank);
+  w.q_norm = upn(f, 0, ones.data(), static_cast<size_t>(QR), m);
+  w.kv_norm = upn(f, 0, ones.data(), static_cast<size_t>(kD), m);
+  w.sinks = upn(f, 0, zeros.data(), zeros.size(), m);
+  w.rope = d.rope_comp;
+  w.rope_positions = d.rope_n;
+  const size_t wbytes = static_cast<size_t>(QR + kD) * H + static_cast<size_t>(s.heads) * kD * QR + static_cast<size_t>(ng) * s.o_rank * OK +
+                        static_cast<size_t>(H) * ng * s.o_rank;
+  {
+    const auto x = bits(static_cast<size_t>(kR) * H, 1.f), win = bits(k::csa_win_elems(), 1.f);
+    d.q->memcpy(d.x, x.data(), x.size() * 2);
+    d.q->memcpy(d.win.rows, win.data(), win.size() * 2).wait();
+  }
+  // the caches of the kv sources 8 and 20: kMaxN / ratio rows (+ 1 page), pages shuffled into a pool of twice that
+  std::vector<k::CsaKv> kvs(NL);
+  for (const int l : {8, 20}) {
+    const int lp = kMaxN / s.layers[l].ratio / k::kCsaPage + 1, pp = 2 * lp;
+    std::vector<int32_t> all(pp);
+    std::iota(all.begin(), all.end(), 0);
+    std::shuffle(all.begin(), all.end(), rng);
+    const std::vector<int32_t> pages(all.begin(), all.begin() + lp);
+    const auto lat = bits(static_cast<size_t>(pp) * k::csa_page_lat_elems(), 1.f), ik = bits(static_cast<size_t>(pp) * k::csa_page_ik_elems(), 1.f);
+    k::CsaKv &kv = kvs[l];
+    kv.lat = reinterpret_cast<bf16 *>(upn(f, 0, lat.data(), lat.size(), m));
+    kv.ik = reinterpret_cast<bf16 *>(upn(f, 0, ik.data(), ik.size(), m));
+    kv.pages = upn(f, 0, pages.data(), pages.size(), m);
+    kv.max_rows = lp * k::kCsaPage;
+    if (s.layers[l].ratio == 2) {
+      const size_t of = static_cast<size_t>(k::kCsaOpen) * 2 * kD;
+      kv.open = static_cast<float *>(dev(f, 0, of * 4, m));
+      d.q->memset(kv.open, 0, of * 4).wait();
+    }
+  }
+  std::vector<k::CsaSel> sels(NL);
+  sels[8] = d.sel;
+  // part A2's weights and scratch for layer 20
+  k::CsaIndexWeights iw;
+  iw.x = bf(k::csa_index_x_rows(s, 20), H);
+  iw.iqb = bf(kIH * kID, QR);
+  const auto ikw = bits(static_cast<size_t>(kID) * kD, 1.f / std::sqrt(static_cast<float>(kD)));
+  iw.ik = reinterpret_cast<const bf16 *>(upn(f, 0, ikw.data(), ikw.size(), m));
+  iw.c_norm = upn(f, 0, ones.data(), static_cast<size_t>(kD), m);
+  iw.ik_norm = upn(f, 0, ones.data(), static_cast<size_t>(kID), m);
+  iw.rope = d.rope_comp;
+  iw.rope_positions = d.rope_n;
+  const size_t ibytes = static_cast<size_t>(k::csa_index_x_rows(s, 20)) * H * 2 + static_cast<size_t>(kIH) * kID * QR * 2;
+  {
+    k::CsaSel &se = sels[20];
+    se.ids = static_cast<int32_t *>(dev(f, 0, static_cast<size_t>(kR) * s.top_k * 4, m));
+    se.n = static_cast<int32_t *>(dev(f, 0, kR * 4, m));
+    se.blocks = static_cast<int32_t *>(dev(f, 0, static_cast<size_t>(kR) * s.cand_blocks * 4, m));
+    se.nblocks = static_cast<int32_t *>(dev(f, 0, kR * 4, m));
+  }
+  k::CsaIndexScratch isc;
+  isc.yx = static_cast<float *>(dev(f, 0, static_cast<size_t>(kR) * 1056 * 4, m));
+  isc.yiq = static_cast<float *>(dev(f, 0, static_cast<size_t>(kR) * kIH * kID * 4, m));
+  isc.score_stride = k::csa_score_stride(kvs[20].max_rows);
+  isc.score = static_cast<uint32_t *>(dev(f, 0, static_cast<size_t>(kR) * isc.score_stride * 4, m));
+  isc.cnt = static_cast<int32_t *>(dev(f, 0, kR * 4, m));
+  isc.cand_key = static_cast<uint32_t *>(dev(f, 0, static_cast<size_t>(kR) * 16 * 512 * 4, m));
+  isc.cand_id = static_cast<int32_t *>(dev(f, 0, static_cast<size_t>(kR) * 16 * 512 * 4, m));
+  isc.cand_n = static_cast<int32_t *>(dev(f, 0, kR * 16 * 4, m));
+
+  struct Ev {
+    k::CsaEvents p, c;
+    k::CsaIndexEvents i;
+  };
+  using EP = sycl::event k::CsaEvents::*;
+  using EI = sycl::event k::CsaIndexEvents::*;
+  const std::pair<const char *, EP> pst[] = {{"a", &k::CsaEvents::a}, {"prep", &k::CsaEvents::prep}};
+  const std::pair<const char *, EI> ist[] = {{"ix.x", &k::CsaIndexEvents::x},           {"ix.store", &k::CsaIndexEvents::store},
+                                             {"ix.iqb", &k::CsaIndexEvents::iqb},       {"ix.score", &k::CsaIndexEvents::score},
+                                             {"ix.select", &k::CsaIndexEvents::select}, {"ix.chunked", &k::CsaIndexEvents::chunked}};
+  const std::pair<const char *, EP> cst[] = {{"qb", &k::CsaEvents::qb}, {"attn", &k::CsaEvents::attn}, {"merge", &k::CsaEvents::merge},
+                                             {"oa", &k::CsaEvents::oa}, {"ob", &k::CsaEvents::ob},     {"reduce", &k::CsaEvents::reduce}};
+  double wall10_4k = 0;
+  for (const int N : {4096, kMaxN}) {
+    const int P = N - 1;
+    const k::CsaStep st{d.pos, P + 1, 0, 0};
+    {  // layer 8's selection for layer 10: 512 random rows of the N / 2 visible, ascending
+      std::vector<int32_t> ids(N / 2);
+      std::iota(ids.begin(), ids.end(), 0);
+      std::shuffle(ids.begin(), ids.end(), rng);
+      ids.resize(s.top_k);
+      std::sort(ids.begin(), ids.end());
+      const int32_t n = s.top_k;
+      d.q->memcpy(sels[8].ids, ids.data(), ids.size() * 4);
+      d.q->memcpy(sels[8].n, &n, 4);
+      d.q->memcpy(d.pos, &P, 4).wait();
+    }
+    for (const int l : {10, 20}) {
+      const k::CsaLayer &L = s.layers[l];
+      const bool idx = k::csa_index_x_rows(s, l) > 0;
+      auto run = [&] {
+        Ev e;
+        e.p = k::csa_prep(*d.q, s, d.tp, l, 1, d.x, w, d.win, st, d.sc);
+        if (idx) e.i = k::csa_index(*d.q, s, l, 1, d.x, d.sc.qr, iw, kvs.data(), sels.data(), st, isc);
+        e.c = k::csa_decode(*d.q, s, d.tp, l, 1, w, d.win, &kvs[L.kv_src], &sels[L.topk_src], st, d.sc, nullptr, 0, d.out);
+        return e;
+      };
+      for (int i = 0; i < kWarm; ++i) run();
+      d.q->wait_and_throw();
+      std::vector<Ev> ev(kReps);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kReps; ++i) ev[i] = run();
+      d.q->wait_and_throw();
+      const double wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kReps;
+      std::vector<std::string> names;
+      std::vector<std::vector<double>> per(std::size(pst) + std::size(ist) + std::size(cst));
+      std::vector<double> span;
+      for (int i = 0; i < kReps; ++i) {
+        std::vector<sycl::event> es;
+        for (const auto &x : pst) es.push_back(ev[i].p.*(x.second));
+        for (const auto &x : ist) es.push_back(ev[i].i.*(x.second));
+        for (const auto &x : cst) es.push_back(ev[i].c.*(x.second));
+        double lo = 1e300, hi = -1e300;
+        for (size_t j = 0; j < es.size(); ++j) {
+          double start = 0;
+          const double us = ev_us(es[j], start);
+          if (us < 0) continue;
+          per[j].push_back(us);
+          lo = std::min(lo, start);
+          hi = std::max(hi, start + us);
+        }
+        if (hi > lo) span.push_back(hi - lo);
+      }
+      for (const auto &x : pst) names.push_back(x.first);
+      for (const auto &x : ist) names.push_back(x.first);
+      for (const auto &x : cst) names.push_back(x.first);
+      std::string line;
+      for (size_t j = 0; j < per.size(); ++j) {
+        const double md = median(per[j]);
+        if (md >= 0) line += fmt(" %s %.1f", names[j].c_str(), md);
+      }
+      const int sel_rows = std::min(s.top_k, (P + 1) / L.ratio);
+      const size_t cbytes = static_cast<size_t>(k::kCsaWin + sel_rows) * kD * 2 + (idx ? static_cast<size_t>((P + 1) / L.ratio) * kID * 2 : 0);
+      const size_t bytes = wbytes + (idx ? ibytes : 0) + cbytes;
+      const double limit = l == 10 ? 220 : 270;
+      const char *role = idx ? ", kv + index + candidate source, csa_index included" : ", no source";
+      std::printf("  context %d, layer %d: %.1f us per call (wall); device span median %.1f us; bytes per call %.2f MB (590 GB/s floor %.1f us); kernel "
+                  "medians (us):%s\n", N, l, wall, median(span), bytes / 1e6, bytes / 590e9 * 1e6, line.c_str());
+      if (N == 4096) {
+        expect(wall <= limit, fmt("gate: layer %d (ratio %d%s), context %d, 1 row: %.1f us per call (wall, %d calls) <= %.0f us", l, L.ratio, role, N,
+                                  wall, kReps, limit));
+        if (l == 10) wall10_4k = wall;
+      } else if (l == 10) {
+        expect(wall <= wall10_4k * 1.1 + 5, fmt("check 3: layer 10 (no source), context %d: %.1f us per call <= %.1f us (its time at 4,096 x 1.1 + 5)", N,
+                                                wall, wall10_4k * 1.1 + 5));
+      }
+    }
+  }
+  for (void *p : d.mem) f.release(p);
+}
+
 }  // namespace
 
 int main() {
@@ -777,6 +1002,10 @@ int main() {
       xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
       if (checks.find('1') != std::string::npos) check1(&f, cards);
       if (checks.find('2') != std::string::npos) check2(&f, cards);
+      if (checks.find('b') != std::string::npos) {
+        if (cards != 1) throw std::runtime_error("the bench (XEN_CSA_CHECKS b) runs on one card: XEN_CSA_CARDS=1");
+        bench(f);
+      }
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
