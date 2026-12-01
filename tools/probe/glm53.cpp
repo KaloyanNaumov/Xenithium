@@ -262,6 +262,9 @@ int cmd_glm53(int argc, char **argv) {
   mo.rank_file = rank;
   mo.graphs = graphs != 0;
   mo.moe_cpu.threads = cpu_threads;
+  // XEN_MOE_CPU_TIMEOUT_MS: the card's wait bound per MoE layer (default 100 here; the server's default is 500). A cold
+  // page cache (GGUF pages not cached) can need more than 100 ms.
+  if (const char *v = std::getenv("XEN_MOE_CPU_TIMEOUT_MS"); v != nullptr && v[0] != '\0') mo.moe_cpu.timeout_ms = std::atoi(v);
   mo.step_rows_cap = step_cap;
   if (xchg >= 0) {
     mo.exchange.on = true;
