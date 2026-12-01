@@ -9,6 +9,11 @@
 //   3. moe_iq_ref against a plain computation (full fp32 matrices from whole GGUF rows, double sums, the same bf16
 //      rounding points): rel L2 and max-norm relative difference <= 1e-6.
 // No data: prints [SKIP] and passes.
+// --golden-moe: moe_iq_ref against llama.cpp (part V's golden set, brief ds/02 check 1): for layers 0, 10, 23, 39 and
+//   the 32 golden tokens, sum over the 6 golden experts of w x moe_iq_ref(x) (x = ffn_norm-L, ids = ffn_moe_topk-L,
+//   w = ffn_moe_weights_scaled-L) vs ffn_moe_out-L: rel L2 <= 2e-2 (llama.cpp rounds the activations to Q8_K). Experts:
+//   $XEN_DS_IQ_GOLDEN_DATA (extract_iq_ds.py --golden --no-ref), golden set: $XEN_DS_GOLDEN.
+//   Info (no check): the same sum with llama.cpp's rounding (x and h to Q8_K: int8 in blocks of 256, fp32 g, u, h).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -89,12 +94,12 @@ struct Expert {
   int dbs() const { return k::iq_block_bytes(dn); }
 };
 
-bool load_expert(const std::string &dir, int layer, int e, Expert &x) {
+bool load_expert(const std::string &dir, int layer, int e, Expert &x, bool need_ref = true) {
   char stem[64];
   std::snprintf(stem, sizeof stem, "/L%02d_e%03d", layer, e);
   if (!read_file(dir + stem + ".xiq", x.raw)) return false;
   std::vector<uint8_t> rb;
-  if (!read_file(dir + stem + ".ref", rb)) return false;
+  if (need_ref && !read_file(dir + stem + ".ref", rb)) return false;
   uint32_t h32[14];
   uint64_t h64[9];
   if (x.raw.size() < kHdrBytes) return false;
@@ -112,6 +117,7 @@ bool load_expert(const std::string &dir, int layer, int e, Expert &x) {
   CHECK(x.gate_bytes == static_cast<uint64_t>(I) * GB * x.gbs() && h64[1] == x.gate_bytes && x.down_bytes == static_cast<uint64_t>(H) * DB * x.dbs() &&
             x.off[2] + x.down_bytes == x.raw.size(),
         "%s.xiq: sizes", stem + 1);
+  if (!need_ref) return x.off[2] + x.down_bytes == x.raw.size();
   const size_t nref = (128 + 64) * static_cast<size_t>(H) + 128 * static_cast<size_t>(I);
   CHECK(rb.size() == nref * 4, "%s.ref: %zu bytes, want %zu", stem + 1, rb.size(), nref * 4);
   if (rb.size() != nref * 4 || x.off[2] + x.down_bytes != x.raw.size()) return false;
@@ -216,9 +222,132 @@ void rel_diff(const std::vector<float> &a, const std::vector<float> &ref, double
   mx = rmax > 0 ? dmax / rmax : dmax;
 }
 
+// ggml's quantize_row_q8_K rounding of n values (blocks of 256): d = max / -127 (max: the value of largest |v|).
+void round_q8k(float *v, int n) {
+  for (int b = 0; b < n; b += 256) {
+    float amax = 0.f, mx = 0.f;
+    for (int i = 0; i < 256; ++i)
+      if (std::fabs(v[b + i]) > amax) amax = std::fabs(v[b + i]), mx = v[b + i];
+    if (amax == 0.f) continue;
+    const float is = -127.f / mx;
+    for (int i = 0; i < 256; ++i) v[b + i] = std::min(127.f, std::nearbyint(is * v[b + i])) / is;
+  }
+}
+
+// One whole expert (GGUF rows) with llama.cpp's rounding: x, h to Q8_K; fp32 sums; swiglu_limited at c.
+void q8k_expert(const Expert &e, float c, int n, const float *x, float *y) {
+  std::vector<float> wg(static_cast<size_t>(I) * H), wu(wg.size()), wd(static_cast<size_t>(H) * I), xq(H), h(I);
+  for (int r = 0; r < I; ++r) {
+    k::iq_dequant_row(e.gu, e.G() + static_cast<size_t>(r) * GB * e.gbs(), wg.data() + static_cast<size_t>(r) * H, H);
+    k::iq_dequant_row(e.gu, e.U() + static_cast<size_t>(r) * GB * e.gbs(), wu.data() + static_cast<size_t>(r) * H, H);
+  }
+  for (int m = 0; m < H; ++m) k::iq_dequant_row(e.dn, e.D() + static_cast<size_t>(m) * DB * e.dbs(), wd.data() + static_cast<size_t>(m) * I, I);
+  for (int r = 0; r < n; ++r) {
+    std::copy_n(x + static_cast<size_t>(r) * H, H, xq.data());
+    round_q8k(xq.data(), H);
+    for (int i = 0; i < I; ++i) {
+      float g = 0.f, u = 0.f;
+      const float *pg = wg.data() + static_cast<size_t>(i) * H, *pu = wu.data() + static_cast<size_t>(i) * H;
+      for (int kk = 0; kk < H; ++kk) g += xq[kk] * pg[kk], u += xq[kk] * pu[kk];
+      g = std::min(g, c), u = std::max(-c, std::min(u, c));
+      h[i] = g / (1.f + std::exp(-g)) * u;
+    }
+    round_q8k(h.data(), I);
+    for (int m = 0; m < H; ++m) {
+      float a = 0.f;
+      const float *pd = wd.data() + static_cast<size_t>(m) * I;
+      for (int i = 0; i < I; ++i) a += h[i] * pd[i];
+      y[static_cast<size_t>(r) * H + m] = a;
+    }
+  }
+}
+
+bool read_f32(const std::string &path, std::vector<float> &v, size_t n) {
+  std::vector<uint8_t> b;
+  if (!read_file(path, b) || b.size() != n * 4) return false;
+  v.resize(n);
+  std::memcpy(v.data(), b.data(), b.size());
+  return true;
+}
+
+int run_golden_moe() {
+  const char *eg = std::getenv("XEN_DS_GOLDEN"), *ee = std::getenv("XEN_DS_IQ_GOLDEN_DATA");
+  const std::string gd = eg && *eg ? eg : "/srv/storage4b/coordinator-data/xen-ds-golden/full32";
+  const std::string ed = ee && *ee ? ee : "/srv/storage4b/coordinator-data/xen-ds-82b6443d/testdata/iq-golden";
+  constexpr int T = 32, K = 6;
+  constexpr double kGoldenBound = 2e-2;
+  bool any = false;
+  for (int L : {0, 10, 23, 39}) {
+    std::vector<float> x, wts, ref;
+    std::vector<uint8_t> idb;
+    const std::string sfx = "-" + std::to_string(L);
+    if (!read_f32(gd + "/ffn_norm" + sfx + ".f32", x, static_cast<size_t>(T) * H) || !read_f32(gd + "/ffn_moe_weights_scaled" + sfx + ".f32", wts, T * K) ||
+        !read_f32(gd + "/ffn_moe_out" + sfx + ".f32", ref, static_cast<size_t>(T) * H) || !read_file(gd + "/ffn_moe_topk" + sfx + ".i32", idb) ||
+        idb.size() != T * K * 4) {
+      std::printf("[SKIP] golden-moe layer %d: no golden data in %s\n", L, gd.c_str());
+      continue;
+    }
+    std::vector<int32_t> ids(T * K);
+    std::memcpy(ids.data(), idb.data(), idb.size());
+    std::map<int, std::vector<std::pair<int, float>>> use;  // expert -> (token, weight)
+    for (int t = 0; t < T; ++t)
+      for (int j = 0; j < K; ++j) use[ids[t * K + j]].push_back({t, wts[t * K + j]});
+    std::vector<double> y(static_cast<size_t>(T) * H, 0.0), y8(y.size(), 0.0);
+    int missing = 0;
+    k::IqType gu = k::IqType::none, dn = k::IqType::none;
+    for (const auto &[e, tw] : use) {
+      Expert ex;
+      if (!load_expert(ed, L, e, ex, false)) {
+        ++missing;
+        continue;
+      }
+      gu = ex.gu, dn = ex.dn;
+      const auto l = k::iq_tp_layout(H, I, 2, ex.gu, ex.dn);
+      const int n = static_cast<int>(tw.size());
+      std::vector<float> xg(static_cast<size_t>(n) * H), yg(static_cast<size_t>(n) * H);
+      for (int i = 0; i < n; ++i) std::copy_n(x.data() + static_cast<size_t>(tw[i].first) * H, H, xg.data() + static_cast<size_t>(i) * H);
+      k::moe_iq_ref(l, gguf_view(ex, l, 0), gguf_view(ex, l, 1), 10.f, n, xg.data(), yg.data());
+      for (int i = 0; i < n; ++i)
+        for (int c = 0; c < H; ++c) y[static_cast<size_t>(tw[i].first) * H + c] += static_cast<double>(tw[i].second) * yg[static_cast<size_t>(i) * H + c];
+      q8k_expert(ex, 10.f, n, xg.data(), yg.data());
+      for (int i = 0; i < n; ++i)
+        for (int c = 0; c < H; ++c) y8[static_cast<size_t>(tw[i].first) * H + c] += static_cast<double>(tw[i].second) * yg[static_cast<size_t>(i) * H + c];
+    }
+    if (missing) {
+      std::printf("[SKIP] golden-moe layer %d: %d of %zu experts are not in %s (extract_iq_ds.py --golden)\n", L, missing, use.size(), ed.c_str());
+      continue;
+    }
+    any = true;
+    double num = 0, den = 0, worst = 0;
+    int worst_t = 0;
+    for (int t = 0; t < T; ++t) {
+      double nt = 0, dt = 0;
+      for (int c = 0; c < H; ++c) {
+        const double d = y[static_cast<size_t>(t) * H + c] - ref[static_cast<size_t>(t) * H + c];
+        nt += d * d, dt += static_cast<double>(ref[static_cast<size_t>(t) * H + c]) * ref[static_cast<size_t>(t) * H + c];
+      }
+      num += nt, den += dt;
+      const double rt = dt > 0 ? std::sqrt(nt / dt) : std::sqrt(nt);
+      if (rt > worst) worst = rt, worst_t = t;
+    }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    double n8 = 0;
+    for (size_t i = 0; i < y8.size(); ++i) n8 += (y8[i] - ref[i]) * (y8[i] - ref[i]);
+    const double rel8 = den > 0 ? std::sqrt(n8 / den) : std::sqrt(n8);
+    CHECK(rel <= kGoldenBound && std::isfinite(rel), "golden-moe L%d: rel L2 %.3g > %.0e", L, rel, kGoldenBound);
+    std::printf("golden-moe layer %2d (%s / %s, %zu experts): sum of w x moe_iq_ref vs llama.cpp ffn_moe_out, %d tokens: rel L2 %.3g "
+                "(worst token %d: %.3g); with llama.cpp's Q8_K rounding (info): rel L2 %.3g\n",
+                L, type_name(gu), type_name(dn), use.size(), T, rel, worst_t, worst, rel8);
+  }
+  if (!any) std::printf("[SKIP] golden-moe: no layer had its data\n");
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "--golden-moe") return run_golden_moe();
   // the layouts of ds spec D3's table (no data needed)
   {
     const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);
