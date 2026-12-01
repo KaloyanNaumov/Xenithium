@@ -8,8 +8,15 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/pack.hpp"
+
 namespace xenithium::kernels {
 namespace {
+
+float bfr(float v) { return bf16_value(bf16_bits(v)); }
+void bfr(float *v, int n) {
+  for (int i = 0; i < n; ++i) v[i] = bfr(v[i]);
+}
 
 // y[n] = W[n][k] . x
 void matvec(const float *W, const float *x, int n, int k, double *y) {
@@ -39,17 +46,18 @@ void rotate(float *v, const float *c, const float *s, bool inverse) {
 
 const CsaRope &rope_of(const CsaShape &s, const CsaLayer &L) { return L.ratio ? s.rope_comp : s.rope_plain; }
 
-std::vector<float> qr_of(const CsaShape &s, const CsaRefWeights &w, const float *x) {
+std::vector<float> qr_of(const CsaShape &s, const CsaRefWeights &w, const float *x, bool bf) {
   std::vector<double> a(s.q_rank);
   matvec(w.q_a, x, s.q_rank, s.hidden, a.data());
   std::vector<float> qr(s.q_rank);
   rmsnorm(a.data(), w.q_norm, s.q_rank, s.eps, qr.data());
+  if (bf) bfr(qr.data(), s.q_rank);
   return qr;
 }
 
 // The selection of an index source at position p (after the store of this position).
 void select(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, const std::vector<float> &qr, CsaRefSeq &st,
-            CsaRefTrace *trace) {
+            CsaRefTrace *trace, bool bf) {
   const CsaLayer &L = s.layers[layer];
   if (L.ratio == 0 || L.topk_src != layer) return;
   const int p = st.win[layer].n - 1;
@@ -68,6 +76,7 @@ void select(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x
   float c[kCsaRot / 2], sn[kCsaRot / 2];
   csa_rope_cs(rope_of(s, L), p, c, sn);
   for (int h = 0; h < IH; ++h) rotate(&iq[static_cast<size_t>(h) * ID + ID - kCsaRot], c, sn, false);
+  if (bf) bfr(iq.data(), IH * ID);
   const float iscale = 1.0f / std::sqrt(static_cast<float>(IH * ID));
   for (int h = 0; h < IH; ++h) iw[h] = static_cast<float>(iwd[h]) * iscale;
 
@@ -194,7 +203,9 @@ std::vector<int> csa_ref_topk(const float *score, int n, int k) {
   return id;
 }
 
-void csa_ref_store(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace) {
+void csa_ref_store(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace,
+                   const CsaRefOpts &opt) {
+  const bool bf = opt.bf16_points;
   const CsaLayer &L = s.layers[layer];
   CsaRefWin &win = st.win[layer];
   const int p = win.n, H = s.hidden, D = kCsaLat;
@@ -206,6 +217,7 @@ void csa_ref_store(const CsaShape &s, int layer, const CsaRefWeights &w, const f
   rmsnorm(a.data(), w.kv_norm, D, s.eps, kv);
   csa_rope_cs(rope_of(s, L), p, c, sn);
   rotate(kv + D - kCsaRot, c, sn, false);
+  if (bf) bfr(kv, D);
   win.n = p + 1;
   if (trace) {
     trace->kv.assign(kv, kv + D);
@@ -249,16 +261,18 @@ void csa_ref_store(const CsaShape &s, int layer, const CsaRefWeights &w, const f
   csa_rope_cs(s.rope_comp, p + 1 - R, c, sn);
   rotate(row.data() + D - kCsaRot, c, sn, false);
   rotate(row.data() + kCsaRow - kCsaRot, c, sn, false);
+  if (bf) bfr(row.data(), kCsaRow);
   ks.rows.insert(ks.rows.end(), row.begin(), row.end());
   ks.n_rows += 1;
   ks.n_open = 0;
 }
 
-void csa_ref_select(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace) {
+void csa_ref_select(const CsaShape &s, int layer, const CsaRefWeights &w, const float *x, CsaRefSeq &st, CsaRefTrace *trace,
+                    const CsaRefOpts &opt) {
   const CsaLayer &L = s.layers[layer];
   if (L.ratio == 0 || L.topk_src != layer) return;
-  const std::vector<float> qr = qr_of(s, w, x);
-  select(s, layer, w, x, qr, st, trace);
+  const std::vector<float> qr = qr_of(s, w, x, opt.bf16_points);
+  select(s, layer, w, x, qr, st, trace, opt.bf16_points);
   if (trace) {
     trace->qr = qr;
     trace->ids = st.sel[layer].ids;
@@ -274,9 +288,10 @@ void csa_ref_step(const CsaShape &s, int layer, const CsaRefWeights &w, const fl
     throw std::invalid_argument("csa_ref_step: head range must be whole groups of 8 inside the heads");
   const int H = s.hidden, QR = s.q_rank, D = kCsaLat;
 
-  csa_ref_store(s, layer, w, x, st, trace);
-  const std::vector<float> qr = qr_of(s, w, x);
-  select(s, layer, w, x, qr, st, trace);
+  const bool bf = opt.bf16_points;
+  csa_ref_store(s, layer, w, x, st, trace, opt);
+  const std::vector<float> qr = qr_of(s, w, x, bf);
+  select(s, layer, w, x, qr, st, trace, bf);
   const int p = st.win[layer].n - 1;
 
   // keys: the window positions, then the selected rows' latents (key = value)
@@ -301,6 +316,7 @@ void csa_ref_step(const CsaShape &s, int layer, const CsaRefWeights &w, const fl
     matvec(w.q_b + static_cast<size_t>(h) * D * QR, qr.data(), D, QR, qd.data());
     for (int d = 0; d < D; ++d) q[d] = static_cast<float>(qd[d]);
     rotate(q.data() + D - kCsaRot, c, sn, false);
+    if (bf) bfr(q.data(), D);
     double mx = w.sinks[h];
     for (int t = 0; t < nk; ++t) {
       double dot = 0;
@@ -318,6 +334,7 @@ void csa_ref_step(const CsaShape &s, int layer, const CsaRefWeights &w, const fl
     float *oh = &heads[static_cast<size_t>(hh) * D];
     for (int d = 0; d < D; ++d) oh[d] = static_cast<float>(o[d] / den);
     rotate(oh + D - kCsaRot, c, sn, true);
+    if (bf) bfr(oh, D);
   }
 
   // wo_a per group of 8 heads, then wo_b over this head range's groups
@@ -326,7 +343,7 @@ void csa_ref_step(const CsaShape &s, int layer, const CsaRefWeights &w, const fl
   std::vector<double> t(OR);
   for (int gg = 0; gg < ng; ++gg) {
     matvec(w.o_a + static_cast<size_t>(g0 + gg) * OR * GK, &heads[static_cast<size_t>(gg) * GK], OR, GK, t.data());
-    for (int r = 0; r < OR; ++r) oa[static_cast<size_t>(gg) * OR + r] = static_cast<float>(t[r]);
+    for (int r = 0; r < OR; ++r) oa[static_cast<size_t>(gg) * OR + r] = bf ? bfr(static_cast<float>(t[r])) : static_cast<float>(t[r]);
   }
   const int OK = s.groups * OR;
   for (int n = 0; n < H; ++n) {
@@ -334,6 +351,7 @@ void csa_ref_step(const CsaShape &s, int layer, const CsaRefWeights &w, const fl
     double acc = 0;
     for (int j = 0; j < ng * OR; ++j) acc += static_cast<double>(wr[j]) * oa[j];
     out[n] = static_cast<float>(acc);
+    if (bf && nh == s.heads) out[n] = bfr(out[n]);
   }
 
   if (trace) {

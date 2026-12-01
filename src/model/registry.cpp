@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/glm53/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
@@ -57,6 +58,7 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::llama::entry(),
       arch::flint::entry(),
       arch::glm53::entry(),
+      arch::deepseek41::entry(),
   };
   return entries;
 }

@@ -96,6 +96,7 @@ int main(int argc, char **argv) {
     if (cmd == "dense-tune") return xenithium::bake::cmd_dense_tune(a);
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
     if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);
+    if (cmd == "gguf-pack-ds41") return xenithium::bake::cmd_gguf_pack_ds41(a);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "bake %s: %s\n", cmd.c_str(), e.what());
     return 1;
