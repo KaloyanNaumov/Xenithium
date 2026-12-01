@@ -68,7 +68,8 @@ inline ServeSettings check_options(const serve::Options &o) {
 }
 
 // The live expert exchange from --expert-exchange (on|off, XEN_EXPERT_EXCHANGE through start-server.sh) and the value of
-// XEN_EXCHANGE_LIMIT (nullptr or "" = the default 2). -1 = off. 0 = count the hit rate only. 1..8 = exchanges per step.
+// XEN_EXCHANGE_LIMIT (nullptr or "" = the default 2). -1 = off (--expert-exchange off or XEN_EXCHANGE_LIMIT=0). 1..8 =
+// exchanges per step.
 inline int exchange_limit(const std::string &expert_exchange, const char *limit_env) {
   if (expert_exchange == "off") return -1;
   if (expert_exchange != "on") throw serve::OptionError("--expert-exchange " + expert_exchange + ": on or off");
@@ -77,8 +78,8 @@ inline int exchange_limit(const std::string &expert_exchange, const char *limit_
   const long n = std::strtol(limit_env, &end, 10);
   if (*end != '\0' || n < 0 || n > kExchangeMaxLimit)
     throw serve::OptionError("XEN_EXCHANGE_LIMIT=" + std::string(limit_env) + ": 0.." + std::to_string(kExchangeMaxLimit) +
-                             " exchanges per step (0 = count the hit rate only; --expert-exchange off = no exchange)");
-  return static_cast<int>(n);
+                             " exchanges per step (0 or --expert-exchange off = no exchange)");
+  return n == 0 ? -1 : static_cast<int>(n);
 }
 
 // Host counters of this process (spec D8 rule 5): bytes read from the drive (all threads, /proc/self/io read_bytes),

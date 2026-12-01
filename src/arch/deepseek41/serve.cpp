@@ -1,6 +1,7 @@
 // Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1, one sequence at a time.
 // The hot experts fill the VRAM that the dense weights, the states and --reserve leave. The MoE CPU pool computes every
-// cold expert from the GGUF page cache (the cold tier, spec D8). The live expert exchange is on by default (limit 2).
+// cold expert from the GGUF page cache (the cold tier, spec D8). The live expert exchange is on by default (limit 2;
+// XEN_EXCHANGE_LIMIT=0 or --expert-exchange off turns it off).
 // Prompts run through the decode entries in steps of up to 32 rows. No drafter, no prefix cache, no vision. The warm-up
 // records the main step graphs ahead and runs two short requests.
 // For each request the server logs: the hit rate, the decode steps (tok/s, median, p90, the longest step), the drive MB
@@ -82,7 +83,11 @@ class Backend final : public serve::Backend {
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch deepseek41 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
-    std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());
+    const char *xl = util::env_value("XEN_EXCHANGE_LIMIT");
+    std::fprintf(stderr, "server: expert exchange %s (%s)\n", ls.exchange.c_str(),
+                 o_.expert_exchange == "off" ? "--expert-exchange off"
+                 : (xl == nullptr || xl[0] == '\0') ? "the default limit 2; XEN_EXCHANGE_LIMIT=0 turns it off"
+                                                    : "XEN_EXCHANGE_LIMIT");
     std::fprintf(stderr, "server: prompt group pass %s\n", ls.prompt_group.c_str());
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
     std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,

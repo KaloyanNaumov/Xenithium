@@ -29,8 +29,9 @@
 // --reserve-gib-b G: VRAM kept free on card B in place of --reserve-gib (room for the owner's gemma server to load).
 // --rank FILE: XRC1 route counts, the hot set's order.
 // --step-cap N: rows per step at most (1..32, default 32).
-// --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
-// rate only). Default: off. --exchange-cache-gib G: page cache kept for experts in VRAM (default 4; 0 = no limit).
+// --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step, 1..8. Default: 2
+// (the tested setup); --exchange 0 turns it off. --exchange-cache-gib G: page cache kept for experts in VRAM (default 4;
+// 0 = no limit).
 // --host-attn 1: attention through the host reference csa_ref (slow; for the whole-model check before the device CSA).
 // --layers N: run only the first N layers, then the head (0 = all; the dev pack has the trunk of layers 0-2, 14, 20).
 // --min-mem-gib G: refuse to load below G GiB of MemAvailable (default 60, spec D8 rule 4; 0 = no check).
@@ -79,7 +80,7 @@ namespace ds = xenithium::arch::deepseek41;
 namespace {
 
 // The live expert exchange (part X, arch/common/exchange.hpp) is in the build only with XEN_DS41_SERVE (src/CMakeLists.txt).
-// Without it the probe runs with the exchange off and refuses --exchange.
+// Without it the probe runs with the exchange off and refuses --exchange N above 0.
 #ifdef XEN_DS41_SERVE
 using XchgStats = xenithium::arch::common::ExchangeStats;
 xenithium::arch::common::ExpertExchange *exchange_of(ds::Model &m) { return m.exchange(); }
@@ -325,7 +326,7 @@ std::string chat_prompt(const std::string &dir, const std::string &text, bool th
 int cmd_deepseek41(int argc, char **argv) {
   std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, out_ids;
   int profile_prompt = 0, chat = 0, think = 0;
-  int step_cap = 32, xchg = -1;
+  int step_cap = 32, xchg = -1;  // -1 = not given
   double xchg_cache = 4;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, moe_warm = -1, feed = 0, ppl = 0;
   int64_t context = 4096;
@@ -397,14 +398,16 @@ int cmd_deepseek41(int argc, char **argv) {
   mo.min_mem_avail_gib = min_mem_gib;
   mo.warm_gib = warm_gib;
 #ifdef XEN_DS41_SERVE
-  if (xchg >= 0) {
+  const bool xchg_default = xchg < 0;
+  if (xchg_default) xchg = ds::kExchangeDefaultLimit;
+  if (xchg > 0) {
     mo.exchange.on = true;
     mo.exchange.limit = xchg;
     mo.exchange.cache_gib = xchg_cache;
   }
 #else
   (void)xchg_cache;
-  if (xchg >= 0) throw std::invalid_argument("deepseek41: --exchange: this build has no expert exchange (arch/common/exchange.hpp, part X)");
+  if (xchg > 0) throw std::invalid_argument("deepseek41: --exchange: this build has no expert exchange (arch/common/exchange.hpp, part X)");
 #endif
   mo.dump_dir = dump;
   if (!dump.empty()) std::filesystem::create_directories(dump);
@@ -421,7 +424,8 @@ int cmd_deepseek41(int argc, char **argv) {
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("deepseek41: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
 #ifdef XEN_DS41_SERVE
-  std::printf("deepseek41: expert exchange %s\n", ls.exchange.c_str());
+  std::printf("deepseek41: expert exchange %s (%s)\n", ls.exchange.c_str(),
+              xchg_default ? "the default; --exchange 0 turns it off" : xchg == 0 ? "--exchange 0" : "--exchange");
 #else
   std::printf("deepseek41: expert exchange off (not in this build)\n");
 #endif

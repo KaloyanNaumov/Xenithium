@@ -293,7 +293,7 @@ void options() {
 
 void exchange() {
   expect(d::exchange_limit("on", nullptr) == 2 && d::exchange_limit("on", "") == 2, "exchange: on by default at a limit of 2");
-  expect(d::exchange_limit("on", "0") == 0 && d::exchange_limit("on", "8") == 8, "exchange: XEN_EXCHANGE_LIMIT 0 (count only) and 8 are taken");
+  expect(d::exchange_limit("on", "0") == -1 && d::exchange_limit("on", "8") == 8, "exchange: XEN_EXCHANGE_LIMIT=0 turns it off, 8 is taken");
   expect(d::exchange_limit("off", "4") == -1, "exchange: --expert-exchange off turns it off whatever the limit");
   expect(throws([] { d::exchange_limit("on", "9"); }) && throws([] { d::exchange_limit("on", "2x"); }) && throws([] { d::exchange_limit("maybe", nullptr); }),
          "exchange: a limit over 8, a limit that is not a number, and a switch other than on|off are refused");
