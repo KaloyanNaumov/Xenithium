@@ -120,6 +120,7 @@ void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView
 void moe_cpu_iq_down(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
                      int ldy);
 
+inline constexpr int kMoeCpuLateUs = 100000;  // MoeCpuPool::late counts the requests that took longer (a card waits past 100 ms)
 inline constexpr int kMoeCpuSlowUs = 3000;  // MoeCpuPool::slow counts the requests that took longer
 
 struct MoeCpuOptions {
@@ -147,7 +148,8 @@ class MoeCpuPool {
   uint64_t experts() const { return experts_.load(std::memory_order_relaxed); }
   double busy_us() const { return static_cast<double>(busy_ns_.load(std::memory_order_relaxed)) * 1e-3; }
   double max_us() const { return static_cast<double>(max_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the longest request
-  uint64_t slow() const { return slow_.load(std::memory_order_relaxed); }  // requests above kMoeCpuSlowUs (late reads, G14a)
+  uint64_t slow() const { return slow_.load(std::memory_order_relaxed); }
+  uint64_t late() const { return late_.load(std::memory_order_relaxed); }  // requests above kMoeCpuLateUs  // requests above kMoeCpuSlowUs (late reads, G14a)
   // The longest request since the last call, and a reset: the step code calls it once for each step (a drive read of a
   // cold expert outside the page cache shows here, spec D8).
   double take_step_max_us() { return static_cast<double>(step_max_ns_.exchange(0, std::memory_order_relaxed)) * 1e-3; }
@@ -199,7 +201,7 @@ class MoeCpuPool {
   std::vector<int> pin_;  // env XEN_MOE_CPU_PIN<card> (a core list): thread t on pin_[t], threads = its size
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0}, slow_{0}, step_max_ns_{0};
+  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0}, slow_{0}, late_{0}, step_max_ns_{0};
 };
 
 }  // namespace xenithium:kernels
