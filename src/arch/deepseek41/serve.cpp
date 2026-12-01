@@ -92,15 +92,20 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
     std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,
                  static_cast<double>(mem_available_kib()) / 1048576.0);
-    const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
+    // With the prompt group pass on, one call takes up to the group's rows (max(512, group rows), as glm53): each call
+    // reads the cold experts once, so 512-token calls read them 8 times for a 4K prompt. --prefill-chunk 512 = the old size.
+    const int chunk = o_.prefill_chunk > 0         ? o_.prefill_chunk
+                      : m.prompt_group_rows() > 0 ? std::max(kDefaultPrefillChunk, m.prompt_group_rows())
+                                                  : kDefaultPrefillChunk;
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
     a->on_begin([this] { request_begin(); });
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
     a->meter(meter_.get());
     adapter_ = std::move(a);
     if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch deepseek41 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
-    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; one decode row per step\n",
-                 m.step_rows_cap(), adapter_->prefill_chunk());
+    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call (%s); one decode row per step\n",
+                 m.step_rows_cap(), adapter_->prefill_chunk(),
+                 o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows); --prefill-chunk 512 = the old size" : "the default 512");
     std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
     std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call)\n");
     mem_thread_ = std::thread([this] { mem_log(); });
