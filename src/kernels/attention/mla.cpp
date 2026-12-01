@@ -289,7 +289,7 @@ sycl::event score(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c
 // items in SLM in item order; softmax per head over the tile; P V on DPAS with P = hi + lo (two bf16 parts); the tile's
 // (o, max, sum) per head to `part`.
 // NB = 8-head blocks per work-group (1 or 2): with 2, a work-group reads each latent value once for 16 heads (half the
-// work-groups and half the latent reads; the part layout stays per 8-head group). XEN_MLA_AG=16 picks NB = 2.
+// work-groups and half the latent reads; the part layout stays per 8-head group). NB = 2 is the default; XEN_MLA_AG=8 picks NB = 1.
 template <int NB>
 class MlaAttnK;
 template <int NB>
@@ -426,9 +426,9 @@ sycl::event attn_t(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &
       });
 }
 sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
-  static const bool ag16 = [] {
+  static const bool ag16 = [] {  // 16 heads per work-group by default (card B, 4K: attn 16.5 -> 13.1 us); XEN_MLA_AG=8 gives 8
     const char *e = std::getenv("XEN_MLA_AG");
-    return e && std::atoi(e) == 16;
+    return !(e && std::atoi(e) == 8);
   }();
   if (ag16 && (s.hq() / kG) % 2 == 0) return attn_t<2>(q, s, rows, c, sw, sc);
   return attn_t<1>(q, s, rows, c, sw, sc);
