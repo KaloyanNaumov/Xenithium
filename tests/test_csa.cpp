@@ -587,6 +587,32 @@ std::vector<float> real_rows(const std::string &dir, const std::string &json, co
   return rows;
 }
 
+// Host qr (rmsnorm(W_qa x) * q_norm, in double) of rows p0 .. p0 + R - 1 against llama.cpp's qr_norm: max per-row rel L2.
+double host_qr_err(const float *W, const float *qn, const std::vector<float> &x, bool round_x, const std::vector<float> &lqr, int p0, int R, int QR,
+                   int H, float eps) {
+  double worst = 0;
+  std::vector<double> xv(H), a(QR);
+  std::vector<float> q(QR);
+  for (int j = 0; j < R; ++j) {
+    for (int i = 0; i < H; ++i) {
+      const float v = x[static_cast<size_t>(p0 + j) * H + i];
+      xv[i] = round_x ? bfr(v) : v;
+    }
+    double ss = 0;
+    for (int o = 0; o < QR; ++o) {
+      double acc = 0;
+      const float *w = W + static_cast<size_t>(o) * H;
+      for (int i = 0; i < H; ++i) acc += w[i] * xv[i];
+      a[o] = acc;
+      ss += acc * acc;
+    }
+    const double inv = 1.0 / std::sqrt(ss / QR + eps);
+    for (int o = 0; o < QR; ++o) q[o] = static_cast<float>(a[o] * inv * qn[o]);
+    worst = std::max(worst, rel_l2(q.data(), &lqr[static_cast<size_t>(p0 + j) * QR], QR));
+  }
+  return worst;
+}
+
 void check2(xenithium::Fabric *fp, int cards) {
   const char *re = std::getenv("XEN_CSA_REAL");
   const char *ae = std::getenv("XEN_CSA_ATTN3K");
@@ -614,11 +640,17 @@ void check2(xenithium::Fabric *fp, int cards) {
   for (const int l : kRealLayers) {
     const k::CsaLayer &L = s.layers[l];
     Model m = load_model(g, l);
+    const std::vector<float> qa0(m.w[l].q_a, m.w[l].q_a + static_cast<size_t>(QR) * H);  // the GGUF values (before int8)
     const Codes cd = quantise(s, m.w[l], cards);
     const std::string ls = std::to_string(l);
     std::vector<float> x = read_rows<float>(dir + "/attn_norm-" + ls + ".f32", kRealTokens, H);
     const auto ll = read_rows<float>(dir + "/attn_out-" + ls + ".f32", kRealTokens, H);
     const auto lqr = read_rows<float>(dir + "/qr_norm-" + ls + ".f32", kRealTokens, QR);
+    for (const int p0 : {99, 1499})  // where the prep stage differs from llama.cpp: the weights or x's rounding (host, information)
+      std::printf("  layer %d rows %d..%d: host qr vs llama.cpp: GGUF W + fp32 x %.2e, GGUF W + bf16 x %.2e, int8 W + bf16 x %.2e\n", l, p0, p0 + kR - 1,
+                  host_qr_err(qa0.data(), m.w[l].q_norm, x, false, lqr, p0, kR, QR, H, s.eps),
+                  host_qr_err(qa0.data(), m.w[l].q_norm, x, true, lqr, p0, kR, QR, H, s.eps),
+                  host_qr_err(m.w[l].q_a, m.w[l].q_norm, x, true, lqr, p0, kR, QR, H, s.eps));
     const auto lkv = read_rows<float>(dir + "/kv-" + ls + ".f32", kRealTokens, kD);
     std::vector<std::vector<int>> ids_at(kRealTokens);
     if (L.ratio) {
