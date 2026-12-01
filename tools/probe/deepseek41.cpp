@@ -356,6 +356,7 @@ std::string chat_prompt(const std::string &dir, const std::string &text, bool th
 }  // namespace
 
 int cmd_deepseek41(int argc, char **argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // line-buffered: a run stopped by a time limit keeps the lines printed so far
   std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, out_ids;
   int profile_prompt = 0, profile_decode = 0, chat = 0, think = 0;
   int step_cap = 32, xchg = -1;  // -1 = not given
@@ -557,14 +558,26 @@ int cmd_deepseek41(int argc, char **argv) {
     const auto tp = clk::now();
     if (count_routes && save_rank.empty() && m.prompt_group_rows() > 0) {
       meter.before();
-      m.prompt(prompt.data(), static_cast<int>(prompt.size()), false, [&](int, int n) {  // the last chunk only
-        next = m.tokens(n).back();
-        if (feed > 0) {
-          top5.assign(1, top5_of(n));
-          score(n);
-        }
-      });
-      meter.after(static_cast<int>(prompt.size()));
+      // One Model::prompt call per group (the same group calls as one call for the whole prompt), and a progress line
+      // after each, so a long prompt stopped by a time limit shows how far it came.
+      const int N = static_cast<int>(prompt.size()), G = m.prompt_group_rows(), K = (N + G - 1) / G;
+      const int64_t d0 = ds::drive_read_bytes();
+      for (int i = 0, k = 1; i < N; i += G, ++k) {
+        const int g = std::min(G, N - i);
+        const bool last = i + g >= N;
+        m.prompt(prompt.data() + i, g, false, [&](int, int n) {  // the last chunk of the call
+          if (!last) return;
+          next = m.tokens(n).back();
+          if (feed > 0) {
+            top5.assign(1, top5_of(n));
+            score(n);
+          }
+        });
+        if (K > 1)
+          std::printf("deepseek41: prompt group call %d of %d: %d of %d rows, %.1f s, drive %.1f GB so far\n", k, K, i + g, N, ms_since(tp) / 1e3,
+                      static_cast<double>(ds::drive_read_bytes() - d0) / 1e9);
+      }
+      meter.after(N);
       return ms_since(tp);
     }
     for (size_t i = 0; i < prompt.size(); i += static_cast<size_t>(cap)) {
