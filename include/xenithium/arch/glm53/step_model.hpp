@@ -13,12 +13,16 @@
 //   int64_t capacity() const;  const Config &config() const;  int step_rows_cap() const;
 //   void begin_sequence();  void step(const int32_t *tokens, int rows);
 //   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
+// Optional: bool recover_after_pool_timeout(int wait_ms): after a call threw on a CPU-pool timeout, true = the model is
+// idle and ready for a fresh sequence. The engine then ends the request with an error and the server goes on.
 // The server makes its adapter with make_step_model (step_model.cpp).
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -32,6 +36,8 @@
 namespace xenithium::arch::glm53 {
 
 class Model;
+
+constexpr int kRecoverWaitMs = 10000;  // the most a recovery waits for the CPU pools' late jobs
 
 template <class M>
 class StepAdapter final : public core::StepModel {
@@ -79,6 +85,17 @@ class StepAdapter final : public core::StepModel {
     std::copy(t.begin(), t.begin() + rows, out);
   }
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  // A CPU-pool timeout ends the request, not the server: the model waits for the pools' late jobs (they write only
+  // before this returns) and drops the sequence; the engine ends the running request with Finish::error.
+  bool recover(const std::exception &e) override {
+    if constexpr (requires { m_.recover_after_pool_timeout(0); }) {
+      if (!m_.recover_after_pool_timeout(kRecoverWaitMs)) return false;
+      std::fprintf(stderr, "server: the request ends with an error, the server goes on: %s\n", e.what());
+      return true;
+    }
+    (void)e;
+    return false;
+  }
 
  private:
   static void check_slot(int slot) {

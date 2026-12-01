@@ -1,14 +1,18 @@
 #include "xenithium/arch/glm53/model.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+
+#include <unistd.h>
 
 #include "head.hpp"
 #include "model_internal.hpp"
@@ -51,8 +55,14 @@ double span_ms(const sycl::event &e) {
   }
 }
 
+// The card test of the server's pool-timeout recovery (XEN_GLM_TEST_POOL_STALL_FILE, off by default): ms the next pool
+// request sleeps before its first expert, once (the card's wait then times out, the late job ends after it).
+std::atomic<int> g_test_stall_ms{0};
+
 // The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
 k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
+  if (g_test_stall_ms.load(std::memory_order_relaxed) != 0)
+    if (const int ms = g_test_stall_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
 }
 
@@ -318,6 +328,8 @@ void Model::setup_moe_cpu() {
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  if (const char *e = std::getenv("XEN_GLM_TEST_POOL_STALL_FILE"); e && e[0])  // test only: Model::step's one-shot pool stall
+    test_stall_file_ = e;
   const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms))), k::step_wait_ticks());
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
   iq_lay_.clear();
@@ -351,6 +363,7 @@ void Model::setup_moe_cpu() {
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
                 2 * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
   ls_.moe_cpu = b;
+  if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
 
 // The live expert exchange: card 0 counts the reads of the 1-row steps (submit_step gives them hits_), the exchange
@@ -395,6 +408,10 @@ void Model::begin_sequence() {
 
 void Model::step(const int32_t *tokens, int rows) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
+  if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
+    g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
+    std::fprintf(stderr, "glm53 model: TEST: %s found: the next pool request sleeps %d ms\n", test_stall_file_.c_str(), 2 * opt_.moe_cpu.timeout_ms + 100);
+  }
   if (pos_ + rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < rows; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
@@ -760,6 +777,7 @@ Model::MoeCpuStats Model::moe_cpu_stats() const {
     st.max_us = std::max(st.max_us, cpu_pool_[c]->max_us());
     st.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);
   }
+  st.timeouts += timeouts_cleared_;  // the words recover_after_pool_timeout cleared
   return st;
 }
 
@@ -817,6 +835,36 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
     q.wait();
   }
   return t;
+}
+
+bool Model::recover_after_pool_timeout(int wait_ms) {
+  try {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (wire_errors() != 0u) return false;
+  } catch (...) {
+    return false;
+  }
+  bool timed_out = false;  // only the mailbox's timeout: any other error stops as before
+  for (int c = 0; c < nc_ && cpu_on_; ++c)
+    timed_out = timed_out || (cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_ACQUIRE) != 0u);
+  if (!timed_out) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    k::MoeCpuMail *mail = cpu_link_[c].mail;
+    if (!cpu_pool_[c] || !mail) continue;
+    // the cards are idle, so req is the last request; the poller serves the newest req and then writes done = req
+    while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
+      if (since_ms(t0) > wait_ms) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    if (cpu_pool_[c]) cpu_pool_[c]->serve_group(nullptr);  // a group call that threw before its end left it set
+    if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
+  }
+  std::fprintf(stderr, "glm53 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
+  begin_sequence();
+  return true;
 }
 
 // no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).

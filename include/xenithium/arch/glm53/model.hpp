@@ -117,6 +117,12 @@ class Model {
 
   // A fresh sequence: KDA states zero, position 0 (the MLA cache is rewritten as the positions come).
   void begin_sequence();
+  // After a step or prompt call threw on a CPU-pool timeout (the server's request then ends with an error): waits for the
+  // cards' queues and for each pool to answer the card's last request (the late job writes y and done; no step reads them
+  // after this wait), clears the group serve and the mailboxes' timeouts words (counted on in moe_cpu_stats), then
+  // begin_sequence. false = it cannot recover (a wire error, a device error, no pool timeout, or a pool still busy after
+  // wait_ms): the caller stops.
+  bool recover_after_pool_timeout(int wait_ms);
   // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
   void step(const int32_t *tokens, int rows);
 
@@ -279,6 +285,8 @@ class Model {
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
   std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
   kernels::MoeCpuLink cpu_link_[2];
+  uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
+  std::string test_stall_file_;    // XEN_GLM_TEST_POOL_STALL_FILE (test only; empty = off)
   // the live expert exchange
   uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the 1-row steps (MoeScratch::hits); null = off
   std::unique_ptr<common::ExpertExchange> exchange_;

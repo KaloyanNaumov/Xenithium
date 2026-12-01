@@ -3,8 +3,10 @@
 // hash of every token before it, so a lost, repeated or reordered row changes every later token.
 // Checks: prompt calls split into steps of up to step_rows_cap rows; the first output token is the pick of the prompt's
 // last row; one decode row per step; requests on the one slot start a fresh sequence; sampling and logprobs on the host
-// logits; prompt logprobs line up with their rows across steps and calls.
+// logits; prompt logprobs line up with their rows across steps and calls; a CPU-pool timeout (the fake's test hook) ends
+// only its request with an error, after the pool's late job, and the next requests run as on a fresh engine.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -15,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/arch/glm53/step_model.hpp"
@@ -60,7 +63,26 @@ struct FakeModel {
   std::vector<int32_t> picks;  // the last step's picks
   std::vector<int> steps;      // rows of every step
   int errors = 0;
+  // The pool-timeout hook (this test only): step number fail_step (counted from 0 over the model's life) throws as
+  // Model::cpu_timeout_check does, and a late pool job still runs for 50 ms after it; recover_after_pool_timeout waits
+  // for that job, as the model waits for done == req.
+  int fail_step = -1;
+  bool recoverable = true;
+  std::thread late;
+  std::atomic<bool> late_busy{false};
+  int steps_while_late = 0, recovered = 0;
   FakeModel() { cfg.vocab = kVocab; }
+  ~FakeModel() {
+    if (late.joinable()) late.join();
+  }
+  bool recover_after_pool_timeout(int wait_ms) {
+    (void)wait_ms;
+    if (!recoverable) return false;
+    if (late.joinable()) late.join();
+    ++recovered;
+    begin_sequence();
+    return true;
+  }
   int64_t capacity() const { return cap; }
   const g::Config &config() const { return cfg; }
   int step_rows_cap() const { return kRowsCap; }
@@ -68,6 +90,16 @@ struct FakeModel {
     pos = 0, h = kSeed, begun = true;
   }
   void step(const int32_t *t, int rows) {
+    if (late_busy.load()) ++steps_while_late;
+    if (static_cast<int>(steps.size()) == fail_step) {
+      steps.push_back(rows);
+      late_busy = true;
+      late = std::thread([this] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        late_busy = false;
+      });
+      throw std::runtime_error("glm53 model: card 0 timed out waiting for the MoE CPU pool (> 500 ms): the step's output is wrong");
+    }
     if (!begun || rows < 1 || rows > kRowsCap || pos + rows > cap) ++errors;
     steps.push_back(rows);
     picks.assign(static_cast<size_t>(rows), 0);
@@ -263,6 +295,44 @@ void engine_host_paths() {
   expect(c.toks[2] == reference(pr, 4) && fm.errors == 0, "engine: the prompt-logprob request's reply is the greedy continuation");
 }
 
+// A CPU-pool timeout in a prompt step and in a decode step: that request ends with Finish::error and the timeout's
+// text, the engine and its queue go on, no step runs while the late pool job does, and the next requests (one queued
+// behind it, one submitted after) give the greedy reply of a fresh sequence.
+void engine_pool_timeout() {
+  const struct {
+    const char *where;
+    int fail_step;  // prompt 100 = steps 0..3 (32, 32, 32, 4), then the decode steps
+  } cases[] = {{"a prompt step", 1}, {"a decode step", 7}};
+  for (const auto &k : cases) {
+    FakeModel fm;
+    fm.fail_step = k.fail_step;
+    g::StepAdapter<FakeModel> a(fm, 128);
+    core::BatchEngine e(a, batch_config());
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 10;
+    const auto p1 = prompt_of(1, 100), p2 = prompt_of(2, 33), p3 = prompt_of(3, 70);
+    e.submit(1, p1, p);
+    e.submit(2, p2, p);
+    bool done = c.wait(2);
+    e.submit(3, p3, p);
+    done = done && c.wait(3);
+    e.stop();
+    const std::string tag = std::string("pool timeout in ") + k.where + ": ";
+    const auto ref1 = reference(p1, 10);
+    const auto &t1 = c.toks[1];
+    expect(done && c.fin[1] == core::Finish::error && c.err[1].find("timed out waiting for the MoE CPU pool") != std::string::npos &&
+               t1.size() < 10 && std::equal(t1.begin(), t1.end(), ref1.begin()),
+           tag + "its request ends with an error (\"" + c.err[1].substr(0, 40) + "...\") after " + std::to_string(t1.size()) + " correct tokens");
+    expect(fm.recovered == 1 && fm.steps_while_late == 0, tag + "the model recovered once, and no step ran while the late pool job did");
+    expect(c.fin[2] == core::Finish::length && c.toks[2] == reference(p2, 10) && c.fin[3] == core::Finish::length && c.toks[3] == reference(p3, 10),
+           tag + "the queued request and a later one give the greedy reply of a fresh sequence");
+    expect(fm.errors == 0, tag + "the model saw no bad call");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +341,7 @@ int main() {
     engine_greedy();
     engine_queue();
     engine_host_paths();
+    engine_pool_timeout();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;
