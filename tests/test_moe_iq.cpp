@@ -941,6 +941,22 @@ int run_rows_check(sycl::queue &q, const std::string &dir, int layer) {
 }
 
 // ---- moe_rows_picks: a prompt group's routed experts and shared expert from given picks -----------------------------
+// The device's free VRAM in GiB (ZES_ENABLE_SYSMAN=1; -1 = unknown). The picks runs share card B with other loads:
+// each stops before it starts when it would leave less than 3 GiB free.
+double free_gib(sycl::queue &q) {
+  const sycl::device d = q.get_device();
+  if (!d.has(sycl::aspect::ext_intel_free_memory)) return -1;
+  return static_cast<double>(d.get_info<sycl::ext::intel::info::device::free_memory>()) / 1073741824.0;
+}
+bool vram_ok(sycl::queue &q, const char *tag, double need_gib) {
+  const double f = free_gib(q);
+  std::printf("%s: free VRAM %.2f GiB (needs %.1f GiB + 3 GiB left free)\n", tag, f, need_gib);
+  if (f >= 0 && f < need_gib + 3.0) {
+    std::printf("[STOP] %s: too little free VRAM; nothing run\n", tag);
+    return false;
+  }
+  return true;
+}
 // Device scratch of moe_rows for p rows (the picks call reads slot, row, seg, blk, h, y, sgu, sh, sy).
 struct PicksScratch {
   sycl::queue &q;
@@ -993,6 +1009,7 @@ int run_picks(sycl::queue &q, const std::string &dir, int layer) {
     std::printf("[SKIP] picks: no test data for layer %d\n", layer);
     return 0;
   }
+  if (!vram_ok(q, "picks", 0.5)) return 2;
   constexpr int G = 200, P = 64, SI = 256, E = 288, K = kTopk;
   k::MoeShape s = glm_shape();
   s.shared_inter = SI;
@@ -1178,10 +1195,12 @@ int run_picks(sycl::queue &q, const std::string &dir, int layer) {
 // Timing (no checks), one card's TP2 half (HalfCard): moe_rows_picks over G rows (the picks and shared gates of
 // moe_rows' own router on the same rows) vs moe_decode in steps of 32 rows (today's prompt path).
 int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
+  if (!vram_ok(q, "picks-bench", 3.5)) return 2;
   HalfCard hc(q);
   if (!hc.build(dir, layer, "picks-bench")) return 0;
   hc.s.act_clamp = kClamp;
   const int iters = std::max(3, bench_iters() / 20);
+  std::printf("picks-bench: timings are noisy when another load runs on the card\n");
   std::printf("picks-bench layer %d: one card's TP2 half (cards 1, inter %d), 288 blobs, shared %d; medians of %d\n", layer, HalfCard::Ih, HalfCard::SI, iters);
   for (int G : {512, 1024, 4096}) {
     bf16 *xm = hc.rows_x(G);
