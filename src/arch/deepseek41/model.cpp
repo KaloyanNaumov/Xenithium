@@ -356,6 +356,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   } else {
     ls_.attention = "device (csa_prep, csa_index, csa_decode)";
   }
+  setup_group(loader);
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }
@@ -365,6 +366,7 @@ Model::~Model() {
 #if XEN_DS_EXCHANGE
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
 #endif
+  release_group();
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
   experts_.reset();
   head_.reset();
@@ -469,19 +471,19 @@ void Model::begin_sequence() {
 // The step's n-gram rows (delta spec D7), on the host before the submission: ids from the last 4 tokens, the 48 rows
 // per token from the cache or the drive, decoded to bf16, then split by table layer into the pinned buffer the
 // engram_add launches copy from. (D9's overlap with layer 0 is not built: the read is about 0.4 ms per token.)
-void Model::table_rows(const int32_t *tokens, int rows) {
+void Model::table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows) {
   const auto t0 = std::chrono::steady_clock::now();
-  seq_.resize(static_cast<size_t>(pos_));  // the tokens of the steps so far
+  seq_.resize(static_cast<size_t>(pos));  // the tokens of the steps so far
   seq_.insert(seq_.end(), tokens, tokens + rows);
   eng_ids_.resize(static_cast<size_t>(rows) * kEngramRowsPerToken);
   eng_rows_.resize(static_cast<size_t>(rows) * kEngramLayers * kEngramDim);
-  table_->ids(seq_.data(), pos_, rows, eng_ids_.data());
+  table_->ids(seq_.data(), pos, rows, eng_ids_.data());
   table_->gather(eng_ids_.data(), rows, eng_rows_.data());
-  const size_t E = static_cast<size_t>(kEngramDim), R = static_cast<size_t>(k::kStepRows32);
+  const size_t E = static_cast<size_t>(kEngramDim), R = static_cast<size_t>(ld_rows);  // dst: [table layer][ld_rows][E]
   for (int i = 0; i < kEngramLayers; ++i)
     for (int r = 0; r < rows; ++r)
-      std::memcpy(eng_pin_ + (static_cast<size_t>(i) * R + r) * E, eng_rows_.data() + (static_cast<size_t>(r) * kEngramLayers + i) * E, E * 2);
-  t_.table = since_ms(t0);
+      std::memcpy(dst + (static_cast<size_t>(i) * R + r) * E, eng_rows_.data() + (static_cast<size_t>(r) * kEngramLayers + i) * E, E * 2);
+  t_.table += since_ms(t0);
 }
 
 void Model::step(const int32_t *tokens, int rows) {
@@ -491,7 +493,7 @@ void Model::step(const int32_t *tokens, int rows) {
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
   head_->set_ids(tokens, rows);  // (waits for the queues: the pinned buffers below are free)
   t_ = StepTimes{};
-  table_rows(tokens, rows);
+  table_rows(tokens, rows, pos_, eng_pin_);
   seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_);
   const int64_t need = pos_ + rows;
   prun_.reset();
@@ -541,6 +543,19 @@ void Model::submit_attention(int l, int rows, int64_t bound) {
     host_attention(l);
     return;
   }
+  bf16 *x[2] = {}, *y[2] = {};
+  int32_t *seg[2] = {};
+  kernels::CsaSel *sel[2] = {};
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    x[c] = K.x, y[c] = K.y, seg[c] = K.seg, sel[c] = K.sel.data();
+  }
+  submit_attention(l, rows, bound, x, y, seg, sel);
+}
+
+// Device attention on each card's x[c] -> y[c], position record seg[c], selections sel[c] ([layer]; the prompt group
+// gives each chunk its own).
+void Model::submit_attention(int l, int rows, int64_t bound, bf16 *const *x, bf16 *const *y, int32_t *const *seg, kernels::CsaSel *const *selc) {
 #if XEN_DS_DEVICE_CSA
   Sets &S = *sets_;
   const auto &cs = S.csa.shape;
@@ -552,20 +567,20 @@ void Model::submit_attention(int l, int rows, int64_t bound) {
     const size_t cc = static_cast<size_t>(c), ls = static_cast<size_t>(l);
     const k::CsaTp tp = S.csa.tp_of(c);
     k::CsaStep st;
-    st.pos = K.seg;
+    st.pos = seg[c];
     st.pos_bound = static_cast<int>(bound);
     st.stride = k::kSegRec;
     st.seg_rows = 0;
     const k::CsaWeights &w = S.csa.w[cc][ls];
-    k::csa_prep(q, cs, tp, l, rows, K.x, w, K.win[ls], st, K.csc);
-    if (source) k::csa_index(q, cs, l, rows, K.x, K.csc.qr, S.csa.iw[cc][ls], K.kv.data(), K.sel.data(), st, K.isc);
+    k::csa_prep(q, cs, tp, l, rows, x[c], w, K.win[ls], st, K.csc);
+    if (source) k::csa_index(q, cs, l, rows, x[c], K.csc.qr, S.csa.iw[cc][ls], K.kv.data(), selc[c], st, K.isc);
     const k::CsaKv *kv = role.ratio > 0 ? &K.kv[static_cast<size_t>(role.kv_src)] : nullptr;
-    const k::CsaSel *sel = role.ratio > 0 ? &K.sel[static_cast<size_t>(role.topk_src)] : nullptr;
-    k::csa_decode(q, cs, tp, l, rows, w, K.win[ls], kv, sel, st, K.csc, &K.pw, pair_parity_, K.y);
+    const k::CsaSel *sel = role.ratio > 0 ? &selc[c][static_cast<size_t>(role.topk_src)] : nullptr;
+    k::csa_decode(q, cs, tp, l, rows, w, K.win[ls], kv, sel, st, K.csc, &K.pw, pair_parity_, y[c]);
   }
   pair_parity_ ^= 1;
 #else
-  (void)l, (void)rows, (void)bound, (void)pair_parity_;
+  (void)l, (void)rows, (void)bound, (void)pair_parity_, (void)x, (void)y, (void)seg, (void)selc;
   throw std::logic_error("deepseek41 model: no device attention in this build");
 #endif
 }
