@@ -28,7 +28,7 @@ int env_int(const char *name, int dflt) {
 int ks_a() { static const int v = env_int("XEN_CSA_KS_A", 0); return v; }
 int ks_q() { static const int v = env_int("XEN_CSA_KS_Q", 0); return v; }
 int ks_ob() { static const int v = env_int("XEN_CSA_KS_OB", 0); return v; }
-int oa_ks() { static const int v = env_int("XEN_CSA_OA_KS", 16); return v; }
+int oa_ks() { static const int v = env_int("XEN_CSA_OA_KS", 8); return v; }  // card B, 1 row: KS 8 30.8 us, 16 32.2, 32 31.8
 bool oa_pf() { static const bool v = env_int("XEN_CSA_OA_PF", 0) != 0; return v; }
 
 // ---- Woa: y[r][o] = bf16(scale[o] sum_k W[o][k] ol[r][(o / o_rank) 4096 + k]): each group of o_rank rows reads the

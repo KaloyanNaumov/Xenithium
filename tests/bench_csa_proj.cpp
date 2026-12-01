@@ -187,7 +187,7 @@ int main() {
     std::printf("chain (XEN_CSA_KS_A/Q/OB %s/%s/%s, XEN_CSA_OA_KS %s): a %.1f  qb %.1f  oa %.1f (%.0f GB/s)  ob %.1f  reduce %.1f us; sum %.1f, "
                 "GPU span %.1f, wall %.1f us per chain; %.0f GB/s over the span\n",
                 std::getenv("XEN_CSA_KS_A") ? std::getenv("XEN_CSA_KS_A") : "auto", std::getenv("XEN_CSA_KS_Q") ? std::getenv("XEN_CSA_KS_Q") : "auto",
-                std::getenv("XEN_CSA_KS_OB") ? std::getenv("XEN_CSA_KS_OB") : "auto", std::getenv("XEN_CSA_OA_KS") ? std::getenv("XEN_CSA_OA_KS") : "16",
+                std::getenv("XEN_CSA_KS_OB") ? std::getenv("XEN_CSA_KS_OB") : "auto", std::getenv("XEN_CSA_OA_KS") ? std::getenv("XEN_CSA_OA_KS") : "8",
                 median(ta), median(tq), median(toa), wbytes(W[0].oa) / median(toa) * 1e-3, median(tob), median(tred), sum, median(span), wall,
                 per_layer / median(span) * 1e-3);
   } catch (const std::exception &e) {
