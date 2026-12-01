@@ -1,4 +1,5 @@
 #include "xenithium/arch/deepseek41/model.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -286,6 +287,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(room_now));
       hot = hot < 0 ? room : std::min(hot, room);
     }
+#if XEN_DS_DEVICE_CSA
+    {  // the prompt group's stream path (prompt_stream.hpp; off by default): its ring and buffers come out of the hot set
+      const PromptStreamEnv pse = prompt_stream_env();
+      const char *gv = std::getenv("XEN_DS_PROMPT_GROUP");
+      const bool group_may = !(gv && gv[0] && std::atoi(gv) <= 0) && !opt.host_attention && opt.dump_dir.empty();
+      if (pse.on && group_may && hot >= 0) {
+        stream_reserve_ = std::min<int64_t>(hot, pse.reserve_bytes());
+        hot -= stream_reserve_;
+      }
+    }
+#endif
     if (!opt.rank_file.empty()) rank = model::read_route_counts(opt.rank_file, full_layers, E);
     if (L < full_layers) {  // a truncated trunk: the store keeps every layer of XIQ.json; the first L layers rank first
       if (rank.empty()) rank.assign(static_cast<size_t>(full_layers) * E, 0.0);
