@@ -68,6 +68,9 @@ ModelOptions model_options(const serve::Options &o) {
     mo.exchange.limit = static_cast<int>(n);
   }
   if (const char *v = std::getenv("XEN_EXCHANGE_CACHE_GIB"); v != nullptr && v[0] != '\0') mo.exchange.cache_gib = std::atof(v);  // 0 = no limit
+  // Rows that compare the exchange on and off need the same hot budget, whatever the free VRAM (docs/server-env.md).
+  if (const char *v = std::getenv("XEN_HOT_GIB"); v != nullptr && v[0] != '\0') mo.hot_bytes_per_card = static_cast<int64_t>(std::atof(v) * kGiB);
+  if (const char *v = std::getenv("XEN_EXCHANGE_READ_MS"); v != nullptr && v[0] != '\0') mo.exchange.read_ms = std::atoi(v);
   return mo;
 }
 
@@ -85,10 +88,10 @@ class Backend final : public serve::Backend {
     const auto &ls = m.load_stats();
     std::fprintf(stderr,
                  "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
-                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; graphs %s\n",
+                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; hot budget %.3f GiB per card (hot experts + exchange spares); graphs %s\n",
                  ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
                  static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
-                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, o_.graphs ? "on" : "off");
+                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, static_cast<double>(ls.hot_budget) / kGiB, o_.graphs ? "on" : "off");
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch glm53 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());

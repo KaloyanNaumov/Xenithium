@@ -10,9 +10,12 @@
 //
 // One batch (at most `limit` exchanges, at most one in a slot) goes through three stages, one step boundary apart:
 //   boundary k    choose: the reads of step k go to the policy (model::Placement); Placement::round gives the
-//                 exchanges; each takes a spare blob on each card (spare_take). The worker thread then reads the pages
-//                 of each leaving expert into the page cache (prefetch) and cuts the card blobs of each entering expert
-//                 into pinned staging (gather).
+//                 exchanges; each takes a spare blob on each card (spare_take). The worker thread then asks the kernel
+//                 to read the GGUF pages of both experts of each exchange (MADV_WILLNEED) and polls mincore() until
+//                 they are in the page cache, for at most ExchangeOptions::read_ms. An exchange whose pages are not in
+//                 the cache by then is skipped (Placement::undo: a later round can choose it again, and the kernel
+//                 continues the reads). For the others it maps the leaving expert's pages (prefetch: the CPU pool
+//                 reads it next) and cuts the card blobs of the entering expert into pinned staging (gather).
 //   boundary k+1  copy: when the worker is done, one copy_batch on the copy queue of each card. No wait.
 //   boundary k+2  finish: when the copies are done on all cards, one table launch on the compute queue of each card
 //                 (in order: it runs before step k+3), relocate in the store, the old blobs back to the spares.
@@ -69,7 +72,9 @@ struct ExchangeOptions {
                                // the experts that the step read (enter: a cold one; leave: a hot one of the same slot)
   uint64_t seed = 1;           // test_random
   int late_limit = 64;         // copies not done after this many boundaries: the exchange turns itself off
-  int sync_wait_ms = 2000;     // host wait bound for the copies (sync mode, destructor)
+  int sync_wait_ms = 2000;     // host wait bound for the copies (sync mode, destructor) and for the page reads (sync mode)
+  int read_ms = 25;            // worker: wait bound for the page reads of one batch (no sync mode). Keep it under one
+                               // decode step, or the copy stage waits for the worker
   int worker_cpu = -1;         // CPU of the worker thread; -1 = not pinned
 };
 
@@ -87,12 +92,13 @@ struct ExchangeStats {
   int64_t steps = 0;                  // 1-row steps counted
   uint64_t picks = 0, hot_picks = 0;  // their picks (each expert once per step), and the picks of hot experts
   int64_t batches = 0, exchanges = 0; // done: in the tables of all cards
-  int64_t dropped = 0;                // chosen, not done: no spare blob, or a failed prefetch
+  int64_t dropped = 0;                // chosen, not done: no spare blob, pages not in the cache, or a failed prefetch
+  int64_t skipped_cold = 0;           // of dropped: the pages were not in the page cache within read_ms
   int64_t late_worker = 0;            // boundaries where the copy stage waited for the worker
   int64_t late_copy = 0;              // boundaries where the finish stage waited for the copies
   int64_t page_drops = 0;             // experts in VRAM whose pages the worker dropped (cache_gib)
   double tick_ms = 0;                 // engine thread, all ticks
-  double worker_ms = 0, prefetch_ms = 0;  // worker thread: all its work, and the prefetch part (drive reads)
+  double worker_ms = 0, prefetch_ms = 0;  // worker thread: all its work, and the page reads part (wait + prefetch)
   double hit_rate() const { return picks ? static_cast<double>(hot_picks) / static_cast<double>(picks) : 0.0; }
 };
 
@@ -127,7 +133,8 @@ class ExpertExchange {
     double gain = 0;                // Placement::Swap::gain (for undo)
     std::vector<uint8_t *> to;      // [card] the spare blob
     std::vector<uint8_t *> stage;   // [card] the pinned staging
-    bool ok = true;                 // false: the prefetch failed
+    bool ok = true;                 // false: the pages were not in the cache in time, or the prefetch failed
+    bool cold = false;              // the pages were not in the cache in time
   };
   struct Batch {
     std::vector<Move> moves;
@@ -145,7 +152,9 @@ class ExpertExchange {
   void count();
   void choose();
   void choose_random(std::vector<Move> &mv);
-  void run_worker_job(Batch &b);  // prefetch + gather (worker thread; inline in sync mode)
+  void run_worker_job(Batch &b);  // page reads + gather (worker thread; inline in sync mode)
+  int64_t pages_out(int m, int e);  // GGUF pages of the expert not in the page cache (mincore); worker thread only
+  void will_need(int m, int e) const;
   bool start_copies(Batch &b);    // false: nothing left to copy
   bool copies_done();
   void finish(Batch &b);
@@ -176,6 +185,7 @@ class ExpertExchange {
   Batch *copy_ = nullptr;                 // in the copy stage, or null
   std::vector<void *> staging_mem_;
 
+  std::vector<unsigned char> resident_;    // mincore buffer (worker thread)
   std::deque<std::pair<int, int>> cache_; // experts that entered VRAM, oldest first: their pages may be in the cache
   int64_t cache_bytes_ = 0;
   std::vector<std::pair<int, int>> pending_drops_;  // popped from cache_, for the next batch

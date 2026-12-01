@@ -72,6 +72,7 @@ struct ModelLoadStats {
   double dense_s = 0, experts_s = 0, total_s = 0;
   std::array<uint64_t, 2> dense_bytes{};   // [card] VRAM of the dense store
   std::array<int64_t, 2> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  int64_t hot_budget = 0;                  // VRAM per card given to the store: the hot blobs and the exchange's spares
   int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on both cards or cold on both
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
   double free_after_dense_gib = 0;         // the tighter card, before the experts

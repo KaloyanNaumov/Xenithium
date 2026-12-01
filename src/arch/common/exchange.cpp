@@ -3,6 +3,8 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -26,6 +28,24 @@ double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::
 constexpr double kGiB = 1073741824.0;
 constexpr uint8_t kColdFlag = 2;  // MoeWeights::cold: the CPU pool computes it
 
+struct Span {
+  uintptr_t lo, hi;  // page-aligned start, end
+};
+
+// The GGUF bytes of an expert, all cards: its gate rows, up rows and down rows (three ranges in the map).
+std::array<Span, 3> gguf_spans(const IqExpertStore &s, int m, int e) {
+  static const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  const auto &l = s.layout(m);
+  const auto v = s.cold_view(m, e, 0);
+  const size_t gu = static_cast<size_t>(l.inter) * static_cast<size_t>(l.gu_row_bytes());
+  const size_t dn = static_cast<size_t>(l.hidden) * v.dn_stride;
+  const auto span = [](const uint8_t *p, size_t n) {
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    return Span{a & ~(page - 1), a + n};
+  };
+  return {span(v.gate, gu), span(v.up, gu), span(v.down, dn)};
+}
+
 }  // namespace
 
 ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const ExchangeTables &t, const ExchangeOptions &o)
@@ -35,6 +55,7 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   if (static_cast<int>(t.tab.size()) != C_ || static_cast<int>(t.cold.size()) != C_ || !t.hits)
     throw std::invalid_argument("expert exchange: a table and a cold-flag array for each card, and the read counters");
   if (store.host_mode()) throw std::invalid_argument("expert exchange: the store is in host mode");
+  if (o.read_ms < 0) throw std::invalid_argument("expert exchange: read_ms >= 0");
   if (o.test_random < 0 || o.test_random > o.limit) throw std::invalid_argument("expert exchange: test_random 0..limit");
   const size_t n = static_cast<size_t>(M_) * static_cast<size_t>(E_);
   target_.assign(n, 0);
@@ -241,15 +262,50 @@ void ExpertExchange::choose_random(std::vector<Move> &mv) {
   }
 }
 
-// Worker thread (inline in sync mode): drop the pages over the cache limit, read the leaving experts' pages, cut the
-// entering experts' card blobs into the staging. Only store calls that read the manifest and the map.
+int64_t ExpertExchange::pages_out(int m, int e) {
+  static const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  int64_t out = 0;
+  for (const Span &r : gguf_spans(store_, m, e)) {
+    const size_t n = (r.hi - r.lo + page - 1) / page;
+    resident_.resize(std::max(resident_.size(), n));
+    if (::mincore(reinterpret_cast<void *>(r.lo), r.hi - r.lo, resident_.data()) != 0) return static_cast<int64_t>(n);
+    for (size_t i = 0; i < n; ++i) out += (resident_[i] & 1) ? 0 : 1;
+  }
+  return out;
+}
+
+void ExpertExchange::will_need(int m, int e) const {
+  for (const Span &r : gguf_spans(store_, m, e)) ::madvise(reinterpret_cast<void *>(r.lo), r.hi - r.lo, MADV_WILLNEED);
+}
+
+// Worker thread (inline in sync mode): drop the pages over the cache limit; get the pages of both experts of each
+// exchange into the page cache (the reads of all exchanges at once, so the drive gets large requests), or skip the
+// exchange at the time bound; map the leaving experts' pages; cut the entering experts' card blobs into the staging.
+// Only store calls that read the manifest and the map.
 void ExpertExchange::run_worker_job(Batch &b) {
   const auto t0 = clk::now();
   for (const auto &[m, e] : b.drops) store_.drop(m, e);
+  const auto tp = clk::now();
+  bool waiting = false;
   for (Move &x : b.moves) {
-    const auto tp = clk::now();
-    x.ok = store_.prefetch(x.m, x.out);
-    b.prefetch_ms += ms_since(tp);
+    x.cold = pages_out(x.m, x.out) + pages_out(x.m, x.in) > 0;
+    if (!x.cold) continue;
+    will_need(x.m, x.out);
+    will_need(x.m, x.in);
+    waiting = true;
+  }
+  const double bound = o_.sync ? o_.sync_wait_ms : o_.read_ms;
+  while (waiting && ms_since(tp) < bound) {
+    std::this_thread::sleep_for(std::chrono::microseconds(500));
+    waiting = false;
+    for (Move &x : b.moves) {
+      if (x.cold) x.cold = pages_out(x.m, x.out) + pages_out(x.m, x.in) > 0;
+      waiting = waiting || x.cold;
+    }
+  }
+  b.prefetch_ms = ms_since(tp);
+  for (Move &x : b.moves) {
+    x.ok = !x.cold && store_.prefetch(x.m, x.out);
     if (!x.ok) continue;
     for (int c = 0; c < C_; ++c) store_.gather(x.m, x.in, c, x.stage[static_cast<size_t>(c)]);
   }
@@ -280,8 +336,12 @@ void ExpertExchange::worker_main() {
 bool ExpertExchange::start_copies(Batch &b) {
   std::vector<Move> keep;
   for (Move &x : b.moves) {
-    if (x.ok) keep.push_back(std::move(x));
-    else drop_move(x);
+    if (x.ok) {
+      keep.push_back(std::move(x));
+      continue;
+    }
+    st_.skipped_cold += x.cold ? 1 : 0;
+    drop_move(x);
   }
   b.moves.swap(keep);
   if (b.moves.empty()) return false;
@@ -377,29 +437,31 @@ void ExpertExchange::turn_off(const std::string &why) {
 // ---- reports ---------------------------------------------------------------------------------------------------------
 
 std::string ExpertExchange::setup_line() const {
-  char b[400];
+  char b[512];
   if (o_.limit == 0) {
     std::snprintf(b, sizeof b, "on, count only (limit 0): the hit rate of the 1-row steps, no exchange");
     return b;
   }
   std::snprintf(b, sizeof b,
                 "on: limit %d per step, %s, %d spare blobs for each blob size per card (store), staging %.0f MB pinned, half-life %.0f steps, "
-                "prior %.0f reads per slot, page cache for experts in VRAM %s, worker %s",
+                "prior %.0f reads per slot, page cache for experts in VRAM %s, page reads bound %d ms per batch, worker %s",
                 o_.limit, o_.test_random ? ("TEST: " + std::to_string(o_.test_random) + " random exchanges per step").c_str() : "policy model::Placement",
                 spares_for(o_.limit), static_cast<double>(staging_mem_.size() * max_stride_) / 1e6, o_.half_life, o_.prior_tokens * t_.topk,
-                o_.cache_gib > 0 ? (std::to_string(o_.cache_gib).substr(0, 4) + " GiB").c_str() : "no limit",
+                o_.cache_gib > 0 ? (std::to_string(o_.cache_gib).substr(0, 4) + " GiB").c_str() : "no limit", o_.sync ? o_.sync_wait_ms : o_.read_ms,
                 o_.sync ? "inline (SYNC mode: an exchange is in the tables at the next step)" : (o_.worker_cpu >= 0 ? ("on CPU " + std::to_string(o_.worker_cpu)).c_str() : "not pinned"));
   return b;
 }
 
 std::string ExpertExchange::stats_line() const {
-  char b[512];
+  char b[640];
   const auto &s = st_;
   std::snprintf(b, sizeof b,
-                "hit rate %.4f (%llu of %llu picks hot, %lld 1-row steps); %lld exchanges in %lld batches, %lld dropped; late: worker %lld, copies %lld "
-                "boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (prefetch %.2f)%s%s",
+                "hit rate %.4f (%llu of %llu picks hot, %lld 1-row steps); %lld exchanges in %lld batches, %lld dropped (%lld: pages not in the cache "
+                "in %d ms); late: worker %lld, copies %lld boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (wait for "
+                "the page cache %.2f)%s%s",
                 s.hit_rate(), static_cast<unsigned long long>(s.hot_picks), static_cast<unsigned long long>(s.picks), static_cast<long long>(s.steps),
-                static_cast<long long>(s.exchanges), static_cast<long long>(s.batches), static_cast<long long>(s.dropped), static_cast<long long>(s.late_worker),
+                static_cast<long long>(s.exchanges), static_cast<long long>(s.batches), static_cast<long long>(s.dropped),
+                static_cast<long long>(s.skipped_cold), o_.sync ? o_.sync_wait_ms : o_.read_ms, static_cast<long long>(s.late_worker),
                 static_cast<long long>(s.late_copy), static_cast<long long>(s.page_drops), s.steps ? s.tick_ms / static_cast<double>(s.steps) : 0.0,
                 s.batches ? s.worker_ms / static_cast<double>(s.batches) : 0.0, s.batches ? s.prefetch_ms / static_cast<double>(s.batches) : 0.0,
                 on_ ? "" : "; OFF: ", on_ ? "" : off_reason_.c_str());

@@ -3,7 +3,7 @@
 // work and the load.
 // xenithium-probe glm53 --model DIR [--tokens FILE | --prompt-len N] [--gen N] [--dump DIR] [--hot-gib G] [--rank FILE]
 //                       [--text FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]]
-//                       [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-seed S]]
+//                       [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]
 // --feed-text FILE: the decode steps take the ids of this file's text (tokenized as --text) in place of the picks, up to
 // --gen of them (test b: llama.cpp's G0 answer after the G0 prompt).
 // --step-cap N: rows per step at most (1..32, default 32). 1 = the prompt runs as 1-row steps (the exchange then runs from
@@ -13,6 +13,7 @@
 // the end. --exchange-sync 1: the three stages in one boundary, and check_tables after every decode step.
 // --exchange-test N: N random exchanges per step among the experts the step read, in place of the policy (test a).
 // --exchange-cache-gib G: page cache kept for experts in VRAM (default 4; 0 = no limit).
+// --exchange-read-ms T: wait bound for the page reads of one batch (default 25); sync mode uses its own 2000 ms.
 // --tokens FILE: whitespace-separated token ids (the prompt). --text FILE: the prompt = the file's text, tokenized with
 // DIR/tokenizer.json (no BOS). --prompt-len N: with --tokens or --text, keep the first N ids; alone, N synthetic ids
 // (default 16).
@@ -219,6 +220,7 @@ int cmd_glm53(int argc, char **argv) {
   int profile_prompt = 0;
   int step_cap = 32, xchg = -1, xchg_sync = 0, xchg_test = 0;
   double xchg_cache = 4;
+  int xchg_read_ms = 25;
   uint64_t xchg_seed = 1;
   int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
   int64_t context = 4096;
@@ -238,6 +240,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--exchange-sync") xchg_sync = std::atoi(v);
     else if (a == "--exchange-test") xchg_test = std::atoi(v);
     else if (a == "--exchange-cache-gib") xchg_cache = std::atof(v);
+    else if (a == "--exchange-read-ms") xchg_read_ms = std::atoi(v);
     else if (a == "--exchange-seed") xchg_seed = std::strtoull(v, nullptr, 10);
     else if (a == "--prompt-len") prompt_len = std::atoi(v);
     else if (a == "--gen") gen = std::atoi(v);
@@ -253,7 +256,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
-  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-seed S]]");
+  if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]");
 
   g53::ModelOptions mo;
   mo.context = context;
@@ -272,6 +275,7 @@ int cmd_glm53(int argc, char **argv) {
     mo.exchange.sync = xchg_sync != 0;
     mo.exchange.test_random = xchg_test;
     mo.exchange.cache_gib = xchg_cache;
+    mo.exchange.read_ms = xchg_read_ms;
     mo.exchange.seed = xchg_seed;
   }
   mo.dump_dir = dump;
@@ -289,8 +293,8 @@ int cmd_glm53(int argc, char **argv) {
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("glm53: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
   std::printf("glm53: expert exchange %s\n", ls.exchange.c_str());
-  std::printf("glm53: hot expert bytes per card %lld / %lld (the spares not in them)\n", static_cast<long long>(ls.hot_bytes[0]),
-              static_cast<long long>(ls.hot_bytes[1]));
+  std::printf("glm53: hot expert bytes per card %lld / %lld (the spares not in them); hot budget %lld per card (hot experts + spares)\n",
+              static_cast<long long>(ls.hot_bytes[0]), static_cast<long long>(ls.hot_bytes[1]), static_cast<long long>(ls.hot_budget));
 
   if (!moe_src.empty()) return moe_bench(m, moe_src, moe_steps);
 

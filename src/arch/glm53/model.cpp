@@ -226,6 +226,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     common::IqStoreOptions so;
     so.model_dir = dir;
     so.hot_bytes_per_card = hot;
+    ls_.hot_budget = hot;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
     if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
