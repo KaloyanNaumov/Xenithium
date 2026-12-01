@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -56,6 +57,20 @@ ModelOptions model_options(const serve::Options &o) {
   mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
   mo.graphs = o.graphs;
   mo.threads = o.threads;
+  // The live expert exchange: env only while it is measured (docs/server-env.md). --expert-exchange is qwen38's, and
+  // start-server.sh sets it on.
+  if (const char *v = util::env_value("XEN_EXCHANGE_LIMIT")) {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < 1 || n > common::ExpertExchange::kMaxLimit)
+      throw serve::OptionError("XEN_EXCHANGE_LIMIT=" + std::string(v) + ": 1.." + std::to_string(common::ExpertExchange::kMaxLimit) + " exchanges per step (unset, empty or 0 = off)");
+    mo.exchange.on = true;
+    mo.exchange.limit = static_cast<int>(n);
+  }
+  if (const char *v = std::getenv("XEN_EXCHANGE_CACHE_GIB"); v != nullptr && v[0] != '\0') mo.exchange.cache_gib = std::atof(v);  // 0 = no limit
+  // Rows that compare the exchange on and off need the same hot budget, whatever the free VRAM (docs/server-env.md).
+  if (const char *v = std::getenv("XEN_HOT_GIB"); v != nullptr && v[0] != '\0') mo.hot_bytes_per_card = static_cast<int64_t>(std::atof(v) * kGiB);
+  if (const char *v = std::getenv("XEN_EXCHANGE_READ_MS"); v != nullptr && v[0] != '\0') mo.exchange.read_ms = std::atoi(v);
   return mo;
 }
 
@@ -73,13 +88,14 @@ class Backend final : public serve::Backend {
     const auto &ls = m.load_stats();
     std::fprintf(stderr,
                  "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
-                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; graphs %s\n",
+                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; hot budget %.3f GiB per card (hot experts + exchange spares); graphs %s\n",
                  ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
                  static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
-                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, o_.graphs ? "on" : "off");
+                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, static_cast<double>(ls.hot_budget) / kGiB, o_.graphs ? "on" : "off");
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch glm53 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
+    std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());
     std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
     adapter_ = make_step_model(*model_, chunk, [this] { request_begin(); });
@@ -131,6 +147,16 @@ class Backend final : public serve::Backend {
       for (const int rows : {m.step_rows_cap(), 1}) m.record_graph(rows, need);
     std::fprintf(stderr, "server: step graphs recorded ahead: %d in %.0f ms; VRAM free %.3f -> %.3f GiB\n", m.graphs_recorded() - g0,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0, serve::vram_free_gib(*loader_, *fab_));
+    {  // per card, after the load (hot experts, the exchange's spares out of the hot budget, its tables) and the graphs
+      std::string pc;
+      for (size_t c = 0; c < fab_->size(); ++c) {
+        const auto vs = l0::vram_state(loader_->info(fab_->rank_index(c)));
+        char b[64];
+        std::snprintf(b, sizeof b, "%scard %zu %.3f GiB", c ? ", " : "", c, vs.ok ? static_cast<double>(vs.free) / 1073741824.0 : -1.0);
+        pc += b;
+      }
+      std::fprintf(stderr, "server: VRAM free per card after the load and the graphs: %s\n", pc.c_str());
+    }
     // 2. Two short requests through the engine: greedy (a whole prompt step, then decode steps), and sampled with
     //    logprobs (the host logits path). The CPU pool and the first-use costs are paid before the first user request.
     const auto para = tok.encode("The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from the farms. ");
@@ -173,6 +199,7 @@ class Backend final : public serve::Backend {
     const auto d = Model::hit_delta(model_->hit_stats(), req0_);
     if (d.decode_steps + d.prompt_steps == 0) return;
     std::fprintf(stderr, "server: %srequest %d: glm53: %s\n", warm_ ? "warm-up " : "", req_n_, Model::hit_line(d).c_str());
+    if (auto *x = model_->exchange()) std::fprintf(stderr, "server: expert exchange since load: %s\n", x->stats_line().c_str());
   }
 
   serve::Options o_;
