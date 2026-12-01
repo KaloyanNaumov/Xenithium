@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -404,7 +405,7 @@ void Model::setup_exchange(const std::vector<double> &rank) {
 #endif
 
 void Model::setup_moe_cpu() {
-  const auto &o = opt_.moe_cpu;
+  MoeCpuOptions o = opt_.moe_cpu;
   if (ls_.cold_experts == 0) {
     ls_.moe_cpu = "off (every expert is in VRAM)";
     return;
@@ -416,6 +417,8 @@ void Model::setup_moe_cpu() {
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  if (const char *e = std::getenv("XEN_DS_CPU_TIMEOUT_MS"))  // debug: a cold page cache (first full-pack runs) reads the drive
+    o.timeout_ms = std::max(1, std::atoi(e));
   const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms))), k::step_wait_ticks());
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
   iq_lay_.clear();
