@@ -286,6 +286,8 @@ int cmd_glm53(int argc, char **argv) {
               static_cast<long long>(ls.cold_experts), static_cast<double>(ls.cold_bytes) / 1073741824.0, ls.free_after_dense_gib);
   std::printf("glm53: MoE CPU pool %s; context %lld; graphs %s\n", ls.moe_cpu.c_str(), static_cast<long long>(m.capacity()), mo.graphs && dump.empty() ? "on" : "off");
   std::printf("glm53: expert exchange %s\n", ls.exchange.c_str());
+  std::printf("glm53: hot expert bytes per card %lld / %lld (the spares not in them)\n", static_cast<long long>(ls.hot_bytes[0]),
+              static_cast<long long>(ls.hot_bytes[1]));
 
   if (!moe_src.empty()) return moe_bench(m, moe_src, moe_steps);
 
@@ -426,5 +428,11 @@ int cmd_glm53(int argc, char **argv) {
   std::printf("glm53: wire errors 0x%x; cards agree %s; MoE CPU pool: %llu requests, %llu experts, %llu timeouts, %.1f us per request, longest %.0f us\n",
               m.wire_errors(), m.cards_agree() ? "yes" : "NO", static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
               static_cast<unsigned long long>(cs.timeouts), cs.requests ? cs.busy_us / static_cast<double>(cs.requests) : 0.0, cs.max_us);
+  std::printf("glm53: VRAM free per card at the end:");
+  for (size_t c = 0; c < fab.size(); ++c) {
+    const auto vs = xenithium::l0::vram_state(loader.info(fab.rank_index(c)));
+    std::printf("%s card %zu %.3f GiB", c ? "," : "", c, vs.ok ? static_cast<double>(vs.free) / 1073741824.0 : -1.0);
+  }
+  std::printf("\n");
   return 0;
 }
