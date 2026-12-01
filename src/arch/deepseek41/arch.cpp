@@ -504,6 +504,8 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
   using S = model::DenseSpec;
   std::vector<S> out;
   const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
+  // csa_proj_out (Woa) and moe_decode (the shared expert) take int8 only: these stay int8 at dense_bytes 2
+  const S::Store i8 = S::Store::i8;
   auto need = [&](const std::string &name) {
     if (!ck.find(name)) throw std::runtime_error("deepseek41 dense plan: missing " + name);
     return name;
@@ -542,7 +544,7 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
     add(B("attn_kv_a_norm.weight"), R, RAW, A, l);
     add(B("attn_q_b.weight"), ROWS, mat, A, l);
     add(B("attn_sinks.weight"), R, RAW, A, l);  // every head's sink on both cards (csa.hpp: the card reads its own)
-    add(B("attn_output_a.weight"), ROWS, mat, A, l);
+    add(B("attn_output_a.weight"), ROWS, i8, A, l);
     add(B("attn_output_b.weight"), COLS, mat, A, l);
     // csa_index.hpp CsaIndexWeights::x = [c_kv 512 | c_gate 512 (ratio 2) | proj 32 (index source)] x hidden, one bf16
     // matrix on both cards; indexer.attn_k raw bf16 [128][512]
@@ -562,9 +564,9 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
     if (ixs) add(B("indexer.attn_q_b.weight"), R, BF, A, l);
     add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
     add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
-    add(B("ffn_gate_shexp.weight"), R, mat, Component::shared_expert, l);
+    add(B("ffn_gate_shexp.weight"), R, i8, Component::shared_expert, l);
     append({B("ffn_up_shexp.weight")});
-    add(B("ffn_down_shexp.weight"), R, mat, Component::shared_expert, l);
+    add(B("ffn_down_shexp.weight"), R, i8, Component::shared_expert, l);
   }
   for (const int l : c_.engram.layers) {  // every table layer, also past a truncated trunk (Config::truncated)
     add(block_name(l, "engram_kv.weight"), R, mat, Component::ple, l);
@@ -595,6 +597,7 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
   const double Cd = C, db = p.dense_bytes;
   // int8 adds one fp32 scale per output row
   auto dense = [&](double rows, double cols, double split) { return rows * cols * db / split + (db == 1 ? rows / split * 4 : 0); };
+  auto dense8 = [&](double rows, double cols, double split) { return rows * cols / split + rows / split * 4; };  // int8 always
   auto bf16 = [&](double rows, double cols) { return rows * cols * 2; };
   auto f32 = [&](double n, double split) { return n * 4 / split; };
 
@@ -609,7 +612,7 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
     row("lm_head", lm, lm, "vocab rows split");
   }
   {
-    const double per = dense(c_.q_rank + D, H, 1) + dense(c_.q_width(), c_.q_rank, Cd) + dense(c_.o_width(), kernels::kCsaHeadGroup * D, Cd) +
+    const double per = dense(c_.q_rank + D, H, 1) + dense(c_.q_width(), c_.q_rank, Cd) + dense8(c_.o_width(), kernels::kCsaHeadGroup * D, Cd) +
                        dense(H, c_.o_width(), Cd) + f32(c_.q_rank + D, 1) + f32(c_.heads, 1);
     row("attention (CSA) x" + std::to_string(c_.layers), per * L, per * L, "q heads and output groups split; q_a | kv replicated");
   }
@@ -628,7 +631,7 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
     row("router x" + std::to_string(c_.layers), per * L, per * L, "replicated, bf16 (routing must match on every card) + exp_probs_b");
   }
   {
-    const double S = c_.shared_inter(), per = dense(2 * S, H, 1) + dense(H, S, 1);
+    const double S = c_.shared_inter(), per = dense8(2 * S, H, 1) + dense8(H, S, 1);
     row("shared expert x" + std::to_string(c_.layers), per * L, per * L / Cd, "replicated; each card computes a fixed 1/cards of its columns");
   }
   {
