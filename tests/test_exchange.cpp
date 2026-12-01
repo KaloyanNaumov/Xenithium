@@ -48,10 +48,8 @@ double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::
 
 double mem_available_gib() {
   std::ifstream f("/proc/meminfo");
-  std::string k;
-  double v = 0;
-  while (f >> k >> v)
-    if (k == "MemAvailable:") return v / 1048576.0;
+  for (std::string line; std::getline(f, line);)
+    if (line.rfind("MemAvailable:", 0) == 0) return std::stod(line.substr(13)) / 1048576.0;  // kB
   return 0;
 }
 
