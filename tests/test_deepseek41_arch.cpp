@@ -21,6 +21,7 @@
 
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/arch/deepseek41/warm_hold.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -565,6 +566,25 @@ void prompt_stream_switches() {
   for (const char *n : names) unsetenv(n);
 }
 
+// XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): unset or 0 = off (no pause, the load and decode as before); 1 = 500 ms per
+// decode step; XEN_DS_WARM_HOLD_MS sets it (at least 10).
+void warm_hold_switch() {
+  namespace ds = xenithium::arch::deepseek41;
+  unsetenv("XEN_DS_WARM_STOP_DECODE");
+  unsetenv("XEN_DS_WARM_HOLD_MS");
+  expect(ds::warm_hold_ms_env() == 0, "warm stop: off by default");
+  setenv("XEN_DS_WARM_STOP_DECODE", "0", 1);
+  expect(ds::warm_hold_ms_env() == 0, "warm stop: =0 is off");
+  setenv("XEN_DS_WARM_STOP_DECODE", "1", 1);
+  expect(ds::warm_hold_ms_env() == 500, "warm stop: =1 pauses 500 ms per decode step");
+  setenv("XEN_DS_WARM_HOLD_MS", "2000", 1);
+  expect(ds::warm_hold_ms_env() == 2000, "warm stop: XEN_DS_WARM_HOLD_MS sets the pause");
+  setenv("XEN_DS_WARM_HOLD_MS", "1", 1);
+  expect(ds::warm_hold_ms_env() == 10, "warm stop: the pause is at least 10 ms");
+  unsetenv("XEN_DS_WARM_STOP_DECODE");
+  unsetenv("XEN_DS_WARM_HOLD_MS");
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +594,7 @@ int main() {
     classify_real();
     synthetic_checkpoint();
     prompt_stream_switches();
+    warm_hold_switch();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

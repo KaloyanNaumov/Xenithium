@@ -457,7 +457,11 @@ void IqExpertStore::start_warm(const IqStoreOptions &opt) {
   warm_left_ = threads;
   for (int t = 0; t < threads; ++t)
     warm_.emplace_back([this, list, next, t0] {
-      for (size_t k; !warm_stop_ && (k = next->fetch_add(1)) < list->size();) {
+      for (size_t k;;) {
+        while (!warm_stop_ && std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count() <
+                                  warm_hold_ns_.load(std::memory_order_relaxed))
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (warm_stop_ || (k = next->fetch_add(1)) >= list->size()) break;
         const size_t i = (*list)[k];
         const int m = static_cast<int>(i / static_cast<size_t>(cfg_.experts)), e = static_cast<int>(i % static_cast<size_t>(cfg_.experts));
         const Slot &s = slots_[static_cast<size_t>(m)];
@@ -467,6 +471,11 @@ void IqExpertStore::start_warm(const IqStoreOptions &opt) {
       }
       --warm_left_;
     });
+}
+
+void IqExpertStore::hold_warm(double ms) {
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count();
+  warm_hold_ns_.store(now + static_cast<int64_t>(ms * 1e6), std::memory_order_relaxed);
 }
 
 void IqExpertStore::stop_warm() {

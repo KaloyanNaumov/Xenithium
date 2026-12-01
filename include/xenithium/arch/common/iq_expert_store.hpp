@@ -167,6 +167,11 @@ class IqExpertStore {
   // Needs hash = true at load. Reads every hot card blob back and compares its hash with the one taken at load; checks
   // each shard's size and mtime again (one mismatch for each changed shard). Returns the mismatches.
   int64_t verify(int threads = 16) const;
+  // Pauses the background read (warm_gib) for `ms` from now: each warm thread ends the expert in hand, then waits until
+  // the pause ends; a later call moves the end. No effect when no read runs. Only deepseek41 calls it (XEN_DS_WARM_STOP_DECODE:
+  // the read then does not compete on the drive with the CPU pool's page faults in decode); never called = as before.
+  // warm_s counts the paused time too.
+  void hold_warm(double ms);
   IqStoreStats stats() const;  // a copy: the background read and other threads update some fields
   bool host_mode() const { return fab_ == nullptr; }
   int cards() const { return cards_; }
@@ -231,6 +236,7 @@ class IqExpertStore {
   std::vector<std::thread> warm_;
   std::atomic<bool> warm_stop_{false};
   std::atomic<int> warm_left_{0};  // warm threads still running
+  std::atomic<int64_t> warm_hold_ns_{0};  // hold_warm: the warm threads wait until this steady-clock time (ns)
   mutable std::atomic<uint64_t> warm_bytes_{0}, warm_ns_{0}, prefetch_bytes_{0}, prefetch_ns_{0}, dropped_bytes_{0}, drop_ns_{0};
 };
 

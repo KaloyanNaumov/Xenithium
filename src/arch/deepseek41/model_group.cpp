@@ -410,6 +410,11 @@ void Model::stream_layer(int m, int n) {
 
 void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
   if (n < 1) throw std::invalid_argument("deepseek41 model: prompt of 0 tokens");
+  in_prompt_ = true;  // its 1-row steps are not decode steps (XEN_DS_WARM_STOP_DECODE)
+  struct InPrompt {
+    bool &f;
+    ~InPrompt() { f = false; }
+  } in_prompt{in_prompt_};
   if (group_) {
     for (int i = 0; i < n; i += group_rows_) {
       const int g = std::min(group_rows_, n - i);

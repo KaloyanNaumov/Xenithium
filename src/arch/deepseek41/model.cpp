@@ -1,5 +1,6 @@
 #include "xenithium/arch/deepseek41/model.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/arch/deepseek41/warm_hold.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -318,6 +319,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 #endif
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
+    warm_hold_ms_ = so.warm_gib > 0 ? warm_hold_ms_env() : 0;
+    if (warm_hold_ms_ > 0)
+      std::fprintf(stderr, "deepseek41: XEN_DS_WARM_STOP_DECODE: each decode step pauses the warm read for %.0f ms\n", warm_hold_ms_);
     ls_.cold_bytes = experts_->stats().cold_bytes;
   }
   for (int m = 0; m < M; ++m) {
@@ -503,6 +507,15 @@ void Model::step(const int32_t *tokens, int rows) {
   if (pos_ + rows > cap_) throw std::runtime_error("deepseek41 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < rows; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
+  if (warm_hold_ms_ > 0 && rows == 1 && !in_prompt_ && experts_) {  // a decode step: pause the warm read (warm_hold.hpp)
+    experts_->hold_warm(warm_hold_ms_);
+    if (!warm_held_) {
+      warm_held_ = true;
+      const auto ws = experts_->stats();
+      std::fprintf(stderr, "deepseek41: warm read paused at the first decode step (XEN_DS_WARM_STOP_DECODE): %.1f GB read, done %d\n",
+                   static_cast<double>(ws.warm_bytes) * 1e-9, ws.warm_done ? 1 : 0);
+    }
+  }
   head_->set_ids(tokens, rows);  // (waits for the queues: the pinned buffers below are free)
   t_ = StepTimes{};
   table_rows(tokens, rows, pos_, eng_pin_);

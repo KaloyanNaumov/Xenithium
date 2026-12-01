@@ -296,6 +296,9 @@ class Model {
   struct Group;
   std::unique_ptr<Group> group_;
   int group_rows_ = 0;
+  double warm_hold_ms_ = 0;      // XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): pause of the warm read per decode step; 0 = off
+  bool in_prompt_ = false;       // inside prompt(): its steps are not decode steps
+  bool warm_held_ = false;       // the first pause was logged
   int64_t stream_reserve_ = 0;  // the VRAM per card the load kept out of the hot set for the stream (0: stream off)
   GroupStats gst_;
 };
