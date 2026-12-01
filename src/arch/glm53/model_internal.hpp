@@ -96,6 +96,13 @@ struct Model::Group {
   // XEN_PROMPT_STREAM_OVERLAP=1: the ring copies run on the card's copy engine (Fabric::copy), so piece k + 1's copy runs
   // while piece k's call runs on the compute queue. 0 (the default for now): the copies run on the compute queue.
   bool overlap = false;
+  // XEN_PROMPT_STREAM_FEW=N (0 = off, the default): in a stream layer, each card's cold experts with fewer than N pairs
+  // in the group (at most few_cap pairs, fewest first) go to the CPU pool (run_group); the rest stream. The pool's
+  // outputs go to the card in one copy (few_pin -> ring half 0) and moe_pairs_add adds them after the hot experts' call.
+  int few = 0, few_cap = 0;
+  // XEN_PROMPT_STREAM_XCHG=1 with the live expert exchange: the stream path stays on and prefill_group rebuilds each
+  // card's hot tables at its start (the exchange changes the hot sets only at decode step boundaries)
+  bool rehot = false;
   int slots = 0, pass_rows = 512, pieces_max = 0;
   double ratio = 12;
   size_t stride = 0;
@@ -112,6 +119,10 @@ struct Model::Group {
     kernels::MoeCpuFill fill;
     sycl::event dma[2];
     sycl::event cmp[2];  // overlap: the compute queue's barrier after the call that read vram[h]
+    // few: pinned [few_cap][hidden] fp32 outputs, then int32 pe [few_cap], urow [few_cap], uoff [few_cap + 1] (the same
+    // layout at vram[0]); the layer's pairs and rows (0: none)
+    uint8_t *few_pin = nullptr;
+    int few_n = 0, few_u = 0;
   } st[2];
 };
 

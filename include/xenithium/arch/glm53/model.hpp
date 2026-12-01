@@ -210,10 +210,14 @@ class Model {
     double stream_ms = 0, fill_ms = 0;
     // card 0's streamed experts by their pairs in the call: [1, 4), [4, 8), [8, 16), [16, 32), [32, ...): experts, pairs
     uint64_t few_experts[5] = {}, few_pairs[5] = {};
+    // XEN_PROMPT_STREAM_FEW: card 0's cold experts and pairs the pool computed in stream layers; the host ms of those runs
+    uint64_t few_pool_experts = 0, few_pool_pairs = 0;
+    double few_pool_ms = 0;
   };
   const GroupStats &group_stats() const { return gst_; }
   void reset_group_stats() { gst_.calls = 0, gst_.chunks = 0, gst_.pass_a_ms = gst_.pool_ms = gst_.pass_b_ms = gst_.head_ms = gst_.total_ms = 0, gst_.cold_pairs = gst_.served = gst_.missed = 0, gst_.stream_layers = gst_.pool_layers = gst_.streamed = gst_.stream_bytes = 0, gst_.stream_ms = gst_.fill_ms = 0;
-    for (int i = 0; i < 5; ++i) gst_.few_experts[i] = gst_.few_pairs[i] = 0; }
+    for (int i = 0; i < 5; ++i) gst_.few_experts[i] = gst_.few_pairs[i] = 0;
+    gst_.few_pool_experts = gst_.few_pool_pairs = 0, gst_.few_pool_ms = 0; }
 
  private:
   struct Card;
@@ -231,6 +235,9 @@ class Model {
   void setup_group(const l0::Loader &loader);  // loader: the free VRAM per card (the floor XEN_PROMPT_GROUP_FLOOR_GIB)
   void release_group();
   void stream_layer(int m, int n);  // the prompt group's stream path for MoE slot m (model_group.cpp)
+  // XEN_PROMPT_STREAM_FEW: before stream_layer, the pool computes each card's few-row cold experts (pe: per card, the
+  // layer's cold experts and their pairs)
+  void few_split(int m, int chunks, int cap, const std::vector<std::pair<uint64_t, int>> *pe);
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)

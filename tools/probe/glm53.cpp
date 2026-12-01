@@ -406,6 +406,9 @@ int cmd_glm53(int argc, char **argv) {
       for (int i = 0; i < 5; ++i)
         std::printf(" %s %llu/%llu", bin[i], static_cast<unsigned long long>(gs.few_experts[i]), static_cast<unsigned long long>(gs.few_pairs[i]));
       std::printf("\n");
+      if (gs.few_pool_experts > 0)
+        std::printf("glm53: prompt group few-row experts on the pool (XEN_PROMPT_STREAM_FEW, card 0): %llu experts, %llu pairs, host ms %.1f\n",
+                    static_cast<unsigned long long>(gs.few_pool_experts), static_cast<unsigned long long>(gs.few_pool_pairs), gs.few_pool_ms);
     }
   }
   if (profile_prompt) {

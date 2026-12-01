@@ -24,6 +24,7 @@
 #include "model_internal.hpp"
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_pairs.hpp"
 #include "xenithium/kernels/rows.hpp"
 
 namespace xenithium::arch::glm53 {
@@ -131,8 +132,9 @@ void Model::setup_group(const l0::Loader &loader) {
   }
   // The stream path: what is left of the budget after the group buffers and the stream's own buffers is the ring.
   // The stream path builds each MoE slot's hot table once, here: with the live expert exchange on (hot sets change), off.
-  std::string stream_note = opt_.exchange.on ? "stream off (the live expert exchange is on)" : "stream off (XEN_PROMPT_STREAM=0)";
-  if (env_int("XEN_PROMPT_STREAM", 1) != 0 && !opt_.exchange.on) {
+  const bool xchg_stream = env_int("XEN_PROMPT_STREAM_XCHG", 0) != 0;
+  std::string stream_note = opt_.exchange.on && !xchg_stream ? "stream off (the live expert exchange is on; XEN_PROMPT_STREAM_XCHG=1 keeps it on)" : "stream off (XEN_PROMPT_STREAM=0)";
+  if (env_int("XEN_PROMPT_STREAM", 1) != 0 && (!opt_.exchange.on || xchg_stream)) {
     const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
     const int PR = std::max(32, env_int("XEN_PROMPT_STREAM_PASS", 512));
     const char *rv = std::getenv("XEN_PROMPT_STREAM_RATIO");
@@ -157,6 +159,13 @@ void Model::setup_group(const l0::Loader &loader) {
     } else {
       grp->stream = true, grp->slots = slots, grp->pieces_max = (E + slots - 1) / slots;
       grp->overlap = env_int("XEN_PROMPT_STREAM_OVERLAP", 0) != 0;
+      grp->rehot = opt_.exchange.on;
+      grp->few = std::max(0, env_int("XEN_PROMPT_STREAM_FEW", 0));
+      if (grp->few > 0) {  // the outputs and the lists fit in ring half 0 (VRAM)
+        const size_t per = static_cast<size_t>(H) * 4 + 12;
+        grp->few_cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_STREAM_FEW_PAIRS", 1024))),
+                                                         (static_cast<size_t>(slots) * grp->stride - 4) / per));
+      }
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         Group::PerCard &P = grp->card[c];
@@ -209,10 +218,14 @@ void Model::setup_group(const l0::Loader &loader) {
           T.pin[h] = static_cast<uint8_t *>(pin(static_cast<size_t>(slots) * grp->stride));
         }
         T.cold.reserve(static_cast<size_t>(E));
+        if (grp->few > 0) T.few_pin = static_cast<uint8_t *>(pin(static_cast<size_t>(grp->few_cap) * (static_cast<size_t>(H) * 4 + 12) + 4));
       }
-      char b[300];
-      std::snprintf(b, sizeof b, "stream on: ring 2 x %d blobs of %.2f MiB per card, pass %d rows (%s), copies on the %s, a layer streams when its cold pairs >= %.1f x its cold experts", slots,
-                    static_cast<double>(grp->stride) / 1048576.0, PR, xp ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio);
+      char fw[160] = "";
+      if (grp->few > 0) std::snprintf(fw, sizeof fw, ", cold experts with < %d pairs on the pool (at most %d pairs)", grp->few, grp->few_cap);
+      if (grp->rehot) std::snprintf(fw + std::strlen(fw), sizeof fw - std::strlen(fw), ", hot tables rebuilt at each group prompt (live exchange)");
+      char b[460];
+      std::snprintf(b, sizeof b, "stream on: ring 2 x %d blobs of %.2f MiB per card, pass %d rows (%s), copies on the %s, a layer streams when its cold pairs >= %.1f x its cold experts%s", slots,
+                    static_cast<double>(grp->stride) / 1048576.0, PR, xp ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio, fw);
       stream_note = b;
     }
   }
@@ -281,6 +294,16 @@ void Model::stream_layer(int m, int n) {
     if (prun_ && c == 0) {
       prun_->moe.push_back(ev);
       part_mark(kPartMoe);
+    }
+    if (T.few_n > 0) {  // XEN_PROMPT_STREAM_FEW: the pool's outputs (few_split) -> ring half 0 -> added to the partial
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      const size_t cp = static_cast<size_t>(G.few_cap), H = static_cast<size_t>(cfg_.hidden);
+      q.memcpy(T.vram[0], T.few_pin, static_cast<size_t>(T.few_n) * H * 4);
+      q.memcpy(T.vram[0] + cp * H * 4, T.few_pin + cp * H * 4, (3 * cp + 1) * 4);
+      const auto *li = reinterpret_cast<const int32_t *>(T.vram[0] + cp * H * 4);  // pe, urow, uoff
+      k::moe_pairs_add(q, T.few_u, cfg_.hidden, cfg_.topk, li + cp, li + 2 * cp, li, reinterpret_cast<const float *>(T.vram[0]), T.ids, T.topw, T.yf);
+      T.cmp[0] = q.ext_oneapi_submit_barrier();  // overlap: piece 0's copy into ring half 0 waits for it
+      T.few_n = T.few_u = 0;
     }
   }
   // piece k's table (pinned host): each of its experts -> its blob in VRAM half k & 1
@@ -365,6 +388,96 @@ void Model::stream_layer(int m, int n) {
   }
 }
 
+// XEN_PROMPT_STREAM_FEW: per card, the cold experts with fewer than G.few pairs (fewest first, at most few_cap pairs in
+// all) leave the stream list. The pool computes them: run_group on the chunks' mailboxes, cut down to those experts (pass
+// A is done, the card does not read them again in this layer). Their outputs go to few_pin, sorted by group row, then
+// expert id; stream_layer copies them to the card and adds them after the hot experts' call.
+void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<uint64_t, int>> *pe) {
+  Group &G = *group_;
+  const size_t H = static_cast<size_t>(cfg_.hidden);
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint64_t> few[2];
+  bool any = false;
+  for (int c = 0; c < nc_; ++c) {
+    Group::StreamCard &T = G.st[c];
+    T.few_n = T.few_u = 0;
+    std::vector<std::pair<int, uint64_t>> v;  // (pairs, handle)
+    for (const auto &p : pe[c])
+      if (p.second > 0 && p.second < G.few) v.emplace_back(p.second, p.first);
+    std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    int tot = 0;
+    for (const auto &x : v) {
+      if (tot + x.first > G.few_cap) break;
+      tot += x.first, few[c].push_back(x.second);
+    }
+    if (few[c].empty()) continue;
+    any = true;
+    auto is_few = [&](uint64_t h) { return std::find(few[c].begin(), few[c].end(), h) != few[c].end(); };
+    for (int ch = 0; ch < chunks; ++ch) {
+      k::MoeCpuMail &ml = G.card[c].mail[ch];
+      const int nm = std::min<int>(std::max(ml.n, 0), k::kMoeCpuMax);
+      int j = 0;
+      for (int i = 0; i < nm; ++i)
+        if (is_few(ml.blob[i])) ml.mask[j] = ml.mask[i], ml.blob[j] = ml.blob[i], ++j;
+      ml.n = j;
+    }
+    T.cold.erase(std::remove_if(T.cold.begin(), T.cold.end(), is_few), T.cold.end());
+    if (c == 0) gst_.few_pool_experts += few[c].size(), gst_.few_pool_pairs += static_cast<uint64_t>(tot);
+  }
+  if (!any) return;
+  std::exception_ptr err;
+  std::thread t1;
+  if (nc_ > 1 && !few[1].empty())
+    t1 = std::thread([&] {
+      try {
+        cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
+      } catch (...) {
+        err = std::current_exception();
+      }
+    });
+  try {
+    if (!few[0].empty()) cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
+  } catch (...) {
+    if (t1.joinable()) t1.join();
+    throw;
+  }
+  if (t1.joinable()) t1.join();
+  if (err) std::rethrow_exception(err);
+  struct Pair {
+    int row, e, a;
+  };
+  std::vector<Pair> L;
+  for (int c = 0; c < nc_; ++c) {
+    if (few[c].empty()) continue;
+    Group::StreamCard &T = G.st[c];
+    const k::MoeCpuGroup &g = G.pool[c];
+    L.clear();
+    for (int x = 0; x < g.experts(); ++x) {
+      const uint64_t hd = g.handle[static_cast<size_t>(x)];
+      const int e = static_cast<int>(hd & 0xffffffffu);
+      if (static_cast<int>((hd >> 32) & 0x7fffffffu) != m || e < 0 || e >= cfg_.experts) throw std::logic_error("glm53 model: prompt few-row experts: a handle of another layer");
+      for (int a = g.pair0[static_cast<size_t>(x)]; a < g.pair0[static_cast<size_t>(x) + 1]; ++a) {
+        const size_t idx = static_cast<size_t>(g.xr[static_cast<size_t>(a)] - g.x) / H;  // chunk ch's row r at ch x kMoeCpuRows + r
+        L.push_back({static_cast<int>(idx / k::kMoeCpuRows) * cap + static_cast<int>(idx % k::kMoeCpuRows), e, a});
+      }
+    }
+    if (static_cast<int>(L.size()) > G.few_cap) throw std::logic_error("glm53 model: prompt few-row experts: more pairs than the cap");
+    std::sort(L.begin(), L.end(), [](const Pair &a, const Pair &b) { return a.row != b.row ? a.row < b.row : a.e < b.e; });
+    const size_t cp = static_cast<size_t>(G.few_cap);
+    float *v = reinterpret_cast<float *>(T.few_pin);
+    int32_t *li = reinterpret_cast<int32_t *>(T.few_pin + cp * H * 4), *urow = li + cp, *uoff = li + 2 * cp;
+    int u = 0;
+    for (size_t p = 0; p < L.size(); ++p) {
+      std::memcpy(v + p * H, g.yr[static_cast<size_t>(L[p].a)], H * 4);
+      li[p] = L[p].e;
+      if (p == 0 || L[p].row != L[p - 1].row) urow[u] = L[p].row, uoff[u] = static_cast<int32_t>(p), ++u;
+    }
+    uoff[u] = static_cast<int32_t>(L.size());
+    T.few_n = static_cast<int>(L.size()), T.few_u = u;
+  }
+  gst_.few_pool_ms += ms_since(t0);
+}
+
 void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
   if (!group_) throw std::logic_error("glm53 model: prefill_group without XEN_PROMPT_GROUP");
   Group &G = *group_;
@@ -373,6 +486,15 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
   const auto t_all = std::chrono::steady_clock::now();
+  if (G.stream && G.rehot) {  // the live exchange: each card's hot tables as the store places the experts now
+    const int E = cfg_.experts, M = cfg_.moe_layers();
+    std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E);
+    for (int c = 0; c < nc_; ++c) {
+      for (int m = 0; m < M; ++m)
+        for (int e = 0; e < E; ++e) hot[static_cast<size_t>(m) * E + e] = experts_->hot(m, e) ? experts_->card_blob(m, e, c) : nullptr;
+      fab_.compute(static_cast<size_t>(c)).memcpy(G.st[c].hot, hot.data(), hot.size() * 8).wait();
+    }
+  }
   Sets &S = *sets_;
   const auto &hs = S.mhc.shape;
   const int L = cfg_.layers, H = cfg_.hidden, cap = step_cap_, NC = (n + cap - 1) / cap;
@@ -476,7 +598,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     // The layer's cold experts and pairs from the chunks' mailboxes. Card 0's counts choose the path for both cards (the
     // cards route the same rows the same way; each card streams its own list).
     uint64_t pairs0 = 0;
-    std::vector<std::pair<uint64_t, int>> pe0;  // card 0's cold experts and their pairs (stream path only)
+    std::vector<std::pair<uint64_t, int>> pe[2];  // stream path: each card's cold experts (first-seen order) and their pairs
     for (int c = 0; c < nc_; ++c) {
       if (G.stream) G.st[c].cold.clear();
       for (int ch = 0; ch < NC; ++ch) {
@@ -485,23 +607,17 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         for (int i = 0; i < nm; ++i) {
           const int pc = __builtin_popcount(ml.mask[i]);
           if (c == 0) pairs0 += static_cast<uint64_t>(pc);
-          if (G.stream) G.st[c].cold.push_back(ml.blob[i]);
-          if (G.stream && c == 0) {
-            auto it = std::find_if(pe0.begin(), pe0.end(), [&](const auto &p) { return p.first == ml.blob[i]; });
-            if (it == pe0.end()) pe0.emplace_back(ml.blob[i], pc);
+          if (G.stream) {
+            auto it = std::find_if(pe[c].begin(), pe[c].end(), [&](const auto &p) { return p.first == ml.blob[i]; });
+            if (it == pe[c].end()) pe[c].emplace_back(ml.blob[i], pc);
             else it->second += pc;
           }
         }
       }
-      if (G.stream) {  // first-seen order, each expert once
-        auto &v = G.st[c].cold;
-        std::vector<uint64_t> u;
-        u.reserve(v.size());
-        for (uint64_t h : v)
-          if (std::find(u.begin(), u.end(), h) == u.end()) u.push_back(h);
-        v.swap(u);
-      }
+      if (G.stream)
+        for (const auto &p : pe[c]) G.st[c].cold.push_back(p.first);
     }
+    const auto &pe0 = pe[0];
     cold_pairs += pairs0;
     if (G.stream && !G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size())) {
       for (const auto &p : pe0) {
@@ -509,6 +625,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         ++gst_.few_experts[b], gst_.few_pairs[b] += static_cast<uint64_t>(p.second);
       }
       const auto tsl = std::chrono::steady_clock::now();
+      if (G.few > 0) few_split(m, NC, cap, pe);
       stream_layer(m, n);
       gst_.stream_ms += ms_since(tsl);
       tp += ms_since(t0);
