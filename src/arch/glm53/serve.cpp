@@ -57,14 +57,16 @@ ModelOptions model_options(const serve::Options &o) {
   mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
   mo.graphs = o.graphs;
   mo.threads = o.threads;
-  // The live expert exchange: env only while it is measured (docs/server-env.md). --expert-exchange is qwen38's, and
-  // start-server.sh sets it on.
-  if (const char *v = util::env_value("XEN_EXCHANGE_LIMIT")) {
+  // The live expert exchange, on at limit 4 unless XEN_EXCHANGE_LIMIT says otherwise (docs/server-env.md; slot 15 on the
+  // P1 request: 37.47 tok/s at 4, 36.43 at 2, 31.51 off). --expert-exchange is qwen38's, and start-server.sh sets it on.
+  mo.exchange.on = true;
+  mo.exchange.limit = 4;
+  if (const char *v = std::getenv("XEN_EXCHANGE_LIMIT"); v != nullptr && v[0] != '\0') {
     char *end = nullptr;
     const long n = std::strtol(v, &end, 10);
-    if (*end != '\0' || n < 1 || n > common::ExpertExchange::kMaxLimit)
-      throw serve::OptionError("XEN_EXCHANGE_LIMIT=" + std::string(v) + ": 1.." + std::to_string(common::ExpertExchange::kMaxLimit) + " exchanges per step (unset, empty or 0 = off)");
-    mo.exchange.on = true;
+    if (*end != '\0' || n < 0 || n > common::ExpertExchange::kMaxLimit)
+      throw serve::OptionError("XEN_EXCHANGE_LIMIT=" + std::string(v) + ": 0.." + std::to_string(common::ExpertExchange::kMaxLimit) + " exchanges per step (unset or empty = 4, 0 = off)");
+    mo.exchange.on = n > 0;
     mo.exchange.limit = static_cast<int>(n);
   }
   if (const char *v = std::getenv("XEN_EXCHANGE_CACHE_GIB"); v != nullptr && v[0] != '\0') mo.exchange.cache_gib = std::atof(v);  // 0 = no limit
