@@ -412,9 +412,10 @@ void iq_check(const MoeShape &s, const MoeWeights &w, int kM) {
 // 1,1), iq4_xs its one form.
 template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, IqConfig c) {
-  if constexpr (std::is_same_v<DEC, DecIq1m>) {  // no signs. lookup 1 (global, the default) or 3 (SLM)
+  if constexpr (std::is_same_v<DEC, DecIq1m>) {  // no signs. lookup 3 (SLM, the default with PQ) or 1 (global)
+    // Card B, 23:32, layer 0, 1 row x 6 experts: 3,1 71.1 us, 1,1 87.3 us.
     if constexpr (PQ)
-      if (c.lookup >= 3) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
+      if (c.lookup == 0 || c.lookup >= 3) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
     return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
   } else {
     if constexpr (PQ) {
@@ -482,12 +483,17 @@ sycl::event gu_by_type(sycl::queue &q, const IqGuArgs &a, int nl, int inter_c, i
 template <typename DEC>
 sycl::event dn_by_type(sycl::queue &q, IqDnArgs a, int nl, int inter_c, int dn_nb, int rows, IqConfig c) {
   if constexpr (kDsDown<DEC>) {
-    // 5 super-blocks per card row: one work-item per 8-row group (S 1), one row per pass. With 32-row steps most
-    // experts get about 1 row. MR > 1 adds MR x 320 dwords of activations to the 744 dwords of weights.
+    // 5 super-blocks per card row: one work-item per 2-row group (S 1), one row per pass. With 32-row steps most
+    // experts get about 1 row. Rows per work-item: 2 (the default), 4, or 8 (also every lookup / sign variant). Card B,
+    // 00:49-00:53, 1 row x 6 experts, rows 2 / 4 / 8: iq2_xs 34 / 55 / 189-440 us, iq2_xxs 31 / 50 / 198-408 us, iq1_m
+    // 29 / 46 / 64-112 us (rows 8: two levels from run to run).
     if (dn_nb != 5) throw std::invalid_argument("moe_iq_down: iq1_m / iq2_xxs / iq2_xs down needs 5 super-blocks per card row");
     a.S = 1;
-    if (a.pq.base) return dn_by_variant<DEC, 5, 8, 1, true>(q, a, nl, c);
-    return dn_by_variant<DEC, 5, 8, 1, false>(q, a, nl, c);
+    constexpr int LK = std::is_same_v<DEC, DecIq1m> ? 1 : 2, SG = std::is_same_v<DEC, DecIq1m> ? 1 : 2;
+    if (!a.pq.base) return iq_down<DEC, LK, SG, 5, 2, 1, false, false>(q, a, nl);
+    if (c.rows == 8 || c.lookup != 0) return dn_by_variant<DEC, 5, 8, 1, true>(q, a, nl, c);
+    if (c.rows == 4) return iq_down<DEC, LK, SG, 5, 4, 1, false, true>(q, a, nl);
+    return iq_down<DEC, LK, SG, 5, 2, 1, false, true>(q, a, nl);
   } else {
   if (c.nb == 4 && rows == 1 && inter_c % (4 * kQK) == 0) {  // 1-row steps only (4 rows x 4 blocks spill)
     a.S = inter_c / (4 * kQK);
