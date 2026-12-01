@@ -14,7 +14,8 @@ namespace xenithium::kernels {
 // 4 = the table in SLM with 64-bit gathers (gate_up only), 5 = the table in registers (iq2_xxs gate_up, iq3_xxs down).
 // Default: gate_up 2,2; down iq3_xxs 3,2 (iq4_xs has one form).
 // signs: 1 = 16-entry register table (V2's), 2 = multiply / mask arithmetic.
-// rows: weight rows per work-item (8 or 16). nb: super-blocks per work-item along k (down: 2 or 4).
+// rows: weight rows per work-item (gate_up 8 or 16; DeepSeek's 5-block down 2, 4 or 8). nb: super-blocks per
+// work-item along k (down: 2 or 4).
 struct IqConfig {
   int lookup = 0, signs = 0, rows = 0, nb = 0, groups = 0;
 };
