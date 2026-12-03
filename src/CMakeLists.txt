@@ -28,7 +28,8 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp
-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
+  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp
+  text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
@@ -42,7 +43,7 @@ xenithium_host(xenithium_eval)
 target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
-  model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/vision.cpp
+  model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/vision.cpp model/gguf.cpp model/gguf_dequant.cpp
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)

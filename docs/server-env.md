@@ -275,7 +275,7 @@ speed is a B70's: for B60 / B65 speed, scale by arithmetic (memory-bound parts b
 
 ## Switches the server reads itself
 
-The settings in this section and the next two are read from the environment by the server itself (not by
+The settings in this section and the sections after it are read from the environment by the server itself (not by
 `start-server.sh`, not in `server.env`'s defaults); `start-server.sh` passes on whatever a settings file or the shell
 sets. A switch is on only when set to a non-empty value other than `0`: unset, empty and `0` are all off (the trained
 page selection's switches: on only with the value `1`).
@@ -283,6 +283,18 @@ page selection's switches: on only with the value `1`).
 | variable | meaning |
 | --- | --- |
 | `XEN_PREFILL_SHARE` | How the loop divides its time between reading new prompts and generating for the requests that are already answering. By default every loop turn runs one prompt call (or one part of a split call) next to the generation step, so a long prompt arriving slows down every stream that is generating while it is read. With a share `s` between 0 and 1, while any request generates, prompt reading gets about `s` of the loop's wall time and generation the rest; with nothing generating, prompts run at full speed again.<br><br>`empty`  off: one prompt call or part every loop turn (the default)<br>`0.33`  about a third of the time for prompts, two thirds for generation<br><br>Gives: + steadier and faster generation for the users already answering while long prompts arrive (interactive serving with several users).<br>Takes: - a long prompt can take longer to read while others generate (it gets at most its share).<br>Note: every model. 0 and 1 also mean off.<br>Output: the same. |
+
+The GPU-side wait bounds (every model):
+
+- `XEN_WAIT_TICK_MHZ`: The GPU-side waits (the cards' mailboxes, the wire flags) count GPU
+  timestamp ticks, and the tick rate follows the GT clock. The wait bounds below become ticks at this rate. A card that
+  runs below it waits longer than the bound says, and a hung wait can then pass the driver's preemption timeout and end
+  in an engine reset instead of the wait's error word. Empty: 2800 (the top GT clock of the Arc Pro B-series). `1200`:
+  the bounds hold on a card that runs at 1.2 GHz (an idle or power-capped card). Note: every model. Output: the same.
+- `XEN_STEP_WAIT_MS`: The bound of each GPU-side wait in a decode, verify or draft step, in ms (1..60000). Empty: 1000.
+  Note: every model.
+- `XEN_PROMPT_WAIT_MS`: The bound of each GPU-side wait in a prompt call, in ms (1..60000): the partner card can lag by
+  a layer of a long call. Empty: 4000. Note: every model.
 
 ## Trained page selection (Qwen3.8-27B)
 
@@ -335,6 +347,17 @@ Read by the server itself like the switches above. Leave them unset in productio
 | `XEN_PF_DENSE_ONEDNN_LOG` | qwen38 diagnostic for the oneDNN prompt GEMMs of the dense trunk (XEN_PREFILL_GEMM onednn): one line per new matrix shape saying whether oneDNN or the engine's own kernel runs it (oneDNN is kept only where it gives the engine's bits). |
 | `XEN_PF_DENSE_ONEDNN_SLOTS` | qwen38, oneDNN prompt GEMMs of the dense trunk: how many repacked weight matrices stay cached on each card.<br><br>`empty`  4 (the default)<br><br>More: + fewer repacks during long prompts; - VRAM (one largest int8 matrix per slot). |
 | `XEN_PF_ONEDNN_SLOTS` | The int4 prompt GEMMs on oneDNN (XEN_PREFILL_GEMM onednn): how many repacked int4 weight matrices stay cached on each card.<br><br>`empty`  2 (the default)<br><br>More: + fewer repacks per prompt call; - VRAM (one repacked matrix per slot). |
+
+Tuning knobs of the GGUF IQ expert paths, for measurements; leave them unset:
+
+- `XEN_MOE_CPU_PIN0`, `XEN_MOE_CPU_PIN1`, ...: the CPU pool of card N runs one thread on each listed core (for example
+  `0-7,16-19`), in place of `--moe-cpu-threads` and `--moe-cpu-cores`.
+- `XEN_MOE_CPU_FAST`: `1` runs the pool's IQ jobs in tiles (`XEN_MOE_CPU_GU_TILES`, empty: 1; `XEN_MOE_CPU_DN_TILES`,
+  empty: 4) with a read-ahead of `XEN_MOE_CPU_LEAD` bytes per stream (empty: 2048). The same sums: the bits do not change.
+- `XEN_IQ_PREQ`: `0` makes each work-item of the IQ decode kernels quantise its own activations (the tests compare it
+  with the default, one pre-quantised copy per step).
+- `XEN_IQ_ROWS`: `dp4a` runs the IQ prompt rows on the decode kernels' int8 form instead of DPAS (for the tests).
+- `XEN_STORE_COPY_WAIT_MS`: how long the IQ expert store waits for one copy to a card at load (empty: 10000 ms).
 
 Request-level features need no setting: structured output (`response_format` json_object /
 json_schema, `guided_json`, `guided_choice`, `structured_outputs` json / choice, `tool_choice`

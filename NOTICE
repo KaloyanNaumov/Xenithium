@@ -20,3 +20,41 @@ Romano, "Accelerating Speculative Decoding with Block Diffusion Draft Trees" (ar
 implementation https://github.com/liranringel/ddtree (MIT licensed). No code from that repository is distributed
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
+
+ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
+Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
+Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,
+iq3xxs_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl), the IQ and K-quant dequantisation routines
+(dequantize_row_*), the AVX-512 IQ codebooks of the CPU path, and the reference roundings that the host references and
+tests reproduce (quantize_row_q8_0 / quantize_row_q8_K). Each of these files carries the notice
+"Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.":
+  include/xenithium/kernels/tile/iq_tile.hpp
+  src/kernels/moe/moe_iq_ref.cpp
+  src/kernels/moe/moe_iq.cpp
+  src/kernels/moe/moe_iq_dec.hpp
+  src/kernels/moe/moe_cpu_iq.cpp
+  src/kernels/moe/moe_cpu_iq_tables.hpp
+  src/model/gguf_dequant.cpp
+  tests/test_moe_iq_ds_host.cpp
+
+MIT License
+
+Copyright (c) 2023-2024 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
