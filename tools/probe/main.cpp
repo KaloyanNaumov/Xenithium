@@ -57,6 +57,7 @@
 // per card against the raw-tensor reference
 // rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] a hot-expert ranking (XRC1) for a MoE
 // checkpoint (qwen38) from the decode routes of chat prompts (rank.cpp; scripts/make-hot-rank.sh)
+// glm53 --model DIR [...] the GLM-5.3-Flash device model on two cards: prompt, decode, fed and golden checks (glm53.cpp)
 // model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
 // [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
@@ -1778,6 +1779,14 @@ int main(int argc, char **argv) {
   if (argc >= 2 && std::string(argv[1]) == "rank") {  // a hot-expert ranking for a MoE checkpoint (rank.cpp)
     try {
       return cmd_rank(argc - 2, argv + 2);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "glm53") {  // the GLM-5.3-Flash device model (glm53.cpp)
+    try {
+      return cmd_glm53(argc - 2, argv + 2);
     } catch (const std::exception &e) {
       std::fprintf(stderr, "error: %s\n", e.what());
       return 1;

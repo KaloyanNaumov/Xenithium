@@ -91,6 +91,8 @@ bool render_template_nanbeige(const std::vector<Message> &msgs, const std::vecto
                               std::string &out, std::string &err);
 bool render_template_flint(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
                            std::string &err);
+bool render_template_glm53(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
+                           std::string &err);
 
 // ---- output parser ---------------------------------------------------------------------------------
 
@@ -204,3 +206,8 @@ std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools,
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 
 }  // namespace xenithium:text:chat:detail
+
+namespace xenithium::text {
+// GLM-5.3-Flash's format (template_glm53.cpp): its template rendered by hand + the GLM-4.7 parser, reasoning always on.
+std::unique_ptr<ChatFormat> make_glm53_chat_format();
+}  // namespace xenithium:text

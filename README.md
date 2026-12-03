@@ -91,6 +91,7 @@ These are the benchmark-only numbers from [docs/trained-k8v4-qsa.md](docs/traine
 | Qwen3.8-27B (Swift-1.5 Uncensored, GPTQ int4 baked) | `qwen35` | 2 / 1| `swift15-27b-int4-baked` (GPTQ int4 g128, int4 head and MTP layer): [Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `qwen38-27b-dflash2` (DFlash 2 only: DSpine needs a bf16 head) |
 | Nanbeige4.3-33B | `llama` | 2 / 1 | `nanbeige43-33b-int4` (int4 g32 zero-point): [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | - |
 | Recursive Flint INT4 | `flint` | 2 / 1 | `flint-int4` (MLX affine int4, 8-bit embedding): [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
+| GLM-5.3-Flash | `glm53` | 2 | a folder made by `xenithium-bake gguf-pack` from the llama.cpp GGUF (tested: UD-IQ2_XXS); the experts stay in the GGUF ([docs/models.md](docs/models.md#glm-53-flash-gguf)) | - |
 
 What each model brings:
 
@@ -105,6 +106,9 @@ What each model brings:
 - **Nanbeige4.3-33B** (dense Llama): many-row prefill, prefix cache; no drafter in the checkpoint.
 - **Recursive Flint INT4** (MoE, 256 experts top-6, sliding-window + full attention with sinks): many-row int4
   prefill, prefix cache, DFlash 2 drafter, step graphs, chat, reasoning and tool calls.
+- **GLM-5.3-Flash** (MoE, 288 experts top-8, KDA linear attention + MLA with sparse index selection, mHC): GGUF IQ
+  experts, hot ones in VRAM and cold ones on the CPU (AVX-512 or AVX2), live expert exchange, prompt group pass with
+  streamed experts, chat, reasoning and tool calls. One slot.
 
 The arch is picked from the checkpoint's `config.json` (`model_type`). Every model is checked against stored goldens:
 tokenizer and chat-render output (byte-equal) and the KL divergence of the next-token distribution on fixed token

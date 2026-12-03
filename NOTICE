@@ -35,6 +35,9 @@ tests reproduce (quantize_row_q8_0 / quantize_row_q8_K). Each of these files car
   src/kernels/moe/moe_cpu_iq.cpp
   src/kernels/moe/moe_cpu_iq_tables.hpp
   src/model/gguf_dequant.cpp
+  src/kernels/attention/mla_ref.cpp
+  tests/test_kda_host.cpp
+  tests/test_mla_host.cpp
   tests/test_moe_iq_ds_host.cpp
 
 MIT License
