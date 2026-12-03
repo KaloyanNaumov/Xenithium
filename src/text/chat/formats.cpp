@@ -176,6 +176,7 @@ class JinjaChat final : public text::ChatFormat {
     return tpl_->render(ctx, out, err);
   }
   bool thinking(const Value *v) const override { return base_->thinking(v); }
+  bool thinking_of(const Value *v, const Value *kwargs) const override { return base_->thinking_of(v, kwargs); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }

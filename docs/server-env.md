@@ -292,7 +292,7 @@ The GPU-side wait bounds (every model):
   in an engine reset instead of the wait's error word. Empty: 2800 (the top GT clock of the Arc Pro B-series). `1200`:
   the bounds hold on a card that runs at 1.2 GHz (an idle or power-capped card). Note: every model. Output: the same.
 - `XEN_STEP_WAIT_MS`: The bound of each GPU-side wait in a decode, verify or draft step, in ms (1..60000). Empty: 1000.
-  Note: every model. glm53 also caps the MoE CPU pool's wait (`--moe-cpu-timeout-ms`) at it.
+  Note: every model. glm53 and deepseek41 also cap the MoE CPU pool's wait (`--moe-cpu-timeout-ms`) at it.
 - `XEN_PROMPT_WAIT_MS`: The bound of each GPU-side wait in a prompt call, in ms (1..60000): the partner card can lag by
   a layer of a long call. Empty: 4000. Note: every model.
 
@@ -330,7 +330,7 @@ switches; [trained-k8v4-qsa.md](trained-k8v4-qsa.md) has the details and measure
 The glm53 server runs TP2 on cards 0 and 1 with one slot. The routed experts stay in the GGUF files: the hot experts
 fill the free VRAM less `--reserve` (default 3.5 GiB for this arch: the prompt group's scratch comes after the hot
 experts; a `--reserve` equal to the server default 0.25 counts as unset), and the MoE CPU pool computes every cold expert from the page cache
-([models.md](models.md#glm-53-flash-gguf)).
+([models.md](models.md#glm-53-flash-and-deepseek-v41-flash-gguf)).
 
 - `XEN_EXCHANGE_LIMIT`: glm53: the live expert exchange. During decode the most-read cold experts (computed by the CPU)
   move into VRAM in place of the least-read hot ones, at most this many per step, copied while the cards generate. The
@@ -380,6 +380,32 @@ experts; a `--reserve` equal to the server default 0.25 counts as unset), and th
 - `XEN_PROMPT_STREAM_FEW_PAIRS`: glm53 with `XEN_PROMPT_STREAM_FEW`: the most (row, expert) pairs per card and layer
   that go to the CPU pool; the rest stream as usual. Empty: 1024.
 
+## DeepSeek-V4.1-Flash (arch deepseek41)
+
+The deepseek41 server runs TP2 on cards 0 and 1 with one slot, and `--reserve` defaults to 3.5 GiB, as for glm53.
+`--context` is at most 262,080 tokens (the indexer takes at most 32,767 candidate blocks). The cold experts need the page cache, so the server refuses to load below `XEN_DS_MIN_MEM_GIB` of MemAvailable. It logs the
+counts of each request (hit rate, decode step times, drive MB for each decode token, the exchange's copies, the CPU
+pool) when the next request starts and at exit, and MemAvailable every 10 s.
+
+- `XEN_EXPERT_EXCHANGE` (`--expert-exchange`): the live expert exchange. During decode the most-read cold experts move
+  into VRAM in place of the least-read hot ones, copied while the cards generate. `on` (the default): the VRAM set
+  follows the traffic. `off`: the set placed at load stays.
+- `XEN_EXCHANGE_LIMIT`: with the exchange on, exchanges per step at most. Empty: 2. `0`: count the hit rate only, no
+  exchange. `1`..`8`: exchanges per step.
+- `XEN_EXCHANGE_CACHE_GIB`: with the exchange on, page cache kept for the GGUF pages of experts that entered VRAM.
+  Empty: 4. `0`: no limit.
+- `XEN_DS_MIN_MEM_GIB`: the MemAvailable (GiB) below which the server refuses to load. Empty: 60. `0`: no check.
+- `XEN_DS_PROMPT_GROUP`: the prompt group pass (as glm53's `XEN_PROMPT_GROUP`). Empty or `1`: on. `0`: the prompt runs
+  in decode steps. `XEN_DS_PROMPT_GROUP_ROWS` (empty: 4096) sets the rows per group call, `XEN_DS_PROMPT_GROUP_MIB`
+  (empty: 512) the VRAM per card for its buffers and `XEN_DS_PROMPT_GROUP_FLOOR_GIB` (empty: 3.0) the VRAM each card
+  keeps free after them.
+- `XEN_DS_PROMPT_STREAM`: the stream in the prompt group (as glm53's `XEN_PROMPT_STREAM`). Empty or `0`: off, the
+  group computes the cold experts on the CPU pool. `1`: on, through a VRAM ring of `XEN_DS_PROMPT_STREAM_MIB` (empty:
+  1536) per card taken from the hot set. With the expert exchange on, the stream also needs
+  `XEN_DS_PROMPT_STREAM_XCHG=1`; without it the group uses the CPU pool and takes no ring. `XEN_DS_PROMPT_STREAM_EXPERTS`,
+  `_OVERLAP`, `_XCHG`, `_PASS` and `_RATIO` work as glm53's `XEN_PROMPT_STREAM_*` switches; all are off (or the glm53
+  default) when empty.
+
 ## Diagnostic switches
 
 Read by the server itself like the switches above. Leave them unset in production: most slow the server down.
@@ -403,7 +429,7 @@ Read by the server itself like the switches above. Leave them unset in productio
 | `XEN_PF_DENSE_ONEDNN_SLOTS` | qwen38, oneDNN prompt GEMMs of the dense trunk: how many repacked weight matrices stay cached on each card.<br><br>`empty`  4 (the default)<br><br>More: + fewer repacks during long prompts; - VRAM (one largest int8 matrix per slot). |
 | `XEN_PF_ONEDNN_SLOTS` | The int4 prompt GEMMs on oneDNN (XEN_PREFILL_GEMM onednn): how many repacked int4 weight matrices stay cached on each card.<br><br>`empty`  2 (the default)<br><br>More: + fewer repacks per prompt call; - VRAM (one repacked matrix per slot). |
 
-Tuning knobs of the GGUF IQ expert paths (glm53), for measurements; leave them unset:
+Tuning knobs of the GGUF IQ expert paths (glm53, deepseek41), for measurements; leave them unset:
 
 - `XEN_MOE_CPU_PIN0`, `XEN_MOE_CPU_PIN1`, ...: the CPU pool of card N runs one thread on each listed core (for example
   `0-7,16-19`), in place of `--moe-cpu-threads` and `--moe-cpu-cores`.

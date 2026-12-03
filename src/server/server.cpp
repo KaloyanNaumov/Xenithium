@@ -1492,7 +1492,7 @@ struct Server::Impl final : core::EventSink {
         }
         prompt = std::move(expanded);
       }
-      thinking = chat_fmt->thinking(et);
+      thinking = chat_fmt->thinking_of(et, kw);
       tools_on = tools && tools->is_array() && !tools->arr.empty();
       no_tool_parse = tools_on && choice_mode == "none";
       if (tools_on) tools_val = *tools;

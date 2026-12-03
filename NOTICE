@@ -26,7 +26,7 @@ Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github
 Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,
 iq3xxs_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl), the IQ and K-quant dequantisation routines
 (dequantize_row_*), the AVX-512 IQ codebooks of the CPU path, and the reference roundings that the host references and
-tests reproduce (quantize_row_q8_0 / quantize_row_q8_K). Each of these files carries the notice
+tests reproduce (quantize_row_q8_0 / quantize_row_q8_K, the YaRN rope cache). Each of these files carries the notice
 "Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.":
   include/xenithium/kernels/tile/iq_tile.hpp
   src/kernels/moe/moe_iq_ref.cpp
@@ -35,6 +35,8 @@ tests reproduce (quantize_row_q8_0 / quantize_row_q8_K). Each of these files car
   src/kernels/moe/moe_cpu_iq.cpp
   src/kernels/moe/moe_cpu_iq_tables.hpp
   src/model/gguf_dequant.cpp
+  src/arch/deepseek41/engram_table.cpp
+  src/kernels/attention/csa_ref.cpp
   src/kernels/attention/mla_ref.cpp
   tests/test_kda_host.cpp
   tests/test_mla_host.cpp

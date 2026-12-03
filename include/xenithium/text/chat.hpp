@@ -64,6 +64,11 @@ class ChatFormat {
   // Does the generated text start inside the reasoning block for this request? (the parser's
   // view of chat_template_kwargs.enable_thinking: Python truthiness, default true)
   virtual bool thinking(const json::Value *enable_thinking) const = 0;
+  // The same for a template that also reads other chat_template_kwargs (kwargs: the request's object, or null).
+  virtual bool thinking_of(const json::Value *enable_thinking, const json::Value *kwargs) const {
+    (void)kwargs;
+    return thinking(enable_thinking);
+  }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares

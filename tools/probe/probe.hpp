@@ -161,6 +161,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
                   const std::string &mtp);  // serve.cpp
 int cmd_rank(int argc, char **argv);
 int cmd_glm53(int argc, char **argv);  // glm53.cpp
+int cmd_deepseek41(int argc, char **argv);  // deepseek41.cpp
 // The DFlash host-reference gate's view of a target (qwen35_dflash.cpp: qwen35's; dflash38.cpp: qwen38's).
 namespace xenithium::arch {
 class DFlash;
