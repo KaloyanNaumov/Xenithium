@@ -382,16 +382,25 @@ void host_ref_checks() {
   std::normal_distribution<float> nd(0.f, 3.f);
   std::vector<float> x(static_cast<size_t>(rows) * H);
   for (auto &v : x) v = bfv(nd(rng));
-  {  // 2. moe_route_ref == moe_route_ref_logits on its own logits, with the bias
+  {  // 2. moe_route_ref == moe_route_ref_logits on the fp32 router logits, with the bias
+    // (not on a.logits: those are rounded to bf16, and sigmoid_norm takes the fp32 logits)
+    const int E = m.s.experts;
+    std::vector<float> lg(static_cast<size_t>(rows) * E);
+    for (int r = 0; r < rows; ++r)
+      for (int e = 0; e < E; ++e) {
+        double acc = 0;
+        for (int i = 0; i < H; ++i) acc += static_cast<double>(x[static_cast<size_t>(r) * H + i]) * m.w.router[static_cast<size_t>(e) * H + i];
+        lg[static_cast<size_t>(r) * E + e] = static_cast<float>(acc);
+      }
     k::MoeRefOut a, b;
     k::moe_route_ref(m.s, rows, x.data(), m.w, a);
-    k::moe_route_ref_logits(m.s, rows, a.logits.data(), m.s.experts, m.w.route_bias.data(), b);
+    k::moe_route_ref_logits(m.s, rows, lg.data(), E, m.w.route_bias.data(), b);
     k::MoeRefOut nb;
     k::MoeShape s0 = m.s;
     s0.route_bias = false;
     k::moe_route_ref(s0, rows, x.data(), m.w, nb);
     expect(a.ids == b.ids && a.topw == b.topw && a.ids != nb.ids,
-           "host: moe_route_ref == moe_route_ref_logits on its logits; the bias changes the routing of this data");
+           "host: moe_route_ref == moe_route_ref_logits on the fp32 router logits; the bias changes the routing of this data");
   }
   // 3. moe_ref's h and out against plain loops (clamp 10, shared weight 1)
   k::MoeRefOut o;
@@ -663,7 +672,7 @@ Expert make_expert(std::mt19937 &rng, int H, int I, const k::MoeBlobLayout &lay,
   gptq(rng, I, H, 0.02f, qu, su, e.ref.up);
   gptq(rng, H, I, 0.02f, qd, sd, e.ref.down);
   e.blob.assign(stride, 0);
-  k::pack_w4_gptq_cat(qg.data(), qu.data(), I, 2 * I, H, e.blob.data() + lay.gu_codes);
+  k::pack_w4_gptq_cat_s4(qg.data(), qu.data(), I, 2 * I, H, e.blob.data() + lay.gu_codes);
   k::pack_w4_gptq(qd.data(), H, I, e.blob.data() + lay.dn_codes);
   auto *gs = reinterpret_cast<sycl::half *>(e.blob.data() + lay.gu_scales);
   for (int g = 0; g < H / 128; ++g)
