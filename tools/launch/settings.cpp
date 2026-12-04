@@ -205,6 +205,15 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Note: nothing is needed before the first start. That run uses the default placement and creates the file.\n"
        "Tip: `scripts/make-hot-rank.sh` (the Experts tab) seeds it from sample chats. Delete the file to start over."},
+      {"XEN_PLE_DIR",
+       "qwen38: a folder holding copies of the checkpoint's safetensors files that contain the n-gram (PLE) table. The table is read from there in place, a few rows per token, and never loaded.\n"
+       "\n"
+       "`empty`  the model's own folder\n"
+       "`a folder`  those files from there (for example on an SSD when the model sits on a slower drive)\n"
+       "\n"
+       "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
+       "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
+       "Output: the same."},
       {"XEN_MOE_CPU",
        "qwen38: the CPU computes part of the experts that did not fit in GPU memory (cold experts), while the cards compute the rest.\n"
        "\n"
@@ -1478,6 +1487,12 @@ std::vector<Spec> schema() {
     s.path_auto = true;
     s.allow_empty = true;
     s.names = {{"auto", "auto (recorded for this model)"}, {"", "none (default placement, not recorded)"}};
+  }
+  {
+    auto &s = add("XEN_PLE_DIR", "N-gram table folder", cap, Kind::Path);
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+    s.names = {{"", "the model's folder"}};
   }
   {
     auto &s = add("XEN_MOE_CPU", "CPU computes cold experts", cap, Kind::Choice);
