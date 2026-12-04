@@ -86,7 +86,7 @@ Decode and throughput rates are in tokens/s; prefill and long-context values are
 
 | Model | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Qwen3.8 Flash-Next** | `DFlash 2` | 16 | **353** | 319 / 592 / 693 / **757** | 7,736 / 7,922 / 7,744 | 217 / 186 | **1.0** | 100% |
+| **Qwen3.8 Flash-Next** | `DFlash 2` | 16 | **335** | 294 / 642 / 788 / **1,066** | 10,111 / 9,861 / 10,518 | 210 / 209 | **0.8** | 100% |
 
 </details>
 
@@ -99,8 +99,8 @@ Decode and throughput rates are in tokens/s; prefill and long-context values are
 | Model | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Recursive Flint INT4** | `DFlash 2` | 8 | **502** | 466 / 704 / **829** | 13,010 / 11,184 / 6,551 | 361 / 272 | **0.4** | 100% |
-| **Qwen3.8-27B AutoRound** | `DSpine b16` | 16 | **273** | 224 / 448 / 652 / **783** | 4,557 / 4,119 / 2,793 | 173 / 135 | **1.7** | 97% |
-| **Qwen3.8-27B Swift-1.5** | `DSpine b16` | 16 | **272** | 227 / 461 / 687 / **769** | 4,542 / 4,081 / 2,775 | 174 / 151 | **1.7** | 97% |
+| **Qwen3.8-27B AutoRound** | `DSpine b16` | 16 | **235** | 186 / 456 / 600 / **779** | 4,749 / 4,359 / 4,100 | 147 / 127 | **1.6** | 97% |
+| **Qwen3.8-27B Swift-1.5** | `DSpine b16` | 16 | **222** | 186 / 477 / 598 / **685** | 4,805 / 4,286 / 3,632 | 140 / 115 | **1.6** | 94% |
 | **Qwen3.8 Flash-Next** | `DFlash 2` | 16 | **145** | 120 / 183 / 205 / **214** | 2,676 / 2,717 / 2,577 | 123 / 99 | **2.9** | 100% |
 
 </details>
@@ -129,7 +129,7 @@ Decode and throughput rates are in tokens/s; prefill and long-context values are
 
 | Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **4 Cards** | `DFlash 2` | 16 | **353** | 319 / 592 / 693 / **757** | 7,736 / 7,922 / 7,744 | 217 / 186 | 1.0 |
+| **4 Cards** | `DFlash 2` | 16 | **335** | 294 / 642 / 788 / **1,066** | 10,111 / 9,861 / 10,518 | 210 / 209 | 0.8 |
 | **2 Cards** | `DFlash 2` | 16 | **145** | 120 / 183 / 205 / **214** | 2,676 / 2,717 / 2,577 | 123 / 99 | 2.9 |
 
 </details>
@@ -151,10 +151,25 @@ Decode and throughput rates are in tokens/s; prefill and long-context values are
 
 | Checkpoint & Config | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AutoRound (2 Cards)** | `DSpine b16` | 16 | **273** | 224 / 448 / 652 / **783** | 4,557 / 4,119 / 2,793 | 173 / 135 | 1.7 |
-| **Swift-1.5 (2 Cards)** | `DSpine b16` | 16 | **272** | 227 / 461 / 687 / **769** | 4,542 / 4,081 / 2,775 | 174 / 151 | 1.7 |
+| **AutoRound (2 Cards)** | `DSpine b16` | 16 | **235** | 186 / 456 / 600 / **779** | 4,749 / 4,359 / 4,100 | 147 / 127 | 1.6 |
+| **Swift-1.5 (2 Cards)** | `DSpine b16` | 16 | **222** | 186 / 477 / 598 / **685** | 4,805 / 4,286 / 3,632 | 140 / 115 | 1.6 |
 | **AutoRound (1 Card)** | `DSpine b16` | 8 | **155** | 132 / 266 / **389** / — | 2,470 / 2,151 / 1,394 | 97 / 71 | 3.1 |
 | **Swift-1.5 (1 Card)** | *None (Plain)* | 8 | **94** | 88 / 250 / **314** / — | 2,518 / 2,216 / 1,406 | 75 / 61 | 3.1 |
+
+**Recommended settings: Qwen3.8-27B AutoRound, 2 cards.** The AutoRound (2 Cards) row above ran with the server defaults plus these six settings; everything else is the default. Put them in `models/swift15-w4a16-autoround.env` (or edit them in `scripts/launch.sh`) and start with `XEN_MODEL_ENV=swift15-w4a16-autoround scripts/start-server.sh`:
+
+```bash
+XEN_MODEL=~/models/swift15-w4a16-autoround
+XEN_TP=2
+XEN_SLOTS=16                                    # default 4
+XEN_KV=int8-v4                                  # default int8
+XEN_PREFILL_CHUNK=2048                          # default 0
+XEN_PREFILL_SELECT=256                          # default 0
+XEN_PREFILL_GEMM=onednn-all                     # default onednn
+XEN_DRAFTER_MODEL=~/models/qwen38-27b-dspine-b16
+```
+
+The run used the default 262,144-token context, which gave a KV pool of 1,342,848 tokens on 2x 32 GB cards.
 
 </details>
 
