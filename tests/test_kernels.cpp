@@ -315,8 +315,8 @@ void test_dense(xenithium::Device &dev) {
   }
 }
 
-// dense_gemm at 33-64 rows (two launches: rows 0-31, then the rest at its own shape) == rows 0-31 and
-// rows 32.. as the caller's own two launches, bit for bit; int8 and bf16 weights, each k split.
+// dense_gemm at 33-128 rows (33-64: one launch at the 64-row shape or two launches; 65-128: rows 0-63, then the rest)
+// == rows 0-31 and rows 32.. as the caller's own two calls, bit for bit; int8 and bf16 weights, each k split.
 void test_dense_wide(xenithium::Device &dev) {
   using bf16 = sycl::ext::oneapi::bfloat16;
   constexpr int kFirst = kernels::kStepRows32, kRows = kernels::kMaxShape;
@@ -352,7 +352,7 @@ void test_dense_wide(xenithium::Device &dev) {
       w.n = s.n;
       w.k = s.k;
       bool same = true;
-      for (const int rows : {kRows, 48, kFirst + 1})
+      for (const int rows : {kRows, 96, kernels::kStepRows64, 48, kFirst + 1})
         for (const int ks : {0, 1, 4}) {
           if (ks > std::max(1, s.k / 128)) continue;
           const size_t n_all = static_cast<size_t>(rows) * s.n, n_first = static_cast<size_t>(kFirst) * s.n;
@@ -367,7 +367,7 @@ void test_dense_wide(xenithium::Device &dev) {
           same &= std::memcmp(all.data(), parts.data(), n_all * 4) == 0;
         }
       char what[128];
-      std::snprintf(what, sizeof what, "dense %s N=%d K=%d: 64 / 48 / 33 rows == rows 0-31 and 32.. as two launches, bit for bit", i8 ? "int8" : "bf16", s.n, s.k);
+      std::snprintf(what, sizeof what, "dense %s N=%d K=%d: 128 / 96 / 64 / 48 / 33 rows == rows 0-31 and 32.. as two calls, bit for bit", i8 ? "int8" : "bf16", s.n, s.k);
       expect(same, what);
     }
     bool refused = false;
@@ -378,7 +378,7 @@ void test_dense_wide(xenithium::Device &dev) {
     } catch (const std::invalid_argument &) {
       refused = true;
     }
-    expect(refused, "dense_gemm refuses 65 rows");
+    expect(refused, ("dense_gemm refuses " + std::to_string(kRows + 1) + " rows").c_str());
     dev.release(dx);
     dev.release(dwi);
     dev.release(dwb);

@@ -554,18 +554,20 @@ size_t df_topk_scratch_bytes(int n) {
 }
 
 // df_topk's mailbox hop: this card's [rows][16] list (src) out to the peer's inbox, the peer's into dst (zero + error
-// bit on a timeout). bump: the step counter moves after this hop (the last hop of a call).
+// bit on a timeout). bump: the step counter moves after this hop (the last hop of a call). One item per row; a step
+// above kEsimdGroupItems rows: an item's rows one after another, in the same order on every card.
 template <class Name>
 void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t *src, uint64_t *dst, uint32_t *inbox, uint32_t *peer_inbox, bool bump) {
   namespace esimd = sycl::ext::intel::esimd;
   int32_t *step = w.step;
   uint32_t *error = w.error;
   const uint64_t wait_cycles = w.wait_cycles;
-  q.parallel_for<Name>(sycl::nd_range<1>(kMaxRows, kMaxRows), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_local_id(0));
+  constexpr int kItems = kMaxRows < kEsimdGroupItems ? kMaxRows : kEsimdGroupItems;
+  q.parallel_for<Name>(sycl::nd_range<1>(kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int item = static_cast<int>(it.get_local_id(0));
     constexpr int W = 2 * kDfTopK;
     const int parity = step[0] & 1;
-    if (r < rows) {
+    for (int r = item; r < rows; r += kItems) {
       const esimd::simd<uint32_t, W> mine = esimd::block_load<uint32_t, W>(reinterpret_cast<const uint32_t *>(src + static_cast<size_t>(r) * kDfTopK));
       constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
                                             esimd::alignment<16>};
@@ -592,7 +594,7 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
       esimd::block_store<uint32_t, W>(reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(r) * kDfTopK), got);
     }
     esimd::barrier();
-    if (bump && r == 0) step[0] = step[0] + 1;
+    if (bump && item == 0) step[0] = step[0] + 1;
   });
 }
 
@@ -966,19 +968,29 @@ sycl::event df_ctx_stash(sycl::queue &q, int segs, int seg_rows, int cols, const
   });
 }
 
+// Rows of one df_rows_gather launch. The map rides in the kernel by value, a copy in every thread's private memory, so
+// the cards' private surfaces grow with its length: a wider step is a launch per kDfGatherRows rows.
+constexpr int kDfGatherRows = kStepRows64;
+
 sycl::event df_rows_gather(sycl::queue &q, int n, int cols, const bf16 *src, bf16 *dst, const int (&map)[kMaxRows]) {
   if (n < 1 || n > kMaxRows || cols % 8) throw std::invalid_argument("df_rows_gather: rows / columns");
   struct Map {
-    int r[kMaxRows];
-  } m;
-  for (int i = 0; i < kMaxRows; ++i) m.r[i] = map[i];
+    int r[kDfGatherRows] = {};
+  };
   const int c8 = cols / 8;
   const sycl::uint4 *s4 = reinterpret_cast<const sycl::uint4 *>(src);
-  sycl::uint4 *d4 = reinterpret_cast<sycl::uint4 *>(dst);
-  return q.parallel_for<DfRowsGatherK>(sycl::range<2>(static_cast<size_t>(n), static_cast<size_t>(c8)), [=](sycl::item<2> it) {
-    const int row = static_cast<int>(it[0]), c = static_cast<int>(it[1]);
-    d4[static_cast<size_t>(row) * c8 + c] = s4[static_cast<size_t>(m.r[row]) * c8 + c];
-  });
+  sycl::event last;
+  for (int row0 = 0; row0 < n; row0 += kDfGatherRows) {
+    const int rows = std::min(kDfGatherRows, n - row0);
+    Map m;
+    std::copy_n(map + row0, rows, m.r);
+    sycl::uint4 *d4 = reinterpret_cast<sycl::uint4 *>(dst) + static_cast<size_t>(row0) * c8;
+    last = q.parallel_for<DfRowsGatherK>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(c8)), [=](sycl::item<2> it) {
+      const int row = static_cast<int>(it[0]), c = static_cast<int>(it[1]);
+      d4[static_cast<size_t>(row) * c8 + c] = s4[static_cast<size_t>(m.r[row]) * c8 + c];
+    });
+  }
+  return last;
 }
 
 sycl::event df_rec_set(sycl::queue &q, int32_t *rec, int64_t ctx_p0, int slot) {

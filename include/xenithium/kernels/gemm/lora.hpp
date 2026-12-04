@@ -22,6 +22,10 @@ namespace xenithium::kernels {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
+// A call of up to this many rows is a decode step (the dense GEMM at the step's row shape); a longer one a prefill
+// chunk (the many-row GEMM). The scratch never holds fewer rows.
+inline constexpr int kLoraDecodeRows = kStepRows64;
+
 // One (card, layer, module) LoRA delta. a / b are the packed matrices (pack_dense_bf16); k is A's input dim
 // (this card's slice), n is B's output dim (this card's slice for column-parallel, full for row-parallel),
 // out_off the column offset of this module's B rows within the target buffer, scale = lora_alpha / r.

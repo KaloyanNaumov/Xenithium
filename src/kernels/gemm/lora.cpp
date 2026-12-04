@@ -28,7 +28,7 @@ sycl::event lora_apply(sycl::queue &q, int m, const bf16 *x, const LoraModule &l
   if (m < 1) throw std::invalid_argument("lora_apply: m >= 1");
   if (!lm.present()) return sycl::event{};
   if (lm.r16 > sc.r16 || lm.n > sc.n_max) throw std::invalid_argument("lora_apply: the scratch is short of the module");
-  if ((m <= kMaxShape ? row_shape(m) : m) > sc.rows) throw std::invalid_argument("lora_apply: the scratch is short of the call's rows");
+  if ((m <= kLoraDecodeRows ? row_shape(m) : m) > sc.rows) throw std::invalid_argument("lora_apply: the scratch is short of the call's rows");
   if (out_ld < lm.n + lm.out_off) throw std::invalid_argument("lora_apply: the out stride is short of the module's columns");
   DenseWeights a{reinterpret_cast<const void *>(lm.a), nullptr, DenseKind::bf16, lm.r16, lm.k};
   DenseWeights b{reinterpret_cast<const void *>(lm.b), nullptr, DenseKind::bf16, lm.n, lm.r16};
@@ -36,7 +36,7 @@ sycl::event lora_apply(sycl::queue &q, int m, const bf16 *x, const LoraModule &l
   if (w4a16_pf_codes_only(q, x, lm.k, lm.k))  // (the prefill norms and the fused GLU under W4A8: their bf16 rows are stale)
     throw std::logic_error("lora_apply: an input written as codes only (w4a16_pf_a8_input / w4a16_pf_set_h_codes_only) has no bf16 values to read");
   sycl::event e;
-  if (m <= kMaxShape) {  // a decode step (rows 1..64): the dense GEMM
+  if (m <= kLoraDecodeRows) {  // a decode step (rows 1..64): the dense GEMM
     e = dense_gemm(q, m, x, a, sc.mid_f32, ksplit);
     e = lora_f32_to_bf16(q, m, lm.r16, sc.mid_f32, sc.mid_b16);
     e = dense_gemm(q, m, sc.mid_b16, b, sc.delta, 0);

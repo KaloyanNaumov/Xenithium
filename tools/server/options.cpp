@@ -181,7 +181,7 @@
 // next turn continues from against other slots' snapshots; 0 and 0 = the plain least-recently-used store). The two
 // policy switches move no call boundary: outputs are those of the store without them.
 //
-// --step-rows 8|16|32|64 [0 = the model's], --seg-rows 8|16 [16], --draft-depths D1,D2.. [the built-in table] (qwen35):
+// --step-rows 8|16|32|64|128 [0 = the model's], --seg-rows 8|16 [16], --draft-depths D1,D2.. [the built-in table] (qwen35):
 // a step's rows in all; one sequence's verify rows (16 = a DSpine b16 drafter, 16-row GDN logs; 8 = an 8-block DFlash 2
 // drafter, the 8-row GDN logs; llama / flint run 8); drafts per sequence at 1, 2.. sequences.
 // --drafter-wide N [7]: with --seg-rows 16 one stream drafts 15 after N+ accepted drafts (the same output).
@@ -311,7 +311,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
-      {"--step-rows", "0|8|16|32|64", i32(o.step_rows)},
+      {"--step-rows", "0|8|16|32|64|128", i32(o.step_rows)},
       {"--seg-rows", "8|16", i32(o.seg_rows)},
       {"--draft-depths", "D1,D2,..", str(o.draft_depths)},
       {"--drafter-wide", "N", i32(o.drafter_wide)},
@@ -395,10 +395,10 @@ int validate(const serve::Options &o) {
     // 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards); the checks below take qwen35's 32 (qwen38 reads no
     // seg rows or draft depths)
     const int step = o.step_rows_or(32);
-    // 64 (qwen38 on four cards: the model refuses it elsewhere)
-    if ((o.step_rows != 0 && o.step_rows != 8 && o.step_rows != 16 && o.step_rows != 32 && o.step_rows != 64) || (o.seg_rows != 8 && o.seg_rows != 16) ||
-        o.seg_rows > step)
-      return bad("--step-rows takes 0 (the model's default), 8, 16, 32 or 64, --seg-rows 8 or 16 (--seg-rows <= --step-rows)");
+    // 64 and 128 (qwen38 on four cards: the model refuses them elsewhere)
+    const bool step_known = o.step_rows == 0 || o.step_rows == 8 || o.step_rows == 16 || o.step_rows == 32 || o.step_rows == 64 || o.step_rows == 128;
+    if (!step_known || (o.seg_rows != 8 && o.seg_rows != 16) || o.seg_rows > step)
+      return bad("--step-rows takes 0 (the model's default), 8, 16, 32, 64 or 128, --seg-rows 8 or 16 (--seg-rows <= --step-rows)");
     if (o.step_rows == 8 && o.slots > 8) return bad("--step-rows 8 holds at most 8 sequences a step: --slots 1..8");
     if (!serve::parse_draft_depths(o.draft_depths, dd)) return bad("--draft-depths takes up to 16 comma-separated drafts per sequence, each 0..15 (\"15,7,4,3\")");
     for (size_t i = 0; i < dd.size(); ++i) {

@@ -33,7 +33,7 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
 
 size_t gdn_S_elems(const GdnShape &s) { return static_cast<size_t>(s.vh()) * s.v_dim * s.k_dim; }
 size_t gdn_win_elems(const GdnShape &s) { return 3ull * s.conv_ch(); }
-size_t gdn_tree_S_elems(const GdnShape &s) { return static_cast<size_t>(kMaxRows) * gdn_S_elems(s); }
+size_t gdn_tree_S_elems(const GdnShape &s, int rows) { return static_cast<size_t>(rows) * gdn_S_elems(s); }
 
 sycl::event gdn_state_reset(sycl::queue &q, const GdnShape &s, const GdnState &st) {
   q.memset(st.S, 0, gdn_S_elems(s) * sizeof(float));

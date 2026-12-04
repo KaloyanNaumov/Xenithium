@@ -84,7 +84,8 @@ sycl::event dense_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *x, 
 // M 32: four 8-row quarters per work-group, or two launches at k split 32 / i2 weights):
 // x and y hold row_shape(rows) rows (rows past `rows` are never used). Row r's
 // bits do not depend on the shape, and the k split depends only on (n, k). 33-64 rows = one 64-row launch or two
-// launches (rows 0-31, then the rest); x and y then hold 64 rows.
+// launches (rows 0-31, then the rest); x and y then hold 64 rows. 65-128 rows = rows 0-63, then the rest, each as its
+// own call; x and y then hold 64 + row_shape(rows - 64) rows.
 sycl::event dense_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit = 0);
 // (the two-stage lm_head): y[r][t*16 .. t*16 + 16) for the 16-column tiles t = tiles[r * per_row + i]
 // (i < per_row) of each row r < rows only, every other y element untouched. One work-group per (row, listed tile) runs

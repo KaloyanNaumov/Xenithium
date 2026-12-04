@@ -170,7 +170,10 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   hkv_ = cfg_.kv_heads / C;
   ipc_ = cfg_.inter / C;
   fcols_ = static_cast<int>(cfg_.target_layers.size()) * H / C;
-  ring_ = (cfg_.window + 2 * k::kMaxRows + 127) / 128 * 128;  // the window + a block and a verify's rows (no slot read is rewritten in a pass)
+  // the window + a block's and a verify's rows (no slot read is rewritten in a pass): the rows of the target's widest
+  // step, at least the 64-row shape's
+  const int step_rows = opt.rows > 0 ? opt.rows : kRows;
+  ring_ = (cfg_.window + 2 * std::max(step_rows, k::kStepRows64) + 127) / 128 * 128;
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);

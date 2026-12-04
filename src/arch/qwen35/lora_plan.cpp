@@ -65,7 +65,8 @@ size_t LoraPlan::weight_bytes() const {
   return bytes;
 }
 
-int LoraPlan::scratch_rows(int m_max) { return std::max(kernels::kMaxShape, m_max); }
+// A decode call's largest row shape (kernels::kLoraDecodeRows, gemm/lora.hpp; this file stays free of device headers).
+int LoraPlan::scratch_rows(int m_max) { return std::max(kernels::kStepRows64, m_max); }
 
 size_t LoraPlan::scratch_bytes(int m_max) const {
   const size_t rows = static_cast<size_t>(scratch_rows(m_max));

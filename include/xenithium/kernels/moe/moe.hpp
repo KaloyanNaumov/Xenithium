@@ -54,6 +54,8 @@ inline constexpr int kMoeRows = kMaxShape;
 inline constexpr int kMoeMaxTopk = 16;
 inline constexpr int kMoeMaxExperts = 1024;
 inline constexpr int kMoeMaxSlots = kMoeRows * kMoeMaxTopk;  // unique experts a card can get
+inline constexpr int kMoeMaskBits = 32;                      // rows per word of a slot's row mask
+inline constexpr int kMoeMaskWords = kMoeRows / kMoeMaskBits;  // words of a slot's row mask at the capacity
 
 struct MoeShape {
   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
@@ -90,7 +92,7 @@ struct MoeShape {
   // instructions; not the same bits as the segment kernels (fp32 sums of larger terms): a numerics choice.
   bool w4_bias = false;
   // The most rows a step of this model carries, 1..kMoeRows. It sizes h and the partials (moe_h_elems,
-  // moe_partial_elems: [slot][row] blocks up to 32 rows; the 64-row shape numbers its rows by (row, rank) and fits in
+  // moe_partial_elems: [slot][row] blocks up to 32 rows; the wider shapes number their rows by (row, rank) and fit in
   // the 32-row shape's blocks); moe_decode refuses more rows.
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
@@ -124,9 +126,11 @@ struct MoeRoute {
   int32_t expert[kMoeMaxSlots];  // global expert id
   const uint8_t *blob[kMoeMaxSlots];  // its blob (from the card's table: VRAM or pinned host)
   uint32_t mask[kMoeMaxSlots];  // bit r: row r routes here
-  uint32_t mask_hi[kMoeMaxSlots];  // bit r: row 32 + r routes here (written and read by the 64-row shape only)
-  float weight[kMoeRows][kMoeMaxSlots];  // per row, per slot; 0 where the row does not route here (the 64-row shape
-                                              // writes a row's own slots only: the combine reads no others)
+  // Rows 32 and up: word w - 1, bit r: row 32 w + r routes here. Written and read by the shapes above 32 rows only,
+  // each its own words (the 64-row shape one, the 128-row shape three).
+  uint32_t mask_hi[kMoeMaskWords - 1][kMoeMaxSlots];
+  float weight[kMoeRows][kMoeMaxSlots];  // per row, per slot; 0 where the row does not route here (the shapes above 32
+                                              // rows write a row's own slots only: the combine reads no others)
   float shared_gate[kMoeRows];  // sigmoid(bf16 logit)
   int32_t shared_lo, shared_hi;  // this card's shared-expert columns (a fixed 1/cards), in 16-column tiles
   int32_t ids[kMoeRows][kMoeMaxTopk];  // every row's top-k (all cards), descending
@@ -163,7 +167,7 @@ struct MoeScratch {
   float *logits = nullptr;  // [8][router.n]
   MoeRoute *route = nullptr;  // one record
   uint32_t *hits = nullptr;  // optional: device [experts] += 1 per expert a decode step reads (the ranking)
-  // h / partial: one row per entry, [shape x topk + 1][shape][...] up to 32 rows; the 64-row shape's entry
+  // h / partial: one row per entry, [shape x topk + 1][shape][...] up to 32 rows; a wider shape's entry
   // r x (topk + 1) + j is row r's j-th listed slot (the route's row_slot; j = topk: the shared one). Sized at the capacity.
   moe_bf16 *h = nullptr;  // [entry][max(inter, shared_inter)]
   float *partial = nullptr;  // [entry][hidden]

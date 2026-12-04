@@ -8,6 +8,7 @@
 // rms), <= 1 % of elements off). Routing must equal the reference exactly; two cards must agree
 // bit for bit; repeated steps must be bit-identical.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -369,7 +370,7 @@ void test_route_record(xenithium::Fabric &f) {
     for (int e = 0; e < per; ++e) hb[static_cast<size_t>(e)] = reinterpret_cast<const uint8_t *>(0x7000000000ull + 0x1000ull * static_cast<uint64_t>(e));
     const uint8_t **blobs = sycl::aligned_alloc_device<const uint8_t *>(4096, hb.size(), q);
     q.memcpy(blobs, hb.data(), hb.size() * sizeof(void *)).wait();
-    for (int rows : {1, 3, 4, 7, 8, 13, 16, 29, 32, 40, 64}) {
+    for (int rows : {1, 3, 4, 7, 8, 13, 16, 29, 32, 40, 64, 65, 100, 128}) {
       const int shape = k::row_shape(rows);
       std::vector<float> lg(static_cast<size_t>(shape) * ld);
       for (size_t j = 0; j < lg.size(); ++j) {
@@ -420,12 +421,12 @@ void test_route_record(xenithium::Fabric &f) {
       for (int e = l0; e < l1; ++e) {
         const auto &rs = listed_rows[static_cast<size_t>(e)];
         if (rs.empty()) continue;
-        uint32_t lo = 0u, hi = 0u;
-        for (int r : rs) (r < 32 ? lo : hi) |= 1u << (r & 31);
+        uint32_t words[k::kMoeMaskWords] = {};  // the expert's rows, 32 a word
+        for (int r : rs) words[r / k::kMoeMaskBits] |= 1u << (r % k::kMoeMaskBits);
         w.expert[u] = e;
         w.blob[u] = hb[static_cast<size_t>(e - l0)];
-        w.mask[u] = lo;
-        if (shape > k::kStepRows32) w.mask_hi[u] = hi;
+        w.mask[u] = words[0];
+        for (int mw = 1; mw < shape / k::kMoeMaskBits; ++mw) w.mask_hi[mw - 1][u] = words[mw];  // a wide shape writes its own words
         if (shape <= k::kStepRows32)
           for (int r = 0; r < shape; ++r) w.weight[r][u] = 0.f;
         slot_of[static_cast<size_t>(e)] = u++;
@@ -581,10 +582,12 @@ void test_one(xenithium::Fabric &f, const Model &m, const char *tag) {
   free_card(f, d);
 }
 
-// A step of 33-64 rows (the 64-row shape: two mask words per slot, a slot's packed rows in 32-row
-// windows, the router as two launches) == rows 0-31 and rows 32.. as their own steps, bit for bit, at every k split.
+// A step on a shape above 32 rows (a slot's rows in several mask words, its packed rows in 32-row windows, the router as
+// dense_gemm's launches) == its first rows and the rest as their own steps, bit for bit, at every k split: 33-64 rows
+// (the 64-row shape) against rows 0-31 and 32.., 65-128 rows (the 128-row shape, the route's items two rows each)
+// against rows 0-63 and 64...
 // `same` rows of the step are copies of row 0, so their experts hold that many rows: 0 = every slot as the routes fall,
-// 12 = slots of two blocks, 40 = slots past one 32-row window.
+// 12 = slots of two blocks, 40 = slots past one 32-row window, 100 = slots past three.
 void test_wide(xenithium::Fabric &f, const Model &m0, const char *tag) {
   Model m = m0;
   m.s.rows_cap = k::kMoeRows;
@@ -593,31 +596,36 @@ void test_wide(xenithium::Fabric &f, const Model &m0, const char *tag) {
   s.cards = 1;
   s.card = 0;
   const size_t H = static_cast<size_t>(s.hidden);
-  constexpr int kHalf = k::kStepRows32;  // the step's first launch as its own step
-  for (int rows : {64, 48, 33})
-    for (int same : {0, 12, 40})
-      for (int ks : {0, 1, 8}) {
-        if (same >= rows || (same && ks == 1)) continue;
-        auto xb = bits_of(make_x(s.hidden, 1300u + rows, k::kMoeRows));
-        for (int r = 1; r < same; ++r) std::copy_n(xb.begin(), H, xb.begin() + static_cast<size_t>(r * (rows / same)) * H);  // over both windows
-        d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
-        k::moe_decode(*d.q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
-        const auto all = read16(*d.q, d.out, static_cast<size_t>(rows) * H);
-        k::moe_decode(*d.q, s, kHalf, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
-        auto parts = read16(*d.q, d.out, static_cast<size_t>(kHalf) * H);
-        k::moe_decode(*d.q, s, rows - kHalf, d.x + static_cast<size_t>(kHalf) * H, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
-        const auto tail = read16(*d.q, d.out, static_cast<size_t>(rows - kHalf) * H);
-        parts.insert(parts.end(), tail.begin(), tail.end());
-        size_t bad = 0;
-        for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
-          bad += !std::equal(all.begin() + static_cast<std::ptrdiff_t>(r * H), all.begin() + static_cast<std::ptrdiff_t>((r + 1) * H),
-                             parts.begin() + static_cast<std::ptrdiff_t>(r * H));
-        char what[240];
-        std::snprintf(what, sizeof what, "%s one card rows %d ks %d, %d equal rows (64-row shape) == rows 0-31 and 32-%d as their own steps, bit for bit (%zu rows differ)",
-                      tag, rows, ks, same, rows - 1, bad);
-        expect(bad == 0, what);
-      }
-  {  // a step past the scratch, and a form the 64-row shape does not run, are refused
+  struct WideShape {
+    int shape, first;  // the shape's rows; the step's first rows as their own step (the shape below)
+    std::array<int, 3> rows;
+  };
+  for (const WideShape &ws : {WideShape{k::kStepRows64, k::kStepRows32, {64, 48, 33}}, WideShape{k::kMaxShape, k::kStepRows64, {128, 96, 65}}})
+    for (int rows : ws.rows)
+      for (int same : {0, 12, 40, 100})
+        for (int ks : {0, 1, 8}) {
+          if (same >= rows || (same && ks == 1)) continue;
+          auto xb = bits_of(make_x(s.hidden, 1300u + rows, k::kMoeRows));
+          for (int r = 1; r < same; ++r) std::copy_n(xb.begin(), H, xb.begin() + static_cast<size_t>(r * (rows / same)) * H);  // over every window
+          d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+          k::moe_decode(*d.q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
+          const auto all = read16(*d.q, d.out, static_cast<size_t>(rows) * H);
+          k::moe_decode(*d.q, s, ws.first, d.x, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
+          auto parts = read16(*d.q, d.out, static_cast<size_t>(ws.first) * H);
+          k::moe_decode(*d.q, s, rows - ws.first, d.x + static_cast<size_t>(ws.first) * H, d.w, d.sc, nullptr, 0, d.out, ks, ks == 8 ? 4 : ks);
+          const auto tail = read16(*d.q, d.out, static_cast<size_t>(rows - ws.first) * H);
+          parts.insert(parts.end(), tail.begin(), tail.end());
+          size_t bad = 0;
+          for (size_t r = 0; r < static_cast<size_t>(rows); ++r)
+            bad += !std::equal(all.begin() + static_cast<std::ptrdiff_t>(r * H), all.begin() + static_cast<std::ptrdiff_t>((r + 1) * H),
+                               parts.begin() + static_cast<std::ptrdiff_t>(r * H));
+          char what[240];
+          std::snprintf(what, sizeof what, "%s one card rows %d ks %d, %d equal rows (%d-row shape) == rows 0-%d and %d-%d as their own steps, bit for bit (%zu rows differ)",
+                        tag, rows, ks, same, ws.shape, ws.first - 1, ws.first, rows - 1, bad);
+          expect(bad == 0, what);
+        }
+  constexpr int kHalf = k::kStepRows32;  // the widest step a 32-row scratch holds
+  {  // a step past the scratch, and a form the wide shapes do not run, are refused
     auto refused = [&](const k::MoeShape &shape) {
       try {
         k::moe_decode(*d.q, shape, kHalf + 1, d.x, d.w, d.sc, nullptr, 0, d.out);
@@ -926,10 +934,10 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
   char what[220];
   std::snprintf(what, sizeof what, "%s: steps of 4 / 5 / 8 / 16 / 20 / 32 rows back to back: rows 0-3 == the 4-row step's, every card", who.c_str());
   expect(mixed, what);
-  // On a 64-row scratch (MoeShape:rows_cap), steps of 33 / 48 / 64 rows on every card (the cards' wire;
-  // four cards: the quarter-piece down in tile pairs) == rows 0-31 and rows 32.. as their own steps, every card alike.
+  // On a wide scratch (MoeShape:rows_cap), steps of 33 / 48 / 64 and of 65 / 96 / 128 rows on every card (the cards'
+  // wire; four cards: the quarter-piece down in tile pairs) == their first rows and the rest as their own steps, every
+  // card alike.
   if (m.s.rows_cap > k::kStepRows32) {
-    constexpr int kFirst = k::kStepRows32;
     const size_t H = static_cast<size_t>(m.s.hidden);
     const auto xw = bits_of(make_x(m.s.hidden, 1500u, k::kMoeRows));
     std::vector<bf16 *> wide(C);
@@ -947,15 +955,23 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     };
     bool wide_ok = true;
     int parity = 0;
-    for (const int r : {64, 48, 33}) {
-      const auto all = step(r, 0, parity++);
-      auto parts = step(kFirst, 0, parity++);
-      const auto tail = step(r - kFirst, kFirst, parity++);
-      parts.insert(parts.end(), tail.begin(), tail.end());
-      wide_ok &= !all.empty() && all == parts;
-    }
+    struct WideSteps {
+      int first;  // the step's first rows as their own step
+      std::array<int, 3> rows;
+    };
+    for (const WideSteps &ws : {WideSteps{k::kStepRows32, {64, 48, 33}}, WideSteps{k::kStepRows64, {128, 96, 65}}})
+      for (const int r : ws.rows) {
+        if (r > m.s.rows_cap) continue;
+        const auto all = step(r, 0, parity++);
+        auto parts = step(ws.first, 0, parity++);
+        const auto tail = step(r - ws.first, static_cast<size_t>(ws.first), parity++);
+        parts.insert(parts.end(), tail.begin(), tail.end());
+        wide_ok &= !all.empty() && all == parts;
+      }
     for (int c = 0; c < C; ++c) f.release(wide[c]);
-    std::snprintf(what, sizeof what, "%s: steps of 64 / 48 / 33 rows (64-row shape) == rows 0-31 and 32.. as their own steps, every card", who.c_str());
+    std::snprintf(what, sizeof what,
+                  "%s: steps of 64 / 48 / 33 rows (64-row shape) == rows 0-31 and 32.., of 128 / 96 / 65 rows (128-row shape) == rows 0-63 and 64.., as their own steps, every card",
+                  who.c_str());
     expect(wide_ok, what);
     if (C == k::kWireCardsMax) {  // the owner sum's mailbox holds kPairRows / 4 rows per card: a longer step is refused
       k::MoeWire w = d[0].wire;
@@ -1975,9 +1991,9 @@ int main() {
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);
       tp4.s.tp = true;
       test_cards(f4, tp4, "model dims, TP4");
-      Model tp4_wide = tp4;  // the 64-row scratch
+      Model tp4_wide = tp4;  // the widest scratch
       tp4_wide.s.rows_cap = k::kMoeRows;
-      test_cards(f4, tp4_wide, "model dims, TP4, 64-row scratch");
+      test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());

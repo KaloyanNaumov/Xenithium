@@ -25,18 +25,26 @@ inline constexpr int kDecodeRows = 4;  // one token + 3 MTP drafts: the default 
 // 64: qwen38's decode MoE (eight 8-row blocks: a slot's packed rows in 32-row windows) and the dense GEMM as two
 // 32-row launches; opt-in per model (a step above kStepRows32 rows runs only where a model asks for it); the kernels
 // that stop at 32 rows check kStepRows32.
-inline constexpr int kMaxShape = 64;
+// 128: qwen38's decode MoE again (a slot's packed rows in four 32-row windows, the route's items two rows each) and
+// the dense GEMM as a 64-row launch and the rest; the kernels that stop at 64 rows check kStepRows64.
+inline constexpr int kMaxShape = 128;
 // The largest step the kernels' layouts carry (mailboxes, records, per-row scratch) is kMaxRows. An arch's StepModel
-// says what it runs (max_rows): qwen35 32 (`XEN_STEP_ROWS`), qwen38 32 or 64 on request; the archs whose kernels stop
-// at 8 rows (llama / flint: zero-point / affine W4, the flint MoE) keep kStepRows8. An arch that stops at 32 rows sizes
-// and checks by kStepRows32.
+// says what it runs (max_rows): qwen35 32 (`XEN_STEP_ROWS`), qwen38 32, or 64 / 128 on request; the archs whose kernels
+// stop at 8 rows (llama / flint: zero-point / affine W4, the flint MoE) keep kStepRows8. An arch that stops at 32 rows
+// sizes and checks by kStepRows32.
 inline constexpr int kStepRows8 = 8;
 inline constexpr int kStepRows16 = 16;  // the 16-row shape (the affine MoE stops here)
-inline constexpr int kStepRows32 = 32;  // the 32-row shape (every kernel but the 64-row ones stops here)
+inline constexpr int kStepRows32 = 32;  // the 32-row shape (every kernel but the wider ones stops here)
+inline constexpr int kStepRows64 = 64;  // the 64-row shape (every kernel but the 128-row ones stops here)
 inline constexpr int kMaxRows = kMaxShape;
+// The most items the cards' runtime takes in one ESIMD work-group. A kernel of one item per row in one group (the
+// mailbox exchanges, whose items meet at a barrier) gives item i the rows i, i + kEsimdGroupItems, .. of a wider step.
+inline constexpr int kEsimdGroupItems = 64;
 
 // The kernel shape that runs a step of `rows` live rows (1..kMaxShape).
-constexpr int row_shape(int rows) { return rows <= 4 ? 4 : rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= kStepRows32 ? kStepRows32 : kMaxShape; }
+constexpr int row_shape(int rows) {
+  return rows <= 4 ? 4 : rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= kStepRows32 ? kStepRows32 : rows <= kStepRows64 ? kStepRows64 : kMaxShape;
+}
 
 // Rows [lo, hi) of a step: the part of it one launch runs (a card's own rows: comm/wire.hpp, rows by owner).
 struct RowRange {

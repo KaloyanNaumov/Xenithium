@@ -136,9 +136,9 @@ struct ModelOptions {
   // before the placement (the experts get what is left). A step may run up to 4 of them at once
   // (step_batch); the drafter keeps a KV per slot.
   int slots = 1;
-  // The most rows a decode step carries, 0 (= 32) | 32 | 64. 64 needs four cards (a step above 32 rows runs by owner:
-  // 16 rows per card) and the W4A16 experts without rotation, and takes ~0.4 GiB more per card (the MoE's per-slot
-  // partials are laid out by this, the drafter's step buffers too).
+  // The most rows a decode step carries, 0 (= 32) | 32 | 64 | 128. Above 32 needs four cards (such a step runs by
+  // owner: a quarter of its rows per card) and the W4A16 experts without rotation; the drafter's step buffers and the
+  // MoE's scratch are laid out by it.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
@@ -1134,8 +1134,11 @@ class Model {
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;
   int step_cap_ = kernels::kStepRows32;  // ModelOptions::step_rows_cap
-  // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one 64-row pass for a 64-row
-  // step's drafts)
+  // Rows the per-row decode buffers hold (the head's, the drafters', the modules' scratch): the widest step's, and at
+  // least the 64-row shape's, which the narrower steps' kernels may read up to.
+  int buf_rows() const { return std::max(step_cap_, kernels::kStepRows64); }
+  // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one pass for a wide step's
+  // drafts)
   int pass_rows() const { return step_cap_; }
 
   // step_seqs: the sequences of the step the drafts are for (-1 = the segments'; trees: tree_step_seqs)

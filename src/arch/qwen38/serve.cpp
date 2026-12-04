@@ -36,8 +36,13 @@ constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 tru
 // budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
 // few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
 // KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in).
-constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kMaxRows;
+constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
 int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
+// The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
+int step_rows_cap_of(const serve::Options &o) {
+  const int rows = step_rows_of(o);
+  return rows > kernels::kStepRows32 ? kernels::row_shape(rows) : 0;
+}
 
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
@@ -57,7 +62,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_of(o) > kernels::kStepRows32 ? kernels::kMaxRows : 0;  // 64-row steps (four cards)
+  mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
@@ -145,8 +150,11 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   constexpr double G = 1073741824.0, kMtpGiB = 0.42;
   constexpr double kDFlashGiB = 0.37;  // the DFlash drafter (no KV pages in the pool)
   const int chunk_rows = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  // + the 64-row step's scratch (--step-rows 64: the MoE's per-slot partials at 64 rows)
-  const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) + (step_rows_of(o) > kernels::kStepRows32 ? 0.42 : 0.0);
+  // + the wide steps' scratch (--step-rows 64: the MoE's per-slot partials at 64 rows; 128: the per-row decode buffers
+  // at 128 rows, the QSA score grid first, fitted to a 64-slot load's KV pool)
+  constexpr double kRows64GiB = 0.42, kRows128GiB = 0.06;
+  const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) + (step_rows_of(o) > kernels::kStepRows32 ? kRows64GiB : 0.0) +
+                             (step_rows_of(o) > kernels::kStepRows64 ? kRows128GiB : 0.0);
   serve::Options oo = o;
   oo.hot_rank.clear();  // the ranking does not move the counts
   const ModelOptions mo = model_options(oo, cfg);

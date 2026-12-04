@@ -13,7 +13,9 @@ namespace {
 const std::string kP = "model.language_model.";
 }
 
-Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_(fab) {
+Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows) : fab_(fab), buf_rows_(buf_rows) {
+  if (buf_rows < 1 || buf_rows > kRows) throw std::invalid_argument("qwen38 head: buffers of 1.." + std::to_string(kRows) + " rows, got " + std::to_string(buf_rows));
+  const size_t rows = static_cast<size_t>(buf_rows);
   hc_ = kernels::HcShape{cfg.hc, cfg.hidden, cfg.hc_lowrank, static_cast<float>(cfg.rms_eps)};
   const int C = static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("qwen38 head: the pick wire runs on 1, 2 or 4 cards");  // 4 cards: two hops
@@ -38,14 +40,14 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
     Card &k = cards_[static_cast<size_t>(c)];
     auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
     for (int i = 0; i < 2; ++i) {
-      k.st.res[i] = static_cast<bf16 *>(dev(static_cast<size_t>(kRows) * W * 2));
-      k.st.lora[i] = static_cast<float *>(dev(static_cast<size_t>(kRows) * lora_ld_ * 4));
+      k.st.res[i] = static_cast<bf16 *>(dev(rows * W * 2));
+      k.st.lora[i] = static_cast<float *>(dev(rows * lora_ld_ * 4));
     }
-    k.xn = static_cast<bf16 *>(dev(static_cast<size_t>(kRows) * W * 2));
-    k.s = static_cast<bf16 *>(dev(static_cast<size_t>(kRows) * R * 2));
-    k.gate = static_cast<float *>(dev(static_cast<size_t>(kRows) * W * 4));
-    k.out = static_cast<bf16 *>(dev(static_cast<size_t>(kRows) * H * 2));
-    k.logits = static_cast<float *>(dev(static_cast<size_t>(kRows) * vpc_ * 4));
+    k.xn = static_cast<bf16 *>(dev(rows * W * 2));
+    k.s = static_cast<bf16 *>(dev(rows * R * 2));
+    k.gate = static_cast<float *>(dev(rows * W * 4));
+    k.out = static_cast<bf16 *>(dev(rows * H * 2));
+    k.logits = static_cast<float *>(dev(rows * vpc_ * 4));
     k.tokens = static_cast<int32_t *>(dev(kernels::kPickMaxRows * 4));
     k.scratch = dev(kernels::pick_scratch_bytes(vpc_));
     if (C > 1) {
@@ -56,18 +58,18 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(ids_host_, 0, 4096);
-  // Dead rows of the GEMM inputs must hold finite values: zero them once (rows < kRows reuse
+  // Dead rows of the GEMM inputs must hold finite values: zero them once (rows < buf_rows reuse
   // whatever the last full step left, which is finite).
   for (int c = 0; c < C; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
     for (int i = 0; i < 2; ++i) {
-      q.memset(k.st.res[i], 0, static_cast<size_t>(kRows) * W * 2);
-      q.memset(k.st.lora[i], 0, static_cast<size_t>(kRows) * lora_ld_ * 4);
+      q.memset(k.st.res[i], 0, rows * W * 2);
+      q.memset(k.st.lora[i], 0, rows * lora_ld_ * 4);
     }
-    q.memset(k.xn, 0, static_cast<size_t>(kRows) * W * 2);
-    q.memset(k.s, 0, static_cast<size_t>(kRows) * R * 2);
-    q.memset(k.out, 0, static_cast<size_t>(kRows) * H * 2);
+    q.memset(k.xn, 0, rows * W * 2);
+    q.memset(k.s, 0, rows * R * 2);
+    q.memset(k.out, 0, rows * H * 2);
     if (C > 1) {
       k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
       if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
@@ -91,7 +93,7 @@ Head::~Head() {
 }
 
 void Head::set_ids(const int32_t *ids, int rows) {
-  if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen38 head: rows");
+  if (rows < 1 || rows > buf_rows_) throw std::invalid_argument("qwen38 head: rows");
   // A host write into the pinned buffer the embed reads.
   // The waits keep it safe when an earlier embed is still queued; after a step's wait they return at once.
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();

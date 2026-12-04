@@ -535,6 +535,20 @@ void test_stash(xenithium::Device &dev) {
   expect(ok, "df_rec_set: a context-only record, the words past it untouched");
 }
 
+// dst row i == src row map[i] for a step's rows; the rows past them keep their words
+void test_rows_gather(xenithium::Device &dev, int n) {
+  const int cols = 1280, extra = 3;
+  auto src = rnd_bf16(static_cast<size_t>(k::kMaxRows) * cols, 61u + static_cast<unsigned>(n), 1.f);
+  const std::vector<uint16_t> dst0 = rnd_bf16(static_cast<size_t>(k::kMaxRows + extra) * cols, 62u, 1.f);
+  auto *d_src = up(dev, src), *d_dst = up(dev, dst0);
+  int map[k::kMaxRows] = {};
+  for (int i = 0; i < n; ++i) map[i] = (i * 37 + 11) % k::kMaxRows;  // 37 and the row count are coprime: every source row once
+  k::df_rows_gather(dev.compute(), n, cols, reinterpret_cast<const k::df_bf16 *>(d_src), reinterpret_cast<k::df_bf16 *>(d_dst), map).wait();
+  std::vector<uint16_t> want = dst0;
+  for (int i = 0; i < n; ++i) std::copy_n(src.begin() + static_cast<size_t>(map[i]) * cols, cols, want.begin() + static_cast<size_t>(i) * cols);
+  expect(down(dev, d_dst, dst0.size()) == want, "df_rows_gather " + std::to_string(n) + " rows: row i == source row map[i], every other row untouched");
+}
+
 void test_select(xenithium::Device &dev, int segs, int sr, int sub_k) {
   const int V = 4096, rank = 256, rows = segs * sr, sub_s0 = 3968;  // sub: virtual [0, sub_k) + 128 specials at sub_s0
   auto pred = rnd_bf16(static_cast<size_t>(V) * rank, 41u, 1.f), succ = rnd_bf16(pred.size(), 42u, 1.f);
@@ -702,6 +716,7 @@ int main() {
     test_tree(dev, 2, 8, 3840);
     test_tree(dev, 3, 5, 0);
     test_stash(dev);
+    for (int n : {5, 64, 65, 100, 128}) test_rows_gather(dev, n);
     if (loader.size() > 1) test_topk_cards(loader, 2);
     if (loader.size() > 3) test_topk_cards(loader, 4);
   } catch (const std::exception &e) {

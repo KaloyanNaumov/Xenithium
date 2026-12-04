@@ -744,6 +744,17 @@ void test_validate(const std::string &root) {
                     errs({{"XEN_SEG_ROWS", "16"}, {"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "4"}}) == "XEN_SEG_ROWS;" &&
                     errs({{"XEN_SEG_ROWS", "8"}, {"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "16"}}) == "XEN_STEP_ROWS;";  // 8 pinned - the default 16-row segments would add their own error first
     expect(ok, "step rows: XEN_STEP_ROWS / XEN_SEG_ROWS / XEN_DRAFT_DEPTHS checked as the server checks them");
+    // The wide steps (64 and 128 rows) are qwen38's on four cards: refused on another arch and on fewer cards
+    auto wide_errs = [&](const char *arch, const char *rows, const char *tp) {
+      Values w = defaults_of(cat);
+      w["XEN_STEP_ROWS"] = rows, w["XEN_Q38_TP"] = tp;
+      int n = 0;
+      for (const auto &i : validate(cat, w, arch, root)) n += i.error && i.key == "XEN_STEP_ROWS";
+      return n;
+    };
+    expect(wide_errs("qwen38", "128", "4") == 0 && wide_errs("qwen38", "64", "4") == 0 && wide_errs("qwen38", "128", "2") == 1 && wide_errs("qwen38", "64", "2") == 1 &&
+               wide_errs("qwen35", "128", "4") == 1 && wide_errs("qwen35", "64", "4") == 1,
+           "step rows: 64 and 128 take qwen38 on four cards");
     // Flint's DFlash drafter in its 8-row steps: 7,3 clean, 7,7 (2 x 8 rows) an error
     auto errs_f = [&](const std::map<std::string, std::string> &set) {
       Values w = defaults_of(cat);

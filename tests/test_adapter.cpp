@@ -115,8 +115,8 @@ int main() {
       expect(ok, "plan: row-split slots keep A whole and B's rows / C at the section offset, column-split slots A's columns / C and B whole" + on);
       expect(ordered, "plan: by layer, then slot" + on);
       expect(plan.weight_bytes() == bytes, "plan: the packed bytes per card" + on);
-      const size_t rows = static_cast<size_t>(std::max(xenithium::kernels::kMaxShape, 100));
-      expect(plan.scratch_bytes(100) == rows * 16 * 6 + rows * static_cast<size_t>(plan.n_max()) * 4 && q35::LoraPlan::scratch_rows(4) == xenithium::kernels::kMaxShape,
+      const size_t rows = static_cast<size_t>(std::max(xenithium::kernels::kStepRows64, 100));
+      expect(plan.scratch_bytes(100) == rows * 16 * 6 + rows * static_cast<size_t>(plan.n_max()) * 4 && q35::LoraPlan::scratch_rows(4) == xenithium::kernels::kStepRows64,
              "plan: the scratch holds a prompt chunk's rows and never under a decode step's largest shape" + on);
     }
 

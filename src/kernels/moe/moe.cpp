@@ -157,6 +157,76 @@ inline RowPack<kN> pack_rows(uint32_t lo, uint32_t hi) SYCL_ESIMD_FUNCTION {
   }
   return p;
 }
+// A routed slot's rows as mask words: word w, bit r = row 32 w + r (MoeRoute::mask, then mask_hi). One word up to the
+// 32-row shape, kM / 32 words above it.
+template <int kM>
+inline constexpr int kMaskWordsOf = kM > kStepRows32 ? kM / kMoeMaskBits : 1;
+template <int kWords>
+struct RowMask {
+  uint32_t word[kWords];
+};
+// Slot u's mask from its first word (the caller's own load, issued beside the slot's blob pointer) and the record's
+// further words.
+template <int kWords>
+inline RowMask<kWords> slot_mask(const MoeRoute *rt, int u, uint32_t first_word) SYCL_ESIMD_FUNCTION {
+  RowMask<kWords> m;
+  m.word[0] = first_word;
+#pragma unroll
+  for (int w = 1; w < kWords; ++w) m.word[w] = rt->mask_hi[w - 1][u];
+  return m;
+}
+// (row_count, first_row and has_rows are plain scalar code: the route's SIMT kernel calls them too)
+template <int kWords>
+inline int row_count(const RowMask<kWords> &m) {
+  int c = 0;
+#pragma unroll
+  for (int w = 0; w < kWords; ++w) c += __builtin_popcount(m.word[w]);
+  return c;
+}
+// The lowest row of a mask (a mask with no row: 0), and whether it holds a row.
+template <int kWords>
+inline int first_row(const RowMask<kWords> &m) {
+  int r = 0;
+#pragma unroll
+  for (int w = kWords - 1; w >= 0; --w) r = m.word[w] != 0u ? kMoeMaskBits * w + __builtin_ctz(m.word[w]) : r;
+  return r;
+}
+template <int kWords>
+inline bool has_rows(const RowMask<kWords> &m) {
+  uint32_t any = 0u;
+#pragma unroll
+  for (int w = 0; w < kWords; ++w) any |= m.word[w];
+  return any != 0u;
+}
+// The first kN rows of a mask, packed as above. One and two words keep their own forms; more words (the 128-row
+// shape's four) take the next row from the lowest word that still holds one.
+template <int kN, int kWords>
+inline RowPack<kN> pack_rows(const RowMask<kWords> &m) SYCL_ESIMD_FUNCTION {
+  if constexpr (kWords == 1) {
+    return pack_rows<kN>(m.word[0]);
+  } else if constexpr (kWords == 2) {
+    return pack_rows<kN>(m.word[0], m.word[1]);
+  } else {
+    RowMask<kWords> left = m;
+    RowPack<kN> p;
+    int last = 0;
+#pragma unroll
+    for (int i = 0; i < kN; ++i) {
+      const bool more = has_rows(left);
+      last = more ? first_row(left) : last;
+      p.row[i] = last;
+      p.n += more ? 1 : 0;
+      bool cleared = false;  // that row's bit: the lowest set bit of the lowest word that holds one
+#pragma unroll
+      for (int w = 0; w < kWords; ++w) {
+        const bool here = !cleared && left.word[w] != 0u;
+        left.word[w] &= here ? left.word[w] - 1u : ~0u;
+        cleared = cleared || here;
+      }
+    }
+    return p;
+  }
+}
 // Pack entries [w kN, w kN + kN) of a wider pack: the w-th window of a slot's rows (64 rows = two 32-row windows).
 template <int kN, int kAll>
 inline RowPack<kN> pack_window(const RowPack<kAll> &all, int w) SYCL_ESIMD_FUNCTION {
@@ -292,7 +362,7 @@ inline void dot_calls(esimd::simd<float, kHS * kR * kW> &gsum, esimd::simd<bf16,
 }
 
 // the 16- / 32-row shapes: 8-row blocks per item.
-// The 64-row shape: one body still computes at most four blocks (eight blocks of accumulators do not
+// The 64- and 128-row shapes: one body still computes at most four blocks (eight blocks of accumulators do not
 // fit the registers), so a slot with more than 32 rows runs the four-block body once per 32-row window of its pack.
 inline constexpr int kBodyBlocksMax = 4;
 template <int MC>
@@ -300,15 +370,13 @@ inline constexpr int kBlockRows = MC > 8 ? 8 : MC;  // rows of one DPAS chain
 template <int MC>
 inline constexpr int kHalvesOf = MC > 8 ? std::min(MC / 8, kBodyBlocksMax) : 1;  // blocks one body computes
 template <int MC>
-inline constexpr int kWindowsOf = MC / (kHalvesOf<MC> * kBlockRows<MC>);  // packed-row windows of a slot (2 at 64 rows)
-// On the 64-row shape a routed slot of 9-16 rows runs the two-block body (the 16-row shape's): with every multi-block
-// slot in the window loop, gate_up + down cost more per layer than with this tier.
+inline constexpr int kWindowsOf = MC / (kHalvesOf<MC> * kBlockRows<MC>);  // packed-row windows of a slot (2 at 64 rows, 4 at 128)
+// On the shapes above 32 rows a routed slot of 9-16 rows runs the two-block body (the 16-row shape's): with every
+// multi-block slot in the window loop, gate_up + down cost more per layer than with this tier.
 template <int MC>
 inline constexpr bool kTwoBlockTier = kWindowsOf<MC> > 1;
-// A routed slot's row count from its mask words (hi: the 64-row shape's rows 32-63, 0 below it).
-inline int slot_row_count(uint32_t lo, uint32_t hi) { return __builtin_popcount(lo) + __builtin_popcount(hi); }
 // The first row of block hh of the shared slot's pack (its rows are consecutive): hh x 8 on the shapes of one window (a
-// constant), the pack's entry on the 64-row shape, whose second window starts at row 32.
+// constant), the pack's entry on the wider shapes, whose later windows start at rows 32, 64 and 96.
 template <int MC, int kN>
 inline int block_row0(const RowPack<kN> &pk, int hh) SYCL_ESIMD_FUNCTION {
   if constexpr (kWindowsOf<MC> > 1) return pk.row[hh * kBlockRows<MC>];
@@ -317,13 +385,13 @@ inline int block_row0(const RowPack<kN> &pk, int hh) SYCL_ESIMD_FUNCTION {
 
 // The h and partial scratch hold one row (max(inter, shared_inter) bf16 / hidden fp32) per entry. Up to 32 rows the
 // entry of (slot u, row r) is u x kM + r at the launch's shape kM: [slot][row] (the CPU path, rot_quant and the A8 h
-// use it). The 64-row shape numbers them by (row, rank): entry r x (topk + 1) + j is row r's j-th listed slot (the
-// route's row_slot, ascending), entry r x (topk + 1) + topk its shared slot. A [slot][row] 64-row scratch takes
-// (64 topk + 1) x 64 entries, of which a step uses at most 64 (topk + 1); by rank the 64-row shape fits in the 32-row
-// shape's entries (moe_scratch_entries), which gives the cards' VRAM back to the KV pool. Every reader loads the same
-// row from its entry, so the sums keep their bits.
+// use it). The shapes above 32 rows number them by (row, rank): entry r x (topk + 1) + j is row r's j-th listed slot
+// (the route's row_slot, ascending), entry r x (topk + 1) + topk its shared slot. A [slot][row] 64-row scratch takes
+// (64 topk + 1) x 64 entries, of which a step uses at most 64 (topk + 1); by rank the 64- and 128-row shapes fit in the
+// 32-row shape's entries (moe_scratch_entries), which gives the cards' VRAM back to the KV pool. Every reader loads the
+// same row from its entry, so the sums keep their bits.
 template <int kM>
-inline constexpr bool kRankedScratch = kM == kMaxShape;
+inline constexpr bool kRankedScratch = kM > kStepRows32;
 // Row r's ranked entry of its j-th listed slot (j = topk: the shared slot).
 inline int ranked_entry(int r, int j, int topk) SYCL_ESIMD_FUNCTION { return r * (topk + 1) + j; }
 // Slot u's place in row r's list (the route's row_slot: row_n ascending slot ids), with one load of the list.
@@ -428,6 +496,23 @@ inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, con
 // overwrites only the pool's rows of its partial). Then x's rows to cpu.x and the request number (a device counter:
 // unique per graph replay) to the mailbox after a system-scope release fence. A per-row rule keeps a sequence's bits
 // from depending on its batch-mates' routes.
+// The 128-row shape's 2,048 (row, lane) pairs do not fit one work-group (kRouteItemsMax), so its items carry two rows
+// of their lane, one after the other in every phase: sub-group g holds rows g and g + 64. A row's selection, weights
+// and list entries do not depend on which sub-group computes them or in which turn.
+inline constexpr int kRouteItemsMax = 1024;  // the largest work-group the cards run
+// One row's lane after the selection: its expert among the row's top-k (lanes >= K hold none) and where the card's
+// list puts it.
+struct RouteLane {
+  int expert = 0;                // the lane's selected expert (global id)
+  float weight = 0.f;            // its softmax weight over the row's top-k
+  bool in = false;               // the row is live and the expert is on this card's list
+  int el = 0;                    // its list entry (the expert id from the list's first)
+  const uint8_t *blob = nullptr;  // its blob, from the card's table
+  uint32_t hit = 0u;             // its hit counter as read
+  int rank = 0;                  // among the row's listed experts (ascending id = ascending slot)
+  bool pool = false;             // the CPU path: the expert is the host pool's
+  int n_pool = 0;                // the CPU path: the row's pool experts
+};
 template <int kM, int PER, bool kCpu, bool kFull>
 sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                   uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, MoeCpuLink cpu = {}) {
@@ -435,15 +520,18 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
   const int E = s.experts, K = s.topk, card = s.card, cards = s.cards, per_ep = E / s.cards;
   const int l0 = s.tp ? 0 : card * per_ep, l1 = s.tp ? E : (card + 1) * per_ep;  // the list's experts
   const int T = s.shared_inter / kW;
-  constexpr int kItems = kM * kRouteLanes;
-  // The 64-row shape (kWide): an expert's rows are two mask words (rows 0-31, 32-63). Each lane writes its own weight
-  // into the record; the other shapes also write the zeros of a slot's unrouted rows (the 64-row record holds a row's
-  // own slots only: the combine reads no others).
+  constexpr int kRowsPerItem = kM * kRouteLanes > kRouteItemsMax ? kM * kRouteLanes / kRouteItemsMax : 1;
+  constexpr int kSubGroups = kM / kRowsPerItem;  // sub-group g holds rows g + j kSubGroups, j < kRowsPerItem
+  constexpr int kItems = kSubGroups * kRouteLanes;
+  // The shapes above 32 rows (kWide): an expert's rows are kMaskWords mask words (32 rows each). Each lane writes its
+  // own weight into the record; the other shapes also write the zeros of a slot's unrouted rows (a wide record holds a
+  // row's own slots only: the combine reads no others).
   constexpr bool kWide = kM > kStepRows32;
-  constexpr int kMaskWords = kWide ? 2 : 1;
+  constexpr int kMaskWords = kMaskWordsOf<kM>;
   static_assert(!kWide || !kCpu, "moe route: the CPU path stops at 32 rows");
   constexpr int kEntries = PER * kRouteLanes;  // the experts an instance can list (>= l1 - l0)
   constexpr int kPerItem = std::max(1, kEntries / kItems);  // table entries an item zeroes
+  static_assert(kPerItem * kItems >= kEntries, "moe route: the items zero every table entry");
   constexpr int kBitWords = kEntries / 32;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t, 1> mask(sycl::range<1>(kEntries * kMaskWords), h);  // [expert][word]: its rows
@@ -453,15 +541,15 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
     h.parallel_for<MoeRouteK<kM, PER, kCpu, kFull>>(
         sycl::nd_range<1>(kItems, kItems), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kRouteLanes)]] {
           const auto sg = it.get_sub_group();
-          const int r = static_cast<int>(sg.get_group_linear_id());
+          const int g = static_cast<int>(sg.get_group_linear_id());
           const int lane = static_cast<int>(sg.get_local_linear_id());
           const int i = static_cast<int>(it.get_local_linear_id());
 #pragma unroll
           for (int x = 0; x < kPerItem; ++x) {
             const int e = i * kPerItem + x;
             if (e < l1 - l0) {
-              mask[e * kMaskWords] = 0u;
-              if constexpr (kWide) mask[e * kMaskWords + 1] = 0u;
+#pragma unroll
+              for (int w = 0; w < kMaskWords; ++w) mask[e * kMaskWords + w] = 0u;
               if constexpr (kCpu) cmask[e] = 0u;
             }
           }
@@ -469,62 +557,73 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             present[i] = 0u;
             if constexpr (kCpu) pooled[i] = 0u;
           }
-          const float *lr = logits + static_cast<size_t>(r) * ld + lane;
-          uint32_t key[PER];
-#pragma unroll
-          for (int x = 0; x < PER; ++x) {  // (kFull: every lane's PER keys exist; else a clamped load, then a select)
-            const int e = x * kRouteLanes + lane;
-            const bool live = kFull || e < E;
-            key[x] = live ? route_key(lr[live ? x * kRouteLanes : 0], e) : 0u;
-          }
-          const float gate_logit = logits[static_cast<size_t>(r) * ld + E];  // the shared expert's, read with the keys
-          uint32_t mine = 0u, top = 0u;  // lane j < K: the j-th largest key; top: the largest
-          for (int j = 0; j < K; ++j) {
-            const uint32_t m = sycl::reduce_over_group(sg, tree_max(key), sycl::maximum<uint32_t>());
-#pragma unroll
-            for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
-            if (j == 0) top = m;
-            if (lane == j) mine = m;
-          }
-          const int my_e = lane < K ? route_key_expert(mine) : 0;
-          const float my_v = lane < K ? route_key_value(mine) : 0.f;
-          const float ex = lane < K ? sycl::exp(my_v - route_key_value(top)) : 0.f;
-          const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
-          const float wv = ex / z;
-          if (lane < K) {
-            rt->ids[r][lane] = my_e;
-            rt->topw[r][lane] = wv;
-          }
-          if (lane == 0) rt->shared_gate[r] = 1.f / (1.f + sycl::exp(-static_cast<float>(bf16(gate_logit))));
-          // The list covers this card's experts (EP) or all of them (TP).
-          const bool in = lane < K && r < rows && my_e >= l0 && my_e < l1;
-          const int el = in ? my_e - l0 : 0;
-          const uint8_t *blob = in && blobs ? blobs[el] : nullptr;
-          const uint32_t hit = in && hits ? hits[my_e] : 0u;
           // the CPU path (uniform: every item reads the same words)
           const bool cpu_on = kCpu && cpu.mail != nullptr && rows >= cpu.min_rows && cpu.state[1] != 0u;
-          const bool pool_e = cpu_on && in && cold[el] == 2;
-          const int n_pool = cpu_on ? sycl::reduce_over_group(sg, pool_e ? 1 : 0, sycl::plus<int>()) : 0;  // this row's pool experts
-          // The row's listed experts' count (its slot list: below, the combine's)
-          const int n_in = sycl::reduce_over_group(sg, in ? 1 : 0, sycl::plus<int>());
-          if (lane == 0) rt->row_n[r] = n_in;
-          int rank = 0;  // among the row's listed experts: ascending id = ascending slot
-          for (int k2 = 0; k2 < K; ++k2) {
-            const int o = sycl::select_from_group(sg, in ? my_e : -1, k2);
-            rank += in && o >= 0 && o < my_e ? 1 : 0;
-          }
+          // Row r's selection in this sub-group: the lane's expert and weight, and its place on the card's list.
+          auto select = [&](int r) {
+            RouteLane p;
+            const float *lr = logits + static_cast<size_t>(r) * ld + lane;
+            uint32_t key[PER];
+#pragma unroll
+            for (int x = 0; x < PER; ++x) {  // (kFull: every lane's PER keys exist; else a clamped load, then a select)
+              const int e = x * kRouteLanes + lane;
+              const bool live = kFull || e < E;
+              key[x] = live ? route_key(lr[live ? x * kRouteLanes : 0], e) : 0u;
+            }
+            const float gate_logit = logits[static_cast<size_t>(r) * ld + E];  // the shared expert's, read with the keys
+            uint32_t mine = 0u, top = 0u;  // lane j < K: the j-th largest key; top: the largest
+            for (int j = 0; j < K; ++j) {
+              const uint32_t m = sycl::reduce_over_group(sg, tree_max(key), sycl::maximum<uint32_t>());
+#pragma unroll
+              for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
+              if (j == 0) top = m;
+              if (lane == j) mine = m;
+            }
+            p.expert = lane < K ? route_key_expert(mine) : 0;
+            const float my_v = lane < K ? route_key_value(mine) : 0.f;
+            const float ex = lane < K ? sycl::exp(my_v - route_key_value(top)) : 0.f;
+            const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
+            p.weight = ex / z;
+            if (lane < K) {
+              rt->ids[r][lane] = p.expert;
+              rt->topw[r][lane] = p.weight;
+            }
+            if (lane == 0) rt->shared_gate[r] = 1.f / (1.f + sycl::exp(-static_cast<float>(bf16(gate_logit))));
+            // The list covers this card's experts (EP) or all of them (TP).
+            p.in = lane < K && r < rows && p.expert >= l0 && p.expert < l1;
+            p.el = p.in ? p.expert - l0 : 0;
+            p.blob = p.in && blobs ? blobs[p.el] : nullptr;
+            p.hit = p.in && hits ? hits[p.expert] : 0u;
+            p.pool = cpu_on && p.in && cold[p.el] == 2;
+            p.n_pool = cpu_on ? sycl::reduce_over_group(sg, p.pool ? 1 : 0, sycl::plus<int>()) : 0;  // this row's pool experts
+            // The row's listed experts' count (its slot list: below, the combine's)
+            const int n_in = sycl::reduce_over_group(sg, p.in ? 1 : 0, sycl::plus<int>());
+            if (lane == 0) rt->row_n[r] = n_in;
+            for (int k2 = 0; k2 < K; ++k2) {
+              const int o = sycl::select_from_group(sg, p.in ? p.expert : -1, k2);
+              p.rank += p.in && o >= 0 && o < p.expert ? 1 : 0;
+            }
+            return p;
+          };
+          RouteLane pick[kRowsPerItem];
+#pragma unroll
+          for (int j = 0; j < kRowsPerItem; ++j) pick[j] = select(g + j * kSubGroups);
           sycl::group_barrier(it.get_group());  // the tables zeroed
           auto atomic_or = [](uint32_t &word, uint32_t bit) {
             sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(word)
                 .fetch_or(bit);
           };
-          if (in) {
-            atomic_or(mask[el * kMaskWords + (kWide ? r >> 5 : 0)], 1u << (kWide ? r & 31 : r));
-            atomic_or(present[el >> 5], 1u << (el & 31));
+#pragma unroll
+          for (int j = 0; j < kRowsPerItem; ++j) {
+            const RouteLane &p = pick[j];
+            if (!p.in) continue;
+            const int r = g + j * kSubGroups;
+            atomic_or(mask[p.el * kMaskWords + (kWide ? r / kMoeMaskBits : 0)], 1u << (kWide ? r % kMoeMaskBits : r));
+            atomic_or(present[p.el >> 5], 1u << (p.el & 31));
             if constexpr (kCpu) {
-              if (pool_e && n_pool >= cpu.min_cold) {
-                atomic_or(cmask[el], 1u << r);
-                atomic_or(pooled[el >> 5], 1u << (el & 31));
+              if (p.pool && p.n_pool >= cpu.min_cold) {
+                atomic_or(cmask[p.el], 1u << r);
+                atomic_or(pooled[p.el >> 5], 1u << (p.el & 31));
               }
             }
           }
@@ -537,43 +636,49 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             rt->shared_lo = card * T / cards;
             rt->shared_hi = (card + 1) * T / cards;
           }
-          int n_cpu = 0, cpu_index = kMoeCpuMax;  // the expert's index among the pool's experts (kMoeCpuMax: none)
+          int n_cpu = 0;
+          uint32_t pool_bits[kCpu ? kBitWords : 1] = {};  // bit e: expert e has pool rows
           if constexpr (kCpu) {
-            uint32_t pool_bits[kBitWords];
 #pragma unroll
             for (int w = 0; w < kBitWords; ++w) pool_bits[w] = cpu_on ? pooled[w] : 0u;
             n_cpu = sycl::min(bits_total(pool_bits), kMoeCpuMax);  // <= rows x topk <= kMoeCpuMax (setup checks)
-            if (in && cmask[el] != 0u) cpu_index = bits_below(pool_bits, el);
           }
-          if (in) {
-            const int slot = bits_below(listed, el);
-            rt->row_slot[r][rank] = static_cast<int16_t>(slot);
-            rt->weight[r][slot] = wv;
-            const uint32_t mk = mask[el * kMaskWords], mk_hi = kWide ? mask[el * kMaskWords + 1] : 0u;
-            const int first = mk != 0u ? sycl::ctz(mk) : 32 + sycl::ctz(mk_hi | 0x80000000u);
-            if (r == first) {  // the expert's list entry
-              const uint8_t *b = blob;
-              if constexpr (kCpu) {
-                if (cpu_index < kMoeCpuMax) {  // the pool's rows of it
-                  const uint32_t cm = cmask[el];
-                  rt->cpu_slot[cpu_index] = slot;
-                  rt->cpu_blob[cpu_index] = b;
-                  rt->cpu_mask[cpu_index] = cm;
-                  cpu.mail->mask[cpu_index] = cm;
-                  cpu.mail->blob[cpu_index] = reinterpret_cast<uint64_t>(b);
-                  if (cm == mk) b = nullptr;  // every row the pool's: the card skips it
-                }
-              }
-              rt->expert[slot] = my_e;
-              rt->blob[slot] = b;
-              rt->mask[slot] = mk;
-              if constexpr (kWide) rt->mask_hi[slot] = mk_hi;
-              if (hits) hits[my_e] = hit + 1u;
-              if constexpr (!kWide) {
 #pragma unroll
-                for (int rr = 0; rr < kM; ++rr)
-                  if (!((mk >> rr) & 1u)) rt->weight[rr][slot] = 0.f;
+          for (int j = 0; j < kRowsPerItem; ++j) {
+            const RouteLane &p = pick[j];
+            if (!p.in) continue;
+            const int r = g + j * kSubGroups;
+            const int slot = bits_below(listed, p.el);
+            rt->row_slot[r][p.rank] = static_cast<int16_t>(slot);
+            rt->weight[r][slot] = p.weight;
+            RowMask<kMaskWords> routed;  // the expert's rows
+#pragma unroll
+            for (int w = 0; w < kMaskWords; ++w) routed.word[w] = mask[p.el * kMaskWords + w];
+            if (r != first_row(routed)) continue;  // the expert's first row writes its list entry
+            const uint32_t mk = routed.word[0];
+            const uint8_t *b = p.blob;
+            if constexpr (kCpu) {
+              const uint32_t cm = cmask[p.el];  // the pool's rows of it
+              const int cpu_index = cm != 0u ? bits_below(pool_bits, p.el) : kMoeCpuMax;  // among the pool's experts
+              if (cpu_index < kMoeCpuMax) {
+                rt->cpu_slot[cpu_index] = slot;
+                rt->cpu_blob[cpu_index] = b;
+                rt->cpu_mask[cpu_index] = cm;
+                cpu.mail->mask[cpu_index] = cm;
+                cpu.mail->blob[cpu_index] = reinterpret_cast<uint64_t>(b);
+                if (cm == mk) b = nullptr;  // every row the pool's: the card skips it
               }
+            }
+            rt->expert[slot] = p.expert;
+            rt->blob[slot] = b;
+            rt->mask[slot] = mk;
+#pragma unroll
+            for (int w = 1; w < kMaskWords; ++w) rt->mask_hi[w - 1][slot] = routed.word[w];
+            if (hits) hits[p.expert] = p.hit + 1u;
+            if constexpr (!kWide) {
+#pragma unroll
+              for (int rr = 0; rr < kM; ++rr)
+                if (!((mk >> rr) & 1u)) rt->weight[rr][slot] = 0.f;
             }
           }
           if (cpu.mail && i == 0) rt->cpu_n = n_cpu;
@@ -788,6 +893,7 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
   // chain per half on its rows (same bits per row). The halves ran as two work-groups before, which read every tile
   // twice. The 32-row shape = four blocks alike, packed rows.
   constexpr int kHS = kHalvesOf<MC>, kR = kBlockRows<MC>, kWin = kWindowsOf<MC>;
+  constexpr int kWords = kMaskWordsOf<MC>;
   constexpr int kAcc = kR * kW;
   constexpr bool kRowTiers = kR == kRowTierMax && !A8;
   GateUpArgs a{};
@@ -814,18 +920,15 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
           // the shared columns, the blob pointer and the row mask are independent loads (one latency, not a chain).
           const int s_n = rt->shared_hi - rt->shared_lo;
           const uint8_t *blob = rt->blob[u < a.slots ? u : 0];
-          const uint32_t mask = rt->mask[u < a.slots ? u : 0];
+          const uint32_t mask_lo = rt->mask[u < a.slots ? u : 0];
           // A null blob = the host pool's expert (MoeCpuLink)
           if (shared ? j >= s_n : (u >= count || j >= a.tiles_i || !blob)) return;
-          const uint32_t mask_hi = kWin > 1 ? rt->mask_hi[u < a.slots ? u : 0] : 0u;  // , the 64-row shape: rows 32-63
-          auto pack = [&]<int kN>() SYCL_ESIMD_FUNCTION {  // the slot's first kN rows
-            if constexpr (kWin > 1) return pack_rows<kN>(mask, mask_hi);
-            else return pack_rows<kN>(mask);
-          };
+          const RowMask<kWords> mask = slot_mask<kWords>(rt, u < a.slots ? u : 0, mask_lo);  // the wider shapes: rows 32 and up too
+          auto pack = [&]<int kN>() SYCL_ESIMD_FUNCTION { return pack_rows<kN>(mask); };  // the slot's first kN rows
           // The body by the slot's row count (uniform per work-group); each packs only the entries it uses.
           // A routed slot with one block packs only that block's (tier's) entries. Every work-group of a
           // 32-row step used to build the 32-entry pack (a serial bit scan per item) to use 8 of them.
-          const int c = shared ? MC : slot_row_count(mask, mask_hi);
+          const int c = shared ? MC : row_count(mask);
           if (!shared && c <= kR) {
             if constexpr (kRowTiers) {
               by_row_tier(c, [&]<int KR>() SYCL_ESIMD_FUNCTION { gate_up_group<kM, KS, A8, MC, 1, KR>(a, lid, u, j, blob, pack.template operator()<KR>()); });
@@ -840,7 +943,7 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
               return;
             }
           }
-          if constexpr (kWin > 1) {  // the 64-row shape: the four-block body, once per 32-row window of the slot's rows
+          if constexpr (kWin > 1) {  // the wider shapes: the four-block body, once per 32-row window of the slot's rows
             if (!shared && c <= kHS * kR) {  // one window, outside the loop
               gate_up_group<kM, KS, A8, MC, kHS, kR>(a, lid, u, j, blob, pack.template operator()<kHS * kR>());
               return;
@@ -1029,6 +1132,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
   if (TW > 1 && (!s.tp || (s.hidden / kW) % 16 != 0))
     throw std::invalid_argument("moe down: tile pairs need the tp piece layout and a tile count that 16-tile work-groups divide");
   constexpr int kHS = kHalvesOf<MC>, kR = kBlockRows<MC>, kWin = kWindowsOf<MC>;  // 16 rows = two 8-row halves per item (gate_up); 32: four
+  constexpr int kWords = kMaskWordsOf<MC>;
   constexpr int kAcc = kR * kW;
   const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk, topk = s.topk;
   const int tiles = H / kW, HW = std::max(s.inter, SI), G = I / kGroup, NH = I / kHalf;
@@ -1062,13 +1166,9 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
         auto slot = [&](int u) SYCL_ESIMD_FUNCTION {
         const bool shared = u == slots;
         const uint8_t *blob = rt->blob[u < slots ? u : 0];
-        const uint32_t mask = rt->mask[u < slots ? u : 0];
-        const uint32_t mask_hi = kWin > 1 ? rt->mask_hi[u < slots ? u : 0] : 0u;  // the 64-row shape's rows 32-63
-        auto pack = [&]<int kN>() SYCL_ESIMD_FUNCTION {  // the slot's first kN rows
-          if constexpr (kWin > 1) return pack_rows<kN>(mask, mask_hi);
-          else return pack_rows<kN>(mask);
-        };
-        const int c = shared ? MC : slot_row_count(mask, mask_hi);  // the slot's rows
+        const RowMask<kWords> mask = slot_mask<kWords>(rt, u < slots ? u : 0, rt->mask[u < slots ? u : 0]);  // the wider shapes: rows 32 and up too
+        auto pack = [&]<int kN>() SYCL_ESIMD_FUNCTION { return pack_rows<kN>(mask); };  // the slot's first kN rows
+        const int c = shared ? MC : row_count(mask);  // the slot's rows
         const bool one_block = !shared && c <= kR;  // uniform per work-group
         if constexpr (TW > 1) {  // a one-block routed slot's odd tile belongs to its even neighbour's work-group (below)
           if (one_block && t % TW != 0) return;
@@ -1255,7 +1355,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
             return;
           }
         }
-        if constexpr (kWin > 1) {  // , the 64-row shape: the four-block body per 32-row window (a 17-32-row
+        if constexpr (kWin > 1) {  // , the wider shapes: the four-block body per 32-row window (a 17-32-row
                                    // slot's one window stays in the loop: its own call read +0.4 us per layer here)
           for (int w = 0; w * kHS * kR < c; ++w) {
             if constexpr (KS > 1) {
@@ -1578,18 +1678,19 @@ sycl::event moe_cpu_state_init(sycl::queue &q, uint32_t *state) {
 sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt) {
   if (rows < 1 || rows > kMoeRows) throw std::invalid_argument("moe_route: rows");
   const int sh = row_shape(rows);
-  if (sh == kMaxShape) return route_shape<kMaxShape>(q, s, rows, logits, ld, blobs, rt);  // 64 rows
+  if (sh == kMaxShape) return route_shape<kMaxShape>(q, s, rows, logits, ld, blobs, rt);  // 128 rows
+  if (sh == kStepRows64) return route_shape<kStepRows64>(q, s, rows, logits, ld, blobs, rt);
   if (sh == 32) return route_shape<32>(q, s, rows, logits, ld, blobs, rt);
   return sh == 4 ? route_shape<4>(q, s, rows, logits, ld, blobs, rt) : sh == 8 ? route_shape<8>(q, s, rows, logits, ld, blobs, rt) : route_shape<16>(q, s, rows, logits, ld, blobs, rt);
 }
 
 // The h / partial entries (scratch_entry): [slot][row] blocks at the model's largest step up to 32 rows (MoeShape:rows_cap;
-// a launch lays them out by its own shape), or the 64-row shape's ranked entries where those are more
+// a launch lays them out by its own shape), or a wider shape's ranked entries where those are more
 namespace {
 size_t moe_scratch_entries(const MoeShape &s) {
   const size_t sparse_rows = static_cast<size_t>(std::min(s.rows_cap, kStepRows32));
   const size_t sparse = (sparse_rows * static_cast<size_t>(s.topk) + 1) * sparse_rows;
-  const size_t ranked = s.rows_cap > kStepRows32 ? static_cast<size_t>(kMaxShape) * static_cast<size_t>(s.topk + 1) : 0;
+  const size_t ranked = s.rows_cap > kStepRows32 ? static_cast<size_t>(row_shape(s.rows_cap)) * static_cast<size_t>(s.topk + 1) : 0;
   return std::max(sparse, ranked);
 }
 }  // namespace
@@ -1829,14 +1930,15 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   return e;
 }
 
-// A step of 33-64 rows on the 64-row shape (bf16 x; moe_decode has refused rot, a8 and the CPU path).
-// The router runs as two 32-row launches (dense_gemm); route, gate_up, down and the combine are one launch each over the
-// step's unique experts, which is where a 64-row step saves against two 32-row ones (202 against 2 x 148 unique
-// experts per layer at 16 streams x 4 rows, recorded routes). gate_up and down launch the capped slot grid and an
-// overflow launch each (split_slots).
+// A step of 33-64 rows on the 64-row shape, or of 65-128 rows on the 128-row shape (bf16 x; moe_decode has refused rot,
+// a8 and the CPU path). The router runs as dense_gemm's launches; route, gate_up, down and the combine are one launch
+// each over the step's unique experts, which is where a wide step saves against two of half its rows (202 against
+// 2 x 148 unique experts per layer at 16 streams x 4 rows, recorded routes). gate_up and down launch the capped slot
+// grid and an overflow launch each (split_slots).
+template <int kM>
 MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeWire *wire, int parity,
                       bf16 *out, int gu_ksplit, int dn_ksplit) {
-  constexpr int kM = kMaxShape;
+  static_assert(kM > kStepRows32, "decode_wide: the shapes above 32 rows");
   MoeEvents e;
   e.router = dense_gemm(q, rows, x, w.router, sc.logits);
   if (sc.stamps) stamp(q, sc.stamps);
@@ -1896,7 +1998,8 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (sh == 8) return decode_shape<8>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == 16) return decode_shape<16>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == 32) return decode_shape<32>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
-  return decode_wide(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);  // 64 rows
+  if (sh == kStepRows64) return decode_wide<kStepRows64>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);
+  return decode_wide<kMaxShape>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);  // 128 rows
 }
 
 // ---- host reference -------------------------------------------------------------------------------

@@ -477,7 +477,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   }
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;  // --pf-chunk (the served TP4 setup reads 4,096-row chunks)
   mo.slots = nseq;
-  // XEN_PROBE_STEP_ROWS_CAP=64, the model's steps of up to 64 rows (ModelOptions:step_rows_cap)
+  // XEN_PROBE_STEP_ROWS_CAP=64|128, the model's steps of up to that many rows (ModelOptions:step_rows_cap)
   if (const char *cap = std::getenv("XEN_PROBE_STEP_ROWS_CAP")) mo.step_rows_cap = std::atoi(cap);
   mo.context = std::max<int64_t>(context, P + 37 * nseq + 8LL * G + 64);
   // XEN_PROBE_SEQS_CTX = "C,C..." times the XEN_PROBE_SEQS_TIME shapes at C tokens of context per
@@ -689,8 +689,9 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   // ---- 4c: the 16-row shape, n segments x r rows (8 x 2, 4 x 4), teacher-forced, commits per slot
   // pattern; == each slot alone, bit for bit ----
   // And the 32-row shape (16 x 2, 8 x 4) where the step holds 32 rows
-  // And the 64-row shape (16 x 3, 16 x 4) where the model carries it (ModelOptions:step_rows_cap)
-  for (const auto &[nd, r] : std::vector<std::pair<int, int>>{{8, 2}, {4, 4}, {16, 2}, {8, 4}, {16, 3}, {16, 4}}) {
+  // And the 64-row shape (16 x 3, 16 x 4) and the 128-row shape (32 x 4, 48 x 2, 64 x 2) where the model carries them
+  // (ModelOptions:step_rows_cap) and the probe has the slots
+  for (const auto &[nd, r] : std::vector<std::pair<int, int>>{{8, 2}, {4, 4}, {16, 2}, {8, 4}, {16, 3}, {16, 4}, {32, 4}, {48, 2}, {64, 2}}) {
     if (nseq < nd || nd * r > m.step_rows_cap()) continue;
     const int steps = G;
     auto commit_of = [r](int s, int i) { return 1 + ((i + s) % r); };

@@ -146,8 +146,9 @@ void df_tree_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank, 
 // The deferred context. segs segments of seg_rows feature rows each (row i x seg_rows + r
 // of src, stride cols bf16) to dst rows dst_row[i] + r (stride cols): one launch for a step's context rows.
 sycl::event df_ctx_stash(sycl::queue &q, int segs, int seg_rows, int cols, const df_bf16 *src, df_bf16 *dst, const int64_t (&dst_row)[kMaxSegs]);
-// dst row i = src row map[i] (i < n <= kMaxRows, stride cols bf16), one launch: a step's feature
-// rows re-laid for the passes after a verify of unequal segments.
+// dst row i = src row map[i] (i < n <= kMaxRows, stride cols bf16): a step's feature rows re-laid for the passes after
+// a verify of unequal segments. src and dst are different buffers. The event is the last launch's (an in-order queue:
+// a step above 64 rows is two launches).
 sycl::event df_rows_gather(sycl::queue &q, int n, int cols, const df_bf16 *src, df_bf16 *dst, const int (&map)[kMaxRows]);
 // rec[0 .. kSegRec) = a context-only record (kDfRecCtx = ctx_p0, kDfRecSlot = slot, the rest 0), from kernel arguments.
 sycl::event df_rec_set(sycl::queue &q, int32_t *rec, int64_t ctx_p0, int slot);

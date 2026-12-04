@@ -21,18 +21,18 @@ namespace xenithium::arch::qwen38 {
 
 class Head {
  public:
-  // Rows the head's buffers and the model's per-row arrays hold (64, kernels::kMaxRows). What a step may carry is the
-  // model's step_rows_cap() (32 unless ModelOptions::step_rows_cap).
+  // The most rows a step's per-row arrays hold (kernels::kMaxRows). The head's buffers hold buf_rows() of them; what a
+  // step may carry is the model's step_rows_cap() (32 unless ModelOptions::step_rows_cap).
   static constexpr int kRows = kernels::kMaxRows;
   using bf16 = sycl::ext::oneapi::bfloat16;
 
   struct Card {
-    kernels::HcState st;     // residual + down output, double-buffered (res[i]: [kRows][hc * hidden])
-    bf16 *xn = nullptr;      // [kRows][hc * hidden]
-    bf16 *s = nullptr;       // [kRows][lowrank]
-    float *gate = nullptr;   // [kRows][hc * hidden]
-    bf16 *out = nullptr;     // [kRows][hidden]
-    float *logits = nullptr; // [kRows][vocab / cards]
+    kernels::HcState st;     // residual + down output, double-buffered (res[i]: [buf_rows][hc * hidden])
+    bf16 *xn = nullptr;      // [buf_rows][hc * hidden]
+    bf16 *s = nullptr;       // [buf_rows][lowrank]
+    float *gate = nullptr;   // [buf_rows][hc * hidden]
+    bf16 *out = nullptr;     // [buf_rows][hidden]
+    float *logits = nullptr; // [buf_rows][vocab / cards]
     int32_t *tokens = nullptr;
     void *scratch = nullptr;
     kernels::PickWire wire;
@@ -41,7 +41,8 @@ class Head {
     sycl::event embed, norm, down, mix, lm, chunks, pick;  // mix = the mixer's last launch
   };
 
-  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg);
+  // buf_rows: the rows its buffers hold, 1..kRows (the model's widest step; a caller's own arrays stay kRows long)
+  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int buf_rows = kRows);
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;
   ~Head();
@@ -62,13 +63,14 @@ class Head {
   kernels::HcState &state(int c) { return cards_[static_cast<size_t>(c)].st; }
   bf16 *residual(int c) const { return cards_[static_cast<size_t>(c)].st.residual(); }
   void lm_pick(int rows);
-  // lm_head + pick on other inputs (the MTP drafter's final mixer output): in[c] bf16 [kRows][hidden]
-  // (all rows finite), tokens[c] device int32 [rows], logits[c] fp32 [kRows][logits_floats() / kRows]
+  // lm_head + pick on other inputs (the MTP drafter's final mixer output): in[c] bf16 [buf_rows][hidden]
+  // (all rows finite), tokens[c] device int32 [rows], logits[c] fp32 [buf_rows][logits_floats() / buf_rows]
   // (the caller's: the target's logits stay readable for host sampling).
   // w: other lm_head weights per card (the same vocab slice; the drafter's int2 draft head); null = lm_head.
   void lm_pick(int rows, const std::vector<const bf16 *> &in, const std::vector<int32_t *> &tokens, const std::vector<float *> &logits,
                const std::vector<kernels::DenseWeights> *w = nullptr);
-  size_t logits_floats() const { return static_cast<size_t>(kRows) * vpc_; }
+  size_t logits_floats() const { return static_cast<size_t>(buf_rows_) * vpc_; }
+  int buf_rows() const { return buf_rows_; }  // rows of every per-row buffer (Card)
   // The embedding table card c gathers from (pinned host).
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
   void wait();
@@ -92,6 +94,7 @@ class Head {
   Fabric &fab_;
   kernels::HcShape hc_;
   int vpc_ = 0, lora_ld_ = 0;
+  int buf_rows_ = kRows;
   std::vector<Card> cards_;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
   std::vector<Events> ev_;

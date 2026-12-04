@@ -179,7 +179,7 @@ int main() {
       fab.copy(static_cast<size_t>(c)).copy(got.data(), d_out.p, got.size() * 4, true);
       expect(got == init, "zero adapter: lora_apply leaves the output bit-identical (the delta is exactly 0)");
       // the scratch holds a decode step's largest shape (64 rows), whatever was asked: a longer call throws before any launch
-      expect(attn.scratch->rows == k::kMaxShape, "scratch: reserved for 16 rows it holds the largest decode shape");
+      expect(attn.scratch->rows == k::kLoraDecodeRows, "scratch: reserved for 16 rows it holds the largest decode shape");
       expect(throws([&] { k::lora_apply(q, 100, d_x.p, lm, d_out.p, ld, *attn.scratch); }), "scratch: a call past the reserved rows throws");
       // rows registered as written codes only (the prompt path's int8-code norms) have no bf16 values to read
       const int kw = 128;  // the registry takes whole 128-column groups

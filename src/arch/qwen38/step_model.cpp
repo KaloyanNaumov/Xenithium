@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -25,7 +26,7 @@ double StepModelAdapter::conf_update_ms(int n, int rows) const {
   constexpr double kAt64Ms = 18.33, kRowAt64Ms = 0.2487;  // 64-row budget: 16 streams, 36-64 rows
   constexpr double kAt32Ms = 11.43, kRowAt32Ms = 0.3283;  // 32-row budget: 8 streams, 16-32 rows
   const int budget = step_rows_at(n);
-  if (budget == kernels::kMaxShape) return kAt64Ms + kRowAt64Ms * rows;
+  if (budget == kernels::kStepRows64) return kAt64Ms + kRowAt64Ms * rows;
   if (budget == kernels::kStepRows32) return kAt32Ms + kRowAt32Ms * rows;
   return 0;
 }
@@ -89,7 +90,8 @@ void StepModelAdapter::merge_row(const std::vector<float> &rec, int n, int r, fl
 }
 
 void StepModelAdapter::row_logprobs(int rows, const int32_t *targets, int top_n, core::TokenLogprob *out) {
-  if (rows < 1 || rows > kernels::kLpMaxRows) throw std::invalid_argument("qwen38 adapter: logprobs for 1..8 rows (one head pass)");
+  if (rows < 1 || rows > m_.step_rows_cap())
+    throw std::invalid_argument("qwen38 adapter: logprobs for 1.." + std::to_string(m_.step_rows_cap()) + " rows (one head pass), got " + std::to_string(rows));
   m_.logprob_stats(rows, targets, std::clamp(top_n, 0, kernels::kLpMaxTop), lp_rec_, lp_xt_);
   for (int r = 0; r < rows; ++r)
     if (targets[r] >= 0) merge_row(lp_rec_, rows, r, lp_xt_[static_cast<size_t>(r)], top_n, out[r]);

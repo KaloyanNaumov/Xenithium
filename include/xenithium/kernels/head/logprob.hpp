@@ -17,11 +17,14 @@
 
 #include <sycl/sycl.hpp>
 
-#include "xenithium/kernels/rows.hpp"  // kMaxRows (kLpMaxRows)
+#include "xenithium/kernels/rows.hpp"  // kStepRows64 (kLpMaxRows)
 
 namespace xenithium::kernels {
 
-inline constexpr int kLpMaxRows = kMaxRows;  // rows of one head pass (a decode step's rows, rows.hpp kMaxRows)
+// Rows of one logprob_stats launch. The kernel carries a target per row by value (LpArgs), a copy in every thread's
+// private memory, so the cards' scratch surfaces grow with this: a step of more rows runs as a launch per kLpMaxRows
+// rows (a row's record depends on no other row).
+inline constexpr int kLpMaxRows = kStepRows64;
 inline constexpr int kLpMaxTop = 20;
 inline constexpr int kLpRec = 64;  // floats per row record
 

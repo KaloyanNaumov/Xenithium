@@ -115,8 +115,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // 17-64 slots on four cards (opt-in: more streams in one step)
   if (opt.slots < 1 || opt.slots > (nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16))
     throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16) + " (" + std::to_string(nc_) + " cards)");
-  if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kMaxRows)
-    throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32 or 64");
+  if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
+    throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128, got " + std::to_string(opt.step_rows_cap));
   step_cap_ = opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32;
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
@@ -199,8 +199,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
-  head_ = std::make_unique<Head>(fab, *dense_, cfg_);
-  cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), Head::kRows);  // before any VRAM fit
+  head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows());
+  cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape.down_bf16 = opt.moe_down_bf16;
@@ -264,9 +264,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(ptr);
       return ptr;
     };
-    // Decode buffers hold a step's rows at the largest row shape (rows.hpp: 8;), zeroed so
-    // rows past a step's live rows stay finite.
-    const size_t R8 = static_cast<size_t>(Head::kRows);  // a step's rows (Head::kRows)
+    // Decode buffers hold buf_rows() rows (a step's rows at the model's largest row shape), zeroed so rows past a
+    // step's live rows stay finite. The QSA score grid alone is 67 MB a card per 64 rows at a 1M-token context.
+    const size_t R8 = static_cast<size_t>(buf_rows());
     const size_t act = R8 * H * 2;
     K.xa = static_cast<bf16 *>(dev(act));
     K.ya = static_cast<bf16 *>(dev(act));
@@ -281,7 +281,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.pw.inbox);
     }
     K.pw.error = static_cast<uint32_t *>(dev(64));
-    K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
+    K.lp = static_cast<float *>(dev(static_cast<size_t>(buf_rows()) * k::kLpRec * 4));
     // MoE
     const auto msh = ms_.shape_of(c);
     K.msc.logits = static_cast<float *>(dev(R8 * ms_.w[c][0].router.n * 4));
@@ -327,7 +327,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       st.seg = K.seg;
     }
     if (!opt.dflash_dir.empty() && opt.dflash_tree > 0 && !opt.calib)  // the tree verifies' GDN scratch
-      K.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(gsh) * 4));
+      K.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(gsh, buf_rows()) * 4));
     // QSA: per full layer, one pool of pages: every slot's pages by the shared table (the identity
     // table of when the pool is fixed: slot s owns pages [s P, s P + P)); the pages themselves come in kv_pool_alloc
     const auto qsh = qs_.shape_of(c);
@@ -350,13 +350,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     sc.q = static_cast<bf16 *>(dev(R8 * qsh.attn_hq() * k::kQsaDim * 2));
     sc.iq = static_cast<bf16 *>(dev(R8 * k::kQsaIdxHeads * k::kQsaIdxDim * 2));
     sc.nblk = static_cast<int32_t *>(dev(R8 * 4));
-    sc.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_), Head::kRows) * 4));
+    sc.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_), static_cast<int>(R8)) * 4));
     sc.cand_key = static_cast<uint32_t *>(dev(R8 * 16 * 512 * 4));
     sc.cand_id = static_cast<int32_t *>(dev(R8 * 16 * 512 * 4));
     sc.cand_n = static_cast<int32_t *>(dev(R8 * 16 * 4));
     sc.sel = static_cast<int32_t *>(dev(R8 * 512 * 4));
     sc.sel_n = static_cast<int32_t *>(dev(R8 * 4));
-    sc.part = static_cast<float *>(dev(k::qsa_part_floats(qsh, Head::kRows) * 4));
+    sc.part = static_cast<float *>(dev(k::qsa_part_floats(qsh, static_cast<int>(R8)) * 4));
     sc.attn = static_cast<bf16 *>(dev(R8 * qsh.o_k() * 2));
     sc.partial = static_cast<float *>(dev(R8 * H * 4));
     if (qsh.kv_ways() > 1) {  // the KV split by tokens: the pair's merge states and its mailbox (a region per QSA layer + the MTP layer's)
@@ -1692,7 +1692,7 @@ k::OwnerShare share_into(k::OwnerShare share, int cards, BufOf buf_of) {
 struct Model::DecMixer {
   const bf16 *block = nullptr;              // the previous module's sum the mixer combines (null: none pending)
   const k::HcWeights *weights = nullptr;
-  bf16 *out = nullptr;                      // [Head::kRows][hidden]: the next module's input
+  bf16 *out = nullptr;                      // [buf_rows][hidden]: the next module's input
   const k::OwnerShare *share = nullptr;     // by owner: the mailbox `out` is shared through
   int parity = 0;                           // and its parity (the layer's wire parity)
 };
@@ -2443,8 +2443,8 @@ std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(0, rows); }
 void Model::logits(int rows, std::vector<float> &out) {
   // pinned host buffers and a vectorised rounding pass
   const int V = head_->vocab_per_card();
-  if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("model logits: rows 0..kRows");
-  const size_t n = static_cast<size_t>(rows) * V, per = static_cast<size_t>(Head::kRows) * V;
+  if (rows < 0 || rows > buf_rows()) throw std::invalid_argument("model logits: rows 0.." + std::to_string(buf_rows()) + ", got " + std::to_string(rows));
+  const size_t n = static_cast<size_t>(rows) * V, per = head_->logits_floats();
   if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
   sycl::event ev[kMaxCards];
   for (int c = 0; c < nc_; ++c) ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(c).logits, n * 4);
@@ -2458,33 +2458,47 @@ void Model::logits(int rows, std::vector<float> &out) {
 }
 
 int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
-  if (rows < 1 || rows > Head::kRows) throw std::invalid_argument("model logits_cands: rows 1..kRows");
+  if (rows < 1 || rows > buf_rows()) throw std::invalid_argument("model logits_cands: rows 1..buf_rows");
   return cands_->run(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, T, ids, vals);
 }
 
+namespace {
+
+// One card's logprob records of a step's rows (xt: each row's target logit, +inf = none), a launch per kLpMaxRows rows.
+void queue_logprob_stats(sycl::queue &q, const float *logits, int vocab, int col_base, int top, std::span<const float> xt, float *rec) {
+  const int rows = static_cast<int>(xt.size());
+  for (int row0 = 0; row0 < rows; row0 += k::kLpMaxRows) {
+    const int n = std::min(k::kLpMaxRows, rows - row0);
+    k::LpArgs a;
+    std::copy_n(xt.begin() + row0, n, a.xt);
+    k::logprob_stats(q, logits + static_cast<size_t>(row0) * vocab, vocab, n, vocab, col_base, top, a, rec + static_cast<size_t>(row0) * k::kLpRec);
+  }
+}
+
+}  // namespace
+
 void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt) {
-  if (rows < 1 || rows > k::kLpMaxRows) throw std::invalid_argument("qwen38 model: logprob rows 1..8");
+  if (rows < 1 || rows > buf_rows())
+    throw std::invalid_argument("qwen38 model: logprob rows 1.." + std::to_string(buf_rows()) + " (the load's step buffers), got " + std::to_string(rows));
   const int V = head_->vocab_per_card();
   head_->wait();
   // the targets' logits from their owning cards, rounded to bf16 as the logits are reported
-  float raw[k::kLpMaxRows];
+  std::vector<float> raw(static_cast<size_t>(rows));
   for (int r = 0; r < rows; ++r) {
     const int32_t t = targets[r];
     if (t < 0) continue;
     if (t >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
     const int c = t / V;
-    fab_.compute(c).memcpy(&raw[r], head_->card(c).logits + static_cast<size_t>(r) * V + (t - c * V), 4);
+    fab_.compute(c).memcpy(&raw[static_cast<size_t>(r)], head_->card(c).logits + static_cast<size_t>(r) * V + (t - c * V), 4);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
-  k::LpArgs a;
   xt.assign(static_cast<size_t>(rows), std::numeric_limits<float>::infinity());
   for (int r = 0; r < rows; ++r)
-    if (targets[r] >= 0) xt[static_cast<size_t>(r)] = a.xt[r] = k::bf16_value(k::bf16_bits(raw[r]));
-    else a.xt[r] = std::numeric_limits<float>::infinity();
+    if (targets[r] >= 0) xt[static_cast<size_t>(r)] = k::bf16_value(k::bf16_bits(raw[static_cast<size_t>(r)]));
   rec.resize(static_cast<size_t>(nc_) * rows * k::kLpRec);
   sycl::event ev[kMaxCards];
   // both cards' stats queued before the copies to pageable memory (such a copy blocks until its queue drains)
-  for (int c = 0; c < nc_; ++c) k::logprob_stats(fab_.compute(c), head_->card(c).logits, V, rows, V, c * V, top, a, cards_[static_cast<size_t>(c)]->lp);
+  for (int c = 0; c < nc_; ++c) queue_logprob_stats(fab_.compute(c), head_->card(c).logits, V, c * V, top, xt, cards_[static_cast<size_t>(c)]->lp);
   for (int c = 0; c < nc_; ++c)
     ev[c] = fab_.compute(c).memcpy(rec.data() + static_cast<size_t>(c) * rows * k::kLpRec, cards_[static_cast<size_t>(c)]->lp, static_cast<size_t>(rows) * k::kLpRec * 4);
   for (int c = 0; c < nc_; ++c) ev[c].wait_and_throw();
@@ -2496,7 +2510,7 @@ void Model::multi_hidden(int rows, std::vector<uint16_t> &out) {
 }
 
 bool Model::cards_agree() {
-  const size_t nr = static_cast<size_t>(Head::kRows) * hs_.shape.width(), no = static_cast<size_t>(Head::kRows) * cfg_.hidden;
+  const size_t nr = static_cast<size_t>(buf_rows()) * hs_.shape.width(), no = static_cast<size_t>(buf_rows()) * cfg_.hidden;
   std::vector<uint16_t> r[kMaxCards], o[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     r[c].resize(nr);
