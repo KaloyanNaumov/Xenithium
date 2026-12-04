@@ -93,7 +93,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.exchange = o.expert_exchange == "on";
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   mo.threads = o.threads;
-  mo.mtp_dir = o.mtp;
+  // --mtp self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, the target's expert format)
+  mo.mtp_dir = o.mtp == "self" ? o.model_dir : o.mtp;
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
@@ -173,8 +174,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   m.scratch_gib = kRuntimeGiB + o.reserve_gib + vision_plan(o, cfg).max_gib();
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     m.scratch_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
-  size_t stride = ExpertLayout::of(c).stride;
-  kernels::moe_tp_layout(c.hidden, c.moe_inter, cards, &stride);  // TP2: each card holds its half of every expert; TP1 whole
+  size_t stride = 0;
+  expert_card_layout(c, cards, true, &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or FP8)
   m.moe_layers = c.layers, m.experts_total = static_cast<int64_t>(c.layers) * c.experts;
   // the KV pool in 64-token pages (Model::kv_pool_pages_for)
   constexpr int64_t kPage = 64;
