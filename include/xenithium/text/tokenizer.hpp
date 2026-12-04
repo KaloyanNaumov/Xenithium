@@ -33,7 +33,8 @@ class Tokenizer {
   Tokenizer(const Tokenizer &) = delete;
   Tokenizer &operator=(const Tokenizer &) = delete;
 
-  // Reads `<model_dir>/tokenizer.json. false + err on anything it does not implement.
+  // Reads `<model_dir>/tokenizer.json (else `<model_dir>/tokenizer-compat/tokenizer.json, where Qwen4 checkpoints
+  // keep it). false + err on anything it does not implement.
   bool load(const std::string &model_dir, std::string &err);
 
   // Text -> ids, without adding special tokens (no BOS: the
@@ -47,6 +48,9 @@ class Tokenizer {
   // Same, except that no special or added token is parsed where one would start inside a span of as_text
   // (ascending, not overlapping): those bytes are encoded as ordinary text. With no spans == encode(text).
   std::vector<int32_t> encode(std::string_view text, std::span<const TextSpan> as_text) const;
+  // encode with no special / added-token matching at all: the whole text is ordinary text (a literal "<think>" is its
+  // BPE pieces). Message data in a segment-wise prompt (text:PromptSegment, Qwen4's encoder). Thread-safe.
+  std::vector<int32_t> encode_data(std::string_view text) const;
 
   // Ids the tokenizer knows: max id + 1 (added tokens included). The model's vocabulary
   // (lm_head rows) may be larger; ids in between decode to nothing.
