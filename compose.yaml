@@ -23,7 +23,7 @@
 # bake scripts refuse, test.sh skips the GPU gates, the launcher shows "docker ?". compose.docker-socket.yaml gives the
 # socket to launch and tools only (XEN_DOCKER_SOCKET=1 scripts/docker.sh); the server service never gets it.
 # Variables (set by scripts/docker.sh; plain `docker compose` takes them from the shell or ./.env): XEN_UID, XEN_GID,
-# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_PORT, XEN_SETTINGS (and XEN_DOCKER_GID for compose.docker-socket.yaml).
+# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_SETTINGS (and XEN_DOCKER_GID for compose.docker-socket.yaml).
 
 x-xenithium: &xenithium
   image: xenithium:beta
@@ -63,7 +63,8 @@ services:
     command: ["scripts/start-server.sh"]
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:${XEN_PORT:-8000}/health"]
+      # the address the server was given (docker/healthcheck.sh: start-server.sh's dry run over the settings file)
+      test: ["CMD", "/opt/xenithium/docker/entrypoint.sh", "docker/healthcheck.sh"]
       interval: 15s
       timeout: 5s
       start_period: 600s

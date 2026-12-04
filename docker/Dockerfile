@@ -64,7 +64,7 @@ COPY --from=build /stage/build/ build/
 COPY scripts/ scripts/
 COPY models/presets/ models/presets/
 COPY docs/server-env.md docs/launcher.md docs/bench.md docs/
-COPY docker/entrypoint.sh docker/
+COPY docker/entrypoint.sh docker/healthcheck.sh docker/
 # The docker client: the launcher and the scripts check which containers hold the cards, as on the host, when the
 # host's socket is mounted (opt-in: compose.docker-socket.yaml); without it they report that they cannot see.
 COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
