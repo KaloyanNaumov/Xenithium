@@ -1,17 +1,26 @@
 #!/usr/bin/env bash
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
 #   scripts/docker.sh build | up -d server | logs -f server | down | run --rm launch | run --rm tools CMD ...
-# Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), XEN_DOCKER_GID (the
-# docker socket's group), and mounts the folders of XEN_MODELS_DIR and XEN_MODEL (from the settings file and the model's
-# settings file) when they lie outside $HOME (compose.yaml mounts $HOME itself). A variable already set in the shell
-# wins. Settings file: XEN_SETTINGS (a path inside the container, /work/... = this folder) or ./server.env.
+# Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), and mounts the folders
+# of XEN_MODELS_DIR and XEN_MODEL (from the settings file and the model's settings file) when they lie outside $HOME
+# (compose.yaml mounts $HOME itself). XEN_DOCKER_SOCKET=1 adds compose.docker-socket.yaml (the host's Docker socket for
+# launch and tools, root-equivalent; read its header first) and sets XEN_DOCKER_GID (the socket's group). A variable
+# already set in the shell wins. Settings file: XEN_SETTINGS (a path inside the container, /work/... = this folder) or
+# ./server.env.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export XEN_UID=${XEN_UID:-$(id -u)} XEN_GID=${XEN_GID:-$(id -g)}
 render=$(ls /dev/dri/renderD* 2>/dev/null | head -1 || true)
 export XEN_RENDER_GID=${XEN_RENDER_GID:-$( [[ -n "$render" ]] && stat -c %g "$render" || getent group render | cut -d: -f3)}
 export XEN_VIDEO_GID=${XEN_VIDEO_GID:-$(getent group video | cut -d: -f3)}
-export XEN_DOCKER_GID=${XEN_DOCKER_GID:-$(stat -c %g /var/run/docker.sock 2>/dev/null || getent group docker | cut -d: -f3)}
+compose=(docker compose -f compose.yaml)
+case ${XEN_DOCKER_SOCKET:-0} in
+  0) ;;
+  1)
+    export XEN_DOCKER_GID=${XEN_DOCKER_GID:-$(stat -c %g /var/run/docker.sock 2>/dev/null || getent group docker | cut -d: -f3)}
+    compose+=(-f compose.docker-socket.yaml) ;;
+  *) echo "docker.sh: XEN_DOCKER_SOCKET=$XEN_DOCKER_SOCKET: use 1 (the host's Docker socket for launch and tools) or 0" >&2; exit 1 ;;
+esac
 # folders the containers write to: created here, so Docker does not create them owned by root
 mkdir -p .cache build/launch
 
@@ -38,7 +47,6 @@ for key in XEN_MODELS_DIR XEN_MODEL XEN_DRAFTER_MODEL; do
   v=$(readlink -f "$v" 2>/dev/null || echo "$v")
   [[ -d "$v" && "$v/" != "$HOME/"* ]] && dirs+=("$v")
 done
-compose=(docker compose -f compose.yaml)
 if ((${#dirs[@]})); then
   over=.cache/compose.mounts.yaml
   {

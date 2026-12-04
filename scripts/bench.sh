@@ -40,8 +40,10 @@ fi
 
 # ---- a fresh server of this tree
 [[ -x build/xenithium-server ]] || { echo "bench: build/xenithium-server missing (scripts/build-host.sh xenithium-server)" >&2; exit 2; }
-# the cards must be free: no container, no other xenithium process
-if [[ -n "$(docker ps -q 2>/dev/null)" ]]; then echo "bench: containers hold the cards: $(docker ps --format '{{.Names}}' | tr '\n' ' ')" >&2; exit 3; fi
+# the cards must be free: no other container (one that cannot be seen counts as busy), no other xenithium process
+source scripts/containers.sh
+if ! others=$(foreign_containers); then echo "bench: $others" >&2; exit 3; fi
+if [[ -n $others ]]; then echo "bench: containers hold the cards: $others" >&2; exit 3; fi
 if ps -eo comm | grep -qE '^xenithium-(serv|prob|bake)'; then echo "bench: a xenithium server / probe / bake is running" >&2; exit 3; fi
 
 # every effective server flag, from the start script's dry run

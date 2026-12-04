@@ -19,8 +19,10 @@ SAMPLES=${SAMPLES:-512}
 ITERS=${ITERS:-200}
 BAKE=./build/xenithium-bake
 log() { echo "[bake-mtp-served $(date +%H:%M:%S)] $*"; }
-if [[ -n "$(docker ps -q 2>/dev/null)" ]] || pgrep -x xenithium-probe >/dev/null || pgrep -x xenithium-serve >/dev/null || pgrep -x xenithium-bake >/dev/null; then
-  echo "cards busy (docker ps / xenithium-probe / xenithium-serve / xenithium-bake): not starting" >&2
+source scripts/containers.sh
+if ! others=$(foreign_containers); then echo "bake-mtp-served: $others; not starting" >&2; exit 1; fi
+if [[ -n "$others" ]] || pgrep -x xenithium-probe >/dev/null || pgrep -x xenithium-serve >/dev/null || pgrep -x xenithium-bake >/dev/null; then
+  echo "cards busy (containers: ${others:-none} / xenithium-probe / xenithium-serve / xenithium-bake): not starting" >&2
   exit 1
 fi
 if [[ ! -f "$RTN/mtp-experts.safetensors" ]]; then

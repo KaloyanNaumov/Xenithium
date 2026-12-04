@@ -1,0 +1,20 @@
+# Opt-in: the host's Docker socket for the launch and tools services (compose.yaml), so the "containers hold the
+# cards" checks in them see the other containers on the host (this project's are not counted):
+#
+#   XEN_DOCKER_SOCKET=1 scripts/docker.sh run --rm launch
+#   docker compose -f compose.yaml -f compose.docker-socket.yaml run --rm tools scripts/bench.sh    # plain compose
+#
+# Only with care: a process holding the socket can start a privileged container, so it is root on the host. That
+# includes every process in these containers, a server the launcher or bench.sh starts there too. The server service
+# (`up -d server`, the long-lived network service) is left out on purpose.
+# XEN_DOCKER_GID: the socket's group (scripts/docker.sh reads it from the socket).
+
+x-docker-socket: &docker-socket
+  group_add:
+    - "${XEN_DOCKER_GID:-983}"
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+
+services:
+  launch: *docker-socket
+  tools: *docker-socket

@@ -330,6 +330,12 @@ docker compose logs -f server
 docker compose down
 ```
 
+The containers get the host's process table, network and home folder (`compose.yaml` lists what and why), but not
+the host's Docker socket: holding it is root on the host, and the server is a network service. Without it, the checks
+for other containers holding the cards cannot see them: the server starts anyway (as on a host without Docker), and
+`scripts/bench.sh` in the `tools` container refuses. Run those on the host, or give the socket to `launch` and `tools`
+only (never `server`) after reading `compose.docker-socket.yaml`: `XEN_DOCKER_SOCKET=1 scripts/docker.sh run --rm tools ...`.
+
 </details>
 
 ---
