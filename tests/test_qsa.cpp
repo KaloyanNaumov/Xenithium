@@ -523,6 +523,8 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
             K[t2 * D + j] = kv_val(kpool, kspool, slot_of(toks[t2], kh), j);
             V[t2 * D + j] = v_val(slot_of(toks[t2], kh), j);
           }
+        if (v4)  // the stored rows back in the original basis (int8-v4 stores V rotated; the transform is its own inverse)
+          for (size_t t2 = 0; t2 < toks.size(); ++t2) k::qsa_ref_vrot(V.data() + t2 * D, D);
         for (int hh = 0; hh < s.grp(); ++hh) {
           const int h = kh * s.grp() + hh;
           std::vector<double> oo(D);

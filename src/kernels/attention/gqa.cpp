@@ -79,7 +79,6 @@ sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &
   const bool mrope = s.mrope;
   const int rdelta = s.rope_delta;
   const bf16 *rrows = s.rope_rows;
-  const bool vrot = KV == QsaKv::i8v4 && s.v_rot;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> buf(sycl::range<1>(kD), h);
     sycl::local_accessor<float, 1> qd(sycl::range<1>(4), h);
@@ -138,28 +137,12 @@ sycl::event prep(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &
         if (!V4 && d == 3 * D / 4) qd[3] = vz ? 0.f : imf::fdiv_rn(va, 127.f);
         sycl::group_barrier(grp);
         reinterpret_cast<int8_t *>(kp)[slot * D + d] = kz ? int8_t(0) : i8_enc(kn, qd[0]);
-        if constexpr (V4) {  // qsa.cpp's int8-v4 V (== qsa_ref_v4), head_dim 256: two codes per byte, a bf16
-          // scale per 32 dims (each sub-group's amax to SLM, lane 32 g + 16 runs group g's two IEEE divisions)
+        if constexpr (V4) {  // qsa.cpp's int8-v4 V (== qsa_ref_v4), head_dim 256: the row rotated per 32-dim block
+          // (vrot.hpp), then two codes per byte and a bf16 scale per 32 dims (each sub-group's amax to SLM, lane
+          // 32 g + 16 runs group g's two IEEE divisions)
           const auto sg = it.get_sub_group();
           const int S = static_cast<int>(sg.get_max_local_range()[0]);
-          // int8-v4h: the row rotated per 32-dim block first (vrot.hpp's butterflies: lanes within the sub-group,
-          // a stage past it through SLM)
-          float vr = vv;
-          if (vrot) {
-            for (int hb = 1; hb < kVRotBlock; hb <<= 1) {
-              float o;
-              if (hb < S) {
-                o = sycl::permute_group_by_xor(sg, vr, hb);
-              } else {
-                vg[d] = vr;
-                sycl::group_barrier(grp);
-                o = vg[d ^ hb];
-                sycl::group_barrier(grp);
-              }
-              vr = (d & hb) ? (o - vr) : (vr + o);
-            }
-            vr *= kVRotNorm;
-          }
+          const float vr = vrot_lane(grp, sg, vg, d, vv);
           const float sm = sycl::reduce_over_group(sg, sycl::fabs(vr), sycl::maximum<float>());
           if (sg.get_local_linear_id() == 0) vg[d / S] = sm;
           sycl::group_barrier(grp);
@@ -530,11 +513,11 @@ sycl::event attn(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c,
 // split order (fp32, from split 0).
 template <int D, bool Gate>
 class GqaMergeK;
-class GqaTrainedMergeK;
-class GqaMergeVrK;  // int8-v4h (GqaShape::v_rot): the output row rotated back per 32-dim block before the gate
+class GqaMergeVrK;  // int8-v4: the output row rotated back per 32-dim block before the gate (vrot.hpp)
 class GqaTrainedMergeVrK;
 // sel_n = the page selection's counts per (segment, kv head) (gqa_select): a segment with a count
-// cut its splits by it; 0 / null = by the row's position. D: head_dim (part rows D + 16 floats); Gate: the sigmoid gate (llama: none).
+// cut its splits by it; 0 / null = by the row's position. D: head_dim (part rows D + 16 floats); Gate: the sigmoid gate
+// (llama: none); VRot: the int8-v4 KV's finish; Trained: the trained selection's counts (int8-v4 only).
 template <int D, bool Gate, bool Trained = false, bool VRot = false>
 sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const SegW &sw, const GqaScratch &sc, const int32_t *sel_n) {
   constexpr int kMI = 16, kMD = D / kMI, kL = 32, kPartStride = D + 16;  // items, dims per item, gather lanes
@@ -546,9 +529,9 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
   bf16 *out = sc.attn;
   const int win = s.window;
   const bf16 *sinks = sw.sinks;
-  static_assert(!VRot || (D == 256 && Gate && kMD == 16), "int8-v4h: head_dim 256 with the gate");
-  using Kernel = std::conditional_t<VRot, std::conditional_t<Trained, GqaTrainedMergeVrK, GqaMergeVrK>,
-                                    std::conditional_t<Trained, GqaTrainedMergeK, GqaMergeK<D, Gate>>>;
+  static_assert(!VRot || (D == 256 && Gate && kMD == 16), "int8-v4: head_dim 256 with the gate");
+  static_assert(!Trained || VRot, "the trained selection runs on the int8-v4 KV");
+  using Kernel = std::conditional_t<VRot, std::conditional_t<Trained, GqaTrainedMergeVrK, GqaMergeVrK>, GqaMergeK<D, Gate>>;
   return q.parallel_for<Kernel>(sycl::nd_range<1>(static_cast<size_t>(rows) * hq * kMI, kMI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     if constexpr (VRot) esimd::slm_init<kMI * kMD * 4>();  // the items' rows: 16-dim halves of the 32-dim blocks
     const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
@@ -707,7 +690,7 @@ sycl::event merge(sycl::queue &q, const GqaShape &s, int rows, int ldy, const Se
     if (s.head_dim != 128 || s.gate || sel_n) throw std::invalid_argument("gqa merge: the split merge is built for head_dim 128 without the gate or selection");
     return merge_sp<128>(q, s, rows, sw, sc);
   }
-  if (s.head_dim == 256 && s.gate && s.v_rot) return merge_d<256, true, false, true>(q, s, rows, ldy, sw, sc, sel_n);
+  if (s.head_dim == 256 && s.gate && s.kv == QsaKv::i8v4) return merge_d<256, true, false, true>(q, s, rows, ldy, sw, sc, sel_n);
   if (s.head_dim == 256 && s.gate) return merge_d<256, true>(q, s, rows, ldy, sw, sc, sel_n);
   if (s.head_dim == 128 && !s.gate) return merge_d<128, false>(q, s, rows, ldy, sw, sc, sel_n);
   throw std::invalid_argument("gqa merge: head_dim 256 with the gate or 128 without");
@@ -981,7 +964,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     throw std::invalid_argument("gqa_decode: pos_bound must lie in [rows, cache.max_tokens], capacity a multiple of 64 up to 1,048,576");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_decode: a wire is needed exactly with two cards");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_decode: int8 KV needs scale pools");
-  if (s.v_rot && (s.kv != QsaKv::i8v4 || s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_decode: the rotated V (int8-v4h) is int8-v4's, head_dim 256 with the gate");
+  if (s.kv == QsaKv::i8v4 && (s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_decode: int8-v4 KV (V rotated, vrot.hpp) is built for head_dim 256 with the gate");
   // seg_het layouts too (k segments of B rows, then one-row segments; seg_span / seg_row)
   if (!seg_rows_ok(rows, step.seg_rows, step.stride) || (step.seg_rows > 0 && step.stride < kSegRec))
     throw std::invalid_argument("gqa_decode: segments need records (stride >= kSegRec) and 1..rows rows each (or a seg_het layout)");
@@ -1035,8 +1018,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     else if (gg.grf == 128) e.attn = attn_seg128(q, s, rows, c, sw, sc, ns, gg.rows, gg.pf);
     else e.attn = gqa_attn_seg_xl(q, s, rows, c, step.pos, step.stride, step.seg_rows, sc.q, sc.part, ns, gg.rows, gg.pf, step.tree);
   }
-  e.merge = trained ? (s.v_rot ? merge_d<256, true, true, true>(q, s, rows, w.qkv_n(), sw, sc, step.trained_qsa.counts)
-                               : merge_d<256, true, true>(q, s, rows, w.qkv_n(), sw, sc, step.trained_qsa.counts))
+  e.merge = trained ? merge_d<256, true, true, true>(q, s, rows, w.qkv_n(), sw, sc, step.trained_qsa.counts)
                     : merge(q, s, rows, w.qkv_n(), sw, sc, sel ? sc.sel_n : nullptr);
   e.o = w.dense() ? dense_gemm(q, rows, sc.attn, w.o_d, sc.partial, o_ks) : w4a16_gemm_rows(q, rows, sc.attn, w.o.w, w.o.scales, sc.partial, w.o.n, w.o.k, o_ks);
   if (w.lora && w.lora->o.present()) e.o = lora_apply(q, rows, sc.attn, w.lora->o, sc.partial, s.hidden, *w.lora->scratch);  // before the sum
@@ -1267,7 +1249,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   if (c.max_tokens % kPage || pos0 + m > c.max_tokens) throw std::invalid_argument("gqa_rows: the rows run past the cache");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_rows: a wire is needed exactly with two cards");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_rows: int8 KV needs scale pools");
-  if (s.v_rot && (s.kv != QsaKv::i8v4 || s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: the rotated V (int8-v4h) is int8-v4's, head_dim 256 with the gate");
+  if (s.kv == QsaKv::i8v4 && (s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: int8-v4 KV (V rotated, vrot.hpp) is built for head_dim 256 with the gate");
   if (qsa_kv_v4(s.kv) && attn != kGqaAttnFa && attn != kGqaAttnBatch)  // the fa body and the decode-kernel batch path
     throw std::invalid_argument("gqa_rows: int8-v4 KV runs the fa body (attention 3) or the batch path (0)");
   const int ldy = w.qkv.n, hq = s.hq(), ok = s.o_k();

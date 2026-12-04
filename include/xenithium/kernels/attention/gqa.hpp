@@ -111,14 +111,11 @@ struct GqaShape {
   int qkv_n() const { return q_n() + 2 * hkv() * head_dim; }    // ... | k | v
   int o_k() const { return hq() * head_dim; }
   int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }  // K's element bytes (int8-v4: K int8)
-  // int8-v4 = K int8 as int8 KV, V as int4 codes (two per byte, dim 2j
-  // in the low nibble) with one bf16 scale per 32 dims (qsa_ref_v4's rule: s = bf16(amax / 7), code = rne(v / s) clamped
-  // to +-7). head_dim 256 only (the dense 27B). A V row is 128 B + 16 B of scales (int8: 256 + 4).
+  // int8-v4 = K int8 as int8 KV, V rotated per 32-dim block by H32 / sqrt(32) (vrot.hpp: every attention finish rotates
+  // the output row back before the gate), then as int4 codes (two per byte, dim 2j in the low nibble) with one bf16
+  // scale per 32 dims (qsa_ref_v4's rule: s = bf16(amax / 7), code = rne(v / s) clamped to +-7). head_dim 256 only
+  // (the dense 27B). A V row is 128 B + 16 B of scales (int8: 256 + 4).
   int v_row_bytes() const { return kv == QsaKv::i8v4 ? head_dim / 2 : head_dim * kv_elem(); }
-  // int8-v4h (int8-v4 only): V stored rotated, H32 / sqrt(32) per 32-dim block before its int4 codes and scale; every
-  // attention finish rotates the output row back before the gate (vrot.hpp). The page layout and bytes are int8-v4's;
-  // the numbers are not (a cache written one way reads wrong the other).
-  bool v_rot = false;
   int v_scale_bytes() const { return kv == QsaKv::i8v4 ? head_dim / 32 * 2 : 4; }
 };
 

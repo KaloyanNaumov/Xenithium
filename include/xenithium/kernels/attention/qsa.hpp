@@ -30,7 +30,9 @@
 // amax)) clamped to +-127 (both divisions IEEE: fdiv_rn on the card, so codes are exact on host and
 // card; an all-zero row stores s = 0). The codes widen to bf16 exactly, so attention runs the bf16
 // DPAS path and applies the token's scale to its scores / probabilities in fp32.
-// int8-v4: K as int8 (as above), V as int4: one bf16 scale per (token, kv head, 32 dims), s =
+// int8-v4: K as int8 (as above), V rotated per 32-dim block by the normalized Hadamard H32 / sqrt(32) (vrot.hpp: it
+// spreads a block's outliers before the codes; the attention finish rotates the output row back), then as int4: one
+// bf16 scale per (token, kv head, 32 dims), s =
 // bf16(amax / 7), code = rne(x (1 / s)) clamped to +-7 (IEEE divisions), two codes per byte (dim 2j in the low nibble,
 // 2j + 1 in the high one): a V row is 128 bytes + 16 bytes of scales (int8: 256 + 4). The codes widen to bf16 exactly;
 // each attention item's 16 dims share one scale per token, folded into its P (fp32) before P's hi / lo split.

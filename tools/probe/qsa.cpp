@@ -408,6 +408,8 @@ int cmd_qsa_run(const std::string &model, const std::string &layers_arg, int ite
               K[t * D + j] = kvv(kp, ksp, toks[t], j);
               V[t * D + j] = vv4(toks[t], j);
             }
+          if (v4)  // the stored rows back in the original basis (int8-v4 stores V rotated; the transform is its own inverse)
+            for (size_t t = 0; t < toks.size(); ++t) k::qsa_ref_vrot(V.data() + t * D, D);
           for (int h = 0; h < hq; ++h) {
             std::vector<double> oo(D);
             k::qsa_ref_attend(&qd[(static_cast<size_t>(r) * hq + h) * D], static_cast<int>(toks.size()), K.data(), V.data(), oo.data());

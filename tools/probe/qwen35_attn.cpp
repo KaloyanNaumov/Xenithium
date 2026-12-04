@@ -376,6 +376,8 @@ int cmd_gqa35(const std::string &model, const std::string &layers_arg, int iters
                 K[static_cast<size_t>(t) * D + j] = kv_at(s, kp, ksp, t, kh, j);
                 V[static_cast<size_t>(t) * D + j] = kv_at(s, vp, vsp, t, kh, j, true);
               }
+            if (v4)  // the stored rows back in the original basis (int8-v4 stores V rotated; the transform is its own inverse)
+              for (int t = 0; t < nt; ++t) k::qsa_ref_vrot(V.data() + static_cast<size_t>(t) * D, D);
             for (int hh = 0; hh < G; ++hh) {
               const int h = kh * G + hh;
               std::vector<double> oo(D);

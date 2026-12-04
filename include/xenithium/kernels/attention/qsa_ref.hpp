@@ -33,6 +33,9 @@ inline constexpr int kQsaMaxTokens = kQsaMaxBlocks * kQsaCompress;
 inline constexpr int kQsaTile = 64;         // attention tokens per work-group
 inline constexpr int kQsaV4Group = 32;  // int8-v4: V dims per scale
 inline constexpr int kQsaV4Scales = kQsaDim / kQsaV4Group;  // bf16 V scales per (token, kv head)
+// int8-v4 stores V rotated per scale group by the normalized Sylvester Hadamard H32 / sqrt(32) (vrot.hpp)
+inline constexpr int kVRotBlock = kQsaV4Group;            // dims per rotated block
+inline constexpr float kVRotNorm = 0.17677669529663687f;  // 1 / sqrt(32)
 inline constexpr int kQsaTiles = (kQsaMaxSel + kQsaTile - 1) / kQsaTile;  // 33
 // The KV split by tokens (qsa.hpp): a card attends to its half of a row's selection, two tokens of each block and up to
 // two of the open block; the prefill walks all of that half's tiles in one work-group per row.
@@ -66,8 +69,13 @@ inline constexpr int kQsaRopeRow = kQsaRot;  // bf16 per position
 void qsa_ref_norm_rope(const float *x, const float *w, int dim, const uint16_t *rope_row, float eps, float *out);
 // int8 (qsa.hpp): *scale = amax / 127, codes = rne(x (127 / amax)) clamped to +-127; all zero: 0, 0.
 void qsa_ref_i8(const float *x, int n, int8_t *codes, float *scale);
-// int8-v4's V row (qsa.hpp), 256 values: per group of kQsaV4Group dims a bf16 scale s = bf16(amax / 7) (bits in scales[g]),
-// codes = rne(x (1 / s)) clamped to +-7 (both divisions IEEE); an all-zero group: s = 0, codes 0.
+// Every kVRotBlock-dim block of x (n dims, a multiple of it) rotated in place by H32 / sqrt(32): butterflies hb = 1, 2,
+// 4, 8, 16 ((a, b) -> (a + b, a - b)), then one multiply by kVRotNorm, the device's order (vrot.hpp), so the bits match.
+// Its own inverse: applied to stored (rotated) V rows it gives them back in the original basis.
+void qsa_ref_vrot(float *x, int n);
+// int8-v4's V row as stored (qsa.hpp), 256 values: x rotated (qsa_ref_vrot), then per group of kQsaV4Group dims a bf16
+// scale s = bf16(amax / 7) (bits in scales[g]), codes = rne(x (1 / s)) clamped to +-7 (both divisions IEEE); an
+// all-zero group: s = 0, codes 0. The codes x scales are the rotated row.
 void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales);
 // Compressed key of a block from its 4 raw keys (bf16 values [4][128]), rope row of its first token.
 void qsa_ref_compress(const float *raw4, const float *w, const uint16_t *rope_row, float eps, float *kc);

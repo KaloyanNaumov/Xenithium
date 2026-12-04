@@ -1,4 +1,4 @@
-// Xenithium · int8-v4h: the rotated V of the int8-v4 KV (GqaShape::v_rot, --kv int8-v4h).
+// Xenithium · the rotated V of the int8-v4 KV.
 // A V row (256 dims) is stored as H32 v / sqrt(32) per 32-dim block (the int4 scale groups): the normalized Sylvester
 // Hadamard of order 32 spreads a block's outliers over its 32 dims before the int4 codes and the block's bf16 scale,
 // so the int4 grid covers the block's rms instead of its largest value. H32 / sqrt(32) is orthonormal and its own
@@ -6,50 +6,58 @@
 // the elementwise output gate) applies the same transform once per output row and block, back to the original basis.
 // K, the page bounds (dequantised K) and the trained selector (its own projections) are untouched.
 // Every user runs the same butterflies in the same order (hb = 1, 2, 4, 8, 16: (a, b) -> (a + b, a - b), then one
-// multiply by 1 / sqrt(32)), so the writer, the fa finish, its tail merge, the split merge and the host reference
-// (vrot_ref) give the same fp32 bits.
+// multiply by 1 / sqrt(32)), so the writers, every attention finish and the host reference (qsa_ref_vrot) give the
+// same fp32 bits. kVRotBlock / kVRotNorm live beside kQsaV4Group in qsa_ref.hpp.
 #pragma once
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/sycl.hpp>
+
+#include "xenithium/kernels/attention/qsa_ref.hpp"
 
 namespace xenithium::kernels {
 
-inline constexpr int kVRotBlock = 32;                     // dims per rotated block (== kQsaV4Group)
-inline constexpr float kVRotNorm = 0.17677669529663687f;  // 1 / sqrt(32)
-
-// x <- H_N x (unnormalised) over N contiguous dims, stages HB = 1 .. N / 2 (2D views: R blocks of 2 HB, halves a | b)
-template <int N, int HB = 1>
+// x <- H_B x (unnormalised) on every B-dim block of N contiguous dims, stages HB = 1 .. B / 2 (2D views: R blocks of
+// 2 HB, halves a | b; a stage below B never crosses a B-dim block, so N = 256, B = 32 rotates the eight blocks at once)
+template <int N, int B = N, int HB = 1>
 inline void vrot_fwht(sycl::ext::intel::esimd::simd<float, N> &x) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
-  if constexpr (HB < N) {
+  static_assert(N % B == 0, "whole blocks");
+  if constexpr (HB < B) {
     constexpr int R = N / (2 * HB);
     auto v = x.template bit_cast_view<float, R, 2 * HB>();
     const esimd::simd<float, N / 2> a = v.template select<R, 1, HB, 1>(0, 0);
     const esimd::simd<float, N / 2> b = v.template select<R, 1, HB, 1>(0, HB);
     v.template select<R, 1, HB, 1>(0, 0) = a + b;
     v.template select<R, 1, HB, 1>(0, HB) = a - b;
-    vrot_fwht<N, HB * 2>(x);
+    vrot_fwht<N, B, HB * 2>(x);
   }
 }
 
-// the host reference: n dims (a multiple of 32), every 32-dim block rotated in place (the device's order)
-inline void vrot_ref(float *x, int n) {
-  for (int b = 0; b < n; b += kVRotBlock) {
-    float *v = x + b;
-    for (int hb = 1; hb < kVRotBlock; hb <<= 1)
-      for (int i = 0; i < kVRotBlock; ++i)
-        if (!(i & hb)) {
-          const float a = v[i], c = v[i + hb];
-          v[i] = a + c;
-          v[i + hb] = a - c;
-        }
-    for (int i = 0; i < kVRotBlock; ++i) v[i] *= kVRotNorm;
+// The SIMT form for a work-group with one item per dim (d = the item's dim, the group's dims a multiple of 32): v of
+// every item rotated within its 32-dim block, normalized. A stage inside the sub-group swaps lanes; a wider one goes
+// through slm (one float per item), so every item of the group must call it (it holds group barriers).
+template <class Group, class SubGroup, class Slm>
+inline float vrot_lane(const Group &grp, const SubGroup &sg, const Slm &slm, int d, float v) {
+  const int lanes = static_cast<int>(sg.get_max_local_range()[0]);
+  for (int hb = 1; hb < kVRotBlock; hb <<= 1) {
+    float o;
+    if (hb < lanes) {
+      o = sycl::permute_group_by_xor(sg, v, hb);
+    } else {
+      slm[d] = v;
+      sycl::group_barrier(grp);
+      o = slm[d ^ hb];
+      sycl::group_barrier(grp);
+    }
+    v = (d & hb) ? (o - v) : (v + o);
   }
+  return v * kVRotNorm;
 }
 
 // The gated finish of one 32-dim block of a rotated output row: o / l back in the original basis, rounded to bf16,
 // times the bf16 sigmoid of the gate (gp: the block's fp32 gate values), stored as bf16 at op. The fa body's finish
-// and its tail merge both end here; a new attention body over int8-v4h ends here too.
+// and its tail merge both end here; a new attention body over int8-v4 ends here too.
 inline void vrot_finish_gated(sycl::ext::intel::esimd::simd<float, kVRotBlock> x, float l, const float *gp,
                               sycl::ext::oneapi::bfloat16 *op) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;

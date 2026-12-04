@@ -103,9 +103,26 @@ void ref_sym(const float *x, int n, int8_t *codes, float *scale, float q) {
 }  // namespace
 
 void qsa_ref_i8(const float *x, int n, int8_t *codes, float *scale) { ref_sym(x, n, codes, scale, 127.f); }
+void qsa_ref_vrot(float *x, int n) {
+  for (int b = 0; b < n; b += kVRotBlock) {
+    float *v = x + b;
+    for (int hb = 1; hb < kVRotBlock; hb <<= 1)
+      for (int i = 0; i < kVRotBlock; ++i)
+        if (!(i & hb)) {
+          const float a = v[i], c = v[i + hb];
+          v[i] = a + c;
+          v[i + hb] = a - c;
+        }
+    for (int i = 0; i < kVRotBlock; ++i) v[i] *= kVRotNorm;
+  }
+}
+
 void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales) {
+  float xr[kQsaDim];
+  std::copy(x, x + kQsaDim, xr);
+  qsa_ref_vrot(xr, kQsaDim);
   for (int g = 0; g < kQsaV4Scales; ++g) {
-    const float *xg = x + g * kQsaV4Group;
+    const float *xg = xr + g * kQsaV4Group;
     int8_t *cg = codes + g * kQsaV4Group;
     float amax = 0.f;
     for (int i = 0; i < kQsaV4Group; ++i) amax = std::max(amax, std::fabs(xg[i]));

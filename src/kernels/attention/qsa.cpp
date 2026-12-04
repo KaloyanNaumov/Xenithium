@@ -15,6 +15,7 @@
 #include <sycl/ext/intel/math.hpp>
 
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/kernels/attention/vrot.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
 
@@ -175,13 +176,15 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           if (!V4 && d == 192) qd[3] = vz ? 0.f : imf::fdiv_rn(va, vq);
           sycl::group_barrier(grp);
           reinterpret_cast<int8_t *>(kp)[slot * kD + d] = kz ? int8_t(0) : i8_enc(kn, qd[0]);
-          if constexpr (V4) {  // two codes per byte: dim d (even) low, d + 1 high; the odd lane hands its code over
+          if constexpr (V4) {  // the row rotated per 32-dim block (vrot.hpp), then two codes per byte: dim d (even)
+            // low, d + 1 high; the odd lane hands its code over.
             // one bf16 scale per kQsaV4Group dims (== qsa_ref_v4): each sub-group's amax to SLM, then lane 32 g + 16 takes
             // group g: its two IEEE divisions (software sequences) run in the group's own sub-group, beside K's (lanes 0 /
             // 128), not one after another in sub-group 0
             const auto sg = it.get_sub_group();
             const int S = static_cast<int>(sg.get_max_local_range()[0]);  // 8 / 16 / 32: divides the group
-            const float sm = sycl::reduce_over_group(sg, sycl::fabs(vv), sycl::maximum<float>());
+            const float vr = vrot_lane(grp, sg, vg, d, vv);
+            const float sm = sycl::reduce_over_group(sg, sycl::fabs(vr), sycl::maximum<float>());
             if (sg.get_local_linear_id() == 0) vg[d / S] = sm;
             sycl::group_barrier(grp);
             if (d % kQsaV4Group == kQsaV4Group / 2) {
@@ -194,7 +197,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
               reinterpret_cast<bf16 *>(vsp)[slot * kQsaV4Scales + gq] = sb;
             }
             sycl::group_barrier(grp);
-            const int cv = i4_enc(vv, qv[d / kQsaV4Group]);  // inv 0 (an all-zero group): code 0
+            const int cv = i4_enc(vr, qv[d / kQsaV4Group]);  // inv 0 (an all-zero group): code 0
             const int c1 = sycl::permute_group_by_xor(it.get_sub_group(), cv, 1);
             if ((d & 1) == 0) vp[slot * (kD / 2) + d / 2] = static_cast<uint8_t>((cv & 0xF) | ((c1 & 0xF) << 4));
           } else {
@@ -1043,8 +1046,9 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
 }
 
 // ---- merge: LSE over the tiles, bf16, output gate (SIMT, one work-group per (row, q head)) ----
-// TREE: a tree row's token count from its virtual position.
-template <bool TREE>
+// TREE: a tree row's token count from its virtual position. VROT (int8-v4): o / l rotated back per 32-dim block
+// (vrot.hpp) before its bf16 rounding.
+template <bool TREE, bool VROT>
 class QsaMergeK;
 template <bool TREE = false>
 sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
@@ -1053,56 +1057,67 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
   const int32_t *sel_n = sc.sel_n, *rec = sw.rec;
   const int rstride = sw.stride, seg_rows = sw.seg_rows;
   bf16 *out = sc.attn;
-  return q.parallel_for<QsaMergeK<TREE>>(sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(G) * kD}, {1, 1, kD}), [=](sycl::nd_item<3> it) {
-    // a (row, kv head, q head of it) grid: the ids come from the launch, not from divisions by run-time head counts in every item
-    const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), hh = static_cast<int>(it.get_group(2));
-    const int d = static_cast<int>(it.get_local_id(2)), h = kvh * G + hh;
-    const SegRow srw = seg_row(rec, rstride, seg_rows, r);
-    int p = srw.pos;
-    if constexpr (TREE) p = tree_row(rec, rstride, srw).vp;
-    const int nblk = (p + 1) / kQsaCompress;
-    const int ntok = (nblk <= kQsaTopBlocks ? nblk : sel_n[r]) * kQsaCompress + (p + 1 - nblk * kQsaCompress);
-    const int nt = ((ntok + kTile - 1) / kTile + tpw - 1) / tpw;  // partials: one per tpw tiles
-    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kT * G + hh) * kPartStride;
-    const size_t ts = static_cast<size_t>(G) * kPartStride;
-    // loads first (8 tiles per round, dead slots re-read the last tile with weight 0): the
-    // sum order is fixed, the loads overlap.
-    float M = -INFINITY;
+  const sycl::nd_range<3> grid({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(G) * kD}, {1, 1, kD});
+  auto launch = [&]<bool VROT>(std::bool_constant<VROT>) {
+    return q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<float, 1> slm(sycl::range<1>(VROT ? kD : 1), h);  // the rotation's stages past a sub-group
+      h.parallel_for<QsaMergeK<TREE, VROT>>(grid, [=](sycl::nd_item<3> it) {
+        // a (row, kv head, q head of it) grid: the ids come from the launch, not from divisions by run-time head counts in every item
+        const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), hh = static_cast<int>(it.get_group(2));
+        const int d = static_cast<int>(it.get_local_id(2)), h = kvh * G + hh;
+        const SegRow srw = seg_row(rec, rstride, seg_rows, r);
+        int p = srw.pos;
+        if constexpr (TREE) p = tree_row(rec, rstride, srw).vp;
+        const int nblk = (p + 1) / kQsaCompress;
+        const int ntok = (nblk <= kQsaTopBlocks ? nblk : sel_n[r]) * kQsaCompress + (p + 1 - nblk * kQsaCompress);
+        const int nt = ((ntok + kTile - 1) / kTile + tpw - 1) / tpw;  // partials: one per tpw tiles
+        const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kT * G + hh) * kPartStride;
+        const size_t ts = static_cast<size_t>(G) * kPartStride;
+        // loads first (8 tiles per round, dead slots re-read the last tile with weight 0): the
+        // sum order is fixed, the loads overlap.
+        float M = -INFINITY;
 #pragma unroll 8
-    for (int t = 0; t < nt; ++t) M = sycl::fmax(M, pb[t * ts + kD]);
-    float L = 0.f, O = 0.f;
-    for (int t0 = 0; t0 < nt; t0 += 8) {
-      float mv[8], lv[8], ov[8];
+        for (int t = 0; t < nt; ++t) M = sycl::fmax(M, pb[t * ts + kD]);
+        float L = 0.f, O = 0.f;
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+          float mv[8], lv[8], ov[8];
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const int t = t0 + j < nt ? t0 + j : nt - 1;
-        mv[j] = pb[t * ts + kD];
-        lv[j] = pb[t * ts + kD + 1];
-        ov[j] = pb[t * ts + d];
-      }
+          for (int j = 0; j < 8; ++j) {
+            const int t = t0 + j < nt ? t0 + j : nt - 1;
+            mv[j] = pb[t * ts + kD];
+            lv[j] = pb[t * ts + kD + 1];
+            ov[j] = pb[t * ts + d];
+          }
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        const float e = t0 + j < nt ? sycl::exp(mv[j] - M) : 0.f;
-        L += lv[j] * e;
-        O += ov[j] * e;
-      }
-    }
-    const float a = bfr(O / L);
-    const float gt = bfr(y[static_cast<size_t>(r) * ldy + h * 2 * kD + kD + d]);
-    const float sg = bfr(1.f / (1.f + sycl::exp(-gt)));
-    out[(static_cast<size_t>(r) * hq + h) * kD + d] = bf16(a * sg);
-  });
+          for (int j = 0; j < 8; ++j) {
+            const float e = t0 + j < nt ? sycl::exp(mv[j] - M) : 0.f;
+            L += lv[j] * e;
+            O += ov[j] * e;
+          }
+        }
+        float x = O / L;
+        if constexpr (VROT) x = vrot_lane(it.get_group(), it.get_sub_group(), slm, d, x);
+        const float a = bfr(x);
+        const float gt = bfr(y[static_cast<size_t>(r) * ldy + h * 2 * kD + kD + d]);
+        const float sg = bfr(1.f / (1.f + sycl::exp(-gt)));
+        out[(static_cast<size_t>(r) * hq + h) * kD + d] = bf16(a * sg);
+      });
+    });
+  };
+  return qsa_kv_v4(s.kv) ? launch(std::true_type{}) : launch(std::false_type{});
 }
 
 // ---- the split by tokens: the pair's merge (qsa.hpp). One work-item per (row, q head of the kv head): ----
 // merge_send folds this card's tiles of the head into one unnormalised state (M = the tiles' max, L = sum l_t e^(m_t - M),
 // o = sum o_t e^(m_t - M), tiles in order; no tile: M = -inf, L = 0, o = 0) and sends a partner's head's state to the
 // partner's inbox slot or keeps an own head's in pend; pair_combine takes the partner's states of the own heads and
-// writes bf16(bf16(o / L) bf16(sigmoid(gate))) from the two halves, side 0's state first. Rows [row0, row0 + rows) of
+// writes bf16(bf16(o / L) bf16(sigmoid(gate))) from the two halves, side 0's state first (int8-v4: o / L rotated back
+// first, vrot.hpp). Rows [row0, row0 + rows) of
 // the mailbox / pend (a batch's place in its call). The partials are the one-tile work-groups' (decode steps; the
 // prefill's own instance sends its states itself, attn's kWhole).
 template <bool TREE>
 class QsaMergeSendK;
+template <bool VROT>
 class QsaPairCombineK;
 template <bool TREE = false>
 sycl::event merge_send(sycl::queue &q, const QsaShape &s, int rows, const SegW &sw, const float *part, const int32_t *sel_n, float *pend,
@@ -1172,13 +1187,15 @@ sycl::event merge_send(sycl::queue &q, const QsaShape &s, int rows, const SegW &
     }
   });
 }
-sycl::event pair_combine(sycl::queue &q, const QsaShape &s, int rows, int ldy, const float *y, const float *pend, const QsaPairMail &pm, int parity,
-                         bf16 *out) {
+// VROT (int8-v4): the combined row rotated back per 32-dim block (vrot.hpp) before its bf16 rounding
+template <bool VROT>
+sycl::event pair_combine_k(sycl::queue &q, const QsaShape &s, int rows, int ldy, const float *y, const float *pend, const QsaPairMail &pm,
+                           int parity, bf16 *out) {
   const int hq = s.hq(), side = s.kv_side(), rmax = pm.rows_max;
   uint32_t *inbox = pm.inbox, *error = pm.error;
   const uint64_t wait = pm.wait_cycles;
-  return q.parallel_for<QsaPairCombineK>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(hq)}, {1, static_cast<size_t>(hq)}),
-                                         [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<QsaPairCombineK<VROT>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(hq)}, {1, static_cast<size_t>(hq)}),
+                                               [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_group(0)), h = static_cast<int>(it.get_local_id(1));
     uint32_t *slot = inbox + pair_slot(parity, rmax, r, hq, h);
     esimd::simd<uint32_t, kD> po = mail::mail_take_words<kD>(slot, kPairMailEmpty, wait, error, mail::kNanWord);
@@ -1195,12 +1212,21 @@ sycl::event pair_combine(sycl::queue &q, const QsaShape &s, int rows, int ldy, c
     const float M = Ma > Mb ? Ma : Mb;
     const float ea = esimd::exp(Ma - M), eb = esimd::exp(Mb - M);
     const float L = La * ea + Lb * eb;
-    const esimd::simd<float, kD> a = (oa * ea + ob * eb) / L;
+    esimd::simd<float, kD> a = (oa * ea + ob * eb) / L;
+    if constexpr (VROT) {  // every 32-dim block at once
+      vrot_fwht<kD, kVRotBlock>(a);
+      a *= kVRotNorm;
+    }
     const esimd::simd<float, kD> ab = esimd::simd<bf16, kD>(a);
     const esimd::simd<float, kD> gt = esimd::simd<bf16, kD>(esimd::block_load<float, kD>(y + static_cast<size_t>(r) * ldy + h * 2 * kD + kD));
     const esimd::simd<float, kD> sg = esimd::simd<bf16, kD>(1.f / (1.f + esimd::exp(-gt)));
     esimd::block_store<bf16, kD>(out + (static_cast<size_t>(r) * hq + h) * kD, esimd::simd<bf16, kD>(ab * sg));
   });
+}
+sycl::event pair_combine(sycl::queue &q, const QsaShape &s, int rows, int ldy, const float *y, const float *pend, const QsaPairMail &pm, int parity,
+                         bf16 *out) {
+  return qsa_kv_v4(s.kv) ? pair_combine_k<true>(q, s, rows, ldy, y, pend, pm, parity, out)
+                         : pair_combine_k<false>(q, s, rows, ldy, y, pend, pm, parity, out);
 }
 
 // ---- the raw-key ring after a many-row prep: the chunk's last min(m, 16) rows ----
