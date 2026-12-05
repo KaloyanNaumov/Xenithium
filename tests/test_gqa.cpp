@@ -43,7 +43,7 @@ float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
 const char *kv_name(k::QsaKv kv) { return kv == k::QsaKv::i8 ? "int8" : kv == k::QsaKv::i8v4 ? "int8-v4" : "bf16"; }
 
 struct BoundCmp {
-  double scaled = 0, w_dev = 0, w_ref = 0;
+  double scaled = 0, w_dev = 0, w_ref = 0, sum_err2 = 0, sum_ref2 = 0;
   size_t off = 0, n = 0;
   void add_row(const float *dev, const double *ref, int len) {
     double ss = 0;
@@ -51,6 +51,8 @@ struct BoundCmp {
     const double rms = std::sqrt(ss / len);
     for (int i = 0; i < len; ++i) {
       ++n;
+      sum_err2 += (dev[i] - ref[i]) * (dev[i] - ref[i]);
+      sum_ref2 += ref[i] * ref[i];
       off += dev[i] != bfr(static_cast<float>(ref[i]));
       const double sc = std::fabs(dev[i] - ref[i]) / std::max({std::fabs(ref[i]), rms, 1e-30});
       if (!(sc <= scaled)) {
@@ -65,6 +67,9 @@ struct BoundCmp {
     add_row(dev, r.data(), len);
   }
   bool ok(double bound, double frac) const { return n > 0 && scaled <= bound && off <= frac * n; }
+  // sqrt(sum (dev - ref)^2 / sum ref^2) over every element added: the error of the whole tensor, which one outlying
+  // element does not move (scaled is a maximum)
+  double rms_rel() const { return std::sqrt(sum_err2 / std::max(sum_ref2, 1e-30)); }
   std::string text() const {
     char b[160];
     std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (dev %.6g ref %.6g), %zu / %zu differ (%.3f %%)", scaled, w_dev, w_ref, off, n,
@@ -1782,7 +1787,7 @@ void test_tree_v4_partial_permuted(xenithium::Fabric &f, const Model &m, int qk,
 }
 
 // int8-v4 tree verify vs the int8 chain over the same rows (int8-fast, the served auto numerics).
-// V is int4 on one path and int8 on the other, so this is the file's rms-relative BoundCmp (1/2), not bit for bit.
+// V is int4 on one path and int8 on the other, so the bound is on the rms-relative error (below), not bit for bit.
 void test_tree_v4_vs_int8(xenithium::Fabric &f, const Model &m) {
   const int H = m.s.hidden, cap = 2048, P = 1020;
   const auto rope = k::qsa_rope_table(cap, 64, 1e7, k::QsaYarn{});
@@ -1863,11 +1868,16 @@ void test_tree_v4_vs_int8(xenithium::Fabric &f, const Model &m) {
       ++compared;
     }
   }
-  // int4 V vs int8 V: rms-relative (BoundCmp), not a per-element 15% gate (tiny sign flips trip that at ~2.0
-  // even when the vectors correlate at 0.997). Same-format tree vs chain is already bit-identical in test_tree.
-  expect(ba.ok(1.0 / 2, 1.0) && bo.ok(1.0 / 2, 1.0),
+  // int4 V vs int8 V differ by the int4 rounding noise, so the gate is the whole tensor's rms-relative error, with
+  // a loose cap on the worst element (a maximum over ~100,000 elements moves with the rounding pattern: the
+  // rotated V's pattern reads 0.56 where the unrotated one read 0.41, at the same rms-relative 0.07). An output
+  // unrelated to the reference reads about 1.4 on the rms-relative error. Same-format tree vs chain is already
+  // bit-identical in test_tree.
+  constexpr double kV4VsI8RmsRelBound = 0.10, kV4VsI8WorstBound = 1.0;
+  expect(ba.rms_rel() <= kV4VsI8RmsRelBound && bo.rms_rel() <= kV4VsI8RmsRelBound && ba.ok(kV4VsI8WorstBound, 1.0) &&
+             bo.ok(kV4VsI8WorstBound, 1.0),
          "int8-v4 tree verify vs int8 chain (int8-fast, " + std::to_string(compared) + " rows): attn " + ba.text() +
-             "; out " + bo.text());
+             ", rms-rel " + std::to_string(ba.rms_rel()) + "; out " + bo.text() + ", rms-rel " + std::to_string(bo.rms_rel()));
   free_card(f, cards_i8[0]);
   free_card(f, cards_v4[0]);
 }
