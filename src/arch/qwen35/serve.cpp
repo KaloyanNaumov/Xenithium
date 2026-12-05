@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <format>
 #include <memory>
 
 #include "xenithium/arch/common/drafter_archs.hpp"
@@ -326,18 +327,28 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   // staged parts take later is still free then)
   // (the image tower is staged too, but the load's check keeps it free: ModelOptions::later_bytes)
   const double later = (o.warmup ? first_use : 0.0) + staged - (vp.on ? vp.max_gib() : 0.0) + (dense27 && block ? 0.09 : 0.0);  // (a block drafter's load line: 0.09 more)
-  const int64_t fit0 = static_cast<int64_t>(std::max(0.0, room + (later - 1.5) * G - rings) / page);
-  const int64_t fit = static_cast<int64_t>(std::max(0.0, room - reserve * G - rings) / page);
+  // the VRAM the KV pages may take: the load's check alone for a pool of a set size (fit0), the reserve too for an auto
+  // pool (fit); none at all = the model does not fit the card, whatever the context
+  const double fit0_room = room + (later - 1.5) * G - rings, fit_room = room - reserve * G - rings;
+  const double kv_room = o.kv_pool_tokens < 0 ? std::min(fit_room, fit0_room) : fit0_room;
+  if (kv_room <= 0)
+    throw serve::model_exceeds_card(m, {.weights_gib = m.weights_gib,
+                                        .state_gib = m.state_gib,
+                                        .runtime_gib = m.scratch_gib,
+                                        .rings_gib = rings / G,
+                                        .kept_free_gib = (room - rings - kv_room) / G});
+  const int64_t fit0 = static_cast<int64_t>(std::max(0.0, fit0_room) / page);
+  const int64_t fit = static_cast<int64_t>(std::max(0.0, fit_room) / page);
   int64_t pool = 0;
   if (o.kv_pool_tokens == 0) pool = slot_pages * o.slots;  // fixed per slot
   else if (o.kv_pool_tokens > 0) pool = (o.kv_pool_tokens + kPage - 1) / kPage;
   else pool = std::min<int64_t>(fit, slot_pages * o.slots);  // auto: the VRAM left, at most every slot at the max context
   auto refuse = [&](int64_t have, const char *what) {
-    char e[400];
-    std::snprintf(e, sizeof e, "the KV of %s needs %.2f GiB per card, about %.2f GiB will be free: a max context of about %lld tokens fits one request (lower XEN_CONTEXT%s)",
-                  what, (static_cast<double>(o.kv_pool_tokens < 0 ? slot_pages : pool) * page + rings) / G, (static_cast<double>(have) * page + rings) / G,
-                  static_cast<long long>(have * kPage / 1024 * 1024), o.kv_pool_tokens > 0 ? " or XEN_KV_POOL_TOKENS; auto takes what fits" : o.kv_pool_tokens == 0 ? ", or share the KV pool: XEN_KV_POOL_TOKENS auto" : "");
-    throw serve::OptionError(e);
+    const double need_gib = (static_cast<double>(o.kv_pool_tokens < 0 ? slot_pages : pool) * page + rings) / G;
+    const double free_gib = (static_cast<double>(have) * page + rings) / G;
+    const char *other = o.kv_pool_tokens > 0 ? " or XEN_KV_POOL_TOKENS; auto takes what fits" : o.kv_pool_tokens == 0 ? ", or share the KV pool: XEN_KV_POOL_TOKENS auto" : "";
+    throw serve::kv_exceeds_card(what, need_gib, free_gib,
+                                 std::format("a max context of about {} tokens fits one request (lower XEN_CONTEXT{})", have * kPage / 1024 * 1024, other));
   };
   if (o.kv_pool_tokens >= 0 && pool > fit0) refuse(fit0, o.kv_pool_tokens == 0 ? "every slot at the max context" : "the pool");
   if (o.kv_pool_tokens > 0 && pool < slot_pages) throw serve::OptionError("the KV pool (" + std::to_string(pool * kPage) + " tokens) holds less than one max context of " + std::to_string(o.context) + " tokens");

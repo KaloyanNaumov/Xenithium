@@ -186,7 +186,7 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_CARD` | `0` | `--card` | With one card (`XEN_TP` 1): which card the server runs on, 0 or 1.<br><br>Tip: two servers on different cards and ports serve two copies of the model.<br>Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it. |
 | `XEN_Q38_TP` | `2` | `--tp` | qwen38: how many cards it runs on (kept apart from qwen35's setting).<br><br>`2`  cards 0 and 1<br>`4`  cards 0-3, every matrix and expert in quarters<br>`1`  one card (`XEN_Q38_CARD`), every expert whole on it<br><br>Gives (4): + decode speed, + prompt reading speed, + KV pool: every expert fits in VRAM.<br>Takes (4): - all four cards. No CPU expert path (nothing is cold).<br>Gives (1): + a free card for a second server.<br>Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.<br>Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it. |
 | `XEN_Q38_CARD` | `0` | `--card` | qwen38 with one card: which card it runs on, 0 or 1. |
-| `XEN_EMU_CARD` | `off` | `--emu-card` | Runs as another card on these B70s, for testing without it.<br><br>`off`  the real cards<br>`b60`  Arc Pro B60: 20 Xe cores, 24 GB<br>`b65`  Arc Pro B65: 20 Xe cores, 32 GB<br><br>What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.<br>What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation. |
+| `XEN_EMU_CARD` | `off` | `--emu-card` | Runs as another card on these B70s, for testing without it.<br><br>`off`  the real cards<br>`b65`  Arc Pro B65: 20 Xe cores, 32 GB<br>`b60`  Arc Pro B60: 20 Xe cores, 24 GB<br>`b50`  Arc Pro B50: 16 Xe cores, 16 GB<br><br>What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.<br>What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation. |
 | `XEN_W4_ITEMS` | `1024` | `--w4-items` | qwen35: how the int4 matrix work is split across the GPU while generating.<br><br>`1024`  larger work items<br>`512`  smaller work items<br><br>Gives (1024): + decode speed (slightly).<br>Output: 512 and 1024 give slightly different bits. |
 | `XEN_ATTN_SELECT` | `0` | `--attn-select` | qwen35, opt-in: in very long conversations, attend only to the most relevant 64-token pages (the first, the last 16 and the best-scoring rest) instead of all of them.<br><br>`0`  attend to everything<br>`1024`  the mildest: for conversations past 65K tokens<br>`512`  past 32K tokens<br>`128`  the strongest: past 8K tokens<br><br>Gives: + decode speed in long conversations, more the longer they are and the fewer pages are kept.<br>Takes: - exactness: the output changes once a conversation passes that many pages (fewer pages = further from full attention). - draft trees: such a conversation drafts chains, and so do the ones generating beside it. - a little KV pool: every KV page also stores its key bounds.<br>Note: a conversation within 1.25x of the page count gains nothing; a shorter one runs as with `0`. Runs with `XEN_DECODE_ATTN` auto, exact or int8-fast.<br>Needs: an int8 or bf16 KV cache; it has no int8-v4 kernel and the server refuses it there. On int8-v4 the Qwen3.8-27B's trained page selection (`XEN_TRAINED_QSA_DELTA_DIR`) reads the 512 best four-token blocks instead. |
 | `XEN_SELECT_HEADS` | `auto` | `--select-heads` | qwen35: with `XEN_ATTN_SELECT` above 128, how the pages are shared among the attention heads.<br><br>`auto`  each request measures its own heads on its first 8 selected steps: heads whose attention is spread over the text then keep more pages, sharp ones fewer (never under 128); the average stays the setting<br>`same`  every head keeps the setting's count<br><br>Gives (auto): + quality: output closer to full attention at the same step time.<br>Takes (auto): - nothing.<br>Note: nothing to calibrate and no file; it works for any checkpoint. `XEN_PREFILL_SELECT` keeps the same count for every head. |
@@ -243,8 +243,9 @@ re-clone starts without it: copy the folder over to keep it):
 ## Cards: detection and emulation
 
 The engine runs on the Battlemage cards of its table (`include/xenithium/util/cards.hpp`): Arc Pro B70 (BMG-G31, PCI id
-`e223`, 32 Xe cores, 32 GB, 608 GB/s, 2,800 MHz), Arc Pro B65 (BMG-G31, `e222`, 20 Xe cores, 32 GB, 608 GB/s,
-2,400 MHz) and Arc Pro B60 (BMG-G21, `e211`, 20 Xe cores, 24 GB, 456 GB/s, 2,400 MHz). One binary serves all three: the
+`e223`, 32 Xe cores, 32 GB, 608 GB/s, 2,800 MHz; read from the card), and from their spec sheets Arc Pro B65 (BMG-G31,
+`e222`, 20 Xe cores, 32 GB, 608 GB/s, 2,400 MHz), Arc Pro B60 (BMG-G21, `e211`, 20 Xe cores, 24 GB, 456 GB/s,
+2,400 MHz) and Arc Pro B50 (BMG-G21, `e212`, 16 Xe cores, 16 GB, 224 GB/s, 2,600 MHz). One binary serves all four: the
 device code is compiled for `bmg` (IP 20.1.0, the G21 die), which the G31 cards run.
 
 At start every server, probe and test names each card it opens, once per process:
@@ -259,21 +260,22 @@ the engine reads from the identified card: the Xe core count sizes the kernels' 
 tail plan, the W4 decode GEMM's thread slots, the W4A8 prefill's tile choice), the free memory
 (sysman) sizes every budget, and `--plan` (no device opened) budgets for the first card in sysfs.
 
-`XEN_EMU_CARD=b60|b65` runs as that card on a bigger one (a B70; a B60 also on a B65; a larger card is refused):
+`XEN_EMU_CARD=b65|b60|b50` runs as that card on a bigger one (a B70; a B60 or B50 also on a B65, a B50 on a B60; a
+larger card is refused):
 
 | part | emulated | how |
 | --- | --- | --- |
 | identity | yes | the `card N: emulating ...` line |
 | Xe core count the kernels plan for | yes | `rt::xe_cores` returns the emulated card's cores |
-| VRAM | yes (B60: 8 GiB less) | sysman's size and free memory (`l0::vram_state`) and `Device::budget_vram` hide the difference, so the KV pool, hot experts and every budget size themselves for 24 GB |
-| cores taken away | no | the B70's other 12 cores still run work-groups: compute-bound speed is still the B70's. The driver offers one compute engine: a kernel that holds cores from another queue, process or the render engine is time-sliced with the engine's kernels instead of sharing the card, so no software way exists |
-| bandwidth (B60 456 GB/s) | no | memory-bound speed is still the B70's (same reason); scale decode by 608 / 456 = 1.33x |
-| clock (2,400 vs 2,800 MHz) | no | needs root (`xpu-smi config --frequencyrange`) |
-| L2 size, PCIe link | no | |
+| VRAM | yes (B60: 8 GiB less, B50: 16 GiB less) | sysman's size and free memory (`l0::vram_state`) and `Device::budget_vram` hide the difference, so the KV pool, hot experts and every budget size themselves for 24 or 16 GB |
+| cores taken away | no | the B70's other 12 (B65, B60) or 16 (B50) cores still run work-groups: compute-bound speed is still the B70's. The driver offers one compute engine: a kernel that holds cores from another queue, process or the render engine is time-sliced with the engine's kernels instead of sharing the card, so no software way exists |
+| bandwidth (B60 456 GB/s, B50 224 GB/s) | no | memory-bound speed is still the B70's (same reason); by spec arithmetic decode takes 608 / 456 = 1.33x as long on a B60 and 608 / 224 = 2.7x on a B50 |
+| clock (B65 / B60 2,400, B50 2,600 vs 2,800 MHz) | no | needs root (`xpu-smi config --frequencyrange`) |
+| L2 size, PCIe link, power limit | no | |
 
 So an emulated run is exact for memory budgets, context and hot-expert fits and for the launch-shape code paths, and its
-speed is a B70's: for B60 / B65 speed, scale by arithmetic (memory-bound parts by the bandwidth, DPAS-bound parts by
-20 x 2,400 / (32 x 2,800) = 0.54) or measure on the real card.
+speed is a B70's: for B65 / B60 / B50 speed, scale by arithmetic (memory-bound parts by the bandwidth, DPAS-bound parts
+by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 0.46) or measure on the real card.
 
 ## Switches the server reads itself
 

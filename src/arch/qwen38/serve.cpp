@@ -193,6 +193,14 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   }
   m.kv_tokens = pages * kPage;
   m.kv_gib = static_cast<double>(pages) * page / G;
+  // every routed expert may stay cold (in host memory), but the weights, the runtime, the reserve and the KV pool must
+  // fit the card: refused otherwise, with the GiB short
+  const double fixed_gib = m.weights_gib + m.scratch_gib;
+  if (fixed_gib >= m.card_gib)
+    throw serve::model_exceeds_card(m, {.weights_gib = m.weights_gib, .runtime_gib = m.scratch_gib - o.reserve_gib, .kept_free_gib = o.reserve_gib});
+  if (fixed_gib + m.kv_gib > m.card_gib)
+    throw serve::kv_exceeds_card("a pool of " + std::to_string(m.kv_tokens) + " tokens", m.kv_gib, m.card_gib - fixed_gib,
+                                 "lower XEN_KV_POOL_TOKENS, XEN_CONTEXT or XEN_SLOTS");
   const double room = (m.card_gib - m.weights_gib - m.kv_gib - m.scratch_gib) * G;
   const int64_t fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)), 0, m.experts_total);
   m.hot_experts = mo.hot >= 0 ? std::min<int64_t>(mo.hot, fit) : fit;  // the load cuts a pinned count to the fit

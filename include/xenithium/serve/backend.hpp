@@ -105,6 +105,19 @@ struct MemPlan {
 };
 std::string plan_json(const MemPlan &p);
 
+// --plan: what a load holds on each card before any KV, by part (GiB). kept_free_gib = what the KV may not take (the
+// reserve, or the load's first-use VRAM).
+struct FixedVram {
+  double weights_gib = 0, state_gib = 0, runtime_gib = 0, rings_gib = 0, kept_free_gib = 0;
+  [[nodiscard]] double total_gib() const { return weights_gib + state_gib + runtime_gib + rings_gib + kept_free_gib; }
+};
+// The refusal of a plan whose fixed part leaves no VRAM for the KV on the card it budgets for (util::plan_card, the
+// emulated card under XEN_EMU_CARD): names the card, each part and the GiB short.
+[[nodiscard]] OptionError model_exceeds_card(const MemPlan &p, const FixedVram &fixed);
+// The refusal of a KV cache larger than the VRAM the fixed part leaves, with the GiB short: `what` = the KV asked for
+// ("one max context", "the pool"), `fix` = what fits and the settings that shrink it.
+[[nodiscard]] OptionError kv_exceeds_card(std::string_view what, double need_gib, double free_gib, std::string_view fix);
+
 // --vision 1: the tower's per-card bytes (weights + scratch at the largest image) plus the image rows every card holds,
 // for a load on `cards` cards; on = false with --vision 0. Throws OptionError when the checkpoint has no vision tower.
 struct VisionPlan {

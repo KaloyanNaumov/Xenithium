@@ -23,6 +23,7 @@
 #include "proc.hpp"
 #include "settings.hpp"
 #include "term.hpp"
+#include "xenithium/util/cards.hpp"
 
 using namespace xenithium::launch;
 
@@ -147,6 +148,14 @@ void test_catalog(const std::string &root) {
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
+  {  // the launcher offers every card of the table a B70 can run as (util/cards.hpp), and nothing else
+    const Spec *emu = cat.find("XEN_EMU_CARD");
+    std::vector<std::string> cards = {"off"};
+    for (const auto &c : xenithium::util::kCards)
+      if (std::string_view(c.key) != "b70") cards.emplace_back(c.key);
+    expect(emu && emu->kind == Kind::Choice && emu->choices == cards && emu->flag == "--emu-card",
+           "XEN_EMU_CARD: off and every smaller card of the card table (" + std::to_string(cards.size()) + " choices)");
+  }
   {  // The drafter defaults
     const Spec *seg = cat.find("XEN_SEG_ROWS"), *mfp = cat.find("XEN_DRAFTER_MTP_FROM");
     expect(seg && seg->def == "16" && seg->kind == Kind::Choice && std::find(seg->choices.begin(), seg->choices.end(), "8") != seg->choices.end(),

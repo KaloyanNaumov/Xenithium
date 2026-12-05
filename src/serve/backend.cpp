@@ -5,6 +5,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
+#include <format>
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
@@ -13,6 +14,7 @@
 #include "xenithium/rt/card.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/cards.hpp"
 #include "xenithium/util/video.hpp"
 
 namespace xenithium::serve {
@@ -125,6 +127,27 @@ std::string plan_json(const MemPlan &p) {
                 static_cast<long long>(p.kv_tokens), static_cast<long long>(p.context), p.slots, p.cold_gib, p.embed_gib, p.cold_gib + p.embed_gib,
                 p.prefix_gib, p.host_other_gib, p.host_keep_gib, p.host_total_gib, p.host_available_gib);
   return b;
+}
+
+OptionError model_exceeds_card(const MemPlan &p, const FixedVram &fixed) {
+  std::string parts = std::format("weights {:.2f}", fixed.weights_gib);
+  const auto add = [&parts](const char *name, double gib) {
+    if (gib > 0) parts += std::format(", {} {:.2f}", name, gib);
+  };
+  add("recurrent state", fixed.state_gib);
+  add("runtime", fixed.runtime_gib);
+  add("sliding-window rings", fixed.rings_gib);
+  add("kept free", fixed.kept_free_gib);
+  const util::CardSpec &card = util::plan_card();
+  return OptionError(std::format(
+      "the model does not fit an {} ({} card{}): before any KV it needs {:.2f} GiB per card ({}) and the card has {:.2f} GiB: {:.2f} GiB "
+      "short; run it on more cards or a card with more memory",
+      card.name, p.cards, p.cards == 1 ? "" : "s", fixed.total_gib(), parts, p.card_gib, fixed.total_gib() - p.card_gib));
+}
+
+OptionError kv_exceeds_card(std::string_view what, double need_gib, double free_gib, std::string_view fix) {
+  return OptionError(std::format("the KV of {} needs {:.2f} GiB per card, about {:.2f} GiB will be free ({:.2f} GiB short): {}", what, need_gib, free_gib,
+                                 need_gib - free_gib, fix));
 }
 
 void log_prefix_cache(int capacity, double bytes_card0, double bytes_card1, const Options &o, bool first_use, int more_cards) {

@@ -151,7 +151,7 @@ XEN_TP=${XEN_TP:-2}
 XEN_CARD=${XEN_CARD:-0}
 XEN_Q38_TP=${XEN_Q38_TP:-2}
 XEN_Q38_CARD=${XEN_Q38_CARD:-0}
-# run as an Arc Pro B60 / B65 on the B70s (off | b60 | b65): launch shapes and VRAM of that card (docs/server-env.md)
+# run as an Arc Pro B65 / B60 / B50 on the B70s (off | b65 | b60 | b50): its launch shapes and VRAM (docs/server-env.md)
 XEN_EMU_CARD=${XEN_EMU_CARD:-off}
 # each arch keeps its own TP pair: qwen35 (model_type qwen3_5), llama (Nanbeige4.3, model_type llama) and flint (Recursive
 # Flint INT4, model_type flint): the qwen35 runtime, XEN_TP / XEN_CARD; qwen38 XEN_Q38_TP / XEN_Q38_CARD

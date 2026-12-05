@@ -6,9 +6,10 @@
 // Pro B65, E211 Arc Pro B60) and the xe module's aliases; the B70 row is read from the card (xpu-smi discovery: 256 XVE
 // = 32 Xe cores, 2,800 MHz max; sysman 31.85 GiB free of 31.89 on an idle card, zeDeviceGetMemoryProperties 30.30); the
 // B65 row is its spec sheet (20 Xe cores, 32 GB GDDR6 256-bit, 608 GB/s, 2,400 MHz, Gen5 x16); the
-// B60 row is Intel's public spec (20 Xe cores, 24 GB GDDR6 192-bit, 456 GB/s, 2,400 MHz). The B65 / B60 memory figures
-// (free_gib, l0_gib) and read floors (floor_gbs: spec x 604 / 608) are arithmetic from the B70's (same overhead; the B60
-// has 8 GiB less).
+// B60 row is Intel's public spec (20 Xe cores, 24 GB GDDR6 192-bit, 456 GB/s, 2,400 MHz); the B50 row is Intel's product
+// page (device id 0xE212, 16 Xe cores / 128 XVE, 16 GB GDDR6 128-bit, 224 GB/s, 2,600 MHz max dynamic clock, 1,700
+// base, 70 W). The B65 / B60 / B50 memory figures (free_gib, l0_gib) and read floors (floor_gbs: spec x 604 / 608) are
+// arithmetic from the B70's (same overhead; the B60 has 8 GiB less, the B50 16).
 #pragma once
 
 #include <cmath>
@@ -21,7 +22,7 @@
 namespace xenithium::util {
 
 struct CardSpec {
-  const char *key;  // "b70" | "b65" | "b60": the XEN_EMU_CARD value and the log key
+  const char *key;  // "b70" | "b65" | "b60" | "b50": the XEN_EMU_CARD value and the log key
   const char *name;  // "Arc Pro B70"
   const char *die;  // "BMG-G31"
   uint32_t pci_id;  // PCI device id (vendor 0x8086)
@@ -40,6 +41,7 @@ inline constexpr CardSpec kCards[] = {
     {"b70", "Arc Pro B70", "BMG-G31", 0xe223, 32, 32, 256, 608, 604, 2800, 31.85, 30.30, true},
     {"b65", "Arc Pro B65", "BMG-G31", 0xe222, 20, 32, 256, 608, 604, 2400, 31.85, 30.30, false},
     {"b60", "Arc Pro B60", "BMG-G21", 0xe211, 20, 24, 192, 456, 453, 2400, 23.85, 22.30, false},
+    {"b50", "Arc Pro B50", "BMG-G21", 0xe212, 16, 16, 128, 224, 222.5, 2600, 15.85, 14.30, false},
 };
 
 inline const CardSpec *card_by_key(std::string_view key) {
@@ -65,7 +67,8 @@ struct CardMatch {
 
 // What card a device is: its PCI id first (exact), then the driver's marketing name ("Intel(R) Arc(TM) Pro B60
 // Graphics"; some drivers report only "Intel(R) Graphics [0xe223]"), then, for an unlisted Battlemage id, its Xe cores and
-// memory (32 cores and more than 28 GiB = B70; 20 cores with more than 28 GiB = B65, with 20-28 GiB = B60).
+// memory (32 cores and more than 28 GiB = B70; 20 cores with more than 28 GiB = B65, with 20-28 GiB = B60; 16 cores with
+// more than 12 GiB = B50).
 inline CardMatch identify_card(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes) {
   if (const CardSpec *c = card_by_pci(pci_id)) return {c, "pci id"};
   for (const auto &c : kCards) {
@@ -78,6 +81,7 @@ inline CardMatch identify_card(uint32_t pci_id, std::string_view name, int xe_co
     if (xe_cores == 32 && gib > 28) return {card_by_key("b70"), "cores + VRAM"};
     if (xe_cores == 20 && gib > 28) return {card_by_key("b65"), "cores + VRAM"};
     if (xe_cores == 20 && gib > 20) return {card_by_key("b60"), "cores + VRAM"};  // a B580 (20 cores, 12 GB) stays unknown
+    if (xe_cores == 16 && gib > 12) return {card_by_key("b50"), "cores + VRAM"};  // (16 GB reads about 14.3 GiB: the B70's ratio)
   }
   return {};
 }

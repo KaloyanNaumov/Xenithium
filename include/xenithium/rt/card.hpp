@@ -3,12 +3,13 @@
 // effective card from here: kernels size their waves by xe_cores (the emulated card's cores when emulating), and
 // l0:vram_state / Device:budget_vram report the emulated card's memory, so every budget, the auto KV pool and the
 // hot-expert fit size themselves for it.
-// Emulation runs a smaller Battlemage card on a bigger one (a B60 or B65 on a B70; a B60 on a B65): the same Xe2 cores,
-// ISA and AOT binary (bmg = IP 20.1.0, the G21 die; the G31 cards run it), fewer cores and, for the B60, less memory and
-// bandwidth. What it covers: the identity, the VRAM (exact for every budget), the launch shapes that depend on the
-// core count. Not emulated: the missing cores and the bandwidth (the B70's driver exposes one compute engine, and a
-// kernel holding cores from another queue, process or the render engine is time-sliced with the engine's instead of
-// sharing the card), the clock (B60 / B65 2,400 MHz vs 2,800; a cap needs root), the L2 size and the PCIe link.
+// Emulation runs a smaller Battlemage card on a bigger one (a B65, B60 or B50 on a B70; a B60 or B50 on a B65; a B50 on a
+// B60): the same Xe2 cores, ISA and AOT binary (bmg = IP 20.1.0, the G21 die; the G31 cards run it), fewer cores and,
+// for the B60 and B50, less memory and bandwidth. What it covers: the identity, the VRAM (exact for every budget), the
+// launch shapes that depend on the core count. Not emulated: the missing cores and the bandwidth (the B70's driver
+// exposes one compute engine, and a kernel holding cores from another queue, process or the render engine is
+// time-sliced with the engine's instead of sharing the card), the clock (B60 / B65 2,400 MHz, B50 2,600, vs 2,800; a cap
+// needs root), the L2 size and the PCIe link.
 #pragma once
 
 #include <sycl/sycl.hpp>

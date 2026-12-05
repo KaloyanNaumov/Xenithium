@@ -527,8 +527,9 @@ const char *brief_of(std::string_view key) {
        "Runs as another card on these B70s, for testing without it.\n"
        "\n"
        "`off`  the real cards\n"
-       "`b60`  Arc Pro B60: 20 Xe cores, 24 GB\n"
        "`b65`  Arc Pro B65: 20 Xe cores, 32 GB\n"
+       "`b60`  Arc Pro B60: 20 Xe cores, 24 GB\n"
+       "`b50`  Arc Pro B50: 16 Xe cores, 16 GB\n"
        "\n"
        "What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.\n"
        "What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation."},
@@ -1418,10 +1419,13 @@ std::vector<Spec> schema() {
     s.hi = 7;
     s.choices = {"0", "1"};
   }
-  {  // every arch: run as an Arc Pro B60 / B65 (util/cards.hpp, rt/card.hpp)
+  {  // every arch: run as an Arc Pro B65 / B60 / B50 (util/cards.hpp, rt/card.hpp)
     auto &s = add("XEN_EMU_CARD", "Emulate card", cap, Kind::Choice);
-    s.choices = {"off", "b60", "b65"};
-    s.names = {{"off", "off (the real cards)"}, {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"}};
+    s.choices = {"off", "b65", "b60", "b50"};
+    s.names = {{"off", "off (the real cards)"},
+               {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
+               {"b60", "Arc Pro B60 (20 cores, 24 GB)"},
+               {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
   }
   {  // qwen38's own pair: switching XEN_MODEL between the archs keeps each one's TP
     auto &s = add("XEN_Q38_TP", "Cards (tensor parallel)", cap, Kind::Choice);
@@ -2858,8 +2862,8 @@ int64_t max_hot_of(const ModelInfo &m) {
 }
 
 double card_vram_gib() {
-  // Usable VRAM of the known cards (util/cards.hpp: B70 / B65 30.3, B60 22.3), by PCI device id from sysfs (xpu-smi's
-  // memory path is dead on this host); the smallest card when they differ
+  // Usable VRAM of the known cards (util/cards.hpp: B70 / B65 30.3, B60 22.3, B50 14.3), by PCI device id from sysfs
+  // (xpu-smi's memory path is dead on this host); the smallest card when they differ
   double best = -1;
   std::error_code ec;
   for (const auto &e : std::filesystem::directory_iterator("/sys/class/drm", ec)) {

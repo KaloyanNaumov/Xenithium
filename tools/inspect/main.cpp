@@ -3,7 +3,7 @@
 // deployment (VRAM fit, hot experts, decode floor). Host-only: no card needed.
 // xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]
 // [--dense-bytes 1|2] [--kv-bytes 1|2] [--drafter] [--unique-experts U]
-// [--card b70|b65|b60] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]
+// [--card b70|b65|b60|b50] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]
 // Exit status: 0 = the checkpoint is what the arch serves, 1 = validation problems,
 // 2 = usage / I/O error.
 #include <chrono>
@@ -27,7 +27,7 @@ void usage() {
   std::fprintf(stderr,
                "usage: xenithium-inspect MODEL_DIR [--cards N] [--rows R] [--context N] [--seqs N]\n"
                "         [--dense-bytes 1|2] [--kv-bytes 1|2] [--drafter] [--unique-experts U]\n"
-               "         [--card b70|b65|b60] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]\n");
+               "         [--card b70|b65|b60|b50] [--bw GBS] [--vram-gib G] [--reserve-gib G] [--gpu-embed] [--kv-shard heads|tokens]\n");
 }
 
 double gib(double b) { return b / (1ull << 30); }
@@ -58,10 +58,11 @@ int main(int argc, char **argv) {
     else if (a == "--kv-bytes") p.kv_bytes = std::atoi(next());
     else if (a == "--drafter") p.drafter = true;
     else if (a == "--unique-experts") p.unique_experts = std::atof(next());
-    else if (a == "--card") {  // a card of util/cards.hpp: its read floor and free memory (B65 / B60: arithmetic)
-      const auto *c = xenithium::util::card_by_key(next());
+    else if (a == "--card") {  // a card of util/cards.hpp: its read floor and free memory (B65 / B60 / B50: arithmetic)
+      const char *key = next();
+      const auto *c = xenithium::util::card_by_key(key);
       if (!c) {
-        std::fprintf(stderr, "--card takes b70, b65 or b60\n");
+        std::fprintf(stderr, "--card %s: takes b70, b65, b60 or b50\n", key);
         return 2;
       }
       p.bandwidth_gbs = c->floor_gbs, p.vram_gib = c->free_gib;
