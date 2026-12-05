@@ -44,6 +44,22 @@ bool has(const std::string &hay, const std::string &needle) { return hay.find(ne
 
 void write(const std::string &path, const std::string &text) { std::ofstream(path) << text; }
 
+// A launcher root for the screen tests: the checkout's scripts, docs and models by symlink (the launcher reads them
+// through AppConfig::root) and an executable stub build/xenithium-server. The model card's readiness row adds a "server
+// not built" chip when the binary is missing and drops the chips that then no longer fit, the ranking chip among them,
+// so a test that reads the row must not depend on whether the source tree it runs from has a built server. The
+// launcher's writes under build/ land here, not in the source tree.
+std::string make_test_root(const std::string &source_root, const std::string &dir) {
+  namespace fs = std::filesystem;
+  const std::string root = dir + "/root";
+  fs::create_directories(root + "/build");
+  for (const char *name : {"scripts", "docs", "models"}) fs::create_directory_symlink(source_root + "/" + name, root + "/" + name);
+  const std::string server = root + "/build/xenithium-server";
+  write(server, "#!/bin/sh\n");
+  chmod(server.c_str(), 0755);
+  return root;
+}
+
 Key ch(char c) { return Key::chr(static_cast<char32_t>(c)); }
 
 // A fake /v1/chat/completions server: answers every request with the same SSE stream (in tiny
@@ -972,7 +988,7 @@ void test_app(const std::string &root) {
   const std::string env = t + "/server.env";
   write(env, "# mine\nXEN_MODEL=" + models + "/moe-a\nXEN_PORT=8123\n");
   AppConfig cfg;
-  cfg.root = root;
+  cfg.root = make_test_root(root, t);
   cfg.env_path = env;
   cfg.model_envs_dir = t + "/model-envs";
   cfg.models_dir = models;
@@ -1496,7 +1512,7 @@ void test_experts(const std::string &root) {
   const std::string env = t + "/server.env";
   write(env, "XEN_MODEL=" + models + "/moe-n\nXEN_PORT=8124\n");
   AppConfig cfg;
-  cfg.root = root;
+  cfg.root = make_test_root(root, t);
   cfg.env_path = env;
   cfg.model_envs_dir = t + "/model-envs";
   cfg.models_dir = models;
