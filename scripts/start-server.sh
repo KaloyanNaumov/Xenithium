@@ -276,11 +276,15 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$XEN_PORT") 2>/dev/null; then
   echo "start-server: port $XEN_PORT is in use" >&2
   exit 1
 fi
-# other containers hold the cards; this project's own (label org.xenithium, docker/Dockerfile) share the host's
-# process table, so a server in one was caught by the check above
-others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ' || true)
-if [[ "$XEN_STUB" != 1 && -n "$others" ]]; then
-  echo "start-server: containers hold the cards ($others); stop them first" >&2
-  exit 1
+# other containers hold the cards (a server in one of this project's was caught by the check above). Unseen, the
+# server starts as on a host without Docker: the compose `server` service never gets the host's Docker socket.
+source scripts/containers.sh
+if [[ "$XEN_STUB" != 1 ]]; then
+  if ! others=$(foreign_containers); then
+    echo "start-server: $others; not checking whether one holds the cards" >&2
+  elif [[ -n "$others" ]]; then
+    echo "start-server: containers hold the cards ($others); stop them first" >&2
+    exit 1
+  fi
 fi
 exec "${cmd[@]}"

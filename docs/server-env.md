@@ -21,7 +21,8 @@ server ([launcher.md](launcher.md)). Its defaults come from the script and its f
 here and in the script shows up there (as text until the launcher's schema in `tools/launch/settings.cpp` types it).
 
 The script refuses to start when a xenithium-server is already running, when the port is in use, or (for the GPU
-engine) when any Docker container is running: the cards must be free.
+engine) when another Docker container is running (this project's own are not counted): the cards must be free. When it
+cannot ask Docker (the compose `server` service has no Docker socket), it says so and starts.
 
 In the tables below, a **Gives:** line names what a value improves and a **Takes:** line what it costs (speed, VRAM,
 the KV pool, host RAM, exactness of the output). Speeds depend on the machine and the traffic: measure yours with

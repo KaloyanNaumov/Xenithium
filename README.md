@@ -57,6 +57,14 @@ docker compose build
 docker compose up -d server
 ```
 
+Or run a released image instead of building one ([Versions & Releases](docs/releasing.md)):
+
+```bash
+docker pull ghcr.io/niluthon/xenithium:latest
+docker tag ghcr.io/niluthon/xenithium:latest xenithium:beta
+docker compose up -d server
+```
+
 </details>
 
 ---
@@ -345,6 +353,12 @@ docker compose logs -f server
 docker compose down
 ```
 
+The containers get the host's process table, network and home folder (`compose.yaml` lists what and why), but not
+the host's Docker socket: holding it is root on the host, and the server is a network service. Without it, the checks
+for other containers holding the cards cannot see them: the server starts anyway (as on a host without Docker), and
+`scripts/bench.sh` in the `tools` container refuses. Run those on the host, or give the socket to `launch` and `tools`
+only (never `server`) after reading `compose.docker-socket.yaml`: `XEN_DOCKER_SOCKET=1 scripts/docker.sh run --rm tools ...`.
+
 </details>
 
 ---
@@ -359,7 +373,7 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
 | `/v1/models` | `GET` | List currently loaded active model |
-| `/health`, `/version`, `/metrics` | `GET` | Health status probe, build commit hash, real-time Level Zero metrics |
+| `/health`, `/version`, `/metrics` | `GET` | Health status probe, the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
 
 ### Example: Tool Calling & Reasoning
 
@@ -404,6 +418,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
+| 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers, released images, and how a release is made |
 
 ---
 

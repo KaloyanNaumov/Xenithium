@@ -27,8 +27,10 @@ if [[ ! -f "$RTN_OUT/mtp-experts.safetensors" ]]; then
 fi
 # 2. AutoRound of its experts on the quantised target's hiddens (~10 min at 512 samples)
 if [[ ! -f "$OUT/mtp-experts.safetensors" ]]; then
-  if [[ -n "$(docker ps -q 2>/dev/null)" ]] || pgrep -x xenithium-probe >/dev/null || pgrep -x xenithium-serve >/dev/null || pgrep -x xenithium-bake >/dev/null; then
-    echo "cards busy (docker ps / xenithium-probe / xenithium-serve / xenithium-bake): not starting" >&2
+  source scripts/containers.sh
+  if ! others=$(foreign_containers); then echo "bake-mtp: $others; not starting" >&2; exit 1; fi
+  if [[ -n "$others" ]] || pgrep -x xenithium-probe >/dev/null || pgrep -x xenithium-serve >/dev/null || pgrep -x xenithium-bake >/dev/null; then
+    echo "cards busy (containers: ${others:-none} / xenithium-probe / xenithium-serve / xenithium-bake): not starting" >&2
     exit 1
   fi
   log "mtp-tune: $RTN_OUT + $WORK -> $OUT"

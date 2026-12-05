@@ -11,8 +11,11 @@ ctest --test-dir "$build" -L host --output-on-failure "$@" || rc=1
 if ps -eo comm | grep -qE '^xenithium-(serv|prob|bake)'; then
   echo "GPU gates skipped: a xenithium server/probe/bake is running"; exit $rc
 fi
-if [[ -n "$(docker ps -q 2>/dev/null)" ]]; then
-  echo "GPU gates skipped: containers are running ($(docker ps --format '{{.Names}}' | tr '\n' ' '))"; exit $rc
+source scripts/containers.sh
+if ! others=$(foreign_containers); then
+  echo "GPU gates skipped: $others"; exit $rc
+elif [[ -n $others ]]; then
+  echo "GPU gates skipped: containers are running ($others)"; exit $rc
 fi
 ctest --test-dir "$build" -L gpu --output-on-failure "$@" || rc=1
 exit $rc

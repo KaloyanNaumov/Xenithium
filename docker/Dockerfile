@@ -64,9 +64,9 @@ COPY --from=build /stage/build/ build/
 COPY scripts/ scripts/
 COPY models/presets/ models/presets/
 COPY docs/server-env.md docs/launcher.md docs/bench.md docs/
-COPY docker/entrypoint.sh docker/
-# The docker client (compose.yaml mounts the host's socket): the launcher and start-server.sh check which containers hold
-# the cards, as on the host.
+COPY docker/entrypoint.sh docker/healthcheck.sh docker/
+# The docker client: the launcher and the scripts check which containers hold the cards, as on the host, when the
+# host's socket is mounted (opt-in: compose.docker-socket.yaml); without it they report that they cannot see.
 COPY --from=docker:29-cli /usr/local/bin/docker /usr/local/bin/docker
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2 ZE_ENABLE_VALIDATION_LAYER=0
 # Every library the binaries and the SYCL Level Zero adapters load must resolve (a missing libumf / libhwloc makes SYCL

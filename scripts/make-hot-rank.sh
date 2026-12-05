@@ -56,8 +56,11 @@ for p in xenithium-serve xenithium-probe xenithium-bake; do
     exit 1
   fi
 done
-others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ')
-if [[ -n "$others" ]]; then  # this project's own containers (label org.xenithium) are not counted (start-server.sh)
+# unseen containers: a note, as start-server.sh does (the launcher's Experts tab runs this from its container)
+source scripts/containers.sh
+if ! others=$(foreign_containers); then
+  echo "make-hot-rank: $others; not checking whether one holds the cards" >&2
+elif [[ -n "$others" ]]; then
   echo "make-hot-rank: containers hold the cards ($others); stop them first" >&2
   exit 1
 fi

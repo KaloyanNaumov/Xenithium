@@ -16,10 +16,14 @@
 # - the project's server.env, models/ (your settings files and the presets), .cache/ and build/launch/ (the launcher's state) are the host's files;
 # - the host's process table (pid: host): the launcher sees, stops and restarts any xenithium-server, native or in a
 #   container, and start-server.sh refuses while one runs, as on the host;
-# - the host's network (no port mapping): XEN_HOST / XEN_PORT in server.env apply as they do natively;
-# - the docker socket: the "containers hold the cards" checks see the host's containers (this image's are not counted).
+# - the host's network (no port mapping): XEN_HOST / XEN_PORT in server.env apply as they do natively.
+# Not the host's Docker socket: a process holding it can start a privileged container and so is root on the host, and
+# the server is a long-lived network service. Without it the "containers hold the cards" checks cannot see other
+# containers: start-server.sh and make-hot-rank.sh say so and go on (as on a host without Docker), bench.sh and the
+# bake scripts refuse, test.sh skips the GPU gates, the launcher shows "docker ?". compose.docker-socket.yaml gives the
+# socket to launch and tools only (XEN_DOCKER_SOCKET=1 scripts/docker.sh); the server service never gets it.
 # Variables (set by scripts/docker.sh; plain `docker compose` takes them from the shell or ./.env): XEN_UID, XEN_GID,
-# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_DOCKER_GID, XEN_PORT, XEN_SETTINGS.
+# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_SETTINGS (and XEN_DOCKER_GID for compose.docker-socket.yaml).
 
 x-xenithium: &xenithium
   image: xenithium:beta
@@ -32,11 +36,10 @@ x-xenithium: &xenithium
       XEN_BUILD_REV: ${XEN_BUILD_REV:-}
   # the host user, so the files it writes stay yours
   user: "${XEN_UID:-1000}:${XEN_GID:-1000}"
-  # render + video own /dev/dri/renderD*; docker owns the socket
+  # render + video own /dev/dri/renderD*
   group_add:
     - "${XEN_RENDER_GID:-991}"
     - "${XEN_VIDEO_GID:-44}"
-    - "${XEN_DOCKER_GID:-983}"
   devices:
     - /dev/dri:/dev/dri
   network_mode: host
@@ -53,7 +56,6 @@ x-xenithium: &xenithium
     - ./models:/opt/xenithium/models                       # per-model settings files
     - ./.cache:/opt/xenithium/.cache                       # learned hot-expert rankings (MoE models)
     - ./build/launch:/opt/xenithium/build/launch           # the launcher's state, shared with the host's launcher
-    - /var/run/docker.sock:/var/run/docker.sock
 
 services:
   server:
@@ -61,7 +63,8 @@ services:
     command: ["scripts/start-server.sh"]
     stop_grace_period: 30s
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:${XEN_PORT:-8000}/health"]
+      # the address the server was given (docker/healthcheck.sh: start-server.sh's dry run over the settings file)
+      test: ["CMD", "/opt/xenithium/docker/entrypoint.sh", "docker/healthcheck.sh"]
       interval: 15s
       timeout: 5s
       start_period: 600s

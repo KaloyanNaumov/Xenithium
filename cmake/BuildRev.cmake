@@ -1,7 +1,9 @@
 # Writes OUT, a C++ source whose xenithium::build_rev() returns `git describe --always --dirty` of SRC, else REV when
 # given (-DXENITHIUM_BUILD_REV=..., e.g. a Docker build, whose context has no .git), else "unknown" (no checkout, no git,
 # or git refusing the folder: safe.directory). Run at every build (tools/CMakeLists.txt: xenithium-build-rev); the file is rewritten only
-# when the revision changes, so an unchanged tree recompiles nothing. The server reports it in GET /v1/models.
+# when the revision changes, so an unchanged tree recompiles nothing. The server reports it in GET /v1/models and as
+# GET /version. Releases are annotated tags vX.Y.Z (scripts/release.sh), so a release build reads "v0.2.0" and a build
+# between releases "v0.2.0-5-gabc1234" (5 commits past it); before the first tag, the bare commit hash.
 execute_process(COMMAND git describe --always --dirty
                 WORKING_DIRECTORY ${SRC}
                 OUTPUT_VARIABLE rev

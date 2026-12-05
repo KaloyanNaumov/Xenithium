@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(xenithium VERSION 0.0.1 LANGUAGES CXX)
+project(xenithium LANGUAGES CXX)
 
 # Xenithium: native C++20 inference engine for Intel Arc Pro B-series (Battlemage, Xe2).
 # SYCL (icpx, AOT for bmg) + ESIMD for kernels, Level Zero directly for memory and queues, no oneCCL.
