@@ -3833,6 +3833,8 @@ void test_server(const std::string &tokdir) {
   {
     const auto h = xenithium::http::request("GET", r.base + "/health", "", 10);
     expect(h.status == 200, "server: /health 200");
+    expect(xenithium::http::request("GET", r.base + "/version", "", 10).body == "{\"version\":\"abc1234\"}",
+           "server: /version reports the build's revision, the same as /v1/models' build");
     json::Value m;
     json::parse(xenithium::http::request("GET", r.base + "/v1/models", "", 10).body, m);
     const json::Value *d = m.get_array("data");

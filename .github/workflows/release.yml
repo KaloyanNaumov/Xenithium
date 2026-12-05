@@ -1,0 +1,98 @@
+# Publishes a release when its tag is pushed (scripts/release.sh makes and pushes the tag): checks the tag, builds the
+# image (docker/Dockerfile, target runtime; its build stage compiles the engine and runs the host gates), pushes it to
+# GitHub's container registry and publishes the GitHub Release. Nothing is published unless every step before it
+# passed: a failed run leaves only the tag (re-run the job, or delete the tag and release a fixed commit). The GPU gates
+# need Arc cards and run before the tag, on a machine that has them.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write  # the GitHub Release
+  packages: write  # the image on ghcr.io
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    # The engine compiles on the runner's 4 cores (measured on 4 cores of a desktop CPU: 10.5 min, 8 GB peak); the
+    # cap leaves room for slower cores and the toolchain download.
+    timeout-minutes: 120
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # every branch and tag: the branch check, the previous release, the notes
+
+      # The checkout fetches the pushed tag as a plain ref to its commit; fetch it again so it is the annotated tag
+      # (git describe, the check below).
+      - name: Fetch the annotated tags
+        run: git fetch --force --tags origin
+
+      - name: Check the tag
+        run: |
+          fail() { echo "::error::$TAG: $*"; exit 1; }
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "not a release tag vX.Y.Z"
+          [[ $(git cat-file -t "refs/tags/$TAG") == tag ]] || fail "not annotated: make releases with scripts/release.sh"
+          git branch -r --contains "$TAG" | grep -qE '^ *origin/(master|release/.+)$' ||
+            fail "its commit is on neither master nor a release/* branch"
+          version=${TAG#v}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          # :latest and :X.Y follow the highest release (a fix to an older version moves neither past a newer one)
+          latest=$( [[ $(git tag -l 'v[0-9]*' --sort=-v:refname | head -1) == "$TAG" ]] && echo true || echo false)
+          series_latest=$( [[ $(git tag -l "v${version%.*}.*" --sort=-v:refname | head -1) == "$TAG" ]] && echo true || echo false)
+          {
+            echo "VERSION=$version"
+            echo "IMAGE=$image"
+            echo "COMMIT=$(git rev-parse "$TAG^{commit}")"
+            echo "LATEST=$latest"
+            echo "SERIES_LATEST=$series_latest"
+          } >> "$GITHUB_ENV"
+
+      # The image's build stage holds the compiler and oneDNN (about 8 GB) next to the runtime image (about 4 GB): make
+      # room by removing the runner's toolchains this build never uses.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker image prune --all --force
+          df -h /
+
+      - name: Build the image
+        run: |
+          docker build -f docker/Dockerfile --target runtime \
+            --build-arg XEN_BUILD_REV="$TAG" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --label org.opencontainers.image.revision="$COMMIT" \
+            -t "$IMAGE:$VERSION" .
+
+      - name: Push the image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION"
+          if [[ $SERIES_LATEST == true ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:${VERSION%.*}"
+            docker push "$IMAGE:${VERSION%.*}"
+          fi
+          if [[ $LATEST == true ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+
+      - name: Publish the release
+        run: |
+          {
+            scripts/release-notes.sh "$TAG"
+            echo
+            echo "Image: \`docker pull $IMAGE:$VERSION\`"
+          } > "$RUNNER_TEMP/notes.md"
+          # --generate-notes appends GitHub's list of the merged pull requests and new contributors
+          gh release create "$TAG" --verify-tag --title "Xenithium $TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes --latest="$LATEST"

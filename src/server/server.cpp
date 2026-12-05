@@ -46,7 +46,6 @@ using json::Value;
 
 namespace {
 
-constexpr const char* kVersion = "0.2.0";
 constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
 
 std::string random_hex(size_t n) {
@@ -911,7 +910,7 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
-    if (p == "/version") return send_json(c, 200, std::string("{\"version\":\"") + kVersion + "\"}", ka, head);
+    if (p == "/version") return send_json(c, 200, version_body(), ka, head);
     if (p == "/v1/models") return send_json(c, 200, models_body(), ka, head);
     if (p.rfind("/v1/models/", 0) == 0) {  // retrieve one model
       const std::string id = p.substr(std::strlen("/v1/models/"));
@@ -927,6 +926,14 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     send_error(c, {404, "Not Found", "NotFoundError"}, ka);
+  }
+
+  // GET /version: the build's `git describe` (a release build: its tag, "v0.2.0"; between releases
+  // "v0.2.0-5-gabc1234"), the one version source, so it always matches the "build" of /v1/models.
+  std::string version_body() const {
+    std::string s = "{\"version\":";
+    json::write_string(cfg.build.empty() ? std::string("unknown") : cfg.build, s);
+    return s + "}";
   }
 
   std::string model_body() const {
