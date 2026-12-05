@@ -38,7 +38,7 @@ There are two places for it:
 
 - `models/presets/<id>.env`: the **presets** shipped with the project (tracked in git): `qwen38-flash-next.env`,
   `qwen38-w4a16-intel.env`, `qwen38-27b.env`, `qwen38-27b-intel.env`, `swift15-27b-int4-baked-qsa.env` (trained QSA; needs the selector bank),
-  `flint-int4.env`, `nanbeige43-33b.env`. Nothing
+  `flint-int4.env`, `nanbeige43-33b.env`, `qwen4-35b-a3b.env`. Nothing
   on your machine writes them; an update of the project may change them.
 - `models/<id>.env`: **your own file** (git ignores everything in `models/` but `presets/`). The launcher creates it on
   the first save, starting from the preset's lines, and edits only this file from then on. You can also create or edit

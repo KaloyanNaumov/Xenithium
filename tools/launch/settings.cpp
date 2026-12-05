@@ -255,6 +255,7 @@ const char *brief_of(std::string_view key) {
        "qwen38: the MTP drafter checkpoint for speculative decoding. It guesses several tokens and the model checks them in one step.\n"
        "\n"
        "`empty`  off\n"
+       "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one)\n"
        "\n"
        "Gives: + decode speed at 1-2 streams.\n"
        "Takes: - decode speed from about 4 streams (the checks crowd the step), - VRAM: about 0.7 GiB per card, taken from the hot experts.\n"
@@ -1557,10 +1558,10 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_MTP", "MTP drafter", spec, Kind::Path);
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
-    s.names = {{"", "off"}};
+    s.names = {{"", "off"}, {"self", "the model's own MTP layer"}};
   }
   {
-    auto &s = add("XEN_DRAFTER", "Checkpoint drafter", spec, Kind::Bool);
+    auto &s = add("XEN_DRAFTER","Checkpoint drafter", spec, Kind::Bool);
     s.scope = Scope::Qwen35;
   }
   {
@@ -3183,6 +3184,7 @@ std::string check_value(const Spec &s, const std::string &v, std::string_view ar
       return "0 or 1";
     case Kind::Path: {
       if (s.path_auto && v == "auto") return "";  // the model's own file; its state is shown on the model card
+      if (s.key == "XEN_MTP" && v == "self") return "";  // the MTP layer in the model's own checkpoint (--mtp self)
       if (s.key == "XEN_VISION_FFMPEG") {  // A program (a name looked up on PATH, or a path), not a folder
         if (v.empty()) return "";
         xenithium::util::VideoTools vt;
