@@ -21,6 +21,10 @@ std::string commas(int v) {
 }  // namespace
 
 CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes) {
+  return card_view(pci_id, name, xe_cores, vram_bytes, emu_card_value());
+}
+
+CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes, std::string_view key) {
   CardView v;
   const CardMatch m = identify_card(pci_id, name, xe_cores, vram_bytes);
   v.phys = m.spec, v.how = m.how;
@@ -28,7 +32,6 @@ CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_
   v.phys_vram = v.vram = vram_bytes;
   v.bw_gbs = v.phys ? v.phys->bw_gbs : 0;
 
-  const std::string_view key = emu_card_value();
   if (emu_card_off(key)) return v;
   const CardSpec *e = card_by_key(key);
   if (!e) {

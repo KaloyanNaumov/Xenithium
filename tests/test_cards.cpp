@@ -3,8 +3,9 @@
 // Written for this engine. Host only: the PCI ids of the four Arc Pro cards, the name and cores + VRAM fallbacks (a B580
 // stays unknown), the emulation's value set, its refusals (a bigger card, an unknown key), the VRAM it hides (B60 on a
 // B70: 8 GiB; B50: 16 GiB; B65: none), the cores and bandwidth it reports, the log line's wording, the plan card it
-// budgets for; the profile each card derives (the B70's = the values the kernels used before it), a fabric's profile
-// under the emulation, XEN_LAUNCH_PROFILE and unlike or unlisted cards, and the override's refusals.
+// budgets for; the profile each card derives (the B70's = the values the kernels were tuned with), a fabric's profile
+// under the emulation, XEN_LAUNCH_PROFILE and unlike or unlisted cards, and the override's refusals; the search a refused
+// --plan names its fitting slots and max context with (serve/fit.hpp), on each card's free memory.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "xenithium/rt/launch_profile.hpp"
+#include "xenithium/serve/fit.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace {
@@ -194,7 +196,7 @@ int main() {
     const rt::LaunchProfile p70 = rt::derive(*b70), p65 = rt::derive(*b65), p60 = rt::derive(*b60), p50 = rt::derive(*b50);
     CHECK(p70.xe_cores == 32 && p70.thread_slots == 2048 && p70.timestamp_cycles_per_ms == 2'800'000 && p70.read_floor_gbs == 604 &&
               !p70.w4_ksplit_items,
-          "derive(B70): 32 cores, 2,048 thread slots, 2.8 GHz stamps, 604 GB/s (the values before the profile)");
+          "derive(B70): 32 cores, 2,048 thread slots, 2.8 GHz stamps, 604 GB/s (the values the kernels were tuned with)");
     CHECK(p65.xe_cores == 20 && p65.thread_slots == 1280 && p65.timestamp_cycles_per_ms == 2'400'000 && p65.read_floor_gbs == 604,
           "derive(B65): 20 cores, 1,280 slots, 2.4 GHz, 604 GB/s");
     CHECK(p60.xe_cores == 20 && p60.thread_slots == 1280 && p60.timestamp_cycles_per_ms == 2'400'000 && p60.read_floor_gbs == 453,
@@ -273,6 +275,36 @@ int main() {
     CHECK(p.key == "device" && p.xe_cores == 24 && p.thread_slots == 24 * 64 && p.timestamp_cycles_per_ms == 2'000'000 && p.read_floor_gbs == 0 &&
               fp.warnings.size() == 1 && has(fp.describe(), "read floor unknown"),
           "an unlisted card: its own cores and clock, Xe2's 8 threads per XVE with a warning, no floor (%s)", fp.describe().c_str());
+  }
+  {
+    // serve::largest_fitting, the search a refused --plan names its fitting values with, on each card's free memory:
+    // a dense model's fixed part per card (weights and runtime, then state per slot) and one max context of KV per card,
+    // each figure of the order of the dense 27B's on two cards. The binary search must find what a linear scan finds.
+    constexpr double kFixedGib = 13.0, kSlotGib = 0.36, kContextGibPerKToken = 4.32 / 256;
+    constexpr int64_t kAskedSlots = 16, kAskedContext = 262144, kContextStep = 1024;
+    for (const u::CardSpec *card : {b70, b65, b60, b50}) {
+      const double free_gib = card->free_gib;
+      const auto slots_fit = [&](int64_t s) { return kFixedGib + kSlotGib * static_cast<double>(s) + kContextGibPerKToken * 256 <= free_gib; };
+      const auto context_fit = [&](int64_t c) {
+        return kFixedGib + kSlotGib * kAskedSlots + kContextGibPerKToken * static_cast<double>(c) / kContextStep <= free_gib;
+      };
+      int64_t scan_slots = 0, scan_context = 0;
+      for (int64_t s = 1; s < kAskedSlots; ++s)
+        if (slots_fit(s)) scan_slots = s;
+      for (int64_t c = kContextStep; c < kAskedContext; c += kContextStep)
+        if (context_fit(c)) scan_context = c;
+      const auto found_slots = xenithium::serve::largest_fitting(kAskedSlots, 1, slots_fit);
+      const auto found_context = xenithium::serve::largest_fitting(kAskedContext, kContextStep, context_fit);
+      CHECK(found_slots.value_or(0) == scan_slots && found_context.value_or(0) == scan_context,
+            "%s (%.2f GiB free): the most slots %lld (scan %lld), the longest context %lld (scan %lld)", card->key, free_gib,
+            static_cast<long long>(found_slots.value_or(0)), static_cast<long long>(scan_slots), static_cast<long long>(found_context.value_or(0)),
+            static_cast<long long>(scan_context));
+    }
+    CHECK(xenithium::serve::largest_fitting(kAskedSlots, 1, [](int64_t s) { return s <= 6; }) == 6, "fits up to 6 of 16 slots: 6");
+    CHECK(!xenithium::serve::largest_fitting(kAskedSlots, 1, [](int64_t) { return false; }), "nothing fits: none");
+    CHECK(!xenithium::serve::largest_fitting(1, 1, [](int64_t) { return true; }), "one slot asked: nothing below it");
+    CHECK(xenithium::serve::largest_fitting(kAskedContext, kContextStep, [](int64_t) { return true; }) == kAskedContext - kContextStep,
+          "everything fits: the step below the asked value");
   }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

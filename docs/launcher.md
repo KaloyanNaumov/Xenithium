@@ -225,9 +225,24 @@ clears the line), `↑` `↓` PgUp PgDn / `End` scroll the transcript, `F4` star
 the engine serves, every setting is valid (the max context at most 1,048,576 on `qwen35` / `llama` / `flint` / `qwen38`; past the
 checkpoint's `max_position_embeddings` a warning names the YaRN factor the load will pick, which does not block), the **KV context** the
 launch will have (the memory plan's pool and what it holds: `KV context ~1,112,000 tokens - 2 x the 524,288 max context, or 16 x 69,440`; a
-plan that fails, e.g. a max context whose KV does not fit, shows its reason as a warning), the port is free, no Docker container holds the cards
-(skipped for the stub engine), and whether unsaved values are being launched (they are launched
+plan that fails, e.g. a max context whose KV does not fit, shows its reason as a warning, with the largest slots and max
+context that fit on these cards), the port is free, no Docker container holds the cards
+(skipped for the stub engine), the cards the launch opens and the launch profile they get, and whether unsaved values are being launched (they are launched
 as shown; the file is not changed). It refuses while any `xenithium-server` runs.
+
+The cards line reads the cards' PCI ids from sysfs (no driver call, so it works beside a running server) and prints
+what the server will print at start for the cards the setup opens (TP1 its card, else the first two or four), under
+the `XEN_EMU_CARD` and `XEN_LAUNCH_PROFILE` values:
+
+```
+card 0: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 30.3 GiB, 608 GB/s, 2,800 MHz
+card 1: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 30.3 GiB, 608 GB/s, 2,800 MHz
+profile: b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF, GPU timestamps 2,800 MHz, read floor 604 GB/s
+```
+
+A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`;
+an emulated or profile card larger than the cards shows the server's refusal instead ("Cards: detection and
+emulation" in `docs/server-env.md`).
 
 The launch writes `build/launch/launch.env` and runs `SERVE_ENV=build/launch/launch.env
 scripts/start-server.sh` in its own session, output to `build/launch/server.log`. The script's own

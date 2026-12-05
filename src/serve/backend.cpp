@@ -129,7 +129,7 @@ std::string plan_json(const MemPlan &p) {
   return b;
 }
 
-OptionError model_exceeds_card(const MemPlan &p, const FixedVram &fixed) {
+CardShortError model_exceeds_card(const MemPlan &p, const FixedVram &fixed) {
   std::string parts = std::format("weights {:.2f}", fixed.weights_gib);
   const auto add = [&parts](const char *name, double gib) {
     if (gib > 0) parts += std::format(", {} {:.2f}", name, gib);
@@ -139,15 +139,15 @@ OptionError model_exceeds_card(const MemPlan &p, const FixedVram &fixed) {
   add("sliding-window rings", fixed.rings_gib);
   add("kept free", fixed.kept_free_gib);
   const util::CardSpec &card = util::plan_card();
-  return OptionError(std::format(
+  return CardShortError(std::format(
       "the model does not fit an {} ({} card{}): before any KV it needs {:.2f} GiB per card ({}) and the card has {:.2f} GiB: {:.2f} GiB "
       "short; run it on more cards or a card with more memory",
       card.name, p.cards, p.cards == 1 ? "" : "s", fixed.total_gib(), parts, p.card_gib, fixed.total_gib() - p.card_gib));
 }
 
-OptionError kv_exceeds_card(std::string_view what, double need_gib, double free_gib, std::string_view fix) {
-  return OptionError(std::format("the KV of {} needs {:.2f} GiB per card, about {:.2f} GiB will be free ({:.2f} GiB short): {}", what, need_gib, free_gib,
-                                 need_gib - free_gib, fix));
+CardShortError kv_exceeds_card(std::string_view what, double need_gib, double free_gib, std::string_view fix) {
+  return CardShortError(std::format("the KV of {} needs {:.2f} GiB per card, about {:.2f} GiB will be free ({:.2f} GiB short){}{}", what, need_gib, free_gib,
+                                    need_gib - free_gib, fix.empty() ? "" : ": ", fix));
 }
 
 void log_prefix_cache(int capacity, double bytes_card0, double bytes_card1, const Options &o, bool first_use, int more_cards) {

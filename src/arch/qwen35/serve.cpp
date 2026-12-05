@@ -24,6 +24,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/serve/fit.hpp"
 #include "xenithium/util/host_mem.hpp"
 
 namespace xenithium::arch::qwen35 {
@@ -217,7 +218,8 @@ LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chun
   }
 }
 
-std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
+// spare_gib: VRAM per card the plan keeps out of every part (0 for the plan itself; fitting_values asks for a margin).
+std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id, double spare_gib = 0) {
   constexpr double G = 1073741824.0;
   const serve::Options o = resolve(opt, arch_id);
   const bool llama = arch_id == "llama", flint = arch_id == "flint", dense27 = !llama && !flint;
@@ -320,7 +322,7 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   // the reserve as the server takes it (backend start()): a start without a warm-up keeps the first-use VRAM free too
   const double reserve = o.reserve_gib + (o.warmup ? 0.0 : 1.5);
   if (!o.warmup) m.scratch_gib -= first_use;
-  const double room = (m.card_gib - m.weights_gib - m.state_gib - m.scratch_gib) * G;  // for the KV and the reserve
+  const double room = (m.card_gib - m.weights_gib - m.state_gib - m.scratch_gib - spare_gib) * G;  // for the KV and the reserve
   const int64_t kPage = 64, slot_pages = o.context / kPage;
   const double page = kvb * kPage;
   // the load's own check on its first pool (Model: 1.5 GiB kept for the runtime's first use; what the warm-up and the
@@ -346,9 +348,11 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   auto refuse = [&](int64_t have, const char *what) {
     const double need_gib = (static_cast<double>(o.kv_pool_tokens < 0 ? slot_pages : pool) * page + rings) / G;
     const double free_gib = (static_cast<double>(have) * page + rings) / G;
-    const char *other = o.kv_pool_tokens > 0 ? " or XEN_KV_POOL_TOKENS; auto takes what fits" : o.kv_pool_tokens == 0 ? ", or share the KV pool: XEN_KV_POOL_TOKENS auto" : "";
-    throw serve::kv_exceeds_card(what, need_gib, free_gib,
-                                 std::format("a max context of about {} tokens fits one request (lower XEN_CONTEXT{})", have * kPage / 1024 * 1024, other));
+    // a pool of a set size names the largest that fits here; the slots and the max context that fit are named by plan()
+    const std::string fix = o.kv_pool_tokens > 0  ? std::format("XEN_KV_POOL_TOKENS={} holds at most {} tokens here (auto takes what fits)", o.kv_pool_tokens, have * kPage)
+                            : o.kv_pool_tokens == 0 ? std::string("share the KV pool: XEN_KV_POOL_TOKENS auto")
+                                                    : std::string();
+    throw serve::kv_exceeds_card(what, need_gib, free_gib, fix);
   };
   if (o.kv_pool_tokens >= 0 && pool > fit0) refuse(fit0, o.kv_pool_tokens == 0 ? "every slot at the max context" : "the pool");
   if (o.kv_pool_tokens > 0 && pool < slot_pages) throw serve::OptionError("the KV pool (" + std::to_string(pool * kPage) + " tokens) holds less than one max context of " + std::to_string(o.context) + " tokens");
@@ -364,9 +368,55 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   return serve::plan_json(m);
 }
 
+// A refused plan's alternatives. The plan never lowers a setting itself (the value may be the user's, and nothing tells
+// a user's value from a shipped one), so the refusal names the largest values that fit: the most slots at the asked max
+// context, and the longest max context of one request at the asked slots, each found by re-planning
+// (serve::largest_fitting; a candidate refused for any reason counts as not fitting).
+std::string fitting_values(const serve::Options &o, const model::ModelConfig &cfg, std::string_view arch_id) {
+  // the max context is named in whole steps of 1,024 tokens, a figure a user types (the KV pages are 64 tokens)
+  constexpr int64_t kContextStep = 1024;
+  // A named value must load, and the plan is an estimate: on the dense 27B's shipped setups under XEN_EMU_CARD b50 / b60
+  // the plan counted 0.07-0.12 GiB per card more room than the two-card loads found at their KV check and 0.51 GiB more
+  // than the one-card load found after its warm-up, so a candidate must fit with 0.75 GiB per card to spare.
+  constexpr double kNamedFitSpareGib = 0.75;
+  const auto fits = [&](const serve::Options &t) {
+    try {
+      (void)plan_of(t, cfg, arch_id, kNamedFitSpareGib);
+      return true;
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  // a pool of a set size names its own largest (plan_of); the alternatives here take the auto pool, which sizes itself
+  serve::Options base = o;
+  const bool pinned_pool = o.kv_pool_tokens > 0;
+  if (pinned_pool) {
+    base.kv_pool_tokens = -1;
+    if (fits(base)) return "XEN_KV_POOL_TOKENS=auto fits";
+  }
+  const auto slots = serve::largest_fitting(o.slots, 1, [&](int64_t s) {
+    serve::Options t = base;
+    t.slots = static_cast<int>(s);
+    return fits(t);
+  });
+  const auto context = serve::largest_fitting(o.context, kContextStep, [&](int64_t c) {
+    serve::Options t = base;
+    t.context = c;
+    return fits(t);
+  });
+  const char *pool = pinned_pool ? " and XEN_KV_POOL_TOKENS=auto" : "";
+  std::string out;
+  if (slots) out = std::format("XEN_SLOTS={} at XEN_CONTEXT={}{}", *slots, o.context, pool);
+  if (context) out += std::format("{}XEN_CONTEXT={} at XEN_SLOTS={}{}", out.empty() ? "" : ", or ", *context, o.slots, pool);
+  if (out.empty()) return std::format("no fewer slots (XEN_SLOTS={}) and no shorter max context (XEN_CONTEXT={}) fit", o.slots, o.context);
+  return std::format("XEN_SLOTS={} with XEN_CONTEXT={} does not fit; the largest that fit: {}", o.slots, o.context, out);
+}
+
 std::string plan(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
   try {
     return plan_of(opt, cfg, arch_id);
+  } catch (const serve::CardShortError &e) {
+    throw serve::OptionError(std::string(e.what()) + "; " + fitting_values(opt, cfg, arch_id));
   } catch (const serve::OptionError &) {
     throw;
   } catch (const std::exception &e) {  // a checkpoint or drafter directory the load would refuse too

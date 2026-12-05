@@ -120,6 +120,8 @@ struct CardView {
   std::string describe() const;  // the "card N..." log line's text
 };
 CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes);
+// The same for an XEN_EMU_CARD value given by the caller (the launcher reads it from its settings, not the environment).
+CardView card_view(uint32_t pci_id, std::string_view name, int xe_cores, uint64_t vram_bytes, std::string_view emu_key);
 
 // The card a host-only plan should budget for without opening a device: the emulated card, else the first Battlemage
 // card in sysfs (/sys/class/drm/card*/device/device), else the B70 (the default).

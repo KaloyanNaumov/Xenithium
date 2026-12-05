@@ -80,7 +80,9 @@ A model that runs on more than one card count keeps each setup's settings in its
 `flint-int4.tp1.env` and `nanbeige43-33b.tp1.env` in `models/presets/`.
 
 The presets' slots and prefill chunk: 16 slots on two and four cards (8 on Flint and Nanbeige, their most), 4 on one
-card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 2,048 on Qwen3.8-27B and Nanbeige. As for the
+card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 2,048 on Qwen3.8-27B and Nanbeige. On one card,
+where the model leaves less room for the KV, Qwen3.8-27B's presets take a 131,072-token max context and Nanbeige's
+114,688 (one request of 262,144 does not fit beside it on a B70). As for the
 model's file, your own `models/<id>.tp<N>.env` replaces the preset of the same name and is the only one written.
 
 - The setup key picks the file: `XEN_Q38_TP` for qwen38, `XEN_TP` for qwen35 / llama / flint. Its value comes from the
@@ -304,6 +306,45 @@ are functions of a call's thread count against the card's thread slots (Xe cores
 | Arc Pro B65 | derived from its 20 Xe cores | on a B70 held to 20 cores' thread slots (`NEOReadDebugKeys=1 MaximumNumberOfThreads=1138` with `XEN_LAUNCH_PROFILE=b65`): it models the thread slots only; bandwidth, clock, L2 and the shared local memory per core stay the B70's |
 | Arc Pro B60 | derived from its 20 Xe cores (the B65's shapes) | as the B65; memory budgets with `XEN_EMU_CARD=b60` |
 | Arc Pro B50 | derived from its 16 Xe cores | on a B70 held to 16 cores' thread slots (`MaximumNumberOfThreads=910` with `XEN_LAUNCH_PROFILE=b50`); memory budgets with `XEN_EMU_CARD=b50` |
+
+### What follows the card at start
+
+Nothing is set per card in a settings file: the settings files stay per card count, and the card decides at start.
+
+- Launch shapes: the launch profile above (`profile:` line), from the card with the fewest Xe cores of the set; a set of
+  unlike cards says so in a warning line. `XEN_LAUNCH_PROFILE` overrides it, `XEN_EMU_CARD` runs as a smaller card.
+- Memory: every budget is sized from the card's free memory. The settings with an automatic value size themselves:
+  `XEN_KV_POOL_TOKENS=auto` (the VRAM left), `XEN_HOT` empty (as many hot experts as fit). The slots, the max context,
+  a pool of a set size and the reserve are the settings file's values on every card: the engine never lowers one of
+  them, since it cannot tell a value you set from a shipped one. A set that does not fit is refused before the load
+  by `--plan` (and the launcher's memory plan), naming the GiB short and the largest `XEN_SLOTS` at the asked max
+  context and the longest `XEN_CONTEXT` at the asked slots that fit; the plan is an estimate, so it names values that
+  fit with 0.75 GiB per card to spare. The load itself refuses a max context whose KV does not fit and names the
+  longest that does.
+- Serving defaults (rows per decode step, prefill chunk): the model's own, the same on every card. Swept on a B70 held
+  to a 20-core and a 16-core card's thread slots at 1, 4 and 8 streams, neither earned a per-card value: at those
+  stream counts the other rows per step schedule the same rows as the default (or stay within half a percent of it),
+  and a prefill chunk of half or twice the default trades the late prompt's first token against the decoding streams'
+  pauses the same way as on a plain B70. Such a run keeps the B70's bandwidth and clock: on a real card a prompt chunk
+  takes longer (by its compute) and so does a decode step (by its bandwidth), which only a measurement on that card can
+  show.
+
+What the shipped presets do on each card (from `--plan` under `XEN_EMU_CARD` on B70s, which is exact for memory;
+"loads" = that value was loaded under `XEN_EMU_CARD` on B70s, with a greedy reply and the reserve left):
+
+| preset | cards | Arc Pro B70, B65 | Arc Pro B60 | Arc Pro B50 |
+| --- | --- | --- | --- | --- |
+| `qwen38-flash-next`, `qwen38-w4a16-intel` | 1, 2, 4 | starts | starts, fewer experts hot | starts, far fewer experts hot |
+| `qwen38-27b`, `qwen38-27b-intel` | 2 | starts | starts (a smaller auto KV pool) | refused; names `XEN_CONTEXT=78848` at 16 slots (loads with `qwen38-27b-intel`) |
+| `qwen38-27b`, `qwen38-27b-intel` | 1 | starts | refused; names `XEN_CONTEXT=80896` at 4 slots (loads with `qwen38-27b-intel`) | refused: the model does not fit one card |
+| `swift15-27b-int4-baked-qsa` | 2 | starts | starts; its set pool leaves less than its 2.0 GiB reserve | refused; names the auto pool with 1 slot, or `XEN_CONTEXT=148480` |
+| `flint-int4` | 2 | starts | starts | refused; names `XEN_CONTEXT=94208` |
+| `flint-int4` | 1 | starts | refused: the model does not fit one card | refused: the model does not fit one card |
+| `nanbeige43-33b` | 2 | starts | refused; names `XEN_CONTEXT=231424` (loads) | refused; names `XEN_CONTEXT=75776` (loads) |
+| `nanbeige43-33b` | 1 | starts (114,688-token max context; loads on a B70) | refused; names `XEN_CONTEXT=29696` | refused: the model does not fit one card |
+
+To start a refused preset, set the named value in your own settings file for that setup (`<id>.tp<N>.env` beside
+the model's file, which the launcher writes); a smaller card is never given another card's settings file.
 
 ## Switches the server reads itself
 

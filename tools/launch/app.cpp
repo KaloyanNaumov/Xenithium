@@ -2172,6 +2172,19 @@ struct App::Impl {
       for (const auto &c : s.containers) names += (names.empty() ? "" : " ") + c;
       check(0, "cards held by containers", names);
     } else check(1, "cards free", "no containers running");
+    if (!stub && !model.arch.empty()) {  // what the server will print for the cards it opens, under these settings
+      const CardsSummary cs = setup_cards();
+      check(cs.ok ? 1 : 2, "cards and launch profile", cs.ok ? "as the server will print them at start" : "not resolved here");
+      for (const auto &line : cs.lines)
+        for (const auto &l : wrap(line, std::min(c_h_w_ - 16, 74))) {
+          Item it;
+          it.header = true;
+          it.mark = " ";
+          it.label = l;
+          it.label_st = cs.ok ? th::dim : th::warn;
+          p.items.push_back(it);
+        }
+    }
     if (dirty_count()) check(2, "unsaved settings", "launched as shown; " + target_name() + " is not changed");
     Item gap;
     gap.header = true;
@@ -2436,6 +2449,16 @@ struct App::Impl {
       x += c.put(y, x, k, th::acc) + 1;
       x += c.put(y, x, label, th::dim) + 2;
     }
+  }
+
+  // The cards this launch opens (sysfs, by the setup's card count and TP1 card) and what the server will print for them:
+  // the "card N:" lines and the launch profile under XEN_EMU_CARD / XEN_LAUNCH_PROFILE (settings.cpp cards_summary).
+  CardsSummary setup_cards() const {
+    std::string tp_key = setup_key_of(model.arch);
+    if (tp_key.empty()) tp_key = "XEN_Q38_TP";  // (start-server.sh: every other model type takes XEN_Q38_TP)
+    const std::string card_key = tp_key == "XEN_TP" ? "XEN_CARD" : "XEN_Q38_CARD";
+    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), std::atoi(val(tp_key).c_str()), std::atoi(val(card_key).c_str()));
+    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"));
   }
 
   // The model card: what is selected (line 1) and whether it is ready to launch (line 2).

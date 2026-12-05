@@ -123,6 +123,22 @@ std::string yarn_note(std::string_view arch, int64_t context, int64_t trained);
 int64_t max_hot_of(const struct ModelInfo &m);
 // The card's usable VRAM in GiB, from the PCI device id in sysfs; -1 when no known card.
 double card_vram_gib();
+// The PCI device ids of the GPUs sysfs lists (`DRM_DIR`/cardN/device/device), by card number; no driver call, so it
+// runs beside a live server. Battlemage ids only (an integrated GPU is not a card the engine opens).
+std::vector<uint32_t> detected_card_ids(const std::string &drm_dir = "/sys/class/drm");
+// The cards a setup of `cards` cards opens among `ids` (the server's order: TP1 the card `tp1_card`, else the first
+// `cards`); fewer when the machine has fewer.
+std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards, int tp1_card);
+// What the server will print for these cards at start, under the XEN_EMU_CARD and XEN_LAUNCH_PROFILE values: one
+// "card N: ..." line per card (from the card table: sysfs has no core or memory figures, and the driver's name and PCI
+// address come from the device at start) and the "profile: ..." line with its warning lines (a set of unlike cards
+// runs at its smallest card's profile). ok = false: a value the server refuses (its reason is the last line), or no
+// card of the table found.
+struct CardsSummary {
+  std::vector<std::string> lines;
+  bool ok = true;
+};
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile);
 // Bytes of one expert blob on a card: 3 matrices (gate/up/down) x hidden x moe_inter at the model's
 // bits, split across 2 cards (TP2); 0 when the geometry is unknown.
 double bytes_per_expert_card(const struct ModelInfo &m);

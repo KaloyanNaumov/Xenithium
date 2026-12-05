@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
@@ -1700,6 +1701,51 @@ void test_model_env(const std::string &root) {
   (void)!std::system(cmd.c_str());
 }
 
+// The cards and launch profile the launch dialog shows (settings.cpp cards_summary): the server's own "card N:" and
+// "profile:" wording, a set of unlike cards at its smallest card's profile, the emulation, a refused profile, the cards a
+// setup opens, and the sysfs scan (cardN only, Battlemage ids only, by card number) on a fake drm folder.
+void test_cards_summary() {
+  constexpr uint32_t kB70 = 0xe223, kB60 = 0xe211, kB50 = 0xe212, kUnlisted = 0xe20b;
+  const auto has = [](const CardsSummary &s, const std::string &part) {
+    return std::any_of(s.lines.begin(), s.lines.end(), [&](const std::string &l) { return l.find(part) != std::string::npos; });
+  };
+  const CardsSummary four = cards_summary({kB70, kB70, kB70, kB70}, "off", "auto");
+  expect(four.ok && four.lines.size() == 5 && four.lines[0] == "card 0: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 30.3 GiB, 608 GB/s, 2,800 MHz" &&
+             four.lines[4] == "profile: b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF, GPU timestamps 2,800 MHz, read floor 604 GB/s",
+         "cards: four B70s read as the server's card and profile lines");
+  const CardsSummary mixed = cards_summary({kB70, kB60}, "", "");
+  expect(mixed.ok && has(mixed, "card 1: Arc Pro B60") && has(mixed, "profile: b60 derived, from the card: 20 Xe cores, 1,280 thread slots") &&
+             has(mixed, "every card runs the launch profile of its smallest (20 Xe cores)"),
+         "cards: a B70 + B60 set runs the smallest card's profile, with the warning line");
+  const CardsSummary emu = cards_summary({kB70, kB70}, "b50", "auto");
+  expect(emu.ok && has(emu, "card 0: emulating Arc Pro B50") && has(emu, "profile: b50 derived, emulated card (XEN_EMU_CARD): 16 Xe cores, 1,024 thread slots"),
+         "cards: XEN_EMU_CARD b50 on B70s");
+  const CardsSummary lp = cards_summary({kB70}, "off", "b65");
+  expect(lp.ok && has(lp, "profile: b65 derived, XEN_LAUNCH_PROFILE (the card's memory unchanged): 20 Xe cores"), "cards: XEN_LAUNCH_PROFILE b65 on a B70");
+  const CardsSummary refused = cards_summary({kB50}, "off", "b70");
+  expect(!refused.ok && has(refused, "can only take cores away"), "cards: a B70 profile on a B50 is refused with the server's reason");
+  const CardsSummary bigger = cards_summary({kB60}, "b65", "auto");
+  expect(!bigger.ok && has(bigger, "an emulation can only take away"), "cards: emulating a B65 on a B60 is refused with the server's reason");
+  expect(!cards_summary({}, "off", "auto").ok && has(cards_summary({kUnlisted}, "off", "auto"), "not in the card table"), "cards: none found, an unlisted id");
+  const std::vector<uint32_t> ids{kB70, kB60, kB50, kB70};
+  expect(setup_card_ids(ids, 1, 2) == std::vector<uint32_t>{kB50} && setup_card_ids(ids, 2, 3) == std::vector<uint32_t>{kB70, kB60} &&
+             setup_card_ids(ids, 4, 0) == ids && setup_card_ids({kB70, kB60}, 4, 0).size() == 2 && setup_card_ids(ids, 1, 7).empty(),
+         "cards: TP1 opens its card, TP2 / TP4 the first two / four");
+
+  std::string tmpl = "/tmp/xenithium-launch-drm-XXXXXX";  // owned: mkdtemp writes the name into it
+  if (!mkdtemp(&tmpl[0])) {
+    expect(false, "mkdtemp");
+    return;
+  }
+  for (const auto &[dir, id] : std::vector<std::pair<std::string, std::string>>{
+           {"card0", "0xe223"}, {"card0-DP-1", "0xe223"}, {"card1", "0x46a6"}, {"card10", "0xe211"}, {"card2", "0xe212"}, {"renderD128", "0xe223"}}) {
+    std::filesystem::create_directories(tmpl + "/" + dir + "/device");
+    write(tmpl + "/" + dir + "/device/device", id + "\n");
+  }
+  expect(detected_card_ids(tmpl) == std::vector<uint32_t>{kB70, kB50, kB60}, "cards: the sysfs scan takes cardN by number, Battlemage ids only");
+  std::filesystem::remove_all(tmpl);
+}
+
 int main() {
   const std::string root = XEN_SOURCE_DIR;
   test_catalog(root);
@@ -1708,6 +1754,7 @@ int main() {
   test_keys();
   test_text();
   test_exit_reason();
+  test_cards_summary();
   test_app(root);
   test_experts(root);
   test_chat(root);

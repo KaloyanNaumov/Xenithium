@@ -23,6 +23,7 @@
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -2880,22 +2881,73 @@ int64_t max_hot_of(const ModelInfo &m) {
   return 0;
 }
 
-double card_vram_gib() {
-  // Usable VRAM of the known cards (util/cards.hpp: B70 / B65 30.3, B60 22.3, B50 14.3), by PCI device id from sysfs
-  // (xpu-smi's memory path is dead on this host); the smallest card when they differ
-  double best = -1;
+std::vector<uint32_t> detected_card_ids(const std::string &drm_dir) {
+  std::vector<std::pair<int, uint32_t>> found;  // (card number, PCI id)
   std::error_code ec;
-  for (const auto &e : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+  for (const auto &e : std::filesystem::directory_iterator(drm_dir, ec)) {
     const std::string n = e.path().filename().string();
-    if (n.size() < 5 || n.compare(0, 4, "card") != 0) continue;
+    // cardN only (not the connectors cardN-DP-1, which link to the same device)
+    if (n.size() < 5 || n.compare(0, 4, "card") != 0 || !std::all_of(n.begin() + 4, n.end(), [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)); }))
+      continue;
     std::ifstream f(e.path() / "device" / "device");
     std::string s;
     if (!std::getline(f, s)) continue;
     char *end = nullptr;
     const unsigned long id = std::strtoul(s.c_str(), &end, 16);
-    if (!end || end == s.c_str()) continue;
-    if (const auto *c = xenithium::util::card_by_pci(static_cast<uint32_t>(id))) best = best < 0 ? c->l0_gib : std::min(best, c->l0_gib);
+    if (!end || end == s.c_str() || !xenithium::util::is_battlemage(static_cast<uint32_t>(id))) continue;
+    found.emplace_back(std::atoi(n.c_str() + 4), static_cast<uint32_t>(id));
   }
+  std::sort(found.begin(), found.end());
+  std::vector<uint32_t> ids;
+  for (const auto &[num, id] : found) ids.push_back(id);
+  return ids;
+}
+
+std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards, int tp1_card) {
+  if (cards == 1) return tp1_card >= 0 && tp1_card < static_cast<int>(ids.size()) ? std::vector<uint32_t>{ids[static_cast<size_t>(tp1_card)]} : std::vector<uint32_t>{};
+  return {ids.begin(), ids.begin() + std::min<ptrdiff_t>(std::max(cards, 0), static_cast<ptrdiff_t>(ids.size()))};
+}
+
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile) {
+  namespace u = xenithium::util;
+  namespace rt = xenithium::rt;
+  CardsSummary out;
+  std::vector<rt::FabricCard> fabric;
+  try {
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const u::CardSpec *spec = u::card_by_pci(ids[i]);
+      if (!spec) {  // an unlisted Battlemage id: the server identifies it by its cores and memory at start
+        char b[96];
+        std::snprintf(b, sizeof b, "card %zu: Battlemage pci id %04x, not in the card table (identified at start)", i, ids[i]);
+        out.lines.push_back(b);
+        continue;
+      }
+      const auto vram = static_cast<uint64_t>(spec->l0_gib * 1073741824.0);  // what the device reports (rt::card_view's input)
+      const u::CardView v = u::card_view(ids[i], spec->name, spec->xe_cores, vram, emu_card);
+      out.lines.push_back("card " + std::to_string(i) + ": " + v.describe());
+      fabric.push_back({.view = v, .threads_per_xve = rt::kXe2ThreadsPerXve, .clock_mhz = spec->max_mhz});
+    }
+    if (fabric.empty()) {
+      out.lines.push_back("profile: decided at start (no card of the table found)");
+      out.ok = false;
+      return out;
+    }
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(fabric, launch_profile);
+    out.lines.push_back("profile: " + fp.describe());
+    for (const auto &w : fp.warnings) out.lines.push_back("profile: " + w);
+  } catch (const std::exception &e) {  // a value the server refuses at start (an emulated or profile card larger than the cards)
+    out.lines.push_back(e.what());
+    out.ok = false;
+  }
+  return out;
+}
+
+double card_vram_gib() {
+  // Usable VRAM of the known cards (util/cards.hpp: B70 / B65 30.3, B60 22.3, B50 14.3), by PCI device id from sysfs
+  // (xpu-smi's memory path is dead on this host); the smallest card when they differ
+  double best = -1;
+  for (const uint32_t id : detected_card_ids())
+    if (const auto *c = xenithium::util::card_by_pci(id)) best = best < 0 ? c->l0_gib : std::min(best, c->l0_gib);
   return best;
 }
 
