@@ -41,6 +41,10 @@ What the engine adds for it:
   cards leave a few GiB for the KV. It is the quality reference.
 - **The int4 checkpoint** (sym int4 g128 experts, the format Flash-Next is served in) is baked from the BF16 one with
   `xenithium-bake`: 7.73 GiB of experts per card at TP2, so every expert stays in VRAM next to a large KV pool.
+- **A ready-to-run int4 checkpoint** in that layout (AutoRound-tuned W4A16 experts, BF16 trunk, int8 n-gram rows,
+  the MTP layer's experts) is published as
+  [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound):
+  download it and pass the folder to `--model`.
 - Both ship the tokenizer as `tiktoken.model` at the top and as a conventional `tokenizer.json` (with its
   `chat_template.jinja`) under `tokenizer-compat/`, which the tokenizer loader falls back to.
 - Neither has a per-layer `input_layernorm` or a final `norm`: the hyper-connections' `hc_norm` takes their place,
