@@ -9,14 +9,14 @@
 // synthetic W4 projections) per layer kind - sliding (window 513, rope, a 10-page KV ring, sinks) and full (no rope,
 // the whole context, sinks) - at contexts 8K / 32K / 131K / 262K, 1 / 4 / 8 rows, int8 and bf16 KV: the median device
 // time of each launch (qkv, prep, attn, merge, o) and of the attention stage (attn + merge) against its byte floor (the
-// K / V the rows' contexts span, + int8 scales, / 604 GB/s).
+// K / V the rows' contexts span, + int8 scales, / the card's read floor).
 // xenithium-probe gqaflint [--iters I] [--context N]
 // moeflint: one MoE layer of the checkpoint on both cards (TP2: each card's half of every expert's and the
 // shared expert's intermediate columns, the router replicated). Correctness: rows 1 / 4 / 8 of N(0, 1) bf16 inputs, the
 // cards' partials summed on the host vs the reference over the dequantised checkpoint tensors teacher-forced at the
 // device's route (and the route vs the double reference). Timing on card 0: every launch's median over steps whose
 // inputs rotate through 64 sets (other experts each step: no L2 reuse across steps), against the floor = the bytes of
-// the step's unique experts' blobs + the shared blob + the router / 604 GB/s.
+// the step's unique experts' blobs + the shared blob + the router / the card's read floor.
 // xenithium-probe moeflint --model DIR [--layers L] [--iters I]
 #include <algorithm>
 #include <chrono>
@@ -46,6 +46,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "probe.hpp"  // read_floor_gbs
 
 namespace m = xenithium::model;
 namespace k = xenithium::kernels;
@@ -259,7 +260,7 @@ int cmd_w4load_flint(const std::string &model, const std::string &layers_arg, in
       std::string nm = (sp.name.rfind("model.", 0) == 0 ? base_of(sp.name).substr(6) : base_of(sp.name));
       if (!sp.append.empty()) nm += " (+" + std::to_string(sp.append.size()) + ")";
       std::printf("%-40s %4d %6d %6d | %10.3e %10.2e | %8.1f %7.1f %7.2f%s\n", nm.c_str(), c, n, kk, max_err, rel, med * 1e3, bytes / (med * 1e6),
-                  med / (bytes / 604e6), same ? "" : "  NOT run-to-run identical");
+                  med / (bytes / (read_floor_gbs(fab.device(0)) * 1e6)), same ? "" : "  NOT run-to-run identical");
       fab.release(dx);
       fab.release(dy);
     }
@@ -314,7 +315,7 @@ int cmd_w4load_flint(const std::string &model, const std::string &layers_arg, in
         }
         for (size_t i = 0; i < ws.size(); ++i) k::w4_set_affine(ws[i].w, saved[i]);
         std::sort(sym.begin(), sym.end());
-        std::printf("  %-28s %d %8.1f %7.1f %7.2f   (as sym g128: %.1f us)\n", kv.first.c_str(), rows, med * 1e3, bytes / (med * 1e6), med / (bytes / 604e6),
+        std::printf("  %-28s %d %8.1f %7.1f %7.2f   (as sym g128: %.1f us)\n", kv.first.c_str(), rows, med * 1e3, bytes / (med * 1e6), med / (bytes / (read_floor_gbs(fab.device(0)) * 1e6)),
                     sym[sym.size() / 2] * 1e3);
       }
     }
@@ -359,7 +360,7 @@ int cmd_gqa_flint(int iters, int context) {
     q.wait();
     fab.release(buf);
   }
-  std::printf("gqaflint: one card's TP2 share (16 q / 2 kv heads x 128, hidden 2048), median of %d steps, us; floor = K / V bytes / 604 GB/s\n", iters);
+  std::printf("gqaflint: one card's TP2 share (16 q / 2 kv heads x 128, hidden 2048), median of %d steps, us; floor = K / V bytes / the card's read floor\n", iters);
   std::printf("%-7s %-4s %7s %4s | %6s %6s %7s %6s %6s | %8s %8s %6s\n", "layer", "kv", "context", "rows", "qkv", "prep", "attn", "merge", "o", "att+mrg",
               "floor", "x");
   for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16}) {
@@ -449,7 +450,7 @@ int cmd_gqa_flint(int iters, int context) {
           // the tokens the rows' contexts span (sliding: the last window + the rows)
           const double toks = sliding ? std::min(ctx, 513 + rows - 1) : ctx;
           const double bytes = toks * sh.hkv() * D * sh.kv_elem() * 2 + (kv == k::QsaKv::i8 ? toks * sh.hkv() * 8 : 0);
-          const double floor_us = bytes / 604e3;
+          const double floor_us = bytes / (read_floor_gbs(fab.device(0)) * 1e3);
           std::printf("%-7s %-4s %7d %4d | %6.1f %6.1f %7.1f %6.1f %6.1f | %8.1f %8.1f %6.2f | best%s |%s\n", sliding ? "sliding" : "full",
                       kv == k::QsaKv::i8 ? "int8" : "bf16", ctx, rows, med[0], med[1], med[2], med[3], med[4], med[5], floor_us, med[5] / floor_us, best_s.c_str(),
                       sweep.c_str());
@@ -754,7 +755,7 @@ int cmd_moe_flint(const std::string &model, int layer, int iters) {
     for (double v : uniq) u += v;
     u /= static_cast<double>(uniq.size());
     const double bytes = u * cd.w.blob.bytes + cd.w.shared_lay.bytes + static_cast<double>(E) * H * 2;
-    const double fl = bytes / 604e3;
+    const double fl = bytes / (read_floor_gbs(fab.device(0)) * 1e3);
     std::printf("%4d %7.1f | %6.1f %6.1f %7.1f %6.1f %7.1f | %7.1f %7.1f %6.2f\n", rows, u, med[0], med[1], med[2], med[3], med[4], med[5], fl, med[5] / fl);
   }
   for (int c = 0; c < C; ++c)

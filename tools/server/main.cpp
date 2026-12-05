@@ -198,6 +198,7 @@ int server_main(int argc, char **argv) {
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
+  setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
   core::AdmissionConfig adm;
   if (!core::parse_queue_policy(o.queue_policy, adm.policy)) {
     std::fprintf(stderr, "--queue-policy takes fifo or sjf\n");

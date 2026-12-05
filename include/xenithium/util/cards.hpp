@@ -44,7 +44,7 @@ inline constexpr CardSpec kCards[] = {
     {"b50", "Arc Pro B50", "BMG-G21", 0xe212, 16, 16, 128, 224, 222.5, 2600, 15.85, 14.30, false},
 };
 
-inline const CardSpec *card_by_key(std::string_view key) {
+constexpr const CardSpec *card_by_key(std::string_view key) {
   for (const auto &c : kCards)
     if (key == c.key) return &c;
   return nullptr;

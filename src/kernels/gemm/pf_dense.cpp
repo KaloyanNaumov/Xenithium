@@ -673,13 +673,10 @@ inline void slm_body_a8r(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
   store_a8r_tiles<MB, NT>(a, m0, cb, ai, sr);
 }
 
-// resident 16-item work-groups per Xe core at 128 GRF (a B70's 32 cores: 128 per wave); the cores are rt:xe_cores (the
-// device's, the emulated card's under XEN_EMU_CARD), read once (the cards of a fabric are the same model)
+// resident 16-item work-groups per Xe core at 128 GRF (a B70's 32 cores: 128 per wave); the cores are the launch
+// profile's of the queue's device (rt::launch_profile: the fabric's smallest card, the emulated card's under XEN_EMU_CARD)
 constexpr long kA8RowWgsPerCore = 4;
-long a8r_wave_wgs(sycl::queue &q) {
-  static const long wgs = kA8RowWgsPerCore * rt::xe_cores(q.get_device());
-  return wgs;
-}
+long a8r_wave_wgs(sycl::queue &q) { return kA8RowWgsPerCore * rt::launch_profile(q.get_device()).xe_cores; }
 
 template <int MB, int NT, int KB>
 class PfKernA8R;
@@ -1219,6 +1216,9 @@ sycl::event dispatch_nt(sycl::queue &q, const Args &A, DenseKind kind) {
 // 32 tiles is 8 work-groups); then 2 or 1. Every tile's k runs in the same order whatever the
 // work-group holds, so the result is bit-identical for any choice. m <= kPfDirectRows
 // takes the direct kernel. nt > 0 forces the SLM path with nt tiles, nt < 0 the direct one (tests).
+// kPfMinWgs and kPfDirectItems stay the B70's counts on every card, not cores x 2 / x 8: on a B70 held to 1,280
+// thread slots (20 cores' worth) the per-core forms ran the 2,560-column W8A16 calls of <= 256 rows 1.05-1.66x
+// slower (at 1,024 slots 0.71-1.02x); one wave of 16-item groups, not a per-core count, is what sets them.
 constexpr int kPfMinWgs = 64;
 constexpr int kPfDirectRows = 32;
 constexpr int kPfDirectItems = 256;  // the direct kernel has one item per (tile, part): few tiles starve it

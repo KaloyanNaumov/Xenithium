@@ -115,7 +115,7 @@ int main() {
     std::vector<uint16_t> href(static_cast<size_t>(kR) * nh), hgot(href.size());
     q.memcpy(ref.data(), y1, ny * 4).wait();
     q.memcpy(href.data(), h1, href.size() * 2).wait();
-    const int ks = wc.ks > 0 ? wc.ks : k::w4a16_auto_ksplit(wc.n, wc.k);
+    const int ks = wc.ks > 0 ? wc.ks : k::w4a16_auto_ksplit(q, wc.n, wc.k);
     size_t bad_y = 0, bad_h = 0, dirty = 0;
     std::string fails;
     for (int rows = 2; rows <= kR; ++rows) {

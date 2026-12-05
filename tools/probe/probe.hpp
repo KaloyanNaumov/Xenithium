@@ -8,6 +8,12 @@
 #include <string>
 #include <vector>
 
+#include <sycl/sycl.hpp>
+
+// The read floor of device d's card for the floor ratios, GB/s: its launch profile's (the physical card's, also under
+// an emulation, whose bandwidth is the real card's); a card outside the card table takes the Arc Pro B70's, said once.
+double read_floor_gbs(const sycl::device &d);
+
 // ---- flags (flags.cpp) ---------------------------------------------------------------------------------------------
 // model35: --dflash DIR = the DFlash 2 drafter for --spec / --seq-depths (instead of the MTP layer),
 // --dflash-bytes 1|2 its matrices (int8 per row / bf16), --dflash-check N = the host-reference gate on N prompt tokens.

@@ -2629,7 +2629,7 @@ int run_pass() {
         for (size_t i = 0; i < got.size() && exact; ++i) exact = static_cast<double>(got[i]) == want[i];
         char what[96];
         std::snprintf(what, sizeof what, "w4a16 M=4 N=%d K=%d ksplit=%d%s bit-exact", s.n, s.k,
-                      ks ? ks : kernels::w4a16_auto_ksplit(s.n, s.k), ks ? " (requested)" : " (auto)");
+                      ks ? ks : kernels::w4a16_auto_ksplit(q, s.n, s.k), ks ? " (requested)" : " (auto)");
         expect(exact, what);
       }
       dev.release(wa);

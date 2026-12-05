@@ -2211,7 +2211,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // step replays nothing (pf_committed, as after a prefill).
   gdn_accept_max_ = amax;
   gdn_commit_ = sr == 1 && k_wide == ns;  // (an unequal step has sr >= 2: nothing committed, its 1-row segments replay)
-  k::w4a16_set_min_items(sopt_.w4_items);
+  for (size_t c = 0; c < cards_.size(); ++c) k::w4a16_set_min_items(fab_.device(c), sopt_.w4_items);
   const int64_t pos_bound = std::min<int64_t>(cap_, need);
   if (tree_attn_ && selects_pages(pos_bound))  // the engine asks first (StepModelAdapter::verifies_trees)
     throw std::invalid_argument("qwen35 model: a tree step attends densely; this step passes the page budget of the selected attention");

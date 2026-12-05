@@ -19,7 +19,6 @@ namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = esimd::xmx;
 using bf16 = sycl::ext::oneapi::bfloat16;
 int g_rows8 = 1;  // w4a16_rows8_mode
-int g_min_items = kW4MinWorkItems;  // w4a16_set_min_items
 
 
 // One 128-k block's group terms into acc: ZP 0 = symmetric g128 (one fp16 scale), 1 = zero points (four 32-k groups),
@@ -316,16 +315,9 @@ sycl::event launch_glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t 
   });
 }
 
-// Thread slots of the card (XVEs x hardware threads at 128 GRF): the H16 / C16 choice. Read from the first queue's device
-// (the cards of a fabric are the same model); the cores are rt:xe_cores (the emulated card's under XEN_EMU_CARD).
-int thread_slots(sycl::queue &q) {
-  static const int slots = [&] {
-    const auto d = q.get_device();
-    if (!d.has(sycl::aspect::ext_intel_gpu_hw_threads_per_eu)) return 2048;
-    return rt::xe_cores(d) * rt::kXvePerCore * static_cast<int>(d.get_info<sycl::ext::intel::info::device::gpu_hw_threads_per_eu>());
-  }();
-  return slots;
-}
+// Thread slots of the card (XVEs x hardware threads at 128 GRF): the H16 / C16 choice, from the launch profile of the
+// queue's device (rt::launch_profile: the fabric's smallest card, the emulated card's under XEN_EMU_CARD).
+int thread_slots(sycl::queue &q) { return rt::launch_profile(q.get_device()).thread_slots; }
 
 }  // namespace
 
@@ -337,11 +329,13 @@ int w4a16_ksplit_for(int n, int k, int items) {
   return ks;
 }
 
-int w4a16_auto_ksplit(int n, int k) { return w4a16_ksplit_for(n, k, g_min_items); }
+int w4a16_auto_ksplit(sycl::queue &q, int n, int k) {
+  return w4a16_ksplit_for(n, k, rt::launch_profile(q.get_device()).w4_ksplit_items.value_or(kW4MinWorkItems));
+}
 
 template <int M, int ZP>
 sycl::event gemm_mz(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, const uint8_t *zp, float *c, int n, int k, int ksplit) {
-  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(n, k);
+  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
   if (ksplit >= 16) return launch<M, 16, ZP>(q, a, w_packed, scales, zp, c, n, k);
   if (ksplit >= 8) return launch<M, 8, ZP>(q, a, w_packed, scales, zp, c, n, k);
@@ -367,7 +361,7 @@ namespace {
 // 9-16 rows, symmetric g128 only (the archs with zero points / affine groups run 8-row steps: two 8-row launches here)
 template <int M2>
 sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ksplit) {
-  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(n, k);
+  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
   const int ks = ksplit >= 16 ? 16 : ksplit >= 8 ? 8 : ksplit >= 4 ? 4 : ksplit >= 2 ? 2 : 1;
   if (2 * (n / kW4Width) * ks <= thread_slots(q)) {  // the halves fit one wave (the second half is the 8-row body)
@@ -389,7 +383,7 @@ sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
 }
 template <int M2>
 sycl::event glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
-  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
+  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
   if (ksplit >= 16) return launch_glu16<16, M2>(q, live, a, w, s, tab, h, n_half, k);
   if (ksplit >= 8) return launch_glu16<8, M2>(q, live, a, w, s, tab, h, n_half, k);
@@ -408,7 +402,7 @@ sycl::event gemm32_r(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, 
   return c32::launch<1, 4, R>(q, live, a, w, sc, c, n, k);
 }
 sycl::event gemm32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ksplit) {
-  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(n, k);
+  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
   const int r = c32::rows_of(live);
   return r == 20 ? gemm32_r<20>(q, live, a, w, sc, c, n, k, ksplit) : r == 24 ? gemm32_r<24>(q, live, a, w, sc, c, n, k, ksplit)
@@ -423,7 +417,7 @@ sycl::event glu32_r(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, c
   return c32::launch_glu<1, 4, R>(q, live, a, w, s, tab, h, n_half, k);
 }
 sycl::event glu32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
-  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
+  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
   const int r = c32::rows_of(live);
   return r == 20 ? glu32_r<20>(q, live, a, w, s, tab, h, n_half, k, ksplit) : r == 24 ? glu32_r<24>(q, live, a, w, s, tab, h, n_half, k, ksplit)
@@ -442,8 +436,11 @@ bool a8_rows(const uint8_t *w, int n, int k) {
 // registry, so every binary that links it resolves them, whichever static objects it pulls in)
 
 void w4a16_rows8_mode(int on) { g_rows8 = on; }
-void w4a16_set_min_items(int items) { g_min_items = items > 0 ? items : kW4MinWorkItems; }
-int w4a16_min_items() { return g_min_items; }
+void w4a16_set_min_items(const sycl::device &d, int items) {
+  rt::LaunchProfile p = rt::launch_profile(d);
+  p.w4_ksplit_items = items > 0 ? std::optional<int>(items) : std::nullopt;
+  rt::install_launch_profile(d, p);
+}
 
 sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, float *c, int n, int k,
                             int ksplit) {
@@ -452,7 +449,7 @@ sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8
     int8_t *codes = nullptr;
     float *as = nullptr;
     w4a8_rows_scratch(q, k, &codes, &as);
-    if (ksplit <= 0) ksplit = w4a16_auto_ksplit(n, k);
+    if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
     a8r::quant(q, rows, a, k, codes, as);
     return a8r::gemm(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, c, n, k, std::min(ksplit, k / kW4Group));
   }
@@ -484,7 +481,7 @@ namespace {
 template <int M, int ZP>
 sycl::event glu_mz(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const uint8_t *zp, const float *tab, bf16 *h, int n_half,
                    int k, int ksplit) {
-  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
+  if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
   if (ksplit >= 16) return launch_glu<M, 16, ZP>(q, live, a, w, s, zp, tab, h, n_half, k);
   if (ksplit >= 8) return launch_glu<M, 8, ZP>(q, live, a, w, s, zp, tab, h, n_half, k);
@@ -508,7 +505,7 @@ sycl::event w4a16_gemm_rows_swiglu(sycl::queue &q, int rows, const bf16 *a, cons
     int8_t *codes = nullptr;
     float *as = nullptr;
     w4a8_rows_scratch(q, k, &codes, &as);
-    if (ksplit <= 0) ksplit = w4a16_auto_ksplit(2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
+    if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
     a8r::quant(q, rows, a, k, codes, as);
     return a8r::glu(q, rows, reinterpret_cast<const uint8_t *>(codes), as, w_packed, scales, silu_tab, h, n_half, k, std::min(ksplit, k / kW4Group));
   }

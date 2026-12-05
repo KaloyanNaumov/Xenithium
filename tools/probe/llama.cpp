@@ -27,6 +27,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "probe.hpp"  // read_floor_gbs
 
 namespace m = xenithium::model;
 namespace k = xenithium::kernels;
@@ -192,7 +193,7 @@ int cmd_w4load_llama(const std::string &model, const std::string &layers_arg, in
       std::string nm = base_of(sp.name).substr(std::strlen(xenithium::arch::llama::kPrefix));
       if (!sp.append.empty()) nm += " (+" + std::to_string(sp.append.size()) + ")";
       std::printf("%-40s %4d %6d %6d | %10.3e %10.2e | %8.1f %7.1f %7.2f%s\n", nm.c_str(), c, n, kk, max_err, rel, med * 1e3, bytes / (med * 1e6),
-                  med / (bytes / 604e6), same ? "" : "  NOT run-to-run identical");
+                  med / (bytes / (read_floor_gbs(fab.device(0)) * 1e6)), same ? "" : "  NOT run-to-run identical");
       fab.release(dx);
       fab.release(dy);
     }
@@ -234,7 +235,7 @@ int cmd_w4load_llama(const std::string &model, const std::string &layers_arg, in
         }
         std::sort(per.begin(), per.end());
         const double med = per[per.size() / 2], bytes = bytes_of(ws[0].n, ws[0].k);
-        std::printf("  %-22s %d %8.1f %7.1f %7.2f\n", kv.first.c_str(), rows, med * 1e3, bytes / (med * 1e6), med / (bytes / 604e6));
+        std::printf("  %-22s %d %8.1f %7.1f %7.2f\n", kv.first.c_str(), rows, med * 1e3, bytes / (med * 1e6), med / (bytes / (read_floor_gbs(fab.device(0)) * 1e6)));
       }
     }
     fab.release(dx);

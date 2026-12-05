@@ -314,9 +314,9 @@ int cmd_w4(const Options &o) {
     ms.push_back(event_ms(e));
   }
   const Stats s = stats(ms);
-  const double floor_ms = static_cast<double>(wb) / 604e6;
+  const double floor_ms = static_cast<double>(wb) / (read_floor_gbs(q.get_device()) * 1e6);
   std::printf("w4a16 M=4 N=%d K=%d ksplit=%d, %.2f MiB weights+scales, %d rotating copies, device %d\n", o.n, o.k,
-              o.ksplit ? o.ksplit : k::w4a16_auto_ksplit(o.n, o.k), wb / 1048576.0, copies, o.device);
+              o.ksplit ? o.ksplit : k::w4a16_auto_ksplit(q, o.n, o.k), wb / 1048576.0, copies, o.device);
   std::printf("%-10s %10s %10s %12s\n", "", "us", "GB/s", "x floor");
   for (auto [name, v] : {std::pair{"best", s.best}, std::pair{"median", s.median}, std::pair{"p90", s.p90}})
     std::printf("%-10s %10.2f %10.1f %12.2f\n", name, v * 1e3, static_cast<double>(wb) / (v * 1e6), v / floor_ms);
@@ -345,7 +345,7 @@ int cmd_dense(const Options &o) {
       {"shared gate|up", 1280, 2560},             {"shared down", 2560, 640},            {"HC down (half)", 160, 10240},
       {"HC up (half)", 5120, 320},                {"router (bf16 only)", 512, 2560},     {"lm_head (half)", 124160, 2560},
   };
-  std::printf("dense decode GEMM, M=4, device %d (%s); rotating copies > 96 MiB; floor = bytes / 604 GB/s\n", o.device,
+  std::printf("dense decode GEMM, M=4, device %d (%s); rotating copies > 96 MiB; floor = bytes / the card's read floor\n", o.device,
               dev.info().pci_bdf().c_str());
   std::printf("%-30s %7s %6s | %9s %9s %8s | %9s %9s %8s\n", "shape", "n", "k", "i8 us", "GB/s", "x floor", "bf16 us", "GB/s", "x floor");
   std::mt19937 rng(3);
@@ -398,7 +398,7 @@ int cmd_dense(const Options &o) {
       const Stats st = stats(ms);
       res[i8 ? 0 : 1][0] = st.median * 1e3;
       res[i8 ? 0 : 1][1] = static_cast<double>(bytes) / (st.median * 1e6);
-      res[i8 ? 0 : 1][2] = st.median / (static_cast<double>(bytes) / 604e6);
+      res[i8 ? 0 : 1][2] = st.median / (static_cast<double>(bytes) / (read_floor_gbs(q.get_device()) * 1e6));
       for (int c = 0; c < copies; ++c) {
         dev.release(ws[c]);
         dev.release(ss[c]);
@@ -1158,7 +1158,7 @@ int cmd_head(const Options &o) {
   for (int j = 0; j < 7; ++j) {
     const Stats s = stats(st[j]);
     sum += s.median;
-    if (bytes[j] > 0) std::printf("%-28s %10.2f %10.2f %10.2f\n", names[j], s.median, s.p90, s.median / (bytes[j] / 604e3));
+    if (bytes[j] > 0) std::printf("%-28s %10.2f %10.2f %10.2f\n", names[j], s.median, s.p90, s.median / (bytes[j] / (read_floor_gbs(fab.device(0)) * 1e3)));
     else std::printf("%-28s %10.2f %10.2f %10s\n", names[j], s.median, s.p90, "-");
   }
   const Stats sw = stats(wall);
@@ -1416,9 +1416,9 @@ int cmd_hc(const Options &o) {
   // ---- timing ----
   const double layer_bytes = static_cast<double>(hs.attn[0][0].down.bytes() + hs.attn[0][0].up.bytes()) + 2.0 * W;
   const double final_bytes = static_cast<double>(hs.final_mixer[0].down.bytes() + hs.final_mixer[0].up.bytes()) + 2.0 * W;
-  const double floor_us = (2.0 * L * layer_bytes + final_bytes) / 604e3;
-  std::printf("\nmixer weight floor: layer mixer %.2f MB -> %.2f us, 97 mixers %.1f us per step (int8, 604 GB/s)\n", layer_bytes / 1e6,
-              layer_bytes / 604e3, floor_us);
+  const double floor_us = (2.0 * L * layer_bytes + final_bytes) / (read_floor_gbs(fab.device(0)) * 1e3);
+  std::printf("\nmixer weight floor: layer mixer %.2f MB -> %.2f us, 97 mixers %.1f us per step (int8, the card's read floor)\n", layer_bytes / 1e6,
+              layer_bytes / (read_floor_gbs(fab.device(0)) * 1e3), floor_us);
   std::printf("%-30s %9s %9s %9s %8s %8s %9s %7s\n", "variant (both cards)", "wall med", "wall p90", "GPU span", "norm us", "down us",
               "upmix us", "x floor");
   struct V {
@@ -1468,7 +1468,7 @@ int cmd_hc(const Options &o) {
     }
     const Stats w = stats(wall), a = stats(tn), b = stats(td), c = stats(tu), sp = stats(span);
     std::printf("%-30s %9.1f %9.1f %9.1f %8.2f %8.2f %9.2f %7.2f   gaps %5.2f %5.2f %5.2f\n", v.name, w.median, w.p90, sp.median, a.median,
-                b.median, c.median, (a.median + b.median + c.median) / (layer_bytes / 604e3), stats(g1).median, stats(g2).median, stats(g3).median);
+                b.median, c.median, (a.median + b.median + c.median) / (layer_bytes / (read_floor_gbs(fab.device(0)) * 1e3)), stats(g1).median, stats(g2).median, stats(g3).median);
   }
   std::printf("(wall = embed + 97 mixers + lm_head + pick, host submit + wait, us; GPU span = card 0 embed start -> pick end;\n"
               " per-launch columns = card 0 kernel time per layer mixer; x floor = their sum / the mixer's weight floor;\n"

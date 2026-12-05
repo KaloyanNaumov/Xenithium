@@ -29,6 +29,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "probe.hpp"  // read_floor_gbs
 
 namespace {
 namespace m = xenithium::model;
@@ -353,7 +354,7 @@ int cmd_gdn35(const std::string &model, const std::string &layers_arg, int iters
   const double ab_bytes = 2.0 * s0.vh() * s0.hidden * 2;
   const double bytes = static_cast<double>(w0.qkvz4.bytes() + w0.out4.bytes()) + ab_bytes + 2.0 * k::gdn_S_elems(s0) * 4 +
                        static_cast<double>(s0.conv_ch()) * 4 * 2;
-  const double floor_bw = 604e9, floor_us = bytes / floor_bw * 1e6;
+  const double floor_bw = (read_floor_gbs(fab.device(0)) * 1e9), floor_us = bytes / floor_bw * 1e6;
   const int NL = static_cast<int>(gs.layers.size());
   std::printf("\nfloor per layer per card: %.2f MB (qkvz W4 %.2f, ab %.2f, out W4 %.2f, state read+write %.2f) -> %.1f us at %.0f GB/s; x48 layers %.0f us\n",
               bytes / 1e6, w0.qkvz4.bytes() / 1e6, ab_bytes / 1e6, w0.out4.bytes() / 1e6, 2.0 * k::gdn_S_elems(s0) * 4 / 1e6, floor_us, floor_bw / 1e9,

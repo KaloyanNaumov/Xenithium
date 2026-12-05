@@ -1,8 +1,17 @@
-// xenithium-probe's run-wide flags (probe.hpp), set by main.cpp's option parser.
+// xenithium-probe's run-wide flags (probe.hpp), set by main.cpp's option parser, and the helpers every command shares.
 #include <vector>
 #include <string>
 #include <stdexcept>
 #include "probe.hpp"
+#include "xenithium/rt/card.hpp"
+
+double read_floor_gbs(const sycl::device &d) {
+  const double floor_gbs = xenithium::rt::launch_profile(d).read_floor_gbs;
+  if (floor_gbs > 0) return floor_gbs;
+  const xenithium::util::CardSpec &b70 = *xenithium::util::card_by_key("b70");
+  xenithium::rt::log_fallback_once("a card outside the card table: floor ratios against the " + std::string(b70.name) + "'s read floor");
+  return b70.floor_gbs;
+}
 
 // model35: --dflash DIR = the DFlash 2 drafter for --spec / --seq-depths (instead of the MTP layer),
 // --dflash-bytes 1|2|4 its matrices (int8 per row / bf16 / int4 by RTN for q, o, gate | up, down), --dflash-check N = the host-reference gate on N prompt tokens.

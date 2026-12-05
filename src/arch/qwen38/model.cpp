@@ -23,6 +23,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "xenithium/util/host_mem.hpp"
 #include "model_internal.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -2359,14 +2360,15 @@ void Model::dec_finish() {
 
 void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards], const sycl::event (&cal)[kMaxCards][2]) {
   // the stamps count GPU core cycles (the clock moves with the frequency): each step is calibrated by two stamps around
-  // its graph, timed by their events (profiling queue) or, without profiling, at a nominal 2.8 GHz
+  // its graph, timed by their events (profiling queue) or, without profiling, at the card's nominal timestamp clock
+  // (its launch profile: the physical card's, also under an emulation)
   for (int c = 0; c < nc_; ++c) {
     if (marks[c].size() < 2) return;
     std::vector<uint64_t> st(marks[c].size());
     uint64_t cw[2];
     fab_.compute(static_cast<size_t>(c)).memcpy(st.data(), dec_stamps_[c], st.size() * 8).wait();
     fab_.compute(static_cast<size_t>(c)).memcpy(cw, dec_stamps_[c] + kDecStampWords - 2, 16).wait();
-    double ns_per = 1.0 / 2.8;
+    double ns_per = rt::launch_profile(fab_.device(static_cast<size_t>(c))).ns_per_timestamp();
     if (fab_.profiling()) {
       auto end_of = [](const sycl::event &e) { return e.get_profiling_info<sycl::info::event_profiling::command_end>(); };
       const double ns = static_cast<double>(end_of(cal[c][1]) - end_of(cal[c][0])), ticks = static_cast<double>(cw[1] - cw[0]);
@@ -2545,7 +2547,8 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
-  const uint64_t cycles = static_cast<uint64_t>(std::max(1, o.timeout_ms)) * 2800000ull;  // GPU timestamps, ~2.8 GHz
+  // the CPU path's wait bound: timeout_ms in GPU timestamp cycles (rt::kWaitBoundCyclesPerMs: at least that long on every card)
+  const uint64_t cycles = static_cast<uint64_t>(std::max(1, o.timeout_ms)) * rt::kWaitBoundCyclesPerMs;
   std::string cores;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];

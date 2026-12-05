@@ -29,6 +29,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "model_internal.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -1484,7 +1485,8 @@ void Model::pf_finish() {
         const double ns = static_cast<double>(end_of(R.cal[c][1]) - end_of(R.cal[c][0]));
         ns_per[c] = ticks > 0 ? ns / ticks : 0;
       } else {
-        ns_per[c] = 1.0 / 2.8;  // queues without event profiling (the server's): the nominal 2.8 GHz GT clock
+        // queues without event profiling (the server's): the card's nominal timestamp clock (its launch profile)
+        ns_per[c] = rt::launch_profile(fab_.device(static_cast<size_t>(c))).ns_per_timestamp();
       }
     }
     auto ms0 = [&](uint64_t a, uint64_t b) { return static_cast<double>(static_cast<int64_t>(b - a)) * ns_per[0] / 1e6; };

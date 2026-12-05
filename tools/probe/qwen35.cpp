@@ -30,6 +30,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "qwen35_host.hpp"
+#include "probe.hpp"  // read_floor_gbs
 #include "warmup.hpp"
 
 namespace {
@@ -183,7 +184,7 @@ void w4_chain_times(xenithium::Fabric &fab, const xenithium::load::DenseStore &d
   });
   const int reps = std::max(3, iters / 10);
   for (int rows : {1, 4}) {
-    std::printf("\nw4 chain, %d row(s), card 0 (card 1 runs the chain at the same time), us per launch (median), floor = bytes / 604 GB/s:\n", rows);
+    std::printf("\nw4 chain, %d row(s), card 0 (card 1 runs the chain at the same time), us per launch (median), floor = bytes / the card's read floor:\n", rows);
     std::printf("| role | n | k | copies | floor | alone | rotated | rotated x floor | chain | chain x floor |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
     std::vector<std::vector<double>> chain(6);
     double wall = 1e30;
@@ -222,7 +223,7 @@ void w4_chain_times(xenithium::Fabric &fab, const xenithium::load::DenseStore &d
         for (auto &e : ev) rot.push_back(ev_ms(e) * 1e3);
       }
       const double bytes = static_cast<double>(cp[0].n) * cp[0].k / 2 + static_cast<double>(cp[0].k / 128) * cp[0].n * 2;
-      const double fl = bytes / 604e3;
+      const double fl = bytes / (read_floor_gbs(fab.device(0)) * 1e3);
       const double ch = med(chain[r]);
       fl_sum += fl * static_cast<double>(cp.size());
       ch_sum += ch * static_cast<double>(cp.size());
@@ -341,7 +342,7 @@ int cmd_w4load(const std::string &model, const std::string &layers_arg, int iter
       nm = nm.substr(0, nm.rfind('.'));
       if (!sp.append.empty()) nm += " (+" + std::to_string(sp.append.size()) + ")";
       std::printf("%-44s %4d %6d %6d | %10.3e %10.2e | %8.1f %7.1f %7.2f%s\n", nm.c_str(), c, n, kk, max_err, rel, med * 1e3, bytes / (med * 1e6),
-                  med / (bytes / 604e6), same ? "" : "  NOT run-to-run identical");
+                  med / (bytes / (read_floor_gbs(fab.device(0)) * 1e6)), same ? "" : "  NOT run-to-run identical");
       fab.release(dx);
       fab.release(dy);
     }
@@ -532,7 +533,7 @@ int cmd_head35(const std::string &model, int iters, int threads) {
     std::sort(st[j].begin(), st[j].end());
     const double med = st[j][st[j].size() / 2], p90 = st[j][st[j].size() * 9 / 10];
     sum += med;
-    if (bytes[j] > 0) std::printf("%-28s %10.2f %10.2f %10.2f\n", names[j], med, p90, med / (bytes[j] / 604e3));
+    if (bytes[j] > 0) std::printf("%-28s %10.2f %10.2f %10.2f\n", names[j], med, p90, med / (bytes[j] / (read_floor_gbs(fab.device(0)) * 1e3)));
     else std::printf("%-28s %10.2f %10.2f %10s\n", names[j], med, p90, "-");
   }
   std::sort(wall.begin(), wall.end());
@@ -604,8 +605,8 @@ int cmd_mlp35(const std::string &model, const std::string &layers_arg, int rows,
   }
   const double bytes_gu = static_cast<double>(2 * ipc) * H / 2 + static_cast<double>(H / 128) * 2 * ipc * 2;
   const double bytes_dn = static_cast<double>(H) * ipc / 2 + static_cast<double>(ipc / 128) * H * 2;
-  std::printf("per card: gate | up %d x %d (%.1f MB), down %d x %d (%.1f MB); floor per layer %.1f us at 604 GB/s\n", 2 * ipc, H, bytes_gu / 1e6, H, ipc,
-              bytes_dn / 1e6, (bytes_gu + bytes_dn) / 604e3);
+  std::printf("per card: gate | up %d x %d (%.1f MB), down %d x %d (%.1f MB); floor per layer %.1f us at the card's read floor\n", 2 * ipc, H, bytes_gu / 1e6, H, ipc,
+              bytes_dn / 1e6, (bytes_gu + bytes_dn) / (read_floor_gbs(fab.device(0)) * 1e3));
   std::printf("%-6s %4s | %8s %10s %10s | %8s %8s %8s %8s %8s %8s\n", "layer", "rows", "max ulp", "worst", "off", "gu us", "silu us", "down us", "reduce us",
               "sum us", "x floor");
   for (const int L : layers) {
@@ -688,7 +689,7 @@ int cmd_mlp35(const std::string &model, const std::string &layers_arg, int rows,
       sum += med[j];
     }
     std::printf("%-6d %4d | %8d %10.2e %5zu/%zu | %8.1f %8.1f %8.1f %8.1f %8.1f %8.2f  [%s]%s%s%s\n", L, rows, mx, worst, off, ref.size(), med[0], med[1], med[2], med[3],
-                sum, sum / ((bytes_gu + bytes_dn) / 604e3), ok ? "PASS" : "FAIL", same_cards ? "" : " cards differ", same_run ? "" : " not run-to-run identical",
+                sum, sum / ((bytes_gu + bytes_dn) / (read_floor_gbs(fab.device(0)) * 1e3)), ok ? "PASS" : "FAIL", same_cards ? "" : " cards differ", same_run ? "" : " not run-to-run identical",
                 beyond ? " beyond 2 ulps" : "");
   }
   check(mlp.wire_error(0) == 0 && mlp.wire_error(1) == 0, "pair wire: no mailbox timeout");

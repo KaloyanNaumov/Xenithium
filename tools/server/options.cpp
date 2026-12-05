@@ -124,6 +124,10 @@
 // --emu-card off|b65|b60|b50 [off]: run as an Arc Pro B65 / B60 / B50 on a bigger Battlemage card (the B70): the kernels'
 // launch shapes for its Xe cores, its VRAM for every budget; the server exports it as XEN_EMU_CARD (rt/card.hpp).
 //
+// --launch-profile auto|b70|b65|b60|b50 [auto]: the kernels' launch shapes for that card's Xe cores, on this card's
+// memory (no VRAM hidden, unlike --emu-card); refused when the card has fewer cores than that one. The server exports
+// it as XEN_LAUNCH_PROFILE (rt/launch_profile.hpp); the Fabric resolves it at open.
+//
 // --attn-select N [0] (opt-in): page-selected decode attention: every KV page's key bounds kept, and a decode step
 // whose context passes N pages (N x 64 tokens) attends per sequence and kv head to N pages (the first, the last 16,
 // the best page scores of the rest); 0 = dense attention; 32..4096.
@@ -210,6 +214,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace xenithium::server_cli {
@@ -249,6 +254,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--tp", "1|2|4", i32(o.tp)},
       {"--card", "N", i32(o.card)},
       {"--emu-card", "off|b65|b60|b50", str(o.emu_card)},
+      {"--launch-profile", "auto|b70|b65|b60|b50", str(o.launch_profile)},
       {"--wire", "bf16|fp32|int8", str(o.wire)},
       {"--prefill-wire", "auto|bf16|fp32", str(o.prefill_wire)},
       {"--yarn-tiers", "on|off", str(o.yarn_tiers)},
@@ -411,6 +417,8 @@ int validate(const serve::Options &o) {
     return bad("--tp takes 1, 2 or 4 (4: qwen38), --card a device index (TP1 only; TP2 runs on cards 0 and 1, TP4 on 0-3)");
   if (!util::emu_card_valid(o.emu_card) || o.emu_card == "b70")
     return bad(("--emu-card " + o.emu_card + ": takes off, b65, b60 or b50 (a card smaller than the B70 to run as)").c_str());
+  if (!rt::launch_profile_valid(o.launch_profile))
+    return bad(("--launch-profile " + o.launch_profile + ": takes auto, b70, b65, b60 or b50 (the card whose launch shapes to run)").c_str());
   if (o.attn_select != 0 && (o.attn_select < 32 || o.attn_select > 4096)) return bad("--attn-select takes 0 (dense) or 32..4096 pages");
   if (!one_of(o.decode_attn, {"auto", "exact", "fast", "int8", "int8-fast"}) || (o.decode_attn.rfind("int8", 0) == 0 && o.kv == "bf16"))
     return bad("--decode-attn takes auto|exact|fast|int8|int8-fast (int8* need --kv int8 | int8-v4)");

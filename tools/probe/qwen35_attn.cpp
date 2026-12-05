@@ -417,7 +417,7 @@ int cmd_gqa35(const std::string &model, const std::string &layers_arg, int iters
   const int NL = static_cast<int>(as.layers.size());
   const auto &w0 = as.w[0][as.layers[0]];
   const double wbytes = static_cast<double>(w0.qkv.bytes() + w0.o.bytes());
-  const double floor_bw = 604e9;
+  const double floor_bw = (read_floor_gbs(fab.device(0)) * 1e9);
   std::vector<int64_t> ctxs = context > 0 ? std::vector<int64_t>{context} : std::vector<int64_t>{8192, 32768, 131072, 262144};
   for (const int64_t ctx : ctxs) {
     const int cap = static_cast<int>((ctx + 63) / 64 * 64);

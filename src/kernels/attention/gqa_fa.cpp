@@ -576,22 +576,24 @@ sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_
   });
 }
 
-// Per device: the cores and the partials' buffer (sized for the largest plan: <= 64 units x 32 items)
+// Per device: the partials' buffer (sized for the largest plan: <= 64 units x 32 items)
 struct FaTailDev {
   sycl::device dev;
-  int cores = 0;
   float *buf = nullptr;
 };
 std::mutex g_tail_mu;
 std::vector<FaTailDev> g_tail_devs;
 int g_tail_on = [] { const char *v = std::getenv("XEN_ATTN_TAIL"); return v ? std::atoi(v) : 2; }();
+constexpr int kThreadsPerCoreAt256Grf = rt::kXvePerCore * rt::kXe2ThreadsPerXve / 2;  // 32: these kernels run at 256 GRF
 
 // The plan: the last W mod C work-groups split so that they fill the last wave (C = cores x work-groups per core: 32
 // threads per core at 256 GRF); none when the remainder is over half a wave (the split would not save a wave's time).
+// The cores are the launch profile's (rt::launch_profile: the fabric's smallest card, the emulated card's).
 template <int NI>
 FaTail fa_tail_plan(sycl::queue &q, int W) {
   FaTail t;
   if (!g_tail_on) return t;
+  const int cores = rt::launch_profile(q.get_device()).xe_cores;
   std::lock_guard<std::mutex> lk(g_tail_mu);
   FaTailDev *d = nullptr;
   for (auto &x : g_tail_devs)
@@ -599,12 +601,11 @@ FaTail fa_tail_plan(sycl::queue &q, int W) {
   if (!d) {
     FaTailDev x;
     x.dev = q.get_device();
-    x.cores = rt::xe_cores(x.dev);  // the emulated card's under XEN_EMU_CARD
     x.buf = sycl::aligned_alloc_device<float>(4096, static_cast<size_t>(64) * 32 * (8 * 256 + 16), q);
     g_tail_devs.push_back(x);
     d = &g_tail_devs.back();
   }
-  const int C = d->cores * std::max(1, 32 / NI), r = W % C;
+  const int C = cores * std::max(1, kThreadsPerCoreAt256Grf / NI), r = W % C;
   if (W < C && g_tail_on >= 2) {  // a short call (one partial wave): every group split over its tiles
     t.tail = W;
     t.split = std::min({kFaSplitMax, C / W, 64 / W});

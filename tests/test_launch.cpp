@@ -156,6 +156,13 @@ void test_catalog(const std::string &root) {
     expect(emu && emu->kind == Kind::Choice && emu->choices == cards && emu->flag == "--emu-card",
            "XEN_EMU_CARD: off and every smaller card of the card table (" + std::to_string(cards.size()) + " choices)");
   }
+  {  // the launch profile: auto and every card of the table (rt/launch_profile.hpp), passed as --launch-profile
+    const Spec *lp = cat.find("XEN_LAUNCH_PROFILE");
+    std::vector<std::string> cards = {"auto"};
+    for (const auto &c : xenithium::util::kCards) cards.emplace_back(c.key);
+    expect(lp && lp->kind == Kind::Choice && lp->choices == cards && lp->flag == "--launch-profile" && lp->def == "auto",
+           "XEN_LAUNCH_PROFILE: auto and every card of the card table (" + std::to_string(cards.size()) + " choices), default auto");
+  }
   {  // The drafter defaults
     const Spec *seg = cat.find("XEN_SEG_ROWS"), *mfp = cat.find("XEN_DRAFTER_MTP_FROM");
     expect(seg && seg->def == "16" && seg->kind == Kind::Choice && std::find(seg->choices.begin(), seg->choices.end(), "8") != seg->choices.end(),

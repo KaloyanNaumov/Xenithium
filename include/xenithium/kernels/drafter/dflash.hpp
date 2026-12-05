@@ -101,7 +101,7 @@ struct DfTopkWire {
   uint32_t *peer2_inbox = nullptr;  // card ^ 2's (four cards; null: two)
   int32_t *step = nullptr;          // device counter (parity)
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = 2800000000ull;
+  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
 };
 inline constexpr size_t kDfTopkWireWords = 2 * kMaxRows * kDfTopK * 2;
 inline constexpr size_t kDfTopkWireWords4 = 2 * kDfTopkWireWords;  // hop 2's slots after hop 1's

@@ -35,8 +35,10 @@ struct W4Problem {
 // groups (0 = auto, >= kW4MinWorkItems in flight); partials meet in SLM.
 sycl::event w4a16_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *a, const uint8_t *w_packed,
                           const sycl::half *scales, float *c, int n, int k, int ksplit = 0);
-int w4a16_auto_ksplit(int n, int k);
-// The split w4a16_auto_ksplit picks for a target of `items` work-items instead of the w4a16_set_min_items one.
+// The auto k split of an (n, k) matrix on q's device: its launch profile's W4 k-split target (rt::LaunchProfile::
+// w4_ksplit_items, set by w4a16_set_min_items), else kW4MinWorkItems.
+int w4a16_auto_ksplit(sycl::queue &q, int n, int k);
+// The split w4a16_auto_ksplit picks for a target of `items` work-items instead of the device's one.
 int w4a16_ksplit_for(int n, int k, int items);
 // A W4 matrix on the card as the GEMM reads it (load:W4Weights converts to it): blocks
 // [k/128][n/16][1024] + fp16 scales [k/128][n], n padded to 16.
@@ -96,10 +98,9 @@ const uint16_t *w4_affine(const uint8_t *w_packed);  // nullptr: not affine
 
 // A/B switch for 5-8 rows (process-wide): 1 = one M = 8 launch (default), 0 = two M = 4 launches.
 void w4a16_rows8_mode(int on);
-// The auto k split's work-item target (process-wide; <= 0 = kW4MinWorkItems; the qwen38-27b server's XEN_W4_ITEMS,
-// StepOptions:w4_items).
-void w4a16_set_min_items(int items);
-int w4a16_min_items();
+// The auto k split's work-item target on device d (its launch profile, so per fabric, not process-wide; <= 0 =
+// kW4MinWorkItems; the qwen38-27b server's XEN_W4_ITEMS, StepOptions:w4_items).
+void w4a16_set_min_items(const sycl::device &d, int items);
 // w4a16_gemm_pf / w4a16_gemm_pf_swiglu calls of at most `rows` rows (0 = off, up to 8) run on the decode GEMMs
 // (w4a16_gemm_rows / _swiglu: W4A16 numerics, decode's k split, any A8 codes of the call unused): a 1-8-row prefill
 // call's GEMMs at the decode step's rate instead of the many-row bodies' fixed cost.

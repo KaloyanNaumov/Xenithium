@@ -533,6 +533,16 @@ const char *brief_of(std::string_view key) {
        "\n"
        "What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.\n"
        "What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation."},
+      {"XEN_LAUNCH_PROFILE",
+       "The kernels' launch shapes for another card's Xe cores, on this card's memory (for testing).\n"
+       "\n"
+       "`auto`  from the card (or the `XEN_EMU_CARD` card)\n"
+       "`b70`  32 Xe cores\n"
+       "`b65`  20 Xe cores\n"
+       "`b60`  20 Xe cores\n"
+       "`b50`  16 Xe cores\n"
+       "\n"
+       "Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more cores than the card runs with is refused. The load log's `profile:` line names what was chosen."},
       {"XEN_Q38_TP",
        "qwen38: how many cards it runs on (kept apart from qwen35's setting).\n"
        "\n"
@@ -1426,6 +1436,15 @@ std::vector<Spec> schema() {
                {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
                {"b60", "Arc Pro B60 (20 cores, 24 GB)"},
                {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
+  }
+  {  // every arch: the launch shapes of a card's core count, no memory hidden (rt/launch_profile.hpp)
+    auto &s = add("XEN_LAUNCH_PROFILE", "Launch profile", cap, Kind::Choice);
+    s.choices = {"auto", "b70", "b65", "b60", "b50"};
+    s.names = {{"auto", "auto (from the card)"},
+               {"b70", "Arc Pro B70 (32 cores)"},
+               {"b65", "Arc Pro B65 (20 cores)"},
+               {"b60", "Arc Pro B60 (20 cores)"},
+               {"b50", "Arc Pro B50 (16 cores)"}};
   }
   {  // qwen38's own pair: switching XEN_MODEL between the archs keeps each one's TP
     auto &s = add("XEN_Q38_TP", "Cards (tensor parallel)", cap, Kind::Choice);

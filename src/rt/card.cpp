@@ -29,4 +29,19 @@ void log_card(size_t index, const l0::DeviceInfo &info) {
   std::fprintf(stderr, "card %zu: %s; %s at %s\n", index, v.describe().c_str(), info.name.c_str(), info.pci_bdf().c_str());
 }
 
+std::vector<LaunchProfile> resolve_launch_profiles(std::span<const l0::DeviceInfo> infos) {
+  std::vector<FabricCard> cards;
+  cards.reserve(infos.size());
+  for (const l0::DeviceInfo &info : infos)
+    cards.push_back({.view = card_view(info), .threads_per_xve = static_cast<int>(info.threads_per_eu), .clock_mhz = static_cast<int>(info.clock_mhz)});
+  FabricProfile fp = resolve_fabric_profile(cards, launch_profile_value());
+  static std::mutex mu;
+  static std::set<std::string> said;  // a process that opens several fabrics of the same cards logs the line once
+  std::lock_guard<std::mutex> lk(mu);
+  if (said.insert(fp.describe()).second) std::fprintf(stderr, "profile: %s\n", fp.describe().c_str());
+  for (const std::string &w : fp.warnings)
+    if (said.insert(w).second) std::fprintf(stderr, "profile: warning: %s\n", w.c_str());
+  return std::move(fp.per_card);
+}
+
 }  // namespace xenithium:rt

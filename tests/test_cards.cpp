@@ -1,14 +1,18 @@
-// Xenithium · gate cards: the Battlemage card table, identification and the XEN_EMU_CARD emulation (util/cards.hpp).
+// Xenithium · gate cards: the Battlemage card table, identification, the XEN_EMU_CARD emulation (util/cards.hpp) and the
+// launch profile (rt/launch_profile.hpp).
 // Written for this engine. Host only: the PCI ids of the four Arc Pro cards, the name and cores + VRAM fallbacks (a B580
 // stays unknown), the emulation's value set, its refusals (a bigger card, an unknown key), the VRAM it hides (B60 on a
-// B70: 8 GiB; B50: 16 GiB; B65: none), the cores and bandwidth it reports, the log line's wording, and the plan card it
-// budgets for.
+// B70: 8 GiB; B50: 16 GiB; B65: none), the cores and bandwidth it reports, the log line's wording, the plan card it
+// budgets for; the profile each card derives (the B70's = the values the kernels used before it), a fabric's profile
+// under the emulation, XEN_LAUNCH_PROFILE and unlike or unlisted cards, and the override's refusals.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace {
@@ -181,6 +185,85 @@ int main() {
     CHECK(threw, "an unknown key is refused, naming the choices");
   }
   unsetenv("XEN_EMU_CARD");
+
+  // the launch profile (rt/launch_profile.hpp): derived per card, resolved per fabric, the override and its refusals
+  namespace rt = xenithium::rt;
+  static_assert(rt::wait_bound_cycles(500) == 1'400'000'000ull && rt::wait_bound_cycles(4000) == 11'200'000'000ull,
+                "the wait bounds' 500 ms / 4 s at 2.8 GHz");
+  {
+    const rt::LaunchProfile p70 = rt::derive(*b70), p65 = rt::derive(*b65), p60 = rt::derive(*b60), p50 = rt::derive(*b50);
+    CHECK(p70.xe_cores == 32 && p70.thread_slots == 2048 && p70.timestamp_cycles_per_ms == 2'800'000 && p70.read_floor_gbs == 604 &&
+              !p70.w4_ksplit_items,
+          "derive(B70): 32 cores, 2,048 thread slots, 2.8 GHz stamps, 604 GB/s (the values before the profile)");
+    CHECK(p65.xe_cores == 20 && p65.thread_slots == 1280 && p65.timestamp_cycles_per_ms == 2'400'000 && p65.read_floor_gbs == 604,
+          "derive(B65): 20 cores, 1,280 slots, 2.4 GHz, 604 GB/s");
+    CHECK(p60.xe_cores == 20 && p60.thread_slots == 1280 && p60.timestamp_cycles_per_ms == 2'400'000 && p60.read_floor_gbs == 453,
+          "derive(B60): 20 cores, 1,280 slots, 2.4 GHz, 453 GB/s");
+    CHECK(p50.xe_cores == 16 && p50.thread_slots == 1024 && p50.timestamp_cycles_per_ms == 2'600'000 && p50.read_floor_gbs == 222.5,
+          "derive(B50): 16 cores, 1,024 slots, 2.6 GHz, 222.5 GB/s");
+    CHECK(rt::launch_profile_valid("") && rt::launch_profile_valid("auto") && rt::launch_profile_valid("b70") && rt::launch_profile_valid("b50") &&
+              !rt::launch_profile_valid("off") && !rt::launch_profile_valid("b580"),
+          "XEN_LAUNCH_PROFILE takes auto and the card keys");
+  }
+  auto b70_card = [] { return rt::FabricCard{.view = u::card_view(0xe223, "B70", 32, kB70Vram), .threads_per_xve = 8, .clock_mhz = 2800}; };
+  {
+    const std::vector<rt::FabricCard> two{b70_card(), b70_card()};
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(two, "");
+    CHECK(fp.per_card.size() == 2 && fp.per_card[0] == rt::derive(*b70) && fp.per_card[1] == rt::derive(*b70) && fp.warnings.empty(),
+          "two B70s: both cards derive the B70's profile, no warning");
+    CHECK(fp.describe() == "b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF, GPU timestamps 2,800 MHz, read floor 604 GB/s",
+          "the profile line: %s", fp.describe().c_str());
+  }
+  setenv("XEN_EMU_CARD", "b60", 1);
+  {
+    const std::vector<rt::FabricCard> two{b70_card(), b70_card()};
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(two, "auto");
+    const rt::LaunchProfile &p = fp.per_card[0];
+    CHECK(p.key == "b60" && p.xe_cores == 20 && p.thread_slots == 1280 && p.timestamp_cycles_per_ms == 2'800'000 && p.read_floor_gbs == 604,
+          "XEN_EMU_CARD=b60 on B70s: the B60's 20 cores, the physical B70's clock and floor (%s)", fp.describe().c_str());
+  }
+  setenv("XEN_EMU_CARD", "b50", 1);
+  {
+    const std::vector<rt::FabricCard> one{b70_card()};
+    bool threw = false;
+    try {
+      (void)rt::resolve_fabric_profile(one, "b65");
+    } catch (const std::runtime_error &e) {
+      threw = has(e.what(), "20 Xe cores are more than this fabric runs with (16)");
+    }
+    CHECK(threw, "XEN_LAUNCH_PROFILE=b65 under XEN_EMU_CARD=b50 is refused, naming both core counts");
+  }
+  unsetenv("XEN_EMU_CARD");
+  {
+    const std::vector<rt::FabricCard> two{b70_card(), b70_card()};
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(two, "b65");
+    const rt::LaunchProfile &p = fp.per_card[1];
+    CHECK(p.key == "b65" && p.xe_cores == 20 && p.thread_slots == 1280 && p.timestamp_cycles_per_ms == 2'800'000 && p.read_floor_gbs == 604 &&
+              has(fp.source, "XEN_LAUNCH_PROFILE"),
+          "XEN_LAUNCH_PROFILE=b65 on B70s: 20 cores, the B70's clock and floor (%s)", fp.describe().c_str());
+    bool threw = false;
+    try {
+      (void)rt::resolve_fabric_profile(two, "b580");
+    } catch (const std::runtime_error &e) {
+      threw = has(e.what(), "auto|b70|b65|b60|b50");
+    }
+    CHECK(threw, "an unknown XEN_LAUNCH_PROFILE is refused, naming the choices");
+  }
+  {
+    const std::vector<rt::FabricCard> mixed{b70_card(), {.view = u::card_view(0xe222, "B65", 20, kB70Vram), .threads_per_xve = 8, .clock_mhz = 2400}};
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(mixed, "");
+    CHECK(fp.per_card[0].xe_cores == 20 && fp.per_card[1].xe_cores == 20 && fp.per_card[0].key == "b65" &&
+              fp.per_card[0].timestamp_cycles_per_ms == 2'800'000 && fp.per_card[1].timestamp_cycles_per_ms == 2'400'000 && fp.warnings.size() == 1,
+          "a B70 + B65 fabric: both run the B65's 20 cores, each card its own clock, one warning line");
+  }
+  {
+    const std::vector<rt::FabricCard> odd{{.view = u::card_view(0x1234, "Intel(R) Graphics", 24, kB60Vram), .threads_per_xve = 0, .clock_mhz = 2000}};
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(odd, "");
+    const rt::LaunchProfile &p = fp.per_card[0];
+    CHECK(p.key == "device" && p.xe_cores == 24 && p.thread_slots == 24 * 64 && p.timestamp_cycles_per_ms == 2'000'000 && p.read_floor_gbs == 0 &&
+              fp.warnings.size() == 1 && has(fp.describe(), "read floor unknown"),
+          "an unlisted card: its own cores and clock, Xe2's 8 threads per XVE with a warning, no floor (%s)", fp.describe().c_str());
+  }
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

@@ -22,13 +22,19 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
       throw std::runtime_error("fabric: device " + std::to_string(r) + " requested, " + std::to_string(loader.size()) + " visible (" +
                                std::to_string(ranks_.size()) + " card(s) needed)");
 
-  // name every card (and refuse a bad XEN_EMU_CARD) before anything is allocated on it
-  for (size_t r : ranks_) rt::log_card(r, loader.info(r));
+  // name every card (and refuse a bad XEN_EMU_CARD / XEN_LAUNCH_PROFILE) before anything is allocated on it
+  std::vector<l0::DeviceInfo> infos;
+  for (size_t r : ranks_) {
+    rt::log_card(r, loader.info(r));
+    infos.push_back(loader.info(r));
+  }
+  const std::vector<rt::LaunchProfile> profiles = rt::resolve_launch_profiles(infos);
 
   for (size_t r : ranks_) {
     devs_.push_back(loader.device(r));
     sdevs_.push_back(find_sycl_device(loader.device(r)));
   }
+  for (size_t i = 0; i < sdevs_.size(); ++i) rt::install_launch_profile(sdevs_[i], profiles[i]);
 
   // One SYCL context over all ranks (the only way a kernel may later touch a
   // peer-written buffer); Level Zero borrows its native handle.
