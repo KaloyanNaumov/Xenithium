@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/rt/card.hpp"
 #include "xenithium/rt/device.hpp"
 #include "xenithium/kernels/tile/dpas_int8.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -2472,6 +2473,116 @@ void test_w4_rows_swiglu(xenithium::Device &dev) {
   }
 }
 
+// The packed W4 decode forms (rt::pairs_into_one_wave: two tiles a thread where a launch overflows the card's thread
+// slots by up to 2x) give the one-tile forms' bits. The same calls on one device under a 32-core profile (one tile a
+// thread) and a 16-core one (packed), bit for bit, outputs poisoned first, at the dense 27B's two-card shapes: gate | up
+// 2 x 8,704 x 5,120 at its auto split 1 (1,088 threads), down 5,120 x 8,704 at split 4 (1,280), q | k | v 7,168 x 5,120
+// at its auto split (1,792), an odd tile count 5,136 x 1,280 at split 2 (642); 1-16 rows (the 1-8-row bodies and the 9-16
+// C16 forms). Plus exact inputs vs w4a16_ref under the packed profile.
+void test_w4_packed(xenithium::Device &dev) {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  using MK = xenithium::l0::MemKind;
+  auto &q = dev.compute();
+  const sycl::device device = q.get_device();
+  const xenithium::rt::LaunchProfile saved = xenithium::rt::launch_profile(device);
+  const xenithium::rt::LaunchProfile one_tile = xenithium::rt::derive(*xenithium::util::card_by_key("b70"));
+  const xenithium::rt::LaunchProfile packed = xenithium::rt::derive(*xenithium::util::card_by_key("b50"));
+  // The launches a B70 itself packs (2,049-4,096 threads): one tile a thread on a profile of twice its slots.
+  xenithium::rt::LaunchProfile wide = one_tile;
+  wide.thread_slots = 2 * one_tile.thread_slots;
+  struct Shape {
+    int n, k, ksplit;  // n: the whole [gate | up] for a gate | up call; ksplit 0 = auto
+    bool glu;
+    bool b70_packs = false;  // compare the B70 (packed) against `wide` instead of b50 (packed) against the B70
+  };
+  constexpr int kCap = 16;
+  const int rows_list[] = {1, 2, 3, 4, 5, 8, 9, 12, 16};
+  // + the B70's own packed launches: the 27B's one-card gate | up of a prompt call (2 x 17,408 x 5,120 at split 1:
+  // 2,176 threads) and its int4 draft-vocabulary head at two cards (49,216 x 5,120 at split 1: 3,076 threads)
+  for (const Shape s : {Shape{17408, 5120, 0, true}, Shape{5120, 8704, 4, false}, Shape{7168, 5120, 0, false}, Shape{5136, 1280, 2, false},
+                        Shape{34816, 5120, 0, true, true}, Shape{49216, 5120, 0, false, true}}) {
+    std::mt19937 rng(7000 + s.n + s.k);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const kernels::W4Problem p{s.n, s.k};
+    std::vector<uint32_t> qw(static_cast<size_t>(s.k / 8) * s.n);
+    for (auto &v : qw) v = static_cast<uint32_t>(rng());
+    std::vector<sycl::half> sc(p.scale_count());
+    for (auto &v : sc) v = sycl::half(nd(rng) * 0.02f);
+    std::vector<bf16> a(static_cast<size_t>(kCap) * s.k);
+    for (auto &v : a) v = bf16(nd(rng));
+    std::vector<uint8_t> pk(p.packed_bytes());
+    kernels::pack_w4_gptq(qw.data(), s.n, s.k, pk.data());
+    auto *wa = dev.alloc<bf16>(a.size(), MK::Device);
+    auto *ww = dev.alloc<uint8_t>(pk.size(), MK::Device);
+    auto *ws = dev.alloc<sycl::half>(sc.size(), MK::Device);
+    auto *wc = dev.alloc<float>(static_cast<size_t>(kCap) * s.n, MK::Device);
+    auto *wh = dev.alloc<bf16>(static_cast<size_t>(kCap) * s.n / 2, MK::Device);
+    auto *tab = dev.alloc<float>(kernels::kSiluTabSize, MK::Device);
+    q.memcpy(wa, a.data(), a.size() * sizeof(bf16));
+    q.memcpy(ww, pk.data(), pk.size());
+    q.memcpy(ws, sc.data(), sc.size() * sizeof(sycl::half));
+    kernels::swiglu_table(q, tab).wait_and_throw();
+    // One call under `profile`: the output buffer's raw bits (poisoned first).
+    auto run = [&](const xenithium::rt::LaunchProfile &profile, int rows) {
+      xenithium::rt::install_launch_profile(device, profile);
+      std::vector<uint32_t> bits;
+      if (s.glu) {
+        q.fill(wh, bf16(-3.f), static_cast<size_t>(kCap) * s.n / 2).wait();
+        kernels::w4a16_gemm_rows_swiglu(q, rows, wa, ww, ws, tab, wh, s.n / 2, s.k, s.ksplit).wait_and_throw();
+        std::vector<uint16_t> h(static_cast<size_t>(kCap) * s.n / 2);
+        q.memcpy(h.data(), wh, h.size() * 2).wait();
+        bits.assign(h.begin(), h.end());
+      } else {
+        q.fill(wc, -12345.f, static_cast<size_t>(kCap) * s.n).wait();
+        kernels::w4a16_gemm_rows(q, rows, wa, ww, ws, wc, s.n, s.k, s.ksplit).wait_and_throw();
+        bits.resize(static_cast<size_t>(kCap) * s.n);
+        q.memcpy(bits.data(), wc, bits.size() * 4).wait();
+      }
+      return bits;
+    };
+    bool same = true;
+    const xenithium::rt::LaunchProfile &lhs = s.b70_packs ? wide : one_tile, &rhs = s.b70_packs ? one_tile : packed;
+    for (const int rows : rows_list) same &= run(lhs, rows) == run(rhs, rows);
+    char what[200];
+    std::snprintf(what, sizeof what, "w4a16 packed forms (%s) == one-tile forms (%s), %s n=%d K=%d split %s, rows 1-16, bit for bit",
+                  s.b70_packs ? "32 cores' slots" : "16 cores' slots", s.b70_packs ? "64 cores' slots" : "32 cores'", s.glu ? "gate | up + swiglu" : "plain", s.n,
+                  s.k, s.ksplit ? std::to_string(s.ksplit).c_str() : "auto");
+    expect(same, what);
+    if (s.n == 5136) {  // exact inputs: integer activations, power-of-two scales -> every sum exact
+      std::vector<float> af(a.size()), scf(sc.size());
+      for (size_t i = 0; i < a.size(); ++i) {
+        af[i] = static_cast<float>(static_cast<int>(rng() % 9) - 4);
+        a[i] = bf16(af[i]);
+      }
+      for (size_t i = 0; i < sc.size(); ++i) {
+        sc[i] = sycl::half(std::ldexp(1.f, -static_cast<int>(rng() % 4)));
+        scf[i] = static_cast<float>(sc[i]);
+      }
+      q.memcpy(wa, a.data(), a.size() * sizeof(bf16));
+      q.memcpy(ws, sc.data(), sc.size() * sizeof(sycl::half)).wait();
+      std::vector<double> want(static_cast<size_t>(kCap) * s.n);
+      kernels::w4a16_ref(af.data(), qw.data(), scf.data(), kCap, s.n, s.k, want.data());
+      bool exact = true;
+      for (const int rows : rows_list) {
+        const std::vector<uint32_t> bits = run(packed, rows);
+        for (size_t i = 0; i < static_cast<size_t>(rows) * s.n; ++i) {
+          float v;
+          std::memcpy(&v, &bits[i], 4);
+          exact &= static_cast<double>(v) == want[i];
+        }
+      }
+      expect(exact, "w4a16 packed forms n=5136 (an odd tile count) K=1280 split 2, rows 1-16: exact inputs bit-exact vs w4a16_ref");
+    }
+    dev.release(wa);
+    dev.release(ww);
+    dev.release(ws);
+    dev.release(wc);
+    dev.release(wh);
+    dev.release(tab);
+  }
+  xenithium::rt::install_launch_profile(device, saved);
+}
+
 // kv_copy_pages (the prefix cache's fork): pages src[i] -> dst[i] of every buffer, byte for byte;
 // every other page untouched. Buffers of a K page (32 KiB) and a scale page (512 B), full-entropy bytes.
 void test_kv_copy(xenithium::Device &dev) {
@@ -2643,6 +2754,7 @@ int run_pass() {
     test_dense_i2(dev);
     test_head_two_stage(dev);
     test_w4_rows_swiglu(dev);
+    test_w4_packed(dev);
     test_w4zp(dev);
     test_w4aff(dev);
     test_w4aff_pf(dev);

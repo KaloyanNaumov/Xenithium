@@ -201,6 +201,16 @@ int main() {
           "derive(B60): 20 cores, 1,280 slots, 2.4 GHz, 453 GB/s");
     CHECK(p50.xe_cores == 16 && p50.thread_slots == 1024 && p50.timestamp_cycles_per_ms == 2'600'000 && p50.read_floor_gbs == 222.5,
           "derive(B50): 16 cores, 1,024 slots, 2.6 GHz, 222.5 GB/s");
+    // The dense 27B's two-card W4 decode launches: gate | up 1,088 threads (k split 1), down / o / out 1,280, q | k | v
+    // 1,792 (k split 4): a B70 packs none, 20 cores pack the 1,792, 16 cores all three; 8,192 threads stay unpacked
+    // everywhere (two tiles a thread would still not fit one wave).
+    auto packs = [](const rt::LaunchProfile &p) {
+      return std::vector<bool>{rt::pairs_into_one_wave(p, 1088), rt::pairs_into_one_wave(p, 1280), rt::pairs_into_one_wave(p, 1792),
+                               rt::pairs_into_one_wave(p, 8192)};
+    };
+    const std::vector<bool> none{false, false, false, false}, only_1792{false, false, true, false}, all_three{true, true, true, false};
+    CHECK(packs(p70) == none && packs(p65) == only_1792 && packs(p60) == only_1792 && packs(p50) == all_three,
+          "pairs_into_one_wave: the 27B's 1,088 / 1,280 / 1,792-thread W4 launches packed on none / 1,792 / all at 32 / 20 / 16 cores");
     CHECK(rt::launch_profile_valid("") && rt::launch_profile_valid("auto") && rt::launch_profile_valid("b70") && rt::launch_profile_valid("b50") &&
               !rt::launch_profile_valid("off") && !rt::launch_profile_valid("b580"),
           "XEN_LAUNCH_PROFILE takes auto and the card keys");

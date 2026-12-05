@@ -13,13 +13,10 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/int8_gemm.hpp"  // rows.hpp
+#include "xenithium/kernels/gemm/w4_decode_body.hpp"  // kW4MinWorkItems, w4a16_ksplit_for, the body by profile
 #include "xenithium/kernels/pack.hpp"
 
 namespace xenithium::kernels {
-
-// Default work-items in flight for the auto k split. The split changes the fp32 order of the group sums.
-inline constexpr int kW4MinWorkItems = 1024;
-inline constexpr int kW4MaxKSplit = 16;
 
 struct W4Problem {
   int n = 0, k = 0;
@@ -38,8 +35,8 @@ sycl::event w4a16_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *a, 
 // The auto k split of an (n, k) matrix on q's device: its launch profile's W4 k-split target (rt::LaunchProfile::
 // w4_ksplit_items, set by w4a16_set_min_items), else kW4MinWorkItems.
 int w4a16_auto_ksplit(sycl::queue &q, int n, int k);
-// The split w4a16_auto_ksplit picks for a target of `items` work-items instead of the device's one.
-int w4a16_ksplit_for(int n, int k, int items);
+// (w4a16_ksplit_for(n, k, items): the split for a target of `items` work-items instead of the device's one, in
+// w4_decode_body.hpp.)
 // A W4 matrix on the card as the GEMM reads it (load:W4Weights converts to it): blocks
 // [k/128][n/16][1024] + fp16 scales [k/128][n], n padded to 16.
 struct W4Mat {

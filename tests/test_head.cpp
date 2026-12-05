@@ -22,6 +22,7 @@
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/rmsnorm.hpp"
+#include "xenithium/rt/card.hpp"
 #include "xenithium/rt/device.hpp"
 #include "xenithium/rt/fabric.hpp"
 
@@ -237,6 +238,29 @@ void test_hc(xenithium::Device &dev, const k::HcShape &s, int rows, bool combine
   if (!out2_of[1].empty()) {
     const Cmp c = compare(out2_of[1], out2_of[0], H);
     expect(cmp_ok(c), std::string(tag) + ": fused vs unfused " + cmp_text(c));
+  }
+  // The packed up-mix (two column tiles a work-group where the launch overflows the card's thread slots by up to 2x:
+  // 2,560 hidden on 16 cores' slots) gives the one-tile up-mix's bits: both chained mixers on the fused path under a
+  // 32-core and a 16-core profile, bit for bit.
+  if (k::hc_fast_supported(s)) {
+    const sycl::device device = q.get_device();
+    const xenithium::rt::LaunchProfile saved = xenithium::rt::launch_profile(device);
+    auto fused_outs = [&](const xenithium::rt::LaunchProfile &profile) {
+      xenithium::rt::install_launch_profile(device, profile);
+      k::HcState st = fresh();
+      q.memset(g.xn, 0, 4ull * W * 2);
+      q.memset(g.s, 0, 4ull * R * 2);
+      q.fill(g.out1, bf16(0.f), 4ull * H);
+      q.fill(g.out2, bf16(-777.f), 4ull * H).wait();
+      k::hc_mixer(q, s, rows, st, combine ? g.blk : nullptr, hw1, sc, g.out1, k::HcPath::three);
+      k::hc_mixer(q, s, rows, st, g.out1, hw2, sc, g.out2, k::HcPath::three);
+      q.wait_and_throw();
+      return std::vector<std::vector<uint16_t>>{rd(g.out1, 4ull * H), rd(g.out2, 4ull * H), rd(st.residual(), static_cast<size_t>(rows) * W)};
+    };
+    const auto one_tile = fused_outs(xenithium::rt::derive(*xenithium::util::card_by_key("b70")));
+    const auto packed = fused_outs(xenithium::rt::derive(*xenithium::util::card_by_key("b50")));
+    xenithium::rt::install_launch_profile(device, saved);
+    expect(one_tile == packed, std::string(tag) + ": fused path, packed up-mix (16 cores' slots) == one tile a work-group (32 cores'), bit for bit");
   }
   // Standalone combine of mixer 1's pending state (block = its output, its injection logits).
   {

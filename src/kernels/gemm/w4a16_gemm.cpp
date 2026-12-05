@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/rt/card.hpp"
 #include "w4a16_c32.hpp"
@@ -108,6 +109,32 @@ sycl::event launch(sycl::queue &q, const bf16 *a, const uint8_t *w, const sycl::
   });
 }
 
+// The swiglu epilogue of one live row of a gate | up tile: the partials of gate and up sit in SLM slots [gate / up][part]
+// of kAcc floats each; their sums in part order (KS 1: the one partial as it is, so a -0 sum stays -0), then
+// h = bf16(s(g) u) with g, u = bf16 of the sums and s(g) = g sigmoid(g) read from the silu table by g's bf16 bits.
+template <int KS, int kAcc>
+inline void glu_row_from_slm(int row, const float *tab, bf16 *out) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, kW4Width> gs, us;
+  if constexpr (KS == 1) {
+    gs = esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(row * kW4Width * sizeof(float)));
+    us = esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>((kAcc + row * kW4Width) * sizeof(float)));
+  } else {
+    gs = 0.f;
+    us = 0.f;
+#pragma unroll
+    for (int p = 0; p < KS; ++p) {
+      gs += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>((p * kAcc + row * kW4Width) * sizeof(float)));
+      us += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(((KS + p) * kAcc + row * kW4Width) * sizeof(float)));
+    }
+  }
+  esimd::simd<bf16, kW4Width> gb = gs;
+  const esimd::simd<float, kW4Width> uv = esimd::simd<bf16, kW4Width>(us);
+  const esimd::simd<uint32_t, kW4Width> off = esimd::simd<uint32_t, kW4Width>(gb.template bit_cast_view<uint16_t>().read()) * 4u;
+  const esimd::simd<float, kW4Width> sg = esimd::gather<float, kW4Width>(tab, off);
+  const esimd::simd<bf16, kW4Width> hv = sg * uv;
+  hv.copy_to(out);
+}
+
 // gate | up with swiglu in the epilogue. Work-group = 2 KS items: [0, KS) the k parts of
 // gate tile t, [KS, 2 KS) those of up tile t (= tile t + n_half / 16 of the [gate | up] matrix). Each item's loop is
 // launch's; the partials meet in SLM and are summed in part order exactly as launch sums them (KS 1: the item's own
@@ -139,28 +166,104 @@ sycl::event launch_glu(sycl::queue &q, int live, const bf16 *a, const uint8_t *w
           for (int g = g_begin; g < g_end; ++g) block_into<kRows, ZP>(acc, w, sc, zp, a, n, k, ntiles, tile, g);
           esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(lid * kAcc * sizeof(float)), acc);
           esimd::barrier();
-          for (int row = lid; row < live; row += kItems) {  // live rows only (swiglu's rows)
-            esimd::simd<float, kW4Width> gs, us;
-            if constexpr (KS == 1) {
-              gs = esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(row * kW4Width * sizeof(float)));
-              us = esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>((kAcc + row * kW4Width) * sizeof(float)));
-            } else {
-              gs = 0.f;
-              us = 0.f;
-#pragma unroll
-              for (int p = 0; p < KS; ++p) {
-                gs += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>((p * kAcc + row * kW4Width) * sizeof(float)));
-                us += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(((KS + p) * kAcc + row * kW4Width) * sizeof(float)));
-              }
-            }
-            esimd::simd<bf16, kW4Width> gb = gs;
-            const esimd::simd<float, kW4Width> uv = esimd::simd<bf16, kW4Width>(us);
-            const esimd::simd<uint32_t, kW4Width> off = esimd::simd<uint32_t, kW4Width>(gb.template bit_cast_view<uint16_t>().read()) * 4u;
-            const esimd::simd<float, kW4Width> sg = esimd::gather<float, kW4Width>(tab, off);
-            const esimd::simd<bf16, kW4Width> hv = sg * uv;
-            hv.copy_to(h + static_cast<size_t>(row) * n_half + static_cast<size_t>(ht) * kW4Width);
-          }
+          for (int row = lid; row < live; row += kItems)  // live rows only (swiglu's rows)
+            glu_row_from_slm<KS, kAcc>(row, tab, h + static_cast<size_t>(row) * n_half + static_cast<size_t>(ht) * kW4Width);
         });
+  });
+}
+
+// ---- The packed forms (rt::pairs_into_one_wave) ----
+// A launch that overflows the card's thread slots by up to 2x (the 27B's gate | up on 16 cores: 1,088 threads against
+// 1,024) runs two tiles per thread instead of one, so it fits one wave. Each tile keeps the one-tile form's arithmetic:
+// its own accumulator, the same 128-k groups in the same order, the parts summed in part order, the same epilogue; the
+// two tiles share only the A group's loads. So every output bit is the one-tile form's, whichever form a card takes.
+// Symmetric g128 only (the dense 27B's format), at the k splits its near-one-wave launches take. Which launch packs is
+// w4_decode_body (w4_decode_body.hpp: the row shapes and k splits with a packed body, and why).
+static_assert(kW4BodyM4Rows == kGemmM4Rows, "w4_decode_body's 3-4-row body is w4a16_gemm_m4's");
+constexpr int kPackPlainMaxRows = kW4PackPlainMaxRows, kPackGluMaxRows = kW4PackGluMaxRows, kPackC16MaxM2 = kW4PackC16MaxM2;
+
+// One 128-k group of two tiles (symmetric g128): block_into's arithmetic per tile, the A group loaded once.
+template <int kRows>
+inline void block_pair_into(esimd::simd<float, kRows * kW4Width> &acc0, esimd::simd<float, kRows * kW4Width> &acc1, const uint8_t *w, const sycl::half *sc,
+                            const bf16 *a, int n, int k, int ntiles, int tile0, int tile1, int g) SYCL_ESIMD_FUNCTION {
+  const auto raw0 = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile0) * kW4BlockBytes);
+  const auto raw1 = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile1) * kW4BlockBytes);
+  const esimd::simd<float, kW4Width> scale0 = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile0 * kW4Width);
+  const esimd::simd<float, kW4Width> scale1 = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile1 * kW4Width);
+  esimd::simd<bf16, kRows * kW4Group> a_group;
+#pragma unroll
+  for (int row = 0; row < kRows; ++row)
+    a_group.template select<kW4Group, 1>(row * kW4Group) = esimd::block_load<bf16, kW4Group>(a + static_cast<size_t>(row) * k + g * kW4Group);
+  w4::apply_scale<kRows>(acc0, w4::group_dot<kRows>(raw0, a_group), scale0);
+  w4::apply_scale<kRows>(acc1, w4::group_dot<kRows>(raw1, a_group), scale1);
+}
+
+template <int M, int KS>
+class W4A16M4Pair;
+
+// launch's packed form: work-group t = KS items over tiles 2 t and 2 t + 1 (an odd last tile: the group's second tile
+// repeats its first and is not stored); slot (tile, part) of SLM as launch's slot (part) of each tile.
+template <int kRows, int KS>
+sycl::event launch_pair(sycl::queue &q, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+  const int ntiles = n / kW4Width, pairs = (ntiles + 1) / 2, groups = k / kW4Group;
+  constexpr int kAcc = kRows * kW4Width;
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<W4A16M4Pair<kRows, KS>>(sycl::nd_range<1>(static_cast<size_t>(pairs) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      if constexpr (KS > 1) esimd::slm_init<2 * KS * kAcc * sizeof(float)>();
+      const int tile0 = 2 * static_cast<int>(it.get_group(0)), tile1 = tile0 + 1 < ntiles ? tile0 + 1 : tile0;
+      const int part = static_cast<int>(it.get_local_id(0));
+      const int g_begin = part * groups / KS, g_end = (part + 1) * groups / KS;
+      esimd::simd<float, kAcc> acc0(0.f), acc1(0.f);
+      for (int g = g_begin; g < g_end; ++g) block_pair_into<kRows>(acc0, acc1, w, sc, a, n, k, ntiles, tile0, tile1, g);
+      const int stored = tile1 != tile0 ? 2 : 1;
+      if constexpr (KS == 1) {
+#pragma unroll
+        for (int row = 0; row < kRows; ++row) {
+          const esimd::simd<float, kW4Width> out0 = acc0.template select<kW4Width, 1>(row * kW4Width);
+          out0.copy_to(c + static_cast<size_t>(row) * n + static_cast<size_t>(tile0) * kW4Width);
+          if (stored == 2) {
+            const esimd::simd<float, kW4Width> out1 = acc1.template select<kW4Width, 1>(row * kW4Width);
+            out1.copy_to(c + static_cast<size_t>(row) * n + static_cast<size_t>(tile1) * kW4Width);
+          }
+        }
+      } else {
+        esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(part * kAcc * sizeof(float)), acc0);
+        esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>((KS + part) * kAcc * sizeof(float)), acc1);
+        esimd::barrier();
+        for (int row = part; row < kRows; row += KS)
+          for (int t = 0; t < stored; ++t) {
+            esimd::simd<float, kW4Width> sum(0.f);
+#pragma unroll
+            for (int p = 0; p < KS; ++p) sum += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(((t * KS + p) * kAcc + row * kW4Width) * sizeof(float)));
+            sum.copy_to(c + static_cast<size_t>(row) * n + static_cast<size_t>(tile0 + t) * kW4Width);
+          }
+      }
+    });
+  });
+}
+
+template <int M, int KS>
+class W4A16GluPair;
+
+// launch_glu's packed form: work-group = KS items, item `part` runs part `part` of gate tile t AND of up tile t; the
+// partials sit in launch_glu's SLM slots ([gate / up][part]) and its epilogue runs on them.
+template <int kRows, int KS>
+sycl::event launch_glu_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+  const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width, groups = k / kW4Group;
+  constexpr int kAcc = kRows * kW4Width;
+  return q.submit([&](sycl::handler &hd) {
+    hd.parallel_for<W4A16GluPair<kRows, KS>>(sycl::nd_range<1>(static_cast<size_t>(htiles) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      esimd::slm_init<2 * KS * kAcc * sizeof(float)>();
+      const int ht = static_cast<int>(it.get_group(0)), part = static_cast<int>(it.get_local_id(0));
+      const int g_begin = part * groups / KS, g_end = (part + 1) * groups / KS;
+      esimd::simd<float, kAcc> acc_g(0.f), acc_u(0.f);
+      for (int g = g_begin; g < g_end; ++g) block_pair_into<kRows>(acc_g, acc_u, w, sc, a, n, k, ntiles, ht, ht + htiles, g);
+      esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(part * kAcc * sizeof(float)), acc_g);
+      esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>((KS + part) * kAcc * sizeof(float)), acc_u);
+      esimd::barrier();
+      for (int row = part; row < live; row += KS)
+        glu_row_from_slm<KS, kAcc>(row, tab, h + static_cast<size_t>(row) * n_half + static_cast<size_t>(ht) * kW4Width);
+    });
   });
 }
 
@@ -290,44 +393,137 @@ sycl::event launch_glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t 
       c16_groups<M2>(acc, a, k, live, w, sc, n, ntiles, tile, part * groups / KS, (part + 1) * groups / KS);
       esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(lid * kAcc * sizeof(float)), acc);
       esimd::barrier();
-      for (int row = lid; row < live; row += kItems) {  // launch_glu's epilogue
-        esimd::simd<float, kW4Width> gs, us;
-        if constexpr (KS == 1) {
-          gs = esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(row * kW4Width * sizeof(float)));
-          us = esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>((kAcc + row * kW4Width) * sizeof(float)));
-        } else {
-          gs = 0.f;
-          us = 0.f;
-#pragma unroll
-          for (int p = 0; p < KS; ++p) {
-            gs += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>((p * kAcc + row * kW4Width) * sizeof(float)));
-            us += esimd::slm_block_load<float, kW4Width>(static_cast<uint32_t>(((KS + p) * kAcc + row * kW4Width) * sizeof(float)));
-          }
-        }
-        esimd::simd<bf16, kW4Width> gb = gs;
-        const esimd::simd<float, kW4Width> uv = esimd::simd<bf16, kW4Width>(us);
-        const esimd::simd<uint32_t, kW4Width> off = esimd::simd<uint32_t, kW4Width>(gb.template bit_cast_view<uint16_t>().read()) * 4u;
-        const esimd::simd<float, kW4Width> sg = esimd::gather<float, kW4Width>(tab, off);
-        const esimd::simd<bf16, kW4Width> hv = sg * uv;
-        hv.copy_to(h + static_cast<size_t>(row) * n_half + static_cast<size_t>(ht) * kW4Width);
-      }
+      for (int row = lid; row < live; row += kItems)  // launch_glu's epilogue
+        glu_row_from_slm<KS, kAcc>(row, tab, h + static_cast<size_t>(row) * n_half + static_cast<size_t>(ht) * kW4Width);
     });
   });
 }
 
-// Thread slots of the card (XVEs x hardware threads at 128 GRF): the H16 / C16 choice, from the launch profile of the
-// queue's device (rt::launch_profile: the fabric's smallest card, the emulated card's under XEN_EMU_CARD).
-int thread_slots(sycl::queue &q) { return rt::launch_profile(q.get_device()).thread_slots; }
+// ---- 9-16 rows, packed (rt::pairs_into_one_wave; see the rows 1-8 packed forms): C16's body on two tiles ----
+// c16_groups per tile, the two tiles' DPAS chains fed from one A load per call; each chain keeps its own call order.
+// M2 0 = the 8-row chain alone (plain 5-8 rows: block_into's 8-row group sums, the A rows by one 2D load per call
+// instead of the whole group's rows; the rows 1-8 body on two tiles ran 2.4x its two waves at 8 rows, probe mlp35 on a
+// B70 held to 1,024 thread slots).
+template <int M2>
+inline void c16_pair_groups(esimd::simd<float, (8 + M2) * kW4Width> &acc0, esimd::simd<float, (8 + M2) * kW4Width> &acc1, const bf16 *a, int k, int live,
+                            const uint8_t *w, const sycl::half *sc, int n, int ntiles, int tile0, int tile1, int g0, int g1) SYCL_ESIMD_FUNCTION {
+  constexpr int R = 8 + M2, kK = w4::kKPerCall, kS1 = M2 > 0 ? M2 : 1;
+  const auto *a16 = reinterpret_cast<const uint16_t *>(a);
+  for (int g = g0; g < g1; ++g) {
+    const auto raw0 = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile0) * kW4BlockBytes);
+    const auto raw1 = w4::load_block(w + (static_cast<size_t>(g) * ntiles + tile1) * kW4BlockBytes);
+    const esimd::simd<float, kW4Width> scale0 = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile0 * kW4Width);
+    const esimd::simd<float, kW4Width> scale1 = esimd::block_load<sycl::half, kW4Width>(sc + static_cast<size_t>(g) * n + tile1 * kW4Width);
+    esimd::simd<float, 8 * kW4Width> s0(0.f), t0(0.f);
+    esimd::simd<float, kS1 * kW4Width> s1(0.f), t1(0.f);
+    auto call = [&](int j) SYCL_ESIMD_FUNCTION {
+      const auto b0 = w4::call_codes(raw0, j), b1 = w4::call_codes(raw1, j);
+      esimd::simd<uint16_t, R * kK> u = esimd::load_2d<uint16_t, kK, R>(a16, k * 2 - 1, live - 1, k * 2 - 1, g * kW4Group + j * kK, 0);
+      esimd::simd<bf16, R * kK> at = u.template bit_cast_view<bf16>().read();
+      s0 = xmx::dpas<8, 8, float, float, bf16, bf16>(s0, b0, at.template select<8 * kK, 1>(0).read());
+      if constexpr (M2 > 0) s1 = xmx::dpas<8, M2, float, float, bf16, bf16>(s1, b0, at.template select<M2 * kK, 1>(8 * kK).read());
+      t0 = xmx::dpas<8, 8, float, float, bf16, bf16>(t0, b1, at.template select<8 * kK, 1>(0).read());
+      if constexpr (M2 > 0) t1 = xmx::dpas<8, M2, float, float, bf16, bf16>(t1, b1, at.template select<M2 * kK, 1>(8 * kK).read());
+    };
+#pragma unroll 4
+    for (int j = 0; j < w4::kCalls; ++j) call(j);
+#pragma unroll
+    for (int row = 0; row < 8; ++row) {
+      acc0.template select<kW4Width, 1>(row * kW4Width) += s0.template select<kW4Width, 1>(row * kW4Width) * scale0;
+      acc1.template select<kW4Width, 1>(row * kW4Width) += t0.template select<kW4Width, 1>(row * kW4Width) * scale1;
+    }
+#pragma unroll
+    for (int row = 0; row < M2; ++row) {
+      acc0.template select<kW4Width, 1>((8 + row) * kW4Width) += s1.template select<kW4Width, 1>(row * kW4Width) * scale0;
+      acc1.template select<kW4Width, 1>((8 + row) * kW4Width) += t1.template select<kW4Width, 1>(row * kW4Width) * scale1;
+    }
+  }
+}
+
+template <int KS, int M2>
+class W4A16C16Pair;
+
+// C16's packed form: work-group t = KS items over tiles 2 t and 2 t + 1 (an odd last tile repeated, not stored); each
+// tile's parts through store_rows' SLM sum, the second tile's slots after the first's.
+template <int KS, int M2>
+sycl::event launch_c16_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+  const int ntiles = n / kW4Width, pairs = (ntiles + 1) / 2, groups = k / kW4Group;
+  constexpr int R = 8 + M2, kAcc = R * kW4Width;
+  constexpr uint32_t kSecondTileSlm = KS * kAcc * sizeof(float);
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<W4A16C16Pair<KS, M2>>(sycl::nd_range<1>(static_cast<size_t>(pairs) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      if constexpr (KS > 1) esimd::slm_init<2 * KS * kAcc * sizeof(float)>();
+      const int tile0 = 2 * static_cast<int>(it.get_group(0)), tile1 = tile0 + 1 < ntiles ? tile0 + 1 : tile0;
+      const int part = static_cast<int>(it.get_local_id(0));
+      esimd::simd<float, kAcc> acc0(0.f), acc1(0.f);
+      c16_pair_groups<M2>(acc0, acc1, a, k, live, w, sc, n, ntiles, tile0, tile1, part * groups / KS, (part + 1) * groups / KS);
+      store_rows<R, KS>(acc0, c + static_cast<size_t>(tile0) * kW4Width, n, live, part, 0);
+      if (tile1 != tile0) store_rows<R, KS>(acc1, c + static_cast<size_t>(tile1) * kW4Width, n, live, part, kSecondTileSlm);
+    });
+  });
+}
+
+template <int KS, int M2>
+class W4A16Glu16Pair;
+
+// launch_glu16's packed form: work-group = KS items, item `part` runs part `part` of gate tile t and of up tile t on
+// one A load per call; the partials in launch_glu16's SLM slots, then its epilogue.
+template <int KS, int M2>
+sycl::event launch_glu16_pair(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+  const int n = 2 * n_half, ntiles = n / kW4Width, htiles = n_half / kW4Width, groups = k / kW4Group;
+  constexpr int R = 8 + M2, kAcc = R * kW4Width;
+  return q.submit([&](sycl::handler &hd) {
+    hd.parallel_for<W4A16Glu16Pair<KS, M2>>(sycl::nd_range<1>(static_cast<size_t>(htiles) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      esimd::slm_init<2 * KS * kAcc * sizeof(float)>();
+      const int ht = static_cast<int>(it.get_group(0)), part = static_cast<int>(it.get_local_id(0));
+      esimd::simd<float, kAcc> acc_g(0.f), acc_u(0.f);
+      c16_pair_groups<M2>(acc_g, acc_u, a, k, live, w, sc, n, ntiles, ht, ht + htiles, part * groups / KS, (part + 1) * groups / KS);
+      esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(part * kAcc * sizeof(float)), acc_g);
+      esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>((KS + part) * kAcc * sizeof(float)), acc_u);
+      esimd::barrier();
+      for (int row = part; row < live; row += KS)
+        glu_row_from_slm<KS, kAcc>(row, tab, h + static_cast<size_t>(row) * n_half + static_cast<size_t>(ht) * kW4Width);
+    });
+  });
+}
+
+// The body a symmetric g128 call runs on this queue's card: w4_decode_body on the launch profile of the queue's device
+// (rt::launch_profile: the fabric's smallest card, the emulated card's under XEN_EMU_CARD). `rows` is the live rows,
+// or the body's shape where the caller has only that (the 1, 2 and 8-row bodies stand for their rows).
+W4DecodeBody decode_body(sycl::queue &q, int rows, int n, int k, int ksplit, bool swiglu) {
+  return w4_decode_body(rt::launch_profile(q.get_device()),
+                        {.rows = rows, .n = n, .k = k, .ksplit = ksplit, .swiglu = swiglu, .rows8_one_launch = g_rows8 != 0});
+}
+
+// The 2D A loads want a 64-byte aligned base and a row pitch of 64+ bytes in 16-byte steps (k % 128 holds the pitch)
+bool a2d_ok(const bf16 *a) { return reinterpret_cast<uintptr_t>(a) % 64 == 0; }
+
+// The packed instances by launched k split (1, 2, 4: kW4PairMaxKSplit).
+template <int M>
+sycl::event pair_ks(sycl::queue &q, int ks, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+  return ks == 4 ? launch_pair<M, 4>(q, a, w, sc, c, n, k) : ks == 2 ? launch_pair<M, 2>(q, a, w, sc, c, n, k) : launch_pair<M, 1>(q, a, w, sc, c, n, k);
+}
+template <int M>
+sycl::event glu_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half, int k) {
+  return ks == 4   ? launch_glu_pair<M, 4>(q, live, a, w, sc, tab, h, n_half, k)
+         : ks == 2 ? launch_glu_pair<M, 2>(q, live, a, w, sc, tab, h, n_half, k)
+                   : launch_glu_pair<M, 1>(q, live, a, w, sc, tab, h, n_half, k);
+}
+template <int M2>
+sycl::event c16_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k) {
+  return ks == 4   ? launch_c16_pair<4, M2>(q, live, a, w, sc, c, n, k)
+         : ks == 2 ? launch_c16_pair<2, M2>(q, live, a, w, sc, c, n, k)
+                   : launch_c16_pair<1, M2>(q, live, a, w, sc, c, n, k);
+}
+template <int M2>
+sycl::event glu16_pair_ks(sycl::queue &q, int ks, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, const float *tab, bf16 *h, int n_half,
+                          int k) {
+  return ks == 4   ? launch_glu16_pair<4, M2>(q, live, a, w, sc, tab, h, n_half, k)
+         : ks == 2 ? launch_glu16_pair<2, M2>(q, live, a, w, sc, tab, h, n_half, k)
+                   : launch_glu16_pair<1, M2>(q, live, a, w, sc, tab, h, n_half, k);
+}
 
 }  // namespace
-
-int w4a16_ksplit_for(int n, int k, int items) {
-  const int ntiles = n / kW4Width;
-  const int groups = k / kW4Group;
-  int ks = 1;
-  while (ks < kW4MaxKSplit && ntiles * ks < items && ks * 2 <= groups) ks *= 2;
-  return ks;
-}
 
 int w4a16_auto_ksplit(sycl::queue &q, int n, int k) {
   return w4a16_ksplit_for(n, k, rt::launch_profile(q.get_device()).w4_ksplit_items.value_or(kW4MinWorkItems));
@@ -337,6 +533,13 @@ template <int M, int ZP>
 sycl::event gemm_mz(sycl::queue &q, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, const uint8_t *zp, float *c, int n, int k, int ksplit) {
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
+  if constexpr (ZP == 0 && (M <= kPackPlainMaxRows || M == 2 * kGemmM4Rows)) {
+    if (decode_body(q, M, n, k, ksplit, false) == W4DecodeBody::packed) {
+      const int ks = w4_launched_ksplit(ksplit, k);
+      if constexpr (M <= kPackPlainMaxRows) return pair_ks<M>(q, ks, a, w_packed, scales, c, n, k);
+      else if (a2d_ok(a)) return c16_pair_ks<0>(q, ks, M, a, w_packed, scales, c, n, k);  // all 8 rows, as the 8-row body
+    }
+  }
   if (ksplit >= 16) return launch<M, 16, ZP>(q, a, w_packed, scales, zp, c, n, k);
   if (ksplit >= 8) return launch<M, 8, ZP>(q, a, w_packed, scales, zp, c, n, k);
   if (ksplit >= 4) return launch<M, 4, ZP>(q, a, w_packed, scales, zp, c, n, k);
@@ -363,8 +566,9 @@ template <int M2>
 sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *sc, float *c, int n, int k, int ksplit) {
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, n, k);
   ksplit = std::min(ksplit, k / kW4Group);
-  const int ks = ksplit >= 16 ? 16 : ksplit >= 8 ? 8 : ksplit >= 4 ? 4 : ksplit >= 2 ? 2 : 1;
-  if (2 * (n / kW4Width) * ks <= thread_slots(q)) {  // the halves fit one wave (the second half is the 8-row body)
+  const int ks = w4_launched_ksplit(ksplit, k);
+  const W4DecodeBody body = decode_body(q, live, n, k, ksplit, false);
+  if (body == W4DecodeBody::halves16) {  // the halves fit one wave (the second half is the 8-row body)
     switch (ks) {
       case 16: return launch_h16<16, 8>(q, live, a, w, sc, c, n, k);
       case 8: return launch_h16<8, 8>(q, live, a, w, sc, c, n, k);
@@ -372,6 +576,9 @@ sycl::event gemm16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
       case 2: return launch_h16<2, 8>(q, live, a, w, sc, c, n, k);
       default: return launch_h16<1, 8>(q, live, a, w, sc, c, n, k);
     }
+  }
+  if constexpr (M2 <= kPackC16MaxM2) {
+    if (body == W4DecodeBody::packed) return c16_pair_ks<M2>(q, ks, live, a, w, sc, c, n, k);
   }
   switch (ks) {
     case 16: return launch_c16<16, M2>(q, live, a, w, sc, c, n, k);
@@ -385,6 +592,10 @@ template <int M2>
 sycl::event glu16(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, const sycl::half *s, const float *tab, bf16 *h, int n_half, int k, int ksplit) {
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
+  if constexpr (M2 <= kPackC16MaxM2) {
+    if (decode_body(q, live, 2 * n_half, k, ksplit, true) == W4DecodeBody::packed)
+      return glu16_pair_ks<M2>(q, w4_launched_ksplit(ksplit, k), live, a, w, s, tab, h, n_half, k);
+  }
   if (ksplit >= 16) return launch_glu16<16, M2>(q, live, a, w, s, tab, h, n_half, k);
   if (ksplit >= 8) return launch_glu16<8, M2>(q, live, a, w, s, tab, h, n_half, k);
   if (ksplit >= 4) return launch_glu16<4, M2>(q, live, a, w, s, tab, h, n_half, k);
@@ -423,8 +634,6 @@ sycl::event glu32(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, con
   return r == 20 ? glu32_r<20>(q, live, a, w, s, tab, h, n_half, k, ksplit) : r == 24 ? glu32_r<24>(q, live, a, w, s, tab, h, n_half, k, ksplit)
                                                                             : glu32_r<32>(q, live, a, w, s, tab, h, n_half, k, ksplit);
 }
-// The 2D A loads want a 64-byte aligned base and a row pitch of 64+ bytes in 16-byte steps (k % 128 holds the pitch)
-bool a2d_ok(const bf16 *a) { return reinterpret_cast<uintptr_t>(a) % 64 == 0; }
 // A matrix registered for W4A8 decode (w4a8_rows_register) while the switch is on, plain
 // symmetric g128 only
 bool a8_rows(const uint8_t *w, int n, int k) {
@@ -483,6 +692,10 @@ sycl::event glu_mz(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, co
                    int k, int ksplit) {
   if (ksplit <= 0) ksplit = w4a16_auto_ksplit(q, 2 * n_half, k);  // the plain call's split of the whole [gate | up] matrix
   ksplit = std::min(ksplit, k / kW4Group);
+  if constexpr (ZP == 0 && M <= kPackGluMaxRows) {
+    if (decode_body(q, M, 2 * n_half, k, ksplit, true) == W4DecodeBody::packed)
+      return glu_pair_ks<M>(q, w4_launched_ksplit(ksplit, k), live, a, w, s, tab, h, n_half, k);
+  }
   if (ksplit >= 16) return launch_glu<M, 16, ZP>(q, live, a, w, s, zp, tab, h, n_half, k);
   if (ksplit >= 8) return launch_glu<M, 8, ZP>(q, live, a, w, s, zp, tab, h, n_half, k);
   if (ksplit >= 4) return launch_glu<M, 4, ZP>(q, live, a, w, s, zp, tab, h, n_half, k);

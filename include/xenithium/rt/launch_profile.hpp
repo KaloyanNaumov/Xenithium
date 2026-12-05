@@ -81,6 +81,19 @@ static_assert(derive(*util::card_by_key("b70")) == LaunchProfile{.key = "b70",
                                                                 .read_floor_gbs = 604,
                                                                 .w4_ksplit_items = std::nullopt});
 
+// A launch whose thread count the model fixes (one thread per output tile and k part, the k split being the B70's:
+// a row's bits) runs in two waves where it overflows the card's thread slots, the second nearly empty (the dense 27B's
+// gate | up: 1,088 threads a card against 1,024 slots on 16 cores). Packing two of its tiles into each thread keeps
+// every tile's arithmetic and halves the threads: true when that is what makes the launch fit one wave. A B70 packs
+// only launches of 2,049-4,096 threads: of the shipped settings the dense 27B's one-card gate | up in prompt calls of
+// <= 32 rows (2,176 threads) and its draft-vocabulary head in int4 (3,076); kernels/gemm/w4_decode_body.hpp says
+// which row shapes have a packed body, tests/test_launch_shapes.cpp pins the shipped launches per preset and card.
+[[nodiscard]] constexpr bool pairs_into_one_wave(const LaunchProfile &p, int64_t threads) {
+  return threads > p.thread_slots && threads <= 2 * int64_t{p.thread_slots};
+}
+static_assert(!pairs_into_one_wave(derive(*util::card_by_key("b70")), 2048) && pairs_into_one_wave(derive(*util::card_by_key("b50")), 1088),
+              "a B70 runs the 27B's W4 decode launches unpacked; 16 cores pack its 1,088-thread gate | up");
+
 // The clock a device wait bound counts in: the fastest timestamp clock of the card table, so a bound of N ms waits at
 // least N ms on every card (on a slower clock it only stretches; a bound is an upper limit, not a measurement).
 constexpr int64_t wait_bound_mhz() {

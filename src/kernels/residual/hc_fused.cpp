@@ -2,12 +2,15 @@
 // silu + up GEMM + gate mix in another. Same rounding points as the unfused kernels in hc.cpp;
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within
 // the mixer bound of the host reference rather than bit-equal to the SYCL path.
+#include <cstdint>
 #include <stdexcept>
 #include <type_traits>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 
 #include "xenithium/kernels/residual/hc.hpp"
+#include "xenithium/kernels/residual/hc_up_mix_body.hpp"
+#include "xenithium/rt/card.hpp"
 
 #include "comm/split_sum_esimd.hpp"
 
@@ -19,16 +22,15 @@ namespace xesimd = sycl::ext::intel::experimental::esimd;
 namespace xmx = esimd::xmx;
 using bf16 = hc_bf16;
 
-constexpr int kW = 16;  // columns per tile
+constexpr int kW = kHcUpMixTileCols;  // columns per tile
 constexpr int kKCall = 16;
 constexpr int kCallElems = kDenseCallElems;  // 256
 constexpr int kGroup = 128;
 constexpr int kNormParts = 8;  // work-items per (row, stream)
 constexpr int kNormChunk = 64;  // bf16 per load
-constexpr int kStreams = 4;  // the fused up-mix is built for 4 streams
+constexpr int kStreams = kHcUpMixStreams;  // the fused up-mix is built for 4 streams
 constexpr int kMaxLowrank = 512;
-// Default k split of the fused up-mix: one k split for every row count, so batch invariance holds.
-constexpr int kUpMixKSplit = 2;
+constexpr int kUpMixKSplit = kHcUpMixKSplit;  // hc_up_mix_body.hpp: one k split for every row count
 
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
@@ -364,9 +366,115 @@ sycl::event up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora
       });
 }
 
+// up_mix's packed form (rt::pairs_into_one_wave): Flash-Next's 2,560 hidden at the k split 2 is 160 tiles x 8 items =
+// 1,280 threads, two waves on 16 cores' slots. Work-group = two adjacent column tiles ct0 = 2 g, ct1 = 2 g + 1 (an odd
+// last tile repeated, not stored); item (stream, part) runs up_mix's call loop for both tiles on one silu A operand per
+// call; per tile, part 0 sums the parts in part order, scales, rounds the gate and leaves its sigmoid in SLM, and the
+// items then mix (tile, row) pairs over the streams in order. Every output's arithmetic is up_mix's (k split > 1 form).
+template <int kMl, DenseKind KIND, int KS>
+class HcUpMixPair;
+
+template <int kMl, DenseKind KIND, int KS>
+sycl::event up_mix_pair(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const bf16 *xn,
+                        bf16 *out) {
+  static_assert(KS > 1, "the packed up-mix is up_mix's k-split form");
+  const int H = s.hidden, R = s.lowrank, ctiles = H / kW, tiles = up.n / kW, groups = R / kGroup, tail = (R % kGroup) / kKCall;
+  const int calls = groups * kDenseCalls + tail, pairs = (ctiles + 1) / 2;
+  const void *w = up.w;
+  const float *scale = up.scale;
+  const float inv_s = 1.f / static_cast<float>(kStreams);
+  constexpr int kHS = kMl > 8 ? kMl / 8 : 1, kR = kMl / kHS, kAcc = kMl * kW, kAccH = kR * kW, kItems = kStreams * KS;
+  constexpr uint32_t kSig = 2 * kItems * kAcc * sizeof(float);  // sigmoid(gate) slots [tile][stream] after the parts [tile][item]
+  return q.parallel_for<HcUpMixPair<kMl, KIND, KS>>(
+      sycl::nd_range<1>(static_cast<size_t>(pairs) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<2 * (kItems + kStreams) * kAcc * sizeof(float)>();
+        const int ct0 = 2 * static_cast<int>(it.get_group(0)), ct1 = ct0 + 1 < ctiles ? ct0 + 1 : ct0, lid = static_cast<int>(it.get_local_id(0));
+        const int st = lid / KS, part = lid % KS, t0 = st * ctiles + ct0, t1 = st * ctiles + ct1;
+        const int c0 = part * calls / KS, c1 = (part + 1) * calls / KS;
+        const size_t tail0 = static_cast<size_t>(groups) * tiles * kDenseCalls * kCallElems;
+        esimd::simd<float, kAcc> acc0(0.f), acc1(0.f);  // [half][kR][16] per tile
+        auto dpas_h = [](esimd::simd<float, kAcc> &acc, int hh, esimd::simd<bf16, kCallElems> bw, esimd::simd<bf16, kR * kKCall> at) SYCL_ESIMD_FUNCTION {
+          esimd::simd<float, kAccH> ah = acc.template select<kAccH, 1>(hh * kAccH);
+          ah = xmx::dpas<8, kR, float, float, bf16, bf16>(ah, bw, at);
+          acc.template select<kAccH, 1>(hh * kAccH) = ah;
+        };
+        for (int ci = c0; ci < c1; ++ci) {
+          size_t base0, base1;
+          int k0;
+          if (ci < groups * kDenseCalls) {
+            const int g = ci / kDenseCalls, j = ci % kDenseCalls;
+            base0 = (static_cast<size_t>(g) * tiles + t0) * (kDenseCalls * kCallElems) + static_cast<size_t>(j) * kCallElems;
+            base1 = (static_cast<size_t>(g) * tiles + t1) * (kDenseCalls * kCallElems) + static_cast<size_t>(j) * kCallElems;
+            k0 = g * kGroup + j * kKCall;
+          } else {
+            const int j = ci - groups * kDenseCalls;
+            base0 = tail0 + (static_cast<size_t>(t0) * tail + j) * kCallElems;
+            base1 = tail0 + (static_cast<size_t>(t1) * tail + j) * kCallElems;
+            k0 = groups * kGroup + j * kKCall;
+          }
+          const esimd::simd<bf16, kCallElems> bw0 = load_call<KIND>(w, base0), bw1 = load_call<KIND>(w, base1);
+#pragma unroll
+          for (int hh = 0; hh < kHS; ++hh) {
+            const esimd::simd<bf16, kR * kKCall> at = silu_rows<kR, kKCall>(lora + static_cast<size_t>(hh * kR) * lora_ld, lora_ld, k0, inv_s);
+            dpas_h(acc0, hh, bw0, at);
+            dpas_h(acc1, hh, bw1, at);
+          }
+        }
+        auto part_slot = [](int tile, int item, int hh) { return static_cast<uint32_t>(((tile * kItems + item) * kAcc + hh * kAccH) * sizeof(float)); };
+#pragma unroll
+        for (int hh = 0; hh < kHS; ++hh) {
+          esimd::slm_block_store<float, kAccH>(part_slot(0, lid, hh), acc0.template select<kAccH, 1>(hh * kAccH));
+          esimd::slm_block_store<float, kAccH>(part_slot(1, lid, hh), acc1.template select<kAccH, 1>(hh * kAccH));
+        }
+        esimd::barrier();
+        if (part == 0) {
+#pragma unroll
+          for (int pp = 1; pp < KS; ++pp)
+#pragma unroll
+            for (int hh = 0; hh < kHS; ++hh) {
+              acc0.template select<kAccH, 1>(hh * kAccH) += esimd::slm_block_load<float, kAccH>(part_slot(0, lid + pp, hh));
+              acc1.template select<kAccH, 1>(hh * kAccH) += esimd::slm_block_load<float, kAccH>(part_slot(1, lid + pp, hh));
+            }
+          if constexpr (KIND == DenseKind::i8) {
+            const esimd::simd<float, kW> sc0 = esimd::block_load<float, kW>(scale + t0 * kW), sc1 = esimd::block_load<float, kW>(scale + t1 * kW);
+#pragma unroll
+            for (int r = 0; r < kMl; ++r) {
+              acc0.template select<kW, 1>(r * kW) = acc0.template select<kW, 1>(r * kW) * sc0;
+              acc1.template select<kW, 1>(r * kW) = acc1.template select<kW, 1>(r * kW) * sc1;
+            }
+          }
+#pragma unroll
+          for (int hh = 0; hh < kHS; ++hh) {
+            const esimd::simd<float, kAccH> gate0 = esimd::simd<bf16, kAccH>(acc0.template select<kAccH, 1>(hh * kAccH));
+            const esimd::simd<float, kAccH> gate1 = esimd::simd<bf16, kAccH>(acc1.template select<kAccH, 1>(hh * kAccH));
+            esimd::slm_block_store<float, kAccH>(kSig + static_cast<uint32_t>((st * kAcc + hh * kAccH) * sizeof(float)), sigmoid_v<kAccH>(gate0));
+            esimd::slm_block_store<float, kAccH>(kSig + static_cast<uint32_t>(((kStreams + st) * kAcc + hh * kAccH) * sizeof(float)), sigmoid_v<kAccH>(gate1));
+          }
+        }
+        esimd::barrier();
+        const int stored = ct1 != ct0 ? 2 : 1;
+        for (int u = lid; u < stored * rows; u += kItems) {  // items mix one (tile, row) each
+          const int tile = u / rows, r = u % rows, ct = tile ? ct1 : ct0;
+          esimd::simd<float, kW> mix(0.f);
+#pragma unroll
+          for (int ss = 0; ss < kStreams; ++ss) {
+            const esimd::simd<float, kW> sg =
+                esimd::slm_block_load<float, kW>(kSig + static_cast<uint32_t>(((tile * kStreams + ss) * kAcc + r * kW) * sizeof(float)));
+            const esimd::simd<float, kW> x = esimd::block_load<bf16, kW>(xn + (static_cast<size_t>(r) * kStreams + ss) * H + ct * kW);
+            mix = sg * x + mix;
+          }
+          esimd::block_store<bf16, kW>(out + static_cast<size_t>(r) * H + ct * kW, esimd::simd<bf16, kW>(mix * inv_s));
+        }
+      });
+}
+
 template <int M, DenseKind KIND>
 sycl::event up_mix_ks(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const bf16 *xn,
                       bf16 *out, int ks) {
+  if constexpr (M <= kHcUpMixPackMaxRows) {
+    if (hc_up_mix_body(rt::launch_profile(q.get_device()), {.rows = rows, .hidden = s.hidden, .ksplit = ks}) == HcUpMixBody::packed)
+      return up_mix_pair<M, KIND, kUpMixKSplit>(q, s, rows, lora, lora_ld, up, xn, out);
+  }
   if constexpr (M == 4) {  // only the live rows (bit-identical per row)
     if (ks <= 1 && rows == 1) return up_mix<4, KIND, 1, 1>(q, s, rows, lora, lora_ld, up, xn, out);
     if (ks <= 1 && rows == 2) return up_mix<4, KIND, 1, 2>(q, s, rows, lora, lora_ld, up, xn, out);
