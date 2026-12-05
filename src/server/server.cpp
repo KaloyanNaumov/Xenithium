@@ -26,6 +26,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -711,28 +712,74 @@ struct Server::Impl final : core::EventSink {
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
-  // shared by schema text (and the token they start after), up to 64.
+  // shared by schema text (and the token they start after), up to 64, and so are refusals (a schema that
+  // costs the compile budget once is not compiled again on every retry).
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
+  std::unordered_map<std::string, std::string> spec_errs;
   int32_t think_end = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
-  std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
+  // cvocab, specs, spec_errs and spec_inflight: the prepare threads share them. A compile runs outside the lock; a
+  // request whose schema is already compiling waits for that compile instead of repeating it.
+  std::mutex spec_mu;
+  struct Compiled {
+    std::shared_ptr<const core::ConstraintSpec> spec;
+    std::string err;
+  };
+  std::unordered_map<std::string, std::shared_future<Compiled>> spec_inflight;
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
-    std::lock_guard<std::mutex> lk(spec_mu);
-    if (!cvocab) {
-      const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
-      cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
-    }
     std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
-    if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err);
-    if (!spec) return nullptr;
-    if (specs.size() >= 64) specs.clear();
-    specs.emplace(std::move(key), spec);
-    return spec;
+    std::shared_ptr<const text::ConstraintVocab> v;
+    std::promise<Compiled> mine;
+    std::shared_future<Compiled> other;
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      if (!cvocab) {
+        const int64_t n = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
+        cvocab = text::ConstraintVocab::build(tok, n, cfg.eos_ids);
+      }
+      if (const auto it = specs.find(key); it != specs.end()) return it->second;
+      if (const auto it = spec_errs.find(key); it != spec_errs.end()) {
+        err = it->second;
+        return nullptr;
+      }
+      if (const auto it = spec_inflight.find(key); it != spec_inflight.end()) other = it->second;
+      else spec_inflight.emplace(key, mine.get_future().share());
+      v = cvocab;
+    }
+    if (other.valid()) {
+      const Compiled& c = other.get();
+      if (!c.spec) err = c.err;
+      return c.spec;
+    }
+    Compiled c;
+    try {
+      c.spec = text::compile_json_constraint(schema, raw, v, start_after, c.err);
+    } catch (...) {
+      {
+        std::lock_guard<std::mutex> lk(spec_mu);
+        spec_inflight.erase(key);
+      }
+      mine.set_exception(std::current_exception());
+      throw;
+    }
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      if (c.spec) {
+        if (specs.size() >= 64) specs.clear();
+        specs.emplace(key, c.spec);
+      } else {
+        if (spec_errs.size() >= 64) spec_errs.clear();
+        spec_errs.emplace(key, c.err);
+      }
+      spec_inflight.erase(key);
+    }
+    mine.set_value(c);
+    if (!c.spec) err = c.err;
+    return c.spec;
   }
 
   ~Impl() override {
@@ -3688,7 +3735,7 @@ struct Server::Impl final : core::EventSink {
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
       sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
       if (!sp.constraint)
-        return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+        return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : forced ? "tool_choice" : "response_format"});
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;

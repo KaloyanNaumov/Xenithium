@@ -833,5 +833,7 @@ Tuning knobs of the GGUF IQ expert paths (glm53, deepseek41), for measurements; 
 
 Request-level features need no setting: structured output (`response_format` json_object /
 json_schema, `guided_json`, `guided_choice`, `structured_outputs` json / choice, `tool_choice`
-required / named) and prompt logprobs (`prompt_logprobs`, echo + logprobs) are on.
+required / named) and prompt logprobs (`prompt_logprobs`, echo + logprobs) are on. A schema's string `pattern`
+(ECMA-262 syntax without lookaround, backreferences or `\b`) constrains the decoded string value;
+`include/xenithium/text/json_regex.hpp` lists what it accepts.
 `guided_regex` / `guided_grammar` answer 400.
