@@ -57,6 +57,11 @@
 // per card against the raw-tensor reference
 // rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] a hot-expert ranking (XRC1) for a MoE
 // checkpoint (qwen38) from the decode routes of chat prompts (rank.cpp; scripts/make-hot-rank.sh)
+// tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields w4-body,hc-up-mix,gdn-ab,pf-tiles,w4-ksplit]
+// the launch-shape sweep of one card, no checkpoint (tune.cpp): the card as identified, its read floor and GPU
+// timestamp clock idle / loaded, then per core-count-dependent launch choice and shape every candidate form timed
+// in one interleaved run, the form the engine picks here against the fastest (AGREES / DIFFERS by x %), the
+// outputs bit-equal (exit 1 if not) or, for a bit-changing field, its largest difference; a pasteable block last
 // model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
 // [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
@@ -224,12 +229,12 @@ int cmd_devices() {
   return 0;
 }
 
+}  // namespace
+
 class BwRead;
 
-int cmd_bw(const Options &o) {
-  const auto loader = xenithium::l0::Loader::open();
-  auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
-  const size_t bytes = static_cast<size_t>(o.mib) << 20, vecs = bytes / sizeof(sycl::uint4), items = vecs / 4;
+std::vector<double> plain_read_ms(xenithium::Device &dev, size_t bytes, int iters) {
+  const size_t vecs = bytes / sizeof(sycl::uint4), items = vecs / 4;
   auto *buf = dev.alloc<sycl::uint4>(vecs, xenithium::l0::MemKind::Device);
   auto *sink = dev.alloc<uint32_t>(items, xenithium::l0::MemKind::Device);
   {
@@ -252,19 +257,28 @@ int cmd_bw(const Options &o) {
   };
   xenithium::probe::warm_for([&] { launch().wait(); });
   std::vector<double> ms;
-  for (int i = 0; i < o.iters; ++i) {
+  for (int i = 0; i < iters; ++i) {
     auto e = launch();
     e.wait_and_throw();
     ms.push_back(event_ms(e));
   }
-  const Stats s = stats(ms);
+  dev.release(buf);
+  dev.release(sink);
+  return ms;
+}
+
+namespace {
+
+int cmd_bw(const Options &o) {
+  const auto loader = xenithium::l0::Loader::open();
+  auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
+  const size_t bytes = static_cast<size_t>(o.mib) << 20;
+  const Stats s = stats(plain_read_ms(dev, bytes, o.iters));
   std::printf("plain read, device %d (%s), %d MiB full-entropy buffer, %d iters after a 100 ms warm-up\n", o.device,
               dev.info().pci_bdf().c_str(), o.mib, o.iters);
   std::printf("%-10s %10s %10s\n", "", "ms", "GB/s");
   for (auto [name, v] : {std::pair{"best", s.best}, std::pair{"median", s.median}, std::pair{"p90", s.p90}})
     std::printf("%-10s %10.3f %10.1f\n", name, v, static_cast<double>(bytes) / (v * 1e6));
-  dev.release(buf);
-  dev.release(sink);
   return 0;
 }
 
@@ -1783,8 +1797,16 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  if (argc >= 2 && std::string(argv[1]) == "tune") {  // the launch-shape sweep of one card (tune.cpp)
+    try {
+      return cmd_tune(argc - 2, argv + 2);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
+    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve|tune [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
     return 2;
   }
   const std::string cmd = argv[1];

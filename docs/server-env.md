@@ -281,6 +281,30 @@ So an emulated run is exact for memory budgets, context and hot-expert fits and 
 speed is a B70's: for B65 / B60 / B50 speed, scale by arithmetic (memory-bound parts by the bandwidth, DPAS-bound parts
 by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 0.46) or measure on the real card.
 
+To measure a card's launch shapes (on a B65, B60 or B50, or any card), `build/xenithium-probe tune` runs on
+one card without a checkpoint (about two minutes on a B70; at most `--budget-s`, default 600): it prints the card as
+identified, its measured read floor and GPU
+timestamp clock (one thread busy and every thread busy), then for every launch choice the engine makes by the core
+count (the W4 decode GEMM's body per row shape, the hyper-connection up-mix's, the GDN a | b block, the prompt-call
+dense GEMM's tiles per work-group; the W4 k split as a gain only, since it moves output bits) each candidate's time on
+the dense 27B's and Flash-Next's shapes, the candidate the engine picks on that card and whether it is the fastest
+(`AGREES`, or `DIFFERS by x %`), and last one `tune-row` line per choice and shape to paste into a report. Every
+candidate's output is compared bit for bit; a difference ends the run with exit code 1. `--budget-s S` sets the wall
+time, `--device N` the card, `--shapes 27b|flash-next` and `--fields` narrow the sweep; `XEN_LAUNCH_PROFILE` applies
+as in the server.
+
+What each card's launch shapes rest on (no B65, B60 or B50 has run the engine yet; `tune` output from such a card
+replaces these rows). The bit-neutral shape choices (the GDN a / b block, the W4 decode GEMM's body, the up-mix body)
+are functions of a call's thread count against the card's thread slots (Xe cores x 8 vector engines x 8 threads at
+128 GRF); the k splits keep the B70's values on every card.
+
+| card | launch profile | how its shapes were checked |
+| --- | --- | --- |
+| Arc Pro B70 | from the card | measured on B70s |
+| Arc Pro B65 | derived from its 20 Xe cores | on a B70 held to 20 cores' thread slots (`NEOReadDebugKeys=1 MaximumNumberOfThreads=1138` with `XEN_LAUNCH_PROFILE=b65`): it models the thread slots only; bandwidth, clock, L2 and the shared local memory per core stay the B70's |
+| Arc Pro B60 | derived from its 20 Xe cores (the B65's shapes) | as the B65; memory budgets with `XEN_EMU_CARD=b60` |
+| Arc Pro B50 | derived from its 16 Xe cores | on a B70 held to 16 cores' thread slots (`MaximumNumberOfThreads=910` with `XEN_LAUNCH_PROFILE=b50`); memory budgets with `XEN_EMU_CARD=b50` |
+
 ## Switches the server reads itself
 
 The settings in this section and the next two are read from the environment by the server itself (not by

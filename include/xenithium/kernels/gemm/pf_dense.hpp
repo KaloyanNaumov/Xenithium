@@ -64,6 +64,10 @@ void pf_dense_set_onednn_cap(size_t max_codes_bytes);
 // Bit-identical to pf_dense for every nt: for tests.
 sycl::event pf_dense_tiles(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda,
                            const PfOut &out, int nt, const PfA8 *a8 = nullptr);
+// The body pf_dense picks for an m-row call of w on its W8A16 / bf16 path (kPfMinWgs, kPfDirectItems): -16 / -32 = the
+// direct kernel with 16 / 32-row blocks, 1 / 2 / 4 = the SLM path with that many tiles a work-group (pf_dense_tiles'
+// nt: every choice gives the same bits).
+int pf_dense_chosen_tiles(int m, const DenseWeights &w);
 
 // An optional third job in the pair's launch, the W4A8 activation quantiser (row_quant.hpp,
 // 128-k groups) over m rows of src (row stride cols): it reads only src, so it runs beside the two

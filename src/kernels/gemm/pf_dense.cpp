@@ -1546,6 +1546,8 @@ void pf_dense_set_onednn_cap(size_t max_codes_bytes) {
   g_dn_cap = max_codes_bytes;
 }
 
+int pf_dense_chosen_tiles(int m, const DenseWeights &w) { return choose(base(m, w, nullptr, (w.k + 7) / 8 * 8), 0); }
+
 sycl::event pf_dense_tiles(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, int nt, const PfA8 *a8) {
   Args A = base(m, w, a, lda, a8);
   A.f32 = out.f32;

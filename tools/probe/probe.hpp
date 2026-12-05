@@ -14,6 +14,15 @@
 // an emulation, whose bandwidth is the real card's); a card outside the card table takes the Arc Pro B70's, said once.
 double read_floor_gbs(const sycl::device &d);
 
+namespace xenithium {
+class Device;
+}
+// The plain read micro (main.cpp, probe bw): `iters` event times, ms, of one read of a full-entropy buffer of `bytes`
+// on dev's compute queue, after a wall-time warm-up.
+std::vector<double> plain_read_ms(xenithium::Device &dev, size_t bytes, int iters);
+// tune.cpp: the launch-shape sweep of one card (synthetic weights, no checkpoint); its own flags.
+int cmd_tune(int argc, char **argv);
+
 // ---- flags (flags.cpp) ---------------------------------------------------------------------------------------------
 // model35: --dflash DIR = the DFlash 2 drafter for --spec / --seq-depths (instead of the MTP layer),
 // --dflash-bytes 1|2 its matrices (int8 per row / bf16), --dflash-check N = the host-reference gate on N prompt tokens.
