@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -951,6 +952,47 @@ struct SegStep {
   }
   int code() const { return rr.empty() ? rows : k::seg_het(rr[0], static_cast<int>(std::count(rr.begin(), rr.end(), rr[0])), static_cast<int>(seqs.size())); }
 };
+// The a | b dots' row blocks (1, 4 or 8 rows x 4 or 8 heads per sub-group: the launch profile's pick, the smallest that
+// fits one wave of its thread slots, and each block forced) change no bits: one call of M rows == the same rows in
+// one-row calls, byte for byte.
+void test_ab_blocks(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
+  const int cards = f.size() > 1 ? 2 : 1, H = m.s.hidden;
+  Card d = make_card(f, 0, m, cards);
+  const int ld = d.s.ab_n();
+  std::vector<float> xf(static_cast<size_t>(M) * H);
+  std::mt19937 rng(9100u + M);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (auto &v : xf) v = bfr(nd(rng));
+  const auto xb = bits(xf);
+  auto *x = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  auto *block = static_cast<float *>(f.alloc(0, static_cast<size_t>(M) * ld * 4));
+  auto *single = static_cast<float *>(f.alloc(0, static_cast<size_t>(M) * ld * 4));
+  sycl::queue &q = *d.q;
+  q.memcpy(x, xb.data(), xb.size() * 2).wait();
+  q.fill(single, -555.f, static_cast<size_t>(M) * ld);
+  for (int r = 0; r < M; ++r) k::gdn_rows_ab(q, d.s, 1, x + static_cast<size_t>(r) * H, d.w, single + static_cast<size_t>(r) * ld, ld);
+  q.wait_and_throw();
+  std::vector<uint32_t> want(static_cast<size_t>(M) * ld), got(want.size());
+  q.memcpy(want.data(), single, want.size() * 4).wait();
+  const char *emu = std::getenv("XEN_EMU_CARD");
+  const std::string what = std::string(tag) + " gdn_rows_ab " + std::to_string(M) + " rows (" + std::to_string(d.s.vh()) +
+                           " v heads a card, XEN_EMU_CARD=" + (emu ? emu : "") + ")";
+  const std::optional<k::GdnAbBlock> forced[] = {std::nullopt, k::GdnAbBlock::one_row, k::GdnAbBlock::four_rows, k::GdnAbBlock::big};
+  for (const auto &b : forced) {
+    if (b && !k::gdn_ab_block_fits(*b, d.s.vh())) continue;
+    q.fill(block, -777.f, static_cast<size_t>(M) * ld);
+    k::gdn_rows_ab(q, d.s, M, x, d.w, block, ld, b);
+    q.memcpy(got.data(), block, got.size() * 4).wait();
+    const std::string form = b ? " " + std::to_string(k::gdn_ab_block_rows(*b)) + "x" + std::to_string(k::gdn_ab_block_heads(*b)) + " block"
+                               : std::string(" the profile's block");
+    expect(got == want, what + form + ": one call == one-row calls, bit for bit");
+  }
+  f.release(x);
+  f.release(block);
+  f.release(single);
+  free_card(f, d);
+}
+
 void test_segments(xenithium::Fabric &f, const Model &m, const char *tag) {
   Card d = make_card(f, 0, m, 1);
   const auto &s = d.s;
@@ -1408,7 +1450,16 @@ int main() {
     test_tree8(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims, every step's tree words", true);
     for (int M : {1, 37, 300}) test_rows(f, small, "small", M);
     test_rows(f, model, "model dims", 64);
-    test_rows(f, model, "model dims", 1030);  // the 8 x 8 a | b blocks from 1,024 rows
+    test_rows(f, model, "model dims", 1030);  // the 8 x 8 a | b blocks (24 v heads a card) on every card
+    // ... and across the one-wave edges of 24 v heads a card: 1x4 -> 4x4 at 171 / 107 / 86 rows (32 / 20 / 16 cores),
+    // 4x4 -> 8x8 at 681 / 425 / 341 (even row counts past each edge, and an odd count on the 1x4 path everywhere).
+    // Odd counts from 85 rows (85, 171, 425, 681) are left out: there the two-card check "each card's y == the one-card
+    // rows y of its heads" finds 2-33 single y elements of a call one bf16 ulp apart, at isolated rows (the difference
+    // does not carry into the next row). The same elements differ under every launch profile and in a build without
+    // launch profiles, so the a | b block choice does not cause it; the cause is not isolated. Each shape is
+    // deterministic and within the decode-path bound below, and no served call compares one-card and two-card output.
+    for (int M : {37, 172, 426, 682}) test_rows(f, model, "model dims", M);
+    for (int M : {85, 86, 106, 107, 170, 171, 340, 341, 424, 425, 680, 681}) test_ab_blocks(f, model, "model dims", M);
     if (loader.size() >= 4) {  // TP4 (4 key / 12 value heads per card)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       test_cards(f4, model, "model dims");

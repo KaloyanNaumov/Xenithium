@@ -25,9 +25,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/linear_attention/gdn.hpp"
+#include "xenithium/kernels/linear_attention/gdn_ab_block.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/stage_trace.hpp"
@@ -72,8 +74,10 @@ GdnRowsSizes gdn_rows_sizes(const GdnShape &s, int qkvz_n, int rows_max);
 
 // Step 2 of gdn_rows alone: the a | b dots of shape s's heads (s.card's) over m rows of x into ab (row stride ld >=
 // s.ab_n(), [a | b] per row), the bits gdn_rows writes into its scratch. The rows' owner runs it with every card's
-// weights for the GdnRowsScratch::ab_in of the others.
-sycl::event gdn_rows_ab(sycl::queue &q, const GdnShape &s, int m, const gdn_bf16 *x, const GdnWeights &w, float *ab, int ld);
+// weights for the GdnRowsScratch::ab_in of the others. `block`: the sub-group block (gdn_ab_block.hpp; each gives the
+// same bits), empty = gdn_ab_block's on q's device's launch profile; a block that does not divide the heads is refused.
+sycl::event gdn_rows_ab(sycl::queue &q, const GdnShape &s, int m, const gdn_bf16 *x, const GdnWeights &w, float *ab, int ld,
+                        std::optional<GdnAbBlock> block = std::nullopt);
 
 // x bf16 [m][hidden]; out bf16 [m][hidden]. The state's committed S and window win_in, plus the
 // pending log (log_y / log_ab rows [0, *accept)) of the previous decode step, are the history.

@@ -11,6 +11,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/card.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -23,12 +24,10 @@ constexpr int kVR = 4;  // value rows of S per work-item
 constexpr int kCh = 16;  // conv channels per work-item
 constexpr int kLog = kGdnRows;  // at most 4 replayed rows
 constexpr int kCvRows = 16;  // conv rows per work-item
-constexpr int kAbJ = 4;  // a | b heads per sub-group (1 if it does not divide the heads)
-constexpr int kAbRowsMany = 4;  // a | b rows per sub-group from kAbManyRows rows on (1 below)
-constexpr int kAbManyRows = 256;
-constexpr int kAbBigRows = 1024;  // from here 8 rows x 8 heads per sub-group
-constexpr int kAbRowsBig = 8;
-constexpr int kAbJBig = 8;
+constexpr int kAbJ = kGdnAbHeads;  // a | b heads per sub-group (gdn_ab_block.hpp)
+constexpr int kAbRowsMany = kGdnAbManyRowsBlock;
+constexpr int kAbRowsBig = kGdnAbBigRowsBlock;
+constexpr int kAbJBig = kGdnAbBigHeads;
 constexpr int kVCh = 64;  // v conv channels per work-item
 constexpr int kGateRun = 16;  // (row, head) gate / ln-decay indices per work-item
 
@@ -213,14 +212,21 @@ const char *gdn_stage_name(GdnStage s) {
 }
 
 // One 16-lane sub-group per (R rows, J of the a | b dots' heads). Each dot keeps the one-dot form's order (lane l sums
-// k = l, l + 16... then the sub-group reduction), so R and J change no bits; they cut the x / weight re-reads (8 rows x
-// 8 heads from 1,024 rows).
-sycl::event gdn_rows_ab(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, const GdnWeights &w, float *ab, int ld) {
+// k = l, l + 16... then the sub-group reduction), so R and J change no bits; they cut the x / weight re-reads. The
+// block is gdn_ab_block's on the queue's device's launch profile (the smallest that fits one wave), or `block`.
+sycl::event gdn_rows_ab(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, const GdnWeights &w, float *ab, int ld, std::optional<GdnAbBlock> block) {
   if (m < 1 || ld < s.ab_n() || !x || !w.a || !w.b || !ab) throw std::invalid_argument("gdn_rows_ab: rows / stride / buffers");
   const int vh = s.vh();
-  if (vh % kAbJ) return launch_ab<1, 1>(q, s, m, x, w, ab, ld);
-  if (m >= kAbBigRows && vh % kAbJBig == 0) return launch_ab<kAbRowsBig, kAbJBig>(q, s, m, x, w, ab, ld);
-  if (m >= kAbManyRows) return launch_ab<kAbRowsMany, kAbJ>(q, s, m, x, w, ab, ld);
+  const GdnAbBlock b = block.value_or(gdn_ab_block(rt::launch_profile(q.get_device()), m, vh));
+  if (!gdn_ab_block_fits(b, vh))
+    throw std::invalid_argument("gdn_rows_ab: block " + std::to_string(static_cast<int>(b)) + " does not divide " + std::to_string(vh) +
+                                " v heads; take gdn_ab_block's");
+  switch (b) {
+    case GdnAbBlock::one_dot: return launch_ab<1, 1>(q, s, m, x, w, ab, ld);
+    case GdnAbBlock::big: return launch_ab<kAbRowsBig, kAbJBig>(q, s, m, x, w, ab, ld);
+    case GdnAbBlock::four_rows: return launch_ab<kAbRowsMany, kAbJ>(q, s, m, x, w, ab, ld);
+    case GdnAbBlock::one_row: break;
+  }
   return launch_ab<1, kAbJ>(q, s, m, x, w, ab, ld);
 }
 
