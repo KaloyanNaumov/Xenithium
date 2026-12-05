@@ -33,6 +33,17 @@ inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCT
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
 }
 
+// acc + a b with one rounding (a fused multiply-add): every scaled accumulate of the W4A8 expert kernels (gate_up per
+// 128-k group, the down per segment; the first term as fma(a, b, -0), which is round(a b) bit for bit). Spelled out
+// because the compiler re-forms plain expressions by itself, differently per kernel: IGC fused `acc = f0 t0; acc += f1 t1`
+// into mad(acc, f1, t1) in the block pair but mad(round(f1 t1), f0, t0) in the fused kernel, and fast fp reassociated
+// f (s r) into (f s) r in some instances; y then differed by one bf16 ulp in ~6 % (then ~1.5 %) of the rows' outputs.
+// llvm.fma is neither reassociated nor re-fused, so the block pair and every fused form round alike.
+template <int N>
+inline esimd::simd<float, N> fma_acc(esimd::simd<float, N> acc, esimd::simd<float, N> a, esimd::simd<float, N> b) SYCL_ESIMD_FUNCTION {
+  return esimd::simd<float, N>(__builtin_elementwise_fma(a.data(), b.data(), acc.data()));
+}
+
 // ---- 4: gate_up -> h --------------------------------------------------------------------------------
 // One item per (segment, tile) computing both the gate and the up tile, so each x row is loaded
 // once per group for both.
@@ -542,8 +553,10 @@ inline void gate_up8_blk_body(int j, int n, int p0, int H, int I, int G, int k0,
     const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + kGu8ABytes);
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-      ag.template select<kW, 1>(r * kW) += esimd::simd<float, kW>(pg.template select<kW, 1>(r * kW)) * (sg * static_cast<float>(sa[r]));
-      au.template select<kW, 1>(r * kW) += esimd::simd<float, kW>(pu.template select<kW, 1>(r * kW)) * (su * static_cast<float>(sa[r]));
+      ag.template select<kW, 1>(r * kW) = fma_acc<kW>(ag.template select<kW, 1>(r * kW).read(), esimd::simd<float, kW>(pg.template select<kW, 1>(r * kW)),
+                                                      sg * static_cast<float>(sa[r]));
+      au.template select<kW, 1>(r * kW) = fma_acc<kW>(au.template select<kW, 1>(r * kW).read(), esimd::simd<float, kW>(pu.template select<kW, 1>(r * kW)),
+                                                      su * static_cast<float>(sa[r]));
     }
     if ((g + 1) % KG == 0) esimd::barrier();  // the last group ends on one: the SLM is free for the amaxes below
   }
@@ -614,7 +627,8 @@ sycl::event gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const 
 
 // down: 16 threads per block, the block's int8 h rows staged as s8 A tiles [piece][8-row block][8][32] with their
 // segment scales; each thread walks the output tile pairs p = j, j + 16..., and per segment runs an int32 chain over
-// its 32-k pieces (one s8 x s4 call each) per (tile, 8-row block), then acc += float(sum) x (column scale x row scale).
+// its 32-k pieces (one s8 x s4 call each) per (tile, 8-row block), then acc += float(sum) x (column scale x row scale)
+// (past the first segment as one fma: fma_acc).
 // NP: 32-k pieces per card (5, 8 or 10); P1: the first segment's pieces (compile time, one body per card's split); PK: the
 // blob's k piece (32 at TP4, 64 at TP2: a 64-k piece holds two 32-k pieces back to back in each tile's bytes). Five
 // pieces load every piece's codes of the pair at once; eight and ten load a segment's at a time (registers). Bounded by
@@ -701,11 +715,11 @@ inline void down8_blk_body(int j, int n, int p0, int H, int I, const uint8_t *co
         const float ra = sa[sg * R + r];
         const esimd::simd<float, kW> f0 = s0.template select<kW, 1>(r * kW), f1 = s1.template select<kW, 1>(r * kW);
         if (sg == 0) {
-          acc0.template select<kW, 1>(r * kW) = f0 * (sc0 * ra);
-          acc1.template select<kW, 1>(r * kW) = f1 * (sc1 * ra);
+          acc0.template select<kW, 1>(r * kW) = fma_acc<kW>(esimd::simd<float, kW>(-0.f), f0, sc0 * ra);
+          acc1.template select<kW, 1>(r * kW) = fma_acc<kW>(esimd::simd<float, kW>(-0.f), f1, sc1 * ra);
         } else {
-          acc0.template select<kW, 1>(r * kW) += f0 * (sc0 * ra);
-          acc1.template select<kW, 1>(r * kW) += f1 * (sc1 * ra);
+          acc0.template select<kW, 1>(r * kW) = fma_acc<kW>(acc0.template select<kW, 1>(r * kW).read(), f0, sc0 * ra);
+          acc1.template select<kW, 1>(r * kW) = fma_acc<kW>(acc1.template select<kW, 1>(r * kW).read(), f1, sc1 * ra);
         }
       }
     }
