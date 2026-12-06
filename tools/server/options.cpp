@@ -308,7 +308,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--moe-cpu-min-cold", "N", i32(o.moe_cpu_min_cold)},
       {"--moe-cpu-timeout-ms", "MS", i32(o.moe_cpu_timeout_ms)},
       // drafters
-      {"--mtp", "DIR", str(o.mtp)},
+      {"--mtp", "DIR|self", str(o.mtp)},
       {"--mtp-depth", "N", i32(o.mtp_depth)},
       {"--drafter", "0|1", i32(o.drafter)},
       {"--draft-vocab", "K", i32(o.draft_vocab)},

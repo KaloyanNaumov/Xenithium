@@ -1561,7 +1561,7 @@ std::vector<Spec> schema() {
     s.names = {{"", "off"}, {"self", "the model's own MTP layer"}};
   }
   {
-    auto &s = add("XEN_DRAFTER","Checkpoint drafter", spec, Kind::Bool);
+    auto &s = add("XEN_DRAFTER", "Checkpoint drafter", spec, Kind::Bool);
     s.scope = Scope::Qwen35;
   }
   {

@@ -14,6 +14,7 @@
 
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -52,6 +53,15 @@ int step_rows_cap_of(const serve::Options &o) {
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
   return o.tp == 4 && !c.fp8_experts() ? "w4a8" : "w4a16";
+}
+
+// --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),
+// refused before the load when the checkpoint has none.
+std::string mtp_dir_of(const serve::Options &o) {
+  if (o.mtp != "self") return o.mtp;
+  if (!model::Checkpoint::open(o.model_dir).find(std::string(kMtpLayer) + "mlp.gate.weight"))
+    throw serve::OptionError("--mtp self: " + o.model_dir + " ships no MTP layer (no " + kMtpLayer + "* tensors); give the drafter's directory instead");
+  return o.model_dir;
 }
 
 // --vision 1 (serve::vision_plan): the tower's VRAM kept free through the reserve while the hot experts fill the cards;
@@ -93,8 +103,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.exchange = o.expert_exchange == "on";
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   mo.threads = o.threads;
-  // --mtp self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, the target's expert format)
-  mo.mtp_dir = o.mtp == "self" ? o.model_dir : o.mtp;
+  mo.mtp_dir = mtp_dir_of(o);
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
