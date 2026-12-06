@@ -1,15 +1,23 @@
 // Gate G3 for the FP8 routed experts (MoeShape::fp8, kernels/moe/moe_fp8.hpp): E4M3 codes with 128 x 128 block scales,
-// widened in the DPAS tile, against the host reference on the dequantised experts (e4m3 value x scale, sums in double).
-// Cases, at Qwen4-35B-A3B's dims (hidden 2048, inter 512, shared 512, top-8):
-//   synthetic   64 experts, codes from N(0, 0.02) quantised per block (amax / 448), random bf16 router, int8 shared;
-//   real rows   the FP8 checkpoint's own experts, router and shared expert of a layer (and of the MTP layer), read
-//               tensor by tensor ($XEN_FP8_CKPT, default ~/models/qwen4-35b-a3b-fp8; skipped when absent);
-//               only the experts the rows route to are read.
-// Paths: decode (moe_decode, one card, TP1: every shape 4 / 8 / 16 / 32), prefill rows (moe_rows, TP1), and the TP2
-// halves on one card: card 0's then card 1's blobs (decode: the route record from the reference's logits, then the FP8
-// pair; rows: moe_rows in split mode), each card's partial vs its half of the reference, and p0 + p1 vs the whole.
-// Gate: >= 95 % of the outputs within one bf16 step of the reference (the spacing of bf16 at |ref|), the top-8 ids
-// identical to the reference's, run-to-run bit-identical.
+// widened in the DPAS tile.
+//
+// Kernel gates, bit-exact against the host reference with the kernels' rounding points (fp8_gate_up_ref /
+// fp8_down_ref in fp8_experts.hpp), on inputs whose every sum the kernels form is exact in fp32 in any order (the
+// reference reports it, and the gate requires it), at Qwen4-35B-A3B's dims (hidden 2048, inter 512, top-8):
+//   gate_up  integer activations 0..3 (one row all zero), gate codes 0 or 1..15, up codes 0 or +-1..15,
+//            power-of-two block scales: every bf16 g is 0 or at least 17, where fp32 sigmoid is 0.5 or 1 on the host and
+//            the device alike, so h = bf16(bf16 g * sigmoid * bf16 u) is determined bit for bit;
+//   down     h written by the test (teacher forcing): integers -4..4 against codes 0 or +-1..15 with power-of-two
+//            scales, and one-hot h rows against every finite code with checkpoint-like scales (each output a single
+//            product; every code read at least once);
+// on the decode pair (moe_fp8_gate_up at ksplit 1 / 2 / 4 / 8 over 1-32 rows, routes from chosen logits;
+// moe_fp8_down with y in fp32 and in bf16) and the moe_rows pair (segments from a moe_rows call), on one card and on
+// each TP2 half; slot rows a route does not carry stay untouched.
+// Block checks (bounded): moe_decode and moe_rows end to end on real-valued data (synthetic experts, and the FP8
+// checkpoint's own layers when present: $XEN_FP8_CKPT, default ~/models/qwen4-35b-a3b-fp8, only the routed experts
+// read): top-8 ids == the host reference's, run-to-run bit-identical, a8 refused, and out within the int4 MoE gate's
+// bound (test_moe) of the double reference: every element within 2 bf16 ulps of max(|ref|, row rms), at most 1 % of
+// bf16 outputs differing at all; decode against the reference fed the device's h (teacher forcing at h).
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -22,6 +30,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -47,36 +56,34 @@ void expect(bool ok, const std::string &what) {
   if (!ok) ++g_failures;
 }
 
-// ---- the metric: within one bf16 step of the reference ----------------------------------------------------------
-struct Gate {
-  size_t n = 0, within = 0;
-  double max_abs = 0, max_steps = 0, worst_scaled = 0;
-  void add(double dev, double ref, double rms) {
-    ++n;
-    const double d = std::fabs(dev - ref);
-    int e = 0;
-    std::frexp(ref, &e);
-    const double step = ref == 0 ? 0 : std::ldexp(1.0, e - 8);  // bf16: 8 significant bits
-    if (d <= step) ++within;
-    max_abs = std::max(max_abs, d);
-    if (step > 0) max_steps = std::max(max_steps, d / step);
-    worst_scaled = std::max(worst_scaled, d / std::max({std::fabs(ref), rms, 1e-30}));
-  }
+// ---- the block checks' bound: the int4 MoE gate's (test_moe) ---------------------------------------------------
+constexpr double kBlockBound = 1.0 / 128;  // 2 bf16 ulps of max(|ref|, row rms)
+constexpr double kBlockDifferMax = 0.01;   // bf16 outputs differing from the reference at all
+struct Bound {
+  bool count_differ = true;  // false: fp32 outputs against a double reference (they never compare equal)
+  size_t n = 0, differ = 0;
+  double worst = 0;
   // rows of `row` values; rms per row of the reference
   void add_rows(const float *dev, const double *ref, size_t count, size_t row) {
     for (size_t r0 = 0; r0 < count; r0 += row) {
       double ss = 0;
       for (size_t i = r0; i < r0 + row; ++i) ss += ref[i] * ref[i];
       const double rms = std::sqrt(ss / static_cast<double>(row));
-      for (size_t i = r0; i < r0 + row; ++i) add(dev[i], ref[i], rms);
+      for (size_t i = r0; i < r0 + row; ++i) {
+        ++n;
+        differ += static_cast<double>(dev[i]) != ref[i];
+        worst = std::max(worst, std::fabs(dev[i] - ref[i]) / std::max({std::fabs(ref[i]), rms, 1e-30}));
+      }
     }
   }
-  double frac() const { return n ? static_cast<double>(within) / static_cast<double>(n) : 0; }
-  bool ok() const { return n > 0 && frac() >= 0.95; }
+  bool ok() const { return n > 0 && worst <= kBlockBound && (!count_differ || static_cast<double>(differ) <= kBlockDifferMax * static_cast<double>(n)); }
   std::string text() const {
     char b[200];
-    std::snprintf(b, sizeof b, "%.2f %% of %zu within 1 bf16 step, max |d| %.3g (%.1f steps), worst %.2e of max(|ref|, rms)", 100.0 * frac(), n, max_abs,
-                  max_steps, worst_scaled);
+    if (count_differ)
+      std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (bound %.2e), %zu / %zu differ (%.3f %%)", worst, kBlockBound, differ, n,
+                    100.0 * static_cast<double>(differ) / static_cast<double>(std::max<size_t>(n, 1)));
+    else
+      std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (bound %.2e) over %zu", worst, kBlockBound, n);
     return b;
   }
 };
@@ -95,12 +102,14 @@ struct Bank {
   std::vector<int8_t> sgu_p, sdn_p;
   std::vector<float> sgu_s, sdn_s;
   k::MoeRefWeights ref;
+  bool float_ref = true;  // the block checks' dequantised experts (the kernel gates read the codes)
   std::map<int, Src> src;
   std::map<int, std::unique_ptr<k::MoeRefExpert>> deq;
   std::function<Src(int)> load;
   void ensure(int e) {
     if (src.count(e)) return;
     src[e] = load(e);
+    if (!float_ref) return;
     auto r = std::make_unique<k::MoeRefExpert>();
     k::fp8_dequant_expert(H, I, src[e].view(), r->gate, r->up, r->down);
     ref.experts[static_cast<size_t>(e)] = r.get();
@@ -190,20 +199,24 @@ void set_router(Bank &b, const std::vector<uint16_t> &rows /* [E + 1][H] */) {
     }
   b.ref.experts.assign(static_cast<size_t>(b.E), nullptr);
 }
+// The synthetic bank's router (random bf16) and int8 shared expert.
+void synthetic_router_and_shared(Bank &b, std::mt19937 &rng) {
+  std::normal_distribution<float> nd(0.f, 1.f / std::sqrt(static_cast<float>(b.H)));
+  std::vector<uint16_t> rows(static_cast<size_t>(b.E + 1) * b.H);
+  for (auto &v : rows) v = k::bf16_bits(nd(rng));
+  set_router(b, rows);
+  std::vector<float> sgu_deq, sdn_deq;
+  make_i8(rng, 2 * b.SI, b.H, 0.0006f, b.sgu_p, b.sgu_s, sgu_deq);
+  make_i8(rng, b.H, b.SI, 0.0006f, b.sdn_p, b.sdn_s, sdn_deq);
+  set_shared(b, sgu_deq, sdn_deq);
+}
 
 std::unique_ptr<Bank> synthetic_bank(uint32_t seed) {
   auto b = std::make_unique<Bank>();
   b->name = "synthetic";
   b->E = 64;
   std::mt19937 rng(seed);
-  std::normal_distribution<float> nd(0.f, 1.f / std::sqrt(static_cast<float>(b->H)));
-  std::vector<uint16_t> rows(static_cast<size_t>(b->E + 1) * b->H);
-  for (auto &v : rows) v = k::bf16_bits(nd(rng));
-  set_router(*b, rows);
-  std::vector<float> sgu_deq, sdn_deq;
-  make_i8(rng, 2 * b->SI, b->H, 0.0006f, b->sgu_p, b->sgu_s, sgu_deq);
-  make_i8(rng, b->H, b->SI, 0.0006f, b->sdn_p, b->sdn_s, sdn_deq);
-  set_shared(*b, sgu_deq, sdn_deq);
+  synthetic_router_and_shared(*b, rng);
   const int H = b->H, I = b->I;
   b->load = [H, I, seed](int e) {
     std::mt19937 r(seed * 7919u + static_cast<uint32_t>(e));
@@ -214,6 +227,82 @@ std::unique_ptr<Bank> synthetic_bank(uint32_t seed) {
     return s;
   };
   return b;
+}
+
+// ---- exact inputs: every sum the kernels form is exact in fp32, in any order --------------------------------------
+// Activations: integers 0..kExactXMax (bf16-exact), every 1 in kExactZeroRowEvery rows all zero. Windowed codes: the
+// e4m3 exponent fields kWindowExpLo..kWindowExpHi (values 1..15, a 1/8 step at the smallest), zero 1 in
+// kWindowZeroOdds. Block scales 2^kScaleExpLo..2^0. With hidden 2048 a gate / up sum stays below 2^17 at a grid of
+// 2^-6: under fp32's 2^24 steps; down sums over 512 k likewise. Gate codes are non-negative, so g >= 17 unless the
+// row is zero (the reference checks both).
+constexpr int kExactXMax = 3;
+constexpr int kExactZeroRow = 2;  // the degenerate row (all-zero x)
+constexpr int kTeacherHMax = 4;
+constexpr int kWindowExpLo = 7, kWindowExpHi = 10;
+constexpr int kWindowZeroOdds = 8;
+constexpr int kScaleExpLo = -3;
+constexpr uint8_t kE4m3NanMagnitude = 0x7F;  // S.1111.111: the only NaN codes
+constexpr int kFiniteCodes = 254;
+// Checkpoint-like down scales for the one-hot rows (any fp32 value: each output is one product).
+constexpr float kSweepScaleLo = 1e-4f, kSweepScaleHi = 1e-2f;
+
+enum class DownData { window_dense, all_codes_one_hot };
+
+uint8_t window_code(std::mt19937 &rng, bool signed_codes) {
+  if (std::uniform_int_distribution<int>(0, kWindowZeroOdds - 1)(rng) == 0) return 0;
+  const int e = std::uniform_int_distribution<int>(kWindowExpLo, kWindowExpHi)(rng), m = std::uniform_int_distribution<int>(0, 7)(rng);
+  const bool negative = signed_codes && (rng() & 1u);
+  return static_cast<uint8_t>((negative ? 0x80 : 0) | (e << 3) | m);
+}
+uint8_t finite_code(std::mt19937 &rng) {
+  for (;;) {
+    const auto c = static_cast<uint8_t>(rng() & 0xFFu);
+    if ((c & 0x7F) != kE4m3NanMagnitude) return c;
+  }
+}
+std::vector<float> pow2_scales(std::mt19937 &rng, size_t n) {
+  std::vector<float> s(n);
+  for (auto &v : s) v = std::ldexp(1.f, std::uniform_int_distribution<int>(kScaleExpLo, 0)(rng));
+  return s;
+}
+
+std::unique_ptr<Bank> exact_bank(uint32_t seed, DownData down) {
+  auto b = std::make_unique<Bank>();
+  b->name = down == DownData::window_dense ? "exact" : "exact one-hot";
+  b->E = 64;
+  b->float_ref = false;
+  std::mt19937 rng(seed);
+  synthetic_router_and_shared(*b, rng);
+  const int H = b->H, I = b->I;
+  b->load = [H, I, seed, down](int e) {
+    std::mt19937 r(seed * 7919u + static_cast<uint32_t>(e));
+    const size_t n = static_cast<size_t>(I) * H, blocks = n / (k::kFp8Block * k::kFp8Block);
+    Src s;
+    s.g.resize(n), s.u.resize(n), s.d.resize(n);
+    for (auto &c : s.g) c = window_code(r, false);
+    for (auto &c : s.u) c = window_code(r, true);
+    s.gs = pow2_scales(r, blocks), s.us = pow2_scales(r, blocks);
+    if (down == DownData::window_dense) {
+      for (auto &c : s.d) c = window_code(r, true);
+      s.ds = pow2_scales(r, blocks);
+    } else {
+      for (auto &c : s.d) c = finite_code(r);
+      s.ds.resize(blocks);
+      std::uniform_real_distribution<float> us(kSweepScaleLo, kSweepScaleHi);
+      for (auto &v : s.ds) v = us(r);
+    }
+    return s;
+  };
+  for (int e = 0; e < b->E; ++e) b->ensure(e);
+  return b;
+}
+std::vector<float> exact_x(int H, int rows, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> ui(0, kExactXMax);
+  std::vector<float> x(static_cast<size_t>(rows) * H);
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < H; ++c) x[static_cast<size_t>(r) * H + c] = r == kExactZeroRow ? 0.f : static_cast<float>(ui(rng));
+  return x;
 }
 
 // ---- the checkpoint, read one tensor at a time --------------------------------------------------------------------
@@ -294,7 +383,8 @@ struct Dev {
   k::MoeScratch sc;
   k::MoeRowsScratch rs;
   bf16 *x = nullptr, *out = nullptr;
-  float *logits_in = nullptr;  // decode halves: the reference's logits
+  float *logits_in = nullptr;  // decode kernel gates: the chosen logits
+  size_t h_rows = 0;           // rs.h / rs.y rows (list positions)
 };
 template <typename T>
 T *up(xenithium::Fabric &f, const std::vector<T> &v, std::vector<void *> &mem) {
@@ -360,6 +450,7 @@ Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std
   rs.hq = static_cast<int8_t *>(dev(z.hq));
   rs.hs = static_cast<float *>(dev(z.hs * 4));
   rs.part = static_cast<float *>(dev(static_cast<size_t>(R) * b.H * 4));
+  d.h_rows = z.y / static_cast<size_t>(b.H);
   d.x = reinterpret_cast<bf16 *>(up(f, xb, d.mem));
   d.out = static_cast<bf16 *>(dev(std::max<size_t>(static_cast<size_t>(R), cap) * b.H * 2));
   d.logits_in = static_cast<float *>(dev(cap * (b.E + 1) * 4));
@@ -369,16 +460,23 @@ void free_dev(xenithium::Fabric &f, Dev &d) {
   for (void *p : d.mem) f.release(p);
   d.mem.clear();
 }
-std::vector<uint16_t> read16(sycl::queue &q, const bf16 *p, size_t n) {
-  std::vector<uint16_t> v(n);
-  q.memcpy(v.data(), p, n * 2).wait();
+template <typename T>
+std::vector<T> read_back(sycl::queue &q, const void *p, size_t n) {
+  std::vector<T> v(n);
+  q.memcpy(v.data(), p, n * sizeof(T)).wait();
   return v;
 }
+std::vector<uint16_t> read16(sycl::queue &q, const bf16 *p, size_t n) { return read_back<uint16_t>(q, p, n); }
 std::vector<double> as_double(const std::vector<float> &v) { return {v.begin(), v.end()}; }
 std::vector<float> bf_floats(const std::vector<uint16_t> &v) {
   std::vector<float> f(v.size());
   for (size_t i = 0; i < v.size(); ++i) f[i] = k::bf16_value(v[i]);
   return f;
+}
+std::vector<uint16_t> bf_bits_of(const std::vector<float> &x) {
+  std::vector<uint16_t> b(x.size());
+  for (size_t i = 0; i < x.size(); ++i) b[i] = k::bf16_bits(x[i]);
+  return b;
 }
 bool ids_equal(const std::vector<int32_t> &dev, const std::vector<int32_t> &ref, int rows, int K) {
   for (int r = 0; r < rows; ++r) {
@@ -389,33 +487,273 @@ bool ids_equal(const std::vector<int32_t> &dev, const std::vector<int32_t> &ref,
   }
   return true;
 }
-// h of the reference's (row, expert) keys vs the device's: bf16 values equal / off by more than one ulp.
-struct HStat {
-  size_t n = 0, off = 0, far = 0;
+uint32_t float_bits(float v) {
+  uint32_t b = 0;
+  std::memcpy(&b, &v, 4);
+  return b;
+}
+
+// ---- the kernel gates: bit-exact against fp8_gate_up_ref / fp8_down_ref -------------------------------------------
+constexpr uint8_t kPoison = 0xA5;  // fill of every output buffer before a launch: rows the kernels must not store keep it
+constexpr uint16_t kPoison16 = 0xA5A5;
+constexpr uint32_t kPoison32 = 0xA5A5A5A5u;
+
+// The references of one card configuration, by (token row, expert): h from the exact x, the teacher h, y from it.
+class ExactRefs {
+ public:
+  ExactRefs(const Bank &b, const std::vector<float> &x, DownData down, int cards, int card)
+      : b_(b), x_(x), down_(down), lay_(k::fp8_expert_layout(b.H, b.I, cards)), card_(card) {}
+  struct Pair {
+    std::vector<float> h;        // [inter_c] from x (bf16 values)
+    std::vector<float> h_teach;  // [inter_c] the down gates' input
+    std::vector<float> y, y_bf16;  // [hidden] from h_teach
+  };
+  const Pair &at(int row, int e, bool want_h) {
+    Pair &p = pairs_[{row, e}];
+    const k::Fp8ExpertSrc src = b_.src.at(e).view();
+    if (want_h && p.h.empty()) {
+      const k::Fp8GateUpRef r = k::fp8_gate_up_ref(lay_, src, card_, x_.data() + static_cast<size_t>(row) * b_.H, 1, 1);
+      order_free_ &= r.order_free;
+      for (const float g : r.g) {
+        const float gb = k::bf16_value(k::bf16_bits(g));
+        sigmoid_exact_ &= gb == 0.f || gb >= k::kFp8SigmoidOneFrom;
+      }
+      p.h = r.h;
+    }
+    if (p.y.empty()) {
+      p.h_teach = teacher_h(row, e);
+      const k::Fp8DownRef y = k::fp8_down_ref(lay_, src, card_, p.h_teach.data(), 1, false);
+      const k::Fp8DownRef yb = k::fp8_down_ref(lay_, src, card_, p.h_teach.data(), 1, true);
+      order_free_ &= y.order_free && yb.order_free;
+      p.y = y.y, p.y_bf16 = yb.y;
+      if (down_ == DownData::all_codes_one_hot) note_codes(p.h_teach, e);
+    }
+    return p;
+  }
+  const k::Fp8ExpertLayout &layout() const { return lay_; }
+  int card() const { return card_; }
+  // every sum exact in any order, and every g where fp32 sigmoid is exact (the gate's premise)
+  bool premise() const { return order_free_ && sigmoid_exact_; }
+  std::string premise_text() const {
+    return std::string("sums order-free ") + (order_free_ ? "yes" : "NO") + ", every bf16 g 0 or >= 17 " + (sigmoid_exact_ ? "yes" : "NO");
+  }
+  size_t codes_read() const { return codes_.size(); }
+
+ private:
+  std::vector<float> teacher_h(int row, int e) const {
+    std::mt19937 rng(static_cast<uint32_t>(row) * 1000003u + static_cast<uint32_t>(e) * 7919u + static_cast<uint32_t>(card_) * 13u);
+    std::vector<float> h(static_cast<size_t>(lay_.inter_c), 0.f);
+    if (down_ == DownData::window_dense) {
+      std::uniform_int_distribution<int> ui(-kTeacherHMax, kTeacherHMax);
+      for (auto &v : h) v = static_cast<float>(ui(rng));
+    } else {
+      h[rng() % h.size()] = 1.f;
+    }
+    return h;
+  }
+  void note_codes(const std::vector<float> &h, int e) {
+    const size_t kk = static_cast<size_t>(std::find(h.begin(), h.end(), 1.f) - h.begin());
+    const uint8_t *down = b_.src.at(e).d.data();
+    for (int n = 0; n < b_.H; ++n) codes_.insert(down[static_cast<size_t>(n) * b_.I + static_cast<size_t>(card_) * lay_.inter_c + kk]);
+  }
+  const Bank &b_;
+  const std::vector<float> &x_;
+  DownData down_;
+  k::Fp8ExpertLayout lay_;
+  int card_;
+  std::map<std::pair<int, int>, Pair> pairs_;
+  bool order_free_ = true, sigmoid_exact_ = true;
+  std::set<uint8_t> codes_;
+};
+
+// Mismatch counts of one kernel gate: values against the reference, untouched rows against the poison.
+struct BitCount {
+  size_t n = 0, off = 0, rows_untouched = 0, rows_written = 0;
   std::string text() const {
-    char b[120];
-    std::snprintf(b, sizeof b, "h: %zu / %zu differ, %zu by more than 1 ulp", off, n, far);
+    char b[160];
+    std::snprintf(b, sizeof b, "%zu / %zu values differ, %zu stray rows written (%zu rows untouched)", off, n, rows_written, rows_untouched);
     return b;
   }
+  bool ok() const { return n > 0 && off == 0 && rows_written == 0; }
 };
-void h_add(HStat &st, float dev, float ref) {
-  ++st.n;
-  if (dev != ref) {
-    ++st.off;
-    auto lin = [](float v) {
-      const int bb = k::bf16_bits(v);
-      return (bb & 0x8000) ? -(bb & 0x7fff) : bb;
+void count_bf16(BitCount &c, const uint16_t *dev, const std::vector<float> &ref) {
+  for (size_t i = 0; i < ref.size(); ++i) c.off += dev[i] != k::bf16_bits(ref[i]), ++c.n;
+}
+void count_untouched16(BitCount &c, const uint16_t *dev, size_t n) {
+  const bool clean = std::all_of(dev, dev + n, [](uint16_t v) { return v == kPoison16; });
+  ++(clean ? c.rows_untouched : c.rows_written);
+}
+
+// Each decode row's routed experts (topk distinct of E), chosen by the test so the experts are known before the load.
+std::vector<std::vector<int>> chosen_routes(int rows, int E, int K, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<std::vector<int>> v(static_cast<size_t>(rows));
+  std::vector<int> all(static_cast<size_t>(E));
+  std::iota(all.begin(), all.end(), 0);
+  for (auto &r : v) {
+    std::shuffle(all.begin(), all.end(), rng);
+    r.assign(all.begin(), all.begin() + K);
+  }
+  return v;
+}
+// Logits that route row r to routes[r] (the chosen experts well above the rest, distinct), the shared gate's column 0.
+std::vector<float> route_logits(const std::vector<std::vector<int>> &routes, int rows, int M, int E) {
+  std::vector<float> lg(static_cast<size_t>(M) * (E + 1), 0.f);
+  for (int r = 0; r < rows; ++r) {
+    for (int e = 0; e < E; ++e) lg[static_cast<size_t>(r) * (E + 1) + e] = -4.f + 0.01f * static_cast<float>(e);
+    for (size_t j = 0; j < routes[static_cast<size_t>(r)].size(); ++j)
+      lg[static_cast<size_t>(r) * (E + 1) + routes[static_cast<size_t>(r)][j]] = 4.f + 0.25f * static_cast<float>(j);
+  }
+  return lg;
+}
+
+// Decode pair: moe_fp8_gate_up at every ksplit, then moe_fp8_down on the teacher h with y in fp32 and in bf16.
+void exact_decode(Dev &d, const Bank &b, ExactRefs &refs, const std::vector<int> &rows_list, bool gate_up) {
+  sycl::queue &q = *d.q;
+  const k::MoeShape s0 = d.s;
+  const int H = b.H, E = b.E, K = b.K, IC = s0.inter_local(), HW = std::max(s0.inter, s0.shared_inter);
+  const auto routes = chosen_routes(32, E, K, 4242u);
+  const std::string tag = b.name + " decode " + (s0.cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(s0.card));
+  for (const int rows : rows_list) {
+    const int M = k::row_shape(rows), live = rows * K;
+    const auto lg = route_logits(routes, rows, M, E);
+    q.memcpy(d.logits_in, lg.data(), lg.size() * 4).wait();
+    k::moe_route(q, s0, rows, d.logits_in, E + 1, d.w.blobs, d.sc.route);
+    k::MoeRoute rt;
+    q.memcpy(&rt, d.sc.route, sizeof rt).wait();
+    bool route_ok = true;
+    for (int r = 0; r < rows; ++r) {
+      std::vector<int> got(rt.ids[r], rt.ids[r] + K), want = routes[static_cast<size_t>(r)];
+      std::sort(got.begin(), got.end()), std::sort(want.begin(), want.end());
+      route_ok &= got == want;
+    }
+    expect(route_ok, tag + " rows " + std::to_string(rows) + ": the route record carries the chosen experts");
+    auto slot_rows = [&](auto &&fn) {  // fn(u, r, routed)
+      for (int u = 0; u < rt.count; ++u)
+        for (int r = 0; r < M; ++r) fn(u, r, ((rt.mask[u] >> r) & 1u) != 0);
     };
-    if (std::abs(lin(dev) - lin(ref)) > 1) ++st.far;
+    if (gate_up) {
+      for (const int ks : {1, 2, 4, 8}) {
+        q.memset(d.sc.h, kPoison, k::moe_h_elems(s0) * 2).wait();
+        k::moe_fp8_gate_up(q, s0, M, live, d.x, d.w, d.sc, ks);
+        q.wait_and_throw();
+        const auto h = read16(q, d.sc.h, k::moe_h_elems(s0));
+        BitCount c;
+        slot_rows([&](int u, int r, bool routed) {
+          const uint16_t *row = h.data() + (static_cast<size_t>(u) * M + r) * HW;
+          if (routed) count_bf16(c, row, refs.at(r, rt.expert[u], true).h);
+          else count_untouched16(c, row, static_cast<size_t>(IC));
+        });
+        expect(c.ok(), tag + " rows " + std::to_string(rows) + " (shape " + std::to_string(M) + ") gate_up ksplit " + std::to_string(ks) +
+                           ": h bit-exact vs fp8_gate_up_ref, " + c.text());
+      }
+    }
+    std::vector<uint16_t> teach(k::moe_h_elems(s0), kPoison16);
+    slot_rows([&](int u, int r, bool routed) {
+      if (!routed) return;
+      const auto bits = bf_bits_of(refs.at(r, rt.expert[u], false).h_teach);
+      std::copy(bits.begin(), bits.end(), teach.begin() + static_cast<std::ptrdiff_t>((static_cast<size_t>(u) * M + r) * HW));
+    });
+    q.memcpy(d.sc.h, teach.data(), teach.size() * 2).wait();
+    for (const bool round_y : {false, true}) {
+      k::MoeShape s = s0;
+      s.down_bf16 = round_y;
+      q.memset(d.sc.partial, kPoison, k::moe_partial_elems(s) * 4).wait();
+      k::moe_fp8_down(q, s, M, live, d.w, d.sc);
+      q.wait_and_throw();
+      const auto y = read_back<uint32_t>(q, d.sc.partial, k::moe_partial_elems(s));
+      BitCount c;
+      slot_rows([&](int u, int r, bool routed) {
+        const uint32_t *row = y.data() + (static_cast<size_t>(u) * M + r) * H;
+        if (!routed) {
+          ++(std::all_of(row, row + H, [](uint32_t v) { return v == kPoison32; }) ? c.rows_untouched : c.rows_written);
+          return;
+        }
+        const auto &p = refs.at(r, rt.expert[u], false);
+        const std::vector<float> &want = round_y ? p.y_bf16 : p.y;
+        for (int n = 0; n < H; ++n) c.off += row[n] != float_bits(want[static_cast<size_t>(n)]), ++c.n;
+      });
+      expect(c.ok(), tag + " rows " + std::to_string(rows) + " down (y " + (round_y ? "bf16" : "fp32") + "): bit-exact vs fp8_down_ref, " + c.text());
+    }
   }
 }
 
-// ---- decode, one card, TP1 -----------------------------------------------------------------------------------------
+// moe_rows pair: the segments of a moe_rows call, then moe_rows_fp8_down alone on the teacher h.
+void exact_rows(Dev &d, const Bank &b, ExactRefs &refs, int R, const std::vector<int> &m_list, bool gate_up) {
+  sycl::queue &q = *d.q;
+  const k::MoeShape &s = d.s;
+  const int H = b.H, IC = s.inter_local();
+  const std::string tag = b.name + " rows " + (s.cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(s.card));
+  for (const int M : m_list) {
+    k::MoeRowsWire rw;
+    rw.split = true, rw.rows_max = R;
+    q.memset(d.rs.h, kPoison, d.h_rows * IC * 2).wait();
+    k::moe_rows(q, s, M, d.x, d.w, d.rs, s.cards > 1 ? &rw : nullptr, 0, d.out, false);
+    q.wait_and_throw();
+    const int segs = read_back<int32_t>(q, d.rs.seg_n, 1)[0];
+    const auto seg = read_back<int32_t>(q, d.rs.seg, static_cast<size_t>(segs) * 4);
+    const auto row = read_back<int32_t>(q, d.rs.row, d.h_rows);
+    auto each_row = [&](auto &&fn) {  // fn(list position, token row, expert)
+      for (int i = 0; i < segs; ++i)
+        for (int j = 0; j < seg[static_cast<size_t>(i) * 4 + 2]; ++j) {
+          const int pos = seg[static_cast<size_t>(i) * 4 + 1] + j;
+          fn(pos, row[static_cast<size_t>(pos)], seg[static_cast<size_t>(i) * 4]);
+        }
+    };
+    if (gate_up) {
+      const auto h = read16(q, d.rs.h, d.h_rows * IC);
+      BitCount c;
+      each_row([&](int pos, int r, int e) { count_bf16(c, h.data() + static_cast<size_t>(pos) * IC, refs.at(r, e, true).h); });
+      expect(c.ok() && segs > 0, tag + " m " + std::to_string(M) + " (" + std::to_string(segs) + " segments) gate_up: h bit-exact vs fp8_gate_up_ref, " + c.text());
+    }
+    std::vector<uint16_t> teach(d.h_rows * IC, kPoison16);
+    std::vector<char> stored(d.h_rows, 0);
+    each_row([&](int pos, int r, int e) {
+      const auto bits = bf_bits_of(refs.at(r, e, false).h_teach);
+      std::copy(bits.begin(), bits.end(), teach.begin() + static_cast<std::ptrdiff_t>(pos) * IC);
+      stored[static_cast<size_t>(pos)] = 1;
+    });
+    q.memcpy(d.rs.h, teach.data(), teach.size() * 2).wait();
+    q.memset(d.rs.y, kPoison, d.h_rows * H * 2).wait();
+    k::moe_rows_fp8_down(q, s, k::moe_rows_max_segs(s, M), d.w, d.rs);
+    q.wait_and_throw();
+    const auto y = read16(q, d.rs.y, d.h_rows * H);
+    BitCount c;
+    each_row([&](int pos, int r, int e) { count_bf16(c, y.data() + static_cast<size_t>(pos) * H, refs.at(r, e, false).y_bf16); });
+    for (size_t pos = 0; pos < d.h_rows; ++pos)
+      if (!stored[pos]) count_untouched16(c, y.data() + pos * H, static_cast<size_t>(H));
+    expect(c.ok(), tag + " m " + std::to_string(M) + " down: y bit-exact vs fp8_down_ref, " + c.text());
+  }
+}
+
+// Every card configuration (TP1; TP2 card 0, card 1) of one exact bank: decode 1-32 rows, moe_rows 1-37 rows.
+void exact_kernel_gates(xenithium::Fabric &f, Bank &b, DownData down, bool gate_up) {
+  constexpr int R = 37;
+  const auto x = exact_x(b.H, R, 77u);
+  const auto xb = bf_bits_of(x);
+  for (const auto &[cards, card] : std::vector<std::pair<int, int>>{{1, 0}, {2, 0}, {2, 1}}) {
+    ExactRefs refs(b, x, down, cards, card);
+    Dev d = make_dev(f, b, cards, card, xb, R);
+    exact_decode(d, b, refs, {1, 5, 8, 13, 32}, gate_up);
+    exact_rows(d, b, refs, R, {1, 16, R}, gate_up);
+    free_dev(f, d);
+    const std::string tag = b.name + " " + (cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(card));
+    expect(refs.premise(), tag + ": the inputs make every compared value unique (" + refs.premise_text() + ")");
+    if (down == DownData::all_codes_one_hot)
+      expect(refs.codes_read() == kFiniteCodes, tag + ": the one-hot rows read " + std::to_string(refs.codes_read()) + " of the " +
+                                                    std::to_string(kFiniteCodes) + " finite codes");
+  }
+  // The reference's ksplit order (the decode kernel's KS parts) gives the same bits on order-free inputs.
+  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(b.H, b.I, 1);
+  const auto whole = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), 0, x.data(), 4, 1);
+  const auto parts = k::fp8_gate_up_ref(lay, b.src.begin()->second.view(), 0, x.data(), 4, 8);
+  expect(whole.h == parts.h && whole.order_free && parts.order_free, b.name + ": fp8_gate_up_ref ksplit 8 == ksplit 1 on order-free inputs");
+}
+
+// ---- block checks: decode, one card, TP1 ------------------------------------------------------------------------
 void test_decode(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, const std::vector<int> &rows_list) {
   const int R = static_cast<int>(x.size()) / b.H;
-  std::vector<uint16_t> xb(x.size());
-  for (size_t i = 0; i < x.size(); ++i) xb[i] = k::bf16_bits(x[i]);
-  Dev d = make_dev(f, b, 1, 0, xb, R);
+  Dev d = make_dev(f, b, 1, 0, bf_bits_of(x), R);
   const k::MoeShape &s = d.s;
   const int HW = std::max(s.inter, s.shared_inter);
   for (const int rows : rows_list) {
@@ -434,19 +772,14 @@ void test_decode(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, con
       for (int r = 0; r < rows; ++r)
         for (int j = 0; j < s.topk; ++j) ids[static_cast<size_t>(r) * s.topk + j] = rt.ids[r][j];
       // the device's h (routed slots, the shared slot) as reference keys: teacher forcing at the h rounding point
-      std::vector<uint16_t> hb(k::moe_h_elems(s));
-      d.q->memcpy(hb.data(), d.sc.h, hb.size() * 2).wait();
+      const auto hb = read16(*d.q, d.sc.h, k::moe_h_elems(s));
       k::MoeRefH dh;
-      HStat hs;
       for (int u = 0; u < rt.count; ++u)
         for (int r = 0; r < rows; ++r)
           if ((rt.mask[u] >> r) & 1u) {
             auto &v = dh[{r, rt.expert[u]}];
             v.resize(static_cast<size_t>(s.inter));
             for (int i = 0; i < s.inter; ++i) v[static_cast<size_t>(i)] = k::bf16_value(hb[(static_cast<size_t>(u) * M + r) * HW + i]);
-            const auto it = o.h.find({r, rt.expert[u]});
-            if (it != o.h.end())
-              for (int i = 0; i < s.inter; ++i) h_add(hs, v[static_cast<size_t>(i)], it->second[static_cast<size_t>(i)]);
           }
       for (int r = 0; r < rows; ++r) {
         auto &v = dh[{r, -1}];
@@ -456,16 +789,16 @@ void test_decode(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, con
       }
       k::MoeRefOut of;
       k::moe_ref(s, rows, x.data(), b.ref, of, &dh);
-      Gate free_g, forced;
+      Bound forced, free_run;
       const auto gf = bf_floats(got);
-      free_g.add_rows(gf.data(), as_double(o.out).data(), gf.size(), static_cast<size_t>(s.hidden));
       forced.add_rows(gf.data(), as_double(of.out).data(), gf.size(), static_cast<size_t>(s.hidden));
-      char what[400];
+      free_run.add_rows(gf.data(), as_double(o.out).data(), gf.size(), static_cast<size_t>(s.hidden));
+      char what[500];
       std::snprintf(what, sizeof what, "%s decode TP1 rows %d (shape %d) ks %d: top-8 ids == reference", b.name.c_str(), rows, M, ks);
       expect(ids_equal(ids, o.ids, rows, s.topk), what);
-      std::snprintf(what, sizeof what, "%s decode TP1 rows %d ks %d: out %s (from the device's h: %.2f %%); %s", b.name.c_str(), rows, ks, free_g.text().c_str(),
-                    100.0 * forced.frac(), hs.text().c_str());
-      expect(free_g.ok() && forced.ok(), what);
+      std::snprintf(what, sizeof what, "%s decode TP1 rows %d ks %d: out vs the reference from the device's h %s (from its own h: %s)", b.name.c_str(), rows, ks,
+                    forced.text().c_str(), free_run.text().c_str());
+      expect(forced.ok(), what);
       if (ks == 1) {
         first = got;
         k::moe_decode(*d.q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, 0);
@@ -478,102 +811,10 @@ void test_decode(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, con
   free_dev(f, d);
 }
 
-// ---- decode, TP2 halves: card 0's then card 1's blobs on this card ----------------------------------------------------
-void test_decode_halves(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, const std::vector<int> &rows_list) {
-  const int R = static_cast<int>(x.size()) / b.H, H = b.H, I = b.I, E = b.E, K = b.K;
-  std::vector<uint16_t> xb(x.size());
-  for (size_t i = 0; i < x.size(); ++i) xb[i] = k::bf16_bits(x[i]);
-  k::MoeShape s1{H, I, E, K, b.SI, 1, 0};
-  s1.tp = true;
-  for (const int rows : rows_list) {
-    k::MoeRefOut o;
-    k::moe_ref(s1, rows, x.data(), b.ref, o);
-    const int M = k::row_shape(rows);
-    // the route's input: the reference's bf16 logits, the shared gate's in column E
-    std::vector<float> lg(static_cast<size_t>(M) * (E + 1), 0.f);
-    for (int r = 0; r < rows; ++r) {
-      for (int e = 0; e < E; ++e) lg[static_cast<size_t>(r) * (E + 1) + e] = o.logits[static_cast<size_t>(r) * E + e];
-      double a = 0;
-      for (int c = 0; c < H; ++c) a += static_cast<double>(x[static_cast<size_t>(r) * H + c]) * b.ref.shared_gate[static_cast<size_t>(c)];
-      lg[static_cast<size_t>(r) * (E + 1) + E] = static_cast<float>(bf16(static_cast<float>(a)));
-    }
-    std::map<std::pair<int, int>, std::vector<float>> y[2];  // (row, expert) -> the card's y
-    HStat hs;
-    bool ids_ok = true;
-    for (int c = 0; c < 2; ++c) {
-      Dev d = make_dev(f, b, 2, c, xb, R);
-      const k::MoeShape &s = d.s;
-      const int HW = std::max(s.inter, s.shared_inter);
-      d.q->memcpy(d.logits_in, lg.data(), lg.size() * 4).wait();
-      k::moe_route(*d.q, s, rows, d.logits_in, E + 1, d.w.blobs, d.sc.route);
-      const int live = rows * K;
-      k::moe_fp8_gate_up(*d.q, s, M, live, d.x, d.w, d.sc, 8);
-      k::moe_fp8_down(*d.q, s, M, live, d.w, d.sc);
-      d.q->wait_and_throw();
-      k::MoeRoute rt;
-      d.q->memcpy(&rt, d.sc.route, sizeof rt).wait();
-      std::vector<int32_t> ids(static_cast<size_t>(rows) * K);
-      for (int r = 0; r < rows; ++r)
-        for (int j = 0; j < K; ++j) ids[static_cast<size_t>(r) * K + j] = rt.ids[r][j];
-      ids_ok &= ids_equal(ids, o.ids, rows, K);
-      std::vector<uint16_t> hb(k::moe_h_elems(s));
-      d.q->memcpy(hb.data(), d.sc.h, hb.size() * 2).wait();
-      std::vector<float> pb(k::moe_partial_elems(s));
-      d.q->memcpy(pb.data(), d.sc.partial, pb.size() * 4).wait();
-      const int ic = s.inter_local();
-      for (int u = 0; u < rt.count; ++u)
-        for (int r = 0; r < rows; ++r)
-          if ((rt.mask[u] >> r) & 1u) {
-            const auto &hr = o.h.at({r, rt.expert[u]});
-            for (int i = 0; i < ic; ++i) h_add(hs, k::bf16_value(hb[(static_cast<size_t>(u) * M + r) * HW + i]), hr[static_cast<size_t>(c * ic + i)]);
-            const float *p = pb.data() + (static_cast<size_t>(u) * M + r) * H;
-            y[c][{r, rt.expert[u]}].assign(p, p + H);
-          }
-      free_dev(f, d);
-    }
-    // the reference: y_c = h (reference) . down over card c's k half; the whole y over every k
-    Gate g[2], sum;
-    bool keys = y[0].size() == y[1].size() && y[0].size() == static_cast<size_t>(rows) * K;
-    for (const auto &[key, y0] : y[0]) {
-      const auto it = y[1].find(key);
-      if (it == y[1].end()) {
-        keys = false;
-        continue;
-      }
-      const auto &h = o.h.at(key);
-      const k::MoeRefExpert *ex = b.ref.experts[static_cast<size_t>(key.second)];
-      std::vector<double> yr[2], yw(static_cast<size_t>(H));
-      std::vector<float> ys(static_cast<size_t>(H));
-      for (int c = 0; c < 2; ++c) {
-        yr[c].assign(static_cast<size_t>(H), 0.0);
-        for (int kk = c * I / 2; kk < (c + 1) * I / 2; ++kk)
-          for (int n = 0; n < H; ++n) yr[c][static_cast<size_t>(n)] += static_cast<double>(h[static_cast<size_t>(kk)]) * ex->down[static_cast<size_t>(kk) * H + n];
-      }
-      for (int n = 0; n < H; ++n) {
-        yw[static_cast<size_t>(n)] = yr[0][static_cast<size_t>(n)] + yr[1][static_cast<size_t>(n)];
-        ys[static_cast<size_t>(n)] = y0[static_cast<size_t>(n)] + it->second[static_cast<size_t>(n)];
-      }
-      g[0].add_rows(y0.data(), yr[0].data(), static_cast<size_t>(H), static_cast<size_t>(H));
-      g[1].add_rows(it->second.data(), yr[1].data(), static_cast<size_t>(H), static_cast<size_t>(H));
-      sum.add_rows(ys.data(), yw.data(), static_cast<size_t>(H), static_cast<size_t>(H));
-    }
-    char what[500];
-    std::snprintf(what, sizeof what, "%s decode TP2 halves rows %d: top-8 ids == reference on both cards, every (row, expert) on both", b.name.c_str(), rows);
-    expect(ids_ok && keys, what);
-    for (int c = 0; c < 2; ++c) {
-      std::snprintf(what, sizeof what, "%s decode TP2 rows %d card %d: y half %s", b.name.c_str(), rows, c, g[c].text().c_str());
-      expect(g[c].ok(), what);
-    }
-    std::snprintf(what, sizeof what, "%s decode TP2 rows %d: y card 0 + card 1 vs whole y %s; %s", b.name.c_str(), rows, sum.text().c_str(), hs.text().c_str());
-    expect(sum.ok(), what);
-  }
-}
-
-// ---- prefill rows (moe_rows): TP1 whole, and the TP2 halves in split mode ---------------------------------------------
+// ---- block checks: prefill rows (moe_rows), TP1 whole, and the TP2 halves in split mode -----------------------------
 void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M) {
   const int R = static_cast<int>(x.size()) / b.H, H = b.H, I = b.I, E = b.E, K = b.K;
-  std::vector<uint16_t> xb(x.size());
-  for (size_t i = 0; i < x.size(); ++i) xb[i] = k::bf16_bits(x[i]);
+  const auto xb = bf_bits_of(x);
   char what[500];
   k::MoeShape s1{H, I, E, K, b.SI, 1, 0};
   s1.tp = true, s1.down_bf16 = true;  // moe_rows rounds each y_e to bf16
@@ -590,11 +831,10 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
     } catch (const std::invalid_argument &) {
       a8_refused = true;
     }
-    std::vector<int32_t> ids(static_cast<size_t>(M) * K);
-    d.q->memcpy(ids.data(), d.rs.ids, ids.size() * 4).wait();
+    const auto ids = read_back<int32_t>(*d.q, d.rs.ids, static_cast<size_t>(M) * K);
     k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, nullptr, 0, d.out, false);
     const auto again = read16(*d.q, d.out, static_cast<size_t>(M) * H);
-    Gate g;
+    Bound g;
     const auto gf = bf_floats(got);
     g.add_rows(gf.data(), as_double(o.out).data(), gf.size(), static_cast<size_t>(H));
     std::snprintf(what, sizeof what, "%s rows TP1 m %d: top-8 ids == reference", b.name.c_str(), M);
@@ -614,16 +854,12 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
     rw.split = true, rw.rows_max = R;
     k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, &rw, 0, d.out, false);
     d.q->wait_and_throw();
-    part[c].resize(static_cast<size_t>(M) * H);
-    d.q->memcpy(part[c].data(), d.rs.part, part[c].size() * 4).wait();
-    std::vector<int32_t> ids(static_cast<size_t>(M) * K);
-    d.q->memcpy(ids.data(), d.rs.ids, ids.size() * 4).wait();
-    ids_ok &= ids_equal(ids, o.ids, M, K);
+    part[c] = read_back<float>(*d.q, d.rs.part, static_cast<size_t>(M) * H);
+    ids_ok &= ids_equal(read_back<int32_t>(*d.q, d.rs.ids, static_cast<size_t>(M) * K), o.ids, M, K);
     free_dev(f, d);
   }
-  std::vector<double> pr[2], whole(static_cast<size_t>(M) * H, 0.0);
-  pr[0].assign(whole.size(), 0.0);
-  pr[1].assign(whole.size(), 0.0);
+  // The TP2 reference rounds each card's y_e half to bf16, as moe_rows does
+  std::vector<double> pref(static_cast<size_t>(M) * H, 0.0);
   for (int r = 0; r < M; ++r)
     for (int j = 0; j < K; ++j) {
       const int e = o.ids[static_cast<size_t>(r) * K + j];
@@ -634,28 +870,17 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
         for (int n = 0; n < H; ++n) {
           double yc = 0;
           for (int kk = c * I / 2; kk < (c + 1) * I / 2; ++kk) yc += static_cast<double>(h[static_cast<size_t>(kk)]) * ex->down[static_cast<size_t>(kk) * H + n];
-          const size_t at = static_cast<size_t>(r) * H + n;
-          pr[c][at] += wv * k::bf16_value(k::bf16_bits(static_cast<float>(yc)));
-          whole[at] += wv * yc;
+          pref[static_cast<size_t>(r) * H + n] += wv * k::bf16_value(k::bf16_bits(static_cast<float>(yc)));
         }
     }
-  // The TP2 reference rounds each card's y_e half to bf16 (moe_ref: tp, down_bf16), so p0 + p1 is held to pr0 + pr1;
-  // against the unrounded whole (one card's y before its own rounding) it is reported only.
-  Gate g[2], sum, raw;
-  std::vector<float> ps(whole.size());
-  std::vector<double> pref(whole.size());
-  for (size_t i = 0; i < ps.size(); ++i) ps[i] = part[0][i] + part[1][i], pref[i] = pr[0][i] + pr[1][i];
-  for (int c = 0; c < 2; ++c) g[c].add_rows(part[c].data(), pr[c].data(), part[c].size(), static_cast<size_t>(H));
+  Bound sum{.count_differ = false};
+  std::vector<float> ps(pref.size());
+  for (size_t i = 0; i < ps.size(); ++i) ps[i] = part[0][i] + part[1][i];
   sum.add_rows(ps.data(), pref.data(), ps.size(), static_cast<size_t>(H));
-  raw.add_rows(ps.data(), whole.data(), ps.size(), static_cast<size_t>(H));
   std::snprintf(what, sizeof what, "%s rows TP2 m %d: top-8 ids == reference on both cards", b.name.c_str(), M);
   expect(ids_ok, what);
-  for (int c = 0; c < 2; ++c) {
-    std::snprintf(what, sizeof what, "%s rows TP2 m %d card %d: expert sum %s", b.name.c_str(), M, c, g[c].text().c_str());
-    expect(g[c].ok(), what);
-  }
-  std::snprintf(what, sizeof what, "%s rows TP2 m %d: card 0 + card 1 vs the TP2 reference (each half's y in bf16) %s; vs the unrounded whole %.2f %%",
-                b.name.c_str(), M, sum.text().c_str(), 100.0 * raw.frac());
+  std::snprintf(what, sizeof what, "%s rows TP2 m %d: card 0 + card 1 expert sums vs the TP2 reference (each half's y in bf16) %s", b.name.c_str(), M,
+                sum.text().c_str());
   expect(sum.ok(), what);
 }
 
@@ -706,12 +931,11 @@ void test_pack(Bank &b) {
   expect(ok, b.name + " packer: TP2 blob bytes and scales where the layout says (expert " + std::to_string(e) + ", both cards)");
 }
 
-void run_bank(xenithium::Fabric &f, Bank &b, int R, const std::vector<int> &dec, const std::vector<int> &halves, const std::vector<int> &rows_m, uint32_t seed) {
+void run_bank(xenithium::Fabric &f, Bank &b, int R, const std::vector<int> &dec, const std::vector<int> &rows_m, uint32_t seed) {
   const auto x = make_x(b.H, R, seed);
   load_routed(b, x, R);
   test_pack(b);
   test_decode(f, b, x, dec);
-  test_decode_halves(f, b, x, halves);
   for (const int M : rows_m) test_rows(f, b, x, M);
 }
 
@@ -722,8 +946,16 @@ int main() {
     const auto loader = xenithium::l0::Loader::open();
     xenithium::Fabric f(loader, std::vector<size_t>{0});
     {
+      auto b = exact_bank(31u, DownData::window_dense);
+      exact_kernel_gates(f, *b, DownData::window_dense, true);
+    }
+    {
+      auto b = exact_bank(32u, DownData::all_codes_one_hot);
+      exact_kernel_gates(f, *b, DownData::all_codes_one_hot, false);
+    }
+    {
       auto b = synthetic_bank(17u);
-      run_bank(f, *b, 37, {1, 3, 4, 5, 8, 12, 16, 24, 32}, {1, 4, 8, 16, 32}, {1, 8, 37}, 501u);
+      run_bank(f, *b, 37, {1, 3, 4, 5, 8, 12, 16, 24, 32}, {1, 8, 37}, 501u);
     }
     const char *env = std::getenv("XEN_FP8_CKPT");
     const char *home = std::getenv("HOME");
@@ -740,7 +972,7 @@ int main() {
         const std::string mlp = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
         at = comma == std::string::npos ? list.size() : comma + 1;
         auto b = real_bank(rd, mlp);
-        run_bank(f, *b, 16, {1, 4, 8, 16}, {1, 8, 16}, {16}, seed++);
+        run_bank(f, *b, 16, {1, 4, 8, 16}, {16}, seed++);
       }
     }
   } catch (const std::exception &e) {

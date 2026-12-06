@@ -6,7 +6,7 @@
 // moe_decode and moe_rows call these for the routed slots when MoeShape::fp8; routing, the shared expert, the combine
 // and the wires are the int4 path's launches. One kernel shape per launch: 8-row DPAS blocks (a slot's / segment's rows
 // packed in ascending order, the tail repeating the last row, never stored), no row tiers, no W4A8, no rotation. This
-// build is the quality reference, not the fast path.
+// build is the quality reference, not the fast path. Host reference: fp8_gate_up_ref / fp8_down_ref (fp8_experts.hpp).
 #pragma once
 
 #include <cstddef>

@@ -126,6 +126,6 @@ and pass that folder as `--ple-dir`.
 | `xenithium-test-ple` | the PLE block at Qwen4's dims |
 | `xenithium-test-gdn` | 16 / 32 heads, the TP2 card dims, segments, 8-row trees and rows |
 | `xenithium-test-moe` | 256 experts, top-8, inter 512: one card, TP, rows, W4A8, rotated |
-| `xenithium-test-moe-fp8` | FP8 experts against the host reference on synthetic banks and, with `XEN_FP8_CKPT=DIR`, a real layer's and the MTP layer's experts: decode, rows and the TP2 halves |
+| `xenithium-test-moe-fp8` | the FP8 expert kernels bit-exact against the host reference with their rounding points (decode and rows, one card and each TP2 half, every finite code), and the MoE block end to end on synthetic banks and, with `XEN_FP8_CKPT=DIR`, a real layer's and the MTP layer's experts |
 | `xenithium-test-qsa` | group 8 against the host references (decode, trees, prefill tilings) over int8, bf16 and int8-v4, Flash-Next's 12 / 6 digests unchanged |
 | `xenithium-test-chat`, `xenithium-test-tokenizer` | the renderer, tokenizer and parser against the checkpoint's own encoder and detector (`tests/data/*_qwen4.json`) |

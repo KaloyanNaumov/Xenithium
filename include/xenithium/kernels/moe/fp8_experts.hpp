@@ -1,6 +1,7 @@
 // Xenithium · FP8 E4M3 routed experts with 128 x 128 block scales (the Qwen4 FP8 checkpoint): the per-card blob under
-// expert TP, its packer from the checkpoint tensors, and the dequantisation for the host reference. Host-only (no SYCL):
-// the loader, the tests and the device kernels (moe_fp8.hpp) share these definitions.
+// expert TP, its packer from the checkpoint tensors, the dequantisation, and the kernels' host reference with their
+// rounding points (moe_fp8.hpp). Host-only (no SYCL): the loader, the tests and the device kernels share these
+// definitions.
 //
 // Checkpoint: gate / up weight F8_E4M3 [inter][hidden], down [hidden][inter], each with weight_scale_inv F32
 // [rows / 128][cols / 128]; value = e4m3(code) x scale[row / 128][col / 128].
@@ -50,5 +51,33 @@ void fp8_pack_expert(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int ca
 // The dequantised expert for the host reference (MoeRefExpert's orientation): gate, up [hidden][inter] (k-major), down
 // [inter][hidden]; each value e4m3_value(code) x scale in float.
 void fp8_dequant_expert(int hidden, int inter, const Fp8ExpertSrc &src, std::vector<float> &gate, std::vector<float> &up, std::vector<float> &down);
+
+// ---- the host reference with the FP8 kernels' rounding points (moe_fp8.hpp) ---------------------------------------
+// One expert on card `card` of lay.cards (its inter_c gate / up columns, its inter_c k of down), from the checkpoint
+// tensors. Each 128-k group's sum of activation x e4m3(code) is formed exactly and rounded to fp32 once (the kernels'
+// DPAS chain over the group), times the block scale in fp32, and the groups are accumulated in fp32 in k order.
+// Where a sum's terms allow other orders to round differently, these are one valid order's bits: order_free says
+// whether every sum formed was exact in fp32 in any order (then the device must match bit for bit).
+
+// Silu's sigmoid as the kernels write it, 1 / (1 + exp(-g)) in fp32. The device's exp is not the host's, so h is
+// determined bit for bit only where this is exact on both: g = 0 (0.5) or g >= kFp8SigmoidOneFrom (1: exp(-g) is
+// below half an fp32 ulp of 1).
+inline constexpr float kFp8SigmoidOneFrom = 17.f;
+
+struct Fp8GateUpRef {
+  std::vector<float> g, u, h;  // [rows][inter_c]: g, u in fp32 before their bf16 rounding; h a bf16 value
+  bool order_free = true;
+};
+// x: [rows][hidden] (bf16 values). ksplit: the decode kernel's k split (moe_fp8_gate_up's ksplit; 1 for moe_rows):
+// part p accumulates groups [G p / ksplit, G (p + 1) / ksplit) from zero, then the parts are added in order.
+// h = bf16(bf16(g) * sigmoid(bf16(g)) * bf16(u)), evaluated left to right in fp32.
+[[nodiscard]] Fp8GateUpRef fp8_gate_up_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int card, const float *x, int rows, int ksplit);
+
+struct Fp8DownRef {
+  std::vector<float> y;  // [rows][hidden]: this card's k part of y (fp32; a bf16 value when round_y)
+  bool order_free = true;
+};
+// h: [rows][inter_c] (bf16 values, this card's k range). round_y: y rounded to bf16 (MoeShape::down_bf16, moe_rows).
+[[nodiscard]] Fp8DownRef fp8_down_ref(const Fp8ExpertLayout &lay, const Fp8ExpertSrc &src, int card, const float *h, int rows, bool round_y);
 
 }  // namespace xenithium::kernels
