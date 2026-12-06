@@ -1,7 +1,8 @@
-// Xenithium · every setting of xenithium-server, parsed once (tools/server/options.cpp: the flag table, defaults and
-// validation; docs/server-env.md: the meaning of each) and handed to the serving backend of the
-// checkpoint's arch (serve/backend.hpp). A backend reads the fields that apply to it; arch-specific resolution of
-// shared settings (e.g. flint's prefill numerics for `auto`) happens in its backend, never in the server.
+// Xenithium · every setting of xenithium-server, parsed once and handed to the serving backend of the checkpoint's arch
+// (serve/backend.hpp). Each bound field has one entry in the settings catalog (src/settings/catalog/: its key, flag,
+// bounds and description; the default is the initialiser here). A backend reads the fields that apply to it;
+// arch-specific resolution of shared settings (e.g. flint's prefill numerics for `auto`) happens in its backend, never
+// in the server.
 #pragma once
 
 #include <algorithm>
@@ -26,7 +27,7 @@ struct Options {
 
   // ---- sequences, KV, cards ----
   int slots = 4;
-  int64_t context = 32768;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
+  int64_t context = 262144;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
   std::string kv = "int8";  // int8 | bf16 | int8-v4
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)

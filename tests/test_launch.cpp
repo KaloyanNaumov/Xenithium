@@ -143,16 +143,18 @@ struct FakeChat {
 };
 
 void test_catalog(const std::string &root) {
-  const Catalog cat = load_catalog(root);
-  std::string w;
-  for (const auto &x : cat.warnings) w += x + "; ";
-  expect(cat.warnings.empty(), "schema, start-server.sh and docs/server-env.md list the same settings" + (w.empty() ? "" : " (" + w + ")"));
+  const Catalog cat = library_catalog();
+  size_t listed = 0;
+  bool all = true;
+  for (const auto &e : xenithium::settings::catalog().all()) {
+    if (e.key.empty()) continue;
+    ++listed;
+    const Spec *s = cat.find(e.key);
+    all = all && s && s->def == xenithium::settings::catalog().default_of(e) && s->brief == e.brief;
+  }
+  expect(all && listed == cat.specs.size(), "every listed catalog setting is a launcher row with its default and description (" + std::to_string(listed) + ")");
   std::string script;
   read_text(join_path(root, "scripts/start-server.sh"), script);
-  const auto vars = parse_script_defaults(script);
-  bool all = !vars.empty();
-  for (const auto &v : vars) all = all && cat.find(v.key) && cat.find(v.key)->in_script && cat.find(v.key)->def == v.def;
-  expect(all, "every start-server.sh variable is in the catalog with its default (" + std::to_string(vars.size()) + ")");
   const Spec *port = cat.find("XEN_PORT");
   expect(port && port->def == "8000" && port->flag == "--port" && !port->help.empty(), "XEN_PORT: default, flag and help from the script and docs");
   const Spec *hot = cat.find("XEN_HOT_RANK");
@@ -161,7 +163,7 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && hotn->scope == Scope::MoE && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38 only" && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
@@ -185,11 +187,6 @@ void test_catalog(const std::string &root) {
     expect(seg && seg->def == "16" && seg->kind == Kind::Choice && std::find(seg->choices.begin(), seg->choices.end(), "8") != seg->choices.end(),
            "XEN_SEG_ROWS: 16 = the default (was 8), 8 stays offered");
     expect(mfp && mfp->def == "9" && mfp->kind == Kind::Int, "XEN_DRAFTER_MTP_FROM: 9 = the default (was 5)");
-  }
-  {
-    const Catalog pc = build_catalog("", "| setting | default | flag | meaning |\n| --- | --- | --- | --- |\n| `XEN_W4_ITEMS` | `512` | `--w4-items` | splits q\\|k\\|v |\n");
-    const Spec *w4 = pc.find("XEN_W4_ITEMS");
-    expect(w4 && has(w4->help, "q|k|v") && !has(w4->help, "\\|"), "docs cells keep their escaped pipes as text");
   }
   const Spec *pfl = cat.find("XEN_PF_LOG");
   expect(pfl && pfl->diag && !pfl->help.empty(), "diagnostic switches come from the docs' second table");
@@ -252,7 +249,7 @@ void test_catalog(const std::string &root) {
     bool waits = true;
     for (const char *k : {"XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE", "XEN_PC_FORK_UNSHARED", "XEN_PC_LCP_LOG"}) {
       const Spec *x = cat.find(k);
-      waits = waits && x && x->known && x->in_docs && unused_reason(*x, "qwen35", pc_on).empty() && !unused_reason(*x, "qwen35", pc_off).empty();
+      waits = waits && x && x->known && unused_reason(*x, "qwen35", pc_on).empty() && !unused_reason(*x, "qwen35", pc_off).empty();
     }
     expect(waits, "XEN_PC_*: known, documented; shown only with the prefix cache on");
     const Spec *ml = cat.find("XEN_PC_MARK_LAST"), *sr = cat.find("XEN_PC_SLOT_RESERVE"), *fu = cat.find("XEN_PC_FORK_UNSHARED"), *lcp = cat.find("XEN_PC_LCP_LOG");
@@ -260,7 +257,7 @@ void test_catalog(const std::string &root) {
                fu->diag && lcp->diag,
            "XEN_PC_MARK_LAST / XEN_PC_SLOT_RESERVE: server flags, on by default; XEN_PC_FORK_UNSHARED / XEN_PC_LCP_LOG: switches the server reads");
     const Spec *tpl = cat.find("XEN_TOOL_PARSE_LOG");
-    expect(tpl && tpl->known && tpl->diag && tpl->in_docs && unused_reason(*tpl, "qwen38", dv).empty() && unused_reason(*tpl, "qwen35", dv).empty(),
+    expect(tpl && tpl->known && tpl->diag && unused_reason(*tpl, "qwen38", dv).empty() && unused_reason(*tpl, "qwen35", dv).empty(),
            "XEN_TOOL_PARSE_LOG: a documented diagnostic for every arch");
   }
   const Spec *vocab = cat.find("XEN_DRAFT_VOCAB"), *aging = cat.find("XEN_QUEUE_AGING"), *reserve = cat.find("XEN_RESERVE");
@@ -367,7 +364,7 @@ void test_catalog(const std::string &root) {
     bool shape = true;
     for (const char *k : keys) {
       const Spec *x = cat.find(k);
-      shape = shape && x && x->known && x->diag && x->in_docs && !x->brief.empty() && unused_reason(*x, "llama", dv) == "ignored for llama" &&
+      shape = shape && x && x->known && x->diag && !x->brief.empty() && unused_reason(*x, "llama", dv) == "ignored for llama" &&
               !unused_reason(*x, "qwen38", dv).empty();
     }
     expect(shape, "trained page selection: known, server-read, documented, described; the dense 27B only (not llama / qwen38)");
@@ -407,7 +404,7 @@ void test_catalog(const std::string &root) {
     {  // Page selection on the int8-v4 KV: the long-prompt one runs, the decode one has no kernel; the bank's start-up needs
       auto errs = [&](const Values &x, const std::string &key) {
         int n = 0;
-        for (const auto &i : validate(cat, x, "qwen35", "")) n += i.key == key && i.error && i.msg != "directory not found";  // (made-up paths)
+        for (const auto &i : validate(x, "qwen35", "")) n += i.key == key && i.error && i.msg != "directory not found";  // (made-up paths)
         return n;
       };
       const Spec *as = cat.find("XEN_ATTN_SELECT"), *ps = cat.find("XEN_PREFILL_SELECT");
@@ -425,7 +422,7 @@ void test_catalog(const std::string &root) {
       sel["XEN_ATTN_SELECT"] = "512";
       int all = 0;
       for (const Values *x : {&ok, &autopool, &notile, &sel})
-        for (const auto &i : validate(cat, *x, "qwen35", "")) all += i.error && i.msg != "directory not found" && i.key.find("QSA") != std::string::npos;
+        for (const auto &i : validate(*x, "qwen35", "")) all += i.error && i.msg != "directory not found" && i.key.find("QSA") != std::string::npos;
       expect(all == 0 && errs(i8kv, "XEN_TRAINED_QSA_DELTA_DIR") == 1 && errs(nodraft, "XEN_TRAINED_QSA_DELTA_DIR") == 1,
              "trained bank: refused without int8-v4 or a block drafter; an auto pool, unused page selection or an unused tree switch never block");
     }
@@ -565,7 +562,7 @@ void test_catalog(const std::string &root) {
     Values von = dv, voff = dv;
     von["XEN_VISION"] = "1", voff["XEN_VISION"] = "0";
     expect(vi && vp && vn && vi->def == "0" && vi->flag == "--vision" && vp->def == "1048576" && vp->flag == "--vision-max-pixels" && vn->def == "16" &&
-               vn->flag == "--vision-images" && vi->scope == Scope::Vision && scope_name(vi->scope).find("qwen35") != std::string::npos &&
+               vn->flag == "--vision-images" && scope_name(*vi).find("qwen35") != std::string::npos && scope_name(*vi).find("qwen38") != std::string::npos &&
                unused_reason(*vi, "qwen38", voff).empty() && unused_reason(*vi, "qwen35", voff).empty() &&
                !unused_reason(*vi, "llama", voff).empty() && unused_reason(*vp, "qwen35", von).empty() &&
                !unused_reason(*vp, "qwen35", voff).empty() && !check_value(*vp, "1000", "qwen38", "").empty() && check_value(*vn, "64", "qwen38", "").empty(),
@@ -630,10 +627,6 @@ void test_catalog(const std::string &root) {
     }
   }
   expect(defaults_ok, "every default is a valid value " + which);
-  // A setting the launcher has no type for still shows up.
-  const Catalog c2 = build_catalog(script + "\nXEN_NEW_KNOB=${XEN_NEW_KNOB:-7}\n", "| `XEN_NEW_KNOB` | `7` | `--new-knob` | a new knob |\n");
-  const Spec *nk = c2.find("XEN_NEW_KNOB");
-  expect(nk && !nk->known && nk->group == "Other" && nk->def == "7" && nk->help == "a new knob", "an unknown setting appears under Other as text");
 }
 
 void test_env() {
@@ -650,16 +643,16 @@ void test_env() {
   expect(has(t, "# comment\nXEN_PORT=9000\n") && has(t, "XEN_HOST='a b'\n") && !has(t, "XEN_SLOTS") && has(t, "OTHER=1"),
          "env: set in place, append quoted, erase, keep comments and other lines");
   expect(env_unquote(env_quote("it's")) == "it's", "env: a quote inside a value round-trips");
-  Catalog cat = build_catalog("XEN_PORT=${XEN_PORT:-8000}\nXEN_SLOTS=${XEN_SLOTS:-4}\n", "");
+  const Catalog cat = library_catalog();
   EnvFile g = EnvFile::parse("XEN_PORT=8001\n");
   Values d = defaults_of(cat), now = d;
   now["XEN_SLOTS"] = "2";
-  g.apply(now, d, cat);
+  apply_values(g, now, d, cat);
   expect(g.text() == "XEN_SLOTS=2\n", "env: apply keeps changed settings and drops the ones back at their default");
 }
 
 void test_validate(const std::string &root) {
-  const Catalog cat = load_catalog(root);
+  const Catalog cat = library_catalog();
   auto chk = [&](const char *k, const std::string &v, const char *arch) { return check_value(*cat.find(k), v, arch, root); };
   expect(chk("XEN_SLOTS", "64", "qwen38").empty() && chk("XEN_SLOTS", "65", "qwen38").empty() == false && chk("XEN_SLOTS", "16", "qwen35").empty() && !chk("XEN_SLOTS", "17", "qwen35").empty() && !chk("XEN_SLOTS", "9", "llama").empty() && chk("XEN_SLOTS", "8", "flint").empty(),
          "slots: qwen38 1..64 (engine round 276; 17+ needs four cards: a cross-setting check), qwen35 1..16 (qwen38-27b round 71), llama/flint 1..8");
@@ -735,7 +728,7 @@ void test_validate(const std::string &root) {
     auto ctx_issue = [&](const char *c, const char *arch, int64_t trained) {
       Values vv = defaults_of(cat);
       vv["XEN_CONTEXT"] = c;
-      for (const auto &i : validate(cat, vv, arch, root, 1048576, 0, trained))
+      for (const auto &i : validate(vv, arch, root, 1048576, 0, trained))
         if (i.key == "XEN_CONTEXT") return std::string(i.error ? "E:" : "W:") + i.msg;
       return std::string();
     };
@@ -752,7 +745,7 @@ void test_validate(const std::string &root) {
   v["XEN_CONTEXT"] = "32768";
   v["XEN_PORT"] = "80";
   bool pool = false, port_warn = false;
-  for (const auto &i : validate(cat, v, "qwen35", root)) {
+  for (const auto &i : validate(v, "qwen35", root)) {
     if (i.key == "XEN_KV_POOL_TOKENS" && i.error) pool = true;
     if (i.key == "XEN_PORT" && !i.error) port_warn = true;
   }
@@ -765,7 +758,7 @@ void test_validate(const std::string &root) {
       Values w = defaults_of(cat);
       for (const auto &[k, x] : set) w[k] = x;
       std::string keys;
-      for (const auto &i : validate(cat, w, "qwen35", root))
+      for (const auto &i : validate(w, "qwen35", root))
         if (i.error && (i.key == "XEN_STEP_ROWS" || i.key == "XEN_SEG_ROWS" || i.key == "XEN_DRAFT_DEPTHS")) keys += i.key + ";";
       return keys;
     };
@@ -782,7 +775,7 @@ void test_validate(const std::string &root) {
       Values w = defaults_of(cat);
       w["XEN_STEP_ROWS"] = rows, w["XEN_Q38_TP"] = tp;
       int n = 0;
-      for (const auto &i : validate(cat, w, arch, root)) n += i.error && i.key == "XEN_STEP_ROWS";
+      for (const auto &i : validate(w, arch, root)) n += i.error && i.key == "XEN_STEP_ROWS";
       return n;
     };
     expect(wide_errs("qwen38", "128", "4") == 0 && wide_errs("qwen38", "64", "4") == 0 && wide_errs("qwen38", "128", "2") == 1 && wide_errs("qwen38", "64", "2") == 1 &&
@@ -792,9 +785,10 @@ void test_validate(const std::string &root) {
     auto errs_f = [&](const std::map<std::string, std::string> &set) {
       Values w = defaults_of(cat);
       w["XEN_SLOTS"] = "8";
+      w["XEN_DRAFTER_MODEL"] = "/models/dflash";  // the depths are judged where they are used: with the block drafter
       for (const auto &[k, x] : set) w[k] = x;
       std::string keys;
-      for (const auto &i : validate(cat, w, "flint", root))
+      for (const auto &i : validate(w, "flint", root))
         if (i.error && (i.key == "XEN_STEP_ROWS" || i.key == "XEN_SEG_ROWS" || i.key == "XEN_DRAFT_DEPTHS")) keys += i.key + ";";
       return keys;
     };
@@ -805,11 +799,11 @@ void test_validate(const std::string &root) {
     Values v2 = defaults_of(cat);
     v2["XEN_HOT"] = "999999";
     bool w38 = false;
-    for (const auto &i : validate(cat, v2, "qwen38", root, 0, 24576))
+    for (const auto &i : validate(v2, "qwen38", root, 0, 24576))
       if (i.key == "XEN_HOT" && !i.error) w38 = true;
     v2["XEN_HOT"] = "10000";  // a total over all layers: within the model's count
     bool ok = true;
-    for (const auto &i : validate(cat, v2, "qwen38", root, 0, 24576))
+    for (const auto &i : validate(v2, "qwen38", root, 0, 24576))
       if (i.key == "XEN_HOT") ok = false;
     expect(w38 && ok, "XEN_HOT: a count past the model's total warns, a count within it does not");
   }
@@ -857,7 +851,7 @@ void test_validate(const std::string &root) {
   }
   bool scoped = true, pool38 = false;
   v["XEN_W4_ITEMS"] = "0";  // below its minimum: an error for qwen35 only
-  for (const auto &i : validate(cat, v, "qwen38", root)) {
+  for (const auto &i : validate(v, "qwen38", root)) {
     if (i.key == "XEN_W4_ITEMS") scoped = false;
     if (i.key == "XEN_KV_POOL_TOKENS" && i.error) pool38 = true;
   }
@@ -1027,6 +1021,26 @@ void test_app(const std::string &root) {
   expect(!has(s, "W4 k-split target"), "filter: a qwen35-only setting stays hidden for a qwen38 model");
   s = run({Key::of(Key::Esc)});
   expect(!has(s, "find: "), "Esc clears the filter");
+
+  {  // Hidden settings (settings::Setting::hidden): a line counts them; H, a search or a value of their own lists them
+    const Catalog hc = library_catalog();
+    int n = 0;
+    for (const Spec &x : hc.specs) n += x.hidden && unused_reason(x, "qwen38", app.values()).empty();
+    const std::string line = std::to_string(n) + " hidden settings";
+    s = run({Key::of(Key::End)});
+    expect(n > 0 && has(s, line), "hidden settings: one line counts them (" + line + ")");
+    s = run({ch('H'), Key::of(Key::End)});
+    expect(!has(s, line), "hidden settings: H lists them");
+    run({ch('H'), Key::of(Key::Home)});
+    s = run({ch('/'), ch('i'), ch('n'), ch('t'), ch('4'), ch(' '), ch('p'), ch('r'), ch('e'), ch('f'), ch('i'), ch('l'), ch('l'), ch(' '), ch('f')});
+    expect(has(s, "oneDNN int4 prefill from"), "hidden settings: a search finds them");
+    run({Key::of(Key::Esc)});
+    app.set_value("XEN_PF_ONEDNN", "4096");
+    s = run({Key::of(Key::End)});
+    expect(has(s, std::to_string(n - 1) + " hidden settings") || n == 1, "hidden settings: one set to a value of its own is listed");
+    app.set_value("XEN_PF_ONEDNN", "");
+    run({Key::of(Key::Home)});
+  }
 
   // Find Slots, pick 2 from its popup.
   s = run({ch('/'), ch('s'), ch('l'), ch('o'), ch('t'), Key::of(Key::Enter)});
@@ -1647,7 +1661,7 @@ void test_model_env(const std::string &root) {
                qsa_bank_detail(found[1]).rfind("5 layers (3, 7 ... 63), ", 0) == 0 && qsa_bank_detail(found[0]).rfind("1 layer (7), ", 0) == 0 &&
                !probe_qsa_bank(ck, one) && !probe_qsa_bank(t + "/none", one),
            "qsa_banks: the folders holding indexer tensors (not checkpoints), each once, with their layers");
-    const Catalog bc = load_catalog(root);
+    const Catalog bc = library_catalog();
     const Spec *bank = bc.find("XEN_TRAINED_QSA_DELTA_DIR");
     expect(bank && check_value(*bank, full, "qwen35", root).empty() && check_value(*bank, l7, "qwen35", root).empty() && !check_value(*bank, ck, "qwen35", root).empty(),
            "the bank folder must hold indexer tensors (a checkpoint folder does not)");

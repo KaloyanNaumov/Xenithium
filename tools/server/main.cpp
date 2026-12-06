@@ -194,16 +194,15 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
 
 int server_main(int argc, char **argv) {
   serve::Options o;
-  if (const int rc = xenithium::server_cli::parse(argc, argv, o); rc >= 0) return rc;
+  std::vector<std::string> command_line;
+  if (const int rc = xenithium::server_cli::parse(argc, argv, o, command_line); rc >= 0) return rc;
+  if (const int rc = xenithium::server_cli::check_settings(o, command_line); rc >= 0) return rc;
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
   setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
   core::AdmissionConfig adm;
-  if (!core::parse_queue_policy(o.queue_policy, adm.policy)) {
-    std::fprintf(stderr, "--queue-policy takes fifo or sjf\n");
-    return 2;
-  }
+  core::parse_queue_policy(o.queue_policy, adm.policy);  // one of the catalog's choices (checked at parse)
   adm.aging_s = o.queue_aging_s;
   adm.timeout_s = o.queue_timeout_s;
   if (o.plan) {  // the load's memory plan only: no tokenizer, no device, no model load
@@ -238,33 +237,20 @@ int server_main(int argc, char **argv) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 1;
   }
-  {  // The launch's sampling defaults over generation_config.json (the same ranges as a request's)
+  {  // The launch's sampling defaults over generation_config.json (each value in its catalog range, checked at parse)
     auto &sp = info.default_sampling;
-    auto num = [&](const std::string &v, const char *flag, double lo, double hi, bool lo_open, float &out) {
-      if (v.empty()) return true;
-      char *end = nullptr;
-      const double d = std::strtod(v.c_str(), &end);
-      if (end == v.c_str() || *end != '\0' || !(lo_open ? d > lo : d >= lo) || d > hi) {
-        std::fprintf(stderr, "%s %s: a number in %s%g, %g]\n", flag, v.c_str(), lo_open ? "(" : "[", lo, hi);
-        return false;
-      }
-      out = static_cast<float>(d);
-      return true;
+    auto take = [](const std::string &v, float &out) {
+      if (!v.empty()) out = static_cast<float>(std::strtod(v.c_str(), nullptr));
     };
-    bool ok = num(o.temperature, "--temperature", 0, 100, false, sp.temperature) && num(o.top_p, "--top-p", 0, 1, true, sp.top_p) &&
-              num(o.min_p, "--min-p", 0, 1, false, sp.min_p) && num(o.presence_penalty, "--presence-penalty", -2, 2, false, sp.presence_penalty) &&
-              num(o.repetition_penalty, "--repetition-penalty", 0, 100, true, sp.repetition_penalty);
-    if (ok && !o.top_k.empty()) {
-      char *end = nullptr;
-      const long k = std::strtol(o.top_k.c_str(), &end, 10);
-      if (end == o.top_k.c_str() || *end != '\0' || k < -1) {
-        std::fprintf(stderr, "--top-k %s: -1 or 0 (off) or a positive count\n", o.top_k.c_str());
-        ok = false;
-      } else {
-        sp.top_k = k <= 0 ? 0 : static_cast<int32_t>(std::min<long>(k, 1L << 30));
-      }
+    take(o.temperature, sp.temperature);
+    take(o.top_p, sp.top_p);
+    take(o.min_p, sp.min_p);
+    take(o.presence_penalty, sp.presence_penalty);
+    take(o.repetition_penalty, sp.repetition_penalty);
+    if (!o.top_k.empty()) {  // -1 or 0 = off
+      const long k = std::strtol(o.top_k.c_str(), nullptr, 10);
+      sp.top_k = k <= 0 ? 0 : static_cast<int32_t>(std::min<long>(k, 1L << 30));
     }
-    if (!ok) return 1;
     std::fprintf(stderr, "server: sampling defaults (a request's own values win): temperature %g, top_p %g, top_k %d, min_p %g, presence_penalty %g, repetition_penalty %g%s\n",
                  sp.temperature, sp.top_p, sp.top_k, sp.min_p, sp.presence_penalty, sp.repetition_penalty,
                  o.temperature.empty() && o.top_p.empty() && o.top_k.empty() && o.min_p.empty() && o.presence_penalty.empty() && o.repetition_penalty.empty()
@@ -359,8 +345,9 @@ int server_main(int argc, char **argv) {
 // on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
 // unwinding: catching it in main hung in the destructors of the half-built devices and threads.
 int main(int argc, char **argv) {
-  for (char **e = environ; e && *e; ++e)
-    if (std::string_view(*e).starts_with("XEN_")) g_start_env.emplace_back(*e);
+  for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
+    if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
+      g_start_env.emplace_back(*e);
   install_crash_handlers();
   std::set_terminate([] {
     if (const std::exception_ptr e = std::current_exception()) {

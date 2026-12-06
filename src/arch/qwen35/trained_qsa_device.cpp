@@ -34,7 +34,6 @@ struct Grf256Sg32 {
                                                        sycl::ext::oneapi::experimental::sub_group_size<32>};
   }
 };
-bool enabled(const char *name) { const char *p=std::getenv(name); return p && p[0]=='1' && !p[1]; }
 struct ScratchLayout {
   size_t proj,score,nc,candidate;
   ScratchLayout(int pf,int st,int eligible)
@@ -197,12 +196,12 @@ struct Device::Impl {
   std::vector<void*> held;
   const int slots, cap, prefill_rows, step_rows;
   const float eps;
-  const bool subtile=enabled("XEN_PF_SUBTILE_SKIP");
-  const bool tile=enabled("XEN_TRAINED_QSA_TILED_SCORE");
-  const bool tree=enabled("XEN_TRAINED_QSA_TREE");
-  const bool compact=enabled("XEN_TRAINED_QSA_SHARE_SCRATCH");
-  const bool stream=enabled("XEN_TRAINED_QSA_STREAM_PROJECTION");
-  const bool half=enabled("XEN_TRAINED_QSA_POOL_FP16");
+  const bool subtile=util::env_is_one("XEN_PF_SUBTILE_SKIP");
+  const bool tile=util::env_is_one("XEN_TRAINED_QSA_TILED_SCORE");
+  const bool tree=util::env_is_one("XEN_TRAINED_QSA_TREE");
+  const bool compact=util::env_is_one("XEN_TRAINED_QSA_SHARE_SCRATCH");
+  const bool stream=util::env_is_one("XEN_TRAINED_QSA_STREAM_PROJECTION");
+  const bool half=util::env_is_one("XEN_TRAINED_QSA_POOL_FP16");
   size_t projection_words=0,host_bytes=0;
   uint16_t *host_projection=nullptr;
   // Projection, selector and host-to-device uploads run on the same in-order
@@ -235,15 +234,15 @@ size_t Device::bytes_per_rank(size_t layers,int hidden,int slots,int cap,int pf,
   const int chunk=k::qsa_select_chunk(static_cast<int>(eligible));
   if ((eligible+chunk-1)/chunk>k::kQsaMaxChunks) throw std::invalid_argument("trained QSA: selector chunk capacity exceeded");
   const auto b=[](size_t n,size_t sz=4) { return std::max(size_t(4096),n*sz); };  // extents bounded above
-  const bool half=enabled("XEN_TRAINED_QSA_POOL_FP16");
-  if(enabled("XEN_TRAINED_QSA_TREE") && !enabled("XEN_TRAINED_QSA_TILED_SCORE"))
+  const bool half=util::env_is_one("XEN_TRAINED_QSA_POOL_FP16");
+  if(util::env_is_one("XEN_TRAINED_QSA_TREE") && !util::env_is_one("XEN_TRAINED_QSA_TILED_SCORE"))
     throw std::invalid_argument("trained QSA tree path requires tiled scoring");
   const size_t words=size_t(slots)*eligible*dim;
   const size_t layer=b(size_t(slots)*4*dim)+b(words,half?sizeof(sycl::half):sizeof(float))+2*b(size_t(st)*dim)+b(3*dim);
   const size_t one_projection=b(k::dense_packed_elems(width,hidden),2);
-  const size_t weights=(enabled("XEN_TRAINED_QSA_STREAM_PROJECTION")?1:3*layers)*one_projection;
+  const size_t weights=(util::env_is_one("XEN_TRAINED_QSA_STREAM_PROJECTION")?1:3*layers)*one_projection;
   const ScratchLayout sc(pf,st,static_cast<int>(eligible));
-  const size_t scratch=enabled("XEN_TRAINED_QSA_SHARE_SCRATCH")?sc.peak():3*sc.proj+sc.score+sc.nc+2*sc.candidate;
+  const size_t scratch=util::env_is_one("XEN_TRAINED_QSA_SHARE_SCRATCH")?sc.peak():3*sc.proj+sc.score+sc.nc+2*sc.candidate;
   const size_t pages=cap/k::kQsaPage, groups=(pf+pf_fa_min_rows-1)/pf_fa_min_rows;
   const size_t pc=size_t(pf_score_tile)*k::kQsaMaxChunks;
   const size_t prefill=xmx_prefill ?
@@ -251,7 +250,7 @@ size_t Device::bytes_per_rank(size_t layers,int hidden,int slots,int cap,int pf,
       b(size_t(pf_score_tile)*heads*dim,2)+b(eligible*dim,2)+
       2*b(pf_score_tile)+b(size_t(pf_score_tile)*k::kTrainedQsaTopBlocks)+b(size_t(pf_score_tile)*eligible)+
       b(size_t(pf_score_tile)*k::kTrainedQsaPages)+(eligible>size_t(chunk)?b(pc)+2*b(pc*k::kQsaTopBlocks):0):0;
-  const bool subtile=enabled("XEN_PF_SUBTILE_SKIP");
+  const bool subtile=util::env_is_one("XEN_PF_SUBTILE_SKIP");
   if(subtile && !xmx_prefill) throw std::invalid_argument("prefill subtiles require serving XMX prefill");
   const size_t subtile_bytes=subtile?b(size_t((pf+39)/40)*pages):0;
   return subtile_bytes+prefill+layers*layer+weights+scratch+b(size_t(cap)*64)+b(size_t(pf)*dim)+b(size_t(st)*heads*dim)+
@@ -552,8 +551,8 @@ void Device::stage(int card,const k::gqa_bf16 *x,int rows,int hkv,k::GqaStep &st
     if(!tiled) throw std::logic_error("trained sparse tree requires tiled layout");
     // The page planner keeps the entire current ancestor path. Rank only
     // committed summaries, never staged keys from any speculative branch.
-    static const bool xmx_score=[]{const char *e=std::getenv("XEN_QSA_XMX_SCORE");return e && e[0]=='1';}();
-    static const int score_check=[]{const char *e=std::getenv("XEN_QSA_SCORE_CHECK");return e?std::atoi(e):0;}();
+    static const bool xmx_score=util::env_starts_with_one("XEN_QSA_XMX_SCORE");
+    static const int score_check=util::env_int_or("XEN_QSA_SCORE_CHECK",0);
     static int score_checked=0;
     if(p_->half && xmx_score) {
       if(score_check>0 && score_checked<score_check && card==0) {
@@ -589,10 +588,10 @@ void Device::stage(int card,const k::gqa_bf16 *x,int rows,int hkv,k::GqaStep &st
       }
     } else if(p_->half) index_scores_tile<true,true>(q,l.h,rows,bound,step,d.sc.score,d.sc.nblk);
     else index_scores_tile<false,true>(q,l.h,rows,bound,step,d.sc.score,d.sc.nblk);
-  } else if(tiled || (p_->half && k::seg_size(rows,step.seg_rows)<=16 && (step.seg_rows>=0 || step.stride>=k::kSegRec) && [] {const char *e=std::getenv("XEN_QSA_XMX_SCORE");return e && e[0]=='1';}())) {
-    static const bool xmx_chain=[]{const char *e=std::getenv("XEN_QSA_XMX_SCORE");return e && e[0]=='1';}();
+  } else if(tiled || (p_->half && k::seg_size(rows,step.seg_rows)<=16 && (step.seg_rows>=0 || step.stride>=k::kSegRec) && util::env_starts_with_one("XEN_QSA_XMX_SCORE"))) {
+    static const bool xmx_chain=util::env_starts_with_one("XEN_QSA_XMX_SCORE");
     if(p_->half && xmx_chain && k::seg_size(rows,step.seg_rows)<=16) {
-      static const int score_check=[]{const char *e=std::getenv("XEN_QSA_SCORE_CHECK");return e?std::atoi(e):0;}();
+      static const int score_check=util::env_int_or("XEN_QSA_SCORE_CHECK",0);
       static int score_checked_c=0;
       if(score_check>0 && score_checked_c<score_check && card==0) {
         ++score_checked_c;
@@ -634,9 +633,9 @@ void Device::stage(int card,const k::gqa_bf16 *x,int rows,int hkv,k::GqaStep &st
     else index_scores(q,l.h,rows,bound,step,d.sc.score);
   }
   k::qsa_select(q,rows,d.sc.score,p_->cap/4,d.sc.nblk,bound,d.sc);
-  static const bool gather=[]{const char *e=std::getenv("XEN_QSA_GATHER");return e && e[0]=='1';}();
+  static const bool gather=util::env_starts_with_one("XEN_QSA_GATHER");
   k::gqa_pack_trained_qsa(q,rows,hkv,step,d.sc.sel,d.sc.sel_n,d.entries,d.counts,d.status,dense_rows,gather);
-  static const int pack_check=[]{const char *e=std::getenv("XEN_QSA_PACK_CHECK");return e?std::atoi(e):0;}();
+  static const int pack_check=util::env_int_or("XEN_QSA_PACK_CHECK",0);
   static int pack_checked=0;
   if(pack_check>0 && pack_checked<pack_check && card==0) {
     ++pack_checked;

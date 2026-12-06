@@ -1,4 +1,5 @@
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/arch/llama/settings.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -337,6 +338,8 @@ model::ArchEntry entry() {
         return false;
       },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Llama>(parse_config(mc)); },
+      settings_profile,
+      "dense 33B, no drafter",
   };
 }
 

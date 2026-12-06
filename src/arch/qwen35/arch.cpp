@@ -1,4 +1,5 @@
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen35/settings.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -626,6 +627,8 @@ model::ArchEntry entry() {
         return false;
       },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Qwen35>(Config::parse(mc)); },
+      settings_profile,
+      "dense 27B",
   };
 }
 

@@ -200,8 +200,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const size_t NS = static_cast<size_t>(opt.slots);
   std::vector<trained_qsa::Layer> qsa_bank;
   std::string qsa_layers;
-  const char *trained_dir=std::getenv("XEN_TRAINED_QSA_DELTA_DIR");
-  if(trained_dir && *trained_dir) {
+  const std::string trained_dir(util::env_text("XEN_TRAINED_QSA_DELTA_DIR").value_or(""));
+  if(!trained_dir.empty()) {
     // The selector's buffers depend on the slots and the context, not on the pool: an auto pool (kv_pool_tokens < 0)
     // is sized after them by kv_fit, from the VRAM they leave.
     if (llama || flint || opt_.kv!=k::QsaKv::i8v4 || opt_.attn_select!=0 ||
@@ -219,23 +219,24 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     if (qsa_bank.empty() || bank.tensors().size()!=5*qsa_bank.size())
       throw std::invalid_argument("trained QSA: no matching bank or unexpected tensors in the bank");
   }
-  const char *pf_xmx=std::getenv("XEN_TRAINED_QSA_PREFILL_XMX");
-  const char *pf_min=std::getenv("XEN_TRAINED_QSA_PREFILL_MIN_POS");
-  const char *pf_four=std::getenv("XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG");
-  if(pf_four && std::string_view(pf_four)!="0" && std::string_view(pf_four)!="1")
+  // The opt-ins' texts as given: unset differs from empty (an empty switch is refused like any text but 0 / 1).
+  const auto pf_xmx=util::env_text("XEN_TRAINED_QSA_PREFILL_XMX");
+  const auto pf_min=util::env_text("XEN_TRAINED_QSA_PREFILL_MIN_POS");
+  const auto pf_four=util::env_text("XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG");
+  if(pf_four && *pf_four!="0" && *pf_four!="1")
     throw std::invalid_argument("XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG: expected 0 or 1");
-  const bool allow_four=pf_four && std::string_view(pf_four)=="1";
-  const char *pf_merged=std::getenv("XEN_TRAINED_QSA_PREFILL_MERGED");
-  if(pf_merged && std::string_view(pf_merged)!="0" && std::string_view(pf_merged)!="1")
+  const bool allow_four=pf_four=="1";
+  const auto pf_merged=util::env_text("XEN_TRAINED_QSA_PREFILL_MERGED");
+  if(pf_merged && *pf_merged!="0" && *pf_merged!="1")
     throw std::invalid_argument("XEN_TRAINED_QSA_PREFILL_MERGED: expected 0 or 1");
-  if(pf_merged && std::string_view(pf_merged)=="1" && !allow_four)
+  if(pf_merged=="1" && !allow_four)
     throw std::invalid_argument("merged trained prefill requires the four-slot XMX prefill opt-in");
-  if(allow_four && (opt_.slots!=4 || !pf_xmx || std::string_view(pf_xmx)!="1"))
+  if(allow_four && (opt_.slots!=4 || pf_xmx!="1"))
     throw std::invalid_argument("four-slot prefill screen requires four configured slots and XMX prefill");
-  if (pf_xmx && std::string_view(pf_xmx)!="0" && std::string_view(pf_xmx)!="1")
+  if (pf_xmx && *pf_xmx!="0" && *pf_xmx!="1")
     throw std::invalid_argument("XEN_TRAINED_QSA_PREFILL_XMX: expected 0 or 1");
-  if (pf_xmx && std::string_view(pf_xmx)=="1") {
-    const std::string_view min=pf_min ? pf_min : "32768";
+  if (pf_xmx=="1") {
+    const std::string_view min=pf_min.value_or("32768");
     const auto [end, ec]=std::from_chars(min.data(),min.data()+min.size(),trained_qsa_prefill_min_);
     if (ec!=std::errc{} || end!=min.data()+min.size() || trained_qsa_prefill_min_<2112 ||
         trained_qsa_prefill_min_>=cap_ || trained_qsa_prefill_min_%k::kQsaPage)
@@ -243,7 +244,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     if (qsa_bank.size()!=16 || (opt_.slots!=1 && !allow_four) || opt_.prefill_slices || opt_.prefill_attn_slices ||
         opt_.prefill_attn!=k::kGqaAttnFa || opt_.prefill_attn_qk!=1 || opt_.prefill_attn_p_lo)
       throw std::invalid_argument("trained XMX prefill requires a qualified slot layout, the all-layer bank and native K8V4 int8-fast FA");
-  } else if (pf_min && *pf_min) {
+  } else if (!pf_min.value_or("").empty()) {
     throw std::invalid_argument("XEN_TRAINED_QSA_PREFILL_MIN_POS requires XEN_TRAINED_QSA_PREFILL_XMX=1");
   }
   const model::Checkpoint ck = model::Checkpoint::open(dir);
@@ -818,13 +819,11 @@ void Model::self_measure(const std::vector<SeqRows> &segs, std::span<const int64
 namespace {
 // Optional dense/sparse crossover for decode: below it, every row runs the stock dense kernel.
 int64_t qsa_decode_min_pos() {
-  static const int64_t v=[] { const char *s=std::getenv("XEN_TRAINED_QSA_DECODE_MIN_POS"); return s && *s?std::max<int64_t>(0,std::atoll(s)):0; }();
+  static const int64_t v = std::max<int64_t>(0, util::env_int("XEN_TRAINED_QSA_DECODE_MIN_POS").value_or(0));
   return v;
 }
 bool qsa_resident_snapshots() {
-  static const bool enabled=[] {
-    const char *s=std::getenv("XEN_QSA_RESIDENT_SNAPSHOTS");return s && std::string_view(s)=="1";
-  }();
+  static const bool enabled = util::env_is_one("XEN_QSA_RESIDENT_SNAPSHOTS");
   return enabled;
 }
 // XEN_QSA_RESIDENT_KEEP (default on, =0 off): a broken prefill call (prefill_abort: a cancel or preemption between a split
@@ -833,14 +832,14 @@ bool qsa_resident_snapshots() {
 // snapshots still hold. Off: every snapshot of the slot loses it (the conversation then runs untracked, dense, from its
 // next turn on).
 bool qsa_resident_keep() {
-  static const bool on=!std::getenv("XEN_QSA_RESIDENT_KEEP") || std::string_view(std::getenv("XEN_QSA_RESIDENT_KEEP"))!="0";
+  static const bool on = util::env_unless_zero("XEN_QSA_RESIDENT_KEEP");
   return on;
 }
 // XEN_QSA_TRACK_SHORT (default on, =0 off): a fresh prompt of any length starts the selector's index at token 0 (off: only
 // prompts past kTrainedQsaShort; a conversation that starts shorter then never gets one and verifies densely at any length
 // later). The route is unchanged below kTrainedQsaShort (dense); the index only follows the sequence.
 bool qsa_track_short() {
-  static const bool on=!std::getenv("XEN_QSA_TRACK_SHORT") || std::string_view(std::getenv("XEN_QSA_TRACK_SHORT"))!="0";
+  static const bool on = util::env_unless_zero("XEN_QSA_TRACK_SHORT");
   return on;
 }
 }
@@ -1560,9 +1559,7 @@ void Model::snap_fork(int dst, int src, int id) {
   if (dst == src || dst < 0 || src < 0 || dst >= slots() || src >= slots()) throw std::invalid_argument("qwen35 model: a fork takes two slots");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen35 model: no such snapshot");
   const auto &snap=snaps_[static_cast<size_t>(id)];
-  static const bool copy_qsa=[] {
-    const char *s=std::getenv("XEN_QSA_RESIDENT_FORK_COPY");return s && std::string_view(s)=="1";
-  }();
+  static const bool copy_qsa = util::env_is_one("XEN_QSA_RESIDENT_FORK_COPY");
   const bool qsa_fork=copy_qsa && qsa_resident_snapshots() && trained_qsa3_ && snap.qsa_owner==src &&
       snap.pos>0 && snap.pos%k::kQsaPage==0 && qsa_rope_ok(snap.rope_delta);
   const int n = model::KvPages::pages_for(snap.pos);
@@ -1709,10 +1706,9 @@ bool Model::graph_step() const {
   if (cfg_.flint) return true;
   // arch qwen35 decode step graphs (opt-in); never with a host hook or a diagnostic that reads / checks on the host
   static const bool on = [] {
-    const char *e = std::getenv("XEN_STEP_GRAPHS");
-    if (!e || e[0] != '1') return false;
+    if (!util::env_starts_with_one("XEN_STEP_GRAPHS")) return false;
     for (const char *v : {"XEN_QSA_SCORE_CHECK", "XEN_QSA_PACK_CHECK"})
-      if (const char *x = std::getenv(v); x && *x) {
+      if (util::env_set(v)) {
         std::fprintf(stderr, "qwen35: XEN_STEP_GRAPHS ignored: %s is set (the step runs eagerly)\n", v);
         return false;
       }
@@ -1757,9 +1753,9 @@ void Model::run_graph(int rows, int seg_rows, int pb) {
                                    static_cast<int64_t>(qsa_stage_rows_), static_cast<int64_t>(qsa_dense_rows_), acc, gdn_commit_, bound};
   auto it = graphs_->map.find(key);
   if (it == graphs_->map.end()) {
-    static const size_t max = [] { const char *e = std::getenv("XEN_STEP_GRAPHS_MAX"); return e && *e ? size_t(std::max(4, std::atoi(e))) : size_t(32); }();
+    static const size_t max = static_cast<size_t>(std::max(4, util::env_int_or("XEN_STEP_GRAPHS_MAX", 32)));
     const size_t cap = fl ? std::numeric_limits<size_t>::max() : max;
-    static const double room = [] { const char *e = std::getenv("XEN_GRAPH_ROOM_MIB"); return e && *e ? std::atof(e) : 128.0; }();
+    static const double room = util::env_real_or("XEN_GRAPH_ROOM_MIB", 128.0);
     auto evict_lru = [&](size_t n) {
       for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // no evicted graph in flight
       for (size_t i = 0; i < n && !graphs_->used.empty(); ++i) {
@@ -2015,7 +2011,7 @@ void Model::accept_tree(const int *path, int n) {
 // accept (Device::accept_many), a tree's K / V moves (gqa_kv_move_many), the closed pages' bounds (gqa_bounds_pages).
 // The same state (tests/test_tqsa_accept.cpp).
 static bool accept_batched() {
-  static const bool on = [] { const char *e = std::getenv("XEN_ACCEPT_BATCH"); return e && e[0] == '1'; }();
+  static const bool on = util::env_starts_with_one("XEN_ACCEPT_BATCH");
   return on;
 }
 
@@ -2220,9 +2216,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   self_sync(sel_pages);
   // Per-segment choice: an eligible segment (covered, long, at most 16 tree rows) takes the trained sparse walk;
   // every other row of the step gets plan count 0, the dense walk bit for bit. Trees need the tree opt-in.
-  static const bool tree_qsa=[] {
-    const char *p=std::getenv("XEN_TRAINED_QSA_TREE"); return p && p[0]=='1' && p[1]=='\0';
-  }();
+  static const bool tree_qsa = util::env_is_one("XEN_TRAINED_QSA_TREE");
   if(trained_qsa3_ && (!tree_attn_ || tree_qsa))
     for(int i=0,r0=0;i<ns;r0+=segs[static_cast<size_t>(i)].rows,++i) {
       const auto &g=segs[static_cast<size_t>(i)];
@@ -3083,16 +3077,12 @@ bool Model::pf_step(int layers) {
   // With the stock page-selected prefill on, it chooses the pages; the trained bank only indexes the chunk (decode reads it).
   const bool sparse_pf=trained_qsa_prefill_min_ && !opt_.prefill_select && rows_mode && !multi && !pf_.rope_rows &&
                        pos_>=trained_qsa_prefill_min_ && qsa_covered_[slot_]==pos_;
-  static const bool pf_merged=[] {
-    const char *s=std::getenv("XEN_TRAINED_QSA_PREFILL_MERGED");return s && std::string_view(s)=="1";
-  }();
+  static const bool pf_merged = util::env_is_one("XEN_TRAINED_QSA_PREFILL_MERGED");
   const auto use_merged_plan=[&](const auto &sg) {
     return pf_merged && rows_mode && trained_qsa_prefill_min_ && !opt_.prefill_attn_slices &&
            !opt_.prefill_select && !pf_.rope_rows && !sg.rope && sg.pos>=trained_qsa_prefill_min_ && qsa_covered_[sg.slot]==sg.pos;
   };
-  static const bool pf4_route=[] {
-    const char *s=std::getenv("XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG");return s && std::string_view(s)=="1";
-  }();
+  static const bool pf4_route = util::env_is_one("XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG");
   if(pf4_route && l0==0) {
     const auto coverage=multi?-1:qsa_covered_[slot_];
     const char *reason=multi?"merged":pf_.rope_rows?"rope":!rows_mode?"not-rows":

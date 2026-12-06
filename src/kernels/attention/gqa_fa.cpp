@@ -39,6 +39,7 @@
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
 #include "xenithium/rt/card.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -583,7 +584,7 @@ struct FaTailDev {
 };
 std::mutex g_tail_mu;
 std::vector<FaTailDev> g_tail_devs;
-int g_tail_on = [] { const char *v = std::getenv("XEN_ATTN_TAIL"); return v ? std::atoi(v) : 2; }();
+int g_tail_on = util::env_int_or("XEN_ATTN_TAIL", 2);
 constexpr int kThreadsPerCoreAt256Grf = rt::kXvePerCore * rt::kXe2ThreadsPerXve / 2;  // 32: these kernels run at 256 GRF
 
 // The plan: the last W mod C work-groups split so that they fill the last wave (C = cores x work-groups per core: 32

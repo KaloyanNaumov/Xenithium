@@ -1,6 +1,7 @@
 # The engine's libraries, in layer order (a layer links only the ones above it):
 #
 #   xenithium_util        JSON, HTTP client helpers, image input (PNG / JPEG / data URLs), card specs host
+#   xenithium_settings    the settings catalog, rules, checks, resolver and what is generated from them host
 #   xenithium_text        tokenizer, Unicode, Jinja, chat formats + parsers            host
 #   xenithium_serve       core (engine interface, batch engine, sampler) + HTTP server host
 #   xenithium_eval        log-prob records, the KL gate                                 host
@@ -25,6 +26,17 @@ add_library(xenithium_util STATIC util/json.cpp util/http.cpp util/image.cpp uti
 xenithium_host(xenithium_util)
 target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
+# The settings catalog (every server setting as data), its rules and checks, the settings-file resolver and what is
+# generated from them (flags, help, docs tables, schema). Host only, std + JSON only: what it needs from the archs arrives
+# as data (settings::Profile) through the arch registry.
+add_library(xenithium_settings STATIC
+  settings/catalog.cpp settings/names.cpp settings/check.cpp settings/profile.cpp settings/rules.cpp settings/env_file.cpp settings/resolve.cpp settings/render.cpp settings/docs.cpp
+  settings/catalog/model_network.cpp settings/catalog/capacity.cpp settings/catalog/speculative.cpp settings/catalog/prompt.cpp
+  settings/catalog/numerics.cpp settings/catalog/trained_select.cpp settings/catalog/sampling.cpp settings/catalog/queue.cpp
+  settings/catalog/runtime.cpp settings/catalog/diagnostics.cpp settings/catalog/adapters.cpp)
+xenithium_host(xenithium_settings)
+target_link_libraries(xenithium_settings PUBLIC xenithium_util)
+
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
@@ -42,10 +54,10 @@ xenithium_host(xenithium_eval)
 target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
-  model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/vision.cpp
+  model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
-target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)
+target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_settings xenithium_pack Threads::Threads)
 
 # ---- device libraries ------------------------------------------------------------------------------------------------
 add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)

@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "xenithium/util/env.hpp"
+
 namespace xenithium::launch {
 
 // ---- UTF-8 and widths ---------------------------------------------------------------------
@@ -593,8 +595,8 @@ bool Terminal::open(std::string *err) {
     if (err) *err = std::string("tcgetattr: ") + std::strerror(errno);
     return false;
   }
-  const char *ct = std::getenv("COLORTERM");
-  truecolor_ = ct && (std::strstr(ct, "truecolor") || std::strstr(ct, "24bit"));
+  const std::string_view ct = util::env_text("COLORTERM").value_or("");
+  truecolor_ = ct.find("truecolor") != std::string_view::npos || ct.find("24bit") != std::string_view::npos;
   if (g_wake[0] < 0 && pipe(g_wake) == 0) {
     fcntl(g_wake[0], F_SETFL, O_NONBLOCK);
     fcntl(g_wake[1], F_SETFL, O_NONBLOCK);
@@ -672,7 +674,7 @@ bool Terminal::read_key(Key &k, int timeout_ms) {
 }
 
 void Terminal::sgr(std::string &out, const Style &s) const {
-  static const bool no_color = std::getenv("NO_COLOR") && *std::getenv("NO_COLOR");
+  static const bool no_color = util::env_set("NO_COLOR");
   out += "\x1b[0";
   if (s.attr & kBold) out += ";1";
   if (s.attr & kDim) out += ";2";

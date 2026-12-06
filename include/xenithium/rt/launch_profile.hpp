@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::rt {
 
@@ -110,10 +111,7 @@ static_assert(wait_bound_cycles(1000) == 2'800'000'000ull, "the bounds the kerne
 
 // XEN_LAUNCH_PROFILE (--launch-profile, docs/server-env.md): the launch shapes of another card's core count on this
 // card's memory (XEN_EMU_CARD also hides memory). Unset, empty or "auto" = from the card (or the emulated card).
-inline std::string_view launch_profile_value() {
-  const char *v = std::getenv("XEN_LAUNCH_PROFILE");
-  return v ? std::string_view(v) : std::string_view();
-}
+inline std::string_view launch_profile_value() { return util::env_text("XEN_LAUNCH_PROFILE").value_or(""); }
 inline bool launch_profile_auto(std::string_view v) { return v.empty() || v == "auto"; }
 inline bool launch_profile_valid(std::string_view v) { return launch_profile_auto(v) || util::card_by_key(v) != nullptr; }
 

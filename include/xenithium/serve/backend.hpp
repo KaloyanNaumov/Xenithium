@@ -21,6 +21,8 @@
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/serve/options.hpp"
+#include "xenithium/settings/finding.hpp"
+#include "xenithium/settings/rule.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/tokenizer.hpp"
 
@@ -38,9 +40,16 @@ namespace xenithium::serve {
 
 // A bad or unsupported option, found while the backend validates or opens: the server prints the message and exits 2.
 // Thrown only before the model is built (an exception out of a half-built model ends the process instead: see
-// tools/server/main.cpp).
-struct OptionError : std::runtime_error {
-  using std::runtime_error::runtime_error;
+// tools/server/main.cpp). Every throw names the declared rule it judges (settings::Rule: its id, settings and stage),
+// so the refusal is listed with the rest (the docs' "What the server refuses", --check).
+class OptionError : public std::runtime_error {
+ public:
+  OptionError(const settings::Rule &rule, const std::string &message);
+  OptionError(settings::Finding finding, const std::string &message);  // a finding of settings::check, as printed
+  [[nodiscard]] const settings::Finding &finding() const { return finding_; }
+
+ private:
+  settings::Finding finding_;
 };
 
 class Backend {

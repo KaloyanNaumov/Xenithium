@@ -3,6 +3,10 @@
 # other process holds the cards. A new gate = one line here.
 
 # ---- host --------------------------------------------------------------------------------------------------------------
+xenithium_test(settings LIBS xenithium_model)  # the settings catalog: entries, bindings, rules, the resolver, the snapshot, the docs tables
+# every shipped preset: each key a setting of the catalog, each value one its arch takes
+add_test(NAME settings-presets COMMAND xenithium-settings lint-presets WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(settings-presets PROPERTIES LABELS host TIMEOUT 60)
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(qsa-host LIBS xenithium_pack)
@@ -21,7 +25,9 @@ target_compile_definitions(xenithium-test-models-script PRIVATE XEN_SOURCE_DIR="
 xenithium_test(containers-script TIMEOUT 120 LIBS xenithium_launch)  # scripts/containers.sh and its callers: other containers refused, unseen ones never read as none (a stub docker)
 target_compile_definitions(xenithium-test-containers-script PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(docker-health TIMEOUT 120 LIBS xenithium_launch)  # docker/healthcheck.sh: /health at the address the settings file gives the server (a stub curl)
-target_compile_definitions(xenithium-test-docker-health PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# the dry run is the server's own --print-command: the sandbox links the built server
+target_compile_definitions(xenithium-test-docker-health PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}" XEN_SERVER_BINARY="$<TARGET_FILE:xenithium-server>")
+add_dependencies(xenithium-test-docker-health xenithium-server)
 xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corpus pin, suites, run file, a local endpoint end to end
 xenithium_test(quant-host LIBS xenithium_quant)
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving

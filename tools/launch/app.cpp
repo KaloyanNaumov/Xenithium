@@ -31,6 +31,9 @@
 #include "job.hpp"
 #include "proc.hpp"
 #include "xenithium/model/arch.hpp"
+#include "xenithium/settings/check.hpp"
+#include "xenithium/settings/resolve.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/util/http.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -642,14 +645,16 @@ struct App::Impl {
   // Configure tab.
   struct Row {
     bool group = false;
-    std::string name;  // group name
+    std::string name{};  // group name
     int spec = -1;
     int hidden = 0;  // > 0: the "N settings hidden" line
+    int hidden_settings = 0;  // > 0: the "N hidden settings" line (settings::Setting::hidden, H shows them)
   };
   std::vector<Row> rows;
   int sel = 0, top = 0, help_scroll = 0;
   std::set<std::string> collapsed{"Numerics & kernels", "Diagnostics", "Other"};
   bool show_na = false;
+  bool show_hidden = false;  // H: the catalog's hidden settings listed too (for this session)
   bool filtering = false;
   LineEdit filter;
   bool editing = false;
@@ -768,13 +773,13 @@ struct App::Impl {
     if (cfg.profiles_dir.empty()) cfg.profiles_dir = join_path(cfg.root, "profiles");
     if (cfg.bench_bin.empty()) cfg.bench_bin = join_path(cfg.root, "build/xenithium-bench");
     if (cfg.bench_runs.empty()) {
-      const char *runs = std::getenv("XEN_BENCH_RUNS");  // the variable xenithium-bench itself reads
-      cfg.bench_runs = runs && *runs ? std::string(runs) : join_path(home_dir(), ".xenithium/bench/runs");
+      const std::string_view runs = util::env_text("XEN_BENCH_RUNS").value_or("");  // the variable xenithium-bench itself reads
+      cfg.bench_runs = !runs.empty() ? std::string(runs) : join_path(home_dir(), ".xenithium/bench/runs");
     }
     if (cfg.experts_dir.empty()) cfg.experts_dir = join_path(cfg.root, ".cache/experts");
     if (cfg.model_envs_dir.empty()) cfg.model_envs_dir = join_path(cfg.root, "models");
     welcome = cfg.live && !is_file(cfg.env_path);
-    cat = load_catalog(cfg.root);
+    cat = library_catalog();
     defs = defaults_of(cat);
     open_file(cfg.env_path);
     edit.root = cfg.root;
@@ -785,7 +790,6 @@ struct App::Impl {
     rebuild_rows();
     rebuild_bench();
     bench_log.reset(join_path(cfg.state_dir, "bench.log"));  // tail it even before the first run
-    if (!cat.warnings.empty()) say(cat.warnings[0] + (cat.warnings.size() > 1 ? " (+" + std::to_string(cat.warnings.size() - 1) + " more)" : ""), th::warn, 8);
     if (welcome) show_welcome();
   }
 
@@ -1152,7 +1156,7 @@ struct App::Impl {
     const std::string arch_key = model.arch + "/" + std::to_string(max_context_of(model)) + "/" + std::to_string(max_hot_of(model)) + "/" + std::to_string(trained_positions_of(model)) + "/" + std::to_string(plan_gen) +
                                  (srv ? "/srv" : "");
     if (issues_for != vals || issues_arch != arch_key) {
-      issues = validate(cat, vals, model.arch, cfg.root, max_context_of(model), max_hot_of(model), trained_positions_of(model));
+      issues = validate(vals, model.arch, cfg.root, max_context_of(model), max_hot_of(model), trained_positions_of(model));
       if (const MemPlanView *p = shown_plan(); p && !plan_stale())
         for (auto &i : plan_issues(*p, launch_values(), srv)) issues.push_back(std::move(i));
       issues_for = vals;
@@ -1202,14 +1206,23 @@ struct App::Impl {
       preview_err = err;
       return;
     }
-    const RunResult r = run_capture({"bash", "scripts/start-server.sh"}, {{"SERVE_ENV", f}, {"SERVE_DRY_RUN", "1"}}, cfg.root, 3000);
-    preview_cmd = r.out;
-    while (!preview_cmd.empty() && (preview_cmd.back() == '\n' || preview_cmd.back() == ' ')) preview_cmd.pop_back();
+    // the server's own resolver over the file the launch hands it: the command scripts/start-server.sh runs
+    // the profile of the model the launcher probed when the checkpoint's config does not load in full (a partial copy)
+    const auto profile_of = [this](const std::string &dir) {
+      settings::Profile p = model::arch_settings_of(dir);
+      return p.arch.empty() && !model.arch.empty() ? model::arch_settings(model.arch) : p;
+    };
+    const settings::Resolved r = settings::resolve(
+        {.root = cfg.root, .settings_file = f, .environment = settings::process_environment(), .profile_of = profile_of});
+    preview_err.clear();
+    if (const settings::Finding *e = r.report.first_error()) {
+      preview_cmd.clear();
+      preview_err = e->message;
+      return;
+    }
+    preview_cmd = settings::command_line(r, settings::kServerProgram);
     const std::string h = home_dir();
     for (size_t p; !h.empty() && (p = preview_cmd.find(h)) != std::string::npos;) preview_cmd.replace(p, h.size(), "~");
-    preview_err = r.err;
-    while (!preview_err.empty() && preview_err.back() == '\n') preview_err.pop_back();
-    if (r.status != 0 && preview_err.empty()) preview_err = r.timed_out ? "the dry run timed out" : "the dry run failed (status " + std::to_string(r.status) + ")";
   }
 
   // ---- rows
@@ -1234,12 +1247,28 @@ struct App::Impl {
     if (show_na || unused_reason(s, model.arch, vals).empty()) return true;
     return !filter.s.empty() && applies(s, model.arch);
   }
+  // A hidden setting is a row when H shows them, when its value is not its default, when a problem names it, or when a
+  // search finds it (settings::listed; the search is the launcher's own).
+  bool hidden_listed(const Spec &s) {
+    if (!s.hidden || !filter.s.empty()) return true;
+    const settings::Setting *e = catalog_entry(s);
+    if (!e) return true;
+    settings::Report report;
+    for (const Issue &is : current_issues()) report.findings.push_back({.keys = {is.key}});
+    return settings::listed(*e, settings::Values(vals.begin(), vals.end()), report, {.show_hidden = show_hidden});
+  }
+
+  void toggle_hidden() {
+    show_hidden = !show_hidden;
+    rebuild_rows();
+    say(show_hidden ? "showing the hidden settings" : "hiding the hidden settings at their defaults", th::dim);
+  }
 
   void rebuild_rows() {
     std::string keep;
     if (sel >= 0 && sel < static_cast<int>(rows.size())) keep = rows[sel].group ? "#" + rows[sel].name : (rows[sel].spec >= 0 ? spec(rows[sel].spec).key : "");
     rows.clear();
-    int hidden = 0;
+    int hidden = 0, hidden_settings = 0;
     help_search = false;
     if (!filter.s.empty()) {
       bool any = false;
@@ -1256,6 +1285,10 @@ struct App::Impl {
           ++hidden;
           continue;
         }
+        if (!hidden_listed(s)) {
+          ++hidden_settings;
+          continue;
+        }
         if (!matches_filter(s)) continue;
         members.push_back(static_cast<int>(i));
       }
@@ -1265,6 +1298,7 @@ struct App::Impl {
       for (const int i : members) rows.push_back({false, "", i, 0});
     }
     if (hidden > 0 && filter.s.empty()) rows.push_back({false, "", -1, hidden});
+    if (hidden_settings > 0 && filter.s.empty()) rows.push_back({.hidden_settings = hidden_settings});
     int found = -1, first = -1;
     for (size_t i = 0; i < rows.size(); ++i) {
       const std::string k = rows[i].group ? "#" + rows[i].name : (rows[i].spec >= 0 ? spec(rows[i].spec).key : "");
@@ -1324,7 +1358,7 @@ struct App::Impl {
     for (const auto &c : s.choices) opts.push_back({c, ""});
     if (s.key == "XEN_MTP") {
       opts.push_back({"", ""});
-      if (model.arch == "qwen38") opts.push_back({"self", ""});  // the MTP layer in the model's own checkpoint
+      if (reads_mtp(model.arch)) opts.push_back({"self", ""});  // the MTP layer in the model's own checkpoint
       for (const auto &d : drafters_for(model.path)) opts.push_back({d, human_bytes(probe_model(d).bytes)});
     }
     if (s.key == "XEN_DRAFTER_MODEL") {
@@ -1455,6 +1489,10 @@ struct App::Impl {
       rebuild_rows();
       return;
     }
+    if (r.hidden_settings > 0) {
+      toggle_hidden();
+      return;
+    }
     const Spec &s = spec(r.spec);
     if (s.kind == Kind::Bool && s.choices.empty()) {
       change(s.key, val(s.key) == "1" ? "0" : "1");
@@ -1482,7 +1520,7 @@ struct App::Impl {
     if (s->kind == Kind::Bool) opts = {"0", "1"};
     if (s->key == "XEN_MTP") {
       opts = {""};
-      if (model.arch == "qwen38") opts.push_back("self");
+      if (reads_mtp(model.arch)) opts.push_back("self");
       for (const auto &x : drafters_for(model.path)) opts.push_back(x);
     }
     if (s->key == "XEN_DRAFTER_MODEL") {
@@ -1539,15 +1577,10 @@ struct App::Impl {
     std::vector<std::pair<std::string, std::vector<const ModelInfo *>>> groups;
     for (const auto &e : model::arch_registry()) groups.push_back({std::string(e.id), {}});
     groups.push_back({"", {}});
-    auto entry_of = [](const std::string &id) -> const model::ArchEntry * {
-      for (const auto &e : model::arch_registry())
-        if (e.id == id) return &e;
-      return nullptr;
-    };
     for (const auto &m : models) {
       if (m.drafter || m.dflash) continue;
       for (auto &g : groups)
-        if (g.first == m.arch || (g.first.empty() && !entry_of(m.arch))) {
+        if (g.first == m.arch || (g.first.empty() && !arch_entry(m.arch))) {
           g.second.push_back(&m);
           break;
         }
@@ -1556,7 +1589,7 @@ struct App::Impl {
       if (list.empty()) continue;
       Item h;
       h.header = true;
-      const model::ArchEntry *ae = entry_of(arch);
+      const model::ArchEntry *ae = arch_entry(arch);
       h.label = ae ? std::string(ae->id) + "  \xc2\xb7  " + std::string(ae->label) : "not served by this engine";
       p.items.push_back(h);
       for (const ModelInfo *m : list) {
@@ -1564,7 +1597,7 @@ struct App::Impl {
         it.label = m->name;
         it.value = m->path;
         it.detail = human_bytes(m->bytes);
-        if (arch == "qwen38") {
+        if (reads_mtp(arch)) {
           const size_t nd = drafters_for(m->path).size();
           if (nd) it.detail = "MTP \xc3\x97" + std::to_string(nd) + "  " + it.detail;
         }
@@ -1790,9 +1823,9 @@ struct App::Impl {
       Values shared;
       for (const auto &s : cat.specs)
         if (is_shared_setting(s)) shared[s.key] = val(s.key);
-      f.apply(shared, defs, cat, true);
+      apply_values(f, shared, defs, cat, true);
     } else {
-      f.apply(vals, defs, cat, model_file);
+      apply_values(f, vals, defs, cat, model_file);
     }
     if (model_file) {
       f.erase("XEN_MODELS_DIR");  // a global: it stays in server.env (write_pointer), not in the model's file
@@ -1841,7 +1874,7 @@ struct App::Impl {
       part[s.key] = val(s.key);
       if (const auto m = model_file_vals.find(s.key); m != model_file_vals.end()) inherited[s.key] = m->second;
     }
-    f.apply(part, inherited, cat, false);
+    apply_values(f, part, inherited, cat, false);
     std::string err;
     if (const size_t sl = setup_target.find_last_of('/'); sl != std::string::npos) mkdir(setup_target.substr(0, sl).c_str(), 0755);
     if (!write_text_atomic(setup_target, f.text(), &err)) {
@@ -2573,8 +2606,8 @@ struct App::Impl {
       cx += c.put(y + row, cx, t, st) + 1;
     };
     chip(1, x, model.arch, th::acc2);
-    chip(1, x, model.arch == "qwen38" ? "Flash-Next MoE" : model.arch == "qwen35" ? "dense 27B" : model.arch == "llama" ? "dense 33B, no drafter"
-              : model.arch == "flint" ? "MoE 256 x top-6, no drafter" : model.model_type, th::dim);
+    const model::ArchEntry *arch = arch_entry(model.arch);
+    chip(1, x, arch ? std::string(arch->card) : model.model_type, th::dim);
     chip(1, x, human_bytes(model.bytes), th::dim);
     chip(1, x, tilde(model.path), th::dim);
     // Line 2: readiness.
@@ -2584,7 +2617,8 @@ struct App::Impl {
     int64_t ctx = 0;
     ctx = std::atoll(val("XEN_CONTEXT").c_str());
     chip(2, x2, val("XEN_SLOTS") + " slots, " + (ctx >= 1024 ? std::to_string(ctx / 1024) + "K" : val("XEN_CONTEXT")) + " max context", th::plain);
-    if (const int64_t tr = trained_positions_of(model); tr > 0 && model.arch != "flint" && !yarn_note(model.arch, ctx, tr).empty()) {
+    const bool windowed = model::arch_settings(model.arch).windowed_rotary;  // no YaRN: the rotary attends within windows
+    if (const int64_t tr = trained_positions_of(model); tr > 0 && !windowed && !yarn_note(model.arch, ctx, tr).empty()) {
       char f[48];
       std::snprintf(f, sizeof f, "YaRN %.2f", yarn_factor_for((std::max<int64_t>(ctx, 64) + 63) / 64 * 64, tr));
       chip(2, x2, f, th::warn);
@@ -2594,10 +2628,10 @@ struct App::Impl {
       const int st = rank_state(t);
       chip(2, x2, st == 1 ? "\xe2\x9c\x93 experts " + t : "! " + t, st == 1 ? th::ok : th::warn);
     }
-    if (model.arch == "qwen38") {
+    if (reads_mtp(model.arch)) {
       const std::string mtp = val("XEN_MTP");
       chip(2, x2, mtp.empty() ? "MTP drafter off" : "MTP drafter on", mtp.empty() ? th::dim : th::ok);
-    } else if (model.arch == "qwen35") {
+    } else if (model::arch_settings(model.arch).has.has(settings::Capability::two_drafters)) {
       chip(2, x2, val("XEN_DRAFTER") != "1" ? "drafter off" : val("XEN_DRAFTER_MODEL").empty() ? "drafter on" : "DFlash drafter", val("XEN_DRAFTER") == "1" ? th::ok : th::dim);
     }
     chip(2, x2, val("XEN_PREFIX_CACHE") == "1" ? "prefix cache on" : "prefix cache off", val("XEN_PREFIX_CACHE") == "1" ? th::ok : th::dim);
@@ -2682,6 +2716,10 @@ struct App::Impl {
         c.put(y, r.x + 4, std::to_string(row.hidden) + " settings this model does not use hidden \xc2\xb7 a shows them", S(th::dim), inner - 4);
         continue;
       }
+      if (row.hidden_settings > 0) {
+        c.put(y, r.x + 4, std::to_string(row.hidden_settings) + " hidden settings (diagnostics, details) \xc2\xb7 H shows them", S(th::dim), inner - 4);
+        continue;
+      }
       const Spec &s = spec(row.spec);
       const bool na = !unused_reason(s, model.arch, vals).empty();
       const bool dirty_k = is_dirty(s.key), modk = is_modified(s.key);
@@ -2690,7 +2728,7 @@ struct App::Impl {
         if (is.key == s.key) issue = &is;
       if (dirty_k) c.put(y, r.x + 1, "\xe2\x97\x8f", S(th::mod));
       if (on) c.put(y, r.x + 2, "\xe2\x80\xba", S(th::acc));
-      c.put(y, r.x + 4, ellipsize(s.label, lw), S(na ? th::dim : on ? th::bold : th::plain));
+      c.put(y, r.x + 4, ellipsize(s.hidden ? s.label + " (hidden)" : s.label, lw), S(na ? th::dim : on ? th::bold : th::plain));
       const int vx = r.x + 4 + lw + 2, vw = r.x + r.w - 1 - vx - 1;
       if (editing && ri == sel) {
         edit.draw(c, y, vx, vw, Style{th::text, th::field, 0});
@@ -2738,6 +2776,11 @@ struct App::Impl {
         lines.push_back({"", th::plain});
         lines.push_back({"\xe2\x8f\x8e or \xe2\x86\x90 \xe2\x86\x92 folds / unfolds the group.", th::dim});
 
+      } else if (sel < static_cast<int>(rows.size()) && rows[sel].hidden_settings) {
+        lines.push_back({"Hidden settings", th::acc});
+        lines.push_back({"Settings a normal setup never changes: diagnostics and details behind a main switch. Each is listed as soon as it is set, "
+                         "or when a problem names it, and a search finds them. H shows them all.",
+                         th::dim});
       } else if (sel < static_cast<int>(rows.size()) && rows[sel].hidden) {
         lines.push_back({"Hidden settings", th::acc});
         lines.push_back({"The server does not read these with " + model.arch + " and the current values (another architecture's settings, or one whose switch is off). A launch passes their defaults. a shows them.", th::dim});
@@ -2777,7 +2820,7 @@ struct App::Impl {
     } else if (s->kind == Kind::Int || s->kind == Kind::Float) {
       std::string rng;
       double hi = s->hi;
-      if (s->key == "XEN_SLOTS" && model.arch != "qwen38" && model.arch != "qwen35") hi = 8;  // qwen38 / qwen35 1..16, llama / flint 1..8
+      if (const settings::Narrow *n = settings::narrow_of(model::arch_settings(model.arch), s->key); n && n->hi) hi = *n->hi;  // llama / flint 1..8
       if (s->key == "XEN_CONTEXT" && max_context_of(model) > 0) hi = static_cast<double>(max_context_of(model));
       if (s->key == "XEN_HOT" && max_hot_of(model) > 0) hi = static_cast<double>(max_hot_of(model));
       if (s->lo > -1e299 && hi < 1e299) rng = fmt1(s->lo) + " .. " + fmt1(hi);
@@ -2792,7 +2835,7 @@ struct App::Impl {
         std::string rot = "trained " + with_commas(tr) + ": ";
         const std::string note = yarn_note(model.arch, ctx, tr);
         if (note.empty()) rot += "no YaRN";
-        else if (model.arch == "flint") rot += "no YaRN needed (windowed rotary)";
+        else if (model::arch_settings(model.arch).windowed_rotary) rot += "no YaRN needed (windowed rotary)";
         else {
           char f[32];
           std::snprintf(f, sizeof f, "%.2f", yarn_factor_for((std::max<int64_t>(ctx, 64) + 63) / 64 * 64, tr));
@@ -2803,14 +2846,19 @@ struct App::Impl {
     } else if (s->kind == Kind::Path) {
       facts.push_back({{"expects  ", th::dim}, {s->path_file ? "a file" : "a directory", th::plain}, {s->path_auto ? ", auto" : "", th::plain}, {s->allow_empty ? ", or empty" : "", th::plain}});
     }
-    std::string scope = scope_name(s->scope);
+    std::string scope = scope_name(*s);
     Style scope_st = th::plain;
     if (const std::string why = unused_reason(*s, model.arch, vals); !why.empty()) {
       scope += "  (" + why + ")";
       scope_st = th::warn;
     }
     facts.push_back({{"applies  ", th::dim}, {scope, scope_st}});
-    facts.push_back({{"setting  ", th::dim}, {s->key, th::code}, {"   ", th::plain}, {s->flag, th::dim}, {s->diag ? "   environment switch" : "", th::dim}});
+    facts.push_back({{"setting  ", th::dim},
+                     {s->key, th::code},
+                     {"   ", th::plain},
+                     {s->flag, th::dim},
+                     {s->diag ? "   environment switch" : "", th::dim},
+                     {s->hidden ? "   hidden (H)" : "", th::dim}});
     // Description area: problems, the description, then this model's live state for the expert files.
     struct DescLine {
       std::string text;
@@ -3995,7 +4043,7 @@ struct App::Impl {
         }
         break;
       case 'D':
-        confirm("Reset every setting", {"Every setting goes back to the default of scripts/start-server.sh (the model too)."},
+        confirm("Reset every setting", {"Every setting goes back to its default (the model too)."},
                 {{"Reset all", [this] {
                     undo.push_back(vals);
                     const std::string m = val("XEN_MODEL");
@@ -4020,6 +4068,7 @@ struct App::Impl {
       case '/':
         filtering = true;
         break;
+      case 'H': toggle_hidden(); break;
       case 'a':
         show_na = !show_na;
         rebuild_rows();

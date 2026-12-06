@@ -19,6 +19,7 @@
 #include "attention/qsa_pf_xmx.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -1247,8 +1248,8 @@ sycl::event ring_tail(sycl::queue &q, int m, int ldi, const SegW &sw, const floa
 // Tiles per prefill attention work-group; XEN_QSA_PF_TILES=1 selects the decode's tiling (the bits of
 // qsa_rows == the decode path, test-qsa's contract).
 int pf_tiles() {
-  const char *e = std::getenv("XEN_QSA_PF_TILES");  // read per call (host, once per layer): a test switches it
-  return e && std::atoi(e) == 1 ? 1 : kQsaPfTiles;
+  // read per call (host, once per layer): a test switches it
+  return util::env_int_or("XEN_QSA_PF_TILES", 0) == 1 ? 1 : kQsaPfTiles;
 }
 
 // The KV dtype's prep / attention instances (TREE: decode steps with tree segments).

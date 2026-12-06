@@ -18,6 +18,7 @@
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/lora_plan.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
+#include "xenithium/arch/qwen35/settings.hpp"
 #include "xenithium/arch/qwen35/step_model.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 #include "xenithium/model/adapter.hpp"
@@ -26,6 +27,7 @@
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/serve/fit.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen35 {
 
@@ -34,34 +36,14 @@ namespace {
 // The cards these archs run on: --tp 1 one, else two (serve::cards_for refuses --tp 4 here, qwen38's).
 int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
 
-// The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off.
+// The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off. What it
+// refuses is its settings profile's (src/arch/<id>/settings.cpp: serve::open_backend checks it first).
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
   const bool llama = arch_id == "llama", flint = arch_id == "flint";
-  if (o.kv == "int8-v4" && (llama || flint))  // the 4-bit V cache: qwen38's QSA kernels + the 27B's
-    throw serve::OptionError("--kv int8-v4: K int8 + V int4 is built for qwen38's and the dense 27B's attention; arch " + std::string(arch_id) + " takes int8|bf16");
-  if (o.kv_split != "heads")  // qwen38's QSA kernels on four cards
-    throw serve::OptionError("--kv-split tokens: the KV split by tokens is built for qwen38 on four cards; arch " + std::string(arch_id) + " takes heads");
-  if (o.drafter_feature != "stream-mean")  // (a qwen38 hyper-connection buffer; these archs' drafters read one residual)
-    throw serve::OptionError("--drafter-feature " + o.drafter_feature + ": the attention-input feature is built for qwen38's hyper-connection mixers; arch " +
-                             std::string(arch_id) + " takes stream-mean");
-  if (o.qsa_prefill != "simd" || o.qsa_prefill_rows != serve::Options{}.qsa_prefill_rows)  // (qwen38's QSA prompt attention)
-    throw serve::OptionError("--qsa-prefill / --qsa-prefill-rows set qwen38's QSA prompt attention; arch " + std::string(arch_id) +
-                             " runs its own (--prefill-attn): leave them at simd and " + std::to_string(serve::Options{}.qsa_prefill_rows));
-  if (o.prefill_owner_rows)  // (qwen38's hyper-connection mixers by owner)
-    throw serve::OptionError("--prefill-owner-rows 1 splits qwen38's prompt mixers by owner rows; arch " + std::string(arch_id) + " takes 0");
   o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
-  if (o.kv == "int8-v4" && o.prefill_attn == "onednn")
-    throw serve::OptionError("--kv int8-v4: oneDNN's attention (--prefill-attn onednn) takes int8|bf16 KV");
-  if (o.kv == "int8-v4" && o.attn_select > 0)
-    throw serve::OptionError("--kv int8-v4: page-selected attention (--attn-select) takes int8|bf16 KV");
   const bool pf_attn_auto = o.prefill_attn == "auto";
   if (pf_attn_auto) o.prefill_attn = kv8 ? "int8-fast" : "fast";
-  // the page-selected prefill attention is built in the exact numerics and in what auto serves
-  // (int8-fast on the int8 KV, fast on the bf16 KV)
-  if (o.prefill_select > 0 && o.prefill_attn != "exact" && o.prefill_attn != (kv8 ? "int8-fast" : "fast"))
-    throw serve::OptionError("--prefill-select: page-selected prefill runs with --prefill-attn auto, exact or " + std::string(kv8 ? "int8-fast" : "fast") +
-                             " on this KV (not " + o.prefill_attn + ")");
   // Draft trees (--drafter-tree with a block drafter on the dense 27B) verify on dense attention over an int8, int8-v4,
   // or bf16 KV (tree-masked group attention; int8-v4 reads int4 V and its bf16 scales). Tree steps run under every
   // decode attention numerics, and with page selection too for the steps under its page budget: the model drafts chains
@@ -84,25 +66,9 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   }
   if (!llama && !flint) return o;
   const char *name = llama ? "llama" : "flint";
-  if (o.prefill_attn == "onednn")
-    throw serve::OptionError(std::string("--prefill-attn onednn: oneDNN's attention is built for head_dim 256 with the gate (qwen35); arch ") + name +
-                             " takes auto|exact|fast|int8|int8-fast");
   if (llama && o.drafter != 0 && !o.drafter_model.empty())  // a launcher env shared with qwen35 may carry one: ignored, said once
     std::fprintf(stderr, "server: arch %s serves without a drafter (--drafter-model %s ignored)\n", name, o.drafter_model.c_str());
   if (llama) o.drafter_model.clear();
-  if (o.attn_select > 0)
-    throw serve::OptionError(std::string("--attn-select: page-selected attention is built for head_dim 256 (qwen35); arch ") + name + " runs dense attention");
-  if (o.prefill_select > 0)
-    throw serve::OptionError(std::string("--prefill-select: page-selected prefill is built for head_dim 256 (qwen35); arch ") + name + " runs dense attention");
-  if (o.prefill_gemm == "onednn-all")  // (the routing and lending of the dense 27B's symmetric g128 matrices only)
-    throw serve::OptionError(std::string("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch ") + name +
-                             " takes onednn|esimd");
-  if (o.wire == "int8")  // (built for the dense 27B's sums only)
-    throw serve::OptionError(std::string("--wire int8: the int8 wire is built for the dense 27B (qwen35); arch ") + name + " takes bf16 or fp32");
-  if (o.decode_w4 != "exact")  // (the dense 27B's symmetric g128 matrices only)
-    throw serve::OptionError(std::string("--decode-w4 ") + o.decode_w4 + ": the W4A8 decode GEMMs are built for the dense 27B (qwen35); arch " + name + " runs exact");
-  if (o.decode_attn != "exact")  // (grp 6 at head_dim 256 only)
-    throw serve::OptionError(std::string("--decode-attn ") + o.decode_attn + ": the decode attention numerics are built for qwen35's heads; arch " + name + " runs exact");
   // llama has no drafter; flint a DFlash 2 checkpoint (--drafter-model, Flint-DFlash2) and no MTP layer: its drafter
   // drafts chains (8-row steps; the tree verify needs a KV move the rings lack) over the whole lm_head (no draft
   // vocabulary), alone at every stream count (no MTP from N streams)
@@ -177,7 +143,8 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   if (o.attn_select > 0 && !flint && o.select_heads == "auto") mo.select_self = kSelectSelfSteps;
   mo.prefill_select = o.prefill_select;
   if (o.drafter != 0 && !o.drafter_model.empty()) {
-    if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
+    if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block),
+                               "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
     mo.dflash_dir = o.drafter_model;
     mo.dflash_ctx_defer = o.drafter_defer;
     mo.dflash_conf_cut = o.drafter_cut;
@@ -223,7 +190,7 @@ LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chun
     const double gate_up = static_cast<double>(chunk) * 2 * (c.inter / cards) * 4;
     return {static_cast<double>(p.weight_bytes()) / G, (static_cast<double>(p.scratch_bytes(chunk)) + gate_up) / G};
   } catch (const std::runtime_error &e) {
-    throw serve::OptionError(std::string("--lora: ") + e.what());
+    throw serve::OptionError(backend_rule(BackendRule::lora_adapter), std::string("--lora: ") + e.what());
   }
 }
 
@@ -233,7 +200,6 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   const serve::Options o = resolve(opt, arch_id);
   const bool llama = arch_id == "llama", flint = arch_id == "flint", dense27 = !llama && !flint;
   const int C = cards_of(o);
-  if (!dense27 && o.slots > 8) throw serve::OptionError("slots 1..8 (arch " + std::string(arch_id) + ")");  // (the model's check)
   const double half = 2.0 / C;  // what splits over the cards by head or row: a TP2 card holds half of it
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
@@ -244,10 +210,11 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   // the drafters: the MTP layer (the dense 27B's own; with a block drafter only when --drafter-mtp-from > 0), DFlash 2 / DSpine
   int block = 0;  // 1 DFlash 2, 2 DSpine
   if (o.drafter != 0 && !o.drafter_model.empty() && !llama) {
-    if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
+    if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block),
+                               "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
     const DFlashConfig dc = DFlashConfig::load(o.drafter_model, o.seg_rows >= 16 ? 16 : 8);
     if (!dc.fits_target(c.hidden, c.layers) || dc.vocab != c.vocab)  // (the load's check: DFlash's constructor)
-      throw serve::OptionError("another model's drafter (its hidden size, vocabulary or layer count differ)");
+      throw serve::OptionError(backend_rule(BackendRule::drafter_other_target), "another model's drafter (its hidden size, vocabulary or layer count differ)");
     block = dc.kind == DFlashConfig::Kind::dspine ? 2 : 1;
   }
   const bool mtp = dense27 && o.drafter != 0 && (block == 0 || o.drafter_mtp_from > 0);
@@ -292,17 +259,17 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
     first_use = 0.24;
     // The trained page selection (a bank in the environment, read as the load reads it): every slot's block summaries over
     // the max context, the scorer's weights and scratch, allocated at load before the KV (the load's own arithmetic).
-    if (const char *bank = std::getenv("XEN_TRAINED_QSA_DELTA_DIR"); bank && *bank) {
+    if (const std::string bank(util::env_text("XEN_TRAINED_QSA_DELTA_DIR").value_or("")); !bank.empty()) {
       size_t layers = 0;
       try {
         layers = model::Checkpoint::open(bank, false).tensors().size() / 5;  // five tensors per trained layer
       } catch (const std::exception &e) {
-        throw serve::OptionError(std::string("XEN_TRAINED_QSA_DELTA_DIR: ") + e.what());
+        throw serve::OptionError(backend_rule(BackendRule::trained_bank), std::string("XEN_TRAINED_QSA_DELTA_DIR: ") + e.what());
       }
-      const char *pfx = std::getenv("XEN_TRAINED_QSA_PREFILL_XMX");
+      const bool prefill_xmx = util::env_is_one("XEN_TRAINED_QSA_PREFILL_XMX");
       m.state_gib += static_cast<double>(trained_qsa::Device::bytes_per_rank(layers, c.hidden, o.slots, static_cast<int>(o.context), chunk,
                                                                              std::min(o.step_rows_or(32), kernels::kStepRows32),
-                                                                             pfx && std::string_view(pfx) == "1")) / G;
+                                                                             prefill_xmx)) / G;
     }
   } else if (llama) {
     m.scratch_gib = 0.938 + (C == 1 ? 0.026 : 0.0) + 0.230 * kchunk;
@@ -364,7 +331,8 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
     throw serve::kv_exceeds_card(what, need_gib, free_gib, fix);
   };
   if (o.kv_pool_tokens >= 0 && pool > fit0) refuse(fit0, o.kv_pool_tokens == 0 ? "every slot at the max context" : "the pool");
-  if (o.kv_pool_tokens > 0 && pool < slot_pages) throw serve::OptionError("the KV pool (" + std::to_string(pool * kPage) + " tokens) holds less than one max context of " + std::to_string(o.context) + " tokens");
+  if (o.kv_pool_tokens > 0 && pool < slot_pages)
+    throw serve::OptionError(backend_rule(BackendRule::kv_pool_short), "the KV pool (" + std::to_string(pool * kPage) + " tokens) holds less than one max context of " + std::to_string(o.context) + " tokens");
   if (o.kv_pool_tokens < 0 && std::min(fit, fit0) < slot_pages) refuse(std::min(fit, fit0), "one max context");
   m.kv_tokens = pool * kPage, m.context = o.context, m.slots = o.slots;
   m.kv_gib = (static_cast<double>(pool) * page + rings) / G;
@@ -425,11 +393,11 @@ std::string plan(const serve::Options &opt, const model::ModelConfig &cfg, std::
   try {
     return plan_of(opt, cfg, arch_id);
   } catch (const serve::CardShortError &e) {
-    throw serve::OptionError(std::string(e.what()) + "; " + fitting_values(opt, cfg, arch_id));
+    throw serve::OptionError(settings::engine_rule(settings::EngineRule::memory), std::string(e.what()) + "; " + fitting_values(opt, cfg, arch_id));
   } catch (const serve::OptionError &) {
     throw;
   } catch (const std::exception &e) {  // a checkpoint or drafter directory the load would refuse too
-    throw serve::OptionError(e.what());
+    throw serve::OptionError(settings::engine_rule(settings::EngineRule::unreadable_checkpoint), e.what());
   }
 }
 
@@ -437,8 +405,6 @@ class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) : o_(resolve(opt, arch_id)), arch_(arch_id) {
     const bool flint = arch_id == "flint";
-    if (o_.vision && arch_id != "qwen35")  // llama / flint checkpoints carry no vision tower
-      throw serve::OptionError("--vision 1: arch " + std::string(arch_id) + " has no image input");
     const serve::VisionPlan vp = serve::vision_plan(o_, cfg, cards_of(o_));
     ModelOptions mo = model_options(o_, flint);
     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
@@ -461,7 +427,7 @@ class Backend final : public serve::Backend {
       model_->set_step_options(so);
     } catch (const std::invalid_argument &e) {
       if (!so.w4_a8) throw;
-      throw serve::OptionError(std::string("--decode-w4 a8: ") + e.what());
+      throw serve::OptionError(backend_rule(BackendRule::decode_w4_unbuilt), std::string("--decode-w4 a8: ") + e.what());
     }
     log_load();
     if (vp.on) {  // the tower after the model (an auto KV pool is sized from the VRAM left after it, start())
@@ -473,7 +439,7 @@ class Backend final : public serve::Backend {
     adapter_->set_wide_from(o_.drafter != 0 && !o_.drafter_model.empty() ? o_.drafter_wide : 0);
     if (model_->drafter()) {
       if (o_.mtp_depth < 1 || o_.mtp_depth > StepModelAdapter::kDepth)
-        throw serve::OptionError("--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) +
+        throw serve::OptionError(backend_rule(BackendRule::mtp_depth), "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) +
                                  " (the MTP depth of one decoding sequence)");
       if (o_.draft_depths.empty() && o_.mtp_depth != StepModelAdapter::kMtpTableDepth) {
         if (model_->dflash()) adapter_->set_mtp_depth_from(o_.mtp_depth, model_->mtp_from());

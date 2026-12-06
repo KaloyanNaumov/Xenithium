@@ -19,6 +19,12 @@
 
 namespace xenithium::serve {
 
+OptionError::OptionError(const settings::Rule &rule, const std::string &message)
+    : std::runtime_error(message),
+      finding_{.rule = std::string(rule.id), .keys = {rule.keys.begin(), rule.keys.end()}, .message = message, .stage = rule.stage} {}
+
+OptionError::OptionError(settings::Finding finding, const std::string &message) : std::runtime_error(message), finding_(std::move(finding)) {}
+
 std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots) {
   const auto para = tok.encode(
       "The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from "
@@ -73,32 +79,32 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
   if (tp == 4) {  // qwen38 at TP4 (devices 0-3)
     if (!tp4_ok) {
       std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38 only)", static_cast<int>(arch.size()), arch.data());
-      throw OptionError(b);
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 4) {
       std::snprintf(b, sizeof b, "--tp 4: needs four devices, %zu visible", loader.size());
-      throw OptionError(b);
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     return {0, 1, 2, 3};
   }
   if (!tp1_ok) {
     if (tp != 2) {
       std::snprintf(b, sizeof b, "--tp 1: %.*s runs on two cards only (TP2)", static_cast<int>(arch.size()), arch.data());  // (TP4: above)
-      throw OptionError(b);
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 2) {
       std::snprintf(b, sizeof b, "%.*s: needs two devices (TP2), %zu visible", static_cast<int>(arch.size()), arch.data(), loader.size());
-      throw OptionError(b);
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     return {0, 1};
   }
   if (tp == 1 && static_cast<size_t>(card) >= loader.size()) {
     std::snprintf(b, sizeof b, "--card %d: only %zu device(s)", card, loader.size());
-    throw OptionError(b);
+    throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
   }
   if (tp == 2 && loader.size() < 2) {
     std::snprintf(b, sizeof b, "--tp 2: needs two devices, %zu visible (one card: --tp 1)", loader.size());
-    throw OptionError(b);
+    throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
   }
   return tp == 1 ? std::vector<size_t>{static_cast<size_t>(card)} : std::vector<size_t>{0, 1};
 }
@@ -139,14 +145,15 @@ CardShortError model_exceeds_card(const MemPlan &p, const FixedVram &fixed) {
   add("sliding-window rings", fixed.rings_gib);
   add("kept free", fixed.kept_free_gib);
   const util::CardSpec &card = util::plan_card();
-  return CardShortError(std::format(
+  return CardShortError(settings::engine_rule(settings::EngineRule::memory), std::format(
       "the model does not fit an {} ({} card{}): before any KV it needs {:.2f} GiB per card ({}) and the card has {:.2f} GiB: {:.2f} GiB "
       "short; run it on more cards or a card with more memory",
       card.name, p.cards, p.cards == 1 ? "" : "s", fixed.total_gib(), parts, p.card_gib, fixed.total_gib() - p.card_gib));
 }
 
 CardShortError kv_exceeds_card(std::string_view what, double need_gib, double free_gib, std::string_view fix) {
-  return CardShortError(std::format("the KV of {} needs {:.2f} GiB per card, about {:.2f} GiB will be free ({:.2f} GiB short){}{}", what, need_gib, free_gib,
+  return CardShortError(settings::engine_rule(settings::EngineRule::memory),
+                        std::format("the KV of {} needs {:.2f} GiB per card, about {:.2f} GiB will be free ({:.2f} GiB short){}{}", what, need_gib, free_gib,
                                     need_gib - free_gib, fix.empty() ? "" : ": ", fix));
 }
 
@@ -327,7 +334,8 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   VisionPlan v;
   if (!o.vision) return v;
   v.vc = model::VisionConfig::parse(cfg);
-  if (!v.vc.present) throw OptionError("--vision 1: " + o.model_dir + " has no vision tower (config.json vision_config)");
+  if (!v.vc.present)
+    throw OptionError(settings::engine_rule(settings::EngineRule::no_vision_tower), "--vision 1: " + o.model_dir + " has no vision tower (config.json vision_config)");
   v.on = true;
   const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch, mm = static_cast<int64_t>(v.vc.merge) * v.vc.merge;
   v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);

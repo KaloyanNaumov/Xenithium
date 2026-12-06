@@ -10,17 +10,21 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/settings/catalog.hpp"
+#include "xenithium/settings/env_file.hpp"
+#include "xenithium/settings/profile.hpp"
+
+namespace xenithium::model {
+struct ArchEntry;
+}
+
 namespace xenithium::launch {
 
 enum class Kind { Int, Float, Choice, Bool, Path, Text };
-// MoE: the routed-expert archs with a hot/cold split (qwen38); Vision: the archs whose checkpoints carry a vision tower
-// (qwen38, qwen35).
-enum class Scope { All, Qwen38, Qwen35, MoE, Vision };
 
 struct Spec {
   std::string key, label, group;
   Kind kind = Kind::Text;
-  Scope scope = Scope::All;
   // Choice: the closed list. Other kinds: suggestions shown in a popup (custom values allowed).
   std::vector<std::string> choices;
   // Display names of special values ("0" -> "unlimited").
@@ -33,64 +37,51 @@ struct Spec {
   bool path_file = false;  // Path: a file (else a directory)
   bool path_auto = false;  // Path: the word "auto" is also valid (the model's own file, resolved by the script)
   bool diag = false;  // read by the server from its environment (a two-column table of docs/server-env.md)
-  bool known = true;  // in the launcher's schema (else a plain text setting under "Other")
-  bool in_script = false, in_docs = false;
-  std::string def, flag, help;  // help = the setting's row of docs/server-env.md (shown only for settings outside the schema)
-  std::string brief;  // the laconic description the TUI shows: what it does, the effect, the cost (settings.cpp)
+  bool known = true;  // in the settings catalog (else a plain text setting under "Other")
+  bool hidden = false;  // listed only when shown (H), set, or named by a problem (settings::listed)
+  std::string def, flag, help;  // help = the setting's docs/server-env.md cell
+  std::string brief;  // the description the TUI shows: what it does, the effect, the cost (src/settings/catalog/)
 };
 
+// The settings library's catalog (src/settings/catalog/) as the launcher's rows, in group order.
 struct Catalog {
   std::vector<Spec> specs;
   std::vector<std::string> groups;  // display order
-  std::vector<std::string> warnings;  // schema vs script vs docs mismatches
   const Spec *find(std::string_view key) const;
 };
 
-struct ScriptVar {
-  std::string key, def;
-};
-struct DocRow {
-  std::string key, def, flag, meaning;
-  bool diag = false;
-};
-
-std::vector<ScriptVar> parse_script_defaults(std::string_view start_server_sh);
-std::vector<DocRow> parse_docs(std::string_view server_env_md);
-Catalog build_catalog(std::string_view start_server_sh, std::string_view server_env_md);
-// Reads <root>/scripts/start-server.sh and <root>/docs/server-env.md.
-Catalog load_catalog(const std::string &root);
+Catalog library_catalog();
 
 using Values = std::map<std::string, std::string>;
 Values defaults_of(const Catalog &cat);  // every key -> its default ($HOME expanded)
 
-// server.env-style file: KEY=value lines (bash-sourced), comments and unknown lines kept.
-class EnvFile {
- public:
-  static EnvFile parse(std::string_view text);
-  Values values() const;  // unquoted, $HOME / ~ expanded
-  bool has(std::string_view key) const;
-  void set(const std::string &key, const std::string &value);  // in place, else appended
-  void erase(std::string_view key);
-  std::string text() const;
-  // Keeps the keys whose value differs from the default, drops the ones equal to it (keep_present: a key the file already
-  // has stays, at its new value - the per-model files list their settings explicitly). Unchanged lines stay as written.
-  void apply(const Values &vals, const Values &defaults, const Catalog &cat, bool keep_present = false);
+// server.env-style files: the settings library's reader (KEY=value lines, comments and unknown lines kept).
+using settings::EnvFile;
+using settings::env_quote;
+using settings::env_unquote;
+using settings::expand_home;
 
- private:
-  std::vector<std::string> lines_;
-};
+// Keeps the keys whose value differs from the default, drops the ones equal to it (keep_present: a key the file already
+// has stays, at its new value - the per-model files list their settings explicitly). Unchanged lines stay as written.
+void apply_values(EnvFile &f, const Values &vals, const Values &defaults, const Catalog &cat, bool keep_present = false);
 
 std::string home_dir();
-std::string expand_home(std::string_view s);
 std::string tilde(std::string_view path);  // $HOME/x -> ~/x
-std::string env_quote(std::string_view v);
-std::string env_unquote(std::string_view raw);
+
+// The model limits the settings are judged against (0 = none known).
+struct Limits {
+  int64_t max_context = 0, max_hot = 0, trained = 0;
+};
+// The arch's settings profile (model::arch_settings) with a model's limits.
+settings::Profile profile_for(std::string_view arch, const Limits &limits);
+const settings::Setting *catalog_entry(const Spec &s);  // its catalog entry (nullptr: a key this build does not know)
+const model::ArchEntry *arch_entry(std::string_view arch);  // the registry's entry (nullptr: an arch this build does not serve)
 
 bool applies(const Spec &s, std::string_view arch);  // arch "" (unknown) -> everything applies
 // "" when the server reads the setting with these values; else why not (other arch, a switch it needs
 // is off, the stub engine). The screens hide settings with a reason; arch "" -> nothing is unused.
 std::string unused_reason(const Spec &s, std::string_view arch, const Values &vals);
-std::string scope_name(Scope s);
+std::string scope_name(const Spec &s);  // "every model", or the archs that read it ("qwen38, qwen35 only")
 // One plain-language sentence on what a settings group is about (the help panel of a group row).
 std::string group_brief(std::string_view group);
 
@@ -103,7 +94,7 @@ struct Issue {
 // max_hot: the model's routed experts over all MoE layers, the cap of XEN_HOT (0 = no model / no cap).
 // trained: the checkpoint's max_position_embeddings for the archs that scale past it (0 = none): a max context above it
 // gets a warning naming the YaRN factor the load will apply (yarn_note).
-std::vector<Issue> validate(const Catalog &cat, const Values &vals, std::string_view arch, const std::string &root, int64_t max_context = 0, int64_t max_hot = 0,
+std::vector<Issue> validate(const Values &vals, std::string_view arch, const std::string &root, int64_t max_context = 0, int64_t max_hot = 0,
                             int64_t trained = 0);
 // One value of one spec; "" = fine. arch narrows XEN_SLOTS, max_context XEN_CONTEXT.
 std::string check_value(const Spec &s, const std::string &v, std::string_view arch, const std::string &root, bool *warn_only = nullptr,
@@ -192,6 +183,7 @@ std::vector<std::string> ffmpeg_candidates();
 // ---- MoE expert files (docs/server-env.md, "MoE expert files") ----
 // The hot-expert ranking (XEN_HOT_RANK recorded by the server while it serves), per model in
 // <experts_root>/<model folder>/; `auto` resolves there (scripts/start-server.sh does the same).
+bool reads_mtp(std::string_view arch);  // the arch reads an MTP drafter (XEN_MTP), its own layer (self) or a checkpoint
 bool is_moe_arch(std::string_view arch);  // qwen38: a hot / cold expert split
 std::string experts_dir_of(const std::string &experts_root, const struct ModelInfo &m);
 struct ExpertFile {

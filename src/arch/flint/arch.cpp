@@ -1,4 +1,5 @@
 #include "xenithium/arch/flint/arch.hpp"
+#include "xenithium/arch/flint/settings.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -515,6 +516,8 @@ model::ArchEntry entry() {
         return false;
       },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Flint>(Config::parse(mc)); },
+      settings_profile,
+      "MoE 256 x top-6, no drafter",
   };
 }
 

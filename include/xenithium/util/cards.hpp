@@ -14,10 +14,11 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <stdexcept>
+
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::util {
 
@@ -96,10 +97,7 @@ inline int nominal_vram_gb(const CardSpec *spec, uint64_t vram_bytes) {
 // XEN_EMU_CARD: the card this process pretends to run on (launch shapes for its cores, its VRAM; docs/server-env.md).
 // Unset, empty or "off" = none. An unknown value returns nullptr here (kernels must not throw); the server's option check
 // and rt's Fabric refuse it (emu_card_valid).
-inline std::string_view emu_card_value() {
-  const char *v = std::getenv("XEN_EMU_CARD");
-  return v ? std::string_view(v) : std::string_view();
-}
+inline std::string_view emu_card_value() { return env_text("XEN_EMU_CARD").value_or(""); }
 inline bool emu_card_off(std::string_view v) { return v.empty() || v == "off" || v == "0" || v == "none"; }
 inline bool emu_card_valid(std::string_view v) { return emu_card_off(v) || card_by_key(v) != nullptr; }
 inline const CardSpec *emulated_card() {

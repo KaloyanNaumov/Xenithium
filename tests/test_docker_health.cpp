@@ -1,7 +1,8 @@
 // Xenithium · gate for docker/healthcheck.sh: compose's healthcheck asks /health at the address the
 // server was given, read from the settings file through start-server.sh's dry run, not from a
 // compose-time variable. Host only: a stub `curl` records the URL it was asked for, and the
-// scripts run from a copy of scripts/ and docker/, so nothing is started or contacted.
+// scripts run from a copy of scripts/ and docker/ beside a link to the built server (its dry run
+// opens no device), so nothing is started or contacted.
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,6 +72,8 @@ int main() {
   fs::create_directories(stubs, ec);
   fs::copy(fs::path(XEN_SOURCE_DIR) / "scripts", root / "scripts", fs::copy_options::recursive, ec);
   fs::copy_file(fs::path(XEN_SOURCE_DIR) / "docker" / "healthcheck.sh", root / "docker" / "healthcheck.sh", ec);
+  fs::create_directories(root / "build", ec);
+  fs::create_symlink(XEN_SERVER_BINARY, root / "build" / "xenithium-server", ec);
   std::ofstream(stubs / "curl") << kStubCurl;
   chmod((stubs / "curl").c_str(), 0755);
   if (ec) {

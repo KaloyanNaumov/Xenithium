@@ -15,6 +15,7 @@
 
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/settings/profile.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace xenithium::model {
@@ -178,10 +179,23 @@ struct ArchEntry {
   std::string_view model_type;  // config.json model_type of the checkpoints it serves (others match by architectures)
   bool (*matches)(const ModelConfig &);
   std::unique_ptr<Arch> (*create)(const ModelConfig &);
+  // What its runtime reads of the settings, refuses and limits (src/arch/<id>/settings.cpp); cfg = nullptr: no
+  // checkpoint yet.
+  settings::Profile (*settings)(const ModelConfig *cfg);
+  std::string_view card;  // the launcher's model card: what the model is in a few words ("Flash-Next MoE")
 };
 
 const std::vector<ArchEntry> &arch_registry();
 // The arch whose `matches` accepts this config; throws listing the known archs otherwise.
 std::unique_ptr<Arch> open_arch(const ModelConfig &cfg);
+
+// The settings profile of the arch `arch_id`, with the checkpoint's limits when cfg is given; an unknown or empty id:
+// the open profile (every setting applies, no arch rule runs). The profile judges paths with the model layer's readers.
+[[nodiscard]] settings::Profile arch_settings(std::string_view arch_id, const ModelConfig *cfg = nullptr);
+// The profile of the checkpoint in `model_dir` (the arch its config.json names); the open profile when the folder
+// holds no checkpoint this engine serves.
+[[nodiscard]] settings::Profile arch_settings_of(const std::string &model_dir);
+// Every registered arch's profile without a checkpoint, in registry order (the snapshot's applies lists, the docs).
+[[nodiscard]] std::vector<settings::Profile> arch_profiles();
 
 }  // namespace xenithium:model

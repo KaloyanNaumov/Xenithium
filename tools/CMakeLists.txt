@@ -16,6 +16,9 @@ add_dependencies(xenithium-server xenithium-build-rev)
 # Checkpoint catalog, arch validation and the byte budget.
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
 
+# The settings catalog's generators and gates (docs tables, the snapshot, the preset lint; docs/server-env.md).
+xenithium_tool(xenithium-settings HOST SOURCES settings/main.cpp LIBS xenithium_model)
+
 # A chat-format golden from the engine's Jinja interpreter over a checkpoint's chat template (or --check one).
 xenithium_tool(xenithium-gen-chat-golden HOST SOURCES gen_chat_golden/main.cpp LIBS xenithium_model xenithium_text)
 

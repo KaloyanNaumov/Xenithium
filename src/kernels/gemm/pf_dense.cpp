@@ -16,6 +16,7 @@
 #include "xenithium/kernels/tile/row_quant.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
 #include "xenithium/rt/card.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -1488,14 +1489,11 @@ int pair_body(int c, DenseKind kind, bool a8 = false, bool row = false) {
 // call's result): equal -> oneDNN from then on, else the engine's body for that key (also when the check's transient
 // output copy finds no VRAM). A row's bits therefore never depend on which path ran it. Bf16 matrices and W8A8 keep the
 // engine's bodies (oneDNN's W8A8 fold rounds apart from the engine's fast-math products on some outputs).
-int g_dn_min_m = [] {
-  const char *v = std::getenv("XEN_PF_DENSE_ONEDNN");  // the probe's switch; servers call pf_dense_set_onednn
-  return v ? std::atoi(v) : 0;
-}();
+int g_dn_min_m = util::env_int_or("XEN_PF_DENSE_ONEDNN", 0);  // the probe's switch; servers call pf_dense_set_onednn
 size_t g_dn_cap = 0;  // largest matrix (codes bytes) the route takes; 0 = any
 std::mutex g_dn_mu;
 std::map<std::array<long long, 8>, int> g_dn_state;  // 1 = oneDNN gives the engine's bits, -1 = it does not
-int g_dn_log = [] { const char *v = std::getenv("XEN_PF_DENSE_ONEDNN_LOG"); return v ? std::atoi(v) : 0; }();
+int g_dn_log = util::env_int_or("XEN_PF_DENSE_ONEDNN_LOG", 0);
 
 bool dn_eligible(const Args &A, DenseKind kind, int epi) {
   if (g_dn_min_m <= 0 || kind != DenseKind::i8 || A.m < g_dn_min_m || A.aq) return false;

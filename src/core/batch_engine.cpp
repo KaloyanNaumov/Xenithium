@@ -975,7 +975,7 @@ int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   if (best != cur && spec_steps_ - depth_since_[N] >= static_cast<uint64_t>(cfg_.depth_hold) &&
       (cur_v <= 0 || best_v > cur_v * (1 + cfg_.depth_margin))) {
     depth_since_[N] = spec_steps_;
-    static const bool trace = [] { const char *e = std::getenv("XEN_DEPTH_TRACE"); return e && *e == '1'; }();
+    static const bool trace = util::env_starts_with_one("XEN_DEPTH_TRACE");
     if (trace) std::fprintf(stderr, "engine: draft depth at %d sequences %d -> %d (%.4f -> %.4f tokens per ms)\n", N, cur, best, cur_v, best_v);
     cur = best;
   }
@@ -1150,7 +1150,7 @@ void BatchEngine::pick_deep(const std::vector<size_t> &going, int d, std::vector
   if ((bk != ck || (bk > 0 && bdp != cd)) && spec_steps_ - deep_since_[N] >= static_cast<uint64_t>(cfg_.depth_hold) &&
       (cur_v <= 0 || best_v > cur_v * (1 + kLayMargin))) {
     deep_since_[N] = spec_steps_;
-    static const bool trace = [] { const char *e = std::getenv("XEN_DEPTH_TRACE"); return e && *e == '1'; }();
+    static const bool trace = util::env_starts_with_one("XEN_DEPTH_TRACE");
     if (trace)
       std::fprintf(stderr, "engine: deeper class at %d sequences (depth %d) %d x depth %d -> %d x depth %d (%.4f -> %.4f tokens per ms)\n", N, d, ck, cd, bk, bdp, cur_v,
                    best_v);
@@ -1250,7 +1250,7 @@ std::vector<int> BatchEngine::pick_layout(const std::vector<size_t> &going) {
   if ((bk != ck || (bk > 0 && bdp != cd)) && spec_steps_ - lay_since_[N] >= static_cast<uint64_t>(cfg_.depth_hold) &&
       (cur_v <= 0 || best_v > cur_v * (1 + kLayMargin))) {
     lay_since_[N] = spec_steps_;
-    static const bool trace = [] { const char *e = std::getenv("XEN_DEPTH_TRACE"); return e && *e == '1'; }();
+    static const bool trace = util::env_starts_with_one("XEN_DEPTH_TRACE");
     if (trace) std::fprintf(stderr, "engine: layout at %d sequences %d x depth %d -> %d x depth %d (%.4f -> %.4f tokens per ms)\n", N, ck, cd, bk, bdp, cur_v, best_v);
     ck = bk, cd = bdp;
   }
@@ -2343,7 +2343,7 @@ void BatchEngine::loop() {
       };
       // XEN_PREFILL_SHARE=s (0<s<1): while other requests decode, prefill gets about s of the loop's wall time (a credit
       // earned at s x loop time and spent by each prefill call / part); unset: one prefill call or part every loop.
-      static const double pf_share = [] { const char *v = std::getenv("XEN_PREFILL_SHARE"); return v && *v ? std::atof(v) : 0.0; }();
+      static const double pf_share = util::env_real_or("XEN_PREFILL_SHARE", 0.0);
       const bool pf_shared = decoding && pf_share > 0 && pf_share < 1;
       const auto pf_now = clock::now();
       if (!pf_shared) pf_credit_ms_ = 0;

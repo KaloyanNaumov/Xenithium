@@ -37,10 +37,11 @@ usual way this feature breaks the architecture.
 | Owners | `kernels/attention/gqa.hpp` (`GqaLora` on `GqaWeights::lora`), `arch/qwen35/mlp.hpp` (`MlpLora` on `MlpWeights::lora`) | their own projections' deltas, applied before the stage that consumes the projection | the adapter, the plan, other layers |
 | Kernel | `include/xenithium/kernels/gemm/lora.hpp`, `src/kernels/gemm/lora.cpp`, host reference `gemm/lora_ref.hpp` | one delta: `out += scale * B (A x)` (`LoraModule`, `LoraScratch`) | which projection of which model it adapts |
 
-Around them: `serve::Options::lora` (`--lora`, `tools/server/options.cpp`), the runtime's `serve.cpp` (the option
-into `ModelOptions::lora_dir`, the adapter's VRAM in the memory plan, the load line), the registry capability
-`BackendEntry::lora_archs` (`include/xenithium/serve/backend.hpp`, checked once in `src/serve/registry.cpp`), the
-launcher setting (`tools/launch/settings.cpp`) and `scripts/start-server.sh`.
+Around them: `serve::Options::lora` (the catalog entry `XEN_LORA_ADAPTER` / `--lora`, `src/settings/catalog/`), the
+runtime's `serve.cpp` (the option into `ModelOptions::lora_dir`, the adapter's VRAM in the memory plan, the load line),
+the registry capability `BackendEntry::lora_archs` (`include/xenithium/serve/backend.hpp`, checked once in
+`src/serve/registry.cpp`) and the `adapters` capability of the arch's settings profile (`src/arch/<id>/settings.cpp`),
+which decides where the launcher and `--check` show the setting.
 
 ## What must stay true
 
@@ -105,8 +106,9 @@ Example: an arch listed in the qwen35 runtime's `archs` but not in its `lora_arc
    existing full-attention check.
 2. Check every prompt and decode path the arch takes that the listed archs do not (its own prefill mode, step rows,
    weight format): each needs steps A.4 and A.5 verified, not assumed.
-3. Add the arch to `lora_archs` in the runtime's `serve_entry()` and to the setting's arch test in `applies()`
-   (`tools/launch/settings.cpp`).
+3. Add the arch to `lora_archs` in the runtime's `serve_entry()` and the `adapters` capability to its settings profile
+   (`src/arch/<id>/settings.cpp`); regenerate the snapshot (`build/xenithium-settings snapshot --write`) and check the
+   arch's key list gained `XEN_LORA_ADAPTER`.
 4. Gates and docs as in A.6 and A.7, with a geometry of that arch in the fixture when its shapes differ in kind
    (an output gate, a different head layout).
 
@@ -139,7 +141,7 @@ Example: `src/arch/qwen38/`.
 Build with zero warnings (`scripts/build-host.sh`), then:
 
 - `scripts/test.sh -R adapter` (host) and `scripts/test.sh -R lora` (GPU, cards idle).
-- `scripts/test.sh` whole: the launcher gate fails when the setting's schema, `scripts/start-server.sh` and
+- `scripts/test.sh` whole: `xenithium-test-settings` fails when the catalog, the snapshot and the generated tables of
   `docs/server-env.md` disagree.
 - **Served, on the shipped settings of the model, on one card and on two** (a kernel gate proves the kernel, not
   the feature: the same kernel fed a stale buffer passes it). Greedy requests, short and long prompts, a cached
@@ -159,8 +161,8 @@ Build with zero warnings (`scripts/build-host.sh`), then:
 - `docs/lora.md`: the supported table, the refusal list, the placement table, the measured cost, and
   "What is not established". A number there comes from a run of your branch; name the cards, the model settings and
   the adapter.
-- `docs/server-env.md` row and the setting's brief in `tools/launch/settings.cpp` say the same thing in the same
-  words, including the archs and the cost.
+- The setting's brief in its catalog entry (`src/settings/catalog/`) is the launcher's help text and the
+  `docs/server-env.md` row (generated: `build/xenithium-settings docs --write`): it names the archs and the cost.
 - `README.md`: the supported models table when a model gains adapters.
 
 ## Pitfalls
@@ -183,5 +185,5 @@ Build with zero warnings (`scripts/build-host.sh`), then:
 - [ ] Every refusal has a host test that checks the message names the key or tensor.
 - [ ] New modules are in the fixture and pass the GPU gate on one and two cards, at decode and prompt row counts.
 - [ ] The memory plan (`xenithium-server --plan`) grows by the adapter's weights and scratch.
-- [ ] `docs/lora.md`, `docs/server-env.md` and the launcher brief agree, and every number is from this branch.
+- [ ] `docs/lora.md` and the catalog entry's brief agree, and every number is from this branch.
 - [ ] The pull request holds only this feature's files, and its description lists what was not measured.

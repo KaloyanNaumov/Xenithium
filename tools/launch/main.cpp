@@ -125,12 +125,8 @@ int main(int argc, char **argv) {
   }
 
   if (check) {
-    const Catalog cat = load_catalog(cfg.root);
+    const Catalog cat = library_catalog();
     int bad = 0;
-    for (const auto &w : cat.warnings) {
-      std::printf("catalog: %s\n", w.c_str());
-      ++bad;
-    }
     const std::string env = cfg.env_path.empty() ? join_path(cfg.root, "server.env") : cfg.env_path;
     std::string text;
     Values v = defaults_of(cat);
@@ -157,7 +153,7 @@ int main(int argc, char **argv) {
                   rf.path.empty() ? "" : rf.exists ? (rf.error.empty() ? " (recorded)" : " (unusable)") : " (none yet: the server records it while serving)",
                   rf.error.empty() ? "" : (": " + rf.error).c_str());
     }
-    for (const auto &is : validate(cat, v, m.arch, cfg.root, max_context_of(m), 0, trained_positions_of(m))) {
+    for (const auto &is : validate(v, m.arch, cfg.root, max_context_of(m), 0, trained_positions_of(m))) {
       std::printf("%s %s: %s\n", is.error ? "error" : "warning", is.key.c_str(), is.msg.c_str());
       if (is.error) ++bad;
     }

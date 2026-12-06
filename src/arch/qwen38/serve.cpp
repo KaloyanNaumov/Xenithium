@@ -15,6 +15,7 @@
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
+#include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -60,7 +61,8 @@ std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
 std::string mtp_dir_of(const serve::Options &o) {
   if (o.mtp != "self") return o.mtp;
   if (!model::Checkpoint::open(o.model_dir).find(std::string(kMtpLayer) + "mlp.gate.weight"))
-    throw serve::OptionError("--mtp self: " + o.model_dir + " ships no MTP layer (no " + kMtpLayer + "* tensors); give the drafter's directory instead");
+    throw serve::OptionError(backend_rule(BackendRule::mtp_self),
+                             "--mtp self: " + o.model_dir + " ships no MTP layer (no " + kMtpLayer + "* tensors); give the drafter's directory instead");
   return o.model_dir;
 }
 
@@ -79,13 +81,15 @@ kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels
 // built (another KV format, head group or the split by tokens).
 void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions &mo) {
   if (o.qsa_prefill_rows < kernels::kQsaRowsBatch || o.qsa_prefill_rows % kernels::kQsaRowsBatch)
-    throw serve::OptionError("--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": a multiple of " + std::to_string(kernels::kQsaRowsBatch) +
+    throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_rows),
+                             "--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": a multiple of " + std::to_string(kernels::kQsaRowsBatch) +
                              " rows (the default, " + std::to_string(kernels::kQsaRowsBatch) + ", launches the prompt attention per batch of that many)");
   mo.qsa_prefill_rows = o.qsa_prefill_rows;
   if (o.qsa_prefill != "xmx") return;
   const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
   if (!kernels::qsa_pf_xmx_fits(s))
-    throw serve::OptionError("--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
+    throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
+                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
                              " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
                              " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
@@ -105,17 +109,12 @@ double qsa_prefill_extra_gib(const serve::Options &o, const Config &c, const Mod
 }
 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
-  if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
-    throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
   ModelOptions mo;
   mo.slots = o.slots;
   mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
-  if (o.kv_split == "tokens" && o.tp != 4)  // two cards per kv head: four cards (2 kv heads)
-    throw serve::OptionError("--kv-split tokens: the two cards of a kv head split its tokens, so it needs four cards (--tp 4); at --tp " +
-                             std::to_string(o.tp) + " each card holds whole kv heads");
   mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
   qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
@@ -124,11 +123,6 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib();  // the tower's VRAM stays free for it
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
-  if (o.prefill_owner_rows && o.tp == 1)  // (four cards always run by owner rows)
-    throw serve::OptionError("--prefill-owner-rows 1: the owner rows split a prompt call between the cards; --tp 1 has one card");
-  if (o.prefill_owner_rows && o.prefill_fetch > 0)  // (the owner lanes stage their cold experts in the call)
-    throw serve::OptionError("--prefill-owner-rows 1 with --prefill-fetch " + std::to_string(o.prefill_fetch) +
-                             ": the layer-ahead cold expert fetch runs on the path without owner rows; take one of them");
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
   mo.ple_read_ahead = o.ple_read_ahead;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
@@ -151,15 +145,15 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
-  if (o.drafter_feature != "stream-mean" && (o.drafter == 0 || o.drafter_model.empty()))  // (what the DFlash drafter reads)
-    throw serve::OptionError("--drafter-feature " + o.drafter_feature + ": a DFlash drafter's input; give --drafter-model or leave stream-mean");
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!arch::DFlashConfig::is_dflash(o.drafter_model))
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json does not name DFlash2DraftModel");
+      throw serve::OptionError(backend_rule(BackendRule::drafter_not_dflash2),
+                               "--drafter-model " + o.drafter_model + ": config.json does not name DFlash2DraftModel");
     const auto dc = arch::DFlashConfig::load(o.drafter_model);
     const auto tc = Config::parse(cfg);
     if (!dc.fits_target(tc.hidden, tc.layers))  // e.g. the 27B's drafter from an env shared with qwen35
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
+      throw serve::OptionError(backend_rule(BackendRule::drafter_other_target),
+                               "--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
                                dc.target_layers_text() + "; this model: " + std::to_string(tc.hidden) + ", " + std::to_string(tc.layers) + ")");
     mo.dflash_dir = o.drafter_model;
     if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
@@ -190,7 +184,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     for (std::string t; std::getline(ss, t, ',');)
       if (!t.empty()) mo.moe_cpu.cores.push_back(std::atoi(t.c_str()));
   }
-  if (const auto why = experts_option_conflict(Config::parse(cfg), mo, o.tp)) throw serve::OptionError(*why);
+  if (const auto why = experts_option_conflict(Config::parse(cfg), mo, o.tp)) throw serve::OptionError(backend_rule(BackendRule::experts), *why);
   return mo;
 }
 
@@ -278,7 +272,8 @@ class Backend final : public serve::Backend {
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
-      throw serve::OptionError("--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
+      throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
+                               "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
     const ModelOptions mo = model_options(o_, cfg);

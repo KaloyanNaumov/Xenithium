@@ -1,4 +1,5 @@
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/fp8_experts.hpp"   // kFp8Block (host-only)
 
@@ -732,6 +733,8 @@ model::ArchEntry entry() {
         Config c = Config::parse(mc);  // ple_layer from config; validate() checks it against the checkpoint
         return std::make_unique<Qwen38>(std::move(c));
       },
+      settings_profile,
+      "Flash-Next MoE",
   };
 }
 

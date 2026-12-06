@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <span>
 
+#include "xenithium/util/env.hpp"
 #include "xenithium/util/json.hpp"
 
 extern char **environ;
@@ -48,9 +49,9 @@ bool executable(const std::string &p) { return ::access(p.c_str(), X_OK) == 0; }
 
 std::string on_path(const std::string &name) {
   if (name.find('/') != std::string::npos) return executable(name) ? name : std::string();
-  const char *path = std::getenv("PATH");
+  const auto path = env_text("PATH");
   if (!path) return {};
-  std::string s = path;
+  const std::string s(*path);
   size_t a = 0;
   while (a <= s.size()) {
     size_t b = s.find(':', a);
@@ -190,8 +191,8 @@ void append_select_sum(std::span<const int64_t> frames, std::string &out) {
 
 std::vector<std::string> ffmpeg_install_paths() {
   std::vector<std::string> out = {"/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/ffmpeg/bin/ffmpeg", "/snap/bin/ffmpeg"};
-  if (const char *home = std::getenv("HOME")) {  // static builds unpacked under ~/bin, ~/.local/bin or ~/.hermes/tools/<name>/bin
-    const std::string h = home;
+  if (const auto home = env_text("HOME")) {  // static builds unpacked under ~/bin, ~/.local/bin or ~/.hermes/tools/<name>/bin
+    const std::string h(*home);
     out.push_back(h + "/bin/ffmpeg");
     out.push_back(h + "/.local/bin/ffmpeg");
     std::error_code ec;

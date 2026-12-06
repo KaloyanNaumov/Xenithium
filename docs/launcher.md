@@ -71,8 +71,8 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   options or range, which arch reads it, and its key and flag. On a group header it says what the group is about. The
   full row with its history and measurements stays in `docs/server-env.md` (find searches it). `J` `K` scroll a long
   text.
-- the command: what `scripts/start-server.sh` prints with `SERVE_DRY_RUN=1` for the current values, refreshed on every
-  change, with the script's own notes.
+- the command: what `scripts/start-server.sh` prints with `SERVE_DRY_RUN=1` for the current values (the server's own
+  resolver, run in the launcher), refreshed on every change.
 - the bottom line: the keys, and on the right what needs attention: unsaved changes, invalid settings or warnings, or
   `✓ ready to launch`. `i` lists every problem; Enter jumps to the setting.
 
@@ -172,10 +172,12 @@ A first start without a settings file opens a short welcome: pick a model, check
 | `←` `→` / `h` `l` | previous / next choice (or suggestion) in place; fold / unfold a group |
 | `Space` | toggle on / off, next choice |
 | `e` (F2) | type a custom value; `Tab` completes paths, `Ctrl-U` clears, `Esc` cancels |
-| `d` / `D` | this setting / every setting back to the default of `start-server.sh` |
+| `d` / `D` | this setting / every setting back to its default |
 | `u` | undo |
 | `i` | the problems of the current values; `Enter` goes to the setting |
-| `/` | find a setting by name, key or flag (this model's settings whose switch is off too, marked n/a); with no name match it searches the help text |
+| `/` | find a setting by name, key or flag (this model's settings whose switch is off too, marked n/a, and the hidden ones); with no name match it searches the help text |
+| `H` | show the hidden settings too (diagnostics and details behind a main switch; one that is set, or that a problem names, is listed anyway, marked `(hidden)`); again hides them |
+| `a` | show the settings this model does not use (another arch's, or one whose switch is off), dimmed |
 | `m` | the model list (Settings tab) |
 | `p` | settings files: `server.env`, the per-model files (`models/*.env` and the presets no file of yours replaces; opening one switches to its model) and the profiles; `n` saves the current values as a new profile, `x` deletes one |
 | `s` / `S` | save to the open file (the model's own file, and `server.env` then names it) / save as (the model's file, a profile, a new profile) |
@@ -273,18 +275,19 @@ kernel log by its pid.
 
 ## Where the settings come from
 
-The launcher does not keep its own copy of the defaults or the long help text: they are read at start
-from `scripts/start-server.sh` (the `XEN_X=${XEN_X:-default}` lines) and `docs/server-env.md`
-(the setting table and the diagnostic switches table). Its schema in `tools/launch/settings.cpp`
-adds the label, group, type, allowed values, which arch reads each setting and a short description (`brief_of`, which must be rewritten when a setting's behaviour changes; its layout - paragraphs split by line breaks, `` `value` `` lines, labelled lines, bullets - is in the comment above it and drawn by `help_lines` in `term`; the `launch` gate fails when one is missing, when a code span is left open, when a choice of a closed list has no line, or when a setting the memory plan reads (`moves_memory`) does not say what it does to memory). `unused_reason` holds the rules that hide a setting for the model and the current values. A setting the
-script or docs have and the schema does not still appears, as text under "Other"; `--check` and
-the `launch` gate (`xenithium-test-launch`) report any mismatch between the three. Adding or
-renaming a `server.env` setting therefore also means a line in `schema()`.
+The launcher keeps no settings of its own. Every row comes from the engine's settings catalog
+(`src/settings/catalog/`, one entry per setting: key, flag, label, group, type, range, default, which models read it,
+and the description the help panel draws; its layout - paragraphs split by line breaks, `` `value` `` lines, labelled
+lines, bullets - is drawn by `help_lines` in `term`). Which settings a model reads, which it greys and why, and the
+problems of a set of values come from the same library the server judges its options with (`settings::check`,
+`settings::unused_reason`, the arch profiles in `src/arch/<id>/settings.cpp`), so the launcher and the server cannot
+disagree. The command preview is the server's own resolver (`settings::resolve`, `--print-command`). Adding a setting
+is one catalog entry; `skills/adding-a-setting/SKILL.md` walks through it.
 
 ## Code
 
 `tools/launch/`: `term` (terminal: raw mode, alternate screen, diff rendering, key and mouse
-decoding; no curses), `settings` (catalog, env files, validation, model scan), `proc` (dry run,
+decoding; no curses), `settings` (the settings library's catalog as rows, the model scan, the memory plan view), `proc` (dry run,
 spawn, process and port checks, Docker, metrics), `chat` (the conversation and the worker that
 streams the answer over `/v1/chat/completions`, cancellable), `bench` (the Benchmark tab: the runs
 scan, the `results.json` parse, the per-model grouping and the run/stop of `xenithium-bench`), `app`

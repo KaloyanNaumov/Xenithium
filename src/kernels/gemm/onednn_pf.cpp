@@ -21,14 +21,12 @@
 #include <unordered_map>
 
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 
 int onednn_dense_slots() {
-  static const int n = [] {
-    const char *v = std::getenv("XEN_PF_DENSE_ONEDNN_SLOTS");
-    return v ? std::max(1, std::min(64, std::atoi(v))) : 4;
-  }();
+  static const int n = std::max(1, std::min(64, util::env_int_or("XEN_PF_DENSE_ONEDNN_SLOTS", 4)));
   return n;
 }
 size_t onednn_dense_scratch_bytes(size_t max_matrix_bytes) { return static_cast<size_t>(onednn_dense_slots()) * max_matrix_bytes + (1u << 20); }
@@ -39,10 +37,7 @@ using dt = dnnl::memory::data_type;
 using tag = dnnl::memory::format_tag;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-int g_min_n = [] {
-  const char *v = std::getenv("XEN_PF_ONEDNN");  // the initial value of w4a16_pf_set_onednn
-  return v ? std::atoi(v) : 0;
-}();
+int g_min_n = util::env_int_or("XEN_PF_ONEDNN", 0);  // the initial value of w4a16_pf_set_onednn
 
 struct Dev {
   sycl::queue q;
@@ -52,7 +47,7 @@ struct Dev {
   // XEN_PF_ONEDNN_SLOTS (experiment): a count past the model's wide matrices = every matrix repacked once and kept
   // (what a load-time repack would give, at its memory)
   static constexpr int kSlots = 512;
-  int slots = [] { const char *v = std::getenv("XEN_PF_ONEDNN_SLOTS"); return v ? std::max(1, std::min(kSlots, std::atoi(v))) : 2; }();
+  int slots = std::max(1, std::min(kSlots, util::env_int_or("XEN_PF_ONEDNN_SLOTS", 2)));
   uint8_t *wscr[kSlots] = {};
   size_t wcap[kSlots] = {};
   const uint8_t *wkey[kSlots] = {};
@@ -348,10 +343,8 @@ void onednn_pf_keep_count(sycl::queue &q, int *kept, int *filled) {
   if (filled) *filled = f;
 }
 int w4a16_pf_onednn() { return g_min_n; }
-int g_min_m = [] {
-  const char *v = std::getenv("XEN_PF_ONEDNN_MIN_M");  // experiment: rows per call below which the ESIMD body stays
-  return v ? std::atoi(v) : 1024;
-}();
+// experiment: rows per call below which the ESIMD body stays
+int g_min_m = util::env_int_or("XEN_PF_ONEDNN_MIN_M", 1024);
 void w4a16_pf_set_onednn_rows(int min_m) { g_min_m = std::max(1, min_m); }
 int w4a16_pf_onednn_rows() { return g_min_m; }
 bool onednn_pf_takes(int m, int n_out) { return g_min_n > 0 && n_out >= g_min_n && m >= g_min_m; }
