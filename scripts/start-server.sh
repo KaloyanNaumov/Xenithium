@@ -112,6 +112,10 @@ XEN_GDN_W4=${XEN_GDN_W4:-int8}
 XEN_PREFILL_COLD_STAGE=${XEN_PREFILL_COLD_STAGE:-128}
 XEN_PREFILL_FETCH=${XEN_PREFILL_FETCH:-0}
 XEN_PREFILL_GRAPHS=${XEN_PREFILL_GRAPHS:-0}
+XEN_PREFILL_OWNER_ROWS=${XEN_PREFILL_OWNER_ROWS:-0}
+XEN_PLE_READ_AHEAD=${XEN_PLE_READ_AHEAD:-1}
+XEN_QSA_PREFILL=${XEN_QSA_PREFILL:-simd}
+XEN_QSA_PREFILL_ROWS=${XEN_QSA_PREFILL_ROWS:-64}
 XEN_KV_LEND=${XEN_KV_LEND:-on}
 XEN_KV_LEND_KEEP=${XEN_KV_LEND_KEEP:-32768}
 XEN_KV_LEND_PARK_S=${XEN_KV_LEND_PARK_S:-3600}
@@ -211,7 +215,7 @@ XEN_VIDEO_FPS=${XEN_VIDEO_FPS:-2}
 
 cmd=(./build/xenithium-server --model "$XEN_MODEL" --host "$XEN_HOST" --port "$XEN_PORT" --served-model-name "$XEN_SERVED_NAME"
      --slots "$XEN_SLOTS" --context "$XEN_CONTEXT" --kv-pool-tokens "$XEN_KV_POOL_TOKENS" --kv "$XEN_KV" --kv-split "$XEN_KV_SPLIT" --reserve "$XEN_RESERVE" --graphs "$XEN_GRAPHS"
-     --prefill-chunk "$XEN_PREFILL_CHUNK" --prefill-stall-ms "$XEN_PREFILL_STALL_MS" --prefill-part-ms "$XEN_PREFILL_PART_MS" --prefill-merge "$XEN_PREFILL_MERGE" --prefill-moe "$XEN_PREFILL_MOE" --prefill-dense "$XEN_PREFILL_DENSE" --decode-moe "$XEN_DECODE_MOE" --gdn-w4 "$XEN_GDN_W4" --prefill-cold-stage "$XEN_PREFILL_COLD_STAGE" --prefill-fetch "$XEN_PREFILL_FETCH" --prefill-graphs "$XEN_PREFILL_GRAPHS" --sample-threads "$XEN_SAMPLE_THREADS" --warmup "$XEN_WARMUP" --max-queue "$XEN_MAX_QUEUE" --queue-policy "$XEN_QUEUE_POLICY"
+     --prefill-chunk "$XEN_PREFILL_CHUNK" --prefill-stall-ms "$XEN_PREFILL_STALL_MS" --prefill-part-ms "$XEN_PREFILL_PART_MS" --prefill-merge "$XEN_PREFILL_MERGE" --prefill-moe "$XEN_PREFILL_MOE" --prefill-dense "$XEN_PREFILL_DENSE" --decode-moe "$XEN_DECODE_MOE" --gdn-w4 "$XEN_GDN_W4" --prefill-cold-stage "$XEN_PREFILL_COLD_STAGE" --prefill-fetch "$XEN_PREFILL_FETCH" --prefill-graphs "$XEN_PREFILL_GRAPHS" --prefill-owner-rows "$XEN_PREFILL_OWNER_ROWS" --ple-read-ahead "$XEN_PLE_READ_AHEAD" --qsa-prefill "$XEN_QSA_PREFILL" --qsa-prefill-rows "$XEN_QSA_PREFILL_ROWS" --sample-threads "$XEN_SAMPLE_THREADS" --warmup "$XEN_WARMUP" --max-queue "$XEN_MAX_QUEUE" --queue-policy "$XEN_QUEUE_POLICY"
      --queue-aging "$XEN_QUEUE_AGING" --queue-timeout "$XEN_QUEUE_TIMEOUT" --idle-timeout "$XEN_IDLE_TIMEOUT"
      --log-interval "$XEN_LOG_INTERVAL" --drafter "$XEN_DRAFTER" --draft-vocab "$XEN_DRAFT_VOCAB" --drafter-defer "$XEN_DRAFTER_DEFER" --drafter-cut "$XEN_DRAFTER_CUT" --drafter-tree "$XEN_DRAFTER_TREE" --drafter-tree-seqs "$XEN_DRAFTER_TREE_SEQS" --drafter-tree-noise "$XEN_DRAFTER_TREE_NOISE" --step-rows "$XEN_STEP_ROWS" --seg-rows "$XEN_SEG_ROWS" --drafter-wide "$XEN_DRAFTER_WIDE" --drafter-tree-wide "$XEN_DRAFTER_TREE_WIDE" --drafter-mtp-from "$XEN_DRAFTER_MTP_FROM" --drafter-int4 "$XEN_DRAFTER_INT4" --wire "$XEN_WIRE" --prefill-wire "$XEN_PREFILL_WIRE" --yarn-tiers "$XEN_YARN_TIERS" --tp "$tp" --card "$card" --emu-card "$XEN_EMU_CARD" --launch-profile "$XEN_LAUNCH_PROFILE" --w4-items "$XEN_W4_ITEMS" --attn-select "$XEN_ATTN_SELECT" --prefill-select "$XEN_PREFILL_SELECT" --decode-attn "$XEN_DECODE_ATTN" --decode-w4 "$XEN_DECODE_W4"
      --prefill-attn "$XEN_PREFILL_ATTN" --prefill-w4 "$XEN_PREFILL_W4" --prefill-gemm "$XEN_PREFILL_GEMM" --attn-tail "$XEN_ATTN_TAIL" --prefill-short "$XEN_PREFILL_SHORT" --prefill-a8-body "$XEN_PREFILL_A8_BODY" --lm-head "$XEN_LM_HEAD" --lm-head-tiles "$XEN_LM_HEAD_TILES" --draft-head "$XEN_DRAFT_HEAD"

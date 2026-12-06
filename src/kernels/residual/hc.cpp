@@ -201,7 +201,6 @@ HcEvents hc_mixer_rows_part(sycl::queue &q, const HcShape &s, int r0, int r1, co
   // The gate in bf16 (the mix rounds it to bf16 first: bit-identical), half its bytes both ways.
   auto *g16 = reinterpret_cast<hc_bf16 *>(sc.gate);
   e.up_gemm = pf_dense(q, m, w.up, sc.s, s.lowrank, PfOut{nullptr, g16, W}, sc.a8.on());
-  e.has_up_gemm = true;
   e.up = hc_gate_mix16(q, s, m, g16, sc.xn, out + static_cast<size_t>(r0) * H);
   return e;
 }

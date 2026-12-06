@@ -42,6 +42,8 @@ struct Options {
   int threads = 16;
   bool graphs = true;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
+  bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
+  bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
 
   // ---- prefill ----
   int prefill_chunk = 0;  // 0 = the arch's
@@ -58,6 +60,10 @@ struct Options {
   std::string prefill_a8_body = "auto";  // auto | slm | direct: qwen35 W4A8 prefill GEMM body
   std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards, else w4a16)
   std::string prefill_dense = "w8a8-row";  // qwen38
+  // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 8 q heads per kv
+  // head on a card), and its rows per launch (a multiple of 64)
+  std::string qsa_prefill = "simd";
+  int qsa_prefill_rows = 64;
   int prefill_cold_stage = 128;  // qwen38
   int prefill_fetch = 0;        // qwen38 (two cards)
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)

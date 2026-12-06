@@ -52,6 +52,10 @@
 //   there), w4a16 on one or two (where the W4A8 kernels are slower)
 // --prefill-dense w8a8|w8a8-row|w8a16 [w8a8-row] the prefill dense trunk's activations: int8 on s8 x s8 DPAS or bf16
 //   (w8a8-row: int8 per row, the HC mixer on bf16)
+// --qsa-prefill simd|xmx [simd] (qwen38) the prompt attention's kernel: simd widens the KV codes to bf16; xmx keeps
+//   them as stored on integer XMX (int8-v4 KV at 8 q heads per kv head on a card: Qwen4 on one or two cards; not the
+//   same bits). --qsa-prefill-rows N [64] its rows per launch, a multiple of 64 (the same bits at any N; partials of
+//   N rows per card allocated before the KV pool)
 // --decode-moe auto|w4a8|w4a16 [w4a16] the decode experts' activations: int8 or bf16; auto = as the checkpoint's
 //   experts were tuned (quantization_config.act_bits 8: w4a8)
 // --gdn-w4 int8|int4|int4-qkvz [int8] the GDN projections' format: int8 rows (converted from the BF16 checkpoint) or
@@ -68,6 +72,11 @@
 // --prefill-graphs 0|1 [0] qwen38: a prompt call of fewer than 128 rows replays its layers from a recorded graph per
 //   card once its shape (rows, position bucket, wire parities; any slot) has run twice; identical output, 1-2 ms less
 //   per such call on two or four cards, 20-60 ms to record a shape
+// --prefill-owner-rows 0|1 [0] qwen38 on two cards: a prompt call's rows by owner in up to two lanes, as four cards
+//   run them (each card mixes, routes and quantises only its own rows; the lanes' sums and shares on the copy engine);
+//   identical output. The layer-ahead cold expert fetch (--prefill-fetch) runs only without it
+// --ple-read-ahead 0|1 [1] qwen38: the next prompt call's n-gram table rows (and a call's own before its PLE layer) are
+//   read on a second reader while the call computes, each distinct row once; identical output
 // --kv-lend on|off [on] qwen38: the KV pool's pages no sequence holds keep cold experts in VRAM (given back, no copy,
 //   when the KV grows into them; refilled while the server is idle); identical output. On the dense 27B the pages keep
 //   the wide prefill matrices' oneDNN layouts instead (no repack per call, given back the same way); there
@@ -279,9 +288,13 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--prefill-a8-body", "auto|slm|direct", str(o.prefill_a8_body)},
       {"--prefill-moe", "auto|w4a8|w4a16|w4a16-fast", str(o.prefill_moe)},
       {"--prefill-dense", "w8a8|w8a8-row|w8a16", str(o.prefill_dense)},
+      {"--qsa-prefill", "simd|xmx", str(o.qsa_prefill)},
+      {"--qsa-prefill-rows", "N", i32(o.qsa_prefill_rows)},
       {"--prefill-cold-stage", "N", i32(o.prefill_cold_stage)},
       {"--prefill-fetch", "N", i32(o.prefill_fetch)},
       {"--prefill-graphs", "0|1", on(o.prefill_graphs)},
+      {"--prefill-owner-rows", "0|1", on(o.prefill_owner_rows)},
+      {"--ple-read-ahead", "0|1", on(o.ple_read_ahead)},
       {"--kv-lend", "on|off", str(o.kv_lend)},
       {"--kv-lend-keep", "N", i64(o.kv_lend_keep)},
       {"--kv-lend-park-s", "S", f64(o.kv_lend_park_s)},
@@ -400,6 +413,7 @@ int validate(const serve::Options &o) {
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (!one_of(o.qsa_prefill, {"simd", "xmx"})) return bad("--qsa-prefill takes simd or xmx");
   if (!one_of(o.drafter_tree_noise, {"auto", "on", "off"})) return bad("--drafter-tree-noise takes auto, on or off");
   if (!one_of(o.drafter_feature, {"stream-mean", "attention-input"})) return bad("--drafter-feature takes stream-mean or attention-input");
   {  // Step rows

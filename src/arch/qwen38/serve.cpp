@@ -68,6 +68,42 @@ std::string mtp_dir_of(const serve::Options &o) {
 // the tower loads after the model.
 serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig &cfg) { return serve::vision_plan(o, cfg, o.tp); }
 
+// Card 0's attention shape as the model will build it (the QSA kernels' refusals and scratch sizes before the load).
+kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels::QsaKv kv, kernels::QsaKvSplit split) {
+  kernels::QsaShape s;
+  s.hidden = c.hidden, s.q_heads = c.q_heads, s.kv_heads = c.kv_heads, s.cards = o.tp, s.kv = kv, s.split = split;
+  return s;
+}
+
+// --qsa-prefill / --qsa-prefill-rows into the model's options; xmx is refused before the load where its kernel is not
+// built (another KV format, head group or the split by tokens).
+void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions &mo) {
+  if (o.qsa_prefill_rows < kernels::kQsaRowsBatch || o.qsa_prefill_rows % kernels::kQsaRowsBatch)
+    throw serve::OptionError("--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": a multiple of " + std::to_string(kernels::kQsaRowsBatch) +
+                             " rows (the default, " + std::to_string(kernels::kQsaRowsBatch) + ", launches the prompt attention per batch of that many)");
+  mo.qsa_prefill_rows = o.qsa_prefill_rows;
+  if (o.qsa_prefill != "xmx") return;
+  const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
+  if (!kernels::qsa_pf_xmx_fits(s))
+    throw serve::OptionError("--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
+                             " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
+                             " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
+  mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
+}
+
+// The prompt attention's scratch past the default's per card (--plan): the partials of --qsa-prefill-rows rows at the
+// 8-tile tiling over the 64 rows' at the decode's tiling, and xmx's q codes.
+double qsa_prefill_extra_gib(const serve::Options &o, const Config &c, const ModelOptions &mo) {
+  constexpr double kGiB = 1073741824.0;
+  const int chunk = mo.prefill_chunk, B = kernels::kQsaRowsBatch;
+  const int rows = std::min(mo.qsa_prefill_rows, (chunk + B - 1) / B * B);
+  const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
+  const size_t base = kernels::qsa_part_floats_tiles(s, B, 1) * 4;
+  size_t bytes = std::max(kernels::qsa_part_floats_tiles(s, rows, kernels::kQsaPfTiles) * 4, base) - base;
+  if (mo.qsa_prefill == kernels::QsaPrefillAttn::xmx) bytes += kernels::qsa_pf_xmx_qcode_bytes(s, rows);
+  return static_cast<double>(bytes) / kGiB;
+}
+
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
@@ -81,12 +117,20 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     throw serve::OptionError("--kv-split tokens: the two cards of a kv head split its tokens, so it needs four cards (--tp 4); at --tp " +
                              std::to_string(o.tp) + " each card holds whole kv heads");
   mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
+  qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
   mo.hot = o.hot > 0 ? o.hot : -1;  // 0 = measured from the free VRAM
   mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib();  // the tower's VRAM stays free for it
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
+  if (o.prefill_owner_rows && o.tp == 1)  // (four cards always run by owner rows)
+    throw serve::OptionError("--prefill-owner-rows 1: the owner rows split a prompt call between the cards; --tp 1 has one card");
+  if (o.prefill_owner_rows && o.prefill_fetch > 0)  // (the owner lanes stage their cold experts in the call)
+    throw serve::OptionError("--prefill-owner-rows 1 with --prefill-fetch " + std::to_string(o.prefill_fetch) +
+                             ": the layer-ahead cold expert fetch runs on the path without owner rows; take one of them");
+  mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+  mo.ple_read_ahead = o.ple_read_ahead;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg)) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
@@ -186,7 +230,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     if (r.name.rfind("KV cache", 0) != 0) m.weights_gib += r.resident_bytes / G;
   if (!mo.mtp_dir.empty()) m.weights_gib += kMtpGiB;
   if (!mo.dflash_dir.empty()) m.weights_gib += kDFlashGiB;
-  m.scratch_gib = kRuntimeGiB + o.reserve_gib + vision_plan(o, cfg).max_gib();
+  m.scratch_gib = kRuntimeGiB + o.reserve_gib + vision_plan(o, cfg).max_gib() + qsa_prefill_extra_gib(o, c, mo);
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     m.scratch_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
   size_t stride = 0;

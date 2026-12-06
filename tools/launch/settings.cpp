@@ -886,6 +886,45 @@ const char *brief_of(std::string_view key) {
        "Takes: - 10-60 ms once per recorded length (the call that records it); it pays back only when the same lengths come again and again "
        "(benchmarks, fixed-size requests).\n"
        "Output: identical."},
+      {"XEN_PREFILL_OWNER_ROWS",
+       "qwen38 on two cards: a long prompt's rows are split between the two cards as four cards always split them. Each card mixes, routes and "
+       "quantises only its own half of the rows (otherwise both cards repeat that work for every row), and the cards swap the results on the "
+       "copy engine while the next part computes.\n"
+       "\n"
+       "`0`  off: both cards run every row\n"
+       "`1`  on\n"
+       "\n"
+       "Gives: + prompt reading speed on two cards with Qwen4.\n"
+       "Takes: - prompt reading speed on Qwen3.8 Flash-Next, where it is slower; it replaces the layer-ahead expert fetch (`XEN_PREFILL_FETCH` must be 0).\n"
+       "Output: identical. Nothing to do on one card; four cards always run this way."},
+      {"XEN_PLE_READ_AHEAD",
+       "qwen38: the rows of the model's n-gram table that a prompt needs are read from the drive on a second reader while the cards compute: the "
+       "next part of a long prompt while this one runs, and a part's own rows while its first layers run. Each distinct row is read once.\n"
+       "\n"
+       "`1`  on\n"
+       "`0`  off: each part reads its rows when it reaches the n-gram layer\n"
+       "\n"
+       "Gives: + prompt reading speed on long prompts (the table reads no longer wait in line with the layers).\n"
+       "Takes: - host RAM for two parts' rows and a second set of reader threads.\n"
+       "Output: identical."},
+      {"XEN_QSA_PREFILL",
+       "qwen38: the kernel of the prompt's attention.\n"
+       "\n"
+       "`simd`  widens the stored KV to bf16 and multiplies in bf16\n"
+       "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8-v4 and 8 query heads per KV head on a card, "
+       "as Qwen4 on one or two cards; the server refuses it otherwise)\n"
+       "\n"
+       "Gives (xmx): + prompt reading speed.\n"
+       "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"
+       "Output: a numerics change with `xmx`."},
+      {"XEN_QSA_PREFILL_ROWS",
+       "qwen38: how many prompt rows one launch of the prompt's attention covers, a multiple of 64. More rows per launch start fewer kernels.\n"
+       "\n"
+       "`64`  one launch per 64 rows\n"
+       "\n"
+       "Gives (more): + prompt reading speed.\n"
+       "Takes (more): - VRAM for the attention's partial results of that many rows (allocated before the KV pool).\n"
+       "Output: identical at any value."},
       {"XEN_PREFILL_COLD_STAGE",
        "qwen38: VRAM for this many expert blobs per card, used to copy cold experts once per long prompt instead of reading them over PCIe again and "
        "again. Taken only when some experts stay in host RAM (nothing on four cards, where every expert fits).\n"
@@ -1886,6 +1925,28 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
   }
   {
+    auto &s = add("XEN_PREFILL_OWNER_ROWS", "Two-card prompt rows by owner", num, Kind::Bool);
+    s.scope = Scope::Qwen38;
+  }
+  {
+    auto &s = add("XEN_PLE_READ_AHEAD", "N-gram table rows read ahead", num, Kind::Bool);
+    s.scope = Scope::Qwen38;
+  }
+  {
+    auto &s = add("XEN_QSA_PREFILL", "Prompt attention kernel", num, Kind::Choice);
+    s.scope = Scope::Qwen38;
+    s.choices = {"simd", "xmx"};
+    s.names = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
+  }
+  {
+    auto &s = add("XEN_QSA_PREFILL_ROWS", "Prompt attention rows per launch", num, Kind::Int);
+    s.scope = Scope::Qwen38;
+    s.lo = 64;
+    s.multiple = 64;
+    s.choices = {"64", "128", "256"};
+    s.unit = "rows";
+  }
+  {
     auto &s = add("XEN_PREFILL_CHUNK", "Prefill chunk", pf, Kind::Int);
     s.lo = 0;
     s.multiple = 4;
@@ -2796,6 +2857,8 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
     if (s.key == "XEN_CONF_ROWS" && !df) return "needs the DFlash drafter";
     if (s.key == "XEN_CONF_ROWS" && v("XEN_UNEQUAL_SEGMENTS") == "0") return "needs XEN_UNEQUAL_SEGMENTS on";
     if (s.key == "XEN_DRAFTER_FEATURE" && !df) return "needs the DFlash drafter";
+    if (s.key == "XEN_PREFILL_OWNER_ROWS" && v("XEN_Q38_TP") != "2") return "only with TP2 (four cards always run by owner rows)";
+    if (s.key == "XEN_QSA_PREFILL" && v("XEN_KV") != "int8-v4") return "xmx needs the int8-v4 KV (XEN_KV); simd is the only kernel here";
     if (s.key == "XEN_DRAFTER_MODEL" || s.key == "XEN_DRAFTER_DEFER" || s.key == "XEN_DRAFTER_CUT") return "";
   }
   if (arch == "flint") {  // Its only drafter is the DFlash checkpoint (no MTP layer)
@@ -3013,6 +3076,7 @@ bool moves_memory(std::string_view key) {
                                      "XEN_HOT", "XEN_MTP", "XEN_DRAFTER", "XEN_DRAFTER_MODEL", "XEN_DRAFTER_MTP_FROM", "XEN_DRAFTER_INT4",
                                      "XEN_SEG_ROWS", "XEN_DRAFT_VOCAB", "XEN_PREFILL_CHUNK", "XEN_PREFILL_GEMM", "XEN_PREFILL_W4", "XEN_PREFILL_ATTN", "XEN_ATTN_SELECT", "XEN_PREFILL_SELECT",
                                      "XEN_LM_HEAD", "XEN_VISION", "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_WARMUP", "XEN_PREFILL_COLD_STAGE", "XEN_PREFILL_FETCH",
+                                     "XEN_QSA_PREFILL", "XEN_QSA_PREFILL_ROWS",
                                      "XEN_PREFIX_CACHE", "XEN_PREFIX_CACHE_GIB"};
   for (const char *k : keys)
     if (key == k) return true;
@@ -3291,6 +3355,12 @@ std::vector<Issue> validate(const Catalog &cat, const Values &vals, std::string_
     for (const char *wide : {"64", "128"})
       if (get("XEN_STEP_ROWS") == wide && get("XEN_Q38_TP") != "4") out.push_back({"XEN_STEP_ROWS", std::string(wide) + "-row steps need four cards: XEN_Q38_TP 4", true});
     if (parse_int(get("XEN_SLOTS"), slots) && slots > 16 && get("XEN_Q38_TP") != "4") out.push_back({"XEN_SLOTS", "more than 16 slots need four cards: XEN_Q38_TP 4", true});
+    // the prompt settings the server refuses together (src/arch/qwen38/serve.cpp)
+    int64_t fetch = 0;
+    if (get("XEN_PREFILL_OWNER_ROWS") == "1" && parse_int(get("XEN_PREFILL_FETCH"), fetch) && fetch > 0)
+      out.push_back({"XEN_PREFILL_OWNER_ROWS", "the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0", true});
+    if (get("XEN_QSA_PREFILL") == "xmx" && get("XEN_KV") != "int8-v4")
+      out.push_back({"XEN_QSA_PREFILL", "the integer-XMX prompt attention reads the int8-v4 KV: set XEN_KV int8-v4", true});
   }
   for (const char *wide : {"64", "128"})
     if (arch != "qwen38" && get("XEN_STEP_ROWS") == wide) out.push_back({"XEN_STEP_ROWS", std::string(wide) + "-row steps run on qwen38 only (four cards)", true});

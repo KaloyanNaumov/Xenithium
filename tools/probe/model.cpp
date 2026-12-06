@@ -70,6 +70,7 @@
 #include "kv.hpp"
 
 #include "probe.hpp"  // the run-wide flags
+#include "q38_flags.hpp"
 namespace q38 = xenithium::arch::qwen38;
 // pf_graphs.cpp: --pf-graph-gate
 int pf_graph_gate(q38::Model &m, const std::vector<int32_t> &tok, int calls, const std::vector<int> &sizes);
@@ -176,6 +177,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  apply_q38_flags(mo);
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;

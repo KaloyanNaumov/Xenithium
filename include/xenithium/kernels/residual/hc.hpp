@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/comm/wire.hpp"
@@ -91,8 +92,10 @@ enum class HcPath : uint8_t {
 };
 struct HcEvents {
   sycl::event norm, down, up;  // up = the last launch
-  sycl::event down_gemm, up_gemm;  // hc_mixer_rows_part only: the down GEMM (down = its epilogue) and the up GEMM when not fused into up
-  bool has_up_gemm = false;
+  // hc_mixer_rows_part only (the event profiles): the down GEMM (down = its epilogue), and the up GEMM when it is not
+  // fused into up
+  sycl::event down_gemm;
+  std::optional<sycl::event> up_gemm;
 };
 // [combine with the pending block (non-null) and the injection logits in st.lora[st.lcur]
 // +] norm -> down(|inject) -> silu -> up -> gate mix -> out. Falls back to the unfused path

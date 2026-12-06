@@ -39,17 +39,6 @@ namespace k = xenithium::kernels;
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-namespace {
-// XEN_PF_PLE_AHEAD=1: a prompt call queues its own PLE rows' read when it starts (unless a read of them is already
-// queued: the engine's hint for its next call), so the host's gather runs while the cards compute the layers before the
-// PLE block instead of after them (the host blocks in pf_ple_rows; nothing is queued behind layer 0 meanwhile), and
-// Model::prefill queues each next chunk's rows as the engine does. The table's bytes either way (the same bits).
-bool pf_ple_ahead() {
-  static const bool on = util::env_flag("XEN_PF_PLE_AHEAD");
-  return on;
-}
-}  // namespace
-
 void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows, int32_t next_after) {
   if (pf_run_) throw std::logic_error("qwen38 model: prefill while a split prefill call is pending");
   const Seq &sq = seqs_[static_cast<size_t>(slot_)];
@@ -65,7 +54,7 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
     pf_start(tokens + r0, m, r0, on_rows, r0 + m < n ? tokens[r0 + m] : next_after);
     // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
     // reads queued before the one it takes)
-    if (pf_ple_ahead() && r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
+    if (r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
     pf_layers_run(cfg_.layers);
     pf_finish();
   }
@@ -261,12 +250,9 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   // while the cards compute the layers before it. A calibration layer that is not the PLE layer skips them (an NVMe
   // gather per sample).
   R.ple_rows_due = !pf_skip_ple_;
-  if (R.ple_rows_due && ple_tab_ && pf_ple_ahead()) {  // this call's own rows, read while the layers before the block run
+  if (R.ple_rows_due && ple_tab_ && opt_.ple_read_ahead) {  // this call's own rows, read while the layers before the block run
     kernels::PleContext ctx = sq.ple_ctx;  // a copy: pf_ple_rows advances the slot's own
-    const int32_t vocab = cfg_.vocab;
-    std::vector<int64_t> toks(static_cast<size_t>(m)), ids(static_cast<size_t>(m) * ple_tab_->heads());
-    for (int r = 0; r < m; ++r) toks[static_cast<size_t>(r)] = vis_ && tokens[r] >= vocab ? vis_->pad_token(tokens[r]) : tokens[r];
-    ple_tab_->ids(toks.data(), m, ctx, ids.data());
+    const std::vector<int64_t> ids = ple_row_ids(tokens, m, ctx);
     if (!ple_tab_->ahead_queued(ids.data(), m)) ple_tab_->read_ahead(ids.data(), m, true);
   }
   // Slice records (rows.hpp): position of the slice's row 0, the GDN accept count (the previous
@@ -480,14 +466,9 @@ void Model::pf_ple_rows() {
   if (!R.ple_rows_due) return;
   R.ple_rows_due = false;
   const int m = R.m;
-  const int32_t *tk = R.tokens.data();
   Seq &sq = seqs_[static_cast<size_t>(R.slot)];
-  std::vector<int64_t> toks(static_cast<size_t>(m));
-  const int32_t vocab = cfg_.vocab;  // an image (video) position's PLE n-grams see the image (video) token
-  for (int r = 0; r < m; ++r) toks[static_cast<size_t>(r)] = vis_ && tk[r] >= vocab ? vis_->pad_token(tk[r]) : tk[r];  // video: <|video_pad|>
-  std::vector<int64_t> ids(static_cast<size_t>(m) * ple_tab_->heads());
+  const std::vector<int64_t> ids = ple_row_ids(R.tokens.data(), m, sq.ple_ctx);
   std::vector<uint8_t> codes(ids.size() * ple_tab_->row_bytes());
-  ple_tab_->ids(toks.data(), m, sq.ple_ctx, ids.data());
   // the rows the previous call's hint read ahead (prefill_ahead), when they are this call's; else read now
   static const bool log = util::env_flag("XEN_PF_LOG");
   const auto t0 = std::chrono::steady_clock::now();
@@ -503,30 +484,41 @@ void Model::pf_ple_rows() {
 }
 
 void Model::prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) {
-  if (!ple_tab_ || slot < 0 || slot >= slots() || n_cur < 0 || n_ahead < 1) return;
-  // the n-gram context after this call's tokens, as pf_ple_rows will have advanced it (an image position: its pad token)
+  if (!ple_tab_ || !opt_.ple_read_ahead || slot < 0 || slot >= slots() || n_cur < 0 || n_ahead < 1) return;
+  // the n-gram context after this call's tokens, as pf_ple_rows will have advanced it
   kernels::PleContext ctx = seqs_[static_cast<size_t>(slot)].ple_ctx;
-  const int32_t vocab = cfg_.vocab;
-  auto tok = [&](int32_t t) -> int64_t { return vis_ && t >= vocab ? vis_->pad_token(t) : t; };
   const kernels::PleLayout &L = ple_tab_->layout();
-  for (int r = 0; r < n_cur; ++r) ctx.push(L, tok(cur[r]));
-  std::vector<int64_t> toks(static_cast<size_t>(n_ahead)), ids(static_cast<size_t>(n_ahead) * ple_tab_->heads());
-  for (int r = 0; r < n_ahead; ++r) toks[static_cast<size_t>(r)] = tok(ahead[r]);
-  ple_tab_->ids(toks.data(), n_ahead, ctx, ids.data());
+  for (int r = 0; r < n_cur; ++r) ctx.push(L, ple_token(cur[r]));
+  const std::vector<int64_t> ids = ple_row_ids(ahead, n_ahead, ctx);
   ple_tab_->read_ahead(ids.data(), n_ahead);
+}
+
+int64_t Model::ple_token(int32_t token) const {
+  // an image (video) position's PLE n-grams see the image (video) token: <|image_pad|> / <|video_pad|>
+  return vis_ && token >= cfg_.vocab ? vis_->pad_token(token) : token;
+}
+
+std::vector<int64_t> Model::ple_row_ids(const int32_t *tokens, int n, kernels::PleContext &ctx) const {
+  std::vector<int64_t> toks(static_cast<size_t>(n)), ids(static_cast<size_t>(n) * ple_tab_->heads());
+  for (int r = 0; r < n; ++r) toks[static_cast<size_t>(r)] = ple_token(tokens[r]);
+  ple_tab_->ids(toks.data(), n, ctx, ids.data());
+  return ids;
 }
 
 int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
-  // Four cards by default. Two cards run the same path with the same bits behind XEN_PF_OWNER2=N (N = the most lanes,
-  // 1..kPfLanesMax): each card mixes, routes and quantises only its own half of the rows (a TP2 card otherwise repeats
-  // every mixer row of its peer), the shares replace the split sums' back copies byte for byte, and a lane's sum and
-  // shares run on the copy engine while the next lane computes (the two-card split's waits at every sum).
-  const int tp2 = nc_ == 2 ? pf_owner_tp2() : 0;
-  if ((nc_ != kMaxCards && tp2 == 0) || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
+  if (!pf_owner_cards() || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
   const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
-  return tp2 > 0 ? std::min(lanes, tp2) : lanes;
+  return nc_ == 2 ? std::min(lanes, kPfOwnerLanesTp2) : lanes;
+}
+
+bool Model::pf_owner_cards() const {
+  // Four cards always. Two cards run the same path with the same bits behind ModelOptions::prefill_owner_rows_tp2: each
+  // card mixes, routes and quantises only its own half of the rows (a TP2 card otherwise repeats every mixer row of its
+  // peer), the shares replace the split sums' back copies byte for byte, and a lane's sum and shares run on the copy
+  // engine while the next lane computes.
+  return nc_ == kMaxCards || (nc_ == 2 && opt_.prefill_owner_rows_tp2);
 }
 
 template <class BufOf>
@@ -621,8 +613,9 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
   const int feature = attention && dflash_ ? df_feat_at_[static_cast<size_t>(layer)] : -1;  // a drafter feature
   auto weights_of = [&](int c) -> const k::HcWeights & { return attention ? hs_.attn[c][layer] : hs_.mlp[c][layer]; };
   // The block's pending sum (the previous module's: the MoE's into ym, GDN / QSA's into ya) made by the mixer's first
-  // launch, which waits for the other cards' partials itself: two launches less a lane, the same bits.
-  const bool sum_in_mixer = has_block && k::hc_sum_norm_supported(hs_.shape);
+  // launch, which waits for the other cards' partials itself: two launches less a lane, the same bits. The consumer's
+  // sum (QuadOwnerSum) is the four-card owner sum; two cards finish the lane's sum before the mixer.
+  const bool sum_in_mixer = has_block && nc_ == k::kWireCardsMax && k::hc_sum_norm_supported(hs_.shape);
   for (int j = 0; j < static_cast<int>(R.lanes.size()); ++j) {
     const PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
     k::QuadOwnerSum block_sum[kMaxCards];
@@ -1520,7 +1513,7 @@ void Model::pf_finish() {
       t[1] += dur(e.down_gemm);
       t[2] += dur(e.down);
       t[3] += dur(e.up);
-      if (e.has_up_gemm) t[4] += dur(e.up_gemm);
+      if (e.up_gemm) t[4] += dur(*e.up_gemm);
     }
     std::printf("  hc card %d kernels (%zu launch sets): combine + norm %.1f, down gemm %.1f, sum + silu %.1f, up + mix %.1f, up gemm (unfused) %.1f = %.1f ms\n", hc,
                 hev.size(), t[0], t[1], t[2], t[3], t[4], t[0] + t[1] + t[2] + t[3] + t[4]);

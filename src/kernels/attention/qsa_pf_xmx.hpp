@@ -1,0 +1,22 @@
+// Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.cpp), for int8-v4 KV at 8 q heads per kv head.
+// qsa.cpp's attn_tpw routes the prefill's tiling here (kQsaPfTiles per work-group, no tree, no split by tokens) when
+// QsaScratch::prefill_attn is xmx; the decode keeps its own instance and bits. The partials are attn<KV, 8,
+// kQsaPfTiles>'s (sc.part: o, max, sum per (row, kv head, tile group, q head)), so merge folds them unchanged.
+#pragma once
+
+#include <cstdint>
+
+#include <sycl/sycl.hpp>
+
+#include "xenithium/kernels/attention/qsa.hpp"
+
+namespace xenithium::kernels {
+
+// rows: the batch's rows; hkv: kv heads on this card; aq: q heads on this card (q rows' stride, hkv x 8); rec / rstride /
+// seg_rows: the rows' positions and slots (rows.hpp seg_row); qrows: [rows][aq][256] (rotated, as the K codes); sel /
+// sel_n: the rows' selected blocks; qcodes: [rows][hkv][kQsaPfXmxQcodeBytes] scratch (QsaScratch::xmx_qcodes); part:
+// the partials. Launches q's codes, then the attention, in order on q.
+sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, float *part);
+
+}  // namespace xenithium::kernels

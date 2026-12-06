@@ -108,16 +108,9 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
-// XEN_PF_OWNER2=N (diagnostic switch, default off): two cards run a prompt call's rows by owner in up to N lanes, as four
-// cards do (Model::pf_lane_count). 0 = off; values above kPfLanesMax are kPfLanesMax.
-inline int pf_owner_tp2() {
-  static const int n = [] {
-    const char *e = std::getenv("XEN_PF_OWNER2");
-    const int v = e ? std::atoi(e) : 0;
-    return v < 0 ? 0 : v > kPfLanesMax ? kPfLanesMax : v;
-  }();
-  return n;
-}
+// Two cards' prompt calls by owner rows (ModelOptions::prefill_owner_rows_tp2) run at most this many lanes: each lane's
+// sums and shares cross the one link between the two cards, so more lanes add copies without more overlap.
+inline constexpr int kPfOwnerLanesTp2 = 2;
 // Prompt-call graphs (ModelOptions::prefill_graphs). Calls of fewer than kPfGraphMaxRows rows only: from there the
 // split sums' copies run on the side queue beside the kernels (sends, lanes), and a graph replays its branches one
 // after another (measured: the copies in series cost what the replay saves at 128-256 rows, more above). A call
@@ -168,6 +161,10 @@ struct ModelOptions {
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
   int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
+  // The PLE read-ahead (PleReadAhead; server --ple-read-ahead): a prompt call queues its own n-gram table rows when it
+  // starts and the engine's hint queues the next call's (StepModel::prefill_ahead), read on a second reader while the
+  // cards compute. The table's bytes either way.
+  bool ple_read_ahead = true;
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -213,6 +210,9 @@ struct ModelOptions {
   // launches; the call's host submission (~1.5-2.6 ms of a 16-96-row call on two or four cards) goes. Off by default:
   // a shape costs 10-60 ms to record and pays back only after ~20 calls of it.
   bool prefill_graphs = false;
+  // Two cards: prompt calls by owner rows in lanes, as four cards always run them (Model::pf_owner_cards; server
+  // --prefill-owner-rows). The same bits; each card mixes, routes and quantises only its own rows.
+  bool prefill_owner_rows_tp2 = false;
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
@@ -266,6 +266,12 @@ struct ModelOptions {
   // Prefill: rows per prefill chunk (a multiple of 4; sizes the chunk buffers, allocated
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
+  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 q heads
+  // per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
+  // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
+  // for that many rows are allocated before the KV pool.
+  kernels::QsaPrefillAttn qsa_prefill = kernels::QsaPrefillAttn::simd;
+  int qsa_prefill_rows = kernels::kQsaRowsBatch;
   // Prefill MoE numerics: true = W4A8 (x and h quantised to int8 per row and group, s8 x s4 DPAS); false = W4A16 (bf16
   // activations, the numerics the bit-exact gates check). The served model runs W4A16 only: the default is false (W4A8
   // stays as an A/B switch for the probes and the calibration tool).
@@ -916,9 +922,13 @@ class Model {
   template <class BufOf>
   PfShared pf_shared(BufOf buf_of, size_t row_bytes);  // buf_of(Card &) = that card's buffer
   int pf_lane_count(int m) const;                // the lanes of a call of m rows; 0 = not by owner
+  bool pf_owner_cards() const;                   // this card count runs prompt calls by owner rows
   void pf_layers_owner(int count);
   void pf_owner_ple(int layer);                  // the PLE layer's block, each row on its owner
   void pf_ple_rows();                            // the pending call's PLE rows on the host, once (as the PLE layer is next)
+  int64_t ple_token(int32_t token) const;        // the token a position's PLE n-grams see (an image position: its pad)
+  // the n-gram table row ids [n][heads] of n tokens after ctx (advanced past them)
+  std::vector<int64_t> ple_row_ids(const int32_t *tokens, int n, kernels::PleContext &ctx) const;
   void pf_owner_state();                         // every card gets every row of the chunk's state (the call's end)
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending

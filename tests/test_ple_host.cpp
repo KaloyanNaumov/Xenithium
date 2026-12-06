@@ -278,7 +278,7 @@ int main() {
     }
     const auto ck = m::Checkpoint::open(dir);
     const auto cfg = q38::Config::parse(m::ModelConfig::load(dir));
-    q38::PleTable tab(ck, cfg, 16);
+    q38::PleTable tab(ck, cfg, {.threads = 16, .read_ahead = true});
     test_layout_and_reads(ck, cfg, tab);
     const char *rp = std::getenv("XENITHIUM_PLE_REF");
     test_block(ck, cfg, rp ? rp : ".spike/r08/ref/ple_ref.bin");

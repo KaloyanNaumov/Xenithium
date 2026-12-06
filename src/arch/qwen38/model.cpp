@@ -238,8 +238,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
-  if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
-  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);  // 
+  const PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead};
+  if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, ple_opt);
+  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, ple_opt);
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
@@ -555,18 +556,21 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.sel = static_cast<int32_t *>(dev(rr * k::kQsaTopBlocks * 4));
         r.sel_n = static_cast<int32_t *>(dev(rr * 4));
         r.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_)) / k::kQsaRows * B * 4));
-        // XEN_QSA_PF_BATCH: rows per prefill attention launch (a multiple of 64; default 64): partials for that many rows at
-        // the 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and for 64 rows at the decode's tiling
-        // (XEN_QSA_PF_TILES=1, 33 slots)
-        size_t pb = B;
-        if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) {
-          const long v = std::atol(e);
-          if (v < static_cast<long>(B) || v % static_cast<long>(B)) throw std::invalid_argument("XEN_QSA_PF_BATCH: a multiple of 64 rows");
-          pb = std::min(static_cast<size_t>(v), (rows + B - 1) / B * B);
+        // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): its partials at the
+        // 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and 64 rows' at the decode's tiling
+        // (XEN_QSA_PF_TILES=1, 33 slots); xmx: q's codes for the batch
+        if (opt.qsa_prefill_rows < static_cast<int>(B) || opt.qsa_prefill_rows % static_cast<int>(B))
+          throw std::invalid_argument("qwen38 model: qsa_prefill_rows " + std::to_string(opt.qsa_prefill_rows) + ": a multiple of " + std::to_string(B) + " rows");
+        const int pb = std::min(opt.qsa_prefill_rows, static_cast<int>((rows + B - 1) / B * B));
+        r.part = static_cast<float *>(dev(std::max(k::qsa_part_floats_tiles(qsh, pb, k::kQsaPfTiles), k::qsa_part_floats_tiles(qsh, static_cast<int>(B), 1)) * 4));
+        r.part_rows = pb;
+        if (opt.qsa_prefill == k::QsaPrefillAttn::xmx) {
+          if (!k::qsa_pf_xmx_fits(qsh))
+            throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8-v4 KV at " + std::to_string(k::kQsaPfXmxGroup) +
+                                        " q heads per kv head on a card without the split by tokens (" + std::to_string(qsh.lgrp()) + " here)");
+          r.prefill_attn = k::QsaPrefillAttn::xmx;
+          r.xmx_qcodes = static_cast<uint8_t *>(dev(k::qsa_pf_xmx_qcode_bytes(qsh, pb)));
         }
-        r.part = static_cast<float *>(dev(std::max(k::qsa_part_floats_tiles(qs_.shape_of(c), static_cast<int>(pb), k::kQsaPfTiles),
-                                                   k::qsa_part_floats_tiles(qs_.shape_of(c), static_cast<int>(B), 1)) * 4));
-        r.part_rows = static_cast<int>(pb);
         if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
           const int RR = static_cast<int>(rr);
           r.pend = static_cast<float *>(dev(k::qsa_pair_floats(RR, qsh.hq()) * 4));
@@ -1063,11 +1067,12 @@ void Model::pf_stage_alloc(int c, int cap, size_t blob_bytes) {
 }
 
 // The GDN layers' attention input by owner (prefill.cpp pf_gdn_owner_inputs): where a prompt's rows live on their
-// owners (four cards, or two behind XEN_PF_OWNER2; expert TP: pf_lane_count) and the qkvz runs W8A8 per row (a row's int8 form does not depend on the call), each card gets
+// owners (pf_owner_cards: four cards, or two with prefill_owner_rows_tp2; expert TP: pf_lane_count) and the qkvz runs
+// W8A8 per row (a row's int8 form does not depend on the call), each card gets
 // every card's a | b weights stacked per layer (bf16 [card][a | b][hidden]: ~0.5 MB a layer) and the chunk-row buffers
 // the owners' shares land in (~13 MB a card at 4,096-row chunks). Otherwise off (null buffers).
 void Model::pf_gdn_owner_init() {
-  if ((nc_ != 4 && !(nc_ == 2 && pf_owner_tp2() > 0)) || !ms_.shape.tp || !opt_.prefill_dense_a8 || !opt_.prefill_dense_a8_row || opt_.calib) return;
+  if (!pf_owner_cards() || !ms_.shape.tp || !opt_.prefill_dense_a8 || !opt_.prefill_dense_a8_row || opt_.calib) return;
   for (int l : gs_.layers)
     for (int c = 0; c < nc_; ++c)
       if (gs_.w[c][l].qkvz4.w || gs_.w[c][l].qkvz.kind != k::DenseKind::i8) return;  // an int4 qkvz reads bf16 x

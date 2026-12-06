@@ -1520,6 +1520,25 @@ void row_reader() {
       for (size_t i = 0; i < n; ++i)
         for (size_t b = 0; b < kRowBytes; ++b) bad += out[i * kRowBytes + b] != byte_of(ids[i], b);
     }
+    // gather_distinct: a prompt-sized read with repeats reads each distinct row once and puts every row in place;
+    // below kDistinctMinRows ids (or with nothing repeated) it is a plain gather
+    auto wrong_bytes = [&](const std::vector<int64_t> &ids, const std::vector<uint8_t> &out) {
+      int wrong = 0;
+      for (size_t i = 0; i < ids.size(); ++i)
+        for (size_t b = 0; b < kRowBytes; ++b) wrong += out[i * kRowBytes + b] != byte_of(ids[i], b);
+      return wrong;
+    };
+    constexpr size_t kPromptIds = 9600, kDistinctIds = 300;
+    std::vector<int64_t> rep(kPromptIds);
+    for (size_t i = 0; i < kPromptIds; ++i) rep[i] = static_cast<int64_t>((i * 37) % kDistinctIds);
+    std::vector<uint8_t> out(kPromptIds * kRowBytes, 0xA5);
+    const size_t read = reader.gather_distinct(rep.data(), rep.size(), out.data());
+    expect(read == kDistinctIds && wrong_bytes(rep, out) == 0, "row reader: gather_distinct of 9,600 ids over 300 rows reads 300 rows, every row in place (" +
+                                                                    std::to_string(read) + " read)");
+    std::vector<int64_t> few(xenithium::model::RowReader::kDistinctMinRows - 1, 5);
+    std::vector<uint8_t> few_out(few.size() * kRowBytes, 0xA5);
+    expect(reader.gather_distinct(few.data(), few.size(), few_out.data()) == few.size() && wrong_bytes(few, few_out) == 0,
+           "row reader: gather_distinct below kDistinctMinRows ids reads each id (a plain gather)");
   }
   fs::remove_all(dir);
   expect(bad == 0, "row reader: 20,000 gathers of 1-64 rows on 32 threads, each into a fresh buffer: every row in place when gather returns (" +

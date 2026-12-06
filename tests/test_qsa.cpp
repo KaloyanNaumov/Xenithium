@@ -1091,6 +1091,23 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   const Got a = path(false), b = path(true), b2 = path(true);
   unsetenv("XEN_QSA_PF_TILES");
   const Got b8 = path(true);
+  // The prefill attention by batches of kRowsWide rows (QsaRowsScratch::part_rows): the same bits as by 64. The
+  // integer-XMX form where it is built (QsaPrefillAttn::xmx): its own rounding, held to the 8-tile bound, run to run
+  // and at any batch bit-identical.
+  constexpr int kRowsWide = 3 * k::kQsaRowsBatch;
+  const bool xmx = k::qsa_pf_xmx_fits(s);
+  rs.part_rows = kRowsWide;
+  const Got b8w = path(true);
+  Got bx, bx2, bxw;
+  if (xmx) {
+    rs.xmx_qcodes = static_cast<uint8_t *>(dev(k::qsa_pf_xmx_qcode_bytes(s, kRowsWide)));
+    rs.prefill_attn = k::QsaPrefillAttn::xmx;
+    bxw = path(true);
+    rs.part_rows = B;
+    bx = path(true), bx2 = path(true);
+    rs.prefill_attn = k::QsaPrefillAttn::simd;
+  }
+  rs.part_rows = B;
   if (pf_env) setenv("XEN_QSA_PF_TILES", pf_keep.c_str(), 1);
   {
     const std::string at = "rows " + std::to_string(M) + " at " + std::to_string(p0) + " ";
@@ -1128,6 +1145,28 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, 8-tile prefill attention: o_proj input %s, out %s; the next decode step bit-identical",
                 tag, M, p0, ac8.text().c_str(), oc8.text().c_str());
   expect(ac8.ok(1.0 / 64, 0.10) && oc8.ok(1.0 / 64, 0.10) && b8.next == b.next, what);
+  std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, 8-tile prefill attention by %d-row launches: bit-identical to 64-row launches", tag, M, p0,
+                kRowsWide);
+  expect(b8w.attn == b8.attn && b8w.out == b8.out && b8w.next == b8.next, what);
+  if (xmx) {
+    BoundCmp acx, ocx;
+    const size_t K = static_cast<size_t>(s.o_k());
+    std::vector<float> fa(K), fx(K);
+    for (int r = 0; r < M; ++r) {
+      for (size_t j = 0; j < K; ++j) {
+        fa[j] = k::bf16_value(a.attn[static_cast<size_t>(r) * K + j]);
+        fx[j] = k::bf16_value(bx.attn[static_cast<size_t>(r) * K + j]);
+      }
+      acx.add_rowf(fx.data(), fa.data(), static_cast<int>(K));
+      ocx.add_rowf(&bx.out[static_cast<size_t>(r) * H], &a.out[static_cast<size_t>(r) * H], H);
+    }
+    std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, xmx prefill attention: o_proj input %s, out %s; the next decode step bit-identical",
+                  tag, M, p0, acx.text().c_str(), ocx.text().c_str());
+    expect(acx.ok(1.0 / 64, 0.10) && ocx.ok(1.0 / 64, 0.10) && bx.next == b.next, what);
+    std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, xmx prefill attention: run to run and by %d-row launches bit-identical", tag, M, p0,
+                  kRowsWide);
+    expect(bx2.attn == bx.attn && bx2.out == bx.out && bxw.attn == bx.attn && bxw.out == bx.out && bxw.next == bx.next, what);
+  }
   free_card(f, d);
 }
 

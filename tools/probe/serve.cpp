@@ -41,6 +41,7 @@
 #include "kv.hpp"
 
 #include "probe.hpp"  // the run-wide flags
+#include "q38_flags.hpp"
 namespace q38 = xenithium::arch::qwen38;
 namespace core = xenithium::core;
 
@@ -199,6 +200,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  apply_q38_flags(mo);
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;

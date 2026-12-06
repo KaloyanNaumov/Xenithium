@@ -82,6 +82,10 @@ extern bool g_pf_moe_fast;
 extern int g_pf_dense_a8;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC on W8A16
 // --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
 extern bool g_q38_pf_wire_bf16;
+extern std::string g_q38_qsa_prefill;  // --qsa-prefill simd|xmx (q38_flags.hpp)
+extern int g_q38_qsa_prefill_rows;     // --qsa-prefill-rows N
+extern bool g_q38_prefill_owner_rows;  // --prefill-owner-rows 0|1 (two cards)
+extern bool g_q38_ple_read_ahead;      // --ple-read-ahead 0|1
 extern int g_q38_moe_dn_ks;  // --moe-dn-ks N for every qwen38 model command
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).

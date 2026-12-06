@@ -76,6 +76,12 @@ bool g_pf_moe_fast = false;
 int g_pf_dense_a8 = 0;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC on W8A16
 // --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
 bool g_q38_pf_wire_bf16 = false;
+// --qsa-prefill simd|xmx, --qsa-prefill-rows N, --prefill-owner-rows 0|1, --ple-read-ahead 0|1: qwen38 ModelOptions
+// (q38_flags.hpp)
+std::string g_q38_qsa_prefill = "simd";
+int g_q38_qsa_prefill_rows = 64;
+bool g_q38_prefill_owner_rows = false;
+bool g_q38_ple_read_ahead = true;
 int g_q38_moe_dn_ks = 0;
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).

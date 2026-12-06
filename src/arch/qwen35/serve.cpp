@@ -44,6 +44,12 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   if (o.drafter_feature != "stream-mean")  // (a qwen38 hyper-connection buffer; these archs' drafters read one residual)
     throw serve::OptionError("--drafter-feature " + o.drafter_feature + ": the attention-input feature is built for qwen38's hyper-connection mixers; arch " +
                              std::string(arch_id) + " takes stream-mean");
+  if (o.qsa_prefill != "simd" || o.qsa_prefill_rows != serve::Options{}.qsa_prefill_rows)  // (qwen38's QSA prompt attention)
+    throw serve::OptionError("--qsa-prefill / --qsa-prefill-rows set qwen38's QSA prompt attention; arch " + std::string(arch_id) +
+                             " runs its own (--prefill-attn): leave them at simd and " + std::to_string(serve::Options{}.qsa_prefill_rows));
+  if (o.prefill_owner_rows)  // (qwen38's hyper-connection mixers by owner)
+    throw serve::OptionError("--prefill-owner-rows 1 splits qwen38's prompt mixers by owner rows; arch " + std::string(arch_id) + " takes 0");
+  o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
   if (o.kv == "int8-v4" && o.prefill_attn == "onednn")
     throw serve::OptionError("--kv int8-v4: oneDNN's attention (--prefill-attn onednn) takes int8|bf16 KV");

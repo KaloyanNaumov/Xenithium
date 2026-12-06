@@ -139,6 +139,35 @@ void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
   if (failed_) throw std::runtime_error(error_);
 }
 
+size_t RowReader::gather_distinct(const int64_t *ids, size_t n, uint8_t *out) {
+  // (row id << kPlaceBits | place, sorted: equal rows side by side; a run's row is read once)
+  constexpr int kPlaceBits = 24;
+  constexpr uint64_t kPlaceMask = (uint64_t{1} << kPlaceBits) - 1;
+  if (n < kDistinctMinRows || n > kPlaceMask) {
+    gather(ids, n, out);
+    return n;
+  }
+  std::vector<uint64_t> key(n);
+  for (size_t i = 0; i < n; ++i) key[i] = static_cast<uint64_t>(ids[i]) << kPlaceBits | i;
+  std::sort(key.begin(), key.end());
+  std::vector<int64_t> distinct;
+  distinct.reserve(n);
+  std::vector<uint32_t> row_of(n);  // place -> its row's index in distinct
+  for (const uint64_t k : key) {
+    const auto id = static_cast<int64_t>(k >> kPlaceBits);
+    if (distinct.empty() || distinct.back() != id) distinct.push_back(id);
+    row_of[k & kPlaceMask] = static_cast<uint32_t>(distinct.size() - 1);
+  }
+  if (distinct.size() == n) {  // nothing repeats: read in place
+    gather(ids, n, out);
+    return n;
+  }
+  std::vector<uint8_t> rows(distinct.size() * row_bytes_);
+  gather(distinct.data(), distinct.size(), rows.data());
+  for (size_t i = 0; i < n; ++i) std::memcpy(out + i * row_bytes_, rows.data() + static_cast<size_t>(row_of[i]) * row_bytes_, row_bytes_);
+  return distinct.size();
+}
+
 void RowReader::drop_cache() const {
   for (const auto &s : segs_) {
     (void)::posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);

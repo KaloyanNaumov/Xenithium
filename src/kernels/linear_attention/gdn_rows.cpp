@@ -6,8 +6,6 @@
 #include <iterator>
 #include <cmath>
 #include <stdexcept>
-#include <string>
-#include <cstdlib>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -242,10 +240,10 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   // qwen35: qkvz and out as W4 matrices, w4a16_gemm_pf. qwen38 --gdn-w4: each
   // matrix on its own (int4 qkvz with int8 out is legal); sc.a8 applies to the int8 ones, a W4 matrix runs W4A16.
   const bool w4q = w.qkvz4.w != nullptr;
-  // XEN_GDN_YQ16 (off by default): the int8 qkvz GEMM stores yq as bf16 (half its bytes, written and read). Every reader
-  // rounds yq to bf16 on load (round_bf16), so a bf16 store (the GEMM's own round to nearest even) gives the same bits.
-  static const bool yq16_env = std::getenv("XEN_GDN_YQ16") != nullptr && std::string(std::getenv("XEN_GDN_YQ16")) != "0";
-  const bool y16 = yq16_env && !w4q && !sc.qkvz_ready;
+  // The int8 qkvz GEMM stores yq as bf16 (half its bytes, written and read). Every reader rounds yq to bf16 on load
+  // (round_bf16), so a bf16 store (the GEMM's own round to nearest even) gives the same bits. The W4 GEMM and a qkvz
+  // computed before the call (qkvz_ready) leave it fp32.
+  const bool y16 = !w4q && !sc.qkvz_ready;
   const bf16 *yh = reinterpret_cast<const bf16 *>(sc.yq);
   const int H = s.hidden, vh = s.vh(), kh = s.kh(), KW = s.key_w(), VW = s.val_w(), CC = s.conv_ch(), ldy = w.qkvz.n,
             ldab = s.ab_n();

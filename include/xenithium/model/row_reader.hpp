@@ -34,6 +34,11 @@ class RowReader {
   int threads() const { return static_cast<int>(workers_.size()) + 1; }
   // out[i * row_bytes] = row ids[i]. Throws on an id out of range or a short read.
   void gather(const int64_t *ids, size_t n, uint8_t *out);
+  // The same bytes, each distinct row read once and copied to its other places (a prompt chunk repeats its common
+  // n-grams). Below kDistinctMinRows ids it is gather (the sort costs more than the few repeats save). Returns the
+  // rows read.
+  size_t gather_distinct(const int64_t *ids, size_t n, uint8_t *out);
+  static constexpr size_t kDistinctMinRows = 256;
   // Evict the table's files from the page cache (posix_fadvise DONTNEED; clean pages only).
   void drop_cache() const;
 

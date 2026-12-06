@@ -190,6 +190,22 @@ size_t qsa_pair_words(int rows_max, int hq);
 size_t qsa_pair_floats(int rows_max, int hq);  // QsaScratch::pend
 sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq);
 
+// The prefill attention's kernel at the 8-tile tiling (QsaScratch / QsaRowsScratch::prefill_attn; server
+// --qsa-prefill).
+//   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
+//   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
+//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 q heads per kv head without the split by tokens
+//         (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+enum class QsaPrefillAttn : uint8_t { simd, xmx };
+inline constexpr int kQsaPfXmxGroup = 8;  // the q heads per kv head the xmx kernel is built for
+// q's codes per (row, kv head) the xmx kernel reads (QsaScratch::xmx_qcodes): three int8 digits of 256 dims x 8 heads,
+// then 8 fp32 scales in a 64-byte slot
+inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxGroup + 64;  // 6,208
+// The xmx kernel serves this card's shape: int8-v4 KV, 8 q heads per kv head, no split by tokens.
+bool qsa_pf_xmx_fits(const QsaShape &s);
+// Bytes of xmx_qcodes for `rows` rows on this card.
+size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
+
 struct QsaScratch {
   float *y = nullptr;        // [R][qkv_n] projections
   float *yi = nullptr;       // [R][idx_n]
@@ -222,6 +238,10 @@ struct QsaScratch {
   float *pend = nullptr;
   QsaPairMail pair{};
   int pair_parity = 0;
+  // The prefill's 8-tile attention (qsa_rows sets both from QsaRowsScratch): xmx reads q's codes from xmx_qcodes
+  // ([rows][hkv][kQsaPfXmxQcodeBytes]); the decode and simd never read it.
+  QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
+  uint8_t *xmx_qcodes = nullptr;
 };
 // The stages of a QSA decode layer in launch order (QsaScratch::stamps).
 enum class QsaStage : int { projections, prep, score, select, attention, out, kCount };
@@ -315,10 +335,14 @@ struct QsaRowsScratch {
   // per batch (reused):
   uint32_t *score = nullptr;     // [kQsaRowsBatch][qsa_score_words(cap) / 4]
   float *part = nullptr;         // >= qsa_part_floats_tiles(s, part_rows, kQsaPfTiles) and qsa_part_floats(s, kQsaRowsBatch)
-  // The rows `part` holds (a multiple of kQsaRowsBatch): the prefill attention's batch at the 8-tile tiling without the
-  // split (score / select stay per kQsaRowsBatch rows). A launch of 64 rows fills about one wave of the device's
-  // threads, so its time is the longest work-group's chain; more rows per launch amortise that tail. The same bits.
+  // The rows `part` holds (a multiple of kQsaRowsBatch; server --qsa-prefill-rows): the prefill attention's batch at the
+  // 8-tile tiling without the split (score / select stay per kQsaRowsBatch rows). A launch of 64 rows fills about one
+  // wave of the device's threads, so its time is the longest work-group's chain; more rows per launch amortise that
+  // tail. The same bits.
   int part_rows = kQsaRowsBatch;
+  // The 8-tile attention's kernel; xmx: q's codes for part_rows rows ([part_rows][hkv][kQsaPfXmxQcodeBytes]).
+  QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
+  uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none
   // The indexer by owner rows. With `between` set and sel_hi > sel_lo,

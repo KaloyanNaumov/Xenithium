@@ -54,7 +54,7 @@ struct Args {
 
 // A work-group's row block and column block of an SLM body with NT tiles per work-group. By default the row blocks run
 // fastest: a column block's work-groups go side by side, so its weight columns come from DRAM once, and A is read once
-// per column block. Args::rbm (XEN_PF_GEMM_RB, base()) runs the column blocks fastest instead: a row block's work-groups
+// per column block. Args::rbm (rows_outweigh_weights) runs the column blocks fastest instead: a row block's work-groups
 // go side by side and its A rows come from DRAM once (the HC down GEMM: A = 4,096 x 8,192 bf16, 67 MB, read by 5 column
 // blocks of a 272-column B of 2.2 MB). Each work-group computes the same tiles either way: the same bits.
 template <int NT>
@@ -1196,6 +1196,16 @@ sycl::event dispatch_direct(sycl::queue &q, const Args &A, DenseKind kind) {
   return launch_direct<MB, DenseKind::bf16, EPI>(q, A);
 }
 
+// The SLM bodies run by row block (Args::rbm, wg_blocks) where the activations' bytes exceed the weights': then a row
+// block's A comes from DRAM once instead of once per column block (the HC down GEMM: 67 MB of A against 2.2 MB of B).
+// a_int8: A is read as int8 (W8A8).
+bool rows_outweigh_weights(int m, const DenseWeights &w, bool a_int8) {
+  const int w_bytes = w.kind == DenseKind::i8 ? 1 : 2;
+  const double a_bytes = static_cast<double>(m) * w.k * (a_int8 ? 1 : 2);
+  const double b_bytes = static_cast<double>(w.n) * w.k * w_bytes;
+  return a_bytes > b_bytes;
+}
+
 Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 = nullptr) {
   if (!w.valid()) throw std::invalid_argument("pf_dense: invalid weights");
   if (m < 1 || lda < w.k || lda % 8 != 0) throw std::invalid_argument("pf_dense: bad m / lda");
@@ -1209,15 +1219,7 @@ Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 =
   A.a = a;
   A.lda = lda;
   A.m = m;
-  {  // XEN_PF_GEMM_RB: 1 = every SLM body by row block, 2 = where A's bytes exceed the weights' (off by default)
-    static const int rb_mode = [] {
-      const char *e = std::getenv("XEN_PF_GEMM_RB");
-      return e ? std::atoi(e) : 0;
-    }();
-    const double a_bytes = static_cast<double>(m) * w.k * (a8 && w.kind == DenseKind::i8 ? 1 : 2);
-    const double b_bytes = static_cast<double>(w.n) * w.k * (w.kind == DenseKind::i8 ? 1 : 2);
-    A.rbm = rb_mode == 1 || (rb_mode == 2 && a_bytes > b_bytes);
-  }
+  A.rbm = rows_outweigh_weights(m, w, a8 && w.kind == DenseKind::i8);
   if (a8 && w.kind == DenseKind::i8) {  // W8A8 (bf16 weights keep the bf16 path)
     if (w.k % 32) throw std::invalid_argument("pf_dense: W8A8 needs k % 32 == 0");
     if (!a8->q || !a8->s) throw std::invalid_argument("pf_dense: W8A8 scratch");

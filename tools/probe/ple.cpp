@@ -216,7 +216,7 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
   std::printf("ple: %zu dense tensors loaded in %.2f s (PLE block %.1f MiB per card, replicated)\n", plan.size(), dense.stats().total_s,
               (cb.count(m::Component::ple) ? cb.at(m::Component::ple) : 0) / 1048576.0);
   const auto t0 = std::chrono::steady_clock::now();
-  q38::PleTable tab(ck, cfg, 32);
+  q38::PleTable tab(ck, cfg, {.threads = 32});
   const bool fp8 = tab.format() == q38::PleTable::Format::fp8;
   const char *format = fp8 ? "FP8" : tab.format() == q38::PleTable::Format::int8_rows ? "int8 rows (+ an fp32 scale each)" : "BF16";
   std::printf("ple: table %lld rows x %d %s in %zu shards; layout == checkpoint buffers; opened in %.1f ms\n",
@@ -353,7 +353,7 @@ int cmd_ple_run(const std::string &model, int iters, int threads) {
     std::printf("%-8s %-7s %-6s %10s %10s %10s\n", "threads", "tokens", "cache", "median us", "p90 us", "max us");
     std::mt19937_64 rng(99);
     for (int th : {16, 32, 64}) {
-      q38::PleTable t2(ck, cfg, th);
+      q38::PleTable t2(ck, cfg, {.threads = th});
       for (int R : {1, 4}) {
         for (int cold = 1; cold >= 0; --cold) {
           std::vector<double> us;
