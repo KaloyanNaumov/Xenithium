@@ -272,6 +272,8 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
+  virtual bool ready() const { return true; }
 };
 
 }  // namespace xenithium::core

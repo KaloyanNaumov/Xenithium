@@ -416,6 +416,7 @@ class Backend final : public serve::Backend {
   void drain() override { model_->drain(); }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    be.prepin();  // every snapshot's host buffers pinned before the listener opens or a request runs
     if (warmup) {
       const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs));
       std::fprintf(stderr, "server: warm-up took %.0f ms; VRAM free %.2f GiB\n", ms, serve::vram_free_gib(*loader_, *fab_));

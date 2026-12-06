@@ -7,8 +7,9 @@
 // step is written once (one HTTP chunk per step), with TCP_NODELAY so a streamed
 // step leaves the host as soon as it is decoded.
 // Endpoints: POST /v1/completions, POST /v1/chat/completions (both with SSE streaming,
-// `n` choices, logprobs/echo), GET /v1/models and /v1/models/{id}, /health, /version,
-// /metrics (Prometheus, including the speculative-decoding counters), CORS preflight.
+// `n` choices, logprobs/echo), GET /v1/models and /v1/models/{id}, /health and /ping (readiness:
+// 503 with Retry-After: 1 until engine.ready(), e.g. while prefix-cache host buffers finish pinning,
+// then 200), /version, /metrics (Prometheus, including the speculative-decoding counters), CORS preflight.
 // Request surface: sampling parameters (temperature, top_p,
 // top_k, min_p, seed, penalties, logit_bias, stop/stop_token_ids), max_tokens /
 // max_completion_tokens, tool_choice (auto / none / required / a named function).

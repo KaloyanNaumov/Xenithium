@@ -40,6 +40,7 @@
 // (core:Sampler), one host thread per row.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -305,6 +306,12 @@ class StepModel {
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
+  // Prefix-cache startup pinning: pins the host buffers of up to `n` snapshot ids ahead of first use and returns how
+  // many were pinned (0 when all are pinned, or when the model has no prefix cache). snap_prepin_done() reports whether
+  // every snapshot host buffer is already pinned (true by default for models without host-buffer prepinning).
+  // BatchEngine finishes this before advertising ready() (/health -> 200) or admitting requests.
+  virtual int snap_prepin(int n) { (void)n; return 0; }
+  virtual bool snap_prepin_done() const { return true; }
   // KV lending (qwen38). kv_blocks_lend(slot): the slot holds KV pages above the lend keep (they keep lent
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
@@ -464,6 +471,11 @@ class BatchEngine final : public Engine {
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
+  bool ready() const override { return ready_.load(std::memory_order_acquire); }
+  // Pins every prefix-cache snapshot host buffer now, on the calling thread; returns the ids pinned. The backend's start
+  // calls it before the warm-up and the listener, while no step runs (the pin cannot race a copy-engine transfer). Without
+  // it, loop() finishes the pinning before it admits a request, and ready() stays false until then.
+  int prepin();
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
   // loop one after another (a wave's requests submitted together, the next wave once all finished),
@@ -782,6 +794,7 @@ class BatchEngine final : public Engine {
   uint64_t log_prefill_tokens_ = 0;
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;
+  std::atomic<bool> ready_{true};
 };
 
 }  // namespace xenithium::core

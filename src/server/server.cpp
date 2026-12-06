@@ -1088,6 +1088,13 @@ struct Server::Impl final : core::EventSink {
       return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
     }
     if (p == "/health" || p == "/ping") {
+      if (!engine.ready()) {
+        static const std::string body503 = "{\"status\":\"loading\",\"detail\":\"pinning prefix cache buffers\"}";
+        http::write_head(c->out, 503, "application/json", body503.size(), ka, cors() + "Retry-After: 1\r\n");
+        if (!head) c->out += body503;
+        mark_dirty(c);
+        return;
+      }
       http::write_head(c->out, 200, "", 0, ka, cors());
       mark_dirty(c);
       return;

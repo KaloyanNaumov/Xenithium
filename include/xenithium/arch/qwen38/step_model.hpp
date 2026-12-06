@@ -193,6 +193,8 @@ class StepModelAdapter final : public core::StepModel {
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(budget);
   }
+  int snap_prepin(int n) override { return m_.snap_prepin(n); }
+  bool snap_prepin_done() const override { return m_.snap_prepin_done(); }
   bool kv_blocks_lend(int slot) const override { return m_.kv_blocks_lend(slot); }
   bool kv_reserve_lends(int slot, int64_t tokens) const override { return m_.kv_reserve_lends(slot, tokens); }
   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }
