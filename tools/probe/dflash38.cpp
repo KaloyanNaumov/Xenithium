@@ -136,6 +136,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.dflash_tree_seqs = g_dflash_tree_seqs;
   if (g_dflash_tree_temp > 0) mo.dflash_tree_temp = g_dflash_tree_temp;
   mo.dflash_feat_shift = shift;
+  mo.dflash_feat_tap = g_dflash_tap;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
   if (!hot_rank.empty()) {
     const auto c = q38::Config::parse(xenithium::model::ModelConfig::load(model));
