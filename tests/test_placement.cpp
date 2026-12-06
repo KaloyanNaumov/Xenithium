@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 
 namespace {
@@ -102,6 +103,26 @@ int main() {
     Placement p(L, E, hot, &prior, o, 16);
     CHECK(std::fabs(p.score(0, 1) - 12.0) < 1e-12 && std::fabs(p.score(0, 2) - 4.0) < 1e-12, "prior 3:1 of 16 reads");
     CHECK(p.score(1, 0) == 0.0, "a layer without counts starts at 0");
+  }
+  {  // KvLend 4 KiB alignment even on non-multiple-of-8 pool_pages and small scale BOs (512 B / 2048 B per page)
+    const std::vector<size_t> pb = {32768, 16384, 4096, 2048, 512};
+    const int PP = 1003;  // not divisible by 8 -> 1003 * 512 is NOT 4 KiB aligned unless KvLend rounds down to 4096
+    const size_t stride = 1622016;  // Qwen4-35B-A3B w4g128 TP1 blob stride (396 * 4096)
+    const xenithium::model::KvLend kl(pb, PP, stride, 4096, 10000);
+    CHECK(kl.size() > 0, "KvLend carved slots on non-multiple-of-8 pool_pages (%zu)", kl.size());
+    bool aligned_ok = true, bounds_ok = true, sorted_ok = true;
+    for (size_t i = 0; i < kl.size(); ++i) {
+      const auto &s = kl.slots()[i];
+      aligned_ok &= (s.off % 4096 == 0);
+      bounds_ok &= (s.min_page >= 1 && static_cast<size_t>(s.min_page) * pb[static_cast<size_t>(s.buf)] <= s.off &&
+                    s.off + stride <= static_cast<size_t>(PP) * pb[static_cast<size_t>(s.buf)]);
+      if (i > 0) sorted_ok &= kl.slots()[i - 1].min_page >= s.min_page;
+    }
+    CHECK(aligned_ok, "KvLend: every lent slot offset is 4 KiB aligned");
+    CHECK(bounds_ok, "KvLend: every lent slot sits cleanly above min_page and inside its BO");
+    CHECK(sorted_ok, "KvLend: slots ordered descending by min_page");
+    const int u = kl.usable(512);
+    CHECK(u > 0 && kl.limit_for(u, PP) >= 512, "KvLend: limit_for(usable(W)) >= W (%d slots at W=512)", u);
   }
   std::printf("%s: %d check(s), %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

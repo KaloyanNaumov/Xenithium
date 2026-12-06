@@ -1210,7 +1210,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
     std::vector<size_t> bytes;
     auto add = [&](void *p, size_t b) {
       if (!p || b == 0) return;
-      if (reinterpret_cast<uintptr_t>(p) % 1024) throw std::logic_error("qwen38 model: a KV pool buffer is not 1 KiB aligned");
+      if (reinterpret_cast<uintptr_t>(p) % 4096) throw std::logic_error("qwen38 model: a KV pool buffer is not 4 KiB aligned");
       lend_buf_[c].push_back(static_cast<uint8_t *>(p));
       bytes.push_back(b);
     };
@@ -1246,7 +1246,8 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   else
     std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
   if (cand.empty()) return refuse("every expert is in VRAM");
-  lend_ = model::KvLend(pb, PP, experts_->stride(), 1024, cand.size());
+  // Align lent blob offsets to 4 KiB (ESIMD / l0::kAllocAlign requirement, even when PP % 8 != 0 on small scale BOs).
+  lend_ = model::KvLend(pb, PP, experts_->stride(), 4096, cand.size());
   cand.resize(std::min(cand.size(), lend_.size()));
   lend_cand_ = std::move(cand);
   for (int c = 0; c < nc_; ++c) {
@@ -1278,6 +1279,8 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
 void Model::lend_copy(int from, int to) {
   const int per = experts_->per_card();
   const size_t stride = experts_->stride();
+  constexpr int kChunkBlobs = 256;  // ~415 MiB per ccs flush so load never queues 6+ GiB unwaited
+  int queued = 0;
   for (int k = from; k < to; ++k) {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
@@ -1288,7 +1291,13 @@ void Model::lend_copy(int from, int to) {
       tab_host_[c][e] = dst;
       if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
     }
+    if (++queued >= kChunkBlobs) {
+      for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+      queued = 0;
+    }
   }
+  if (queued > 0)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   lend_st_.filled += static_cast<uint64_t>(std::max(0, to - from));
 }
 
@@ -1310,10 +1319,15 @@ bool Model::lend_raise(int short_pages) {
   // pages [limit, want) are all free (no KV past the limit): they cover the shortfall
   const int want = std::min(PP, kvp_.limit() + (short_pages - kvp_.free_below_limit()) + lend_keep_pages_);
   const int keep = std::min(lend_n_, lend_.usable(want));
-  // every kernel that may read a blob being evicted runs before the KV writes into its slot: drain both cards
-  for (int c = 0; c < nc_; ++c) {
-    fab_.compute(c).wait();
-    if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+  // every kernel and copy-engine transfer that may touch a blob or table entry finishes first: drain ccs, side, and bcs,
+  // and finish any in-flight exchange Stage 2 so experts_->blob() and lend_cand_ are consistent before eviction.
+  if (xpl_) {
+    exchange_quiesce(pf_run_slot() < 0);
+  } else {
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(c).wait();
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+    }
   }
   const int per = experts_->per_card();
   for (int k = keep; k < lend_n_; ++k) {
@@ -1322,6 +1336,11 @@ bool Model::lend_raise(int short_pages) {
     for (int c = 0; c < nc_; ++c) {
       tab_host_[c][e] = experts_->blob(l, i, nullptr, c);  // the host copy (pinned, kept)
       if (!cold_host_[c].empty()) cold_host_[c][e] = cold_orig_[c][e];
+      if (pf_run_ && pf_run_->fetch) {
+        Card &K = *cards_[static_cast<size_t>(c)];
+        if (K.pf.htab) K.pf.htab[e] = tab_host_[c][e];
+        if (K.pf.hflag && !cold_orig_[c].empty()) K.pf.hflag[e] = cold_orig_[c][e];
+      }
     }
   }
   lend_st_.evicted += static_cast<uint64_t>(lend_n_ - keep);
@@ -1346,6 +1365,8 @@ int Model::lend_pending() const {
 int Model::lend_idle(int max_blobs) {
   const int n = std::min(lend_pending(), std::max(0, max_blobs));
   if (n <= 0) return 0;
+  // Quiesce any in-flight expert-exchange round (and wait bcs) so lend_n_ / lend_cand_ / x.vram never race.
+  if (xpl_) exchange_quiesce(true);
   const auto t0 = std::chrono::steady_clock::now();
   // the limit first (above the held pages: no KV there now; kernels still in flight on freed pages run before the copies
   // on the same in-order queues), then the copies, then the table
@@ -2861,20 +2882,106 @@ void Model::exchange_apply(int c, const XUpd *u, int n) {
   });
 }
 
+void Model::exchange_step_stage1() {
+  const int per = experts_->per_card();
+  const size_t S = experts_->stride();
+  auto lent_at = [&](int k, int c) -> uint8_t * {
+    const auto &sl = lend_.slots()[static_cast<size_t>(k)];
+    return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
+  };
+  // the cold experts enter: their entries to the spares
+  for (int c = 0; c < nc_; ++c) {
+    XUpd *u = x_upd_[c];
+    int m = 0;
+    for (const XSwap &x : xr_) {
+      const size_t e = static_cast<size_t>(x.layer) * per + x.cold;
+      u[m++] = {x.spare[c], static_cast<uint32_t>(e), 0u};
+      experts_->relocate(c, x.layer, x.cold, x.spare[c], true);
+      if (!tab_host_[c].empty()) tab_host_[c][e] = x.spare[c];
+      if (!cold_host_[c].empty()) cold_host_[c][e] = 0, cold_orig_[c][e] = 0;
+    }
+    exchange_apply(c, u, m);
+  }
+  // the hot experts leave: their blobs to the host slots the cold ones left (and to a lent slot the cold one held:
+  // it takes the cold one's place in the lending order; on the compute queue, behind the entries that left it)
+  std::vector<std::vector<l0::Queue::CopyOp>> back(static_cast<size_t>(nc_));
+  for (const XSwap &x : xr_) {
+    const size_t ec = static_cast<size_t>(x.layer) * per + x.cold, eh = static_cast<size_t>(x.layer) * per + x.hot;
+    const int k = lend_pos_[ec];
+    if (k >= 0) {
+      lend_cand_[static_cast<size_t>(k)] = {x.layer, x.hot};
+      lend_pos_[eh] = k;
+      lend_pos_[ec] = -1;
+    }
+    for (int c = 0; c < nc_; ++c) {
+      if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], S);
+      back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], S});
+    }
+  }
+  // Fence ccs -> bcs: exchange_apply (switching K.tab[ec] away from x.host[c]) and any ccs lent_at copy reading
+  // x.vram[c] must finish BEFORE bcs overwrites x.host[c] or reads x.vram[c].
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).copy_batch(back[static_cast<size_t>(c)], false);
+  xr_stage_ = 2;
+}
+
+void Model::exchange_step_stage2() {
+  const int per = experts_->per_card();
+  const size_t spares = x_spare_mem_[0].size();
+  auto lent_at = [&](int k, int c) -> uint8_t * {
+    const auto &sl = lend_.slots()[static_cast<size_t>(k)];
+    return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
+  };
+  // the hot experts' entries to their host slots (or their lent slot), their VRAM slots to the spares
+  for (int c = 0; c < nc_; ++c) {
+    XUpd *u = x_upd_[c] + spares;
+    int m = 0;
+    for (const XSwap &x : xr_) {
+      const size_t e = static_cast<size_t>(x.layer) * per + x.hot;
+      const int k = lend_pos_[e];
+      const bool lent = k >= 0 && k < lend_n_;
+      uint8_t *at = lent ? lent_at(k, c) : x.host[c];
+      u[m++] = {at, static_cast<uint32_t>(e), lent ? 0u : 1u};
+      experts_->relocate(c, x.layer, x.hot, x.host[c], false);
+      if (!tab_host_[c].empty()) tab_host_[c][e] = at;
+      if (!cold_host_[c].empty()) cold_host_[c][e] = lent ? 0 : 1, cold_orig_[c][e] = 1;
+    }
+    exchange_apply(c, u, m);
+  }
+  // Ensure exchange_apply (switching K.tab[eh] away from x.vram[c] and reading x_upd_[c]) finishes BEFORE recycling
+  // x.vram[c] back into x_spare_[c].
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
+  for (int c = 0; c < nc_; ++c)
+    for (const XSwap &x : xr_) x_spare_[c].push_back(x.vram[c]);
+  ++x_st_.rounds;
+  x_st_.swaps += static_cast<int64_t>(xr_.size());
+  xr_.clear();
+  xr_stage_ = 0;
+}
+
+void Model::exchange_quiesce(bool finish_stage1) {
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(static_cast<size_t>(c)).wait();
+    if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+    fab_.copy(static_cast<size_t>(c)).wait();
+  }
+  if (xr_stage_ == 1 && finish_stage1) {
+    exchange_step_stage1();
+    for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
+  }
+  if (xr_stage_ == 2) exchange_step_stage2();
+}
+
 void Model::exchange_tick() {
   if (!xpl_) return;
   const auto t0 = std::chrono::steady_clock::now();
   ++x_step_;
   const int per = experts_->per_card();
-  const size_t S = experts_->stride(), spares = x_spare_mem_[0].size();
+  const size_t S = experts_->stride();
   auto copies_done = [&] {
     for (int c = 0; c < nc_; ++c)
       if (!fab_.copy(static_cast<size_t>(c)).done()) return false;
     return true;
-  };
-  auto lent_at = [&](int k, int c) -> uint8_t * {
-    const auto &sl = lend_.slots()[static_cast<size_t>(k)];
-    return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
   };
   if (xr_stage_ == 0) {
     if (x_step_ % std::max(1, opt_.exchange_period) != 0) return;
@@ -2891,6 +2998,7 @@ void Model::exchange_tick() {
       xpl_->add_counts(delta);
     }
     x_seen_ = std::move(now);
+    if (!learn_) return;  // synthetic warm-up refreshes x_seen_ only; never run live bcs/ccs swaps during warm-up
     // a lent expert is in VRAM already: it does not enter
     std::vector<uint8_t> lent;
     if (lend_n_ > 0) {
@@ -2921,63 +3029,13 @@ void Model::exchange_tick() {
       ++x_st_.deferred;
       return;
     }
-    // the cold experts enter: their entries to the spares
-    for (int c = 0; c < nc_; ++c) {
-      XUpd *u = x_upd_[c];
-      int m = 0;
-      for (const XSwap &x : xr_) {
-        const size_t e = static_cast<size_t>(x.layer) * per + x.cold;
-        u[m++] = {x.spare[c], static_cast<uint32_t>(e), 0u};
-        experts_->relocate(c, x.layer, x.cold, x.spare[c], true);
-        if (!tab_host_[c].empty()) tab_host_[c][e] = x.spare[c];
-        if (!cold_host_[c].empty()) cold_host_[c][e] = 0, cold_orig_[c][e] = 0;
-      }
-      exchange_apply(c, u, m);
-    }
-    // the hot experts leave: their blobs to the host slots the cold ones left (and to a lent slot the cold one held:
-    // it takes the cold one's place in the lending order; on the compute queue, behind the entries that left it)
-    std::vector<std::vector<l0::Queue::CopyOp>> back(static_cast<size_t>(nc_));
-    for (const XSwap &x : xr_) {
-      const size_t ec = static_cast<size_t>(x.layer) * per + x.cold, eh = static_cast<size_t>(x.layer) * per + x.hot;
-      const int k = lend_pos_[ec];
-      if (k >= 0) {
-        lend_cand_[static_cast<size_t>(k)] = {x.layer, x.hot};
-        lend_pos_[eh] = k;
-        lend_pos_[ec] = -1;
-      }
-      for (int c = 0; c < nc_; ++c) {
-        if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], S);
-        back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], S});
-      }
-    }
-    for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).copy_batch(back[static_cast<size_t>(c)], false);
-    xr_stage_ = 2;
+    exchange_step_stage1();
   } else {
     if (pf_run_slot() >= 0 || !copies_done()) {
       ++x_st_.deferred;
       return;
     }
-    // the hot experts' entries to their host slots (or their lent slot), their VRAM slots to the spares
-    for (int c = 0; c < nc_; ++c) {
-      XUpd *u = x_upd_[c] + spares;
-      int m = 0;
-      for (const XSwap &x : xr_) {
-        const size_t e = static_cast<size_t>(x.layer) * per + x.hot;
-        const int k = lend_pos_[e];
-        const bool lent = k >= 0 && k < lend_n_;
-        uint8_t *at = lent ? lent_at(k, c) : x.host[c];
-        u[m++] = {at, static_cast<uint32_t>(e), lent ? 0u : 1u};
-        experts_->relocate(c, x.layer, x.hot, x.host[c], false);
-        if (!tab_host_[c].empty()) tab_host_[c][e] = at;
-        if (!cold_host_[c].empty()) cold_host_[c][e] = lent ? 0 : 1, cold_orig_[c][e] = 1;
-        x_spare_[c].push_back(x.vram[c]);
-      }
-      exchange_apply(c, u, m);
-    }
-    ++x_st_.rounds;
-    x_st_.swaps += static_cast<int64_t>(xr_.size());
-    xr_.clear();
-    xr_stage_ = 0;
+    exchange_step_stage2();
   }
   x_st_.host_ms += since_ms(t0);
 }
