@@ -31,4 +31,9 @@ struct MoeSet {
   static MoeSet from(const load::DenseStore &dense, const Config &cfg, int cards, bool tp = false);
 };
 
+// The MoE's shape before the load's options (MoeSet::from's; model_moe_shape adds the options), and the router's rows
+// on the card: mlp.gate with the shared gate row appended, padded to whole dense row tiles.
+[[nodiscard]] kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp);
+[[nodiscard]] int moe_router_n(const Config &cfg);
+
 }  // namespace xenithium::arch::qwen38

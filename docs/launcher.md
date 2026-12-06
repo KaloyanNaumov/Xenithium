@@ -26,8 +26,9 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   hot-expert ranking (`✓ experts ranking saved 2 h ago`, or `✓ experts ranking: recorded from this run on` before the
   server has saved one), the drafter, the prefix cache and
   the address it will listen on; a missing server binary shows there in red. Every served model gets a third
-  line, the **memory plan**, from `xenithium-server --plan` run through the script (`SERVE_PLAN=1`) for the current
-  values, off the UI thread (~0.4 s; "updating..." meanwhile). The dense models (qwen35, llama, flint) lead with the
+  line, the **memory plan**, from `xenithium-server --plan` run through the script for the current values, off the UI
+  thread (~0.4 s; "updating..." meanwhile): on the cards' free VRAM now (`SERVE_PLAN=1`), or on idle cards while a
+  server runs (`SERVE_PLAN=idle`: a launch stops it first). The dense models (qwen35, llama, flint) lead with the
   **KV context** the launch will have - the pool's tokens and GiB per card, and what it holds (`2 x max context, or
   16 x 69,440`: full-length requests, or every slot at once) - then VRAM per card; MoE models (qwen38) show
   VRAM per card, the KV tokens, and the hot experts out of the model's total. All end with the pinned host RAM against
@@ -38,12 +39,14 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   slots and context); a value the load would refuse reads `will not load: <why>`. The table is one plan per value, in
   parallel, started once the selection has rested a quarter of a second; a setting whose values all give the same pool
   says so under its text instead. The list a setting opens with `⏎` shows each value's KV tokens too. Under the text
-  the panel shows the plan by part: weights, KV cache, slot states, hot experts,
-  scratch, cold experts + embedding in host RAM, and how much prefix cache will fit; the "Capacity & memory" group's
-  panel shows it as well. A plan whose pinned
-  host memory exceeds the free RAM (minus 2.5 GiB for the server process and 2 GiB for the system) is an error on "Hot experts in VRAM" (a launch would be refused by the
-  load); a prefix cache the server will cut and a pinned hot count past what fits (the load cuts it to the fit) are warnings. qwen38's hot experts and the dense models' KV pool are estimates (their loads measure
-  the free VRAM) marked with `~`.
+  the panel shows the plan by part: weights, KV cache, slot states, hot experts, scratch, and the pinned host RAM
+  (cold experts, embedding and the prefix cache, which the load pins at start); the "Capacity & memory" group's panel
+  shows it as well. The launcher prints the plan's own findings (the same words as `--plan`): pinned host RAM past the free RAM (less what stays for the server process, the system and the load's
+  read-ahead) is an error that blocks the launch (a load past it is killed by the kernel), a warning only while a
+  server runs (its RAM is counted in what is free); a max context or pool whose KV does not fit the cards is a warning,
+  since the VRAM side is an estimate and the load measures the cards and decides; a prefix cache cut to the RAM left, a
+  pinned hot count past what fits (the load cuts it to the fit) and cards other processes hold VRAM on are warnings.
+  qwen38's hot experts and the dense models' KV pool are estimates (their loads measure the free VRAM) marked with `~`.
   "Hot experts in VRAM" (`XEN_HOT`) counts experts over all MoE layers, each split over both cards. `m` opens the model list: every directory
   under the models folder (the settings file's `XEN_MODELS_DIR`, empty = the project's `models/`; `--models DIR` for another place) with a
   `config.json`, grouped by arch, MTP and DFlash drafter
@@ -282,7 +285,9 @@ lines, bullets - is drawn by `help_lines` in `term`). Which settings a model rea
 problems of a set of values come from the same library the server judges its options with (`settings::check`,
 `settings::unused_reason`, the arch profiles in `src/arch/<id>/settings.cpp`), so the launcher and the server cannot
 disagree. The command preview is the server's own resolver (`settings::resolve`, `--print-command`). Adding a setting
-is one catalog entry; `skills/adding-a-setting/SKILL.md` walks through it.
+is one catalog entry; `skills/adding-a-setting/SKILL.md` walks through it. The memory plan is the server's too
+(`xenithium-server --plan`, the `xenithium_memory` library); a change that adds or resizes a buffer keeps it true by
+`skills/sizing-memory/SKILL.md`.
 
 ## Code
 

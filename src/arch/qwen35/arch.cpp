@@ -1,5 +1,6 @@
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/settings.hpp"
+#include "xenithium/arch/common/dflash_plan.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -548,6 +549,12 @@ std::string scale_name_of(const std::string &packed_name) {
       return packed_name.substr(0, packed_name.size() - suffix.size()) + sc;
   }
   throw std::runtime_error("qwen35: " + packed_name + " is not a packed int4 tensor name");
+}
+
+std::vector<std::pair<int64_t, int64_t>> draft_vocab_rows(int64_t vocab, const std::vector<int64_t> &eos) {
+  if (vocab <= 0) return {};
+  const int64_t s0 = dflash_specials_row(eos);
+  return {{0, vocab}, {s0, s0 + 128}};
 }
 
 std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, int dense_bytes, const std::vector<std::pair<int64_t, int64_t>> &head_rows, bool head_w4) {

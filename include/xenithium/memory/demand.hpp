@@ -1,0 +1,76 @@
+// Xenithium · what a load takes, as its arch counts it before the load: the parts each card holds besides the KV pool
+// and the hot experts, how the load sizes its pool, the experts, the host RAM it pins. Nothing here depends on the
+// machine: memory/plan.hpp fits a demand into the memory a machine has (memory/available.hpp). An arch's serving backend
+// fills it (serve::BackendEntry::demand); its figures are the load's own arithmetic, with the parts the arch cannot
+// count exactly fitted to its loads.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace xenithium::memory {
+
+// How the load sizes its KV pool.
+enum class PoolSizing : uint8_t {
+  fixed,          // --kv-pool-tokens N: N tokens, rounded up to whole pages
+  per_slot,       // --kv-pool-tokens 0: every slot at the max context
+  vram_left,      // auto on a dense card: the VRAM the other parts leave, at most every slot at the max context
+  after_experts,  // auto on a MoE card: at least `least_tokens`, grown into the VRAM every routed expert leaves
+};
+
+// What one card holds besides the KV pool and the hot experts (GiB, the tightest card: the loads size all alike).
+struct CardDemand {
+  double weights_gib = 0;  // non-expert weights, drafters, adapters
+  double state_gib = 0;    // per-slot and per-context buffers (recurrent state, block summaries)
+  double runtime_gib = 0;  // scratch, staging, graphs, the runtime's own: everything else but the reserve
+  double reserve_gib = 0;  // --reserve, as the plan shows it
+};
+
+struct KvDemand {
+  PoolSizing sizing = PoolSizing::vram_left;
+  double bytes_per_token = 0;  // one token's KV on one card
+  int64_t page_tokens = 64;
+  int64_t asked_tokens = 0;    // fixed: the pool asked for
+  int64_t least_tokens = 0;    // after_experts: the pool's least
+  double rings_gib = 0;        // sliding-window rings booked beside the pool's pages
+  // fixed / per_slot / vram_left: VRAM past the other parts the load's first pool check keeps free (it can be negative:
+  // VRAM the warm-up takes later is still free then), and what an auto pool leaves free (the reserve)
+  double first_check_keep_gib = 0;
+  double auto_keep_gib = 0;
+  // after_experts: what the load keeps free once the pool grows past its least (the larger pool's graphs)
+  double grown_keep_gib = 0;
+};
+
+// Routed experts with a hot (VRAM) / cold (pinned host RAM) split.
+struct ExpertDemand {
+  int64_t total = 0;  // over all MoE layers
+  int moe_layers = 0;
+  double card_bytes_each = 0;  // one hot expert's bytes on one card
+  double host_bytes_each = 0;  // one cold expert's pinned host bytes (every card's share)
+  std::optional<int64_t> pinned_hot{};  // --hot N; nullopt = as many as fit
+  // Blobs the load sets aside out of the hot experts' VRAM once some experts stay cold (the prompt reads' cold-expert
+  // stage, the live exchange's spares, the fetch buffers); none while every expert is hot.
+  int64_t cold_set_aside = 0;
+};
+
+struct HostDemand {
+  double embed_gib = 0;      // the pinned embedding table
+  double prefix_gib = 0;     // the prefix cache asked for: pinned at start, cut by the load to the RAM left
+  double process_gib = 0;    // the process's RAM besides the pinned set (heap, runtime, driver)
+  double keep_gib = 0;       // RAM the load leaves to the system
+  double load_peak_gib = 0;  // taken only while the load runs, on top of what stays (read-ahead buffers)
+};
+
+struct Demand {
+  std::string arch{};
+  bool exact = false;  // the arch counts every part exactly (no fitted constant)
+  int cards = 0, slots = 0;
+  int64_t context = 0;  // one request's max tokens
+  CardDemand card{};
+  KvDemand kv{};
+  std::optional<ExpertDemand> experts{};
+  HostDemand host{};
+};
+
+}  // namespace xenithium::memory

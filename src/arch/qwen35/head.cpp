@@ -10,16 +10,38 @@
 
 namespace xenithium::arch::qwen35 {
 
+size_t HeadBytes::total() const {
+  return card_alloc_bytes(res) + card_alloc_bytes(xn) + card_alloc_bytes(logits) + card_alloc_bytes(tokens) + card_alloc_bytes(pick_scratch) +
+         card_alloc_bytes(select_scratch) + card_alloc_bytes(tiles) + wire_inbox.value_or(0) + card_alloc_bytes(wire_step) + card_alloc_bytes(wire_error);
+}
+
+HeadBytes Head::bytes_of(const Config &cfg, int cards, bool int8_copy, int rows) {
+  const int vpc = card_vocab(cfg, cards);
+  const size_t R = static_cast<size_t>(rows), row_bytes = R * static_cast<size_t>(cfg.hidden) * 2;
+  const bool wire = cards > 1;  // the pick wire pairs the cards
+  return {.res = row_bytes,
+          .xn = row_bytes,
+          .logits = R * static_cast<size_t>(vpc) * 4,
+          .tokens = kernels::kPickMaxRows * 4,
+          .pick_scratch = kernels::pick_scratch_bytes(vpc),
+          .select_scratch = bytes_if(int8_copy, [&] { return kernels::head_select_scratch_bytes(vpc); }),
+          .tiles = bytes_if(int8_copy, [&] { return R * kernels::kHeadTilesMax * static_cast<size_t>(kernels::head_select_parts(vpc)) * 4; }),  // TP1: 2 parts
+          .wire_inbox = bytes_if(wire, [] { return kPickWireInboxBytes; }),
+          .wire_step = bytes_if(wire, [] { return sizeof(int32_t); }),
+          .wire_error = bytes_if(wire, [] { return sizeof(uint32_t); })};
+}
+
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool int8_copy, int rows) : fab_(fab), rows_(rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen35 head: rows 1..kRows");
   const int C = static_cast<int>(fab.size());
   if (C > 2) throw std::runtime_error("qwen35 head: the pick wire pairs exactly two cards");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("qwen35 head: vocab does not split into 16-row tiles per card");
   hidden_ = cfg.hidden;
-  vpc_ = static_cast<int>(cfg.vocab / C);
+  vpc_ = card_vocab(cfg, C);
   eps_ = static_cast<float>(cfg.rms_eps);
   plain_ = cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // arch llama: bf16(w x bf16(norm(x))); arch flint: bf16(w x norm(x))
   const std::string P = cfg.prefix;
+  const HeadBytes bytes = bytes_of(cfg, C, int8_copy, rows_);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
@@ -46,20 +68,20 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     }
 
     Card &k = cards_[static_cast<size_t>(c)];
-    auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
-    k.res = static_cast<bf16 *>(dev(static_cast<size_t>(rows_) * hidden_ * 2));
-    k.xn = static_cast<bf16 *>(dev(static_cast<size_t>(rows_) * hidden_ * 2));
-    k.logits = static_cast<float *>(dev(static_cast<size_t>(rows_) * vpc_ * 4));
-    k.tokens = static_cast<int32_t *>(dev(kernels::kPickMaxRows * 4));
-    k.scratch = dev(kernels::pick_scratch_bytes(vpc_));
-    if (int8_copy) {
-      k.sel_scratch = dev(kernels::head_select_scratch_bytes(vpc_));
-      k.tiles = static_cast<int32_t *>(dev(static_cast<size_t>(rows_) * kernels::kHeadTilesMax * kernels::head_select_parts(vpc_) * 4));  // TP1: 2 parts
+    auto dev = [&](size_t b) { return fab.alloc(static_cast<size_t>(c), card_alloc_bytes(b)); };
+    k.res = static_cast<bf16 *>(dev(bytes.res));
+    k.xn = static_cast<bf16 *>(dev(bytes.xn));
+    k.logits = static_cast<float *>(dev(bytes.logits));
+    k.tokens = static_cast<int32_t *>(dev(bytes.tokens));
+    k.scratch = dev(bytes.pick_scratch);
+    if (bytes.select_scratch) {
+      k.sel_scratch = dev(*bytes.select_scratch);
+      k.tiles = static_cast<int32_t *>(dev(*bytes.tiles));
     }
-    if (C > 1) {
-      k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096));
-      k.wire.step = static_cast<int32_t *>(dev(4));
-      k.wire.error = static_cast<uint32_t *>(dev(4));
+    if (bytes.wire_inbox) {
+      k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *bytes.wire_inbox));
+      k.wire.step = static_cast<int32_t *>(dev(*bytes.wire_step));
+      k.wire.error = static_cast<uint32_t *>(dev(*bytes.wire_error));
     }
   }
   mode_ = lm_[0].is_w4() ? (lm8_.empty() ? HeadMode::int4 : HeadMode::rescore) : HeadMode::int8;
@@ -69,14 +91,14 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
   for (int c = 0; c < C; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    q.memset(k.res, 0, static_cast<size_t>(rows_) * hidden_ * 2);
-    q.memset(k.xn, 0, static_cast<size_t>(rows_) * hidden_ * 2);
+    q.memset(k.res, 0, bytes.res);
+    q.memset(k.xn, 0, bytes.xn);
     if (C > 1) {
       k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
-      std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), 4096);
-      q.memset(k.wire.step, 0, 4);
-      q.memset(k.wire.error, 0, 4);
+      std::vector<uint32_t> empty(kPickWireInboxBytes / sizeof(uint32_t), kernels::kMailEmpty);
+      q.memcpy(k.wire.inbox, empty.data(), kPickWireInboxBytes);
+      q.memset(k.wire.step, 0, *bytes.wire_step);
+      q.memset(k.wire.error, 0, *bytes.wire_error);
     }
     q.wait();
   }

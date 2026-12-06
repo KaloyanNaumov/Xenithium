@@ -230,7 +230,9 @@ const std::vector<Rule> &generic_rules() {
   return rules;
 }
 
-const Rule &engine_rule(EngineRule r) {
+const Rule &engine_rule(EngineRule r) { return engine_rules()[static_cast<size_t>(r)]; }
+
+std::span<const Rule> engine_rules() {
   static const std::vector<Rule> rules = {
       {.id = "runtime.none", .kind = RuleKind::refuses, .keys = {"XEN_MODEL"}, .why = "no serving runtime for this arch", .stage = Stage::model,
        .backend_checked = true},
@@ -246,8 +248,16 @@ const Rule &engine_rule(EngineRule r) {
        .stage = Stage::load, .backend_checked = true},
       {.id = "memory.does-not-fit", .kind = RuleKind::refuses, .keys = {"XEN_SLOTS", "XEN_CONTEXT", "XEN_KV_POOL_TOKENS"},
        .why = "the memory plan does not fit the card", .stage = Stage::plan, .backend_checked = true},
+      {.id = "memory.host-ram", .kind = RuleKind::refuses, .keys = {"XEN_HOT", "XEN_PREFIX_CACHE_GIB"},
+       .why = "the host RAM the load pins does not fit the free RAM", .stage = Stage::plan, .backend_checked = true},
+      {.id = "memory.prefix-cut", .kind = RuleKind::warns, .keys = {"XEN_PREFIX_CACHE_GIB"}, .why = "the load cuts the prefix cache to the host RAM left",
+       .stage = Stage::plan, .backend_checked = true},
+      {.id = "memory.hot-cut", .kind = RuleKind::warns, .keys = {"XEN_HOT"}, .why = "the load cuts the hot-expert count to what fits",
+       .stage = Stage::plan, .backend_checked = true},
+      {.id = "memory.cards-busy", .kind = RuleKind::warns, .keys = {}, .why = "other processes hold VRAM on the setup's cards", .stage = Stage::plan,
+       .backend_checked = true},
   };
-  return rules.at(static_cast<size_t>(r));
+  return rules;
 }
 
 }  // namespace xenithium::settings

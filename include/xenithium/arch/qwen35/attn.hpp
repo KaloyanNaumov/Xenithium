@@ -35,6 +35,9 @@ struct AttnSet {
     if (window.empty() || window[static_cast<size_t>(layer)] <= 0) return 0;
     return (window[static_cast<size_t>(layer)] + rows - 2) / 64 + 2;
   }
+  // The shape, the layers and arch flint's windows from the config alone, no weights (`w` empty): what from() fills, and
+  // what the memory plan sizes the attention buffers from before a load. Throws for a shape the kernels are not built for.
+  [[nodiscard]] static AttnSet layout(const Config &cfg, int cards, kernels::QsaKv kv, const std::vector<int> &only = {});
   // Only the layers present in the store are filled (`layers` lists them); the others stay default.
   static AttnSet from(const load::DenseStore &dense, const Config &cfg, int cards, kernels::QsaKv kv, const std::vector<int> &only = {});
 };

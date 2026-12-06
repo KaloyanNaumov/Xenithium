@@ -15,17 +15,20 @@
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/flint/arch.hpp"
+#include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/lora_plan.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
+#include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/arch/qwen35/settings.hpp"
 #include "xenithium/arch/qwen35/step_model.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
+#include "xenithium/load/dense_layout.hpp"
+#include "xenithium/memory/demand.hpp"
 #include "xenithium/model/adapter.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
-#include "xenithium/serve/fit.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -81,12 +84,12 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   if (flint) {
     o.lm_head = "mlx-int4";  // the checkpoint's own int4 matrix (no switch)
     // the many-row prefill. W4A8 is not offered (a W4A16 checkpoint): a8 (the qwen35 default) = dequant; auto attention
-    // = fast (P hi only); int8 / int8-fast stay offered (Model::flint_options)
+    // = fast (P hi only); int8 / int8-fast stay offered (arch_options)
     if (o.prefill_w4 == "a8") o.prefill_w4 = "dequant";
     if (pf_attn_auto) o.prefill_attn = "fast";
   } else {
     // the int4 g32 zero-point matrices run the dequantised W4A16 prefill GEMM (the model pins it, and maps the prefill
-    // attention to the bodies built at head_dim 128: Model::llama_prefill)
+    // attention to the bodies built at head_dim 128: arch_options)
     o.prefill_w4 = "dequant";
     // auto = exact on this model
     if (pf_attn_auto) o.prefill_attn = "exact";
@@ -165,21 +168,23 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   return mo;
 }
 
-// --plan: the KV pool a launch will have, before it. An ESTIMATE: the load sizes an auto pool from the free VRAM it
-// measures after the warm-up (Model::kv_fit), so the plan models that number: per card
-//   room = the card - the weights (the arch budget) - what the runtime holds besides the KV,
+// --plan: what a launch takes, before it (memory::Demand; the memory calculator fits it to the cards). An ESTIMATE: the
+// load sizes an auto pool from the free VRAM it measures after the warm-up (Model::kv_fit), so the demand models that
+// number: per card
+//   room = the card - the weights - what the runtime holds besides the KV,
 //   pool = (room - the reserve - arch flint's rings) / the bytes of one KV token, at most slots x max context.
-// The KV bytes per token are the load's own arithmetic (the arch budget; +1 int8 layer with the MTP drafter). The
-// runtime's part is an empirical fit (the constants below) over the slots, the max context, TP2 / TP1, the KV format,
-// the drafter and its matrices' format, the segment rows, the prefill chunk, image input, the prefix cache, the lm_head
-// format and the prefill route.
-// Not modelled: another process's VRAM, a card that is not idle. A request the load would refuse (one max context of KV
-// does not fit) throws with the context that does.
+// Every size the code fixes is the load's own: the weights from the dense plans sized from the checkpoints' tensors
+// (dense_plan_of, mtp_dense_plan, load::dense_card_bytes, flint::moe_layer_card_bytes), the runtime's buffers and the
+// kernels' reserved workspaces (model_vram), the drafters' (DFlash::vram), the rings (sliding_ring_bytes), the trained
+// page selection (trained_qsa::Device::bytes_per_rank), the KV bytes per token (the arch budget; +1 int8 layer with
+// the MTP drafter). Fitted to loads, as no code sizes it: the Unsized parts below (graphs, queues, first-use
+// workspaces, the driver's own), so the plan stays at or below the shipped presets' loads (it may under-promise by up
+// to ~0.1 GiB per card, never over-promise).
 // --lora: the adapter opened and placed on the host (no device, no tensor data), and the VRAM it takes per card. What
 // the runtime cannot serve is an OptionError here, before the model loads, not an exception out of a half-built one.
 struct LoraVram {
   double weights_gib = 0;  // the packed A / B
-  double scratch_gib = 0;  // the deltas' scratch and the MLP's fp32 gate | up of a prompt call (its unfused path)
+  double scratch_gib = 0;  // the deltas' scratch
 };
 LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chunk) {
   if (o.lora.empty()) return {};
@@ -187,16 +192,19 @@ LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chun
   try {
     const model::Adapter adapter = model::Adapter::open(o.lora, c.prefix + "layers.");
     const LoraPlan p = lora_plan(c, adapter, cards);
-    const double gate_up = static_cast<double>(chunk) * 2 * (c.inter / cards) * 4;
-    return {static_cast<double>(p.weight_bytes()) / G, (static_cast<double>(p.scratch_bytes(chunk)) + gate_up) / G};
+    // (the MLP's unfused gate | up rows the adapter needs: model_vram, Mlp::rows_bytes_of)
+    return {static_cast<double>(p.weight_bytes()) / G, static_cast<double>(p.scratch_bytes(chunk)) / G};
   } catch (const std::runtime_error &e) {
     throw serve::OptionError(backend_rule(BackendRule::lora_adapter), std::string("--lora: ") + e.what());
   }
 }
 
-// spare_gib: VRAM per card the plan keeps out of every part (0 for the plan itself; fitting_values asks for a margin).
-std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id, double spare_gib = 0) {
-  constexpr double G = 1073741824.0;
+// The VRAM the load's first KV check keeps free for the runtime's first use (Model), and what a start without a
+// warm-up keeps free beside the reserve for the same reason (backend start()).
+constexpr double kFirstUseKeepGib = 1.5;
+
+memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
+  constexpr double G = memory::kGiB;
   const serve::Options o = resolve(opt, arch_id);
   const bool llama = arch_id == "llama", flint = arch_id == "flint", dense27 = !llama && !flint;
   const int C = cards_of(o);
@@ -227,173 +235,109 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   }
   const bool page_bounds = o.attn_select > 0 || o.prefill_select > 0;
   if (page_bounds) kvb += 32.0 * c.full_layers() * half;  // the pages' key bounds
-  serve::MemPlan m;
-  m.arch = std::string(arch_id), m.exact = false, m.cards = C, m.card_gib = p.vram_gib;
-  for (const auto &r : b.rows)
-    if (r.name.rfind("KV", 0) != 0) m.weights_gib += r.resident_bytes / G;
-  m.weights_gib += b.expert_bytes * static_cast<double>(b.experts_per_card) / G;  // arch flint: every routed expert is resident
+  struct {
+    double weights_gib = 0, state_gib = 0, scratch_gib = 0;  // per card; scratch: the runtime's, the reserve apart
+  } m;
+  // the weights as the load reads them: the dense store's plan sized from the checkpoint's tensors, and arch flint's
+  // MoE blobs (every routed expert resident)
+  const ModelOptions mo = model_options(o, flint);
+  const std::vector<size_t> dense_bytes = load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo), C);
+  m.weights_gib = static_cast<double>(*std::ranges::max_element(dense_bytes)) / G;
+  if (flint) m.weights_gib += static_cast<double>(std::ranges::count(c.moe, true)) * arch::flint::moe_layer_card_bytes(c, C) / G;
   const int chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 2048;
-  const double ctx_m = static_cast<double>(o.context) / 1e6, kchunk = (chunk - 2048) / 1024.0;
-  double first_use = 0;  // VRAM the warm-up takes after the load line (kept free by a start without one)
-  double staged = 0;     // taken after the load line too: the prefix cache's staging, the image tower
-  if (dense27) {
-    if (o.prefix_cache) staged += 0.186 * half;
-    m.scratch_gib = 1.141 + (C == 1 ? 0.479 : 0.0) + 0.317 * kchunk;
-    m.state_gib = 0.0741 * o.slots * half + 0.248 * ctx_m + 0.198 * ctx_m * o.slots / 16;
-    if (mtp) m.weights_gib += 0.491 * half;
-    // the MTP layer's int8 draft rows of lm_head (--draft-vocab; 0.234 GiB per TP2 card at the default 98,304); a block
-    // drafter keeps its own
-    if (mtp && !block) m.weights_gib += (static_cast<double>(o.draft_vocab) - 98304.0) * c.hidden / G / C;
-    if (block) {
-      m.weights_gib += (block == 2 ? 1.375 : 1.236) * half + (o.drafter_int4 == 0 ? 0.354 * half : 0.0) - (C == 1 ? 0.598 : 0.0);
-      m.state_gib += (block == 2 ? 0.0978 + (o.seg_rows >= 16 ? 0.0236 : 0.0) : 0.0402) * o.slots * half;
-      if (o.prefix_cache) staged += (block == 2 ? 0.276 : 0.104) * half;
-    }
-    if (o.kv == "int8-v4") m.scratch_gib -= 0.056;
-    if (page_bounds) m.scratch_gib -= 0.052;
-    if (o.lm_head == "int4") m.weights_gib -= 0.512 * half;  // the budget's row is the int8 head
-    if (o.lm_head == "int4-rescore") m.weights_gib += 0.078 * half;
-    if (o.prefill_attn == "onednn") m.scratch_gib += 0.95 * ctx_m;  // its scratch grows with the context (0.50 GiB at 524,288, 0.27 at 262,144)
-    if (o.prefill_w4 == "exact") m.scratch_gib -= 0.182;  // (dequant on this arch: counted as a8)
-    else if (o.prefill_w4 == "a8" && o.prefill_gemm == "esimd") m.scratch_gib -= 0.142;
-    first_use = 0.24;
-    // The trained page selection (a bank in the environment, read as the load reads it): every slot's block summaries over
-    // the max context, the scorer's weights and scratch, allocated at load before the KV (the load's own arithmetic).
-    if (const std::string bank(util::env_text("XEN_TRAINED_QSA_DELTA_DIR").value_or("")); !bank.empty()) {
-      size_t layers = 0;
-      try {
-        layers = model::Checkpoint::open(bank, false).tensors().size() / 5;  // five tensors per trained layer
-      } catch (const std::exception &e) {
-        throw serve::OptionError(backend_rule(BackendRule::trained_bank), std::string("XEN_TRAINED_QSA_DELTA_DIR: ") + e.what());
-      }
-      const bool prefill_xmx = util::env_is_one("XEN_TRAINED_QSA_PREFILL_XMX");
-      m.state_gib += static_cast<double>(trained_qsa::Device::bytes_per_rank(layers, c.hidden, o.slots, static_cast<int>(o.context), chunk,
-                                                                             std::min(o.step_rows_or(32), kernels::kStepRows32),
-                                                                             prefill_xmx)) / G;
-    }
-  } else if (llama) {
-    m.scratch_gib = 0.938 + (C == 1 ? 0.026 : 0.0) + 0.230 * kchunk;
-    m.state_gib = 0.199 * ctx_m;
-    first_use = 0.10;
-  } else {
-    m.scratch_gib = 0.759 + (C == 1 ? 0.363 : 0.0) + 0.165 * kchunk;
-    m.state_gib = 0.452 * ctx_m;
-    if (block) m.weights_gib += 0.757, m.state_gib += 0.0223 * o.slots * half;
-    first_use = 0.14;
+  // the MTP layer as its load reads it (its matrices and the draft vocabulary's head rows in their load format)
+  if (mtp) {
+    const auto plan = mtp_dense_plan(ck, mo.mtp_dense_bytes, draft_vocab_rows(mo.mtp_vocab, c.eos), draft_rows_w4(mo));
+    m.weights_gib += static_cast<double>(load::dense_card_bytes(ck, plan, C).front()) / G;
   }
+  // the block drafter as its load builds it: weights in their load format, per-slot rings, rope and prompt rows
+  std::optional<arch::DFlashVram> drafter;
+  if (block) {
+    drafter = arch::DFlash::vram(o.drafter_model, o.model_dir, c.eos, C, slot_capacity(mo), dflash_options_of(mo, llama || flint));
+    m.weights_gib += drafter->weights_bytes / G;
+    m.state_gib += drafter->slot_bytes * o.slots / G;
+    m.scratch_gib += (drafter->capacity_bytes + drafter->prompt_bytes) / G;
+  }
+  // The trained page selection (a bank in the environment, read as the load reads it): every slot's block summaries over
+  // the max context, the scorer's weights and scratch, allocated at load before the KV (the load's own arithmetic).
+  const std::string bank(util::env_text("XEN_TRAINED_QSA_DELTA_DIR").value_or(""));
+  if (dense27 && !bank.empty()) {
+    size_t layers = 0;
+    try {
+      layers = model::Checkpoint::open(bank, false).tensors().size() / 5;  // five tensors per trained layer
+    } catch (const std::exception &e) {
+      throw serve::OptionError(backend_rule(BackendRule::trained_bank), std::string("XEN_TRAINED_QSA_DELTA_DIR: ") + e.what());
+    }
+    const bool prefill_xmx = util::env_is_one("XEN_TRAINED_QSA_PREFILL_XMX");
+    m.state_gib += static_cast<double>(trained_qsa::Device::bytes_per_rank(layers, c.hidden, o.slots, static_cast<int>(o.context), chunk,
+                                                                           std::min(o.step_rows_or(32), kernels::kStepRows32),
+                                                                           prefill_xmx)) / G;
+  }
+  // the runtime's buffers as the load allocates them (model_vram: the functions its buffers are sized with)
+  const ModelVram mv = model_vram(c, mo, C, {.trained_qsa = dense27 && !bank.empty(), .drafter_snap_bytes = drafter ? drafter->snap_ring_bytes : 0});
+  m.state_gib += static_cast<double>(mv.state_bytes) / G;
+  m.scratch_gib += static_cast<double>(mv.scratch_bytes) / G;
+  // What no size function counts (graphs, queues and command lists, the kernels' first-use workspaces, the driver's
+  // own), fitted so the plan stays 0.05 GiB under the shipped presets' loads (TP1 and TP2, 4 to 16 slots; nothing here
+  // grows with the slots): a part every card holds whole and a part split over the cards. A drafter's graphs and kernels
+  // add theirs; arch flint's is in its own (its presets all run DFlash 2). first_use_gib: the part the warm-up takes
+  // after the load line (kept free by a start without one).
+  struct Unsized {
+    double whole_gib{}, split_gib{}, first_use_gib{};
+    [[nodiscard]] double gib(double split_share) const { return whole_gib + split_gib * split_share; }
+  };
+  constexpr Unsized kDense27Unsized{.whole_gib = 0.344, .split_gib = 0.228, .first_use_gib = 0.24},
+                    kLlamaUnsized{.whole_gib = 0.298, .split_gib = 0.056, .first_use_gib = 0.10},
+                    kFlintUnsized{.whole_gib = 0.125, .split_gib = 0.235, .first_use_gib = 0.14},
+                    kDense27MtpUnsized{.whole_gib = 0.278, .split_gib = 0.008, .first_use_gib = 0.0},
+                    kDense27BlockUnsized{.whole_gib = 0.411, .split_gib = 0.066, .first_use_gib = 0.0};
+  const Unsized &target_unsized = dense27 ? kDense27Unsized : llama ? kLlamaUnsized : kFlintUnsized;
+  m.scratch_gib += target_unsized.gib(half);
+  if (dense27 && mtp && !block) m.scratch_gib += kDense27MtpUnsized.gib(half);
+  if (dense27 && block) m.scratch_gib += kDense27BlockUnsized.gib(half);
+  const double first_use = target_unsized.first_use_gib;
   const serve::VisionPlan vp = serve::vision_plan(o, cfg, C);
-  if (vp.on) staged += vp.max_gib();
-  m.scratch_gib += staged;
+  if (vp.on) m.scratch_gib += vp.max_gib();
   const LoraVram lora = lora_vram(o, c, C, chunk);
   m.weights_gib += lora.weights_gib, m.scratch_gib += lora.scratch_gib;
-  // arch flint: the sliding layers' rings, apart from the pool's pages (AttnSet::ring_pages at Model's ring rows)
-  double rings = 0;
-  if (flint && c.window > 0) {
-    int sliding = 0;
-    for (const bool sl : c.sliding) sliding += sl;
-    const int ring_pages = (c.window + std::max(8, chunk) - 2) / 64 + 2;
-    // (the budget's KV bytes are the full-attention layers'; a sliding layer's token takes as much)
-    rings = static_cast<double>(sliding) * ring_pages * 64 * (b.kv_bytes_per_token / std::max(1, c.layers - sliding)) * o.slots;
-  }
+  // arch flint: the sliding layers' rings, apart from the pool's pages (Model::ring_bytes_of)
+  const double rings = flint ? static_cast<double>(sliding_ring_bytes(c, mo, C)) : 0.0;
   // the reserve as the server takes it (backend start()): a start without a warm-up keeps the first-use VRAM free too
-  const double reserve = o.reserve_gib + (o.warmup ? 0.0 : 1.5);
+  const double reserve = o.reserve_gib + (o.warmup ? 0.0 : kFirstUseKeepGib);
   if (!o.warmup) m.scratch_gib -= first_use;
-  const double room = (m.card_gib - m.weights_gib - m.state_gib - m.scratch_gib - spare_gib) * G;  // for the KV and the reserve
-  const int64_t kPage = 64, slot_pages = o.context / kPage;
-  const double page = kvb * kPage;
-  // the load's own check on its first pool (Model: 1.5 GiB kept for the runtime's first use; what the warm-up and the
-  // staged parts take later is still free then)
+  constexpr int64_t kPage = 64;
+  // a pool of a set size must hold one max context (refused before any memory is counted)
+  if (o.kv_pool_tokens > 0 && (o.kv_pool_tokens + kPage - 1) / kPage < o.context / kPage)
+    throw serve::OptionError(backend_rule(BackendRule::kv_pool_short), "the KV pool (" + std::to_string((o.kv_pool_tokens + kPage - 1) / kPage * kPage) +
+                                                                       " tokens) holds less than one max context of " + std::to_string(o.context) + " tokens");
+  // the load's own check on its first pool (Model: kFirstUseKeepGib kept for the runtime's first use; what the warm-up
+  // and the staged parts take later is still free then)
   // (the image tower is staged too, but the load's check keeps it free: ModelOptions::later_bytes)
-  const double later = (o.warmup ? first_use : 0.0) + staged - (vp.on ? vp.max_gib() : 0.0) + (dense27 && block ? 0.09 : 0.0);  // (a block drafter's load line: 0.09 more)
-  // the VRAM the KV pages may take: the load's check alone for a pool of a set size (fit0), the reserve too for an auto
-  // pool (fit); none at all = the model does not fit the card, whatever the context
-  const double fit0_room = room + (later - 1.5) * G - rings, fit_room = room - reserve * G - rings;
-  const double kv_room = o.kv_pool_tokens < 0 ? std::min(fit_room, fit0_room) : fit0_room;
-  if (kv_room <= 0)
-    throw serve::model_exceeds_card(m, {.weights_gib = m.weights_gib,
-                                        .state_gib = m.state_gib,
-                                        .runtime_gib = m.scratch_gib,
-                                        .rings_gib = rings / G,
-                                        .kept_free_gib = (room - rings - kv_room) / G});
-  const int64_t fit0 = static_cast<int64_t>(std::max(0.0, fit0_room) / page);
-  const int64_t fit = static_cast<int64_t>(std::max(0.0, fit_room) / page);
-  int64_t pool = 0;
-  if (o.kv_pool_tokens == 0) pool = slot_pages * o.slots;  // fixed per slot
-  else if (o.kv_pool_tokens > 0) pool = (o.kv_pool_tokens + kPage - 1) / kPage;
-  else pool = std::min<int64_t>(fit, slot_pages * o.slots);  // auto: the VRAM left, at most every slot at the max context
-  auto refuse = [&](int64_t have, const char *what) {
-    const double need_gib = (static_cast<double>(o.kv_pool_tokens < 0 ? slot_pages : pool) * page + rings) / G;
-    const double free_gib = (static_cast<double>(have) * page + rings) / G;
-    // a pool of a set size names the largest that fits here; the slots and the max context that fit are named by plan()
-    const std::string fix = o.kv_pool_tokens > 0  ? std::format("XEN_KV_POOL_TOKENS={} holds at most {} tokens here (auto takes what fits)", o.kv_pool_tokens, have * kPage)
-                            : o.kv_pool_tokens == 0 ? std::string("share the KV pool: XEN_KV_POOL_TOKENS auto")
-                                                    : std::string();
-    throw serve::kv_exceeds_card(what, need_gib, free_gib, fix);
-  };
-  if (o.kv_pool_tokens >= 0 && pool > fit0) refuse(fit0, o.kv_pool_tokens == 0 ? "every slot at the max context" : "the pool");
-  if (o.kv_pool_tokens > 0 && pool < slot_pages)
-    throw serve::OptionError(backend_rule(BackendRule::kv_pool_short), "the KV pool (" + std::to_string(pool * kPage) + " tokens) holds less than one max context of " + std::to_string(o.context) + " tokens");
-  if (o.kv_pool_tokens < 0 && std::min(fit, fit0) < slot_pages) refuse(std::min(fit, fit0), "one max context");
-  m.kv_tokens = pool * kPage, m.context = o.context, m.slots = o.slots;
-  m.kv_gib = (static_cast<double>(pool) * page + rings) / G;
-  m.scratch_gib += o.reserve_gib;
-  m.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G;
-  m.prefix_gib = o.prefix_cache ? o.prefix_cache_gib : 0;
-  const util::HostMem hm = util::host_mem();
-  m.host_total_gib = hm.total / G, m.host_available_gib = hm.available / G;
-  m.host_other_gib = util::kLoadHostOverheadGib, m.host_keep_gib = util::kHostKeepGib;
-  return serve::plan_json(m);
+  const double later = (o.warmup ? first_use : 0.0) + (dense27 && block ? 0.09 : 0.0);  // (a block drafter's load line: 0.09 more)
+  const memory::PoolSizing sizing = o.kv_pool_tokens == 0 ? memory::PoolSizing::per_slot
+                                    : o.kv_pool_tokens > 0 ? memory::PoolSizing::fixed
+                                                           : memory::PoolSizing::vram_left;
+  return {.arch = std::string(arch_id),
+          .cards = C,
+          .slots = o.slots,
+          .context = o.context,
+          .card = {.weights_gib = m.weights_gib, .state_gib = m.state_gib, .runtime_gib = m.scratch_gib, .reserve_gib = o.reserve_gib},
+          .kv = {.sizing = sizing,
+                 .bytes_per_token = kvb,
+                 .page_tokens = kPage,
+                 .asked_tokens = std::max<int64_t>(o.kv_pool_tokens, 0),
+                 .rings_gib = rings / G,
+                 .first_check_keep_gib = kFirstUseKeepGib - later,
+                 .auto_keep_gib = reserve},
+          .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
+                   .prefix_gib = o.prefix_cache ? o.prefix_cache_gib : 0,
+                   .process_gib = util::kLoadHostOverheadGib,
+                   .keep_gib = util::kHostKeepGib}};
 }
 
-// A refused plan's alternatives. The plan never lowers a setting itself (the value may be the user's, and nothing tells
-// a user's value from a shipped one), so the refusal names the largest values that fit: the most slots at the asked max
-// context, and the longest max context of one request at the asked slots, each found by re-planning
-// (serve::largest_fitting; a candidate refused for any reason counts as not fitting).
-std::string fitting_values(const serve::Options &o, const model::ModelConfig &cfg, std::string_view arch_id) {
-  // the max context is named in whole steps of 1,024 tokens, a figure a user types (the KV pages are 64 tokens)
-  constexpr int64_t kContextStep = 1024;
-  // A named value must load, and the plan is an estimate: on the dense 27B's shipped setups under XEN_EMU_CARD b50 / b60
-  // the plan counted 0.07-0.12 GiB per card more room than the two-card loads found at their KV check and 0.51 GiB more
-  // than the one-card load found after its warm-up, so a candidate must fit with 0.75 GiB per card to spare.
-  constexpr double kNamedFitSpareGib = 0.75;
-  const auto fits = [&](const serve::Options &t) {
-    try {
-      (void)plan_of(t, cfg, arch_id, kNamedFitSpareGib);
-      return true;
-    } catch (const std::exception &) {
-      return false;
-    }
-  };
-  // a pool of a set size names its own largest (plan_of); the alternatives here take the auto pool, which sizes itself
-  serve::Options base = o;
-  const bool pinned_pool = o.kv_pool_tokens > 0;
-  if (pinned_pool) {
-    base.kv_pool_tokens = -1;
-    if (fits(base)) return "XEN_KV_POOL_TOKENS=auto fits";
-  }
-  const auto slots = serve::largest_fitting(o.slots, 1, [&](int64_t s) {
-    serve::Options t = base;
-    t.slots = static_cast<int>(s);
-    return fits(t);
-  });
-  const auto context = serve::largest_fitting(o.context, kContextStep, [&](int64_t c) {
-    serve::Options t = base;
-    t.context = c;
-    return fits(t);
-  });
-  const char *pool = pinned_pool ? " and XEN_KV_POOL_TOKENS=auto" : "";
-  std::string out;
-  if (slots) out = std::format("XEN_SLOTS={} at XEN_CONTEXT={}{}", *slots, o.context, pool);
-  if (context) out += std::format("{}XEN_CONTEXT={} at XEN_SLOTS={}{}", out.empty() ? "" : ", or ", *context, o.slots, pool);
-  if (out.empty()) return std::format("no fewer slots (XEN_SLOTS={}) and no shorter max context (XEN_CONTEXT={}) fit", o.slots, o.context);
-  return std::format("XEN_SLOTS={} with XEN_CONTEXT={} does not fit; the largest that fit: {}", o.slots, o.context, out);
-}
-
-std::string plan(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
+memory::Demand demand(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
   try {
-    return plan_of(opt, cfg, arch_id);
-  } catch (const serve::CardShortError &e) {
-    throw serve::OptionError(settings::engine_rule(settings::EngineRule::memory), std::string(e.what()) + "; " + fitting_values(opt, cfg, arch_id));
+    return demand_of(opt, cfg, arch_id);
   } catch (const serve::OptionError &) {
     throw;
   } catch (const std::exception &e) {  // a checkpoint or drafter directory the load would refuse too
@@ -561,7 +505,7 @@ serve::BackendEntry serve_entry() {
           [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view arch_id) -> std::unique_ptr<serve::Backend> {
             return std::make_unique<Backend>(o, cfg, arch_id);
           },
-          plan,
+          demand,
           {"qwen35", "llama"}};  // LoRA adapters: the dense trunks (flint's MoE blocks have no adapter path)
 }
 

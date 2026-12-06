@@ -24,6 +24,7 @@
 
 #include "model_internal.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/drafter/mtp.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -168,6 +169,28 @@ void Model::mtp_noise_upload() {
 
 int Model::mtp_draft_vocab() const { return mtp_ && mtp_->sub_k > 0 ? mtp_->sub_k + 128 : 0; }
 
+MtpPassBytes Model::mtp_pass_bytes(const Config &cfg, const ModelDims &d) {
+  const size_t R = static_cast<size_t>(d.buf_rows), H = static_cast<size_t>(cfg.hidden), W = static_cast<size_t>(d.hc.width());
+  return MtpPassBytes{.res = R * W * 2,
+                      .lora = R * static_cast<size_t>(d.lora_ld) * 4,
+                      .e = R * H * 2,
+                      .en = R * H * 2,
+                      .hn = R * W * 2,
+                      .fe_y = R * H * 4,
+                      .fh_y = R * W * 4,
+                      .out = R * H * 2,
+                      .ids = R * 4,  // a step's rows
+                      .gh = R * W * 2,
+                      .gid = R * 4,
+                      .tok = static_cast<size_t>(Mtp::kPasses) * Mtp::kTokStride * 4,
+                      .logits = R * static_cast<size_t>(d.vocab_per_card) * 4,  // as the head's (Head::logits_floats)
+                      .seg = static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec * 4,
+                      .noise = d.slots * sizeof(k::DraftNoiseRec),
+                      .route = sizeof(k::MoeRoute),
+                      .ring = d.slots * k::kQsaRing * k::kQsaIdxDim * 2,
+                      .tab = static_cast<size_t>(d.expert_table_entries) * sizeof(const uint8_t *)};
+}
+
 void Model::load_mtp(const std::string &dir) {
   const auto t0 = std::chrono::steady_clock::now();
   auto M = std::make_unique<Mtp>();
@@ -196,16 +219,9 @@ void Model::load_mtp(const std::string &dir) {
     }
   }
   M->dense = std::make_unique<load::DenseStore>(fab_);
-  auto plan = mtp_dense_plan(ck, qs_.shape_of(0).kv_ways() > 1);
-  for (auto &sp : plan)  // the calibration targets' BF16 drafter
-    if (sp.store == model::DenseSpec::Store::i8)
-      for (const auto &pat : opt_.mtp_bf16_tensors)
-        if (!pat.empty() && sp.name.find(pat) != std::string::npos) {
-          sp.store = model::DenseSpec::Store::bf16;
-          ++ls_.mtp_bf16_overrides;
-          break;
-        }
-  M->dense->load(ck, plan, opt_.threads);
+  DensePlan mtp_plan = mtp_dense_plan_of(ck, opt_, qs_.shape_of(0).kv_ways() > 1);
+  ls_.mtp_bf16_overrides = mtp_plan.bf16_overrides;
+  M->dense->load(ck, mtp_plan.specs, opt_.threads);
   const auto &D = *M->dense;
   const int H = cfg_.hidden, W = hs_.shape.width(), E = cfg_.experts;
   const std::string P = kMtpPrefix, L = kMtpLayer, A = L + "self_attn.";
@@ -254,43 +270,43 @@ void Model::load_mtp(const std::string &dir) {
   }
 
   // ---- states and per-pass buffers ----
+  const MtpPassBytes z = mtp_pass_bytes(cfg_, model_dims(cfg_, opt_, nc_));
   for (int c = 0; c < nc_; ++c) {
     Mtp::Card &X = M->cards[static_cast<size_t>(c)];
     auto &q = fab_.compute(c);
     auto dev = [&](size_t bytes) {
-      bytes = std::max<size_t>(bytes, 64);
+      bytes = floored(bytes, kBufFloorBytes);
       void *p = fab_.alloc(c, bytes);
       q.memset(p, 0, bytes);
       M->mem.push_back(p);
       if (c == 0) vram += bytes;
       return p;
     };
-    const size_t R = static_cast<size_t>(buf_rows());
-    for (int i = 0; i < 2; ++i) {
-      X.st.res[i] = static_cast<bf16 *>(dev(R * W * 2));
-      X.st.lora[i] = static_cast<float *>(dev(R * static_cast<size_t>(head_->lora_ld()) * 4));
+    for (int i = 0; i < MtpPassBytes::kStateBuffers; ++i) {
+      X.st.res[i] = static_cast<bf16 *>(dev(z.res));
+      X.st.lora[i] = static_cast<float *>(dev(z.lora));
     }
-    X.e = static_cast<bf16 *>(dev(R * H * 2));
-    X.en = static_cast<bf16 *>(dev(R * H * 2));
-    X.hn = static_cast<bf16 *>(dev(R * W * 2));
-    X.fe_y = static_cast<float *>(dev(R * H * 4));
-    X.fh_y = static_cast<float *>(dev(R * W * 4));
-    X.out = static_cast<bf16 *>(dev(R * H * 2));
-    X.ids = static_cast<int32_t *>(dev(R * 4));  // a step's rows
-    X.gh = static_cast<bf16 *>(dev(R * W * 2));
-    X.gid = static_cast<int32_t *>(dev(R * 4));
-    X.tok = static_cast<int32_t *>(dev(Mtp::kPasses * Mtp::kTokStride * 4));
-    X.logits = static_cast<float *>(dev(head_->logits_floats() * 4));
-    X.seg = static_cast<int32_t *>(dev(static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec * 4));
-    X.noise = static_cast<k::DraftNoiseRec *>(dev(static_cast<size_t>(slots()) * sizeof(k::DraftNoiseRec)));
-    fab_.compute(c).memset(X.noise, 0, static_cast<size_t>(slots()) * sizeof(k::DraftNoiseRec)).wait();
-    X.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
+    X.e = static_cast<bf16 *>(dev(z.e));
+    X.en = static_cast<bf16 *>(dev(z.en));
+    X.hn = static_cast<bf16 *>(dev(z.hn));
+    X.fe_y = static_cast<float *>(dev(z.fe_y));
+    X.fh_y = static_cast<float *>(dev(z.fh_y));
+    X.out = static_cast<bf16 *>(dev(z.out));
+    X.ids = static_cast<int32_t *>(dev(z.ids));  // a step's rows
+    X.gh = static_cast<bf16 *>(dev(z.gh));
+    X.gid = static_cast<int32_t *>(dev(z.gid));
+    X.tok = static_cast<int32_t *>(dev(z.tok));
+    X.logits = static_cast<float *>(dev(z.logits));
+    X.seg = static_cast<int32_t *>(dev(z.seg));
+    X.noise = static_cast<k::DraftNoiseRec *>(dev(z.noise));
+    fab_.compute(c).memset(X.noise, 0, z.noise).wait();
+    X.route = static_cast<k::MoeRoute *>(dev(z.route));
     // KV of the drafter's attention layer, per slot as the target's; on the target's page
     // table and pool (a page holds the same 64 positions of a sequence in both), its own indexer ring per slot; the
     // kernels read the slot from the pass's segment records (the pool's pages: Model::kv_pool_alloc, once the VRAM left
     // for it is known)
-    const size_t P = static_cast<size_t>(cap_) / k::kQsaPage, NS = static_cast<size_t>(slots());
-    X.qc.ring = static_cast<bf16 *>(dev(NS * k::kQsaRing * k::kQsaIdxDim * 2));
+    const size_t P = static_cast<size_t>(cap_) / k::kQsaPage;
+    X.qc.ring = static_cast<bf16 *>(dev(z.ring));
     X.qc.pages = kv_table_[c];
     X.qc.max_tokens = static_cast<int>(cap_);
     X.qc.slot_pages = static_cast<int>(P);
@@ -379,45 +395,46 @@ void Model::load_mtp(const std::string &dir) {
     q.memcpy(X.experts, host[static_cast<size_t>(c)].data(), bytes).wait();
     std::vector<const uint8_t *> t(static_cast<size_t>(per));
     for (int i = 0; i < per; ++i) t[static_cast<size_t>(i)] = X.experts + static_cast<size_t>(i) * stride;
-    X.tab = static_cast<const uint8_t **>(fab_.alloc(c, t.size() * 8));
+    X.tab = static_cast<const uint8_t **>(fab_.alloc(c, z.tab));
     M->mem.push_back(X.tab);
     q.memcpy(X.tab, t.data(), t.size() * 8).wait();
-    if (c == 0) vram += bytes + t.size() * 8;
+    if (c == 0) vram += bytes + z.tab;
   }
   // The int2 draft head (mtp.draft_head.codes U8 [vocab][hidden / 4], element c of a row at
   // bits 2 (c % 4) of byte c / 4; scales F32 [hidden / 128][vocab]), this card's vocab slice.
-  if (const model::TensorInfo *dc = ck.find("mtp.draft_head.codes")) {
+  if (const model::TensorInfo *dc = ck.find(kMtpDraftHeadCodes)) {
     const model::TensorInfo &ds = ck.at("mtp.draft_head.scales");
-    const int V = cfg_.vocab, vpc = head_->vocab_per_card(), G = H / 128;
+    const int V = cfg_.vocab, vpc = head_->vocab_per_card(), G = H / kDraftHeadScaleGroup;
+    const MtpDraftHeadBytes hb = mtp_draft_head_bytes(cfg_, nc_);
     if (dc->bytes != static_cast<uint64_t>(V) * H / 4 || ds.bytes != static_cast<uint64_t>(G) * V * 4)
       throw std::runtime_error("qwen38 mtp: draft head shapes (want codes [vocab][hidden / 4], scales [hidden / 128][vocab])");
     const auto codes = read_tensor(ck, *dc);
     const auto scl = read_tensor(ck, ds);
     for (int c = 0; c < nc_; ++c) {
-      std::vector<uint8_t> un(static_cast<size_t>(vpc) * H), packed(k::dense_i2_bytes(vpc, H));
+      std::vector<uint8_t> un(static_cast<size_t>(vpc) * H), packed(hb.codes);
       for (int r = 0; r < vpc; ++r) {
         const uint8_t *row = codes.data() + static_cast<size_t>(c * vpc + r) * (H / 4);
         for (int i = 0; i < H; ++i) un[static_cast<size_t>(r) * H + i] = (row[i / 4] >> (2 * (i % 4))) & 3u;
       }
       k::pack_dense_i2(un.data(), vpc, H, packed.data());
-      std::vector<float> sl(static_cast<size_t>(G) * vpc);
+      std::vector<float> sl(hb.scales / sizeof(float));  // [G][vpc]
       const float *sf = reinterpret_cast<const float *>(scl.data());
       for (int g = 0; g < G; ++g)
         for (int r = 0; r < vpc; ++r) sl[static_cast<size_t>(g) * vpc + r] = sf[static_cast<size_t>(g) * V + c * vpc + r];
       Mtp::Card &X = M->cards[static_cast<size_t>(c)];
       auto &q = fab_.compute(c);
-      void *dw = fab_.alloc(c, packed.size());
-      void *dsc = fab_.alloc(c, sl.size() * 4);
+      void *dw = fab_.alloc(c, hb.codes);
+      void *dsc = fab_.alloc(c, hb.scales);
       M->mem.push_back(dw);
       M->mem.push_back(dsc);
-      q.memcpy(dw, packed.data(), packed.size());
-      q.memcpy(dsc, sl.data(), sl.size() * 4).wait();
+      q.memcpy(dw, packed.data(), hb.codes);
+      q.memcpy(dsc, sl.data(), hb.scales).wait();
       X.dhead.w = dw;
       X.dhead.scale = static_cast<const float *>(dsc);
       X.dhead.kind = k::DenseKind::i2;
       X.dhead.n = vpc;
       X.dhead.k = H;
-      if (c == 0) vram += packed.size() + sl.size() * 4;
+      if (c == 0) vram += hb.codes + hb.scales;
     }
   }
   // ----: the draft vocabulary head (the target's lm_head rows, from the target checkpoint) ----

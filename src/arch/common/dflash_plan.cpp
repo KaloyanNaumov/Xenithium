@@ -1,9 +1,13 @@
 // Xenithium · a DFlash 2 / DSpine drafter's tensor placement (see dflash_plan.hpp).
 #include "xenithium/arch/common/dflash_plan.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/rows.hpp"
 
 namespace xenithium::arch {
 
@@ -74,5 +78,32 @@ std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int
   }
   return out;
 }
+
+int64_t dflash_specials_row(const std::vector<int64_t> &eos) {
+  if (eos.empty()) throw std::invalid_argument("dflash: a draft vocabulary needs the target's eos id");
+  return *std::min_element(eos.begin(), eos.end()) / 64 * 64;
+}
+
+model::DenseSpec dflash_head_spec(const model::Checkpoint &target, int64_t vocab, int64_t specials, bool head_w4, int dense_bytes) {
+  model::DenseSpec sp;
+  sp.name = head_w4 ? "lm_head.qweight" : "lm_head.weight";  // the target's int4 head rows
+  sp.key = "lm_head.weight";
+  sp.split = model::DenseSpec::Split::rows;
+  sp.store = head_w4 ? model::DenseSpec::Store::w4 : dense_bytes == 2 ? model::DenseSpec::Store::bf16 : model::DenseSpec::Store::i8;
+  sp.w4_layout = model::DenseSpec::W4Layout::gptq;
+  if (target.find("lm_head.biases")) {  // an affine int4 head (arch flint): its own rows, as the target reads them
+    sp.name = "lm_head.weight";
+    sp.store = model::DenseSpec::Store::w4;
+    sp.w4_layout = model::DenseSpec::W4Layout::mlx;
+    sp.w4_group = kernels::kW4AffGroup;
+  }
+  sp.row_ranges = {{0, vocab}, {specials, specials + 128}};
+  sp.comp = model::Component::mtp;
+  sp.layer = 0;
+  if (!target.find(sp.name)) throw std::runtime_error("dflash: the target has no " + sp.name + " for the draft vocabulary");
+  return sp;
+}
+
+int dflash_ring_rows(int window, int step_rows) { return (window + 2 * std::max(step_rows, kernels::kStepRows64) + 127) / 128 * 128; }
 
 }  // namespace xenithium::arch

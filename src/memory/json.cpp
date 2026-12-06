@@ -1,0 +1,129 @@
+// Xenithium · the memory plan as JSON (memory/plan.hpp): what --plan prints and front ends read back. The first fields
+// keep the names and formats --plan printed before the calculator was shared (tools and logs read them).
+#include <cstdio>
+#include <string>
+
+#include "xenithium/memory/plan.hpp"
+#include "xenithium/util/json.hpp"
+
+namespace xenithium::memory {
+
+namespace {
+
+namespace json = xenithium::json;
+
+std::string_view source_name(Source s) { return s == Source::measured ? "measured" : "card_table"; }
+
+std::string_view severity_word(settings::Severity s) { return settings::severity_name(s); }
+
+settings::Severity severity_of(std::string_view word) {
+  for (const settings::Severity s : {settings::Severity::error, settings::Severity::warning, settings::Severity::unused, settings::Severity::notice})
+    if (settings::severity_name(s) == word) return s;
+  return settings::Severity::notice;
+}
+
+json::Value finding_json(const settings::Finding &f) {
+  json::Value o = json::Value::object();
+  o.set("rule", json::Value::string(f.rule));
+  o.set("severity", json::Value::string(severity_word(f.severity)));
+  json::Value keys = json::Value::array();
+  for (const std::string &k : f.keys) keys.push(json::Value::string(k));
+  o.set("keys", std::move(keys));
+  o.set("message", json::Value::string(f.message));
+  o.set("fix", json::Value::string(f.fix));
+  return o;
+}
+
+// The fields past the first ones: the cards one by one, the host's parts, the findings.
+std::string more_fields(const Plan &p) {
+  json::Value o = json::Value::object();
+  json::Value cards = json::Value::array();
+  for (const CardMemory &c : p.available.cards) {
+    json::Value x = json::Value::object();
+    x.set("pci", json::Value::string(c.pci));
+    x.set("free_gib", json::Value::real(c.free_gib));
+    x.set("idle_free_gib", json::Value::real(c.idle_free_gib));
+    x.set("source", json::Value::string(source_name(c.source)));
+    cards.push(std::move(x));
+  }
+  o.set("card_memory", std::move(cards));
+  o.set("reserve_gib", json::Value::real(p.demand.card.reserve_gib));
+  o.set("prefix_pinned_gib", json::Value::real(p.prefix_gib));
+  o.set("host_peak_gib", json::Value::real(p.demand.host.load_peak_gib));
+  o.set("host_ok", json::Value::boolean(p.available.host.ok));
+  json::Value findings = json::Value::array();
+  for (const settings::Finding &f : p.findings) findings.push(finding_json(f));
+  o.set("findings", std::move(findings));
+  const std::string text = json::dump(o);
+  return text.substr(1, text.size() - 2);  // the members without the braces
+}
+
+double num(const json::Value &v, std::string_view key, double fallback = 0) {
+  const json::Value *x = v.get(key);
+  return x && x->is_number() ? x->num : fallback;
+}
+
+std::string text_of(const json::Value &v, std::string_view key) {
+  const std::string *s = v.get_string(key);
+  return s ? *s : std::string();
+}
+
+settings::Finding finding_of(const json::Value &v) {
+  settings::Finding f{.rule = text_of(v, "rule"), .severity = severity_of(text_of(v, "severity")), .message = text_of(v, "message"),
+                      .fix = text_of(v, "fix"), .stage = settings::Stage::plan};
+  if (const json::Value *keys = v.get_array("keys"))
+    for (const json::Value &k : keys->arr)
+      if (k.is_string()) f.keys.push_back(k.str);
+  return f;
+}
+
+}  // namespace
+
+std::string to_json(const Plan &p) {
+  const Demand &d = p.demand;
+  const int64_t experts_total = d.experts ? d.experts->total : 0;
+  const int moe_layers = d.experts ? d.experts->moe_layers : 0;
+  char b[1600];
+  std::snprintf(b, sizeof b,
+                "{\"arch\":\"%s\",\"exact\":%s,\"cards\":%d,\"card_gib\":%.3f,\"vram_used_gib\":%.3f,\"weights_gib\":%.3f,\"kv_gib\":%.3f,"
+                "\"state_gib\":%.3f,\"scratch_gib\":%.3f,\"hot_gib\":%.3f,\"hot_experts\":%lld,\"experts_total\":%lld,"
+                "\"moe_layers\":%d,\"kv_tokens\":%lld,\"context\":%lld,\"slots\":%d,\"cold_gib\":%.3f,\"embed_gib\":%.3f,\"pinned_gib\":%.3f,"
+                "\"prefix_gib\":%.3f,\"host_other_gib\":%.3f,\"host_keep_gib\":%.3f,\"host_total_gib\":%.3f,\"host_available_gib\":%.3f,",
+                d.arch.c_str(), d.exact ? "true" : "false", d.cards, p.card_gib, p.vram_used_gib(), d.card.weights_gib, p.kv_gib, d.card.state_gib,
+                p.runtime_gib, p.hot_gib, static_cast<long long>(p.hot_experts), static_cast<long long>(experts_total), moe_layers,
+                static_cast<long long>(p.kv_tokens), static_cast<long long>(d.context), d.slots, p.cold_gib, d.host.embed_gib, p.pinned_gib(),
+                d.host.prefix_gib, d.host.process_gib, d.host.keep_gib, p.available.host.total_gib, p.available.host.available_gib);
+  return b + more_fields(p) + "}";
+}
+
+bool from_json(std::string_view text, Plan &p) {
+  p = {};
+  json::Value v;
+  if (!json::parse(text, v) || !v.is_object()) return false;
+  Demand &d = p.demand;
+  d.arch = text_of(v, "arch");
+  if (d.arch.empty() || num(v, "card_gib") <= 0) return false;
+  if (const json::Value *e = v.get("exact"); e && e->is_bool()) d.exact = e->b;
+  d.cards = static_cast<int>(num(v, "cards")), d.slots = static_cast<int>(num(v, "slots"));
+  d.context = static_cast<int64_t>(num(v, "context"));
+  d.card = {.weights_gib = num(v, "weights_gib"), .state_gib = num(v, "state_gib"), .reserve_gib = num(v, "reserve_gib")};
+  if (const auto total = static_cast<int64_t>(num(v, "experts_total")); total > 0)
+    d.experts = ExpertDemand{.total = total, .moe_layers = static_cast<int>(num(v, "moe_layers"))};
+  d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
+            .load_peak_gib = num(v, "host_peak_gib")};
+  p.card_gib = num(v, "card_gib");
+  p.kv_tokens = static_cast<int64_t>(num(v, "kv_tokens")), p.kv_gib = num(v, "kv_gib");
+  p.runtime_gib = num(v, "scratch_gib");
+  p.hot_experts = static_cast<int64_t>(num(v, "hot_experts")), p.hot_gib = num(v, "hot_gib"), p.cold_gib = num(v, "cold_gib");
+  p.prefix_gib = num(v, "prefix_pinned_gib", d.host.prefix_gib);
+  p.available.host = {.total_gib = num(v, "host_total_gib"), .available_gib = num(v, "host_available_gib"), .ok = num(v, "host_total_gib") > 0};
+  if (const json::Value *cards = v.get_array("card_memory"))
+    for (const json::Value &c : cards->arr)
+      p.available.cards.push_back({.pci = text_of(c, "pci"), .free_gib = num(c, "free_gib"), .idle_free_gib = num(c, "idle_free_gib"),
+                                   .source = text_of(c, "source") == "measured" ? Source::measured : Source::card_table});
+  if (const json::Value *findings = v.get_array("findings"))
+    for (const json::Value &f : findings->arr) p.findings.push_back(finding_of(f));
+  return true;
+}
+
+}  // namespace xenithium::memory

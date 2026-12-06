@@ -22,6 +22,7 @@ namespace xenithium::arch::qwen38 {
 
 inline constexpr const char *kMtpPrefix = "mtp.";
 inline constexpr const char *kMtpLayer = "mtp.layers.0.";
+inline constexpr const char *kMtpDraftHeadCodes = "mtp.draft_head.codes";  // the optional int2 draft head's codes
 
 // Every non-expert tensor of the drafter with its placement (the DenseStore input). kv_by_tokens: the KV split by
 // tokens (TP4, kernels/attention/qsa.hpp): its q_proj slices carry the partner's q heads too.

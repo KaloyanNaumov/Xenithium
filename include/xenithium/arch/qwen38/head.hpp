@@ -47,6 +47,21 @@ class Head {
   Head &operator=(const Head &) = delete;
   ~Head();
 
+  // One card's buffers (the constructor allocates each floored to kPageFloorBytes, runtime_vram.hpp; the memory plan
+  // sums them): the residual and down output (each double-buffered), the final mixer's scratch and output, the logits,
+  // the picks, the pick's scratch, and with more than one card the pick wire's inbox (a mailbox), step and error words.
+  struct Bytes {
+    static constexpr int kStateBuffers = 2;  // res and lora, double-buffered
+    size_t res{}, lora{}, xn{}, s{}, gate{}, out{}, logits{}, tokens{}, scratch{};
+    size_t wire_inbox{}, wire_step{}, wire_error{};  // 0: one card
+    [[nodiscard]] size_t card_bytes() const;
+  };
+  [[nodiscard]] static Bytes bytes_of(const Config &cfg, int cards, int buf_rows);
+  // The width of a mixer's down output row (room for a layer mixer's down | inject output), and the vocabulary rows a
+  // card's lm_head slice holds.
+  [[nodiscard]] static int lora_ld_of(const Config &cfg);
+  [[nodiscard]] static int vocab_per_card_of(const Config &cfg, int cards);
+
   // ids: host array of `rows` token ids for the next embed (written into a pinned host buffer
   // that the embed launches read over PCIe, as the PLE rows: no copy, no wait; call it only while no
   // embed of an earlier step is still queued, i.e. after that step's wait).

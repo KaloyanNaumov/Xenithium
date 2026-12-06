@@ -15,10 +15,48 @@ namespace xenithium::arch::flint {
 
 namespace k = xenithium::kernels;
 
+size_t moe_layer_card_bytes(const qwen35::Config &cfg, int cards) {
+  const k::MoeAffLayout lay = k::moe_aff_layout(cfg.hidden, cfg.moe_inter / cards), slay = k::moe_aff_layout(cfg.hidden, cfg.shared_inter / cards);
+  return lay.bytes * static_cast<size_t>(cfg.experts) + slay.bytes;  // the routed experts' blobs, the shared one last
+}
+
+namespace {
+
+// The MoE's shape on one card of `cards` (MoeSet's shape_ with its card).
+k::MoeAffShape moe_shape_of(const qwen35::Config &cfg, int cards, int card) {
+  return k::MoeAffShape{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, card};
+}
+
+// The many-row scratch's buffers on one card, in reserve_rows' order; each allocation takes at least one 4 KiB page.
+struct RowsBytes {
+  size_t logits = 0, ids = 0, topw = 0, slot = 0, row = 0, seg = 0, seg_n = 0, ax = 0, ah = 0, h = 0, y = 0, sh = 0, sy = 0, part = 0;
+  [[nodiscard]] static size_t page(size_t b) { return std::max<size_t>(b, 4096); }
+  [[nodiscard]] size_t total() const {
+    size_t t = 0;
+    for (const size_t b : {logits, ids, topw, slot, row, seg, seg_n, ax, ah, h, y, sh, sy, part}) t += page(b);
+    return t;
+  }
+};
+
+RowsBytes rows_scratch_bytes(const k::MoeAffShape &s, int rows_max) {
+  constexpr size_t kSegCountBytes = 64;  // the segment count's word, on its own line
+  const auto z = k::moe_aff_rows_sizes(s, rows_max);
+  return {.logits = z.logits * 4, .ids = z.ids * 4, .topw = z.ids * 4, .slot = z.ids * 4, .row = z.row * 4, .seg = z.seg * 4, .seg_n = kSegCountBytes,
+          .ax = z.ax * 4, .ah = z.ah * 4, .h = z.h * 2, .y = z.y * 4, .sh = z.sh * 2, .sy = z.sy * 4, .part = z.part * 4};
+}
+
+}  // namespace
+
+size_t moe_rows_card_bytes(const qwen35::Config &cfg, int cards, int rows_max) {
+  size_t most = 0;
+  for (int c = 0; c < cards; ++c) most = std::max(most, rows_scratch_bytes(moe_shape_of(cfg, cards, c), rows_max).total());
+  return most;
+}
+
 MoeSet::MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore &dense, const qwen35::Config &cfg, int threads) : fab_(fab) {
   const auto t0 = std::chrono::steady_clock::now();
   const int C = static_cast<int>(fab.size()), H = cfg.hidden, E = cfg.experts, I = cfg.moe_inter, SI = cfg.shared_inter;
-  shape_ = k::MoeAffShape{H, I, E, cfg.topk, SI, C, 0};
+  shape_ = moe_shape_of(cfg, C, 0);
   if (!cfg.flint || static_cast<int>(cfg.moe.size()) != cfg.layers) throw std::invalid_argument("flint moe: not an arch flint configuration");
   if (I % (128 * C) || SI % (128 * C) || H % 128) throw std::runtime_error("flint moe: the intermediate columns do not split into 128s per card");
   const k::MoeAffLayout lay = k::moe_aff_layout(H, I / C), slay = k::moe_aff_layout(H, SI / C);
@@ -100,7 +138,7 @@ MoeSet::MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore 
     Layer &L = layers_[static_cast<size_t>(l)];
     L.on = true;
     L.w.resize(static_cast<size_t>(C));
-    std::vector<uint8_t> host(lay.bytes * E + slay.bytes);
+    std::vector<uint8_t> host(moe_layer_card_bytes(cfg, C));
     for (int c = 0; c < C; ++c) {
       std::atomic<int> next{0};
       std::vector<std::thread> pool;
@@ -167,36 +205,36 @@ void MoeSet::reserve_rows(int rows_max) {
     if (cd.rows.rows_max >= rows_max) continue;
     k::MoeAffShape s = shape_;
     s.card = static_cast<int>(c);
-    const auto z = k::moe_aff_rows_sizes(s, rows_max);
+    const RowsBytes b = rows_scratch_bytes(s, rows_max);
     size_t total = 0;
-    auto dev = [&](size_t b) {
-      b = std::max<size_t>(b, 4096);
-      void *p = fab_.alloc(c, b);
+    auto dev = [&](size_t bytes) {
+      bytes = RowsBytes::page(bytes);
+      void *p = fab_.alloc(c, bytes);
       cd.mem.push_back(p);
-      total += b;
+      total += bytes;
       return p;
     };
     k::MoeAffRowsScratch &r = cd.rows;
     r.rows_max = rows_max;
-    r.logits = static_cast<float *>(dev(z.logits * 4));
-    r.ids = static_cast<int32_t *>(dev(z.ids * 4));
-    r.topw = static_cast<float *>(dev(z.ids * 4));
-    r.slot = static_cast<int32_t *>(dev(z.ids * 4));
-    r.row = static_cast<int32_t *>(dev(z.row * 4));
-    r.seg = static_cast<int32_t *>(dev(z.seg * 4));
-    r.seg_n = static_cast<int32_t *>(dev(64));
-    r.ax = static_cast<float *>(dev(z.ax * 4));
-    r.ah = static_cast<float *>(dev(z.ah * 4));
+    r.logits = static_cast<float *>(dev(b.logits));
+    r.ids = static_cast<int32_t *>(dev(b.ids));
+    r.topw = static_cast<float *>(dev(b.topw));
+    r.slot = static_cast<int32_t *>(dev(b.slot));
+    r.row = static_cast<int32_t *>(dev(b.row));
+    r.seg = static_cast<int32_t *>(dev(b.seg));
+    r.seg_n = static_cast<int32_t *>(dev(b.seg_n));
+    r.ax = static_cast<float *>(dev(b.ax));
+    r.ah = static_cast<float *>(dev(b.ah));
     r.lds_x = (rows_max + 31) / 32 * 32;
     r.lds_h = (rows_max * shape_.topk + 31) / 32 * 32;
-    r.h = static_cast<bf16 *>(dev(z.h * 2));
-    r.y = static_cast<float *>(dev(z.y * 4));
-    r.sh = static_cast<bf16 *>(dev(z.sh * 2));
-    r.sy = static_cast<float *>(dev(z.sy * 4));
-    r.part = static_cast<float *>(dev(z.part * 4));
+    r.h = static_cast<bf16 *>(dev(b.h));
+    r.y = static_cast<float *>(dev(b.y));
+    r.sh = static_cast<bf16 *>(dev(b.sh));
+    r.sy = static_cast<float *>(dev(b.sy));
+    r.part = static_cast<float *>(dev(b.part));
     auto &q = fab_.compute(c);
-    q.memset(r.ax, 0, z.ax * 4);  // the row sums' padding rows are read by the last tiles
-    q.memset(r.ah, 0, z.ah * 4);
+    q.memset(r.ax, 0, b.ax);  // the row sums' padding rows are read by the last tiles
+    q.memset(r.ah, 0, b.ah);
     q.wait();
     cd.rows_bytes = total;
   }

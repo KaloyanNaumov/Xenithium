@@ -6,15 +6,22 @@
 
 namespace xenithium::arch::qwen35 {
 
-GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<int> &only) {
+GdnSet GdnSet::layout(const Config &cfg, int cards, const std::vector<int> &only) {
   GdnSet g;
   g.shape = kernels::GdnShape{cfg.hidden, cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim, cards, 0, static_cast<float>(cfg.rms_eps),
                               cfg.output_gate == "swish"};
-  g.w.assign(static_cast<size_t>(cards), std::vector<kernels::GdnWeights>(static_cast<size_t>(cfg.layers)));
   for (int l = 0; l < cfg.layers; ++l) {
     if (cfg.full_attention[l]) continue;
     if (!only.empty() && std::find(only.begin(), only.end(), l) == only.end()) continue;
     g.layers.push_back(l);
+  }
+  return g;
+}
+
+GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<int> &only) {
+  GdnSet g = layout(cfg, cards, only);
+  g.w.assign(static_cast<size_t>(cards), std::vector<kernels::GdnWeights>(static_cast<size_t>(cfg.layers)));
+  for (const int l : g.layers) {
     for (int c = 0; c < cards; ++c) {
       const auto s = g.shape_of(c);
       const std::string L = std::string(kPrefix) + "layers." + std::to_string(l) + ".linear_attn.";

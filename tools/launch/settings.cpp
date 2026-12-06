@@ -308,54 +308,20 @@ CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view em
   return out;
 }
 
-double card_vram_gib() {
-  // Usable VRAM of the known cards (util/cards.hpp: B70 / B65 30.3, B60 22.3, B50 14.3), by PCI device id from sysfs
-  // (xpu-smi's memory path is dead on this host); the smallest card when they differ
-  double best = -1;
-  for (const uint32_t id : detected_card_ids())
-    if (const auto *c = xenithium::util::card_by_pci(id)) best = best < 0 ? c->l0_gib : std::min(best, c->l0_gib);
-  return best;
-}
-
-double bytes_per_expert_card(const ModelInfo &m) {
-  if (m.hidden <= 0 || m.moe_inter <= 0 || m.bits <= 0) return 0;
-  return 3.0 * m.hidden * m.moe_inter * (m.bits / 8.0) / 2.0;  // 3 matrices (gate/up/down), TP2 halves each card
-}
-
-int64_t hot_fit(const ModelInfo &m) {
-  // A rough figure for when no memory plan is available (the server's --plan is the real one): the card minus ~3 GiB.
-  if (!is_moe_arch(m.arch)) return 0;
-  const double vram = card_vram_gib();
-  const double bpe = bytes_per_expert_card(m);
-  if (vram <= 0 || bpe <= 0) return 0;
-  const int64_t total = static_cast<int64_t>((vram - 3.0) * 1073741824.0 / bpe);
-  return total <= 0 ? 0 : std::min<int64_t>(total, max_hot_of(m));
-}
-
-std::string hot_description(const ModelInfo &m, const MemPlanView *plan) {
+std::string hot_description(const ModelInfo &m, const memory::Plan *plan) {
   if (!is_moe_arch(m.arch)) return "";
   std::string s;
+  const int cards = plan ? plan->demand.cards : 2;
   if (m.experts > 0 && m.moe_layers > 0)
     s += with_commas(m.experts * m.moe_layers) + " routed experts in all (" + std::to_string(m.experts) + " per layer x " + std::to_string(m.moe_layers) +
          " MoE layers); " +
-         (plan && plan->cards == 1 ? std::string("each hot one is whole on the card")
-          : plan && plan->cards == 4 ? std::string("each hot one is split over the four cards (a quarter of its bytes on each)")
-                                     : std::string("each hot one is split over both cards (half of its bytes on each)"));
-  if (plan && plan->ok) {
-    char buf[200];
-    std::snprintf(buf, sizeof buf, ". With these settings %s%s experts fit (%s GiB per card)", plan->exact ? "" : "~", with_commas(plan->hot_experts).c_str(),
-                  fmt_gib(plan->hot_gib).c_str());
-    s += buf;
-  } else if (const int64_t fit = hot_fit(m); fit > 0) {
-    s += ". Roughly " + with_commas(fit) + " fit an empty card";
-  }
+         (cards == 1   ? std::string("each hot one is whole on the card")
+          : cards == 4 ? std::string("each hot one is split over the four cards (a quarter of its bytes on each)")
+                       : std::string("each hot one is split over both cards (half of its bytes on each)"));
+  if (plan)
+    s += ". With these settings " + std::string(plan->demand.exact ? "" : "~") + with_commas(plan->hot_experts) + " experts fit (" +
+         memory::gib_text(plan->hot_gib) + " GiB per card)";
   return s + ". 0 / empty = auto (as many as fit)";
-}
-
-std::string fmt_gib(double g) {
-  char b[32];
-  std::snprintf(b, sizeof b, g >= 100 ? "%.0f" : "%.1f", g);
-  return b;
 }
 
 bool moves_memory(std::string_view key) {
@@ -416,85 +382,19 @@ std::string whatif_name(const Spec &s, const std::string &v) {
   return v;
 }
 
-std::string kv_capacity_text(int64_t kv_tokens, int64_t context, int slots) {
-  if (kv_tokens <= 0 || context <= 0 || slots <= 0) return "";
-  const int64_t full = kv_tokens / context;
-  if (full >= slots) return "every one of the " + std::to_string(slots) + " slots can reach the full " + with_commas(context) + "-token max context at once";
-  const int64_t each = kv_tokens / slots / 64 * 64;
-  std::string t = full <= 0 ? "less than one request at the full " + with_commas(context) + "-token max context"
-                            : std::to_string(full) + (full == 1 ? " request" : " requests") + " at the full " + with_commas(context) + "-token max context";
-  if (slots > 1) t += ", or all " + std::to_string(slots) + " slots at " + with_commas(each) + " tokens each";
-  return t;
-}
-
-std::string kv_delta_text(int64_t tokens, int64_t now) {
-  if (tokens <= 0 || now <= 0) return "";
-  const double pct = 100.0 * (static_cast<double>(tokens) - static_cast<double>(now)) / static_cast<double>(now);
-  if (std::fabs(pct) < 0.05) return "same";
-  char b[32];
-  std::snprintf(b, sizeof b, std::fabs(pct) < 9.95 ? "%+.1f %%" : "%+.0f %%", pct);
-  return b;
-}
-
-bool parse_plan(const std::string &text, MemPlanView &p) {
-  p = {};
-  json::Value v;
-  if (!json::parse(text, v) || !v.is_object()) return false;
-  auto num = [&](const char *k) {
-    const json::Value *x = v.get(k);
-    return x && x->is_number() ? x->num : 0.0;
-  };
-  if (const json::Value *a = v.get("arch"); a && a->is_string()) p.arch = a->str;
-  if (const json::Value *e = v.get("exact"); e) p.exact = e->is_bool() ? e->b : true;
-  p.card_gib = num("card_gib"), p.vram_used_gib = num("vram_used_gib"), p.weights_gib = num("weights_gib"), p.kv_gib = num("kv_gib");
-  p.state_gib = num("state_gib"), p.scratch_gib = num("scratch_gib"), p.hot_gib = num("hot_gib");
-  p.hot_experts = static_cast<int64_t>(num("hot_experts"));
-  p.experts_total = static_cast<int64_t>(num("experts_total")), p.moe_layers = static_cast<int>(num("moe_layers"));
-  p.cards = static_cast<int>(num("cards"));
-  p.kv_tokens = static_cast<int64_t>(num("kv_tokens")), p.context = static_cast<int64_t>(num("context")), p.slots = static_cast<int>(num("slots"));
-  p.cold_gib = num("cold_gib"), p.embed_gib = num("embed_gib"), p.pinned_gib = num("pinned_gib"), p.prefix_gib = num("prefix_gib");
-  p.host_total_gib = num("host_total_gib"), p.host_available_gib = num("host_available_gib");
-  p.host_other_gib = v.get("host_other_gib") ? num("host_other_gib") : util::kLoadHostOverheadGib;
-  p.host_keep_gib = v.get("host_keep_gib") ? num("host_keep_gib") : util::kHostKeepGib;
-  p.ok = p.card_gib > 0 && !p.arch.empty();
-  return p.ok;
-}
-
-std::vector<Issue> plan_issues(const MemPlanView &p, const Values &vals, bool server_running) {
+std::vector<Issue> plan_issues(const memory::Plan &p, bool server_running) {
+  const std::string_view host_ram = settings::engine_rule(settings::EngineRule::host_memory).id;
+  const std::string_view vram = settings::engine_rule(settings::EngineRule::memory).id;
   std::vector<Issue> out;
-  if (!p.ok) return out;
-  auto get = [&](const std::string &k) {
-    const auto it = vals.find(k);
-    return it == vals.end() ? std::string() : it->second;
-  };
-  const bool pinned_hot = !get("XEN_HOT").empty() && get("XEN_HOT") != "0";
-  // Host RAM: the cold experts are pinned at load; past MemAvailable the server refuses to load (it used to get
-  // OOM-killed, taking other processes with it).
-  const double room = p.host_room_gib();
-  if (p.host_available_gib > 0 && p.pinned_gib > room) {
-    char b[400];
-    std::snprintf(b, sizeof b,
-                  "the cold experts need %s GiB of pinned host RAM, %s GiB are free (%.1f of them kept for the server process and the system)%s: hold "
-                  "more experts in VRAM (fewer slots, a shorter context or a smaller KV pool leave room for them)%s",
-                  fmt_gib(p.pinned_gib).c_str(), fmt_gib(p.host_available_gib).c_str(), p.host_other_gib + p.host_keep_gib,
-                  server_running ? "; a running server's memory is counted, stop it first" : "",
-                  pinned_hot ? ", or raise this count" : "");
-    out.push_back({"XEN_HOT", b, !server_running});
-  } else if (p.host_available_gib > 0 && get("XEN_PREFIX_CACHE") == "1" && p.prefix_gib > 0 && p.pinned_gib + p.prefix_gib > room) {
-    const double left = std::max(0.0, room - p.pinned_gib);
-    out.push_back({"XEN_PREFIX_CACHE_GIB",
-                   "only ~" + fmt_gib(left) + " GiB of host RAM stay free after the cold experts; the server cuts the prefix cache to that (fewer remembered conversations)",
-                   false});
-  }
-  // VRAM: a pinned hot count past what fits is cut by the load; before, the driver evicted memory and every
-  // step ran 30-70x slower). The plan reports the cut count.
-  if (pinned_hot) {
-    const long long asked = std::atoll(get("XEN_HOT").c_str());
-    if (asked > p.hot_experts && p.hot_experts < p.experts_total)
-      out.push_back({"XEN_HOT",
-                     "only ~" + with_commas(p.hot_experts) + " of these " + with_commas(asked) + " hot experts fit the VRAM left (after the KV pool, drafter, scratch " +
-                         "and the reserve): the load cuts the count to that; auto (empty) does the same",
-                     false});
+  for (const settings::Finding &f : p.findings) {
+    if (f.severity != settings::Severity::error && f.severity != settings::Severity::warning) continue;
+    // a running server's host RAM is counted in what is free now: stopping it frees that
+    const bool counted_server = server_running && f.rule == host_ram;
+    // the VRAM side is an estimate the load checks again on the cards (it measures them): it warns, the load decides
+    const bool estimate = f.rule == vram;
+    std::string msg = memory::refusal_text(f);
+    if (counted_server) msg += "; a running server's memory is counted, stop it first";
+    out.push_back({f.keys.empty() ? std::string() : f.keys.front(), std::move(msg), f.severity == settings::Severity::error && !counted_server && !estimate});
   }
   return out;
 }

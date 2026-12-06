@@ -21,6 +21,13 @@
 
 namespace xenithium::arch::flint {
 
+// The bytes one MoE layer's blobs take on one card of `cards`: every routed expert's columns and the shared expert's
+// (kernels::moe_aff blobs, as MoeSet packs them). The memory plan counts the experts with it.
+[[nodiscard]] size_t moe_layer_card_bytes(const qwen35::Config &cfg, int cards);
+// The bytes MoeSet::reserve_rows(rows_max) allocates on one card of `cards` (the many-row MoE's scratch); the memory
+// plan counts it.
+[[nodiscard]] size_t moe_rows_card_bytes(const qwen35::Config &cfg, int cards, int rows_max);
+
 class MoeSet {
  public:
   using bf16 = sycl::ext::oneapi::bfloat16;

@@ -28,6 +28,7 @@
 #include "options.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/memory/plan.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -40,7 +41,9 @@
 #include "xenithium/util/tls.hpp"
 
 namespace core = xenithium::core;
+namespace memory = xenithium::memory;
 namespace serve = xenithium::serve;
+namespace settings = xenithium::settings;
 namespace text = xenithium::text;
 namespace json = xenithium::json;
 
@@ -205,10 +208,16 @@ int server_main(int argc, char **argv) {
   core::parse_queue_policy(o.queue_policy, adm.policy);  // one of the catalog's choices (checked at parse)
   adm.aging_s = o.queue_aging_s;
   adm.timeout_s = o.queue_timeout_s;
-  if (o.plan) {  // the load's memory plan only: no tokenizer, no device, no model load
+  if (o.plan != serve::Options::Plan::off) {  // the load's memory plan only: no tokenizer, no model load
     try {
       const auto pcfg = xenithium::model::ModelConfig::load(o.model_dir);
-      std::printf("%s\n", serve::plan_backend(o, pcfg, xenithium::model::open_arch(pcfg)->id()).c_str());
+      const auto figures = o.plan == serve::Options::Plan::idle ? memory::CardFigures::idle : memory::CardFigures::measured;
+      const memory::Plan plan = serve::plan_backend(o, pcfg, xenithium::model::open_arch(pcfg)->id(), figures);
+      std::printf("%s\n", memory::to_json(plan).c_str());
+      if (const settings::Finding *f = plan.first_error()) {
+        std::fprintf(stderr, "%s\n", memory::refusal_text(*f).c_str());
+        return 2;
+      }
       return 0;
     } catch (const serve::OptionError &e) {
       std::fprintf(stderr, "%s\n", e.what());

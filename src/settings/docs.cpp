@@ -142,6 +142,8 @@ std::string refusal_rows(std::span<const Profile> profiles) {
   std::string out = "| rule | settings | models | stage | refused when | message |\n| --- | --- | --- | --- | --- | --- |\n";
   for (const Rule &r : generic_rules())
     if (r.kind == RuleKind::refuses) out += refusal_row(r, "every model");
+  for (const Rule &r : engine_rules())
+    if (r.kind == RuleKind::refuses) out += refusal_row(r, "every model");
   // an arch's rule once, with every arch that has it (the runtimes share some)
   std::vector<std::string_view> order;
   std::map<std::string_view, std::pair<const Rule *, std::string>, std::less<>> by_id;

@@ -12,10 +12,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -35,6 +37,15 @@ namespace xenithium::arch::qwen35 {
 enum class HeadMode : uint8_t { int8, int4, rescore };
 inline constexpr const char *kHeadI8Key = "lm_head.weight#i8";  // the store key of the int8 copy beside an int4 head
 inline constexpr int kHeadTilesDefault = 32;  // the two-stage head's tiles per row and card (set_mode's default)
+inline constexpr size_t kPickWireInboxBytes = 4096;  // the pick's mailbox on each card (TP2): one page of kMailEmpty words
+
+// One card's Head buffers (bytes before the card_alloc_bytes floor; optional = allocated only under its condition).
+struct HeadBytes {
+  size_t res = 0, xn = 0, logits = 0, tokens = 0, pick_scratch = 0;
+  std::optional<size_t> select_scratch, tiles;  // the two-stage head (an int8 copy beside the int4 rows)
+  std::optional<size_t> wire_inbox, wire_step, wire_error;  // the pick wire (TP2); the inbox is a mailbox
+  [[nodiscard]] size_t total() const;
+};
 
 class Head {
  public:
@@ -58,6 +69,10 @@ class Head {
   // int8_copy: the store also holds the int8 rows under kHeadI8Key beside an int4 lm_head.weight (rescore).
   // rows: the rows its buffers hold (<= kRows; the model's step / call rows, 16 unless 32-row steps)
   Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool int8_copy = false, int rows = kRows);
+  // The buffers the constructor allocates on each of `cards` cards (the memory plan counts them before a load).
+  [[nodiscard]] static HeadBytes bytes_of(const Config &cfg, int cards, bool int8_copy, int rows);
+  // The vocabulary columns one card's lm_head slice holds.
+  [[nodiscard]] static int card_vocab(const Config &cfg, int cards) { return static_cast<int>(cfg.vocab / cards); }
   int rows() const { return rows_; }
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;

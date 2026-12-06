@@ -74,8 +74,6 @@ class ExpertStore {
   // packs; the first read waits for `gate` when given (the dense reads' end: two readers at once slow
   // the drive). Not for native_dir loads (load() drops the reader then). ck must outlive load().
   void start_reads(const model::Checkpoint &ck, const model::BulkOptions &read, int ahead, std::shared_future<void> gate = {});
-  // Host bytes the reader holds now (layers read and not yet packed).
-  size_t reader_bytes() const;
 
   const ExpertLayout &layout() const { return lay_; }
   int cards() const { return cards_; }

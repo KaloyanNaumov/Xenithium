@@ -4,7 +4,7 @@
 # docs/server-env.md. SERVE_ENV=FILE reads FILE instead of ./server.env (scripts/launch.sh uses it). The server itself
 # layers the settings (xenithium-server --settings: the model's and the setup's files under models/, the environment,
 # the settings file). Extra arguments are appended to the command line (a later flag wins). SERVE_DRY_RUN=1 prints the
-# equivalent command instead of running it; SERVE_PLAN=1 prints the load's memory plan.
+# equivalent command instead of running it; SERVE_PLAN=1 (or idle) prints the load's memory plan.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 env_file=${SERVE_ENV:-server.env}
@@ -19,9 +19,11 @@ fi
 [[ ":${LD_LIBRARY_PATH:-}:" == *oneapi* ]] || source scripts/oneapi-env.sh
 server=(./build/xenithium-server --settings "$env_file")
 if [[ "${SERVE_DRY_RUN:-0}" == 1 ]]; then exec "${server[@]}" --print-command "$@"; fi
-# SERVE_PLAN=1: the load's memory plan as JSON (VRAM per card, pinned host RAM, KV tokens, hot experts); no GPU, no
-# model load, so it runs beside a live server (the launcher's estimate)
+# SERVE_PLAN=1: the load's memory plan as JSON (VRAM per card, pinned host RAM, KV tokens, hot experts, what will not
+# work) on the cards' free VRAM now; SERVE_PLAN=idle: on idle cards. No model load, so it runs beside a live server (the
+# launcher's plan); exit 2 when it does not fit (the plan still printed)
 if [[ "${SERVE_PLAN:-0}" == 1 ]]; then exec "${server[@]}" "$@" --plan; fi
+if [[ "${SERVE_PLAN:-0}" == idle ]]; then exec "${server[@]}" "$@" --plan idle; fi
 # the start's own checks read the resolved command: port, cards, stub
 read -ra cmd <<<"$("${server[@]}" --print-command "$@" 2>/dev/null)"
 flag() { local i v=""; for ((i = 1; i + 1 < ${#cmd[@]}; i++)); do [[ ${cmd[i]} == "$1" ]] && v=${cmd[i+1]}; done; printf '%s' "$v"; }

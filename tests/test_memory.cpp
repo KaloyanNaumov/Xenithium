@@ -1,0 +1,196 @@
+// Xenithium · gate memory: the memory calculator (memory/plan.hpp) on demands and machines written out here.
+// Written for this engine. Host only: the dense pool sized to the VRAM left and capped at every slot's context; a pool
+// of a set size refused with the most it can hold; a model whose fixed part exceeds the card; the MoE pool kept at its
+// least while experts stay cold, the hot experts after it, a pinned hot count cut; the host RAM: the prefix cache pinned
+// at start and cut to the RAM left, the pinned set past the free RAM refused; a card other processes hold memory on; the
+// largest values a refusal names; the JSON a front end reads back; the words every front end prints.
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+#include "xenithium/memory/plan.hpp"
+#include "xenithium/settings/rule.hpp"
+
+namespace {
+
+namespace mem = xenithium::memory;
+namespace st = xenithium::settings;
+
+int g_checks = 0, g_failures = 0;
+#define CHECK(cond, ...)                                \
+  do {                                                  \
+    ++g_checks;                                         \
+    if (!(cond)) {                                      \
+      ++g_failures;                                     \
+      std::printf("[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::printf(__VA_ARGS__);                         \
+      std::printf("\n");                                \
+    }                                                   \
+  } while (0)
+
+bool has(const std::string &s, const char *part) { return s.find(part) != std::string::npos; }
+
+// A B70's idle free memory (util::kCards), the figure every card of these cases starts from.
+constexpr double kIdleGib = 31.85;
+constexpr double kMiB = 1048576.0;
+
+mem::Available idle_cards(int cards, double host_available_gib = 50) {
+  mem::Available a{.host = {.total_gib = 60, .available_gib = host_available_gib, .ok = true}};
+  for (int i = 0; i < cards; ++i) a.cards.push_back({.pci = "card" + std::to_string(i), .free_gib = kIdleGib, .idle_free_gib = kIdleGib});
+  return a;
+}
+
+// A dense model on two cards: 10 GiB weights, 1 GiB state, 1.5 GiB runtime, a 16 KiB KV token (1 MiB pages).
+mem::Demand dense(mem::PoolSizing sizing, int slots, int64_t context, int64_t asked = 0) {
+  return {.arch = "dense",
+          .cards = 2,
+          .slots = slots,
+          .context = context,
+          .card = {.weights_gib = 10, .state_gib = 1, .runtime_gib = 1.5, .reserve_gib = 0.25},
+          .kv = {.sizing = sizing, .bytes_per_token = 16384, .page_tokens = 64, .asked_tokens = asked, .first_check_keep_gib = 1.26, .auto_keep_gib = 0.25},
+          .host = {.embed_gib = 2, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
+}
+
+// A MoE model: 24,576 experts of 1 MiB per card (2 MiB pinned while cold), an 8 KiB KV token (0.5 MiB pages).
+mem::Demand moe(std::optional<int64_t> pinned_hot = std::nullopt) {
+  return {.arch = "moe",
+          .cards = 2,
+          .slots = 16,
+          .context = 524288,
+          .card = {.weights_gib = 3, .runtime_gib = 4, .reserve_gib = 0.25},
+          .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 8192, .page_tokens = 64, .least_tokens = 524288, .first_check_keep_gib = 0.25,
+                 .grown_keep_gib = 0.5},
+          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = kMiB, .host_bytes_each = 2 * kMiB, .pinned_hot = pinned_hot},
+          .host = {.embed_gib = 1, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
+}
+
+const st::Finding *finding_of(const mem::Plan &p, st::EngineRule r) {
+  for (const st::Finding &f : p.findings)
+    if (f.rule == st::engine_rule(r).id) return &f;
+  return nullptr;
+}
+
+void test_dense_pool() {
+  // room = 31.85 - 10 - 1 - 1.5 = 19.35 GiB; the auto pool keeps the reserve: 19.1 GiB = 19,558 pages of 1 MiB
+  const mem::Plan p = mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), idle_cards(2));
+  CHECK(!p.first_error() && p.kv_tokens == 19558 * 64, "auto pool: the VRAM left after the reserve (%lld tokens)", static_cast<long long>(p.kv_tokens));
+  CHECK(std::fabs(p.runtime_gib - 1.75) < 1e-12 && std::fabs(p.vram_used_gib() - (12.5 + 0.25 + p.kv_gib)) < 1e-9, "the reserve shows in the runtime part");
+  const mem::Plan capped = mem::fit(dense(mem::PoolSizing::vram_left, 4, 262144), idle_cards(2));
+  CHECK(capped.kv_tokens == 4 * 262144, "auto pool: at most every slot at the max context (%lld)", static_cast<long long>(capped.kv_tokens));
+  const mem::Plan per_slot = mem::fit(dense(mem::PoolSizing::per_slot, 4, 262144), idle_cards(2));
+  CHECK(!per_slot.first_error() && per_slot.kv_tokens == 4 * 262144, "per-slot pool: every slot's context");
+}
+
+void test_dense_refusals() {
+  // the first check keeps 1.26 GiB: 18.09 GiB = 18,524 pages hold 1,185,536 tokens
+  const mem::Plan big = mem::fit(dense(mem::PoolSizing::fixed, 4, 262144, 30000000), idle_cards(2));
+  const st::Finding *f = big.first_error();
+  CHECK(f && f->rule == "memory.does-not-fit" && has(f->message, "XEN_KV_POOL_TOKENS=30000000 holds at most 1185536 tokens here"),
+        "a set pool past the card names the most it holds (%s)", f ? f->message.c_str() : "none");
+  mem::Demand heavy = dense(mem::PoolSizing::vram_left, 4, 262144);
+  heavy.card.weights_gib = 31;
+  const mem::Plan heavy_plan = mem::fit(heavy, idle_cards(2));
+  const st::Finding *g = heavy_plan.first_error();
+  CHECK(g && has(g->message, "the model does not fit") && has(g->message, "weights 31.00"), "fixed part past the card (%s)", g ? g->message.c_str() : "none");
+  // one max context of 8,388,608 tokens (128 GiB of KV) never fits: the longest context at 4 slots does, with 0.75 GiB
+  // to spare: 17.34 GiB = 17,756 pages = 1,136,384 tokens, in whole steps of 1,024 tokens 1,135,616
+  const mem::Demand huge = dense(mem::PoolSizing::vram_left, 4, 8388608);
+  const mem::Plan hp = mem::fit(huge, idle_cards(2));
+  CHECK(hp.first_error() && has(hp.first_error()->message, "one max context"), "an auto pool below one max context is refused");
+  const mem::DemandOf at = [](const mem::Variation &v) -> std::optional<mem::Demand> {
+    return dense(mem::PoolSizing::vram_left, v.slots.value_or(4), v.context.value_or(8388608));
+  };
+  const std::string fix = mem::fitting_values(huge, at, idle_cards(2));
+  CHECK(has(fix, "XEN_CONTEXT=1135616 at XEN_SLOTS=4") && !has(fix, "XEN_SLOTS=3"), "the fitting values: the longest context, no fewer slots (%s)", fix.c_str());
+}
+
+void test_moe() {
+  // the pool's least (8,192 pages = 4 GiB): the 0.1 GiB every expert leaves is below it; the hot experts after it fill
+  // 31.85 - 3 - 4 - 4.25 = 20.6 GiB = 21,094 experts; 3,482 stay cold (2 MiB pinned each)
+  const mem::Plan p = mem::fit(moe(), idle_cards(2));
+  CHECK(!p.first_error() && p.kv_tokens == 524288 && p.hot_experts == 21094, "MoE: the least pool, then the hot experts (%lld tokens, %lld hot)",
+        static_cast<long long>(p.kv_tokens), static_cast<long long>(p.hot_experts));
+  CHECK(std::fabs(p.cold_gib - 3482 * 2.0 / 1024) < 1e-9, "MoE: the cold experts' pinned RAM (%.3f GiB)", p.cold_gib);
+  const mem::Plan pinned = mem::fit(moe(23000), idle_cards(2));
+  CHECK(pinned.hot_experts == 21094 && finding_of(pinned, st::EngineRule::hot_cut), "a pinned hot count past the fit is cut, with a warning");
+  CHECK(!finding_of(mem::fit(moe(20000), idle_cards(2)), st::EngineRule::hot_cut), "a pinned hot count within the fit: no warning");
+  mem::Available roomy = idle_cards(2);
+  for (mem::CardMemory &c : roomy.cards) c.free_gib = c.idle_free_gib = 60;  // every expert fits: the pool grows into the rest
+  const mem::Plan grown = mem::fit(moe(), roomy);
+  CHECK(grown.kv_tokens > 524288 && grown.hot_experts == 24576 && std::fabs(grown.runtime_gib - 4.75) < 1e-12,
+        "MoE on a large card: the pool grows past its least and keeps its graphs' share free");
+  // the slots' state is held beside the grown pool too: the pool gives it up (within a page), every expert stays hot
+  mem::Demand with_state = moe();
+  with_state.card.state_gib = 1.5;
+  const mem::Plan grown_state = mem::fit(with_state, roomy);
+  CHECK(grown_state.hot_experts == 24576 && std::fabs(grown.kv_gib - grown_state.kv_gib - 1.5) < 0.5 / 1024,
+        "MoE on a large card: the grown pool leaves the state's VRAM (%.4f -> %.4f GiB, %lld hot)", grown.kv_gib, grown_state.kv_gib,
+        static_cast<long long>(grown_state.hot_experts));
+}
+
+void test_host() {
+  // pinned for the process's life: cold 6.8 + embedding 1; room = 20 - 2.5 - 2 = 15.5; the prefix cache gets 7.7 of 8
+  const mem::Plan p = mem::fit(moe(), idle_cards(2, 20));
+  CHECK(!p.first_error() && finding_of(p, st::EngineRule::prefix_cut) && std::fabs(p.prefix_gib - (15.5 - p.cold_gib - 1)) < 1e-9,
+        "the prefix cache is cut to the RAM left (%.3f GiB)", p.prefix_gib);
+  CHECK(std::fabs(p.pinned_gib() - (p.cold_gib + 1 + p.prefix_gib)) < 1e-12, "the prefix cache counts as pinned");
+  const mem::Plan none = mem::fit(moe(), idle_cards(2, 10));
+  const st::Finding *f = none.first_error();
+  CHECK(f && f->rule == "memory.host-ram" && has(f->message, "cold experts") && none.prefix_gib == 0, "pinned RAM past the free RAM is an error (%s)",
+        f ? f->message.c_str() : "none");
+  mem::Demand peak = moe();
+  peak.host.load_peak_gib = 9;
+  CHECK(finding_of(mem::fit(peak, idle_cards(2, 20)), st::EngineRule::host_memory), "the load's read-ahead counts against the free RAM");
+  CHECK(!finding_of(mem::fit(moe(), idle_cards(2, 50)), st::EngineRule::prefix_cut), "enough RAM: the whole prefix cache, no warning");
+}
+
+void test_busy_cards() {
+  mem::Available a = idle_cards(2);
+  a.cards[1].free_gib = 20;
+  a.cards[1].source = mem::Source::measured;
+  const mem::Plan p = mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), a);
+  const st::Finding *f = finding_of(p, st::EngineRule::cards_busy);
+  CHECK(f && has(f->message, "card 1") && p.card_gib == 20, "a card other processes hold memory on: a warning, the plan on what is free (%s)",
+        f ? f->message.c_str() : "none");
+  CHECK(!finding_of(mem::fit(dense(mem::PoolSizing::vram_left, 8, 262144), idle_cards(2)), st::EngineRule::cards_busy), "idle cards: no warning");
+}
+
+void test_json() {
+  const mem::Plan p = mem::fit(moe(23000), idle_cards(2, 20));
+  mem::Plan back;
+  CHECK(mem::from_json(mem::to_json(p), back), "the JSON reads back");
+  CHECK(back.kv_tokens == p.kv_tokens && back.hot_experts == p.hot_experts && back.demand.experts && back.demand.experts->total == 24576 &&
+            back.available.cards.size() == 2 && back.findings.size() == p.findings.size(),
+        "the JSON keeps the pool, the experts, the cards and the findings");
+  CHECK(std::fabs(back.vram_used_gib() - p.vram_used_gib()) < 1e-3 && std::fabs(back.pinned_gib() - p.pinned_gib()) < 2e-3 &&
+            std::fabs(back.host_room_gib() - p.host_room_gib()) < 2e-3,
+        "the figures a front end shows read back to 3 decimals");
+  CHECK(has(mem::to_json(p), "{\"arch\":\"moe\",\"exact\":false,\"cards\":2,\"card_gib\":31.850,"), "the first fields keep --plan's earlier names");
+  CHECK(!mem::from_json("{\"arch\":\"\"}", back) && !mem::from_json("not json", back), "not a plan: false");
+}
+
+void test_words() {
+  CHECK(mem::kv_capacity_text(1112000, 524288, 16) == "2 requests at the full 524,288-token max context, or all 16 slots at 69,440 tokens each",
+        "kv_capacity_text: full contexts, or every slot at once");
+  CHECK(mem::kv_capacity_text(262144, 32768, 8) == "every one of the 8 slots can reach the full 32,768-token max context at once", "kv_capacity_text: every slot");
+  CHECK(mem::kv_capacity_text(1000, 32768, 1) == "less than one request at the full 32,768-token max context" && mem::kv_capacity_text(0, 1, 1).empty(),
+        "kv_capacity_text: below one context");
+  CHECK(mem::kv_delta_text(556000, 1112000) == "-50 %" && mem::kv_delta_text(1150000, 1112000) == "+3.4 %" && mem::kv_delta_text(1112000, 1112000) == "same" &&
+            mem::kv_delta_text(0, 5).empty(),
+        "kv_delta_text");
+  CHECK(mem::gib_text(31.85) == "31.9" && mem::gib_text(120.4) == "120", "gib_text");
+}
+
+}  // namespace
+
+int main() {
+  test_dense_pool();
+  test_dense_refusals();
+  test_moe();
+  test_host();
+  test_busy_cards();
+  test_json();
+  test_words();
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

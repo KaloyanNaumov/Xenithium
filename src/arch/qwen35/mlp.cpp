@@ -8,40 +8,81 @@
 
 namespace xenithium::arch::qwen35 {
 
+namespace {
+// [rows][2 ipc] fp32 gate | up, [rows][ipc] bf16 h, [rows][hidden] fp32 partial / bf16 out
+size_t gate_up_bytes(int rows, int ipc) { return static_cast<size_t>(rows) * 2 * static_cast<size_t>(ipc) * 4; }
+size_t h_bytes(int rows, int ipc) { return static_cast<size_t>(rows) * static_cast<size_t>(ipc) * 2; }
+size_t part_bytes(int rows, int hidden) { return static_cast<size_t>(rows) * static_cast<size_t>(hidden) * 4; }
+size_t out_bytes(int rows, int hidden) { return static_cast<size_t>(rows) * static_cast<size_t>(hidden) * 2; }
+int ipc_of(const Config &cfg, int cards) { return cfg.inter / cards; }  // intermediate columns per card
+}  // namespace
+
+size_t MlpBytes::total() const {
+  return card_alloc_bytes(gate_up) + card_alloc_bytes(h) + card_alloc_bytes(part) + card_alloc_bytes(out) + card_alloc_bytes(silu) +
+         wire_inbox.value_or(0) + card_alloc_bytes(wire_error);
+}
+
+size_t MlpRowsBytes::total() const {
+  return card_alloc_bytes(gate_up) + card_alloc_bytes(h) + card_alloc_bytes(part) + wire_inbox.value_or(0) + card_alloc_bytes(wire_error);
+}
+
+MlpBytes Mlp::bytes_of(const Config &cfg, int cards, int rows) {
+  const int ipc = ipc_of(cfg, cards);
+  const bool wire = cards > 1;  // the two-card sum
+  return {.gate_up = gate_up_bytes(rows, ipc),
+          .h = h_bytes(rows, ipc),
+          .part = part_bytes(rows, cfg.hidden),
+          .out = out_bytes(rows, cfg.hidden),
+          .silu = static_cast<size_t>(kernels::kSiluTabSize) * 4,
+          .wire_inbox = bytes_if(wire, [&] { return kernels::pair_wire_words(cfg.hidden) * 4; }),
+          .wire_error = bytes_if(wire, [] { return kStatusWordsBytes; })};
+}
+
+MlpRowsBytes Mlp::rows_bytes_of(const Config &cfg, int cards, int rows_max, const MlpRowsSetup &setup) {
+  const int ipc = ipc_of(cfg, cards);
+  const bool wire = cards > 1 && !setup.lent_wire;  // the MLP's own rows wire
+  return {.gate_up = bytes_if(setup.gate_up, [&] { return gate_up_bytes(rows_max, ipc); }),
+          .h = bytes_if(!setup.lent_h, [&] { return h_bytes(rows_max, ipc); }),
+          .part = part_bytes(rows_max, cfg.hidden),
+          .wire_inbox = bytes_if(wire, [&] { return kernels::pair_rows_wire_words(rows_max, cfg.hidden) * 4; }),
+          .wire_error = bytes_if(wire, [] { return kStatusWordsBytes; })};
+}
+
 Mlp::Mlp(Fabric &fab, const Config &cfg, int rows) : fab_(fab), cfg_(cfg), step_rows_(rows) {
   if (rows < 1 || rows > kRows) throw std::invalid_argument("qwen35 mlp: rows 1..kRows");
   const int C = static_cast<int>(fab.size());
   if (C > 2) throw std::runtime_error("qwen35 mlp: the pair wire pairs exactly two cards");
   if (cfg.inter % (C * cfg.w_group) || cfg.hidden % 64) throw std::runtime_error("qwen35 mlp: intermediate / hidden do not split");
   hidden_ = cfg.hidden;
-  ipc_ = cfg.inter / C;
+  ipc_ = ipc_of(cfg, C);
+  const MlpBytes bytes = bytes_of(cfg, C, step_rows_);
   cards_.resize(static_cast<size_t>(C));
   ev_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
-    auto dev = [&](size_t bytes) { return fab.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
-    k.gu = static_cast<float *>(dev(static_cast<size_t>(step_rows_) * 2 * ipc_ * 4));
-    k.h = static_cast<bf16 *>(dev(static_cast<size_t>(step_rows_) * ipc_ * 2));
-    k.part = static_cast<float *>(dev(static_cast<size_t>(step_rows_) * hidden_ * 4));
-    k.out = static_cast<bf16 *>(dev(static_cast<size_t>(step_rows_) * hidden_ * 2));
-    k.silu = static_cast<float *>(dev(static_cast<size_t>(kernels::kSiluTabSize) * 4));
-    if (C > 1) {
-      k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), kernels::pair_wire_words(hidden_) * 4));
-      k.wire.error = static_cast<uint32_t *>(dev(64));
+    auto dev = [&](size_t b) { return fab.alloc(static_cast<size_t>(c), card_alloc_bytes(b)); };
+    k.gu = static_cast<float *>(dev(bytes.gate_up));
+    k.h = static_cast<bf16 *>(dev(bytes.h));
+    k.part = static_cast<float *>(dev(bytes.part));
+    k.out = static_cast<bf16 *>(dev(bytes.out));
+    k.silu = static_cast<float *>(dev(bytes.silu));
+    if (bytes.wire_inbox) {
+      k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *bytes.wire_inbox));
+      k.wire.error = static_cast<uint32_t *>(dev(*bytes.wire_error));
     }
   }
   for (int c = 0; c < C; ++c) {
     Card &k = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
     // Dead rows of the GEMM inputs must hold finite values: zero them once.
-    q.memset(k.gu, 0, static_cast<size_t>(step_rows_) * 2 * ipc_ * 4);
-    q.memset(k.h, 0, static_cast<size_t>(step_rows_) * ipc_ * 2);
-    q.memset(k.part, 0, static_cast<size_t>(step_rows_) * hidden_ * 4);
+    q.memset(k.gu, 0, bytes.gate_up);
+    q.memset(k.h, 0, bytes.h);
+    q.memset(k.part, 0, bytes.part);
     kernels::swiglu_table(q, k.silu);
     if (C > 1) {
       k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
       kernels::pair_wire_init(q, hidden_, k.wire.inbox);
-      q.memset(k.wire.error, 0, 64);
+      q.memset(k.wire.error, 0, kStatusWordsBytes);
     }
     q.wait();
   }
@@ -67,19 +108,20 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
   h_ext_ = !h.empty();
   wire_ext_ = !wire.empty();
   ext_wire_ = wire;
+  const MlpRowsBytes bytes = rows_bytes_of(cfg_, C, rows_max, {.lent_h = h_ext_, .lent_wire = wire_ext_, .gate_up = false});  // gu: on the first unfused call
   rows_.resize(static_cast<size_t>(C));
   for (int c = 0; c < C; ++c) {
     Rows &r = rows_[static_cast<size_t>(c)];
-    auto dev = [&](size_t bytes) { return fab_.alloc(static_cast<size_t>(c), std::max<size_t>(bytes, 4096)); };
-    r.h = h_ext_ ? h[static_cast<size_t>(c)] : static_cast<bf16 *>(dev(static_cast<size_t>(rows_max) * ipc_ * 2));  // gu: on the first unfused call
-    r.part = static_cast<float *>(dev(static_cast<size_t>(rows_max) * hidden_ * 4));
+    auto dev = [&](size_t b) { return fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(b)); };
+    r.h = bytes.h ? static_cast<bf16 *>(dev(*bytes.h)) : h[static_cast<size_t>(c)];
+    r.part = static_cast<float *>(dev(bytes.part));
     if (C > 1 && wire_ext_) {
       if (wire[static_cast<size_t>(c)]->rows_max < rows_max || wire[static_cast<size_t>(c)]->n_max < hidden_)
         throw std::invalid_argument("qwen35 mlp: the caller's wire is short of rows_max rows");
       r.wire = {};  // run_rows reads the caller's wire at each call (its bf16 flag stays the MLP's own: fp32)
-    } else if (C > 1) {
-      r.wire.inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), kernels::pair_rows_wire_words(rows_max, hidden_) * 4));
-      r.wire.error = static_cast<uint32_t *>(dev(64));
+    } else if (bytes.wire_inbox) {
+      r.wire.inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), *bytes.wire_inbox));
+      r.wire.error = static_cast<uint32_t *>(dev(*bytes.wire_error));
       r.wire.rows_max = rows_max;
       r.wire.n_max = hidden_;
     }
@@ -90,7 +132,7 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
     if (C > 1 && !wire_ext_) {
       r.wire.peer_inbox = rows_[static_cast<size_t>((c + 1) % C)].wire.inbox;
       kernels::pair_rows_wire_init(q, rows_max, hidden_, r.wire.inbox);
-      q.memset(r.wire.error, 0, 64);
+      q.memset(r.wire.error, 0, kStatusWordsBytes);
     }
     q.wait();
   }
@@ -100,7 +142,7 @@ void Mlp::reserve_rows(int rows_max, const std::vector<bf16 *> &h, const std::ve
 void Mlp::reserve_rows_gu() {
   if (rows_max_ < 1) throw std::logic_error("qwen35 mlp: reserve_rows_gu after reserve_rows");
   for (size_t c = 0; c < rows_.size(); ++c)
-    if (!rows_[c].gu) rows_[c].gu = static_cast<float *>(fab_.alloc(c, std::max<size_t>(static_cast<size_t>(rows_max_) * 2 * ipc_ * 4, 4096)));
+    if (!rows_[c].gu) rows_[c].gu = static_cast<float *>(fab_.alloc(c, card_alloc_bytes(gate_up_bytes(rows_max_, ipc_))));
 }
 
 // Card c's unfused gate | up of rows [lo, lo + rows) into the fp32 gu, the layer's gate / up deltas added, then swiglu
@@ -109,7 +151,7 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
   Rows &r = rows_[static_cast<size_t>(c)];
   Events &ev = ev_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
-  if (!r.gu) r.gu = static_cast<float *>(fab_.alloc(static_cast<size_t>(c), std::max<size_t>(static_cast<size_t>(rows_max_) * 2 * ipc_ * 4, 4096)));
+  if (!r.gu) r.gu = static_cast<float *>(fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(gate_up_bytes(rows_max_, ipc_))));
   const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
   float *gu = r.gu + static_cast<size_t>(lo) * 2 * ipc_;
   ev.gu = kernels::w4a16_gemm_pf(q, rows, xr, hidden_, w.gate_up.w, w.gate_up.scales, gu, 2 * ipc_, 2 * ipc_, hidden_);

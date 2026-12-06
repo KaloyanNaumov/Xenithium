@@ -158,11 +158,26 @@ inline DFlashOptions::TreeNoise tree_noise_of(std::string_view v) {
   return v == "on" ? DFlashOptions::TreeNoise::always : v == "auto" ? DFlashOptions::TreeNoise::by_temperature : DFlashOptions::TreeNoise::off;
 }
 
+// The VRAM a drafter takes on its fullest card (card 0: the selector's codebooks, DSpine's vocabulary tables), counted
+// before it loads from its checkpoint's tensor headers, its config.json and the target's lm_head, by the same plans and
+// sizes DFlash's constructor allocates with. Left out: the scratch of one pass's rows and the cards' wires (a few MiB,
+// part of the runtime's fitted share).
+struct DFlashVram {
+  double weights_bytes = 0;   // its matrices in their load format, the draft vocabulary's head rows, codebooks, bridge
+  double slot_bytes = 0;      // each slot's: the layers' KV rings and the deferred context rows
+  double capacity_bytes = 0;  // the rope tables over the target's tokens per slot
+  double prompt_bytes = 0;    // the feature rows of one prompt chunk
+  size_t snap_ring_bytes = 0; // one slot's context rings (ring_slot_bytes): what a prefix-cache snapshot copies
+};
+
 class DFlash {
  public:
   using bf16 = sycl::ext::oneapi::bfloat16;
   static constexpr int kRows = kernels::kMaxRows;
 
+  // The VRAM of a drafter these arguments would build on `cards` cards (the constructor's, without a device).
+  static DFlashVram vram(const std::string &dir, const std::string &target_dir, const std::vector<int64_t> &target_eos, int cards, int64_t capacity,
+                         const DFlashOptions &opt);
   // capacity: the target's tokens per slot (rope positions); target_dir: the target checkpoint (the draft-vocabulary rows).
   DFlash(Fabric &fab, const std::string &dir, const std::string &target_dir, const DFlashTarget &target, int64_t capacity, const DFlashOptions &opt);
   DFlash(const DFlash &) = delete;

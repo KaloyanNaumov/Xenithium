@@ -23,6 +23,9 @@ struct GdnSet {
     s.card = card;
     return s;
   }
+  // The shape and the layers from the config alone, no weights (`w` empty): what from() fills, and what the memory
+  // plan sizes the GDN buffers from before a load.
+  [[nodiscard]] static GdnSet layout(const Config &cfg, int cards, const std::vector<int> &only = {});
   // Only the layers present in the store are filled (`layers` lists them); the others stay default.
   static GdnSet from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<int> &only = {});
 };

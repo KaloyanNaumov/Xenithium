@@ -3,12 +3,18 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
+
 namespace xenithium::arch::qwen38 {
+
+kernels::HcShape hc_shape(const Config &cfg) { return kernels::HcShape{cfg.hc, cfg.hidden, cfg.hc_lowrank, static_cast<float>(cfg.rms_eps)}; }
+
+int hc_down_ld(const Config &cfg) { return dense_rows_padded(cfg.hc_lowrank + cfg.hc); }
 
 HcSet HcSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
   HcSet h;
-  h.shape = kernels::HcShape{cfg.hc, cfg.hidden, cfg.hc_lowrank, static_cast<float>(cfg.rms_eps)};
-  h.down_ld = (cfg.hc_lowrank + cfg.hc + 15) / 16 * 16;
+  h.shape = hc_shape(cfg);
+  h.down_ld = hc_down_ld(cfg);
   h.ple_layer = cfg.ple_layer;
   const std::string P = "model.language_model.";
   auto mixer = [&](int c, const std::string &pre, bool inject) {

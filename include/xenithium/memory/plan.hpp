@@ -1,0 +1,78 @@
+// Xenithium · the memory calculator: a load's demand (memory/demand.hpp) fitted into the memory a machine has
+// (memory/available.hpp). It answers how many KV tokens and hot experts the load will have, what each card and the host
+// RAM hold by part, and what will not work (plan-stage findings). The server's --plan prints a plan as JSON; the
+// launcher and other front ends read it back with from_json and show it with the words below, so every front end shows
+// the same numbers and the same findings.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "xenithium/memory/available.hpp"
+#include "xenithium/memory/demand.hpp"
+#include "xenithium/settings/finding.hpp"
+
+namespace xenithium::memory {
+
+struct Plan {
+  Demand demand{};
+  Available available{};
+  double card_gib = 0;      // the VRAM the plan fills on each card: the tightest card's free memory
+  int64_t kv_tokens = 0;    // the KV pool, over all slots
+  double kv_gib = 0;        // per card, with the rings
+  double runtime_gib = 0;   // the runtime, the reserve and what a grown pool keeps free (the plan's "scratch")
+  int64_t hot_experts = 0;  // routed experts in VRAM, over all layers
+  double hot_gib = 0;       // per card
+  double cold_gib = 0;      // pinned host RAM of the cold experts
+  double prefix_gib = 0;    // the prefix cache's pinned host RAM after the load's cut
+  std::vector<settings::Finding> findings{};
+
+  [[nodiscard]] double vram_used_gib() const;  // per card
+  [[nodiscard]] int64_t experts_total() const { return demand.experts ? demand.experts->total : 0; }  // 0 = no hot / cold split
+  [[nodiscard]] double pinned_gib() const;     // host RAM pinned for the process's life: cold experts, embedding, prefix cache
+  // Host RAM the pinned set may use: free now less the process's other RAM, the system's share and the load's peak.
+  [[nodiscard]] double host_room_gib() const;
+  [[nodiscard]] const settings::Finding *first_error() const;
+  // The VRAM refusal (rule memory.does-not-fit): nullptr when the pool fits the cards.
+  [[nodiscard]] const settings::Finding *vram_refusal() const;
+};
+
+// The plan of `d` on `a`. Never throws for memory: what does not fit is an error finding (rule memory.does-not-fit),
+// and the parts that do fit are filled as far as they go.
+[[nodiscard]] Plan fit(const Demand &d, const Available &a);
+
+// What a plan that does not fit could change: the demand at other slots, another max context or the auto pool
+// (nullopt: the arch refuses those settings for another reason).
+struct Variation {
+  std::optional<int> slots{};
+  std::optional<int64_t> context{};
+  bool auto_pool = false;
+};
+using DemandOf = std::function<std::optional<Demand>(const Variation &)>;
+// The largest values that fit, in the words a refusal ends with ("XEN_SLOTS=3 at XEN_CONTEXT=262144, or ..."). The plan
+// never lowers a setting itself (the value may be the user's, and nothing tells a user's value from a shipped one), so a
+// refusal names the most slots at the asked max context and the longest max context (whole 1,024-token steps) at the
+// asked slots, each found by re-planning (a candidate the arch refuses for any reason counts as not fitting), with VRAM
+// to spare on every card (the plan is an estimate; a named value must load).
+[[nodiscard]] std::string fitting_values(const Demand &asked, const DemandOf &demand_of, const Available &a);
+
+// The server's refusal text of a plan's first error: the message, then the fitting values when there are any.
+[[nodiscard]] std::string refusal_text(const settings::Finding &f);
+
+// ---- words (one text for every front end) ----
+// What a pool holds: "2 requests at the full 524,288-token max context, or all 16 slots at 69,440 tokens each".
+[[nodiscard]] std::string kv_capacity_text(int64_t kv_tokens, int64_t context, int slots);
+// "+29 %", "-50 %", "same": a value's pool against the current one ("" when either is 0).
+[[nodiscard]] std::string kv_delta_text(int64_t tokens, int64_t now);
+// "31.9", "120": a GiB figure as the plans show it.
+[[nodiscard]] std::string gib_text(double gib);
+
+// ---- JSON (--plan's output; front ends read it back) ----
+[[nodiscard]] std::string to_json(const Plan &p);
+// false when the text is not a plan.
+[[nodiscard]] bool from_json(std::string_view text, Plan &p);
+
+}  // namespace xenithium::memory

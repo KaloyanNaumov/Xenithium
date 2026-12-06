@@ -9,16 +9,36 @@ namespace xenithium::arch {
 
 namespace k = kernels;
 
-HeadCands::HeadCands(Fabric &fab, int vocab_per_card, int max_rows) : fab_(fab), vpc_(vocab_per_card), rows_(max_rows) {
+namespace {
+
+// One card's candidate buffers: the select kernel's scratch, the tile ids and their 16 values per row.
+struct CandBytes {
+  size_t scratch = 0, tiles = 0, vals = 0;
+};
+
+CandBytes cand_bytes(int vocab_per_card, int max_rows) {
   // tiles per row and card: kHeadTilesMax per part (a row past 8,192 tiles - TP1's whole vocabulary - selects per part)
-  const size_t C = fab_.size(), T = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
+  const size_t T = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vocab_per_card)), R = static_cast<size_t>(max_rows);
+  return {.scratch = k::head_select_scratch_bytes(vocab_per_card), .tiles = R * T * 4, .vals = R * T * 16 * 4};
+}
+
+}  // namespace
+
+size_t HeadCands::card_bytes(int vocab_per_card, int max_rows) {
+  const CandBytes b = cand_bytes(vocab_per_card, max_rows);
+  return b.scratch + b.tiles + b.vals;
+}
+
+HeadCands::HeadCands(Fabric &fab, int vocab_per_card, int max_rows) : fab_(fab), vpc_(vocab_per_card), rows_(max_rows) {
+  const size_t C = fab_.size();
+  const CandBytes b = cand_bytes(vpc_, rows_);
   for (size_t c = 0; c < C; ++c) {
-    scratch_.push_back(fab_.alloc(c, k::head_select_scratch_bytes(vpc_)));
-    tiles_.push_back(static_cast<int32_t *>(fab_.alloc(c, R * T * 4)));
-    vals_.push_back(static_cast<float *>(fab_.alloc(c, R * T * 16 * 4)));
+    scratch_.push_back(fab_.alloc(c, b.scratch));
+    tiles_.push_back(static_cast<int32_t *>(fab_.alloc(c, b.tiles)));
+    vals_.push_back(static_cast<float *>(fab_.alloc(c, b.vals)));
   }
-  host_tiles_ = static_cast<int32_t *>(fab_.alloc_host(C * R * T * 4));
-  host_vals_ = static_cast<float *>(fab_.alloc_host(C * R * T * 16 * 4));
+  host_tiles_ = static_cast<int32_t *>(fab_.alloc_host(C * b.tiles));
+  host_vals_ = static_cast<float *>(fab_.alloc_host(C * b.vals));
 }
 
 HeadCands::~HeadCands() {

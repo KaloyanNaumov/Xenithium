@@ -78,8 +78,6 @@ void ExpertStore::start_reads(const model::Checkpoint &ck, const model::BulkOpti
       std::function<void()>{}, std::move(gate));
 }
 
-size_t ExpertStore::reader_bytes() const { return reader_ ? reader_->pool.held_bytes() : 0; }
-
 uint64_t blob_hash(const uint8_t *p, size_t n) {
   uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
   size_t i = 0;

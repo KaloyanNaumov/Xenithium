@@ -6,7 +6,7 @@
 
 namespace xenithium::arch::qwen35 {
 
-AttnSet AttnSet::from(const load::DenseStore &dense, const Config &cfg, int cards, kernels::QsaKv kv, const std::vector<int> &only) {
+AttnSet AttnSet::layout(const Config &cfg, int cards, kernels::QsaKv kv, const std::vector<int> &only) {
   const bool qwen = cfg.head_dim == kernels::kQsaDim && cfg.attn_output_gate && cfg.qk_norm && cfg.partial_rotary * cfg.head_dim == kernels::kQsaRot;
   const bool llama = cfg.head_dim == 128 && !cfg.attn_output_gate && !cfg.qk_norm && cfg.partial_rotary == 1.0 && cfg.q_heads == 7 * cfg.kv_heads;
   const bool flint = cfg.flint && cfg.head_dim == 128 && !cfg.attn_output_gate && cfg.qk_norm && cfg.partial_rotary == 1.0 && cfg.q_heads == 8 * cfg.kv_heads &&
@@ -26,11 +26,19 @@ AttnSet AttnSet::from(const load::DenseStore &dense, const Config &cfg, int card
       a.rot.push_back(cfg.sliding[static_cast<size_t>(l)] ? 128 : 0);
     }
   }
-  a.w.assign(static_cast<size_t>(cards), std::vector<kernels::GqaWeights>(static_cast<size_t>(cfg.layers)));
   for (int l = 0; l < cfg.layers; ++l) {
     if (!cfg.full_attention[l]) continue;
     if (!only.empty() && std::find(only.begin(), only.end(), l) == only.end()) continue;
     a.layers.push_back(l);
+  }
+  return a;
+}
+
+AttnSet AttnSet::from(const load::DenseStore &dense, const Config &cfg, int cards, kernels::QsaKv kv, const std::vector<int> &only) {
+  AttnSet a = layout(cfg, cards, kv, only);
+  const bool flint = !a.window.empty();  // (layout fills the windows for arch flint's shape only)
+  a.w.assign(static_cast<size_t>(cards), std::vector<kernels::GqaWeights>(static_cast<size_t>(cfg.layers)));
+  for (const int l : a.layers) {
     for (int c = 0; c < cards; ++c) {
       const auto s = a.shape_of(c);
       const std::string L = cfg.prefix + "layers." + std::to_string(l) + ".self_attn.";

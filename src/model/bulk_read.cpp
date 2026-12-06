@@ -92,13 +92,6 @@ BulkOptions BufferPool::options(BulkOptions base) {
   return base;
 }
 
-size_t BufferPool::held_bytes() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  size_t s = 0;
-  for (const auto &b : blocks_) s += b.cap;
-  return s;
-}
-
 BulkBuffer bulk_read(const Checkpoint &ck, const std::vector<const TensorInfo *> &tensors, const BulkOptions &opt) {
   const auto t0 = std::chrono::steady_clock::now();
   BulkBuffer out;

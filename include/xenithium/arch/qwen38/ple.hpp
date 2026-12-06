@@ -20,4 +20,9 @@ struct PleSet {
   static PleSet from(const load::DenseStore &dense, const Config &cfg, int cards);
 };
 
+// The PLE block's shape, and key_proj | value_proj's rows padded to whole dense row tiles (the kv matrix's n): what
+// PleSet::from checks the weights against and what the buffers are sized by.
+[[nodiscard]] kernels::PleShape ple_shape(const Config &cfg);
+[[nodiscard]] int ple_kv_n(const Config &cfg);
+
 }  // namespace xenithium::arch::qwen38

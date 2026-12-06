@@ -45,10 +45,12 @@
 #include "xenithium/arch/qwen35/lora.hpp"
 #include "xenithium/arch/qwen35/mlp.hpp"
 #include "xenithium/arch/qwen35/mtp.hpp"
+#include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/load/dense_store.hpp"
+#include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/kv_pages.hpp"
@@ -307,6 +309,159 @@ struct PfProfile {
 
 namespace trained_qsa { class Device; }
 
+// The tokens one slot holds (ModelOptions::context rounded up to whole 64-token pages, at least one page).
+[[nodiscard]] int64_t slot_capacity(const ModelOptions &opt);
+// Whether the drafters' draft-vocabulary rows come from the target's int4 lm_head (ModelOptions::draft_head, auto =
+// as the target's head).
+[[nodiscard]] bool draft_rows_w4(const ModelOptions &opt);
+// The dense store's plan a load with these options reads: the arch's plan with the lm_head in the format the options
+// pick (int4 rows; with a rescoring head the int8 rows too, under kHeadI8Key). The memory plan sizes the weights from it.
+[[nodiscard]] std::vector<model::DenseSpec> dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt);
+// The rows of one decode step: 8 for arch llama / flint (eight_rows), else 16, or ModelOptions::step_rows when set
+// (at most 8 / 32). Unchecked: the model refuses a value outside 8, 16, 32.
+[[nodiscard]] int step_rows_of(const ModelOptions &opt, bool eight_rows);
+// The block drafter's options a load with these options builds it with; the memory plan counts it with the same.
+[[nodiscard]] DFlashOptions dflash_options_of(const ModelOptions &opt, bool eight_rows);
+
+// ---- what a load derives from the config and the options before it allocates ----
+// Model's constructor sizes its buffers with these functions and model_vram (runtime_vram.hpp) counts them with the
+// same, so the memory plan and the load cannot drift apart. eight_rows: arch llama / flint (8-row steps).
+
+// The rows the step buffers hold (head, MLP, mixers, drafters): a pass's (at least 16) or the load's prefill_short,
+// whichever is more.
+[[nodiscard]] int step_buffer_rows(const ModelOptions &opt, bool eight_rows);
+// A segment's rows at most, the GDN's pending logs: 4, 8 with a block drafter or rows8, 16 with seg_rows 16 (unchecked:
+// the model refuses another seg_rows).
+[[nodiscard]] int segment_rows_of(const ModelOptions &opt);
+// Arch flint: the rows a sliding layer's KV ring holds beyond its window: a step's, or a many-row prefill chunk's.
+[[nodiscard]] int ring_rows_of(const Config &cfg, const ModelOptions &opt, int rows_cap);
+// The rows a prefill chunk runs at (ModelOptions::prefill_chunk_run, else prefill_chunk).
+[[nodiscard]] int prefill_chunk_rows(const ModelOptions &opt);
+// The YaRN factors of the rotary table over `capacity` positions (none for arch flint: its rotary layers attend within
+// a window and its full-attention layers have no rotary).
+[[nodiscard]] kernels::QsaYarn rope_yarn_of(const Config &cfg, int64_t capacity);
+// YaRN tiers (ModelOptions::yarn_tiers): each tier's positions below the context's (trained x 2^k), ascending; empty =
+// one factor for every request. The rotary table holds the context's rows, then each tier's.
+[[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
+[[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
+// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
+// Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
+// options it builds it with.
+[[nodiscard]] bool loads_mtp(const ModelOptions &opt);
+[[nodiscard]] MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows);
+// What Mlp::reserve_rows takes from the model at the load (none: the prefill slices run the decode MLP).
+[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards);
+// The k each kernel workspace the load reserves is sized for (the reserve and the memory plan read the same):
+// the W4A8 prefill's activation codes (w4a16_pf_a8_reserve: the widest k a many-row W4 GEMM reads), arch flint's
+// affine row sums (w4a16_pf_aff_reserve: its widest W4 matrix k on a card), the W4A8 decode's codes
+// (w4a8_rows_reserve: the widest k of the matrices it registers on a card).
+[[nodiscard]] int prefill_a8_max_k(const Config &cfg);
+[[nodiscard]] int prefill_aff_max_k(const Config &cfg, int cards);
+[[nodiscard]] int decode_a8_max_k(const Config &cfg, int cards);
+
+// The rows and lengths one load derives (Model's cap_, step_rows_, rows_cap_, rows_max_ and ring_rows_).
+struct ModelDims {
+  int cards = 0, slots = 0;
+  int64_t capacity = 0;   // tokens per slot (slot_capacity)
+  int step_rows = 0;      // step_rows_of
+  int rows_cap = 0;       // step_buffer_rows
+  int seg_rows = 0;       // segment_rows_of
+  int ring_rows = 0;      // ring_rows_of
+};
+[[nodiscard]] ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, bool eight_rows);
+
+// One GDN layer's per-slot state strides on a card (GdnState::slot_S / slot_win / slot_y / slot_ab, elements).
+struct GdnSlotElems {
+  size_t S = 0, win = 0, y = 0, ab = 0;
+};
+[[nodiscard]] GdnSlotElems gdn_slot_elems(const GdnSet &gdn, int card, int seg_rows);
+
+// Model's own decode buffers on one card, in bytes before the card_alloc_bytes floor; optional = allocated only under
+// its condition. state(): what grows with the slots or the context; scratch(): the rest.
+struct ModelStepBytes {
+  size_t accept = 0, pos = 0, seg = 0;
+  int gdn_layers = 0;                                    // each holds the four state buffers below
+  size_t gdn_S = 0, gdn_win = 0, gdn_y = 0, gdn_ab = 0;  // one layer's, every slot (win, y, ab: one per parity)
+  std::optional<size_t> tree_S, tree_rows;               // the tree steps' scratch (8- / 16-row segments, GDN layers)
+  std::optional<size_t> gdn_y_rows;                      // the GDN's projections of a step's rows (GDN layers)
+  size_t gdn_core = 0, gdn_partial = 0;
+  size_t attn_y = 0, attn_q = 0, attn_part = 0, attn_o = 0, attn_partial = 0;
+  std::optional<size_t> select_keys, select_pages, select_counts;  // page selection (attn_select)
+  std::optional<size_t> self_keys, self_counts;  // select_self: every attention layer's score keys, every slot's counts
+  size_t mix = 0, rope = 0;
+  std::optional<size_t> wire_inbox;  // TP2: the mixers' two-card sum, a mailbox
+  size_t wire_error = 0;
+  [[nodiscard]] size_t state() const;
+  [[nodiscard]] size_t scratch() const;
+};
+[[nodiscard]] ModelStepBytes model_step_bytes(const Config &cfg, const ModelOptions &opt, const GdnSet &gdn, const AttnSet &attn, const ModelDims &dims,
+                                              int card);
+
+// The many-row stages' chunk scratch, one arena per card: the GDN set, the attention set (but q) and the MLP's h run in
+// turn on the card's in-order compute queue, so they share it and it holds the largest. Each piece starts at a multiple
+// of kPfArenaAlign bytes.
+inline constexpr size_t kPfArenaAlign = 4096;
+[[nodiscard]] constexpr size_t pf_arena_aligned(size_t bytes) { return (bytes + kPfArenaAlign - 1) / kPfArenaAlign * kPfArenaAlign; }
+struct PfArenaBytes {
+  size_t gdn = 0;                               // the GDN set, aligned pieces summed (0: no GDN layer)
+  size_t attn_y = 0, attn_part = 0, attn_o = 0;  // the attention set's pieces
+  size_t mlp_h = 0;
+  [[nodiscard]] size_t total() const;  // the largest set
+};
+[[nodiscard]] PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet &attn, int cards, int card, int rows);
+
+// The many-row prefill path's own buffers on one card (prefill_slices false).
+struct ModelRowsPathBytes {
+  size_t arena = 0, partial = 0, q = 0;
+  std::optional<size_t> sdpa, page_sets;  // the oneDNN attention's scratch, a page-selected prefill's page sets
+  std::optional<size_t> split_recv, split_stage, split_seq_tab;  // TP2: the split sum
+  std::optional<size_t> split_flags, wire_inbox;                 // TP2: the split's flags and the chunk sum, mailboxes
+};
+// Model's prefill chunk buffers on one card (bytes before the card_alloc_bytes floor).
+struct ModelPrefillBytes {
+  size_t rows = 0;  // each of the four chunk row buffers (residual, norm, mixer, MLP)
+  size_t codes = 0, code_scales = 0, code_scales_rows = 0;  // the norm's W4A8 codes and their scales
+  size_t pos = 0, accept = 0;
+  std::optional<ModelRowsPathBytes> many_rows;
+  [[nodiscard]] size_t state() const;  // what grows with the context: the sdpa scratch, the page sets
+  [[nodiscard]] size_t scratch() const;
+};
+[[nodiscard]] ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt, const GdnSet &gdn, const AttnSet &attn,
+                                                    const ModelDims &dims, int card);
+// The rows of pf_xq / pf_xs (the norm's codes): the chunk's rows rounded up to 32.
+[[nodiscard]] int prefill_codes_ld(int prefill_chunk);
+
+// One prefix-cache snapshot on card `card` (Model::snap_bytes) without the block drafter's rings: every GDN layer's S
+// and window, arch flint's sliding layers' ring windows (ring_snapshot_bytes, the snapshot's tail).
+[[nodiscard]] size_t snapshot_bytes_of(const GdnSet &gdn, const AttnSet &attn, int ring_rows, int card);
+[[nodiscard]] size_t ring_snapshot_bytes(const AttnSet &attn, int ring_rows, int card);
+// The KV page table on each card ([slots][slot pages] ints), and arch flint's sliding layers' ring table (none
+// without sliding layers).
+[[nodiscard]] size_t kv_table_bytes(const ModelOptions &opt);
+[[nodiscard]] std::optional<size_t> ring_table_bytes(const AttnSet &attn, int ring_rows, int slots);
+// Arch flint: the sliding layers' KV rings on card c, every slot's (apart from the pool's pages; Model::ring_bytes_of).
+[[nodiscard]] size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int card);
+// The sliding rings of a load with these options on its fullest card (the memory plan books them beside the pool).
+[[nodiscard]] size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards);
+// A chunk's own rope rows (M-RoPE or YaRN tiers), allocated at their size and a page beyond.
+[[nodiscard]] size_t chunk_rope_bytes(const ModelOptions &opt, int rot);
+
+// The buffers the load allocates on one card after its components: the MTP passes' records, the page tables, the
+// prefix cache's device buffers and the tiers' chunk rope rows.
+struct ModelLateBytes {
+  std::optional<size_t> mtp_records, mtp_drafts;  // the MTP passes' segment records; their drafts (card 0)
+  size_t kv_table = 0;
+  std::optional<size_t> ring_table;
+  std::optional<size_t> fork_pages, snap_stage, snap_capture;  // snap_stage: each of the two staging buffers
+  std::optional<size_t> chunk_rope;                            // YaRN tiers; allocated at its size (no floor)
+  [[nodiscard]] size_t snapshot() const;  // the prefix cache's buffers
+  [[nodiscard]] size_t state() const;     // the page tables, the fork's page pairs
+  [[nodiscard]] size_t scratch() const;
+};
+[[nodiscard]] ModelLateBytes model_late_bytes(const Config &cfg, const ModelOptions &opt, const GdnSet &gdn, const AttnSet &attn, const ModelDims &dims,
+                                              int card, const ModelVramInputs &inputs);
+
 class Model {
  public:
   static constexpr int kRows = kernels::kGdnRows;  // rows per sequence in a step (a step: up to kStepRows32 in all)
@@ -471,7 +626,7 @@ class Model {
   // next (with a drafter): the token after the n (-1 = unknown: the drafter KV of the last row waits for
   // draft_after_prefill).
   void prefill(const int32_t *ids, int n, const std::function<void(int64_t, int)> &on_rows = {}, int32_t next = -1);
-  int prefill_chunk() const { return opt_.prefill_chunk_run > 0 ? opt_.prefill_chunk_run : opt_.prefill_chunk; }
+  int prefill_chunk() const { return prefill_chunk_rows(opt_); }
   // The prefix cache's alignment (StepModel::snap_align): 64 where a row's bits do not depend on its prefill call's size
   // (no fa-body context splits, no library GEMM route); else the prefill chunk, so a cached continuation runs the very
   // calls a cold read runs (the tail splits and the library-vs-own GEMM choice follow the call's rows).
@@ -643,8 +798,8 @@ class Model {
   double draft_ms() const { return draft_ms_; }
 
  private:
-  static void llama_prefill(ModelOptions &o);  // arch llama: the prefill paths built at head_dim 128 (model.cpp)
-  static void flint_options(ModelOptions &o);  // arch flint: the prefill paths its kernels take (model.cpp)
+  // arch llama / flint: opt_ as arch_options gives it, their W4 GEMMs without W4A8 (model.cpp)
+  void apply_arch_options(bool llama, bool flint);
   // the decoder norms (kernels::rms_norm plain): 0 = (1 + w), 1 = arch llama's bf16(w x bf16(y)), 2 = arch flint's bf16(w x y)
   int plain_norm() const { return cfg_.flint ? 2 : !cfg_.norm_offset ? 1 : 0; }
   struct DSeg {  // a segment the drafter runs: its slot, the position of its pass-1 row 0, its kept rows
@@ -931,7 +1086,6 @@ class Model {
   size_t cap_gdn_off(int c, int l) const;  // layer l's S in the capture buffer (its window right after)
   void snap_copy(int slot, SnapRec &r, bool save);
   // arch flint: the sliding layers' ring windows in a snapshot (model.cpp)
-  static constexpr int kRingSnapPages = 10;  // >= (window 513 - 1) / 64 + 2
   size_t ring_snap_bytes(int c) const;
   sycl::event ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, char *buf, bool save, sycl::event dep);
 };

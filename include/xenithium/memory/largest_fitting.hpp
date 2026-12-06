@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace xenithium::serve {
+namespace xenithium::memory {
 
 // The largest multiple of `step` below `value` at which `fits` holds: nullopt = none does (or `value` <= `step`).
 // `fits` must be monotone the way memory is: once it holds at some value it holds at every smaller one (fewer slots, a
@@ -23,4 +23,4 @@ template <std::predicate<int64_t> Fits>
   return lo * step;
 }
 
-}  // namespace xenithium::serve
+}  // namespace xenithium::memory

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,8 +96,14 @@ enum class EngineRule : uint8_t {
   unreadable_checkpoint,  // a checkpoint or drafter directory the load would refuse too
   cards,  // the cards of the deployment against the visible devices
   memory,  // the memory plan does not fit the card
+  host_memory,  // the host RAM the load pins (and its peak) past the free RAM: the process would be OOM-killed
+  prefix_cut,  // warning: the load cuts the prefix cache to the host RAM left
+  hot_cut,  // warning: a pinned hot-expert count past what fits is cut by the load
+  cards_busy,  // warning: other processes hold VRAM on the setup's cards
 };
 [[nodiscard]] const Rule &engine_rule(EngineRule r);
+// Every EngineRule's rule, in the enum's order (the docs list them).
+[[nodiscard]] std::span<const Rule> engine_rules();
 
 // 1234567 -> "1,234,567": how a message shows a count.
 [[nodiscard]] std::string with_commas(int64_t v);

@@ -20,6 +20,8 @@ class HeadCands {
  public:
   // Allocates per-card scratch for up to max_rows rows (device buffers at construction: before any VRAM fit).
   HeadCands(Fabric &fab, int vocab_per_card, int max_rows);
+  // The VRAM one card's buffers take (the same sizes the constructor allocates); the memory plan counts it.
+  [[nodiscard]] static size_t card_bytes(int vocab_per_card, int max_rows);
   HeadCands(const HeadCands &) = delete;
   HeadCands &operator=(const HeadCands &) = delete;
   ~HeadCands();

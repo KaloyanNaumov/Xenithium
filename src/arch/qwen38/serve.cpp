@@ -21,8 +21,11 @@
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/load/dense_layout.hpp"
+#include "xenithium/memory/demand.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/vision.hpp"
@@ -93,19 +96,6 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
                              " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
                              " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
-}
-
-// The prompt attention's scratch past the default's per card (--plan): the partials of --qsa-prefill-rows rows at the
-// 8-tile tiling over the 64 rows' at the decode's tiling, and xmx's q codes.
-double qsa_prefill_extra_gib(const serve::Options &o, const Config &c, const ModelOptions &mo) {
-  constexpr double kGiB = 1073741824.0;
-  const int chunk = mo.prefill_chunk, B = kernels::kQsaRowsBatch;
-  const int rows = std::min(mo.qsa_prefill_rows, (chunk + B - 1) / B * B);
-  const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
-  const size_t base = kernels::qsa_part_floats_tiles(s, B, 1) * 4;
-  size_t bytes = std::max(kernels::qsa_part_floats_tiles(s, rows, kernels::kQsaPfTiles) * 4, base) - base;
-  if (mo.qsa_prefill == kernels::QsaPrefillAttn::xmx) bytes += kernels::qsa_pf_xmx_qcode_bytes(s, rows);
-  return static_cast<double>(bytes) / kGiB;
 }
 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
@@ -188,25 +178,48 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   return mo;
 }
 
-// --plan: the memory a launch will have, before it. An ESTIMATE of the load's own arithmetic, per card:
+// The expert blobs a load sets aside out of the hot experts' VRAM once some experts stay cold (cold_vram: the sizes the
+// load allocates), with their tables counted as whole blobs of the expert stride.
+int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards, size_t stride) {
+  const ColdVram cv = cold_vram(c, mo, cards);
+  return cv.blobs + static_cast<int64_t>((cv.table_bytes + stride - 1) / stride);
+}
+
+// --plan: what a launch takes, before it (memory::Demand; the memory calculator fits it to the cards). An ESTIMATE of the
+// load's own arithmetic, per card:
 //   room    = the card - the weights - the runtime (scratch, states, graphs, staging) - the reserve
 //   KV pool = a number: that many tokens; auto: the room every routed expert leaves (room - all experts), at least
 //             min(slots, 4) contexts of at most the trained length (serve::shared_pool_auto), at most slots x max context
 //   hot     = what the room holds after the pool, at most every expert (a pinned --hot is cut to it)
 // Experts come before the pool: while some stay cold, every pool GiB is ~800 experts read over PCIe, so the auto pool
-// grows past its least only once every expert has its place (TP4 here). Weights and KV bytes per token from the arch
-// budget (the KV is exact: the QSA pages' K, V, scales and compressed keys); kRuntimeGiB (the rest the budget does not
-// model: GDN states per slot, prefill scratch per chunk row, graphs, staging) and kMtpGiB = the --mtp drafter's weights
-// per card are fitted to loads.
-std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
-  constexpr double G = 1073741824.0, kMtpGiB = 0.42;
-  constexpr double kDFlashGiB = 0.37;  // the DFlash drafter (no KV pages in the pool)
-  const int chunk_rows = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  // + the wide steps' scratch (--step-rows 64: the MoE's per-slot partials at 64 rows; 128: the per-row decode buffers
-  // at 128 rows, the QSA score grid first, fitted to a 64-slot load's KV pool)
-  constexpr double kRows64GiB = 0.42, kRows128GiB = 0.06;
-  const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) + (step_rows_of(o) > kernels::kStepRows32 ? kRows64GiB : 0.0) +
-                             (step_rows_of(o) > kernels::kStepRows64 ? kRows128GiB : 0.0);
+// grows past its least only once every expert has its place (TP4 here). Every size the code fixes is the load's own:
+// the weights from the dense plans sized from the checkpoints' tensors (dense_plan_of, mtp_dense_plan_of,
+// load::dense_card_bytes) and the experts' blobs (expert_card_layout); the runtime's buffers (model_vram, cold_vram:
+// the functions the load sizes them with); the KV bytes per token from the arch budget (the QSA pages' K, V, scales and
+// compressed keys); the DFlash drafter from its checkpoint and config (DFlash::vram). Fitted to loads, as no code sizes
+// it (graphs, queues, the kernels' first-use workspaces, the driver's own): the Unsized parts below (TP2 and TP4 at 4
+// to 32 slots, with and without the DFlash or MTP drafter, the plan at or below each load; what splits over the cards
+// scales by 2 / cards, TP1 is that extrapolation, not measured here).
+// Host RAM: the pinned set (cold experts, embedding, the prefix cache), and while the load runs the early expert
+// reader's layers read ahead of their packing plus the packing's staging per card, fitted to the same loads
+// (MemAvailable sampled every 0.2 s through each load).
+memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
+  constexpr double G = memory::kGiB;
+  const int cards = o.tp;  // TP1, TP2 or TP4
+  const double split = 2.0 / cards;  // a TP2 card's share of what splits over the cards
+  // What no size function counts (step and prompt graphs, queues and command lists, the kernels' first-use workspaces,
+  // the driver's own), fitted so the plan's room stays 0.05 GiB under the loads' (their run-to-run spread): a part every
+  // card holds whole and a part split over the cards; a drafter's graphs and kernels add theirs. The step graphs a load
+  // records once its pool grows past the least (every expert hot) take what Model::pool_fill_keep_gib keeps free, down
+  // to the VRAM floor: no part of their own. Measured: TP2 at 4 and 16 slots, TP4 at 4, 16 and 32 (both with and
+  // without the DFlash drafter), the MTP drafter at TP2 and TP4 with 16 slots.
+  struct Unsized {
+    double whole_gib{}, split_gib{};
+    [[nodiscard]] double gib(double split_share) const { return whole_gib + split_gib * split_share; }
+  };
+  constexpr Unsized kTargetUnsized{.whole_gib = 0.323, .split_gib = 0.0}, kMtpUnsized{.whole_gib = 0.0, .split_gib = 0.116},
+                    kDFlashUnsized{.whole_gib = 0.050, .split_gib = 0.0};
+  constexpr double kLoadStagingGibPerCard = 1.8;  // host staging of the experts' packing and upload, per card
   serve::Options oo = o;
   oo.hot_rank.clear();  // the ranking does not move the counts
   const ModelOptions mo = model_options(oo, cfg);
@@ -214,57 +227,75 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
-  const int cards = o.tp;  // TP1, TP2 or TP4
   p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   const model::Budget b = arch->budget(ck, p);
-  serve::MemPlan m;
-  m.arch = "qwen38", m.exact = false, m.cards = cards, m.card_gib = p.vram_gib;
-  for (const auto &r : b.rows)
-    if (r.name.rfind("KV cache", 0) != 0) m.weights_gib += r.resident_bytes / G;
-  if (!mo.mtp_dir.empty()) m.weights_gib += kMtpGiB;
-  if (!mo.dflash_dir.empty()) m.weights_gib += kDFlashGiB;
-  m.scratch_gib = kRuntimeGiB + o.reserve_gib + vision_plan(o, cfg).max_gib() + qsa_prefill_extra_gib(o, c, mo);
-  if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
-    m.scratch_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
   size_t stride = 0;
   expert_card_layout(c, cards, true, &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or FP8)
-  m.moe_layers = c.layers, m.experts_total = static_cast<int64_t>(c.layers) * c.experts;
-  // the KV pool in 64-token pages (Model::kv_pool_pages_for)
-  constexpr int64_t kPage = 64;
-  const double page = b.kv_bytes_per_token * kPage;
-  const int64_t all_pages = static_cast<int64_t>(o.slots) * ((o.context + kPage - 1) / kPage);
-  int64_t pages = mo.kv_pool_tokens > 0 ? std::min((mo.kv_pool_tokens + kPage - 1) / kPage, all_pages) : all_pages;
-  if (mo.kv_pool_fill) {
-    const double experts = static_cast<double>(m.experts_total) * static_cast<double>(stride);
-    const double keep = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage);
-    const double left = (m.card_gib - m.weights_gib - m.scratch_gib - keep) * G - experts;
-    const int64_t least = pages;
-    pages = std::clamp<int64_t>(left > 0 ? static_cast<int64_t>(left / page) : 0, least, all_pages);
-    if (pages > least) m.scratch_gib += keep;  // the bound-bucket graphs then take it (it shows in the VRAM total)
+  // the weights as the load reads them: the dense store's plans sized from the checkpoints' tensors; the MTP layer also
+  // holds its own routed experts in the target's blob layout
+  double weights_gib = static_cast<double>(std::ranges::max(load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo, cards).specs, cards))) / G;
+  if (!mo.mtp_dir.empty()) {
+    const bool kv_by_tokens = mo.kv_split == kernels::QsaKvSplit::tokens && c.kv_heads < cards;  // (QsaShape::kv_ways() > 1)
+    const auto mck = model::Checkpoint::open(mo.mtp_dir);
+    const size_t mtp_dense = std::ranges::max(load::dense_card_bytes(mck, mtp_dense_plan_of(mck, mo, kv_by_tokens).specs, cards));
+    weights_gib += static_cast<double>(mtp_dense + static_cast<size_t>(c.experts) * stride) / G;
   }
-  m.kv_tokens = pages * kPage;
-  m.kv_gib = static_cast<double>(pages) * page / G;
-  // every routed expert may stay cold (in host memory), but the weights, the runtime, the reserve and the KV pool must
-  // fit the card: refused otherwise, with the GiB short
-  const double fixed_gib = m.weights_gib + m.scratch_gib;
-  if (fixed_gib >= m.card_gib)
-    throw serve::model_exceeds_card(m, {.weights_gib = m.weights_gib, .runtime_gib = m.scratch_gib - o.reserve_gib, .kept_free_gib = o.reserve_gib});
-  if (fixed_gib + m.kv_gib > m.card_gib)
-    throw serve::kv_exceeds_card("a pool of " + std::to_string(m.kv_tokens) + " tokens", m.kv_gib, m.card_gib - fixed_gib,
-                                 "lower XEN_KV_POOL_TOKENS, XEN_CONTEXT or XEN_SLOTS");
-  const double room = (m.card_gib - m.weights_gib - m.kv_gib - m.scratch_gib) * G;
-  const int64_t fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)), 0, m.experts_total);
-  m.hot_experts = mo.hot >= 0 ? std::min<int64_t>(mo.hot, fit) : fit;  // the load cuts a pinned count to the fit
-  m.hot_gib = static_cast<double>(m.hot_experts) * stride / G;
-  m.context = o.context, m.slots = o.slots;
-  m.cold_gib = static_cast<double>(m.experts_total - m.hot_experts) * stride * cards / G;
-  m.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G;
-  m.prefix_gib = mo.snap_gib;
-  const util::HostMem hm = util::host_mem();
-  m.host_total_gib = hm.total / G, m.host_available_gib = hm.available / G;
-  m.host_other_gib = util::kLoadHostOverheadGib, m.host_keep_gib = util::kHostKeepGib;
-  return serve::plan_json(m);
+  // the runtime as the load allocates it (model_vram: the functions its buffers are sized with), the image tower, and
+  // what no function sizes
+  const ModelVram mv = model_vram(c, mo, cards);
+  double state_gib = static_cast<double>(mv.state_bytes) / G;
+  double runtime_gib = static_cast<double>(mv.scratch_bytes) / G + vision_plan(o, cfg).max_gib() + kTargetUnsized.gib(split);
+  if (!mo.mtp_dir.empty()) {
+    if (model::Checkpoint::open(mo.mtp_dir).find(kMtpDraftHeadCodes)) {  // the int2 draft head beside the dense store
+      const MtpDraftHeadBytes h = mtp_draft_head_bytes(c, cards);
+      weights_gib += static_cast<double>(h.codes + h.scales) / G;
+    }
+    runtime_gib += kMtpUnsized.gib(split);
+  }
+  if (!mo.dflash_dir.empty()) {  // the DFlash drafter as its load builds it (no KV pages in the pool)
+    const arch::DFlashVram dv = arch::DFlash::vram(mo.dflash_dir, o.model_dir, c.eos, cards, slot_capacity(mo), dflash_options_of(mo));
+    weights_gib += dv.weights_bytes / G;
+    state_gib += (dv.slot_bytes * o.slots + dv.capacity_bytes) / G;
+    runtime_gib += dv.prompt_bytes / G + kDFlashUnsized.gib(split);
+    // the prefix cache's snapshot stage holds one slot's drafter rings too (Model::snap_bytes; model_vram counts the
+    // target's pieces)
+    if (mo.snap_gib > 0) runtime_gib += static_cast<double>(dv.snap_ring_bytes) / G;
+  }
+  if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
+    runtime_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
+  // the KV pool in 64-token pages (Model::kv_pool_pages_for): a pool of a set size holds at most every slot's context
+  constexpr int64_t kPage = 64;
+  const int64_t all_tokens = static_cast<int64_t>(o.slots) * ((o.context + kPage - 1) / kPage) * kPage;
+  const memory::PoolSizing sizing = mo.kv_pool_fill            ? memory::PoolSizing::after_experts
+                                    : mo.kv_pool_tokens > 0 ? memory::PoolSizing::fixed
+                                                            : memory::PoolSizing::per_slot;
+  return {.arch = "qwen38",
+          .cards = cards,
+          .slots = o.slots,
+          .context = o.context,
+          .card = {.weights_gib = weights_gib, .state_gib = state_gib, .runtime_gib = runtime_gib, .reserve_gib = o.reserve_gib},
+          .kv = {.sizing = sizing,
+                 .bytes_per_token = b.kv_bytes_per_token,
+                 .page_tokens = kPage,
+                 .asked_tokens = std::min(mo.kv_pool_tokens, all_tokens),
+                 .least_tokens = mo.kv_pool_tokens,
+                 // a pool of a set size: the load books it with the rest, the reserve kept free
+                 .first_check_keep_gib = o.reserve_gib,
+                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage)},
+          .experts = memory::ExpertDemand{.total = static_cast<int64_t>(c.layers) * c.experts,
+                                          .moe_layers = c.layers,
+                                          .card_bytes_each = static_cast<double>(stride),
+                                          .host_bytes_each = static_cast<double>(stride) * cards,
+                                          .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
+                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride)},
+          .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
+                   .prefix_gib = mo.snap_gib,
+                   .process_gib = util::kLoadHostOverheadGib,
+                   .keep_gib = util::kHostKeepGib,
+                   // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)
+                   .load_peak_gib = (reads_experts_ahead(o.model_dir, mo.moe_tp, cards) ? kExpertReadAhead * expert_read_bytes_per_layer(c) / G : 0.0) +
+                                    kLoadStagingGibPerCard * cards}};
 }
 
 class Backend final : public serve::Backend {
@@ -441,7 +472,7 @@ class Backend final : public serve::Backend {
 serve::BackendEntry serve_entry() {
   return {"qwen38", {"qwen38"},
           [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view) -> std::unique_ptr<serve::Backend> { return std::make_unique<Backend>(o, cfg); },
-          plan};
+          demand};
 }
 
 }  // namespace xenithium::arch::qwen38

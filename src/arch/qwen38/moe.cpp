@@ -1,5 +1,6 @@
 #include "xenithium/arch/qwen38/moe.hpp"
 
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
 
 #include <stdexcept>
@@ -26,11 +27,18 @@ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp,
   return tp ? kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards, stride) : moe_blob_layout(full);
 }
 
+kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp) {
+  kernels::MoeShape s{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
+  s.tp = tp;
+  s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
+  return s;
+}
+
+int moe_router_n(const Config &cfg) { return dense_rows_padded(cfg.experts + 1); }
+
 MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards, bool tp) {
   MoeSet m;
-  m.shape = kernels::MoeShape{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
-  m.shape.tp = tp;
-  m.shape.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
+  m.shape = moe_shape(cfg, cards, tp);
   const auto blob = expert_card_layout(cfg, cards, tp);
   m.w.resize(static_cast<size_t>(cards));
   for (int c = 0; c < cards; ++c)
@@ -42,8 +50,8 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
       w.shared_gu = dense.at(c, L + "shared_expert.gate_proj.weight").dense();
       w.shared_down = dense.at(c, L + "shared_expert.down_proj.weight").dense();
       w.blob = blob;
-      if (r.rows != cfg.experts + 1 || w.router.kind != kernels::DenseKind::bf16 || w.shared_gu.n != 2 * cfg.shared_inter ||
-          w.shared_down.n != cfg.hidden || w.shared_down.k != cfg.shared_inter)
+      if (r.rows != cfg.experts + 1 || w.router.n != moe_router_n(cfg) || w.router.kind != kernels::DenseKind::bf16 ||
+          w.shared_gu.n != 2 * cfg.shared_inter || w.shared_down.n != cfg.hidden || w.shared_down.k != cfg.shared_inter)
         throw std::runtime_error("qwen38 moe: unexpected shapes for layer " + std::to_string(l) +
                                  " (router needs the shared gate row, shared gate needs up appended)");
       m.w[c].push_back(w);

@@ -1091,6 +1091,23 @@ void w4a16_pf_a8_input_clear(sycl::queue &q) {
 }
 void w4a16_pf_set_h_codes_only(bool on) { t_h_codes_only = on; }
 bool w4a16_pf_codes_only(sycl::queue &q, const bf16 *a, int lda, int k) { return codes_only_h(q.get_device(), a, lda, k); }
+namespace {
+
+// One A8 scratch: codes int8 [rows][k], scales fp32 [k/128 + 1][scale_ld]; each allocation at least one 4 KiB page.
+struct A8ScrSize {
+  size_t codes_bytes = 0, scale_floats = 0;
+  [[nodiscard]] size_t scales_bytes() const { return std::max<size_t>(4096, scale_floats * 4); }
+  [[nodiscard]] size_t total() const { return codes_bytes + scales_bytes(); }
+};
+
+A8ScrSize a8_scr_size(int rows, int max_k, int scale_ld) {
+  return {.codes_bytes = std::max<size_t>(4096, static_cast<size_t>(rows) * max_k), .scale_floats = static_cast<size_t>(max_k / kG + 1) * scale_ld};
+}
+
+}  // namespace
+
+size_t w4a16_pf_a8_scratch_bytes(int max_m, int max_k) { return a8_scr_size(max_m, max_k, a8_ld(max_m)).total(); }
+
 void w4a16_pf_a8_reserve(sycl::queue &q, int max_m, int max_k) {
   std::lock_guard<std::mutex> lk(g_a8.mu);
   A8Scr &sc = g_a8.scr[q.get_device()];
@@ -1098,16 +1115,17 @@ void w4a16_pf_a8_reserve(sycl::queue &q, int max_m, int max_k) {
   if (sc.q) sycl::free(sc.q, q);
   if (sc.s) sycl::free(sc.s, q);
   max_m = std::max(max_m, sc.max_m), max_k = std::max(max_k, sc.max_k);
-  sc.q = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, static_cast<size_t>(max_m) * max_k), q));
-  const size_t ns = static_cast<size_t>(max_k / kG + 1) * a8_ld(max_m);
-  sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, ns * 4), q));
-  q.memset(sc.s, 0, ns * 4).wait();  // the pad rows' scales read by the last row block stay finite
+  const A8ScrSize z = a8_scr_size(max_m, max_k, a8_ld(max_m));
+  sc.q = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, z.codes_bytes, q));
+  sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, z.scales_bytes(), q));
+  q.memset(sc.s, 0, z.scale_floats * 4).wait();  // the pad rows' scales read by the last row block stay finite
   sc.max_m = max_m, sc.max_k = max_k;
 }
 
 // The W4A8 decode registry and scratch (w4a16_gemm.hpp): here, in the shared xl library, as the
 // zero-point registry below.
 namespace {
+constexpr int kA8RowsRows = 32;  // the W4A8 decode's A codes: up to 32 rows of one call
 struct A8Rows {
   std::mutex mu;
   std::unordered_map<const uint8_t *, int> mats;
@@ -1137,18 +1155,19 @@ bool w4a8_rows_of(const uint8_t *w_packed) {
   std::lock_guard<std::mutex> lk(g_a8r.mu);
   return g_a8r.mats.find(w_packed) != g_a8r.mats.end();
 }
+size_t w4a8_rows_scratch_bytes(int max_k) { return a8_scr_size(kA8RowsRows, max_k, kA8RowsRows).total(); }
+
 void w4a8_rows_reserve(sycl::queue &q, int max_k) {
-  constexpr int kRows = 32;
   std::lock_guard<std::mutex> lk(g_a8r.mu);
   A8Rows::Scr &sc = g_a8r.scr[q.get_device()];
   if (sc.max_k >= max_k) return;
   if (sc.codes) sycl::free(sc.codes, q);
   if (sc.scales) sycl::free(sc.scales, q);
-  sc.codes = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, static_cast<size_t>(kRows) * max_k), q));
-  const size_t ns = static_cast<size_t>(max_k / kG + 1) * kRows;
-  sc.scales = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, ns * 4), q));
-  q.memset(sc.codes, 0, static_cast<size_t>(kRows) * max_k).wait();
-  q.memset(sc.scales, 0, ns * 4).wait();
+  const A8ScrSize z = a8_scr_size(kA8RowsRows, max_k, kA8RowsRows);
+  sc.codes = static_cast<int8_t *>(sycl::aligned_alloc_device(4096, z.codes_bytes, q));
+  sc.scales = static_cast<float *>(sycl::aligned_alloc_device(4096, z.scales_bytes(), q));
+  q.memset(sc.codes, 0, static_cast<size_t>(kA8RowsRows) * max_k).wait();
+  q.memset(sc.scales, 0, z.scale_floats * 4).wait();
   sc.max_k = max_k;
 }
 void w4a8_rows_scratch(sycl::queue &q, int k, int8_t **codes, float **scales) {
@@ -1210,15 +1229,21 @@ sycl::event w4aff_rowsum(sycl::queue &q, const bf16 *a, int lda, int m, int k, f
   return aff_rowsum(q, a, lda, m, k, asum, lds);
 }
 
+namespace {
+// The scale floats of A's fp32 row sums per 64-k group for calls of up to max_m rows (aff_ld pitch).
+size_t aff_scratch_floats(int max_m, int max_k) { return static_cast<size_t>(max_k / kW4AffGroup) * aff_ld(max_m); }
+}  // namespace
+
+size_t w4a16_pf_aff_scratch_bytes(int max_m, int max_k) { return std::max<size_t>(4096, aff_scratch_floats(max_m, max_k) * 4); }
+
 void w4a16_pf_aff_reserve(sycl::queue &q, int max_m, int max_k) {
   std::lock_guard<std::mutex> lk(g_affs_mu);
   AffScr &sc = g_affs[q.get_device()];
   if (sc.max_m >= max_m && sc.max_k >= max_k) return;
   if (sc.s) sycl::free(sc.s, q);
   max_m = std::max(max_m, sc.max_m), max_k = std::max(max_k, sc.max_k);
-  const size_t n = static_cast<size_t>(max_k / kW4AffGroup) * aff_ld(max_m);
-  sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, std::max<size_t>(4096, n * 4), q));
-  q.memset(sc.s, 0, n * 4).wait();
+  sc.s = static_cast<float *>(sycl::aligned_alloc_device(4096, w4a16_pf_aff_scratch_bytes(max_m, max_k), q));
+  q.memset(sc.s, 0, aff_scratch_floats(max_m, max_k) * 4).wait();
   sc.max_m = max_m, sc.max_k = max_k;
 }
 

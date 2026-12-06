@@ -21,12 +21,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/head.hpp"
+#include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
@@ -55,6 +57,29 @@ struct MtpOptions {
   int prefill_rows = 0;
 };
 
+// The MTP layer's deferred KV rows (MtpOptions::kv_defer) on one card: every slot's rows, the flush's scratch.
+struct MtpDeferredBytes {
+  size_t hidden = 0, ids = 0;  // every slot's rows
+  size_t a = 0, b = 0, part = 0, pos4 = 0, attn_y = 0, attn_q = 0;
+  std::optional<size_t> wire_inbox;  // TP2: the flush's rows wire, a mailbox
+};
+
+// One card's MTP buffers outside its weights and KV pages (Mtp::Card; bytes before the card_alloc_bytes floor).
+struct MtpBytes {
+  size_t chain_hidden = 0, chain_tokens = 0;
+  size_t attn_y = 0, attn_q = 0, attn_part = 0, attn_o = 0, attn_partial = 0;  // the decode attention's scratch
+  size_t row = 0;  // each of the eight bf16 row buffers (e, xin, res, xn, mix, mlp, the two outputs)
+  size_t part = 0, gate_up = 0, h = 0;
+  size_t logits = 0, tokens = 0;  // each of the two output sets'
+  std::optional<size_t> cat;         // TP1: the fc's [norm(e) | norm(h)] input rows
+  std::optional<size_t> wire_inbox;  // TP2: the decode sum's mailbox
+  size_t wire_error = 0;
+  size_t noise = 0;  // the slots' coupled-draft records
+  std::optional<MtpDeferredBytes> deferred;
+  [[nodiscard]] size_t state() const;    // what grows with the slots: the noise records, the deferred rows
+  [[nodiscard]] size_t scratch() const;  // the rest
+};
+
 class Mtp {
  public:
   using bf16 = sycl::ext::oneapi::bfloat16;
@@ -62,6 +87,8 @@ class Mtp {
 
   // capacity: tokens of drafter KV (the target's); rope: per card the target's table (>= capacity rows).
   Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacity, const std::vector<const bf16 *> &rope, const MtpOptions &opt);
+  // The buffers the constructor allocates on card `card` of `cards` (the memory plan counts them before a load).
+  [[nodiscard]] static MtpBytes bytes_of(const Config &cfg, int cards, int card, const MtpOptions &opt);
   Mtp(const Mtp &) = delete;
   Mtp &operator=(const Mtp &) = delete;
   ~Mtp();

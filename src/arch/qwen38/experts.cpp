@@ -36,6 +36,13 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
          part;
 }
 
+double expert_read_bytes_per_layer(const Config &c) {
+  const double each = c.fp8_experts() ? 3.0 * c.hidden * c.moe_inter : static_cast<double>(ExpertLayout::of(c).stride);
+  return static_cast<double>(c.experts) * each;
+}
+
+bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards) { return !(moe_tp && cards == 2 && native_blob_dir(model_dir)); }
+
 std::string native_expert_file(int layer) {
   char name[32];
   std::snprintf(name, sizeof name, "/experts-L%02d.s4.tp2", layer);

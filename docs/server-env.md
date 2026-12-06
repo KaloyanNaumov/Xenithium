@@ -11,10 +11,14 @@ are appended to the server's command line, so a flag passed by hand wins over th
   line, the environment, a flag); `--explain all` every value. `build/xenithium-settings diff A B` prints the settings
   two files resolve differently, `build/xenithium-settings check FILE` the problems the server would refuse or warn of.
 - `SERVE_PLAN=1` runs it with `--plan` instead: the load's memory plan as JSON (VRAM per card by part, the KV tokens the
-  pool will hold, the hot experts of a MoE model, pinned host RAM, the host's free RAM). It opens no GPU and loads no
-  model, so it also runs beside a live server. Parts the load only knows after measuring the cards are estimates
-  (`"exact":false`). A launch the load would refuse (one max context of KV does not fit, another model's drafter) exits
-  2 with the reason.
+  pool will hold, the hot experts of a MoE model, the host RAM the load pins: cold experts, embedding and the prefix
+  cache, which is pinned at start; the host's free RAM). It loads no model and opens no device: each card's free VRAM
+  is read through Level Zero sysman (memory other processes hold is taken out; a card it cannot read takes the card
+  table's figure for an idle card), so it also runs beside a live server. `SERVE_PLAN=idle` (`--plan idle`) plans on
+  idle cards instead, as a launch after stopping that server would see them. Parts the load only knows after measuring
+  the cards are estimates (`"exact":false`). A plan that does not fit (one max context of KV does not fit the cards,
+  the pinned host RAM does not fit the free RAM, another model's drafter) is still printed, its `findings` name the
+  rule and the fix, and the exit code is 2.
 - `SERVE_ENV=FILE` reads FILE instead of `server.env` (relative to the repo root; a missing FILE is an error), e.g. a
   profile under `profiles/`.
 - `MODELS_DIR=<folder>` is what `scripts/download-model.sh` downloads into: it wins over an exported
@@ -281,7 +285,8 @@ the engine reads from the identified card: the launch profile (`rt/launch_profil
 when they are opened from the card with the fewest Xe cores and printed as the load log's `profile:` line after the
 `card N:` lines): its Xe core count sizes the kernels' waves (the attention tail plan, the W4 decode GEMM's thread slots,
 the W4A8 prefill's tile choice) and its clock times the profile stamps; the free memory (sysman) sizes every budget, and
-`--plan` (no device opened) budgets for the first card in sysfs. `XEN_LAUNCH_PROFILE=b70|b65|b60|b50` takes that card's
+`--plan` (no device opened) reads the same free memory through sysman, or budgets for the first card in sysfs when it
+cannot. `XEN_LAUNCH_PROFILE=b70|b65|b60|b50` takes that card's
 core count for the launch shapes without hiding memory (a card with more cores than the card runs with is refused).
 
 `XEN_EMU_CARD=b65|b60|b50` runs as that card on a bigger one (a B70; a B60 or B50 also on a B65, a B50 on a B60; a
@@ -466,6 +471,14 @@ environment, it is ignored with one warning line per setting, since one file may
 | `decode-attention.int8-needs-int8-kv` | `XEN_DECODE_ATTN`, `XEN_KV` | every model | settings | `(XEN_DECODE_ATTN starting int8 and XEN_KV bf16)` | int8 attention reads the int8 K codes: set XEN_KV int8 or int8-v4 |
 | `attn-select.dense-decode-numerics` | `XEN_ATTN_SELECT`, `XEN_DECODE_ATTN` | every model | settings | `(XEN_ATTN_SELECT set and XEN_ATTN_SELECT not 0 and not XEN_DECODE_ATTN auto / exact / int8-fast)` | page-selected attention runs with XEN_DECODE_ATTN auto, exact or int8-fast (fast and int8 run on dense attention only) |
 | `model.unknown-arch` | `XEN_MODEL` | every model | model | checked from the values | not an architecture this engine serves |
+| `runtime.none` | `XEN_MODEL` | every model | model | checked by the server | no serving runtime for this arch |
+| `plan.none` | `XEN_MODEL` | every model | plan | checked by the server | this runtime has no memory plan |
+| `lora.no-adapter-path` | `XEN_LORA_ADAPTER` | every model | model | checked by the server | this arch's runtime has no adapter path |
+| `vision.no-tower` | `XEN_VISION` | every model | model | checked by the server | the checkpoint has no vision tower |
+| `model.unreadable` | `XEN_MODEL` | every model | plan | checked by the server | a checkpoint the load would refuse |
+| `cards.visible` | `XEN_TP`, `XEN_Q38_TP`, `XEN_CARD` | every model | load | checked by the server | the deployment's cards are not visible |
+| `memory.does-not-fit` | `XEN_SLOTS`, `XEN_CONTEXT`, `XEN_KV_POOL_TOKENS` | every model | plan | checked by the server | the memory plan does not fit the card |
+| `memory.host-ram` | `XEN_HOT`, `XEN_PREFIX_CACHE_GIB` | every model | plan | checked by the server | the host RAM the load pins does not fit the free RAM |
 | `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint | settings | checked from the values | (with the values) |
 | `slots.past-16-on-four-cards` | `XEN_SLOTS` | qwen38 | settings | `(XEN_SLOTS at least 17 and XEN_Q38_TP not 4)` | more than 16 slots need four cards: XEN_Q38_TP 4 |
 | `prefill-owner-rows.no-fetch` | `XEN_PREFILL_OWNER_ROWS`, `XEN_PREFILL_FETCH` | qwen38 | settings | `(XEN_PREFILL_OWNER_ROWS 1 and XEN_PREFILL_FETCH at least 1)` | the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0 |

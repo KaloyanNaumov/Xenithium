@@ -25,4 +25,9 @@ struct HcSet {
   static HcSet from(const load::DenseStore &dense, const Config &cfg, int cards);
 };
 
+// The mixers' shape, and the columns of a layer mixer's down output (low-rank rows + injection rows, padded to whole
+// dense row tiles): what HcSet::from checks the weights against and what the buffers are sized by.
+[[nodiscard]] kernels::HcShape hc_shape(const Config &cfg);
+[[nodiscard]] int hc_down_ld(const Config &cfg);
+
 }  // namespace xenithium::arch::qwen38

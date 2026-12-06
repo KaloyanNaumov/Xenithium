@@ -92,7 +92,6 @@ class BufferPool {
   void *take(size_t bytes);
   void give(void *p);
   BulkOptions options(BulkOptions base = {});
-  size_t held_bytes() const;
 
  private:
   struct Block {

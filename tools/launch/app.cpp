@@ -667,20 +667,21 @@ struct App::Impl {
   std::vector<Issue> issues;
   Values issues_for;
   std::string issues_arch;
-  // The memory plan (xenithium-server --plan through start-server.sh SERVE_PLAN=1: the load's own arithmetic, no GPU,
-  // ~0.4 s), computed off the UI thread for the launch values; plan_gen moves with each result. Every arch has one
-  // since (the dense runtime's is an estimate fitted on measured loads).
-  MemPlanView plan;
+  // The memory plan (xenithium-server --plan through start-server.sh SERVE_PLAN: the memory calculator, no model load,
+  // ~0.4 s), computed off the UI thread for the launch values; plan_gen moves with each result. On the cards' free VRAM
+  // now, or on idle cards while a server runs (a launch needs them free). nullopt = none (plan_err says why).
+  std::optional<memory::Plan> plan;
   std::string plan_err;
   Values plan_for;
+  bool plan_for_idle = false;
   std::future<RunResult> plan_job;
   int plan_gen = 0;
   // The KV pool by value of the selected setting (moves_memory): one plan per value, in parallel off the UI thread,
   // started once the selection has rested (kWhatIfRestMs) and kept until the setting or another value changes.
   struct WhatIfRow {
     std::string value;
-    bool ok = false;
-    MemPlanView plan;
+    bool ok = false;  // the plan fits (no error finding)
+    memory::Plan plan;
     std::string err;
   };
   static constexpr int kWhatIfRestMs = 250;
@@ -1042,34 +1043,44 @@ struct App::Impl {
   void update_plan() {
     if (plan_job.valid() && !plan_busy()) {
       const RunResult r = plan_job.get();
-      MemPlanView p;
-      if (r.status == 0 && parse_plan(r.out, p)) {
-        plan = p;
-        plan_err.clear();
-      } else {
-        plan = {};
-        plan_err = plan_error_of(r);
-      }
+      plan = read_plan(r);
+      plan_err = plan ? std::string() : plan_error_of(r);
       ++plan_gen;
     }
     if (model.arch.empty() || val("XEN_STUB") == "1") {
-      if (!plan_job.valid()) plan = {}, plan_err.clear(), plan_for.clear();
+      if (!plan_job.valid()) plan.reset(), plan_err.clear(), plan_for.clear();
       return;
     }
     const Values v = launch_values();
-    if (v == plan_for || plan_job.valid()) return;
-    plan_for = v;
+    // while a server runs, its VRAM would read as taken: the plan is for idle cards (a launch needs them free)
+    const bool idle = !snap().servers.empty();
+    if ((v == plan_for && idle == plan_for_idle) || plan_job.valid()) return;
+    plan_for = v, plan_for_idle = idle;
     const std::string dir = plan_dir();
     const std::string f = join_path(dir, "plan.env"), root = cfg.root;
     std::string err;
     if (!write_text_atomic(f, launch_env_text(v), &err)) {
-      plan = {}, plan_err = err;
+      plan.reset(), plan_err = err;
       return;
     }
-    plan_job = std::async(std::launch::async, [f, root] { return run_capture({"bash", "scripts/start-server.sh"}, {{"SERVE_ENV", f}, {"SERVE_PLAN", "1"}}, root, 15000); });
+    plan_job = std::async(std::launch::async, [f, root, idle] { return run_plan(f, root, idle); });
+  }
+  // The server's --plan on a settings file (SERVE_PLAN=1, or idle: on idle cards).
+  static RunResult run_plan(const std::string &env_file, const std::string &root, bool idle) {
+    return run_capture({"bash", "scripts/start-server.sh"}, {{"SERVE_ENV", env_file}, {"SERVE_PLAN", idle ? "idle" : "1"}}, root, 15000);
+  }
+  // A plan's JSON (printed also when it does not fit: its error finding says why); nullopt when there is none.
+  static std::optional<memory::Plan> read_plan(const RunResult &r) {
+    memory::Plan p;
+    for (size_t at = 0; at < r.out.size();) {  // the JSON line among what the script printed
+      const size_t end = std::min(r.out.find('\n', at), r.out.size());
+      if (r.out.compare(at, 1, "{") == 0 && memory::from_json(std::string_view(r.out).substr(at, end - at), p)) return p;
+      at = end + 1;
+    }
+    return std::nullopt;
   }
   // The plan shown: for this model and the current values (else stale: being recomputed).
-  const MemPlanView *shown_plan() const { return plan.ok && plan.arch == model.arch ? &plan : nullptr; }
+  const memory::Plan *shown_plan() const { return plan && plan->demand.arch == model.arch ? &*plan : nullptr; }
   bool plan_stale() const { return plan_busy() || plan_for != launch_values(); }
   std::string plan_dir() const {  // the plans' env files (the launcher's state dir; tests keep theirs apart)
     const std::string dir = cfg.live ? cfg.state_dir : join_path(cfg.state_dir, "test");
@@ -1131,15 +1142,17 @@ struct App::Impl {
     }
     whatif_job = std::async(std::launch::async, [files, root] {
       std::vector<std::future<RunResult>> runs;
-      for (const auto &[value, f] : files)
-        runs.push_back(std::async(std::launch::async, [f = f, root] { return run_capture({"bash", "scripts/start-server.sh"}, {{"SERVE_ENV", f}, {"SERVE_PLAN", "1"}}, root, 15000); }));
+      for (const auto &[value, f] : files) runs.push_back(std::async(std::launch::async, [f = f, root] { return run_plan(f, root, false); }));
       std::vector<WhatIfRow> rows;
       for (size_t i = 0; i < files.size(); ++i) {
         const RunResult r = runs[i].get();
         WhatIfRow row;
         row.value = files[i].first;
-        row.ok = r.status == 0 && parse_plan(r.out, row.plan);
-        if (!row.ok) row.err = plan_error_of(r);
+        const std::optional<memory::Plan> p = read_plan(r);
+        if (p) row.plan = *p;
+        const settings::Finding *refused = p ? p->first_error() : nullptr;
+        row.ok = p && !refused;
+        if (!row.ok) row.err = refused ? memory::refusal_text(*refused) : plan_error_of(r);
         rows.push_back(std::move(row));
       }
       return rows;
@@ -1157,8 +1170,8 @@ struct App::Impl {
                                  (srv ? "/srv" : "");
     if (issues_for != vals || issues_arch != arch_key) {
       issues = validate(vals, model.arch, cfg.root, max_context_of(model), max_hot_of(model), trained_positions_of(model));
-      if (const MemPlanView *p = shown_plan(); p && !plan_stale())
-        for (auto &i : plan_issues(*p, launch_values(), srv)) issues.push_back(std::move(i));
+      if (const memory::Plan *p = shown_plan(); p && !plan_stale())
+        for (auto &i : plan_issues(*p, srv)) issues.push_back(std::move(i));
       issues_for = vals;
       issues_arch = arch_key;
     }
@@ -1403,8 +1416,9 @@ struct App::Impl {
       if (const std::vector<WhatIfRow> *rows = shown_whatif())
         for (const auto &r : *rows)
           if (r.value == v) {
-            const std::string kvt = !r.ok ? "will not load" : (r.plan.exact || r.plan.experts_total > 0 ? "" : "~") + with_commas(r.plan.kv_tokens) + " KV tokens" +
-                                                (r.plan.experts_total > 0 ? ", " + with_commas(r.plan.hot_experts) + " hot" : "");
+            const bool moe = r.plan.experts_total() > 0;
+            const std::string kvt = !r.ok ? "will not load" : (r.plan.demand.exact || moe ? "" : "~") + with_commas(r.plan.kv_tokens) + " KV tokens" +
+                                                (moe ? ", " + with_commas(r.plan.hot_experts) + " hot" : "");
             it.detail += (it.detail.empty() ? "" : "  ") + kvt;
           }
       if (v == def) it.detail += (it.detail.empty() ? "" : "  ") + std::string("default");
@@ -1666,13 +1680,14 @@ struct App::Impl {
       Item it;
       it.mark = is.error ? "\xe2\x9c\x97" : "!";
       it.mark_st = is.error ? th::err : th::warn;
-      it.label = (sp ? sp->label : is.key) + ": " + is.msg;
+      it.label = (sp ? sp->label : is.key.empty() ? std::string("memory plan") : is.key) + ": " + is.msg;
       it.value = is.key;
       p.items.push_back(it);
     }
     p.on_ok = [this](Popup &q) {
       q.close = true;
       const std::string key = q.items[q.sel].value;
+      if (key.empty()) return;  // a plan finding that names no setting: nowhere to go
       if (!filter.s.empty()) {
         filter.set("");
         rebuild_rows();
@@ -2146,7 +2161,10 @@ struct App::Impl {
     for (const auto &i : current_issues()) {
       if (i.error) {
         ++errs;
-        if (first.empty()) first = cat.find(i.key)->label + ": " + i.msg;
+        if (first.empty()) {
+          const Spec *s = cat.find(i.key);  // (a plan finding may name no setting)
+          first = (s ? s->label : std::string("memory plan")) + ": " + i.msg;
+        }
       } else ++warns;
     }
     if (errs) {
@@ -2167,26 +2185,28 @@ struct App::Impl {
       check(st == 1 ? 1 : 2, st == 1 ? "hot-expert ranking" : "no hot-expert ranking", st == 1 ? t : t + "; auto records one while serving");
       if (rank_job.busy()) check(0, "a ranking run holds the GPUs", "wait for it, or stop the make-hot-rank.sh run");
     }
-    // The KV context this launch will have (the memory plan; the dense runtime's is an estimate, so a plan that says
-    // the load will not fit warns and does not block: the load itself decides). A plan still in flight is waited for
-    // (~0.4 s): the list is built once.
+    // The KV context this launch will have (the memory plan; its VRAM side is an estimate, so a plan that says the load
+    // will not fit warns and does not block: the load itself decides). A plan still in flight is waited for (~0.4 s):
+    // the list is built once.
     if (!stub && !model.arch.empty()) {
       update_plan();
       if (plan_job.valid()) plan_job.wait();
       update_plan();
-      const MemPlanView *mp = shown_plan();
-      if (mp && !plan_stale()) {
-        const std::string t = mp->exact || mp->experts_total > 0 ? "" : "~";
-        const int64_t full = mp->context > 0 ? mp->kv_tokens / mp->context : 0;
+      const memory::Plan *mp = shown_plan();
+      const settings::Finding *refused = mp ? mp->vram_refusal() : nullptr;
+      const std::string why = refused ? memory::refusal_text(*refused) : plan_err;
+      if (mp && !refused && !plan_stale()) {
+        const std::string t = mp->demand.exact || mp->experts_total() > 0 ? "" : "~";
+        const int64_t context = mp->demand.context;
+        const int slots = mp->demand.slots;
+        const int64_t full = context > 0 ? mp->kv_tokens / context : 0;
         check(full >= 1 ? 1 : 2, "KV context " + t + with_commas(mp->kv_tokens) + " tokens",
-              full >= mp->slots ? "every slot at the " + with_commas(mp->context) + " max context"
-                                : std::to_string(full) + " x the " + with_commas(mp->context) + " max context, or " + std::to_string(mp->slots) + " x " +
-                                      with_commas(mp->kv_tokens / std::max(1, mp->slots) / 64 * 64));
-        if (mp->vram_used_gib > mp->card_gib + 0.05)
-          check(2, "VRAM", "the plan takes " + fmt_gib(mp->vram_used_gib) + " of " + fmt_gib(mp->card_gib) + " GiB per card");
-      } else if (!plan_err.empty() && !plan_stale()) {
+              full >= slots ? "every slot at the " + with_commas(context) + " max context"
+                            : std::to_string(full) + " x the " + with_commas(context) + " max context, or " + std::to_string(slots) + " x " +
+                                  with_commas(mp->kv_tokens / std::max(1, slots) / 64 * 64));
+      } else if (!why.empty() && !plan_stale()) {
         check(2, "memory plan", "");
-        for (const auto &l : wrap(plan_err, std::min(c_h_w_ - 16, 74))) {
+        for (const auto &l : wrap(why, std::min(c_h_w_ - 16, 74))) {
           Item it;
           it.header = true;
           it.mark = " ";
@@ -2508,13 +2528,15 @@ struct App::Impl {
       const int ind = t.rfind("  ", 0) == 0 ? 2 : 0;
       for (const auto &l : wrap(t.substr(static_cast<size_t>(ind)), std::max(10, w - ind))) out.push_back({std::string(static_cast<size_t>(ind), ' ') + l, st});
     };
-    const MemPlanView *p = shown_plan();
-    if (!p) return out;  // (the plan lines say why)
-    const bool moe = p->experts_total > 0;
-    const std::string t = p->exact || moe ? "" : "~";  // the MoE archs' pool is a formula, the dense runtime's an estimate
+    const memory::Plan *p = shown_plan();
+    if (!p || p->vram_refusal()) return out;  // (the plan lines say why)
+    const bool moe = p->experts_total() > 0;
+    const int slots = p->demand.slots;
+    const std::string t = p->demand.exact || moe ? "" : "~";  // the MoE archs' pool is a formula, the dense runtime's an estimate
     add(std::string("KV context with these settings") + (plan_stale() ? " (updating...)" : ""), th::acc);
-    add("  " + t + with_commas(p->kv_tokens) + " tokens (" + fmt_gib(p->kv_gib) + " GiB per card) for " + std::to_string(p->slots) + " slot" + (p->slots == 1 ? "" : "s"), th::bold);
-    if (const std::string cap = kv_capacity_text(p->kv_tokens, p->context, p->slots); !cap.empty()) add("  = " + cap, th::plain);
+    add("  " + t + with_commas(p->kv_tokens) + " tokens (" + memory::gib_text(p->kv_gib) + " GiB per card) for " + std::to_string(slots) + " slot" + (slots == 1 ? "" : "s"),
+        th::bold);
+    if (const std::string cap = memory::kv_capacity_text(p->kv_tokens, p->demand.context, slots); !cap.empty()) add("  = " + cap, th::plain);
     const std::vector<WhatIfRow> *rows = shown_whatif();
     if (!rows) {
       if (!whatif_values(s, val(s.key), whatif_extra(s)).empty()) add("By value of this setting: computing...", th::dim), *lead = true;
@@ -2544,8 +2566,9 @@ struct App::Impl {
       line += std::string(tw - std::min(tw, tok.size()), ' ') + t + tok + " tokens";
       if (moe) line += ", " + with_commas(r.plan.hot_experts) + " hot experts";
       // against the current value: the pool (the MoE archs' pool is a formula of slots and context: their hot experts)
-      std::string d = cur ? "now" : kv_delta_text(r.plan.kv_tokens, p->kv_tokens);
-      if (!cur && moe && r.plan.kv_tokens == p->kv_tokens) d = kv_delta_text(r.plan.hot_experts, p->hot_experts) + (r.plan.hot_experts == p->hot_experts ? "" : " experts");
+      std::string d = cur ? "now" : memory::kv_delta_text(r.plan.kv_tokens, p->kv_tokens);
+      if (!cur && moe && r.plan.kv_tokens == p->kv_tokens)
+        d = memory::kv_delta_text(r.plan.hot_experts, p->hot_experts) + (r.plan.hot_experts == p->hot_experts ? "" : " experts");
       if (!d.empty()) line += "  " + d;
       out.push_back({ellipsize(line, w), cur ? th::bold : th::plain});
     }
@@ -2559,34 +2582,40 @@ struct App::Impl {
       const int ind = t.rfind("  ", 0) == 0 ? 2 : 0;
       for (const auto &l : wrap(t.substr(static_cast<size_t>(ind)), std::max(10, w - ind))) out.push_back({std::string(static_cast<size_t>(ind), ' ') + l, st});
     };
-    const MemPlanView *p = shown_plan();
-    if (!p) {
-      if (!plan_err.empty()) add("Memory plan: " + plan_err, th::warn);
+    const memory::Plan *p = shown_plan();
+    const settings::Finding *refused = p ? p->vram_refusal() : nullptr;
+    if (!p || refused) {
+      const std::string why = refused ? memory::refusal_text(*refused) : plan_err;
+      if (!why.empty()) add("Memory plan: " + why, th::warn);
       else add("Memory plan: computing...", th::dim);
       return out;
     }
-    const bool moe = p->experts_total > 0;
-    const std::string t = p->exact ? "" : "~";
-    add(std::string("Memory plan") + (plan_stale() ? " (updating...)" : "") + (p->exact ? "" : " (estimate: the load measures the free VRAM)"), th::acc);
-    add("VRAM per card   " + t + fmt_gib(p->vram_used_gib) + " of " + fmt_gib(p->card_gib) + " GiB", p->vram_used_gib > p->card_gib + 0.05 ? th::err : th::bold);
-    add("  weights       " + fmt_gib(p->weights_gib) + " GiB" + (moe ? "" : " (the model and its drafter)"), th::plain);
-    add("  KV cache      " + fmt_gib(p->kv_gib) + " GiB: " + (moe ? "" : t) + with_commas(p->kv_tokens) + " tokens shared by " + std::to_string(p->slots) + " slot" +
-            (p->slots == 1 ? "" : "s") + ", one request up to " + with_commas(p->context),
+    const memory::Demand &d = p->demand;
+    const bool moe = p->experts_total() > 0;
+    const bool measured = !p->available.cards.empty() && p->available.cards.front().source == memory::Source::measured;
+    const std::string t = d.exact ? "" : "~";
+    add(std::string("Memory plan") + (plan_stale() ? " (updating...)" : "") + (d.exact ? "" : " (estimate: the load measures the free VRAM)"), th::acc);
+    add("VRAM per card   " + t + memory::gib_text(p->vram_used_gib()) + " of " + memory::gib_text(p->card_gib) + " GiB" +
+            (measured ? " free now" : " (idle cards)"),
+        th::bold);
+    add("  weights       " + memory::gib_text(d.card.weights_gib) + " GiB" + (moe ? "" : " (the model and its drafter)"), th::plain);
+    add("  KV cache      " + memory::gib_text(p->kv_gib) + " GiB: " + (moe ? "" : t) + with_commas(p->kv_tokens) + " tokens shared by " + std::to_string(d.slots) +
+            " slot" + (d.slots == 1 ? "" : "s") + ", one request up to " + with_commas(d.context),
         th::plain);
-    if (p->state_gib > 0.005) add("  slot states   " + fmt_gib(p->state_gib) + " GiB", th::plain);
+    if (constexpr double kShownGib = 0.005; d.card.state_gib > kShownGib)  // (below it the part prints as 0.0)
+      add("  slot states   " + memory::gib_text(d.card.state_gib) + " GiB", th::plain);
     if (moe)
-      add("  hot experts   " + fmt_gib(p->hot_gib) + " GiB: " + t + with_commas(p->hot_experts) + " of " + with_commas(p->experts_total) +
-              (p->cards == 1 ? ", each whole on the card" : p->cards == 4 ? ", each split over the four cards" : ", each split over both cards"),
+      add("  hot experts   " + memory::gib_text(p->hot_gib) + " GiB: " + t + with_commas(p->hot_experts) + " of " + with_commas(p->experts_total()) +
+              (d.cards == 1 ? ", each whole on the card" : d.cards == 4 ? ", each split over the four cards" : ", each split over both cards"),
           th::plain);
-    add("  scratch       " + fmt_gib(p->scratch_gib) + (moe ? " GiB (prefill buffers, staging, runtime)" : " GiB (prefill buffers, runtime, the reserve)"), th::dim);
-    const double room = p->host_room_gib();
-    add("Host RAM pinned " + fmt_gib(p->pinned_gib) + " GiB: " + (moe ? "cold experts " + fmt_gib(p->cold_gib) + " + " : "") + "embedding " + fmt_gib(p->embed_gib) + "; " +
-            fmt_gib(p->host_available_gib) + " of " + fmt_gib(p->host_total_gib) + " GiB free now",
-        p->pinned_gib > room ? th::err : th::bold);
-    if (val("XEN_PREFIX_CACHE") == "1" && p->prefix_gib > 0)
-      add("  prefix cache  up to " + fmt_gib(std::min(p->prefix_gib, std::max(0.0, room - p->pinned_gib))) + " GiB more on first use" +
-              (p->pinned_gib + p->prefix_gib > room ? " (cut from " + fmt_gib(p->prefix_gib) + " to the RAM left)" : ""),
-          th::dim);
+    add("  scratch       " + memory::gib_text(p->runtime_gib) + (moe ? " GiB (prefill buffers, staging, runtime)" : " GiB (prefill buffers, runtime, the reserve)"), th::dim);
+    const memory::HostMemory &host = p->available.host;
+    add("Host RAM pinned " + memory::gib_text(p->pinned_gib()) + " GiB: " + (moe ? "cold experts " + memory::gib_text(p->cold_gib) + " + " : "") + "embedding " +
+            memory::gib_text(d.host.embed_gib) + (p->prefix_gib > 0 ? " + prefix cache " + memory::gib_text(p->prefix_gib) : "") + "; " +
+            memory::gib_text(host.available_gib) + " of " + memory::gib_text(host.total_gib) + " GiB free now",
+        p->pinned_gib() > p->host_room_gib() ? th::err : th::bold);
+    if (val("XEN_PREFIX_CACHE") == "1" && p->prefix_gib < d.host.prefix_gib)
+      add("  prefix cache  cut from " + memory::gib_text(d.host.prefix_gib) + " GiB to the RAM left (pinned at start)", th::dim);
     return out;
   }
 
@@ -2639,28 +2668,33 @@ struct App::Impl {
     if (card_h() < 5) return;
     // Line 3: the memory plan - the KV context the launch will have, what the load takes per card and in pinned host RAM.
     int x3 = 2;
-    const MemPlanView *p = shown_plan();
-    if (!p) {
-      chip(3, x3, plan_err.empty() ? "memory plan: computing..." : "memory plan: " + plan_err, plan_err.empty() ? th::dim : th::warn);
+    const memory::Plan *p = shown_plan();
+    const settings::Finding *refused = p ? p->vram_refusal() : nullptr;
+    if (!p || refused) {
+      const std::string why = refused ? memory::refusal_text(*refused) : plan_err;
+      chip(3, x3, why.empty() ? "memory plan: computing..." : "memory plan: " + why, why.empty() ? th::dim : th::warn);
       return;
     }
-    const bool moe = p->experts_total > 0;
-    const std::string t = p->exact ? "" : "~";
-    const double room = p->host_room_gib();
+    const bool moe = p->experts_total() > 0;
+    const int slots = p->demand.slots;
+    const std::string t = p->demand.exact ? "" : "~";
+    const std::string vram = "VRAM " + t + memory::gib_text(p->vram_used_gib()) + "/" + memory::gib_text(p->card_gib) + " GiB per card";
     if (moe) {
-      chip(3, x3, "VRAM " + t + fmt_gib(p->vram_used_gib) + "/" + fmt_gib(p->card_gib) + " GiB per card", p->vram_used_gib > p->card_gib + 0.05 ? th::err : th::plain);
-      chip(3, x3, "KV " + with_commas(p->kv_tokens) + " tokens (" + fmt_gib(p->kv_gib) + " GiB)", th::plain);
-      chip(3, x3, "hot " + t + with_commas(p->hot_experts) + "/" + with_commas(p->experts_total) + " experts (" + fmt_gib(p->hot_gib) + " GiB)", th::plain);
+      chip(3, x3, vram, th::plain);
+      chip(3, x3, "KV " + with_commas(p->kv_tokens) + " tokens (" + memory::gib_text(p->kv_gib) + " GiB)", th::plain);
+      chip(3, x3, "hot " + t + with_commas(p->hot_experts) + "/" + with_commas(p->experts_total()) + " experts (" + memory::gib_text(p->hot_gib) + " GiB)", th::plain);
     } else {  // the dense runtime: the pool is what the load leaves, so it leads
-      chip(3, x3, "KV pool " + t + with_commas(p->kv_tokens) + " tokens (" + fmt_gib(p->kv_gib) + " GiB per card)", th::bold);
-      const int64_t full = p->context > 0 ? p->kv_tokens / p->context : 0;
-      chip(3, x3, full >= p->slots ? "every slot at the max context"
-                                   : std::to_string(full) + " x max context, or " + std::to_string(p->slots) + " x " + with_commas(p->kv_tokens / std::max(1, p->slots) / 64 * 64),
+      chip(3, x3, "KV pool " + t + with_commas(p->kv_tokens) + " tokens (" + memory::gib_text(p->kv_gib) + " GiB per card)", th::bold);
+      const int64_t full = p->demand.context > 0 ? p->kv_tokens / p->demand.context : 0;
+      chip(3, x3, full >= slots ? "every slot at the max context"
+                                : std::to_string(full) + " x max context, or " + std::to_string(slots) + " x " + with_commas(p->kv_tokens / std::max(1, slots) / 64 * 64),
            th::plain);
-      chip(3, x3, "VRAM " + t + fmt_gib(p->vram_used_gib) + "/" + fmt_gib(p->card_gib) + " GiB per card", p->vram_used_gib > p->card_gib + 0.05 ? th::err : th::plain);
+      chip(3, x3, vram, th::plain);
     }
-    chip(3, x3, (p->pinned_gib > room ? "\xe2\x9c\x97 " : "") + std::string("host RAM ") + fmt_gib(p->pinned_gib) + " GiB pinned of " + fmt_gib(p->host_available_gib) + " free",
-         p->pinned_gib > room ? th::err : th::plain);
+    const bool short_ram = p->pinned_gib() > p->host_room_gib();
+    chip(3, x3, (short_ram ? "\xe2\x9c\x97 " : "") + std::string("host RAM ") + memory::gib_text(p->pinned_gib()) + " GiB pinned of " +
+                    memory::gib_text(p->available.host.available_gib) + " free",
+         short_ram ? th::err : th::plain);
     if (plan_stale()) chip(3, x3, "updating...", th::dim);
   }
 
@@ -4253,7 +4287,7 @@ int App::frame_wait_ms() const {
   const bool resting = !p_->whatif_want_key.empty() && (p_->whatif_want_key != p_->whatif_key || p_->vals != p_->whatif_base);
   return p_->chat.busy() || p_->plan_busy() || p_->whatif_busy() || (p_->tab_ == Impl::kSettings && resting) ? 25 : 200;
 }
-MemPlanView App::memory_plan() const { return p_->plan; }
+std::optional<memory::Plan> App::memory_plan() const { return p_->plan; }
 void App::settle() {
   p_->update_plan();
   if (p_->plan_job.valid()) p_->plan_job.wait();

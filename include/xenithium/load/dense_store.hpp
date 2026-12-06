@@ -15,6 +15,7 @@
 
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/load/dense_layout.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -48,10 +49,6 @@ struct DeviceTensor {
   kernels::DenseWeights dense() const;  // for i8 / bf16 matrices
   W4Weights w4() const;  // for w4 matrices
 };
-
-// The rows of a [d0][...] tensor that card `card` of `cards` holds under a rows split with
-// these sections (empty = one section): each section's contiguous 1/cards, in section order.
-std::vector<std::pair<int64_t, int64_t>> slice_rows(int64_t d0, const std::vector<int64_t> &sections, int card, int cards);
 
 struct DenseStoreStats {
   double total_s = 0, read_wait_s = 0, pack_s = 0, h2d_wait_s = 0;

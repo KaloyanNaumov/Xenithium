@@ -9,9 +9,11 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/mlp.hpp"
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -36,6 +38,28 @@ struct MlpWeights {
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gate / up deltas take the
   // gate | up -> swiglu path: the fused epilogue has no fp32 gate | up to add to.
   const MlpLora *lora = nullptr;
+};
+
+// One card's decode MLP buffers (Mlp::Card; bytes before the card_alloc_bytes floor).
+struct MlpBytes {
+  size_t gate_up = 0, h = 0, part = 0, out = 0, silu = 0;
+  std::optional<size_t> wire_inbox, wire_error;  // the two-card sum (TP2); the inbox is a mailbox
+  [[nodiscard]] size_t total() const;
+};
+
+// One card's many-row MLP buffers (Mlp::Rows) as reserve_rows / reserve_rows_gu allocate them.
+struct MlpRowsBytes {
+  std::optional<size_t> gate_up;  // the fp32 gate | up: reserve_rows_gu (else on the first unfused call, not counted)
+  std::optional<size_t> h;        // none when the caller lends h
+  size_t part = 0;
+  std::optional<size_t> wire_inbox, wire_error;  // the MLP's own rows wire (TP2 without the caller's); a mailbox
+  [[nodiscard]] size_t total() const;
+};
+// What reserve_rows takes from its caller, and whether reserve_rows_gu follows it at the load.
+struct MlpRowsSetup {
+  bool lent_h = false;     // the caller's h (Mlp::reserve_rows' h)
+  bool lent_wire = false;  // the caller's rows wire (Mlp::reserve_rows' wire)
+  bool gate_up = false;    // reserve_rows_gu
 };
 
 class Mlp {
@@ -64,6 +88,10 @@ class Mlp {
 
   // rows: the rows its step buffers hold (<= kRows; the model's step / call rows)
   Mlp(Fabric &fab, const Config &cfg, int rows = kRows);
+  // The buffers the constructor allocates on each of `cards` cards, and reserve_rows(rows_max) (+ reserve_rows_gu)
+  // with that setup (the memory plan counts them before a load).
+  [[nodiscard]] static MlpBytes bytes_of(const Config &cfg, int cards, int rows);
+  [[nodiscard]] static MlpRowsBytes rows_bytes_of(const Config &cfg, int cards, int rows_max, const MlpRowsSetup &setup);
   Mlp(const Mlp &) = delete;
   Mlp &operator=(const Mlp &) = delete;
   ~Mlp();

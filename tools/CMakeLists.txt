@@ -27,7 +27,7 @@ xenithium_tool(xenithium-gen-chat-golden HOST SOURCES gen_chat_golden/main.cpp L
 add_library(xenithium_launch STATIC launch/term.cpp launch/settings.cpp launch/proc.cpp launch/gpu.cpp launch/chat.cpp launch/bench.cpp launch/job.cpp launch/app.cpp)
 xenithium_host(xenithium_launch)
 target_include_directories(xenithium_launch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/launch)
-target_link_libraries(xenithium_launch PUBLIC xenithium_model xenithium_util Threads::Threads)
+target_link_libraries(xenithium_launch PUBLIC xenithium_model xenithium_memory xenithium_util Threads::Threads)
 xenithium_tool(xenithium-launch HOST SOURCES launch/main.cpp LIBS xenithium_launch)
 
 # The benchmark (tools/bench/main.cpp, docs/bench.md): scenarios against any OpenAI-compatible endpoint. Host only, no

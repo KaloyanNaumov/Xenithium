@@ -75,6 +75,8 @@ bool w4a8_rows_on();
 bool w4a8_rows_of(const uint8_t *w_packed);  // registered and on
 // The device's scratch for A's codes [32 rows][max_k] and scales (grows; before the first W4A8 call on the device).
 void w4a8_rows_reserve(sycl::queue &q, int max_k);
+// The device bytes w4a8_rows_reserve(max_k) allocates on a device that has none yet (the memory plan counts it).
+[[nodiscard]] size_t w4a8_rows_scratch_bytes(int max_k);
 // codes / scales of the device's scratch for a call at k; throws std:logic_error without a reserve of >= k.
 void w4a8_rows_scratch(sycl::queue &q, int k, int8_t **codes, float **scales);
 // Zero points (arch llama: int4 g32 asymmetric, pack.hpp kW4ZpGroup): a matrix registered here by its packed-weight
@@ -139,6 +141,8 @@ sycl::event w4aff_gemm_pf(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat
 sycl::event w4aff_gemm_pf_swiglu(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *a, int lda, const uint8_t *w, const uint16_t *scales,
                                  const uint16_t *biases, sycl::ext::oneapi::bfloat16 *h, int ldh, int n_half, int k, int shape = -1);
 void w4a16_pf_aff_reserve(sycl::queue &q, int max_m, int max_k);
+// The device bytes w4a16_pf_aff_reserve(max_m, max_k) allocates on a device that has none yet (the memory plan counts it).
+[[nodiscard]] size_t w4a16_pf_aff_scratch_bytes(int max_m, int max_k);
 // A's fp32 row sums per 64-k group, asum[g][lds] (lds >= m rounded up to 16; esimd:reduce over the group's 64 values):
 // the exact mode's first launch, for kernels that fold the affine biases themselves (moe_aff_rows).
 sycl::event w4aff_rowsum(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *a, int lda, int m, int k, float *asum, int lds);
@@ -169,6 +173,8 @@ void w4a16_pf_set_a8_shape(int shape);
 void w4a16_pf_set_a8_body(int body);
 int w4a16_pf_a8_body();
 void w4a16_pf_a8_reserve(sycl::queue &q, int max_m, int max_k);
+// The device bytes w4a16_pf_a8_reserve(max_m, max_k) allocates on a device that has none yet (the memory plan counts it).
+[[nodiscard]] size_t w4a16_pf_a8_scratch_bytes(int max_m, int max_k);
 // Matrices (by packed-weight pointer) that stay W4A16 while W4A8 is on: the per-GEMM-family / per-layer mask.
 void w4a16_pf_a8_keep_clear();
 void w4a16_pf_a8_keep(const uint8_t *w_packed);

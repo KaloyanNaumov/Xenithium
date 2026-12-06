@@ -17,4 +17,17 @@ namespace xenithium::arch {
 // dense_bytes 1 = int8 per row, 2 = bf16, 4 = int4 by RTN (q, o, gate | up, down; the rest int8).
 std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine = false);
 
+// The first of the 128 special-token rows a draft vocabulary keeps: the target's first eos id rounded down to 64.
+// Throws when the target names no eos.
+[[nodiscard]] int64_t dflash_specials_row(const std::vector<int64_t> &eos);
+
+// The target's lm_head rows a draft vocabulary keeps on the cards: ids [0, vocab) and the 128 rows from `specials`
+// (the first eos rounded down to 64), split by rows; int4 rows from a GPTQ head (head_w4), an affine int4 head's own
+// rows (arch flint), else int8 / bf16 by dense_bytes. Throws when the target has no such head.
+model::DenseSpec dflash_head_spec(const model::Checkpoint &target, int64_t vocab, int64_t specials, bool head_w4, int dense_bytes);
+
+// The rows of each drafter layer's KV ring per slot: the window plus a block's and a verify's rows (no slot read is
+// rewritten in a pass), the target's widest step at least the 64-row shape's, in whole 128-row tiles.
+[[nodiscard]] int dflash_ring_rows(int window, int step_rows);
+
 }  // namespace xenithium::arch

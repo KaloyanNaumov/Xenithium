@@ -25,4 +25,9 @@ struct GdnSet {
   static GdnSet from(const load::DenseStore &dense, const Config &cfg, int cards);
 };
 
+// The GDN's shape (card 0), and in_proj_qkv | z's rows on a card padded to whole dense row tiles (the qkvz matrix's n):
+// what GdnSet::from checks the weights against and what the buffers are sized by.
+[[nodiscard]] kernels::GdnShape gdn_shape(const Config &cfg, int cards);
+[[nodiscard]] int gdn_qkvz_n(const Config &cfg, int cards);
+
 }  // namespace xenithium::arch::qwen38

@@ -19,6 +19,72 @@ namespace k = kernels;
 namespace {
 // pinned host ids: a prefill call's rows + a pass's rows, sized from MtpOptions::prefill_rows; this is the least
 constexpr int kPinnedIdsMin = 4096;
+// The bf16 row buffers of a pass: e, xin, res, xn, mix, mlp and the two outputs (MtpBytes::row each).
+constexpr size_t kPassRowBuffers = 8;
+
+int pass_rows_of(const MtpOptions &opt) { return opt.rows > 0 ? opt.rows : Mtp::kRows; }
+// TP1: the fc's input rows serve a pass, a prefill chunk and a deferred-row flush
+int cat_rows_of(const MtpOptions &opt) { return std::max({pass_rows_of(opt), opt.prefill_rows, opt.kv_defer}); }
+// the drafter's attention layer on card `card`: the target's attention shape with the drafter's KV
+k::GqaShape attn_shape_of(const Config &cfg, int cards, int card, k::QsaKv kv) {
+  return k::GqaShape{cfg.hidden, cfg.q_heads, cfg.kv_heads, cards, card, static_cast<float>(cfg.rms_eps), kv};
+}
+}  // namespace
+
+size_t MtpBytes::state() const {
+  size_t b = card_alloc_bytes(noise);
+  if (deferred) b += card_alloc_bytes(deferred->hidden) + card_alloc_bytes(deferred->ids);
+  return b;
+}
+
+size_t MtpBytes::scratch() const {
+  size_t b = card_alloc_bytes(chain_hidden) + card_alloc_bytes(chain_tokens) + card_alloc_bytes(attn_y) + card_alloc_bytes(attn_q) +
+             card_alloc_bytes(attn_part) + card_alloc_bytes(attn_o) + card_alloc_bytes(attn_partial) + kPassRowBuffers * card_alloc_bytes(row) +
+             card_alloc_bytes(part) + card_alloc_bytes(gate_up) + card_alloc_bytes(h) + 2 * (card_alloc_bytes(logits) + card_alloc_bytes(tokens)) +
+             card_alloc_bytes(cat) + wire_inbox.value_or(0) + card_alloc_bytes(wire_error);
+  if (deferred) {
+    const MtpDeferredBytes &d = *deferred;
+    b += card_alloc_bytes(d.a) + card_alloc_bytes(d.b) + card_alloc_bytes(d.part) + card_alloc_bytes(d.pos4) + card_alloc_bytes(d.attn_y) +
+         card_alloc_bytes(d.attn_q) + d.wire_inbox.value_or(0);
+  }
+  return b;
+}
+
+MtpBytes Mtp::bytes_of(const Config &cfg, int cards, int card, const MtpOptions &opt) {
+  const k::GqaShape s = attn_shape_of(cfg, cards, card, opt.kv);
+  const int rows = pass_rows_of(opt);
+  const size_t R = static_cast<size_t>(rows), H = static_cast<size_t>(cfg.hidden), ipc = static_cast<size_t>(cfg.inter / cards);
+  const size_t vpc = static_cast<size_t>(Head::card_vocab(cfg, cards)), segs = static_cast<size_t>(k::kSegs16);
+  const auto deferred = [&] {  // MtpOptions::kv_defer rows per slot
+    const size_t B = static_cast<size_t>(opt.kv_defer), NS = static_cast<size_t>(opt.slots);
+    return MtpDeferredBytes{.hidden = NS * B * H * 2,
+                            .ids = NS * B * 4,
+                            .a = B * H * 2,
+                            .b = B * H * 2,
+                            .part = B * H * 4,
+                            .pos4 = B,
+                            .attn_y = B * static_cast<size_t>(s.qkv_n()) * 4,
+                            .attn_q = B * static_cast<size_t>(s.hq()) * k::kQsaDim * 2,
+                            .wire_inbox = bytes_if(cards > 1, [&] { return k::pair_rows_wire_words(opt.kv_defer, cfg.hidden) * 4; })};
+  };
+  return {.chain_hidden = segs * H * 2,
+          .chain_tokens = segs * 4,
+          .attn_y = R * static_cast<size_t>(s.qkv_n()) * 4,
+          .attn_q = R * static_cast<size_t>(s.hq()) * k::kQsaDim * 2,
+          .attn_part = k::gqa_part_floats(s, rows) * 4,
+          .attn_o = R * static_cast<size_t>(s.o_k()) * 2,
+          .attn_partial = R * H * 4,
+          .row = R * H * 2,
+          .part = R * H * 4,
+          .gate_up = R * 2 * ipc * 4,
+          .h = R * ipc * 2,
+          .logits = R * vpc * 4,
+          .tokens = k::kPickMaxRows * 4,
+          .cat = bytes_if(cards == 1, [&] { return static_cast<size_t>(cat_rows_of(opt)) * 2 * H * 2; }),
+          .wire_inbox = bytes_if(cards > 1, [&] { return k::pair_wire_words(cfg.hidden) * 4; }),
+          .wire_error = kStatusWordsBytes,
+          .noise = static_cast<size_t>(opt.slots) * sizeof(k::DraftNoiseRec),
+          .deferred = opt.kv_defer > 0 ? std::optional(deferred()) : std::nullopt};
 }
 
 Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacity, const std::vector<const bf16 *> &rope, const MtpOptions &opt)
@@ -29,7 +95,7 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
   if (capacity % k::kQsaPage || capacity > k::kQsaMaxTokens) throw std::runtime_error("qwen35 mtp: capacity");
   if (opt.slots < 1 || opt.slots > k::kSegs16) throw std::invalid_argument("qwen35 mtp: slots 1..16");  // 16-row steps
   if (opt.rows < 0 || opt.rows > kRows) throw std::invalid_argument("qwen35 mtp: rows 0..kRows");
-  rows_ = opt.rows > 0 ? opt.rows : kRows;
+  rows_ = pass_rows_of(opt);
   if (rope.size() != static_cast<size_t>(C)) throw std::invalid_argument("qwen35 mtp: one rope table per card");
   cap_ = capacity;
   const model::Checkpoint ck = model::Checkpoint::open(dir);
@@ -37,11 +103,11 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
   std::vector<std::pair<int64_t, int64_t>> head_rows;
   if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64
     if (opt.vocab % 32 || cfg.eos.empty()) throw std::invalid_argument("qwen35 mtp: draft vocabulary K a multiple of 32, and an eos id");
-    const int64_t e0 = *std::min_element(cfg.eos.begin(), cfg.eos.end()), s0 = e0 / 64 * 64;
+    head_rows = draft_vocab_rows(opt.vocab, cfg.eos);
+    const int64_t s0 = head_rows.back().first;
     if (opt.vocab > s0 || s0 + 128 > cfg.vocab) throw std::invalid_argument("qwen35 mtp: draft vocabulary past the special tokens");
     sub_k_ = opt.vocab;
     sub_s0_ = static_cast<int>(s0);
-    head_rows = {{0, opt.vocab}, {s0, s0 + 128}};
   }
   dense_->load(ck, mtp_dense_plan(ck, opt.dense_bytes, head_rows, opt.head_w4), opt.threads);
   const int H = cfg.hidden;
@@ -62,7 +128,7 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
     cd.fc = at(M + "fc.weight").dense();
     cd.gate_up = at(L + "mlp.gate_proj.weight").dense();
     cd.down = at(L + "mlp.down_proj.weight").dense();
-    k::GqaShape s{cfg.hidden, cfg.q_heads, cfg.kv_heads, C, c, static_cast<float>(cfg.rms_eps), opt.kv};
+    const k::GqaShape s = attn_shape_of(cfg, C, c, opt.kv);
     shape_.push_back(s);
     cd.attn.qkv_d = at(L + "self_attn.q_proj.weight").dense();
     cd.attn.o_d = at(L + "self_attn.o_proj.weight").dense();
@@ -78,66 +144,64 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
       if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("qwen35 mtp: draft head slice shape");
     }
     auto dev = [&](size_t b) {
-      b = std::max<size_t>(b, 4096);
+      b = card_alloc_bytes(b);
       void *p = fab.alloc(static_cast<size_t>(c), b);
       cd.mem.push_back(p);
       bytes_[static_cast<size_t>(c)] += b;
       return p;
     };
+    const MtpBytes bytes = bytes_of(cfg, C, c, opt);
     // the KV: attach_kv, once the target has sized its page pool
-    cd.gh = static_cast<bf16 *>(dev(static_cast<size_t>(k::kSegs16) * H * 2));
-    cd.gid = static_cast<int32_t *>(dev(static_cast<size_t>(k::kSegs16) * 4));
-    q.memset(cd.gh, 0, static_cast<size_t>(k::kSegs16) * H * 2);
-    q.memset(cd.gid, 0, static_cast<size_t>(k::kSegs16) * 4);
-    const size_t R = static_cast<size_t>(rows_), rowb = R * H * 2;
-    cd.asc.y = static_cast<float *>(dev(R * s.qkv_n() * 4));
-    cd.asc.q = static_cast<bf16 *>(dev(R * s.hq() * k::kQsaDim * 2));
-    cd.asc.part = static_cast<float *>(dev(k::gqa_part_floats(s, rows_) * 4));
-    cd.asc.attn = static_cast<bf16 *>(dev(R * s.o_k() * 2));
-    cd.asc.partial = static_cast<float *>(dev(R * H * 4));
-    for (bf16 **pp : {&cd.e, &cd.xin, &cd.res, &cd.xn, &cd.mix, &cd.mlp, &cd.hout[0], &cd.hout[1]}) *pp = static_cast<bf16 *>(dev(rowb));
-    cd.part = static_cast<float *>(dev(R * H * 4));
-    cd.gu = static_cast<float *>(dev(R * 2 * ipc_ * 4));
-    cd.h = static_cast<bf16 *>(dev(R * ipc_ * 2));
-    const int vpc = static_cast<int>(cfg.vocab / C);
+    cd.gh = static_cast<bf16 *>(dev(bytes.chain_hidden));
+    cd.gid = static_cast<int32_t *>(dev(bytes.chain_tokens));
+    q.memset(cd.gh, 0, bytes.chain_hidden);
+    q.memset(cd.gid, 0, bytes.chain_tokens);
+    cd.asc.y = static_cast<float *>(dev(bytes.attn_y));
+    cd.asc.q = static_cast<bf16 *>(dev(bytes.attn_q));
+    cd.asc.part = static_cast<float *>(dev(bytes.attn_part));
+    cd.asc.attn = static_cast<bf16 *>(dev(bytes.attn_o));
+    cd.asc.partial = static_cast<float *>(dev(bytes.attn_partial));
+    for (bf16 **pp : {&cd.e, &cd.xin, &cd.res, &cd.xn, &cd.mix, &cd.mlp, &cd.hout[0], &cd.hout[1]}) *pp = static_cast<bf16 *>(dev(bytes.row));
+    cd.part = static_cast<float *>(dev(bytes.part));
+    cd.gu = static_cast<float *>(dev(bytes.gate_up));
+    cd.h = static_cast<bf16 *>(dev(bytes.h));
     for (int w = 0; w < 2; ++w) {
-      cd.logits[w] = static_cast<float *>(dev(R * vpc * 4));
-      cd.tok[w] = static_cast<int32_t *>(dev(k::kPickMaxRows * 4));
+      cd.logits[w] = static_cast<float *>(dev(bytes.logits));
+      cd.tok[w] = static_cast<int32_t *>(dev(bytes.tokens));
     }
     // GEMM inputs past the live rows stay finite: zero every activation once
-    for (bf16 *p : {cd.e, cd.xin, cd.res, cd.xn, cd.mix, cd.mlp, cd.hout[0], cd.hout[1]}) q.memset(p, 0, rowb);
-    q.memset(cd.asc.attn, 0, R * s.o_k() * 2);
-    q.memset(cd.h, 0, R * ipc_ * 2);
-    if (C == 1) {  // TP1: fc's input [norm(e) | norm(h)] as one [rows][2 hidden] matrix (a pass, a prefill chunk, a flush)
-      cat_rows_ = std::max({static_cast<int>(R), opt.prefill_rows, opt.kv_defer});
-      const size_t cb = static_cast<size_t>(cat_rows_) * 2 * H * 2;
-      cd.cat = static_cast<bf16 *>(dev(cb));
-      q.memset(cd.cat, 0, cb);
+    for (bf16 *p : {cd.e, cd.xin, cd.res, cd.xn, cd.mix, cd.mlp, cd.hout[0], cd.hout[1]}) q.memset(p, 0, bytes.row);
+    q.memset(cd.asc.attn, 0, bytes.attn_o);
+    q.memset(cd.h, 0, bytes.h);
+    if (bytes.cat) {  // TP1: fc's input [norm(e) | norm(h)] as one [rows][2 hidden] matrix (a pass, a prefill chunk, a flush)
+      cat_rows_ = cat_rows_of(opt);
+      cd.cat = static_cast<bf16 *>(dev(*bytes.cat));
+      q.memset(cd.cat, 0, *bytes.cat);
     } else {
-      cd.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H) * 4));
+      cd.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *bytes.wire_inbox));
       cd.mem.push_back(cd.wire.inbox);
     }
-    cd.wire.error = static_cast<uint32_t *>(dev(64));
-    q.memset(cd.wire.error, 0, 64);
-    cd.noise = static_cast<k::DraftNoiseRec *>(dev(static_cast<size_t>(opt.slots) * sizeof(k::DraftNoiseRec)));
-    q.memset(cd.noise, 0, static_cast<size_t>(opt.slots) * sizeof(k::DraftNoiseRec));
-    if (opt.kv_defer > 0) {  // the deferred KV rows, the flush's scratch and many-row wire
+    cd.wire.error = static_cast<uint32_t *>(dev(bytes.wire_error));
+    q.memset(cd.wire.error, 0, bytes.wire_error);
+    cd.noise = static_cast<k::DraftNoiseRec *>(dev(bytes.noise));
+    q.memset(cd.noise, 0, bytes.noise);
+    if (bytes.deferred) {  // the deferred KV rows, the flush's scratch and many-row wire
       if (opt.kv_defer < rows_ || opt.kv_defer % 4) throw std::invalid_argument("qwen35 mtp: kv_defer 0 or a multiple of 4 >= 8");
-      const size_t B = static_cast<size_t>(opt.kv_defer), NS = static_cast<size_t>(opt.slots);
-      cd.bl_h = static_cast<bf16 *>(dev(NS * B * H * 2));
-      cd.bl_ids = static_cast<int32_t *>(dev(NS * B * 4));
-      q.memset(cd.bl_h, 0, NS * B * H * 2);
-      q.memset(cd.bl_ids, 0, NS * B * 4);
-      cd.fl_a = static_cast<bf16 *>(dev(B * H * 2));
-      cd.fl_b = static_cast<bf16 *>(dev(B * H * 2));
-      cd.fl_part = static_cast<float *>(dev(B * H * 4));
-      cd.fl_pos4 = static_cast<int32_t *>(dev(B));
-      cd.fl_sc.y = static_cast<float *>(dev(B * s.qkv_n() * 4));
-      cd.fl_sc.q = static_cast<bf16 *>(dev(B * s.hq() * k::kQsaDim * 2));
-      if (C > 1) {
+      const MtpDeferredBytes &d = *bytes.deferred;
+      cd.bl_h = static_cast<bf16 *>(dev(d.hidden));
+      cd.bl_ids = static_cast<int32_t *>(dev(d.ids));
+      q.memset(cd.bl_h, 0, d.hidden);
+      q.memset(cd.bl_ids, 0, d.ids);
+      cd.fl_a = static_cast<bf16 *>(dev(d.a));
+      cd.fl_b = static_cast<bf16 *>(dev(d.b));
+      cd.fl_part = static_cast<float *>(dev(d.part));
+      cd.fl_pos4 = static_cast<int32_t *>(dev(d.pos4));
+      cd.fl_sc.y = static_cast<float *>(dev(d.attn_y));
+      cd.fl_sc.q = static_cast<bf16 *>(dev(d.attn_q));
+      if (d.wire_inbox) {
         cd.fl_wire.rows_max = opt.kv_defer;
         cd.fl_wire.n_max = H;
-        cd.fl_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_rows_wire_words(opt.kv_defer, H) * 4));
+        cd.fl_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), *d.wire_inbox));
         cd.mem.push_back(cd.fl_wire.inbox);
         cd.fl_wire.error = cd.wire.error;
       }

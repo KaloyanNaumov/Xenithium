@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "settings.hpp"
@@ -64,7 +65,7 @@ class App {
   int frame_wait_ms() const;
   // Waits for the background work a frame shows (the memory plan of a MoE model), then folds it in: --render and tests.
   void settle();
-  MemPlanView memory_plan() const;  // the current plan (ok = false when none)
+  std::optional<memory::Plan> memory_plan() const;  // the current plan (nullopt when none)
 
   struct Impl;
 

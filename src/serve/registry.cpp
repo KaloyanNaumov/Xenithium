@@ -40,6 +40,28 @@ void check_options(const Options &opt, const model::ModelConfig &cfg, std::strin
   if (const settings::Finding *f = report.first_error()) throw OptionError(*f, settings::headline_of(*f, settings::Spelling::flag));
 }
 
+// The plan's VRAM refusal (rule memory.does-not-fit), nullptr when its VRAM fits.
+settings::Finding *first_memory_refusal(memory::Plan &plan) {
+  const std::string_view id = settings::engine_rule(settings::EngineRule::memory).id;
+  const auto it = std::ranges::find_if(plan.findings, [id](const settings::Finding &f) { return f.rule == id; });
+  return it == plan.findings.end() ? nullptr : &*it;
+}
+
+// The runtime's demand at other slots, another max context or the auto pool: what a refusal's fitting values re-plan.
+memory::DemandOf demand_at(const BackendEntry &e, const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
+  return [&e, opt, &cfg, arch_id](const memory::Variation &v) -> std::optional<memory::Demand> {
+    Options o = opt;
+    if (v.slots) o.slots = *v.slots;
+    if (v.context) o.context = *v.context;
+    if (v.auto_pool) o.kv_pool_tokens = -1;
+    try {
+      return e.demand(o, cfg, arch_id);
+    } catch (const std::exception &) {  // refused for another reason: not a value that fits
+      return std::nullopt;
+    }
+  };
+}
+
 }  // namespace
 
 std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
@@ -53,14 +75,20 @@ std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConf
   throw OptionError(settings::engine_rule(settings::EngineRule::no_runtime), "no serving adapter for arch " + std::string(arch_id));
 }
 
-std::string plan_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
+memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id, memory::CardFigures figures) {
   for (const auto &e : backend_registry())
     for (const auto a : e.archs)
       if (a == arch_id) {
-        if (!e.plan) throw OptionError(settings::engine_rule(settings::EngineRule::no_plan), "--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
+        if (!e.demand) throw OptionError(settings::engine_rule(settings::EngineRule::no_plan), "--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
         check_options(opt, cfg, arch_id);
         check_lora(e, opt, arch_id);
-        return e.plan(opt, cfg, arch_id);
+        const memory::Demand demand = e.demand(opt, cfg, arch_id);
+        const memory::Available available =
+            memory::read_available({.cards = demand.cards, .first_card = opt.card, .emu_card = opt.emu_card, .figures = figures});
+        memory::Plan plan = memory::fit(demand, available);
+        if (settings::Finding *f = first_memory_refusal(plan); f && f->fix.empty())
+          f->fix = memory::fitting_values(demand, demand_at(e, opt, cfg, arch_id), available);
+        return plan;
       }
   throw OptionError(settings::engine_rule(settings::EngineRule::no_runtime), "no serving adapter for arch " + std::string(arch_id));
 }

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
@@ -518,7 +519,7 @@ bool Model::pf_owner_cards() const {
   // card mixes, routes and quantises only its own half of the rows (a TP2 card otherwise repeats every mixer row of its
   // peer), the shares replace the split sums' back copies byte for byte, and a lane's sum and shares run on the copy
   // engine while the next lane computes.
-  return nc_ == kMaxCards || (nc_ == 2 && opt_.prefill_owner_rows_tp2);
+  return prefill_owner_rows(opt_, nc_);
 }
 
 template <class BufOf>

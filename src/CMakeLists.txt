@@ -7,6 +7,7 @@
 #   xenithium_eval        log-prob records, the KL gate                                 host
 #   xenithium_pack        weight packers + exact host references (src/kernels)          host
 #   xenithium_model       checkpoint, config, placement, the arch registry + HOST arch code   host
+#   xenithium_memory      the memory calculator: free VRAM / RAM, a load's demand fitted, findings host
 #   xenithium_rt          Level Zero devices, queues, the two-card fabric               SYCL
 #   xenithium_kernels(_xl) the kernels (src/kernels/CMakeLists.txt)                     SYCL
 #   xenithium_arch        DEVICE arch code: loaders, each arch's Model                  SYCL
@@ -55,9 +56,16 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
+  load/dense_layout.cpp
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_settings xenithium_pack Threads::Threads)
+
+# The memory calculator: the memory a machine has (sysman, loaded with dlopen; /proc/meminfo), a load's demand fitted
+# into it, the plan's findings, words and JSON. The server's --plan and every front end use it.
+add_library(xenithium_memory STATIC memory/available.cpp memory/fit.cpp memory/text.cpp memory/json.cpp)
+xenithium_host(xenithium_memory)
+target_link_libraries(xenithium_memory PUBLIC xenithium_util xenithium_settings ${CMAKE_DL_LIBS})
 
 # ---- device libraries ------------------------------------------------------------------------------------------------
 add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)
@@ -72,7 +80,7 @@ target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithi
 
 add_library(xenithium_gpu_engine STATIC ${XENITHIUM_ARCH_SERVE} serve/backend.cpp serve/registry.cpp)
 xenithium_sycl(xenithium_gpu_engine)
-target_link_libraries(xenithium_gpu_engine PUBLIC xenithium_arch xenithium_serve)
+target_link_libraries(xenithium_gpu_engine PUBLIC xenithium_arch xenithium_serve xenithium_memory)
 
 # ---- offline bake ----------------------------------------------------------------------------------------------------
 # Calibration mix (native parquet / snappy / JSON readers), AutoRound tuning of the routed experts on the cards and / or

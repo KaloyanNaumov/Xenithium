@@ -152,8 +152,59 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   return c;
 }
 
+namespace {
+
+// The rows a pass may draft per sequence (DFlashConfig::load's max_block): 16 with the 16-row trees, else 8.
+int max_block_of(const DFlashOptions &opt) { return opt.wide > 0 ? k::kStepRows16 : 8; }
+
+// The rope tables' bytes over `capacity` positions: bf16 cos and sin of each of the head's dim / 2 frequencies.
+size_t rope_bytes(int64_t capacity) { return static_cast<size_t>(capacity) * (k::kDfDim / 2) * 2 * 2; }
+
+// One slot's context rings on a card: every layer's K and V, ring rows x the card's kv heads x kDfDim, bf16.
+size_t ring_slot_bytes_of(int layers, int ring_rows, int kv_heads_per_card) {
+  return static_cast<size_t>(layers) * 2 * static_cast<size_t>(ring_rows) * static_cast<size_t>(kv_heads_per_card) * k::kDfDim * 2;
+}
+
+// One DSpine bridge matrix [n][kk] on a card: its packed tiles (int8, or bf16 beside bf16 drafter matrices) and the
+// int8 rows' fp32 scales.
+size_t bridge_bytes(int n, int kk, bool i8) { return k::dense_packed_elems(n, kk) * (i8 ? 1 : 2) + (i8 ? static_cast<size_t>(n) * 4 : 0); }
+
+// DSpine's vocabulary tables on card 0 cover the draft head's candidates: the draft vocabulary's rows, else all.
+int64_t dspine_table_rows(int sub_k, int64_t vocab) { return sub_k > 0 ? sub_k + 128 : vocab; }
+
+}  // namespace
+
+DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, const std::vector<int64_t> &target_eos, int cards, int64_t capacity,
+                        const DFlashOptions &opt) {
+  const DFlashConfig cfg = DFlashConfig::load(dir, max_block_of(opt));
+  const model::Checkpoint ck = model::Checkpoint::open(dir);
+  const bool ds = cfg.kind == DFlashConfig::Kind::dspine;
+  DFlashVram v;
+  v.weights_bytes = static_cast<double>(load::dense_card_bytes(ck, dflash_dense_plan(ck, cfg, opt.dense_bytes), cards).front());
+  if (opt.vocab > 0) {
+    const model::Checkpoint tck = model::Checkpoint::open(target_dir);
+    const model::DenseSpec head = dflash_head_spec(tck, opt.vocab, dflash_specials_row(target_eos), opt.head_w4, opt.dense_bytes);
+    v.weights_bytes += static_cast<double>(load::dense_card_bytes(tck, {head}, cards).front());
+  }
+  if (!ds) {  // the selector's codebooks, card 0
+    for (const char *nm : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"}) v.weights_bytes += static_cast<double>(ck.at(nm).bytes);
+  } else {  // the code bridge on every card (load_dspine), the vocabulary tables on card 0
+    const bool i8 = opt.dense_bytes != 2;
+    const int H = cfg.hidden, Cd = k::kDsCode, Rk = k::kDsRank;
+    v.weights_bytes += static_cast<double>(cfg.layers * (bridge_bytes(Cd, H, i8) + bridge_bytes(H, Rk, i8)) + bridge_bytes(3 * Rk, Cd, i8));
+    v.weights_bytes += static_cast<double>(dspine_table_rows(opt.vocab, cfg.vocab)) * (Rk + 2 * Rk) * 2;
+  }
+  const int step_rows = opt.rows > 0 ? opt.rows : kRows;
+  const double fcols = static_cast<double>(cfg.target_layers.size()) * cfg.hidden / cards;
+  v.snap_ring_bytes = ring_slot_bytes_of(cfg.layers, dflash_ring_rows(cfg.window, step_rows), cfg.kv_heads / cards);
+  v.slot_bytes = static_cast<double>(v.snap_ring_bytes) + (opt.ctx_defer > 0 ? opt.ctx_defer * fcols * 2 : 0.0);
+  v.capacity_bytes = static_cast<double>(rope_bytes(capacity));
+  v.prompt_bytes = static_cast<double>(opt.prefill_rows) * fcols * 2;
+  return v;
+}
+
 DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_dir, const DFlashTarget &tcfg, int64_t capacity, const DFlashOptions &opt)
-    : fab_(fab), dir_(dir), cfg_(DFlashConfig::load(dir, opt.wide > 0 ? k::kStepRows16 : 8)), tgt_(tcfg), opt_(opt) {
+    : fab_(fab), dir_(dir), cfg_(DFlashConfig::load(dir, max_block_of(opt))), tgt_(tcfg), opt_(opt) {
   const int C = static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("dflash: runs on one card (TP1), two (TP2) or four (TP4)");
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
@@ -173,42 +224,25 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   hkv_ = cfg_.kv_heads / C;
   ipc_ = cfg_.inter / C;
   fcols_ = static_cast<int>(cfg_.target_layers.size()) * H / C;
-  // the window + a block's and a verify's rows (no slot read is rewritten in a pass): the rows of the target's widest
-  // step, at least the 64-row shape's
   const int step_rows = opt.rows > 0 ? opt.rows : kRows;
-  ring_ = (cfg_.window + 2 * std::max(step_rows, k::kStepRows64) + 127) / 128 * 128;
+  ring_ = dflash_ring_rows(cfg_.window, step_rows);
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);
   if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
     if (opt.vocab % 32 || tcfg.eos.empty()) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 32, and an eos id");
     if (opt.vocab % (16 * C)) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 64 at four cards (16 rows per card)");
-    const int64_t e0 = *std::min_element(tcfg.eos.begin(), tcfg.eos.end()), s0 = e0 / 64 * 64;
+    const int64_t s0 = dflash_specials_row(tcfg.eos);
     if (opt.vocab > s0 || s0 + 128 > tcfg.vocab) throw std::invalid_argument("dflash: draft vocabulary past the special tokens");
     sub_k_ = opt.vocab;
     sub_s0_ = static_cast<int>(s0);
     const model::Checkpoint tck = model::Checkpoint::open(target_dir);
-    model::DenseSpec sp;
-    sp.name = opt.head_w4 ? "lm_head.qweight" : "lm_head.weight";  // the target's int4 head rows
-    sp.key = "lm_head.weight";
-    sp.split = model::DenseSpec::Split::rows;
-    sp.store = opt.head_w4 ? model::DenseSpec::Store::w4 : opt.dense_bytes == 2 ? model::DenseSpec::Store::bf16 : model::DenseSpec::Store::i8;
-    sp.w4_layout = model::DenseSpec::W4Layout::gptq;
-    if (tck.find("lm_head.biases")) {  // an affine int4 head (arch flint): its own rows, as the target reads them
-      sp.name = "lm_head.weight";
-      sp.store = model::DenseSpec::Store::w4;
-      sp.w4_layout = model::DenseSpec::W4Layout::mlx;
-      sp.w4_group = k::kW4AffGroup;
-    }
-    sp.row_ranges = {{0, opt.vocab}, {s0, s0 + 128}};
-    sp.comp = model::Component::mtp;
-    sp.layer = 0;
-    if (!tck.find(sp.name)) throw std::runtime_error("dflash: the target has no " + sp.name + " for the draft vocabulary");
     head_store_ = std::make_unique<load::DenseStore>(fab);
-    head_store_->load(tck, {sp}, opt.threads);
+    head_store_->load(tck, {dflash_head_spec(tck, opt.vocab, s0, opt.head_w4, opt.dense_bytes)}, opt.threads);
     head_n_ = (sub_k_ + 128) / C;
   }
   // rope (Qwen3 default): inv_freq_i = theta^(-2i / 128) in fp32, angle = fp32(pos x inv_freq_i), bf16 cos / sin
+  // (rope_bytes: both tables' size)
   std::vector<uint16_t> cs(static_cast<size_t>(cap_) * (D / 2)), sn(cs.size());
   {
     std::vector<float> inv(D / 2);
@@ -507,7 +541,7 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
       k::pack_dense_bf16(w.data(), n, kk, pk_bf16.data());
     }
     const void *tiles = bridge_i8 ? static_cast<const void *>(pk_i8.data()) : static_cast<const void *>(pk_bf16.data());
-    const size_t tile_bytes = elems * (bridge_i8 ? 1 : 2), scale_bytes = scale.size() * 4;
+    const size_t tile_bytes = elems * (bridge_i8 ? 1 : 2), scale_bytes = scale.size() * 4;  // (bridge_bytes: the sum)
     std::vector<k::DenseWeights> out;
     for (size_t c = 0; c < C; ++c) {
       k::DenseWeights dw;
@@ -579,7 +613,7 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
   read_bf16(ck, "selected_prefix_bridge.codebook", 0, cb_elems, codebook_);
   // card 0's tables over the candidate indices: v < sub_k -> token v, else v - sub_k + sub_s0 (the draft vocabulary); all
   // of the vocabulary without one
-  const int64_t n = sub_k_ > 0 ? sub_k_ + 128 : cfg_.vocab;
+  const int64_t n = dspine_table_rows(sub_k_, cfg_.vocab);
   auto tok_of = [&](int64_t v) { return sub_k_ > 0 && v >= sub_k_ ? v - sub_k_ + sub_s0_ : v; };
   Card &c0 = cards_[0];
   auto &q = fab_.compute(0);
@@ -1192,7 +1226,7 @@ std::vector<float> DFlash::read_hp(int rows) {
 }
 
 size_t DFlash::ring_slot_bytes(int c) const {
-  return cards_[static_cast<size_t>(c)].layers.size() * 2 * static_cast<size_t>(ring_) * hkv_ * k::kDfDim * 2;
+  return ring_slot_bytes_of(static_cast<int>(cards_[static_cast<size_t>(c)].layers.size()), ring_, hkv_);
 }
 
 std::vector<std::pair<void *, size_t>> DFlash::ring_pieces(int c, int slot) const {

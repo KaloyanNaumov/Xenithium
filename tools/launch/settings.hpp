@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/memory/plan.hpp"
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/env_file.hpp"
 #include "xenithium/settings/profile.hpp"
@@ -112,8 +113,6 @@ std::string yarn_note(std::string_view arch, int64_t context, int64_t trained);
 // half of its bytes on each). The cap = moe_layers x experts (qwen38 48 x 512); 0 for the other
 // archs (no hot/cold split there).
 int64_t max_hot_of(const struct ModelInfo &m);
-// The card's usable VRAM in GiB, from the PCI device id in sysfs; -1 when no known card.
-double card_vram_gib();
 // The PCI device ids of the GPUs sysfs lists (`DRM_DIR`/cardN/device/device), by card number; no driver call, so it
 // runs beside a live server. Battlemage ids only (an integrated GPU is not a card the engine opens).
 std::vector<uint32_t> detected_card_ids(const std::string &drm_dir = "/sys/class/drm");
@@ -130,35 +129,11 @@ struct CardsSummary {
   bool ok = true;
 };
 CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile);
-// Bytes of one expert blob on a card: 3 matrices (gate/up/down) x hidden x moe_inter at the model's
-// bits, split across 2 cards (TP2); 0 when the geometry is unknown.
-double bytes_per_expert_card(const struct ModelInfo &m);
-// A rough hot-expert fit (total, the units of XEN_HOT) of an empty card, for when no memory plan is available.
-int64_t hot_fit(const struct ModelInfo &m);
 
-// The server's memory plan (xenithium-server --plan through scripts/start-server.sh SERVE_PLAN=1: the load's own
-// arithmetic, no GPU). VRAM figures per card, GiB.
-struct MemPlanView {
-  bool ok = false;
-  std::string arch;
-  bool exact = true;  // false = an estimate (qwen38 measures its free VRAM at load)
-  double card_gib = 0, vram_used_gib = 0, weights_gib = 0, kv_gib = 0, state_gib = 0, scratch_gib = 0, hot_gib = 0;
-  int64_t hot_experts = 0, experts_total = 0;
-  int moe_layers = 0;
-  int cards = 0;  // the cards the model runs on (0 = not in the plan)
-  int64_t kv_tokens = 0, context = 0;
-  int slots = 0;
-  double cold_gib = 0, embed_gib = 0, pinned_gib = 0, prefix_gib = 0;  // host (pinned), both cards
-  double host_total_gib = 0, host_available_gib = 0;
-  double host_other_gib = 0, host_keep_gib = 0;  // the process's RAM besides the pinned set; RAM left to the system
-  // Host RAM the pinned set may use: free now minus the process's other RAM and the system's share.
-  double host_room_gib() const { return host_available_gib - host_other_gib - host_keep_gib; }
-};
-bool parse_plan(const std::string &json_text, MemPlanView &p);
-// What the plan says will not work: pinned host memory past the free RAM (error, unless a running server's memory is
-// counted in it), a prefix cache the server will cut, a pinned hot count past the card's VRAM (warnings).
-std::vector<struct Issue> plan_issues(const MemPlanView &p, const Values &vals, bool server_running);
-std::string fmt_gib(double gib);  // "31.9", "120"
+// The memory plan's findings (memory::Plan: the server's --plan, read back with memory::from_json) as the launcher's
+// problems. The VRAM refusal warns (an estimate: the load measures the cards and decides); the host-RAM refusal blocks
+// (a load past it is OOM-killed), but only warns while a server runs (its RAM is counted in what is free).
+std::vector<struct Issue> plan_issues(const memory::Plan &p, bool server_running);
 
 // ---- the KV context before a launch ----
 // The settings the memory plan reads: their help panel shows the plan and the KV pool each of their values would give.
@@ -168,13 +143,9 @@ bool moves_memory(std::string_view key);
 std::vector<std::string> whatif_values(const Spec &s, const std::string &current, const std::vector<std::string> &extra = {});
 // A value as the table names it: on / off, (none) for an empty path, a path's folder name, else the value.
 std::string whatif_name(const Spec &s, const std::string &v);
-// What a pool holds, in words: "2 requests at the full 524,288-token max context, or all 16 slots at 69,500 tokens each".
-std::string kv_capacity_text(int64_t kv_tokens, int64_t context, int slots);
-// "+29 %", "-50 %", "same": a value's pool against the current one (0 tokens on either side = "").
-std::string kv_delta_text(int64_t tokens, int64_t now);
 
 // The dynamic XEN_HOT description: the model's expert count, how it splits, and how many fit (the plan when given).
-std::string hot_description(const struct ModelInfo &m, const MemPlanView *plan = nullptr);
+std::string hot_description(const struct ModelInfo &m, const memory::Plan *plan = nullptr);
 
 // Ffmpeg programs found on this host (PATH, the usual prefixes, static builds under ~/.hermes/tools/*/bin),
 // each with an ffprobe beside it or on PATH; the video decoder setting offers them.

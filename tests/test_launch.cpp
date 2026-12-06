@@ -235,12 +235,6 @@ void test_catalog(const std::string &root) {
            "whatif_values: a drafter path's candidates after none, named by their folder");
     expect(port && whatif_values(*port, "8000").empty() && dm && whatif_values(*dm, "/m/a").empty(), "whatif_values: nothing to compare = no table");
     expect(sl && whatif_name(*sl, "16") == "16" && whatif_name(*cat.find("XEN_CONTEXT"), "524288") == "524,288", "whatif_name: large numbers with separators");
-    expect(kv_capacity_text(1112000, 524288, 16) == "2 requests at the full 524,288-token max context, or all 16 slots at 69,440 tokens each",
-           "kv_capacity_text: full contexts, or every slot at once (" + kv_capacity_text(1112000, 524288, 16) + ")");
-    expect(kv_capacity_text(262144, 32768, 8) == "every one of the 8 slots can reach the full 32,768-token max context at once", "kv_capacity_text: a pool of slots x context");
-    expect(kv_capacity_text(1000, 32768, 1) == "less than one request at the full 32,768-token max context" && kv_capacity_text(0, 1, 1).empty(), "kv_capacity_text: a pool below one context");
-    expect(kv_delta_text(556000, 1112000) == "-50 %" && kv_delta_text(1150000, 1112000) == "+3.4 %" && kv_delta_text(1112000, 1112000) == "same" && kv_delta_text(0, 5).empty(),
-           "kv_delta_text: a value's pool against the current one");
   }
   Values dv = defaults_of(cat);
   {  // the prefix cache's policy settings and placement log wait for the cache; the tool call log applies everywhere
@@ -807,47 +801,51 @@ void test_validate(const std::string &root) {
       if (i.key == "XEN_HOT") ok = false;
     expect(w38 && ok, "XEN_HOT: a count past the model's total warns, a count within it does not");
   }
-  {  // XEN_HOT: the dynamic description (expert count + fit) and the per-expert bytes
+  {  // XEN_HOT: the dynamic description (expert count + fit); the memory plan's findings as the launcher's problems
     ModelInfo m38; m38.arch = "qwen38"; m38.experts = 512; m38.layers = 48; m38.moe_layers = 48; m38.hidden = 2560; m38.moe_inter = 640; m38.bits = 4;
     ModelInfo m35; m35.arch = "qwen35";
     expect(max_hot_of(m38) == 24576, "max_hot_of: the routed experts over all MoE layers (qwen38 48 x 512)");
-    expect(bytes_per_expert_card(m38) == 1228800.0, "bytes_per_expert_card: qwen38 = 3 x 2560 x 640 x 0.5 / 2");
     expect(has(hot_description(m38), "24,576 routed experts in all (512 per layer x 48 MoE layers)") && has(hot_description(m38), "split over both cards"),
            "hot_description: qwen38 states the total expert count and the two-card split");
-    MemPlanView pv;
-    const bool parsed = parse_plan(
-        "{\"arch\":\"qwen38\",\"exact\":true,\"cards\":2,\"card_gib\":31.850,\"vram_used_gib\":31.804,\"weights_gib\":4.961,\"kv_gib\":6.797,"
-        "\"state_gib\":0.275,\"scratch_gib\":3.860,\"hot_gib\":15.911,\"hot_experts\":4284,\"experts_total\":24576,\"moe_layers\":48,"
-        "\"kv_tokens\":1048576,\"context\":262144,\"slots\":4,\"cold_gib\":58.030,\"embed_gib\":1.182,\"pinned_gib\":59.212,\"prefix_gib\":8.000,"
-        "\"host_total_gib\":61.307,\"host_available_gib\":57.819}",
-        pv);
-    expect(parsed && pv.hot_experts == 4284 && pv.kv_tokens == 1048576 && pv.slots == 4 && pv.pinned_gib > 59.2 && pv.exact,
-           "parse_plan: the server's --plan JSON (hot experts, KV tokens, pinned host RAM)");
-    expect(has(hot_description(m38, &pv), "With these settings 4,284 experts fit"), "hot_description: the plan's fit when there is one");
-    Values pvv = defaults_of(cat);
+    // a MoE plan read back as the launcher reads --plan: 24,576 experts of 1.2 MiB per card (2.4 MiB pinned while cold)
+    namespace mem = xenithium::memory;
+    const auto plan_on = [](double host_free_gib, std::optional<int64_t> hot, double weights_gib = 4.961) {
+      const mem::Demand d{.arch = "qwen38",
+                          .exact = true,
+                          .cards = 2,
+                          .slots = 4,
+                          .context = 262144,
+                          .card = {.weights_gib = weights_gib, .runtime_gib = 3.61, .reserve_gib = 0.25},
+                          .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
+                          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600, .pinned_hot = hot},
+                          .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
+      const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
+                             .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};
+      mem::Plan back;
+      return mem::from_json(mem::to_json(mem::fit(d, a)), back) ? back : mem::Plan{};
+    };
+    const mem::Plan pv = plan_on(57.8, std::nullopt);
+    expect(pv.kv_tokens == 1048576 && pv.hot_experts > 0 && has(hot_description(m38, &pv), "With these settings " + with_commas(pv.hot_experts) + " experts fit"),
+           "hot_description: the plan's fit when there is one");
     auto issue_of = [&](const std::vector<Issue> &is, const char *key, bool err) {
       for (const auto &i : is)
         if (i.key == key && i.error == err) return true;
       return false;
     };
-    // 4 slots x 262K on a 61 GiB host: 59.2 GiB pinned > 57.8 free - 4 kept -> an error (the OOM kill the server had)
-    expect(issue_of(plan_issues(pv, pvv, false), "XEN_HOT", true), "plan_issues: pinned host RAM past the free RAM is an error");
-    expect(issue_of(plan_issues(pv, pvv, true), "XEN_HOT", false) && !issue_of(plan_issues(pv, pvv, true), "XEN_HOT", true),
+    // ~25 GiB stay pinned (cold experts + embedding): a 20 GiB host is short (an error, a warning while a server runs),
+    // a 33.5 GiB one holds them but only ~4 GiB of the 8 GiB prefix cache
+    const mem::Plan tight = plan_on(20, std::nullopt);
+    expect(issue_of(plan_issues(tight, false), "XEN_HOT", true), "plan_issues: pinned host RAM past the free RAM is an error");
+    expect(issue_of(plan_issues(tight, true), "XEN_HOT", false) && !issue_of(plan_issues(tight, true), "XEN_HOT", true),
            "plan_issues: only a warning while a server runs (its memory is counted in the free RAM)");
-    MemPlanView pv2 = pv;
-    pv2.cold_gib = 47.1, pv2.pinned_gib = 48.3;  // 1 slot: fits, but not with 8 GiB of prefix cache
-    pvv["XEN_PREFIX_CACHE"] = "1";
-    const auto is2 = plan_issues(pv2, pvv, false);
-    expect(!issue_of(is2, "XEN_HOT", true) && issue_of(is2, "XEN_PREFIX_CACHE_GIB", false), "plan_issues: a prefix cache past the RAM left is a warning (the server cuts it)");
-    MemPlanView pv3 = pv2;
-    pv3.hot_experts = 5754, pv3.experts_total = 12096;  // the plan reports the count the load cuts a pinned one to
-    pvv["XEN_HOT"] = "6000";
-    expect(issue_of(plan_issues(pv3, pvv, false), "XEN_HOT", false), "plan_issues: a pinned hot count past the fit warns (the load cuts it)");
-    pvv["XEN_HOT"] = "5000";
-    expect(!issue_of(plan_issues(pv3, pvv, false), "XEN_HOT", false), "plan_issues: a pinned hot count within the fit is fine");
+    const auto cut = plan_issues(plan_on(33.5, std::nullopt), false);
+    expect(!issue_of(cut, "XEN_HOT", true) && issue_of(cut, "XEN_PREFIX_CACHE_GIB", false), "plan_issues: a prefix cache past the RAM left is a warning (the load cuts it)");
+    expect(issue_of(plan_issues(plan_on(57.8, 24000), false), "XEN_HOT", false), "plan_issues: a pinned hot count past the fit warns (the load cuts it)");
+    expect(!issue_of(plan_issues(plan_on(57.8, 1000), false), "XEN_HOT", false), "plan_issues: a pinned hot count within the fit is fine");
+    bool vram_blocks = false, vram_warns = false;
+    for (const auto &i : plan_issues(plan_on(57.8, std::nullopt, 40), false)) (i.error ? vram_blocks : vram_warns) |= has(i.msg, "does not fit");
+    expect(vram_warns && !vram_blocks, "plan_issues: the VRAM side is an estimate: it warns, the load decides");
     expect(hot_description(m35).empty(), "hot_description: empty for the dense archs");
-    const int64_t fit38 = hot_fit(m38);
-    expect(fit38 == 0 || (fit38 > 0 && fit38 <= 24576), "hot_fit: qwen38 within [0, max] (0 when no known card)");
   }
   bool scoped = true, pool38 = false;
   v["XEN_W4_ITEMS"] = "0";  // below its minimum: an error for qwen35 only

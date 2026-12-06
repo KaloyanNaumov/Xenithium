@@ -119,6 +119,9 @@ model::ArchEntry entry();
 inline constexpr const char *kMtpHeadKey = "mtp.draft_head";
 std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, int dense_bytes, const std::vector<std::pair<int64_t, int64_t>> &head_rows = {},
                                              bool head_w4 = false);  // head rows from lm_head.qweight
+// The target's lm_head rows a draft vocabulary of `vocab` ids keeps (mtp_dense_plan's head_rows): [0, vocab) and the
+// 128 special-token rows; none for vocab 0 (the target's whole head).
+[[nodiscard]] std::vector<std::pair<int64_t, int64_t>> draft_vocab_rows(int64_t vocab, const std::vector<int64_t> &eos);
 
 // The pages a kv head of that weight keeps at the common count `pages` (weights of mean 1, SelectShare::weights):
 // they share out the pages past kSelectFloor, so no head keeps fewer than that count gives every head.

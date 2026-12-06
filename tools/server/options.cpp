@@ -5,7 +5,9 @@
 //
 //   xenithium-server --model DIR [options]      --help: the flags with their defaults; --help all: the hidden ones too
 //   xenithium-server --stub --model DIR ...     GPU-less: a scripted engine behind the real server
-//   xenithium-server --plan --model DIR ...     the load's memory plan as JSON, no device (--check: the same)
+//   xenithium-server --plan [idle] --model DIR  the load's memory plan as JSON, no model load: on the cards' free VRAM
+//                                               now (sysman, read-only), or `idle` cards (the card table); --check: the
+//                                               same. Exit 2 when it does not fit (the plan still printed).
 //   xenithium-server --settings FILE [flags]    the layers of a settings file (settings::resolve: the model's and the
 //                                               setup's files, the environment, FILE, then the flags); "" = no file.
 //                                               With --print-command: the equivalent explicit command, then exit;
@@ -53,7 +55,7 @@ int refuse(const st::Finding &f, std::string_view flag) {
 // The command line's own words (not settings): the run's mode and the settings file.
 struct Modes {
   std::optional<std::string> settings{};  // --settings FILE
-  bool plan = false;  // --plan / --check
+  serve::Options::Plan plan = serve::Options::Plan::off;  // --plan [idle] / --check
   bool print_command = false;
   std::optional<bool> explain{};  // --explain [all]: true = every value
   std::vector<std::string> flags{};  // the rest: catalog flags and their values
@@ -64,12 +66,15 @@ int split(int argc, char **argv, Modes &m) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view a = argv[i];
     const bool next_is_all = i + 1 < argc && std::string_view(argv[i + 1]) == "all";
+    const bool next_is_idle = i + 1 < argc && std::string_view(argv[i + 1]) == "idle";
     if (a == "--help" || a == "-h") {
       std::fputs(st::help_text(next_is_all).c_str(), stdout);
       return 0;
     }
-    if (a == "--plan" || a == "--check") m.plan = true;
-    else if (a == "--print-command") m.print_command = true;
+    if (a == "--plan" || a == "--check") {
+      m.plan = next_is_idle ? serve::Options::Plan::idle : serve::Options::Plan::measured;
+      i += next_is_idle ? 1 : 0;
+    } else if (a == "--print-command") m.print_command = true;
     else if (a == "--explain") m.explain = next_is_all, i += next_is_all ? 1 : 0;
     else if (a == "--settings") {
       if (i + 1 >= argc) return refuse("--settings needs a file (\"\" = none)");

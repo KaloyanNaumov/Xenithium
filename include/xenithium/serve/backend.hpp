@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/memory/plan.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/model/vision.hpp"
@@ -74,9 +75,10 @@ struct BackendEntry {
   std::string_view name;  // the runtime ("qwen35" also serves the llama and flint archs)
   std::vector<std::string_view> archs;  // model:Arch ids it serves
   std::unique_ptr<Backend> (*open)(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id);
-  // --plan: the load's memory plan as one JSON object (plan_json's fields), from the checkpoint headers and the options
-  // alone - no device, no model load. nullptr = the runtime has no plan (the server says so).
-  std::string (*plan)(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) = nullptr;
+  // --plan: what the load takes (memory::Demand: the memory calculator fits it to the cards), from the checkpoint
+  // headers and the options alone - no device, no model load; throws OptionError for options the arch refuses.
+  // nullptr = the runtime has no plan (the server says so).
+  memory::Demand (*demand)(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) = nullptr;
   // The archs (of `archs`) whose runtime places a LoRA adapter (--lora). Empty = none: open_backend / plan_backend
   // refuse the option for every other arch, so a runtime without adapter code never ignores it.
   std::vector<std::string_view> lora_archs = {};
@@ -85,52 +87,10 @@ struct BackendEntry {
 const std::vector<BackendEntry> &backend_registry();
 // The backend serving `arch_id, opened (the model loaded); throws OptionError when no runtime serves the arch.
 std::unique_ptr<Backend> open_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id);
-// --plan: the runtime's memory plan for these options (BackendEntry:plan); throws OptionError when it has none.
-std::string plan_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id);
-
-// The memory plan --plan prints (one JSON object, the launcher's estimate). Sizes in GiB; VRAM figures per card.
-struct MemPlan {
-  std::string arch;
-  bool exact = true;  // false: an estimate (qwen38's auto hot count is measured from the free VRAM at load)
-  int cards = 2;
-  double card_gib = 0;  // the card's memory the budget fills
-  double weights_gib = 0;  // non-expert weights (incl. a resident drafter's)
-  double kv_gib = 0;  // the KV cache
-  double state_gib = 0;  // recurrent state per slot (GDN)
-  double scratch_gib = 0;  // runtime, prefill scratch, staging, spare slots
-  double hot_gib = 0;  // the hot experts' shares
-  int64_t hot_experts = 0;  // routed experts in VRAM over all layers
-  int64_t experts_total = 0;  // routed experts over all MoE layers
-  int moe_layers = 0;
-  int64_t kv_tokens = 0;  // KV tokens held over all slots
-  int64_t context = 0;  // one request's max tokens
-  int slots = 0;
-  double cold_gib = 0;  // cold experts, pinned host (both cards)
-  double embed_gib = 0;  // embedding table, pinned host
-  double prefix_gib = 0;  // the prefix cache's pinned snapshots (on first use; the load cuts them to the RAM left)
-  double host_other_gib = 0;  // the process's host RAM besides the pinned set (util:kLoadHostOverheadGib)
-  double host_keep_gib = 0;  // RAM the load leaves to the system (util:kHostKeepGib)
-  double host_total_gib = 0, host_available_gib = 0;
-};
-std::string plan_json(const MemPlan &p);
-
-// --plan: what a load holds on each card before any KV, by part (GiB). kept_free_gib = what the KV may not take (the
-// reserve, or the load's first-use VRAM).
-struct FixedVram {
-  double weights_gib = 0, state_gib = 0, runtime_gib = 0, rings_gib = 0, kept_free_gib = 0;
-  [[nodiscard]] double total_gib() const { return weights_gib + state_gib + runtime_gib + rings_gib + kept_free_gib; }
-};
-// A plan the card's memory cannot hold: a runtime's --plan entry catches it to append the largest values that fit
-// (serve::largest_fitting), since only the runtime can re-plan at other values.
-struct CardShortError : OptionError {
-  using OptionError::OptionError;
-};
-// The refusal of a plan whose fixed part leaves no VRAM for the KV on the card it budgets for (util::plan_card, the
-// emulated card under XEN_EMU_CARD): names the card, each part and the GiB short.
-[[nodiscard]] CardShortError model_exceeds_card(const MemPlan &p, const FixedVram &fixed);
-// The refusal of a KV cache larger than the VRAM the fixed part leaves, with the GiB short: `what` = the KV asked for
-// ("one max context", "the pool"), `fix` = what fits and the settings that shrink it (empty: the caller appends it).
-[[nodiscard]] CardShortError kv_exceeds_card(std::string_view what, double need_gib, double free_gib, std::string_view fix);
+// --plan: the memory plan of these options (the runtime's demand fitted to the setup's cards and the host RAM, read as
+// `figures` asks); a plan that does not fit carries its error finding, with the largest values that fit as its fix.
+// Throws OptionError when the runtime has no plan or refuses the options for another reason.
+memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id, memory::CardFigures figures);
 
 // --vision 1: the tower's per-card bytes (weights + scratch at the largest image) plus the image rows every card holds,
 // for a load on `cards` cards; on = false with --vision 0. Throws OptionError when the checkpoint has no vision tower.

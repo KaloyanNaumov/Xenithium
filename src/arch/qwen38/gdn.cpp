@@ -3,11 +3,19 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/arch/qwen38/runtime_vram.hpp"
+
 namespace xenithium::arch::qwen38 {
+
+kernels::GdnShape gdn_shape(const Config &cfg, int cards) {
+  return kernels::GdnShape{cfg.hidden, cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim, cards, 0, static_cast<float>(cfg.rms_eps)};
+}
+
+int gdn_qkvz_n(const Config &cfg, int cards) { return dense_rows_padded(gdn_shape(cfg, cards).qkvz_n()); }
 
 GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards) {
   GdnSet g;
-  g.shape = kernels::GdnShape{cfg.hidden, cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim, cards, 0, static_cast<float>(cfg.rms_eps)};
+  g.shape = gdn_shape(cfg, cards);
   g.w.assign(static_cast<size_t>(cards), std::vector<kernels::GdnWeights>(static_cast<size_t>(cfg.layers)));
   for (int l = 0; l < cfg.layers; ++l) {
     if (cfg.full_attention[l]) continue;
@@ -42,7 +50,7 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
       w.a_log = raw("A_log");
       w.dt_bias = raw("dt_bias");
       w.norm = raw("norm.weight");
-      if (dense.at(c, L + "in_proj_qkv.weight").rows != s.qkvz_n() || dense.at(c, L + "in_proj_a.weight").rows != s.vh() ||
+      if (dense.at(c, L + "in_proj_qkv.weight").rows != s.qkvz_n() || w.qkvz.n != gdn_qkvz_n(cfg, cards) || dense.at(c, L + "in_proj_a.weight").rows != s.vh() ||
           dense.at(c, L + "in_proj_b.weight").rows != s.vh() || w.qkvz.kind != kernels::DenseKind::i8 || w.out.n != s.hidden || w.out.k != s.val_w() ||
           dense.at(c, L + "conv1d.weight").rows != s.conv_ch())
         throw std::runtime_error("qwen38 gdn: unexpected shapes for layer " + std::to_string(l) + " (qkv needs z appended; a, b raw)");

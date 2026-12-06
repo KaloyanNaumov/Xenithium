@@ -22,6 +22,7 @@
 // leaves after them and the reserve. Cold experts stay in pinned host memory, read in place.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -430,6 +431,60 @@ struct StepProfile {
   static const char *moe_name(int m);
 };
 
+// The tokens one slot holds (ModelOptions::context rounded up to whole 64-token pages).
+[[nodiscard]] int64_t slot_capacity(const ModelOptions &opt);
+// The rows of the widest step a load with these options runs (ModelOptions::step_rows_cap, 0 = the 32-row shape).
+[[nodiscard]] int step_capacity(const ModelOptions &opt);
+// The rows a decode buffer holds at a widest step of step_rows (Model::buf_rows): at least the 64-row shape's, which
+// the narrower steps' kernels may read up to.
+[[nodiscard]] constexpr int step_buffer_rows(int step_rows) { return std::max(step_rows, kernels::kStepRows64); }
+// The DFlash drafter's options a load with these model options builds it with (its context: the features of the
+// target's step rows). The memory plan counts the drafter with the same options.
+[[nodiscard]] arch::DFlashOptions dflash_options_of(const ModelOptions &opt);
+// A dense store plan a load with these options reads, and how many matrices the options switched from int8.
+struct DensePlan {
+  std::vector<model::DenseSpec> specs;
+  int bf16_overrides = 0;  // to bf16 (ModelOptions::bf16_tensors, the drafter's mtp_bf16_tensors)
+  int w4_overrides = 0;    // to int4 (ModelOptions::gdn_w4, w4_tensors)
+};
+// The target's: the arch's plan with the overrides applied. Throws on a missing int4 tensor or an override with no
+// int4 consumer. The memory plan sizes the weights from it.
+[[nodiscard]] DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt, int cards);
+// The MTP drafter's (mtp_dense_plan with ModelOptions::mtp_bf16_tensors applied); kv_by_tokens: the target's KV split
+// by tokens (a kv head over more than one card).
+[[nodiscard]] DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt, bool kv_by_tokens);
+
+// The VRAM a load with these options allocates per card besides the dense weights, the KV pool's pages, the routed
+// experts (target and MTP layer) and the DFlash drafter itself (DFlash::vram), with every expert hot: the card that
+// takes the most (card 0 holds the decode route counts). The sizes are the ones the load allocates with
+// (runtime_vram.hpp). state_bytes: what scales with the slots or the context (the GDN states, the QSA rings, the PLE
+// ring, the rope table, the KV page table, the indexer score grids, the MTP layer's ring, the fork's page pairs);
+// scratch_bytes: the rest (the head, the step and prompt-chunk buffers, the wires, the rows-by-owner buffers, the
+// expert table, the MTP layer's pass buffers with mtp_dir, the DFlash drafter's prompt rows with dflash_dir, the
+// prefix cache's snapshot stage with snap_gib). Left out: the calibration region (calib), the profiling stamps, the
+// DFlash drafter's rings in the snapshot stage, the MTP checkpoint's int2 draft head (a weight: mtp_draft_head_bytes),
+// buffers the kernels allocate on first use, graphs and driver memory.
+struct ModelVram {
+  size_t state_bytes{};
+  size_t scratch_bytes{};
+};
+[[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
+
+// What a load with these options sets aside per card out of the hot experts' VRAM once some experts stay cold
+// (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads' cold-expert stage, the live
+// exchange's spares, the layer-ahead fetch's buffers) and table_bytes of their tables, the cold flags (when only the
+// cold experts bring them: model_vram counts them with the MoE CPU path) and the CPU path's state.
+struct ColdVram {
+  size_t blob_bytes{};
+  int64_t blobs{};
+  size_t table_bytes{};
+};
+[[nodiscard]] ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards);
+
+struct ModelDims;
+struct MtpPassBytes;
+struct ColdBytes;
+
 class Model {
  public:
   // loader: the one the fabric was opened from (live free VRAM per card for the placement).
@@ -437,6 +492,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+
+  // The MTP layer's per-pass buffers and KV ring on one card (load_mtp allocates them; model_vram counts them).
+  [[nodiscard]] static MtpPassBytes mtp_pass_bytes(const Config &cfg, const ModelDims &d);
 
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }
@@ -912,7 +970,7 @@ class Model {
   size_t pf_fetch_gap(int layer, int gap) const;
   int pf_fetch_cap_ = 0;
   std::vector<int16_t> pf_fetch_order_;  // [layer][expert]: the layer's experts by ranking, most routed first
-  void pf_stage_alloc(int c, int cap, size_t blob_bytes);  // the cold-expert stage (ModelOptions::prefill_cold_stage)
+  void pf_stage_alloc(int c, const ColdBytes &z);  // the cold-expert stage (ModelOptions::prefill_cold_stage)
   // The same for a call whose rows live on their owner card (prefill.cpp, "rows by owner")
   enum class PfMixer : uint8_t { attention, mlp };
   struct PfShared {  // one chunk buffer on every card: rows of row_bytes each
@@ -1177,9 +1235,8 @@ class Model {
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;
   int step_cap_ = kernels::kStepRows32;  // ModelOptions::step_rows_cap
-  // Rows the per-row decode buffers hold (the head's, the drafters', the modules' scratch): the widest step's, and at
-  // least the 64-row shape's, which the narrower steps' kernels may read up to.
-  int buf_rows() const { return std::max(step_cap_, kernels::kStepRows64); }
+  // Rows the per-row decode buffers hold (the head's, the drafters', the modules' scratch): step_buffer_rows.
+  int buf_rows() const { return step_buffer_rows(step_cap_); }
   // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one pass for a wide step's
   // drafts)
   int pass_rows() const { return step_cap_; }

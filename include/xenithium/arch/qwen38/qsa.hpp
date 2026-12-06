@@ -28,4 +28,8 @@ struct QsaSet {
                      kernels::QsaKvSplit split = kernels::QsaKvSplit::heads);
 };
 
+// The QSA layers' shape (card 0) with this KV dtype and split: what QsaSet::from checks the weights against and what
+// the buffers are sized by.
+[[nodiscard]] kernels::QsaShape qsa_shape(const Config &cfg, int cards, kernels::QsaKv kv, kernels::QsaKvSplit split);
+
 }  // namespace xenithium::arch::qwen38

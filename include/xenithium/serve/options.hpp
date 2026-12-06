@@ -20,7 +20,10 @@ struct Options {
   int port = 8000;
   std::string served_name = "xenithium";
   bool stub = false;  // GPU-less scripted engine behind the real server
-  bool plan = false;  // --plan: print the load's memory plan as JSON (no GPU, no model load) and exit
+  // --plan [idle]: print the load's memory plan as JSON (no model load) and exit, on the cards' free VRAM now (measured)
+  // or on idle cards (the card table's figure: a launch that first stops the server holding them, the gates)
+  enum class Plan : uint8_t { off, measured, idle };
+  Plan plan = Plan::off;
   bool report_launch = false;  // --report-launch: GET /v1/models shows the command line and XEN_ variables (benchmarks: run this yourself)
   double stub_step_ms = 2;
   int stub_tokens_per_step = 1;
