@@ -79,10 +79,12 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
 void restore_nonfinite(Value &v);
 bool py_json_loads(std::string_view s, Value &out);
 bool tool_calls(const Value &m, const std::string &where0, Message &out, std::string &err);
-// images: image_url parts become image parts (the server has image input); false = a 400.
-// join_tool_parts: a tool message's text parts are joined with "\n" into one (vLLM's rule); false keeps them (Qwen4).
-bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer = false, bool images = false,
-                        bool join_tool_parts = true);
+struct NormaliseOptions {
+  bool keep_developer = false;   // the template has a 'developer' role of its own (Flint, Qwen4), so it is kept
+  bool images = false;           // image_url parts become image parts (the server has image input); false = a 400
+  bool join_tool_parts = true;   // a tool message's text parts joined with "\n" into one; false keeps them (Qwen4)
+};
+bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, const NormaliseOptions &o = {});
 bool normalise_tools(const Value &tools, std::vector<Value> &out, std::string &err);
 
 // ---- built-in renderers (template_*.cpp) -------------------------------------------------------------
@@ -209,11 +211,16 @@ bool find_json_name(std::string_view s, std::string &name);
 
 // ---- output parsers (parser_*.cpp) -----------------------------------------------------------------------
 
-// The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama). raw_content: tool_choice "none".
-// qwen4: the call's arguments as Qwen4Detector (qwen4_detector.py) reads them: <parameter=K>, a line, the value,
-// a line, </parameter> (CRLF accepted), each value typed by the schema's first type (no schema: json.loads, else the text).
-std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false,
-                                                      bool qwen4 = false);
+// How a qwen3_xml call's <parameter=K> values become JSON. schema: the qwen3 rule (fix_arg_types). qwen4_detector: as
+// Qwen4Detector (qwen4_detector.py) reads them: <parameter=K>, a line, the value, a line, </parameter> (CRLF accepted),
+// each value typed by the schema's first type (no schema: json.loads, else the text).
+enum class ToolArgs : uint8_t { schema, qwen4_detector };
+struct Qwen3ParserOptions {
+  bool raw_content = false;           // tool_choice "none": calls dropped, the text around them kept as content
+  ToolArgs args = ToolArgs::schema;
+};
+// The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama, qwen4).
+std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o = {});
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 

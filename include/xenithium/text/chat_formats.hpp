@@ -26,9 +26,8 @@ std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen
 // content, else the parts joined with "\n"; tool-call arguments parsed; reasoning as reasoning_content; tools in
 // their normalised form), with globals (special tokens) and the request's kwargs; everything else (the parser,
 // thinking, the options) from `base. keep_developer: the template has a developer role of its own (else it is
-// renamed / merged into system). join_tool_parts: a tool message's text parts are joined with "\n" (vLLM's rule;
-// false for Qwen4, whose template concatenates them as its encoder does).
+// renamed / merged into system). A tool message's text parts reach the template as `base` says (ChatFormat::join_tool_parts).
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl,
-                                                         json::Value globals, bool keep_developer, bool join_tool_parts = true);
+                                                         json::Value globals, bool keep_developer);
 
 }  // namespace xenithium:text

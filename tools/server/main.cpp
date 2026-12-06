@@ -226,7 +226,7 @@ int server_main(int argc, char **argv) {
   const auto mcfg = xenithium::model::ModelConfig::load(o.model_dir);
   const auto arch = xenithium::model::open_arch(mcfg);
   std::string chat_note;
-  const auto chat = text::open_chat_format(arch->id(), o.model_dir, o.chat_template, &chat_note);
+  const auto chat = text::open_chat_format(arch->chat_format(), o.model_dir, o.chat_template, &chat_note);
   if (!chat && o.chat_template != "auto" && o.chat_template != "builtin") {
     std::fprintf(stderr, "--chat-template %s: %s\n", o.chat_template.c_str(), chat_note.c_str());
     return 1;

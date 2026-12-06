@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -200,6 +201,26 @@ void bulk_synthetic() {
   fs::remove_all(dir);
 }
 
+// The same config as a Qwen4 checkpoint (model_type qwen4_moe): served by the same arch, rendered with Qwen4's own chat
+// format (model::Arch::chat_format; the text layer never reads config.json).
+void qwen4_chat_format(const std::string &flash_next_dir) {
+  std::ifstream in(flash_next_dir + "/config.json", std::ios::binary);
+  std::string cfg((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const std::string from = "\"model_type\": \"qwen4_exp\",", to = "\"model_type\": \"qwen4_moe\",";
+  const size_t at = cfg.find(from);
+  expect(at != std::string::npos, "qwen4 chat format: the Flash-Next config names model_type qwen4_exp");
+  if (at == std::string::npos) return;
+  cfg.replace(at, from.size(), to);
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-qwen4-cfg-" + std::to_string(::getpid()));
+  fs::create_directories(dir);
+  std::ofstream(dir / "config.json", std::ios::binary) << cfg;
+  const auto arch = m::open_arch(m::ModelConfig::load(dir.string()));
+  expect(arch->id() == "qwen38" && arch->chat_format() == "qwen4", "qwen4 chat format: model_type qwen4_moe is arch qwen38 with chat format qwen4 (got " +
+                                                                        std::string(arch->id()) + " / " + std::string(arch->chat_format()) + ")");
+  fs::remove_all(dir);
+}
+
 void real_model() {
   const char *env = std::getenv("XEN_TEST_MODEL");
   const char *home = std::getenv("HOME");
@@ -211,6 +232,8 @@ void real_model() {
   const auto cfg = m::ModelConfig::load(dir);
   const auto arch = m::open_arch(cfg);
   expect(arch->id() == "qwen38", "real: config.json selects arch qwen38");
+  expect(arch->chat_format() == "qwen38", "real: Flash-Next renders with the qwen38 chat format");
+  qwen4_chat_format(dir);
   const auto ck = m::Checkpoint::open(dir);
   expect(ck.size() == 222716 && ck.shards().size() == 25,
          "real: 222,716 tensors in 25 shards (got " + std::to_string(ck.size()) + " in " + std::to_string(ck.shards().size()) + ")");

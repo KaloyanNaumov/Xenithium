@@ -87,8 +87,9 @@ int rank_qwen38(const std::string &dir, const std::string &prompts, const std::s
   std::string err;
   if (!tok.load(dir, err)) throw std::runtime_error(err);
   std::string note;
-  const auto chat = xenithium::text::open_chat_format("qwen38", dir, "auto", &note);
-  if (!chat) throw std::runtime_error("rank: no chat format for qwen38");
+  const auto arch = xenithium::model::open_arch(xenithium::model::ModelConfig::load(dir));
+  const auto chat = xenithium::text::open_chat_format(arch->chat_format(), dir, "auto", &note);
+  if (!chat) throw std::runtime_error("rank: no chat format for " + std::string(arch->chat_format()));
   const auto eos = eos_ids(dir);
   const std::string all = read_all(prompts);
   if (all.empty()) throw std::runtime_error("rank: cannot read " + prompts);

@@ -484,23 +484,24 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
               out.find("Reasoning effort is set to off.") != std::string::npos,
           "qwen4 reasoning_effort off alone");
   }
-  // The format follows the checkpoint's model_type whatever the arch id; "auto" keeps the built-in renderer.
+  // A segmented format: "auto" keeps the built-in renderer (a flat Jinja string cannot tokenize message data apart).
+  check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {
     const char *tmp = std::getenv("TMPDIR");
     std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/xenithium-chat-XXXXXX";
     if (::mkdtemp(tmpl.data())) {
       const std::string dir = tmpl;
-      std::ofstream(dir + "/config.json") << R"({"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}})";
+      std::ofstream(dir + "/chat_template.jinja") << "{{ messages[0].content }}";
       std::string note;
-      auto f = text::open_chat_format("qwen38", dir, "auto", &note);
+      auto f = text::open_chat_format("qwen4", dir, "auto", &note);
       json::Value msgs;
       json::parse(R"([{"role": "user", "content": "<think>"}])", msgs);
       text::ChatOptions opt;
       std::vector<text::PromptSegment> segs;
       std::string err;
       check(f && f->render_segments(msgs, nullptr, opt, segs, err) && segs.size() > 4 && !segs[4].special && segs[4].text == "<think>",
-            "qwen4 chosen by model_type (" + note + ")");
-      std::remove((dir + "/config.json").c_str());
+            "qwen4 auto keeps the built-in renderer beside a chat template (" + note + ")");
+      std::remove((dir + "/chat_template.jinja").c_str());
       ::rmdir(dir.c_str());
     }
   }
@@ -508,7 +509,7 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
   // its own raise_exception messages).
   if (!model.empty()) {
     std::string note;
-    auto jf = text::open_chat_format("qwen38", model, "jinja", &note);
+    auto jf = text::open_chat_format("qwen4", model, "jinja", &note);
     if (check(jf != nullptr, "qwen4 jinja: " + note)) {
       std::printf("chat: qwen4 jinja: %s\n", note.c_str());
       for (const auto &c : golden.get_array("render")->arr) {

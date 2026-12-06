@@ -156,6 +156,9 @@ class Arch {
  public:
   virtual ~Arch() = default;
   virtual std::string_view id() const = 0;
+  // The key of this checkpoint's chat format in text::open_chat_format (src/text/chat_registry.cpp): the arch id, unless
+  // the arch serves checkpoint families whose chat formats differ (qwen38: Qwen4's own encoder).
+  virtual std::string_view chat_format() const { return id(); }
   // Human-readable summary of the typed configuration (multi-line).
   virtual std::string describe() const = 0;
   virtual TensorRole classify(std::string_view tensor_name) const = 0;

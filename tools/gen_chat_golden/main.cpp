@@ -5,7 +5,8 @@
 // that is how a golden made by the reference stack gates the interpreter.
 // xenithium-gen-chat-golden --model DIR --cases FILE [--out FILE] [--arch ID] [--template auto|jinja|PATH] [--check]
 // The cases file is a golden's layout: {"render": [{"name", "request": {"messages"[, "tools"]}, "options"}], "parser":
-// [...]} (prompts ignored unless --check). --arch defaults to the checkpoint's (config.json through the arch registry).
+// [...]} (prompts ignored unless --check). --arch (a chat format's key, src/text/chat_registry.cpp) defaults to the
+// checkpoint's (config.json through the arch registry: model::Arch::chat_format).
 // Exit status: 0 = written / all equal, 1 = differences (--check) or a case the template could not render where the
 // cases file had a prompt, 2 = usage / I/O error.
 #include <cstdio>
@@ -69,7 +70,7 @@ int main(int argc, char **argv) {
   }
   if (model.empty() || cases.empty() || (out.empty() && !check)) return usage(), 2;
   try {
-    if (arch.empty()) arch = xenithium::model::open_arch(xenithium::model::ModelConfig::load(model))->id();
+    if (arch.empty()) arch = xenithium::model::open_arch(xenithium::model::ModelConfig::load(model))->chat_format();
   } catch (const std::exception &e) {
     std::fprintf(stderr, "gen-chat-golden: %s (pass --arch)\n", e.what());
     return 2;

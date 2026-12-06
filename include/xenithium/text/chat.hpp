@@ -93,6 +93,12 @@ class ChatFormat {
   // Does reasoning_effort "off" mean thinking off for this format (Qwen4's effort levels)? Then a top-level "off" also
   // sets enable_thinking false, as "none" does for every format.
   virtual bool effort_off_disables_thinking() const { return false; }
+  // Are the prompts segments with message data tokenized apart (render_segments overridden)? A flat Jinja string cannot
+  // express that, so open_chat_format's "auto" keeps this built-in renderer for such a format.
+  virtual bool segmented() const { return false; }
+  // A tool message's text parts reach a Jinja template joined with "\n" into one part (the usual rule for chat templates);
+  // false keeps them apart (Qwen4's template concatenates them, as its encoder does).
+  virtual bool join_tool_parts() const { return true; }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares
@@ -112,20 +118,20 @@ class ChatFormat {
   virtual bool exclude_tools_on_none() const { return false; }
 };
 
-// The chat format of an arch id (model:Arch:id); nullptr when the arch has none. Its renderer is the arch's
-// built-in one (the checkpoint's template rendered by hand).
-std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id);
+// The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when
+// there is none. Its renderer is the built-in one (the checkpoint's template rendered by hand).
+std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id);
 
 // The same with the renderer chosen by `source`:
 // "auto" the checkpoint's own chat template (chat_template.jinja / tokenizer_config.json) through the Jinja
-// interpreter (text/jinja.hpp); the built-in renderer when it has none or it does not parse, and always for a Qwen4
-// checkpoint (config.json model_type qwen4_moe: its prompts are segments, which a Jinja string cannot express);
+// interpreter (text/jinja.hpp); the built-in renderer when it has none or it does not parse, and always for a
+// segmented format (ChatFormat::segmented, Qwen4: its prompts are segments, which a Jinja string cannot express);
 // "builtin" the built-in renderer;
 // "jinja" the checkpoint's template, nullptr when it has none or it does not parse;
 // a path that template file through the interpreter (nullptr when it does not parse).
 // The output parser, the request normalisation and the arch's options stay the built-in format's. note (optional):
 // which renderer was chosen and why.
-std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id, const std::string &model_dir, std::string_view source = "auto",
+std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id, const std::string &model_dir, std::string_view source = "auto",
                                              std::string *note = nullptr);
 
 }  // namespace xenithium:text

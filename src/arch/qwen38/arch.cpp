@@ -195,6 +195,7 @@ class Qwen38 final : public model::Arch {
   explicit Qwen38(Config c) : c_(std::move(c)) {}
 
   std::string_view id() const override { return "qwen38"; }
+  std::string_view chat_format() const override { return c_.family == Config::Family::qwen4 ? "qwen4" : id(); }
 
   std::string describe() const override {
     std::ostringstream o;

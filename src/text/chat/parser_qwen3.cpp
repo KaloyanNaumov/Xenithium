@@ -12,8 +12,8 @@ namespace {
 // as it cannot change; see text for the one place a stream differs from the non-streaming result.
 class Qwen3Parser final : public text::OutputParser {
  public:
-  Qwen3Parser(bool thinking, bool tools, const Value *schemas, bool raw_content, bool qwen4)
-      : thinking_(thinking), tools_(tools), raw_(raw_content), qwen4_(qwen4), schemas_(schemas), s1_(thinking ? kReasoning : kAfter) {
+  Qwen3Parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o)
+      : thinking_(thinking), tools_(tools), raw_(o.raw_content), qwen4_(o.args == ToolArgs::qwen4_detector), schemas_(schemas), s1_(thinking ? kReasoning : kAfter) {
     // The request's tool names: a call that lost its `<function` prefix is recognised only by one of them.
     if (tools_ && !raw_ && schemas_ && schemas_->is_array())
       for (const auto &t : schemas_->arr) {
@@ -346,8 +346,8 @@ class Qwen3Parser final : public text::OutputParser {
 
 }  // namespace
 
-std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, bool raw_content, bool qwen4) {
-  return std::make_unique<Qwen3Parser>(thinking, tools, schemas, raw_content, qwen4);
+std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o) {
+  return std::make_unique<Qwen3Parser>(thinking, tools, schemas, o);
 }
 
 }  // namespace xenithium:text:chat:detail

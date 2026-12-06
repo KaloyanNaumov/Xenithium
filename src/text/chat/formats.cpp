@@ -21,7 +21,7 @@ class Glm47Chat final : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, true, opt.images)) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -59,7 +59,7 @@ class Qwen3Chat final : public text::ChatFormat {
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out,
               std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, false, opt.images)) return false;
+    if (!normalise_messages(messages, msgs, err, {.images = opt.images})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -90,7 +90,7 @@ class Qwen3Chat final : public text::ChatFormat {
     if (tool_markup) content.erase(0, skip_space(content, 0));
   }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
-    return make_qwen3_parser(thinking, false, nullptr, true);
+    return make_qwen3_parser(thinking, false, nullptr, {.raw_content = true});
   }
 
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
@@ -106,11 +106,15 @@ class Qwen3Chat final : public text::ChatFormat {
 // follows the (enable_thinking, reasoning_effort) table ("off" pre-fills an empty think block); the qwen3 reasoning parser
 // with Qwen4Detector's argument reading.
 class Qwen4Chat final : public text::ChatFormat {
+  static constexpr Qwen3ParserOptions kQwen4Parser{.args = ToolArgs::qwen4_detector};
+
  public:
+  bool segmented() const override { return true; }
+  bool join_tool_parts() const override { return false; }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
                        std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, true, opt.images, false)) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .join_tool_parts = false})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;  // validation; the tools render as sent
@@ -134,14 +138,14 @@ class Qwen4Chat final : public text::ChatFormat {
     return qwen4_effort(o, err) != "off";
   }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override {
-    return make_qwen3_parser(thinking, tools, nullptr, false, true);
+    return make_qwen3_parser(thinking, tools, nullptr, kQwen4Parser);
   }
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
     const bool have = tools && !tools->is_null();
-    return make_qwen3_parser(thinking, have, have ? tools : nullptr, false, true);
+    return make_qwen3_parser(thinking, have, have ? tools : nullptr, kQwen4Parser);
   }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
-    return make_qwen3_parser(thinking, false, nullptr, true, true);
+    return make_qwen3_parser(thinking, false, nullptr, {.raw_content = true, .args = ToolArgs::qwen4_detector});
   }
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));
@@ -151,13 +155,13 @@ class Qwen4Chat final : public text::ChatFormat {
 // The checkpoint's template through the Jinja interpreter, over the normalised conversation.
 class JinjaChat final : public text::ChatFormat {
  public:
-  JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer,
-            bool join_tool_parts)
-      : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer), join_tool_parts_(join_tool_parts) {}
+  JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer)
+      : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer) {}
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, keep_developer_, opt.images, join_tool_parts_)) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = keep_developer_, .images = opt.images, .join_tool_parts = base_->join_tool_parts()}))
+      return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -235,14 +239,14 @@ class JinjaChat final : public text::ChatFormat {
   std::unique_ptr<text::ChatFormat> base_;
   std::shared_ptr<const text::jinja::Template> tpl_;
   Value globals_;
-  bool keep_developer_, join_tool_parts_;
+  bool keep_developer_;
 };
 
 }  // namespace
 
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl, json::Value globals,
-                                                   bool keep_developer, bool join_tool_parts) {
-  return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer, join_tool_parts);
+                                                   bool keep_developer) {
+  return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer);
 }
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {

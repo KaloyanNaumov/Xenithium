@@ -15,8 +15,8 @@
 namespace xenithium::arch::qwen38 {
 
 struct Config {
-  // The checkpoint family: Flash-Next (qwen4_exp) or Qwen4 (qwen4_moe). Only names and defaults differ
-  // (describe(), the MTP layer's source); every dimension comes from config.json.
+  // The checkpoint family: Flash-Next (qwen4_exp) or Qwen4 (qwen4_moe). Only names differ (describe(), the chat
+  // format's key); every dimension comes from config.json, so the runtime never reads it.
   enum class Family : uint8_t { flash_next, qwen4 };
   Family family = Family::flash_next;
 
