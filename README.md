@@ -238,6 +238,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
+| **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)* |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -247,6 +248,7 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Qwen3.8-27B** *(Dense Gated DeltaNet hybrid)*: Dual drafters support (DSpine b16 for 1–8 streams + internal MTP layer kicking in at $\ge 9$ streams via `XEN_DRAFTER_MTP_FROM=9`). W4A8 prefill GEMM and page-selected sparse attention.
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
+- **Qwen4-35B-A3B** *(the Flash-Next network at hidden 2048, 256 experts top-8)*: its own MTP layer as the drafter (`XEN_MTP=self`), every expert in VRAM on two cards; the published FP8 checkpoint loads as it is (W8A16 experts, the quality reference).
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
 
