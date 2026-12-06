@@ -360,8 +360,9 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_LM_HEAD", .flag = "--lm-head", .label = "lm_head format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kLmHeadChoices}, .bind = bind<&serve::Options::lm_head>(), .value_hint = "auto|int8|int4|int4-rescore",
      .needs = {Capability::lm_head_formats}, .moves_memory = true,
-     .brief = "qwen35 and qwen38: format of the output layer. qwen38 always runs the int8 rows (per-row int8 codes + scales, converted at load): "
-         "`auto` and `int8` name that, `int4` and `int4-rescore` are refused.\n"
+     .brief = "qwen35 and qwen38: format of the output layer. qwen38 serves the int8 rows (per-row int8 codes + scales, converted at load): "
+         "`auto` and `int8` name that, `int4` alone is refused, `int4-rescore` adds an int4 copy (about 0.27 GiB per card for Qwen4-35B-A3B's "
+         "vocabulary) that scores decode steps, the top 16 tiles rescored on the int8 rows.\n"
          "\n"
          "`auto`  the best the folder offers: int4-rescore with both heads, int4 when int4-only, else int8\n"
          "`int8`  converted at load\n"
@@ -371,7 +372,9 @@ constexpr Setting kEntries[] = {
          "Gives (int4): + decode speed, + VRAM: 0.5 GiB per card more for the auto KV pool than `int8`.\n"
          "Takes (int4): - quality: the 4-bit scores pick differently.\n"
          "Gives (int4-rescore): + decode speed at int8's quality.\n"
-         "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`."},
+         "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`.\n"
+         "Note: qwen38 takes auto (int8), int8 and int4-rescore; its int4 copy is made at load (about 0.27 GiB per card for "
+         "Qwen4-35B-A3B's vocabulary) and it rescores 16 tiles per card."},
     {.key = "XEN_LM_HEAD_TILES", .flag = "--lm-head-tiles", .label = "Two-stage head: tiles per card", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 32, .choices = kLmHeadTilesChoices}, .bind = bind<&serve::Options::lm_head_tiles>(), .unit = "tiles",
      .value_hint = "1..32", .needs = {Capability::two_stage_head}, .hidden = true,
