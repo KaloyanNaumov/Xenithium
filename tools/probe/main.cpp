@@ -1259,7 +1259,7 @@ int cmd_hc(const Options &o) {
     }
     if (hook) hook(2 * L, false);
     head.final_mix(rows, {outB[0], outB[1]}, path);
-    if (ev) ev->push_back({head.events(0).norm, head.events(0).down, head.events(0).mix});
+    if (ev) ev->push_back({head.events(0).norm, head.events(0).down, head.events(0).mix, {}, {}});
     if (hook) hook(2 * L, true);
     head.lm_pick(rows);
   };
