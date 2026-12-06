@@ -22,16 +22,11 @@
 #include "xenithium/kernels/embed/ple.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/checkpoint.hpp"
 
 namespace xenithium::arch::qwen38 {
-
-// A device-to-device copy as a kernel, not q.memcpy: on the B60 (Level Zero v2 adapter, copy offload) a d2d memcpy on
-// an in-order queue can be overtaken by the next kernel, which then reads the destination stale or overwrites the
-// source first. Words where size and pointers allow, else bytes.
-// deps: events the kernel waits for explicitly (a copy right before it on the queue, as the same hazard may order it late).
-sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes, const std::vector<sycl::event> &deps = {});
 
 // A graph's finalize failed (device memory); the host state is the recording's start again.
 struct GraphRecordError : std::runtime_error {

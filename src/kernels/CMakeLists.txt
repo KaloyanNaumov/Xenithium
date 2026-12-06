@@ -31,7 +31,7 @@ xenithium_kernel_family(head
 xenithium_kernel_family(drafter
   SOURCES mtp.cpp dflash.cpp dspine.cpp)
 xenithium_kernel_family(comm
-  SOURCES wire.cpp)
+  SOURCES wire.cpp copy.cpp)
 xenithium_kernel_family(encoder
   SOURCES vit.cpp
   XL      vit_onednn.cpp

@@ -9,6 +9,7 @@
 #include "xenithium/arch/qwen35/trained_qsa.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"  // AcceptSeg
 #include "xenithium/kernels/attention/gqa.hpp"
+#include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/kernels/rows.hpp"
 
 namespace xenithium::arch::qwen35::trained_qsa::detail {
@@ -90,12 +91,12 @@ inline sycl::event index_blocks(sycl::queue &q, const History &h, float eps, int
 }
 inline void publish_tail(sycl::queue &q,const History &h,int slot,int pos,int rows,const float *raw) {
   const int end=pos+rows, from=std::max(pos,end-end%4), n=end-from;
-  // A kernel, not q.memcpy: raw is often the banks' shared pf_raw, which the next bank overwrites right behind it on
-  // the same in-order queue; on the B60 (L0 v2, copy offload) the d2d memcpy was overtaken by that kernel.
+  // A copy kernel: raw is often the banks' shared pf_raw, which the next bank overwrites right behind it on the same
+  // in-order queue (kernels/comm/copy.hpp).
   if (n<=0) return;
   float *dst=h.tail+(size_t(slot)*4+from%4)*dim;
   const float *src=raw+size_t(from-pos)*dim;
-  q.parallel_for(sycl::range<1>(size_t(n)*dim),[=](sycl::id<1> i) { dst[i]=src[i]; });
+  k::copy_by_kernel(q,dst,src,size_t(n)*dim*sizeof(float));
 }
 
 // ---- XEN_ACCEPT_BATCH: Device::accept of every segment of a step and every bank of a card at once ----

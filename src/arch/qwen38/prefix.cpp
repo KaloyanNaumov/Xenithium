@@ -65,7 +65,7 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
     std::vector<sycl::event> done;
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
-      done.push_back(save ? copy_kernel(q, stage + off, dev, n) : copy_kernel(q, dev, stage + off, n, deps));
+      done.push_back(save ? k::copy_by_kernel(q, stage + off, dev, n) : k::copy_by_kernel(q, dev, stage + off, n, deps));
       off += n;
     }
     if (save) q.memcpy(r.host[c], stage, total, done);
