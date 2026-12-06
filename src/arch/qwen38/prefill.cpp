@@ -636,9 +636,9 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
       written[c] = k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, attention ? K.pf.xa : K.pf.xm,
                                          sum_taken ? &block_sum[c] : nullptr)
                        .up;
-      // the feature = the streams' mean: the card's own rows of the whole mean into pf.ya (free until this layer's
-      // GDN / QSA sum), shared below; pf_lane_attention then takes each card's columns of it
-      if (feature >= 0 && !df_feat_xa_)
+      // a streams'-mean feature: the card's own rows of the whole mean into pf.ya (free until this layer's GDN / QSA
+      // sum), shared below; pf_lane_attention then takes each card's columns of it
+      if (feature >= 0 && !df_feature_xa())
         written[c] = k::df_mean_cols(fab_.compute(c), own.rows(), st.residual() + static_cast<size_t>(own.lo) * W, hs_.shape.streams, H, 0,
                                      K.pf.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
     }
@@ -663,9 +663,9 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
     } else {
       sets.push_back(attention ? pf_shared([](Card &K) { return K.pf.xa; }, row_bytes) : pf_shared([](Card &K) { return K.pf.xm; }, row_bytes));
     }
-    if (feature >= 0 && !df_feat_xa_) sets.push_back(pf_shared([](Card &K) { return K.pf.ya; }, row_bytes));
-    // the attention-input tap: a GDN layer by owner shares only its int8 rows; the feature needs every row's xa
-    if (feature >= 0 && df_feat_xa_ && attention && R.gdn_owner && !cfg_.full_attention[layer])
+    if (feature >= 0 && !df_feature_xa()) sets.push_back(pf_shared([](Card &K) { return K.pf.ya; }, row_bytes));
+    // an attention-input feature: a GDN layer by owner shares only its int8 rows; the feature needs every row's xa
+    if (feature >= 0 && df_feature_xa() && attention && R.gdn_owner && !cfg_.full_attention[layer])
       sets.push_back(pf_shared([](Card &K) { return K.pf.xa; }, row_bytes));
     pf_lane_share(j, sets, std::span<const sycl::event>(written, static_cast<size_t>(nc_)));
   }
@@ -727,10 +727,13 @@ void Model::pf_lane_attention(int lane, int layer) {
   const int H = cfg_.hidden;
   const size_t at = static_cast<size_t>(ln.r0) * H, slot = static_cast<size_t>(R.slot);
   pf_lane_wait(lane);
-  if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)  // each card's columns of the feature, from every row's mean
-    for (int c = 0; c < nc_; ++c)
-      dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], (df_feat_xa_ ? cards_[static_cast<size_t>(c)]->pf.xa : cards_[static_cast<size_t>(c)]->pf.ya) + at, ln.m,
+  if (dflash_ && df_feat_at_[static_cast<size_t>(layer)] >= 0)  // each card's columns of every row's feature
+    for (int c = 0; c < nc_; ++c) {
+      const Card &K = *cards_[static_cast<size_t>(c)];
+      const bf16 *rows = df_feature_xa() ? K.pf.xa : K.pf.ya;  // attention input, or the mean pf_lane_mixers shared
+      dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(layer)], rows + at, ln.m,
                        dflash_->prefill_features(c) + static_cast<size_t>(ln.r0) * dflash_->feat_cols());
+    }
   ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
   // The QSA indexer by owner rows on four cards: each card scores and selects its own rows of the lane and shares their
@@ -1072,11 +1075,13 @@ void Model::pf_layers(int count) {
       Card &K = *cards_[static_cast<size_t>(c)];
       const bf16 *blk = l > 0 && l != ps_.layer ? K.pf.ym : nullptr;
       pf_mix_rows(c, blk, hs_.attn[c][l], K.pf.xa);
-      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0 && df_feat_xa_)  // the attention-input tap of every chunk row
-        dflash_->capture(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(l)], K.pf.xa, m, dflash_->prefill_features(c));
-      else if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature of every chunk row
-        dflash_->capture_mean(c, fab_.compute(c), df_feat_at_[static_cast<size_t>(l)], cs[static_cast<size_t>(c)].residual(), hs_.shape.streams, m,
-                              dflash_->prefill_features(c));
+      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0) {  // a drafter feature of every chunk row
+        const int feature = df_feat_at_[static_cast<size_t>(l)];
+        if (df_feature_xa())
+          dflash_->capture(c, fab_.compute(c), feature, K.pf.xa, m, dflash_->prefill_features(c));
+        else
+          dflash_->capture_mean(c, fab_.compute(c), feature, cs[static_cast<size_t>(c)].residual(), hs_.shape.streams, m, dflash_->prefill_features(c));
+      }
     }
     pf_mark(0);
     if (pf_trace_) {

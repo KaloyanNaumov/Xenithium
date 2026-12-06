@@ -136,6 +136,14 @@ inline constexpr int kDecSelOwnerFrom = 8192;
 // selects every block, so its graph carries no score and no select launch (k::QsaStep::every).
 inline constexpr int kDecEveryBound = 2048;
 
+// What the DFlash 2 drafter reads as a target feature at its capture point (ModelOptions::dflash_feature, server
+// --drafter-feature). The multi-stream residual holds several streams per row; the drafter was trained on one row.
+//   stream_mean      the mean of the streams (the features the published drafters were trained on)
+//   attention_input  the capture layer's attention input: the hyper-connection mixer's learned mix of the streams
+//                    going into the next layer, which the target itself reads there. A buffer the mixer writes anyway:
+//                    no extra launch on the decode path.
+enum class DFlashFeature : uint8_t { stream_mean, attention_input };
+
 struct ModelOptions {
   int64_t context = 8192;             // KV capacity of each sequence slot (rounded up to 64)
   // YaRN per request past the trained positions (as qwen35's): the rope table holds one sub-table per tier (trained x
@@ -248,11 +256,8 @@ struct ModelOptions {
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
   int dflash_feat_shift = 0;
-  // What a feature is at that point: 0 = the mean of the multi-stream residual's 4 streams (SGLang's public capture
-  // code); 1 = the capture layer's attention input, the hyper-connection mixer's learned mix of the streams going into
-  // layer id + 1 (an independent port measured 2.30 -> 2.76 tokens per step with it, position 1 / 2 / 3 accepted 66 / 48
-  // / 40 % -> 77 / 63 / 58 %). The drafter only: the target's verify decides every token either way.
-  int dflash_feat_tap = 0;
+  // What a feature is at that point (DFlashFeature). The drafter only: the target's verify decides every token either way.
+  DFlashFeature dflash_feature = DFlashFeature::stream_mean;
   // Both drafters: with dflash_dir AND mtp_dir set, the DFlash drafter drafts steps of fewer than mtp_from sequences
   // and the MTP layer steps of mtp_from or more; each step also feeds the other drafter (DFlash drafting: MTP's pass 1
   // writes its KV over the verified rows; MTP drafting: the verified rows go into DFlash's context, deferred), so
@@ -869,7 +874,7 @@ class Model {
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
   sycl::event dec_ple_combine(int c, int rows, const sycl::ext::oneapi::bfloat16 *block);  // the pending block, before the PLE block
-  void dec_feature(int c, int rows, int feature);  // a drafter feature (the streams' mean) into the step's features
+  void dec_feature(int c, int rows, int feature);  // a drafter feature (dflash_feature) into the step's features
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
@@ -1156,7 +1161,8 @@ class Model {
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
-  bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
+  // the drafter's features are the capture layer's attention input (xa), not the streams' mean (dflash_feature)
+  bool df_feature_xa() const { return opt_.dflash_feature == DFlashFeature::attention_input; }
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;

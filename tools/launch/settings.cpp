@@ -286,6 +286,15 @@ const char *brief_of(std::string_view key) {
        "Takes: - VRAM per card, for the drafter and for its context in every slot: the 27B at 16 slots about 2.0 GiB with DFlash 2 and 3.6 GiB with DSpine; flint about 1 GiB; qwen38 about 0.5 GiB.\n"
        "KV context (qwen35 / flint): the drafter's VRAM comes out of the auto KV pool.\n"
        "Output: the same."},
+      {"XEN_DRAFTER_FEATURE",
+       "qwen38 with the DFlash drafter (`XEN_DRAFTER_MODEL`): what the drafter reads from the model at its capture layers.\n"
+       "\n"
+       "`stream-mean`  the mean of the hyper-connection streams\n"
+       "`attention-input`  the attention's input there (the streams as the layer's own mixer combines them)\n"
+       "\n"
+       "Gives (attention-input): + decode speed with a drafter trained on that input (more tokens accepted per step, most on agent and tool prompts).\n"
+       "Takes: nothing; a drafter trained on the other input accepts fewer tokens.\n"
+       "Output: the same."},
       {"XEN_LORA_ADAPTER",
        "A PEFT LoRA adapter (a folder with `adapter_model.safetensors` + `adapter_config.json`) added to the served model at load: its low-rank deltas run beside the checkpoint's own matrices, on every request.\n"
        "\n"
@@ -1571,6 +1580,11 @@ std::vector<Spec> schema() {
     s.names = {{"", "MTP layer"}};
   }
   {
+    auto &s = add("XEN_DRAFTER_FEATURE", "DFlash drafter's target feature", spec, Kind::Choice);
+    s.scope = Scope::Qwen38;
+    s.choices = {"stream-mean", "attention-input"};
+  }
+  {
     auto &s = add("XEN_DRAFTER_MTP_FROM", "MTP for sequences from", spec, Kind::Int);
     s.scope = Scope::Qwen35;
     s.lo = 0;
@@ -2781,6 +2795,7 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
     if (s.key == "XEN_UNEQUAL_SEGMENTS" && v("XEN_ADAPTIVE_DEPTH") == "0") return "needs XEN_ADAPTIVE_DEPTH on";
     if (s.key == "XEN_CONF_ROWS" && !df) return "needs the DFlash drafter";
     if (s.key == "XEN_CONF_ROWS" && v("XEN_UNEQUAL_SEGMENTS") == "0") return "needs XEN_UNEQUAL_SEGMENTS on";
+    if (s.key == "XEN_DRAFTER_FEATURE" && !df) return "needs the DFlash drafter";
     if (s.key == "XEN_DRAFTER_MODEL" || s.key == "XEN_DRAFTER_DEFER" || s.key == "XEN_DRAFTER_CUT") return "";
   }
   if (arch == "flint") {  // Its only drafter is the DFlash checkpoint (no MTP layer)

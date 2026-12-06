@@ -107,6 +107,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
+  if (o.drafter_feature != "stream-mean" && (o.drafter == 0 || o.drafter_model.empty()))  // (what the DFlash drafter reads)
+    throw serve::OptionError("--drafter-feature " + o.drafter_feature + ": a DFlash drafter's input; give --drafter-model or leave stream-mean");
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!arch::DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json does not name DFlash2DraftModel");
@@ -124,7 +126,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
-    mo.dflash_feat_tap = o.drafter_feat_tap;  // 1: the drafter's features are the layers' attention inputs (the HC mix)
+    mo.dflash_feature = o.drafter_feature == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -268,6 +270,9 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());  // --moe-cpu
     std::fprintf(stderr, "server: KV lending %s\n", ls.kv_lend.c_str());  // --kv-lend
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());  // --expert-exchange
+    if (m.has_dflash())  // --drafter-feature
+      std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
+                   o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
     const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config());
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());

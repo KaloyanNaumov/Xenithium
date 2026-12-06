@@ -1,6 +1,6 @@
 // xenithium-probe dflash: the DFlash 2 drafter on qwen38, one load for every run. Written for this engine.
 // [--depth D] [--context N] [--graphs 0|1] [--hot-rank F] [--reserve G] [--mtp-vocab K]
-// [--dflash-shift 0|1] [--dflash-cut X] [--dflash-defer N] [--dflash-bytes 1|2]
+// [--dflash-shift 0|1] [--dflash-cut X] [--dflash-defer N] [--dflash-bytes 1|2] [--dflash-feature stream-mean|attention-input]
 // Prompts: P pieces of N tokens of the token files (the files' chunks concatenated, cut in order); --prompt-len -1: the
 // files' first P chunks, each one prompt as stored (chat-formatted prompts). Per prompt:
 // 1. plain greedy: Model:prefill, then G one-row steps (the reference tokens, ms per token);
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -136,7 +137,9 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.dflash_tree_seqs = g_dflash_tree_seqs;
   if (g_dflash_tree_temp > 0) mo.dflash_tree_temp = g_dflash_tree_temp;
   mo.dflash_feat_shift = shift;
-  mo.dflash_feat_tap = g_dflash_tap;
+  if (g_dflash_feature != "stream-mean" && g_dflash_feature != "attention-input")
+    throw std::invalid_argument("--dflash-feature " + g_dflash_feature + ": stream-mean or attention-input");
+  mo.dflash_feature = g_dflash_feature == "attention-input" ? q38::DFlashFeature::attention_input : q38::DFlashFeature::stream_mean;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
   if (!hot_rank.empty()) {
     const auto c = q38::Config::parse(xenithium::model::ModelConfig::load(model));

@@ -721,8 +721,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     dflash_ = std::make_unique<arch::DFlash>(fab, opt.dflash_dir, dir, tg, cap_, dop);
     // a feature of target layer t is captured after the attention mixer of layer t + 1 - shift (the mixer combines the
     // pending MoE block of the layer before it into the multi-stream residual: the completed output of that layer)
-    if (opt.dflash_feat_tap < 0 || opt.dflash_feat_tap > 1) throw std::invalid_argument("qwen38 model: dflash_feat_tap 0 or 1");
-    df_feat_xa_ = opt.dflash_feat_tap == 1;
     df_feat_at_.assign(static_cast<size_t>(L), -1);
     for (int l = 0; l < L; ++l) {
       const int j = dflash_->feature_of(l);
@@ -1848,6 +1846,10 @@ sycl::event Model::dec_ple_combine(int c, int rows, const bf16 *block) {
 void Model::dec_feature(int c, int rows, int feature) {
   auto &q = fab_.compute(c);
   Card &K = *cards_[static_cast<size_t>(c)];
+  if (df_feature_xa()) {  // the attention input: every row on every card once the mixer (and its owner share) ran
+    dflash_->capture(c, q, feature, K.xa, rows, dflash_->step_features(c));
+    return;
+  }
   const bf16 *res = head_->residual(c);
   if (!dec_by_owner(rows)) {
     dflash_->capture_mean(c, q, feature, res, hs_.shape.streams, rows, dflash_->step_features(c));
@@ -1926,12 +1928,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       const auto he = dec_mixer(c, rows, {blk, &hs_.attn[c][l], K.xa, &K.own.xa, pair_parity_});
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
-      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0) {  // a drafter feature (the mixer combined the block)
-        if (df_feat_xa_)  // the attention input (the mixer's learned mix of the streams): every row on every card once the mixer ran
-          dflash_->capture(c, q, df_feat_at_[static_cast<size_t>(l)], K.xa, rows, dflash_->step_features(c));
-        else
-          dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
-      }
+      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature (the mixer combined the block)
+        dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);
       if (cfg_.full_attention[l]) {
         k::QsaStep qst{K.seg, bound, k::kSegRec, seg_rows};

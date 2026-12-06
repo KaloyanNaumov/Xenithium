@@ -193,6 +193,9 @@
 // --drafter-tree-noise auto|on|off [auto]: a sampled request's DSpine tree ranks its candidates with the request's own
 // draws (score / T + the sampler's Gumbel noise at that position) instead of the tree temperature; the same
 // distribution. auto = requests sampled at arch::kTreeNoiseFromTemperature or hotter, on = every sampled request.
+// --drafter-feature stream-mean|attention-input [stream-mean] (qwen38 with the DFlash drafter): what the drafter reads
+// as a target feature, the hyper-connection streams' mean or the capture layer's attention input (the mixer's learned
+// mix of the streams); the verify decides every token either way (the same output).
 // --adaptive-depth 0|1 [1]: the draft depth of each speculative step from the requests' acceptance and the step times;
 // 0 = the fixed depth per request count.
 // --unequal-segments 0|1 [1] (qwen38 with the DFlash drafter, the dense 27B with its drafter; with --adaptive-depth 1):
@@ -318,7 +321,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
-      {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
+      {"--drafter-feature", "stream-mean|attention-input", str(o.drafter_feature)},
       {"--step-rows", "0|8|16|32|64|128", i32(o.step_rows)},
       {"--seg-rows", "8|16", i32(o.seg_rows)},
       {"--draft-depths", "D1,D2,..", str(o.draft_depths)},
@@ -398,7 +401,7 @@ int validate(const serve::Options &o) {
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
   if (!one_of(o.drafter_tree_noise, {"auto", "on", "off"})) return bad("--drafter-tree-noise takes auto, on or off");
-  if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
+  if (!one_of(o.drafter_feature, {"stream-mean", "attention-input"})) return bad("--drafter-feature takes stream-mean or attention-input");
   {  // Step rows
     std::vector<int> dd;
     // 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards); the checks below take qwen35's 32 (qwen38 reads no
