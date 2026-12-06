@@ -35,6 +35,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <string>
 #include <string_view>
@@ -58,7 +59,10 @@ struct DFlashConfig {
   enum class Kind : uint8_t { dflash2, dspine };
   Kind kind = Kind::dflash2;
   int hidden = 0, layers = 0, q_heads = 0, kv_heads = 0, head_dim = 0, inter = 0;
-  int block = 0, conv_taps = 0, conv_group = 0, sel_rank = 0, sel_topk = 0, window = 0, target_layers_total = 0;
+  int block = 0, conv_taps = 0, conv_group = 0, sel_rank = 0, sel_topk = 0, window = 0;
+  // num_target_layers: the layer count of the target the drafter was trained on. Some exports leave it null or out
+  // and take it from the target: nullopt, and only the hidden size identifies the target.
+  std::optional<int> target_layers_total;
   int trained_block = 0;  // the checkpoint's block_size; block = the rows a pass may draft here (<= trained_block)
   double bridge_eps = 0;  // DSpine: selected_prefix_code_bridge.eps
   int64_t vocab = 0, mask_id = -1, max_positions = 0;
@@ -70,6 +74,15 @@ struct DFlashConfig {
   static DFlashConfig load(const std::string &dir, int max_block = 8);
   // config.json names a block drafter (drafter_archs.hpp)
   static bool is_dflash(const std::string &dir);
+  // The drafter was trained on a target of this hidden size and layer count (the layer count only when it names one).
+  // The vocabulary is not compared here: DFlash's constructor checks it against the target's.
+  [[nodiscard]] bool fits_target(int target_hidden, int target_layers) const {
+    return hidden == target_hidden && (!target_layers_total || *target_layers_total == target_layers);
+  }
+  // "N target layers" or "no target layer count", for refusals
+  [[nodiscard]] std::string target_layers_text() const {
+    return target_layers_total ? std::to_string(*target_layers_total) + " target layers" : "no target layer count";
+  }
 };
 
 // The target model's side: its sizes, and per card the embedding table the block rows gather from (device or pinned

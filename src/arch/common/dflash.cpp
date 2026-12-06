@@ -83,9 +83,8 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   c.max_positions = ModelConfig::need_int(t, "max_position_embeddings");
   c.eps = ModelConfig::need_num(t, "rms_norm_eps");
   c.window = as_int(ModelConfig::need_int(t, "sliding_window"), "sliding_window");
-  // the target's layer count: null or absent in SpecForge / SGLang exports (Qwen4-35B-A3B's), which take it from the
-  // target; 0 = not named (the load checks it only when it is)
-  if (const json::Value *n = t.get("num_target_layers"); n && n->is_number()) c.target_layers_total = as_int(ModelConfig::need_int(t, "num_target_layers"), "num_target_layers");
+  // num_target_layers: null or absent in some exports, which take the count from the target
+  if (const json::Value *n = t.get("num_target_layers"); n && !n->is_null()) c.target_layers_total = as_int(ModelConfig::need_int(t, "num_target_layers"), "num_target_layers");
   c.causal = ModelConfig::need_bool(t, "is_causal");
   const json::Value &rope = ModelConfig::need(t, "rope_parameters");
   c.theta = ModelConfig::need_num(rope, "rope_theta");
@@ -118,8 +117,7 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
     c.conv_taps = as_int(ModelConfig::need_int(d, "conv_kernel_size"), "conv_kernel_size");
     c.sel_rank = as_int(ModelConfig::need_int(d, "selector_rank"), "selector_rank");
     c.sel_topk = as_int(ModelConfig::need_int(d, "selector_top_k"), "selector_top_k");
-    // is_causal true: the block's rows attend the context and the block's rows up to their own (SGLang's DECODER
-    // attention type for sliding_attention layers; Qwen4-35B-A3B's drafter); false: the whole block (ENCODER_ONLY). The
+    // is_causal true: a block row attends the context and the block's rows up to its own; false: the whole block. The
     // grouped convolution reads earlier block rows only either way.
     need(c.conv_taps == 2, "conv_kernel_size 2 (kernel constant)");
     need(c.sel_rank % 16 == 0, "selector_rank a multiple of 16");
@@ -162,7 +160,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
   if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
-  if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || (cfg_.target_layers_total > 0 && cfg_.target_layers_total != tcfg.layers))
+  if (!cfg_.fits_target(tcfg.hidden, tcfg.layers) || cfg_.vocab != tcfg.vocab)
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
   for (int l : cfg_.target_layers)
     if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
