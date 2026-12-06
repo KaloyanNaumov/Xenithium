@@ -95,13 +95,18 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
     for (int t = 0; t < 40; ++t) tab.ids(kToks + t, 1, c2, one.data() + t * L.heads);
     expect(one == ids, "ids token by token == ids of the whole sequence");
   }
-  // Rows from the drive, then the dequantisation.
-  std::vector<uint8_t> codes(ids.size() * tab.head_dim());
+  // Rows from the drive, then the dequantisation. The reference rows are the FP8 table's (the default checkpoint); a
+  // table in another format (int8 rows, BF16) still reads and dequantises, unchecked against them.
+  std::vector<uint8_t> codes(ids.size() * tab.row_bytes());
   tab.read(ids.data(), 40, codes.data());
-  expect(fnv(codes.data(), codes.size()) == kCodesHash, "FP8 rows read in place == the reference rows (640 rows of 160)");
-  std::vector<uint16_t> emb(codes.size());
+  std::vector<uint16_t> emb(ids.size() * static_cast<size_t>(tab.head_dim()));
   tab.dequant(codes.data(), 40, emb.data());
-  expect(fnv(emb.data(), emb.size() * 2) == kEmbHash, "dequantised rows (code table) == bf16(e4m3) * bf16(scale) of the reference");
+  if (tab.format() == q38::PleTable::Format::fp8) {
+    expect(fnv(codes.data(), codes.size()) == kCodesHash, "FP8 rows read in place == the reference rows (640 rows of 160)");
+    expect(fnv(emb.data(), emb.size() * 2) == kEmbHash, "dequantised rows (code table) == bf16(e4m3) * bf16(scale) of the reference");
+  } else {
+    std::printf("[SKIP] the reference rows are the FP8 table's; this table stores %zu-byte rows\n", tab.row_bytes());
+  }
 
   // A prompt-sized read (distinct rows read once, copied to their repeats) and the read-ahead == the reader's plain
   // gather of the same ids, byte for byte.
@@ -149,16 +154,17 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
       }
       first += t.shape[0];
     }
-    std::vector<uint8_t> got(want.size() * tab.head_dim());
+    const size_t rb = tab.row_bytes();
+    std::vector<uint8_t> got(want.size() * rb);
     tab.reader().gather(want.data(), want.size(), got.data());
     bool ok = true;
     for (size_t i = 0; i < want.size(); ++i) {
       const auto &t = ck.at(E + "shard_" + std::to_string(where[i].first) + ".weight");
-      std::vector<uint8_t> row(tab.head_dim());
+      std::vector<uint8_t> row(rb);
       const int fd = ::open(ck.shards().at(t.shard).path.c_str(), O_RDONLY);
-      ok &= ::pread(fd, row.data(), row.size(), static_cast<off_t>(t.offset + where[i].second * tab.head_dim())) == static_cast<ssize_t>(row.size());
+      ok &= ::pread(fd, row.data(), row.size(), static_cast<off_t>(t.offset + static_cast<size_t>(where[i].second) * rb)) == static_cast<ssize_t>(row.size());
       ::close(fd);
-      ok &= std::memcmp(row.data(), got.data() + i * tab.head_dim(), row.size()) == 0;
+      ok &= std::memcmp(row.data(), got.data() + i * rb, row.size()) == 0;
     }
     expect(ok, "reader == direct reads of the shard tensors (" + std::to_string(want.size()) + " rows: first, last and one random row of every shard)");
     bool threw = false;
