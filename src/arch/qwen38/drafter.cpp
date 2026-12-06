@@ -7,6 +7,7 @@
 // Pass 1 takes the target's state after its final combine (Head::residual) at the verify step's
 // rows; pass k >= 2 takes pass k - 1's state at one row and its pick.
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
@@ -75,6 +76,24 @@ void parallel_for_n(int n, int threads, F &&f) {
     });
   for (auto &t : pool) t.join();
   if (!err.empty()) throw std::runtime_error(err);
+}
+
+// The MTP layer's FP8 experts (the target's format: they run on its kernels) into each card's host blobs: card c's
+// kernels::fp8_expert_layout blob of expert e at host[c] + e x stride, straight from the checkpoint tensors.
+void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, int cards, int threads, size_t stride, std::vector<std::vector<uint8_t>> &host) {
+  const k::Fp8ExpertLayout lay = k::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards);
+  parallel_for_n(cfg.experts, threads, [&](int e) {
+    const auto ts = expert_tensors_fp8(ck, mtp_experts_prefix(), e);
+    check_expert_fp8(lay, ts);
+    std::array<std::vector<uint8_t>, 6> raw;
+    std::array<const uint8_t *, 6> bytes{};
+    for (size_t i = 0; i < raw.size(); ++i) {
+      raw[i] = read_tensor(ck, *ts[i]);
+      bytes[i] = raw[i].data();
+    }
+    const k::Fp8ExpertSrc src = fp8_expert_src(bytes);
+    for (int c = 0; c < cards; ++c) k::fp8_pack_expert(lay, src, c, host[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * stride);
+  });
 }
 
 }  // namespace
@@ -285,7 +304,7 @@ void Model::load_mtp(const std::string &dir) {
   size_t stride = lay.stride;
   k::MoeBlobLayout tl;
   if (tp) tl = k::moe_tp_layout(H, cfg_.moe_inter, nc_, &stride);
-  if (cfg_.w_fp8) expert_card_layout(cfg_, nc_, tp, &stride);  // FP8: the target's FP8 TP blob (TP only)
+  if (cfg_.fp8_experts()) expert_card_layout(cfg_, nc_, tp, &stride);  // FP8: the target's FP8 TP blob (TP only)
   std::vector<std::vector<uint8_t>> host(static_cast<size_t>(nc_), std::vector<uint8_t>(static_cast<size_t>(per) * stride, 0));
   std::atomic<int64_t> inexact{0};
   std::mutex em;
@@ -295,27 +314,12 @@ void Model::load_mtp(const std::string &dir) {
   // The drafter's experts run on the target's expert kernels and blob layout, so their format must be the target's:
   // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv), not on the target's config.
   const bool drafter_fp8 = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_inv")) != nullptr;
-  if (drafter_fp8 != cfg_.w_fp8)
+  if (drafter_fp8 != cfg_.fp8_experts())
     throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +
-                             (cfg_.w_fp8 ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
+                             (cfg_.fp8_experts() ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
                              "(--mtp self, or a drafter baked like the target)");
-  if (cfg_.w_fp8) {  // FP8 experts (the Qwen4 FP8 checkpoint's MTP layer): each card's blob straight from the tensors
-    const std::string n0 = mtp_expert_name(0, "gate_proj", "weight");
-    const std::string prefix = n0.substr(0, n0.size() - std::string("0.gate_proj.weight").size());  // "...mlp.experts."
-    const k::Fp8ExpertLayout fl = k::fp8_expert_layout(H, cfg_.moe_inter, nc_);
-    parallel_for_n(E, opt_.threads, [&](int e) {
-      const auto ts = expert_tensors_fp8(ck, prefix, e);
-      check_expert_fp8(fl, ts);
-      std::vector<std::vector<uint8_t>> raw;
-      for (const auto *t : ts) raw.push_back(read_tensor(ck, *t));
-      k::Fp8ExpertSrc src;
-      src.gate = raw[0].data(), src.gate_s = reinterpret_cast<const float *>(raw[1].data());
-      src.up = raw[2].data(), src.up_s = reinterpret_cast<const float *>(raw[3].data());
-      src.down = raw[4].data(), src.down_s = reinterpret_cast<const float *>(raw[5].data());
-      for (int c = 0; c < nc_; ++c) k::fp8_pack_expert(fl, src, c, host[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * stride);
-    });
-  } else
-  parallel_for_n(E, opt_.threads, [&](int e) {
+  if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, nc_, opt_.threads, stride, host);
+  else parallel_for_n(E, opt_.threads, [&](int e) {
     W4Rows m[3];
     const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
     const int n[3] = {I, I, H}, kd[3] = {H, H, I};

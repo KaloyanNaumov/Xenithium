@@ -66,8 +66,10 @@ std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, bool k
   return out;
 }
 
+std::string mtp_experts_prefix() { return std::string(kMtpLayer) + "mlp.experts."; }
+
 std::string mtp_expert_name(int expert, const char *proj, const char *part) {
-  return std::string(kMtpLayer) + "mlp.experts." + std::to_string(expert) + "." + proj + "." + part;
+  return mtp_experts_prefix() + std::to_string(expert) + "." + proj + "." + part;
 }
 
 W4Rows mtp_unpack_g32(const uint8_t *pk, const uint16_t *sc, int n, int kd) {

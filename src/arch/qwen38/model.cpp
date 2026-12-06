@@ -20,6 +20,7 @@
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
+#include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
@@ -94,6 +95,23 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
 
+std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
+  if (!cfg.fp8_experts()) return std::nullopt;
+  const std::string fp8 = "FP8 experts run the W8A16 kernels only";
+  if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
+  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % kernels::kFp8Block)
+    return fp8 + ": each card's moe_intermediate_size slice must be whole " + std::to_string(kernels::kFp8Block) + "-column scale blocks (" +
+           std::to_string(cfg.moe_inter) + " over " + std::to_string(cards) + " cards)";
+  if (opt.prefill_moe_a8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
+  if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
+  if (opt.decode_moe_a8 > 0) return fp8 + ", not the W4A8 decode experts (--decode-moe w4a8; take auto or w4a16)";
+  if (opt.moe_rotate) return fp8 + ": they have no rotated basis (moe_rotate)";
+  if (opt.step_rows_cap > kernels::kStepRows32)
+    return fp8 + ", in steps of at most " + std::to_string(kernels::kStepRows32) + " rows (--step-rows " + std::to_string(opt.step_rows_cap) +
+           "; take 32 or fewer)";
+  return std::nullopt;
+}
+
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : loader_(&loader), fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
@@ -108,6 +126,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
   cap_ = std::max<int64_t>(64, (opt.context + 63) / 64 * 64);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
@@ -193,7 +212,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (early_reads) {
     const util::HostMem hm = util::host_mem();
     // (bytes read per layer: FP8 experts read 3 x hidden x inter code bytes each)
-    const double layer_bytes = static_cast<double>(cfg_.experts) * (cfg_.w_fp8 ? 3.0 * cfg_.hidden * cfg_.moe_inter : static_cast<double>(ExpertLayout::of(cfg_).stride));
+    const double layer_bytes = static_cast<double>(cfg_.experts) * (cfg_.fp8_experts() ? 3.0 * cfg_.hidden * cfg_.moe_inter : static_cast<double>(ExpertLayout::of(cfg_).stride));
     const int ahead = hm.ok ? std::clamp(static_cast<int>(static_cast<double>(hm.available) / 4 / layer_bytes), 1, kExpertReadAhead) : 2;
     experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
     experts_->start_reads(ck_, model::BulkOptions{}, ahead, dense_read.get_future().share());
@@ -211,10 +230,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // decode W4A8 (the prefill path's numerics; tp only); by default as the checkpoint was tuned
   ms_.shape.a8 = (opt.decode_moe_a8 < 0 ? cfg_.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
   ms_.shape.rows_cap = step_cap_;  // the MoE's scratch by the largest step
-  if (cfg_.w_fp8) {  // FP8 experts (W8A16, kernels/moe/moe_fp8.hpp): no W4A8, no rotated basis, steps of <= 32 rows
-    ms_.shape.a8 = false, ms_.shape.rot = false;
-    if (step_cap_ > k::kStepRows32) throw std::invalid_argument("qwen38 model: FP8 experts run steps of at most 32 rows");
-  }
   if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
     throw std::invalid_argument("qwen38 model: steps above 32 rows run the W4A16 experts tensor-parallel, without rotation and without the CPU path");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
@@ -2541,7 +2556,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
   if (!opt.moe_tp) return refuse("needs the expert TP layout");
   if (ms_.shape.rot || ms_.shape.a8) return refuse("needs the W4A16 decode experts without rotation");
-  if (ms_.shape.fp8) return refuse("its kernels read int4 experts, not FP8");
+  if (ms_.shape.fp8()) return refuse("its kernels read int4 experts, not FP8");
   // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
   // experts then stream over PCIe as at moe_cpu off)
   if (k::moe_tp_piece(cfg_.moe_inter / nc_) != 64) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");

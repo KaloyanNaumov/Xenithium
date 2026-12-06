@@ -17,7 +17,7 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay) {
 }
 
 kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp, size_t *stride) {
-  if (cfg.w_fp8) {
+  if (cfg.fp8_experts()) {
     if (!tp) throw std::runtime_error("qwen38 moe: FP8 experts run the expert TP layout only (moe_tp)");
     return kernels::moe_fp8_blob(cfg.hidden, cfg.moe_inter, cards, stride);
   }
@@ -30,7 +30,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
   MoeSet m;
   m.shape = kernels::MoeShape{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
   m.shape.tp = tp;
-  m.shape.fp8 = cfg.w_fp8;  // W8A16 FP8 experts (kernels/moe/moe_fp8.hpp)
+  m.shape.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
   const auto blob = expert_card_layout(cfg, cards, tp);
   m.w.resize(static_cast<size_t>(cards));
   for (int c = 0; c < cards; ++c)

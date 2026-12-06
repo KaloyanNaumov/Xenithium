@@ -1,6 +1,7 @@
 #include "xenithium/arch/qwen38/experts.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -82,11 +83,14 @@ void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck,
                      uint8_t *out) {
   const auto t = expert_tensors_fp8(ck, prefix, expert);
   check_expert_fp8(lay, t);
-  k::Fp8ExpertSrc src;
-  src.gate = buf.data(*t[0]), src.gate_s = buf.as<float>(*t[1]);
-  src.up = buf.data(*t[2]), src.up_s = buf.as<float>(*t[3]);
-  src.down = buf.data(*t[4]), src.down_s = buf.as<float>(*t[5]);
-  k::fp8_pack_expert(lay, src, card, out);
+  std::array<const uint8_t *, 6> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
+  k::fp8_pack_expert(lay, fp8_expert_src(bytes), card, out);
+}
+
+k::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes) {
+  auto f32 = [](const uint8_t *p) { return reinterpret_cast<const float *>(p); };
+  return {.gate = bytes[0], .up = bytes[2], .down = bytes[4], .gate_s = f32(bytes[1]), .up_s = f32(bytes[3]), .down_s = f32(bytes[5])};
 }
 
 void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,

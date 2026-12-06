@@ -47,10 +47,11 @@ int step_rows_cap_of(const serve::Options &o) {
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
 // cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
-// change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks.
-std::string_view prefill_moe_of(const serve::Options &o) {
+// change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks. FP8 experts have
+// one form, W8A16 (experts_option_conflict refuses the int4 forms).
+std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 ? "w4a8" : "w4a16";
+  return o.tp == 4 && !c.fp8_experts() ? "w4a8" : "w4a16";
 }
 
 // --vision 1 (serve::vision_plan): the tower's VRAM kept free through the reserve while the hot experts fill the cards;
@@ -77,7 +78,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  mo.prefill_moe_a8 = prefill_moe_of(o) == "w4a8";
+  mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg)) == "w4a8";
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
@@ -134,6 +135,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     for (std::string t; std::getline(ss, t, ',');)
       if (!t.empty()) mo.moe_cpu.cores.push_back(std::atoi(t.c_str()));
   }
+  if (const auto why = experts_option_conflict(Config::parse(cfg), mo, o.tp)) throw serve::OptionError(*why);
   return mo;
 }
 
@@ -257,8 +259,9 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());  // --moe-cpu
     std::fprintf(stderr, "server: KV lending %s\n", ls.kv_lend.c_str());  // --kv-lend
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());  // --expert-exchange
-    std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(prefill_moe_of(o_).size()),
-                 prefill_moe_of(o_).data(), o_.prefill_moe.c_str());
+    const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config());
+    std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
+                 o_.prefill_moe.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
       std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card\n", ls.prefill_fetch, kPfFetchBufs);
     else

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -43,7 +44,7 @@ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const mod
 
 std::string expert_name(int layer, int expert, const char *proj, const char *part);
 
-// ---- FP8 experts (Config::w_fp8: the Qwen4 FP8 checkpoint), packed per card into kernels::fp8_expert_layout's TP blob.
+// ---- FP8 experts (Config::fp8_experts: the Qwen4 FP8 checkpoint), packed per card into kernels::fp8_expert_layout's TP blob.
 // A tensor-name prefix names the experts of one MoE: layer_experts_prefix(L) for the trunk, "mtp.layers.0.mlp.experts."
 // for the checkpoint's MTP layer.
 std::string layer_experts_prefix(int layer);  // kPrefix + "layers.L.mlp.experts."
@@ -55,6 +56,8 @@ void pack_expert_fp8(const kernels::Fp8ExpertLayout &lay, const model::Checkpoin
                      int card, uint8_t *out);
 // The same check of one expert's tensors, for callers that read them their own way.
 void check_expert_fp8(const kernels::Fp8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t);
+// The packer's source from those six tensors' bytes, in expert_tensors_fp8's order (the F32 scales read in place).
+kernels::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes);
 
 // A bake's prepacked per-card TP2 blobs of one layer, "/experts-LNN.s4.tp2" (relative to <model>/native): pack_expert's
 // bytes split by moe_split_tp. The ".s4" names the gate|up order; files without it (experts-LNN.tp2) were written in

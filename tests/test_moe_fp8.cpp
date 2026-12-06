@@ -24,6 +24,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -309,7 +310,7 @@ Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std
   d.q = &f.compute(0);
   k::MoeShape &s = d.s;
   s = k::MoeShape{b.H, b.I, b.E, b.K, b.SI, cards, card};
-  s.tp = true, s.fp8 = true;
+  s.tp = true, s.format = k::MoeWeightFormat::fp8;
   std::vector<uint16_t> rp(k::dense_packed_elems(b.router_n, b.H));
   k::pack_dense_bf16(b.router_bits.data(), b.router_n, b.H, rp.data());
   d.w.router = k::DenseWeights{up(f, rp, d.mem), nullptr, k::DenseKind::bf16, b.router_n, b.H};
@@ -580,25 +581,28 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
   k::moe_ref(s1, M, x.data(), b.ref, o);
   {  // TP1 whole
     Dev d = make_dev(f, b, 1, 0, xb, R);
-    std::vector<uint16_t> got[2];
-    for (int a8 = 0; a8 < 2; ++a8) {
-      k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, nullptr, 0, d.out, a8 != 0);
-      d.q->wait_and_throw();
-      got[a8] = read16(*d.q, d.out, static_cast<size_t>(M) * H);
+    k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, nullptr, 0, d.out, false);
+    d.q->wait_and_throw();
+    const std::vector<uint16_t> got = read16(*d.q, d.out, static_cast<size_t>(M) * H);
+    bool a8_refused = false;  // FP8 experts have no W4A8 form: moe_rows refuses a8 instead of running W8A16 under it
+    try {
+      k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, nullptr, 0, d.out, true);
+    } catch (const std::invalid_argument &) {
+      a8_refused = true;
     }
     std::vector<int32_t> ids(static_cast<size_t>(M) * K);
     d.q->memcpy(ids.data(), d.rs.ids, ids.size() * 4).wait();
     k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, nullptr, 0, d.out, false);
     const auto again = read16(*d.q, d.out, static_cast<size_t>(M) * H);
     Gate g;
-    const auto gf = bf_floats(got[0]);
+    const auto gf = bf_floats(got);
     g.add_rows(gf.data(), as_double(o.out).data(), gf.size(), static_cast<size_t>(H));
     std::snprintf(what, sizeof what, "%s rows TP1 m %d: top-8 ids == reference", b.name.c_str(), M);
     expect(ids_equal(ids, o.ids, M, K), what);
     std::snprintf(what, sizeof what, "%s rows TP1 m %d: out %s", b.name.c_str(), M, g.text().c_str());
     expect(g.ok(), what);
-    std::snprintf(what, sizeof what, "%s rows TP1 m %d: run-to-run bit-identical, a8 ignored (the same bits)", b.name.c_str(), M);
-    expect(again == got[0] && got[1] == got[0], what);
+    std::snprintf(what, sizeof what, "%s rows TP1 m %d: run-to-run bit-identical, a8 refused", b.name.c_str(), M);
+    expect(again == got && a8_refused, what);
     free_dev(f, d);
   }
   // TP2 halves: each card's fp32 sum of w x bf16(y_c) in split mode

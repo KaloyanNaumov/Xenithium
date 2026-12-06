@@ -1891,7 +1891,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     e.gate_up = gate_up_ks<kM, true>(q, s, x, x, w, sc, ks);
     rot_quant<kHalf>(q, s.rot, hrows, s.inter_local(), HW, sc.h, sc.hq, sc.hs);
     e.down = down_ks<kM, true>(q, s, w, sc, dks);
-  } else if (s.fp8) {  // FP8 experts (moe_fp8.hpp): the shared slot by this path's launches (no routed slot), the routed by the FP8 pair
+  } else if (s.fp8()) {  // FP8 experts (moe_fp8.hpp): the shared slot by this path's launches (no routed slot), the routed by the FP8 pair
     const int live = std::min(rows, kM) * s.topk;
     e.gate_up = gate_up_ks<kM, false>(q, s, x, x, w, sc, ks, 0);
     moe_fp8_gate_up(q, s, kM, live, x, w, sc, ks);
@@ -2000,7 +2000,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
       (!s.tp || s.rot || s.a8 || !w.cold || !cpu->x || !cpu->y || !cpu->state || s.inter_local() > kWaitHMax || s.inter_local() % kHalf || s.hidden % 64 ||
        kMoeCpuRows * s.topk > kMoeCpuMax))
     throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1024 and 8 x topk <= kMoeCpuMax");
-  if (s.fp8 && (!s.tp || s.rot || s.a8 || (cpu && cpu->mail) || rows > kStepRows32))
+  if (s.fp8() && (!s.tp || s.rot || s.a8 || (cpu && cpu->mail) || rows > kStepRows32))
     throw std::invalid_argument("moe_decode: FP8 experts need tp, no rot / a8, no CPU path and steps of <= 32 rows");
   const int sh = row_shape(rows);
   if (sh == 4) return decode_shape<4>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);

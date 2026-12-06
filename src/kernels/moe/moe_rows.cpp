@@ -648,8 +648,8 @@ sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max, 
 MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, const MoeRowsWire *wire,
                    int parity, bf16 *out, bool a8, bool fuse) {
   if (!s.tp) throw std::invalid_argument("moe_rows: expert TP layout only");
-  if (s.fp8 && s.rot) throw std::invalid_argument("moe_rows: FP8 experts are not rotated");
-  if (s.fp8) a8 = false;  // FP8 experts run W8A16 (moe_fp8.hpp)
+  if (s.fp8() && (s.rot || a8 || s.w4_bias))
+    throw std::invalid_argument("moe_rows: FP8 experts run W8A16 (moe_fp8.hpp): no rotation, no W4A8 (a8), no w4_bias");
   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
   if (s.hidden % kCombineCols || s.inter_local() % kQuarter || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
   // W4A8 on the block list (160, 256 or 320 columns per card): the block kernels with per-segment h scales; without it the
@@ -730,7 +730,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       else quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
       ev.down = down8(q, s, max_segs, ws, sc);
     }
-  } else if (s.fp8) {
+  } else if (s.fp8()) {
     ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
     ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
   } else {

@@ -24,7 +24,8 @@ What the engine adds for it:
 - **FP8 routed experts** (`kernels/moe/moe_fp8.hpp`): the e4m3 codes widened in the DPAS tile with their block scales
   (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). The trunk
   and the MTP layer's experts load from the same FP8 checkpoint. FP8 experts run without W4A8, without the rotated
-  basis, without the CPU expert path and in steps of at most 32 rows.
+  basis, without the CPU expert path and in steps of at most 32 rows: the server refuses `--prefill-moe w4a8` /
+  `w4a16-fast`, `--decode-moe w4a8` and wider steps with them, naming the setting.
 - **The hyper-connection register norm at hidden 2048** (rank 256) beside Flash-Next's 2560 instance.
 - **QSA with 8 q heads per kv head** (one 8-row DPAS call per kv head), for decode, trees and the prefill tilings.
 - **`--mtp self`**: the MTP layer from the model's own checkpoint.

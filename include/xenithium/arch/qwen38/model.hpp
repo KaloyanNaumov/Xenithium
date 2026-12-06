@@ -346,6 +346,12 @@ struct ModelOptions {
   double snap_gib = 0;
 };
 
+// Why `opt` on `cards` cards cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
+// run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
+// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. The serving backend refuses such options
+// before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
+std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
+
 // Routing counts file (XRC1, model/route_counts.hpp).
 using ::xenithium::model::read_route_counts;
 using ::xenithium::model::write_route_counts;

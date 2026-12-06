@@ -101,7 +101,7 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabr
   per_card_ = tp_ ? experts_ : experts_ / cards_;
   stride_ = lay_.stride;
   if (tp_) tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);
-  fp8_ = cfg.w_fp8;
+  fp8_ = cfg.fp8_experts();
   if (fp8_) {
     if (!tp_) throw std::runtime_error("expert store: FP8 experts need the expert TP layout (moe_tp)");
     fp8_lay_ = kernels::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards_);

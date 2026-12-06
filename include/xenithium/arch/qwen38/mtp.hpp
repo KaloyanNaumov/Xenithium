@@ -49,5 +49,7 @@ uint16_t fp16_bits(float v);
 float fp16_value(uint16_t h);
 
 std::string mtp_expert_name(int expert, const char *proj, const char *part);
+// The MTP layer's routed experts' tensor-name prefix ("...mlp.experts."; mtp_expert_name's names start with it).
+std::string mtp_experts_prefix();
 
 }  // namespace xenithium::arch::qwen38

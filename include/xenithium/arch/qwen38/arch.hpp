@@ -60,19 +60,23 @@ struct Config {
   int mtp_layers = 0;
 
   // quantisation of the routed experts
-  int w_bits = 0, w_group = 0;
+  // How the checkpoint stores them (the expert store, the MoE kernels and validate() follow it):
+  //   int4  GPTQ / AutoRound sym int4, group 128, auto_gptq packing (qweight / qzeros / scales): the served format.
+  //   fp8   quantization_config.quant_method "fp8" (the published Qwen4 FP8 checkpoint): every routed expert, the MTP
+  //         layer's too, as F8_E4M3 [out][in] + F32 weight_scale_inv [out / 128][in / 128] (value = code x scale, one
+  //         scale per kernels::kFp8Block square), the trunk BF16; the W8A16 kernels (kernels/moe/moe_fp8.hpp) serve
+  //         it as the quality reference: tensor-parallel experts, no W4A8, no rotation, steps of at most 32 rows.
+  //   bf16  no quantization_config: fused BF16 experts, the bake's input (validate() checks the fused tensors).
+  enum class ExpertFormat : uint8_t { int4, fp8, bf16 };
+  ExpertFormat experts_format = ExpertFormat::int4;
+  int w_bits = 0, w_group = 0;  // int4: 4 / 128; fp8: 8 / kernels::kFp8Block (the group checks hold for both)
   bool w_sym = false;
   std::string w_packing;
-  bool w_unquantized = false;
   // quantization_config.act_bits: 8 = the experts were tuned for int8 activations (the AutoRound W4A8
   // bake); 16 (absent) = bf16 activations (the GPTQ / AutoRound W4A16 export). Picks the decode MoE numerics by default.
   int act_bits = 16;
-  bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64" // no quantization_config: a BF16 source (fused BF16 experts), the bake's input
-  // quantization_config.quant_method "fp8" (Qwen/Qwen4-35B-A3B-FP8): every routed expert (and the MTP layer's) as
-  // F8_E4M3 [out][in] + F32 weight_scale_inv [out / B][in / B] (B = fp8_block = 128: one scale per 128 x 128 block),
-  // value = code x scale; the rest of the trunk BF16. The quality reference build (experts widened in the GEMM, W8A16).
-  bool w_fp8 = false;
-  int fp8_block = 0;
+  bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64"
+  bool fp8_experts() const { return experts_format == ExpertFormat::fp8; }
 
   int64_t bos = -1;
   std::vector<int64_t> eos;

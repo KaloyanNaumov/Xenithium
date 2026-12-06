@@ -61,7 +61,7 @@ struct ExpertStoreStats {
 class ExpertStore {
  public:
   // tp: every card holds its 1/cards of every expert (kernels::moe_tp_layout), hot or cold together.
-  // Config::w_fp8: the FP8 experts, each card's blob packed straight from the checkpoint's per-expert tensors
+  // FP8 experts (Config::fp8_experts): each card's blob packed straight from the checkpoint's per-expert tensors
   // (pack_expert_fp8, kernels::fp8_expert_layout); TP only, no prepacked native blobs.
   ExpertStore(Fabric &fabric, const Config &cfg, bool tp = false);
   ExpertStore(const ExpertStore &) = delete;
@@ -113,7 +113,7 @@ class ExpertStore {
   ExpertLayout lay_;
   bool tp_ = false;
   kernels::MoeBlobLayout tp_lay_;
-  bool fp8_ = false;                     // Config::w_fp8
+  bool fp8_ = false;                     // Config::fp8_experts
   kernels::Fp8ExpertLayout fp8_lay_;
   size_t stride_ = 0;
   int cards_ = 0, layers_ = 0, experts_ = 0, per_card_ = 0;
