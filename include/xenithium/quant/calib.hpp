@@ -4,8 +4,8 @@
 // columns `messages.list.{item,element}.{content,role}` (ultrachat_200k, Mixture-of-Thoughts),
 // JSONL chats with OpenAI messages + tools (Fable agentic traces; their `tool_calls` are Python
 // literals and are converted), and JSON arrays of ShareGPT `conversations` (hermes function
-// calling). Chats go through the arch's chat template (the serving path); raw text is
-// tokenized as is.
+// calling). Chats go through the checkpoint's chat format (the serving path: rendered, then tokenized segment by
+// segment as text::encode_segments does); raw text is tokenized as is.
 // A sample is documents of ONE source concatenated until seqlen tokens (raw text joined by the
 // EOS token), cut at seqlen; documents are taken in a seeded order, so a build is reproducible.
 // File (little endian): 'XCB1', int32 samples, int32 seqlen, int32 sources, then per source a
@@ -43,9 +43,16 @@ std::vector<CalibSource> default_mix(const std::string &root, int samples);
 struct CalibBuildStats {
   std::vector<int> docs_used, docs_failed;  // per source (failed = the template rejected it)
 };
-// model_dir: tokenizer.json + the arch's chat format (arch id "qwen38"). threads: tokenizer threads.
-CalibSet build_calib(const std::vector<CalibSource> &mix, const std::string &model_dir, int seqlen, uint64_t seed, int threads,
-                     CalibBuildStats *stats = nullptr);
+struct CalibBuildOptions {
+  std::string model_dir;  // its tokenizer (tokenizer.json)
+  // The key of the checkpoint's chat format in text::open_chat_format (model::Arch::chat_format of the checkpoint):
+  // chats are rendered and tokenized as the server reads that model's prompts.
+  std::string chat_format;
+  int seqlen = 2048;
+  uint64_t seed = 42;
+  int threads = 1;  // tokenizer threads
+};
+CalibSet build_calib(const std::vector<CalibSource> &mix, const CalibBuildOptions &opt, CalibBuildStats *stats = nullptr);
 
 void write_calib(const std::string &path, const CalibSet &c);
 CalibSet read_calib(const std::string &path);

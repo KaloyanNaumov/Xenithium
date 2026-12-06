@@ -1458,7 +1458,7 @@ struct Server::Impl final : core::EventSink {
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
       for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
-        const auto ids = seg.special ? tok.encode(seg.text) : tok.encode_data(seg.text);
+        const auto ids = text::encode_segment(tok, seg);
         prompt.insert(prompt.end(), ids.begin(), ids.end());
         rendered += seg.text;
         data_segments |= !seg.special;

@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "xenithium/text/jinja.hpp"
+#include "xenithium/text/tokenizer.hpp"
 
 namespace xenithium::text {
 
@@ -13,6 +14,19 @@ Flag flag_of(const json::Value *v) {
   if (!v || v->is_null()) return Flag::unset;
   if (v->is_bool()) return v->b ? Flag::yes : Flag::no;
   return Flag::other;
+}
+
+std::vector<int32_t> encode_segment(const Tokenizer &tok, const PromptSegment &segment) {
+  return segment.special ? tok.encode(segment.text) : tok.encode_data(segment.text);
+}
+
+std::vector<int32_t> encode_segments(const Tokenizer &tok, std::span<const PromptSegment> segments) {
+  std::vector<int32_t> ids;
+  for (const PromptSegment &segment : segments) {
+    const std::vector<int32_t> part = encode_segment(tok, segment);
+    ids.insert(ids.end(), part.begin(), part.end());
+  }
+  return ids;
 }
 
 std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {

@@ -181,10 +181,12 @@ struct PyLit {
   }
 };
 
-// One document = text ready to tokenize (chats already rendered).
+// One document = its prompt segments, ready to tokenize (text::encode_segments): a chat as its format renders it, raw
+// text as one segment tokenized as is.
 struct Doc {
-  std::string text;
+  std::vector<text::PromptSegment> segments;
 };
+Doc raw_text_doc(std::string text) { return Doc{{text::PromptSegment{std::move(text), true}}}; }
 
 Value msg(const std::string &role, const std::string &content) {
   Value m = Value::object();
@@ -208,11 +210,11 @@ Value msg(const std::string &role, const std::string &content) {
   return m;
 }
 
-bool render(const text::ChatFormat &fmt, const Value &messages, const Value *tools, std::string &out) {
+bool render(const text::ChatFormat &fmt, const Value &messages, const Value *tools, Doc &out) {
   text::ChatOptions o;
   o.add_generation_prompt = false;
   std::string err;
-  return fmt.render(messages, tools, o, out, err);
+  return fmt.render_segments(messages, tools, o, out.segments, err);
 }
 
 }  // namespace
@@ -256,7 +258,7 @@ std::vector<Doc> load_docs(const CalibSource &src, const std::string &file, cons
   if (src.kind == "parquet-text") {
     const auto pf = ParquetFile::open(file);
     for (auto &s : pf.strings(src.column))
-      if (!s.empty()) docs.push_back({std::move(s)});
+      if (!s.empty()) docs.push_back(raw_text_doc(std::move(s)));
     return docs;
   }
   if (src.kind == "parquet-chat") {
@@ -267,7 +269,7 @@ std::vector<Doc> load_docs(const CalibSource &src, const std::string &file, cons
       Value ms = Value::array();
       for (size_t k = 0; k < content[r].size(); ++k) ms.push(msg(role[r][k], content[r][k]));
       Doc d;
-      if (ms.arr.empty() || !render(fmt, ms, nullptr, d.text)) {
+      if (ms.arr.empty() || !render(fmt, ms, nullptr, d)) {
         ++failed;
         continue;
       }
@@ -295,7 +297,7 @@ std::vector<Doc> load_docs(const CalibSource &src, const std::string &file, cons
         ms.push(std::move(m));
       }
       Doc d;
-      if (ms.arr.empty() || !render(fmt, ms, nullptr, d.text)) {
+      if (ms.arr.empty() || !render(fmt, ms, nullptr, d)) {
         ++failed;
         continue;
       }
@@ -331,7 +333,7 @@ std::vector<Doc> load_docs(const CalibSource &src, const std::string &file, cons
         ms.push(std::move(m));
       }
       Doc d;
-      if (!ok || ms.arr.empty() || !render(fmt, ms, rec.get_array("tools"), d.text)) {
+      if (!ok || ms.arr.empty() || !render(fmt, ms, rec.get_array("tools"), d)) {
         ++failed;
         continue;
       }
@@ -344,24 +346,23 @@ std::vector<Doc> load_docs(const CalibSource &src, const std::string &file, cons
 
 }  // namespace
 
-CalibSet build_calib(const std::vector<CalibSource> &mix, const std::string &model_dir, int seqlen, uint64_t seed, int threads,
-                     CalibBuildStats *stats) {
-  if (seqlen < 16) fail("seqlen too small");
+CalibSet build_calib(const std::vector<CalibSource> &mix, const CalibBuildOptions &opt, CalibBuildStats *stats) {
+  const int seqlen = opt.seqlen, threads = std::max(1, opt.threads);
+  if (seqlen < 16) fail("seqlen " + std::to_string(seqlen) + " too small (16 or more)");
   text::Tokenizer tok;
   std::string err;
-  if (!tok.load(model_dir, err)) fail("tokenizer: " + err);
-  const auto fmt = text::open_chat_format("qwen38");
-  if (!fmt) fail("no chat format for qwen38");
+  if (!tok.load(opt.model_dir, err)) fail("tokenizer: " + err);
+  const auto fmt = text::open_chat_format(opt.chat_format);
+  if (!fmt) fail("no chat format \"" + opt.chat_format + "\" (pass the checkpoint's model::Arch::chat_format)");
   const int32_t eos = tok.token_id("<|endoftext|>");
   if (eos < 0) fail("tokenizer has no <|endoftext|>");
   CalibSet c;
   c.seqlen = seqlen;
   if (stats) stats->docs_used.assign(mix.size(), 0), stats->docs_failed.assign(mix.size(), 0);
-  threads = std::max(1, threads);
   for (size_t si = 0; si < mix.size(); ++si) {
     const CalibSource &src = mix[si];
     c.sources.push_back(src.name);
-    Rng rng{seed ^ (0x5157ull * (si + 1))};
+    Rng rng{opt.seed ^ (0x5157ull * (si + 1))};
     std::vector<std::string> files = src.files;
     rng.shuffle(files);
     int made = 0, failed = 0, used = 0;
@@ -380,7 +381,7 @@ CalibSet build_calib(const std::vector<CalibSource> &mix, const std::string &mod
         std::vector<std::thread> pool;
         for (int t = 0; t < threads; ++t)
           pool.emplace_back([&] {
-            for (size_t j; (j = next.fetch_add(1)) < batch;) ids[j] = tok.encode(docs[order[at + j]].text);
+            for (size_t j; (j = next.fetch_add(1)) < batch;) ids[j] = text::encode_segments(tok, docs[order[at + j]].segments);
           });
         for (auto &t : pool) t.join();
         for (size_t j = 0; j < batch && made < src.samples; ++j) {

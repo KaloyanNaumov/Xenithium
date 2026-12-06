@@ -53,13 +53,18 @@ int cmd_calib(const Args &a) {
   const auto t0 = std::chrono::steady_clock::now();
   const auto mix = q::default_mix(root, samples);
   q::CalibBuildStats st;
-  const q::CalibSet c = q::build_calib(mix, model, seqlen, static_cast<uint64_t>(a.num("seed", 42)), threads, &st);
+  const q::CalibBuildOptions opt{.model_dir = model,
+                                 .chat_format = xenithium::bake::chat_format_of(model),
+                                 .seqlen = seqlen,
+                                 .seed = static_cast<uint64_t>(a.num("seed", 42)),
+                                 .threads = threads};
+  const q::CalibSet c = q::build_calib(mix, opt, &st);
   q::write_calib(out, c);
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::printf("%-26s %8s %8s %8s\n", "source", "samples", "docs", "rejected");
   for (size_t i = 0; i < mix.size(); ++i)
     std::printf("%-26s %8d %8d %8d\n", mix[i].name.c_str(), mix[i].samples, st.docs_used[i], st.docs_failed[i]);
-  std::printf("calib: %d samples x %d tokens -> %s (%.1f s)\n", c.samples(), c.seqlen, out.c_str(), s);
+  std::printf("calib: %d samples x %d tokens (chat format %s) -> %s (%.1f s)\n", c.samples(), c.seqlen, opt.chat_format.c_str(), out.c_str(), s);
   return 0;
 }
 

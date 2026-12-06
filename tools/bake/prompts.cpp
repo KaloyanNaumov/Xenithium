@@ -16,6 +16,8 @@
 #include <stdexcept>
 
 #include "bake.hpp"
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/config.hpp"
 #include "xenithium/quant/parquet.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -24,6 +26,25 @@
 namespace xenithium::bake {
 
 namespace fs = std::filesystem;
+
+std::string chat_format_of(const std::string &model_dir) {
+  return std::string(model::open_arch(model::ModelConfig::load(model_dir))->chat_format());
+}
+
+namespace {
+
+// A chat's prompt ids as the server reads them: the format's segments, each tokenized by its rule. Empty when the
+// format rejects the chat.
+std::vector<int32_t> chat_ids(const text::ChatFormat &fmt, const text::Tokenizer &tok, const json::Value &messages, bool add_generation_prompt) {
+  text::ChatOptions o;
+  o.add_generation_prompt = add_generation_prompt;
+  std::vector<text::PromptSegment> segments;
+  std::string err;
+  if (!fmt.render_segments(messages, nullptr, o, segments, err)) return {};
+  return text::encode_segments(tok, segments);
+}
+
+}  // namespace
 
 int cmd_prompts(const Args &a) {
   const std::string root = a.str("datasets", home() + "/ai/datasets"), model = a.str("model"), out = a.str("out");
@@ -56,8 +77,9 @@ int cmd_prompts(const Args &a) {
       users.push_back(std::move(u));
     }
   }
-  const auto fmt = text::open_chat_format("qwen38");
-  if (!fmt) throw std::runtime_error("no chat format");
+  const std::string chat_format = chat_format_of(model);
+  const auto fmt = text::open_chat_format(chat_format);
+  if (!fmt) throw std::runtime_error("no chat format \"" + chat_format + "\" for " + model);
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(model, err)) throw std::runtime_error("tokenizer: " + err);
@@ -73,11 +95,8 @@ int cmd_prompts(const Args &a) {
         m.set("content", json::Value::string(convs[r][k]));
         ms.push(std::move(m));
       }
-      text::ChatOptions o;
-      o.add_generation_prompt = false;
-      std::string txt, e;
-      if (!fmt->render(ms, nullptr, o, txt, e)) continue;
-      const auto t = tok.encode(txt);
+      const auto t = chat_ids(*fmt, tok, ms, false);
+      if (t.empty()) continue;
       ids.insert(ids.end(), t.begin(), t.end());
       ++used;
     }
@@ -104,11 +123,8 @@ int cmd_prompts(const Args &a) {
       m.set("role", json::Value::string("user"));
       m.set("content", json::Value::string(users[r]));
       ms.push(std::move(m));
-      text::ChatOptions o;
-      o.add_generation_prompt = true;
-      std::string txt, e;
-      if (!fmt->render(ms, nullptr, o, txt, e)) continue;
-      auto ids = tok.encode(txt);
+      auto ids = chat_ids(*fmt, tok, ms, true);
+      if (ids.empty()) continue;
       if (static_cast<int>(ids.size()) > max_tok || ids.size() < 2) {
         ++skipped;
         continue;

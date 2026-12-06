@@ -423,11 +423,8 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
     for (const auto &sg : segs) joined += sg.text;
     check(ok && joined == *c.get_string("prompt"), name + " segments = text");
     if (!have_tok) continue;
-    std::vector<int32_t> ids, want;
-    for (const auto &sg : segs) {
-      const auto t = sg.special ? tok.encode(sg.text) : tok.encode_data(sg.text);
-      ids.insert(ids.end(), t.begin(), t.end());
-    }
+    std::vector<int32_t> want;
+    const std::vector<int32_t> ids = text::encode_segments(tok, segs);
     for (const auto &x : want_ids->arr) want.push_back(static_cast<int32_t>(std::stol(x.str)));
     if (!check(ids == want, name + " ids")) {
       size_t k = 0;

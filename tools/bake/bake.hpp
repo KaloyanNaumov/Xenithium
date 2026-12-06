@@ -58,6 +58,9 @@ int cmd_mtp_tune(const Args &a);
 int cmd_mtp_states(const Args &a);
 int cmd_head_capture(const Args &a);
 int cmd_head_calib(const Args &a);
+// The key of the checkpoint's chat format (model::Arch::chat_format of its config.json): the calibration and the
+// prompts render chats as the server reads that model's prompts.
+std::string chat_format_of(const std::string &model_dir);
 int cmd_prompts(const Args &a);
 int cmd_head4_calib(const Args &a);
 int cmd_gdn4_calib(const Args &a);

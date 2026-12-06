@@ -4,7 +4,9 @@
 // implementation (src/arch/<id>/chat.cpp) and one line in text:open_chat_format.
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +41,14 @@ struct PromptSegment {
   std::string text;
   bool special = true;
 };
+
+class Tokenizer;  // xenithium/text/tokenizer.hpp
+
+// A rendered prompt's ids: each segment tokenized on its own (special: Tokenizer::encode, else encode_data), the ids
+// concatenated. The server, the bake's calibration and the chat test read render_segments through it.
+std::vector<int32_t> encode_segments(const Tokenizer &tok, std::span<const PromptSegment> segments);
+// One segment's ids by the same rule, for a reader that also keeps each segment's text.
+std::vector<int32_t> encode_segment(const Tokenizer &tok, const PromptSegment &segment);
 
 // One piece of parsed output, in order.
 // reasoning / content: text to append to that field.
