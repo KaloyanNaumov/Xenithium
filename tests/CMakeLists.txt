@@ -7,6 +7,11 @@ xenithium_test(settings LIBS xenithium_model)  # the settings catalog: entries, 
 # every shipped preset: each key a setting of the catalog, each value one its arch takes
 add_test(NAME settings-presets COMMAND xenithium-settings lint-presets WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(settings-presets PROPERTIES LABELS host TIMEOUT 60)
+# `check FILE` names a key that is not a setting of this build, as the server's start does
+add_test(NAME settings-check-unknown-key COMMAND xenithium-settings check tests/data/settings_unknown_key.env
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 60
+                     PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(qsa-host LIBS xenithium_pack)

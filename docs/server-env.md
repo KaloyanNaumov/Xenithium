@@ -41,6 +41,30 @@ the KV pool, host RAM, exactness of the output). Speeds depend on the machine an
 For the separate, default-off trained Swift indexer environment variables and compatibility rules, see
 [trained K8V4 QSA](trained-k8v4-qsa.md).
 
+## What the server accepts
+
+The settings are exactly the keys in this page's tables: the settings table (each with its `--flag`, which
+`xenithium-server --help all` lists too), and the switches the server reads itself, trained page selection and the
+diagnostic switches further down. A key that is not one of them changes nothing; only on the command line is it refused:
+
+| what | what happens |
+|---|---|
+| a key of the tables, with a value it takes | used; `--explain` names where the value came from |
+| a value outside the setting's range or choices (`XEN_KV=fp8`, `XEN_SLOTS=abc`) | refused at start, naming the setting, the value and what it takes |
+| a key a newer build renamed, or another name a setting takes (`XEN_THINKING_DEFAULT` for `XEN_THINKING`) | used under the setting's own name; from a file with the notice `FILE:LINE: KEY is now NEW` |
+| a setting the started model does not read (`XEN_MOE_CPU=avx2` on Flint) | refused as a flag; from a file a warning (`ignored for flint (the value is not used)`) and the server starts. A few (`XEN_VISION`, `XEN_KV_SPLIT`) are refused from a file too |
+| a `XEN_` key no table lists (a misspelling, a key from an older build or another program, a guessed name such as `XEN_REASONING=off`) | ignored: the start prints `FILE:LINE: KEY is not a setting of this build (passed on)`, with the setting it is closest to when it is at most two edits away (`XEN_THINKNG` -> `XEN_THINKING?`), and starts; the key reaches the server's environment, where nothing reads it |
+| a line without `XEN_` in the settings file (`ZE_AFFINITY_MASK=2,3`, a oneAPI variable) | passed to the server's environment without a notice; in a model's or setup's file, ignored |
+| a `XEN_` variable no table lists in the shell's environment | ignored, without a notice |
+| a command-line flag that is not a setting | refused: `unknown option` |
+
+So a key that does not appear in the tables has no effect, however plausible its name. Before a start,
+`build/xenithium-settings check FILE` prints a file's notices, warnings and refusals without loading anything, and
+`xenithium-server --settings FILE --explain` shows the values the server will use.
+
+Request fields are not settings: `temperature`, `chat_template_kwargs` (`enable_thinking`, ...) or `reasoning_effort`
+in a request apply to that request and win over the matching default here (`XEN_TEMPERATURE`, `XEN_THINKING`, ...).
+
 ## Per-model settings files
 
 Each served checkpoint keeps its own settings in a file named `<id>.env`. A file names its checkpoint with `XEN_MODEL`.

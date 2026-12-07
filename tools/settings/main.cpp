@@ -144,6 +144,10 @@ int diff(const std::string &a, const std::string &b) {
 int check(const std::string &file) {
   const auto r = resolve_file(file);
   if (!r) return 1;
+  // the file's own lines first (a key that is not a setting of this build, a former key): the notices the server
+  // prints at start, each message already naming the file, line and key
+  for (const st::Finding &f : r->report.findings)
+    std::printf("%-7s %s\n", std::string(st::severity_name(f.severity)).c_str(), f.message.c_str());
   const st::Report report = st::check({.values = r->values, .profile = r->profile, .root = std::filesystem::current_path().string()});
   for (const st::Finding &f : report.findings)
     std::printf("%-7s %s\n", std::string(st::severity_name(f.severity)).c_str(), st::headline_of(f, st::Spelling::key).c_str());
