@@ -1084,8 +1084,14 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
 
 void DFlash::save_step_features(int rows) {
   if (rows < 1 || rows > rows_) throw std::invalid_argument("dflash: save_step_features rows");
-  for (size_t c = 0; c < cards_.size(); ++c)
-    fab_.compute(c).memcpy(cards_[c].feat_save, cards_[c].feat_step, static_cast<size_t>(rows) * fcols_ * 2);
+  const size_t n = static_cast<size_t>(rows) * fcols_;
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    // copy kernel, not d2d q.memcpy: stage_step_features (df_rows_gather) right behind reads feat_save and
+    // overwrites feat_step (a d2d memcpy was seen overtaken on B60 / L0 v2)
+    auto *dst = reinterpret_cast<uint16_t *>(cards_[c].feat_save);
+    const auto *src = reinterpret_cast<const uint16_t *>(cards_[c].feat_step);
+    fab_.compute(c).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { dst[i] = src[i]; });
+  }
 }
 
 void DFlash::stage_step_features(const int (&map)[kRows], int n) {
