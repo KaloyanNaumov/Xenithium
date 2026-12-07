@@ -601,7 +601,14 @@ int w4_ksplit_shapes(const W4Matrix &m) {
 
 constexpr int kHcRows[] = {1, 4, 8};
 
-const char *hc_body_name(k::HcUpMixBody b) { return b == k::HcUpMixBody::packed ? "packed" : "one_tile"; }
+const char *hc_body_name(k::HcUpMixBody b) {
+  switch (b) {
+    case k::HcUpMixBody::one_tile: return "one_tile";
+    case k::HcUpMixBody::packed: return "packed";
+    case k::HcUpMixBody::shared_a: return "shared_a";
+  }
+  return "?";
+}
 
 std::vector<ShapeResult> sweep_hc(const Sweep &s, Entropy &e, const ShapeSet &set, const HcDims &dims, double budget_us) {
   std::vector<ShapeResult> out;

@@ -41,7 +41,7 @@ template <bool COMBINE>
 class HcNormFast;
 template <bool COMBINE, int PER>
 class HcNormReg;
-template <int M, DenseKind KIND, int KS, int MC>
+template <int M, DenseKind KIND, int KS, int MC, bool SHARED_A>
 class HcUpMix;
 
 // One work-group per (row, stream), kNormParts items each holding H / kNormParts contiguous
@@ -261,9 +261,13 @@ inline esimd::simd<bf16, kM * N> silu_rows(const float *lora, int ld, int k0, fl
 // part 0 sums them in part order, applies the row scales, rounds the gates to bf16 and leaves
 // sigmoid(gate) in SLM; item r then mixes row r over the streams in order (rows r, r + items...
 // when the shape has more rows than the work-group has items: M 8 at KS 1).
-template <int kMl, DenseKind KIND, int KS, int MC = kMl>
+// SHARED_A (HcUpMixBody::shared_a): the items first form every call's silu A operand once into SLM (call ci by item
+// ci % items), then each item's DPAS chain reads it there; the A region is the parts' region, free until the parts
+// are stored after a barrier.
+template <int kMl, DenseKind KIND, int KS, int MC = kMl, bool SHARED_A = false>
 sycl::event up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const bf16 *xn,
                    bf16 *out) {
+  static_assert(!SHARED_A || (KS > 1 && MC == kMl), "the shared A operand is the k-split form's, on whole shapes");
   const int H = s.hidden, R = s.lowrank, ctiles = H / kW, tiles = up.n / kW, groups = R / kGroup, tail = (R % kGroup) / kKCall;
   const int calls = groups * kDenseCalls + tail;
   const void *w = up.w;
@@ -274,8 +278,12 @@ sycl::event up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora
   // same bits per row as two 8-row launches); 32 rows = four 8-row quarters
   constexpr int kHS = kM > 8 ? kM / 8 : 1, kR = kM / kHS;
   constexpr int kAcc = kM * kW, kAccH = kR * kW;
-  return q.parallel_for<HcUpMix<kMl, KIND, KS, MC>>(
-      sycl::nd_range<1>(static_cast<size_t>(ctiles) * kStreams * KS, kStreams * KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  constexpr int kItems = kStreams * KS;
+  constexpr int kAElems = kR * kKCall;  // one call's A operand for one 8-row part of the shape
+  static_assert(!SHARED_A || kHcUpMixSharedAMaxLowrank / kKCall * kHS * kAElems * sizeof(bf16) <= kItems * kAcc * sizeof(float),
+                "the shared A operand must fit in the parts' SLM region");
+  return q.parallel_for<HcUpMix<kMl, KIND, KS, MC, SHARED_A>>(
+      sycl::nd_range<1>(static_cast<size_t>(ctiles) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<(kStreams * KS + kStreams) * kAcc * sizeof(float)>();
         const int ct = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
         const int st = lid / KS, part = lid % KS, t = st * ctiles + ct;
@@ -309,6 +317,24 @@ sycl::event up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora
             for (int hh = 0; hh < kHS; ++hh)
               dpas_h(hh, bw, silu_rows<kR, kKCall>(lora + static_cast<size_t>(hh * kR) * lora_ld, lora_ld, groups * kGroup + j * kKCall, inv_s));
           }
+        } else
+        if constexpr (SHARED_A) {
+          static_assert(kGroup == kDenseCalls * kKCall, "call ci reads the A columns [16 ci, 16 ci + 16)");
+          auto a_at = [](int ci, int hh) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>((ci * kHS + hh) * kAElems * sizeof(bf16)); };
+          for (int ci = lid; ci < calls; ci += kItems)
+#pragma unroll
+            for (int hh = 0; hh < kHS; ++hh)
+              esimd::slm_block_store<bf16, kAElems>(a_at(ci, hh), silu_rows<kR, kKCall>(lora + static_cast<size_t>(hh * kR) * lora_ld, lora_ld, ci * kKCall, inv_s));
+          esimd::barrier();
+          for (int ci = c0; ci < c1; ++ci) {
+            const size_t base = ci < groups * kDenseCalls
+                                    ? (static_cast<size_t>(ci / kDenseCalls) * tiles + t) * (kDenseCalls * kCallElems) + static_cast<size_t>(ci % kDenseCalls) * kCallElems
+                                    : tbase + static_cast<size_t>(ci - groups * kDenseCalls) * kCallElems;
+            const esimd::simd<bf16, kCallElems> bw = load_call<KIND>(w, base);
+#pragma unroll
+            for (int hh = 0; hh < kHS; ++hh) dpas_h(hh, bw, esimd::slm_block_load<bf16, kAElems>(a_at(ci, hh)));
+          }
+          esimd::barrier();  // every item's last A read before the parts overwrite the region
         } else
         for (int ci = c0; ci < c1; ++ci) {
           size_t base;
@@ -471,10 +497,11 @@ sycl::event up_mix_pair(sycl::queue &q, const HcShape &s, int rows, const float 
 template <int M, DenseKind KIND>
 sycl::event up_mix_ks(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const bf16 *xn,
                       bf16 *out, int ks) {
+  const HcUpMixBody body = hc_up_mix_body(rt::launch_profile(q.get_device()), {.rows = rows, .hidden = s.hidden, .ksplit = ks, .lowrank = s.lowrank});
   if constexpr (M <= kHcUpMixPackMaxRows) {
-    if (hc_up_mix_body(rt::launch_profile(q.get_device()), {.rows = rows, .hidden = s.hidden, .ksplit = ks}) == HcUpMixBody::packed)
-      return up_mix_pair<M, KIND, kUpMixKSplit>(q, s, rows, lora, lora_ld, up, xn, out);
+    if (body == HcUpMixBody::packed) return up_mix_pair<M, KIND, kUpMixKSplit>(q, s, rows, lora, lora_ld, up, xn, out);
   }
+  if (body == HcUpMixBody::shared_a) return up_mix<M, KIND, kUpMixKSplit, M, true>(q, s, rows, lora, lora_ld, up, xn, out);
   if constexpr (M == 4) {  // only the live rows (bit-identical per row)
     if (ks <= 1 && rows == 1) return up_mix<4, KIND, 1, 1>(q, s, rows, lora, lora_ld, up, xn, out);
     if (ks <= 1 && rows == 2) return up_mix<4, KIND, 1, 2>(q, s, rows, lora, lora_ld, up, xn, out);
