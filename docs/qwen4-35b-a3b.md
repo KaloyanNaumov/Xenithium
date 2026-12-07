@@ -90,7 +90,8 @@ Totals of the FP8 checkpoint, by tensor category:
   the built-in Qwen4 renderer (`template_qwen4.cpp`), and the server tokenizes its prompt segment by segment
   (`Tokenizer::encode_data` for data). `--chat-template jinja` renders `tokenizer-compat/chat_template.jinja`.
 - The system turn carries `Reasoning effort is set to {xhigh|high|low}.`; `reasoning_effort: "off"` pre-fills
-  `<think></think>` and starts the parser after it. `preserve_thinking` is on by default.
+  `<think></think>` and starts the parser after it. `preserve_thinking` is on by default. `--thinking off`
+  (`XEN_THINKING`) gives requests that send neither `enable_thinking` nor `reasoning_effort` the `off` form.
 - Tool calls are qwen3_coder XML, parsed by `qwen3_xml` with the arguments read as the checkpoint's `Qwen4Detector`
   reads them (each value typed by the schema's first type).
 

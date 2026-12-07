@@ -1325,6 +1325,16 @@ struct Server::Impl final : core::EventSink {
     return true;
   }
 
+  // The launch's thinking default (Config::thinking) as the enable_thinking of a chat request that chose neither
+  // enable_thinking nor reasoning_effort (each absent or null); nullptr = the request's own choice stands. Applied only
+  // then, so it never meets an effort it would conflict with (Qwen4 refuses enable_thinking false with effort high).
+  const Value* thinking_default(const Value* enable_thinking, const Value* reasoning_effort) const {
+    static const Value kOn = Value::boolean(true), kOff = Value::boolean(false);
+    const auto unset = [](const Value* v) { return !v || v->is_null(); };
+    if (!cfg.thinking || !unset(enable_thinking) || !unset(reasoning_effort)) return nullptr;
+    return *cfg.thinking ? &kOn : &kOff;
+  }
+
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
   // inline with prepare_threads 0. False: p.err is the answer.
@@ -1396,6 +1406,7 @@ struct Server::Impl final : core::EventSink {
         const bool off = top->is_string() && (top->str == "none" || (top->str == "off" && chat_fmt->effort_off_disables_thinking()));
         if (!et) et = off ? &kFalse : &kTrue;
       }
+      if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;

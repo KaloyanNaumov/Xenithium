@@ -19,6 +19,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -193,6 +194,13 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   return bc;
 }
 
+// --thinking as the server's default for chat requests that choose none: auto = the chat format's own (nullopt), else
+// on / off (the catalog's choices, checked at parse).
+std::optional<bool> thinking_default(const std::string &setting) {
+  if (setting == "auto") return std::nullopt;
+  return setting == "on";
+}
+
 }  // namespace
 
 int server_main(int argc, char **argv) {
@@ -306,6 +314,10 @@ int server_main(int argc, char **argv) {
   scfg.idle_timeout_s = o.idle_timeout_s;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
+  scfg.thinking = thinking_default(o.thinking);
+  if (scfg.thinking)
+    std::fprintf(stderr, "server: thinking %s for chat requests without enable_thinking / reasoning_effort (--thinking)\n",
+                 *scfg.thinking ? "on" : "off");
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)

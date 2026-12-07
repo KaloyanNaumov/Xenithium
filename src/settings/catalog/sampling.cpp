@@ -14,6 +14,10 @@ constexpr Choice kTopKNames[] = {{"-1", "off"}};
 constexpr Choice kMinPChoices[] = {{"", "the checkpoint's"}, {"0", "off"}, {"0.01"}, {"0.05"}, {"0.1"}};
 constexpr Choice kPresencePenaltyChoices[] = {{"", "off"}, {"0", "off"}, {"0.5"}, {"1.0"}, {"1.5"}};
 constexpr Choice kRepetitionPenaltyChoices[] = {{"", "the checkpoint's"}, {"1", "off"}, {"1.05"}, {"1.1"}};
+constexpr Choice kThinkingChoices[] = {{"auto", "auto (the model's)"}, {"on"}, {"off"}};
+// XEN_THINKING_DEFAULT, a name settings files already use for this setting: read as XEN_THINKING, with a notice
+// naming it.
+constexpr std::string_view kThinkingFormerKeys[] = {"XEN_THINKING_DEFAULT"};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_TEMPERATURE", .flag = "--temperature", .label = "Temperature", .group = Group::sampling, .kind = Kind::real,
@@ -62,6 +66,21 @@ constexpr Setting kEntries[] = {
          "`1.05`  mild\n"
          "\n"
          "Takes: - a little decode speed, as the presence penalty."},
+    {.key = "XEN_THINKING", .flag = "--thinking", .label = "Thinking", .group = Group::sampling, .kind = Kind::choice,
+     .bounds = {.choices = kThinkingChoices}, .bind = bind<&serve::Options::thinking>(), .value_hint = "auto|on|off", .stub_reads = true,
+     .brief = "Whether chat requests that send neither `enable_thinking` (in `chat_template_kwargs`) nor `reasoning_effort` reason before "
+         "they answer.\n"
+         "\n"
+         "`auto`  the model's default (every shipped model thinks)\n"
+         "`on`  they think\n"
+         "`off`  they answer at once: no `reasoning` in the reply\n"
+         "\n"
+         "A request's own value always wins.\n"
+         "Gives: + with `off`, shorter and sooner replies.\n"
+         "Output: the template's no-thinking prompt for the requests it applies to.\n"
+         "Note: whether the model calls a tool more or less often without thinking depends on the prompt; try both on your own requests. "
+         "`XEN_THINKING_DEFAULT` is read as this setting.",
+     .former_keys = kThinkingFormerKeys},
 };
 
 }  // namespace

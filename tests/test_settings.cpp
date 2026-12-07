@@ -477,6 +477,15 @@ void test_resolve_files() {
   expect(ranked.values.at("XEN_HOT_RANK") == (s.root / ".cache/experts/ckpt/hot-rank.xrc").string(),
          "resolve: XEN_HOT_RANK auto is the checkpoint's ranking file where the arch tiers its experts");
   expect(s.resolve({}).values.at("XEN_HOT_RANK").empty(), "resolve: XEN_HOT_RANK auto is empty where the arch has no expert tiers");
+  s.write("server.env", "XEN_MODEL=" + (s.root / "ckpt").string() + "\nXEN_THINKING_DEFAULT=off\n");
+  const st::Resolved alias = s.resolve({});
+  expect(alias.values.at("XEN_THINKING") == "off" && alias.options.thinking == "off" &&
+             std::ranges::any_of(alias.report.findings, [](const st::Finding &f) { return f.rule == "file.former-key"; }) &&
+             std::ranges::none_of(alias.environment, [](const auto &kv) { return kv.first == "XEN_THINKING_DEFAULT"; }),
+         "resolve: XEN_THINKING_DEFAULT in a file is XEN_THINKING, with a notice naming it");
+  s.write("server.env", "XEN_MODEL=" + (s.root / "ckpt").string() + "\n");  // the environment's value, not the file's
+  expect(s.resolve({{"XEN_THINKING_DEFAULT", "on"}}).values.at("XEN_THINKING") == "on",
+         "resolve: XEN_THINKING_DEFAULT in the environment is XEN_THINKING");
 }
 
 }  // namespace

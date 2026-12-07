@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -90,6 +91,10 @@ struct Config {
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;
+  // Whether a chat request that sends neither enable_thinking nor reasoning_effort (absent or null, top level or in
+  // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A
+  // request's own value always wins, so the default never meets an effort it conflicts with.
+  std::optional<bool> thinking;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

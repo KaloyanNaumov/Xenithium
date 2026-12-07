@@ -18,6 +18,7 @@
 #include <mutex>
 #include <random>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -3661,6 +3662,72 @@ void test_chat_special_markup() {
   });
 }
 
+// --thinking: a chat request that chooses neither enable_thinking nor reasoning_effort (absent or null) gets the
+// launch's default; one that chooses either keeps its own choice, so on qwen4 an effort never meets a conflicting
+// default. Each case's prompt equals the prompt of a request that states the expected choice itself.
+void test_thinking_default() {
+  const std::string tokdir = write_tokenizer_dir(true);
+  text::Tokenizer tok;
+  std::string err;
+  const bool loaded = tok.load(tokdir, err);
+  std::filesystem::remove_all(tokdir);
+  if (!loaded) return;
+  const std::string script = "Let me think.</think>The answer is 4.";
+  const std::string off = ",\"chat_template_kwargs\":{\"enable_thinking\":false}", on = ",\"chat_template_kwargs\":{\"enable_thinking\":true}";
+  const struct {
+    const char *format;
+    std::optional<bool> thinking;
+    std::string choice, same_as;  // the request's own fields; a request whose prompt it must match
+    bool thinks;
+  } cases[] = {
+      {"qwen38", false, "", off, false},
+      {"qwen38", false, ",\"chat_template_kwargs\":{\"enable_thinking\":null}", off, false},
+      {"qwen38", false, on, on, true},
+      {"qwen38", true, ",\"reasoning_effort\":\"none\"", off, false},
+      {"qwen38", true, "", on, true},
+      {"qwen38", std::nullopt, "", on, true},
+      {"qwen4", false, "", ",\"reasoning_effort\":\"off\"", false},
+      {"qwen4", false, ",\"reasoning_effort\":\"high\"", ",\"reasoning_effort\":\"high\"", true},
+      {"qwen4", true, ",\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}", ",\"reasoning_effort\":\"off\"", false},
+  };
+  for (const auto &cs : cases) {
+    const auto chat = text::open_chat_format(cs.format);
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    sc.script = tok.encode(script);
+    sc.script.push_back(tok.token_id("<|im_end|>"));
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    sc.step_ms = 1;
+    sc.tokens_per_step = 3;
+    sc.slots = 2;
+    core::StubEngine stub(sc);
+    RecEngine rec(stub);
+    Running r;
+    start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) { cfg.thinking = cs.thinking; });
+    auto ask = [&](const std::string &fields, std::string &prompt, int &status) {
+      const auto v = post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":64" + fields + "}", &status);
+      std::lock_guard<std::mutex> lk(rec.mu);
+      prompt.clear();
+      if (!rec.got.empty())
+        for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+      const json::Value *c = v.get_array("choices");
+      const json::Value *m = c && !c->arr.empty() ? c->arr[0].get_object("message") : nullptr;
+      const std::string *x = m ? m->get_string("reasoning") : nullptr;
+      return x ? *x : std::string();
+    };
+    std::string prompt, expected_prompt;
+    int status = 0, expected_status = 0;
+    const std::string reasoning = ask(cs.choice, prompt, status);
+    ask(cs.same_as, expected_prompt, expected_status);
+    const std::string label = std::string(cs.format) + ", --thinking " + (cs.thinking ? (*cs.thinking ? "on" : "off") : "auto") + ", request {" +
+                              cs.choice + " }";
+    expect(status == 200 && expected_status == 200 && prompt == expected_prompt && (reasoning == "Let me think.") == cs.thinks,
+           "server: " + label + (cs.thinks ? " thinks" : " does not think") + " (status " + std::to_string(status) + ", reasoning \"" + reasoning +
+               "\", prompt ends \"" + prompt.substr(prompt.size() > 30 ? prompt.size() - 30 : 0) + "\")");
+  }
+}
+
 // Calls the qwen3_xml reference parser loses (a Hermes JSON body in <tool_call>, a call missing its `<function`
 // prefix) come back as tool calls with finish_reason tool_calls, streamed and not.
 void test_chat_tool_recovery(const std::string &tokdir) {
@@ -5260,6 +5327,7 @@ int main() {
   test_responses_tools(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
+  test_thinking_default();
   test_cached_usage(dir);
   test_prepare(dir);
   std::filesystem::remove_all(dir);
