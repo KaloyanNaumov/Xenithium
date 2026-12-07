@@ -144,6 +144,17 @@ void check_hc_up_mix() {
             k::hc_up_mix_body(profile("b50"), {.rows = 9, .hidden = 2560, .ksplit = 2}) == k::HcUpMixBody::one_tile &&
             k::hc_up_mix_body(profile("b50"), {.rows = 1, .hidden = 2560, .ksplit = 4}) == k::HcUpMixBody::one_tile,
         "16 cores: packed at 1-8 rows and the default split only");
+  // Qwen4-35B-A3B's up-mix (hidden 2048, lowrank 256): the shared A operand on the 16- and 32-row shapes only, at the
+  // default split; Flash-Next's lowrank 320 does not fit the parts' region and keeps one tile a work-group.
+  const auto q4 = [](int rows, int ksplit, int lowrank) { return k::HcUpMixCall{.rows = rows, .hidden = 2048, .ksplit = ksplit, .lowrank = lowrank}; };
+  CHECK(k::kHcUpMixSharedAMaxLowrank == 256, "the shared A operand: lowrank 256 at most");
+  CHECK(k::hc_up_mix_body(profile("b70"), q4(8, 2, 256)) == k::HcUpMixBody::one_tile &&
+            k::hc_up_mix_body(profile("b70"), q4(9, 2, 256)) == k::HcUpMixBody::shared_a &&
+            k::hc_up_mix_body(profile("b70"), q4(32, 2, 256)) == k::HcUpMixBody::shared_a &&
+            k::hc_up_mix_body(profile("b70"), q4(32, 4, 256)) == k::HcUpMixBody::one_tile &&
+            k::hc_up_mix_body(profile("b70"), q4(32, 2, 320)) == k::HcUpMixBody::one_tile &&
+            k::hc_up_mix_body(profile("b70"), q4(32, 2, 0)) == k::HcUpMixBody::one_tile,
+        "the shared A operand from 9 rows, at the default split and lowrank <= 256 only");
 }
 
 void check_gdn_ab() {
