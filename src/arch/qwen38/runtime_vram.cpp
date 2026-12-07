@@ -330,7 +330,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
     if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards) * 2;  // the peer's rows as bf16
     z.split_seq_tab = k::kPairSplitSeqTabBytes;
     if (opt.prefill_graphs) z.graph_flag_sets = kPfFlagSetStride * kPfGraphsMax;
-    if (d.cards == kMaxCards) z.sel_lanes = kPfLanesMax, z.sel_flags = k::kPairSplitFlagBytes;
+    if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = kPfLanesMax, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
   }
   const kernels::QsaShape qsh = on_card(d.qsa, card);
   const size_t rr = rows + kQsaRowsScratchPad, B = k::kQsaRowsBatch;

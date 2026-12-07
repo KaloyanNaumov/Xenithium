@@ -730,10 +730,11 @@ void Model::pf_lane_attention(int lane, int layer) {
     }
   ln.pend_seq = pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_);
   ln.pend_kind = cfg_.full_attention[layer] ? 1 : 0;
-  // The QSA indexer by owner rows on four cards: each card scores and selects its own rows of the lane and shares their
-  // selection (sel, sel_n), instead of every card selecting every row (the same bits: a row's top-512 depends only on
-  // its own scores). Only where a select runs: the lane's last row past 512 complete blocks.
-  const bool sel_owner = cfg_.full_attention[layer] && nc_ == kMaxCards && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
+  // The QSA indexer by owner rows: each card scores and selects its own rows of the lane and shares their selection
+  // (sel, sel_n), instead of every card selecting every row (the same bits: a row's top-512 depends only on its own
+  // scores). Only where a select runs: the lane's last row past 512 complete blocks. (The lanes are the rows-by-owner
+  // path: four cards, or two with ModelOptions::prefill_owner_rows_tp2.)
+  const bool sel_owner = cfg_.full_attention[layer] && nc_ > 1 && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
   k::PairSplitSend send[kMaxCards];
   for (int c = 0; c < nc_; ++c) {

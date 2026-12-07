@@ -673,7 +673,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       q.memset(s.flags, 0, pz.split_flags);
       if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(pz.split_stage));
     }
-    for (int j = 0; j < pz.sel_lanes; ++j) {  // four cards: the selection's flag lines (copies only: no recv)
+    for (int j = 0; j < pz.sel_lanes; ++j) {  // rows by owner: the selection's flag lines (copies only: no recv)
       k::PairSplit &s = K.pf.sel[j];
       s = K.pf.lane[j];
       s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.sel_flags));
@@ -694,9 +694,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.lane[j].flags;
       }
     }
-  for (int c = 0; c < nc_ && nc_ == kMaxCards; ++c)
-    for (int j = 0; j < kPfLanesMax; ++j)
-      for (int d = 0; d < nc_; ++d) cards_[static_cast<size_t>(c)]->pf.sel[j].flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
+  // the selection's lines (pz.sel_lanes: rows by owner): two cards write the peer's, four each other card's
+  for (int c = 0; c < nc_ && nc_ > 1; ++c)
+    for (int j = 0; j < kPfLanesMax; ++j) {
+      k::PairSplit &s = cards_[static_cast<size_t>(c)]->pf.sel[j];
+      if (nc_ == 2) s.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.sel[j].flags;
+      for (int d = 0; d < nc_ && nc_ == kMaxCards; ++d) s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
+    }
   if (nc_ == kMaxCards) {  // the four-card wires (TP4): every card's inbox in each, by the host
     k::WireQuad dq, mq, rq, mrq;  // decode pair / decode MoE / rows pair / rows MoE inboxes
     for (int c = 0; c < nc_; ++c) {
