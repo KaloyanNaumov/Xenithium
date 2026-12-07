@@ -49,7 +49,7 @@ constexpr size_t kTracePoints = 720;
 // What the cards draw before anything is asked of them.
 double watts_when_idle(PowerMeter &meter) {
   const double from_s = meter.mark();
-  std::this_thread::sleep_for(std::chrono::duration<double>(kIdleWindowS));
+  Clock::sleep_for(std::chrono::duration<double>(kIdleWindowS));
   return meter.use(from_s, meter.mark()).watts();
 }
 

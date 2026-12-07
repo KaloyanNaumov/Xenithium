@@ -199,14 +199,13 @@ std::optional<Chart> chart_of(const ScenarioResult &scenario, const ChartSpec &s
 // One way to weigh the decode figure (a mix row of the decode scenario): its name, value and the figure's line.
 struct MixOption {
   std::string name;  // "benchmark" (the row "benchmark mix")
-  std::string value, detail;
+  std::string value;  // the decode figure's tok/s under that mix
 };
 
 struct Figure {
   std::string label, value, unit, detail;
   std::string href;  // the scenario the figure comes from
   std::string alert;  // failures behind the figure ("1 wrong answer"): a line of its own in the failure colour
-  std::vector<MixOption> mixes = {};  // the decode figure's weightings the reader can switch between (two or more)
 };
 
 // "benchmark mix" -> "benchmark"
@@ -227,10 +226,7 @@ std::vector<Figure> figures_of(const Run &run) {
   if (h.decode_tps > 0) {
     const size_t kinds = h.decode_by_category.size();
     Figure decode{"Decode", format_number(h.decode_tps), "tok/s", mix_detail(h.decode_mix, kinds), "#decode", {}};
-    if (h.decode_mixes.size() > 1) {
-      decode.href = "#decode-mix";
-      for (const auto &[label, tps] : h.decode_mixes) decode.mixes.push_back({mix_name(label), format_number(tps), mix_detail(label, kinds)});
-    }
+    if (h.decode_mixes.size() > 1) decode.href = "#decode-mix";  // the other weightings are set out under the decode section
     figures.push_back(std::move(decode));
   }
   if (h.peak_total_tps > 0) figures.push_back({"Throughput", format_number(h.peak_total_tps), "tok/s", "all streams together, at " + h.peak_streams + " streams", "#concurrency", {}});
@@ -249,26 +245,11 @@ std::vector<Figure> figures_of(const Run &run) {
   return figures;
 }
 
-// A switch between the decode figure's weightings: one button per mix, the first pressed. The page's script shows it
-// (hidden without the script: every value is then in the decode table) and keeps the reader's pick for the next report.
-std::string mix_switch_html(const std::vector<MixOption> &mixes) {
-  std::string html = "<div class=\"mixsw\" role=\"group\" aria-label=\"weigh the decode figure\" hidden>";
-  for (size_t k = 0; k < mixes.size(); ++k)
-    html += "<button type=\"button\" data-mix=\"" + escaped(mixes[k].name) + "\" data-v=\"" + escaped(mixes[k].value) + "\" data-d=\"" + escaped(mixes[k].detail) + "\" aria-pressed=\"" +
-            (k == 0 ? "true" : "false") + "\">" + escaped(mixes[k].name) + "</button>";
-  return html + "</div>";
-}
-
 std::string figures_html(const std::vector<Figure> &figures) {
   if (figures.empty()) return {};
   std::string html = "<div class=\"figs\">";
   for (const Figure &f : figures)
-    if (!f.mixes.empty())  // a card, not a link: it holds the switch (a button may not sit inside a link)
-      html += "<div class=\"fig mixfig\"><div class=\"k\">" + escaped(f.label) + "</div><div class=\"n\"><span class=\"mv\">" + escaped(f.value) + "</span><small>" + escaped(f.unit) +
-              "</small></div><div class=\"d\"><span class=\"md\">" + escaped(f.detail) + "</span> \xC2\xB7 <a href=\"" + escaped(f.href) + "\">how it is weighed</a></div>" +
-              mix_switch_html(f.mixes) + "</div>";
-    else
-      html += std::string("<a class=\"fig") + (f.alert.empty() ? "" : " bad") + "\" href=\"" + escaped(f.href) + "\"><div class=\"k\">" + escaped(f.label) + "</div><div class=\"n\">" + escaped(f.value) + "<small>" + escaped(f.unit) +
+    html += std::string("<a class=\"fig") + (f.alert.empty() ? "" : " bad") + "\" href=\"" + escaped(f.href) + "\"><div class=\"k\">" + escaped(f.label) + "</div><div class=\"n\">" + escaped(f.value) + "<small>" + escaped(f.unit) +
             "</small></div><div class=\"d\">" + escaped(f.detail) + "</div>" + (f.alert.empty() ? std::string() : "<div class=\"w\">" + escaped(f.alert) + "</div>") + "</a>";
   return html + "</div>";
 }
@@ -398,8 +379,8 @@ std::string misses_html(const ScenarioResult &scenario) {
   return html + "</ol></div>";
 }
 
-// Under the decode figure's switch: what each weighting is - its shares per category, how it averages, its figure in
-// this run - and when to read which. Only for a run that reports two or more mixes (runs before the switch had one).
+// What each weighting of the decode figure is - its shares per category, how it averages, its figure in this run -
+// and when to read which, set out under the decode section. Only for a run that reports two or more mixes.
 std::string mix_panel_html(const ScenarioResult &decode) {
   std::vector<MixOption> options;
   std::vector<const WeightMix *> defs;
@@ -407,17 +388,16 @@ std::string mix_panel_html(const ScenarioResult &decode) {
     const std::string *label = label_of(row, "category");
     const Metric *rate = metric_of(row, metric::kDecode);
     if (!label || !label->ends_with(" mix") || !rate || rate->samples.empty()) continue;
-    options.push_back({mix_name(*label), format_number(summarize(rate->samples).median), {}});
+    options.push_back({mix_name(*label), format_number(summarize(rate->samples).median)});
     const auto def = std::ranges::find(weight_mixes(), std::string_view(options.back().name), &WeightMix::id);
     defs.push_back(def == weight_mixes().end() ? nullptr : &*def);
   }
   if (options.size() < 2) return {};
-  std::string html = "<div class=\"mixinfo\" id=\"decode-mix\"><div class=\"mbar\"><b>How the decode figure is weighed</b>" + mix_switch_html(options) +
-                     "</div><div class=\"tscroll\"><table><thead><tr><th class=\"l\">mix</th>";
+  std::string html = "<div class=\"mixinfo\" id=\"decode-mix\"><div class=\"mbar\"><b>How the decode figure is weighed</b></div><div class=\"tscroll\"><table><thead><tr><th class=\"l\">mix</th>";
   for (const CategoryWeight &c : category_weights()) html += "<th>" + escaped(c.category) + "</th>";
   html += "<th class=\"l\">average</th><th>this run</th></tr></thead><tbody>";
   for (size_t k = 0; k < options.size(); ++k) {
-    html += "<tr data-mix=\"" + escaped(options[k].name) + "\"" + (k == 0 ? " class=\"on\"" : "") + "><td class=\"l\">" + escaped(options[k].name) + "</td>";
+    html += "<tr" + std::string(k == 0 ? " class=\"on\"" : "") + "><td class=\"l\">" + escaped(options[k].name) + "</td>";
     for (const CategoryWeight &c : category_weights()) {
       double share = -1;
       if (defs[k])

@@ -74,7 +74,7 @@ std::vector<User> plan_users(Session &session, int64_t count, const Params &para
 // The user's conversation: each turn re-sends the whole history plus the next message, then the user pauses.
 void converse(const Client &client, User &user) {
   if (user.turns.empty()) return;
-  std::this_thread::sleep_for(std::chrono::duration<double>(user.start_after_s));
+  Clock::sleep_for(std::chrono::duration<double>(user.start_after_s));
   std::vector<Message> conversation = user.turns.front().messages;
   for (size_t t = 0; t < user.turns.size(); ++t) {
     if (t > 0) conversation.push_back({"user", std::string(kFollowUps[(t - 1) % std::size(kFollowUps)])});
@@ -84,7 +84,7 @@ void converse(const Client &client, User &user) {
     conversation.push_back({"assistant", reply.text.empty() ? std::string(kNoAnswer) : reply.text});
     user.replies.push_back(std::move(reply));
     if (!ok) return;  // the conversation cannot go on without this turn
-    if (t + 1 < user.turns.size()) std::this_thread::sleep_for(std::chrono::duration<double>(user.pauses_s[t]));
+    if (t + 1 < user.turns.size()) Clock::sleep_for(std::chrono::duration<double>(user.pauses_s[t]));
   }
 }
 

@@ -119,7 +119,7 @@ struct WeightMix {
   MixAverage average = MixAverage::harmonic;
 };
 std::span<const WeightMix> weight_mixes();          // benchmark (the default), agentic, even
-// The two mixes every decode run reports, whichever heads it: benchmark and agentic (the report's switch between them).
+// The two mixes every decode run reports, whichever heads it: benchmark and agentic (both set out in the report).
 std::span<const WeightMix> headline_mixes();
 std::span<const CategoryWeight> category_weights();  // every category in the usual order (the agentic mix's weights)
 

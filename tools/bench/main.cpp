@@ -20,6 +20,8 @@
 #include "client.hpp"
 #include "corpus.hpp"
 #include "html_report.hpp"
+#include "mock.hpp"
+#include "mock_endpoint.hpp"
 #include "power.hpp"
 #include "report.hpp"
 #include "runner.hpp"
@@ -34,6 +36,10 @@ constexpr double kDefaultTimeoutS = 1800;  // one request: a 250K-token prompt o
 constexpr double kSetupTimeoutS = 60;  // the model list and the capability probe
 constexpr const char *kDefaultUrl = "http://127.0.0.1:8000/v1";
 constexpr int kExitFailedRequests = 1, kExitSetup = 2;
+constexpr int kMockFailEvery = 9;  // the mock run's every 9th chat request is answered with a 500, so its report has errors
+constexpr int kMockContextTokens = 262144, kMockKvPoolTokens = 524288;  // the mock endpoint's limits: a deep run's sizes
+constexpr int kMockPrefillTps = 21000;  // the mock's prompt rate, simulated: a prompt waits its length at this speed
+constexpr double kMockDilation = 10;  // simulated seconds per real second: the suite's simulated minutes run in a few real ones
 
 constexpr const char *kUsage =
     "xenithium-bench: benchmark an OpenAI-compatible endpoint (docs/bench.md)\n"
@@ -42,6 +48,7 @@ constexpr const char *kUsage =
     "  xenithium-bench list                    the suites and scenarios, with every parameter and its default\n"
     "  xenithium-bench report  RUN             a finished run's tables (RUN = its directory or results.json)\n"
     "  xenithium-bench html    RUN [FILE]      the run as one HTML page (default: report.html beside results.json)\n"
+    "  xenithium-bench mock    [DIR]           a full run against a fake endpoint, with failures on purpose: every report section filled, no GPU\n"
     "  xenithium-bench compare BASE OTHER      OTHER against BASE, metric by metric\n"
     "\n"
     "Options of run:\n"
@@ -253,6 +260,28 @@ int cmd_html(const std::string &where, const std::string &file) {
   return 0;
 }
 
+int cmd_run(const Options &o);
+
+// `xenithium-bench mock [DIR]`: the full suite against the fake endpoint, with failures on purpose, so the report carries
+// every section a full benchmark fills (errors, misses, alerts). Writes its run directory under DIR (default mock-run).
+int cmd_mock(const std::string &dir_arg) {
+  bench::FakeEndpoint fake;
+  fake.fail_every = kMockFailEvery;
+  fake.max_model_len = kMockContextTokens;  // long enough for the suite's deep scenarios, which size themselves to it
+  fake.kv_pool_tokens = kMockKvPoolTokens;
+  fake.prefill_tps = kMockPrefillTps;
+  bench::Clock::set_dilation(kMockDilation);
+  Options o;
+  o.url = fake.url();
+  o.model = "fake-model";
+  o.suite = "full";
+  o.name = "mock";
+  o.out_dir = dir_arg.empty() ? "mock-run" : dir_arg;
+  o.power = "off";  // the hardware's sensors run in real time: the mock has no hardware to read
+  cmd_run(o);  // its failed requests are the point of the mock: the exit code is not an error here
+  return 0;
+}
+
 int cmd_list() {
   std::printf("Suites (xenithium-bench run --suite ID):\n");
   for (const bench::Suite &s : bench::suites()) {
@@ -420,6 +449,7 @@ int main(int argc, char **argv) {
   if (command == "report" && argc == 3) return cmd_report(argv[2]);
   if (command == "compare" && argc == 4) return cmd_compare(argv[2], argv[3]);
   if (command == "html" && (argc == 3 || argc == 4)) return cmd_html(argv[2], argc == 4 ? argv[3] : "");
+  if (command == "mock" && (argc == 2 || argc == 3)) return cmd_mock(argc == 3 ? argv[2] : "");
   if (command == "run") return cmd_run(parse_run_options(argc, argv));
   usage_error(command.empty() ? "no command" : "unknown command or wrong number of arguments: " + command);
 }

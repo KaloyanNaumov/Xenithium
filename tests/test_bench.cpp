@@ -25,6 +25,8 @@
 #include "format.hpp"
 #include "counters.hpp"
 #include "html_report.hpp"
+#include "mock.hpp"
+#include "mock_endpoint.hpp"
 #include "http_stream.hpp"
 #include "image.hpp"
 #include "params.hpp"
@@ -40,6 +42,7 @@
 
 namespace {
 namespace b = xenithium::bench;
+using b::FakeEndpoint;
 
 int g_checks = 0, g_failures = 0;
 #define CHECK(cond, ...)                                \
@@ -420,42 +423,7 @@ void test_quality() {
 
 // ---- the run file and the comparison ----
 
-b::Run sample_run(double decode_tps) {
-  b::Run run;
-  run.info = {.name = "t", .timestamp = "20261116-200000", .host = "h", .endpoint = "http://e/v1", .model = "m", .context_tokens = 524288, .suite = "quick", .seed = 7,
-              .sampling = {}, .thinking = "off", .method = 1, .corpus = "generic", .corpus_version = 1, .corpus_hash = "abc", .capabilities = {.ignore_eos = true, .metrics = true},
-              .notes = {{"XEN_SLOTS", "16"}}, .seconds = 12};
-  b::ScenarioResult decode;
-  decode.id = "decode", decode.title = "Decode", decode.requests = 4, decode.seconds = 3;
-  b::Row code = b::Row::with_labels({{"category", "code"}});
-  code.metric("decode", "tok/s", b::Better::higher).samples = {decode_tps, decode_tps * 1.01, decode_tps * 0.99};
-  code.metric("TTFT", "ms", b::Better::lower).samples = {40, 41, 42, 900};
-  code.flag("found").samples = {1, 0, 1};
-  code.metric("tok/update", "", b::Better::higher).samples = {3.4};
-  code.metric("update gap", "ms", b::Better::lower).samples = {19.2};
-  code.notes = {"a note"};
-  b::Row weighted = b::Row::with_labels({{"category", "weighted"}});
-  weighted.metric("decode", "tok/s", b::Better::higher).samples = {decode_tps};
-  decode.rows = {code, weighted};
-  decode.about = "What <decode> measures & why.";
-  decode.charts = {{b::ChartKind::bars, "Decode rate", "category", {"decode"}, false}, {b::ChartKind::range, "TTFT", "category", {"TTFT"}, false},
-                   {b::ChartKind::dots, "Found", "category", {"found"}, false}, {b::ChartKind::bars, "Not measured", "category", {"efficiency"}, false}};
-  decode.completion_tokens = 900;
-  decode.started_s = 1;
-  decode.power = b::PowerUse{.seconds = 3, .joules = 1200, .watts_per_card = {210, 190}, .mean_mhz = 2300, .min_mhz = 1800};
-  b::ScenarioResult prefill;
-  prefill.id = "prefill", prefill.title = "Prefill", prefill.requests = 2, prefill.errors = 1, prefill.first_error = "HTTP 500: <oops>", prefill.seconds = 6;
-  for (const char *depth : {"2,000", "32,000"}) {
-    b::Row row = b::Row::with_labels({{"depth", depth}});
-    row.metric("prefill", "tok/s", b::Better::higher).samples = {4000};
-    prefill.rows.push_back(row);
-  }
-  prefill.started_s = 4;
-  prefill.charts = {{b::ChartKind::line, "Prefill by depth", "depth", {"prefill"}, true}};
-  run.scenarios = {decode, prefill};
-  run.info.power = b::RunPower{{{"card0", 220}, {"card1", 220}}, 70, {{1, {200, 180}, 2300}, {2, {210, 190}, 2350}, {3, {215, 195}, 2200}}};
-  return run;
-}
+b::Run sample_run(double decode_tps) { return b::mock_run(decode_tps); }
 
 void test_report() {
   const b::Run run = sample_run(200);
@@ -463,7 +431,7 @@ void test_report() {
   const auto back = b::run_from_json(b::to_json(run), err);
   CHECK(back && back->info.model == "m" && back->info.context_tokens == 524288 && back->info.seed == 7 && back->info.notes == run.info.notes &&
             back->info.capabilities.ignore_eos && back->info.capabilities.metrics && !back->info.capabilities.top_k && back->scenarios.size() == 2 &&
-            back->scenarios[0].rows.size() == 2 && back->scenarios[0].rows[0].metrics[1].samples == run.scenarios[0].rows[0].metrics[1].samples &&
+            back->scenarios[0].rows.size() == 3 && back->scenarios[0].rows[0].metrics[1].samples == run.scenarios[0].rows[0].metrics[1].samples &&
             back->scenarios[0].rows[0].metrics[1].better == b::Better::lower && back->scenarios[0].rows[0].notes == run.scenarios[0].rows[0].notes,
         "run file: info, rows, samples and notes survive the round trip (%s)", err.c_str());
   CHECK(back && back->scenarios[0].charts.size() == 4 && back->scenarios[0].charts[1].kind == b::ChartKind::range && back->scenarios[1].charts[0].log_x &&
@@ -636,8 +604,8 @@ void test_report() {
   CHECK(xenithium::json::parse(b::to_json(run), root) && root.get_object("summary") && root.get_object("summary")->get("decode_tps")->num == 200,
         "run file: the summary carries the weighted decode figure");
   const std::string table = b::render_scenario(run.scenarios[0]);
-  CHECK(table.find("category  decode tok/s  TTFT ms (median / max)  found  tok/update  update gap ms") != std::string::npos &&
-            table.find("code      200           41.5 / 900              2/3    3.40        19.2") != std::string::npos &&
+  CHECK(table.find("category       decode tok/s  TTFT ms (median / max)  found  tok/update  update gap ms") != std::string::npos &&
+            table.find("code           200           41.5 / 900              2/3    3.40        19.2") != std::string::npos &&
             table.find("note: a note") != std::string::npos,
         "table: label and metric columns, median / max for a latency, yes-count for a flag, the note:\n%s", table.c_str());
   const b::Headline h = b::headline(run);
@@ -701,8 +669,8 @@ void test_html() {
     return n;
   };
   CHECK(page.rfind("<!doctype html>", 0) == 0 && page.ends_with("</html>\n") && count("<section") == count("</section>") && count("<svg") == count("</svg>") &&
-            count("<figure") == count("</figure>") && count("<table") == 2,
-        "html: a whole page with balanced sections, figures and charts, and a table per scenario");
+            count("<figure") == count("</figure>") && count("<table") == 3,
+        "html: a whole page with balanced sections, figures and charts, a table per scenario and the decode mix table");
   // decode: bars, range, dots (the chart whose metric was not measured is left out); prefill: a line; the timeline; the request diagram
   CHECK(count("<svg") == 6 && page.find("Not measured") == std::string::npos, "html: one chart per declared chart that has data, plus the timeline and the request diagram (%zu)", count("<svg"));
   CHECK(count("<script") == 1 && count("<script>") == 1 && count("src=") == 0 && count("@import") == 0 && count("url(") == 0 && count("<link") == 0 &&
@@ -755,126 +723,6 @@ void test_html() {
 }
 
 // ---- end to end against a local OpenAI-style server ----
-
-// Answers GET /v1/models and streams POST /v1/chat/completions: a role chunk, then kUpdates updates of two tokens
-// each, then the usage. Refuses a request that carries "top_k" (an endpoint without that extension) and an unknown model.
-// A request with tools gets a streamed call of get_weather (its name, then its arguments in two pieces); a request
-// that carries a tool's result is answered with "14 " per update.
-class FakeEndpoint {
- public:
-  static constexpr int kUpdates = 5, kTokensPerUpdate = 2;
-  static constexpr std::string_view kCallArguments = R"({"city":"Munich","unit":"celsius"})";
-
-  FakeEndpoint() {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    const int one = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ::bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-    ::listen(listen_fd_, 64);
-    socklen_t len = sizeof(addr);
-    ::getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &len);
-    port_ = ntohs(addr.sin_port);
-    acceptor_ = std::jthread([this] { accept_loop(); });
-  }
-  ~FakeEndpoint() {
-    stopping_ = true;
-    ::shutdown(listen_fd_, SHUT_RDWR);
-    ::close(listen_fd_);
-  }
-  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/v1"; }
-  int chats() const { return chats_; }
-  int image_chats() const { return image_chats_; }
-  std::atomic<bool> refuse_images{false};  // answer a request that carries a picture with a 400, as a text-only endpoint does
-  std::atomic<int> update_delay_ms{2};  // before every update: a slower stream for a client that abandons it
-
- private:
-  void accept_loop() {
-    while (!stopping_) {
-      const int fd = ::accept(listen_fd_, nullptr, nullptr);
-      if (fd < 0) break;
-      std::thread([this, fd] { serve(fd); }).detach();
-    }
-  }
-
-  static std::string read_request(int fd) {
-    std::string request;
-    char buf[65536];
-    size_t body_at = std::string::npos, body_len = 0;
-    while (body_at == std::string::npos || request.size() < body_at + body_len) {
-      const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-      if (n <= 0) break;
-      request.append(buf, static_cast<size_t>(n));
-      if (body_at == std::string::npos)
-        if (const size_t end = request.find("\r\n\r\n"); end != std::string::npos) {
-          body_at = end + 4;
-          if (const size_t cl = request.find("Content-Length: "); cl != std::string::npos && cl < end) body_len = std::stoul(request.substr(cl + 16));
-        }
-    }
-    return request;
-  }
-
-  static void send_all(int fd, const std::string &bytes) { (void)::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL); }
-  static void send_chunk(int fd, const std::string &event) {
-    const std::string data = "data: " + event + "\n\n";
-    char size[16];
-    std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
-    send_all(fd, size + data + "\r\n");
-  }
-  static void send_plain(int fd, int status, const std::string &body) {
-    send_all(fd, "HTTP/1.1 " + std::to_string(status) + " X\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
-  }
-
-  void serve(int fd) {
-    const std::string request = read_request(fd);
-    if (request.rfind("GET /v1/models", 0) == 0) send_plain(fd, 200, R"({"object":"list","data":[{"id":"fake-model","max_model_len":8192,"kv_pool_tokens":40000,"tensor_parallel":1,"devices":[{"name":"Card A","memory_bytes":1073741824,"memory_gb":1,"pci":"0000:03:00.0"}]},{"id":"other-listed","max_model_len":4096}]})");
-    else if (request.rfind("POST /v1/chat/completions", 0) != 0) send_plain(fd, 404, "{}");
-    else if (request.find("\"top_k\"") != std::string::npos) send_plain(fd, 400, R"({"error":{"message":"unknown field top_k"}})");
-    else if (refuse_images && request.find("\"image_url\"") != std::string::npos) send_plain(fd, 400, R"({"error":{"message":"image input is off on this server"}})");
-    else if (request.find("\"fake-model\"") == std::string::npos) send_plain(fd, 404, R"({"error":{"message":"no such model"}})");
-    else {
-      ++chats_;
-      if (request.find("data:image/png;base64,") != std::string::npos) ++image_chats_;
-      send_all(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
-      send_chunk(fd, R"({"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]})");
-      const bool calls = request.find("\"tools\"") != std::string::npos && request.find("\"role\":\"tool\"") == std::string::npos;
-      if (calls) stream_call(fd);
-      else
-        for (int i = 0; i < kUpdates; ++i) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(update_delay_ms.load()));
-          send_chunk(fd, request.find("\"role\":\"tool\"") != std::string::npos ? R"({"choices":[{"index":0,"delta":{"content":"14 "}}]})"
-                                                                                  : R"({"choices":[{"index":0,"delta":{"content":"ab "}}]})");
-        }
-      send_chunk(fd, calls ? R"({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})" : R"({"choices":[{"index":0,"delta":{},"finish_reason":"length"}]})");
-      const int prompt_tokens = static_cast<int>(request.size() / 4);
-      send_chunk(fd, R"({"choices":[],"usage":{"prompt_tokens":)" + std::to_string(prompt_tokens) + R"(,"completion_tokens":)" + std::to_string(kUpdates * kTokensPerUpdate) +
-                         R"(,"prompt_tokens_details":{"cached_tokens":3}}})");
-      send_chunk(fd, "[DONE]");
-      send_all(fd, "0\r\n\r\n");
-    }
-    ::close(fd);
-  }
-
-  // A call of get_weather as servers stream one: its id and name first, then the arguments in two pieces.
-  void stream_call(int fd) const {
-    send_chunk(fd, R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_7","type":"function","function":{"name":"get_weather","arguments":""}}]}}]})");
-    const size_t half = kCallArguments.size() / 2;
-    for (const std::string_view piece : {kCallArguments.substr(0, half), kCallArguments.substr(half)}) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(update_delay_ms.load()));
-      std::string arguments;
-      xenithium::json::write_string(piece, arguments);
-      send_chunk(fd, R"({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":)" + arguments + "}}]}}]}");
-    }
-  }
-
-  int listen_fd_ = -1;
-  int port_ = 0;
-  std::atomic<bool> stopping_{false};
-  std::atomic<int> chats_{0}, image_chats_{0};
-  std::jthread acceptor_;
-};
 
 void test_end_to_end() {
   FakeEndpoint fake;
@@ -957,17 +805,19 @@ void test_end_to_end() {
   CHECK(agentic_decode.errors == 0 && agentic_decode.rows.size() == 4 && agentic_decode.rows[2].labels[0].second == "agentic mix" &&
             agentic_decode.rows[3].labels[0].second == "benchmark mix" && b::headline(agentic_run).decode_mix == "agentic mix",
         "run: decode.weights=agentic heads the agentic mix, the benchmark mix beside it (%zu rows)", agentic_decode.rows.size());
-  {  // the page: the decode figure switches between the weightings; the decode section says what each is
+  {  // the page: the decode figure is a plain card; the decode section says what each weighting is, with its shares
     const std::string page = b::render_html(run);
-    const size_t card = page.find("<div class=\"fig mixfig\">"), sw = page.find("<div class=\"mixsw\"", card), panel = page.find("<div class=\"mixinfo\" id=\"decode-mix\">"),
+    const size_t card = page.find("<a class=\"fig\" href=\"#decode-mix\">"), panel = page.find("<div class=\"mixinfo\" id=\"decode-mix\">"),
                  section = page.find("<section class=\"sc\" id=\"decode\"");
-    CHECK(card != std::string::npos && sw != std::string::npos && page.find("data-mix=\"benchmark\"", sw) != std::string::npos && page.find("aria-pressed=\"true\">benchmark</button>") != std::string::npos &&
-              page.find("aria-pressed=\"false\">agentic</button>") != std::string::npos && panel > section && page.find("<tr data-mix=\"agentic\"><td class=\"l\">agentic</td>") != std::string::npos &&
-              page.find("rate of the mix (harmonic)") != std::string::npos && page.find("plain mean of the rates") != std::string::npos && page.find("href=\"#decode-mix\">how it is weighed") != std::string::npos,
-          "html: the decode figure has a benchmark / agentic switch (benchmark pressed), and the decode section explains both weightings with their shares");
-    b::Run one = sample_run(200);  // a run with one mix row (the older runs): no switch, no panel
+    CHECK(card != std::string::npos && page.find("mixsw") == std::string::npos && page.find("mixfig") == std::string::npos && panel > section &&
+              page.find("<tr class=\"on\"><td class=\"l\">benchmark</td>") != std::string::npos && page.find("<tr><td class=\"l\">agentic</td>") != std::string::npos &&
+              page.find("rate of the mix (harmonic)") != std::string::npos && page.find("plain mean of the rates") != std::string::npos &&
+              page.find("how it is weighed</a>") == std::string::npos,
+          "html: the decode figure is a plain card; the decode section explains both weightings with their shares, the headline mix marked");
+    b::Run one = sample_run(200);  // a run with one mix row (the older runs): no weighting panel, no link to it
+    one.scenarios[0].rows.pop_back();
     const std::string old_page = b::render_html(one);
-    CHECK(old_page.find("<div class=\"fig mixfig\">") == std::string::npos && old_page.find("id=\"decode-mix\"") == std::string::npos, "html: a run with one mix shows its figure without a switch");
+    CHECK(old_page.find("id=\"decode-mix\"") == std::string::npos && old_page.find("href=\"#decode-mix\"") == std::string::npos, "html: a run with one mix has no weighting panel");
   }
   CHECK(b::render_run(run).find("== Prompt processing by depth") != std::string::npos, "run: the report renders");
 

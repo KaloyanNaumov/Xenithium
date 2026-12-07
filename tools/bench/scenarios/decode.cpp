@@ -2,7 +2,7 @@
 // (the run's temperature / top-p / top-k, a seed per request). Decode speed depends on the kind of text - code drafts
 // well, prose does not - so it is reported per category and as figures for mixes of the categories (weight_mixes): the
 // mix the run asks for heads the decode figure, and the benchmark and agentic mixes are always reported beside it
-// (headline_mixes), so the report can switch between them. The benchmark mix is the weighted mean of the categories'
+// (headline_mixes), so the report sets them out beside it. The benchmark mix is the weighted mean of the categories'
 // rates, as the usual public benchmarks quote it; the agentic mix the rate at which a coding agent's mix of tokens comes
 // out (mix_rate, a weighted harmonic mean). The prompts are the run's (Session::prompts): per category its open tasks and its
 // tasks on given input, every reply ending where the model ends it.

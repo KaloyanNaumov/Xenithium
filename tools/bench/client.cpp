@@ -31,8 +31,9 @@ constexpr int kHttpUnauthorized = 401, kHttpForbidden = 403;
 double ms_between(Clock::time_point from, Clock::time_point to) { return std::chrono::duration<double, std::milli>(to - from).count(); }
 
 int poll_timeout_ms(Deadline deadline) {
-  // rounded up: a poll that returned before the deadline would report a timeout while time is left
-  const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+  // rounded up: a poll that returned before the deadline would report a timeout while time is left. The deadline is
+  // simulated time: a poll waits the real milliseconds that make up the simulated ones.
+  const auto left = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::duration<double, std::milli>(deadline - Clock::now()) / Clock::dilation()).count();
   return static_cast<int>(std::clamp<long long>(left, 0, 1 << 30));
 }
 

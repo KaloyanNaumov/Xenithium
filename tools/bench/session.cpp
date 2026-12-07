@@ -110,7 +110,7 @@ std::vector<Sample> Session::run_together(std::span<const ChatRequest> requests,
   for (size_t i = 0; i < requests.size(); ++i) {
     const double delay_s = i < start_after_s.size() ? start_after_s[i] : 0;
     workers.emplace_back([this, &requests, &samples, i, delay_s] {
-      if (delay_s > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay_s));
+      if (delay_s > 0) Clock::sleep_for(std::chrono::duration<double>(delay_s));
       samples[i] = client_.chat(requests[i]);
     });
   }

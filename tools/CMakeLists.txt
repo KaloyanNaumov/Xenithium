@@ -42,7 +42,7 @@ add_custom_command(OUTPUT ${XENITHIUM_BENCH_CORPUS_CPP}
   COMMENT "Embedding the benchmark corpus")
 add_library(xenithium_bench STATIC
   bench/stats.cpp bench/format.cpp bench/http_stream.cpp bench/client.cpp bench/corpus.cpp bench/prompts.cpp bench/params.cpp
-  bench/counters.cpp bench/power.cpp bench/image.cpp bench/quality.cpp bench/session.cpp bench/report.cpp bench/svg_charts.cpp
+  bench/counters.cpp bench/power.cpp bench/image.cpp bench/quality.cpp bench/session.cpp bench/report.cpp bench/mock.cpp bench/mock_endpoint.cpp bench/sim_clock.cpp bench/svg_charts.cpp
   bench/html_assets.cpp bench/html_report.cpp bench/runner.cpp bench/registry.cpp
   bench/scenarios/common.cpp bench/scenarios/decode.cpp bench/scenarios/concurrency.cpp bench/scenarios/prefill.cpp
   bench/scenarios/deep_decode.cpp bench/scenarios/turns.cpp bench/scenarios/burst.cpp bench/scenarios/late_arrival.cpp

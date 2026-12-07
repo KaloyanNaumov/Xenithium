@@ -12,12 +12,11 @@
 #include <string_view>
 #include <vector>
 
+#include "sim_clock.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/machine.hpp"
 
 namespace xenithium::bench {
-
-using Clock = std::chrono::steady_clock;
 
 struct Endpoint {
   bool tls = false;
