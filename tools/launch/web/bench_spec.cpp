@@ -325,6 +325,12 @@ std::optional<std::string> spec_refusal(const BenchSpec &s, int64_t max_context)
   return std::nullopt;
 }
 
+int64_t peak_streams(const BenchSpec &s) {
+  int64_t peak = 1;
+  for (const BenchPhase &phase : phases_of(s)) peak = std::max(peak, step_streams(phase.step));
+  return peak;
+}
+
 const std::vector<CorpusOption> &bench_corpora() {
   static const std::vector<CorpusOption> corpora = [] {
     std::vector<CorpusOption> out;

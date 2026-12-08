@@ -71,10 +71,11 @@ std::optional<ModelInfo> named_model(const Console &c, const std::optional<std::
 }
 
 // A preset or spec's answer beside its estimate: `cannot_run` says why it cannot run on the named model (null when it
-// can, or when no model is named).
-json::Value with_refusal(json::Value out, const BenchSpec &spec, const std::optional<ModelInfo> &model) {
+// can, or when no model is named), and `peak_streams` how many requests it has in flight at once at most.
+json::Value with_limits(json::Value out, const BenchSpec &spec, const std::optional<ModelInfo> &model) {
   const std::optional<std::string> why = model ? spec_refusal(spec, max_context_of(*model)) : std::nullopt;
   out.set("cannot_run", jstr_or_null(why));
+  out.set("peak_streams", jint(peak_streams(spec)));
   return out;
 }
 
@@ -82,7 +83,7 @@ json::Value presets_body(const BenchModule &m, const std::optional<std::string> 
   const ModelSpeed speed = model_id ? m.runs.speed_of(*model_id) : assumed_speed();
   const std::optional<ModelInfo> model = named_model(m.c, model_id);
   json::Value list = jarr();
-  for (const BenchPreset &p : m.presets.all()) list.push(with_refusal(p.to_json(estimate_of(p.spec, speed)), p.spec, model));
+  for (const BenchPreset &p : m.presets.all()) list.push(with_limits(p.to_json(estimate_of(p.spec, speed)), p.spec, model));
   return jobj({{"presets", list}});
 }
 
@@ -225,7 +226,7 @@ void add_preset_routes(Router &router, const std::shared_ptr<BenchModule> &m) {
     m->presets.remove(call.param("id"));
     reply_no_content(call.res);
   });
-  // {minutes, unestimated, steps, cannot_run}: the editor's live answer while a spec is typed (steps: the phases it
+  // {minutes, unestimated, steps, cannot_run, peak_streams}: the editor's live answer while a spec is typed (steps: the phases it
   // runs, which also turn a simple spec into the scenario form).
   router.add("POST", "/api/bench/estimate", [m](Call &call) {
     const json::Value body = call.body();
@@ -233,7 +234,7 @@ void add_preset_routes(Router &router, const std::shared_ptr<BenchModule> &m) {
     const std::optional<std::string> model_id = string_at(body, "model_id");
     json::Value out = estimate_json(estimate_of(spec, model_id ? m->runs.speed_of(*model_id) : assumed_speed()));
     out.set("steps", phases_json(spec));
-    reply_json(call.res, status::kOk, with_refusal(std::move(out), spec, named_model(m->c, model_id)));
+    reply_json(call.res, status::kOk, with_limits(std::move(out), spec, named_model(m->c, model_id)));
   });
 }
 

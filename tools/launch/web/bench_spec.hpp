@@ -67,6 +67,9 @@ struct BenchSpec {
 [[nodiscard]] BenchSpec spec_from_json(const json::Value &v);
 // Why the spec cannot run on a model whose longest request is max_context tokens (0 = not known); nullopt when it can.
 [[nodiscard]] std::optional<std::string> spec_refusal(const BenchSpec &s, int64_t max_context);
+// The most requests any phase of the spec has in flight at once: the settings must serve that many streams, or the
+// rest wait in the queue and the result measures the queue.
+[[nodiscard]] int64_t peak_streams(const BenchSpec &s);
 
 // The corpora a run may read: the bench library's embedded sets.
 struct CorpusOption {

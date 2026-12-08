@@ -374,6 +374,10 @@ void test_plan_reasons(const Console &c) {
   expect(setting_of_reason(c.catalog, "qwen38", {}, "--kv int8-v4h: one of int8, bf16, int8-v4") == "XEN_KV", "plan reason: --kv names XEN_KV through the catalogue's flags");
   expect(!setting_of_reason(c.catalog, "qwen38", {}, "--kv-lend-x: not a flag"), "plan reason: a longer flag is not a shorter one's setting");
   expect(!setting_of_reason(c.catalog, "qwen38", {}, "model.safetensors: no .safetensors files"), "plan reason: a reason without a flag names no setting");
+  expect(setting_of_reason(c.catalog, "qwen35", {}, "--drafter-model /m/other: a drafter for another target (its hidden size, vocabulary or layer count differ)") == "XEN_DRAFTER_MODEL",
+         "plan reason: a drafter of another model names the drafter setting, whichever arch refuses it");
+  expect(setting_of_reason(c.catalog, "qwen38", {}, "--drafter-model /m/other: config.json does not name DFlash2DraftModel") == "XEN_DRAFTER_MODEL",
+         "plan reason: a folder that is no drafter names the drafter setting");
 }
 
 json::Value preset_in(const json::Value &list, std::string_view id) {

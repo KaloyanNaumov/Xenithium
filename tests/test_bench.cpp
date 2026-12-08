@@ -140,6 +140,30 @@ void test_params() {
   CHECK(throws_invalid([&] { (void)p.integer("kind"); }) && throws_invalid([&] { (void)p.text("missing"); }), "params: a non-number and a missing key are refused");
 }
 
+void test_param_kinds() {
+  constexpr b::ParamSpec specs[] = {{"depths", "2000,8000", "d"}, {"runs", "2", "r"}, {"kind", "code", "k"}, {"after_s", "1.5", "a", b::ParamKind::fractional}, {"rates", "0.5,1", "q", b::ParamKind::fractional}};
+  CHECK(b::form_of(specs[0]) == b::ParamForm::numbers && b::form_of(specs[1]) == b::ParamForm::number && b::form_of(specs[2]) == b::ParamForm::text, "params: a form follows the default's text");
+  const auto merged = [&](const char *key, const char *value) { return b::Params::merged(specs, {{key, value}}); };
+  CHECK(throws_invalid([&] { (void)merged("runs", "2.5"); }) && throws_invalid([&] { (void)merged("depths", "2000,8.5"); }) && throws_invalid([&] { (void)merged("runs", "two"); }) &&
+            throws_invalid([&] { (void)merged("runs", ""); }) && throws_invalid([&] { (void)merged("depths", ""); }),
+        "params: a whole-number parameter refuses a fraction, a word and an empty value before anything runs");
+  CHECK(merged("runs", "5").integer("runs") == 5 && merged("depths", "1,2").integers("depths").size() == 2 && merged("after_s", "0.25").real("after_s") == 0.25 && merged("rates", "0.5,2.5").reals("rates").size() == 2 &&
+            merged("kind", "2.5").text("kind") == "2.5" && throws_invalid([&] { (void)merged("after_s", "soon"); }),
+        "params: a fractional parameter takes fractions, a text one takes anything");
+  const auto fits = [](const b::ParamSpec &spec) {
+    try {
+      b::check_value(spec, spec.fallback);
+      return true;
+    } catch (const std::invalid_argument &) {
+      return false;
+    }
+  };
+  bool defaults_fit = true;
+  for (const auto &scenario : b::all_scenarios())
+    for (const b::ParamSpec &spec : scenario->params()) defaults_fit = defaults_fit && fits(spec);
+  CHECK(defaults_fit, "params: every scenario's default is a value of its own kind (a fractional default is declared fractional)");
+}
+
 void test_counters() {
   const std::string before = "# TYPE vllm:spec_decode_num_drafts_total counter\nvllm:spec_decode_num_drafts_total{model_name=\"m\"} 100\n"
                              "vllm:spec_decode_num_accepted_tokens_total{model_name=\"m\"} 250\nvllm:prefix_cache_queries_total 1000\nvllm:prefix_cache_hits_total 0\n";
@@ -1048,6 +1072,7 @@ int main() {
   test_sse();
   test_stats();
   test_params();
+  test_param_kinds();
   test_counters();
   test_endpoint();
   test_corpus();

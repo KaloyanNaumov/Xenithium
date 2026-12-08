@@ -15,7 +15,7 @@ constexpr ParamSpec kParams[] = {
     {"decoders", "3", "agents generating while the prompt is read"},
     {"depth", "64000", "the prompt that is read, in tokens"},
     {"decoder_depth", "32000", "the context each generating agent holds, in tokens (0 = none)"},
-    {"after_s", "4", "seconds the agents generate before the prompt is sent: their rate alone is taken from this time"},
+    {"after_s", "4", "seconds the agents generate before the prompt is sent: their rate alone is taken from this time", ParamKind::fractional},
     {"stream_tokens", "8000", "tokens each agent generates (long enough to outlast the prompt's processing)"},
     {"reply_tokens", "16", "tokens generated after the prompt"},
     {"kind", "code", "corpus kind of the prompt and the contexts"},

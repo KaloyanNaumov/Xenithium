@@ -315,7 +315,7 @@ test.describe('Benchmarks', () => {
     await expect(prefill.getByLabel('depths', { exact: true })).toHaveValue('32000,64000,128000,250000');
     await expect(prefill.getByLabel('runs', { exact: true })).toHaveAttribute('placeholder', '2');
     await prefill.getByLabel('runs', { exact: true }).fill('two');
-    await expect(prefill).toContainText('Enter a number of 0 or more, for example 2.');
+    await expect(prefill).toContainText('Enter a whole number of 0 or more, for example 2.');
     await prefill.getByLabel('runs', { exact: true }).fill('1');
 
     // Move, remove and add steps.
@@ -357,6 +357,27 @@ test.describe('Benchmarks', () => {
     await dialog.getByRole('button', { name: 'Delete' }).click();
     await dialog.getByRole('button', { name: 'Delete' }).click();
     await expect(dialog.getByRole('radio', { name: /^Long context check/ })).toHaveCount(0);
+  });
+
+  test('warns when chosen scenarios hold more streams than the settings serve', async ({ page }) => {
+    await go(page, '#/benchmarks');
+    await page.getByRole('button', { name: 'Run a benchmark' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'New benchmark preset' }).click();
+    await dialog.getByLabel('Name').fill('Many streams');
+    await dialog.getByRole('button', { name: 'Scenarios', exact: true }).click();
+    const sweep = dialog
+      .getByRole('list', { name: 'Scenarios, in the order they run' })
+      .getByRole('listitem', { name: 'Step 2: concurrency' });
+    await sweep.getByLabel('levels', { exact: true }).fill('1, 2.5');
+    await expect(sweep).toContainText('Enter whole numbers of 0 or more separated by commas');
+    await sweep.getByLabel('levels', { exact: true }).fill('1, 8, 32');
+    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
+
+    await expect(dialog.getByRole('radio', { name: /^Many streams/ })).toBeChecked();
+    await expect(dialog).toContainText('32 streams, 16 slots');
+    await dialog.getByRole('radio', { name: /^Quick/ }).check();
+    await expect(dialog).not.toContainText('32 streams, 16 slots');
   });
 
   test('a built-in benchmark preset is copied, not changed', async ({ page }) => {

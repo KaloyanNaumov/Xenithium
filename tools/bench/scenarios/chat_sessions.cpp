@@ -16,11 +16,11 @@ namespace {
 constexpr ParamSpec kParams[] = {
     {"users", "4,8,16", "users chatting at once"},
     {"turns", "4", "turns of every user's conversation"},
-    {"think_s", "3", "mean pause between a reply and the user's next turn, in seconds (drawn at random)"},
+    {"think_s", "3", "mean pause between a reply and the user's next turn, in seconds (drawn at random)", ParamKind::fractional},
     {"reply_tokens", "300", "tokens per reply"},
-    {"slo_ttft_ms", "2000", "the target: a turn's first token within this many ms ..."},
-    {"slo_tps", "20", "... and its reply at least this fast, in tok/s"},
-    {"slo_pct", "90", "a number of users is carried when at least this share of turns met the target, in percent"},
+    {"slo_ttft_ms", "2000", "the target: a turn's first token within this many ms ...", ParamKind::fractional},
+    {"slo_tps", "20", "... and its reply at least this fast, in tok/s", ParamKind::fractional},
+    {"slo_pct", "90", "a number of users is carried when at least this share of turns met the target, in percent", ParamKind::fractional},
 };
 // What users write after the first answer: a follow-up of the kind every chat has.
 constexpr std::string_view kFollowUps[] = {

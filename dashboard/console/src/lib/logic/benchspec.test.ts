@@ -18,8 +18,8 @@ const scenarios: BenchScenarioOption[] = [
     title: 'Single-stream decode by category (sampled)',
     about: 'One request at a time.',
     params: [
-      { key: 'categories', default: '', about: 'categories to run; empty = all', form: 'text' },
-      { key: 'passes', default: '2', about: 'times every prompt is sent', form: 'number' },
+      { key: 'categories', default: '', about: 'categories to run; empty = all', form: 'text', whole: false },
+      { key: 'passes', default: '2', about: 'times every prompt is sent', form: 'number', whole: true },
     ],
   },
   {
@@ -27,8 +27,14 @@ const scenarios: BenchScenarioOption[] = [
     title: 'Prompt processing by depth (prefix cache defeated)',
     about: 'New prompts of 2K to 250K tokens.',
     params: [
-      { key: 'depths', default: '2000,8000,32000', about: 'prompt lengths in tokens', form: 'numbers' },
-      { key: 'kinds', default: 'code', about: 'corpus kinds to read', form: 'text' },
+      {
+        key: 'depths',
+        default: '2000,8000,32000',
+        about: 'prompt lengths in tokens',
+        form: 'numbers',
+        whole: true,
+      },
+      { key: 'kinds', default: 'code', about: 'corpus kinds to read', form: 'text', whole: false },
     ],
   },
 ];
@@ -130,12 +136,14 @@ describe('a preset of chosen scenarios', () => {
     const depths = scenarios[1]!.params[0]!;
     expect(s.valueError(passes!, '')).toBeNull();
     expect(s.valueError(passes!, '3')).toBeNull();
-    expect(s.valueError(passes!, 'two')).toBe('Enter a number of 0 or more, for example 2.');
+    expect(s.valueError(passes!, 'two')).toBe('Enter a whole number of 0 or more, for example 2.');
+    expect(s.valueError(passes!, '2.5')).toBe('Enter a whole number of 0 or more, for example 2.');
     expect(s.valueError(passes!, '-1')).not.toBeNull();
     expect(s.valueError(depths, '1000, 4000')).toBeNull();
     expect(s.valueError(depths, '1000, x')).toBe(
-      'Enter numbers of 0 or more separated by commas, for example 2000,8000,32000.',
+      'Enter whole numbers of 0 or more separated by commas, for example 2000,8000,32000.',
     );
+    expect(s.valueError(depths, '1000, 2.5')).not.toBeNull();
     expect(s.valueError(categories!, 'code,chat')).toBeNull();
   });
   it('sends only the values typed, as the bench reads them', () => {
@@ -161,7 +169,7 @@ describe('a preset of chosen scenarios', () => {
     });
     const r = s.readScenarioDraft(bad, scenarios);
     expect(r.spec).toBeNull();
-    expect(r.steps[0]?.passes).toContain('Enter a number');
+    expect(r.steps[0]?.passes).toContain('Enter a whole number');
     expect(r.steps[1]?.['']).toContain('no scenario "nope"');
     const short = { ...s.toScenarioDraft('Mine', chosen), documents: true, output: '8' };
     expect(s.readScenarioDraft(short, scenarios).errors.output).toContain('At least 16 tokens');

@@ -15,7 +15,7 @@ constexpr ParamSpec kParams[] = {
     {"developers", "1,4", "developers typing at once, each in a file of their own"},
     {"completions", "8", "completions every developer waits for"},
     {"abandoned", "2", "requests overtaken by typing (abandoned) before each completion"},
-    {"abandon_ms", "150", "how long an overtaken request runs before the next keystroke abandons it, in ms"},
+    {"abandon_ms", "150", "how long an overtaken request runs before the next keystroke abandons it, in ms", ParamKind::fractional},
     {"prefix_tokens", "2000", "the file up to the cursor when the developer starts, in tokens"},
     {"step_chars", "48", "characters typed between two requests"},
     {"reply_tokens", "48", "the most tokens a completion may take"},

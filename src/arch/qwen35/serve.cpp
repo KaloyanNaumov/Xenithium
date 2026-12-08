@@ -222,7 +222,8 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
                                "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
     const DFlashConfig dc = DFlashConfig::load(o.drafter_model, o.seg_rows >= 16 ? 16 : 8);
     if (!dc.fits_target(c.hidden, c.layers) || dc.vocab != c.vocab)  // (the load's check: DFlash's constructor)
-      throw serve::OptionError(backend_rule(BackendRule::drafter_other_target), "another model's drafter (its hidden size, vocabulary or layer count differ)");
+      throw serve::OptionError(backend_rule(BackendRule::drafter_other_target),
+                               "--drafter-model " + o.drafter_model + ": a drafter for another target (its hidden size, vocabulary or layer count differ)");
     block = dc.kind == DFlashConfig::Kind::dspine ? 2 : 1;
   }
   const bool mtp = dense27 && o.drafter != 0 && (block == 0 || o.drafter_mtp_from > 0);

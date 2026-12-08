@@ -94,7 +94,8 @@ export class FakeConsole {
   private presets: Record<string, Preset[]>;
   private runs: BenchRun[];
   private experiments: LabExperiment[];
-  private benchPresets: Omit<BenchPreset, 'minutes' | 'unestimated' | 'cannot_run'>[] = clone(benchPresets);
+  private benchPresets: Omit<BenchPreset, 'minutes' | 'unestimated' | 'cannot_run' | 'peak_streams'>[] =
+    clone(benchPresets);
   private alerts: ConsoleAlert[] = [];
   private activity: Activity[];
   private logs: LogLine[] = [];

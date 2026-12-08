@@ -41,7 +41,7 @@ same binary against the server it started ([launcher.md](launcher.md)).
 | `--api-key KEY` | `$XEN_BENCH_API_KEY`, else `$OPENAI_API_KEY` | Sent as `Authorization: Bearer KEY`. Prefer the variable: an argument is visible in the process list. The run file never holds the key: a key from the variables is not recorded at all, one given as `--api-key` is recorded as `(hidden)` and left out of the page's "Run this yourself" command. Notes get the server's rules (`util/secrets.hpp`): a key, token or URL password in a `server_cmd` note or any `--note` is recorded as `(hidden)`, and older runs are hidden the same way on their page. |
 | `--suite ID` | `standard` | The scenarios to run and their parameters (below). |
 | `--scenario a,b` | | Run these scenarios with their defaults instead of a suite. |
-| `--set scenario.key=value` | | Change one parameter of one scenario of the run. Repeatable. An unknown scenario or key is refused before anything is sent. |
+| `--set scenario.key=value` | | Change one parameter of one scenario of the run. Repeatable. An unknown scenario or key, or a value of the wrong kind (a fraction where the parameter counts things, such as `passes=2.5`), is refused before anything is sent. |
 | `--name TAG` | the suite's name | The run directory is `<time>-<TAG>`. |
 | `XEN_BENCH_ID` | the hostname | The machine name the HTML report prints ("measured from"). Set it to a lab name (`XEN_BENCH_ID=b70-rig`) before copying a report into the repo: the hostname is your machine's identity on your network, and a published report should not carry it. |
 | `--note KEY=VALUE` | | Recorded in the run file (a build id, a setting). Repeatable. |

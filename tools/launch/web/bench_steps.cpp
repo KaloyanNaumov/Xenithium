@@ -33,8 +33,21 @@ constexpr ContextLength kContextLengths[] = {
     {.scenario = "long-reply", .key = "reply_tokens", .added_key = ""},
 };
 
-// The key a form check reads its one value under.
-constexpr std::string_view kProbeKey = "value";
+// The parameter that sets how many requests a scenario has in flight at once (tools/bench/scenarios/*.cpp), by scenario.
+// `beside` counts the requests that run with them: the late prompt, the long document, the prompt read beside the
+// decoders. A scenario not listed runs one request at a time, or (arrivals) at a rate that holds no fixed number. A test
+// checks that every entry names a declared parameter.
+constexpr StreamCount kStreamCounts[] = {
+    {.scenario = "concurrency", .key = "levels", .beside = 0},
+    {.scenario = "rag", .key = "concurrency", .beside = 0},
+    {.scenario = "chat-sessions", .key = "users", .beside = 0},
+    {.scenario = "autocomplete", .key = "developers", .beside = 0},
+    {.scenario = "long-agents", .key = "agents", .beside = 0},
+    {.scenario = "burst", .key = "requests", .beside = 0},
+    {.scenario = "late-arrival", .key = "streams", .beside = 1},
+    {.scenario = "mixed", .key = "short_streams", .beside = 1},
+    {.scenario = "prefill-decode", .key = "decoders", .beside = 1},
+};
 
 [[noreturn]] void invalid(const std::string &message) { throw ApiError(status::kBadRequest, "invalid", message); }
 
@@ -45,18 +58,6 @@ std::string_view form_name(ParamForm form) {
     case ParamForm::text: return "text";
   }
   return "text";
-}
-
-// The text as the bench's typed getters read it; false when `read` throws (not of that form).
-template <class Read>
-bool reads_as(std::string_view text, Read read) {
-  const bench::Params probe{{std::string(kProbeKey), std::string(text)}};
-  try {
-    read(probe);
-    return true;
-  } catch (const std::invalid_argument &) {
-    return false;
-  }
 }
 
 const bench::ParamSpec *find_param(const bench::Scenario &scenario, std::string_view key) {
@@ -85,31 +86,38 @@ json::Value params_json(const bench::Params &params) {
 
 bool non_negative(double x) { return std::isfinite(x) && x >= 0; }
 
+// True for a number or a list of numbers that takes whole numbers only (text takes no number).
+bool is_whole(const bench::ParamSpec &spec) { return form_of(spec) != ParamForm::text && spec.kind == bench::ParamKind::whole; }
+
+// What a number parameter takes, as the messages name it: "whole number" or "number".
+std::string_view noun_of(const bench::ParamSpec &spec) { return spec.kind == bench::ParamKind::whole ? "whole number" : "number"; }
+
 // What is wrong with `value` for the parameter `spec`, in the bench's words where its getters say it; nullopt when
 // it reads as the parameter's form.
 std::optional<std::string> value_problem(const bench::ParamSpec &spec, const std::string &value) {
   const std::string key(spec.key);
   const std::string example = "for example " + std::string(spec.fallback);
+  const std::string noun(noun_of(spec));
   if (value.empty()) {
     if (spec.fallback.empty()) return std::nullopt;
     return "parameter " + key + " is empty: leave it out to use its default, " + std::string(spec.fallback) + ".";
   }
   const bench::Params one{{key, value}};
   try {
+    bench::check_value(spec, value);
     switch (form_of(spec)) {
       case ParamForm::number:
-        if (!non_negative(one.real(key))) return "parameter " + key + " takes a number of 0 or more, " + example + ".";
+        if (!non_negative(one.real(key))) return "parameter " + key + " takes a " + noun + " of 0 or more, " + example + ".";
         break;
       case ParamForm::numbers: {
         const std::vector<double> numbers = one.reals(key);
-        if (numbers.empty() || !std::ranges::all_of(numbers, non_negative))
-          return "parameter " + key + " takes numbers of 0 or more separated by commas, " + example + ".";
+        if (!std::ranges::all_of(numbers, non_negative)) return "parameter " + key + " takes " + noun + "s of 0 or more separated by commas, " + example + ".";
         break;
       }
       case ParamForm::text: break;
     }
   } catch (const std::invalid_argument &e) {
-    return std::string(e.what()) + ": enter " + (form_of(spec) == ParamForm::numbers ? "numbers separated by commas, " : "a number, ") + example + ".";
+    return std::string(e.what()) + ": enter " + (form_of(spec) == ParamForm::numbers ? noun + "s separated by commas, " : "a " + noun + ", ") + example + ".";
   }
   return std::nullopt;
 }
@@ -182,19 +190,12 @@ const bench::Scenario *find_scenario(std::string_view id) {
   return nullptr;
 }
 
-ParamForm form_of(const bench::ParamSpec &spec) {
-  if (spec.fallback.empty()) return ParamForm::text;
-  if (reads_as(spec.fallback, [](const bench::Params &p) { (void)p.real(kProbeKey); })) return ParamForm::number;
-  if (reads_as(spec.fallback, [](const bench::Params &p) { (void)p.reals(kProbeKey); })) return ParamForm::numbers;
-  return ParamForm::text;
-}
-
 json::Value scenarios_json() {
   json::Value list = jarr();
   for (const auto &s : bench_scenarios()) {
     json::Value params = jarr();
     for (const bench::ParamSpec &p : s->params())
-      params.push(jobj({{"key", jstr(p.key)}, {"default", jstr(p.fallback)}, {"about", jstr(p.about)}, {"form", jstr(form_name(form_of(p)))}}));
+      params.push(jobj({{"key", jstr(p.key)}, {"default", jstr(p.fallback)}, {"about", jstr(p.about)}, {"form", jstr(form_name(form_of(p)))}, {"whole", jbool(is_whole(p))}}));
     list.push(jobj({{"id", jstr(s->id())}, {"title", jstr(s->title())}, {"about", jstr(s->about())}, {"params", params}}));
   }
   return list;
@@ -244,5 +245,17 @@ std::optional<std::string> step_refusal(const bench::SuiteStep &step, int64_t ma
 }
 
 std::span<const ContextLength> context_lengths() { return kContextLengths; }
+
+int64_t step_streams(const bench::SuiteStep &step) {
+  for (const StreamCount &c : kStreamCounts) {
+    if (c.scenario != step.scenario) continue;
+    const std::optional<std::vector<int64_t>> counts = whole_numbers(merged_params(step), c.key);
+    if (!counts || counts->empty()) break;
+    return std::ranges::max(*counts) + c.beside;
+  }
+  return 1;
+}
+
+std::span<const StreamCount> stream_counts() { return kStreamCounts; }
 
 }  // namespace xenithium::launch::web

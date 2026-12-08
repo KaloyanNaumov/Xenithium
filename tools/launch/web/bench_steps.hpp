@@ -20,12 +20,13 @@ namespace xenithium::launch::web {
 [[nodiscard]] const std::vector<std::unique_ptr<bench::Scenario>> &bench_scenarios();
 [[nodiscard]] const bench::Scenario *find_scenario(std::string_view id);
 
-// The value a parameter takes, as its default is written: a number ("2", "1.5"), a list of numbers ("1,4,8"), or
-// text ("code", "auto", "" for a list of names). The app shows and checks the input by it.
-enum class ParamForm { number, numbers, text };
-[[nodiscard]] ParamForm form_of(const bench::ParamSpec &spec);
+// The value a parameter takes, as its default is written (the bench's ParamForm): the app shows and checks the input
+// by it.
+using bench::form_of;
+using bench::ParamForm;
 
-// GET /api/bench/options' `scenarios`: [{id, title, about, params: [{key, default, about, form}]}], in report order.
+// GET /api/bench/options' `scenarios`: [{id, title, about, params: [{key, default, about, form, whole}]}], in report order;
+// `whole` is true for a number or a list of numbers that takes whole numbers only.
 [[nodiscard]] json::Value scenarios_json();
 // ... and `suites`: [{id, about, minutes, steps: [{scenario, params}]}].
 [[nodiscard]] json::Value suites_json();
@@ -50,5 +51,16 @@ struct ContextLength {
   std::string_view added_key;
 };
 [[nodiscard]] std::span<const ContextLength> context_lengths();
+
+// The parameter of a scenario that sets how many requests it has in flight at once, and the requests that run beside
+// them. step_streams reads the step's merged parameters: the most of a list, plus `beside`; 1 for a scenario that runs
+// one request at a time.
+struct StreamCount {
+  std::string_view scenario;
+  std::string_view key;
+  int64_t beside;
+};
+[[nodiscard]] std::span<const StreamCount> stream_counts();
+[[nodiscard]] int64_t step_streams(const bench::SuiteStep &step);
 
 }  // namespace xenithium::launch::web

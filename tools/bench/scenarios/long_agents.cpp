@@ -19,7 +19,7 @@ namespace {
 constexpr ParamSpec kParams[] = {
     {"agents", "1,2,4", "agents working at once (each holds its own document: the endpoint needs room for all of them)"},
     {"depth", "auto", "each agent's document in tokens; auto = sized from pool_pct"},
-    {"pool_pct", "75", "with depth auto: the share of the endpoint's KV pool that the most agents' contexts fill together, in percent"},
+    {"pool_pct", "75", "with depth auto: the share of the endpoint's KV pool that the most agents' contexts fill together, in percent", ParamKind::fractional},
     {"produce_tokens", "10000", "tokens each agent generates over its tasks"},
     {"kind", "code", "corpus kind of the documents"},
 };
@@ -126,6 +126,10 @@ class LongAgents final : public Scenario {
            "tok/s per request and of all agents, and the TTFT of turns that re-send the conversation.";
   }
   std::span<const ParamSpec> params() const override { return kParams; }
+  // depth is "auto" or a whole number: its default is text, so the parameters' own check cannot tell a fraction.
+  void check(const Params &params) const override {
+    if (params.text("depth") != kAutoDepth) (void)params.integer("depth");
+  }
 
   ScenarioResult run(Session &session, const Params &params) const override {
     ScenarioResult result;

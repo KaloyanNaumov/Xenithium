@@ -270,7 +270,8 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
 - The memory plan (per card: weights, KV pool, free VRAM after) is recomputed for every change, before anything is
   launched. "✓ No problems. Ready to launch." or the problem and the setting to change (**Go to setting**). Values
   the server refuses before it plans (a value it does not take, a drafter of another model) show as "Will not load"
-  with the server's reason.
+  with the server's reason, and **Go to setting** opens the setting the reason names (a drafter of another model
+  names the drafter setting).
 - **Save** writes the model's settings file (`models/<id>.env`); **Launch** (or **Save and launch** / **Restart**)
   starts the server with them. The settings file keeps its earlier versions (the last 20).
 - Saving never restarts a running server: the top bar then says "Restart pending" until you restart it.
@@ -314,7 +315,9 @@ source) and search.
 - **New benchmark preset** has two forms. **Simple**: streams at once, prompt and reply lengths, context depths and
   repeats (decode, the concurrency sweep, prefill and decode at depth). **Scenarios**: any of the bench's scenarios
   (the ones `xenithium-bench list` shows) in the order you choose, each with its own parameters; an empty field keeps
-  the scenario's default, shown greyed in the field, with the bench's description of the parameter under it.
+  the scenario's default, shown greyed in the field, with the bench's description of the parameter under it. A
+  parameter that counts things (passes, depths, streams) takes whole numbers; a rate, a duration or a percentage
+  may have a fraction. A value of the wrong kind is refused when the preset is saved, not when the run starts.
   **Start from** copies one of the bench's suites (its scenarios and the parameters it changes) or the simple form's
   fields; switching a simple preset to **Scenarios** gives the same steps it ran. **Short prompts** chooses what
   decode, the concurrency sweep and arrivals send: the bench's own prompts, or corpus documents of a fixed length.
@@ -322,6 +325,11 @@ source) and search.
   ("and the time of needle, quality (not estimated)"). A preset whose step needs more context than the model has
   (a document longer than its context, or a depth list of which none fits) cannot run on it, and says which step.
   Presets made before the scenario form open and run as they did.
+- The run dialog warns when the preset keeps more streams in flight than the chosen settings serve (**Streams at
+  once** in the settings): the rest wait in the queue and the result measures the queue. For a preset of chosen
+  scenarios the count is the most any step keeps in flight at once (the concurrency sweep's largest level, a late
+  prompt beside its streams, the agents of a long-agents step); a scenario that sends one request at a time, or at a
+  fixed rate, counts as one.
 
 **Lab** (Measure): compare two values of one setting.
 - **New experiment**: pick the setting and the two values. The Lab runs the model with each, sends the same prompts,

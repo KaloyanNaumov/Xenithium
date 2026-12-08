@@ -48,9 +48,10 @@
     s.benchPresets.map((p) => p.spec).find((spec): spec is SimpleBenchSpec => !isScenarioSpec(spec)),
   );
 
-  // More streams than slots would queue, and measure the queue. A scenario preset's stream counts are its steps'.
+  // More streams than slots would queue, and measure the queue. The console counts a preset's streams: the simple
+  // form's stream counts, or what each chosen scenario keeps in flight at once.
   const slots = $derived(s.slotsWith(settings === '' ? null : settings));
-  const most = $derived(chosen && !isScenarioSpec(chosen.spec) ? Math.max(...chosen.spec.streams) : 0);
+  const most = $derived(chosen?.peak_streams ?? 0);
 
   function create(): void {
     const base = chosen ?? s.benchPresets[0];

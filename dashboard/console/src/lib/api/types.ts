@@ -811,6 +811,8 @@ export interface BenchParamOption {
   about: string;
   /** What the value takes, as its default is written: "2", "1,4,8", or a word */
   form: 'number' | 'numbers' | 'text';
+  /** A number (or a list of numbers) that counts things: whole numbers only. False for a rate, a duration, text */
+  whole: boolean;
 }
 
 export interface BenchScenarioOption {
@@ -873,6 +875,8 @@ export interface BenchEstimate {
   unestimated: string[];
   /** Why it cannot run on the model asked about; null when it can. Absent without a model */
   cannot_run?: string | null;
+  /** The most requests any phase has in flight at once: more than the settings' slots would queue */
+  peak_streams: number;
 }
 
 /** The estimate endpoint's answer: also the phases the spec runs (a simple spec's as scenario steps). */

@@ -19,6 +19,7 @@ import type {
   SimpleBenchSpec,
   SlotInfo,
 } from '../../src/lib/api/types.ts';
+import { scenarios } from './scenarios.ts';
 
 export const machine: Machine = {
   hostname: 'arc-box',
@@ -712,7 +713,7 @@ export const corpora = [
   { id: 'long-docs', name: 'long documents', hash: 'c10477de' },
 ];
 
-export const benchPresets: Omit<BenchPreset, 'minutes' | 'unestimated' | 'cannot_run'>[] = [
+export const benchPresets: Omit<BenchPreset, 'minutes' | 'unestimated' | 'cannot_run' | 'peak_streams'>[] = [
   {
     id: 'builtin:quick',
     source: 'builtin',
@@ -827,10 +828,39 @@ const ESTIMATED = ['decode', 'concurrency', 'prefill', 'deep-decode'];
 
 /** A made-up estimate: the real one comes from the launcher, which knows the model's speed. */
 export function estimate(spec: BenchSpec): BenchEstimate {
-  if (!('steps' in spec)) return { minutes: estimateMinutes(spec), unestimated: [] };
+  const peak_streams = peakStreams(spec);
+  if (!('steps' in spec)) return { minutes: estimateMinutes(spec), unestimated: [], peak_streams };
   const timed = spec.steps.filter((s) => ESTIMATED.includes(s.scenario)).length;
   const unestimated = [...new Set(spec.steps.map((s) => s.scenario).filter((id) => !ESTIMATED.includes(id)))];
-  return { minutes: Math.max(1, 2 * timed), unestimated };
+  return { minutes: Math.max(1, 2 * timed), unestimated, peak_streams };
+}
+
+/** The parameter that sets a scenario's requests in flight, and the requests beside them (tools/launch/web/bench_steps.cpp). */
+const STREAM_COUNTS: Record<string, { key: string; beside: number }> = {
+  concurrency: { key: 'levels', beside: 0 },
+  rag: { key: 'concurrency', beside: 0 },
+  'chat-sessions': { key: 'users', beside: 0 },
+  autocomplete: { key: 'developers', beside: 0 },
+  'long-agents': { key: 'agents', beside: 0 },
+  burst: { key: 'requests', beside: 0 },
+  'late-arrival': { key: 'streams', beside: 1 },
+  mixed: { key: 'short_streams', beside: 1 },
+  'prefill-decode': { key: 'decoders', beside: 1 },
+};
+
+/** The most requests any step has in flight at once; a simple spec's are its stream counts. */
+export function peakStreams(spec: BenchSpec): number {
+  if (!('steps' in spec)) return Math.max(1, ...spec.streams);
+  const counts = spec.steps.map((step) => {
+    const count = STREAM_COUNTS[step.scenario];
+    if (!count) return 1;
+    const own = scenarios
+      .find((s) => s.id === step.scenario)
+      ?.params.find((p) => p.key === count.key)?.default;
+    const values = (step.params[count.key] ?? own ?? '1').split(',').map(Number);
+    return Math.max(...values) + count.beside;
+  });
+  return Math.max(1, ...counts);
 }
 
 function estimateMinutes(spec: SimpleBenchSpec): number {

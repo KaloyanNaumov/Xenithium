@@ -224,6 +224,7 @@ export function withSuite(d: ScenarioDraft, suite: BenchSuiteOption): ScenarioDr
 }
 
 const isNumber = (text: string) => /^\d+(\.\d+)?$/.test(text);
+const isWhole = (text: string) => /^\d+$/.test(text);
 
 /** A value as the bench reads it: lists of numbers without the spaces people type after commas. */
 const normalised = (p: BenchParamOption, text: string) =>
@@ -233,10 +234,11 @@ const normalised = (p: BenchParamOption, text: string) =>
 export function valueError(p: BenchParamOption, text: string): string | null {
   const value = normalised(p, text);
   if (value === '') return null;
-  if (p.form === 'number' && !isNumber(value))
-    return `Enter a number of 0 or more, for example ${p.default}.`;
-  if (p.form === 'numbers' && !value.split(',').every(isNumber))
-    return `Enter numbers of 0 or more separated by commas, for example ${p.default}.`;
+  const reads = p.whole ? isWhole : isNumber;
+  const noun = p.whole ? 'whole number' : 'number';
+  if (p.form === 'number' && !reads(value)) return `Enter a ${noun} of 0 or more, for example ${p.default}.`;
+  if (p.form === 'numbers' && !value.split(',').every(reads))
+    return `Enter ${noun}s of 0 or more separated by commas, for example ${p.default}.`;
   return null;
 }
 

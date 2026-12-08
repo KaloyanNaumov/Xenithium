@@ -12,7 +12,7 @@ namespace xenithium::bench {
 namespace {
 
 constexpr ParamSpec kParams[] = {
-    {"rates", "0.5,1,2", "arrivals per second"},
+    {"rates", "0.5,1,2", "arrivals per second", ParamKind::fractional},
     {"requests", "32", "requests per rate"},
     {"warmup", "2", "requests sent first and not counted"},
 };

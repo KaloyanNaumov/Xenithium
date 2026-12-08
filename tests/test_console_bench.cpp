@@ -369,9 +369,10 @@ void test_options_list_the_bench() {
             params->arr.size() == all[i]->params().size();
     for (size_t k = 0; every && k < all[i]->params().size(); ++k)
       every = string_at(params->arr[k], "key") == all[i]->params()[k].key && string_at(params->arr[k], "default") == all[i]->params()[k].fallback &&
-              string_at(params->arr[k], "about") == all[i]->params()[k].about && string_at(params->arr[k], "form").has_value();
+              string_at(params->arr[k], "about") == all[i]->params()[k].about && string_at(params->arr[k], "form").has_value() &&
+              bool_at(params->arr[k], "whole") == (form_of(all[i]->params()[k]) != ParamForm::text && all[i]->params()[k].kind == bench::ParamKind::whole);
   }
-  expect(every, "options: every scenario of the bench with its title, about and every parameter (key, default, about, form)");
+  expect(every, "options: every scenario of the bench with its title, about and every parameter (key, default, about, form, whole)");
   const json::Value suites = suites_json();
   bool suites_match = suites.arr.size() == bench::suites().size();
   for (size_t i = 0; suites_match && i < bench::suites().size(); ++i)
@@ -391,6 +392,26 @@ void test_options_list_the_bench() {
     lengths_declared = lengths_declared && declared(c.key) && declared(c.added_key);
   }
   expect(lengths_declared, "refusal: every context-length parameter it reads is one its scenario declares");
+  bool counts_declared = true;
+  for (const StreamCount &c : stream_counts()) {
+    const bench::Scenario *s = find_scenario(c.scenario);
+    counts_declared = counts_declared && s && std::ranges::any_of(s->params(), [&](const bench::ParamSpec &p) { return p.key == c.key && form_of(p) != ParamForm::text; });
+  }
+  expect(counts_declared, "streams: every stream-count parameter it reads is a number its scenario declares");
+}
+
+void test_peak_streams() {
+  const auto peak = [](std::string_view steps) { return peak_streams(spec_from_json(steps_spec_json(steps))); };
+  expect(peak_streams(tiny_spec()) == 2, "streams: a simple spec's most streams is its largest stream count");
+  expect(peak(R"([{"scenario":"decode"},{"scenario":"prefill"}])") == 1, "streams: scenarios that send one request at a time hold one");
+  expect(peak(R"([{"scenario":"concurrency","params":{"levels":"1,8,16"}}])") == 16 && peak(R"([{"scenario":"concurrency"}])") == 16,
+         "streams: the largest of a list, defaults included");
+  expect(peak(R"([{"scenario":"late-arrival","params":{"streams":"4,8"}}])") == 9 && peak(R"([{"scenario":"mixed","params":{"short_streams":"3"}}])") == 4 &&
+             peak(R"([{"scenario":"prefill-decode","params":{"decoders":"5"}}])") == 6,
+         "streams: the request that runs beside the streams counts too");
+  expect(peak(R"([{"scenario":"decode"},{"scenario":"chat-sessions","params":{"users":"4,32"}},{"scenario":"long-agents","params":{"agents":"2"}}])") == 32 &&
+             peak(R"([{"scenario":"burst","params":{"requests":"12"}}])") == 12 && peak(R"([{"scenario":"arrivals"}])") == 1,
+         "streams: the most over the steps; an open-loop rate holds no fixed number");
 }
 
 void test_scenario_steps() {
@@ -420,6 +441,15 @@ void test_scenario_steps() {
   const std::string negative = refusal_text(steps_spec_json(R"([{"scenario":"decode","params":{"passes":"-1"}}])"));
   expect(has_text(number, "parameter passes") && has_text(number, "for example 2") && has_text(numbers, "parameter levels") && has_text(negative, "0 or more"),
          "steps: a value not of its parameter's form -> 400 naming the key and an example");
+  const std::string fraction = refusal_text(steps_spec_json(R"([{"scenario":"decode","params":{"passes":"2.5"}}])"));
+  const std::string fractions = refusal_text(steps_spec_json(R"([{"scenario":"prefill","params":{"depths":"1000,2.5"}}])"));
+  const std::string fractional_depth = refusal_text(steps_spec_json(R"([{"scenario":"long-agents","params":{"depth":"2.5"}}])"));
+  expect(has_text(fraction, "parameter passes: \"2.5\" is not a whole number") && has_text(fraction, "enter a whole number, for example 2") && has_text(fractions, "parameter depths") &&
+             has_text(fractions, "whole numbers separated by commas") && has_text(fractional_depth, "parameter depth"),
+         "steps: a fraction where the parameter counts things (passes, depths, an auto-or-number depth) -> 400 when saved, not when the run starts");
+  expect(refusal_text(steps_spec_json(R"([{"scenario":"chat-sessions","params":{"think_s":"1.5","slo_pct":"99.5"}}])")) == "(accepted)" &&
+             refusal_text(steps_spec_json(R"([{"scenario":"long-agents","params":{"depth":"auto","pool_pct":"62.5"}}])")) == "(accepted)",
+         "steps: a rate, a duration or a percentage takes a fraction");
   const std::string checked = refusal_text(steps_spec_json(R"([{"scenario":"decode","params":{"weights":"nope:1"}}])"));
   expect(has_text(checked, "spec.steps[0] (decode): decode.weights"), "steps: the scenario's own check refuses a value -> 400 with its message");
   expect(has_text(refusal_text(steps_spec_json(R"([{"scenario":"decode","params":{"passes":""}}])")), "leave it out to use its default, 2") &&
@@ -740,7 +770,7 @@ void test_runs_end_to_end(const std::string &self) {
   const json::Value estimated = fetch(port, "POST", "/api/bench/estimate", json::dump(jobj({{"model_id", jstr("stubmodel")}, {"spec", steps_spec}}))).json();
   expect(int_at(estimated, "minutes").value_or(0) >= 1 && estimated.get_array("unestimated") && estimated.get_array("unestimated")->arr.size() == 1 &&
              estimated.get_array("unestimated")->arr[0].str == "needle" && estimated.get("cannot_run") && estimated.get("cannot_run")->is_null() &&
-             estimated.get_array("steps") && estimated.get_array("steps")->arr.size() == 3,
+             int_at(estimated, "peak_streams") == 1 && estimated.get_array("steps") && estimated.get_array("steps")->arr.size() == 3,
          "steps: POST /api/bench/estimate answers minutes, the scenarios not estimated, the steps and whether it runs on the model");
   json::Value without_needle = steps_spec;
   without_needle.get("steps")->arr.pop_back();
@@ -826,6 +856,7 @@ int main(int argc, char **argv) {
   test_spec_and_presets();
   test_options_list_the_bench();
   test_scenario_steps();
+  test_peak_streams();
   test_record_import_export();
   test_band_recorder();
   test_lab_dimensions();

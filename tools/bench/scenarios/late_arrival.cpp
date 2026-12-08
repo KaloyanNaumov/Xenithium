@@ -11,7 +11,7 @@ namespace {
 constexpr ParamSpec kParams[] = {
     {"streams", "4,8", "requests already generating when the long prompt arrives"},
     {"depth", "32000", "the late prompt, in tokens"},
-    {"after_s", "1.5", "seconds after the streams start at which it is sent"},
+    {"after_s", "1.5", "seconds after the streams start at which it is sent", ParamKind::fractional},
     {"stream_tokens", "2000", "tokens each stream generates (long enough to outlast the late prompt's processing)"},
     {"reply_tokens", "16", "tokens the late request generates"},
     {"kind", "code", "corpus kind of the late prompt"},
