@@ -34,6 +34,7 @@ struct RunContext {
   ServedFacts served{};  // the status endpoint
   std::optional<int64_t> power_cap_w{};  // the first card's, from hwmon
   StatsSpan decode_span{};  // the stats endpoint over the decode phase
+  std::optional<double> price_per_kwh{};  // the tariff's price when the run ended; its energy cost is null without one
   json::Value bands{};  // [{streams, low_ratio, high_ratio}]
 };
 

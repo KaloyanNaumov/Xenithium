@@ -49,6 +49,8 @@ struct StatsSnapshot {
   double step_seconds_sum = 0;
   int64_t steps = 0;  // decode steps: the step_seconds histogram's count
   int64_t generation_tokens = 0;
+  int64_t spec_drafts = 0;  // speculative steps, one per request that drafted (all drafters, all depths)
+  int64_t spec_accepted_tokens = 0;  // the drafts those steps accepted, however deep
   std::vector<Position> positions{};  // spec.positions; empty without a drafter
 };
 [[nodiscard]] std::optional<StatsSnapshot> stats_snapshot(const json::Value &stats);
@@ -57,7 +59,10 @@ struct StatsSnapshot {
 struct StatsSpan {
   std::optional<double> step_ms{};  // the mean decode step
   std::optional<double> tokens_per_step{};  // generated tokens per decode step: at one stream, that stream's
-  std::optional<double> accepted_per_step{};  // drafts accepted per row step that drafted
+  // Drafts accepted per speculative step (a request's step that drafted), from the totals: the listed positions are
+  // cut at the mean row count of all drafts, so a tree or block drafter can accept deeper than they go. At one stream
+  // with every step drafting, tokens_per_step is this plus the one token the model adds.
+  std::optional<double> accepted_per_step{};
   std::vector<std::optional<double>> acceptance{};  // per draft position: accepted / drafted
 };
 [[nodiscard]] StatsSpan stats_span(const StatsSnapshot &before, const StatsSnapshot &after);

@@ -104,9 +104,11 @@ test.describe('live', () => {
         () =>
           new Promise<number>((resolve) => {
             let n = 0;
-            const tile = document.querySelector('main button.tile .v');
+            // Every tile: one observer call per redraw that changed any of them, not only when the first tile's
+            // rounded number happens to differ.
             const o = new MutationObserver(() => n++);
-            if (tile) o.observe(tile, { characterData: true, childList: true, subtree: true });
+            for (const tile of document.querySelectorAll('main button.tile .v'))
+              o.observe(tile, { characterData: true, childList: true, subtree: true });
             setTimeout(() => resolve(n), 4000);
           }),
       );

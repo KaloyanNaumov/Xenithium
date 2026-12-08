@@ -182,9 +182,9 @@ std::vector<ShortPromptSize> short_prompt_sizes(const std::optional<DocumentProm
   return out;
 }
 
-// All streams' rate at `streams`: measured, else the single stream's grown by the assumed scaling.
-double all_tps_at(const ModelSpeed &speed, int64_t streams) {
-  if (const auto it = speed.all_tps_by_streams.find(streams); it != speed.all_tps_by_streams.end() && it->second > 0) return it->second;
+// All streams' decode rate at `streams`: measured, else the single stream's grown by the assumed scaling.
+double decode_tps_at(const ModelSpeed &speed, int64_t streams) {
+  if (const auto it = speed.decode_tps_by_streams.find(streams); it != speed.decode_tps_by_streams.end() && it->second > 0) return it->second;
   return speed.decode_tps * std::pow(static_cast<double>(streams), kAssumedStreamScaling);
 }
 
@@ -219,14 +219,15 @@ double decode_seconds(const bench::Params &p, std::span<const ShortPromptSize> p
   return static_cast<double>(p.integer("passes")) * pass_s + warmups * request_s(mean_of(wanted), speed);
 }
 
-// concurrency: `warmup` requests, then per level its requests at all streams' rate.
+// concurrency: `warmup` requests, then per level its requests: the prompts read once each, the replies at all streams'
+// decode rate.
 double sweep_seconds(const bench::Params &p, std::span<const ShortPromptSize> prompts, const ModelSpeed &speed) {
   const ShortPromptSize mean = mean_of(prompts);
   double seconds = static_cast<double>(p.integer("warmup")) * request_s(mean, speed);
   const double requests = static_cast<double>(p.integer("requests"));
   for (const int64_t level : p.integers("levels")) {
     const double sent = std::max(requests, kSweepMinRequestsPerStream * static_cast<double>(level));
-    seconds += sent * (mean.prompt_tokens / speed.prefill_tps + mean.reply_tokens / all_tps_at(speed, level));
+    seconds += sent * (mean.prompt_tokens / speed.prefill_tps + mean.reply_tokens / decode_tps_at(speed, level));
   }
   return seconds;
 }
@@ -362,7 +363,7 @@ json::Value phases_json(const BenchSpec &s) {
   return steps;
 }
 
-ModelSpeed assumed_speed() { return {.decode_tps = kAssumedDecodeTps, .prefill_tps = kAssumedPrefillTps, .all_tps_by_streams = {}}; }
+ModelSpeed assumed_speed() { return {.decode_tps = kAssumedDecodeTps, .prefill_tps = kAssumedPrefillTps, .decode_tps_by_streams = {}}; }
 
 Estimate estimate_of(const BenchSpec &s, const ModelSpeed &speed) {
   const std::vector<ShortPromptSize> prompts = short_prompt_sizes(s.documents());
@@ -372,6 +373,7 @@ Estimate estimate_of(const BenchSpec &s, const ModelSpeed &speed) {
     if (const std::optional<double> step_s = step_seconds(phase.step, prompts, speed)) seconds += *step_s;
     else if (std::ranges::find(e.unestimated, phase.step.scenario) == e.unestimated.end()) e.unestimated.push_back(phase.step.scenario);
   }
+  e.seconds = seconds;
   e.minutes = std::max(1, static_cast<int>(std::ceil(seconds / kSecondsPerMinute)));
   return e;
 }

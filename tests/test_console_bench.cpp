@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -216,7 +217,9 @@ struct StubEngine {
     const int64_t n = steps;
     res.send(status::kOk, "application/json",
              json::dump(jobj({{"schema", jstr("xenithium.stats/1")},
-                              {"counters", jobj({{"generation_tokens_total", jint(generated)}})},
+                              {"counters", jobj({{"generation_tokens_total", jint(generated)},
+                                                 {"spec_decode_num_drafts_total", jint(n)},
+                                                 {"spec_decode_num_accepted_tokens_total", jint(n)}})},
                               {"histograms", jobj({{"step_seconds", jobj({{"sum_s", jnum(static_cast<double>(n) * kStubStepMs / 1000)}, {"count", jint(n)}})}})},
                               {"spec", jobj({{"positions", parsed(R"([{"position":1,"drafted":)" + std::to_string(n) + R"(,"accepted":)" + std::to_string(n) + "}]")}})}})));
   }
@@ -537,6 +540,28 @@ void test_record_import_export() {
   const json::Value bands = runs.bands("m");
   expect(int_at(bands, "run_id") == id && bands.get_array("bands")->arr.size() == 1, "bands: from the newest run measured here");
 
+  BenchRunStore speeds(scratch_dir("speeds").string());
+  json::Value end_to_end = record;
+  end_to_end.set("id", jint(speeds.reserve_id()));
+  speeds.save(end_to_end);
+  expect(speeds.speed_of("m").decode_tps_by_streams.empty(), "speed: an end-to-end rate is not a decode rate: a run without the server's decode rate teaches none");
+  json::Value with_decode = record;
+  with_decode.set("id", jint(speeds.reserve_id()));
+  with_decode.set("results", jobj({{"streams", parsed(R"([{"streams":2,"all_tok_s":300,"per_stream_tok_s":180,"decode_tok_s":340}])")}}));
+  speeds.save(with_decode);
+  expect(speeds.speed_of("m").decode_tps_by_streams == std::map<int64_t, double>{{2, 340}}, "speed: a run's decode rate at each stream count, from its newest run");
+
+  // The electricity price of 1M output tokens: 0.5 tokens per joule is 2,000,000 J = 0.5556 kWh, at 0.18 a kWh.
+  bench::Run powered = run;
+  for (bench::ScenarioResult &s : powered.scenarios)
+    if (s.id == "decode" && !s.rows.empty()) s.rows.front().metric(std::string(bench::metric::kEfficiency), "tok/J", bench::Better::higher).samples = {0.5};
+  RunContext priced = ctx;
+  priced.price_per_kwh = 0.18;
+  const auto energy_cost = [](const json::Value &file) { return number_at(*file.get_object("results"), "energy_cost_per_1m_output"); };
+  const std::optional<double> cost = energy_cost(record_of_run(powered, priced));
+  expect(cost && std::abs(*cost - 0.1) < 1e-6 && !energy_cost(record_of_run(powered, ctx)) && !energy_cost(record_of_run(run, priced)),
+         "record: the energy cost of 1M output tokens from the power reading and the tariff's price; none without either");
+
   const json::Value exported = *runs.record(id);
   const json::Value back = runs.import(exported, "run-1.bench.json");
   const json::Value *back_results = back.get_object("results");
@@ -842,6 +867,53 @@ void test_runs_end_to_end(const std::string &self) {
   http.stop();
 }
 
+// A stats answer as the engine writes it: the counters, the decode step histogram and the listed draft positions.
+json::Value stats_answer(int64_t generated, int64_t steps, int64_t drafts, int64_t accepted, const std::string &positions) {
+  return jobj({{"schema", jstr("xenithium.stats/1")},
+               {"counters", jobj({{"generation_tokens_total", jint(generated)},
+                                  {"spec_decode_num_drafts_total", jint(drafts)},
+                                  {"spec_decode_num_accepted_tokens_total", jint(accepted)}})},
+               {"histograms", jobj({{"step_seconds", jobj({{"sum_s", jnum(static_cast<double>(steps) * kStubStepMs / 1000)}, {"count", jint(steps)}})}})},
+               {"spec", jobj({{"positions", parsed(positions)}})}});
+}
+
+void test_stats_span() {
+  // 1,000 steps of one stream: 2,650 tokens, 1,650 drafts accepted. The engine lists only two positions (the mean
+  // row count of its drafts), which hold 1,000 of those acceptances: the deeper ones are in the totals only.
+  const std::optional<StatsSnapshot> before = stats_snapshot(stats_answer(100, 40, 40, 50, R"([{"position":1,"drafted":40,"accepted":30},{"position":2,"drafted":40,"accepted":15}])"));
+  const std::optional<StatsSnapshot> after =
+      stats_snapshot(stats_answer(2750, 1040, 1040, 1700, R"([{"position":1,"drafted":1040,"accepted":730},{"position":2,"drafted":1040,"accepted":315}])"));
+  const StatsSpan span = before && after ? stats_span(*before, *after) : StatsSpan{};
+  expect(span.tokens_per_step && std::abs(*span.tokens_per_step - 2.65) < 1e-9 && span.accepted_per_step && std::abs(*span.accepted_per_step - 1.65) < 1e-9,
+         "stats span: accepted drafts per step from the totals, so tokens per step is that plus the model's own token");
+  expect(span.acceptance.size() == 2 && span.acceptance[0] && std::abs(*span.acceptance[0] - 0.7) < 1e-9 && span.acceptance[1] && std::abs(*span.acceptance[1] - 0.3) < 1e-9,
+         "stats span: acceptance per listed position");
+  const std::optional<StatsSnapshot> idle = stats_snapshot(stats_answer(2750, 1040, 1040, 1700, "[]"));
+  expect(idle && !stats_span(*after, *idle).accepted_per_step && !stats_span(*after, *idle).tokens_per_step, "stats span: no step between two snapshots, nothing to say");
+}
+
+// A concurrency-only spec whose prompts and replies are the same size, so the estimate's seconds can be worked out.
+BenchSpec sweep_spec() {
+  return spec_from_json(parsed(R"({"corpus_id":"engine","prompt_tokens":1000,"output_tokens":100,"steps":)"
+                               R"([{"scenario":"concurrency","params":{"levels":"1","requests":"10","warmup":"0"}}]})"));
+}
+
+void test_estimate_counts_prompt_reading_once() {
+  constexpr double kSetupS = 15;  // the estimate's fixed set-up time
+  ModelSpeed speed = assumed_speed();
+  speed.decode_tps = 50;
+  speed.prefill_tps = 1000;
+  speed.decode_tps_by_streams = {{1, 80}};
+  // 10 requests: each reads 1,000 prompt tokens at 1,000 tok/s and decodes 100 at 80 tok/s.
+  expect(std::abs(estimate_of(sweep_spec(), speed).seconds - (kSetupS + 10 * (1.0 + 100.0 / 80))) < 1e-9,
+         "estimate: a sweep level reads its prompts once and decodes at the measured decode rate");
+  speed.prefill_tps = 2000;
+  expect(std::abs(estimate_of(sweep_spec(), speed).seconds - (kSetupS + 10 * (0.5 + 100.0 / 80))) < 1e-9, "estimate: a faster prompt rate shortens the sweep by the prompt time, once");
+  speed.decode_tps_by_streams.clear();
+  expect(std::abs(estimate_of(sweep_spec(), speed).seconds - (kSetupS + 10 * (0.5 + 100.0 / 50))) < 1e-9,
+         "estimate: without a measured decode rate one stream's rate stands in");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -858,6 +930,8 @@ int main(int argc, char **argv) {
   test_options_list_the_bench();
   test_scenario_steps();
   test_peak_streams();
+  test_stats_span();
+  test_estimate_counts_prompt_reading_once();
   test_record_import_export();
   test_band_recorder();
   test_lab_dimensions();

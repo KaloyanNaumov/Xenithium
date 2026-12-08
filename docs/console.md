@@ -318,7 +318,12 @@ source) and search.
   left out (the speed the server decodes at). **N streams, end to end**: every token over the wall time, so it also
   pays for reading each request's prompt; with the quick preset's 2,048-token prompts and 256-token replies prompt
   reading takes a large share of the time, so this is well below decode. Runs made before the console recorded the
-  server's decode speed show a dash there.
+  server's decode speed show a dash there. A run also records **tokens per step** (the server's own count over the
+  decode step), **accepted drafts per step** (drafts accepted per speculative step, from the server's totals: at one
+  stream it is tokens per step less the model's own token), the first-token p95,
+  and **energy per 1M output tokens**: the cards' energy for one stream's requests (the bench meters the cards, not
+  the host) over the tokens generated, at the tariff's price per kWh when the run ended; a dash when the cards'
+  energy counter cannot be read.
 - **Run** runs a benchmark preset (**Quick** or **Full**, or your own) with the current settings or a settings
   preset; the estimate in minutes is shown before it starts. While it runs, the server is reserved: launch, stop and
   other runs wait. A run with a settings preset relaunches the model with it and puts the saved settings back after.
@@ -334,11 +339,13 @@ source) and search.
   **Start from** copies one of the bench's suites (its scenarios and the parameters it changes) or the simple form's
   fields; switching a simple preset to **Scenarios** gives the same steps it ran. **Short prompts** chooses what
   decode, the concurrency sweep and arrivals send: the bench's own prompts, or corpus documents of a fixed length.
-  The estimate covers decode, the concurrency sweep, prefill and decode at depth; it names the other scenarios
-  ("and the time of needle, quality (not estimated)"). A preset whose step needs more context than the model has
-  (a document longer than its context, or a depth list of which none fits) cannot run on it, and says which step.
+  The estimate covers decode, the concurrency sweep, prefill and decode at depth; it uses the model's newest run
+  here (its decode speed at each stream count, its prompt speed) and counts each prompt's reading once; it names the
+  other scenarios ("and the time of needle, quality (not estimated)"). A preset whose step needs more context than
+  the model has (a document longer than its context, or a depth list of which none fits) cannot run on it, and says
+  which step.
   Presets made before the scenario form open and run as they did.
-- The run dialog warns when the preset keeps more streams in flight than the chosen settings serve (**Streams at
+- The Run tab warns when the preset keeps more streams in flight than the chosen settings serve (**Streams at
   once** in the settings): the rest wait in the queue and the result measures the queue. For a preset of chosen
   scenarios the count is the most any step keeps in flight at once (the concurrency sweep's largest level, a late
   prompt beside its streams, the agents of a long-agents step); a scenario that sends one request at a time, or at a

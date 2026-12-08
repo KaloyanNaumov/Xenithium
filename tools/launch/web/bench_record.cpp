@@ -26,6 +26,9 @@ constexpr std::string_view kSummaryKeys[] = {"id",     "name",          "preset"
 constexpr size_t kSettingsHashDigits = 16;
 constexpr double kMsPerSecond = 1000;
 constexpr double kTtftShare = 0.95;  // ttft_p95_s
+constexpr double kJoulesPerKwh = 3.6e6;
+constexpr double kOutputTokensPerPrice = 1e6;  // an output price is per 1M tokens, as the power screens' are
+constexpr int kPriceDigits = 6;  // as the power screens: a price per 1M tokens can sit well under a cent
 // The prefix every server setting has: the run file's launch environment also lists other variables.
 constexpr std::string_view kSettingPrefix = "XEN_";
 
@@ -69,6 +72,26 @@ std::optional<double> one_stream_tps(const bench::Run &run) {
 
 json::Value rounded_or_null(const std::optional<double> &v, int digits) { return v ? jround(*v, digits) : jnull(); }
 
+// Tokens the cards generated per joule over one stream's requests: the decode step's (its first mix row holds the
+// power span), else the sweep's one-stream row. Empty without a power reading.
+std::optional<double> one_stream_tokens_per_joule(const bench::Run &run) {
+  if (const bench::ScenarioResult *decode = scenario_of(run, "decode"))
+    if (const std::optional<double> tokens_per_joule = median_of(samples_of(*decode, bench::metric::kEfficiency))) return tokens_per_joule;
+  if (const bench::ScenarioResult *sweep = scenario_of(run, "concurrency"))
+    for (const bench::Row &row : sweep->rows)
+      if (label_of(row, "streams") == "1")
+        if (const bench::Metric *efficiency = metric_of(row, bench::metric::kEfficiency)) return median_of(efficiency->samples);
+  return std::nullopt;
+}
+
+// The electricity price of 1M output tokens at one stream, in the tariff's currency: the cards' energy only (the
+// bench meters the cards, not the host). Empty without a power reading or a price.
+std::optional<double> energy_cost_per_1m_output(const bench::Run &run, const std::optional<double> &price_per_kwh) {
+  const std::optional<double> tokens_per_joule = one_stream_tokens_per_joule(run);
+  if (!price_per_kwh || !tokens_per_joule || *tokens_per_joule <= 0) return std::nullopt;
+  return kOutputTokensPerPrice / *tokens_per_joule / kJoulesPerKwh * *price_per_kwh;
+}
+
 // results.streams: the sweep's rows - all streams together end to end (wall time, prompt reading included), the
 // server's decode rate (its decode steps only, from its counters) and the median request's own rate - and one stream's
 // decode rate from the decode step when the sweep did not measure one stream (no end-to-end figure then: null).
@@ -102,9 +125,9 @@ json::Value streams_of(const bench::Run &run) {
 
 // The Run's `results`. Tokens per step: the engine's own count over the decode phase (the stats endpoint) where it
 // has one, else the tokens per streamed update the client saw (one update per step, as this engine streams).
-json::Value results_of(const bench::Run &run, const StatsSpan &decode_span) {
+json::Value results_of(const bench::Run &run, const RunContext &c) {
   const bench::ScenarioResult *decode = scenario_of(run, "decode");
-  std::optional<double> tokens_per_step = decode_span.tokens_per_step;
+  std::optional<double> tokens_per_step = c.decode_span.tokens_per_step;
   if (!tokens_per_step && decode) tokens_per_step = median_of(samples_of(*decode, bench::metric::kTokensPerUpdate));
   std::optional<double> ttft_p95_s;
   if (decode)
@@ -114,9 +137,9 @@ json::Value results_of(const bench::Run &run, const StatsSpan &decode_span) {
     }
   return jobj({{"streams", streams_of(run)},
                {"tokens_per_step", rounded_or_null(tokens_per_step, 2)},
-               {"accepted_per_step", rounded_or_null(decode_span.accepted_per_step, 2)},
+               {"accepted_per_step", rounded_or_null(c.decode_span.accepted_per_step, 2)},
                {"ttft_p95_s", rounded_or_null(ttft_p95_s, 3)},
-               {"energy_cost_per_1m_output", jnull()}});
+               {"energy_cost_per_1m_output", rounded_or_null(energy_cost_per_1m_output(run, c.price_per_kwh), kPriceDigits)}});
 }
 
 json::Value settings_json(const Values &settings) {
@@ -246,7 +269,7 @@ json::Value record_of_run(const bench::Run &run, const RunContext &c) {
   file.set("settings", settings_json(settings));
   file.set("finished_at_ms", jint(unix_now_ms()));
   file.set("exact", jbool(c.served.exact.value_or(false)));
-  file.set("results", results_of(run, c.decode_span));
+  file.set("results", results_of(run, c));
   file.set("bands", c.bands.is_array() ? c.bands : jarr());
   return file;
 }

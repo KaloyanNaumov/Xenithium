@@ -12,6 +12,7 @@
 #include "bench_endpoint.hpp"
 #include "bench_record.hpp"
 #include "build_rev.hpp"
+#include "clock.hpp"
 #include "corpus.hpp"
 #include "engine_facts.hpp"
 #include "job_server.hpp"
@@ -19,6 +20,7 @@
 #include "machine.hpp"
 #include "runner.hpp"
 #include "session.hpp"
+#include "tariff.hpp"
 
 namespace xenithium::launch::web {
 
@@ -200,6 +202,7 @@ void run_benchmark(Console &c, BenchRunStore &runs, const BenchRunRequest &r, Jo
   }
   run.info.seconds = seconds;
   ctx.bands = bands.bands();
+  ctx.price_per_kwh = c.store.get<PowerTariff>().price_at(unix_now_ms());
   runs.save(record_of_run(run, ctx));
   int failed = 0;
   for (const bench::ScenarioResult &s : run.scenarios) failed += s.errors;

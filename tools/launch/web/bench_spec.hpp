@@ -95,7 +95,9 @@ struct BenchPhase {
 struct ModelSpeed {
   double decode_tps = 0;  // one stream
   double prefill_tps = 0;
-  std::map<int64_t, double> all_tps_by_streams{};  // tok/s of all streams together, where measured
+  // tok/s of all streams together over the server's decode steps (prompt reading left out: the estimate adds that
+  // by prefill_tps), where measured. An end-to-end rate must not go here: it holds the prompt reading already.
+  std::map<int64_t, double> decode_tps_by_streams{};
 };
 [[nodiscard]] ModelSpeed assumed_speed();
 
@@ -104,6 +106,7 @@ struct ModelSpeed {
 // order, rather than guessed.
 struct Estimate {
   int minutes = 1;
+  double seconds = 0;  // before the round up to whole minutes
   std::vector<std::string> unestimated{};
 };
 [[nodiscard]] Estimate estimate_of(const BenchSpec &s, const ModelSpeed &speed);

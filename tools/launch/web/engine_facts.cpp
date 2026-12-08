@@ -57,6 +57,8 @@ std::optional<StatsSnapshot> stats_snapshot(const json::Value &stats) {
   if (!counters) return std::nullopt;
   StatsSnapshot s;
   s.generation_tokens = int_at(*counters, "generation_tokens_total").value_or(0);
+  s.spec_drafts = int_at(*counters, "spec_decode_num_drafts_total").value_or(0);
+  s.spec_accepted_tokens = int_at(*counters, "spec_decode_num_accepted_tokens_total").value_or(0);
   if (const json::Value *histograms = stats.get_object("histograms"))
     if (const json::Value *steps = histograms->get_object("step_seconds")) {
       s.step_seconds_sum = number_at(*steps, "sum_s").value_or(0);
@@ -76,17 +78,14 @@ StatsSpan stats_span(const StatsSnapshot &before, const StatsSnapshot &after) {
     span.step_ms = (after.step_seconds_sum - before.step_seconds_sum) * kMsPerSecond / static_cast<double>(steps);
     span.tokens_per_step = static_cast<double>(after.generation_tokens - before.generation_tokens) / static_cast<double>(steps);
   }
+  if (const int64_t drafts = after.spec_drafts - before.spec_drafts; drafts > 0)
+    span.accepted_per_step = static_cast<double>(after.spec_accepted_tokens - before.spec_accepted_tokens) / static_cast<double>(drafts);
   if (after.positions.empty() || after.positions.size() != before.positions.size()) return span;
-  int64_t accepted = 0;
   for (size_t i = 0; i < after.positions.size(); ++i) {
     const int64_t drafted_i = after.positions[i].drafted - before.positions[i].drafted;
     const int64_t accepted_i = after.positions[i].accepted - before.positions[i].accepted;
-    accepted += accepted_i;
     span.acceptance.push_back(drafted_i > 0 ? std::optional<double>(static_cast<double>(accepted_i) / static_cast<double>(drafted_i)) : std::nullopt);
   }
-  // Every row step that drafts drafts its first position: that count is the drafting steps.
-  if (const int64_t drafting = after.positions.front().drafted - before.positions.front().drafted; drafting > 0)
-    span.accepted_per_step = static_cast<double>(accepted) / static_cast<double>(drafting);
   return span;
 }
 
