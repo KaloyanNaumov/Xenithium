@@ -306,7 +306,7 @@ test('Tab reaches everything, every stop shows its focus, and none is hidden beh
         e.setAttribute('data-tabbed', '');
         const s = getComputedStyle(e);
         const box = e.getBoundingClientRect();
-        const bar = document.querySelector('[aria-label="Unsaved changes"]');
+        const bar = document.querySelector('[aria-label="Plan and launch"]');
         const barBox = bar && !bar.contains(e) ? bar.getBoundingClientRect() : null;
         return {
           again,

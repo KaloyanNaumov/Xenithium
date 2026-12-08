@@ -16,6 +16,10 @@ namespace {
 
 // GiB figures to two decimals: the screen shows one, the parts sum without visible drift.
 constexpr int kGibDigits = 2;
+// One expert's size to two decimals of a MiB (about 1.5 MiB each on one card).
+constexpr int kMibDigits = 2;
+constexpr double kBytesPerMib = 1024.0 * 1024.0;
+constexpr double kBytesPerGib = 1024.0 * kBytesPerMib;
 
 json::Value part(std::string_view id, std::string_view label, double gib) {
   return jobj({{"id", jstr(id)}, {"label", jstr(label)}, {"gib", jround(gib, kGibDigits)}});
@@ -44,6 +48,34 @@ json::Value cards_of(const memory::Plan &p) {
     cards.push(jobj({{"index", jint(static_cast<int64_t>(i))}, {"usable_gib", jround(usable[i], kGibDigits)},
                      {"free_gib", jround(std::max(0.0, usable[i] - used), kGibDigits)}, {"parts", parts}}));
   return cards;
+}
+
+// How many pieces of `each_bytes` fit in `gib`, at most `cap` (0 for an unknown size).
+int64_t pieces_in(double gib, double each_bytes, int64_t cap) {
+  if (each_bytes <= 0) return 0;
+  return std::clamp<int64_t>(static_cast<int64_t>(std::max(0.0, gib) * kBytesPerGib / each_bytes), 0, cap);
+}
+
+// A MoE plan's routed experts: where they sit, what one costs in VRAM per card and in pinned host RAM, and the bounds
+// of moving them: the most the VRAM left holds (what auto places), the most the host RAM can pin beside the embedding
+// (the prefix cache is cut first), and the cold ones the KV pool's VRAM holds while it is empty (what KV lending can lend
+// back). null for a dense model.
+json::Value experts_of(const memory::Plan &p) {
+  if (!p.demand.experts) return jnull();
+  const memory::ExpertDemand &e = *p.demand.experts;
+  const int64_t cold = e.total - p.hot_experts;
+  const double host_room_gib = p.host_room_gib() - p.demand.host.embed_gib;
+  return jobj({{"total", jint(e.total)},
+               {"moe_layers", jint(e.moe_layers)},
+               {"hot", jint(p.hot_experts)},
+               {"hot_most", jint(p.hot_fit)},
+               {"hot_asked", jint_or_null(e.pinned_hot)},
+               {"card_mib_each", jround(e.card_bytes_each / kBytesPerMib, kMibDigits)},
+               {"host_mib_each", jround(e.host_bytes_each / kBytesPerMib, kMibDigits)},
+               {"hot_gib", jround(p.hot_gib, kGibDigits)},
+               {"cold_gib", jround(p.cold_gib, kGibDigits)},
+               {"cold_most", p.available.host.ok ? jint(pieces_in(host_room_gib, e.host_bytes_each, e.total)) : jnull()},
+               {"pool_holds", jint(pieces_in(p.kv_gib, e.card_bytes_each, cold))}});
 }
 
 json::Value problems_of(const memory::Plan &p, bool server_running) {
@@ -88,6 +120,7 @@ json::Value plan_json(const memory::Plan &p, bool server_running, const std::str
                 jobj({{"pinned_gib", jround(p.pinned_gib(), kGibDigits)},
                       {"free_gib", jround(p.available.host.available_gib, kGibDigits)},
                       {"prefix_cache_gib", jround(p.prefix_gib, kGibDigits)}})},
+               {"experts", experts_of(p)},
                {"problems", problems},
                {"command", jstr(command)}});
 }
@@ -99,6 +132,7 @@ json::Value refused_plan(const std::optional<std::string> &setting, const std::s
                {"cards", jarr()},
                {"kv", jobj({{"pool_tokens", jint(0)}, {"per_card_gib", jint(0)}, {"contexts", jint(0)}})},
                {"host", jobj({{"pinned_gib", jint(0)}, {"free_gib", jint(0)}, {"prefix_cache_gib", jint(0)}})},
+               {"experts", jnull()},
                {"problems", problems},
                {"command", jstr("")}});
 }

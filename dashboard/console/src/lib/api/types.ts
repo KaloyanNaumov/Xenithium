@@ -563,11 +563,38 @@ export interface PlanProblem {
   fixes: { label: string; key: string; value: string }[];
 }
 
+/** A MoE model's routed experts in the plan: hot ones in VRAM (each split over the cards), cold ones in pinned host RAM. */
+export interface PlanExperts {
+  /** Over all MoE layers */
+  total: number;
+  moe_layers: number;
+  /** In VRAM with these values */
+  hot: number;
+  /** The most the VRAM left holds: what auto places */
+  hot_most: number;
+  /** XEN_HOT's count, or null for auto */
+  hot_asked: number | null;
+  /** One hot expert's VRAM on each card */
+  card_mib_each: number;
+  /** One cold expert's pinned host RAM (every card's share) */
+  host_mib_each: number;
+  /** The hot experts' VRAM on each card */
+  hot_gib: number;
+  /** The cold experts' pinned host RAM */
+  cold_gib: number;
+  /** The most cold experts the host RAM can pin, or null when its size is unknown */
+  cold_most: number | null;
+  /** Cold experts the KV pool's VRAM holds while it is empty: what KV lending can lend back */
+  pool_holds: number;
+}
+
 export interface Plan {
   loads: boolean;
   cards: { index: number; usable_gib: number; free_gib: number; parts: PlanPart[] }[];
   kv: { pool_tokens: number; per_card_gib: number; contexts: number };
   host: { pinned_gib: number; free_gib: number; prefix_cache_gib: number };
+  /** null for a dense model and a plan the server refused */
+  experts: PlanExperts | null;
   problems: PlanProblem[];
   command: string;
 }

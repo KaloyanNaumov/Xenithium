@@ -2,6 +2,7 @@
 import type {
   Catalogue,
   Plan,
+  PlanExperts,
   PlanPartId,
   PlanProblem,
   SavedSettings,
@@ -274,6 +275,187 @@ export function planSummary(plan: Plan): { level: 'ok' | 'warning' | 'error'; te
     : { level: 'ok', text: `Loads · ${text}` };
 }
 
+/* ---------- the plan at a glance (the bar at the bottom) ---------- */
+
+/** One figure of the bar: what the plan gives, and how far it moved from the saved settings' plan. */
+export interface GlanceFact {
+  id: string;
+  label: string;
+  value: string;
+  /** "+60%", "−1,024": null when unchanged or nothing to compare with */
+  delta: string | null;
+}
+
+/** A whole-number change with its sign, or null for none: +2,048, −512. */
+function signedInt(n: number): string | null {
+  if (Math.round(n) === 0) return null;
+  return n > 0 ? `+${f.int(n)}` : f.int(n);
+}
+
+function shareDelta(from: number, to: number): string | null {
+  const d = f.relative(from, to);
+  return d === null || Math.abs(d) < 0.005 ? null : f.change(d);
+}
+
+/** The figures a user checks after each edit, without scrolling up to the plan: the KV pool, how many full contexts
+ * it holds, the experts in VRAM (MoE), the free VRAM on the tightest card and the pinned host RAM. */
+export function glanceFacts(plan: Plan, saved: Plan | null): GlanceFact[] {
+  const base = saved && saved.loads ? saved : null;
+  const card = tightest(plan);
+  const was = base ? tightest(base) : undefined;
+  const out: GlanceFact[] = [
+    {
+      id: 'pool',
+      label: 'KV pool',
+      value: `${f.int(plan.kv.pool_tokens)} tokens`,
+      delta: base ? shareDelta(base.kv.pool_tokens, plan.kv.pool_tokens) : null,
+    },
+    {
+      id: 'contexts',
+      label: 'Full contexts at once',
+      value: f.fixed(plan.kv.contexts, 1),
+      delta:
+        base && Math.abs(plan.kv.contexts - base.kv.contexts) >= 0.05
+          ? `${plan.kv.contexts > base.kv.contexts ? '+' : '−'}${f.fixed(Math.abs(plan.kv.contexts - base.kv.contexts), 1)}`
+          : null,
+    },
+  ];
+  const e = plan.experts;
+  if (e)
+    out.push({
+      id: 'experts',
+      label: 'Experts in VRAM',
+      value: e.hot >= e.total ? `all ${f.int(e.total)}` : `${f.int(e.hot)} of ${f.int(e.total)}`,
+      delta: base?.experts ? signedInt(e.hot - base.experts.hot) : null,
+    });
+  out.push({
+    id: 'free',
+    label: plan.cards.length > 1 ? 'Free VRAM, tightest card' : 'Free VRAM',
+    value: f.gib(card?.free_gib),
+    delta:
+      card && was && Math.abs(card.free_gib - was.free_gib) >= 0.05
+        ? `${card.free_gib > was.free_gib ? '+' : '−'}${f.gib(Math.abs(card.free_gib - was.free_gib))}`
+        : null,
+  });
+  out.push({
+    id: 'host',
+    label: 'Host RAM pinned',
+    value: `${f.gib(plan.host.pinned_gib)} of ${f.gib(plan.host.free_gib, 0)} free`,
+    delta:
+      base && Math.abs(plan.host.pinned_gib - base.host.pinned_gib) >= 0.05
+        ? `${plan.host.pinned_gib > base.host.pinned_gib ? '+' : '−'}${f.gib(Math.abs(plan.host.pinned_gib - base.host.pinned_gib))}`
+        : null,
+  });
+  return out;
+}
+
+/* ---------- the experts of a MoE model ---------- */
+
+/** The step the expert calculator moves by: about four experts per layer on a 40-layer model. */
+export const EXPERT_STEP = 1000;
+/** The setting that pins the hot-expert count (empty or 0 asks for auto). */
+export const HOT_EXPERTS_KEY = 'XEN_HOT';
+/** The setting whose `on` lends the KV pool's free pages to cold experts. */
+export const KV_LEND_KEY = 'XEN_KV_LEND';
+const MIB_PER_GIB = 1024;
+
+/** Hot (VRAM) and cold (host RAM) experts as one bar, in experts: the hot part in the VRAM bar's hot-expert colour,
+ * the cold part outlined, as RAM outside the cards. */
+export function expertSegments(e: PlanExperts): PlanSegment[] {
+  return [
+    { id: 'hot', label: 'In VRAM', value: e.hot, colour: PART_COLOUR.other },
+    { id: 'cold', label: 'In host RAM', value: e.total - e.hot, colour: token['line-soft'], outlined: true },
+  ];
+}
+
+/** The most experts that can still move from VRAM to host RAM: every hot one, as far as the host RAM pins them. */
+export function expertsMovable(e: PlanExperts): number {
+  const room = e.cold_most === null ? e.total : e.cold_most;
+  return Math.max(0, Math.min(e.hot, room - (e.total - e.hot)));
+}
+
+/** What moving `n` experts from VRAM to host RAM (n < 0: back) does, at this plan's KV bytes per token. */
+export interface ExpertMove {
+  /** The XEN_HOT value that asks for it */
+  hot: number;
+  vramGib: number;
+  hostGib: number;
+  /** KV tokens the freed VRAM would hold, or null when the pool's size per token is unknown */
+  kvTokens: number | null;
+}
+
+export function expertMove(plan: Plan, n: number): ExpertMove {
+  const e = plan.experts;
+  if (!e) return { hot: 0, vramGib: 0, hostGib: 0, kvTokens: null };
+  const vramGib = (n * e.card_mib_each) / MIB_PER_GIB;
+  const perGib = plan.kv.per_card_gib > 0 ? plan.kv.pool_tokens / plan.kv.per_card_gib : null;
+  return {
+    hot: e.hot - n,
+    vramGib,
+    hostGib: (n * e.host_mib_each) / MIB_PER_GIB,
+    kvTokens: perGib === null ? null : Math.floor(vramGib * perGib),
+  };
+}
+
+export interface ExpertLine {
+  label: string;
+  text: string;
+}
+
+/** The experts in words: how many there are, where they sit, what one costs on each side, and the room left on each
+ * side. `lending`: KV lending is on (its free pages hold cold experts until the pool needs them). */
+export function expertLines(plan: Plan, lending: boolean): ExpertLine[] {
+  const e = plan.experts;
+  if (!e) return [];
+  const cold = e.total - e.hot;
+  const perLayer =
+    e.moe_layers > 0 ? ` (${f.int(e.moe_layers)} layers × ${f.int(e.total / e.moe_layers)})` : '';
+  const lines: ExpertLine[] = [
+    {
+      label: 'Routed experts',
+      text: `${f.int(e.total)}${perLayer}; each takes ${f.fixed(e.card_mib_each, 2)} MiB of VRAM on every card when hot, ${f.fixed(e.host_mib_each, 2)} MiB of host RAM when cold.`,
+    },
+    {
+      label: 'In VRAM (hot)',
+      text: `${f.int(e.hot)}, ${f.gib(e.hot_gib)} per card. ${
+        e.hot_asked === null
+          ? 'Auto: as many as the VRAM left after the KV pool holds.'
+          : `Hot experts in VRAM is set to ${f.int(e.hot_asked)}; up to ${f.int(e.hot_most)} would fit.`
+      }`,
+    },
+    {
+      label: 'In host RAM (cold)',
+      text:
+        cold === 0
+          ? 'None: every expert stays in VRAM.'
+          : `${f.int(cold)}, ${f.gib(e.cold_gib)} pinned. A step that needs one reads it over PCIe, which is slower.`,
+    },
+  ];
+  if (lending && cold > 0 && e.pool_holds > 0)
+    lines.push({
+      label: 'KV lending',
+      text: `On: until conversations fill the KV pool, its free pages hold up to ${f.int(e.pool_holds)} of the ${f.int(cold)} cold experts in VRAM.`,
+    });
+  const movable = expertsMovable(e);
+  lines.push({
+    label: 'Room to move',
+    text:
+      e.cold_most === null
+        ? `Up to ${f.int(movable)} more can go to host RAM; its free size is unknown here.`
+        : `Host RAM can pin ${f.int(Math.min(e.cold_most, e.total))} cold experts, so up to ${f.int(movable)} more can leave VRAM.`,
+  });
+  if (e.card_mib_each > 0) {
+    const m = expertMove(plan, EXPERT_STEP);
+    lines.push({
+      label: `${f.int(EXPERT_STEP)} to host RAM`,
+      text: `Frees ${f.gib(m.vramGib, 2)} of VRAM on every card${
+        m.kvTokens === null ? '' : ` (room for about ${f.int(m.kvTokens)} KV tokens)`
+      } and pins ${f.gib(m.hostGib, 2)} more host RAM.`,
+    });
+  }
+  return lines;
+}
+
 /* ---------- price card and value table ---------- */
 
 export interface PriceRows {
@@ -309,6 +491,13 @@ export function priceRows(def: SettingDef, value: string, plan: Plan | null, sav
   rows.memory = plan.loads
     ? `Pool ${f.gib(plan.kv.per_card_gib)} per card, ${f.int(plan.kv.pool_tokens)} tokens, ${f.ratio(plan.kv.contexts, 1)} max context.`
     : (plan.problems.find((p) => p.level === 'error')?.text ?? 'Will not load.');
+  if (plan.loads && plan.experts) {
+    const e = plan.experts;
+    const moved = saved?.loads && saved.experts ? e.hot - saved.experts.hot : 0;
+    rows.memory += ` Experts in VRAM ${f.int(e.hot)} of ${f.int(e.total)}${
+      moved === 0 ? '' : ` (${f.int(Math.abs(moved))} ${moved > 0 ? 'more' : 'fewer'} than saved)`
+    }, ${f.gib(e.cold_gib)} of host RAM for the rest.`;
+  }
   const now = tightest(plan);
   const was = saved ? tightest(saved) : undefined;
   if (now && was && plan.loads) {
@@ -329,6 +518,8 @@ export interface ValueRow {
   perCard: string;
   pool: string;
   free: string;
+  /** Experts in VRAM with this value (MoE), else null */
+  experts: string | null;
   versus: string;
   refused: string | null;
 }
@@ -354,6 +545,7 @@ export function valueTable(
       perCard: f.gib(plan.kv.per_card_gib),
       pool: f.int(plan.kv.pool_tokens),
       free: f.gib(free),
+      experts: plan.experts ? f.int(plan.experts.hot) : null,
       versus: isSaved ? 'saved' : d === null ? f.DASH : Math.abs(d) < 0.005 ? 'same' : f.change(d),
       refused: plan.loads
         ? null

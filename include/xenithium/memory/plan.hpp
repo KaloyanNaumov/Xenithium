@@ -26,6 +26,7 @@ struct Plan {
   double kv_gib = 0;        // per card, with the rings
   double runtime_gib = 0;   // the runtime, the reserve and what a grown pool keeps free (the plan's "scratch")
   int64_t hot_experts = 0;  // routed experts in VRAM, over all layers
+  int64_t hot_fit = 0;      // the most routed experts the VRAM left holds (what auto places; a pinned count is cut to it)
   double hot_gib = 0;       // per card
   double cold_gib = 0;      // pinned host RAM of the cold experts
   double prefix_gib = 0;    // the prefix cache's pinned host RAM after the load's cut

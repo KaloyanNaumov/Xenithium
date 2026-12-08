@@ -1,5 +1,5 @@
 /** A stand-in for `xenithium-server --plan`: the reference memory model, not the engine's. */
-import type { Plan, PlanPart, PlanProblem, SettingValues } from '../../src/lib/api/types.ts';
+import type { Plan, PlanExperts, PlanPart, PlanProblem, SettingValues } from '../../src/lib/api/types.ts';
 import { catalogue, FLASH, models } from './data.ts';
 
 const GIB = 1024 ** 3;
@@ -13,6 +13,7 @@ function refusedPlan(setting: string | null, why: string): Plan {
     cards: [],
     kv: { pool_tokens: 0, per_card_gib: 0, contexts: 0 },
     host: { pinned_gib: 0, free_gib: 0, prefix_cache_gib: 0 },
+    experts: null,
     problems: [{ level: 'error', setting, text: `Will not load: ${why}`, fixes: [] }],
     command: '',
   };
@@ -123,6 +124,7 @@ export function fakePlan(modelId: string, values: SettingValues): Plan {
     { id: 'reserve', label: 'Kept free', gib: reserve },
   ];
   const path = models.find((m) => m.id === modelId)?.path ?? modelId;
+  const hotAsked = n('XEN_HOT', 0);
   const addr = v('XEN_ADDR');
   const command = [
     `xenithium-server --model ${path} --tp ${cards} --slots ${slots} --context ${context}`,
@@ -146,7 +148,34 @@ export function fakePlan(modelId: string, values: SettingValues): Plan {
     })),
     kv: { pool_tokens: pool, per_card_gib: perCard, contexts: pool / context },
     host: { pinned_gib: pinned, free_gib: hostFree, prefix_cache_gib: cacheHost },
+    experts: flash ? fakeExperts(cards, hotAsked > 0 ? hotAsked : null, hostFree - pinned, perCard) : null,
     problems,
     command,
+  };
+}
+
+/** The fake MoE: 48 layers of 512 experts, 4.68 MiB each, split over the cards. Four cards hold every expert, fewer
+ * hold three quarters; a hot count asked for below that is kept. */
+const FAKE_EXPERTS = 48 * 512;
+const FAKE_EXPERT_MIB = 4.68;
+const FAKE_HOT_SHARE_BELOW_FOUR_CARDS = 0.75;
+
+function fakeExperts(cards: number, asked: number | null, hostRoomGib: number, poolGib: number): PlanExperts {
+  const cardMib = FAKE_EXPERT_MIB / Math.max(1, cards);
+  const most = cards >= 4 ? FAKE_EXPERTS : Math.round(FAKE_EXPERTS * FAKE_HOT_SHARE_BELOW_FOUR_CARDS);
+  const hot = asked === null ? most : Math.min(asked, most);
+  const cold = FAKE_EXPERTS - hot;
+  return {
+    total: FAKE_EXPERTS,
+    moe_layers: 48,
+    hot,
+    hot_most: most,
+    hot_asked: asked,
+    card_mib_each: cardMib,
+    host_mib_each: FAKE_EXPERT_MIB,
+    hot_gib: (hot * cardMib) / 1024,
+    cold_gib: (cold * FAKE_EXPERT_MIB) / 1024,
+    cold_most: Math.min(FAKE_EXPERTS, Math.floor((hostRoomGib * 1024) / FAKE_EXPERT_MIB)),
+    pool_holds: Math.min(cold, Math.floor((poolGib * 1024) / cardMib)),
   };
 }

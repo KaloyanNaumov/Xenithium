@@ -57,6 +57,12 @@ std::string more_fields(const Plan &p) {
   o.set("host_peak_gib", json::Value::real(p.demand.host.load_peak_gib));
   o.set("host_ok", json::Value::boolean(p.available.host.ok));
   o.set("decode_step_bytes", p.demand.decode_step_bytes ? json::Value::real(*p.demand.decode_step_bytes) : json::Value());
+  if (const std::optional<ExpertDemand> &e = p.demand.experts) {  // what a front end needs to price moving experts
+    o.set("hot_fit", json::Value::integer(p.hot_fit));
+    o.set("hot_asked", e->pinned_hot ? json::Value::integer(*e->pinned_hot) : json::Value());
+    o.set("expert_card_bytes", json::Value::real(e->card_bytes_each));
+    o.set("expert_host_bytes", json::Value::real(e->host_bytes_each));
+  }
   json::Value findings = json::Value::array();
   for (const settings::Finding &f : p.findings) findings.push(finding_json(f));
   o.set("findings", std::move(findings));
@@ -113,14 +119,21 @@ bool from_json(std::string_view text, Plan &p) {
   d.cards = static_cast<int>(num(v, "cards")), d.slots = static_cast<int>(num(v, "slots"));
   d.context = static_cast<int64_t>(num(v, "context"));
   d.card = {.weights_gib = num(v, "weights_gib"), .state_gib = num(v, "state_gib"), .reserve_gib = num(v, "reserve_gib")};
-  if (const auto total = static_cast<int64_t>(num(v, "experts_total")); total > 0)
-    d.experts = ExpertDemand{.total = total, .moe_layers = static_cast<int>(num(v, "moe_layers"))};
+  if (const auto total = static_cast<int64_t>(num(v, "experts_total")); total > 0) {
+    const json::Value *asked = v.get("hot_asked");
+    d.experts = ExpertDemand{.total = total,
+                             .moe_layers = static_cast<int>(num(v, "moe_layers")),
+                             .card_bytes_each = num(v, "expert_card_bytes"),
+                             .host_bytes_each = num(v, "expert_host_bytes"),
+                             .pinned_hot = asked && asked->is_number() ? std::optional<int64_t>(static_cast<int64_t>(asked->num)) : std::nullopt};
+  }
   d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
             .load_peak_gib = num(v, "host_peak_gib")};
   p.card_gib = num(v, "card_gib");
   p.kv_tokens = static_cast<int64_t>(num(v, "kv_tokens")), p.kv_gib = num(v, "kv_gib");
   p.runtime_gib = num(v, "scratch_gib");
   p.hot_experts = static_cast<int64_t>(num(v, "hot_experts")), p.hot_gib = num(v, "hot_gib"), p.cold_gib = num(v, "cold_gib");
+  p.hot_fit = static_cast<int64_t>(num(v, "hot_fit", static_cast<double>(p.hot_experts)));  // (a plan from before the field)
   p.prefix_gib = num(v, "prefix_pinned_gib", d.host.prefix_gib);
   p.available.host = {.total_gib = num(v, "host_total_gib"), .available_gib = num(v, "host_available_gib"), .ok = num(v, "host_total_gib") > 0};
   if (const json::Value *cards = v.get_array("card_memory"))

@@ -5,6 +5,7 @@
   import { planSummary, refusedBeforePlanning, type Problem } from '../lib/logic/settings.ts';
   import Alert from './Alert.svelte';
   import CopyButton from './CopyButton.svelte';
+  import ExpertsPanel from './ExpertsPanel.svelte';
   import PlanBar from './PlanBar.svelte';
 
   interface Props {
@@ -22,6 +23,10 @@
     cardName: string;
     /** The button the command belongs to */
     startLabel: string;
+    /** KV lending is read by this model and on: its free pages hold cold experts */
+    lending: boolean;
+    /** The hot-expert count is read by this model */
+    canSetHot: boolean;
     onfix: (key: string, value: string) => void;
     ongoto: (key: string) => void;
   }
@@ -34,6 +39,8 @@
     waiting,
     cardName,
     startLabel,
+    lending,
+    canSetHot,
     onfix,
     ongoto,
   }: Props = $props();
@@ -96,6 +103,9 @@
           0,
         )} in host RAM
       </span>
+      {#if plan.experts}
+        <ExpertsPanel {plan} experts={plan.experts} {lending} {canSetHot} {onfix} {ongoto} />
+      {/if}
       <div class="cmd">
         <div class="spread cmd-head">
           <span class="lbl"><b>Command</b> exactly what {startLabel} will run</span>

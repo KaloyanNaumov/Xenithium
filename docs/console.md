@@ -274,6 +274,16 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
   the server refuses before it plans (a value it does not take, a drafter of another model) show as "Will not load"
   with the server's reason, and **Go to setting** opens the setting the reason names (a drafter of another model
   names the drafter setting).
+- The bar at the bottom of the page stays in view while the settings scroll: whether the draft loads, the tightest
+  card's VRAM, the KV pool, how many full contexts it holds at once, the experts in VRAM (MoE models), the free VRAM
+  and the pinned host RAM, each with how far an unsaved edit moved it from the saved settings (`+60%`, `−2,066`).
+  **Plan details** scrolls up to the whole plan. Save, Save as preset and Launch sit under it.
+- **Experts: VRAM and host RAM** (MoE models, inside the memory plan): how many routed experts there are, how many
+  the plan keeps in VRAM (hot) and in pinned host RAM (cold, read over PCIe when a step needs one), what one expert
+  takes on each side, how many more the host RAM could take, and what KV lending lends back into the pool's free
+  pages. Its calculator prices moving experts (VRAM freed per card, the KV tokens that VRAM would hold, host RAM
+  pinned) and sets **Hot experts in VRAM** to the count; **Auto** asks for as many as fit again. The value table of
+  a setting that moves memory adds an "Experts in VRAM" column on these models.
 - **Save** writes the model's settings file (`models/<id>.env`); **Launch** (or **Save and launch** / **Restart**)
   starts the server with them. The settings file keeps its earlier versions (the last 20).
 - Saving never restarts a running server: the top bar then says "Restart pending" until you restart it.

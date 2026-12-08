@@ -143,6 +143,7 @@ void fit_experts(const Demand &d, double card_gib, Plan &p) {
     fit = fit_in(room - aside);
     p.runtime_gib += aside / kGiB;  // (it shows in the VRAM total)
   }
+  p.hot_fit = fit;
   p.hot_experts = e.pinned_hot ? std::min(*e.pinned_hot, fit) : fit;
   p.hot_gib = static_cast<double>(p.hot_experts) * e.card_bytes_each / kGiB;
   p.cold_gib = static_cast<double>(e.total - p.hot_experts) * e.host_bytes_each / kGiB;

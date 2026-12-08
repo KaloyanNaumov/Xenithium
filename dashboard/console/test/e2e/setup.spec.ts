@@ -25,14 +25,55 @@ test.describe('Configure', () => {
     await expect(main).toContainText('running 524,288');
   });
 
+  test('the bar at the bottom keeps the plan in view, with how far an edit moved it', async ({ page }) => {
+    await go(page, '#/configure?setting=XEN_KV_POOL_TOKENS');
+    const dock = page.getByRole('region', { name: 'Plan and launch' });
+    await expect(dock).toContainText('✓ Loads');
+    await expect(dock).toContainText('KV pool 524,288 tokens');
+    await page.getByRole('button', { name: '786,432' }).click();
+    await expect(dock).toContainText('786,432 tokens+50%');
+    await page.getByRole('button', { name: 'Unfold all' }).click();
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await expect(page.getByRole('region', { name: 'Memory plan' })).not.toBeInViewport();
+    await expect(dock).toBeInViewport();
+    await dock.getByRole('button', { name: 'Plan details' }).click();
+    await expect(page.getByRole('region', { name: 'Memory plan' })).toBeInViewport();
+  });
+
+  test('a MoE model shows where its experts sit and moves some to host RAM', async ({ page }) => {
+    await go(page, '#/configure/qwen38-flash-next?setting=XEN_TP');
+    const experts = page.getByRole('region', { name: 'Experts' });
+    await expect(experts).toContainText('All 24,576 in VRAM');
+    await page.getByRole('button', { name: '2, tensor parallel', exact: true }).click();
+    await expect(experts).toContainText('18,432 of 24,576 in VRAM');
+    await expect(experts).toContainText('6,144, 28.1 GiB pinned');
+    await experts.getByLabel(/Experts to move/).fill('2000');
+    await expect(experts).toContainText('Frees 4.57 GiB of VRAM on every card');
+    await experts.getByRole('button', { name: 'Keep 16,432 in VRAM' }).click();
+    await expect(experts).toContainText('set to 16,432; up to 18,432 would fit');
+    await expect(page.getByRole('region', { name: 'Plan and launch' })).toContainText(
+      'Hot experts in VRAM auto (as many as fit) → 16,432',
+    );
+    await experts.getByRole('button', { name: 'Auto (as many as fit)' }).click();
+    await expect(experts).toContainText('18,432 of 24,576 in VRAM');
+  });
+
+  test('a dense model has no experts panel', async ({ page }) => {
+    await go(page, '#/configure/qwen38-27b-swift15');
+    await expect(page.getByRole('region', { name: 'Plan and launch' })).toContainText('KV pool');
+    await expect(page.getByRole('region', { name: 'Experts' })).toHaveCount(0);
+  });
+
   test('every setting has its four rows, in order', async ({ page }) => {
     await go(page, '#/configure');
     await page.getByRole('button', { name: 'Unfold all' }).click();
     for (const name of ['Streams at once', 'KV precision', 'MTP draft depth', 'Queue limit']) {
       await page.getByRole('button', { name: new RegExp(`^${name}`) }).click();
       await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
-      await expect(page.locator('dl dt')).toHaveText(['Gives', 'Takes', 'Output', 'Memory']);
-      for (const dd of await page.locator('dl dd').all()) await expect(dd).not.toBeEmpty();
+      // The setting's own card: the memory plan and the bar at the bottom hold lists of figures too.
+      const rows = page.getByRole('region', { name, exact: true });
+      await expect(rows.locator('dl dt')).toHaveText(['Gives', 'Takes', 'Output', 'Memory']);
+      for (const dd of await rows.locator('dl dd').all()) await expect(dd).not.toBeEmpty();
     }
   });
 

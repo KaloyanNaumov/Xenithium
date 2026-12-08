@@ -38,6 +38,8 @@
   const changed = $derived(!equal(def, value, savedValue));
   // The pool's own setting already names the pool in its first column.
   const isPool = $derived(def.key === 'XEN_KV_POOL_TOKENS');
+  // A MoE model's plans also say how many experts each value leaves in VRAM.
+  const withExperts = $derived(table.some((r) => r.experts !== null));
   const inexactNow = $derived(changesOutput(def, value));
   const beyond = $derived(outOfReach(def));
   const isNumber = $derived(def.type === 'int' || def.type === 'float');
@@ -150,6 +152,7 @@
               {#if !isPool}<th class="r">KV pool, tokens</th>{/if}
               <th class="r">KV per card</th>
               <th class="r">Free VRAM after</th>
+              {#if withExperts}<th class="r">Experts in VRAM</th>{/if}
               <th class="r">vs saved</th>
             </tr>
           </thead>
@@ -160,11 +163,14 @@
                   {#if r.current}<b>› {r.label}</b>{:else}{r.label}{/if}
                 </td>
                 {#if r.refused}
-                  <td colspan={isPool ? 3 : 4} class="r t-error refused">× {r.refused}</td>
+                  <td colspan={(isPool ? 3 : 4) + (withExperts ? 1 : 0)} class="r t-error refused">
+                    × {r.refused}
+                  </td>
                 {:else}
                   {#if !isPool}<td class={['r', r.current && 'bold']}>{r.pool}</td>{/if}
                   <td class={['r', r.current && 'bold']}>{r.perCard}</td>
                   <td class={['r', r.current && 'bold']}>{r.free}</td>
+                  {#if withExperts}<td class={['r', r.current && 'bold']}>{r.experts ?? f.DASH}</td>{/if}
                   <td class={['r', r.current ? 'bold' : 't-muted']}>{r.versus}</td>
                 {/if}
               </tr>

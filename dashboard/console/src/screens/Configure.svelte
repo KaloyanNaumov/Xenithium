@@ -10,6 +10,7 @@
   import ModelBar from '../components/ModelBar.svelte';
   import NameDialog from '../components/NameDialog.svelte';
   import PageHead from '../components/PageHead.svelte';
+  import PlanGlance from '../components/PlanGlance.svelte';
   import SettingCard from '../components/SettingCard.svelte';
   import SettingGroupCard from '../components/SettingGroupCard.svelte';
   import type { SettingDef } from '../lib/api/types.ts';
@@ -19,6 +20,10 @@
     changeText,
     display,
     equal,
+    find,
+    HOT_EXPERTS_KEY,
+    KV_LEND_KEY,
+    normalise,
     priceRows,
     settingGroups,
     unreadGroupsText,
@@ -34,6 +39,8 @@
   const TWO_COLUMNS_MIN_PX = 840;
   /** A selected setting's card whose top is below this share of the window is scrolled up to be read. */
   const READABLE_TOP_SHARE = 0.6;
+  /** Room kept between what is scrolled into view and the bar at the bottom: its 12 px offset plus a margin. */
+  const DOCK_CLEARANCE_PX = 24;
 
   const app = getApp();
   const s = new ConfigureState(app);
@@ -45,6 +52,8 @@
   let grid = $state.raw<HTMLElement | null>(null);
   let gridWidth = $state(0);
   let editor = $state.raw<HTMLElement | null>(null);
+  let planCard = $state.raw<HTMLElement | null>(null);
+  let dockHeight = $state(0);
   /** The ?setting= value already revealed: a later reload of the catalogue keeps what the user chose since. */
   let revealedFor = '';
 
@@ -83,6 +92,14 @@
     }
   });
   $effect(() => () => s.dispose());
+  // What the keyboard reaches and what a link scrolls to stays clear of the bar at the bottom, however tall it wraps.
+  $effect(() => {
+    const root = document.documentElement;
+    root.style.scrollPaddingBottom = `${dockHeight + DOCK_CLEARANCE_PX}px`;
+    return () => {
+      root.style.scrollPaddingBottom = '';
+    };
+  });
 
   /* ---------- the category cards ---------- */
 
@@ -164,6 +181,12 @@
   );
 
   const willRestart = $derived(app.live && app.server?.model_id === draft.modelId);
+  // What the experts panel offers: the hot-expert count to set, and whether KV lending lends cold experts VRAM.
+  const canSetHot = $derived(!!(draft.catalogue && find(draft.catalogue, HOT_EXPERTS_KEY)?.relevant));
+  const lending = $derived.by(() => {
+    const d = draft.catalogue ? find(draft.catalogue, KV_LEND_KEY) : undefined;
+    return !!d?.relevant && normalise(d, draft.get(d.key)) === 'on';
+  });
   const startWord = $derived(willRestart ? 'restart' : 'launch');
   const starting = $derived(
     ['loading', 'warming', 'restarting', 'draining', 'stopping'].includes(app.server?.state ?? ''),
@@ -191,6 +214,12 @@
   function choose(key: string): void {
     s.selected = key;
     void showEditor();
+  }
+
+  /** From the bar at the bottom: the whole memory plan, with the experts and the command. */
+  function showPlan(): void {
+    const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    planCard?.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
   }
 
   /** From a link, a problem or the Problems dialog: the setting is made visible, selected and brought into view. */
@@ -318,18 +347,22 @@
 {/snippet}
 
 <HoldHeight holding={!draft.catalogue && !draft.error}>
-  <MemoryPlanCard
-    plan={s.plan}
-    planning={s.planning}
-    planError={s.planError}
-    unservable={s.unservable}
-    problems={s.problems.filter((p) => p.source === 'plan' && (editorAfter < 0 || p.setting !== def?.key))}
-    waiting={s.invalid.length > 0}
-    cardName={app.machine?.cards[0]?.short ?? 'card'}
-    startLabel={willRestart ? 'Save and restart' : 'Save and launch'}
-    onfix={(key, v) => draft.set(key, v)}
-    ongoto={goTo}
-  />
+  <div class="plan-anchor" bind:this={planCard}>
+    <MemoryPlanCard
+      plan={s.plan}
+      planning={s.planning}
+      planError={s.planError}
+      unservable={s.unservable}
+      problems={s.problems.filter((p) => p.source === 'plan' && (editorAfter < 0 || p.setting !== def?.key))}
+      waiting={s.invalid.length > 0}
+      cardName={app.machine?.cards[0]?.short ?? 'card'}
+      startLabel={willRestart ? 'Save and restart' : 'Save and launch'}
+      {lending}
+      {canSetHot}
+      onfix={(key, v) => draft.set(key, v)}
+      ongoto={goTo}
+    />
+  </div>
 
   <div class="find-row">
     <label class="field find">
@@ -393,61 +426,70 @@
   {/if}
 </HoldHeight>
 
-<div class="card bar" role="region" aria-label="Unsaved changes">
-  <span class="what">
-    {#if draft.dirty}
-      <span class="dot" aria-hidden="true">●</span>
-      <b>{f.plural(draft.count, 'unsaved change')}:</b>
-      <span class="num">
-        {draft.catalogue
-          ? draft.changes
-              .slice(0, 2)
-              .map((c) => changeText(draft.catalogue!, c))
-              .join(' · ')
-          : ''}{draft.count > 2 ? ` and ${draft.count - 2} more` : ''}
-      </span>
-    {:else}
-      <span class="t-muted">No unsaved changes</span>
-    {/if}
-    {#if s.problems.length > 0}
-      <button type="button" class="link probs" onclick={() => (problemsOpen = true)}>
-        {f.plural(s.problems.length, 'problem')}
+<div class="card dock" role="region" aria-label="Plan and launch" bind:clientHeight={dockHeight}>
+  <PlanGlance
+    plan={s.plan}
+    saved={draft.dirty ? s.savedPlan : null}
+    planning={s.planning}
+    unservable={s.unservable !== null}
+    ondetails={showPlan}
+  />
+  <div class="actions">
+    <span class="what">
+      {#if draft.dirty}
+        <span class="dot" aria-hidden="true">●</span>
+        <b>{f.plural(draft.count, 'unsaved change')}:</b>
+        <span class="num">
+          {draft.catalogue
+            ? draft.changes
+                .slice(0, 2)
+                .map((c) => changeText(draft.catalogue!, c))
+                .join(' · ')
+            : ''}{draft.count > 2 ? ` and ${draft.count - 2} more` : ''}
+        </span>
+      {:else}
+        <span class="t-muted">No unsaved changes</span>
+      {/if}
+      {#if s.problems.length > 0}
+        <button type="button" class="link probs" onclick={() => (problemsOpen = true)}>
+          {f.plural(s.problems.length, 'problem')}
+        </button>
+      {/if}
+    </span>
+    <div class="row">
+      {#if draft.dirty}
+        <button type="button" class="btn quiet" disabled={s.busy} onclick={() => draft.discard()}>
+          Discard
+        </button>
+      {/if}
+      <button type="button" class="btn" disabled={s.busy || !draft.saved} onclick={() => (naming = true)}>
+        Save as preset
       </button>
-    {/if}
-  </span>
-  <div class="row">
-    {#if draft.dirty}
-      <button type="button" class="btn quiet" disabled={s.busy} onclick={() => draft.discard()}>
-        Discard
-      </button>
-    {/if}
-    <button type="button" class="btn" disabled={s.busy || !draft.saved} onclick={() => (naming = true)}>
-      Save as preset
-    </button>
-    <button
-      type="button"
-      class="btn"
-      disabled={s.busy || !draft.dirty || s.invalid.length > 0}
-      onclick={() => s.save()}
-    >
-      Save
-    </button>
-    <span title={blockedWhy}>
       <button
         type="button"
-        class="btn primary"
-        disabled={s.busy || !!blockedWhy || !draft.saved}
-        aria-describedby={blockedWhy ? 'why' : undefined}
-        onclick={() => s.saveAndStart()}
+        class="btn"
+        disabled={s.busy || !draft.dirty || s.invalid.length > 0}
+        onclick={() => s.save()}
       >
-        <Icon name={willRestart ? 'restart' : 'play'} />{draft.dirty
-          ? `Save and ${startWord}`
-          : willRestart
-            ? 'Restart'
-            : 'Launch'}
+        Save
       </button>
-    </span>
-    {#if blockedWhy}<span class="vh" id="why">{blockedWhy}</span>{/if}
+      <span title={blockedWhy}>
+        <button
+          type="button"
+          class="btn primary"
+          disabled={s.busy || !!blockedWhy || !draft.saved}
+          aria-describedby={blockedWhy ? 'why' : undefined}
+          onclick={() => s.saveAndStart()}
+        >
+          <Icon name={willRestart ? 'restart' : 'play'} />{draft.dirty
+            ? `Save and ${startWord}`
+            : willRestart
+              ? 'Restart'
+              : 'Launch'}
+        </button>
+      </span>
+      {#if blockedWhy}<span class="vh" id="why">{blockedWhy}</span>{/if}
+    </div>
   </div>
 </div>
 
@@ -533,9 +575,8 @@
     min-width: 0;
     scroll-margin-top: 12px;
   }
-  /* What the keyboard reaches scrolls clear of the bar. */
-  :global(html:has([aria-label='Unsaved changes'])) {
-    scroll-padding-bottom: 120px;
+  .plan-anchor {
+    scroll-margin-top: 12px;
   }
   .dot {
     color: var(--changed-mark);
@@ -544,17 +585,25 @@
   .foot {
     padding: 2px 4px;
   }
-  .bar {
+  /* The plan at a glance and the actions, always in view: every edit's effect is read here, not at the top. */
+  .dock {
     position: sticky;
     bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 14px;
+    box-shadow: 0 6px 20px rgb(18 24 38 / 0.12);
+    z-index: 5;
+  }
+  .actions {
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
-    box-shadow: 0 6px 20px rgb(18 24 38 / 0.12);
-    z-index: 5;
+    border-top: 1px solid var(--line-soft);
+    padding-top: 8px;
   }
   .what {
     font-size: 13.5px;

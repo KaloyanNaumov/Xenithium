@@ -315,7 +315,7 @@ void test_plan(int port) {
   const json::Value body = r.json();
   const json::Value *plan = body.get_object("plan");
   const json::Value *variants = body.get_array("variants");
-  expect(r.status == status::kOk && plan && has_keys(*plan, {"loads", "cards", "kv", "host", "problems", "command"}) && bool_at(*plan, "loads") == true,
+  expect(r.status == status::kOk && plan && has_keys(*plan, {"loads", "cards", "kv", "host", "experts", "problems", "command"}) && bool_at(*plan, "loads") == true,
          "plan: the plan of the values, with types.ts's Plan fields");
   const json::Value *cards = plan ? plan->get_array("cards") : nullptr;
   bool parts_ok = cards && cards->arr.size() == 2;
@@ -326,6 +326,14 @@ void test_plan(int port) {
   expect(parts_ok, "plan: two cards, each with its parts");
   const json::Value *kv = plan ? plan->get_object("kv") : nullptr;
   expect(kv && int_at(*kv, "pool_tokens").value_or(0) >= 1048576, "plan: the KV pool from --plan");
+  const json::Value *experts = plan ? plan->get_object("experts") : nullptr;
+  expect(experts &&
+             has_keys(*experts, {"total", "moe_layers", "hot", "hot_most", "hot_asked", "card_mib_each", "host_mib_each", "hot_gib", "cold_gib", "cold_most",
+                                 "pool_holds"}) &&
+             int_at(*experts, "total") == 24576 && int_at(*experts, "moe_layers") == 48 && int_at(*experts, "hot") == int_at(*experts, "hot_most") &&
+             int_at(*experts, "hot").value_or(0) > 0 && experts->get("hot_asked")->is_null() && number_at(*experts, "card_mib_each") == 1.17 &&
+             number_at(*experts, "host_mib_each") == 2.34 && int_at(*experts, "cold_most").value_or(0) > 0,
+         "plan: a MoE plan's experts (types.ts's PlanExperts): where they sit, one expert's size, the bounds of moving them");
   expect(variants && variants->arr.size() == 3, "plan: one plan per variant, in order");
   if (variants && variants->arr.size() == 3) {
     const json::Value *tight = variants->arr[0].get_object("plan");

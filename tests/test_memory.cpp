@@ -115,6 +115,10 @@ void test_moe() {
   const mem::Plan pinned = mem::fit(moe(23000), idle_cards(2));
   CHECK(pinned.hot_experts == 21094 && finding_of(pinned, st::EngineRule::hot_cut), "a pinned hot count past the fit is cut, with a warning");
   CHECK(!finding_of(mem::fit(moe(20000), idle_cards(2)), st::EngineRule::hot_cut), "a pinned hot count within the fit: no warning");
+  const mem::Plan fewer = mem::fit(moe(20000), idle_cards(2));
+  CHECK(fewer.hot_experts == 20000 && fewer.hot_fit == 21094 && p.hot_fit == p.hot_experts,
+        "the most that fit stays known below a pinned count (%lld hot of %lld that fit)", static_cast<long long>(fewer.hot_experts),
+        static_cast<long long>(fewer.hot_fit));
   mem::Available roomy = idle_cards(2);
   for (mem::CardMemory &c : roomy.cards) c.free_gib = c.idle_free_gib = 60;  // every expert fits: the pool grows into the rest
   const mem::Plan grown = mem::fit(moe(), roomy);
@@ -163,6 +167,9 @@ void test_json() {
   CHECK(back.kv_tokens == p.kv_tokens && back.hot_experts == p.hot_experts && back.demand.experts && back.demand.experts->total == 24576 &&
             back.available.cards.size() == 2 && back.findings.size() == p.findings.size(),
         "the JSON keeps the pool, the experts, the cards and the findings");
+  CHECK(back.hot_fit == p.hot_fit && back.hot_fit >= back.hot_experts && back.demand.experts->card_bytes_each == p.demand.experts->card_bytes_each &&
+            back.demand.experts->host_bytes_each == p.demand.experts->host_bytes_each && back.demand.experts->pinned_hot == p.demand.experts->pinned_hot,
+        "the JSON keeps what prices moving experts: the most that fit, the count asked, one expert's VRAM and host bytes");
   CHECK(std::fabs(back.vram_used_gib() - p.vram_used_gib()) < 1e-3 && std::fabs(back.pinned_gib() - p.pinned_gib()) < 2e-3 &&
             std::fabs(back.host_room_gib() - p.host_room_gib()) < 2e-3,
         "the figures a front end shows read back to 3 decimals");

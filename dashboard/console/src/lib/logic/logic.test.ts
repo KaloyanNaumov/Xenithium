@@ -142,6 +142,7 @@ function plan(pool: number, over: Partial<Plan> = {}): Plan {
     ],
     kv: { pool_tokens: pool, per_card_gib: 6.1, contexts: pool / 262144 },
     host: { pinned_gib: 1, free_gib: 1, prefix_cache_gib: 1 },
+    experts: null,
     problems: [],
     command: '',
     ...over,
