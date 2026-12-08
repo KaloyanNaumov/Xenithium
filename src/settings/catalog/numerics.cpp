@@ -11,6 +11,7 @@ constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
+constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
@@ -421,6 +422,17 @@ constexpr Setting kEntries[] = {
          "Gives: + prompt reading speed on long prompts (the table reads no longer wait in line with the layers).\n"
          "Takes: - host RAM for two parts' rows and a second set of reader threads.\n"
          "Output: identical."},
+    {.key = "XEN_PLE_DIR", .flag = "--ple-dir", .label = "N-gram table folder", .group = Group::numerics, .kind = Kind::path, .bounds = {.empty_ok = true},
+     .names = kPleDirNames, .bind = bind<&serve::Options::ple_dir>(), .value_hint = "DIR", .needs = {Capability::layer_pipeline}, .path = PathRole::directory,
+     .brief = "qwen38: a folder holding copies of the checkpoint's safetensors files that contain the n-gram (PLE) table. The table is read from "
+         "there in place, a few rows per token, and never loaded.\n"
+         "\n"
+         "`empty`  the model's own folder\n"
+         "`a folder`  those files from there (for example on an SSD when the model sits on a slower drive)\n"
+         "\n"
+         "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
+         "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
+         "Output: the same."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
