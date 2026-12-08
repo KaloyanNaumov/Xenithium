@@ -174,6 +174,26 @@ test.describe('Configure', () => {
     await expect(main).toContainText('No unsaved changes');
   });
 
+  test('the MTP drafter lists off, the folders found, and another folder', async ({ page }) => {
+    await go(page, '#/configure/qwen38-flash-next?setting=XEN_MTP');
+    const main = page.locator('main');
+    const list = page.getByRole('combobox', { name: 'MTP drafter' });
+    await expect(list.getByRole('option')).toHaveText([
+      'off',
+      'qwen38-flash-next-mtp · 0.6 GiB',
+      'Another folder…',
+    ]);
+    await expect(list).toHaveValue('1');
+    await list.selectOption({ label: 'off' });
+    await expect(main).toContainText(/[1-9] unsaved change/);
+    await list.selectOption({ label: 'Another folder…' });
+    await page.getByLabel('Custom MTP drafter').fill('/data/my-mtp');
+    await expect(list).toHaveValue('other');
+    await list.selectOption({ label: 'qwen38-flash-next-mtp · 0.6 GiB' });
+    await expect(page.getByLabel('Custom MTP drafter')).toHaveCount(0);
+    await expect(main).toContainText('No unsaved changes');
+  });
+
   test('the power cap is off until someone sets one', async ({ page }) => {
     await go(page, '#/configure?setting=XEN_POWER_CAP_W');
     const main = page.locator('main');

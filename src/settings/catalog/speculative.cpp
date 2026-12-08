@@ -57,7 +57,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DRAFTER_MODEL", .flag = "--drafter-model", .label = "DFlash drafter", .group = Group::speculative, .kind = Kind::path,
      .bounds = {.empty_ok = true}, .names = kDrafterModelNames, .bind = bind<&serve::Options::drafter_model>(), .value_hint = "DIR",
      .needs = {Capability::block_drafter}, .moves_memory = true, .path = PathRole::block_drafter,
-     .brief = "A separate block drafter (DFlash 2 or DSpine) instead of the MTP drafter. It guesses up to 7 tokens per step, DSpine b16 up to 15.\n"
+     .brief = "A separate block drafter (DFlash 2 or DSpine). On qwen35 it runs alone, or beside the MTP layer (`XEN_DRAFTER_MTP_FROM` above 0). It guesses up to 7 tokens per step, DSpine b16 up to 15.\n"
          "\n"
          "`empty`  the MTP drafter\n"
          "\n"
@@ -73,7 +73,7 @@ constexpr Setting kEntries[] = {
          "with DSpine; flint about 1 GiB; qwen38 about 0.5 GiB.\n"
          "KV context (qwen35 / flint): the drafter's VRAM comes out of the auto KV pool.\n"
          "Output: the same.",
-     .docs = "A separate block drafter (DFlash 2 or DSpine) instead of the MTP drafter. It guesses up to 7 tokens per step, DSpine b16 up to "
+     .docs = "A separate block drafter (DFlash 2 or DSpine). On qwen35 it runs alone, or beside the MTP layer (`XEN_DRAFTER_MTP_FROM` above 0). It guesses up to 7 tokens per step, DSpine b16 up to "
         "15.<br><br>`empty`  the MTP drafter<br><br>&bull; qwen35 with DFlash 2 (`qwen38-27b-dflash2`): faster than the MTP layer on every kind "
         "of text, most on maths.<br>&bull; A DFlash 2 drafter with GPTQ int4 Linears (sym, group 128, no act order) loads as it is: its int4 "
         "matrices stay int4, the others are dequantised at load.<br>&bull; qwen35 with DSpine (`qwen38-27b-dspine-b16`, 16-token blocks): with "
