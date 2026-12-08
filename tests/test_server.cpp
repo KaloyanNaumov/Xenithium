@@ -1988,7 +1988,11 @@ void test_prefill_merge() {
       e.submit(1, prompt_of(0, 6), p);
       for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       p.max_tokens = 10;
-      for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+      // One lock: all three are waiting when the engine opens its merge window. submit() one by one lets the
+      // loop drain between two of them and merge a pair instead, which is the flake this reported 1 run in 30.
+      std::vector<std::pair<uint64_t, std::vector<int32_t>>> trio;
+      for (int i = 0; i < 3; ++i) trio.emplace_back(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i));
+      e.submit_many(trio, p);
       for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
       e.cancel(3);

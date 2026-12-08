@@ -253,6 +253,21 @@ void BatchEngine::submit(uint64_t id, std::vector<int32_t> prompt, const Samplin
   cv_.notify_one();
 }
 
+void BatchEngine::submit_many(const std::vector<std::pair<uint64_t, std::vector<int32_t>>> &reqs,
+                              const SamplingParams &params) {
+  if (reqs.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.waiting += static_cast<uint32_t>(reqs.size());
+  }
+  {
+    const clock::time_point now = clock::now();
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto &r : reqs) submits_.push_back({r.first, r.second, params, now});
+  }
+  cv_.notify_one();
+}
+
 void BatchEngine::cancel(uint64_t id) {
   {
     std::lock_guard<std::mutex> lk(mu_);
