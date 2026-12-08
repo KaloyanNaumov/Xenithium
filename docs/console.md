@@ -279,7 +279,9 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
 - Saving never restarts a running server: the top bar then says "Restart pending" until you restart it.
 
 **Presets** (Set up): named sets of settings for a model.
-- Built-in presets are the project's shipped settings (read-only, can be hidden). You can save the current settings
+- Built-in presets are the project's shipped settings (read-only, can be hidden). A settings file named after the
+  checkpoint's folder gets the shipped presets whose `XEN_MODEL` names the same folder (Qwen4-35B-A3B:
+  `models/presets/qwen4-35b-a3b*.env`). You can save the current settings
   as a preset, import a preset file or a benchmark's `results.json` (drop a `.json`), and export a preset to share it.
 - Opening a preset shows what it would change against the current settings, which changes alter output, and whether
   the plan says it loads. **Apply** writes the ticked changes to the settings; **Undo** takes them back until the

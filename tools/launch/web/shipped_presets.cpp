@@ -79,9 +79,9 @@ std::string setup_of_file(const std::string &setup_file) {
 
 std::vector<ShippedPreset> shipped_presets(const Catalog &cat, const std::string &model_file, const ModelInfo &model) {
   std::vector<ShippedPreset> out;
-  const std::string base = preset_env_path(model_file);
+  const std::string base = shipped_env_of(model_file);
   std::string text;
-  if (!read_text(base, text)) return out;
+  if (base.empty() || !read_text(base, text)) return out;
   const std::string file_id = model_env_id(base);
   const Values model_values = preset_values(cat, EnvFile::parse(text).values(), Part::all);
   const std::string key = setup_key_of(model.arch);

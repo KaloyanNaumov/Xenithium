@@ -727,6 +727,16 @@ std::string find_model_env(const std::string &dir, const std::string &model_path
   return "";
 }
 
+std::string shipped_env_of(const std::string &model_file) {
+  const std::string named = preset_env_path(model_file);
+  if (is_file(named)) return named;
+  const std::string checkpoint = model_env_model(model_file);
+  if (checkpoint.empty()) return "";
+  for (const auto &p : env_files_in(named.substr(0, named.find_last_of('/'))))
+    if (same_path(model_env_model(p), checkpoint) && !explicit_preset(p)) return p;
+  return "";
+}
+
 std::string model_env_id(const std::string &env_path) {
   std::string n = env_path.substr(env_path.find_last_of('/') + 1);
   if (n.size() > 4 && n.substr(n.size() - 4) == ".env") n.resize(n.size() - 4);

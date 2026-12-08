@@ -1644,6 +1644,13 @@ void test_model_env(const std::string &root) {
   write(pd + "/q.env", "XEN_PRESET_EXPLICIT=1\nXEN_MODEL=" + t + "/qm\n");  // needs files beyond the checkpoint: by name only
   expect(find_model_env(t + "/menvs", t + "/qm").empty() && resolve_model_env(root, t + "/menvs", "q") == pd + "/q.env",
          "find_model_env: a preset marked XEN_PRESET_EXPLICIT=1 is never the model's file; its id still names it");
+  write(t + "/menvs/r.env", "XEN_MODEL=" + t + "/pm\n");  // named after the checkpoint's folder, not the preset
+  write(t + "/menvs/s.env", "XEN_MODEL=" + t + "/qm\n");
+  expect(shipped_env_of(t + "/menvs/p.env") == pd + "/p.env" && shipped_env_of(t + "/menvs/r.env") == pd + "/p.env" &&
+             shipped_env_of(t + "/menvs/a.env").empty() && shipped_env_of(t + "/menvs/s.env").empty() && shipped_env_of(t + "/menvs/none.env").empty(),
+         "shipped_env_of: the preset of the same name, else the one naming the same checkpoint; never an explicit one");
+  unlink((t + "/menvs/r.env").c_str());
+  unlink((t + "/menvs/s.env").c_str());
   unlink((pd + "/q.env").c_str());
   {  // Trained page selection banks: folders whose safetensors hold indexer tensors, listed with their layers
     const std::string banks = t + "/banks", full = banks + "/bank-all", l7 = banks + "/bank-7", ck = banks + "/ckpt";

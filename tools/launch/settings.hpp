@@ -234,6 +234,10 @@ bool same_path(const std::string &a, const std::string &b);  // the same file / 
 std::string model_env_model(const std::string &env_path);  // the file's XEN_MODEL ($HOME expanded); "" = none / unreadable
 std::vector<std::string> model_env_files(const std::string &dir);  // dir/*.env, then dir/presets/*.env without a user file of that name; each sorted
 std::string find_model_env(const std::string &dir, const std::string &model_path);  // the file for this checkpoint; "" = none
+// The shipped preset a user's settings file stands over: the preset of the same name, else the one naming the same
+// checkpoint in its XEN_MODEL (a file named after the checkpoint's folder, as a checkpoint no preset matched by path
+// gets, keeps the presets of that checkpoint); never one marked XEN_PRESET_EXPLICIT=1. "" = none.
+std::string shipped_env_of(const std::string &model_file);
 std::string model_env_id(const std::string &env_path);  // models/qwen38-flash-next.env -> qwen38-flash-next
 // A settings file that starts a model with its own settings (models/<id>.env): one named server.env, or one holding
 // XEN_MODEL_ENV. Any other file (a profile) is a whole settings file.

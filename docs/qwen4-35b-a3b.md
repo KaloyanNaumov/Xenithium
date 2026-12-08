@@ -97,8 +97,11 @@ Totals of the FP8 checkpoint, by tensor category:
 
 ## Serving
 
-Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/qwen4-35b-a3b-w4a16`),
-`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`). The two-card preset drafts
+Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`,
+the folder the ready-to-run download makes; for a checkpoint baked elsewhere point `XEN_MODEL` at it),
+`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`). A settings file of another
+name whose `XEN_MODEL` names the same folder (one named after the folder) offers these presets too. The two-card
+preset drafts
 with the DFlash 2 block drafter at `~/models/Qwen4-35B-A3B-DFlash2`, reading the attention's input
 (`XEN_DRAFTER_FEATURE=attention-input`, the input it was trained on); without that folder set `XEN_DRAFTER_MODEL=` and
 `XEN_MTP=self` to draft with the checkpoint's own MTP layer.
@@ -109,7 +112,7 @@ RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back 
 full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
 
 ```
-./build/xenithium-server --model ~/models/qwen4-35b-a3b-w4a16 --tp 2 --mtp self --kv int8-v4 ...
+./build/xenithium-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
 ./build/xenithium-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
 ```
 
