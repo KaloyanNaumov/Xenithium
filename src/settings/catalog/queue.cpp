@@ -11,6 +11,7 @@ constexpr Choice kMaxQueueNames[] = {{"0", "unlimited"}};
 constexpr Choice kQueuePolicyChoices[] = {{"fifo", "fifo (arrival order)"}, {"sjf", "sjf (smallest max_tokens)"}};
 constexpr Choice kQueueTimeoutNames[] = {{"0", "forever"}};
 constexpr Choice kIdleTimeoutNames[] = {{"0", "never"}};
+constexpr Choice kSseKeepaliveNames[] = {{"0", "off"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_MAX_QUEUE", .flag = "--max-queue", .label = "Max queued requests", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
@@ -37,6 +38,15 @@ constexpr Setting kEntries[] = {
      .brief = "Seconds before an idle keep-alive connection is closed.\n"
          "\n"
          "`0`  never"},
+    {.key = "XEN_SSE_KEEPALIVE_MS", .flag = "--sse-keepalive-ms", .label = "SSE keep-alive", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
+     .names = kSseKeepaliveNames, .bind = bind<&serve::Options::sse_keepalive_ms>(), .unit = "ms", .value_hint = "MS", .stub_reads = true,
+     .brief = "Milliseconds a streaming response (chat, completions, responses) may stay silent before the server sends an SSE "
+         "comment line, `: keep-alive`. A long prompt takes tens of seconds to read before the first token; a client with a "
+         "read timeout would cancel and resend without it. Clients ignore comment lines; the answer is unchanged.\n"
+         "\n"
+         "`0`  off\n"
+         "\n"
+         "Note: only streaming requests get it, and only between whole events."},
     {.key = "XEN_CORS_ORIGIN", .flag = "--cors-origin", .label = "CORS origin", .group = Group::queue, .kind = Kind::text, .bounds = {.empty_ok = true},
      .bind = bind<&serve::Options::cors_origin>(), .value_hint = "O",
      .brief = "The `Access-Control-Allow-Origin` the API answers with, for web pages on other origins that call it.\n"

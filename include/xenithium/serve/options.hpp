@@ -187,6 +187,7 @@ struct Options {
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
+  int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
