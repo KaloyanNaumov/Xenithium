@@ -526,6 +526,10 @@ class FakeModel final : public core::StepModel {
   int rows_small = 0, rows_small_below = 0;
   int step_rows_at(int n) const override { return rows_small > 0 && n < rows_small_below ? rows_small : rows_max; }
   int max_rows_small_steps = 0, max_rows_large_steps = 0;  // the most rows of a verify below / from rows_small_below sequences
+  // StepModel:seg_rows_max: a sequence's segment carries at most seg_rows rows (0 = rows_max); a longer one is an error
+  int seg_rows = 0;
+  int seg_rows_max() const override { return seg_rows > 0 ? seg_rows : rows_max; }
+  int max_seg_rows = 0;  // the most rows of one verify segment
   int prefill_chunk() const override { return chunk_; }
   void begin(int s) override {
     hist_.at(static_cast<size_t>(s)).clear();
@@ -1119,6 +1123,8 @@ class FakeModel final : public core::StepModel {
     int b2 = 0;  // the rows of the segments after the sr-row ones (0: none yet)
     bool any_tree = false;
     for (const auto &g : segs) {
+      if (g.rows > seg_rows_max()) ++errors;
+      max_seg_rows = std::max(max_seg_rows, g.rows);
       if (uneq && g.rows < sr && (g.rows == 1 || classes || conf_d > 0) && (b2 == 0 || g.rows == b2)) b2 = g.rows;
       else if (g.rows != sr || b2 > 0) ++errors;
       if (g.parent) {  // row r's pick follows its ancestors' tokens only (any segment of a step)
@@ -2426,6 +2432,49 @@ void test_batch_engine() {
     }
     expect(eq, "batch engine: unequal segments + lookup drafting over 4 slots (" + std::to_string(st.lookup_steps) + " lookup segments, " +
                    std::to_string(fm.het_verifies) + " / " + std::to_string(fm.verifies) + " verifies unequal) == each alone, token for token");
+  }
+  for (int reqs : {1, 2}) {
+    // deep lookup on a model whose segment holds fewer rows than its step (an 8-row DFlash block in 32-row steps):
+    // copying output proposes no more drafts than one segment carries (the model refuses a longer one), == each alone
+    FakeModel fm(2, 4096, 64, V);
+    fm.depth = 7;
+    fm.rows_max = 32;
+    fm.seg_rows = 8;
+    fm.uneq = true;
+    fm.copy_period = 40;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.lookup = 4;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 200;
+    p.ignore_eos = true;
+    for (int i = 0; i < reqs; ++i) e.submit(static_cast<uint64_t>(10 + i), prompt_of(5 + i, 40), p);
+    c.wait(static_cast<size_t>(reqs));
+    const core::Stats st = e.stats();
+    e.stop();
+    bool eq = fm.errors == 0 && st.lookup_steps > 0 && fm.max_seg_rows == 8;
+    for (int i = 0; i < reqs; ++i) {
+      FakeModel f1(1, 4096, 64, V);
+      f1.copy_period = 40;
+      core::BatchConfig b1;
+      b1.eos_ids = {0};
+      b1.log_interval_s = 0;
+      core::BatchEngine e1(f1, b1);
+      Collect c1;
+      e1.start(&c1);
+      e1.submit(1, prompt_of(5 + i, 40), p);
+      c1.wait(1);
+      e1.stop();
+      eq &= c.toks[static_cast<uint64_t>(10 + i)] == c1.toks[1] && c1.toks[1].size() == 200;
+    }
+    expect(eq, "batch engine: deep lookup within 8-row segments of 32-row steps, " + std::to_string(reqs) + " request(s) (" +
+                   std::to_string(st.lookup_steps) + " lookup segments, the longest " + std::to_string(fm.max_seg_rows) + " rows, " +
+                   std::to_string(fm.errors) + " refused) == each alone, token for token");
   }
   {
     // sampled, two slots: the same seed on both -> the same tokens (each segment verified by p(draft))

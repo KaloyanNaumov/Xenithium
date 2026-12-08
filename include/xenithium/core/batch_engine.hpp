@@ -70,6 +70,9 @@ class StepModel {
   // Rows a step of `sequences` sequences may carry, <= max_rows(): a model whose largest step shape pays only from some
   // sequence count on keeps the smaller budget below it (the drafts per sequence and the unequal layouts follow it).
   virtual int step_rows_at(int sequences) const { (void)sequences; return max_rows(); }
+  // Rows one sequence's verify segment may carry (the fed token + its drafts), <= max_rows(): a model whose kernels
+  // hold fewer rows per sequence than per step refuses a longer segment, so every draft source stops one row short.
+  virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
   // Optional model metadata; does not influence admission, matching or batching.

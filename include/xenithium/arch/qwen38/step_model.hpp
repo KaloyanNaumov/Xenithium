@@ -100,7 +100,7 @@ class StepModelAdapter final : public core::StepModel {
   // The user's depth cap (--mtp-depth / XEN_MTP_DEPTH): MTP 1..kDepth (the default); DFlash 1..its block - 1.
   void set_depth(int d) { depth_ = std::clamp(d, 1, m_.has_dflash() ? m_.dflash()->max_depth() : kDepth); }
   // Rows one sequence's verify may carry (the model's segment limit).
-  int seg_rows_max() const { return m_.seg_rows_max(); }
+  int seg_rows_max() const override { return m_.seg_rows_max(); }
   int depth() const { return depth_; }
   int depth_ = kDepth;
   // A speculative step's relative cost for the adaptive depth (BatchConfig::adaptive_depth): the verify of n x rows

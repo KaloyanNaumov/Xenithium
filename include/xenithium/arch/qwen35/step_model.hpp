@@ -26,6 +26,7 @@ class StepModelAdapter final : public core::StepModel {
   int64_t vocab() const override { return m_.config().vocab; }
   // rows one decode step carries in all (the engine sizes speculative segments by it)
   int max_rows() const override { return m_.step_rows(); }  // llama / flint: 8
+  int seg_rows_max() const override { return m_.seg_rows_max(); }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
   void note_prompt(int slot,int64_t total,int64_t restored) override { m_.note_prompt(slot,total,restored); }

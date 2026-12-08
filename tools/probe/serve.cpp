@@ -104,6 +104,7 @@ struct Recorder final : core::StepModel {
   int64_t capacity() const override { return m.capacity(); }
   int64_t vocab() const override { return m.vocab(); }
   int max_rows() const override { return m.max_rows(); }
+  int seg_rows_max() const override { return m.seg_rows_max(); }
   int prefill_chunk() const override { return m.prefill_chunk(); }
   int snap_align() const override { return m.snap_align(); }  // the engine sizes calls by it (198)
   void begin(int s) override {
