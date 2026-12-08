@@ -76,6 +76,13 @@ docker compose build
 docker compose up -d server
 ```
 
+Or the web console, which launches the model itself ([docs/console.md](docs/console.md#running-it-with-docker)):
+
+```bash
+docker compose up -d console
+docker compose logs console        # the address to open and the sign-in token
+```
+
 Or run a released image instead of building one ([Versions & Releases](docs/releasing.md)):
 
 ```bash
@@ -358,10 +365,15 @@ docker compose logs -f server
 
 # Stop server and release Level Zero handles
 docker compose down
+
+# Or the web console instead of the server (it launches the model; docs/console.md, "Running it with Docker")
+docker compose up -d console
+docker compose stop console
 ```
 
 The containers get the host's process table, network and home folder (`compose.yaml` lists what and why), but not
-the host's Docker socket: holding it is root on the host, and the server is a network service. Without it, the checks
+the host's Docker socket: holding it is root on the host, and the server and the console are network services.
+Without it, the checks
 for other containers holding the cards cannot see them: the server starts anyway (as on a host without Docker), and
 `scripts/bench.sh` in the `tools` container refuses. Run those on the host, or give the socket to `launch` and `tools`
 only (never `server`) after reading `compose.docker-socket.yaml`: `XEN_DOCKER_SOCKET=1 scripts/docker.sh run --rm tools ...`.

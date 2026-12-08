@@ -151,6 +151,29 @@ Under systemd, use `systemctl --user` to start, stop and restart it, not `script
 `run` reads `config/console.env` like `start` does (run `scripts/console.sh start` once by hand first, so the file and
 its token exist).
 
+### Running it with Docker
+
+The image (`scripts/docker.sh build`) has the console built in. Start it instead
+of the `server` service, from the project folder:
+
+```bash
+mkdir -p .cache build/launch                 # once: folders the container writes to
+scripts/docker.sh up -d console              # or plain `docker compose up -d console`
+docker compose logs console                  # the addresses to open; at the first start, the new sign-in token
+docker compose exec console scripts/console.sh token    # the sign-in token, whenever you need it
+docker compose stop console                  # stop it
+```
+
+It uses the same files as a console on the host: `config/console.env` (made at the first start, as above), the
+settings files and the console's data in `models/`, its state in `build/launch/`. It listens on the host's network,
+on `config/console.env`'s address. Run one console at a time: `run` refuses while one started with
+`scripts/console.sh start` runs (the host's process table is shared), and two cannot listen on one address.
+
+**Here the model stops with the console.** The model servers it launches run inside its container, and stopping the
+container ends them at once, without letting running replies finish: press **Stop** on Serve first. The container
+does not get the host's Docker socket, so the console cannot see other containers holding the cards (the same
+reason the `server` service does not get it, in `compose.yaml`).
+
 ## Opening it from another computer
 
 With the `config/console.env` the first start makes, the console listens on every network interface (`0.0.0.0:8800`)

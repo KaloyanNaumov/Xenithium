@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
-#   scripts/docker.sh build | up -d server | logs -f server | down | run --rm launch | run --rm tools CMD ...
+#   scripts/docker.sh build | up -d server | up -d console | logs -f server | down | run --rm launch | run --rm tools CMD ...
 # Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), XEN_BUILD_REV (the
 # checkout's `git describe`, the version the image reports), and mounts the folders
 # of XEN_MODELS_DIR and XEN_MODEL (from the settings file and the model's settings file) when they lie outside $HOME
@@ -55,7 +55,7 @@ if ((${#dirs[@]})); then
   {
     echo "# written by scripts/docker.sh: checkpoint folders outside \$HOME"
     echo "services:"
-    for s in server launch tools; do
+    for s in server console launch tools; do
       echo "  $s:"
       echo "    volumes:"
       printf '%s\n' "${dirs[@]}" | sort -u | while read -r d; do echo "      - \"$d:$d\""; done
