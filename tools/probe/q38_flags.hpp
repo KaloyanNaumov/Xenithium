@@ -18,3 +18,10 @@ inline void apply_q38_flags(xenithium::arch::qwen38::ModelOptions &mo) {
   mo.prefill_owner_rows_tp2 = g_q38_prefill_owner_rows;
   mo.ple_read_ahead = g_q38_ple_read_ahead;
 }
+
+// The decode MoE's CPU path for cold experts: --moe-cpu off|auto|avx512|avx2, --moe-cpu-pct, --moe-cpu-threads and
+// --moe-cpu-min-cold (ModelOptions::moe_cpu). It takes part only where some experts are cold (--hot below the total).
+inline void apply_moe_cpu_flags(xenithium::arch::qwen38::ModelOptions &mo) {
+  mo.moe_cpu.mode = g_moe_cpu, mo.moe_cpu.pct = g_moe_cpu_pct, mo.moe_cpu.threads = g_moe_cpu_threads;
+  mo.moe_cpu.min_cold = g_moe_cpu_min_cold;
+}

@@ -494,8 +494,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   mo.threads = threads;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
   mo.hot = hot;  // --hot N (cold experts exist) and the MoE CPU path's flags, for the batch-invariance gate
-  mo.moe_cpu.mode = g_moe_cpu, mo.moe_cpu.pct = g_moe_cpu_pct, mo.moe_cpu.threads = g_moe_cpu_threads;
-  mo.moe_cpu.min_cold = g_moe_cpu_min_cold;
+  apply_moe_cpu_flags(mo);
   if (!hot_rank.empty()) {
     const auto c = q38::Config::parse(xenithium::model::ModelConfig::load(model));
     mo.hot_rank = q38::read_route_counts(hot_rank, c.layers, c.experts);
