@@ -1667,12 +1667,36 @@ void Model::pf_finish() {
 
 int Model::pf_run_slot() const { return pf_run_ ? pf_run_->slot : -1; }
 
-// The many-row head of a prompt-logprobs prefill, for the pending call's chunk.
-// Its lm_head keeps bf16 activations under prefill_dense_a8: the records must equal the head per
-// 4-row slice (decode numerics) bit for bit.
-// The final mixer over the chunk on a COPY of its HC state (it writes the other res / lora buffers,
-// which nothing reads after the layers: the last slice's head copies the current ones, the drafter's
-// combine rewrites the other), its output in pf.xa (dead after the layers). Then per group of lp_rows
+namespace {
+
+// The final mixer over a chunk's m rows as the step head runs it: hc_mixer per 4-row slice (Head::final_mix's
+// kernels, path and k splits) on views of st's buffers, the block's and out's rows. Its rows equal the head's per
+// 4-row slice bit for bit at every shape; the many-row mixer (hc_mixer_rows, other GEMM kernels) does not at hidden
+// 2048 / low rank 256 (a prompt logprob 2.9e-5 off on 2 of 512 rows). sc lends its xn / s / gate (at least 4 rows).
+void final_mix_by_slices(sycl::queue &q, const k::HcShape &s, int m, const k::HcState &st, const bf16 *block, const k::HcWeights &w,
+                         const k::HcRowsScratch &sc, bf16 *out) {
+  const k::HcScratch slice_scratch{.xn = sc.xn, .s = sc.s, .gate = sc.gate};
+  for (int r0 = 0; r0 < m; r0 += k::kDecodeRows) {
+    k::HcState v = st;  // the slice's rows; its own copy of the indices (each slice flips them once)
+    for (int i = 0; i < 2; ++i) {
+      v.res[i] = st.res[i] + static_cast<size_t>(r0) * s.width();
+      v.lora[i] = st.lora[i] + static_cast<size_t>(r0) * st.lora_ld;
+    }
+    const size_t at = static_cast<size_t>(r0) * s.hidden;
+    k::hc_mixer(q, s, std::min(k::kDecodeRows, m - r0), v, block + at, w, slice_scratch, out + at);
+  }
+}
+
+}  // namespace
+
+// The many-row head of a prompt-logprobs prefill, for the pending call's chunk: its records equal the head per 4-row
+// slice (decode numerics) bit for bit. The final mixer runs as the head's (final_mix_by_slices) on a copy of the
+// chunk's residual in the other res buffer: the mixer's combine adds the last layer's block into the residual in
+// place, and the current residual must stay as the layers left it (the last slice's head and the drafter's pass
+// combine that block themselves: a residual combined here already would carry the block twice into the first pick).
+// The other res buffer is free after the layers (the drafter's pass rewrites it); the mixer writes the other lora
+// buffer, which the last slice's head does not read. Its output in pf.xa (dead after the layers); lm_head keeps bf16
+// activations under prefill_dense_a8. Then per group of lp_rows
 // rows: lm_head on pf_dense into pf.moe.y as bf16 (groups of as many rows as y holds, 105
 // at 512-row chunks: 5 lm_head passes per chunk; the logits rounded once, as logprob_stats rounds
 // them), the targets' logits from their owning cards to the host and back to both cards, the records.
@@ -1684,8 +1708,11 @@ void Model::pf_head_rows() {
   if (R.row_base + m > L.n) throw std::logic_error("qwen38 model: prefill_logprobs rows");
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
+    auto &q = fab_.compute(c);
     k::HcState v = R.cs[static_cast<size_t>(c)];
-    k::hc_mixer_rows(fab_.compute(c), hs_.shape, m, v, K.pf.ym, head_->final_weights(c), K.pf.hc, K.pf.xa);
+    k::copy_by_kernel(q, v.res[v.cur ^ 1], v.res[v.cur], static_cast<size_t>(m) * hs_.shape.width() * 2);
+    v.cur ^= 1;
+    final_mix_by_slices(q, hs_.shape, m, v, K.pf.ym, head_->final_weights(c), K.pf.hc, K.pf.xa);
   }
   const int G = std::min(cards_[0]->pf.lp_rows, cards_[static_cast<size_t>(nc_ - 1)]->pf.lp_rows);
   std::vector<int32_t> tg(static_cast<size_t>(m));
