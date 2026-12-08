@@ -2,7 +2,14 @@
   /** One answer: its text, optionally coloured by where each piece came from, and its footer. */
   import type { Currency } from '../lib/api/types.ts';
   import * as f from '../lib/format/format.ts';
-  import { blocks, draftedWords, inline, tokPerSecond, type Message, type Piece } from '../lib/logic/chat.ts';
+  import {
+    draftedWords,
+    layout,
+    tokPerSecond,
+    type Message,
+    type Piece,
+    type Run,
+  } from '../lib/logic/chat.ts';
   import { cachedShare } from '../lib/logic/cost.ts';
   import { REQUEST_TRACE } from '../lib/features.ts';
   import Alert from './Alert.svelte';
@@ -52,17 +59,8 @@
   );
   let open = $state<number | null>(null);
 
-  /** Paragraphs of pieces: the overlay changes the background, never the text. */
-  const paragraphs = $derived.by(() => {
-    const out: { piece: Piece; text: string; index: number }[][] = [[]];
-    m.pieces.forEach((piece, index) => {
-      piece.text.split(/(\n{2,})/).forEach((part, i) => {
-        if (i % 2 === 1) out.push([]);
-        else if (part !== '') out.at(-1)?.push({ piece, text: part, index });
-      });
-    });
-    return out.filter((p) => p.length > 0);
-  });
+  /** The text as blocks of runs; with the trace on, each run also names the piece it came from. */
+  const laid = $derived(layout(m.text, traced ? m.pieces : []));
 
   /** The arrow keys read a traced answer piece by piece; the pointer opens one by itself. */
   function key(e: KeyboardEvent): void {
@@ -83,13 +81,38 @@
     return [
       SOURCE[p.source],
       `step ${p.step}: ${p.accepted} of ${p.drafted} drafts accepted`,
-      p.logprob === null ? null : `probability ${f.percent(Math.exp(p.logprob))}`,
+      p.logprob === null ? null : `joint probability ${f.percent(Math.exp(p.logprob))}`,
       p.t_ms === null ? null : `at ${f.ms(p.t_ms, 0)}`,
     ]
       .filter(Boolean)
       .join(' · ');
   }
+
+  function pieceTitle(i: number): string | undefined {
+    const p = m.pieces[i];
+    return p ? about(p) : undefined;
+  }
+
+  /** A click opens the piece it hits, or closes it when it is open already. */
+  function pick(i: number | null): void {
+    open = i === null || open === i ? null : i;
+  }
 </script>
+
+{#snippet styled(r: Run)}{#if r.style === 'code'}<code class="mono">
+      {r.text}
+    </code>{:else if r.style === 'bold'}<b>{r.text}</b>{:else}{r.text}{/if}{/snippet}
+
+{#snippet runsOf(runs: Run[])}
+  {#each runs as r, j (j)}{#if r.piece === null}{@render styled(r)}{:else}<span
+        class={[m.pieces[r.piece]?.source, open === r.piece && 'open']}
+        title={pieceTitle(r.piece)}
+        role="presentation"
+        onclick={() => pick(r.piece)}
+      >
+        {@render styled(r)}
+      </span>{/if}{/each}
+{/snippet}
 
 <article class="answer" aria-busy={writing}>
   {#if m.thinking !== ''}
@@ -108,37 +131,18 @@
     tabindex={traced ? 0 : undefined}
     onkeydown={traced ? key : undefined}
   >
-    {#if traced}
-      {#each paragraphs as para, i (i)}
-        <p>
-          {#each para as x, j (j)}<span
-              class={[x.piece.source === 'model' ? 'model' : 'draft', open === x.index && 'open']}
-              title={about(x.piece)}
-              role="presentation"
-              onclick={() => (open = open === x.index ? null : x.index)}
-            >
-              {x.text}
-            </span>{/each}
-        </p>
-      {/each}
-    {:else}
-      {#each blocks(m.text) as b, i (i)}
-        {#if b.kind === 'code'}
-          <div class="code">
-            <div class="spread lbl">
-              <span class="mono">{b.language}</span><CopyButton text={b.text} what="code" small />
-            </div>
-            <pre class="mono">{b.text}</pre>
+    {#each laid as b, i (i)}
+      {#if b.kind === 'code'}
+        <div class="code">
+          <div class="spread lbl">
+            <span class="mono">{b.language}</span><CopyButton text={b.text} what="code" small />
           </div>
-        {:else}
-          <p class="pre">
-            {#each inline(b.text) as r, j (j)}{#if r.style === 'code'}<code class="mono">
-                  {r.text}
-                </code>{:else if r.style === 'bold'}<b>{r.text}</b>{:else}{r.text}{/if}{/each}
-          </p>
-        {/if}
-      {/each}
-    {/if}
+          <pre class="mono">{@render runsOf(b.runs)}</pre>
+        </div>
+      {:else}
+        <p class="pre">{@render runsOf(b.runs)}</p>
+      {/if}
+    {/each}
     {#if writing && m.text === '' && m.thinking === ''}<p class="t-muted" role="status">
         Reading the prompt…
       </p>{/if}
@@ -241,6 +245,10 @@
   .draft {
     background: var(--data-weights-prompts-soft);
     border-bottom: 2px solid var(--data-weights-prompts);
+  }
+  .lookup {
+    background: var(--data-other-soft);
+    border-bottom: 2px solid var(--data-other);
   }
   .model {
     border-bottom: 2px dotted var(--data-decode-model);
