@@ -98,7 +98,10 @@ Totals of the FP8 checkpoint, by tensor category:
 ## Serving
 
 Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/qwen4-35b-a3b-w4a16`),
-`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`).
+`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`). The two-card preset drafts
+with the DFlash 2 block drafter at `~/models/Qwen4-35B-A3B-DFlash2`, reading the attention's input
+(`XEN_DRAFTER_FEATURE=attention-input`, the input it was trained on); without that folder set `XEN_DRAFTER_MODEL=` and
+`XEN_MTP=self` to draft with the checkpoint's own MTP layer.
 
 On one card every expert fits in VRAM (15.5 GiB of int4 blobs); the one-card preset gives the KV pool 1,048,576 tokens
 (4 slots of the full context) instead, so about 2,000 experts, the least used by the hot ranking, stay in pinned host
