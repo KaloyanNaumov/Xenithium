@@ -407,8 +407,13 @@ void test_projection_and_budget() {
   expect(watch.update(ok).clear.size() == 1, "counter watch: it clears when the counter moves again");
 }
 
+// Central European time as a POSIX rule (Europe/Berlin's: +1, +2 from the last Sunday of March 02:00 to the last
+// Sunday of October 03:00). glibc reads the rule itself, so the test needs no time zone database: the image's build
+// stage has none, and a zone name it cannot find reads as UTC, where no day changes length.
+constexpr const char *kCentralEuropeTz = "CET-1CEST,M3.5.0,M10.5.0/3";
+
 void test_local_days() {
-  use_zone("Europe/Berlin");
+  use_zone(kCentralEuropeTz);
   const std::optional<LocalDay> spring = local_day_named("2026-03-29");
   const std::optional<LocalDay> autumn = local_day_named("2026-10-25");
   const std::optional<LocalDay> plain = local_day_named("2026-11-24");
