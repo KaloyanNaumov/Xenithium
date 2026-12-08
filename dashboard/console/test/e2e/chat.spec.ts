@@ -54,7 +54,7 @@ test('the overlay is off by default, asks for the trace, and never changes the t
   expect(squeeze(await second.locator('.serif').first().innerText())).toBe(squeeze(plain));
   await expect(second.locator('.draft').first()).toHaveAttribute(
     'title',
-    /accepted draft · step 2: 1 of 3 drafts accepted · probability 92% · at \d+ ms/,
+    /accepted draft · step 2: 1 of 3 drafts accepted · joint probability 92% · at \d+ ms/,
   );
 
   await page.reload();

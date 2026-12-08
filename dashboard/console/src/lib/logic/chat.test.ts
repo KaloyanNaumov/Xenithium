@@ -12,11 +12,22 @@ const piece = (text: string, source: chat.Piece['source'], step: number): chat.P
 });
 
 describe('chat', () => {
-  it('counts words from accepted drafts', () => {
+  it('counts words over the joined text, a word split across pieces once', () => {
     const p = [piece('Decode ', 'model', 1), piece('bytes each ', 'draft', 2), piece('step ', 'model', 2)];
     expect(chat.draftedWords(p)).toEqual({ drafted: 2, total: 4 });
     expect(chat.stepsOf(p)).toBe(2);
+    // "Decode" is cut between a draft and the model: one word, not from drafts alone
+    const split = [piece('Deco', 'draft', 1), piece('de ', 'model', 1), piece('bytes ', 'draft', 2)];
+    expect(chat.draftedWords(split)).toEqual({ drafted: 1, total: 2 });
+    expect(chat.draftedWords([piece('Deco', 'draft', 1), piece('de ', 'draft', 1)])).toEqual({
+      drafted: 1,
+      total: 1,
+    });
   });
+  it('does not count accepted lookups as drafter words', () => {
+    expect(chat.draftedWords([piece('a ', 'lookup', 1)])).toEqual({ drafted: 0, total: 1 });
+  });
+
   it('measures speed after the first token', () => {
     const s: chat.AnswerStats = {
       ttft_ms: 310,
@@ -38,24 +49,69 @@ describe('chat', () => {
   });
   it('splits paragraphs and code, also while the fence is still open', () => {
     expect(chat.blocks('a\n\nb\n```py\nx = 1\n\ny\n```\nc')).toEqual([
-      { kind: 'text', text: 'a' },
-      { kind: 'text', text: 'b' },
-      { kind: 'code', text: 'x = 1\n\ny', language: 'py' },
-      { kind: 'text', text: 'c' },
+      { kind: 'text', text: 'a', start: 0 },
+      { kind: 'text', text: 'b', start: 3 },
+      { kind: 'code', text: 'x = 1\n\ny', language: 'py', start: 11 },
+      { kind: 'text', text: 'c', start: 24 },
     ]);
     expect(chat.blocks('a\n```\nhalf')).toEqual([
-      { kind: 'text', text: 'a' },
-      { kind: 'code', text: 'half', language: '' },
+      { kind: 'text', text: 'a', start: 0 },
+      { kind: 'code', text: 'half', language: '', start: 6 },
     ]);
   });
   it('keeps markup as text', () => {
     expect(chat.inline('a `<b>` **c** d')).toEqual([
-      { text: 'a ', style: 'plain' },
-      { text: '<b>', style: 'code' },
-      { text: ' ', style: 'plain' },
-      { text: 'c', style: 'bold' },
-      { text: ' d', style: 'plain' },
+      { text: 'a ', style: 'plain', start: 0 },
+      { text: '<b>', style: 'code', start: 3 },
+      { text: ' ', style: 'plain', start: 7 },
+      { text: 'c', style: 'bold', start: 10 },
+      { text: ' d', style: 'plain', start: 13 },
     ]);
+  });
+  it('cuts the runs where the pieces change, and the text stays the same', () => {
+    const text = 'Use **bold** here';
+    const pieces = [piece('Use **bo', 'draft', 1), piece('ld** here', 'model', 2)];
+    const laid = chat.layout(text, pieces);
+    expect(laid).toEqual([
+      {
+        kind: 'text',
+        runs: [
+          { text: 'Use ', style: 'plain', piece: 0 },
+          { text: 'bo', style: 'bold', piece: 0 },
+          { text: 'ld', style: 'bold', piece: 1 },
+          { text: ' here', style: 'plain', piece: 1 },
+        ],
+      },
+    ]);
+    const joined = (l: chat.Laid[]) => l.map((b) => b.runs.map((r) => r.text).join('')).join('|');
+    expect(joined(chat.layout(text, []))).toBe(joined(laid));
+  });
+  it('shows text no piece carries as plain, and code whole', () => {
+    const laid = chat.layout('ab\n```\ncd\n```', [piece('a', 'draft', 1)]);
+    expect(laid[0]).toEqual({
+      kind: 'text',
+      runs: [
+        { text: 'a', style: 'plain', piece: 0 },
+        { text: 'b', style: 'plain', piece: null },
+      ],
+    });
+    expect(laid[1]).toEqual({
+      kind: 'code',
+      language: '',
+      text: 'cd',
+      runs: [{ text: 'cd', style: 'plain', piece: null }],
+    });
+  });
+  it('gives text without its trace the model as its source', () => {
+    expect(chat.pieceOf('x', undefined, 4)).toEqual({
+      text: 'x',
+      source: 'model',
+      step: 4,
+      drafted: 0,
+      accepted: 0,
+      logprob: null,
+      t_ms: null,
+    });
   });
   it('survives a broken or full store', () => {
     expect(chat.loadConversations({ getItem: () => '{' })).toEqual([]);

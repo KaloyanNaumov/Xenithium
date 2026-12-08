@@ -1,5 +1,5 @@
 /** Chat: conversations, the trace overlay, and the numbers under an answer. */
-import type { CostMethod, TokenSource, Usage } from '../api/types.ts';
+import type { CostMethod, TokenSource, TraceInfo, TraceStart, Usage } from '../api/types.ts';
 
 export interface Piece {
   text: string;
@@ -73,60 +73,184 @@ export function stepsOf(pieces: Piece[]): number {
   return new Set(pieces.map((p) => p.step)).size;
 }
 
-const words = (t: string): number => t.split(/\s+/).filter(Boolean).length;
+/**
+ * One piece of an answer's text. Every text chunk makes one, so the pieces add up to the text. Text that came
+ * without its trace is the model's own token with no probability: a traced request's chunks all carry one.
+ */
+export function pieceOf(text: string, trace: TraceInfo | TraceStart | undefined, lastStep: number): Piece {
+  if (trace && 'source' in trace) {
+    return {
+      text,
+      source: trace.source,
+      step: trace.step,
+      drafted: trace.drafted,
+      accepted: trace.accepted,
+      logprob: trace.logprob ?? null,
+      t_ms: trace.t_ms ?? null,
+    };
+  }
+  return { text, source: 'model', step: lastStep, drafted: 0, accepted: 0, logprob: null, t_ms: null };
+}
 
-/** "41 of 78 words came from accepted drafts" */
+/**
+ * "41 of 78 words came from accepted drafts", counted over the joined text. A word that a draft and the model
+ * split between them is one word, and it came from drafts only when every one of its characters did.
+ */
 export function draftedWords(pieces: Piece[]): { drafted: number; total: number } {
   let drafted = 0;
   let total = 0;
+  let inWord = false;
+  let fromDrafts = true;
+  const endWord = () => {
+    if (!inWord) return;
+    total += 1;
+    if (fromDrafts) drafted += 1;
+    inWord = false;
+    fromDrafts = true;
+  };
   for (const p of pieces) {
-    const n = words(p.text);
-    total += n;
-    if (p.source !== 'model') drafted += n;
+    for (const ch of p.text) {
+      if (/\s/.test(ch)) {
+        endWord();
+        continue;
+      }
+      inWord = true;
+      if (p.source !== 'draft') fromDrafts = false;
+    }
   }
+  endWord();
   return { drafted, total };
 }
 
-export type Block = { kind: 'text'; text: string } | { kind: 'code'; text: string; language: string };
+/** A paragraph or a fenced code block, and the offset in the answer where its text starts. */
+export type Block =
+  | { kind: 'text'; text: string; start: number }
+  | { kind: 'code'; text: string; language: string; start: number };
 
 /** Splits an answer into paragraphs and fenced code. Everything is shown as text, never as markup. */
 export function blocks(text: string): Block[] {
   const out: Block[] = [];
   const lines = text.split('\n');
+  // A block's text is a slice of the answer, so its runs can be cut where the pieces change.
+  const lineStart: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineStart.push(offset);
+    offset += line.length + 1;
+  }
   let buffer: string[] = [];
+  let bufferStart = 0;
   const flush = () => {
-    const t = buffer.join('\n').replace(/^\n+|\s+$/g, '');
-    if (t !== '') for (const p of t.split(/\n{2,}/)) out.push({ kind: 'text', text: p });
+    const joined = buffer.join('\n');
     buffer = [];
+    const lead = joined.length - joined.replace(/^\n+/, '').length;
+    const body = joined.slice(lead).replace(/\s+$/, '');
+    if (body === '') return;
+    const bodyStart = bufferStart + lead;
+    const separator = /\n{2,}/g;
+    let from = 0;
+    for (let m = separator.exec(body); m; m = separator.exec(body)) {
+      out.push({ kind: 'text', text: body.slice(from, m.index), start: bodyStart + from });
+      from = m.index + m[0].length;
+    }
+    out.push({ kind: 'text', text: body.slice(from), start: bodyStart + from });
   };
   for (let i = 0; i < lines.length; i++) {
     const open = /^\s*```(\S*)\s*$/.exec(lines[i] ?? '');
     if (!open) {
+      if (buffer.length === 0) bufferStart = lineStart[i] ?? 0;
       buffer.push(lines[i] ?? '');
       continue;
     }
     flush();
+    const codeStart = lineStart[i + 1] ?? text.length;
     const code: string[] = [];
     // An answer still being written may not have closed its fence yet.
     for (i++; i < lines.length && !/^\s*```\s*$/.test(lines[i] ?? ''); i++) code.push(lines[i] ?? '');
-    out.push({ kind: 'code', text: code.join('\n'), language: open[1] ?? '' });
+    out.push({ kind: 'code', text: code.join('\n'), language: open[1] ?? '', start: codeStart });
   }
   flush();
   return out;
 }
 
-/** Inline code and bold, as runs of plain text. */
-export function inline(text: string): { text: string; style: 'plain' | 'code' | 'bold' }[] {
-  const out: { text: string; style: 'plain' | 'code' | 'bold' }[] = [];
+/** Inline code and bold, as runs of plain text. `start` is where the run's text begins in the given text. */
+export function inline(text: string): { text: string; style: 'plain' | 'code' | 'bold'; start: number }[] {
+  const out: { text: string; style: 'plain' | 'code' | 'bold'; start: number }[] = [];
   const re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
   let at = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
-    if (m.index > at) out.push({ text: text.slice(at, m.index), style: 'plain' });
-    out.push(m[1] !== undefined ? { text: m[1], style: 'code' } : { text: m[2] ?? '', style: 'bold' });
+    if (m.index > at) out.push({ text: text.slice(at, m.index), style: 'plain', start: at });
+    out.push(
+      m[1] !== undefined
+        ? { text: m[1], style: 'code', start: m.index + 1 }
+        : { text: m[2] ?? '', style: 'bold', start: m.index + 2 },
+    );
     at = m.index + m[0].length;
   }
-  if (at < text.length) out.push({ text: text.slice(at), style: 'plain' });
+  if (at < text.length) out.push({ text: text.slice(at), style: 'plain', start: at });
   return out;
+}
+
+/** A run of an answer's text, in one style, and the index of the piece it came from (null when no piece does). */
+export interface Run {
+  text: string;
+  style: 'plain' | 'code' | 'bold';
+  piece: number | null;
+}
+
+/** An answer's block with its runs. A code block is shown whole, in code style. */
+export type Laid =
+  { kind: 'text'; runs: Run[] } | { kind: 'code'; language: string; text: string; runs: Run[] };
+
+interface Span {
+  from: number;
+  to: number;
+  piece: number;
+}
+
+/**
+ * The answer as blocks of runs, cut wherever a piece begins or ends. The plain and the traced view both come from
+ * here, so the markup reads the same with the trace on: the pieces only say where each run came from.
+ */
+export function layout(text: string, pieces: Piece[]): Laid[] {
+  const spans = pieceSpans(pieces);
+  return blocks(text).map((b): Laid => {
+    if (b.kind === 'code') {
+      const runs = cut(text, b.start, b.start + b.text.length, 'plain', spans);
+      return { kind: 'code', language: b.language, text: b.text, runs };
+    }
+    const runs = inline(b.text).flatMap((r) =>
+      cut(text, b.start + r.start, b.start + r.start + r.text.length, r.style, spans),
+    );
+    return { kind: 'text', runs };
+  });
+}
+
+function pieceSpans(pieces: Piece[]): Span[] {
+  let at = 0;
+  return pieces.map((p, piece) => {
+    const span = { from: at, to: at + p.text.length, piece };
+    at = span.to;
+    return span;
+  });
+}
+
+/** The runs of text[from, to) in one style, cut at every span edge. Text no span covers has piece null. */
+function cut(text: string, from: number, to: number, style: Run['style'], spans: Span[]): Run[] {
+  const runs: Run[] = [];
+  const add = (a: number, b: number, piece: number | null) =>
+    runs.push({ text: text.slice(a, b), style, piece });
+  let at = from;
+  for (const s of spans) {
+    if (at >= to) break;
+    if (s.to <= at || s.from >= to) continue;
+    if (s.from > at) add(at, s.from, null);
+    const end = Math.min(to, s.to);
+    add(Math.max(at, s.from), end, s.piece);
+    at = end;
+  }
+  if (at < to) add(at, to, null);
+  return runs;
 }
 
 const KEY = 'xenithium.chat/1';

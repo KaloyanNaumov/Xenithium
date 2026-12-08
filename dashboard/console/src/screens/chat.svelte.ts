@@ -20,6 +20,7 @@ import {
   type Conversation,
   type Message,
   type Piece,
+  pieceOf,
 } from '../lib/logic/chat.ts';
 import { pricesInUse, requestCost } from '../lib/logic/cost.ts';
 import type { AppState } from '../lib/state/app.svelte.ts';
@@ -220,17 +221,8 @@ export class ChatState {
         if (text !== '' || thought !== '') {
           last = performance.now();
           first ??= last;
-          const x = chunk.xenithium;
-          if (x && 'source' in x && text !== '')
-            pieces.push({
-              text,
-              source: x.source,
-              step: x.step,
-              drafted: x.drafted,
-              accepted: x.accepted,
-              logprob: x.logprob ?? null,
-              t_ms: x.t_ms ?? null,
-            });
+          // A traced request's text is pieced by its trace; an untraced answer has no pieces at all.
+          if (trace && text !== '') pieces.push(pieceOf(text, chunk.xenithium, pieces.at(-1)?.step ?? 0));
           m = { ...m, text: m.text + text, thinking: m.thinking + thought };
         }
         if (chunk.usage)
