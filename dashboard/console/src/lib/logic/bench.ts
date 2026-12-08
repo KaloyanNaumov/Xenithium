@@ -132,7 +132,9 @@ export function compare(a: BenchRun, b: BenchRun): Comparison {
   const byStreams = a.results.streams.flatMap((x) => {
     const y = b.results.streams.find((s) => s.streams === x.streams);
     const d = y ? f.relative(x.all_tok_s, y.all_tok_s) : null;
-    return y && d !== null ? [{ streams: x.streams, a: x.all_tok_s, b: y.all_tok_s, change: d }] : [];
+    return y && d !== null && x.all_tok_s !== null && y.all_tok_s !== null
+      ? [{ streams: x.streams, a: x.all_tok_s, b: y.all_tok_s, change: d }]
+      : [];
   });
 
   return {
@@ -163,9 +165,16 @@ function measures(a: BenchRun, b: BenchRun): Comparison['measures'] {
     0,
     ...a.results.streams.map((s) => s.streams).filter((n) => b.results.streams.some((s) => s.streams === n)),
   );
-  add('Per stream, 1 stream', at(a, 1)?.per_stream_tok_s, at(b, 1)?.per_stream_tok_s, f.tokPerSec);
-  if (most > 1)
-    add(`All streams, ${most} streams`, at(a, most)?.all_tok_s, at(b, most)?.all_tok_s, f.tokPerSec);
+  add('Decode, 1 stream', at(a, 1)?.per_stream_tok_s, at(b, 1)?.per_stream_tok_s, f.tokPerSec);
+  if (most > 1) {
+    add(`Decode, ${most} streams`, at(a, most)?.decode_tok_s, at(b, most)?.decode_tok_s, f.tokPerSec);
+    add(
+      `End to end, ${most} streams (prompt reading included)`,
+      at(a, most)?.all_tok_s,
+      at(b, most)?.all_tok_s,
+      f.tokPerSec,
+    );
+  }
   // A decode number without acceptance cannot be interpreted.
   add('Tokens per step', a.results.tokens_per_step, b.results.tokens_per_step, (n) => f.fixed(n, 2));
   add('Accepted drafts per step', a.results.accepted_per_step, b.results.accepted_per_step, (n) =>

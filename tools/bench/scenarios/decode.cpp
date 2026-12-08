@@ -115,7 +115,11 @@ class Decode final : public Scenario {
       if (const auto it = by_category.find(usual.category); it != by_category.end()) {
         tps[it->first] = summarize(it->second.metric(std::string(metric::kDecode), "tok/s", Better::higher).samples).median;
         result.rows.push_back(std::move(it->second));
+        by_category.erase(it);
       }
+    // Categories no mix weighs (a caller's own prompts, such as the console's documents) keep their rows: their
+    // rates are measured, only the mixes leave them out.
+    for (auto &entry : by_category) result.rows.push_back(std::move(entry.second));
     // the asked mix first (it heads the decode figure and carries the power), then benchmark and agentic where not asked
     std::vector<Mix> mixes = {mix};
     for (const WeightMix &m : headline_mixes())

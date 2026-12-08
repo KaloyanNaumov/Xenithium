@@ -1,6 +1,7 @@
 // Scenario "concurrency": N users at once, each sending its next request when the last one is answered (a closed
-// loop). The server's throughput is the tokens of all of them per second; what one user sees is the per-request rate
-// and the TTFT, whose worst case shows requests waiting for a slot or for someone else's prefill.
+// loop). The server's throughput is the tokens of all of them per second of wall time (prompt reading included); its
+// decode rate, from the server's counters, is the same tokens per second of its decode steps; what one user sees is
+// the per-request rate and the TTFT, whose worst case shows requests waiting for a slot or for someone else's prefill.
 #include <algorithm>
 
 #include "scenario.hpp"
@@ -38,9 +39,11 @@ class Concurrency final : public Scenario {
         requests.push_back(session.sampled(prompt));
       }
       const PowerSpan power(session);
+      const std::optional<ServerCounters> before = session.counters();
       const Clock::time_point started = Clock::now();
       const std::vector<Sample> samples = session.run_closed_loop(requests, static_cast<int>(level));
       const double wall_s = std::chrono::duration<double>(Clock::now() - started).count();
+      const std::optional<ServerCounters> after = before ? session.counters() : std::nullopt;
 
       Row row = Row::with_labels({{"streams", std::to_string(level)}});
       int64_t tokens = 0;
@@ -50,12 +53,15 @@ class Concurrency final : public Scenario {
         add_decode_metrics(row, sample);
       }
       if (tokens > 0) row.metric(std::string(metric::kTotal), "tok/s", Better::higher).samples.push_back(static_cast<double>(tokens) / wall_s);
+      if (before && after)
+        if (const std::optional<double> rate = decode_rate(*before, *after))
+          row.metric(std::string(metric::kServerDecode), "tok/s", Better::higher).samples.push_back(*rate);
       power.add_to(row, tokens);
       session.progress("concurrency: " + std::to_string(level) + " streams done");
       result.rows.push_back(std::move(row));
     }
     result.charts = {
-        {ChartKind::line, "Throughput by streams", "streams", {std::string(metric::kTotal), std::string(metric::kDecode)}, true},
+        {ChartKind::line, "Throughput by streams", "streams", {std::string(metric::kTotal), std::string(metric::kServerDecode), std::string(metric::kDecode)}, true},
         {ChartKind::range, "Time to first token by streams", "streams", {std::string(metric::kTtft)}, false},
         {ChartKind::bars, "Tokens per joule by streams", "streams", {std::string(metric::kEfficiency)}, false},
     };

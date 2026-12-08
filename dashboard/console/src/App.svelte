@@ -8,7 +8,7 @@
   import TopBar from './components/TopBar.svelte';
   import { AppState, setApp } from './lib/state/app.svelte.ts';
   import { REQUEST_TRACE } from './lib/features.ts';
-  import type { Screen } from './lib/state/route.ts';
+  import { samePage, type Screen } from './lib/state/route.ts';
   import Benchmarks from './screens/Benchmarks.svelte';
   import Chat from './screens/Chat.svelte';
   import Configure from './screens/Configure.svelte';
@@ -86,12 +86,15 @@
   }
 
   function onhashchange(): void {
-    const before = app.router.route.screen;
+    const before = app.router.route;
     app.router.onHashChange();
     menuOpen = false;
+    // Another model on Configure or Presets keeps the window where it was: scrolling up would make the page jump.
+    if (samePage(before, app.router.route)) return;
     window.scrollTo(0, 0);
     // A new page: keyboard and screen reader start at its content, not back in the menu.
-    if (app.router.route.screen !== before) void tick().then(() => main?.focus({ preventScroll: true }));
+    if (app.router.route.screen !== before.screen)
+      void tick().then(() => main?.focus({ preventScroll: true }));
   }
 
   function onbeforeunload(e: BeforeUnloadEvent): void {

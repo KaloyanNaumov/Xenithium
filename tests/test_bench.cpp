@@ -173,6 +173,13 @@ void test_counters() {
   CHECK(lines.size() == 2 && lines[0] == "server: 4.50 tokens per speculative step over 200 steps" && lines[1] == "server: its prefix cache served 3000 of 4000 prompt tokens",
         "counters: tokens per speculative step and prefix-cache share from two readings (%zu lines)", lines.size());
   CHECK(b::describe_delta(b::parse_counters(""), b::parse_counters("")).empty(), "counters: nothing to say without counters");
+  const std::string loop_before = "vllm:generation_tokens_total 1000\nxenithium:loop_seconds_total{model_name=\"m\",phase=\"prefill\"} 50\n"
+                                  "xenithium:loop_seconds_total{model_name=\"m\",phase=\"decode\"} 10\n";
+  const std::string loop_after = "vllm:generation_tokens_total 13000\nxenithium:loop_seconds_total{model_name=\"m\",phase=\"prefill\"} 58\n"
+                                 "xenithium:loop_seconds_total{model_name=\"m\",phase=\"decode\"} 20\n";
+  const std::optional<double> rate = b::decode_rate(b::parse_counters(loop_before), b::parse_counters(loop_after));
+  CHECK(rate && *rate == 1200 && !b::decode_rate(b::parse_counters(before), b::parse_counters(after)),
+        "counters: the decode rate is tokens per second of decode steps, prompt reading left out; none without the decode-time series");
 }
 
 void test_endpoint() {

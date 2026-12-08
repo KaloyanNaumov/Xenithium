@@ -32,7 +32,7 @@ Console::Console(ConsoleOptions options)
               .model_envs_dir = paths.model_envs_dir,
               .api_keys_file = join_path(paths.console_dir, std::string(kConsoleKeysFileName))},
              catalog, models, engine, events, log, activity, alerts, [this] { return admin_token(store); }),
-      relay(engine, events),
+      relay(engine, events, alerts),
       access(std::move(options.bind), std::move(options.environment), store) {
   add_all_routes(router, *this);
 }

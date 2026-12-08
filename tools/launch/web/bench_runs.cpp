@@ -135,7 +135,8 @@ ModelSpeed BenchRunStore::speed_of(const std::string &model_id) const {
         for (const json::Value &s : streams->arr) {
           const int64_t n = int_at(s, "streams").value_or(0);
           if (n == 1) speed.decode_tps = number_at(s, "per_stream_tok_s").value_or(speed.decode_tps);
-          if (n > 0) speed.all_tps_by_streams[n] = number_at(s, "all_tok_s").value_or(0);
+          if (n > 0)
+            if (const std::optional<double> all = number_at(s, "all_tok_s")) speed.all_tps_by_streams[n] = *all;
         }
     if (const std::optional<bench::Run> run = measured_run(r)) {
       std::vector<double> rates;

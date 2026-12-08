@@ -16,6 +16,8 @@ export class ConfigureState {
   query = $state('');
   /** Category cards that also list the settings this model does not read */
   readonly openGroups = new SvelteSet<string>();
+  /** Category cards whose rows are shown: all start folded, a click, a link or a search opens one */
+  readonly expandedGroups = new SvelteSet<string>();
   /** The categories this model reads nothing of are shown as cards, not one line */
   unreadGroupsShown = $state(false);
 
@@ -71,6 +73,7 @@ export class ConfigureState {
     const c = this.draft.catalogue;
     const d = c ? find(c, key) : undefined;
     if (!c || !d) return;
+    this.expandedGroups.add(d.group);
     if (!d.relevant) {
       this.openGroups.add(d.group);
       if (!c.settings.some((s) => s.group === d.group && s.relevant)) this.unreadGroupsShown = true;

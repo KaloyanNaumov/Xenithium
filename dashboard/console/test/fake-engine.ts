@@ -496,6 +496,7 @@ export class FakeEngine {
       temperature?: number;
       top_p?: number;
       seed?: number;
+      max_tokens?: number;
     };
     const id = `chatcmpl-${Math.random().toString(16).slice(2, 6)}`;
     // The generation trace: the level asked for, capped by XEN_TRACE. true means light.
@@ -577,12 +578,14 @@ export class FakeEngine {
       }
       i = ANSWER.length;
     }
-    while (i < ANSWER.length && open) {
+    // The reply ends at its token limit, as the engine's does ("length").
+    const limit = Math.min(ANSWER.length, b.max_tokens ?? ANSWER.length);
+    while (i < limit && open) {
       step++;
       // one step: the accepted drafts, then the model's own token
       const drafts: string[] = [];
-      while (ANSWER[i]?.draft && drafts.length < 3) drafts.push(ANSWER[i++]!.t);
-      const own = ANSWER[i] && !ANSWER[i]!.draft ? ANSWER[i++]!.t : null;
+      while (ANSWER[i]?.draft && drafts.length < 3 && i < limit) drafts.push(ANSWER[i++]!.t);
+      const own = ANSWER[i] && !ANSWER[i]!.draft && i < limit ? ANSWER[i++]!.t : null;
       const x = (source: TraceInfo['source']): TraceInfo => ({
         step,
         drafted: 3,
@@ -596,7 +599,7 @@ export class FakeEngine {
       await wait(pace);
     }
     if (!open) return;
-    send(chunk({}, undefined, 'stop'));
+    send(chunk({}, undefined, i < ANSWER.length ? 'length' : 'stop'));
     const prompt = 620 + (b.messages ?? []).reduce((s, m) => s + Math.ceil(m.content.length / 4), 0);
     send({
       id,

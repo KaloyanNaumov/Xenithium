@@ -169,6 +169,12 @@
     <p class="lbl">
       Stopped. {#if last}<button type="button" class="link" onclick={onretry}>Answer again</button>{/if}
     </p>
+  {:else if m.cut}
+    <p class="lbl">
+      {m.text === '' ? 'The reply ran out of tokens while thinking' : 'The reply stopped at its token limit'}:
+      raise Most tokens in a reply in This chat.
+      {#if last}<button type="button" class="link" onclick={onretry}>Answer again</button>{/if}
+    </p>
   {/if}
 
   {#if stats && usage}

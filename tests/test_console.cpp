@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -562,8 +563,9 @@ void test_relay() {
   HttpServer engine([&stub](const http::Request &q, const Peer &p, Response &r) { stub.handle(q, p, r); });
   engine.start("127.0.0.1", 0);
   EventHub hub;
+  ConsoleAlerts alerts(hub);
   EngineClient client([] { return std::string(kAdminToken); });
-  EngineRelay relay(client, hub);
+  EngineRelay relay(client, hub, alerts);
   const std::shared_ptr<Subscriber> s = hub.subscribe();
   std::atomic<int> ticks{0};
   const EventHub::Subscription listening = hub.on_engine_event([&ticks](std::string_view name, std::string_view) {
@@ -592,14 +594,25 @@ void test_relay() {
       std::chrono::seconds(5));
   expect(seen.find("event: engine.reset\ndata: {\"connected\":false}") != std::string::npos, "relay: a stopped server -> engine.reset connected false");
 
-  // An engine that ends each stream after its first event is asked again about once a second, not in a tight loop.
+  // An engine that ends each stream after its first event is asked again after a wait that doubles, not in a tight
+  // loop, and after kShortStreamsBeforeAlert such streams the console says to restart the server.
+  expect(EngineRelay::retry_after_short_streams(1) == std::chrono::seconds(1) && EngineRelay::retry_after_short_streams(2) == std::chrono::seconds(2) &&
+             EngineRelay::retry_after_short_streams(4) == std::chrono::seconds(8) && EngineRelay::retry_after_short_streams(6) == std::chrono::seconds(30) &&
+             EngineRelay::retry_after_short_streams(1000) == std::chrono::seconds(30),
+         "relay: the wait after short streams doubles from 1 s up to 30 s");
+  const auto short_alert_active = [&alerts] {
+    return std::ranges::any_of(alerts.active(), [](const ConsoleAlert &a) { return a.id == EngineRelay::kShortStreamsAlertId; });
+  };
   stub.short_streams = true;
   const int streams_before = stub.streams;
   client.set_endpoint(EngineEndpoint{.host = "127.0.0.1", .port = engine.port(), .pid = 8});
-  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
-  client.set_endpoint(std::nullopt);
+  wait_for(short_alert_active, std::chrono::seconds(8));
   const int asked = stub.streams - streams_before;
-  expect(asked >= 1 && asked <= 4, "relay: streams that end at once are retried after a wait (" + std::to_string(asked) + " in 2.5 s)");
+  expect(short_alert_active() && asked == EngineRelay::kShortStreamsBeforeAlert,
+         "relay: streams that end at once are retried after a growing wait, then raise the alert (" + std::to_string(asked) + " streams)");
+  client.set_endpoint(std::nullopt);
+  wait_for([&] { return !short_alert_active(); }, std::chrono::seconds(5));
+  expect(!short_alert_active(), "relay: the short-stream alert clears when the server goes");
   relay.stop();
   stub.stopping = true;
   engine.stop();

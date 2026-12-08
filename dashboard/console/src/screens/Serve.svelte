@@ -17,6 +17,7 @@
   import * as f from '../lib/format/format.ts';
   import { totalWatts } from '../lib/logic/cost.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
+  import { glide } from '../lib/motion.ts';
   import { WINDOW_MS } from '../lib/state/history.ts';
   import { href } from '../lib/state/route.ts';
   import { ServeState } from './serve.svelte.ts';
@@ -32,6 +33,9 @@
   });
 
   const t = $derived(app.tick);
+  // The live numbers glide to each new value (twice a second) instead of jumping.
+  const genShown = glide(() => app.genTokS);
+  const stepShown = glide(() => t?.step_ms?.p50 ?? null);
   const server = $derived(app.server);
   const starting = $derived(
     server !== null && ['loading', 'warming', 'restarting', 'draining', 'stopping'].includes(server.state),
@@ -330,7 +334,7 @@
   <div class="tiles">
     <Tile
       label="Decode step, p50"
-      value={t?.step_ms ? f.ms(t.step_ms.p50) : f.DASH}
+      value={stepShown.current === null ? f.DASH : f.ms(stepShown.current)}
       sub={s.ratio === null
         ? t?.decode_floor_ms === null
           ? 'floor not measured by this engine'
@@ -361,9 +365,11 @@
     </div>
     <Tile
       label="All streams"
-      value={f.tokPerSec(t?.gen_tok_s)}
-      sub="{s.running.length} of {s.slotCount} streams busy, {f.int(s.waiting)} waiting"
+      value={f.tokPerSec(genShown.current)}
+      sub="last 5 s · now {f.tokPerSec(t?.gen_tok_s)} · {s.running
+        .length} of {s.slotCount} streams busy, {f.int(s.waiting)} waiting"
       short="{s.running.length} of {s.slotCount} busy"
+      title="Tokens of all streams per second over the last 5 seconds, prompt reading included. Now: the last half second."
     />
     <Tile
       label="KV pool"

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineTick, HistoryPoint } from '../api/types.ts';
 import { order, splitText, type AlertView } from './alerts.ts';
-import { href, parseHash } from './route.ts';
-import { backfill, loopShares, mergeTicks, push, WINDOW_MS } from './history.ts';
+import { href, parseHash, samePage } from './route.ts';
+import { backfill, loopShares, mergeTicks, push, rateOver, WINDOW_MS } from './history.ts';
 
 const point = (t_ms: number, over: Partial<HistoryPoint> = {}): HistoryPoint => ({
   t_ms,
@@ -31,6 +31,18 @@ const tick = (t_ms: number, gen: number, p50: number | null): EngineTick => ({
 });
 
 describe('history', () => {
+  it('weighs each tick by the time it covers', () => {
+    const long = { ...tick(1, 100, 10), interval_ms: 1500 };
+    const short = { ...tick(2, 500, 10), interval_ms: 500 };
+    expect(mergeTicks([long, short])?.gen_tok_s).toBe(200);
+    expect(rateOver([long, short])).toBe(200);
+  });
+  it('rates the newest ticks that cover the window', () => {
+    const ticks = Array.from({ length: 20 }, (_, i) => tick(i, i < 10 ? 1000 : 1200, 10));
+    expect(rateOver(ticks, 5000)).toBe(1200);
+    expect(rateOver(ticks, 10_000)).toBe(1100);
+    expect(rateOver([])).toBeNull();
+  });
   it('merges the ticks between two redraws', () => {
     const p = mergeTicks([tick(1, 100, 10), tick(2, 200, null)]);
     expect(p).toMatchObject({ t_ms: 2, gen_tok_s: 150, step_ms_p50: 10, running: 3 });
@@ -104,4 +116,12 @@ describe('routes', () => {
     expect(r.query.get('id')).toBe('bench:151');
   });
   it('survives a mangled link', () => expect(parseHash('#/presets/%E0%A4').arg).toBeNull());
+  it('keeps another model or another query on the same page', () => {
+    const at = (hash: string) => parseHash(hash);
+    expect(samePage(at('#/configure/a'), at('#/configure/b'))).toBe(true);
+    expect(samePage(at('#/presets/a'), at('#/presets/b?id=x'))).toBe(true);
+    expect(samePage(at('#/configure/a'), at('#/configure/a?setting=XEN_SLOTS'))).toBe(true);
+    expect(samePage(at('#/configure/a'), at('#/presets/a'))).toBe(false);
+    expect(samePage(at('#/lab'), at('#/lab/trace'))).toBe(false);
+  });
 });

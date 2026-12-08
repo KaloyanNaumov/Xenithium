@@ -261,9 +261,11 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
 - Pick the model at the top (**All N models** lists every checkpoint found in the models folder; a model the engine
   cannot serve is shown with the reason, and Configure says that reason instead of planning it).
 - The settings come as one card per category (Model and network, Capacity and memory, Speculative decoding, ...), each
-  with how many of its settings are changed or have a problem. **Find a setting** filters every card. Settings the
+  with how many of its settings are changed or have a problem. The cards open folded, a heading per category: click
+  one to unfold it (**Unfold all** / **Fold all** beside the search). **Find a setting** filters every card and shows
+  the matching ones unfolded; a link to a setting (from a problem, a plan or search) unfolds its card. Settings the
   model does not read are folded away: **Show** at the foot of a card lists its own, and categories the model reads
-  nothing of are one line at the end.
+  nothing of are one line at the end. Choosing another model keeps the page where it was.
 - Choosing a setting opens it full width right under its card: what it gives, what it takes, whether it changes the
   output ("changes output") and its memory, with the plan of each of its values. Search with `/`; the up and down
   arrows move through the settings.
@@ -290,9 +292,11 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
   read so far with the time left, and **Cancel**; while serving, **Restart** and **Stop**. A restart lets running
   replies finish first. A server that has not ended 5 seconds after **Stop** gets **Kill now**. While a benchmark or
   a Lab experiment holds the server, Restart and Stop wait for it: cancel the run first.
-- Live numbers, refreshed every second: speed for all streams and per stream, decode step time against its floor,
-  tokens per step, the KV pool, each stream's state, and where the step loop's time goes. The last 15 minutes are
-  kept.
+- Live numbers, refreshed twice a second (every tick of the server), gliding to each new value: speed for all streams
+  and per stream, decode step time against its floor, tokens per step, the KV pool, each stream's state, and where
+  the step loop's time goes. **All streams** is the tokens of every stream per second over the last 5 seconds (prompt
+  reading included, as the launcher's terminal view counts it over about 6 seconds); "now" under it is the last half
+  second, which runs higher between prompt reads. The last 15 minutes are kept.
 - When the server stops on an error, the error and its log line are shown, with **Open logs**.
 
 **Power and cost** (Run): what the cards (and the host) draw and what it costs.
@@ -307,11 +311,20 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
 tokens, first-token time, speed and client), the console's own lines and the benchmarks', with filters (by level, by
 source) and search.
 
-**Benchmarks** (Measure): measure the running model.
-- **Measure** runs a benchmark preset (**Quick** or **Full**, or your own) with the current settings or a settings
+**Benchmarks** (Measure): measure the running model, in three tabs.
+- **Results**: the runs, kept with the settings they ran with: **Compare runs**, the HTML **Report**, export and
+  import. Each run shows three speeds. **1 stream, decode**: one request alone, its tokens per second after the first
+  token. **N streams, decode**: the server's tokens per second of its decode steps at the most streams, prompt reading
+  left out (the speed the server decodes at). **N streams, end to end**: every token over the wall time, so it also
+  pays for reading each request's prompt; with the quick preset's 2,048-token prompts and 256-token replies prompt
+  reading takes a large share of the time, so this is well below decode. Runs made before the console recorded the
+  server's decode speed show a dash there.
+- **Run** runs a benchmark preset (**Quick** or **Full**, or your own) with the current settings or a settings
   preset; the estimate in minutes is shown before it starts. While it runs, the server is reserved: launch, stop and
   other runs wait. A run with a settings preset relaunches the model with it and puts the saved settings back after.
-- Runs are kept with the settings they ran with: **Compare runs**, the HTML **Report**, export and import.
+  Its progress and its result are on **Results**.
+- **Presets**: the benchmark presets, the chosen one's description beside the list, **Run with it**, and (for your
+  own) **Edit**, **Copy**, **Delete**; built-in presets are copied, never changed.
 - **New benchmark preset** has two forms. **Simple**: streams at once, prompt and reply lengths, context depths and
   repeats (decode, the concurrency sweep, prefill and decode at depth). **Scenarios**: any of the bench's scenarios
   (the ones `xenithium-bench list` shows) in the order you choose, each with its own parameters; an empty field keeps
@@ -378,7 +391,7 @@ stay local. Checkpoints are found in the models folder: `XEN_MODELS_DIR` in `ser
 | The plan says it will not load | The plan names the setting to change (fewer streams, a shorter context, a smaller KV pool); **Go to setting** opens it |
 | The plan did not run | The reason says why: `build/xenithium-server` missing (`scripts/build-host.sh xenithium-server`), or it timed out (edit a value to run it again) |
 | Launch fails or the server stops | Serve shows the error and its log line; **Logs** has the whole server log |
-| Serve shows no live numbers (decode step, tokens per step, streams) while the model serves | The model server was built before the console: `scripts/build-console.sh`, then **Stop** and **Launch** the model so the new server runs |
+| Serve shows no live numbers (decode step, tokens per step, streams) while the model serves, or the alert "The server keeps ending its live stream" | The model server was built before the console: `scripts/build-console.sh`, then **Stop** and **Launch** the model so the new server runs |
 | Power shows "no energy counter" | The card's driver exposes no energy counter to this user; power and cost stay empty for it |
 | Host power is marked "~" | The host's counter is readable by root only; the tariff's host estimate is used |
 | API keys say the server does not check them | The running server is an older build: rebuild (`scripts/build-console.sh`) and restart it from Serve |

@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test';
 import { expect, go, test } from './helpers.ts';
 
 test.describe('Power and cost', () => {
@@ -218,63 +219,73 @@ test.describe('Benchmarks', () => {
     await expect(page.locator('main')).toContainText('Not comparable: different machines');
   });
 
-  test('runs one, shows its phases and lists it', async ({ page }) => {
+  const tabs = (page: Page) => page.getByRole('navigation', { name: 'Benchmarks views' });
+
+  test('runs one from the Run tab, shows its phases and lists it', async ({ page }) => {
     await go(page, '#/benchmarks');
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    const dialog = page.getByRole('dialog', { name: 'Run a benchmark' });
-    await expect(dialog.getByRole('radio', { name: /^Quick/ })).toBeChecked();
-    await expect(dialog).toContainText(/~\s6 min/);
-    await expect(dialog).toContainText('Serving stops while it runs, and starts again afterwards.');
-    await dialog.getByRole('button', { name: 'Run benchmark' }).click();
+    await tabs(page).getByRole('link', { name: 'Run' }).click();
+    await expect(page).toHaveURL(/#\/benchmarks\/qwen38-flash-next\?tab=run/);
+    const run = page.getByRole('region', { name: 'Run a benchmark' });
+    await expect(run.getByRole('radio', { name: /^Quick/ })).toBeChecked();
+    await expect(run).toContainText(/~\s6 min/);
+    await expect(run).toContainText('Serving stops while it runs, and starts again afterwards.');
+    await run.getByRole('button', { name: 'Run benchmark' }).click();
+    // The run's progress and its result are on Results.
+    await expect(tabs(page).getByRole('link', { name: 'Results' })).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('main')).toContainText('Run 152');
     await expect(page.locator('main')).toContainText(/Concurrency sweep|Prefill by depth/);
     await expect(page.getByLabel('Compare run 152')).toBeVisible({ timeout: 10_000 });
   });
 
   test('makes, edits, copies, runs and deletes a benchmark preset', async ({ page }) => {
-    await go(page, '#/benchmarks');
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    const dialog = page.getByRole('dialog');
-    await dialog.getByRole('button', { name: 'New benchmark preset' }).click();
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
-    await expect(dialog).toContainText('Enter a name.');
+    await go(page, '#/benchmarks?tab=presets');
+    const list = page.getByRole('region', { name: 'Benchmark presets' });
+    await list.getByRole('button', { name: 'New benchmark preset' }).click();
+    const editor = page.getByRole('region', { name: 'New benchmark preset' });
+    await editor.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await expect(editor).toContainText('Enter a name.');
 
-    await dialog.getByLabel('Name').fill('Long agents');
-    await dialog.getByLabel('Streams at once').fill('1, 8, two');
-    await dialog.getByLabel('Streams at once').blur();
-    await expect(dialog).toContainText('Enter numbers separated by commas');
-    await dialog.getByLabel('Streams at once').fill('1, 8');
-    await dialog
+    await editor.getByLabel('Name').fill('Long agents');
+    await editor.getByLabel('Streams at once').fill('1, 8, two');
+    await editor.getByLabel('Streams at once').blur();
+    await expect(editor).toContainText('Enter numbers separated by commas');
+    await editor.getByLabel('Streams at once').fill('1, 8');
+    await editor
       .getByRole('group', { name: 'Common stream counts' })
       .getByRole('button', { name: '32' })
       .click();
-    await expect(dialog.getByLabel('Streams at once')).toHaveValue('1, 8, 32');
-    await dialog.getByLabel('Prompt, tokens').fill('32K');
-    await dialog.getByLabel('Reply, tokens').fill('512');
-    await dialog.getByLabel('Context depths, tokens').fill('2M');
-    await dialog.getByLabel('Context depths, tokens').blur();
-    await expect(dialog).toContainText('2,097,152 is more than this model supports (1,048,576).');
-    await dialog.getByLabel('Context depths, tokens').fill('');
-    await expect(dialog).toContainText('Measures: decode, concurrency sweep.');
-    await expect(dialog).toContainText(/Takes ~/);
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await expect(editor.getByLabel('Streams at once')).toHaveValue('1, 8, 32');
+    await editor.getByLabel('Prompt, tokens').fill('32K');
+    await editor.getByLabel('Reply, tokens').fill('512');
+    await editor.getByLabel('Context depths, tokens').fill('2M');
+    await editor.getByLabel('Context depths, tokens').blur();
+    await expect(editor).toContainText('2,097,152 is more than this model supports (1,048,576).');
+    await editor.getByLabel('Context depths, tokens').fill('');
+    await expect(editor).toContainText('Measures: decode, concurrency sweep.');
+    await expect(editor).toContainText(/Takes ~/);
+    await editor.getByRole('button', { name: 'Save benchmark preset' }).click();
 
-    await expect(dialog.getByRole('radio', { name: /^Long agents/ })).toBeChecked();
-    await expect(dialog).toContainText('1 to 32 streams · 32K prompts, 512-token replies');
-    await expect(dialog).toContainText('32 streams, 16 slots');
+    const shown = page.getByRole('region', { name: 'Long agents' });
+    await expect(shown).toContainText('1 to 32 streams · 32K prompts, 512-token replies');
+    await expect(list.getByRole('button', { name: /^Long agents/ })).toHaveAttribute('aria-current', 'true');
 
-    await dialog.getByRole('button', { name: 'Edit' }).click();
-    await dialog.getByLabel('Repeats').fill('2');
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
-    await expect(dialog).toContainText('2 repeats');
+    await shown.getByRole('button', { name: 'Edit' }).click();
+    const editing = page.getByRole('region', { name: 'Edit benchmark preset' });
+    await editing.getByLabel('Repeats').fill('2');
+    await editing.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await expect(shown).toContainText('2 repeats');
 
-    await dialog.getByRole('button', { name: 'Copy', exact: true }).click();
-    await dialog.getByLabel('Name').fill('Long agents');
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
-    await expect(dialog).toContainText('A benchmark preset named "Long agents" exists.');
-    await dialog.getByRole('button', { name: 'Back' }).click();
+    await shown.getByRole('button', { name: 'Copy', exact: true }).click();
+    await editor.getByLabel('Name').fill('Long agents');
+    await editor.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await expect(editor).toContainText('A benchmark preset named "Long agents" exists.');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
 
-    await dialog.getByRole('button', { name: 'Run benchmark' }).click();
+    await shown.getByRole('link', { name: 'Run with it' }).click();
+    const run = page.getByRole('region', { name: 'Run a benchmark' });
+    await expect(run.getByRole('radio', { name: /^Long agents/ })).toBeChecked();
+    await expect(run).toContainText('32 streams, 16 slots');
+    await run.getByRole('button', { name: 'Run benchmark' }).click();
     await expect(page.getByLabel('Compare run 152')).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('main')).toContainText('Long agents');
 
@@ -284,32 +295,32 @@ test.describe('Benchmarks', () => {
     await expect(page.locator('main')).toContainText('Not comparable: different prompt or reply lengths');
     await expect(page.locator('main')).toContainText('No verdict');
 
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    await dialog.getByRole('radio', { name: /^Long agents/ }).check();
-    await dialog.getByRole('button', { name: 'Delete' }).click();
-    await dialog.getByRole('button', { name: 'Delete' }).click();
-    await expect(dialog.getByRole('radio', { name: /^Long agents/ })).toHaveCount(0);
+    await tabs(page).getByRole('link', { name: 'Presets' }).click();
+    await list.getByRole('button', { name: /^Long agents/ }).click();
+    await shown.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+    await expect(list.getByRole('button', { name: /^Long agents/ })).toHaveCount(0);
   });
 
   test('makes, edits, runs and deletes a preset of chosen scenarios', async ({ page }) => {
-    await go(page, '#/benchmarks');
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    const dialog = page.getByRole('dialog');
-    await dialog.getByRole('button', { name: 'New benchmark preset' }).click();
-    await dialog.getByLabel('Name').fill('Long context check');
+    await go(page, '#/benchmarks?tab=presets');
+    const list = page.getByRole('region', { name: 'Benchmark presets' });
+    await list.getByRole('button', { name: 'New benchmark preset' }).click();
+    const editor = page.getByRole('region', { name: 'New benchmark preset' });
+    await editor.getByLabel('Name').fill('Long context check');
 
     // The simple fields become the steps they run.
-    await dialog.getByRole('button', { name: 'Scenarios', exact: true }).click();
-    const steps = dialog.getByRole('list', { name: 'Scenarios, in the order they run' });
+    await editor.getByRole('button', { name: 'Scenarios', exact: true }).click();
+    const steps = page.getByRole('list', { name: 'Scenarios, in the order they run' });
     await expect(steps.getByRole('listitem')).toHaveCount(4);
     await expect(
       steps.getByRole('listitem', { name: 'Step 2: concurrency' }).getByLabel('levels', { exact: true }),
     ).toHaveValue('1,2,4,8,16');
 
     // A suite copies its steps and the parameters it changes.
-    await dialog.getByLabel('Start from').selectOption('suite:long');
+    await editor.getByLabel('Start from').selectOption('suite:long');
     await expect(steps.getByRole('listitem')).toHaveCount(4);
-    await expect(dialog).toContainText(/Takes ~\s?\d+ min and the time of needle, turns \(not estimated\)\./);
+    await expect(editor).toContainText(/Takes ~\s?\d+ min and the time of needle, turns \(not estimated\)\./);
     const prefill = steps.getByRole('listitem', { name: 'Step 1: prefill' });
     await expect(prefill).toContainText('Prompt processing by depth');
     await expect(prefill.getByLabel('depths', { exact: true })).toHaveValue('32000,64000,128000,250000');
@@ -319,77 +330,89 @@ test.describe('Benchmarks', () => {
     await prefill.getByLabel('runs', { exact: true }).fill('1');
 
     // Move, remove and add steps.
-    await dialog.getByRole('button', { name: 'Move step 3 up' }).click();
+    await editor.getByRole('button', { name: 'Move step 3 up' }).click();
     await expect(steps.getByRole('listitem').nth(1)).toHaveAccessibleName('Step 2: needle');
-    await dialog.getByRole('button', { name: 'Remove step 4' }).click();
-    await dialog.getByRole('button', { name: 'Add a scenario' }).click();
-    await dialog
+    await editor.getByRole('button', { name: 'Remove step 4' }).click();
+    await editor.getByRole('button', { name: 'Add a scenario' }).click();
+    await editor
       .getByRole('list', { name: 'Scenarios of the bench' })
       .getByRole('button', { name: /^Answer quality/ })
       .click();
     await expect(steps.getByRole('listitem')).toHaveCount(4);
     await expect(steps.getByRole('listitem').nth(3)).toHaveAccessibleName('Step 4: quality');
-    await expect(dialog).toContainText('the time of needle, quality (not estimated)');
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await expect(editor).toContainText('the time of needle, quality (not estimated)');
+    await editor.getByRole('button', { name: 'Save benchmark preset' }).click();
 
-    await expect(dialog.getByRole('radio', { name: /^Long context check/ })).toBeChecked();
-    await expect(dialog).toContainText(
+    const shown = page.getByRole('region', { name: 'Long context check' });
+    await expect(shown).toContainText(
       "4 scenarios: prefill, needle, deep-decode, quality · the bench's own prompts",
     );
 
     // It opens on its steps; the simple form stays a click away.
-    await dialog.getByRole('button', { name: 'Edit' }).click();
-    await expect(dialog.getByRole('button', { name: 'Scenarios', exact: true })).toHaveAttribute(
+    await shown.getByRole('button', { name: 'Edit' }).click();
+    const editing = page.getByRole('region', { name: 'Edit benchmark preset' });
+    await expect(editing.getByRole('button', { name: 'Scenarios', exact: true })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
     await expect(prefill.getByLabel('runs', { exact: true })).toHaveValue('1');
-    await dialog.getByRole('button', { name: 'Remove step 4' }).click();
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
-    await expect(dialog).toContainText('3 scenarios: prefill, needle, deep-decode');
+    await editing.getByRole('button', { name: 'Remove step 4' }).click();
+    await editing.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await expect(shown).toContainText('3 scenarios: prefill, needle, deep-decode');
 
-    await dialog.getByRole('button', { name: 'Run benchmark' }).click();
+    await shown.getByRole('link', { name: 'Run with it' }).click();
+    await page
+      .getByRole('region', { name: 'Run a benchmark' })
+      .getByRole('button', { name: 'Run benchmark' })
+      .click();
     await expect(page.getByLabel('Compare run 152')).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('main')).toContainText('Long context check: prefill, needle, deep-decode');
 
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    await dialog.getByRole('radio', { name: /^Long context check/ }).check();
-    await dialog.getByRole('button', { name: 'Delete' }).click();
-    await dialog.getByRole('button', { name: 'Delete' }).click();
-    await expect(dialog.getByRole('radio', { name: /^Long context check/ })).toHaveCount(0);
+    await tabs(page).getByRole('link', { name: 'Presets' }).click();
+    await list.getByRole('button', { name: /^Long context check/ }).click();
+    await shown.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+    await expect(list.getByRole('button', { name: /^Long context check/ })).toHaveCount(0);
   });
 
   test('warns when chosen scenarios hold more streams than the settings serve', async ({ page }) => {
-    await go(page, '#/benchmarks');
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    const dialog = page.getByRole('dialog');
-    await dialog.getByRole('button', { name: 'New benchmark preset' }).click();
-    await dialog.getByLabel('Name').fill('Many streams');
-    await dialog.getByRole('button', { name: 'Scenarios', exact: true }).click();
-    const sweep = dialog
+    await go(page, '#/benchmarks?tab=presets');
+    await page
+      .getByRole('region', { name: 'Benchmark presets' })
+      .getByRole('button', { name: 'New benchmark preset' })
+      .click();
+    const editor = page.getByRole('region', { name: 'New benchmark preset' });
+    await editor.getByLabel('Name').fill('Many streams');
+    await editor.getByRole('button', { name: 'Scenarios', exact: true }).click();
+    const sweep = editor
       .getByRole('list', { name: 'Scenarios, in the order they run' })
       .getByRole('listitem', { name: 'Step 2: concurrency' });
     await sweep.getByLabel('levels', { exact: true }).fill('1, 2.5');
     await expect(sweep).toContainText('Enter whole numbers of 0 or more separated by commas');
     await sweep.getByLabel('levels', { exact: true }).fill('1, 8, 32');
-    await dialog.getByRole('button', { name: 'Save benchmark preset' }).click();
+    await editor.getByRole('button', { name: 'Save benchmark preset' }).click();
 
-    await expect(dialog.getByRole('radio', { name: /^Many streams/ })).toBeChecked();
-    await expect(dialog).toContainText('32 streams, 16 slots');
-    await dialog.getByRole('radio', { name: /^Quick/ }).check();
-    await expect(dialog).not.toContainText('32 streams, 16 slots');
+    await page
+      .getByRole('region', { name: 'Many streams' })
+      .getByRole('link', { name: 'Run with it' })
+      .click();
+    const run = page.getByRole('region', { name: 'Run a benchmark' });
+    await expect(run.getByRole('radio', { name: /^Many streams/ })).toBeChecked();
+    await expect(run).toContainText('32 streams, 16 slots');
+    await run.getByRole('radio', { name: /^Quick/ }).check();
+    await expect(run).not.toContainText('32 streams, 16 slots');
   });
 
   test('a built-in benchmark preset is copied, not changed', async ({ page }) => {
-    await go(page, '#/benchmarks');
-    await page.getByRole('button', { name: 'Run a benchmark' }).click();
-    const dialog = page.getByRole('dialog');
-    await expect(dialog.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
-    await expect(dialog.getByRole('button', { name: 'Delete' })).toHaveCount(0);
-    await dialog.getByRole('button', { name: 'Copy and edit' }).click();
-    await expect(dialog.getByLabel('Name')).toHaveValue('Quick (copy)');
-    await page.keyboard.press('Escape');
-    await expect(page.getByRole('dialog', { name: 'Run a benchmark' })).toBeVisible();
+    await go(page, '#/benchmarks?tab=presets');
+    const shown = page.getByRole('region', { name: 'Quick' });
+    await expect(shown.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+    await expect(shown.getByRole('button', { name: 'Delete' })).toHaveCount(0);
+    await shown.getByRole('button', { name: 'Copy and edit' }).click();
+    const editor = page.getByRole('region', { name: 'New benchmark preset' });
+    await expect(editor.getByLabel('Name')).toHaveValue('Quick (copy)');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
+    await expect(shown).toBeVisible();
   });
 
   test("apply goes through the preset manager's checks", async ({ page }) => {
@@ -407,7 +430,7 @@ test.describe('Benchmarks', () => {
       await expect(page.locator('main')).toContainText(
         'No runs for this model yet. A quick run takes about 6 minutes.',
       );
-      await expect(page.getByRole('button', { name: 'Run quick benchmark' })).toBeVisible();
+      await expect(page.getByRole('link', { name: 'Run quick benchmark' })).toBeVisible();
     });
   });
 });
