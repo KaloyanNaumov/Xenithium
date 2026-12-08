@@ -2047,7 +2047,7 @@ int main(int argc, char **argv) {
                           o.kv_bytes_set ? o.kv_bytes : 1, o.hot, o.pf_chunk);
     if (cmd == "serve")
       return cmd_serve_run(o.model, o.ppl, o.seqs, o.prompt_len, o.generate, o.context_set ? o.context : 0, o.pf_chunk, o.graphs, o.hot_rank, o.reserve,
-                           o.threads, o.kv_bytes_set ? o.kv_bytes : 1, o.stall_ms, o.mtp);
+                           o.threads, o.kv_bytes_set ? o.kv_bytes : 1, o.stall_ms, o.mtp, o.hot);
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 2;
   } catch (const std::exception &e) {

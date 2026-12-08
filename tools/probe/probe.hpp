@@ -178,7 +178,7 @@ int cmd_select35(const std::string &model, const std::string &ppl, const std::st
                  int generate, int reps, int threads, int pf_chunk);  // qwen35_select.cpp
 int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, int prompt_len, int generate, int64_t context, int pf_chunk,
                   bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int kv_bytes, double stall_ms,
-                  const std::string &mtp);  // serve.cpp
+                  const std::string &mtp, int64_t hot = -1);  // serve.cpp
 int cmd_rank(int argc, char **argv);
 // The DFlash host-reference gate's view of a target (qwen35_dflash.cpp: qwen35's; dflash38.cpp: qwen38's).
 namespace xenithium::arch {
