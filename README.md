@@ -125,7 +125,7 @@ The 4-card row ran a 1,048,576-token context with int8-v4 KV split by tokens (KV
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **2 Cards** | `DFlash 2` | 16 | **446** | 373 / 835 / 993 / **1,254** | 13,241 / 14,023 / 13,604 | 316 / 305 | 0.6 | 97% |
 
-The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, a numerics change the shipped preset leaves off).
+The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
 
 </details>
 
