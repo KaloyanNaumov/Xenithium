@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <random>
@@ -472,8 +473,9 @@ void store_cases(const std::string &model_dir) {
 }  // namespace
 
 int main(int argc, char **argv) {
+  const char *home = std::getenv("HOME");
   const std::string gold = argc > 1 ? argv[1] : XENITHIUM_SOURCE_DIR "/.spike/r167/golden";
-  const std::string model_dir = argc > 2 ? argv[2] : std::string(std::getenv("HOME")) + "/models/qwen38-w4a16";
+  const std::string model_dir = argc > 2 ? argv[2] : std::string(home ? home : "") + "/models/qwen38-w4a16-intel";
   const std::string tag = argc > 3 ? argv[3] : "qwen38";
   {
     sycl::queue q(sycl::gpu_selector_v);
@@ -481,9 +483,13 @@ int main(int argc, char **argv) {
     attention_cases(q);
     linear_cases(q);
   }
-  tower_cases(gold, model_dir, tag);
-  store_cases(model_dir);
-  video_cases(argc > 4 ? argv[4] : XENITHIUM_SOURCE_DIR "/.spike/r168/golden/out", model_dir, tag);
+  if (std::filesystem::exists(model_dir + "/config.json")) {
+    tower_cases(gold, model_dir, tag);
+    store_cases(model_dir);
+    video_cases(argc > 4 ? argv[4] : XENITHIUM_SOURCE_DIR "/.spike/r168/golden/out", model_dir, tag);
+  } else {
+    std::printf("[SKIP] tower, store and video cases: no checkpoint at %s (pass its directory as the second argument)\n", model_dir.c_str());
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
