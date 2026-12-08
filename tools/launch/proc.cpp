@@ -90,7 +90,8 @@ RunResult run_capture(const std::vector<std::string> &argv, const std::vector<st
   return r;
 }
 
-pid_t spawn_server(const std::string &root, const std::string &env_file, const std::string &log_file, std::string &err) {
+pid_t spawn_server(const std::string &root, const std::string &env_file, const std::string &log_file,
+                   const std::vector<std::pair<std::string, std::string>> &extra_env, std::string &err) {
   const int log = open(log_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (log < 0) {
     err = "cannot open " + log_file + ": " + std::strerror(errno);
@@ -112,6 +113,7 @@ pid_t spawn_server(const std::string &root, const std::string &env_file, const s
     if (chdir(root.c_str()) != 0) _exit(126);
     setenv("SERVE_ENV", env_file.c_str(), 1);
     unsetenv("SERVE_DRY_RUN");
+    for (const auto &[k, v] : extra_env) setenv(k.c_str(), v.c_str(), 1);
     execl("/bin/bash", "bash", "scripts/start-server.sh", static_cast<char *>(nullptr));
     _exit(127);
   }
@@ -223,6 +225,14 @@ double proc_age(pid_t pid) {
       return uptime - std::strtod(tok.c_str(), nullptr) / static_cast<double>(sysconf(_SC_CLK_TCK));
     }
   return -1;
+}
+
+std::optional<uint64_t> proc_read_bytes(pid_t pid) {
+  constexpr std::string_view kReadField = "rchar:";
+  std::ifstream f("/proc/" + std::to_string(pid) + "/io");
+  for (std::string line; std::getline(f, line);)
+    if (line.starts_with(kReadField)) return std::strtoull(line.c_str() + kReadField.size(), nullptr, 10);
+  return std::nullopt;
 }
 
 std::vector<pid_t> pids_named(const std::string &comm_want) {

@@ -198,6 +198,11 @@ class StepModelAdapter final : public core::StepModel {
   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }
   // The prefix cache (ModelOptions::snap_gib; Model's snapshots, live resume, forks).
   int snap_capacity() const override { return m_.snap_capacity(); }
+  std::optional<uint64_t> snap_host_bytes() const override {  // each card's part of a snapshot sits in pinned host memory
+    uint64_t bytes = 0;
+    for (int c = 0; c < m_.cards(); ++c) bytes += m_.snap_bytes(c);
+    return bytes;
+  }
   int snap_save(int slot) override { return m_.snap_save(slot); }
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }

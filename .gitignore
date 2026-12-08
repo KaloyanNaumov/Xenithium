@@ -3,9 +3,13 @@
 /.spike/
 /server.env
 /server.env.*
+/console.env
 /profiles/
 /.cache/
 /.env
+# the dashboard folder holds the console's design kit and notes beside its app; only the app (dashboard/console/) ships
+/dashboard/*
+!/dashboard/console/
 # your own per-model settings (models/<id>.env, models/<id>.tp<N>.env) and anything else you keep in models/;
 # the shipped settings are models/presets/
 /models/*

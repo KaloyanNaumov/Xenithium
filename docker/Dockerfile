@@ -9,8 +9,9 @@
 # XEN_BUILD_REV: the revision GET /v1/models reports as "build" (the context has no .git: .dockerignore); without it,
 # "unknown", and a benchmark page cannot say which revision to check out.
 #
-# Stages: deps (compiler, oneDNN, build tools: scripts/install-deps.sh) -> build (the engine, then the host test gates)
-# -> runtime (SYCL runtime, oneDNN, Level Zero, the GPU driver, ffmpeg, the binaries, scripts/, models/presets/, docs/).
+# Stages: deps (compiler, oneDNN, build tools: scripts/install-deps.sh) -> console (the web console's app, Node) ->
+# build (the engine with the app embedded in xenithium-launch, then the host test gates) -> runtime (SYCL runtime,
+# oneDNN, Level Zero, the GPU driver, ffmpeg, the binaries, scripts/, models/presets/, docs/).
 # The host supplies only the kernel driver (xe) and /dev/dri. Layout inside: /opt/xenithium is the project root
 # (build/, scripts/, models/, docs/), as on the host, so scripts/start-server.sh and the launcher run unchanged.
 
@@ -31,15 +32,27 @@ RUN XEN_DEPS=${XEN_DEPS} XEN_DEPS_MIRROR=${XEN_DEPS_MIRROR} XEN_DEPS_STRICT=1 sc
 # No oneCCL, by design (the two-card exchange is the engine's own): fail if anything pulls it in.
 RUN if dpkg -l | grep -qi 'intel-oneapi-ccl'; then echo "oneCCL must not be in this image" >&2; exit 1; fi
 
+# ---------------------------------------------------------------- console
+# The web console's browser app (xenithium-launch --web): built here with Node, embedded into xenithium-launch by the
+# build stage (XENITHIUM_CONSOLE_DIST). Only dist/ leaves this stage; Node stays out of the other images.
+FROM node:22-slim AS console
+WORKDIR /opt/console
+COPY dashboard/console/package.json dashboard/console/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY dashboard/console/ ./
+RUN npm run build && test -f dist/THIRD-PARTY-NOTICES.txt
+
 # ---------------------------------------------------------------- build
 FROM deps AS build
 ARG XEN_BUILD_REV=
 COPY . /opt/xenithium
+COPY --from=console /opt/console/dist/ /opt/console-dist/
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
 # Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then the host gates (ctest label host; the gpu
 # gates need the cards: run scripts/test.sh on the host or in the container).
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
-      cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}"; \
+      cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" \
+        -DXENITHIUM_CONSOLE_DIST=/opt/console-dist; \
       cmake --build build -j "$(nproc)"; \
       ctest --test-dir build -L host --output-on-failure'
 # What the runtime image takes: the tools (not the test binaries) and the kernel library they load from build/.
@@ -64,6 +77,8 @@ COPY --from=build /stage/build/ build/
 COPY scripts/ scripts/
 COPY models/presets/ models/presets/
 COPY docs/server-env.md docs/launcher.md docs/bench.md docs/
+# The console app's licences (MIT, OFL), as the minified files no longer carry them.
+COPY --from=console /opt/console/dist/THIRD-PARTY-NOTICES.txt docs/console-THIRD-PARTY-NOTICES.txt
 COPY docker/entrypoint.sh docker/healthcheck.sh docker/
 # The docker client: the launcher and the scripts check which containers hold the cards, as on the host, when the
 # host's socket is mounted (opt-in: compose.docker-socket.yaml); without it they report that they cannot see.

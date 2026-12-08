@@ -22,6 +22,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,12 +34,17 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/server/alerts.hpp"
+#include "xenithium/server/api_keys.hpp"
+#include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
+#include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/sha256.hpp"
 
 namespace xenithium::server {
 
@@ -47,6 +53,76 @@ using json::Value;
 namespace {
 
 constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
+
+// The console's endpoints (docs/engine-endpoints.md): the events stream's tick interval (asked values are clamped),
+// its heartbeat, how many streams one server feeds; drain's deadline; a client name's length.
+constexpr int kTickMinMs = 250, kTickMaxMs = 5000, kTickDefaultMs = 500;
+constexpr auto kHeartbeat = std::chrono::seconds(15);
+constexpr size_t kMaxEventsClients = 32;
+constexpr int kDrainDefaultS = 120, kDrainMinS = 1, kDrainMaxS = 3600;
+constexpr size_t kClientNameMax = 64;
+constexpr auto kAlertLookEvery = std::chrono::seconds(1);
+constexpr int kLoopWaitMs = 1000;  // the loop's longest sleep (idle sweeps, timers)
+constexpr std::string_view kBearer = "Bearer ";
+constexpr std::string_view kConsolePrefix = "/xenithium/v1/";
+
+// A connection's peer: its address as text and whether it is this machine (127.0.0.0/8, ::1, ::ffff:127.x.x.x).
+struct Peer {
+  std::string address;
+  bool loopback = false;
+};
+
+Peer peer_of(const sockaddr_storage &ss) {
+  char text[INET6_ADDRSTRLEN] = {};
+  if (ss.ss_family == AF_INET) {
+    const auto &a = reinterpret_cast<const sockaddr_in &>(ss);
+    inet_ntop(AF_INET, &a.sin_addr, text, sizeof text);
+    return {text, (ntohl(a.sin_addr.s_addr) >> 24) == 127};
+  }
+  if (ss.ss_family == AF_INET6) {
+    const auto &a = reinterpret_cast<const sockaddr_in6 &>(ss);
+    inet_ntop(AF_INET6, &a.sin6_addr, text, sizeof text);
+    const bool mapped_loopback = IN6_IS_ADDR_V4MAPPED(&a.sin6_addr) && a.sin6_addr.s6_addr[12] == 127;
+    return {text, IN6_IS_ADDR_LOOPBACK(&a.sin6_addr) || mapped_loopback};
+  }
+  return {};
+}
+
+// The token of `Authorization: Bearer TOKEN`; empty without one.
+std::string_view bearer_of(const http::Request &req) {
+  const std::string *h = req.header("authorization");
+  if (!h || !std::string_view(*h).starts_with(kBearer)) return {};
+  return std::string_view(*h).substr(kBearer.size());
+}
+
+// A name a client may give itself (X-Xenithium-Client): letters, digits and . _ @ : -, at most kClientNameMax.
+bool valid_client_name(std::string_view s) {
+  if (s.empty() || s.size() > kClientNameMax) return false;
+  return std::all_of(s.begin(), s.end(), [](char ch) {
+    return std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '_' || ch == '@' || ch == ':' || ch == '-';
+  });
+}
+
+// The integer `key` of a query string ("since_ms=5&limit=10"): nullopt when absent; `bad` when it is not an integer.
+std::optional<long long> query_int(std::string_view query, std::string_view key, bool &bad) {
+  while (!query.empty()) {
+    const size_t amp = query.find('&');
+    const std::string_view pair = query.substr(0, amp);
+    query = amp == std::string_view::npos ? std::string_view() : query.substr(amp + 1);
+    const size_t eq = pair.find('=');
+    if (pair.substr(0, eq) != key) continue;
+    const std::string value(eq == std::string_view::npos ? std::string_view() : pair.substr(eq + 1));
+    char *end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(value.c_str(), &end, 10);
+    if (value.empty() || *end != '\0' || errno != 0) {
+      bad = true;
+      return std::nullopt;
+    }
+    return v;
+  }
+  return std::nullopt;
+}
 
 std::string random_hex(size_t n) {
   thread_local std::mt19937_64 rng{std::random_device{}()};
@@ -288,12 +364,27 @@ bool parse_tool_choice(const Value& r, std::string& mode, std::string& name, Api
   return false;
 }
 
+// "xenithium": {"trace": true} (a chat stream's chunks say how their tokens were made). Unknown fields inside are ignored.
+bool read_trace(const Value& r, bool& trace, ApiError& err) {
+  const Value* x = r.get("xenithium");
+  if (!x || x->is_null()) return true;
+  if (!x->is_object()) return err = {400, "xenithium must be an object: {\"trace\": true}", "BadRequestError", "xenithium"}, false;
+  const Value* t = x->get("trace");
+  if (!t || t->is_null()) return true;
+  if (!t->is_bool())
+    return err = {400, "xenithium.trace must be true or false (this server has no trace levels)", "BadRequestError", "xenithium"}, false;
+  trace = t->b;
+  return true;
+}
+
 }  // namespace
 
 // =====================================================================================
 
 struct Server::Impl final : core::EventSink {
   struct Gen;
+  struct EventsClient;
+  using clock = std::chrono::steady_clock;
 
   struct Conn {
     int fd = -1;
@@ -308,8 +399,20 @@ struct Server::Impl final : core::EventSink {
     bool dirty = false;
     bool preparing = false;  // a request is on a prepare thread: input waits, the Conn outlives a close
     Gen* gen = nullptr;  // the request this connection is waiting on
+    EventsClient* events = nullptr;  // the connection carries an events stream (GET /xenithium/v1/events) until it closes
+    Peer peer;
     std::chrono::steady_clock::time_point last_activity = std::chrono::steady_clock::now();
     explicit Conn(http::Limits lim) : parser(lim) {}
+  };
+
+  // An events stream (GET /xenithium/v1/events): its interval, what it may see, and the counters of its last tick (each
+  // tick reports what moved since).
+  struct EventsClient {
+    Conn* conn = nullptr;
+    int interval_ms = kTickDefaultMs;
+    bool admin = false;  // sees request ids, clients and the `request` events
+    clock::time_point next_tick{}, last_write{}, last_tick{};
+    core::Stats last;
   };
 
   struct ToolCall {
@@ -323,6 +426,11 @@ struct Server::Impl final : core::EventSink {
     bool echo_sent = false;
     int32_t completion_tokens = 0;
     int32_t cached_tokens = -1;  // prompt tokens the engine continued from its prefix cache (-1: not known yet)
+    // For the requests log and the events stream: engine steps that gave it tokens, when the first came, the seconds
+    // it waited for a slot (negative: not known yet).
+    int32_t steps = 0;
+    std::optional<std::chrono::steady_clock::time_point> t_first;
+    float queue_s = -1.0f;
     const char* finish = "stop";
     text::Detokenizer detok;
     text::StopMatcher stop;
@@ -375,6 +483,12 @@ struct Server::Impl final : core::EventSink {
     responses::Meta meta;
     responses::Stream rstream;
     std::string pending_lp;  // streaming: logprob entries not yet attached to an output_text delta
+    // The console's views: who sent it (requests log), when (submit), the most context it may use, and whether its
+    // streamed chunks say how each token was made ("xenithium": {"trace": true}).
+    std::string client;
+    std::chrono::steady_clock::time_point t_submit{};
+    int64_t context_limit_tokens = 0;
+    bool trace = false;
   };
 
   // A generation request between the loop and a prepare thread: the body in,
@@ -401,6 +515,8 @@ struct Server::Impl final : core::EventSink {
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
+    std::string client;  // who sent it (Impl::client_of)
+    bool trace = false;  // "xenithium": {"trace": true}
   };
 
   Config cfg;
@@ -439,6 +555,19 @@ struct Server::Impl final : core::EventSink {
 
   // Sentinels for epoll_event.data.ptr.
   char listen_tag = 0, wake_tag = 0;
+
+  // The console's endpoints (loop thread only): API keys, the finished-requests log, the events streams and their
+  // alerts, the drain, and the xenithium object of the traced chunk being written (empty: none).
+  ApiKeys keys;
+  RequestLog request_log;
+  std::vector<std::unique_ptr<EventsClient>> events_clients;
+  Alerts alerts;
+  clock::time_point alerts_looked{};
+  api::ServerState state = api::ServerState::serving;
+  int64_t drain_deadline_ms = 0;
+  bool drain_idle = false;
+  int64_t started_at_ms = api::unix_ms();
+  std::string trace_json;
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
@@ -490,6 +619,7 @@ struct Server::Impl final : core::EventSink {
   // ------------------------------------------------------------------ setup
 
   bool listen(std::string& err) {
+    if (!keys.open(cfg.api_keys_file, err)) return false;
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -564,7 +694,7 @@ struct Server::Impl final : core::EventSink {
     std::vector<epoll_event> events(256);
     std::vector<core::Event> batch;
     while (!stopping.load(std::memory_order_relaxed)) {
-      const int n = epoll_wait(epfd, events.data(), static_cast<int>(events.size()), 1000);
+      const int n = epoll_wait(epfd, events.data(), static_cast<int>(events.size()), loop_wait_ms());
       if (n < 0) {
         if (errno == EINTR) continue;
         std::perror("epoll_wait");
@@ -596,6 +726,8 @@ struct Server::Impl final : core::EventSink {
           if (!c->closed && (e & EPOLLOUT)) mark_dirty(c);
         }
       }
+      if (!events_clients.empty()) serve_events_streams(clock::now());
+      if (state == api::ServerState::draining && !drain_idle) note_drain_idle();
       for (Conn* c : dirty) {
         c->dirty = false;
         if (!c->closed) flush(c);
@@ -661,6 +793,7 @@ struct Server::Impl final : core::EventSink {
     p->chat = chat;
     p->responses = responses;
     p->ka = req.keep_alive;
+    p->client = client_of(*c, req);
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
@@ -693,7 +826,9 @@ struct Server::Impl final : core::EventSink {
 
   void accept_all() {
     while (true) {
-      const int fd = ::accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+      sockaddr_storage addr{};
+      socklen_t addr_len = sizeof addr;
+      const int fd = ::accept4(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
       if (fd < 0) {
         if (errno == EINTR) continue;
         return;  // EAGAIN, or EMFILE and friends: retried on the next readiness
@@ -702,6 +837,7 @@ struct Server::Impl final : core::EventSink {
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
       Conn* c = new Conn(cfg.limits);
       c->fd = fd;
+      c->peer = peer_of(addr);
       epoll_event ev{};
       ev.events = EPOLLIN | EPOLLRDHUP;
       ev.data.ptr = c;
@@ -719,7 +855,7 @@ struct Server::Impl final : core::EventSink {
     const auto now = std::chrono::steady_clock::now();
     std::vector<Conn*> dead;
     for (Conn* c : conns) {
-      if (c->gen || c->preparing || !c->out.empty()) continue;  // a running, preparing or unflushed response keeps it
+      if (c->gen || c->preparing || c->events || !c->out.empty()) continue;  // a running, preparing, streaming or unflushed response keeps it
       const auto idle = std::chrono::duration_cast<std::chrono::seconds>(now - c->last_activity).count();
       if (idle >= cfg.idle_timeout_s) dead.push_back(c);
     }
@@ -762,7 +898,7 @@ struct Server::Impl final : core::EventSink {
   }
 
   void process_input(Conn* c) {
-    while (!c->closed && !c->gen && !c->preparing && !c->close_after_flush && !c->in.empty()) {
+    while (!c->closed && !c->gen && !c->preparing && !c->events && !c->close_after_flush && !c->in.empty()) {
       const auto st = c->parser.feed(c->in);
       if (st == http::RequestParser::Status::need_more) {
         if (c->parser.wants_continue() && !c->continue_sent) {
@@ -785,8 +921,8 @@ struct Server::Impl final : core::EventSink {
       const bool ka = req.keep_alive;
       handle(c, req);
       // an answer written right away (no generation running) to a Connection: close request
-      // closes once it is flushed; a generation closes in response_done
-      if (!ka && !c->gen && !c->preparing) c->close_after_flush = true;
+      // closes once it is flushed; a generation closes in response_done, an events stream when its client leaves
+      if (!ka && !c->gen && !c->preparing && !c->events) c->close_after_flush = true;
     }
   }
 
@@ -840,6 +976,10 @@ struct Server::Impl final : core::EventSink {
         if (!ch->done) engine.cancel(ch->engine_id);
       c->gen = nullptr;
     }
+    if (c->events) {
+      std::erase_if(events_clients, [c](const std::unique_ptr<EventsClient>& e) { return e->conn == c; });
+      c->events = nullptr;
+    }
     epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, nullptr);
     ::close(c->fd);
     c->fd = -1;
@@ -890,12 +1030,17 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    if (p.starts_with("/v1/") && !key_admits(req))
+      return send_error(c, {401, "This server needs an API key: send Authorization: Bearer KEY with a key that is on in its keys file.", "AuthenticationError"}, ka);
+    if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
+      if (refused_while_draining(c, ka)) return;
       return start_generation(c, req, p == "/v1/chat/completions");
     }
     if (p == "/v1/responses") {  // stateless Responses API over the chat path
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
+      if (refused_while_draining(c, ka)) return;
       return start_generation(c, req, true, true);
     }
     if (p.rfind("/v1/responses/", 0) == 0) {  // retrieve / cancel / delete: nothing is stored
@@ -931,6 +1076,275 @@ struct Server::Impl final : core::EventSink {
     send_error(c, {404, "Not Found", "NotFoundError"}, ka);
   }
 
+  // ------------------------------------------------------------------ access
+
+  // A request carrying the admin token (XEN_ADMIN_TOKEN) as its bearer.
+  bool admin_token_ok(const http::Request& req) const {
+    return !cfg.admin_token.empty() && util::equal_constant_time(bearer_of(req), cfg.admin_token);
+  }
+  // Admins (the requests log, drain, request ids in the events stream): a loopback peer or the admin token.
+  bool is_admin(const Conn& c, const http::Request& req) const { return c.peer.loopback || admin_token_ok(req); }
+  static ApiError not_admin() {
+    return {401, "This endpoint is for admins: call it from this machine, or send Authorization: Bearer with the server's admin token (XEN_ADMIN_TOKEN).",
+            "AuthenticationError"};
+  }
+
+  // The OpenAI endpoints with keys required (XEN_API_KEYS_FILE, "require": true): an enabled key or the admin token.
+  bool key_admits(const http::Request& req) {
+    if (keys.mode() != KeysMode::required) return true;
+    return admin_token_ok(req) || keys.name_of(bearer_of(req)).has_value();
+  }
+
+  // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it
+  // (X-Xenithium-Client with the admin token: a loopback peer alone could take another program's name); its address.
+  std::string client_of(const Conn& c, const http::Request& req) {
+    if (std::optional<std::string> key = keys.name_of(bearer_of(req))) return *key;
+    if (const std::string* named = req.header("x-xenithium-client"); named && admin_token_ok(req) && valid_client_name(*named)) return *named;
+    return c.peer.address;
+  }
+
+  // ------------------------------------------------------------------ the console's endpoints
+
+  api::ServerView view() { return {.cfg = cfg, .model = engine.model(), .state = state, .started_at_ms = started_at_ms, .keys = keys.mode()}; }
+
+  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain.
+  void handle_console(Conn* c, const http::Request& req) {
+    const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET";
+    const std::string_view route = std::string_view(req.path).substr(kConsolePrefix.size());
+    const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
+    if (route == "drain") return req.method == "POST" ? drain(c, req) : send_error(c, wrong_method, ka);
+    if (route != "status" && route != "config" && route != "stats" && route != "events" && route != "requests")
+      return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
+    if (!get) return send_error(c, wrong_method, ka);
+    if (route == "status") return send_json(c, 200, json::dump(api::status_body(view(), engine.stats(), api::unix_ms())), ka, head);
+    if (route == "config") return send_json(c, 200, json::dump(api::config_body(view())), ka, head);
+    if (route == "stats") return send_json(c, 200, json::dump(api::stats_body(view(), engine.stats(), api::unix_ms())), ka, head);
+    if (route == "requests") return requests(c, req, head);
+    open_events_stream(c, req, head);
+  }
+
+  // GET /xenithium/v1/requests?since_ms=&limit= (admin): the finished requests after since_ms, oldest first.
+  void requests(Conn* c, const http::Request& req, bool head) {
+    const bool ka = req.keep_alive;
+    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    bool bad = false;
+    const std::optional<long long> since = query_int(req.query, "since_ms", bad);
+    const std::optional<long long> limit = query_int(req.query, "limit", bad);
+    if (bad || (limit && (*limit < 1 || *limit > static_cast<long long>(RequestLog::kCapacity))))
+      return send_error(c, {400, "limit must be an integer in [1, " + std::to_string(RequestLog::kCapacity) + "] and since_ms a Unix time in ms", "BadRequestError", "limit"}, ka);
+    Value list = Value::array();
+    for (const RequestRecord* r : request_log.since(since.value_or(std::numeric_limits<long long>::min()), limit ? static_cast<size_t>(*limit) : RequestLog::kDefaultLimit))
+      list.push(to_json(*r));
+    Value body = Value::object();
+    body.set("schema", Value::string("xenithium.requests/1"));
+    body.set("requests", std::move(list));
+    send_json(c, 200, json::dump(body), ka, head);
+  }
+
+  // POST /xenithium/v1/drain {"timeout_s": N} (admin): from now on new generation requests get 503 with Retry-After;
+  // the running and waiting ones finish, and the events stream says when the server is idle. A second call answers
+  // the same and keeps the first deadline. The server keeps answering everything else (the launcher restarts it).
+  void drain(Conn* c, const http::Request& req) {
+    const bool ka = req.keep_alive;
+    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    long long timeout_s = kDrainDefaultS;
+    if (!req.body.empty()) {
+      Value body;
+      if (!json::parse(req.body, body) || !body.is_object())
+        return send_error(c, {400, "the drain body must be a JSON object: {\"timeout_s\": N}", "BadRequestError"}, ka);
+      bool present = false;
+      ApiError err;
+      if (!read_int(body, "timeout_s", timeout_s, present, err)) return send_error(c, err, ka);
+      if (timeout_s < kDrainMinS || timeout_s > kDrainMaxS)
+        return send_error(c, {400, "timeout_s must be in [" + std::to_string(kDrainMinS) + ", " + std::to_string(kDrainMaxS) + "] seconds, not " + std::to_string(timeout_s),
+                              "BadRequestError", "timeout_s"},
+                          ka);
+    }
+    if (state != api::ServerState::draining) {
+      state = api::ServerState::draining;
+      drain_deadline_ms = api::unix_ms() + timeout_s * 1000;
+      std::fprintf(stderr, "server: draining: new requests get 503 (deadline in %lld s)\n", timeout_s);
+      broadcast("state", api::state_body(state, false, api::unix_ms()), false);
+    }
+    send_json(c, 202, json::dump(api::drain_body(state, engine.stats(), drain_deadline_ms)), ka);
+  }
+
+  // A generation request while draining: 503 with Retry-After (the seconds left of the drain, at least 1).
+  bool refused_while_draining(Conn* c, bool ka) {
+    if (state != api::ServerState::draining) return false;
+    const long long left_s = std::max<long long>(1, (drain_deadline_ms - api::unix_ms() + 999) / 1000);
+    const std::string body = error_body({503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"});
+    http::write_head(c->out, 503, "application/json", body.size(), ka, cors() + "Retry-After: " + std::to_string(left_s) + "\r\n");
+    c->out += body;
+    mark_dirty(c);
+    return true;
+  }
+
+  // A draining server is idle once no request is left anywhere: none preparing, none in the server, none in the engine.
+  void note_drain_idle() {
+    if (!gens.empty() || std::any_of(conns.begin(), conns.end(), [](const Conn* c) { return c->preparing; })) return;
+    const core::Stats st = engine.stats();
+    if (st.running + st.waiting > 0) return;
+    drain_idle = true;
+    std::fprintf(stderr, "server: drained: no request left\n");
+    broadcast("state", api::state_body(state, true, api::unix_ms()), false);
+  }
+
+  // GET /xenithium/v1/events?interval_ms=N: an SSE stream on this connection until the client leaves (state and the
+  // active alerts first, then a tick per interval, alerts and finished requests as they happen, a comment line as a
+  // heartbeat). Request ids, clients and `request` events only for admins.
+  void open_events_stream(Conn* c, const http::Request& req, bool head) {
+    const bool ka = req.keep_alive;
+    const std::string headers = cors() + "Cache-Control: no-cache\r\n";
+    if (head) {
+      http::write_head(c->out, 200, "text/event-stream", 0, ka, headers);
+      mark_dirty(c);
+      return;
+    }
+    bool bad = false;
+    const std::optional<long long> asked = query_int(req.query, "interval_ms", bad);
+    if (bad) return send_error(c, {400, "interval_ms must be an integer (ms, " + std::to_string(kTickMinMs) + " to " + std::to_string(kTickMaxMs) + ")", "BadRequestError", "interval_ms"}, ka);
+    if (events_clients.size() >= kMaxEventsClients)
+      return send_error(c, {503, "This server feeds at most " + std::to_string(kMaxEventsClients) + " event streams; close one and retry.", "ServiceUnavailableError"}, ka);
+    const auto now = clock::now();
+    auto e = std::make_unique<EventsClient>();
+    e->conn = c;
+    e->interval_ms = static_cast<int>(std::clamp<long long>(asked.value_or(kTickDefaultMs), kTickMinMs, kTickMaxMs));
+    e->admin = is_admin(*c, req);
+    e->last = engine.stats();
+    e->last_tick = e->last_write = now;
+    e->next_tick = now + std::chrono::milliseconds(e->interval_ms);
+    c->events = e.get();
+    http::write_chunked_head(c->out, 200, "text/event-stream", ka, headers);
+    look_at_alerts(now);
+    send_event(*e, "state", api::state_body(state, drain_idle, api::unix_ms()));
+    for (const Alert& a : alerts.active()) send_event(*e, "alert", alert_body(a));
+    events_clients.push_back(std::move(e));
+  }
+
+  void send_event(EventsClient& e, std::string_view name, const Value& data) {
+    std::string s = "event: ";
+    s += name;
+    s += "\ndata: ";
+    json::write(data, s);
+    s += "\n\n";
+    http::write_chunk(e.conn->out, s);
+    mark_dirty(e.conn);
+    e.last_write = clock::now();
+  }
+
+  void broadcast(std::string_view name, const Value& data, bool admins_only) {
+    for (auto& e : events_clients)
+      if (!admins_only || e->admin) send_event(*e, name, data);
+  }
+
+  // The loop's wait: kLoopWaitMs, or until the next events-stream tick is due.
+  int loop_wait_ms() const {
+    if (events_clients.empty()) return kLoopWaitMs;
+    const auto now = clock::now();
+    auto next = now + std::chrono::milliseconds(kLoopWaitMs);
+    for (const auto& e : events_clients) next = std::min(next, e->next_tick);
+    if (next <= now) return 0;
+    return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(next - now).count()) + 1;  // + 1: never wake before it
+  }
+
+  // Ticks and heartbeats that are due, and the alerts once per kAlertLookEvery.
+  void serve_events_streams(clock::time_point now) {
+    if (now - alerts_looked >= kAlertLookEvery) look_at_alerts(now);
+    for (auto& e : events_clients) {
+      if (now >= e->next_tick) send_tick(*e, now);
+      if (now - e->last_write >= kHeartbeat) {
+        http::write_chunk(e->conn->out, ": hb\n\n");
+        mark_dirty(e->conn);
+        e->last_write = now;
+      }
+    }
+  }
+
+  void look_at_alerts(clock::time_point now) {
+    alerts_looked = now;
+    const core::Stats st = engine.stats();
+    const util::HostMem hm = util::host_mem();
+    const AlertInputs in{.preemptions = st.preemptions,
+                         .rejected = rejected.load(std::memory_order_relaxed),
+                         .expired = st.finished_by[static_cast<int>(core::Finish::expired)],
+                         .host_ram_low = hm.ok && util::host_mem_low(hm)};
+    for (const Alert& a : alerts.update(in, now, api::unix_ms())) broadcast("alert", alert_body(a), false);
+  }
+
+  void send_tick(EventsClient& e, clock::time_point now) {
+    const core::Stats st = engine.stats();
+    const api::TickView t{.before = e.last,
+                          .now = st,
+                          .interval_s = std::chrono::duration<double>(now - e.last_tick).count(),
+                          .interval_ms = e.interval_ms,
+                          .t_ms = api::unix_ms(),
+                          .max_queue = cfg.max_queue,
+                          .decode_floor_ms = cfg.decode_floor ? std::optional<double>(cfg.decode_floor->ms) : std::nullopt,
+                          .slots = slot_views(e.admin, now)};
+    send_event(e, "tick", api::tick_body(t));
+    e.last = st;
+    e.last_tick = now;
+    const auto interval = std::chrono::milliseconds(e.interval_ms);
+    e.next_tick += interval;
+    if (e.next_tick <= now) e.next_tick = now + interval;  // a late tick is not made up
+  }
+
+  // The engine's occupied slots with what the server knows of their requests (ids and clients for admins only).
+  std::vector<api::SlotView> slot_views(bool admin, clock::time_point now) const {
+    using ms = std::chrono::duration<double, std::milli>;
+    std::vector<api::SlotView> out;
+    for (const core::SlotInfo& s : engine.slots()) {
+      api::SlotView v;
+      v.info = s;
+      if (const auto it = slots.find(s.request_id); it != slots.end()) {
+        const Gen& g = *it->second.first;
+        const Choice& ch = *g.choices[it->second.second];
+        if (admin) {
+          v.request_id = g.rid;
+          v.client = g.client;
+        }
+        v.context_limit_tokens = g.context_limit_tokens;
+        if (ch.t_first) {
+          v.ttft_ms = ms(*ch.t_first - g.t_submit).count();
+          const double decoding_s = std::chrono::duration<double>(now - *ch.t_first).count();
+          if (ch.completion_tokens > 1 && decoding_s > 0) v.tok_s = (ch.completion_tokens - 1) / decoding_s;  // tokens after the first
+        }
+        if (ch.steps > 0) v.tokens_per_step = static_cast<double>(ch.completion_tokens) / ch.steps;
+      }
+      out.push_back(std::move(v));
+    }
+    return out;
+  }
+
+  // A finished request into the requests log and to the admins' events streams.
+  void record_finished(const Gen& g) {
+    using ms = std::chrono::duration<double, std::milli>;
+    const auto now = clock::now();
+    RequestRecord r;
+    r.id = g.rid;
+    r.finished_at_ms = api::unix_ms();
+    r.client = g.client;
+    r.prompt_tokens = g.prompt_tokens;
+    r.cached_tokens = cached_tokens(g);
+    std::optional<clock::time_point> first;
+    for (const auto& ch : g.choices) {
+      r.completion_tokens += ch->completion_tokens;
+      r.steps += ch->steps;
+      if (ch->t_first && (!first || *ch->t_first < *first)) first = ch->t_first;
+    }
+    const Choice& ch0 = *g.choices.front();
+    if (ch0.queue_s >= 0) r.queue_ms = std::llround(static_cast<double>(ch0.queue_s) * 1000.0);
+    if (first) r.ttft_ms = std::llround(ms(*first - g.t_submit).count());
+    r.e2e_ms = std::llround(ms(now - g.t_submit).count());
+    // the first choice's reason in the log's four words (tool calls end like a stop)
+    const std::string_view f = ch0.finish;
+    r.finish = f == "length" || f == "abort" || f == "error" ? std::string(f) : std::string("stop");
+    if (g.expired) r.finish = "error";
+    if (!events_clients.empty()) broadcast("request", to_json(r), true);
+    request_log.add(std::move(r));
+  }
+
   // GET /version: the build's `git describe` (a release build: its tag, "v0.2.0"; between releases
   // "v0.2.0-5-gabc1234"), the one version source, so it always matches the "build" of /v1/models.
   std::string version_body() const {
@@ -949,6 +1363,13 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
+    if (!cfg.arch.empty()) {  // which model this is: its arch, and the id of its files (null when not computed)
+      s += ",\"arch\":";
+      json::write_string(cfg.arch, s);
+      s += ",\"weights_id\":";
+      if (cfg.weights_id) json::write_string(*cfg.weights_id, s);
+      else s += "null";
+    }
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.
@@ -1147,7 +1568,7 @@ struct Server::Impl final : core::EventSink {
         s += b;
       }
     }
-    auto histogram = [&](const char* name, const char* help, const core::Histogram& h) {
+    auto histogram = [&](const char* name, const char* help, const auto& h) {
       s += "# HELP ";
       s += name;
       s += " ";
@@ -1157,13 +1578,13 @@ struct Server::Impl final : core::EventSink {
       s += " histogram\n";
       uint64_t cum = 0;
       char b[96];
-      for (int i = 0; i <= core::Histogram::kBounds; ++i) {
+      for (int i = 0; i <= h.kBounds; ++i) {
         cum += h.bucket[i];
         s += name;
         s += "_bucket";
         s += label.substr(0, label.size() - 1);
-        if (i < core::Histogram::kBounds) std::snprintf(b, sizeof(b), ",le=\"%g\"} %llu\n", core::Histogram::bounds[i],
-                                                         static_cast<unsigned long long>(cum));
+        if (i < h.kBounds) std::snprintf(b, sizeof(b), ",le=\"%g\"} %llu\n", h.bounds[i],
+                                         static_cast<unsigned long long>(cum));
         else std::snprintf(b, sizeof(b), ",le=\"+Inf\"} %llu\n", static_cast<unsigned long long>(cum));
         s += b;
       }
@@ -1183,6 +1604,31 @@ struct Server::Impl final : core::EventSink {
     histogram("vllm:time_to_first_token_seconds", "Time from submission to the first token.", st.ttft);
     histogram("vllm:e2e_request_latency_seconds", "Time from submission to the last event.", st.e2e);
     histogram("xenithium:request_prepare_seconds", "Time per request to prepare it: JSON parse, checks, chat template, tokenizer, grammar (on a prepare thread since round 25).", prepare_hist);
+    {  // the step thread's wall time by phase (they add up to its running time)
+      const char* name = "xenithium:loop_seconds_total";
+      s += "# HELP ";
+      s += name;
+      s += " Step-thread wall time by phase: prefill calls, prefix-cache snapshots copied back (restore), decode steps and the loop's own work, waiting for requests (idle).\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      const core::LoopSeconds& l = st.loop_s;
+      for (const auto& [phase, seconds] : {std::pair{"prefill", l.prefill_s}, {"restore", l.restore_s}, {"decode", l.decode_s}, {"idle", l.idle_s}}) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",phase=\"";
+        s += phase;
+        s += "\"}";
+        char b[48];
+        std::snprintf(b, sizeof(b), " %.17g\n", seconds);
+        s += b;
+      }
+    }
+    histogram("xenithium:step_seconds", "Wall time of each decode step (a speculative verify with its accept, or a plain step).", st.decode_step);
+    metric("xenithium:prompt_tokens_computed_total", "counter", "Prompt tokens the model prefilled (prefix-cache hits not; a recompute after a preemption again).",
+           static_cast<double>(st.prompt_tokens_computed));
+    if (cfg.decode_floor)  // a gauge only when known: a scraper reads an absent series as no floor, never as 0 s
+      metric("xenithium:decode_floor_seconds", "gauge", "The lightest decode step's reads on one card over the card's read bandwidth: no decode step is faster.",
+             std::chrono::duration<double>(std::chrono::duration<double, std::milli>(cfg.decode_floor->ms)).count());
     return s;
   }
 
@@ -1373,6 +1819,7 @@ struct Server::Impl final : core::EventSink {
     if (const Value* so = r.get_object("stream_options")) {
       if (!read_bool(*so, "include_usage", include_usage, err)) return send_error(err);
     }
+    if (!read_trace(r, p.trace, err)) return send_error(err);
 
     // Structured output: the grammar is compiled once per schema and shared between
     // requests; each choice gets its own walk through it.
@@ -1717,6 +2164,10 @@ struct Server::Impl final : core::EventSink {
     g->media = std::move(p.media);
     g->rid = (chat ? "chatcmpl-" : "cmpl-") + random_hex(32);
     g->created = static_cast<long long>(std::time(nullptr));
+    g->client = std::move(p.client);
+    g->t_submit = clock::now();
+    g->context_limit_tokens = std::min<int64_t>(model.max_model_len, static_cast<int64_t>(prompt.size()) + sp.max_tokens);
+    g->trace = p.trace && chat && stream && !p.responses;  // the trace rides on chat chunks
     if (p.responses) {
       g->responses = true;
       g->rid = "resp_" + random_hex(32);
@@ -1805,7 +2256,9 @@ struct Server::Impl final : core::EventSink {
     } else {
       sse += "null";
     }
-    sse += "}]}\n\n";
+    sse += "}]";
+    if (!finish) sse += trace_json;  // a traced stream's tokens: how they were made (empty otherwise)
+    sse += "}\n\n";
   }
 
   void text_chunk(const Gen& g, size_t idx, std::string& sse, std::string_view text, const char* finish,
@@ -2197,8 +2650,96 @@ struct Server::Impl final : core::EventSink {
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
   }
 
-  // The engine's event for one choice: build its chunks / accumulate its text.
+  // The engine's event for one choice: the progress the console's views read, then its chunks / text. A traced chat
+  // stream writes the step's accepted drafts and the model's own tokens as chunks of their own.
   void on_engine_event(const core::Event& ev) {
+    const auto sit = slots.find(ev.id);
+    if (sit == slots.end()) return;
+    Gen& g = *sit->second.first;
+    Choice& ch = *g.choices[sit->second.second];
+    if (!ch.done) note_progress(ch, ev);
+    if (g.trace && !ch.done && ev.n > 0) return emit_traced(ev, ch.steps, std::chrono::duration<double, std::milli>(clock::now() - *ch.t_first).count());
+    emit_event(ev);
+  }
+
+  void note_progress(Choice& ch, const core::Event& ev) {
+    ch.completion_tokens += ev.n;
+    if (ev.queue_s >= 0) ch.queue_s = ev.queue_s;
+    if (ev.n == 0) return;
+    ++ch.steps;
+    if (!ch.t_first) ch.t_first = clock::now();
+  }
+
+  // The tokens [from, to) of an event as an event of their own: the first part keeps what the engine sends once (the
+  // prompt's logprobs, the cached count), the last part the finish.
+  static core::Event event_part(const core::Event& ev, int from, int to) {
+    const bool first = from == 0, last = to == ev.n;
+    core::Event e;
+    e.id = ev.id;
+    e.n = static_cast<uint8_t>(to - from);
+    std::copy(ev.tokens + from, ev.tokens + to, e.tokens);
+    if (static_cast<size_t>(to) <= ev.logprobs.size()) e.logprobs.assign(ev.logprobs.begin() + from, ev.logprobs.begin() + to);
+    if (first) {
+      e.prompt_logprobs = ev.prompt_logprobs;
+      e.cached_tokens = ev.cached_tokens;
+      e.queue_s = ev.queue_s;
+    }
+    if (last) {
+      e.finish = ev.finish;
+      e.stop_token = ev.stop_token;
+      e.error = ev.error;
+    }
+    return e;
+  }
+
+  // The summed logprob of an event's tokens [from, to): the logprob of that part of the step's output; nullopt when the
+  // request did not ask for logprobs (the engine then computes none, and the trace adds no device work for them).
+  static std::optional<float> part_logprob(const core::Event& ev, int from, int to) {
+    if (static_cast<size_t>(to) > ev.logprobs.size()) return std::nullopt;
+    float sum = 0;
+    for (int i = from; i < to; ++i) sum += ev.logprobs[static_cast<size_t>(i)].logprob;
+    return sum;
+  }
+
+  // A traced stream's step: its leading accepted drafts, then the model's own tokens, each part's chunks carrying
+  // xenithium {step, drafted, accepted, source, logprob, t_ms}: the part's summed logprob (null without logprobs in the
+  // request) and the ms since the request's first token when the step's event reached the server. The text is the same
+  // as untraced: the detokenizer, the stop matcher and the output parser take any split of the tokens. (A stop string
+  // inside the drafts ends the choice there; the model's token of that step then sends no logprobs entry, as its text
+  // is cut anyway.)
+  void emit_traced(const core::Event& ev, int32_t step, double t_ms) {
+    const int drafts = std::min<int>(ev.accepted, ev.n);
+    const auto annotate = [&](std::string_view source, int from, int to) {
+      trace_json = ",\"xenithium\":{\"step\":";
+      append_int(trace_json, step);
+      trace_json += ",\"drafted\":";
+      append_int(trace_json, ev.drafted);
+      trace_json += ",\"accepted\":";
+      append_int(trace_json, ev.accepted);
+      trace_json += ",\"source\":\"";
+      trace_json += source;
+      trace_json += "\",\"logprob\":";
+      if (const std::optional<float> lp = part_logprob(ev, from, to)) lp_number(trace_json, *lp, true);
+      else trace_json += "null";
+      trace_json += ",\"t_ms\":";
+      trace_json += json::python_float_repr(t_ms);
+      trace_json += "}";
+    };
+    const std::string_view draft_source = ev.draft_source == core::DraftSource::lookup ? "lookup" : "draft";
+    if (drafts == 0 || drafts == ev.n) {
+      annotate(drafts == 0 ? std::string_view("model") : draft_source, 0, ev.n);
+      emit_event(ev);
+    } else {
+      annotate(draft_source, 0, drafts);
+      emit_event(event_part(ev, 0, drafts));
+      annotate("model", drafts, ev.n);
+      emit_event(event_part(ev, drafts, ev.n));  // a no-op when the drafts' part finished the choice
+    }
+    trace_json.clear();
+  }
+
+  // One event's chunks / accumulated text for its choice.
+  void emit_event(const core::Event& ev) {
     auto sit = slots.find(ev.id);
     if (sit == slots.end()) return;
     Gen* gp = sit->second.first;
@@ -2218,7 +2759,7 @@ struct Server::Impl final : core::EventSink {
     const size_t t0 = ch.lp_tokens.size(), v0 = ch.lp_values.size(), p0 = ch.lp_top.size(), o0 = ch.lp_offsets.size();
     const size_t c0 = ch.lp_content.size();
     std::string echo_now;
-    if (g.echo && !ch.echo_text.empty() && ch.completion_tokens == 0 && !ch.echo_sent) {
+    if (g.echo && !ch.echo_text.empty() && !ch.echo_sent) {
       ch.echo_sent = true;
       echo_now = ch.echo_text;
       if (g.top_n >= 0 && !ev.prompt_logprobs.empty())
@@ -2233,7 +2774,6 @@ struct Server::Impl final : core::EventSink {
         else add_completion_lp(ch, ev.tokens[i], &ev.logprobs[static_cast<size_t>(i)]);
       }
 
-    ch.completion_tokens += ev.n;
     std::string piece;
     for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0); ++i) ch.detok.push(ev.tokens[i]);
     if (final_event) ch.detok.flush(piece);
@@ -2433,6 +2973,7 @@ struct Server::Impl final : core::EventSink {
       }
       c->gen = nullptr;
     }
+    record_finished(g);
     const bool ka = g.keep_alive;
     const uint64_t gid = g.id;
     gens.erase(gid);  // frees `g`

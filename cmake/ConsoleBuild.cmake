@@ -1,0 +1,25 @@
+# Builds the web console's app for the launcher (tools/CMakeLists.txt): `npm ci` when dashboard/console has no
+# node_modules yet, then `npm run build` (writes dist/, THIRD-PARTY-NOTICES.txt included), then touches STAMP.
+#   cmake -DNPM=/path/npm -DNODE=/path/node -DSRC=dashboard/console -DSTAMP=file -P cmake/ConsoleBuild.cmake
+# npm runs under node, which need not be on the caller's PATH: both their folders go first on it.
+get_filename_component(npm_dir "${NPM}" DIRECTORY)
+set(path_head "${npm_dir}")
+if(NODE)
+  get_filename_component(node_dir "${NODE}" DIRECTORY)
+  set(path_head "${node_dir}:${path_head}")
+endif()
+set(ENV{PATH} "${path_head}:$ENV{PATH}")
+if(NOT EXISTS "${SRC}/node_modules")
+  execute_process(COMMAND "${NPM}" ci WORKING_DIRECTORY "${SRC}" RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "npm ci in ${SRC} failed (${rc}): check the network and Node.js 20.19+, or configure with -DXENITHIUM_CONSOLE=OFF")
+  endif()
+endif()
+execute_process(COMMAND "${NPM}" run build WORKING_DIRECTORY "${SRC}" RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "npm run build in ${SRC} failed (${rc}): its output above names the file; or configure with -DXENITHIUM_CONSOLE=OFF")
+endif()
+if(NOT EXISTS "${SRC}/dist/THIRD-PARTY-NOTICES.txt")
+  message(FATAL_ERROR "npm run build wrote no ${SRC}/dist/THIRD-PARTY-NOTICES.txt: the shipped app must carry its notices")
+endif()
+file(TOUCH "${STAMP}")

@@ -36,6 +36,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/row_reader.hpp"
+#include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/model/kv_pages.hpp"
 
@@ -81,6 +82,30 @@ std::string first_bytes_hex(const std::string &path, uint64_t off, int n) {
     s += x;
   }
   return s;
+}
+
+// The checkpoint folder's identity: same folder = same id, a changed header or size = another; mtimes and the
+// tensors' bytes play no part; a missing config.json and a header past the file's end are refused.
+void weights_identity() {
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-weights-id-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  std::string err;
+  expect(!m::weights_id(dir.string(), err) && err.find("config.json") != std::string::npos, "weights id: a folder without config.json is refused (" + err + ")");
+  std::ofstream(dir / "config.json") << R"({"model_type":"test"})";
+  const std::string hdr = R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})";
+  write_shard(dir / "m-1.safetensors", hdr, std::string(4, '\x01'));
+  const auto first = m::weights_id(dir.string(), err);
+  write_shard(dir / "m-1.safetensors", hdr, std::string(4, '\x7f'));  // other tensor bytes, same header and size
+  const auto same = m::weights_id(dir.string(), err);
+  expect(first && first->size() == 64 && same == first, "weights id: 64 hex digits; other tensor bytes under the same header keep it");
+  write_shard(dir / "m-1.safetensors", hdr, std::string(4, '\x01'), 1);
+  const auto padded = m::weights_id(dir.string(), err);
+  expect(padded && padded != first, "weights id: a changed header gives another id");
+  std::ofstream(dir / "m-2.safetensors", std::ios::binary) << std::string("\xff\x00\x00\x00\x00\x00\x00\x00{", 9);
+  expect(!m::weights_id(dir.string(), err) && err.find("m-2.safetensors") != std::string::npos, "weights id: a header past the file's end is refused (" + err + ")");
+  fs::remove_all(dir);
 }
 
 void synthetic() {
@@ -1562,6 +1587,69 @@ void mtp_depth_cap() {
          "draft-depths accepts a table of 6");
   expect(xenithium::serve::parse_draft_depths("16", d) == false, "draft-depths still rejects 16 (max 15)");
 }
+
+// The decode floor's bytes (model::least_decode_step_bytes) of each arch on its real checkpoint, when present: the
+// routed experts one token takes are exactly top-k per MoE layer (each card its 1/C share), the bytes ignore the
+// deployment's rows, slots, context and drafter, bound a larger step's reads from below, and halve their split part on
+// two cards. The floor each gives on a B70 (the card table's read figure) is printed for reference.
+void decode_floor_bytes() {
+  namespace q38 = xenithium::arch::qwen38;
+  namespace fl = xenithium::arch::flint;
+  struct Case {
+    const char *arch, *env, *dirs[2];
+  };
+  const char *home = std::getenv("HOME");
+  for (const Case c : {Case{"qwen38", "XEN_TEST_MODEL", {"qwen38-w4a16", "qwen38-w4a16-intel"}},
+                       Case{"qwen35", "XEN_TEST_MODEL_QWEN35", {"Qwen3.8-27B-W4A16-AutoRound", nullptr}},
+                       Case{"llama", "XEN_TEST_MODEL_LLAMA", {"nanbeige43-33b-int4", nullptr}},
+                       Case{"flint", "XEN_TEST_MODEL_FLINT", {"flint-int4", nullptr}}}) {
+    std::string dir;
+    if (const char *env = std::getenv(c.env)) dir = env;
+    for (const char *d : c.dirs)
+      if (dir.empty() && d && fs::exists(std::string(home ? home : "") + "/models/" + d + "/config.json")) dir = std::string(home ? home : "") + "/models/" + d;
+    if (dir.empty() || !fs::exists(dir + "/config.json")) {
+      std::printf("[SKIP] decode floor bytes: no %s checkpoint\n", c.arch);
+      continue;
+    }
+    const auto cfg = m::ModelConfig::load(dir);
+    const auto arch = m::open_arch(cfg);
+    if (arch->id() != c.arch) {
+      std::printf("[SKIP] decode floor bytes: %s is arch %s, not %s\n", dir.c_str(), std::string(arch->id()).c_str(), c.arch);
+      continue;
+    }
+    const auto ck = m::Checkpoint::open(dir);
+    const std::string what = std::string("decode floor bytes (") + c.arch + "): ";
+    m::DeployParams one{.cards = 1}, two{.cards = 2};
+    const std::optional<double> b1 = m::least_decode_step_bytes(*arch, ck, one), b2 = m::least_decode_step_bytes(*arch, ck, two);
+    expect(b1 && b2 && *b2 < *b1 && *b2 > *b1 / 2 - 1, what + "known on one and two cards; two cards each read at least half of one card's");
+    if (!b2) continue;
+    m::DeployParams busy = two;
+    busy.rows = 4, busy.seqs = 8, busy.context = 65536, busy.drafter = true;
+    const std::optional<double> b_busy = m::least_decode_step_bytes(*arch, ck, busy);
+    double busy_step = 0;
+    const m::Budget bb = arch->budget(ck, busy);
+    for (const auto &r : bb.rows) busy_step += r.step_bytes;
+    busy_step += bb.expert_step_bytes;
+    expect(b_busy == b2 && busy_step > *b2, what + "the rows, slots, context and drafter asked are ignored, and a step with them reads more");
+    m::DeployParams least = two;
+    least.rows = 1, least.seqs = 1, least.context = 0;
+    const m::Budget lb = arch->budget(ck, least);
+    double topk_layers = 0;  // routed experts one token takes, over every MoE layer
+    if (arch->id() == "qwen38") {
+      const auto qc = q38::Config::parse(cfg);
+      topk_layers = static_cast<double>(qc.topk) * qc.layers;
+    } else if (arch->id() == "flint") {
+      const auto fc = fl::Config::parse(cfg);
+      topk_layers = static_cast<double>(fc.topk) * fc.moe_layers();
+    }
+    expect(std::fabs(lb.expert_step_bytes - topk_layers * lb.expert_bytes / 2) <= 1e-6 * std::max(1.0, lb.expert_step_bytes),
+           what + "the experts read are top-k per MoE layer, each card its half (" + std::to_string(lb.expert_step_bytes) + " B)");
+    const double b70_gbs = xenithium::util::card_by_key("b70")->floor_gbs;
+    std::printf("[INFO] %s: %.3f GB per card read by the lightest decode step on two cards (%.3f on one): floor %.2f ms at %.0f GB/s\n", c.arch, *b2 / 1e9,
+                *b1 / 1e9, *b2 / (b70_gbs * 1e9) * 1e3, b70_gbs);
+  }
+}
+
 int main() {
   try {
     mtp_depth_cap();
@@ -1569,12 +1657,14 @@ int main() {
     bf16_round();
     w4_rtn();
     synthetic();
+    weights_identity();
     bulk_synthetic();
     mtp_host();
     real_model();
     real_model_qwen35();
     real_model_llama();
     real_model_flint();
+    decode_floor_bytes();
     real_model_qwen35_gptq();
     dflash_gptq_dequant();
     dspine_gptq_lm_head();

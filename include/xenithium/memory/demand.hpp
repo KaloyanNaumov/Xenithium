@@ -71,6 +71,10 @@ struct Demand {
   KvDemand kv{};
   std::optional<ExpertDemand> experts{};
   HostDemand host{};
+  // Not memory, but sized from the same deployment: the bytes the lightest decode step reads on one card (one token, no
+  // drafts, an empty context: model::least_decode_step_bytes), the decode floor's numerator. nullopt = the runtime does
+  // not count them.
+  std::optional<double> decode_step_bytes{};
 };
 
 }  // namespace xenithium::memory

@@ -289,6 +289,132 @@ is one catalog entry; `skills/adding-a-setting/SKILL.md` walks through it. The m
 (`xenithium-server --plan`, the `xenithium_memory` library); a change that adds or resizes a buffer keeps it true by
 `skills/sizing-memory/SKILL.md`.
 
+## Web console
+
+`xenithium-launch --web [ADDR]` serves the same launcher as a browser app instead of the terminal screens: the app of
+`dashboard/console` is built into the binary, and the console's API runs
+beside it on one address (default `127.0.0.1:8800`; `--root`, `--models` and `--model-envs` as above). The user's
+guide (build, start / stop / restart, access from the network, keys, every screen) is docs/console.md; this section
+is how it works.
+
+    scripts/build-console.sh                   # finds or downloads Node.js, builds the launcher with the app + the server
+    scripts/console.sh start                   # in the background, on console.env's address (the first start makes it)
+    scripts/console.sh token                   # the sign-in token from console.env
+    scripts/console.sh stop                    # also restart, status, logs, run (foreground), stop-server
+
+`console.env` (made from `console.env.example` at the first start, mode 0600, with a random sign-in token and
+`XEN_CONSOLE_ADDR=0.0.0.0:8800`) holds the address and the variables below; the script exports them, the environment
+winning. The launcher itself reads only the environment.
+
+It launches, restarts (draining running replies first), stops and watches the server as the terminal launcher does,
+through `scripts/start-server.sh` with the model's settings file, and the two share `build/launch/` (`launch.env`,
+`server.log`, `server.pid`): a server either one started is found and controlled by the other. A server it launched
+keeps running when the console stops (Ctrl-C). The engine's own endpoints are reached through `/engine/...` (only the
+ones the app uses; the console adds the admin token), and one connection to the engine's event stream feeds every
+open tab (`/api/events`).
+
+Access. On `127.0.0.1` it needs no token until one is set under Console settings. Listening beyond this machine, it
+refuses to start until a token is decided. The environment wins over what the console saved:
+
+| Variable | Meaning |
+|---|---|
+| `XEN_CONSOLE_TOKEN` | the console token (16 to 256 printable characters without spaces, 6 or more different ones); the app asks for it once per browser session |
+| `XEN_CONSOLE_AUTH=off` | no token, also on the network (a trusted network only) |
+| `XEN_CONSOLE_HOSTS` | host names, comma separated, the console answers to besides its address and `localhost` (others get 421: DNS rebinding) |
+| `XEN_ADMIN_TOKEN` | the engine's admin token: passed to the server the console launches and sent with the console's own engine calls |
+
+A token set in the app is kept as a salted SHA-256 in `models/console/console.json` (mode 0600). After 5 wrong tokens
+from one address each further try waits a second longer (up to 30 s). Every request that changes something must carry
+the header `X-Xenithium-Console: 1` (the app sends it; another site's form cannot).
+
+Files under `models/console/` (git-ignored with the rest of `models/`): `console.json` (access, the admin token when
+set here, the tariff, and the sections later parts add), `keys.json` (the server's API keys), `energy/<date>.jsonl`
+(the energy log), `logs/<date>.log` (the console's own log lines), `versions/<model>/` (the settings files before each
+of the last 20 writes, for undo), `bench/runs/<id>/results.json` and `bench/presets/<name>.json` (benchmarks),
+`lab/exp-<n>.json` (Lab experiments).
+
+Power and cost. Once a second the console reads each xe card's board energy counter (hwmon `energy<N>_input`, label
+`card`) and, where this user may read it, the host's RAPL counter (`/sys/class/powercap/intel-rapl:<N>`, on AMD too);
+RAPL is usually readable by root only, and the host is then the tariff's estimate (`host_estimate_w`, with
+`host_source: "estimate"` and `host_reason` saying why). Energy is always a counter difference: a counter that reads
+lower started again from zero (hwmon) or wrapped at its range (RAPL); a reading more than 30 s after the last is not
+counted. Each second's energy of the cards the server runs on (the `cards` of `GET /xenithium/v1/status`, by PCI
+address) is split by the engine's loop phases (`loop_s` of its ticks; all idle while no server runs); the other cards'
+energy is idle. Finished requests (the engine's `request` events, and `GET /xenithium/v1/requests` for what finished
+while the console was not connected) count tokens per client. Intervals of at most five minutes, never across a
+quarter hour or a price change, are appended to the energy log with the price of a kWh then: past days keep their
+price, the figures survive restarts, and a crash loses only the interval still open. A figure that cannot be read is
+`null` with a reason (`boards_reason`, `host_reason`), never a guess. With a daily budget set, electricity projected
+past it (from 08:00: the same weekday of the last four weeks scaled to today, else today's average; before 08:00 what
+is already spent) raises the `budget_over` alert, and a card counter that stops for a minute raises
+`energy_counter_stopped`. The cards' power cap (`power1_cap`) is shown, never written.
+
+API keys. `keys.json` (format `xenithium.keys/1`, mode 0600, written whole and renamed into place) holds each key's
+SHA-256 and a hint, never the key; the server reads it through `XEN_API_KEYS_FILE` and picks up a change within a
+second. An entry written by hand may give `"key"` (the key itself, 16+ characters) instead of `"sha256"`: the server
+hashes it on reading, and the console's next write stores it as `sha256` + hint (`keys.example.json`). A key is the
+one the app sends or, when the request has none, 32 random bytes the console generates and
+returns once. A launch from the web console writes an empty `keys.json` first when there is none, so the server it
+starts watches the file and takes the first key without a restart. Once the file exists, a launch from either
+launcher (web or terminal) names it in its settings file (`XEN_API_KEYS_FILE=<absolute path>`) unless the model's
+settings name a keys file of their own; without the file a terminal launch is as before.
+
+Settings and presets. The catalogue (`GET /api/catalogue`) is the settings library's catalog: each setting's help is
+the first paragraph of its description, and its Gives / Takes / Output lines are the description's labelled lines
+(Memory: its `Memory:` or `KV context:` line); the values that change output are the listed ones other than the
+default of a setting whose catalog entry says a non-default value changes the output bits. A model's settings
+(`GET`/`PUT /api/settings/<model>`) are the keys its files set, read and written as the terminal launcher saves them:
+`models/<id>.env` (started from the shipped preset when it does not exist) and, for an arch with setups, the shared
+settings there and the rest in `models/<id>.tp<N>.env`. Every write is a numbered version; a write from an older
+version is refused (`409 stale_version`), and so is a changed value the settings library refuses (`400`, its reason).
+Undo restores the files byte for byte (removing a file the write created) and stops at the version a launch used. A
+file changed on disk (an editor, the terminal launcher) is a new version the next time it is read; every change is a
+`settings` event. Nothing here restarts the server: `GET /api/server` counts the settings the running server
+(`GET /xenithium/v1/config`) runs otherwise (`restart_pending`, `pending_changes`). `POST /api/plan` runs the memory
+plan through `scripts/start-server.sh` (`SERVE_PLAN`, idle cards while a server runs) for the values and, in parallel,
+for up to 16 values of one setting; the plan is the terminal launcher's (`plan_issues`), so a load it refuses is
+`loads: false` here too. Presets: the shipped files are the built-in ones (one per shipped setup file, never written,
+hidden but not deleted); saved, imported and benchmark presets are `models/user-presets/<model>/<name>.json`
+(`xenithium.preset/1`); a run's `results.json` under `models/console/bench/runs/` with `server_config` is listed
+until a preset carries that run. A preset never carries the checkpoint path. Apply writes the ticked changes after the
+plan accepts them (`422 will_not_load` otherwise).
+
+Benchmarks. A run (`POST /api/bench/runs`) measures the server through the bench library of `xenithium-bench`
+(`docs/bench.md`) with its scenarios: decode at one stream, the concurrency sweep over the preset's stream counts,
+prefill and decode at each depth; replies run to their fixed length. It holds the server for its whole time: launch,
+restart, stop, another run and a Lab experiment answer `409 busy` until it ends. With the current settings it measures
+the server as it runs; with a settings preset it stops the server, launches the model with the preset's values, and
+afterwards launches it again with its saved settings (or leaves it stopped when it was). Progress is the `bench` event,
+each line of the bench library goes to the log (source `bench`), and a cancel stops it after the step it is in (a
+pass, a stream count, a depth); a cancelled or failed run keeps nothing. Bench requests carry the admin token as
+their key. The run's file is `xenithium.bench/1`: the bench library's results file (so `xenithium-bench report`,
+`html` and `compare` read it) with the engine's settings (`server_config`, from `GET /xenithium/v1/config`), the status
+endpoint's cards, version and exactness, the drafts accepted per step from `GET /xenithium/v1/stats`, and the summary the app
+lists. Export returns that file; import takes it or a plain `results.json` of `xenithium-bench` (which records
+`server_config` too when the server answers `GET /xenithium/v1/config`; without it, its settings list is empty). The
+report is the bench library's HTML page, with `?against=<id>` its comparison. Presets: `Quick` and `Full` are built
+in; saved ones are `xenithium.bench-preset/1` files. The estimate in minutes uses the model's newest run on this
+machine, else cautious speeds. `GET /api/bands?model_id=` returns the
+step-time band per stream count (10th to 90th percentile of the engine's `step_ms.p50` over `decode_floor_ms`, from
+its ticks during the run) of the model's newest run measured here; empty while the engine reports no decode floor.
+
+Lab. An experiment (`POST /api/lab/experiments`) compares two values of one setting the Lab offers (a setting with a
+closed list of values the server reads, in the capacity, speculative, prompt or numerics group, that applies to the
+model's arch, other than the two that emulate another card, `XEN_EMU_CARD` and `XEN_LAUNCH_PROFILE`; each value is
+checked by the settings library first). It holds the server like a benchmark, launches
+the model with each value in turn over its saved settings, sends the same 16 short prompts greedily at 128 tokens,
+reads step time, tokens per step and acceptance by draft position from the engine's counters, runs decode at depth
+(8K, 32K and 128K tokens, those that fit the context), then puts the server back. The verdict says whether the
+replies are identical token for token on every prompt; when they are not it says on how many they differ and lists
+the first five.
+
+Build. `-DXENITHIUM_CONSOLE=ON` (the default) runs `npm ci` (when `dashboard/console/node_modules` is missing) and
+`npm run build` in `dashboard/console` when its sources change, and embeds every file of `dist/` with a SHA-256 ETag.
+Without npm (or with `-DXENITHIUM_CONSOLE=OFF`) a one-page placeholder says how to build the app; the API still runs.
+`-DXENITHIUM_NPM=/path/to/npm` picks npm, `-DXENITHIUM_CONSOLE_DIST=DIR` embeds an app built elsewhere (the Docker
+image builds it in its own Node stage). The app's licences (`dist/THIRD-PARTY-NOTICES.txt`) are served at
+`/THIRD-PARTY-NOTICES.txt` and installed as `console-THIRD-PARTY-NOTICES.txt`.
+
 ## Code
 
 `tools/launch/`: `term` (terminal: raw mode, alternate screen, diff rendering, key and mouse
@@ -296,6 +422,19 @@ decoding; no curses), `settings` (the settings library's catalog as rows, the mo
 spawn, process and port checks, Docker, metrics), `chat` (the conversation and the worker that
 streams the answer over `/v1/chat/completions`, cancellable), `bench` (the Benchmark tab: the runs
 scan, the `results.json` parse, the per-model grouping and the run/stop of `xenithium-bench`), `app`
-(the screens), `job` (a background command with a log: the ranking run), `main`. The screens draw to
+(the screens), `job` (a background command with a log: the ranking run), `launching` (what the screens and the web
+console share: the launch values, the memory plan run, a model's settings, the server's start and pid file),
+`log_tail` (the server log's tail and its tones), `main`. The screens draw to
 an off-screen canvas, so `tests/test_launch.cpp` drives whole flows by keys without a terminal, and
 `xenithium-launch --render 120x36 --keys "/slots<enter>"` prints a frame as text.
+
+`tools/launch/web/`: the web console (library `xenithium_console`). `http_server` (HTTP/1.1, a thread per
+connection, keep-alive, streamed answers), `router` (path patterns, the JSON error), `access`, `assets` (the
+embedded app; `embed/` is its generator), `events` (the hub behind `/api/events`), `engine_client` / `upstream` /
+`engine_relay` / `proxy` (the engine), `server_control` (the server's lifecycle), `logbook`, `activity`, `alerts`,
+`store` (`console.json`), `models`, `machine`, `console` (the context every module gets), `modules.cpp` (the one
+list of route modules, `routes_*.cpp`), `run` (`--web`). `tests/test_console.cpp` covers them against a stub engine.
+Power and cost: `energy_meter` (hwmon and RAPL counters), `energy_account` (the split by loop phase, the intervals),
+`energy_log`, `tariff`, `local_day` (the local calendar), `power_report` (figures, projection, the JSON bodies),
+`power_alerts`, `power_monitor` (the sampler thread); keys: `keys_file`; `secrets` (0600 files, random bytes).
+`tests/test_console_power.cpp` (a fake hwmon / RAPL tree) and `tests/test_console_keys.cpp` cover them.

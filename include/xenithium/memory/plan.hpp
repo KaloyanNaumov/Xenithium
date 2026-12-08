@@ -14,6 +14,7 @@
 #include "xenithium/memory/available.hpp"
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/settings/finding.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace xenithium::memory {
 
@@ -70,9 +71,28 @@ using DemandOf = std::function<std::optional<Demand>(const Variation &)>;
 // "31.9", "120": a GiB figure as the plans show it.
 [[nodiscard]] std::string gib_text(double gib);
 
+// ---- by card (one split for every front end: the console's plan, the server's config endpoint) ----
+// One card's VRAM by part, GiB, as the plan sizes every card (the tightest card's figures: the loads size all alike).
+// The parts add up to Plan::vram_used_gib.
+struct CardParts {
+  double weights_gib = 0;      // non-expert weights, drafters, adapters
+  double slot_state_gib = 0;   // per-slot and per-context buffers (recurrent state, block summaries)
+  double buffers_gib = 0;      // scratch, staging, graphs, the runtime's own
+  double hot_experts_gib = 0;  // routed experts in VRAM
+  double kv_pool_gib = 0;      // the KV pool with its rings
+  double reserve_gib = 0;      // kept free (--reserve)
+};
+[[nodiscard]] CardParts card_parts(const Plan &p);
+// Each card's usable VRAM in the server's order: what it had free when planned; without a reading, the tightest
+// card's figure for each of the setup's cards.
+[[nodiscard]] std::vector<double> usable_gib_by_card(const Plan &p);
+
 // ---- JSON (--plan's output; front ends read it back) ----
 [[nodiscard]] std::string to_json(const Plan &p);
 // false when the text is not a plan.
 [[nodiscard]] bool from_json(std::string_view text, Plan &p);
+// The plan by card as GET /xenithium/v1/config reports it: {cards: [{index, pci, usable_gib, parts_gib}], kv_tokens,
+// hot_experts, experts_total, host: {pinned_gib, cold_experts_gib, prefix_cache_gib}}.
+[[nodiscard]] json::Value by_card_json(const Plan &p);
 
 }  // namespace xenithium::memory

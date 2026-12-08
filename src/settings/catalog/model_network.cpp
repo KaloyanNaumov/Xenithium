@@ -46,7 +46,7 @@ constexpr Setting kEntries[] = {
          "Note: a request that names another model gets HTTP 404."},
     {.key = "XEN_CHAT_TEMPLATE", .flag = "--chat-template", .label = "Chat template", .group = Group::model_network, .kind = Kind::text,
      .bounds = {.choices = kChatTemplateChoices, .empty_ok = true}, .bind = bind<&serve::Options::chat_template>(),
-     .value_hint = "auto|builtin|jinja|FILE", .file = FileScope::model,
+     .value_hint = "auto|builtin|jinja|FILE", .stub_reads = true, .file = FileScope::model,
      .brief = "How chat messages are turned into the prompt.\n"
          "\n"
          "`auto`  the checkpoint's own template; the built-in renderer if it has none\n"

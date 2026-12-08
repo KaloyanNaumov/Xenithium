@@ -65,6 +65,36 @@ So a key that does not appear in the tables has no effect, however plausible its
 Request fields are not settings: `temperature`, `chat_template_kwargs` (`enable_thinking`, ...) or `reasoning_effort`
 in a request apply to that request and win over the matching default here (`XEN_TEMPERATURE`, `XEN_THINKING`, ...).
 
+## Who may call what: the admin token and API keys
+
+With neither `XEN_ADMIN_TOKEN` nor `XEN_API_KEYS_FILE` set, the server answers every client as before: the OpenAI
+endpoints ignore `Authorization`. The endpoints under `/xenithium/v1/` (`docs/engine-endpoints.md`) have two classes:
+
+| endpoints | who may call them |
+|---|---|
+| `status`, `config`, `stats`, `events` | anyone who reaches the port, like `/metrics`; in `events`, request ids, client names and the `request` events go to admins only |
+| `requests`, `drain` | admins: a client on this machine (a loopback address), or one that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; others get HTTP 401 |
+
+`XEN_ADMIN_TOKEN` empty means only clients on this machine are admins. A request with the admin token may name its
+client with `X-Xenithium-Client: NAME` (letters, digits and `. _ @ : -`, at most 64 characters); without the token the
+header is ignored, so a local program cannot take another one's name. The token is a secret: pass it in the
+environment of a `--settings` start (the environment layer reads it), not on the command line.
+
+`XEN_API_KEYS_FILE` names a JSON file the console keeps (its `keys.json`):
+
+```json
+{"format": "xenithium.keys/1", "require": false,
+ "keys": [{"id": "key:1", "name": "agent-runner", "sha256": "<SHA-256 of the key, 64 hex digits>", "hint": "xen-7Qf2…", "enabled": true, "created_at_ms": 0}]}
+```
+
+The server reads it at start (a file it cannot read or parse stops the start with the reason) and again when its
+modification time or size changes, looked at once a second at most; a new version that does not parse keeps the keys
+read before, with one log line. It never writes the file and keeps no key, only the hashes. A request to `/v1/...`
+whose bearer is an enabled key is that key's client in the requests log. With `"require": true`, any other request
+to `/v1/...` gets HTTP 401 (`AuthenticationError`), loopback clients included; the admin token counts as a key.
+Without `require`, an unknown or disabled key is ignored and the client is known by its address. Keys give no admin
+rights.
+
 ## Per-model settings files
 
 Each served checkpoint keeps its own settings in a file named `<id>.env`. A file names its checkpoint with `XEN_MODEL`.
@@ -259,15 +289,18 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_QUEUE_TIMEOUT` | `0` | `--queue-timeout` | Seconds a request may wait for a slot before it is turned away with HTTP 503.<br><br>`0`  wait forever |
 | `XEN_IDLE_TIMEOUT` | `300` | `--idle-timeout` | Seconds before an idle keep-alive connection is closed.<br><br>`0`  never |
 | `XEN_CORS_ORIGIN` | `*` | `--cors-origin` | The `Access-Control-Allow-Origin` the API answers with, for web pages on other origins that call it.<br><br>`*`  any origin<br><br>Note: a browser front end on another host or port needs it; API clients do not read it. |
+| `XEN_ADMIN_TOKEN` | empty | `--admin-token` | The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends `Authorization: Bearer TOKEN` is an admin from any address; it may also name its client (`X-Xenithium-Client`), and it counts as an API key when keys are required.<br><br>`empty`  only clients on this machine (loopback) are admins<br><br>Note: a secret: the launch report (`--report-launch`) and the config endpoint hide it; the launcher passes it in the environment, not on the command line. |
+| `XEN_API_KEYS_FILE` | empty | `--api-keys-file` | The API keys the OpenAI endpoints accept (format `xenithium.keys/1`, the console's keys.json: each key's name, the SHA-256 of the key and whether it is on). The server re-reads it when it changes, at most once a second, and never writes it. A request's key names its client in the requests log.<br><br>`empty`  no keys: every request is served, `Authorization` is ignored<br><br>Note: with `"require": true` in the file, a request without a key that is on gets HTTP 401. |
+| `XEN_PRESET_NAME` | empty | `--preset-name` | The name of the preset the server was started from, shown by its status endpoint. The launcher sets it; it changes nothing else.<br><br>`empty`  none |
 | `XEN_SAMPLE_THREADS` | `4` | `--sample-threads` | CPU threads that pick the next tokens (temperature, penalties, JSON output rules) for the streams of a step.<br><br>`1`  one stream at a time |
 | `XEN_WARMUP` | `1` | `--warmup` | Runs a few scratch requests after loading, before accepting traffic, so the first real request is not slower.<br><br>Gives: + time to first token of the first real request.<br>Takes: - the server is ready a moment later. Leaves no trace in the stats.<br>KV context (qwen35 / llama / flint): without it the auto pool keeps 1.5 GiB more per card free for the kernels' first use, so it holds fewer tokens. |
 | `XEN_LOG_INTERVAL` | `10` | `--log-interval` | Seconds between the server's status lines in the log while it is busy: step time, prefill speed, KV pool, prefix cache, host RAM.<br><br>`0`  off<br><br>Note: the host-RAM warning and the crash report are written either way. |
 | `XEN_STUB` | `0` | `--stub` | A fake engine without GPU behind the real server, for testing clients and the API.<br><br>Note: model settings do not apply. |
 | `XEN_THREADS` | `16` | `--threads` | The threads that read and convert the checkpoint while the model loads.<br><br>Gives: + load speed, up to the drive's speed. |
-| `XEN_REPORT_LAUNCH` | `0` | `--report-launch` | Shows how the server was started in `GET /v1/models` (`launch`: its arguments and every `XEN_` variable), so a benchmark's page can say "Run this yourself" with the exact command.<br><br>Note: `GET /v1/models` needs no API key, so everything in it is visible to every client that can reach the server (bind `127.0.0.1` to keep it local). Hidden: the value of a name with a key, token, password or auth part (`XEN_API_KEY`, `--x-token`, `XEN_AUTHORIZATION`), a value that looks like a token whatever its name (`hf_...`, `sk-...`, `ghp_...`, a JWT, `Bearer ...`), and the password of any URL (`http://user:(hidden)@proxy`). Not hidden: local paths (the model folder), and a secret that neither its name nor its form gives away: keep those out of the launch, or this off. Reported either way, without this: the build, the oneAPI version, the drafter, the cards (name, memory, PCI address, driver) and the machine (OS, kernel, CPU, RAM). The launch repeats only on the same host and paths; `build` is the checkout when it was compiled (`-dirty`: uncommitted changes then), `unknown` without a checkout (a Docker build without `XEN_BUILD_REV`, or git refusing the folder). |
+| `XEN_REPORT_LAUNCH` | `0` | `--report-launch` | Shows how the server was started in `GET /v1/models` (`launch`: its arguments and every `XEN_` variable), so a benchmark's page can say "Run this yourself" with the exact command.<br><br>Note: `GET /v1/models` needs no API key unless the keys file requires one (`XEN_API_KEYS_FILE`), so everything in it is visible to every client that can reach the server (bind `127.0.0.1` to keep it local). Hidden: the value of a name with a key, token, password or auth part (`XEN_API_KEY`, `--x-token`, `XEN_AUTHORIZATION`), a value that looks like a token whatever its name (`hf_...`, `sk-...`, `ghp_...`, a JWT, `Bearer ...`), and the password of any URL (`http://user:(hidden)@proxy`). Not hidden: local paths (the model folder), and a secret that neither its name nor its form gives away: keep those out of the launch, or this off. Reported either way, without this: the build, the oneAPI version, the drafter, the cards (name, memory, PCI address, driver) and the machine (OS, kernel, CPU, RAM). The launch repeats only on the same host and paths; `build` is the checkout when it was compiled (`-dirty`: uncommitted changes then), `unknown` without a checkout (a Docker build without `XEN_BUILD_REV`, or git refusing the folder). |
 | `XEN_LORA_ADAPTER` | empty | `--lora` | A PEFT LoRA adapter (a folder with `adapter_model.safetensors` + `adapter_config.json`) added to the served model at load: its low-rank deltas run beside the checkpoint's own matrices, on every request.<br><br>`empty`  no adapter: nothing is read or booked for it, the server runs exactly as without the setting<br><br>&bull; qwen35 (the dense 27B) and llama. flint and qwen38 refuse it.<br>&bull; Plain LoRA on the attention layers' q / k / v / o and the MLP's gate / up / down. Anything else in the adapter (DoRA, rsLoRA, trained biases or embeddings, a rank or scale per module, another module) is refused at start, by name.<br>&bull; One adapter per server. Serving the base model again takes a restart without it.<br>&bull; The adapter must be trained on the checkpoint's own base model; the load line names the base it was trained on.<br><br>Gives: a fine-tune of the served model without re-quantising it.<br>Takes (the 27B, a rank-32 adapter on all seven projections): - decode speed: about an eighth slower. - prompt reading speed: about a quarter slower on one card, a third on two. - VRAM per card: about 0.7 GiB on one card, 0.3 GiB on two.<br>KV context: the adapter's VRAM comes out of the auto KV pool.<br>Output: changes (the adapted model's replies). The drafters stay the base model's: every reply is still exactly the adapted model's, fewer guesses may land. |
 
-Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_MOE_CPU_MIN_ROWS`, `XEN_MOE_CPU_MIN_COLD`, `XEN_MOE_CPU_TIMEOUT_MS`, `XEN_KV_LEND_GRACE_S`, `XEN_PC_MARK_LAST`, `XEN_PC_SLOT_RESERVE`, `XEN_W4_ITEMS`, `XEN_ATTN_TAIL`, `XEN_PREFILL_SHORT`, `XEN_PREFILL_A8_BODY`, `XEN_LM_HEAD_TILES`.
+Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_MOE_CPU_MIN_ROWS`, `XEN_MOE_CPU_MIN_COLD`, `XEN_MOE_CPU_TIMEOUT_MS`, `XEN_KV_LEND_GRACE_S`, `XEN_PC_MARK_LAST`, `XEN_PC_SLOT_RESERVE`, `XEN_W4_ITEMS`, `XEN_ATTN_TAIL`, `XEN_PREFILL_SHORT`, `XEN_PREFILL_A8_BODY`, `XEN_LM_HEAD_TILES`, `XEN_PRESET_NAME`.
 <!-- end of generated: settings -->
 
 ## MoE expert files: the hot-expert ranking

@@ -12,9 +12,12 @@
 // finished id is a no-op.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -89,6 +92,10 @@ const char* finish_name(Finish f);  // "stop", "length", ... ("" for none)
 // them. Missing file or keys leave `sp` unchanged; returns false only on a parse error.
 bool load_generation_defaults(const std::string& model_dir, SamplingParams& sp, std::string& err);
 
+// Who proposed the draft tokens a speculative step verified: the drafter (MTP, DFlash, ...) or the lookup over the
+// request's own tokens (BatchConfig::lookup).
+enum class DraftSource : uint8_t { drafter, lookup };
+
 // One request's output for one step. MTP depth 3 accepts at most 4 tokens per step;
 // the inline array keeps the per-step path free of allocations.
 struct Event {
@@ -108,6 +115,13 @@ struct Event {
   // Once, on the request's first event: the prompt tokens its prefill continued from the
   // prefix cache instead of computing (0 on a cold start); -1 on every other event.
   int32_t cached_tokens = -1;
+  // Once, on the request's first event: seconds it waited for a slot (submit to admission); negative on every other.
+  float queue_s = -1.0f;
+  // A speculative step's verify: the draft tokens it checked for this request and how many it accepted. The accepted
+  // drafts are the leading `min(accepted, n)` tokens, the rest are the model's own; 0 / 0 on a step without drafts.
+  uint8_t drafted = 0;
+  uint8_t accepted = 0;
+  DraftSource draft_source = DraftSource::drafter;
 };
 
 class EventSink {
@@ -118,10 +132,10 @@ class EventSink {
 };
 
 // Seconds histogram with fixed bounds (Prometheus le buckets), cheap to copy with Stats.
-struct Histogram {
-  static constexpr int kBounds = 15;
-  static constexpr double bounds[kBounds] = {0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
-                                             1,     2.5,   5,    10,    30,   60,  300};
+template <const auto &Bounds>
+struct BasicHistogram {
+  static constexpr int kBounds = static_cast<int>(std::size(Bounds));
+  static constexpr const auto &bounds = Bounds;
   uint64_t bucket[kBounds + 1] = {};  // per bucket (not cumulative); the last one is +Inf
   double sum = 0;
   uint64_t count = 0;
@@ -132,6 +146,57 @@ struct Histogram {
     sum += seconds;
     ++count;
   }
+  void merge(const BasicHistogram &other) {
+    for (int i = 0; i <= kBounds; ++i) bucket[i] += other.bucket[i];
+    sum += other.sum;
+    count += other.count;
+  }
+};
+
+// Request latencies: a millisecond to minutes.
+inline constexpr double kRequestSecondsBounds[] = {0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300};
+using Histogram = BasicHistogram<kRequestSecondsBounds>;
+// Decode steps: a few milliseconds each, so the buckets are 1 ms apart up to 16 ms (where a step's percentiles are read
+// from them) and wider past it.
+inline constexpr double kStepSecondsBounds[] = {0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.010, 0.011,
+                                                0.012, 0.013, 0.014, 0.015, 0.016, 0.018, 0.020, 0.025, 0.030, 0.040, 0.050,
+                                                0.075, 0.100, 0.150, 0.250, 0.500, 1.0};
+using StepHistogram = BasicHistogram<kStepSecondsBounds>;
+
+// The step thread's wall time by what it did, in seconds: prefill calls, copying prefix-cache snapshots back into a
+// slot (restore), decode steps with the loop's own bookkeeping (decode), and waiting for requests (idle). Every moment
+// of the thread goes to exactly one of them, so they add up to its running time.
+struct LoopSeconds {
+  double prefill_s = 0, restore_s = 0, decode_s = 0, idle_s = 0;
+};
+
+// Splits a step thread's time into LoopSeconds. The step thread switches the phase as the loop moves on; whoever reads it
+// (stats()) gets the open phase's time up to now. Not thread-safe: the engine guards it with its stats lock.
+class LoopClock {
+ public:
+  using clock = std::chrono::steady_clock;
+  enum class Phase : uint8_t { prefill, restore, decode, idle };
+
+  // Charges the time since the last switch to the current phase and makes `next` current; returns the phase left.
+  Phase switch_to(Phase next, clock::time_point now = clock::now());
+  [[nodiscard]] LoopSeconds read(clock::time_point now = clock::now()) const;
+
+ private:
+  static void charge(LoopSeconds &to, Phase p, double seconds);
+  LoopSeconds total_{};
+  Phase phase_ = Phase::idle;
+  clock::time_point since_ = clock::now();
+};
+
+// What a slot holds now, as the step thread last published it (Engine::slots).
+enum class SlotState : uint8_t { prefill, decode };
+struct SlotInfo {
+  int32_t slot = -1;
+  uint64_t request_id = 0;  // the caller's id (Engine::submit)
+  SlotState state = SlotState::prefill;
+  int64_t context_tokens = 0;    // positions on the slot: the prompt prefilled so far, then every generated token
+  int64_t prompt_tokens = 0;     // the prompt's length
+  int64_t prefilled_tokens = 0;  // of it on the slot now, the prefix-cache hit included
 };
 
 // Counters are monotonic; the server exports them as Prometheus metrics.
@@ -165,6 +230,9 @@ struct Stats {
   uint64_t prefix_live = 0, prefix_restores = 0, prefix_forks = 0;
   uint64_t prefix_holds = 0;  // requests that waited for a running request's prefill of their common prefix
   uint32_t prefix_snapshots = 0;
+  // The pinned host RAM those snapshots fill (snapshots x StepModel::snap_host_bytes); nullopt = the model does not
+  // report its snapshots' bytes (no prefix cache, the stub engine).
+  std::optional<uint64_t> prefix_host_bytes;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
   // Request timing, from submit(): time in the queue, admission to the first token
@@ -174,6 +242,9 @@ struct Stats {
   // queue-deadline expiries included, so the sum is all requests that ended).
   static constexpr int kFinishKinds = 6;
   uint64_t finished_by[kFinishKinds] = {};
+  LoopSeconds loop_s;           // since start (LoopClock)
+  StepHistogram decode_step;    // each decode step's wall time (a speculative verify with its accept, or a plain step)
+  uint64_t prompt_tokens_computed = 0;  // prompt rows the model prefilled: cached ones not, a recompute after a preemption again
 };
 
 struct ModelInfo {
@@ -193,6 +264,9 @@ class Engine {
   virtual void cancel(uint64_t id) = 0;
   virtual Stats stats() const = 0;
   virtual const ModelInfo& model() const = 0;
+  // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
+  // caller never waits on a step). An engine that does not report slots returns none.
+  virtual std::vector<SlotInfo> slots() const { return {}; }
 };
 
 }  // namespace xenithium::core

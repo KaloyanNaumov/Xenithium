@@ -20,6 +20,10 @@ constexpr double kNoticeablePct = 0.5;
 // From this many samples on, a "lower is better" metric (a TTFT, a gap) also shows its worst sample.
 constexpr int kShowWorstFrom = 4;
 constexpr std::string_view kIndent = "  ";
+// Where xenithium-server reports the settings it read, and the schema name its answer starts with
+// (docs/engine-endpoints.md); any later version of the schema is kept whole as well.
+constexpr std::string_view kServerConfigPath = "/xenithium/v1/config";
+constexpr std::string_view kServerConfigSchema = "xenithium.config/";
 
 constexpr std::pair<ChartKind, std::string_view> kChartKindNames[] = {
     {ChartKind::bars, "bars"}, {ChartKind::line, "line"}, {ChartKind::range, "range"}, {ChartKind::dots, "dots"}};
@@ -628,6 +632,7 @@ std::string to_json(const Run &run) {
   json::Value root = json::Value::object();
   root.set("schema", json::Value::integer(kRunSchema));
   root.set("tool", json::Value::string("xenithium-bench"));
+  root.set("format", json::Value::string(kRunFormat));
   json::Value env = json::Value::object();
   env.set("name", json::Value::string(i.name));
   env.set("timestamp", json::Value::string(i.timestamp));
@@ -661,6 +666,7 @@ std::string to_json(const Run &run) {
   caps.set("metrics", json::Value::boolean(i.capabilities.metrics));
   env.set("capabilities", std::move(caps));
   root.set("env", std::move(env));
+  if (i.server_config) root.set("server_config", *i.server_config);
   if (i.power) root.set("power", run_power_json(*i.power));
   json::Value config = json::Value::object();
   config.set("suite", json::Value::string(i.suite));
@@ -681,6 +687,15 @@ std::string to_json(const Run &run) {
   for (const ScenarioResult &s : run.scenarios) scenarios.push(scenario_json(s));
   root.set("scenarios", std::move(scenarios));
   return json::dump(root, json::Style::python);
+}
+
+std::optional<json::Value> read_server_config(const Client &client) {
+  const std::optional<std::string> body = client.get(kServerConfigPath);
+  json::Value config;
+  if (!body || !json::parse(*body, config) || !config.is_object()) return std::nullopt;
+  const std::string *schema = config.get_string("schema");
+  if (!schema || !schema->starts_with(kServerConfigSchema)) return std::nullopt;
+  return config;
 }
 
 std::optional<Run> run_from_json(std::string_view text, std::string &err) {
@@ -730,6 +745,7 @@ std::optional<Run> run_from_json(std::string_view text, std::string &err) {
     else if (i.corpus == "medium" || i.corpus == "easy") i.corpus = "generic";
     i.sampling = {.temperature = number_at(*config, "temperature"), .top_p = number_at(*config, "top_p"), .top_k = static_cast<int>(number_at(*config, "top_k")), .seed = std::nullopt};
   }
+  if (const json::Value *server_config = root.get_object("server_config")) i.server_config = *server_config;
   if (const json::Value *power = root.get_object("power")) i.power = run_power_from(*power);
   if (const json::Value *scenarios = root.get_array("scenarios"))
     for (const json::Value &s : scenarios->arr) run.scenarios.push_back(scenario_from(s));

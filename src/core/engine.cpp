@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "xenithium/util/json.hpp"
 
@@ -40,6 +41,27 @@ const char* finish_name(Finish f) {
     case Finish::none: break;
   }
   return "";
+}
+
+void LoopClock::charge(LoopSeconds &to, Phase p, double seconds) {
+  switch (p) {
+    case Phase::prefill: to.prefill_s += seconds; break;
+    case Phase::restore: to.restore_s += seconds; break;
+    case Phase::decode: to.decode_s += seconds; break;
+    case Phase::idle: to.idle_s += seconds; break;
+  }
+}
+
+LoopClock::Phase LoopClock::switch_to(Phase next, clock::time_point now) {
+  charge(total_, phase_, std::chrono::duration<double>(now - since_).count());
+  since_ = now;
+  return std::exchange(phase_, next);
+}
+
+LoopSeconds LoopClock::read(clock::time_point now) const {
+  LoopSeconds s = total_;
+  charge(s, phase_, std::chrono::duration<double>(now - since_).count());
+  return s;
 }
 
 }  // namespace xenithium::core

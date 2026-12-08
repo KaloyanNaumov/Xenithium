@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -171,6 +172,12 @@ class Arch {
   // the PLE table are not part of it (they have their own stores).
   virtual std::vector<DenseSpec> dense_plan(const Checkpoint &ck, const DeployParams &p) const = 0;
 };
+
+// The bytes the lightest decode step of deployment `p` reads on one card, from the arch's budget: one token, no drafts,
+// an empty context (the dense weights a step reads and the routed experts one token takes, all hot). More rows, drafts,
+// sequences or context only add reads, so every decode step reads at least this: the decode floor's numerator. nullopt
+// when the budget does not model the deployment or counts no step bytes.
+[[nodiscard]] std::optional<double> least_decode_step_bytes(const Arch &arch, const Checkpoint &ck, DeployParams p);
 
 struct ArchEntry {
   std::string_view id;

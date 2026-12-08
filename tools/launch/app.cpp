@@ -29,6 +29,8 @@
 #include "chat.hpp"
 #include "gpu.hpp"
 #include "job.hpp"
+#include "launching.hpp"
+#include "log_tail.hpp"
 #include "proc.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/settings/check.hpp"
@@ -527,66 +529,16 @@ class Monitor {
   std::vector<std::pair<Clock::time_point, double>> gens_;  // (poll time, generation_tokens_total)
 };
 
-// ---- log tail -------------------------------------------------------------------------------
-
-struct LogTail {
-  std::string path;
-  std::streamoff off = 0;
-  std::string partial;
-  std::deque<std::string> lines;
-  size_t total = 0;  // lines ever read (for change detection)
-
-  void reset(const std::string &p) {
-    path = p;
-    off = 0;
-    partial.clear();
-    lines.clear();
-    ++total;
-  }
-  void poll() {
-    if (path.empty()) return;
-    struct stat st{};
-    if (stat(path.c_str(), &st) != 0) return;
-    if (st.st_size < off) {  // truncated: a new run
-      off = 0;
-      partial.clear();
-      lines.clear();
-    }
-    if (st.st_size == off) return;
-    std::ifstream f(path, std::ios::binary);
-    f.seekg(off);
-    std::string chunk(static_cast<size_t>(std::min<std::streamoff>(st.st_size - off, 4 << 20)), '\0');
-    f.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-    chunk.resize(static_cast<size_t>(f.gcount()));
-    off += static_cast<std::streamoff>(chunk.size());
-    partial += chunk;
-    size_t p;
-    while ((p = partial.find('\n')) != std::string::npos) {
-      std::string l = partial.substr(0, p);
-      if (!l.empty() && l.back() == '\r') l.pop_back();
-      // A progress line redrawn with '\r': keep its last state.
-      const size_t cr = l.rfind('\r');
-      if (cr != std::string::npos) l = l.substr(cr + 1);
-      lines.push_back(std::move(l));
-      partial.erase(0, p + 1);
-      ++total;
-    }
-    while (lines.size() > 5000) lines.pop_front();
-  }
-};
+// ---- log lines ------------------------------------------------------------------------------
 
 Style log_style(const std::string &l) {
-  std::string s = l;
-  std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-  if (s.find("error") != std::string::npos || s.find("fail") != std::string::npos || s.find("abort") != std::string::npos ||
-      s.find("terminate") != std::string::npos || s.find("refus") != std::string::npos || s.find("unknown option") != std::string::npos ||
-      s.find("needs a value") != std::string::npos || s.find("out of memory") != std::string::npos)
-    return th::err;
-  if (s.rfind("launcher: the server", 0) == 0 || s.find("server: crashed") != std::string::npos) return th::err;
-  if (s.find("\xE2\x9C\x97") != std::string::npos) return th::err;  // a failed check (xenithium-bench marks wrong answers with it)
-  if (s.find("warn") != std::string::npos || s.rfind("start-server:", 0) == 0) return th::warn;
-  if (s.find("server: serving") != std::string::npos || s.find("server: stub engine") != std::string::npos) return th::ok;
-  if (s.rfind("server:", 0) == 0) return th::acc2;
+  switch (tone_of(l)) {
+    case LogTone::error: return th::err;
+    case LogTone::warning: return th::warn;
+    case LogTone::ready: return th::ok;
+    case LogTone::server: return th::acc2;
+    case LogTone::plain: return th::plain;
+  }
   return th::plain;
 }
 
@@ -945,15 +897,7 @@ struct App::Impl {
   // the default - the order scripts/start-server.sh applies them in.
   void load_setup(const std::string &path) {
     setup_target = path;
-    std::string text;
-    const Values file = read_text(readable_env_path(path), text) ? EnvFile::parse(text).values() : Values{};
-    for (const auto &s : cat.specs) {
-      if (is_shared_setting(s)) continue;
-      const auto f = file.find(s.key);
-      const auto m = model_file_vals.find(s.key);
-      const auto d = defs.find(s.key);
-      vals[s.key] = f != file.end() ? f->second : m != model_file_vals.end() ? m->second : d != defs.end() ? d->second : "";
-    }
+    for (auto &[k, v] : setup_values_over(cat, defs, model_file_vals, path)) vals[k] = std::move(v);
   }
   // After a model file is read: its current setup's file over it (none for a model without setups).
   void attach_setup() {
@@ -1065,20 +1009,6 @@ struct App::Impl {
     }
     plan_job = std::async(std::launch::async, [f, root, idle] { return run_plan(f, root, idle); });
   }
-  // The server's --plan on a settings file (SERVE_PLAN=1, or idle: on idle cards).
-  static RunResult run_plan(const std::string &env_file, const std::string &root, bool idle) {
-    return run_capture({"bash", "scripts/start-server.sh"}, {{"SERVE_ENV", env_file}, {"SERVE_PLAN", idle ? "idle" : "1"}}, root, 15000);
-  }
-  // A plan's JSON (printed also when it does not fit: its error finding says why); nullopt when there is none.
-  static std::optional<memory::Plan> read_plan(const RunResult &r) {
-    memory::Plan p;
-    for (size_t at = 0; at < r.out.size();) {  // the JSON line among what the script printed
-      const size_t end = std::min(r.out.find('\n', at), r.out.size());
-      if (r.out.compare(at, 1, "{") == 0 && memory::from_json(std::string_view(r.out).substr(at, end - at), p)) return p;
-      at = end + 1;
-    }
-    return std::nullopt;
-  }
   // The plan shown: for this model and the current values (else stale: being recomputed).
   const memory::Plan *shown_plan() const { return plan && plan->demand.arch == model.arch ? &*plan : nullptr; }
   bool plan_stale() const { return plan_busy() || plan_for != launch_values(); }
@@ -1088,14 +1018,6 @@ struct App::Impl {
     mkdir(cfg.state_dir.c_str(), 0755);
     mkdir(dir.c_str(), 0755);
     return dir;
-  }
-  // A failed plan's reason: the last line the script or the server wrote.
-  static std::string plan_error_of(const RunResult &r) {
-    std::string e = r.err;
-    while (!e.empty() && e.back() == '\n') e.pop_back();
-    if (const size_t nl = e.rfind('\n'); nl != std::string::npos) e = e.substr(nl + 1);
-    if (e.rfind("server: ", 0) == 0) e = e.substr(8);
-    return !e.empty() ? e : r.timed_out ? "the memory plan timed out" : "the memory plan failed (status " + std::to_string(r.status) + ")";
   }
 
   bool whatif_busy() const { return whatif_job.valid() && whatif_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
@@ -1184,25 +1106,10 @@ struct App::Impl {
     return n;
   }
 
-  // The values a launch uses: settings that do not apply to the model go back to their default,
-  // so the command line carries only what the model reads.
+  // The values a launch uses (launching.hpp) and the settings file it hands the start script, for this model.
   Values launch_values() const { return launch_values_of(vals); }
-  Values launch_values_of(const Values &from) const {
-    Values v = from;
-    for (const auto &s : cat.specs)
-      if (!unused_reason(s, model.arch, from).empty()) v[s.key] = s.allow_empty ? "" : defs.count(s.key) ? defs.at(s.key) : "";
-    return v;
-  }
-  std::string launch_env_text(const Values &v) const {
-    std::string out = "# Written by xenithium-launch from " + tilde(target) + "; read by scripts/start-server.sh (SERVE_ENV).\n"
-                      "XEN_MODEL_ENV=\n";  // every value is below: no per-model file under them
-    for (const auto &s : cat.specs) {
-      const std::string x = v.count(s.key) ? v.at(s.key) : "";
-      if (s.diag && x.empty()) continue;
-      out += s.key + "=" + env_quote(x) + "\n";
-    }
-    return out;
-  }
+  Values launch_values_of(const Values &from) const { return launch::launch_values_of(cat, defs, model.arch, from); }
+  std::string launch_env_text(const Values &v) const { return launch::launch_env_text(cat, v, tilde(target)); }
 
   void update_preview() {
     const Values v = launch_values();
@@ -2114,15 +2021,9 @@ struct App::Impl {
   }
 
   void adopt_running() {
-    std::ifstream f(join_path(cfg.state_dir, "server.pid"));
-    long pid = 0;
-    int port = 0;
-    if (!(f >> pid >> port) || pid <= 0 || !pid_alive(static_cast<pid_t>(pid))) return;
-    std::ifstream c("/proc/" + std::to_string(pid) + "/comm");
-    std::string comm;
-    std::getline(c, comm);
-    if (comm != "xenithium-serve") return;
-    mon.watch(static_cast<pid_t>(pid), false, port);
+    const std::optional<RecordedServer> rs = recorded_server(cfg.state_dir);
+    if (!rs) return;
+    mon.watch(rs->pid, false, rs->port);
     log.reset(join_path(cfg.state_dir, "server.log"));
     tab_ = kServer;
   }
@@ -2268,23 +2169,16 @@ struct App::Impl {
       say("launch skipped (test mode)");
       return;
     }
-    mkdir(join_path(cfg.root, "build").c_str(), 0755);
-    mkdir(cfg.state_dir.c_str(), 0755);
-    const std::string env = join_path(cfg.state_dir, "launch.env"), logf = join_path(cfg.state_dir, "server.log");
-    std::string err;
-    if (!write_text_atomic(env, launch_env_text(launch_values()), &err)) {
-      say(err, th::err, 6);
-      return;
-    }
-    // the previous launch's output is kept once, as server.prev.log (still a .log for editors and viewers)
-    if (is_file(logf)) std::rename(logf.c_str(), join_path(cfg.state_dir, "server.prev.log").c_str());
-    const pid_t pid = spawn_server(cfg.root, env, logf, err);
-    if (pid < 0) {
-      say(err, th::err, 6);
-      return;
-    }
     const int port = std::atoi(val("XEN_PORT").c_str());
-    std::ofstream(join_path(cfg.state_dir, "server.pid")) << pid << " " << port << "\n";
+    Values values = launch_values();
+    use_console_keys_file(values, console_keys_file(cfg.model_envs_dir));
+    const StartedServer started = start_server({.root = cfg.root, .state_dir = cfg.state_dir, .env_text = launch_env_text(values), .port = port});
+    if (started.pid < 0) {
+      say(started.error, th::err, 6);
+      return;
+    }
+    const pid_t pid = started.pid;
+    const std::string &logf = started.log_file;
     mon.watch(pid, true, port);
     log.reset(logf);
     log_scroll = 0;

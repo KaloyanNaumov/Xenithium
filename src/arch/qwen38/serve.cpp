@@ -295,7 +295,8 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                    .keep_gib = util::kHostKeepGib,
                    // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)
                    .load_peak_gib = (reads_experts_ahead(o.model_dir, mo.moe_tp, cards) ? kExpertReadAhead * expert_read_bytes_per_layer(c) / G : 0.0) +
-                                    kLoadStagingGibPerCard * cards}};
+                                    kLoadStagingGibPerCard * cards},
+          .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }
 
 class Backend final : public serve::Backend {

@@ -135,6 +135,8 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   kv_stats();
   pc_.assign(static_cast<size_t>(m_.slots()), SlotCache{});
   pc_on_ = cfg_.prefix_cache && m_.snap_capacity() > 0;  // 
+  if (pc_on_) snap_host_bytes_ = m_.snap_host_bytes();
+  pc_stats();
   // the snapshot policy switches (BatchConfig::prefix_mark_last ...)
   if (pc_on_ && (cfg_.prefix_mark_last || cfg_.prefix_slot_reserve || cfg_.prefix_fork_unshared) && util::env_flag("XEN_PF_LOG"))
     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
@@ -193,7 +195,30 @@ void BatchEngine::cancel(uint64_t id) {
 
 Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
-  return stats_;
+  Stats s = stats_;
+  s.loop_s = loop_clock_.read();
+  return s;
+}
+
+std::vector<SlotInfo> BatchEngine::slots() const {
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  return slots_pub_;
+}
+
+LoopClock::Phase BatchEngine::switch_phase(LoopClock::Phase p) {
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  return loop_clock_.switch_to(p);
+}
+
+void BatchEngine::publish_slots() {
+  slots_pub_.clear();
+  for (const auto &r : active_)
+    slots_pub_.push_back({.slot = r->slot,
+                          .request_id = r->id,
+                          .state = r->prefilled < r->prompt.size() ? SlotState::prefill : SlotState::decode,
+                          .context_tokens = r->pos,
+                          .prompt_tokens = static_cast<int64_t>(r->prompt_len),
+                          .prefilled_tokens = static_cast<int64_t>(std::min(r->prefilled, r->prompt_len))});
 }
 
 double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) {
@@ -231,8 +256,11 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
     const uint32_t slots = stats_.slots;
     stats_ = Stats{};
     stats_.slots = slots;
+    loop_clock_ = LoopClock{};  // the warm-up's time is not serving time
+    slots_pub_.clear();
   }
   kv_stats();
+  pc_stats();
   pf_samples_.clear();
   pf_skipped_ = false;
   step_ms_.clear();
@@ -773,10 +801,14 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const int rk = rv[static_cast<size_t>(k)];
     if (rk > 1) {
       const int accepted = confirmed(k);  // drafts equal to the token emitted at their row
+      const int got = std::min(accepted, rk - 1);
+      Event &e = evs[static_cast<size_t>(k)];  // what the step did for this request (the trace of a reply)
+      e.drafted = static_cast<uint8_t>(rk - 1);
+      e.accepted = static_cast<uint8_t>(got);
+      e.draft_source = active_[dec[static_cast<size_t>(k)]]->lk_used ? DraftSource::lookup : DraftSource::drafter;
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.spec_drafts++;
       stats_.spec_draft_tokens += static_cast<uint64_t>(rk - 1);
-      const int got = std::min(accepted, rk - 1);
       stats_.spec_accepted_tokens += static_cast<uint64_t>(got);
       for (int j = 0; j < got && j < Stats::kSpecPositions; ++j) stats_.spec_accepted_at[j]++;
     }
@@ -1509,6 +1541,7 @@ int64_t BatchEngine::pc_tip(int slot) const {
 void BatchEngine::pc_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
+  if (snap_host_bytes_) stats_.prefix_host_bytes = static_cast<uint64_t>(pc_count_) * *snap_host_bytes_;
 }
 
 void BatchEngine::pc_free_snaps(int slot) {
@@ -1934,7 +1967,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   lend_pressure(dst, need, dst, keep_src);
   // (prefix_fork_unshared: a sharing fork maps [0, R) onto the source's pages first, then reserves the rest)
   const bool late = fork && fork_share && best.R % std::max(1, m_.kv_page_tokens()) == 0;
-  if (late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
+  if (late) {
+    const PhaseScope restoring(*this, LoopClock::Phase::restore);
+    m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
+  }
   while (kv_shared_ && !m_.kv_reserve(dst, need))
     if (!pc_evict_lru(dst, keep_src)) {  // counted free above, so not expected: the slot goes back empty, the request waits
       pc_evict(dst);
@@ -1943,9 +1979,12 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       return -1;
     }
   if (best.src >= 0) {
-    if (in_place && best.snap < 0) m_.resume(dst);
-    else if (in_place) m_.snap_restore(dst, pc_[static_cast<size_t>(dst)].snaps[static_cast<size_t>(best.snap)].id);
-    else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
+    {
+      const PhaseScope restoring(*this, LoopClock::Phase::restore);
+      if (in_place && best.snap < 0) m_.resume(dst);
+      else if (in_place) m_.snap_restore(dst, pc_[static_cast<size_t>(dst)].snaps[static_cast<size_t>(best.snap)].id);
+      else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
+    }
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
   }
@@ -1968,9 +2007,11 @@ void BatchEngine::loop() {
   std::vector<uint64_t> cancels;
   log_at_ = clock::now();
   while (true) {
+    const bool idle = active_.empty() && waiting_.empty() && resume_.empty();
+    if (idle) switch_phase(LoopClock::Phase::idle);
     {
       std::unique_lock<std::mutex> lk(mu_);
-      if (active_.empty() && waiting_.empty() && resume_.empty()) {
+      if (idle) {
         // the model's idle work (KV lending's refills) until it is done or a request arrives;
         // parked sequences past lend_park_s are dropped first (their pages become lendable), and the wait wakes for the next
         bool more = true;
@@ -1998,6 +2039,7 @@ void BatchEngine::loop() {
       submits.swap(submits_);
       cancels.swap(cancels_);
     }
+    if (idle) switch_phase(LoopClock::Phase::decode);
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();
@@ -2214,12 +2256,14 @@ void BatchEngine::loop() {
     }
 
     Histogram ttft_add, prefill_add;
-    uint64_t prompt_add = 0, gen_add = 0;
+    StepHistogram step_add;
+    uint64_t prompt_add = 0, gen_add = 0, computed_add = 0;
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
     //    admitted); sized to the stall budget while other requests decode
     {
+      const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
       size_t best = active_.size();
       bool decoding = false;
       for (size_t i = 0; i < active_.size(); ++i) {
@@ -2246,6 +2290,7 @@ void BatchEngine::loop() {
         Req &r = *active_[i];
         r.prefilled += static_cast<size_t>(n);
         r.pos += n;
+        computed_add += static_cast<uint64_t>(n);
         // the cut's snapshot captured inside this call (before the call end's: positions ascend)
         if (r.snap_armed > 0) {
           if (pc_on_ && r.snap_armed >= cfg_.prefix_min_tokens) pc_snapshot(r.slot, r.snap_armed, r.snap_armed == pc_cut(r), true);
@@ -2282,7 +2327,10 @@ void BatchEngine::loop() {
             pk[0].has_lp = true;
           }
           if (!r.prompt_lps.empty()) e.prompt_logprobs = std::move(r.prompt_lps);
-          if (!r.resumed) e.cached_tokens = static_cast<int32_t>(r.cached);
+          if (!r.resumed) {
+            e.cached_tokens = static_cast<int32_t>(r.cached);
+            e.queue_s = static_cast<float>(dsec(r.t_admit - r.t_submit).count());
+          }
           const Finish f = emit(r, pk[0].tok, pk[0].has_lp ? &pk[0].lp : nullptr, e);
           // a first token that does not finish its request goes to the client here (before its first
           // drafts and the other requests' step); TTFT is taken when it is handed over
@@ -2589,6 +2637,7 @@ void BatchEngine::loop() {
         const auto t0 = clock::now();
         spec_step(dec, done, gen_add);
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
+        step_add.observe(step_ms_.back() * 1e-3);
         last_step_end_ = clock::now();
       } else if (!dec.empty()) {
         std::vector<int> slots;
@@ -2670,6 +2719,7 @@ void BatchEngine::loop() {
           }
         }
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
+        step_add.observe(step_ms_.back() * 1e-3);
         last_step_end_ = clock::now();
         std::vector<Event> now;  // the going requests' tokens at once (a finish at the iteration's end)
         for (int k = 0; k < rows; ++k) {
@@ -2744,9 +2794,12 @@ void BatchEngine::loop() {
       std::lock_guard<std::mutex> lk(stats_mu_);
       ++stats_.steps;
       stats_.prompt_tokens += prompt_add;
+      stats_.prompt_tokens_computed += computed_add;
       stats_.generation_tokens += gen_add;
       merge(stats_.ttft, ttft_add);
       merge(stats_.prefill_time, prefill_add);
+      stats_.decode_step.merge(step_add);
+      publish_slots();
     }
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
 

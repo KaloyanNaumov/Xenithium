@@ -47,6 +47,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -275,6 +276,9 @@ class StepModel {
   //   prefix_strict(): a state at position p continues only a sequence whose token p is the one the slot saw there (a
   //     drafter wrote its KV row p - 1 from it); snap_align(): see below.
   virtual int snap_capacity() const { return 0; }
+  // One snapshot's pinned host bytes over every card (the store keeps each card's part in host memory); nullopt = not
+  // reported (the engine's stats then carry no host RAM for the prefix cache).
+  virtual std::optional<uint64_t> snap_host_bytes() const { return std::nullopt; }
   virtual int snap_save(int slot) { (void)slot; return -1; }
   virtual void snap_restore(int slot, int id) { (void)slot, (void)id; }
   virtual void snap_fork(int dst, int src, int id) { (void)dst, (void)src, (void)id; }
@@ -440,6 +444,7 @@ class BatchEngine final : public Engine {
   void submit(uint64_t id, std::vector<int32_t> prompt, const SamplingParams &params) override;
   void cancel(uint64_t id) override;
   Stats stats() const override;
+  std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
@@ -679,6 +684,22 @@ class BatchEngine final : public Engine {
 
   mutable std::mutex stats_mu_;
   Stats stats_;
+  LoopClock loop_clock_;              // under stats_mu_
+  std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the active requests as of the last loop
+  // The step thread's phase while it is in scope (a prefill call, a snapshot copied back), the one before it after.
+  class PhaseScope {
+   public:
+    PhaseScope(BatchEngine &e, LoopClock::Phase p) : e_(e) { prev_ = e_.switch_phase(p); }
+    ~PhaseScope() { e_.switch_phase(prev_); }
+    PhaseScope(const PhaseScope &) = delete;
+    PhaseScope &operator=(const PhaseScope &) = delete;
+
+   private:
+    BatchEngine &e_;
+    LoopClock::Phase prev_ = LoopClock::Phase::decode;
+  };
+  LoopClock::Phase switch_phase(LoopClock::Phase p);
+  void publish_slots();  // under stats_mu_
 
   // engine thread only
   std::deque<Submit> waiting_;
@@ -691,6 +712,7 @@ class BatchEngine final : public Engine {
   std::vector<SlotCache> pc_;                // per slot
   uint64_t pc_tick_ = 0;
   int pc_count_ = 0;                         // snapshots held
+  std::optional<uint64_t> snap_host_bytes_;  // one snapshot's pinned host bytes (StepModel::snap_host_bytes), read once
   bool pc_reserved(int slot, size_t k, int current) const;  // prefix_slot_reserve: slot's snapshot k kept for it
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before

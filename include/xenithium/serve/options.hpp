@@ -189,6 +189,10 @@ struct Options {
   int idle_timeout_s = 300;
   std::string cors_origin = "*";
   double log_interval_s = 10;
+  // ---- the console's access (GET /xenithium/v1/*, API keys) ----
+  std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback peers only
+  std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
+  std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)

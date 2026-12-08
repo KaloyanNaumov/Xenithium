@@ -33,6 +33,7 @@
 #include "xenithium/settings/render.hpp"
 #include "xenithium/settings/resolve.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/secrets.hpp"
 
 namespace xenithium::server_cli {
 
@@ -138,8 +139,21 @@ void apply_environment(const st::Resolved &r, char **argv) {
   std::fprintf(stderr, "server: could not start again (%s); the environment switches stay unset\n", std::strerror(errno));
 }
 
-// --settings: the layers resolved into `o` (or printed: --print-command, --explain).
-int resolve_settings(const Modes &m, char **argv, serve::Options &o) {
+// A resolver layer as the config endpoint names it; nullopt for the defaults (a value nobody set).
+std::optional<server::SettingSource> source_of(st::LayerKind layer) {
+  switch (layer) {
+    case st::LayerKind::defaults: return std::nullopt;
+    case st::LayerKind::model_file:
+    case st::LayerKind::setup_file:
+    case st::LayerKind::settings_file: return server::SettingSource::file;
+    case st::LayerKind::environment: return server::SettingSource::env;
+    case st::LayerKind::flags: return server::SettingSource::flag;
+  }
+  return std::nullopt;
+}
+
+// --settings: the layers resolved into `o` (or printed: --print-command, --explain), each value's layer into `prov`.
+int resolve_settings(const Modes &m, char **argv, serve::Options &o, Provenance &prov) {
   const st::Resolved r = st::resolve({.root = std::filesystem::current_path().string(),
                                       .settings_file = m.settings,
                                       .environment = st::process_environment(),
@@ -161,20 +175,58 @@ int resolve_settings(const Modes &m, char **argv, serve::Options &o) {
   }
   apply_environment(r, argv);
   o = r.options;
+  prov.settings_file = m.settings && !m.settings->empty() ? *m.settings : r.model_file;
+  for (const auto &[id, origin] : r.origins)
+    if (const std::optional<server::SettingSource> s = source_of(origin.layer)) prov.sources.emplace(id, *s);
   return -1;
 }
 
 }  // namespace
 
-int parse(int argc, char **argv, serve::Options &o, std::vector<std::string> &command_line) {
+int parse(int argc, char **argv, serve::Options &o, std::vector<std::string> &command_line, Provenance &provenance) {
   Modes m;
   if (const int rc = split(argc, argv, m); rc >= 0) return rc;
   if (!m.settings && (m.print_command || m.explain)) return refuse("--print-command and --explain read the layers of --settings FILE (\"\" = none)");
-  if (const int rc = m.settings ? resolve_settings(m, argv, o) : parse_flags(m.flags, o); rc >= 0) return rc;
+  if (const int rc = m.settings ? resolve_settings(m, argv, o, provenance) : parse_flags(m.flags, o); rc >= 0) return rc;
   o.plan = m.plan;
   if (o.model_dir.empty()) return refuse("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
   command_line = flag_ids(m.flags);
+  if (!m.settings)
+    for (const std::string &id : command_line) provenance.sources.emplace(id, server::SettingSource::flag);
   return -1;
+}
+
+std::vector<server::SettingReport> setting_reports(const serve::Options &o, const Provenance &provenance) {
+  constexpr std::string_view kAuto = "auto";  // the word a setting's default uses for "the runtime picks"
+  const st::Values values = st::values_of(o);
+  std::vector<server::SettingReport> out;
+  for (const st::Setting &s : st::catalog().all()) {
+    if (s.key.empty() || !s.bound()) continue;  // flag-only words and values the server does not take
+    const auto v = values.find(s.id());
+    if (v == values.end()) continue;
+    const auto from = provenance.sources.find(s.id());
+    server::SettingReport r{.key = std::string(s.key),
+                            .value = v->second,
+                            .source = from != provenance.sources.end() ? from->second
+                                      : v->second == kAuto        ? server::SettingSource::auto_value
+                                                                  : server::SettingSource::default_value,
+                            .resolved = v->second};
+    if (util::secret_name(s.key)) r.value = r.resolved = std::nullopt;
+    else if (v->second == kAuto) r.resolved = std::nullopt;
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+std::vector<std::string> inexact_settings(const serve::Options &o) {
+  const st::Values values = st::values_of(o);
+  std::vector<std::string> out;
+  for (const st::Setting &s : st::catalog().all()) {
+    if (s.key.empty() || s.output == st::Output::same) continue;
+    const auto v = values.find(s.id());
+    if (v != values.end() && v->second != st::catalog().default_of(s)) out.emplace_back(s.key);
+  }
+  return out;
 }
 
 int check_settings(const serve::Options &o, std::span<const std::string> command_line) {

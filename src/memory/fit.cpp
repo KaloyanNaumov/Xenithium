@@ -199,6 +199,25 @@ double Plan::vram_used_gib() const { return demand.card.weights_gib + kv_gib + d
 
 double Plan::pinned_gib() const { return cold_gib + demand.host.embed_gib + prefix_gib; }
 
+CardParts card_parts(const Plan &p) {
+  // runtime_gib holds the reserve (the plan's "scratch"): shown apart, at most what the runtime part holds
+  const double reserve = std::min(p.demand.card.reserve_gib, p.runtime_gib);
+  return {.weights_gib = p.demand.card.weights_gib,
+          .slot_state_gib = p.demand.card.state_gib,
+          .buffers_gib = std::max(0.0, p.runtime_gib - reserve),
+          .hot_experts_gib = p.hot_gib,
+          .kv_pool_gib = p.kv_gib,
+          .reserve_gib = reserve};
+}
+
+std::vector<double> usable_gib_by_card(const Plan &p) {
+  if (p.available.cards.empty()) return std::vector<double>(static_cast<size_t>(std::max(1, p.demand.cards)), p.card_gib);
+  std::vector<double> out;
+  out.reserve(p.available.cards.size());
+  for (const CardMemory &c : p.available.cards) out.push_back(c.free_gib);
+  return out;
+}
+
 double Plan::host_room_gib() const {
   const HostDemand &h = demand.host;
   return available.host.available_gib - h.process_gib - h.keep_gib - h.load_peak_gib;

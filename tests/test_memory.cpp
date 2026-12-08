@@ -3,10 +3,11 @@
 // of a set size refused with the most it can hold; a model whose fixed part exceeds the card; the MoE pool kept at its
 // least while experts stay cold, the hot experts after it, a pinned hot count cut; the host RAM: the prefix cache pinned
 // at start and cut to the RAM left, the pinned set past the free RAM refused; a card other processes hold memory on; the
-// largest values a refusal names; the JSON a front end reads back; the words every front end prints.
+// largest values a refusal names; the JSON a front end reads back, the split by card; the words every front end prints.
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "xenithium/memory/plan.hpp"
 #include "xenithium/settings/rule.hpp"
@@ -167,6 +168,36 @@ void test_json() {
         "the figures a front end shows read back to 3 decimals");
   CHECK(has(mem::to_json(p), "{\"arch\":\"moe\",\"exact\":false,\"cards\":2,\"card_gib\":31.850,"), "the first fields keep --plan's earlier names");
   CHECK(!mem::from_json("{\"arch\":\"\"}", back) && !mem::from_json("not json", back), "not a plan: false");
+  mem::Demand counted = moe(23000);
+  counted.decode_step_bytes = 2.5e9;
+  mem::Plan counted_back;
+  CHECK(!back.demand.decode_step_bytes && mem::from_json(mem::to_json(mem::fit(counted, idle_cards(2, 20))), counted_back) &&
+            counted_back.demand.decode_step_bytes == 2.5e9,
+        "the decode step's bytes read back, and stay unset when the runtime counts none");
+}
+
+// The split by card every front end shows: the parts add up to the VRAM the plan uses, the reserve apart from the
+// runtime; each card's usable VRAM is its reading, or the tightest figure for every card of the setup without one.
+void test_by_card() {
+  const mem::Plan p = mem::fit(moe(23000), idle_cards(2, 20));
+  const mem::CardParts c = mem::card_parts(p);
+  const double sum = c.weights_gib + c.slot_state_gib + c.buffers_gib + c.hot_experts_gib + c.kv_pool_gib + c.reserve_gib;
+  CHECK(std::fabs(sum - p.vram_used_gib()) < 1e-9 && c.reserve_gib == 0.25 && c.hot_experts_gib == p.hot_gib && c.weights_gib == 3,
+        "card parts add up to the VRAM used (%.6f of %.6f GiB), the reserve apart", sum, p.vram_used_gib());
+  mem::Available unread = idle_cards(2, 20);
+  unread.cards.clear();
+  const mem::Plan blind = mem::fit(dense(mem::PoolSizing::vram_left, 4, 32768), unread);
+  const bool read_each = mem::usable_gib_by_card(p) == std::vector<double>(2, kIdleGib);
+  const bool tightest_each = mem::usable_gib_by_card(blind) == std::vector<double>(2, blind.card_gib);
+  CHECK(read_each && tightest_each, "usable VRAM per card: each card's reading, else the tightest figure for each of the setup's cards");
+  const xenithium::json::Value v = mem::by_card_json(p);
+  const xenithium::json::Value *cards = v.get_array("cards");
+  const xenithium::json::Value *first = cards && cards->arr.size() == 2 ? cards->arr[0].get_object("parts_gib") : nullptr;
+  bool parts_ok = first != nullptr;
+  for (const char *k : {"weights", "slot_state", "buffers", "hot_experts", "kv_pool", "reserve"}) parts_ok = parts_ok && first->get(k) && first->get(k)->is_number();
+  CHECK(parts_ok && cards->arr[1].get_string("pci") && *cards->arr[1].get_string("pci") == "card1" && v.get("kv_tokens")->num == static_cast<double>(p.kv_tokens) &&
+            v.get("experts_total")->num == 24576 && v.get_object("host") && v.get_object("host")->get("prefix_cache_gib"),
+        "by_card_json: two cards with their pci and every part, the pool, the experts, the host RAM (%s)", xenithium::json::dump(v).substr(0, 160).c_str());
 }
 
 void test_words() {
@@ -190,6 +221,7 @@ int main() {
   test_host();
   test_busy_cards();
   test_json();
+  test_by_card();
   test_words();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

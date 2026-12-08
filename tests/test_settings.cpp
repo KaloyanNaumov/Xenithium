@@ -315,7 +315,10 @@ void test_docs() {
 // ---- the environment reads (include/xenithium/util/env.hpp): one helper per meaning, every XEN_ name a setting ----
 
 // Variables the engine reads that belong to a tool, not to the server's settings.
-constexpr std::string_view kToolVariables[] = {"XEN_BENCH_RUNS"};  // xenithium-bench's runs folder (the launcher shows them)
+constexpr std::string_view kToolVariables[] = {
+    "XEN_BENCH_RUNS",  // xenithium-bench's runs folder (the launcher shows them)
+    // the web console's access (xenithium-launch --web; docs/launcher.md, "Web console")
+    "XEN_CONSOLE_TOKEN", "XEN_CONSOLE_AUTH", "XEN_CONSOLE_HOSTS"};
 // A floor that fails when the scan stops matching the reads (a renamed helper): the engine read 45 names at the
 // catalog's introduction, some of them only through a name held in a variable.
 constexpr std::size_t kSwitchNamesReadAtLeast = 40;

@@ -332,7 +332,8 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = o.prefix_cache ? o.prefix_cache_gib : 0,
                    .process_gib = util::kLoadHostOverheadGib,
-                   .keep_gib = util::kHostKeepGib}};
+                   .keep_gib = util::kHostKeepGib},
+          .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }
 
 memory::Demand demand(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {

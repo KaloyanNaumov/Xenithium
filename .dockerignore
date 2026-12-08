@@ -9,3 +9,8 @@ server.env
 server.env.*
 results.html
 *.log
+# the console app's local install and build: the image builds its own (docker/Dockerfile, stage console)
+dashboard/console/node_modules/
+dashboard/console/dist/
+dashboard/console/test-results/
+dashboard/console/playwright-report/

@@ -41,7 +41,7 @@ const std::vector<ModeRow> &mode_rows() {
       {BenchMode::Long, "long", "Long contexts (prefill to 250K, decode at depth, the needle, a long agent session; ~13 min)", {"--suite", "long"}},
       {BenchMode::Load, "load", "Load (concurrency 1-16, arrivals at a rate, a late long prompt, a burst, mixed depths; ~12 min)", {"--suite", "load"}},
       {BenchMode::Agents, "agents", "Agents (1, 2, 4 agents on documents sized from the KV pool, a prompt read beside 3 generating; ~25 min)", {"--suite", "agents"}},
-      {BenchMode::Check, "check", "Check the output (answer quality, the needle, repeatability, JSON schema, image input, tool calls; ~7 min)", {"--suite", "check"}},
+      {BenchMode::Check, "check", "Check the output (answer quality, financial statements, the needle, repeatability, JSON schema, image input, tool calls; ~8 min)", {"--suite", "check"}},
       {BenchMode::Apps, "apps", "Real-world apps (chat users vs a latency target, RAG under load, editor autocomplete, tool calls, a long reply; ~7 min)", {"--suite", "apps"}},
       {BenchMode::Decode, "decode", "Decode only (single stream, by category)", {"--scenario", "decode"}},
       {BenchMode::Prefill, "prefill", "Prefill only (the prompt depth sweep, 2K to 250K)", {"--scenario", "prefill"}},

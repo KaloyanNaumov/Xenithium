@@ -1,0 +1,8 @@
+{
+  "format": "xenithium.keys/1",
+  "require": false,
+  "keys": [
+    { "name": "my-app", "key": "replace-me-with-a-long-random-key-1", "enabled": false },
+    { "name": "my-agent", "key": "replace-me-with-a-long-random-key-2", "enabled": false }
+  ]
+}

@@ -4,7 +4,9 @@
 
 #include <sys/types.h>
 
+#include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,9 +22,10 @@ struct RunResult {
 RunResult run_capture(const std::vector<std::string> &argv, const std::vector<std::pair<std::string, std::string>> &env,
                       const std::string &cwd, int timeout_ms);
 
-// scripts/start-server.sh detached (own session) with SERVE_ENV=env_file, output to log_file.
+// scripts/start-server.sh detached (own session) with SERVE_ENV=env_file and extra_env set, output to log_file.
 // The script execs the server, so the pid is the server's. Returns -1 and sets err on failure.
-pid_t spawn_server(const std::string &root, const std::string &env_file, const std::string &log_file, std::string &err);
+pid_t spawn_server(const std::string &root, const std::string &env_file, const std::string &log_file,
+                   const std::vector<std::pair<std::string, std::string>> &extra_env, std::string &err);
 
 struct ProcInfo {
   pid_t pid = 0;
@@ -36,6 +39,9 @@ bool pid_alive(pid_t pid);
 std::vector<pid_t> pids_named(const std::string &comm);
 // Seconds since the process started (/proc/PID/stat), -1 when unknown.
 double proc_age(pid_t pid);
+// Bytes the process has read through read / pread so far (/proc/PID/io rchar, page-cache hits included): while a
+// server loads, the checkpoint bytes it has taken in. nullopt when unknown (gone, another user's).
+std::optional<uint64_t> proc_read_bytes(pid_t pid);
 bool port_in_use(int port);
 // Names of running Docker containers; docker_ok = false when docker could not be asked.
 // Running containers' names, except this project's own (label org.xenithium); docker_ok = the docker CLI answered.

@@ -48,6 +48,7 @@ class StubEngine final : public Engine {
   void cancel(uint64_t id) override;
   Stats stats() const override;
   const ModelInfo& model() const override { return cfg_.model; }
+  std::vector<SlotInfo> slots() const override;
 
  private:
   struct Req {
@@ -56,6 +57,7 @@ class StubEngine final : public Engine {
     size_t cached = 0;  // prompt tokens continued from the prefix cache
     size_t pos = 0;  // into the script
     int32_t generated = 0;
+    int32_t slot = 0;
     bool prefilled = false;
     std::chrono::steady_clock::time_point t_submit, t_admit;
   };
@@ -69,6 +71,8 @@ class StubEngine final : public Engine {
 
   void loop();
   bool is_stop_token(const Req& r, int32_t tok) const;
+  int32_t free_slot() const;  // the lowest slot number no active request holds
+  void publish_slots();        // under stats_mu_
 
   StubConfig cfg_;
   EventSink* sink_ = nullptr;
@@ -82,6 +86,8 @@ class StubEngine final : public Engine {
 
   mutable std::mutex stats_mu_;
   Stats stats_;
+  LoopClock loop_clock_;              // under stats_mu_
+  std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the slots as of the last step
 
   std::deque<Submit> waiting_;                // admitted in arrival order or by policy; engine thread only
   std::unordered_map<uint64_t, Req> active_;  // engine thread only

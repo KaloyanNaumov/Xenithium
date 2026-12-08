@@ -1,5 +1,6 @@
 // Xenithium · the memory plan as JSON (memory/plan.hpp): what --plan prints and front ends read back. The first fields
 // keep the names and formats --plan printed before the calculator was shared (tools and logs read them).
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -13,6 +14,10 @@ namespace {
 namespace json = xenithium::json;
 
 std::string_view source_name(Source s) { return s == Source::measured ? "measured" : "card_table"; }
+
+// GiB figures to three decimals, as --plan prints them: the parts add up without visible drift.
+constexpr double kThousandthsPerGib = 1000.0;
+json::Value gib_value(double gib) { return json::Value::real(std::round(gib * kThousandthsPerGib) / kThousandthsPerGib); }
 
 std::string_view severity_word(settings::Severity s) { return settings::severity_name(s); }
 
@@ -51,6 +56,7 @@ std::string more_fields(const Plan &p) {
   o.set("prefix_pinned_gib", json::Value::real(p.prefix_gib));
   o.set("host_peak_gib", json::Value::real(p.demand.host.load_peak_gib));
   o.set("host_ok", json::Value::boolean(p.available.host.ok));
+  o.set("decode_step_bytes", p.demand.decode_step_bytes ? json::Value::real(*p.demand.decode_step_bytes) : json::Value());
   json::Value findings = json::Value::array();
   for (const settings::Finding &f : p.findings) findings.push(finding_json(f));
   o.set("findings", std::move(findings));
@@ -123,7 +129,40 @@ bool from_json(std::string_view text, Plan &p) {
                                    .source = text_of(c, "source") == "measured" ? Source::measured : Source::card_table});
   if (const json::Value *findings = v.get_array("findings"))
     for (const json::Value &f : findings->arr) p.findings.push_back(finding_of(f));
+  if (const json::Value *bytes = v.get("decode_step_bytes"); bytes && bytes->is_number()) d.decode_step_bytes = bytes->num;
   return true;
+}
+
+json::Value by_card_json(const Plan &p) {
+  const CardParts parts = card_parts(p);
+  json::Value parts_gib = json::Value::object();
+  parts_gib.set("weights", gib_value(parts.weights_gib));
+  parts_gib.set("slot_state", gib_value(parts.slot_state_gib));
+  parts_gib.set("buffers", gib_value(parts.buffers_gib));
+  parts_gib.set("hot_experts", gib_value(parts.hot_experts_gib));
+  parts_gib.set("kv_pool", gib_value(parts.kv_pool_gib));
+  parts_gib.set("reserve", gib_value(parts.reserve_gib));
+  json::Value cards = json::Value::array();
+  const std::vector<double> usable = usable_gib_by_card(p);
+  for (size_t i = 0; i < usable.size(); ++i) {
+    json::Value c = json::Value::object();
+    c.set("index", json::Value::integer(static_cast<int64_t>(i)));
+    c.set("pci", i < p.available.cards.size() && !p.available.cards[i].pci.empty() ? json::Value::string(p.available.cards[i].pci) : json::Value());
+    c.set("usable_gib", gib_value(usable[i]));
+    c.set("parts_gib", parts_gib);
+    cards.push(std::move(c));
+  }
+  json::Value host = json::Value::object();
+  host.set("pinned_gib", gib_value(p.pinned_gib()));
+  host.set("cold_experts_gib", gib_value(p.cold_gib));
+  host.set("prefix_cache_gib", gib_value(p.prefix_gib));
+  json::Value o = json::Value::object();
+  o.set("cards", std::move(cards));
+  o.set("kv_tokens", json::Value::integer(p.kv_tokens));
+  o.set("hot_experts", json::Value::integer(p.hot_experts));
+  o.set("experts_total", json::Value::integer(p.experts_total()));
+  o.set("host", std::move(host));
+  return o;
 }
 
 }  // namespace xenithium::memory

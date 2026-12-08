@@ -19,7 +19,8 @@ constexpr Setting kEntries[] = {
          "Note: the values of key-, token- or password-like names are hidden, but local paths (the model folder) are visible to every client that "
          "can reach the server. Its build, the oneAPI version, the drafter and the cards are reported either way.",
      .docs = "Shows how the server was started in `GET /v1/models` (`launch`: its arguments and every `XEN_` variable), so a benchmark's page can say "
-        "\"Run this yourself\" with the exact command.<br><br>Note: `GET /v1/models` needs no API key, so everything in it is visible to every "
+        "\"Run this yourself\" with the exact command.<br><br>Note: `GET /v1/models` needs no API key unless the keys file requires one "
+        "(`XEN_API_KEYS_FILE`), so everything in it is visible to every "
         "client that can reach the server (bind `127.0.0.1` to keep it local). Hidden: the value of a name with a key, token, password or auth "
         "part (`XEN_API_KEY`, `--x-token`, `XEN_AUTHORIZATION`), a value that looks like a token whatever its name (`hf_...`, `sk-...`, "
         "`ghp_...`, a JWT, `Bearer ...`), and the password of any URL (`http://user:(hidden)@proxy`). Not hidden: local paths (the model "

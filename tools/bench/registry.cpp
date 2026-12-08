@@ -18,6 +18,7 @@ std::unique_ptr<Scenario> make_structured();
 std::unique_ptr<Scenario> make_arrivals();
 std::unique_ptr<Scenario> make_vision();
 std::unique_ptr<Scenario> make_quality();
+std::unique_ptr<Scenario> make_finance();
 std::unique_ptr<Scenario> make_long_agents();
 std::unique_ptr<Scenario> make_prefill_decode();
 std::unique_ptr<Scenario> make_chat_sessions();
@@ -42,6 +43,7 @@ std::vector<std::unique_ptr<Scenario>> all_scenarios() {
   all.push_back(make_arrivals());
   all.push_back(make_vision());
   all.push_back(make_quality());
+  all.push_back(make_finance());
   all.push_back(make_long_agents());
   all.push_back(make_prefill_decode());
   all.push_back(make_chat_sessions());
@@ -82,6 +84,7 @@ const std::vector<Suite> &suites() {
         {"arrivals", {}},
         {"vision", {}},
         {"quality", {}},
+        {"finance", {}},
         {"prefill-decode", {}},
         {"long-agents", {}},
         {"chat-sessions", {}},
@@ -98,8 +101,8 @@ const std::vector<Suite> &suites() {
        {{"concurrency", {{"requests", "48"}}}, {"arrivals", {}}, {"late-arrival", {}}, {"burst", {}}, {"mixed", {}}}},
       {"agents", "Coding agents on long contexts: 1, 2 and 4 agents each on a document sized from the KV pool, a prompt read beside generating agents, a session.", 25,
        {{"long-agents", {}}, {"prefill-decode", {}}, {"turns", {{"start_tokens", "64000"}}}}},
-      {"check", "Is the output still right: answer quality, the needle to the context's end, reply repeatability, schema output, image input, tool calls.", 7,
-       {{"quality", {}}, {"needle", {}}, {"repeat", {}}, {"structured", {}}, {"vision", {}}, {"tool-calls", {}}}},
+      {"check", "Is the output still right: answer quality, financial statements, the needle to the context's end, reply repeatability, schema output, image input, tool calls.", 8,
+       {{"quality", {}}, {"finance", {}}, {"needle", {}}, {"repeat", {}}, {"structured", {}}, {"vision", {}}, {"tool-calls", {}}}},
       {"apps", "Real-world applications: chat users with pauses against a latency target, answers from retrieved passages under load, editor autocomplete "
                "with overtaken requests, an agent's tool calls, one long reply.",
        7,

@@ -14,8 +14,11 @@
 // max_completion_tokens, tool_choice (auto / none / required / a named function).
 // Structured output (response_format json_object / json_schema, guided_json /
 // guided_choice, structured_outputs json / choice) is enforced token by token
-// (text/json_constraint.hpp); guided_regex / guided_grammar answer 400. No API key: `Authorization` is accepted and ignored. A client that
+// (text/json_constraint.hpp); guided_regex / guided_grammar answer 400. `Authorization` is ignored unless an API keys
+// file is set (Config::api_keys_file). A client that
 // disconnects mid-generation cancels its request in the engine immediately.
+// The console's endpoints (docs/engine-endpoints.md): GET /xenithium/v1/status, /config, /stats, /events (SSE, built
+// on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
 #pragma once
 
 #include <cstddef>
@@ -34,6 +37,7 @@
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
 #include "xenithium/util/image.hpp"
+#include "xenithium/util/json.hpp"
 
 namespace xenithium::server {
 
@@ -80,6 +84,31 @@ struct Device {
   std::string driver = {};  // the GPU driver's version, "1.17.39395+16" (rt:Loader:driver_version_text); empty = not known
 };
 
+// Where a setting's value came from (GET /xenithium/v1/config): a settings file, the environment, a flag, the default,
+// or the default `auto` (the runtime picks the value).
+enum class SettingSource : uint8_t { file, env, flag, default_value, auto_value };
+[[nodiscard]] std::string_view setting_source_name(SettingSource s);  // "file", "env", "flag", "default", "auto"
+
+struct SettingReport {
+  std::string key;
+  std::optional<std::string> value;  // nullopt: a secret
+  SettingSource source = SettingSource::default_value;
+  // What the server runs with: the value, nullopt for a secret and for an `auto` the runtime resolves inside the load
+  std::optional<std::string> resolved;
+};
+
+// The decode floor: the bytes the lightest decode step reads on one card (one token, no drafts, an empty context) over
+// the card's read bandwidth, the time no decode step can beat. Its bandwidth is the card table's figure for the card
+// (util::CardSpec::floor_gbs): the engine takes no reading of its own.
+enum class BandwidthSource : uint8_t { spec };
+[[nodiscard]] std::string_view bandwidth_source_name(BandwidthSource s);  // "spec"
+struct DecodeFloor {
+  double ms = 0;
+  BandwidthSource source = BandwidthSource::spec;
+};
+// The floor of `step_bytes` read at `bandwidth_gbs` (GB/s, 1e9 bytes); nullopt unless both are positive.
+[[nodiscard]] std::optional<DecodeFloor> decode_floor_of(double step_bytes, double bandwidth_gbs, BandwidthSource source);
+
 struct Config {
   std::string host = "0.0.0.0";  // every interface: reachable from the LAN
   int port = 8000;  // 0 = pick a free port (tests)
@@ -120,6 +149,27 @@ struct Config {
   // secrets are hidden before they get here (fill_launch below). Empty = not reported.
   std::vector<std::string> launch_args;
   std::vector<std::pair<std::string, std::string>> launch_env;
+  // What the model is (GET /v1/models/{id}, /xenithium/v1/status): the checkpoint's arch id (empty = not reported) and
+  // model::weights_id of its files (nullopt = not computed, as with the stub engine).
+  std::string arch;
+  std::optional<std::string> weights_id;
+  // How it was configured (/xenithium/v1/status and /config): every setting as read (secrets without their value), the
+  // settings file the start read (--settings; empty = none), the preset it came from (XEN_PRESET_NAME; empty = none)
+  // and the settings whose value changes the output bits.
+  std::vector<SettingReport> settings;
+  std::string settings_file;
+  std::string preset;
+  std::vector<std::string> inexact_settings;
+  // Who is an admin (the requests log, drain, naming a client): a loopback peer, or a request with
+  // `Authorization: Bearer admin_token` (empty = loopback peers only). The API keys file (XEN_API_KEYS_FILE; empty =
+  // no keys: every request is served as before).
+  std::string admin_token;
+  std::string api_keys_file;
+  // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
+  // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).
+  json::Value plan;
+  // The decode floor (/xenithium/v1/stats, the events' ticks, /metrics); nullopt = not known.
+  std::optional<DecodeFloor> decode_floor;
 };
 
 // What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).

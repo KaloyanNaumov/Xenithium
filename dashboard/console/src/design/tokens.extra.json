@@ -1,0 +1,28 @@
+{
+  "$comment": "Colours the reference screens use that the kit's tokens.json does not define. tokens.json stays the kit's file.",
+  "color": {
+    "line": {
+      "rule": { "value": "#D5DBE3", "use": "card borders, table heads, top bar" },
+      "soft": { "value": "#E6EAF0", "use": "table rows, bar tracks, chart grid, neutral badge" },
+      "control": { "value": "#C3CAD5", "use": "buttons, inputs, chart baselines" }
+    },
+    "fill": {
+      "hover": { "value": "#E1E6EE", "use": "menu hover, segmented control" },
+      "inset": { "value": "#F4F6F9", "use": "inset panels inside a card" },
+      "selected": { "value": "#F1F2FC", "use": "selected table rows" }
+    },
+    "link": { "value": "#3B40B8", "use": "links and the changed badge's text" },
+    "data-tint": {
+      "kv-parked": {
+        "value": "#D98AAB",
+        "use": "parked prefixes in the KV pool, prefix staging in the plan"
+      },
+      "host": { "value": "#C9D0DA", "use": "host power" },
+      "reserve": { "value": "@muted", "use": "kept-free VRAM in the plan; the kit's muted" }
+    },
+    "badge-text": {
+      "weights-prompts": { "value": "#006B61", "use": "text on the prefill badge" },
+      "kv-cache": { "value": "#8C2452", "use": "text on the parked badge" }
+    }
+  }
+}

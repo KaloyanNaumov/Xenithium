@@ -38,8 +38,26 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 
 Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
 
+<details open>
+<summary><b>Ubuntu host, with the web console (recommended)</b></summary>
+
+```bash
+scripts/install-deps.sh            # once: oneAPI compiler, GPU runtime, oneDNN
+scripts/build-console.sh           # the console and the server (fetches Node.js for the build if you have none)
+scripts/console.sh start           # prints the address to open, from this machine and from the network
+scripts/console.sh token           # the sign-in token the browser asks for
+```
+
+The first start writes `console.env` (the console's address and sign-in token; edit it, then
+`scripts/console.sh restart`). API keys for clients: the Keys screen, or `models/console/keys.json` by hand
+(`keys.example.json` shows the format). Pick a model on **Configure**, check its memory plan, press **Launch**.
+`scripts/console.sh stop` stops the console (the model keeps serving); `status` and `logs` do what they say. The full
+guide: [docs/console.md](docs/console.md).
+
+</details>
+
 <details>
-<summary><b>Ubuntu host</b></summary>
+<summary><b>Ubuntu host, terminal launcher</b></summary>
 
 ```bash
 scripts/install-deps.sh
@@ -286,7 +304,24 @@ Pins are written to `/etc/apt/preferences.d/xenithium-deps.pref` to guarantee re
 
 ## 🚀 Deployment & Execution
 
-Choose the interactive launcher for local use, a `server.env` settings file for repeatable runs, direct CLI execution for scripts, or Docker for containerized deployment.
+Choose the web console or the interactive terminal launcher for local use, a `server.env` settings file for repeatable runs, direct CLI execution for scripts, or Docker for containerized deployment.
+
+<details>
+<summary><b>Method 0: Web Console (Browser Control Panel)</b></summary>
+<br>
+
+A control panel in the browser: launch and stop models, edit settings with the memory plan checked before every
+launch, presets, live speed and KV pool, power and cost per client, API keys, benchmarks, A/B experiments and chat.
+It runs on the GPU machine and can be opened from other computers (with a token or through an SSH tunnel).
+
+```bash
+scripts/build-console.sh                  # once, and after each git pull
+scripts/console.sh start                  # on console.env's address (made at the first start: 0.0.0.0:8800 + a token)
+scripts/console.sh status                 # stop | restart | token | logs [-f] | run (foreground) | stop-server
+```
+*See [docs/console.md](docs/console.md) for the full guide: access, keys, every screen, troubleshooting.*
+
+</details>
 
 <details>
 <summary><b>Method 1: Interactive TUI Launcher (Recommended for Local Dev)</b></summary>
@@ -414,7 +449,9 @@ curl -s http://localhost:8000/v1/chat/completions \
 | :--- | :--- |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
+| 🧭 [Web Console Guide](docs/console.md) | Build, start / stop / restart, access from the network, API keys, every screen |
 | 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |
+| 🔗 [Engine Endpoints](docs/engine-endpoints.md) | The server's status, config, stats, events, requests and drain endpoints |
 | 🧩 [LoRA Adapter Support](docs/lora.md) | Loading runtime LoRA adapters on dense architectures |
 | 🎯 [Swift-1.5 27B Tuning](docs/qwen38-27b/recommended-settings.md) | Measured high-performance flags per use case |
 | ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
@@ -439,8 +476,9 @@ xenithium-repo/
 │   └── text/                # Native Tokenizer, Unicode tables, Jinja parser
 ├── tools/
 │   ├── server/              # xenithium-server entry point
-│   ├── launch/              # TUI launcher binary
+│   ├── launch/              # Launcher binary: the TUI and the web console's backend (launch/web/)
 │   └── bench/               # xenithium-bench benchmarking suite
+├── dashboard/console/       # The web console's browser app (Svelte + TypeScript), built into xenithium-launch
 ├── docs/                    # Architectural guides, benchmarks, and references
 ├── docker/                  # Dockerfile and dependency manifests
 └── scripts/                 # Automation scripts (install, build, launch, test)

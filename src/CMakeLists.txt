@@ -23,7 +23,7 @@ endforeach()
 
 # ---- host libraries --------------------------------------------------------------------------------------------------
 add_library(xenithium_util STATIC util/json.cpp util/http.cpp util/image.cpp util/image_png.cpp util/image_jpeg.cpp
-            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp)  # media URLs (https by the system's OpenSSL, loaded with dlopen)
+            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/sha256.cpp)  # media URLs (https by the system's OpenSSL, loaded with dlopen)
 xenithium_host(xenithium_util)
 target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
@@ -46,7 +46,8 @@ xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
 add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
-            server/placeholder_literals.cpp server/responses.cpp)  # /v1/responses
+            server/placeholder_literals.cpp server/responses.cpp  # /v1/responses
+            server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp)  # the console's /xenithium/v1 endpoints
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 
@@ -56,6 +57,7 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
+  model/weights_id.cpp  # GET /v1/models/{id} weights_id
   load/dense_layout.cpp
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)

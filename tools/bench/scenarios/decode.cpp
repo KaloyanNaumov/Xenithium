@@ -21,7 +21,7 @@ namespace {
 constexpr ParamSpec kParams[] = {
     {"categories", "", "categories to run, comma separated; empty = all"},
     {"passes", "2", "times every prompt is sent (seven prompts per category: 14 samples each)"},
-    {"warmup", "3", "requests sent first and not counted (the server's first-use costs)"},
+    {"warmup", "3", "requests of each category sent first and not counted (the server's first-use costs for that kind of output)"},
     {"weights", "benchmark", "the headline's mix of categories: benchmark (the usual public benchmarks' code-led shares, a plain weighted mean), agentic (a coding agent's measured output, the rate it comes out at), even, or category:share,... (shares of generated tokens); benchmark and agentic are reported either way"},
 };
 
@@ -60,6 +60,14 @@ Mix mix_of(const Params &params) {
   return out;
 }
 
+// `count` requests on the category's own prompts, round robin, sent and not counted.
+void warm_up(Session &session, std::span<const ShortPrompt> prompts, std::string_view category, int64_t count) {
+  std::vector<const ShortPrompt *> own;
+  for (const ShortPrompt &prompt : prompts)
+    if (prompt.category == category) own.push_back(&prompt);
+  for (int64_t i = 0; i < count; ++i) (void)session.client().chat(session.sampled(*own[static_cast<size_t>(i) % own.size()]));
+}
+
 class Decode final : public Scenario {
  public:
   std::string_view id() const override { return "decode"; }
@@ -78,8 +86,14 @@ class Decode final : public Scenario {
     const std::vector<std::string> only = params.list("categories");
     const auto wanted = [&](std::string_view category) { return only.empty() || std::ranges::find(only, category) != only.end(); };
 
+    // Every category is warmed up on its own prompts before any measured request, the same as the usual public
+    // benchmarks do it: its first requests pay the server's first-use costs for that kind of output. The warm-ups all
+    // come before the power span, which holds the measured requests only.
     const auto prompts = session.prompts();
-    for (int64_t i = 0; i < params.integer("warmup"); ++i) (void)session.client().chat(session.sampled(prompts.front()));
+    std::vector<std::string_view> categories;
+    for (const ShortPrompt &prompt : prompts)
+      if (wanted(prompt.category) && std::ranges::find(categories, prompt.category) == categories.end()) categories.push_back(prompt.category);
+    for (const std::string_view category : categories) warm_up(session, prompts, category, params.integer("warmup"));
 
     std::map<std::string, Row, std::less<>> by_category;
     const PowerSpan power(session);  // over every pass: one stream's power and tokens per joule

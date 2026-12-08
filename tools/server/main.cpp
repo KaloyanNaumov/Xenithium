@@ -32,10 +32,12 @@
 #include "xenithium/memory/plan.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
+#include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
@@ -201,12 +203,52 @@ std::optional<bool> thinking_default(const std::string &setting) {
   return setting == "on";
 }
 
+// What the console's endpoints report and check: the model's identity (its files' weights id: none behind --stub, whose
+// engine serves no weights), how the server was configured, and who may call the admin endpoints.
+void console_report(xenithium::server::Config &cfg, const serve::Options &o, const xenithium::server_cli::Provenance &provenance, std::string_view arch_id) {
+  cfg.arch = arch_id;
+  if (!o.stub) {
+    std::string err;
+    cfg.weights_id = xenithium::model::weights_id(o.model_dir, err);
+    if (!cfg.weights_id) std::fprintf(stderr, "server: warning: no weights id (%s); GET /v1/models reports null\n", err.c_str());
+  }
+  cfg.settings = xenithium::server_cli::setting_reports(o, provenance);
+  cfg.settings_file = provenance.settings_file;
+  cfg.preset = o.preset_name;
+  cfg.inexact_settings = xenithium::server_cli::inexact_settings(o);
+  cfg.admin_token = o.admin_token;
+  cfg.api_keys_file = o.api_keys_file;
+}
+
+// The memory plan of this start as --plan computes it (the cards' free VRAM read before the load takes it): nullopt
+// for a runtime without a plan or options its plan refuses (the load then says why), or a checkpoint it cannot read.
+std::optional<memory::Plan> start_plan(const serve::Options &o, const xenithium::model::ModelConfig &cfg, std::string_view arch_id) {
+  try {
+    return serve::plan_backend(o, cfg, arch_id, memory::CardFigures::measured);
+  } catch (const serve::OptionError &) {  // options the load refuses too (it says why next)
+    return std::nullopt;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "server: warning: no memory plan for GET /xenithium/v1/config and no decode floor (%s)\n", e.what());
+    return std::nullopt;
+  }
+}
+
+// What the console's endpoints report of the start's plan: the plan by card, and the decode floor (the lightest step's
+// reads over the card table's read bandwidth for the card the plan budgets for).
+void plan_report(xenithium::server::Config &cfg, const memory::Plan &plan) {
+  namespace srv = xenithium::server;
+  cfg.plan = memory::by_card_json(plan);
+  if (plan.demand.decode_step_bytes)
+    cfg.decode_floor = srv::decode_floor_of(*plan.demand.decode_step_bytes, xenithium::util::plan_card().floor_gbs, srv::BandwidthSource::spec);
+}
+
 }  // namespace
 
 int server_main(int argc, char **argv) {
   serve::Options o;
   std::vector<std::string> command_line;
-  if (const int rc = xenithium::server_cli::parse(argc, argv, o, command_line); rc >= 0) return rc;
+  xenithium::server_cli::Provenance provenance;
+  if (const int rc = xenithium::server_cli::parse(argc, argv, o, command_line, provenance); rc >= 0) return rc;
   if (const int rc = xenithium::server_cli::check_settings(o, command_line); rc >= 0) return rc;
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
@@ -278,6 +320,7 @@ int server_main(int argc, char **argv) {
 
   std::unique_ptr<serve::Backend> backend;  // owns the model the engine steps (declared first: destroyed last)
   std::unique_ptr<core::Engine> engine;
+  std::optional<memory::Plan> plan;  // what --plan prints for this start (none behind --stub: no weights to place)
   int64_t vocab = 0;
   if (o.stub) {
     core::StubConfig sc;
@@ -291,6 +334,7 @@ int server_main(int argc, char **argv) {
     sc.admission = adm;
     engine = std::make_unique<core::StubEngine>(sc);
   } else {
+    plan = start_plan(o, mcfg, arch->id());  // before the load: the cards' free VRAM as a start finds it
     try {
       backend = serve::open_backend(o, mcfg, arch->id());
     } catch (const serve::OptionError &e) {
@@ -330,6 +374,8 @@ int server_main(int argc, char **argv) {
   scfg.machine = xenithium::util::this_machine();
   if (backend) scfg.drafter = backend->drafter();
   if (o.report_launch) fill_launch(scfg, std::vector<std::string>(argv + 1, argv + argc), g_start_env);  // and how it was started (opt-in: it shows local paths)
+  console_report(scfg, o, provenance, arch->id());
+  if (plan) plan_report(scfg, *plan);
   scfg.fetch.enabled = o.media_urls != 0;  // Http(s) media URLs
   scfg.fetch.allowed_domains = xenithium::util::split_domains(o.media_domains);
   scfg.fetch.timeout_s = o.media_timeout_s;

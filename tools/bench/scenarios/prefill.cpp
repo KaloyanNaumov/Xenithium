@@ -10,6 +10,7 @@ constexpr ParamSpec kParams[] = {
     {"depths", "2000,8000,32000,64000,128000,250000", "prompt lengths in tokens (those past the endpoint's context are skipped)"},
     {"kinds", "code", "corpus kinds to read (code, prose)"},
     {"runs", "2", "prompts per depth (each starts at another file of the corpus)"},
+    {"warmup", "2", "prompts per depth sent first and not counted (the first long prompt at a depth pays one-time costs)"},
     {"reply_tokens", "16", "tokens generated after the prompt"},
 };
 constexpr std::string_view kQuestion = "\n\nIn one sentence, what is the text above?";
@@ -32,6 +33,12 @@ class Prefill final : public Scenario {
     for (const std::string &kind : params.list("kinds")) {
       (void)session.chars_per_token(kind);  // calibrate before the first row's power is measured
       for (const int64_t depth : depths) {
+        // warm-up prompts come before the row's power span, which holds the measured prompts only; each starts at a corpus
+        // file after the measured prompts' files (the corpus may wrap around, which then repeats one)
+        for (int64_t warm = 0; warm < params.integer("warmup"); ++warm) {
+          const Session::DocumentPrompt prompt = session.document_prompt(kind, depth, kQuestion, /*unique=*/true, static_cast<size_t>(params.integer("runs") + warm));
+          (void)session.client().chat(session.greedy(prompt.text, reply_tokens));
+        }
         Row row = Row::with_labels({{"kind", kind}, {"depth", with_thousands(depth)}});
         const PowerSpan power(session);
         int64_t prompt_tokens = 0;

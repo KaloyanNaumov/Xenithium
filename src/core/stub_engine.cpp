@@ -55,7 +55,35 @@ void StubEngine::cancel(uint64_t id) {
 
 Stats StubEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
-  return stats_;
+  Stats s = stats_;
+  s.loop_s = loop_clock_.read();
+  return s;
+}
+
+std::vector<SlotInfo> StubEngine::slots() const {
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  return slots_pub_;
+}
+
+int32_t StubEngine::free_slot() const {
+  int32_t s = 0;
+  while (std::any_of(active_.begin(), active_.end(), [s](const auto& a) { return a.second.slot == s; })) ++s;
+  return s;
+}
+
+void StubEngine::publish_slots() {
+  slots_pub_.clear();
+  for (const auto& [id, r] : active_) {
+    // the stub's prefill is the request's first step: its prompt is on the slot once that step ran
+    const int64_t on_slot = r.prefilled ? static_cast<int64_t>(r.prompt_len) : static_cast<int64_t>(r.cached);
+    slots_pub_.push_back({.slot = r.slot,
+                          .request_id = id,
+                          .state = r.prefilled ? SlotState::decode : SlotState::prefill,
+                          .context_tokens = on_slot + r.generated,
+                          .prompt_tokens = static_cast<int64_t>(r.prompt_len),
+                          .prefilled_tokens = on_slot});
+  }
+  std::sort(slots_pub_.begin(), slots_pub_.end(), [](const SlotInfo& a, const SlotInfo& b) { return a.slot < b.slot; });
 }
 
 bool StubEngine::is_stop_token(const Req& r, int32_t tok) const {
@@ -77,12 +105,20 @@ void StubEngine::loop() {
     {
       std::unique_lock<std::mutex> lk(mu_);
       if (active_.empty() && waiting_.empty()) {
+        {
+          std::lock_guard<std::mutex> sl(stats_mu_);
+          loop_clock_.switch_to(LoopClock::Phase::idle);
+        }
         cv_.wait(lk, [&] { return stop_ || !submits_.empty() || !cancels_.empty(); });
         next = clock::now();  // idle -> the next step starts now
       }
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
+    }
+    {
+      std::lock_guard<std::mutex> sl(stats_mu_);
+      loop_clock_.switch_to(LoopClock::Phase::decode);
     }
     events.clear();
 
@@ -148,6 +184,7 @@ void StubEngine::loop() {
       r.prompt_len = s.prompt_len;
       r.t_submit = s.t_submit;
       r.t_admit = now;
+      r.slot = free_slot();
       // Deterministic: every request reads the script from the
       // start; a seed shifts the start, so seeded sampling still differs per seed.
       if (r.params.has_seed && r.params.temperature > 0.0f) r.pos = r.params.seed % cfg_.script.size();
@@ -184,6 +221,16 @@ void StubEngine::loop() {
       active_[s.id] = r;
     }
 
+    // a step that runs a request's first token is its prefill (the stub's prefill is one step); the rest decode
+    const bool prefill_step = std::any_of(active_.begin(), active_.end(), [](const auto& a) { return !a.second.prefilled; });
+    uint64_t computed = 0;
+    for (const auto& a : active_)
+      if (!a.second.prefilled) computed += a.second.prompt_len - a.second.cached;
+    {
+      std::lock_guard<std::mutex> sl(stats_mu_);
+      loop_clock_.switch_to(prefill_step ? LoopClock::Phase::prefill : LoopClock::Phase::decode);
+    }
+
     uint64_t drafts = 0, accepted = 0, generated = 0, finished = 0;
     Histogram ttft_add, prefill_add, e2e_add;
     uint64_t fin_by[Stats::kFinishKinds] = {};
@@ -215,14 +262,19 @@ void StubEngine::loop() {
           break;
         }
       }
-      if (!r.prefilled) e.cached_tokens = static_cast<int32_t>(r.cached);
+      if (!r.prefilled) {
+        e.cached_tokens = static_cast<int32_t>(r.cached);
+        e.queue_s = static_cast<float>(dsec(r.t_admit - r.t_submit).count());
+      }
       if (!r.prefilled && r.params.prompt_logprobs >= 0) {
         e.prompt_logprobs.resize(r.prompt_len);
         for (size_t k = 0; k < r.prompt_len; ++k) e.prompt_logprobs[k].logprob = k == 0 ? std::nanf("") : -0.5f;
       }
-      if (r.prefilled) {
+      if (r.prefilled) {  // every draft of the scripted depth is accepted up to where the request stops
         ++drafts;
         accepted += e.n > 0 ? static_cast<uint64_t>(e.n - 1) : 0;
+        e.drafted = static_cast<uint8_t>(cfg_.tokens_per_step - 1);
+        e.accepted = static_cast<uint8_t>(e.n > 0 ? e.n - 1 : 0);
       }
       if (!r.prefilled && e.n > 0) {
         const auto t = clock::now();
@@ -251,18 +303,16 @@ void StubEngine::loop() {
       stats_.spec_drafts += drafts;
       stats_.spec_accepted_tokens += accepted;
       stats_.prompt_tokens += new_prompt;
+      stats_.prompt_tokens_computed += computed;
       stats_.generation_tokens += generated;
       stats_.requests_finished += finished;
       stats_.running = static_cast<uint32_t>(active_.size());
-      auto merge = [](Histogram& to, const Histogram& from) {
-        for (int i = 0; i <= Histogram::kBounds; ++i) to.bucket[i] += from.bucket[i];
-        to.sum += from.sum;
-        to.count += from.count;
-      };
-      merge(stats_.ttft, ttft_add);
-      merge(stats_.prefill_time, prefill_add);
-      merge(stats_.e2e, e2e_add);
+      if (!prefill_step && generated > 0) stats_.decode_step.observe(cfg_.step_ms * 1e-3);  // the scripted step time
+      stats_.ttft.merge(ttft_add);
+      stats_.prefill_time.merge(prefill_add);
+      stats_.e2e.merge(e2e_add);
       for (int i = 0; i < Stats::kFinishKinds; ++i) stats_.finished_by[i] += fin_by[i];
+      publish_slots();
     }
     if (!events.empty() && sink_) sink_->on_events(events.data(), events.size());
 

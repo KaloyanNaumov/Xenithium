@@ -182,6 +182,11 @@ class StepModelAdapter final : public core::StepModel {
   void kv_release(int slot) override { m_.kv_release(slot); }
   // the prefix cache (ModelOptions:snap_gib; Model's snapshot store, live resume, forks)
   int snap_capacity() const override { return m_.snap_capacity(); }
+  std::optional<uint64_t> snap_host_bytes() const override {  // each card's part of a snapshot sits in pinned host memory
+    uint64_t bytes = 0;
+    for (int c = 0; c < m_.cards(); ++c) bytes += m_.snap_bytes(c);
+    return bytes;
+  }
   int idle_work(int budget) override {  // one snapshot id per call, then KV lending's refills
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(std::min(budget, 16));

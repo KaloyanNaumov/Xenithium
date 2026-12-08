@@ -32,6 +32,7 @@
 #include "params.hpp"
 #include "power.hpp"
 #include "quality.hpp"
+#include "finance.hpp"
 #include "report.hpp"
 #include "runner.hpp"
 #include "scenario.hpp"
@@ -283,7 +284,7 @@ void test_registry() {
   const auto all = b::all_scenarios();
   std::set<std::string_view> ids;
   for (const auto &s : all) ids.insert(s->id());
-  CHECK(ids.size() == all.size() && all.size() == 21, "registry: %zu scenarios with unique ids", all.size());
+  CHECK(all.size() == 22 && ids.size() == all.size(), "registry: %zu scenarios with unique ids", all.size());
   bool suites_valid = true;
   for (const b::Suite &suite : b::suites()) suites_valid &= !throws_invalid([&] { (void)b::make_plan(suite.id, "", {}); });
   CHECK(suites_valid, "suites: every step names a scenario and only parameters it declares");
@@ -419,6 +420,19 @@ void test_quality() {
   CHECK(b::is_correct(K::exact, "TUNED TO THE LAST BYTE", "TUNED TO THE LAST BYTE") && !b::is_correct(K::exact, "TUNED TO THE LAST BYTE", "Tuned to the last byte") &&
             b::is_correct(K::exact, "ff", "ff") && !b::is_correct(K::exact, "ff", "0xff"),
         "quality: an exact answer matches character for character");
+}
+
+// ---- finance questions ----
+
+void test_finance() {
+  std::set<std::string_view> ids;
+  bool own_answers = true;
+  for (const b::QualityItem &item : b::finance_items()) {
+    ids.insert(item.id);
+    own_answers &= b::is_correct(item.kind, item.answer, b::answer_of("Working it out.\nANSWER: " + std::string(item.answer)));
+  }
+  CHECK(ids.size() == b::finance_items().size() && b::finance_items().size() == 17 && own_answers,
+        "finance: 17 items with unique ids, each graded correct on its own answer");
 }
 
 // ---- the run file and the comparison ----
@@ -821,6 +835,29 @@ void test_end_to_end() {
   }
   CHECK(b::render_run(run).find("== Prompt processing by depth") != std::string::npos, "run: the report renders");
 
+  // warm-ups: each category's and each depth's first requests are sent and not counted - the fake sees them, the report
+  // does not (the session's chars-per-token calibration was cached by the run above, so it sends nothing here)
+  {
+    const b::RunPlan warm = b::make_plan("", "decode,prefill", {"decode.passes=1", "decode.warmup=2", "decode.categories=code,json", "prefill.depths=1000", "prefill.runs=1",
+                                                              "prefill.warmup=3"});
+    const int chats_before = fake.chats();
+    const b::Run warmed = b::execute(warm, session, info, nullptr);
+    const int sent = fake.chats() - chats_before;
+    const int counted = warmed.scenarios[0].requests + warmed.scenarios[1].requests;
+    const int warm_ups = 2 * 2 + 3;  // decode: 2 categories x 2; prefill: 3 at its one depth
+    CHECK(sent == counted + warm_ups && counted == 15 && warmed.scenarios[1].requests == 1,
+          "run: warm-ups go to the endpoint, not into the counts (sent %d, counted %d, warm-ups %d)", sent, counted, warm_ups);
+  }
+
+  // finance: the fake answers nothing, so every question is a miss, graded per category with an all row
+  {
+    const b::Run graded = b::execute(b::make_plan("", "finance", {}), session, info, nullptr);
+    const auto &finance = graded.scenarios[0];
+    CHECK(finance.errors == 0 && finance.requests == 17 && finance.misses.size() == 17 && finance.rows.size() == 5 && finance.rows.back().labels[0].second == "all",
+          "run: finance asks its 17 questions in 4 categories and an all row (%d requests, %zu misses, %zu rows)", finance.requests, finance.misses.size(),
+          finance.rows.size());
+  }
+
   // the scenarios beyond speed: an open-loop load, pictures, graded answers (the fake's replies answer nothing)
   const b::RunPlan more = b::make_plan("", "arrivals,vision,quality", {"arrivals.rates=20,40", "arrivals.requests=8", "arrivals.warmup=0", "vision.sizes=64,128", "vision.passes=2",
                                                                        "quality.context_tokens=2000"});
@@ -1019,6 +1056,7 @@ int main() {
   test_power();
   test_image();
   test_quality();
+  test_finance();
   test_report();
   test_html();
   test_end_to_end();

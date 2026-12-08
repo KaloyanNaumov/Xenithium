@@ -44,6 +44,31 @@ constexpr Setting kEntries[] = {
          "`*`  any origin\n"
          "\n"
          "Note: a browser front end on another host or port needs it; API clients do not read it."},
+    {.key = "XEN_ADMIN_TOKEN", .flag = "--admin-token", .label = "Admin token", .group = Group::queue, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .bind = bind<&serve::Options::admin_token>(), .value_hint = "TOKEN", .stub_reads = true,
+     .brief = "The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends "
+         "`Authorization: Bearer TOKEN` is an admin from any address; it may also name its client (`X-Xenithium-Client`), "
+         "and it counts as an API key when keys are required.\n"
+         "\n"
+         "`empty`  only clients on this machine (loopback) are admins\n"
+         "\n"
+         "Note: a secret: the launch report (`--report-launch`) and the config endpoint hide it; the launcher passes it in "
+         "the environment, not on the command line."},
+    {.key = "XEN_API_KEYS_FILE", .flag = "--api-keys-file", .label = "API keys file", .group = Group::queue, .kind = Kind::path, .bounds = {.empty_ok = true},
+     .bind = bind<&serve::Options::api_keys_file>(), .value_hint = "FILE", .stub_reads = true, .path = PathRole::file,
+     .brief = "The API keys the OpenAI endpoints accept (format `xenithium.keys/1`, the console's keys.json: each key's "
+         "name, the SHA-256 of the key and whether it is on). The server re-reads it when it changes, at most once a second, "
+         "and never writes it. A request's key names its client in the requests log.\n"
+         "\n"
+         "`empty`  no keys: every request is served, `Authorization` is ignored\n"
+         "\n"
+         "Note: with `\"require\": true` in the file, a request without a key that is on gets HTTP 401."},
+    {.key = "XEN_PRESET_NAME", .flag = "--preset-name", .label = "Preset name", .group = Group::queue, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .bind = bind<&serve::Options::preset_name>(), .value_hint = "NAME", .stub_reads = true, .hidden = true,
+     .brief = "The name of the preset the server was started from, shown by its status endpoint. The launcher sets it; "
+         "it changes nothing else.\n"
+         "\n"
+         "`empty`  none"},
 };
 
 }  // namespace

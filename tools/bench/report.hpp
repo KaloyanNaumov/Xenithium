@@ -15,6 +15,9 @@
 namespace xenithium::bench {
 
 inline constexpr int kRunSchema = 1;  // of results.json; bumped when a reader of the old form would misread the new
+// The run file's format name, which the web console's run files and preset import share; readers skip keys they do not
+// know, so a field added to the file keeps the name.
+inline constexpr std::string_view kRunFormat = "xenithium.bench/1";
 
 struct RunInfo {
   std::string name;  // the run's tag (its directory is <timestamp>-<name>)
@@ -28,6 +31,9 @@ struct RunInfo {
   std::string engine_build = {}, engine_oneapi = {}, engine_drafter = {};
   std::vector<std::string> server_args = {};
   std::vector<Label> server_env = {};
+  // Every setting the server read with where its value came from, as xenithium-server answers GET
+  // /xenithium/v1/config, kept whole (the run file's server_config). nullopt for an endpoint without it.
+  std::optional<json::Value> server_config = std::nullopt;
   std::vector<std::string> command = {};  // this run's xenithium-bench arguments after `run` (--api-key hidden)
   std::string model;
   int64_t context_tokens = 0;
@@ -80,6 +86,10 @@ struct Headline {
 Headline headline(const Run &run);
 
 std::string to_json(const Run &run);
+// The server's settings for the run file: GET /xenithium/v1/config through `client` (its key sent), when the answer is
+// a xenithium.config object. nullopt for an endpoint without it (another server, an older build: 404), a refusal or
+// anything else, so the run goes on without them.
+std::optional<json::Value> read_server_config(const Client &client);
 
 // A command line with what must not leave the machine hidden (util/secrets.hpp, the server's rules): the value of a
 // secret-named NAME=V, --flag=V or --flag V, a token-looking word, a URL's password. The spacing is kept.

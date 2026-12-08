@@ -37,7 +37,10 @@
 #include "xenithium/util/http.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/sha256.hpp"
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -574,6 +577,9 @@ class FakeModel final : public core::StepModel {
   std::vector<FSnap> fsnaps;
   int align = 1;  // snap_align: a snapshot elsewhere is a model misuse
   int snap_capacity() const override { return snap_cap; }
+  // One snapshot's host bytes as a real store reports them (the engine's stats multiply them by the snapshots held)
+  static constexpr uint64_t kSnapHostBytes = 3 << 20;
+  std::optional<uint64_t> snap_host_bytes() const override { return kSnapHostBytes; }
   int snap_align() const override { return align; }
   int snap_save(int s) override {
     if (hist_.at(static_cast<size_t>(s)).size() % static_cast<size_t>(align) != 0) ++snap_errors, ++errors;
@@ -2895,7 +2901,6 @@ void start_server(Running &r, core::Engine &e, const text::Tokenizer &tok, const
                   const xenithium::util::FetchOptions *fetch = nullptr, const std::function<void(xenithium::server::Config &)> &more = {}) {
   xenithium::server::Config cfg;
   if (fetch) cfg.fetch = *fetch;
-  if (more) more(cfg);  // what GET /v1/models reports beyond the engine: cards, build, launch
   cfg.prepare_threads = prepare_threads;
   cfg.media = media;
   cfg.vocab = vocab;
@@ -2903,6 +2908,7 @@ void start_server(Running &r, core::Engine &e, const text::Tokenizer &tok, const
   cfg.port = 0;
   cfg.max_queue = max_queue;
   cfg.eos_ids = std::move(eos);
+  if (more) more(cfg);  // what GET /v1/models reports beyond the engine (cards, build, launch), the console's settings, another host
   r.srv = std::make_unique<xenithium::server::Server>(cfg, e, tok, chat);
   std::string err;
   if (!r.srv->listen(err)) {
@@ -4786,6 +4792,9 @@ void test_prefix_cache() {
     expect(got.st.prompt_tokens == ref.st.prompt_tokens && got.st.running == 0 && got.st.waiting == 0 && got.st.ttft.count == ref.st.ttft.count,
            tag + "stats: the same prompt tokens and TTFT samples, nothing left running (" + std::to_string(got.st.preemptions) + " preemptions, " +
                std::to_string(ref.st.preemptions) + " without the cache)");
+    expect(got.st.prefix_host_bytes == uint64_t{got.st.prefix_snapshots} * FakeModel::kSnapHostBytes && !ref.st.prefix_host_bytes,
+           tag + "stats: the snapshots' host bytes = snapshots held x the model's bytes per snapshot (" + std::to_string(got.st.prefix_snapshots) +
+               " held); none without the cache");
     // place() counts a preempted request's every placement, the reports its first token's: equal without preemptions
     expect(ref.cached_once && got.cached_once && ref.cached_sum == 0 &&
                (got.st.preemptions == 0 ? got.cached_sum == got.st.prefix_hits : got.cached_sum <= got.st.prefix_hits) && got.cached_sum > 0,
@@ -5300,6 +5309,582 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+// ---------------------------------------------------------------- the console's endpoints (/xenithium/v1/*),
+// the cached tokens, the metrics additions and the model's identity, API keys, the generation trace
+
+// One request on its own connection (Connection: close) to `addr` (host order): its status, head and body.
+struct RawReply {
+  int status = 0;
+  std::string head, body;
+};
+
+int raw_connect_to(uint32_t addr, int port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(static_cast<uint16_t>(port));
+  a.sin_addr.s_addr = htonl(addr);
+  if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  timeval tv{20, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  return fd;
+}
+
+RawReply raw_call(int port, const std::string &method, const std::string &target, const std::string &headers = {}, const std::string &body = {},
+                  uint32_t addr = INADDR_LOOPBACK) {
+  RawReply r;
+  const int fd = raw_connect_to(addr, port);
+  if (fd < 0) return r;
+  raw_send(fd, method + " " + target + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
+                   "\r\n\r\n" + body);
+  const std::string all = raw_read_all(fd);
+  ::close(fd);
+  const size_t sep = all.find("\r\n\r\n");
+  r.head = all.substr(0, sep);
+  r.body = sep == std::string::npos ? std::string() : all.substr(sep + 4);
+  if (all.rfind("HTTP/1.1 ", 0) == 0) r.status = std::atoi(all.c_str() + 9);
+  return r;
+}
+
+json::Value json_of(const RawReply &r) {
+  json::Value v;
+  json::parse(r.body, v);
+  return v;
+}
+
+double num_at(const json::Value &v, std::initializer_list<const char *> path, double missing = -1) {
+  const json::Value *p = &v;
+  for (const char *k : path)
+    if (!(p = p->get(k))) return missing;
+  return p->is_number() ? p->num : missing;
+}
+
+std::string str_at(const json::Value &v, std::initializer_list<const char *> path) {
+  const json::Value *p = &v;
+  for (const char *k : path)
+    if (!(p = p->get(k))) return {};
+  return p->is_string() ? p->str : std::string();
+}
+
+// The events of an SSE stream read for `ms` from an open connection, and its heartbeat comment lines.
+struct SseRead {
+  std::vector<std::pair<std::string, json::Value>> events;
+  int comments = 0;
+};
+
+SseRead read_sse(int fd, int ms) {
+  std::string raw;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < until) {
+    pollfd p{fd, POLLIN, 0};
+    const int left = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count());
+    if (::poll(&p, 1, std::max(1, left)) <= 0) continue;
+    char b[65536];
+    const ssize_t n = ::recv(fd, b, sizeof b, 0);
+    if (n <= 0) break;
+    raw.append(b, static_cast<size_t>(n));
+  }
+  SseRead out;
+  for (size_t at = 0; (at = raw.find("event: ", at)) != std::string::npos;) {
+    const size_t name_end = raw.find('\n', at);
+    const size_t data = raw.find("data: ", name_end);
+    const size_t data_end = raw.find('\n', data);
+    if (name_end == std::string::npos || data == std::string::npos || data_end == std::string::npos) break;
+    json::Value v;
+    json::parse(raw.substr(data + 6, data_end - data - 6), v);
+    out.events.emplace_back(raw.substr(at + 7, name_end - at - 7), std::move(v));
+    at = data_end;
+  }
+  for (size_t at = 0; (at = raw.find(": hb\n", at)) != std::string::npos; at += 5) ++out.comments;
+  return out;
+}
+
+int open_events(int port, const std::string &query, const std::string &headers = {}, uint32_t addr = INADDR_LOOPBACK) {
+  const int fd = raw_connect_to(addr, port);
+  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: x\r\n" + headers + "\r\n");
+  return fd;
+}
+
+// This machine's first IPv4 address that is not loopback (host order); 0 without one (the remote-client checks skip).
+uint32_t outside_ipv4() {
+  ifaddrs *list = nullptr;
+  if (getifaddrs(&list) != 0) return 0;
+  uint32_t found = 0;
+  for (ifaddrs *i = list; i && !found; i = i->ifa_next)
+    if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET) {
+      const uint32_t a = ntohl(reinterpret_cast<const sockaddr_in *>(i->ifa_addr)->sin_addr.s_addr);
+      if ((a >> 24) != 127) found = a;
+    }
+  freeifaddrs(list);
+  return found;
+}
+
+const std::string kChatBody = "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me about the console and its views.\"}],\"temperature\":0";
+
+core::StubConfig console_stub(const text::Tokenizer &tok, double step_ms, int slots) {
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("The answer is 4. ");
+  sc.step_ms = step_ms;
+  sc.slots = slots;
+  sc.prefix_cache = true;
+  return sc;
+}
+
+// The status, config, stats, metrics additions and the model's identity: shapes, HEAD and 405, secrets hidden, and the
+// counters adding up after requests (prompt = computed + cached; the loop's phases = its time).
+void test_console_status(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get(), 8, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+    cfg.build = "v0.2.0-5-gabc1234-dirty";
+    cfg.arch = "qwen38";
+    cfg.preset = "Balanced";
+    cfg.settings_file = "/srv/x.env";
+    cfg.inexact_settings = {"XEN_KV"};
+    cfg.settings = {{.key = "XEN_SLOTS", .value = "2", .source = xenithium::server::SettingSource::file, .resolved = "2"},
+                    {.key = "XEN_ADMIN_TOKEN", .value = std::nullopt, .source = xenithium::server::SettingSource::env, .resolved = std::nullopt}};
+    cfg.admin_token = "admin-secret";
+  });
+  const int port = r.srv->port();
+  for (int k = 0; k < 2; ++k) post(r.base + "/v1/chat/completions", kChatBody + ",\"max_tokens\":6}");
+  {
+    const RawReply s = raw_call(port, "GET", "/xenithium/v1/status");
+    const json::Value v = json_of(s);
+    const json::Value *inexact = v.get_array("inexact_settings");
+    expect(s.status == 200 && str_at(v, {"schema"}) == "xenithium.status/1" && str_at(v, {"state"}) == "serving" && str_at(v, {"commit"}) == "abc1234" &&
+               str_at(v, {"model", "arch"}) == "qwen38" && v.get_object("model")->get("weights_id")->is_null() && num_at(v, {"model", "max_context_tokens"}) == 4096 &&
+               str_at(v, {"preset"}) == "Balanced" && str_at(v, {"settings_file"}) == "/srv/x.env" && num_at(v, {"slots"}) == 2 &&
+               v.get("kv")->is_null() && num_at(v, {"queue", "limit"}) == 8 && v.get("exact")->is_bool() && !v.get("exact")->b && inexact &&
+               inexact->arr.size() == 1 && str_at(v, {"api_keys"}) == "off" && num_at(v, {"started_at_ms"}) > 0,
+           "console: GET /xenithium/v1/status reports state, build, model, slots, queue, preset and the inexact settings (" + s.body.substr(0, 160) + ")");
+  }
+  {
+    const RawReply h = raw_call(port, "HEAD", "/xenithium/v1/status"), p = raw_call(port, "POST", "/xenithium/v1/stats", {}, "{}");
+    const RawReply missing = raw_call(port, "GET", "/xenithium/v1/nothing");
+    expect(h.status == 200 && h.body.empty() && h.head.find("Content-Length: 0") == std::string::npos && p.status == 405 &&
+               str_at(json_of(p), {"error", "type"}) == "MethodNotAllowed" && missing.status == 404,
+           "console: HEAD answers the head only, a wrong method gets 405, an unknown endpoint 404 (" + std::to_string(h.status) + ", " +
+               std::to_string(p.status) + ", " + std::to_string(missing.status) + ")");
+  }
+  {
+    const RawReply c = raw_call(port, "GET", "/xenithium/v1/config");
+    const json::Value v = json_of(c);
+    const json::Value *list = v.get_array("settings");
+    bool secret_hidden = false, slots_ok = false;
+    for (const json::Value &e : list ? list->arr : std::vector<json::Value>{}) {
+      if (str_at(e, {"key"}) == "XEN_ADMIN_TOKEN") secret_hidden = e.get("value")->is_null() && e.get("resolved")->is_null() && str_at(e, {"source"}) == "env";
+      if (str_at(e, {"key"}) == "XEN_SLOTS") slots_ok = str_at(e, {"value"}) == "2" && str_at(e, {"source"}) == "file" && str_at(e, {"resolved"}) == "2";
+    }
+    expect(c.status == 200 && str_at(v, {"schema"}) == "xenithium.config/1" && secret_hidden && slots_ok && c.body.find("admin-secret") == std::string::npos &&
+               v.get("plan")->is_null(),
+           "console: GET /xenithium/v1/config lists the settings with their source; a secret has no value (" + c.body.substr(0, 160) + ")");
+  }
+  {
+    const RawReply s = raw_call(port, "GET", "/xenithium/v1/stats");
+    const json::Value v = json_of(s);
+    const double prompt = num_at(v, {"counters", "prompt_tokens_total"}), computed = num_at(v, {"counters", "prompt_tokens_computed_total"});
+    const double cached = num_at(v, {"counters", "prefix_cache_hits_total"});
+    const json::Value *loop = v.get_object("loop_seconds");
+    double phases = 0;
+    for (const char *k : {"prefill", "restore", "decode", "idle"}) phases += num_at(*loop, {k}, -100);
+    const json::Value *counts = v.get_object("histograms") ? v.get_object("histograms")->get_object("step_seconds") : nullptr;
+    expect(s.status == 200 && str_at(v, {"schema"}) == "xenithium.stats/1" && prompt > 0 && computed > 0 && cached > 0 && computed + cached == prompt &&
+               phases > 0 && counts && num_at(*counts, {"count"}) > 0 && v.get("decode_floor_ms")->is_null() && v.get("decode_floor_source")->is_null() &&
+               v.get_object("spec") != nullptr && v.get_object("prefix_cache") && v.get_object("prefix_cache")->get("host_gib")->is_null(),
+           "console: GET /xenithium/v1/stats: prompt tokens = computed + cached (" + std::to_string(prompt) + " = " + std::to_string(computed) + " + " +
+               std::to_string(cached) + "), loop phases " + std::to_string(phases) + " s, decode steps in the histogram; the floor and the snapshots' host RAM null (stub)");
+  }
+  {
+    const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 30);
+    const bool phases = m.body.find("xenithium:loop_seconds_total{model_name=\"test-model\",phase=\"idle\"}") != std::string::npos &&
+                        m.body.find("phase=\"restore\"") != std::string::npos;
+    expect(phases && m.body.find("xenithium:step_seconds_bucket{model_name=\"test-model\",le=\"0.001\"}") != std::string::npos &&
+               m.body.find("xenithium:prompt_tokens_computed_total{model_name=\"test-model\"}") != std::string::npos &&
+               m.body.find("vllm:prompt_tokens_total{model_name=\"test-model\"}") != std::string::npos &&
+               m.body.find("xenithium:decode_floor_seconds") == std::string::npos,
+           "console: /metrics adds the loop phases, the step histogram and the computed prompt tokens; the floor stays absent; vllm:* names unchanged");
+  }
+  {
+    const json::Value v = json_of(raw_call(port, "GET", "/v1/models/test-model"));
+    expect(str_at(v, {"arch"}) == "qwen38" && v.get("weights_id") && v.get("weights_id")->is_null(),
+           "console: GET /v1/models/{id} carries the arch and a null weights_id for the stub engine");
+  }
+}
+
+// The start's memory plan (GET /xenithium/v1/config) and the decode floor (stats, the events' ticks, the
+// /metrics gauge)
+// as the server reports what the start computed: the plan passed through as given, the floor where the start knows it;
+// the floor's arithmetic (bytes over the card's read bandwidth) on fixed figures.
+void test_console_plan_floor(const std::string &tokdir) {
+  namespace srv = xenithium::server;
+  constexpr double kStepBytes = 1.208e9, kReadGbs = 604, kFloorMs = 2.0;  // 1.208 GB at 604 GB/s: 2 ms
+  const std::optional<srv::DecodeFloor> floor = srv::decode_floor_of(kStepBytes, kReadGbs, srv::BandwidthSource::spec);
+  expect(floor && std::fabs(floor->ms - kFloorMs) < 1e-12 && !srv::decode_floor_of(0, kReadGbs, srv::BandwidthSource::spec) &&
+             !srv::decode_floor_of(kStepBytes, 0, srv::BandwidthSource::spec) && srv::bandwidth_source_name(srv::BandwidthSource::spec) == "spec",
+         "console: the decode floor is the step's bytes over the read bandwidth (1.208 GB at 604 GB/s = 2 ms); unknown without either");
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 5, 2));
+  json::Value plan;
+  json::parse("{\"cards\":[{\"index\":0,\"pci\":\"0000:03:00.0\",\"usable_gib\":31.85,\"parts_gib\":{\"weights\":12.5,\"kv_pool\":6.1}}],\"kv_tokens\":524288}", plan);
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](srv::Config &cfg) {
+    cfg.plan = plan;
+    cfg.decode_floor = floor;
+  });
+  const int port = r.srv->port();
+  const json::Value config = json_of(raw_call(port, "GET", "/xenithium/v1/config"));
+  expect(config.get("plan") && json::dump(*config.get("plan")) == json::dump(plan), "console: GET /xenithium/v1/config carries the start's memory plan as given");
+  const json::Value stats = json_of(raw_call(port, "GET", "/xenithium/v1/stats"));
+  expect(std::fabs(num_at(stats, {"decode_floor_ms"}) - kFloorMs) < 1e-9 && str_at(stats, {"decode_floor_source"}) == "spec",
+         "console: GET /xenithium/v1/stats reports the decode floor and its bandwidth's source (" + std::to_string(num_at(stats, {"decode_floor_ms"})) + " ms)");
+  const int fd = open_events(port, "?interval_ms=250");
+  std::thread chat_th([&] { raw_call(port, "POST", "/v1/chat/completions", {}, kChatBody + ",\"max_tokens\":24}"); });
+  const SseRead s = read_sse(fd, 700);
+  chat_th.join();
+  ::close(fd);
+  int ticks = 0, floored = 0;
+  for (const auto &[name, data] : s.events)
+    if (name == "tick") ++ticks, floored += std::fabs(num_at(data, {"decode_floor_ms"}) - kFloorMs) < 1e-9;
+  expect(ticks >= 1 && floored == ticks, "console: every tick carries the decode floor (" + std::to_string(floored) + " of " + std::to_string(ticks) + ")");
+  const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 30);
+  const std::string series = "xenithium:decode_floor_seconds{model_name=\"test-model\"} ";
+  const size_t at = m.body.find(series);
+  const double gauge_s = at == std::string::npos ? -1 : std::strtod(m.body.c_str() + at + series.size(), nullptr);
+  expect(m.body.find("# TYPE xenithium:decode_floor_seconds gauge") != std::string::npos && std::fabs(gauge_s - kFloorMs / 1e3) < 1e-12,
+         "console: /metrics has the decode floor gauge in seconds when it is known (" + std::to_string(gauge_s) + ")");
+}
+
+// The request log's record: the record's fields, since_ms exclusive, the limit; the cached tokens
+// equal the usage's; the client name from the admin token's X-Xenithium-Client only; a remote client without the token
+// gets 401 (when this machine has an address that is not loopback).
+void test_requests_log(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  Running r;
+  const uint32_t outside = outside_ipv4();
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [outside](xenithium::server::Config &cfg) {
+    cfg.admin_token = "admin-secret";
+    if (outside) cfg.host = "0.0.0.0";
+  });
+  const int port = r.srv->port();
+  const std::string body = kChatBody + ",\"max_tokens\":6}";
+  const auto first = json_of(raw_call(port, "POST", "/v1/chat/completions", "Content-Type: application/json\r\n", body));
+  raw_call(port, "POST", "/v1/chat/completions", "Authorization: Bearer admin-secret\r\nX-Xenithium-Client: chat@local\r\n", body);
+  raw_call(port, "POST", "/v1/chat/completions", "X-Xenithium-Client: impostor\r\n", body);
+  const RawReply all = raw_call(port, "GET", "/xenithium/v1/requests");
+  const json::Value v = json_of(all);
+  const json::Value *list = v.get_array("requests");
+  const size_t n = list ? list->arr.size() : 0;
+  expect(all.status == 200 && str_at(v, {"schema"}) == "xenithium.requests/1" && n == 3, "console: GET /xenithium/v1/requests lists the 3 finished requests (" +
+                                                                                              std::to_string(n) + ")");
+  if (n != 3) return;
+  const json::Value &a = list->arr[0], &b = list->arr[1], &c = list->arr[2];
+  const double usage_cached = num_at(first, {"usage", "prompt_tokens_details", "cached_tokens"});
+  expect(str_at(a, {"id"}) == str_at(first, {"id"}) && str_at(a, {"client"}) == "127.0.0.1" && num_at(a, {"prompt_tokens"}) == num_at(first, {"usage", "prompt_tokens"}) &&
+             num_at(a, {"cached_tokens"}) == usage_cached && num_at(a, {"completion_tokens"}) == 6 && num_at(a, {"steps"}) > 0 && num_at(a, {"queue_ms"}) >= 0 &&
+             num_at(a, {"ttft_ms"}) >= num_at(a, {"queue_ms"}) && num_at(a, {"e2e_ms"}) >= num_at(a, {"ttft_ms"}) && str_at(a, {"finish"}) == "length" &&
+             num_at(a, {"tokens_per_step"}) > 0,
+         "console: a record carries the response id, the peer as client, the usage's tokens (cached " + std::to_string(usage_cached) + "), steps, times and finish");
+  expect(str_at(b, {"client"}) == "chat@local" && str_at(c, {"client"}) == "127.0.0.1",
+         "console: X-Xenithium-Client names the client with the admin token only (" + str_at(b, {"client"}) + ", " + str_at(c, {"client"}) + ")");
+  const std::string since = std::to_string(static_cast<long long>(num_at(a, {"finished_at_ms"})));
+  const json::Value after = json_of(raw_call(port, "GET", "/xenithium/v1/requests?since_ms=" + since));
+  const json::Value last = json_of(raw_call(port, "GET", "/xenithium/v1/requests?limit=1"));
+  const size_t after_n = after.get_array("requests") ? after.get_array("requests")->arr.size() : 0;
+  const json::Value *last_list = last.get_array("requests");
+  expect(after_n <= 2 && after_n >= 1 && last_list && last_list->arr.size() == 1 && str_at(last_list->arr[0], {"id"}) == str_at(c, {"id"}),
+         "console: since_ms is exclusive and limit keeps the newest (" + std::to_string(after_n) + " after the first)");
+  const RawReply bad = raw_call(port, "GET", "/xenithium/v1/requests?limit=0"), worse = raw_call(port, "GET", "/xenithium/v1/requests?limit=x");
+  expect(bad.status == 400 && worse.status == 400 && str_at(json_of(bad), {"error", "param"}) == "limit", "console: a bad limit gets 400");
+  if (!outside) {
+    std::printf("[SKIP] console: no address other than loopback on this machine: the remote-client checks need one\n");
+    return;
+  }
+  const RawReply remote = raw_call(port, "GET", "/xenithium/v1/requests", {}, {}, outside);
+  const RawReply with_token = raw_call(port, "GET", "/xenithium/v1/requests", "Authorization: Bearer admin-secret\r\n", {}, outside);
+  const RawReply wrong = raw_call(port, "GET", "/xenithium/v1/requests", "Authorization: Bearer admin-secreT\r\n", {}, outside);
+  const RawReply drain = raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}", outside);
+  const RawReply status = raw_call(port, "GET", "/xenithium/v1/status", {}, {}, outside);
+  expect(remote.status == 401 && str_at(json_of(remote), {"error", "type"}) == "AuthenticationError" && with_token.status == 200 && wrong.status == 401 &&
+             drain.status == 401 && status.status == 200,
+         "console: a remote client needs the admin token for the requests log and drain, not for status (" + std::to_string(remote.status) + ", " +
+             std::to_string(with_token.status) + ", " + std::to_string(wrong.status) + ", " + std::to_string(drain.status) + ")");
+  const RawReply remote_chat = raw_call(port, "POST", "/v1/chat/completions", {}, body, outside);
+  const json::Value latest = json_of(raw_call(port, "GET", "/xenithium/v1/requests?limit=1"));
+  const json::Value *ll = latest.get_array("requests");
+  char text_addr[INET_ADDRSTRLEN] = {};
+  const in_addr ia{htonl(outside)};
+  inet_ntop(AF_INET, &ia, text_addr, sizeof text_addr);
+  expect(remote_chat.status == 200 && ll && ll->arr.size() == 1 && str_at(ll->arr[0], {"client"}) == text_addr,
+         "console: a remote client is known by its address (" + (ll && !ll->arr.empty() ? str_at(ll->arr[0], {"client"}) : std::string()) + ")");
+  // the events stream of a remote client without the token: ticks with no request ids, no request events
+  const int fd = open_events(port, "?interval_ms=250", {}, outside);
+  std::thread chat_th([&] { raw_call(port, "POST", "/v1/chat/completions", {}, kChatBody + ",\"max_tokens\":12}"); });
+  const SseRead s = read_sse(fd, 900);
+  chat_th.join();
+  ::close(fd);
+  bool ids_hidden = true, saw_request = false;
+  int ticks = 0;
+  for (const auto &[name, data] : s.events) {
+    saw_request |= name == "request";
+    if (name != "tick") continue;
+    ++ticks;
+    if (const json::Value *slots = data.get_array("slots"))
+      for (const json::Value &sl : slots->arr) ids_hidden &= sl.get("request_id")->is_null() && sl.get("client")->is_null();
+  }
+  expect(ticks >= 2 && ids_hidden && !saw_request, "console: a remote events client gets ticks without request ids or clients, and no request events");
+}
+
+// The event stream: state first, ticks at the interval (clamped) with loop seconds adding up to it, slots with the
+// request while it runs, a request event when it finishes; a bad interval gets 400.
+void test_events_stream(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 20, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const int port = r.srv->port();
+  const int fd = open_events(port, "?interval_ms=10");
+  constexpr int kTokens = 160;  // ~40 steps of 20 ms at 4 tokens a step: over 3 ticks of 250 ms
+  std::string rid;
+  std::thread chat_th([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    rid = str_at(json_of(raw_call(port, "POST", "/v1/chat/completions", {}, kChatBody + ",\"max_tokens\":" + std::to_string(kTokens) + "}")), {"id"});
+  });
+  const SseRead s = read_sse(fd, 1900);
+  chat_th.join();
+  ::close(fd);
+  int ticks = 0, loop_ok = 0, slot_seen = 0, request_events = 0;
+  bool state_first = !s.events.empty() && s.events.front().first == "state" && str_at(s.events.front().second, {"state"}) == "serving";
+  bool schema_ok = true, interval_ok = true;
+  for (const auto &[name, data] : s.events) {
+    if (name == "request") request_events += str_at(data, {"id"}) == rid && num_at(data, {"completion_tokens"}) == kTokens;
+    if (name != "tick") continue;
+    ++ticks;
+    schema_ok &= str_at(data, {"schema"}) == "xenithium.tick/1" && data.get("decode_floor_ms")->is_null() && data.get("queue") != nullptr;
+    interval_ok &= num_at(data, {"interval_ms"}) == 250;
+    double phases = 0;
+    for (const char *k : {"prefill", "restore", "decode", "idle"}) phases += num_at(data, {"loop_s", k}, -100);
+    loop_ok += phases > 0.2 && phases < 0.3;
+    if (const json::Value *slots = data.get_array("slots"))
+      for (const json::Value &sl : slots->arr)
+        slot_seen += str_at(sl, {"request_id"}) == rid && !rid.empty() && num_at(sl, {"context_tokens"}) > 0 && num_at(sl, {"tokens"}) > 0;
+  }
+  expect(state_first && ticks >= 5 && ticks <= 9 && schema_ok && interval_ok,
+         "console: the events stream starts with the state, then ticks every 250 ms (an interval of 10 is clamped): " + std::to_string(ticks) + " in 1.9 s");
+  expect(loop_ok >= ticks - 1, "console: each tick's loop seconds add up to its interval (" + std::to_string(loop_ok) + " of " + std::to_string(ticks) + ")");
+  expect(slot_seen >= 1 && request_events == 1, "console: a running request shows in the ticks' slots (" + std::to_string(slot_seen) +
+                                                    " ticks), and its record arrives as a request event (" + std::to_string(request_events) + ")");
+  const RawReply bad = raw_call(port, "GET", "/xenithium/v1/events?interval_ms=fast");
+  const RawReply head = raw_call(port, "HEAD", "/xenithium/v1/events");
+  expect(bad.status == 400 && head.status == 200 && head.head.find("text/event-stream") != std::string::npos,
+         "console: a bad interval gets 400; HEAD answers the stream's head");
+  // A client that sends Connection: close (the console's relay does) keeps its stream: it ends when the client leaves.
+  const int closing = open_events(port, "?interval_ms=250", "Connection: close\r\n");
+  const SseRead kept = read_sse(closing, 900);
+  ::close(closing);
+  const auto kept_ticks = std::ranges::count_if(kept.events, [](const auto &e) { return e.first == "tick"; });
+  expect(kept_ticks >= 2, "console: an events stream asked with Connection: close keeps ticking (" + std::to_string(kept_ticks) + " ticks in 0.9 s)");
+}
+
+// The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
+// second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
+void test_drain(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 20, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const int port = r.srv->port();
+  const RawReply bad = raw_call(port, "POST", "/xenithium/v1/drain", {}, "{\"timeout_s\":0}");
+  const RawReply bad_json = raw_call(port, "POST", "/xenithium/v1/drain", {}, "[1]");
+  const RawReply get = raw_call(port, "GET", "/xenithium/v1/drain");
+  expect(bad.status == 400 && str_at(json_of(bad), {"error", "param"}) == "timeout_s" && bad_json.status == 400 && get.status == 405,
+         "console: drain refuses a timeout outside [1, 3600], a body that is not an object, and GET");
+  const int fd = open_events(port, "?interval_ms=250");
+  int running_status = 0;
+  std::thread running([&] { running_status = raw_call(port, "POST", "/v1/chat/completions", {}, kChatBody + ",\"max_tokens\":120}").status; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const RawReply d1 = raw_call(port, "POST", "/xenithium/v1/drain", {}, "{\"timeout_s\":5}");
+  const RawReply refused = raw_call(port, "POST", "/v1/chat/completions", {}, kChatBody + ",\"max_tokens\":3}");
+  const RawReply d2 = raw_call(port, "POST", "/xenithium/v1/drain", {}, "{\"timeout_s\":60}");
+  running.join();
+  const SseRead s = read_sse(fd, 1500);
+  ::close(fd);
+  const json::Value v1 = json_of(d1), v2 = json_of(d2);
+  expect(d1.status == 202 && str_at(v1, {"schema"}) == "xenithium.drain/1" && str_at(v1, {"state"}) == "draining" && num_at(v1, {"running"}) >= 0 &&
+             d2.status == 202 && num_at(v2, {"deadline_at_ms"}) == num_at(v1, {"deadline_at_ms"}),
+         "console: drain answers 202 with its deadline; a second call keeps the first deadline");
+  expect(refused.status == 503 && refused.head.find("Retry-After: ") != std::string::npos && running_status == 200,
+         "console: while draining a new request gets 503 with Retry-After, the running one finishes (" + std::to_string(refused.status) + ", " +
+             std::to_string(running_status) + ")");
+  std::vector<std::string> states;
+  for (const auto &[name, data] : s.events)
+    if (name == "state") states.push_back(str_at(data, {"state"}) + (data.get("idle") && data.get("idle")->b ? "+idle" : ""));
+  std::string list;
+  for (const auto &x : states) list += x + " ";
+  expect(states.size() == 3 && states[0] == "serving" && states[1] == "draining" && states[2] == "draining+idle",
+         "console: the events stream says serving, draining, then idle once the last request finished (" + list + ")");
+  const json::Value st = json_of(raw_call(port, "GET", "/xenithium/v1/status"));
+  expect(str_at(st, {"state"}) == "draining", "console: status says draining");
+}
+
+// XEN_API_KEYS_FILE: a key names its client; with require, no key (or a disabled one) gets 401 and the admin token
+// passes; the file is re-read when it changes; a broken rewrite keeps the keys; a broken file stops the start.
+void test_api_keys(const std::string &tokdir) {
+  namespace util = xenithium::util;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::filesystem::path file = std::filesystem::path(tokdir) / "keys.json";
+  auto write_keys = [&](bool require) {
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/1\",\"require\":" << (require ? "true" : "false")
+                        << ",\"keys\":[{\"id\":\"key:1\",\"name\":\"agent-runner\",\"sha256\":\"" << util::sha256_hex("xen-key-one")
+                        << "\",\"hint\":\"xen-k\",\"enabled\":true,\"created_at_ms\":0},{\"id\":\"key:2\",\"name\":\"old\",\"sha256\":\""
+                        << util::sha256_hex("xen-key-two") << "\",\"enabled\":false}]}";
+  };
+  {  // a file that does not parse stops the start, naming the file
+    std::ofstream(file) << "{\"format\":\"xenithium.keys/2\",\"keys\":[]}";
+    core::StubEngine stub(console_stub(tok, 1, 1));
+    xenithium::server::Config cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.api_keys_file = file.string();
+    xenithium::server::Server srv(cfg, stub, tok, chat.get());
+    std::string why;
+    expect(!srv.listen(why) && why.find(file.string()) != std::string::npos && why.find("xenithium.keys/1") != std::string::npos,
+           "keys: a keys file in another format stops the start (" + why + ")");
+  }
+  write_keys(true);
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+    cfg.api_keys_file = file.string();
+    cfg.admin_token = "admin-secret";
+  });
+  const int port = r.srv->port();
+  const std::string body = kChatBody + ",\"max_tokens\":3}";
+  const RawReply none = raw_call(port, "POST", "/v1/chat/completions", {}, body);
+  const RawReply key = raw_call(port, "POST", "/v1/chat/completions", "Authorization: Bearer xen-key-one\r\n", body);
+  const RawReply disabled = raw_call(port, "POST", "/v1/chat/completions", "Authorization: Bearer xen-key-two\r\n", body);
+  const RawReply admin = raw_call(port, "POST", "/v1/chat/completions", "Authorization: Bearer admin-secret\r\n", body);
+  const RawReply models = raw_call(port, "GET", "/v1/models");
+  const RawReply health = raw_call(port, "GET", "/health");
+  expect(none.status == 401 && str_at(json_of(none), {"error", "type"}) == "AuthenticationError" && key.status == 200 && disabled.status == 401 &&
+             admin.status == 200 && models.status == 401 && health.status == 200,
+         "keys: required: no key and a disabled key get 401, an enabled key and the admin token pass; /health needs none (" + std::to_string(none.status) + " " +
+             std::to_string(key.status) + " " + std::to_string(disabled.status) + " " + std::to_string(admin.status) + ")");
+  const json::Value log = json_of(raw_call(port, "GET", "/xenithium/v1/requests"));
+  const json::Value *list = log.get_array("requests");
+  expect(list && list->arr.size() == 2 && str_at(list->arr[0], {"client"}) == "agent-runner" && str_at(json_of(raw_call(port, "GET", "/xenithium/v1/status")), {"api_keys"}) == "required",
+         "keys: a key's name is its request's client; status says keys are required");
+  write_keys(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // the next look at the file (at most once a second)
+  const RawReply open_now = raw_call(port, "POST", "/v1/chat/completions", {}, body);
+  expect(open_now.status == 200 && str_at(json_of(raw_call(port, "GET", "/xenithium/v1/status")), {"api_keys"}) == "optional",
+         "keys: the file is read again when it changes: without require a request needs no key (" + std::to_string(open_now.status) + ")");
+  std::ofstream(file) << "{not json";
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  const RawReply still = raw_call(port, "POST", "/v1/chat/completions", "Authorization: Bearer xen-key-one\r\n", body);
+  const json::Value latest = json_of(raw_call(port, "GET", "/xenithium/v1/requests?limit=1"));
+  const json::Value *ll = latest.get_array("requests");
+  expect(still.status == 200 && ll && ll->arr.size() == 1 && str_at(ll->arr[0], {"client"}) == "agent-runner",
+         "keys: a rewrite that does not parse keeps the keys read before");
+}
+
+// The generation trace: "xenithium": {"trace": true} on a chat stream: the drafts and the model's own token of each
+// step in chunks of their own, each with {step, drafted, accepted, source, logprob, t_ms}; the text and usage are the
+// same as without it; a level string or a non-object gets 400; off by default adds nothing.
+void test_trace(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc = console_stub(tok, 1, 1);
+  sc.prefix_cache = false;
+  core::StubEngine stub(sc);  // 4 tokens per step after the first: 3 accepted drafts and the model's own
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const std::string body = kChatBody + ",\"max_tokens\":13,\"chat_template_kwargs\":{\"enable_thinking\":false},\"stream\":true,\"stream_options\":{\"include_usage\":true}";
+  struct Seen {
+    std::string text;
+    int completion = -1, annotated = 0, draft_chunks = 0, model_chunks = 0, last_step = 0;
+    bool steps_ordered = true, counts_ok = true;
+    int logprobs_null = 0, logprobs_summed = 0;  // chunks without a logprob, with the part's sum (the stub's -1 per token)
+    double last_t_ms = 0;
+    bool times_ordered = true;
+  };
+  auto run = [&](const std::string &extra) {
+    Seen s;
+    const auto res = xenithium::http::request("POST", r.base + "/v1/chat/completions", body + extra + "}", 30);
+    bool done = false;
+    for (const json::Value &c : sse(res.body, done)) {
+      if (const json::Value *u = c.get_object("usage")) s.completion = static_cast<int>(num_at(*u, {"completion_tokens"}));
+      const json::Value *choices = c.get_array("choices");
+      if (!choices || choices->arr.empty()) continue;
+      const json::Value *delta = choices->arr[0].get_object("delta");
+      for (const char *k : {"content", "reasoning"})
+        if (delta && delta->get_string(k)) s.text += *delta->get_string(k);
+      const json::Value *x = c.get_object("xenithium");
+      if (!x) continue;
+      ++s.annotated;
+      const int step = static_cast<int>(num_at(*x, {"step"}));
+      s.steps_ordered &= step >= s.last_step;
+      s.last_step = step;
+      const std::string source = str_at(*x, {"source"});
+      s.draft_chunks += source == "draft";
+      s.model_chunks += source == "model";
+      s.counts_ok &= step == 1 ? num_at(*x, {"drafted"}) == 0 : num_at(*x, {"drafted"}) == 3 && num_at(*x, {"accepted"}) == 3;
+      const double t_ms = num_at(*x, {"t_ms"});
+      s.times_ordered &= t_ms >= s.last_t_ms;
+      s.last_t_ms = t_ms;
+      const double part_tokens = source == "draft" ? 3 : 1;  // the stub accepts 3 drafts beside the model's own token
+      if (x->get("logprob") && x->get("logprob")->is_null()) ++s.logprobs_null;
+      else s.logprobs_summed += num_at(*x, {"logprob"}, 1) == -part_tokens;
+    }
+    return s;
+  };
+  const Seen plain = run(""), traced = run(",\"xenithium\":{\"trace\":true}");
+  const Seen with_lp = run(",\"logprobs\":true,\"xenithium\":{\"trace\":true}");
+  expect(traced.logprobs_null == traced.annotated && traced.times_ordered && with_lp.annotated > 0 && with_lp.logprobs_summed == with_lp.annotated &&
+             with_lp.times_ordered && with_lp.last_t_ms > 0,
+         "trace: logprob is null without logprobs, the sum of the part's tokens' with them (" + std::to_string(with_lp.logprobs_summed) + " of " +
+             std::to_string(with_lp.annotated) + "); t_ms grows from the first token (" + std::to_string(with_lp.last_t_ms) + " ms at the last)");
+  expect(plain.annotated == 0 && !plain.text.empty() && traced.text == plain.text && traced.completion == plain.completion && plain.completion == 13,
+         "trace: the traced stream's text and usage equal the untraced one's (\"" + traced.text + "\", " + std::to_string(traced.completion) + " tokens)");
+  expect(traced.annotated > 0 && traced.steps_ordered && traced.last_step == 4 && traced.draft_chunks >= 1 && traced.model_chunks >= 1 && traced.counts_ok,
+         "trace: chunks carry their step (1 to 4), drafted 3 / accepted 3, and the drafts and the model's token come as their own chunks (" +
+             std::to_string(traced.draft_chunks) + " draft, " + std::to_string(traced.model_chunks) + " model)");
+  int st = 0;
+  post(r.base + "/v1/chat/completions", kChatBody + ",\"max_tokens\":3,\"xenithium\":{\"trace\":\"light\"}}", &st);
+  int st2 = 0;
+  post(r.base + "/v1/chat/completions", kChatBody + ",\"max_tokens\":3,\"xenithium\":true}", &st2);
+  int st3 = 0;
+  const json::Value whole = post(r.base + "/v1/chat/completions", kChatBody + ",\"max_tokens\":3,\"xenithium\":{\"trace\":true,\"other\":1}}", &st3);
+  expect(st == 400 && st2 == 400 && st3 == 200 && !whole.get("xenithium"),
+         "trace: a level string and a non-object get 400; unknown fields are ignored; a body without streaming carries no trace");
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -5330,6 +5915,13 @@ int main() {
   test_thinking_default();
   test_cached_usage(dir);
   test_prepare(dir);
+  test_console_status(dir);
+  test_console_plan_floor(dir);
+  test_requests_log(dir);
+  test_events_stream(dir);
+  test_drain(dir);
+  test_api_keys(dir);
+  test_trace(dir);
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

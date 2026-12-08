@@ -28,6 +28,21 @@ std::vector<std::pair<int64_t, int64_t>> slice_row_ranges(int64_t d0, const std:
   return out;
 }
 
+std::optional<double> least_decode_step_bytes(const Arch &arch, const Checkpoint &ck, DeployParams p) {
+  p.rows = 1, p.seqs = 1, p.context = 0, p.kv_tokens = 0, p.drafter = false;
+  p.unique_experts = 0;  // the independent-routing estimate at one row: exactly the experts one token takes
+  Budget b;
+  try {
+    b = arch.budget(ck, p);
+  } catch (const std::runtime_error &) {  // a deployment the arch's budget does not model (its message names why)
+    return std::nullopt;
+  }
+  double bytes = b.expert_step_bytes;
+  for (const BudgetRow &r : b.rows) bytes += r.step_bytes;
+  if (bytes <= 0) return std::nullopt;
+  return bytes;
+}
+
 std::string_view component_name(Component c) {
   switch (c) {
     case Component::embedding: return "embedding";

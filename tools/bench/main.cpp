@@ -369,6 +369,8 @@ int cmd_run(const Options &o) {
   const bench::CorpusSet *corpus_set = bench::find_corpus_set(o.corpus);
   const bench::Client client(*endpoint, model, caps, o.timeout_s);
   require_first_reply(client);
+  // The server's settings for the run file, read with the setup's timeout; a server without them is benched alike.
+  std::optional<xenithium::json::Value> server_config = bench::read_server_config(bench::Client(*endpoint, model, caps, kSetupTimeoutS));
   const std::unique_ptr<bench::PowerMeter> power = power_meter_for(o, *endpoint);
   bench::Session session(client, corpus,
                          {.seed = o.seed,
@@ -390,6 +392,7 @@ int cmd_run(const Options &o) {
                       .engine_drafter = served.drafter,
                       .server_args = served.launch_args,
                       .server_env = served.launch_env,
+                      .server_config = std::move(server_config),
                       .command = o.command,
                       .model = model,
                       .context_tokens = context_tokens,
