@@ -1,6 +1,7 @@
 /docs/internal/
 /build/
 /.spike/
+/.idea/
 /server.env
 /server.env.*
 # the console's own settings (config/console.env, made from config/console.example.env; /console.env is where earlier
