@@ -15,12 +15,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 #include "xenithium/util/host_mem.hpp"
 
@@ -251,6 +253,12 @@ std::vector<pid_t> pids_named(const std::string &comm_want) {
   return out;
 }
 
+bool serving_command(const std::vector<std::string> &args) {
+  // xenithium-server's mode words (tools/server/options.cpp, split): each prints and exits
+  static constexpr std::array<std::string_view, 6> kPrintAndExit = {"--plan", "--check", "--print-command", "--explain", "--help", "-h"};
+  return std::ranges::none_of(args, [](const std::string &a) { return std::ranges::find(kPrintAndExit, a) != kPrintAndExit.end(); });
+}
+
 std::vector<ProcInfo> find_servers() {
   std::vector<ProcInfo> out;
   DIR *d = opendir("/proc");
@@ -280,6 +288,7 @@ std::vector<ProcInfo> find_servers() {
       }
     }
     if (!a.empty()) args.push_back(a);
+    if (!serving_command(args)) continue;
     p.port = 8000;
     for (size_t i = 0; i < args.size(); ++i) {
       p.cmdline += (i ? " " : "") + args[i];

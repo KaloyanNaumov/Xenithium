@@ -943,6 +943,14 @@ void test_exit_reason() {
   expect(exit_reason(12345, 139, 0, false) == describe_exit(139), "exit: a crash needs no kernel log");
 }
 
+void test_serving_command() {
+  expect(serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", "--port", "8000"}), "servers: a launch's command line serves");
+  for (const char *mode : {"--plan", "--check", "--print-command", "--explain", "--help"})
+    expect(!serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", mode}),
+           std::string("servers: a command line with ") + mode + " prints and exits, so find_servers leaves it out");
+  expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
+}
+
 void test_app(const std::string &root) {
   const char *tmp = std::getenv("TMPDIR");
   std::string tmpl = std::string(tmp && *tmp ? tmp : "/tmp") + "/xen-launch-XXXXXX";
@@ -1798,6 +1806,7 @@ int main() {
   test_keys();
   test_text();
   test_exit_reason();
+  test_serving_command();
   test_cards_summary();
   test_app(root);
   test_experts(root);

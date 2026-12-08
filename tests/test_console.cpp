@@ -785,20 +785,26 @@ void test_lifecycle(const std::string &self) {
   expect(ended && error && string_at(*error, "message").value_or("").find("Open the log") != std::string::npos && alerted,
          "server: a crash -> stopped with an error and the server_crashed alert");
 
+  // A start that fails: the script exits at once and the watcher then reads its log. Wait for the error naming that
+  // line, not for any error: the crash's error above stays while a launch is refused. Each launch's reply is checked
+  // and printed when refused, so a refusal is named instead of failing the checks after it.
   setenv("CONSOLE_TEST_FAIL", "1", 1);
-  fetch(port, "POST", "/api/server/launch", {}, R"({"model_id":"stubmodel"})");
-  wait_for([&] { return state() == "stopped" && c.server.info().get_object("error"); }, std::chrono::seconds(10));
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
-  const json::Value failed = c.server.info();
-  const json::Value *why = failed.get_object("error");
-  expect(state() == "stopped" && why && string_at(*why, "log_line").value_or("").find("asked to fail") != std::string::npos,
+  const Reply failing = fetch(port, "POST", "/api/server/launch", {}, R"({"model_id":"stubmodel"})");
+  if (failing.status != status::kAccepted) std::printf("  the failing launch answered %d %s\n", failing.status, failing.body.c_str());
+  const auto failed_with_its_line = [&] {
+    const json::Value info = c.server.info();
+    const json::Value *why = info.get_object("error");
+    return state() == "stopped" && why && string_at(*why, "log_line").value_or("").find("asked to fail") != std::string::npos;
+  };
+  expect(failing.status == status::kAccepted && wait_for(failed_with_its_line, std::chrono::seconds(30)),
          "server: a launch that fails -> stopped, its error carrying the log line");
   unsetenv("CONSOLE_TEST_FAIL");
 
-  fetch(port, "POST", "/api/server/launch", {}, R"({"model_id":"stubmodel"})");
-  wait_for([&] { return state() == "serving"; }, std::chrono::seconds(20));
-  expect(fetch(port, "POST", "/api/server/stop").status == status::kAccepted && wait_for([&] { return state() == "stopped"; }, std::chrono::seconds(15)),
-         "server: stop -> stopping -> stopped");
+  const Reply relaunch = fetch(port, "POST", "/api/server/launch", {}, R"({"model_id":"stubmodel"})");
+  if (relaunch.status != status::kAccepted) std::printf("  the launch after it answered %d %s\n", relaunch.status, relaunch.body.c_str());
+  const bool served = relaunch.status == status::kAccepted && wait_for([&] { return state() == "serving"; }, std::chrono::seconds(20));
+  expect(served && fetch(port, "POST", "/api/server/stop").status == status::kAccepted && wait_for([&] { return state() == "stopped"; }, std::chrono::seconds(15)),
+         "server: launch after a failed one -> serving; stop -> stopping -> stopped");
   expect(!c.server.info().get_object("error"), "server: a stop asked for is not an error");
   const std::string activity = fetch(port, "GET", "/api/activity").body;
   expect(activity.find("Server stopped") != std::string::npos && activity.find("Launched stubmodel") != std::string::npos, "activity: launches and stops are noted");
