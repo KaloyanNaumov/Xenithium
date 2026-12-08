@@ -97,8 +97,13 @@ Totals of the FP8 checkpoint, by tensor category:
 
 ## Serving
 
-Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/qwen4-35b-a3b-w4a16`) and
-`qwen4-35b-a3b.tp2.env` (two cards).
+Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/qwen4-35b-a3b-w4a16`),
+`qwen4-35b-a3b.tp2.env` (two cards) and `qwen4-35b-a3b.tp1.env` (one card, `XEN_Q38_TP=1`).
+
+On one card every expert fits in VRAM (15.5 GiB of int4 blobs); the one-card preset gives the KV pool 1,048,576 tokens
+(4 slots of the full context) instead, so about 2,000 experts, the least used by the hot ranking, stay in pinned host
+RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back into its free pages. Once the pool is
+full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
 
 ```
 ./build/xenithium-server --model ~/models/qwen4-35b-a3b-w4a16 --tp 2 --mtp self --kv int8-v4 ...

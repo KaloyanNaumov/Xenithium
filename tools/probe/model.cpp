@@ -187,8 +187,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.prefill_graphs = g_pf_graphs || g_pf_graph_gate != 0;
   if (g_pf_graph_gate > 0) mo.slots = std::max(mo.slots, 2);  // the gate's script runs two slots (< 0: the timing alone)
   mo.gdn_scan = g_gdn_scan;
-  mo.moe_cpu.mode = g_moe_cpu, mo.moe_cpu.pct = g_moe_cpu_pct, mo.moe_cpu.threads = g_moe_cpu_threads;
-  mo.moe_cpu.min_cold = g_moe_cpu_min_cold;
+  apply_moe_cpu_flags(mo);
   int64_t longest = 0;
   for (const auto &st : sets)
     for (const auto &c : st) longest = std::max<int64_t>(longest, static_cast<int64_t>(c.size()));

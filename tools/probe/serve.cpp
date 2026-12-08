@@ -1,6 +1,7 @@
 // xenithium-probe serve: the serving engine's step loop on the real model, one load.
 // xenithium-probe serve --model DIR --ppl F [--seqs N] [--prompt-len P] [--generate G] [--context C]
 // [--pf-chunk N] [--hot-rank F] [--reserve G] [--graphs 0|1] [--kv-bytes 1|2] [--stall-ms MS]
+// [--hot N] [--moe-cpu off|auto|avx512|avx2] (cold experts in host RAM: every check holds on that path too)
 // [--lp-time N] (only the prompt-logprob timing + records hash, then exit)
 // Prompt i (K = 2 N + 1 of them) = P + 97 i tokens of the token file's text from offset 700 i, so the
 // prompts differ in text and length and the longer ones need several prefill chunks.
@@ -176,7 +177,7 @@ double med(std::vector<double> v) {
 
 int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, int prompt_len, int generate, int64_t context, int pf_chunk,
                   bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int kv_bytes, double stall_ms,
-                  const std::string &mtp) {
+                  const std::string &mtp, int64_t hot) {
   if (model.empty() || ppl.empty()) {
     std::fprintf(stderr, "serve: --model DIR and --ppl F are required\n");
     return 2;
@@ -219,6 +220,8 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   mo.mtp_vocab = g_q38_mtp_vocab;
   mo.mtp_head_w4 = g_q38_mtp_head_w4 != 0;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
+  mo.hot = hot;
+  apply_moe_cpu_flags(mo);
   if (!hot_rank.empty()) {
     const auto c = q38::Config::parse(xenithium::model::ModelConfig::load(model));
     mo.hot_rank = q38::read_route_counts(hot_rank, c.layers, c.experts);
@@ -230,8 +233,9 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   ad.set_step_rows(g_step_rows);
   ad.set_two_deep(g_two_deep != 0);
   if (const char *e = std::getenv("XEN_MTP_DEPTH"); e && *e) ad.set_depth(std::atoi(e));  // A/B
-  std::printf("serve: loaded in %.1f s; %d slots x context %lld, prefill chunk %d; hot experts %lld (card 0); graphs %s; step rows %d\n", m.load_stats().total_s,
-              m.slots(), static_cast<long long>(m.capacity()), m.prefill_chunk(), static_cast<long long>(m.load_stats().hot[0]), graphs ? "on" : "off", ad.max_rows());
+  std::printf("serve: loaded in %.1f s; %d slots x context %lld, prefill chunk %d; hot experts %lld of %lld (card 0), MoE CPU path %s; graphs %s; step rows %d\n",
+              m.load_stats().total_s, m.slots(), static_cast<long long>(m.capacity()), m.prefill_chunk(), static_cast<long long>(m.load_stats().hot[0]),
+              static_cast<long long>(m.load_stats().hot[0] + m.load_stats().cold[0]), m.load_stats().moe_cpu.c_str(), graphs ? "on" : "off", ad.max_rows());
   int rc = 0;
   auto check = [&](bool ok, const std::string &what) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
@@ -467,8 +471,10 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   }
   // ---- 2b: short prompts (40..336 tokens, each one call) on N slots with prefill calls in
   // parts (prefill_part_ms 8: a prompt admitted beside a decoding request splits), against each
-  // prompt's one-call reference ----
-  {
+  // prompt's one-call reference. One slot has no request decoding beside a prompt: nothing splits ----
+  if (N < 2) {
+    std::printf("engine, split calls: not run (one slot: no decode steps between a prompt's parts; --seqs 2 or more)\n");
+  } else {
     auto len_of = [](int i) { return 40 + 37 * i; };
     std::vector<std::vector<int32_t>> ref2(static_cast<size_t>(K));
     for (int i = 0; i < K; ++i) {
