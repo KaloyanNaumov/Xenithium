@@ -1,6 +1,11 @@
 // Gate for media URLs (xenithium/util/fetch.hpp): URL splitting, a local http and https server (the test's
 // certificate in tests/data/tls/, self-signed for localhost / 127.0.0.1) serving Content-Length, chunked and to-EOF
-// bodies, redirects (absolute, relative, a loop), errors, the size cap, the timeout and the domain allow-list.
+// bodies, redirects (absolute, relative, a loop), errors, the size cap, the timeout and the domain allow-list, and
+// the SSRF gate: every denied address class (IPv4, IPv6, the IPv4 inside an IPv6 address), a name that resolves to
+// one, and the gate running again on a redirect hop. The transport cases run with the gate's loopback seam on
+// (FetchOptions::ssrf_test_loopback) so they can reach the local server; ssrf_cases() runs with it off, as the
+// server runs it.
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -147,6 +152,14 @@ class TestServer {
       wr("HTTP/1.1 302 Found\r\nLocation: /img\r\nContent-Length: 0\r\n\r\n");
     } else if (path == "/r2") {
       wr("HTTP/1.1 301 Moved\r\nLocation: " + me + "/chunked\r\nContent-Length: 0\r\n\r\n");
+    } else if (path == "/r2meta") {
+      // the SSRF gate's redirect re-check: the hop lands on a cloud metadata address, which must be refused there
+      wr("HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n");
+    } else if (path == "/r2priv") {
+      wr("HTTP/1.1 302 Found\r\nLocation: http://10.1.2.3/internal\r\nContent-Length: 0\r\n\r\n");
+    } else if (path == "/r2mapped") {
+      // a v4-mapped private address on a redirect hop: refused like the IPv4 it carries (the seam lifts loopback only)
+      wr("HTTP/1.1 302 Found\r\nLocation: http://[::ffff:10.1.2.3]/internal\r\nContent-Length: 0\r\n\r\n");
     } else if (path == "/rel/a") {
       wr("HTTP/1.1 307 Temporary\r\nlocation: b?x=1\r\nContent-Length: 0\r\n\r\n");
     } else if (path == "/rel/b?x=1") {
@@ -190,6 +203,7 @@ void server_cases(bool tls, const std::string &dir) {
   u::FetchOptions o;
   o.timeout_s = 5;
   o.ca_file = dir + "/cert.pem";
+  o.ssrf_test_loopback = true;  // the gate's seam: this server is on loopback, which the gate refuses otherwise
   std::string body, err;
   CHECK(u::fetch_url(base + "/img", o, body, err) && body == srv.big, "%s content-length: %s", tag, err.c_str());
   CHECK(u::fetch_url(named + "/img", o, body, err) && body == srv.big, "%s by host name: %s", tag, err.c_str());
@@ -219,12 +233,108 @@ void server_cases(bool tls, const std::string &dir) {
   CHECK(u::fetch_url(named + "/img", only, body, err) && body == srv.big, "%s allow-list admits: %s", tag, err.c_str());
   CHECK(!u::fetch_url(named + "/r2", only, body, err) && err.find("allowed domains") != std::string::npos,
         "%s allow-list checked on the redirect hop", tag);
+  // the SSRF gate runs again on every redirect hop: a public host cannot lead to an internal one, whatever the
+  // allow-list says. Each of these is refused on the second hop, before any connection to it is made.
+  CHECK(!u::fetch_url(base + "/r2meta", o, body, err) && err.find("metadata") != std::string::npos,
+        "%s redirect to a metadata address refused on the hop: %s", tag, err.c_str());
+  CHECK(!u::fetch_url(base + "/r2priv", o, body, err) && err.find("private") != std::string::npos,
+        "%s redirect to a private address refused on the hop: %s", tag, err.c_str());
+  CHECK(!u::fetch_url(base + "/r2mapped", o, body, err) && err.find("private") != std::string::npos,
+        "%s redirect to a v4-mapped private address refused on the hop: %s", tag, err.c_str());
   if (tls) {
     u::FetchOptions sys = o;
     sys.ca_file.clear();  // the system store does not trust the test's certificate
     CHECK(!u::fetch_url(base + "/img", sys, body, err) && err.find("verif") != std::string::npos, "https untrusted refused: %s", err.c_str());
   }
   CHECK(u::load_media_url(base + "/img", o, body, err) && body == srv.big, "%s load_media_url", tag);
+}
+
+// The SSRF gate (src/util/fetch.cpp), with the gate's loopback seam OFF, as the server runs it: a media URL may not
+// name a loopback, private, link-local, CGNAT, unique-local, multicast, reserved, documentation or metadata address,
+// for IPv4 and IPv6 alike and for the IPv4 carried inside an IPv6 address; a name is judged by the addresses it
+// resolves to, not by its spelling. Nothing below reaches the network: every address is refused before a socket is
+// made, so each check returns at once (the redirect re-checks run in server_cases, against the local server).
+void ssrf_cases() {
+  u::FetchOptions o;
+  o.timeout_s = 5;
+  std::string body, err;
+  struct Case {
+    const char *url;
+    const char *want;  // a word the refusal must carry
+  };
+  const Case denied[] = {
+      // IPv4: loopback, private (RFC1918), link-local, cloud metadata, CGNAT, multicast, unspecified, reserved,
+      // documentation and benchmarking space.
+      {"http://127.0.0.1/x.png", "loopback"},
+      {"http://127.254.254.254/x.png", "loopback"},
+      {"http://10.1.2.3/x.png", "private"},
+      {"http://172.16.0.1/x.png", "private"},
+      {"http://172.31.255.1/x.png", "private"},
+      {"http://192.168.1.1/x.png", "private"},
+      {"http://169.254.1.1/x.png", "link-local"},
+      {"http://169.254.169.254/latest/meta-data/iam/security-credentials/", "metadata"},
+      {"http://100.64.0.1/x.png", "CGNAT"},
+      {"http://100.127.255.254/x.png", "CGNAT"},
+      {"http://100.100.100.200/latest/meta-data/", "CGNAT"},
+      {"http://224.0.0.1/x.png", "multicast"},
+      {"http://239.255.255.250/x.png", "multicast"},
+      {"http://0.0.0.0/x.png", "unspecified"},
+      {"http://240.0.0.1/x.png", "reserved"},
+      {"http://255.255.255.255/x.png", "reserved"},
+      {"http://192.0.2.1/x.png", "documentation"},
+      {"http://198.51.100.1/x.png", "documentation"},
+      {"http://203.0.113.1/x.png", "documentation"},
+      {"http://198.18.0.1/x.png", "benchmarking"},
+      {"http://192.88.99.1/x.png", "anycast"},
+      // IPv6: loopback, link-local, unique-local (fc00::/7 carries fd00::/8 and the fd00:ec2::254 metadata address),
+      // multicast, unspecified, the deprecated site-local and documentation space, local-use NAT64.
+      {"http://[::1]/x.png", "loopback"},
+      {"http://[0:0:0:0:0:0:0:1]/x.png", "loopback"},
+      {"http://[fe80::1]/x.png", "link-local"},
+      {"http://[fc00::1]/x.png", "unique-local"},
+      {"http://[fd12:3456::1]/x.png", "unique-local"},
+      {"http://[fd00:ec2::254]/latest/meta-data/", "unique-local"},
+      {"http://[ff02::1]/x.png", "multicast"},
+      {"http://[ff00::1]/x.png", "multicast"},
+      {"http://[::]/x.png", "unspecified"},
+      {"http://[fec0::1]/x.png", "site-local"},
+      {"http://[2001:db8::1]/x.png", "documentation"},
+      {"http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/x.png", "Teredo"},
+      // numeric spellings the resolver accepts for 127.0.0.1 / 10.0.0.1 are judged by the address they give
+      {"http://2130706433/x.png", "loopback"},
+      {"http://0x7f.1/x.png", "loopback"},
+      {"http://0177.0.0.1/x.png", "loopback"},
+      {"http://167772161/x.png", "private"},
+      {"http://[64:ff9b:1::1]/x.png", "NAT64"},
+      // the IPv4 inside an IPv6 address, judged as IPv4: mapped (::ffff:0:0/96), compatible (::/96), NAT64
+      // (64:ff9b::/96) and 6to4 (2002::/16, whose IPv4 sits in bytes 2..5).
+      {"http://[::ffff:127.0.0.1]/x.png", "loopback"},
+      {"http://[::ffff:10.0.0.1]/x.png", "private"},
+      {"http://[::ffff:192.168.0.1]/x.png", "private"},
+      {"http://[::ffff:169.254.169.254]/x.png", "metadata"},
+      {"http://[::ffff:100.64.0.1]/x.png", "CGNAT"},
+      {"http://[::ffff:224.0.0.1]/x.png", "multicast"},
+      {"http://[::127.0.0.1]/x.png", "loopback"},
+      {"http://[::10.1.2.3]/x.png", "private"},
+      {"http://[64:ff9b::169.254.169.254]/x.png", "metadata"},
+      {"http://[64:ff9b::10.1.2.3]/x.png", "private"},
+      {"http://[2002:c0a8:101::]/x.png", "private"},
+  };
+  for (const Case &c : denied)
+    CHECK(!u::fetch_url(c.url, o, body, err) && err.find(c.want) != std::string::npos, "SSRF refuses %s: %s", c.url,
+          err.c_str());
+  // a name is judged by what it resolves to: "localhost" is in /etc/hosts as 127.0.0.1 and ::1 on every Linux
+  CHECK(!u::fetch_url("http://localhost/x.png", o, body, err) && err.find("loopback") != std::string::npos,
+        "SSRF refuses localhost by its address: %s", err.c_str());
+  // the seam is narrow: with it on, loopback passes (server_cases fetches from it) but the other classes stay out
+  u::FetchOptions seam = o;
+  seam.ssrf_test_loopback = true;
+  CHECK(!u::fetch_url("http://10.1.2.3/x.png", seam, body, err) && err.find("private") != std::string::npos,
+        "the seam leaves private refused: %s", err.c_str());
+  CHECK(!u::fetch_url("http://169.254.169.254/x.png", seam, body, err) && err.find("metadata") != std::string::npos,
+        "the seam leaves metadata refused: %s", err.c_str());
+  CHECK(!u::fetch_url("http://[::ffff:10.1.2.3]/x.png", seam, body, err) && err.find("private") != std::string::npos,
+        "the seam leaves a v4-mapped private address refused: %s", err.c_str());
 }
 
 }  // namespace
@@ -240,6 +350,7 @@ int main() {
   o.enabled = false;
   CHECK(!u::load_media_url("http://127.0.0.1:1/x.png", o, body, err) && err.find("XEN_MEDIA_URLS") != std::string::npos, "off");
   CHECK(u::load_media_url("data:image/png;base64,aGk=", o, body, err), "data url with fetching off");
+  ssrf_cases();
   server_cases(false, dir);
   std::string why;
   if (u::tls::available(&why)) server_cases(true, dir);
