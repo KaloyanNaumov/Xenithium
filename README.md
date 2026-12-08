@@ -83,13 +83,8 @@ docker compose up -d console
 docker compose logs console        # the address to open and the sign-in token
 ```
 
-Or run a released image instead of building one ([Versions & Releases](docs/releasing.md)):
-
-```bash
-docker pull ghcr.io/niluthon/xenithium:latest
-docker tag ghcr.io/niluthon/xenithium:latest xenithium:beta
-docker compose up -d server
-```
+To run a release, check out its tag first (`git checkout v0.1.0`; [Versions & Releases](docs/releasing.md)) and build
+with `scripts/docker.sh build`, which hands the image the tag as the version the server reports.
 
 </details>
 
@@ -439,7 +434,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
 | 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
 | 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
-| 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers, released images, and how a release is made |
+| 🏷️ [Versions & Releases](docs/releasing.md) | Version numbers and how a release is made |
 
 ---
 
