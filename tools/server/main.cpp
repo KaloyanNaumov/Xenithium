@@ -192,6 +192,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.adaptive_depth = o.adaptive_depth != 0;
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
+  bc.lookup_deep = o.lookup_deep != 0;
   bc.conf_rows = o.conf_rows != 0;
   return bc;
 }
@@ -356,6 +357,7 @@ int server_main(int argc, char **argv) {
   scfg.host = o.host;
   scfg.port = o.port;
   scfg.idle_timeout_s = o.idle_timeout_s;
+  scfg.sse_keepalive_ms = o.sse_keepalive_ms;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
   scfg.thinking = thinking_default(o.thinking);

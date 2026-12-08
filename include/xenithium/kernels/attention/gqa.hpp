@@ -424,6 +424,11 @@ sycl::event gqa_attn_staged(sycl::queue &q, const GqaShape &s, int m, const GqaC
 // one wave (those rows' bits then depend on the call's size)
 void gqa_attn_fa_set_tail(int mode);
 int gqa_attn_fa_tail();
+
+// A decode step's one segment (a long chain, a wide DDTree) on the fa body instead of the segment kernels and the merge
+// (process-wide; XEN_ATTN_DEC_FA, default on); off keeps every decode step on the segment kernels.
+void gqa_decode_fa_set(bool on);
+
 // page_sets (null = every page): each row block walks its pages of gqa_select_rows instead of the
 // whole context (the SEL instances: grp 6 at head_dim 256, 16 / 32 / 40 rows per group; exact numerics on either KV,
 // int8 q.k + P hi only on the int8 KV, P hi only on the bf16 KV). A block whose count is 0 walks every page. The tail
@@ -431,6 +436,11 @@ int gqa_attn_fa_tail();
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group = 0, bool p_lo = true, int qk = 0, const gqa_bf16 *sinks = nullptr,
                         const GqaPageSets *page_sets = nullptr);
+// gqa_attn_fa (16 rows per group) on a decode step's one segment of m <= 16 rows: positions and slot from the
+// segment record rec (stride >= kSegRec; stride 0: rec is a bare position word, slot 0) over c's slot page table.
+// tree: the segment may be a DDTree (record kSegTree): each row reads the context below the segment and its ancestors.
+sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
+                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree = false);
 // The rows per work-group gqa_attn_fa runs for rows_per_group (0 = the shape's default): the row block that shares a page set.
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group);
 sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word,

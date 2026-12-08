@@ -13,6 +13,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/util/env.hpp"
 
 #include "attention/gqa_seg.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
@@ -26,6 +27,15 @@ using bf16 = gqa_bf16;
 
 constexpr int kD = kQsaDim, kTile = kQsaTile, kPage = kQsaPage;
 constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned rows)
+
+// Where a decode step's one segment takes the fa body (gqa_attn_fa_decode) instead of the segment kernels + merge,
+// from probes on two B60 cards: a chain of kDfaChainRows rows from kDfaChainPos tokens of context, or of
+// kDfaShortChainRows rows from kDfaShortChainPos; a DDTree only from kDfaTreeRows rows (8-row trees are faster on the
+// segment kernel: 26.2 vs 26.5 ms at 32k, 32.5 vs 35.1 at 96k; a 16-row tree gains 39.5 -> 35.2 ms per verify step).
+constexpr int kDfaChainRows = 9, kDfaChainPos = 1024;
+constexpr int kDfaShortChainRows = 5, kDfaShortChainPos = 4096;
+constexpr int kDfaTreeRows = 12;
+bool g_dec_fa_on = util::env_unless_zero("XEN_ATTN_DEC_FA");  // the switch (process-wide); gqa_decode_fa_set changes it
 
 inline float bfr(float v) { return static_cast<float>(bf16(v)); }
 
@@ -954,6 +964,8 @@ sycl::event gqa_lora_qkv(sycl::queue &q, int m, const bf16 *x, const GqaWeights 
   return e;
 }
 
+void gqa_decode_fa_set(bool on) { g_dec_fa_on = on; }
+
 GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                      const GqaStep &step, const GqaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
   if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("gqa_decode: rows 1..32");
@@ -1012,6 +1024,14 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     if (step.attn_rows != 0) gg.rows = step.attn_rows;
     if (step.attn_grf > 0) gg.grf = step.attn_grf;
     if (step.attn_pf >= 0) gg.pf = step.attn_pf != 0;
+    const bool dfa = g_dec_fa_on && !trained && !sel && (!step.tree || rows >= kDfaTreeRows) && seg == rows && rows <= 16 && s.kv != QsaKv::bf16 && s.head_dim == kD && s.grp() == 6 &&
+                     s.gate && s.window == 0 && step.attn_rows == 0 && (step.stride == 0 || step.stride >= kSegRec) &&
+                     ((rows >= kDfaChainRows && step.pos_bound >= kDfaChainPos) || (rows >= kDfaShortChainRows && step.pos_bound >= kDfaShortChainPos));
+    if (dfa) {  // the fa body, gate fused (no merge)
+      e.attn = gqa_attn_fa_decode(q, s, rows, c, step.pos, step.stride, sc.y, w.qkv_n(), sc.q, sc.attn, s.dec_exact() || s.dec_p_lo, s.dec_qk == 1 ? 1 : 0, step.tree);
+      e.merge = e.attn;
+      goto dec_o;
+    }
     if (trained) e.attn = gqa_attn_seg_trained_xl(q, s, rows, c, step, sc.q, sc.part, ns);
     else if (sel) e.attn = attn_sel(q, s, rows, c, sw, sc, ns, gg);
     else if (gg.rows < 0) e.attn = attn_kv(q, s, rows, c, sw, sc, ns);
@@ -1020,6 +1040,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   }
   e.merge = trained ? merge_d<256, true, true, true>(q, s, rows, w.qkv_n(), sw, sc, step.trained_qsa.counts)
                     : merge(q, s, rows, w.qkv_n(), sw, sc, sel ? sc.sel_n : nullptr);
+dec_o:
   e.o = w.dense() ? dense_gemm(q, rows, sc.attn, w.o_d, sc.partial, o_ks) : w4a16_gemm_rows(q, rows, sc.attn, w.o.w, w.o.scales, sc.partial, w.o.n, w.o.k, o_ks);
   if (w.lora && w.lora->o.present()) e.o = lora_apply(q, rows, sc.attn, w.lora->o, sc.partial, s.hidden, *w.lora->scratch);  // before the sum
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);

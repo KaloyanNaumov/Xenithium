@@ -319,6 +319,19 @@ constexpr Setting kEntries[] = {
          "Gives: + decode speed when the reply copies from the prompt (rewriting a file, quoting).\n"
          "Takes: - nothing on other text.\n"
          "Output: the same."},
+    {.key = "XEN_LOOKUP_DEEP", .flag = "--lookup-deep", .label = "Deep lookup", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::lookup_deep>(), .value_hint = "0|1", .needs = {Capability::draft_scheduling},
+     .brief = "With lookup drafting: a request that copies from its own text guesses as many tokens as the step's rows can carry for one stream, "
+         "not only the drafter's depth for this many streams. A copy is right far more often than a draft, so with 2-4 streams it fills "
+         "rows the drafter's depth table keeps short.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  lookup guesses the drafter's depth\n"
+         "\n"
+         "Gives: + decode speed with 2-4 streams that copy from their prompts (rewriting a file, quoting).\n"
+         "Takes: - nothing on other text. With 1 stream the step's rows and the drafter's depth cap the guesses either way.\n"
+         "Note: one stream that does not copy keeps the whole step on the drafter. Needs `XEN_LOOKUP` above 0.\n"
+         "Output: the same."},
     {.key = "XEN_CONF_ROWS", .flag = "--conf-rows", .label = "Rows by draft confidence", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::conf_rows>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
      .brief = "Several streams that each guess 3 tokens per step (13-16 of 16 slots, 7-8): each step checks all guesses only for the streams whose "

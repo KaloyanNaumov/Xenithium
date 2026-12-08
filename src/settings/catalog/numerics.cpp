@@ -11,6 +11,7 @@ constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
+constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
@@ -241,6 +242,16 @@ constexpr Setting kEntries[] = {
          "Takes (a8): - exactness: a small numerics change. - KV pool on the 27B: 0.18 GiB of VRAM per card for its buffers, which `exact` leaves "
          "to the auto KV pool.\n"
          "Note: flint takes exact or dequant; a8 runs as dequant there."},
+    {.key = "XEN_ATTN_DEC_FA", .flag = "--attn-dec-fa", .label = "Decode attention: fa body", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::attn_dec_fa>(), .value_hint = "0|1", .needs = {Capability::dense_step},
+     .brief = "qwen35: a decode step with one long chain of guesses (9 or more rows from 1,024 tokens of context, 5 or more from 4,096) or "
+         "a wide guess tree (12 or more rows) attends on the prompt's attention body, which does it in one pass without a merge.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  every decode step uses the segment kernels\n"
+         "\n"
+         "Gives: + decode speed with speculative chains and trees at long context.\n"
+         "Note: not used with the trained page selection or page-selected attention."},
     {.key = "XEN_ATTN_TAIL", .flag = "--attn-tail", .label = "Prefill attention: context splits", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kAttnTailChoices}, .bind = bind<&serve::Options::attn_tail>(), .value_hint = "0|1|2", .needs = {Capability::gqa_prefill},
      .hidden = true,
@@ -421,6 +432,17 @@ constexpr Setting kEntries[] = {
          "Gives: + prompt reading speed on long prompts (the table reads no longer wait in line with the layers).\n"
          "Takes: - host RAM for two parts' rows and a second set of reader threads.\n"
          "Output: identical."},
+    {.key = "XEN_PLE_DIR", .flag = "--ple-dir", .label = "N-gram table folder", .group = Group::numerics, .kind = Kind::path, .bounds = {.empty_ok = true},
+     .names = kPleDirNames, .bind = bind<&serve::Options::ple_dir>(), .value_hint = "DIR", .needs = {Capability::layer_pipeline}, .path = PathRole::directory,
+     .brief = "qwen38: a folder holding copies of the checkpoint's safetensors files that contain the n-gram (PLE) table. The table is read from "
+         "there in place, a few rows per token, and never loaded.\n"
+         "\n"
+         "`empty`  the model's own folder\n"
+         "`a folder`  those files from there (for example on an SSD when the model sits on a slower drive)\n"
+         "\n"
+         "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
+         "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
+         "Output: the same."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,

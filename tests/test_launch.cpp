@@ -335,6 +335,15 @@ void test_catalog(const std::string &root) {
     } else {
       expect(false, "lookup drafting: XEN_LOOKUP in the catalog (round 53)");
     }
+    if (const Spec *deep = cat.find("XEN_LOOKUP_DEEP")) {  // Follows lookup: shown with a drafter, hidden without
+      d2["XEN_DRAFTER"] = "0";
+      const bool deep_off = !unused_reason(*deep, "qwen35", d2).empty();
+      d2["XEN_DRAFTER"] = "1";
+      expect(deep_off && unused_reason(*deep, "qwen35", d2).empty() && unused_reason(*deep, "qwen38", d2).empty(),
+             "deep lookup: shown with a drafter (qwen35 drafter on, qwen38 XEN_MTP), hidden without");
+    } else {
+      expect(false, "deep lookup: XEN_LOOKUP_DEEP in the catalog");
+    }
   }
   {  // MTP depth: the user's cap on one decoding sequence's drafts, qwen38 with XEN_MTP (1-3), the dense 27B with its drafter (1-6)
     const Spec *md = cat.find("XEN_MTP_DEPTH");

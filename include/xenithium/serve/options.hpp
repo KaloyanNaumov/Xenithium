@@ -57,6 +57,7 @@ struct Options {
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
   int attn_tail = 2;  // qwen35 / llama prefill attention context splits: 1 = the last wave's work-groups, 2 = + calls under one wave, 0 = none
+  int attn_dec_fa = 1;  // qwen35 decode: a long chain or a wide tree on the fa attention body (0 = the segment kernels)
   int prefill_gemm_rows = 1024;  // qwen35: rows per call from which the wide W4A8 GEMMs take oneDNN (128..4096; below 1024 a numerics change that pays with KV lending)
   int prefill_short = 32;  // qwen35: prefill calls of <= N rows run their int4 GEMMs on the decode kernels (0 off, 1..32)
   std::string prefill_gemm = "onednn";  // onednn | onednn-all | esimd: qwen35 W4A8 prefill GEMMs n >= 6144 (onednn-all: every one) on oneDNN; qwen38 int8 trunk with chunks >= 2048
@@ -104,6 +105,7 @@ struct Options {
 
   // ---- drafters ----
   std::string mtp;  // qwen38: the MTP drafter checkpoint
+  std::string ple_dir;  // qwen38: the n-gram table's shard files from another directory (e.g. a copy on an SSD); empty = the model's
   int mtp_depth = 3;  // qwen38
   int drafter = 1;  // qwen35: the checkpoint's own MTP layer
   int draft_vocab = 98304;
@@ -144,6 +146,7 @@ struct Options {
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
+  int lookup_deep = 1;  // a copying request's lookup proposes as many tokens as one sequence's rows carry (0 = the drafter's depth)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
   // ---- adapters ----
@@ -187,6 +190,7 @@ struct Options {
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
+  int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
