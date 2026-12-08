@@ -12,6 +12,8 @@ std::vector<ModelInfo> ModelShelf::scan() const {
   return out;
 }
 
+std::vector<ModelInfo> ModelShelf::block_drafters() const { return dflash_drafters(dir_); }
+
 std::optional<ModelInfo> ModelShelf::find(std::string_view id) const {
   for (ModelInfo &m : scan())
     if (id_of(m) == id) return std::move(m);
@@ -34,6 +36,12 @@ std::string resolve_models_dir(const std::string &root, const std::string &cli_d
   }
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
   return dir.empty() ? join_path(root, "models") : dir;
+}
+
+std::vector<ModelInfo> mtp_drafters_of(const std::string &target) {
+  std::vector<ModelInfo> out;
+  for (const std::string &dir : drafters_for(target)) out.push_back(probe_model(dir));
+  return out;
 }
 
 }  // namespace xenithium::launch::web

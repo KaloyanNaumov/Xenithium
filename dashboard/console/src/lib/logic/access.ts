@@ -1,4 +1,4 @@
-/** The console token: making one, judging one, and what the browser itself keeps. */
+/** The console sign-in token: making one, judging one, and what the browser itself keeps. */
 
 export const MIN_TOKEN = 16;
 

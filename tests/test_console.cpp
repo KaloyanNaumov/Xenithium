@@ -392,6 +392,71 @@ void test_access() {
          "access: the environment's token signs in, the saved one no more");
 }
 
+std::string read_text_file(const fs::path &p) {
+  std::ifstream f(p);
+  return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// console.env (--console-env): the sign-in lines are read from the file, a change on the screen goes back into it with
+// every other line kept, and only a value exported in the environment locks the screen.
+void test_access_file() {
+  const fs::path dir = scratch_dir("access-file");
+  std::string err;
+  const Bind local = *parse_bind("127.0.0.1:8800", err);
+  const Bind wide = *parse_bind("0.0.0.0:8800", err);
+  const Peer here{.address = "127.0.0.1", .loopback = true};
+  const std::string first = "the-file-token-0123456";
+  const fs::path file = dir / "config/console.env";
+  write_file(file, "# where it listens\nXEN_CONSOLE_ADDR=0.0.0.0:8800\n# sign-in\nXEN_CONSOLE_TOKEN=" + first + "\nXEN_CONSOLE_AUTH=\n");
+
+  ConsoleStore store((dir / "console.json").string());
+  AccessControl ac(wide, {}, store, file.string());
+  const json::Value d = ac.describe(request("GET", "/api/access"));
+  expect(!ac.refusal() && ac.token_required() && string_at(d, "source") == "file" && bool_at(d, "can_change") == true &&
+             string_at(d, "token_file").value_or("").ends_with("config/console.env"),
+         "access file: the file's token decides, on the network too, and the screen may change it");
+  expect(!error_of([&] { (void)ac.sign_in(first, here); }), "access file: the file's token signs in");
+
+  std::optional<std::string> cookie;
+  const std::string second = "a-new-token-from-screen-7";
+  // As a browser sends it: the cookie of the session it signed in with, which the change ends.
+  const http::Request signed_in_put = request("PUT", "/api/access", {{.name = "cookie", .value = "xen_console_session=an-old-session"}});
+  const json::Value after = ac.change(jobj({{"auth", jstr("token")}, {"token", jstr(second)}}), signed_in_put, here, cookie);
+  const std::string text = read_text_file(file);
+  struct stat st {};
+  expect(cookie && bool_at(after, "signed_in") == true && text.find("XEN_CONSOLE_TOKEN=" + second + "\n") != std::string::npos &&
+             text.find(first) == std::string::npos && text.find("# where it listens\nXEN_CONSOLE_ADDR=0.0.0.0:8800\n") == 0 &&
+             stat(file.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
+         "access file: a new token is written over the old line, the other lines kept, the file 0600");
+  expect(!error_of([&] { (void)ac.sign_in(second, here); }) && error_of([&] { (void)ac.sign_in(first, here); }) &&
+             SignInLines::read(file.string()).token == second && read_text_file(store.path()).find("sha256") == std::string::npos,
+         "access file: the new token signs in, the old one no more, and nothing went to console.json");
+  const std::optional<ApiError> quoted = error_of([&] {
+    (void)ac.change(jobj({{"auth", jstr("token")}, {"token", jstr("it's-a-quoted-token-1")}}), request("PUT", "/api/access"), here, cookie);
+  });
+  expect(quoted && quoted->http_status() == status::kBadRequest && SignInLines::read(file.string()).token == second,
+         "access file: a token with a quote mark is refused, the file left as it was");
+
+  (void)ac.change(jobj({{"auth", jstr("off")}, {"confirm_open", jbool(true)}}), request("PUT", "/api/access"), here, cookie);
+  const SignInLines off = SignInLines::read(file.string());
+  expect(!ac.token_required() && off.auth == "off" && off.token == second, "access file: sign-in turned off writes XEN_CONSOLE_AUTH=off and keeps the token");
+  AccessControl reread(wide, {}, store, file.string());
+  expect(!reread.refusal() && !reread.token_required(), "access file: the next start reads it off");
+
+  AccessControl env(local, {.token = "an-environment-token-42", .auth = std::nullopt, .hosts = {}}, store, file.string());
+  const json::Value locked = env.describe(request("GET", "/api/access"));
+  expect(string_at(locked, "source") == "environment" && bool_at(locked, "can_change") == false &&
+             string_at(locked, "cannot_change_reason").value_or("").find("exported in the shell") != std::string::npos,
+         "access file: a token exported in the environment wins over the file and locks the screen, saying why");
+
+  write_file(dir / "weak.env", "XEN_CONSOLE_TOKEN=short\n");
+  AccessControl weak(local, {}, store, (dir / "weak.env").string());
+  expect(weak.refusal() && weak.refusal()->find("weak.env") != std::string::npos, "access file: a weak token in the file is refused at start, naming the file");
+  write_file(dir / "bad-auth.env", "XEN_CONSOLE_AUTH=no\n");
+  AccessControl bad(local, {}, store, (dir / "bad-auth.env").string());
+  expect(bad.refusal() && bad.refusal()->find("XEN_CONSOLE_AUTH=no") != std::string::npos, "access file: XEN_CONSOLE_AUTH takes only off there too");
+}
+
 void test_assets_and_machine() {
   bool index = false, notices = false, etags = true;
   for (const Asset &a : assets()) {
@@ -784,6 +849,7 @@ int main(int argc, char **argv) {
 
   test_router();
   test_access();
+  test_access_file();
   test_assets_and_machine();
   test_hub_and_history();
   test_request_lines();

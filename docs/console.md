@@ -16,7 +16,7 @@ browser  ──>  console (xenithium-launch --web, port 8800)  ──>  xenithiu
 - [Building it](#building-it)
 - [Starting, stopping, restarting](#starting-stopping-restarting)
 - [Opening it from another computer](#opening-it-from-another-computer)
-- [Keys: sign-in, API keys, admin token](#keys-sign-in-api-keys-admin-token)
+- [Keys: who gets in](#keys-who-gets-in)
 - [Using the console, screen by screen](#using-the-console-screen-by-screen)
 - [Where things are kept](#where-things-are-kept)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -31,33 +31,34 @@ scripts/build-console.sh           # builds the console and the server
 scripts/console.sh start           # starts the console in the background
 ```
 
-The first `start` makes `console.env`, the console's settings file, with a new random sign-in token, and prints the
-addresses to open: `http://<this machine's address>:8800/` from any computer on the network,
-<http://127.0.0.1:8800/> on the machine itself. The browser asks for the token once; `scripts/console.sh token`
+The first `start` makes `config/console.env`, the console's settings file, with a new random sign-in token, and prints
+the addresses to open: `http://<this machine's address>:8800/` from any computer on the network,
+<http://127.0.0.1:8800/> on the machine itself. The browser asks for the sign-in token once; `scripts/console.sh token`
 prints it whenever you need it.
 
 To launch a model: open **Configure**, pick the model at the top, check that the memory plan says it loads, and press
 **Launch**. **Serve** shows it loading, then serving. To change models: **Stop** on Serve, pick the other model in
 Configure, **Launch**.
 
-## The console's settings: console.env
+## The console's settings: config/console.env
 
-Everything the console needs before it starts is in one file in the project folder, `console.env`. The first
-`scripts/console.sh start` makes it from `console.env.example` (readable by you only, never committed). Edit it with
-any editor, then `scripts/console.sh restart`.
+Everything the console needs before it starts is in one file, `config/console.env`. The first
+`scripts/console.sh start` makes it from `config/console.example.env` (readable by you only; git ignores it). A
+`console.env` left in the project folder by an earlier build is moved there at the next start. Edit it with any
+editor, then `scripts/console.sh restart`.
 
 | Setting | Meaning | Made with |
 |---|---|---|
 | `XEN_CONSOLE_ADDR` | Where it listens: `0.0.0.0:8800` = the whole network, `127.0.0.1:8800` = this machine only | `0.0.0.0:8800` |
-| `XEN_CONSOLE_TOKEN` | The sign-in token (16 to 256 printable characters, no spaces, 6+ different ones) | a random one |
+| `XEN_CONSOLE_TOKEN` | The console sign-in token: what a person types in the browser (16 to 256 printable characters, no spaces, 6+ different ones) | a random one |
 | `XEN_CONSOLE_AUTH` | `off` = no sign-in at all (a network you fully trust only) | empty |
 | `XEN_CONSOLE_HOSTS` | Host names you open it by, comma separated (`gpu-box,gpu-box.lan`) | empty |
-| `XEN_ADMIN_TOKEN` | The model server's admin token ([below](#admin-token-of-the-server)) | empty |
+| `XEN_ADMIN_TOKEN` | Leave empty: the console makes the model server's admin token itself ([below](#how-the-console-reaches-the-server)). Set one only for a server some other program starts, or a script on another machine | empty |
 
-A setting exported in the shell wins over the file (`XEN_CONSOLE_ADDR=127.0.0.1:9000 scripts/console.sh start`).
-Settings that come from the file or the shell are shown on the Keys screen but cannot be changed there: the file is
-where they live. The API keys clients use are not in `console.env`: they have their own file,
-[`models/console/keys.json`](#the-api-keys-file).
+A setting exported in the shell wins over the file (`XEN_CONSOLE_ADDR=127.0.0.1:9000 scripts/console.sh start`). The
+Keys screen changes the file's sign-in lines itself (a new token is written there, so `scripts/console.sh token`
+prints it); a sign-in setting exported in the shell is shown there without a way to change it. The API keys your
+programs use are not in this file: they have their own, [`models/console/keys.json`](#the-api-keys-file).
 
 ## Building it
 
@@ -95,12 +96,12 @@ of an SSH session.
 
 | Command | What it does |
 |---|---|
-| `scripts/console.sh start` | Starts it on `console.env`'s address and prints the addresses to open |
-| `scripts/console.sh start 127.0.0.1:8800` | Starts it on another address this time (`console.env` unchanged) |
+| `scripts/console.sh start` | Starts it on `config/console.env`'s address and prints the addresses to open |
+| `scripts/console.sh start 127.0.0.1:8800` | Starts it on another address this time (`config/console.env` unchanged) |
 | `scripts/console.sh stop` | Stops it |
-| `scripts/console.sh restart` | Stops it and starts it again (after editing `console.env` or a rebuild) |
+| `scripts/console.sh restart` | Stops it and starts it again (after editing `config/console.env` or a rebuild) |
 | `scripts/console.sh status` | Is the console running, its addresses, and is a model server running |
-| `scripts/console.sh token` | Prints the sign-in token from `console.env` |
+| `scripts/console.sh token` | Prints the sign-in token from `config/console.env` |
 | `scripts/console.sh logs` | Its last 50 log lines; `logs -f` follows them (Ctrl-C ends following, not the console) |
 | `scripts/console.sh open` | Opens it in this machine's browser |
 | `scripts/console.sh run` | Runs it in the foreground instead; Ctrl-C stops it |
@@ -108,7 +109,7 @@ of an SSH session.
 | `scripts/console.sh help` | This list |
 
 `start` waits until the console answers. When it cannot start (the port is taken, a wrong address, network access
-with neither a token nor `XEN_CONSOLE_AUTH=off`), it prints the reason from its log and exits with an error.
+with neither a sign-in token nor `XEN_CONSOLE_AUTH=off`), it prints the reason from its log and exits with an error.
 
 **The model keeps serving when the console stops.** Stopping or restarting the console never stops the model server:
 clients keep being served, and the next console start finds the running server again and shows it. To stop the model,
@@ -147,24 +148,25 @@ systemctl --user restart xenithium-console         # restart; stop / disable to 
 ```
 
 Under systemd, use `systemctl --user` to start, stop and restart it, not `scripts/console.sh start` / `stop`.
-`run` reads `console.env` like `start` does (run `scripts/console.sh start` once by hand first, so the file and its
-token exist).
+`run` reads `config/console.env` like `start` does (run `scripts/console.sh start` once by hand first, so the file and
+its token exist).
 
 ## Opening it from another computer
 
-With the `console.env` the first start makes, the console listens on every network interface (`0.0.0.0:8800`) and
-asks for the token. `start` and `status` print the address other computers open (`http://192.168.0.120:8800/`, say).
-Open it, paste the token (`scripts/console.sh token`), and that browser stays signed in for its session.
-**Sign out of this browser** on the Keys screen ends it. After 5 wrong tokens from one address, each further try
-waits a second longer (up to 30 s).
+With the `config/console.env` the first start makes, the console listens on every network interface (`0.0.0.0:8800`)
+and asks for the sign-in token. `start` and `status` print the address other computers open
+(`http://192.168.0.120:8800/`, say). Open it, paste the token (`scripts/console.sh token`), and that browser stays
+signed in for its session. **Sign out of this browser** on the Keys screen ends it. After 5 wrong tokens from one
+address, each further try waits a second longer (up to 30 s).
 
 It does not open from another computer?
 
 - Check it listens on the network: `scripts/console.sh status` prints "from other computers: ...". If not,
-  `XEN_CONSOLE_ADDR` in `console.env` says `127.0.0.1`: set it to `0.0.0.0:8800` and `scripts/console.sh restart`.
+  `XEN_CONSOLE_ADDR` in `config/console.env` says `127.0.0.1`: set it to `0.0.0.0:8800` and
+  `scripts/console.sh restart`.
 - A firewall on the machine may block the port: with ufw, `sudo ufw allow 8800/tcp`.
 - Opening it by a host name (`http://gpu-box:8800/`) rather than an address gives "421": add the name to
-  `XEN_CONSOLE_HOSTS` in `console.env` and restart.
+  `XEN_CONSOLE_HOSTS` in `config/console.env` and restart.
 
 Other ways:
 
@@ -173,20 +175,36 @@ Other ways:
 - **No sign-in at all** (a network you fully trust only): `XEN_CONSOLE_AUTH=off`. Anyone who reaches the address
   can then launch and stop models and change settings.
 
-Without a token and without `XEN_CONSOLE_AUTH=off`, the console refuses to listen beyond this machine and says why.
+Without a sign-in token and without `XEN_CONSOLE_AUTH=off`, the console refuses to listen beyond this machine and says
+why.
 
-## Keys: sign-in, API keys, admin token
+## Keys: who gets in
 
-The **Keys** screen (side menu, Set up) has three parts. A part whose value comes from `console.env` (or the shell)
-shows it but cannot change it there: edit `console.env` and restart the console.
+Three different things let someone in, one for each direction. The **Keys** screen (side menu, Set up) shows them in
+this order:
 
-### Sign-in to this console
+| What | Who uses it | Sent to | Kept in |
+|---|---|---|---|
+| Console sign-in token | people, in a browser | this console's sign-in page | `config/console.env` |
+| API keys | your programs: apps, agents, scripts | the model server's `/v1/...` API, as `Authorization: Bearer <key>` | `models/console/keys.json`, as hashes |
+| The server's admin token | the console itself | the server it launches, with every call the console makes | `models/console/console.json`; nothing to set |
 
-Whether the console asks browsers for a token, and which ([the previous section](#opening-it-from-another-computer)).
-With `XEN_CONSOLE_TOKEN` in `console.env` it is that token. Started on `127.0.0.1` without one, the Keys screen can
-set a token instead; it keeps only a salted hash of it.
+There is one level of rights: anyone signed in to the console may change all of it. A sign-in setting exported in the
+shell that starts the console is the one thing the screen shows without a way to change it. This build leaves the
+screen out of the side menu and the Console settings page and Chat's drawer (`KEYS` in `src/lib/features.ts`); its
+address (`#/keys`) still opens it.
 
-### API keys of the server
+### Who can open this console: the sign-in token
+
+Whether the console asks browsers for its sign-in token ([the previous section](#opening-it-from-another-computer)).
+Started with `scripts/console.sh`, the token is `XEN_CONSOLE_TOKEN` in `config/console.env`. Changing it on the screen,
+or turning sign-in off (`XEN_CONSOLE_AUTH=off`), writes that file with every other line kept: the browser that made
+the change stays signed in, every other one signs in again, and `scripts/console.sh token` prints the new token. A
+change made in the file by hand applies after `scripts/console.sh restart`. While no token is set, only a browser on
+this machine may set one. (`xenithium-launch --web` started by hand, without `--console-env`, keeps a token set on the
+screen as a salted hash in `models/console/console.json` instead.)
+
+### Who can use the model server: API keys
 
 These are the keys clients of the model server (your apps, agents, scripts) send as
 `Authorization: Bearer <key>` on the OpenAI-compatible API (`/v1/chat/completions` and the rest). Manage them on the
@@ -210,8 +228,8 @@ console.)
 ### The API keys file
 
 `models/console/keys.json` (made empty by the first `scripts/console.sh start`, readable by you only) holds the API
-keys. Write keys into it by hand when that suits you better than the screen; `keys.example.json` in the project
-folder is a starting point:
+keys. Write keys into it by hand when that suits you better than the screen; `config/keys.example.json` is a starting
+point:
 
 ```json
 {
@@ -242,13 +260,21 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model": "flint", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-### Admin token of the server
+### How the console reaches the server: its admin token
 
-The model server's own token (`XEN_ADMIN_TOKEN`) for its admin endpoints (the requests log, drain before a restart).
-The console sends it on its own calls; browsers never see it. Set it here (type one or generate one), and the server
-takes it at its next start; until then the screen says the running server still has the earlier one. With it, Chat,
-benchmarks and Lab appear under their own names in Power and cost. Without it everything still works while the console
-and the server run on the same machine.
+The model server has admin endpoints (the requests log, drain before a restart). It lets in a client on its own
+machine, or one that sends its admin token, `XEN_ADMIN_TOKEN`. The console makes that token itself the first time it
+starts (32 random bytes, in `models/console/console.json`, readable by you only), passes it to every server it
+launches, and sends it with Chat, benchmarks and Lab. That keeps them working while every client is asked for an API
+key (the admin token counts as one), names them in Power and cost, and lets the console drain the server before a
+restart. There is nothing to set, and browsers never see it.
+
+- **Regenerate** (under "What it is, and when to touch it"): a new token, for one that may have leaked. The running
+  server keeps the earlier one until its next start; until then the screen says so, and while every client is asked
+  for a key, Chat, benchmarks and Lab get 401.
+- A server some other program starts, or a script on another machine that calls the admin endpoints, needs a token it
+  knows: set `XEN_ADMIN_TOKEN` in `config/console.env` and `scripts/console.sh restart`. The console then uses that
+  one, and the screen shows it as set there.
 
 ## Using the console, screen by screen
 
@@ -269,6 +295,11 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
 - Choosing a setting opens it full width right under its card: what it gives, what it takes, whether it changes the
   output ("changes output") and its memory, with the plan of each of its values. Search with `/`; the up and down
   arrows move through the settings.
+- **DFlash drafter** is chosen from a list of the block drafters found in the models folder (name and size), the
+  same list the terminal launcher offers, with the MTP layer as its first entry. **Another folder…** is for a drafter
+  kept elsewhere: it shows a field for its path. The plan of each drafter in the list is shown beside it.
+- **MTP drafter** is chosen the same way: off, the model's own MTP layer (where the model has one), then the MTP
+  drafter folders that fit the model (`runtime/mtp-int4-g32` and the sibling `<model>-mtp*` folders), with name and size.
 - The memory plan (per card: weights, KV pool, free VRAM after) is recomputed for every change, before anything is
   launched. "✓ No problems. Ready to launch." or the problem and the setting to change (**Go to setting**). Values
   the server refuses before it plans (a value it does not take, a drafter of another model) show as "Will not load"
@@ -297,7 +328,7 @@ VRAM, RAM, engine version). Below about 800 px wide the menu moves above the con
   the plan says it loads. **Apply** writes the ticked changes to the settings; **Undo** takes them back until the
   next launch. It never restarts on its own: **Restart now** when you want it running.
 
-**Keys** (Set up): see [Keys](#keys-sign-in-api-keys-admin-token).
+**Keys** (Set up): see [Keys](#keys-who-gets-in).
 
 **Serve** (Run): the running server.
 - **Launch** when stopped (the model the top bar shows, with its saved settings); while loading, a bar of the weights
@@ -363,7 +394,8 @@ source) and search.
   prompt beside its streams, the agents of a long-agents step); a scenario that sends one request at a time, or at a
   fixed rate, counts as one.
 
-**Lab** (Measure): compare two values of one setting.
+**Lab** (Measure): compare two values of one setting. This build leaves it out of the side menu; its address
+(`#/lab`) still opens it.
 - **New experiment**: pick the setting and the two values. The Lab runs the model with each, sends the same prompts,
   and reports speed, tokens per step, step time and whether the output stayed identical. **Apply to settings** or
   **Save as preset** keeps the winner. Like a benchmark, it reserves the server while it runs.
@@ -382,9 +414,9 @@ edits, the last 15 minutes of live numbers).
 | A model's settings | `models/<id>.env` (and `models/<id>.tp<N>.env` for a card count), the same files `scripts/launch.sh` edits |
 | Shipped settings (built-in presets) | `models/presets/` (never written) |
 | Your presets | `models/user-presets/<model>/<name>.json` |
-| The console's settings (address, sign-in token, admin token) | `console.env` in the project folder (readable by you only; `console.env.example` is the template) |
-| A token or admin token set on the Keys screen, the tariff | `models/console/console.json` (readable by you only) |
-| API keys | `models/console/keys.json` (readable by you only; `keys.example.json` shows the format) |
+| The console's settings (address, sign-in token) | `config/console.env` (readable by you only; `config/console.example.env` is the template) |
+| The console's admin token for the server, a sign-in token set without `config/console.env`, the tariff | `models/console/console.json` (readable by you only) |
+| API keys | `models/console/keys.json` (readable by you only; `config/keys.example.json` shows the format) |
 | Energy log | `models/console/energy/<date>.jsonl` |
 | Settings versions (undo) | `models/console/versions/<model>/` |
 | Benchmark runs and presets | `models/console/bench/runs/<id>/results.json`, `models/console/bench/presets/` |
@@ -392,20 +424,20 @@ edits, the last 15 minutes of live numbers).
 | The console's log and pid | `build/launch/console.log` (the run before: `console.log.1`), `build/launch/console.pid` |
 | The model server's log and pid | `build/launch/server.log`, `build/launch/server.pid` |
 
-`console.env`, `models/` (except `models/presets/`) and `build/` are not tracked by git: your settings, keys and logs
-stay local. Checkpoints are found in the models folder: `XEN_MODELS_DIR` in `server.env` (empty: the project's
+`config/console.env`, `models/` (except `models/presets/`) and `build/` are not tracked by git: your settings, keys and
+logs stay local. Checkpoints are found in the models folder: `XEN_MODELS_DIR` in `server.env` (empty: the project's
 `models/`), or `scripts/console.sh start 0.0.0.0:8800 --models DIR`.
 
 ## When something goes wrong
 
 | What you see | What to do |
 |---|---|
-| Other computers cannot open it | [Opening it from another computer](#opening-it-from-another-computer): the address in `console.env`, the firewall, a host name |
+| Other computers cannot open it | [Opening it from another computer](#opening-it-from-another-computer): the address in `config/console.env`, the firewall, a host name |
 | The page says the app is not in this build | `scripts/build-console.sh --no-server`, then `scripts/console.sh restart` |
 | `start` says the address is in use | Another program (or another console) has the port: `scripts/console.sh status`, or another port in `XEN_CONSOLE_ADDR` |
-| `start` says nobody has decided about a console token | `XEN_CONSOLE_TOKEN` in `console.env` is empty while it listens on the network: put a token there (or `XEN_CONSOLE_AUTH=off`) and start again |
-| The browser shows "421" | You opened it by a host name the console does not know: add it to `XEN_CONSOLE_HOSTS` in `console.env` and restart |
-| The browser asks for a token | `scripts/console.sh token` on the machine prints it |
+| `start` says nobody has decided about a console sign-in token | `XEN_CONSOLE_TOKEN` in `config/console.env` is empty while it listens on the network: put a token there (or `XEN_CONSOLE_AUTH=off`) and start again |
+| The browser shows "421" | You opened it by a host name the console does not know: add it to `XEN_CONSOLE_HOSTS` in `config/console.env` and restart |
+| The browser asks for a sign-in token | `scripts/console.sh token` on the machine prints it |
 | A model is greyed out in Configure | The engine cannot serve that folder; the reason is written under it |
 | The plan says it will not load | The plan names the setting to change (fewer streams, a shorter context, a smaller KV pool); **Go to setting** opens it |
 | The plan did not run | The reason says why: `build/xenithium-server` missing (`scripts/build-host.sh xenithium-server`), or it timed out (edit a value to run it again) |

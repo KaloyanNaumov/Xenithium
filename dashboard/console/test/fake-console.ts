@@ -139,22 +139,22 @@ export class FakeConsole {
       bind: lan ? '0.0.0.0:8800' : '127.0.0.1:8800',
       loopback_only: !lan,
       auth: this.token === null ? 'off' : 'token',
-      source: env ? 'environment' : scenario === 'locked' || lan ? 'console' : 'default',
+      source: env ? 'environment' : scenario === 'locked' || lan ? 'file' : 'default',
       can_change: !env,
       cannot_change_reason: env
-        ? 'XEN_CONSOLE_TOKEN is set in the environment of the launcher. Unset it and restart the launcher to decide here.'
+        ? 'XEN_CONSOLE_TOKEN is exported in the shell the console was started from, and wins over config/console.env and this screen. Unset it and run scripts/console.sh restart to decide here.'
         : null,
+      token_file: '~/xenithium-beta/config/console.env',
       changed_at_ms: null,
     };
     if (scenario === 'over-budget') this.tariff.daily_budget = 1.5;
     this.admin = {
-      set: env,
-      source: env ? 'environment' : 'none',
+      source: env ? 'environment' : 'console',
       can_change: !env,
       cannot_change_reason: env
-        ? 'XEN_ADMIN_TOKEN is set in the environment of the launcher. Unset it and restart the launcher to decide here.'
+        ? 'XEN_ADMIN_TOKEN comes from config/console.env (or the environment): the console uses that one. Change it there and run scripts/console.sh restart, or remove it to let the console make its own.'
         : null,
-      changed_at_ms: null,
+      changed_at_ms: env ? null : now - 9 * 86_400_000,
       restart_needed: false,
     };
     if (scenario !== 'empty' && scenario !== 'minimal')
@@ -553,7 +553,7 @@ export class FakeConsole {
         throw new HttpError(
           401,
           'unauthorized',
-          'That token is not the console token. Check it and try again.',
+          'That is not the console sign-in token. Check it and try again.',
         );
       this.authed = true;
       return json(res, 204, null);
@@ -564,7 +564,7 @@ export class FakeConsole {
       return json(res, 204, null);
     }
     if (!this.authed && this.access.auth === 'token')
-      throw new HttpError(401, 'unauthorized', 'Sign in with the console token.');
+      throw new HttpError(401, 'unauthorized', 'Sign in with the console sign-in token.');
 
     if (path.startsWith('/engine/')) {
       if (!this.engine.alive) throw new HttpError(502, 'engine_unreachable', 'The server is stopped.');
@@ -613,7 +613,7 @@ export class FakeConsole {
       case 'PATCH keys':
       case 'PUT keys':
       case 'DELETE keys':
-        return this.changeKeys(method, seg[1] ?? '', p);
+        return this.changeKeys(method, seg.slice(1).join('/'), p);
       case 'GET storage':
         return { items: this.storage() };
       case 'GET machine':
@@ -786,10 +786,10 @@ export class FakeConsole {
     this.access = {
       ...this.access,
       auth: this.token === null ? 'off' : 'token',
-      source: 'console',
-      changed_at_ms: this.now(),
+      source: 'file',
+      changed_at_ms: null,
     };
-    this.note('ok', this.token === null ? 'Console token turned off' : 'Console token set');
+    this.note('ok', this.token === null ? 'Console sign-in turned off' : 'Console sign-in token set');
     return this.accessInfo();
   }
 
@@ -811,24 +811,19 @@ export class FakeConsole {
   }
 
   private changeKeys(method: string, id: string, p: Record<string, unknown>): ServerKeys {
-    if (id === 'admin') {
+    if (id === 'admin/regenerate') {
       if (!this.admin.can_change)
         throw new HttpError(
           403,
           'forbidden',
           this.admin.cannot_change_reason ?? 'The environment decides it.',
         );
-      const wrong = method === 'DELETE' ? null : badToken(String(p.token ?? ''));
-      if (wrong) throw new HttpError(400, 'invalid', wrong);
-      const set = method !== 'DELETE';
       this.admin = {
         ...this.admin,
-        set,
-        source: set ? 'console' : 'none',
         changed_at_ms: this.now(),
         restart_needed: this.engine.alive,
       };
-      this.note('info', set ? 'Server admin token set' : 'Server admin token removed');
+      this.note('info', 'Server admin token regenerated');
     } else if (id === 'require') {
       if (p.require === true && !this.apiKeys.some((k) => k.enabled))
         throw new HttpError(409, 'no_keys', 'Add a key first, or no client could use the server.');
@@ -902,17 +897,17 @@ export class FakeConsole {
       ),
       item(
         'console',
-        'Access and tariff, with your token prices',
+        "The console's admin token for the server, access and tariff",
         'models/console/console.json',
         'console',
         612,
       ),
       item(
         'keys',
-        'API keys of the server, as hashes, and its admin token',
+        'API keys of the server, as hashes',
         'models/console/keys.json',
         'console',
-        this.apiKeys.length > 0 || this.admin.source === 'console' ? 388 : null,
+        this.apiKeys.length > 0 ? 388 : null,
       ),
       item('energy', 'Energy log, one file per day', 'models/console/energy/<date>.jsonl', 'console', 48211),
       item('runs', 'Benchmark runs', 'models/console/bench/runs/<id>/', 'console', 381204),
@@ -931,6 +926,7 @@ export class FakeConsole {
         'console',
         1310720,
       ),
+      item('console-env', "The console's address and sign-in token", 'config/console.env', 'operator', 1745),
       item(
         'env',
         'Environment of the launcher',

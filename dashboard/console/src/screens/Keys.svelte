@@ -1,5 +1,8 @@
 <script lang="ts">
-  /** Every key in one place: who may open the console, who may use the server, and the server's admin token. */
+  /**
+   * Who gets in, by direction: people who open this console (sign-in token), programs that use the model server (API
+   * keys), and the console itself reaching the server (its admin token, made by the console).
+   */
   import { onMount } from 'svelte';
   import AccessCard from '../components/AccessCard.svelte';
   import AdminToken from '../components/AdminToken.svelte';
@@ -24,17 +27,15 @@
   onMount(() => void load());
 </script>
 
-<PageHead title="Keys" sub="Who may open this console, and who may use the server." />
+<PageHead title="Keys" sub="Who can open this console, and which programs can use the model server." />
 
 {#if error}
   <Alert level="error" title="Keys did not load" text={error}>
     {#snippet actions()}<button type="button" class="btn" onclick={load}>Try again</button>{/snippet}
   </Alert>
 {/if}
-{#if keys}
-  <ApiKeys {keys} onchange={(k) => (keys = k)} />
-{/if}
 <AccessCard />
 {#if keys}
+  <ApiKeys {keys} onchange={(k) => (keys = k)} />
   <AdminToken {keys} onchange={(k) => (keys = k)} />
 {/if}

@@ -26,6 +26,7 @@ function def(key: string, over: Partial<SettingDef> = {}): SettingDef {
     unit: null,
     values: ['1', '2', '4'],
     custom: false,
+    folder_list: false,
     min: null,
     max: null,
     default: '4',

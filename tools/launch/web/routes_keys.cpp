@@ -1,7 +1,8 @@
 // Xenithium · the keys module: the server's API keys (models/console/keys.json, read by the server through
-// XEN_API_KEYS_FILE) and its admin token (GET /api/keys, POST /api/keys, PATCH/DELETE /api/keys/{id}, PUT
-// /api/keys/require, PUT/DELETE /api/keys/admin). Every call answers with the keys as they now are; no key or token
-// is ever sent back, except a key the console generated, once, in the answer that created it.
+// XEN_API_KEYS_FILE) and the state of the console's own admin token (GET /api/keys, POST /api/keys, PATCH/DELETE
+// /api/keys/{id}, PUT /api/keys/require, POST /api/keys/admin/regenerate). Every call answers with the keys as they
+// now are; no key or token is ever sent back, except a key the console generated, once, in the answer that created
+// it. The admin token itself never leaves the console (admin_token.hpp).
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -22,15 +23,21 @@ namespace {
 // Asking the running server whether it checks keys must not hold up the Keys screen.
 constexpr std::chrono::milliseconds kStatusTimeout{2000};
 
+constexpr std::string_view kAdminTokenFromEnvironment =
+    "XEN_ADMIN_TOKEN comes from config/console.env (or the environment): the console uses that one. Change it there and run "
+    "scripts/console.sh restart, or remove it to let the console make its own.";
+
 struct ChangeRight {
   bool allowed = true;
   std::optional<std::string> reason{};
 };
 
-// As for PUT /api/access: with a console token any signed-in browser; with none, this machine only.
+// As for PUT /api/access: with a sign-in token any signed-in browser; with none, this machine only.
 ChangeRight change_right(const Console &c, const Peer &peer) {
   if (c.access.token_required() || peer.loopback) return {};
-  return {.allowed = false, .reason = "Only this machine can change keys while no console token is set. Open the console on the machine itself, or set a console token."};
+  return {.allowed = false,
+          .reason = "Only this machine can change keys while no console sign-in token is set. Open the console on the machine itself, or set a "
+                    "sign-in token."};
 }
 
 void refuse_unless_allowed(const Console &c, const Peer &peer) {
@@ -55,9 +62,8 @@ json::Value admin_json(Console &c, const ChangeRight &right) {
   const bool running = c.server.state() != ServerState::stopped;
   const bool restart_needed = !env && running && rec.changed_at_ms && started && *started < *rec.changed_at_ms;
   std::optional<std::string> reason = right.reason;
-  if (env) reason = "XEN_ADMIN_TOKEN comes from console.env (or the environment). Change it there and run scripts/console.sh restart.";
-  return jobj({{"set", jbool(env || !rec.token.empty())},
-               {"source", jstr(env ? "environment" : rec.token.empty() ? "none" : "console")},
+  if (env) reason = std::string(kAdminTokenFromEnvironment);
+  return jobj({{"source", jstr(env ? "environment" : "console")},
                {"can_change", jbool(!reason)},
                {"cannot_change_reason", jstr_or_null(reason)},
                {"changed_at_ms", env ? jnull() : jint_or_null(rec.changed_at_ms)},
@@ -167,15 +173,13 @@ json::Value set_require(Console &c, KeysStore &store, Call &call) {
   return keys_json(c, store, call.peer);
 }
 
-// PUT / DELETE /api/keys/admin: the token the server gets at its next start (XEN_ADMIN_TOKEN).
-json::Value set_admin(Console &c, KeysStore &store, Call &call, std::optional<std::string> token) {
-  if (admin_token_from_environment())
-    throw ApiError(status::kForbidden, "forbidden", "XEN_ADMIN_TOKEN comes from console.env (or the environment). Change it there and run scripts/console.sh restart.");
+// POST /api/keys/admin/regenerate: a new console admin token, which the server gets at its next start. For a token
+// that may have leaked; the answer, like every other, holds no token.
+json::Value regenerate_admin(Console &c, KeysStore &store, Call &call) {
+  if (admin_token_from_environment()) throw ApiError(status::kForbidden, "forbidden", std::string(kAdminTokenFromEnvironment));
   refuse_unless_allowed(c, call.peer);
-  if (token)
-    if (const std::optional<std::string> p = token_problem(*token)) throw ApiError(status::kBadRequest, "invalid", *p);
-  c.store.put(AdminTokenRecord{.token = token.value_or(""), .changed_at_ms = unix_now_ms()});
-  c.activity.note(ActivityLevel::info, token ? "Server admin token set" : "Server admin token removed");
+  regenerate_admin_token(c.store);
+  c.activity.note(ActivityLevel::info, "Server admin token regenerated");
   return keys_json(c, store, call.peer);
 }
 
@@ -186,10 +190,7 @@ void add_keys_routes(Router &router, Console &c) {
   router.add("GET", "/api/keys", [&c, store](Call &call) { reply_json(call.res, status::kOk, keys_json(c, *store, call.peer)); });
   router.add("POST", "/api/keys", [&c, store](Call &call) { reply_json(call.res, status::kOk, add_key(c, *store, call)); });
   router.add("PUT", "/api/keys/require", [&c, store](Call &call) { reply_json(call.res, status::kOk, set_require(c, *store, call)); });
-  router.add("PUT", "/api/keys/admin", [&c, store](Call &call) {
-    reply_json(call.res, status::kOk, set_admin(c, *store, call, string_at(call.body(), "token").value_or("")));
-  });
-  router.add("DELETE", "/api/keys/admin", [&c, store](Call &call) { reply_json(call.res, status::kOk, set_admin(c, *store, call, std::nullopt)); });
+  router.add("POST", "/api/keys/admin/regenerate", [&c, store](Call &call) { reply_json(call.res, status::kOk, regenerate_admin(c, *store, call)); });
   router.add("PATCH", "/api/keys/{id}", [&c, store](Call &call) { reply_json(call.res, status::kOk, set_enabled(c, *store, call)); });
   router.add("DELETE", "/api/keys/{id}", [&c, store](Call &call) { reply_json(call.res, status::kOk, delete_key(c, *store, call)); });
 }

@@ -30,14 +30,14 @@
     </div>
     <h1>Sign in</h1>
     <p class="sub">
-      This console asks for its token. It was set under Keys, or with
-      <span class="mono">XEN_CONSOLE_TOKEN</span> on the machine that runs it. Lost it? Start the launcher
-      with
-      <span class="mono">XEN_CONSOLE_TOKEN</span> set to a new one.
+      This console asks for its sign-in token. On the machine that runs it,
+      <span class="mono">scripts/console.sh token</span> prints it; it is
+      <span class="mono">XEN_CONSOLE_TOKEN</span> in <span class="mono">config/console.env</span>. Lost it?
+      Put a new one there and run <span class="mono">scripts/console.sh restart</span>.
     </p>
     {#if error}<Alert level="error" title="Not signed in" text={error} />{/if}
     <label class="field">
-      Console token
+      Console sign-in token
       <input class="inp mono" type="password" autocomplete="current-password" bind:value={token} required />
     </label>
     <button type="submit" class="btn primary" disabled={busy || token === ''}>Sign in</button>

@@ -11,6 +11,7 @@ struct WebOptions {
   std::string models_dir{};  // --models: the checkpoints ("" = server.env's XEN_MODELS_DIR, else <root>/models)
   std::string model_envs_dir{};  // --model-envs ("" = <root>/models)
   std::string bind{};  // --web ADDR ("" = 127.0.0.1:8800)
+  std::string console_env{};  // --console-env FILE: the console's settings file, whose sign-in lines it reads and writes
 };
 
 // Exit status: 0 after a stop by signal, 2 when it must not or cannot start (the reason printed).

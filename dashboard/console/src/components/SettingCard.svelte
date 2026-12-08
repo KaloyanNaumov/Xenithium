@@ -34,6 +34,14 @@
 
   /** What is typed in the custom field, kept as typed while it is being typed */
   let custom = $state<string | null>(null);
+  /** The list's last entry was chosen: the folder is typed instead of picked */
+  let naming = $state(false);
+
+  /** The list's own entry for "another folder": a position never equals it */
+  const OTHER_FOLDER = 'other';
+  const listedAt = $derived(def.values.findIndex((v) => equal(def, v, value)));
+  const typingFolder = $derived(def.folder_list && (naming || listedAt < 0));
+  const listChoice = $derived(typingFolder ? OTHER_FOLDER : String(listedAt));
 
   const changed = $derived(!equal(def, value, savedValue));
   // The pool's own setting already names the pool in its first column.
@@ -49,6 +57,11 @@
   function pick(v: string): void {
     custom = null;
     onchange(normalise(def, v));
+  }
+
+  function chooseFromList(choice: string): void {
+    naming = choice === OTHER_FOLDER;
+    if (!naming) pick(def.values[Number(choice)] ?? def.default);
   }
 
   function type(text: string): void {
@@ -99,21 +112,37 @@
     <div class="stack">
       <p class="help">{def.help}</p>
       <div class="row values">
-        {#each def.values as v (v)}
-          <button
-            type="button"
-            class="btn mono num chip"
-            aria-pressed={equal(def, v, value)}
-            disabled={!def.relevant || beyond.includes(v)}
-            title={beyond.includes(v) ? invalid(def, v) : null}
-            onclick={() => pick(v)}
+        {#if def.folder_list}
+          <select
+            class="inp mono wide"
+            aria-label={def.name}
+            value={listChoice}
+            disabled={!def.relevant}
+            onchange={(e) => chooseFromList(e.currentTarget.value)}
           >
-            {display(def, v)}
-          </button>
-        {/each}
-        {#if def.custom}
+            {#each def.values as v, i (v)}
+              <option value={String(i)}>{display(def, v)}</option>
+            {/each}
+            <option value={OTHER_FOLDER}>Another folder…</option>
+          </select>
+          {#if value !== '' && !typingFolder}<span class="lbl mono folder">{value}</span>{/if}
+        {:else}
+          {#each def.values as v (v)}
+            <button
+              type="button"
+              class="btn mono num chip"
+              aria-pressed={equal(def, v, value)}
+              disabled={!def.relevant || beyond.includes(v)}
+              title={beyond.includes(v) ? invalid(def, v) : null}
+              onclick={() => pick(v)}
+            >
+              {display(def, v)}
+            </button>
+          {/each}
+        {/if}
+        {#if def.custom && (!def.folder_list || typingFolder)}
           <label class="lbl row or">
-            {def.values.length > 0 ? 'or' : ''}
+            {def.values.length > 0 && !def.folder_list ? 'or' : ''}
             <input
               class={['inp mono num', def.type === 'path' || def.type === 'text' ? 'wide' : '']}
               value={custom ?? (isWord ? '' : value)}
@@ -224,6 +253,12 @@
   .or {
     gap: 6px;
     margin-left: 6px;
+  }
+  .folder {
+    overflow-wrap: anywhere;
+  }
+  .values .inp.wide {
+    width: min(420px, 100%);
   }
   .or .inp {
     width: 110px;

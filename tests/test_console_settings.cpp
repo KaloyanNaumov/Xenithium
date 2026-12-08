@@ -166,6 +166,9 @@ case "$slots" in
 esac
 )SH");
     write_file(dir / "models/q38/config.json", R"({"model_type": "qwen4_exp", "num_hidden_layers": 2, "num_experts": 4})");
+    write_file(dir / "models/q38-dflash2/config.json", R"({"architectures": ["DFlash2DraftModel"], "model_type": "qwen3"})");
+    write_file(dir / "models/q38-dflash2/model.safetensors", std::string(2048, 'x'));
+    write_file(dir / "models/q38-mtp-int4/mtp-dense.safetensors", std::string(1024, 'x'));  // an MTP drafter of q38
     shipped_model = "# q38: shipped settings\nXEN_MODEL=" + (dir / "models/q38").string() + "\nXEN_SERVED_NAME=q38\n";
     shipped_tp2 = "# q38 on two cards: the test's setup\nXEN_SLOTS=4\n";
     shipped_tp4 = "# q38 on four cards\nXEN_SLOTS=16\n";
@@ -193,7 +196,7 @@ esac
 
 // ---- the tests
 
-void test_catalogue(int port) {
+void test_catalogue(const Rig &rig, int port) {
   const Reply r = fetch(port, "GET", "/api/catalogue?model_id=q38");
   const json::Value cat = r.json();
   const json::Value *settings = cat.get_array("settings");
@@ -201,7 +204,7 @@ void test_catalogue(int port) {
              cat.get_array("groups") && !cat.get_array("groups")->arr.empty(),
          "catalogue: groups, settings, aliases, removed");
   const bool shaped = settings && std::ranges::all_of(settings->arr, [](const json::Value &s) {
-                        return has_keys(s, {"key", "name", "group", "type", "unit", "values", "custom", "min", "max", "default", "help", "gives", "takes",
+                        return has_keys(s, {"key", "name", "group", "type", "unit", "values", "custom", "folder_list", "min", "max", "default", "help", "gives", "takes",
                                             "output", "memory", "inexact_values", "labels", "format", "role", "relevant", "irrelevant_reason",
                                             "depends_on_checkpoint", "in_plan", "restart"});
                       });
@@ -225,6 +228,22 @@ void test_catalogue(int port) {
   expect(bool_ok, "catalogue: a switch offers 1 and 0, read as on and off");
   const json::Value *aliases = cat.get_object("aliases");
   expect(aliases && string_at(*aliases, "XEN_THINKING_DEFAULT") == "XEN_THINKING", "catalogue: a former key is an alias of its key");
+  const json::Value *drafter = setting_in(cat, "XEN_DRAFTER_MODEL");
+  const std::string found_drafter = (rig.dir / "models/q38-dflash2").string();
+  const json::Value *drafter_values = drafter ? drafter->get_array("values") : nullptr;
+  const json::Value *drafter_labels = drafter ? drafter->get_object("labels") : nullptr;
+  expect(drafter && bool_at(*drafter, "folder_list") == true && drafter_values && drafter_values->arr.size() == 2 &&
+             drafter_values->arr[0].str.empty() && drafter_values->arr[1].str == found_drafter && drafter_labels &&
+             string_at(*drafter_labels, found_drafter).value_or("").starts_with("q38-dflash2 · "),
+         "catalogue: the block drafter setting lists none and each drafter folder found, named with its size");
+  const json::Value *mtp = setting_in(cat, "XEN_MTP");
+  const std::string found_mtp = (rig.dir / "models/q38-mtp-int4").string();
+  const json::Value *mtp_values = mtp ? mtp->get_array("values") : nullptr;
+  expect(mtp && bool_at(*mtp, "folder_list") == true && mtp_values && mtp_values->arr.size() == 3 && mtp_values->arr[0].str.empty() &&
+             mtp_values->arr[1].str == "self" && mtp_values->arr[2].str == found_mtp,
+         "catalogue: the MTP drafter setting lists none, the model's own layer, and each MTP folder found");
+  const json::Value *slots_again = setting_in(cat, "XEN_SLOTS");
+  expect(slots_again && bool_at(*slots_again, "folder_list") == false, "catalogue: other settings do not list folders");
   expect(fetch(port, "GET", "/api/catalogue").status == status::kOk, "catalogue: without a model, every setting");
   expect(fetch(port, "GET", "/api/catalogue?model_id=nope").status == status::kNotFound, "catalogue: an unknown model -> 404");
 }
@@ -550,7 +569,7 @@ int main() {
     HttpServer http([&c](const http::Request &q, const Peer &p, Response &r) { c.handle(q, p, r); });
     http.start("127.0.0.1", 0);
     const int port = http.port();
-    test_catalogue(port);
+    test_catalogue(rig, port);
     test_settings(c, rig, port);
     test_plan(port);
     test_plan_reasons(c);

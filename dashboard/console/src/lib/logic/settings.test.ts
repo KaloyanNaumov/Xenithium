@@ -11,6 +11,7 @@ function def(key: string, group: string, over: Partial<SettingDef> = {}): Settin
     unit: null,
     values: ['1', '2', '4'],
     custom: false,
+    folder_list: false,
     min: null,
     max: null,
     default: '4',

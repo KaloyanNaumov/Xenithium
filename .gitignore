@@ -3,6 +3,9 @@
 /.spike/
 /server.env
 /server.env.*
+# the console's own settings (config/console.env, made from config/console.example.env; /console.env is where earlier
+# builds kept it, until scripts/console.sh moves it). Its API keys file is models/console/keys.json, ignored with models/.
+/config/console.env
 /console.env
 /profiles/
 /.cache/

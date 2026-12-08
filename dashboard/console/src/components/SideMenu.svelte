@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { KEYS, LAB } from '../lib/features.ts';
   import * as f from '../lib/format/format.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
   import { href, type Screen } from '../lib/state/route.ts';
@@ -6,7 +7,7 @@
   let { open }: { open: boolean } = $props();
   const app = getApp();
 
-  const MENU: { group: string; items: [Screen, string][] }[] = [
+  const ALL_GROUPS: { group: string; items: [Screen, string][] }[] = [
     {
       group: 'Set up',
       items: [
@@ -32,6 +33,10 @@
     },
     { group: 'Use', items: [['chat', 'Chat']] },
   ];
+  const MENU = ALL_GROUPS.map((m) => ({
+    group: m.group,
+    items: m.items.filter(([screen]) => (LAB || screen !== 'lab') && (KEYS || screen !== 'keys')),
+  }));
 
   /** The ink pill behind the current page; it slides to the next one. */
   let pill = $state.raw<{ x: number; y: number; w: number; h: number } | null>(null);

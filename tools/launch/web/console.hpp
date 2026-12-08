@@ -53,6 +53,7 @@ struct ConsolePaths {
   std::string model_envs_dir{};  // models/: the per-model settings files and models/presets/
   std::string state_dir{};  // build/launch: launch.env, server.log, server.pid (shared with the terminal launcher)
   std::string console_dir{};  // models/console: console.json, keys.json, logs/, energy/, bench/, lab/, versions/
+  std::string console_env_file{};  // console.env (--console-env): its sign-in lines, read and written by AccessControl; "" = none
 };
 
 struct ConsoleOptions {

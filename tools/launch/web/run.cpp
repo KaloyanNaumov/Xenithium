@@ -39,6 +39,7 @@ ConsolePaths paths_of(const WebOptions &o) {
   p.model_envs_dir = o.model_envs_dir.empty() ? join_path(o.root, "models") : o.model_envs_dir;
   p.state_dir = join_path(o.root, "build/launch");
   p.console_dir = join_path(p.model_envs_dir, "console");
+  p.console_env_file = o.console_env;
   return p;
 }
 

@@ -4,14 +4,16 @@
 #   scripts/console.sh stop            stop it; a model server it launched keeps serving
 #   scripts/console.sh restart [ADDR]  stop, then start (after editing console.env or rebuilding)
 #   scripts/console.sh status          the console and the model server: running or not, address, pid
-#   scripts/console.sh token           print the sign-in token (from console.env)
+#   scripts/console.sh token           print the sign-in token (from config/console.env)
 #   scripts/console.sh logs [-f]       the console's last 50 log lines (-f: follow)
 #   scripts/console.sh open            open it in the browser
 #   scripts/console.sh run [ADDR]      in the foreground instead (Ctrl-C stops it)
 #   scripts/console.sh stop-server     stop the model server (as Stop on the Serve screen; --force: kill it now)
-# Settings: ./console.env (the first start makes it from console.env.example, with a new random sign-in token, mode
-# 0600): XEN_CONSOLE_ADDR, XEN_CONSOLE_TOKEN, XEN_CONSOLE_AUTH, XEN_CONSOLE_HOSTS, XEN_ADMIN_TOKEN. A variable already
-# set in the environment wins. API keys: models/console/keys.json (made empty at the first start; keys.example.json).
+# Settings: config/console.env (the first start makes it from config/console.example.env, with a new random sign-in
+# token, mode 0600; a ./console.env from earlier builds is moved there): XEN_CONSOLE_ADDR, XEN_CONSOLE_TOKEN,
+# XEN_CONSOLE_AUTH, XEN_CONSOLE_HOSTS, XEN_ADMIN_TOKEN. A variable exported in the shell wins. The two sign-in lines are
+# not exported: the console reads them from the file (--console-env) and writes a change made on its Keys screen back.
+# API keys: models/console/keys.json (made empty at the first start; config/keys.example.json shows the format).
 # Other arguments after ADDR go to xenithium-launch (--models DIR, --model-envs DIR).
 # Its pid and log: build/launch/console.pid, build/launch/console.log (the earlier run's log: console.log.1).
 # XEN_LAUNCH_BIN=FILE runs another build's xenithium-launch (default build/xenithium-launch).
@@ -24,12 +26,17 @@ state=build/launch
 pid_file=$state/console.pid
 log_file=$state/console.log
 server_pid_file=$state/server.pid
-config=console.env
-config_example=console.env.example
+config=config/console.env
+config_example=config/console.example.env
+# Where builds before config/ kept it; the next run moves it.
+legacy_config=console.env
 keys_file=models/console/keys.json
 fallback_addr=127.0.0.1:8800
 # The settings console.env may set: the ones xenithium-launch --web reads, and the address.
 config_keys=(XEN_CONSOLE_ADDR XEN_CONSOLE_TOKEN XEN_CONSOLE_AUTH XEN_CONSOLE_HOSTS XEN_ADMIN_TOKEN)
+# The ones the console reads from the file itself (and rewrites from its Keys screen): kept out of its environment, or
+# they would count as exported in the shell and lock the screen.
+file_only_keys=(XEN_CONSOLE_TOKEN XEN_CONSOLE_AUTH)
 # A generated sign-in token: 32 random bytes, base64url (43 characters, inside the console's 16..256 rule).
 token_bytes=32
 # How long a start may take to answer before it counts as failed, and a stop before it is reported stuck.
@@ -48,21 +55,31 @@ new_token() {
   head -c "$token_bytes" /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
 }
 
-# The first start: console.env from the example, with a fresh token, readable by this user only.
+# A console.env from before config/: moved, so its token and address carry over.
+move_legacy_config() {
+  [[ -f $legacy_config && ! -f $config ]] || return 0
+  mkdir -p "$(dirname "$config")"
+  mv "$legacy_config" "$config"
+  say "moved $legacy_config to $config"
+}
+
+# The first start: config/console.env from the example, with a fresh token, readable by this user only.
 make_config() {
   [[ -f $config || ! -f $config_example ]] && return 0
   local token
   token=$(new_token)
+  mkdir -p "$(dirname "$config")"
   (umask 077 && sed "s|^XEN_CONSOLE_TOKEN=.*|XEN_CONSOLE_TOKEN=$token|" "$config_example" >"$config")
   say "made $config (your console settings; edit it, then scripts/console.sh restart)"
   say "sign-in token: $token   (also: scripts/console.sh token)"
 }
 
-# KEY=VALUE lines of console.env for the known keys, exported unless the environment has the key already. Quotes
+# KEY=VALUE lines of console.env for the known keys, unless the environment has the key already: exported, except the
+# sign-in lines, which stay in this shell (explain_access, show_token) and reach the console through the file. Quotes
 # around a value are dropped; the file is read, never run.
 load_config() {
   [[ -f $config ]] || return 0
-  local line key value k known
+  local line key value k known file_only
   while IFS= read -r line || [[ -n $line ]]; do
     line=${line%$'\r'}
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
@@ -75,7 +92,10 @@ load_config() {
     for k in "${config_keys[@]}"; do [[ $k == "$key" ]] && known=1; done
     ((known)) || { say "warning: $config: unknown setting $key (known: ${config_keys[*]})"; continue; }
     [[ -n ${!key+x} ]] && continue  # the environment wins
-    [[ -n $value ]] && export "$key=$value"
+    [[ -n $value ]] || continue
+    file_only=0
+    for k in "${file_only_keys[@]}"; do [[ $k == "$key" ]] && file_only=1; done
+    if ((file_only)); then printf -v "$key" '%s' "$value"; else export "$key=$value"; fi
   done <"$config"
   # Sign-in turned off: the token the first start wrote stays in the file for later, unused (the console refuses both).
   [[ ${XEN_CONSOLE_AUTH:-} == off ]] && unset XEN_CONSOLE_TOKEN
@@ -180,7 +200,7 @@ start() {
   mkdir -p "$state"
   [[ -f $log_file ]] && mv -f "$log_file" "$log_file.1"
   # setsid: the console outlives this shell and the terminal it was started from.
-  setsid "$bin" --root "$root" --web "$addr" "$@" >>"$log_file" 2>&1 </dev/null &
+  setsid "$bin" --root "$root" --web "$addr" --console-env "$root/$config" "$@" >>"$log_file" 2>&1 </dev/null &
   pid=$!
   echo "$pid $addr" >"$pid_file"
   local url
@@ -263,7 +283,7 @@ show_token() {
   elif [[ -n ${XEN_CONSOLE_TOKEN:-} ]]; then
     echo "$XEN_CONSOLE_TOKEN"
   else
-    die "no token in $config or the environment (one set on the Keys screen is kept only as a hash)"
+    die "no sign-in token in $config or the environment"
   fi
 }
 
@@ -299,7 +319,7 @@ run_foreground() {
   [[ -z $pid ]] || die "already running in the background (pid $pid); scripts/console.sh stop first"
   say "$(url_of "$addr") (Ctrl-C stops it)"
   explain_access "$addr"
-  exec "$bin" --root "$root" --web "$addr" "$@"
+  exec "$bin" --root "$root" --web "$addr" --console-env "$root/$config" "$@"
 }
 
 stop_server() {
@@ -334,10 +354,13 @@ cmd=${1:-help}
 [[ $# -gt 0 ]] && shift
 case $cmd in
   start|restart|run)
+    move_legacy_config
     make_config
     load_config
     make_keys_file ;;
-  token|status|open|stop-server) load_config ;;
+  token|status|open|stop-server)
+    move_legacy_config
+    load_config ;;
 esac
 case $cmd in
   start) start "$@" ;;
@@ -351,6 +374,6 @@ case $cmd in
   open) open_browser ;;
   run) run_foreground "$@" ;;
   stop-server) stop_server "$@" ;;
-  help|-h|--help) sed -n '2,18p' "$0" ;;
+  help|-h|--help) sed -n '2,19p' "$0" ;;
   *) die "unknown command '$cmd' (start, stop, restart, status, token, logs, open, run, stop-server, help)" ;;
 esac

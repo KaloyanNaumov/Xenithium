@@ -507,6 +507,8 @@ export interface SettingDef {
   unit: string | null;
   values: string[];
   custom: boolean;
+  /** The values are folders found on the machine (with their size in `labels`): a list to choose from, and a way to name another */
+  folder_list: boolean;
   min: number | null;
   max: number | null;
   default: string;
@@ -1003,11 +1005,16 @@ export interface Access {
   bind: string;
   loopback_only: boolean;
   auth: 'off' | 'token';
-  /** Who decided: nobody yet, this screen, or XEN_CONSOLE_TOKEN / XEN_CONSOLE_AUTH */
-  source: 'default' | 'console' | 'environment';
+  /**
+   * Who decided: nobody yet, this screen (a hash in console.json), config/console.env, or XEN_CONSOLE_TOKEN /
+   * XEN_CONSOLE_AUTH exported in the shell (the only one this screen cannot change)
+   */
+  source: 'default' | 'console' | 'file' | 'environment';
   can_change: boolean;
   cannot_change_reason: string | null;
   signed_in: boolean;
+  /** The file a token set here is written to ("~/xenithium-beta/config/console.env"); null: kept as a hash */
+  token_file: string | null;
   changed_at_ms: number | null;
 }
 
@@ -1033,10 +1040,11 @@ export interface ServerKeys {
   /** Requests without a key are refused */
   require: boolean;
   keys: ApiKey[];
-  /** XEN_ADMIN_TOKEN */
+  /** XEN_ADMIN_TOKEN: the console's own, made by it; never sent to a browser */
   admin: {
-    set: boolean;
-    source: 'none' | 'console' | 'environment';
+    /** made by the console, or XEN_ADMIN_TOKEN in config/console.env or the environment */
+    source: 'console' | 'environment';
+    /** Whether Regenerate may be used here */
     can_change: boolean;
     cannot_change_reason: string | null;
     changed_at_ms: number | null;

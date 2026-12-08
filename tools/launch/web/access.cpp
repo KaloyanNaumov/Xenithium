@@ -15,6 +15,8 @@
 #include "json_out.hpp"
 #include "router.hpp"
 #include "secrets.hpp"
+#include "settings.hpp"
+#include "xenithium/settings/env_file.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/sha256.hpp"
 
@@ -29,6 +31,9 @@ constexpr size_t kMinDistinctChars = 6;
 constexpr size_t kSaltBytes = 16;
 constexpr size_t kSessionBytes = 32;
 constexpr int kMaxPort = 65535;
+// console.env's sign-in lines (config/console.example.env; scripts/console.sh reads the same two).
+constexpr std::string_view kTokenKey = "XEN_CONSOLE_TOKEN";
+constexpr std::string_view kAuthKey = "XEN_CONSOLE_AUTH";
 
 std::string random_hex(size_t bytes) {
   static constexpr char kHex[] = "0123456789abcdef";
@@ -76,6 +81,12 @@ std::string trimmed(std::string_view s) {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
   while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
   return std::string(s);
+}
+
+std::optional<std::string> non_empty(const settings::EnvValues &values, std::string_view key) {
+  const auto it = values.find(std::string(key));
+  if (it == values.end() || it->second.empty()) return std::nullopt;
+  return it->second;
 }
 
 }  // namespace
@@ -126,6 +137,12 @@ AccessEnvironment AccessEnvironment::from_process() {
   return e;
 }
 
+SignInLines SignInLines::read(const std::string &path) {
+  if (path.empty()) return {};
+  const settings::EnvValues v = settings::EnvFile::read(path).values();
+  return {.token = non_empty(v, kTokenKey), .auth = non_empty(v, kAuthKey)};
+}
+
 AccessRecord AccessRecord::from_json(const json::Value &v) {
   AccessRecord r;
   if (!v.is_object()) return r;
@@ -149,18 +166,40 @@ std::optional<std::string> token_problem(std::string_view token) {
   return std::nullopt;
 }
 
-AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store)
-    : bind_(std::move(bind)), env_(std::move(env)), store_(store), env_salt_(random_hex(kSaltBytes)) {
-  if (env_.token) env_hash_ = hash_of(env_salt_, *env_.token);
+AccessControl::AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env)
+    : bind_(std::move(bind)),
+      env_(std::move(env)),
+      store_(store),
+      file_path_(std::move(console_env)),
+      held_salt_(random_hex(kSaltBytes)),
+      file_(SignInLines::read(file_path_)) {
+  if (env_.token) env_hash_ = hash_of(held_salt_, *env_.token);
+  if (file_.token) file_hash_ = hash_of(held_salt_, *file_.token);
   if (is_wildcard(bind_.host)) local_addresses_ = machine_addresses();
 }
 
 AccessControl::Decision AccessControl::decision() const {
   if (env_.token) return {.auth = "token", .source = Source::environment};
   if (env_.auth == "off") return {.auth = "off", .source = Source::environment};
+  {
+    std::lock_guard<std::mutex> g(file_mu_);
+    // Sign-in turned off keeps the file's token for later, unused (as scripts/console.sh reads the file).
+    if (file_.auth == "off") return {.auth = "off", .source = Source::file};
+    if (file_.token) return {.auth = "token", .source = Source::file};
+  }
   const AccessRecord r = store_.get<AccessRecord>();
   if (r.auth == "off" || (r.auth == "token" && !r.sha256.empty())) return {.auth = r.auth, .source = Source::console};
   return {.auth = std::nullopt, .source = Source::none};
+}
+
+// What console.env holds that the console cannot use; only read when the environment does not decide over it.
+std::optional<std::string> AccessControl::file_refusal() const {
+  std::lock_guard<std::mutex> g(file_mu_);
+  if (file_.auth && *file_.auth != "off")
+    return std::string(kAuthKey) + "=" + *file_.auth + " in " + file_path_ + " is not a value the console takes: set it to off, or leave it empty.";
+  if (file_.token && !file_.auth)
+    if (const std::optional<std::string> p = token_problem(*file_.token)) return std::string(kTokenKey) + " in " + file_path_ + " cannot be used: " + *p;
+  return std::nullopt;
 }
 
 std::optional<std::string> AccessControl::refusal() const {
@@ -169,10 +208,12 @@ std::optional<std::string> AccessControl::refusal() const {
   if (env_.auth && env_.token) return "XEN_CONSOLE_AUTH=off and XEN_CONSOLE_TOKEN are both set: unset one of them.";
   if (env_.token)
     if (const std::optional<std::string> p = token_problem(*env_.token)) return "XEN_CONSOLE_TOKEN cannot be used: " + *p;
+  if (!env_.token && !env_.auth)
+    if (std::optional<std::string> p = file_refusal()) return p;
   if (!bind_.loopback && !decision().auth)
     return "xenithium-launch --web " + bind_.text() +
-           " listens beyond this machine, and nobody has decided about a console token. Set XEN_CONSOLE_TOKEN (16 to 256 characters) in "
-           "console.env (scripts/console.sh start makes the file with one) or the environment, or XEN_CONSOLE_AUTH=off to leave the console "
+           " listens beyond this machine, and nobody has decided about a console sign-in token. Set XEN_CONSOLE_TOKEN (16 to 256 characters) in "
+           "config/console.env (scripts/console.sh start makes the file with one) or the environment, or XEN_CONSOLE_AUTH=off to leave the console "
            "open; or start it once on " +
            std::string(kDefaultBind) + " and set a token under Keys.";
   return std::nullopt;
@@ -181,9 +222,21 @@ std::optional<std::string> AccessControl::refusal() const {
 bool AccessControl::token_required() const { return decision().auth == "token"; }
 
 bool AccessControl::token_matches(std::string_view token) const {
-  if (env_.token) return util::equal_constant_time(hash_of(env_salt_, token), env_hash_);
-  const AccessRecord r = store_.get<AccessRecord>();
-  return !r.sha256.empty() && util::equal_constant_time(hash_of(r.salt, token), r.sha256);
+  switch (decision().source) {
+    case Source::environment:
+      return util::equal_constant_time(hash_of(held_salt_, token), env_hash_);
+    case Source::file: {
+      std::lock_guard<std::mutex> g(file_mu_);
+      return util::equal_constant_time(hash_of(held_salt_, token), file_hash_);
+    }
+    case Source::console: {
+      const AccessRecord r = store_.get<AccessRecord>();
+      return !r.sha256.empty() && util::equal_constant_time(hash_of(r.salt, token), r.sha256);
+    }
+    case Source::none:
+      return false;
+  }
+  return false;
 }
 
 bool AccessControl::host_allowed(std::string_view host) const {
@@ -200,7 +253,7 @@ void AccessControl::check_host(const http::Request &req) const {
   if (!host || !host_allowed(*host))
     throw ApiError(status::kMisdirected, "misdirected",
                    "The console does not answer to " + (host ? "\"" + *host + "\"" : std::string("a request without a Host")) +
-                       ". Open it by its address, or add the name to XEN_CONSOLE_HOSTS in console.env and restart the console.");
+                       ". Open it by its address, or add the name to XEN_CONSOLE_HOSTS in config/console.env and restart the console.");
 }
 
 void AccessControl::check_write_header(const http::Request &req) const {
@@ -231,7 +284,7 @@ bool AccessControl::signed_in(const http::Request &req) const {
 }
 
 void AccessControl::check_session(const http::Request &req) const {
-  if (token_required() && !signed_in(req)) throw ApiError(status::kUnauthorized, "unauthorized", "Sign in with the console token.");
+  if (token_required() && !signed_in(req)) throw ApiError(status::kUnauthorized, "unauthorized", "Sign in with the console sign-in token.");
 }
 
 std::string AccessControl::new_session_locked() {
@@ -259,7 +312,7 @@ std::string AccessControl::sign_in(std::string_view token, const Peer &peer) {
     Failures &f = failures_[peer.address];
     ++f.count;
     f.last = now;
-    throw ApiError(status::kUnauthorized, "unauthorized", "That token is not the console token. Check it and try again.");
+    throw ApiError(status::kUnauthorized, "unauthorized", "That is not the console sign-in token. Check it and try again.");
   }
   failures_.erase(peer.address);
   return new_session_locked();
@@ -277,49 +330,100 @@ json::Value AccessControl::describe(const http::Request &req) const {
   const Decision d = decision();
   const AccessRecord r = store_.get<AccessRecord>();
   std::optional<std::string> reason;
-  if (env_.token) reason = "XEN_CONSOLE_TOKEN comes from console.env (or the environment). Change it there and run scripts/console.sh restart.";
-  else if (env_.auth) reason = "XEN_CONSOLE_AUTH=off comes from console.env (or the environment). Change it there and run scripts/console.sh restart.";
+  if (env_.token || env_.auth)
+    reason = std::string(env_.token ? kTokenKey : kAuthKey) +
+             " is exported in the shell the console was started from, and wins over config/console.env and this screen. Unset it and run "
+             "scripts/console.sh restart to decide here.";
   const bool token = d.auth == "token";
+  const auto source_name = [](Source s) {
+    switch (s) {
+      case Source::environment:
+        return "environment";
+      case Source::file:
+        return "file";
+      case Source::console:
+        return "console";
+      case Source::none:
+        return "default";
+    }
+    return "default";
+  };
   return jobj({{"bind", jstr(bind_.text())},
                {"loopback_only", jbool(bind_.loopback)},
                {"auth", jstr(token ? "token" : "off")},
-               {"source", jstr(d.source == Source::environment ? "environment" : d.source == Source::console ? "console" : "default")},
+               {"source", jstr(source_name(d.source))},
                {"can_change", jbool(!reason)},
                {"cannot_change_reason", jstr_or_null(reason)},
                {"signed_in", jbool(token && signed_in(req))},
+               {"token_file", file_path_.empty() ? jnull() : jstr(tilde(file_path_))},
                {"changed_at_ms", d.source == Source::console ? jint_or_null(r.changed_at_ms) : jnull()}});
+}
+
+void AccessControl::write_file_decision(const std::optional<std::string> &token) {
+  settings::EnvFile f = settings::EnvFile::read(file_path_);
+  if (token) {
+    f.set(std::string(kTokenKey), *token);
+    f.set(std::string(kAuthKey), "");
+  } else {
+    f.set(std::string(kAuthKey), "off");  // the token line stays for later, unused, as the script reads the file
+  }
+  try {
+    write_private_file(file_path_, f.text());
+  } catch (const std::runtime_error &e) {
+    throw ApiError(status::kInternal, "write_failed", std::string(e.what()) + ". Check that the console may write it.");
+  }
+  std::lock_guard<std::mutex> g(file_mu_);
+  if (token) {
+    file_ = {.token = token, .auth = std::nullopt};
+    file_hash_ = hash_of(held_salt_, *token);
+  } else {
+    file_.auth = "off";
+  }
+}
+
+void AccessControl::write_store_decision(const std::optional<std::string> &token) {
+  AccessRecord r;
+  r.changed_at_ms = unix_now_ms();
+  r.auth = token ? "token" : "off";
+  if (token) {
+    r.salt = random_hex(kSaltBytes);
+    r.sha256 = hash_of(r.salt, *token);
+  }
+  store_.put(r);
 }
 
 json::Value AccessControl::change(const json::Value &body, const http::Request &req, const Peer &peer, std::optional<std::string> &cookie) {
   if (env_.token || env_.auth) throw ApiError(status::kForbidden, "forbidden", string_at(describe(req), "cannot_change_reason").value_or(""));
   // With no token, only this machine may set one: nobody on the network can lock the operator out.
   if (!token_required() && !peer.loopback)
-    throw ApiError(status::kForbidden, "forbidden", "Only this machine can change access while no token is set. Open the console on the machine itself.");
+    throw ApiError(status::kForbidden, "forbidden", "Only this machine can change access while no sign-in token is set. Open the console on the machine itself.");
   const std::optional<std::string> auth = string_at(body, "auth");
-  AccessRecord r;
-  r.changed_at_ms = unix_now_ms();
+  std::optional<std::string> token;
   if (auth == "off") {
     if (!bind_.loopback && !bool_at(body, "confirm_open").value_or(false))
       throw ApiError(status::kConflict, "confirm_needed", "The console listens on the network. Confirm to open it.");
-    r.auth = "off";
-    store_.put(r);
-    std::lock_guard<std::mutex> g(mu_);
-    sessions_.clear();
   } else if (auth == "token") {
-    const std::string token = string_at(body, "token").value_or("");
-    if (const std::optional<std::string> p = token_problem(token)) throw ApiError(status::kBadRequest, "invalid", *p);
-    r.auth = "token";
-    r.salt = random_hex(kSaltBytes);
-    r.sha256 = hash_of(r.salt, token);
-    store_.put(r);
-    std::lock_guard<std::mutex> g(mu_);
-    sessions_.clear();  // a new token ends every other session and keeps the browser that set it
-    cookie = new_session_locked();
+    token = string_at(body, "token").value_or("");
+    if (const std::optional<std::string> p = token_problem(*token)) throw ApiError(status::kBadRequest, "invalid", *p);
+    // scripts/console.sh drops the quotes around a value but reads none inside it.
+    if (!file_path_.empty() && token->find_first_of("'\"") != std::string::npos)
+      throw ApiError(status::kBadRequest, "invalid", "A token kept in console.env cannot hold quote marks. Leave them out, or generate one.");
   } else {
     throw ApiError(status::kBadRequest, "invalid", "auth must be \"token\" (with a token) or \"off\".");
   }
+  if (file_path_.empty()) write_store_decision(token);
+  else write_file_decision(token);
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    sessions_.clear();  // a new token ends every other session and keeps the browser that set it
+    if (token) cookie = new_session_locked();
+  }
   http::Request with_session = req;
-  if (cookie) with_session.headers.push_back({.name = "cookie", .value = cookie->substr(0, cookie->find(';'))});
+  if (cookie) {
+    // The answer describes the browser with its new session: the cookie it sent named a session just ended.
+    std::erase_if(with_session.headers, [](const http::Header &h) { return h.name == "cookie"; });
+    with_session.headers.push_back({.name = "cookie", .value = cookie->substr(0, cookie->find(';'))});
+  }
   return describe(with_session);
 }
 

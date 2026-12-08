@@ -52,8 +52,8 @@ export const keys = {
     request<ServerKeys>('PATCH', `/api/keys/${q(id)}`, change),
   remove: (id: string) => request<ServerKeys>('DELETE', `/api/keys/${q(id)}`),
   require: (on: boolean) => request<ServerKeys>('PUT', '/api/keys/require', { require: on }),
-  setAdmin: (token: string) => request<ServerKeys>('PUT', '/api/keys/admin', { token }),
-  removeAdmin: () => request<ServerKeys>('DELETE', '/api/keys/admin'),
+  /** A new console admin token; the answer holds no token */
+  regenerateAdmin: () => request<ServerKeys>('POST', '/api/keys/admin/regenerate', {}),
 };
 export const storage = () => request<{ items: StorageItem[] }>('GET', '/api/storage').then((r) => r.items);
 

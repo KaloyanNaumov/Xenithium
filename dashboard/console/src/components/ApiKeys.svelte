@@ -91,10 +91,11 @@
 <section class="card panel" aria-labelledby="api-keys">
   <div class="spread">
     <div>
-      <h2 class="big" id="api-keys">API keys of the server</h2>
+      <h2 class="big" id="api-keys">Who can use the model server</h2>
       <span class="lbl">
-        Clients send one as <span class="mono">Authorization: Bearer</span>. Its name shows what each client
-        used and cost.
+        Programs: your apps, agents and scripts send an API key as
+        <span class="mono">Authorization: Bearer &lt;key&gt;</span> to the server's
+        <span class="mono">/v1</span> API. Its name shows what each one used and cost.
       </span>
     </div>
     <span class={['badge', keys.require && 'ok']}>{keys.require ? '✓ key required' : 'keys optional'}</span>
@@ -270,8 +271,15 @@
   <Dialog title="Ask every client for a key?" onclose={() => (requiring = false)}>
     <p>
       From now on, requests without a key that is on get 401. Chat, benchmarks and Lab go on working: the
-      console sends its own. Running replies finish.
+      console sends its own admin token. Running replies finish.
     </p>
+    {#if keys.admin.restart_needed}
+      <Alert
+        level="warning"
+        title="The running server still has the earlier admin token"
+        text="Until it restarts, Chat, benchmarks and Lab get 401 too. Restart it in Serve after this."
+      />
+    {/if}
     {#snippet actions()}
       <button type="button" class="btn" onclick={() => (requiring = false)}>Cancel</button>
       <button

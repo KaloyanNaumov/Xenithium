@@ -1,8 +1,8 @@
 // Host-only gate for the web console's keys module (tools/launch/web): keys.json as the console writes it is the file
 // the server parses (xenithium/server/api_keys.hpp) and the server accepts the key; the names, hints, ids and
 // generated keys follow the app's rules; the routes add, turn off, delete and require keys with the last-key and
-// no-key refusals, keep the file private (0600) and the key out of it, and set the admin token; a launch names the
-// keys file once it exists.
+// no-key refusals, keep the file private (0600) and the key out of it; the console makes its own admin token at
+// start, regenerates it and never answers with it; a launch names the keys file once it exists.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "access.hpp"
+#include "admin_token.hpp"
 #include "console.hpp"
 #include "http_server.hpp"
 #include "json_out.hpp"
@@ -220,9 +221,14 @@ void test_routes(const fs::path &dir) {
   http.start("127.0.0.1", port);
 
   const Reply empty = fetch(port, "GET", "/api/keys");
+  const json::Value *made_admin = empty.body.get_object("admin");
+  const AdminTokenRecord made_token = ConsoleStore((dir / "envs/console/console.json").string()).get<AdminTokenRecord>();
   expect(empty.status == 200 && bool_at(empty.body, "supported") == true && bool_at(empty.body, "require") == false && empty.body.get_array("keys")->arr.empty() &&
-             bool_at(*empty.body.get_object("admin"), "set") == false,
-         "routes: no keys yet; keys optional; no admin token");
+             made_admin && string_at(*made_admin, "source") == "console" && !made_admin->get("set"),
+         "routes: no keys yet; keys optional; the admin token the console's own");
+  expect(made_token.token.size() == 43 && !token_problem(made_token.token) && made_token.changed_at_ms && admin_token(c.store) == made_token.token,
+         "routes: the console made its admin token at start (32 random bytes) and uses it");
+  expect(json::dump(empty.body).find(made_token.token) == std::string::npos, "routes: the admin token is not in the answer");
   expect(fetch(port, "PUT", "/api/keys/require", R"({"require":true})").error_code() == "no_keys", "routes: requiring keys without one on: 409 no_keys");
 
   const Reply added = fetch(port, "POST", "/api/keys", std::string(R"({"name":" agent-runner ","key":")") + kKeyA + "\"}");
@@ -259,17 +265,19 @@ void test_routes(const fs::path &dir) {
   expect(fetch(port, "DELETE", "/api/keys/" + id_web).status == 200 && !key_named(fetch(port, "GET", "/api/keys").body, "webui"), "routes: a key deleted");
 
   unsetenv("XEN_ADMIN_TOKEN");
-  const Reply admin = fetch(port, "PUT", "/api/keys/admin", R"({"token":"Admin-Token-0123456789-xyz"})");
-  const json::Value *adm = admin.body.get_object("admin");
-  expect(admin.status == 200 && adm && bool_at(*adm, "set") == true && string_at(*adm, "source") == "console" && int_at(*adm, "changed_at_ms"),
-         "routes: the admin token set under Keys");
-  expect(read_all(keys_path).find("Admin-Token") == std::string::npos, "routes: the admin token is not in keys.json");
-  expect(fetch(port, "PUT", "/api/keys/admin", R"({"token":"short"})").error_code() == "invalid", "routes: a short admin token refused");
-  expect(string_at(*fetch(port, "DELETE", "/api/keys/admin").body.get_object("admin"), "source") == "none", "routes: the admin token removed");
+  const Reply regenerated = fetch(port, "POST", "/api/keys/admin/regenerate", "{}");
+  const AdminTokenRecord after = c.store.get<AdminTokenRecord>();
+  expect(regenerated.status == 200 && after.token.size() == 43 && after.token != made_token.token && after.changed_at_ms >= made_token.changed_at_ms &&
+             string_at(*regenerated.body.get_object("admin"), "source") == "console" && json::dump(regenerated.body).find(after.token) == std::string::npos,
+         "routes: the admin token regenerated, and the answer holds no token");
+  expect(read_all(keys_path).find(after.token) == std::string::npos, "routes: the admin token is not in keys.json");
+  ensure_admin_token(c.store);
+  expect(c.store.get<AdminTokenRecord>().token == after.token, "routes: a later start keeps the token it finds");
+  expect(fetch(port, "PUT", "/api/keys/admin", R"({"token":"Admin-Token-0123456789-xyz"})").status != 200, "routes: the admin token cannot be put in from a browser");
   setenv("XEN_ADMIN_TOKEN", "Env-Admin-Token-0123456789", 1);
-  expect(fetch(port, "PUT", "/api/keys/admin", R"({"token":"Admin-Token-0123456789-xyz"})").status == 403 &&
-             string_at(*fetch(port, "GET", "/api/keys").body.get_object("admin"), "source") == "environment",
-         "routes: XEN_ADMIN_TOKEN in the environment wins and cannot be changed here");
+  expect(fetch(port, "POST", "/api/keys/admin/regenerate", "{}").status == 403 &&
+             string_at(*fetch(port, "GET", "/api/keys").body.get_object("admin"), "source") == "environment" && admin_token(c.store) == "Env-Admin-Token-0123456789",
+         "routes: XEN_ADMIN_TOKEN in the environment wins and is not regenerated here");
   unsetenv("XEN_ADMIN_TOKEN");
 
   std::ofstream(keys_path) << "{ not json";

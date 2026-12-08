@@ -1,9 +1,12 @@
 // Xenithium · who may use the console. The console can launch and stop processes and its
 // proxy adds the engine's admin token, so it guards itself:
-//   - a console token, off by default on loopback; set under Keys (PUT /api/access, its salted SHA-256 kept in
-//     console.json) or with XEN_CONSOLE_TOKEN; turned off everywhere with XEN_CONSOLE_AUTH=off or under Keys. The
-//     environment wins and the Keys screen cannot change it. Listening beyond loopback with nothing decided, the
-//     console refuses to start.
+//   - a console sign-in token, off by default on loopback. Where it is decided, first match wins:
+//       1. the launcher's environment (XEN_CONSOLE_TOKEN, or XEN_CONSOLE_AUTH=off), exported in the shell: the Keys
+//          screen shows it and cannot change it;
+//       2. console.env (`--console-env FILE`, which scripts/console.sh passes): the same two lines, read at start; a
+//          change on the Keys screen is written back into the file, so `scripts/console.sh token` prints the live one;
+//       3. without a file (the launcher started by hand), the `access` section of console.json: a salted SHA-256.
+//     Listening beyond loopback with nothing decided, the console refuses to start.
 //   - a session cookie (HttpOnly, SameSite=Strict) after POST /api/session: EventSource cannot send headers.
 //   - after 5 wrong tokens from one address, 1 s more for each next try, up to 30 s.
 //   - every request but GET and HEAD carries X-Xenithium-Console: 1 (other origins cannot send it without CORS).
@@ -45,6 +48,13 @@ struct AccessEnvironment {
   [[nodiscard]] static AccessEnvironment from_process();
 };
 
+// console.env's two sign-in lines; an empty line counts as unset.
+struct SignInLines {
+  std::optional<std::string> token{};  // XEN_CONSOLE_TOKEN
+  std::optional<std::string> auth{};  // XEN_CONSOLE_AUTH
+  [[nodiscard]] static SignInLines read(const std::string &path);  // a missing file has neither
+};
+
 // The `access` section of console.json.
 struct AccessRecord {
   static constexpr std::string_view kSection = "access";
@@ -65,7 +75,8 @@ class AccessControl {
   static constexpr int kFreeAttempts = 5;
   static constexpr std::chrono::seconds kMaxBackoff{30};
 
-  AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store);
+  // console_env: console.env's path ("" = no file: a token set on the screen goes to console.json as a hash).
+  AccessControl(Bind bind, AccessEnvironment env, ConsoleStore &store, std::string console_env = {});
 
   // Why the console must not start with these settings; nullopt = it may.
   [[nodiscard]] std::optional<std::string> refusal() const;
@@ -90,7 +101,7 @@ class AccessControl {
   [[nodiscard]] json::Value change(const json::Value &body, const http::Request &req, const Peer &peer, std::optional<std::string> &cookie);
 
  private:
-  enum class Source { none, console, environment };
+  enum class Source { none, console, file, environment };
   struct Decision {
     std::optional<std::string> auth{};  // "token" | "off"; nullopt = nobody decided
     Source source = Source::none;
@@ -100,13 +111,24 @@ class AccessControl {
   [[nodiscard]] std::optional<std::string> session_of(const http::Request &req) const;
   [[nodiscard]] std::string new_session_locked();
   [[nodiscard]] bool host_allowed(std::string_view host) const;
+  [[nodiscard]] std::optional<std::string> file_refusal() const;
+  // A change from the Keys screen (`token`: the new one; nullopt: no sign-in) into console.env, the token's one home
+  // while there is one, or console.json.
+  void write_file_decision(const std::optional<std::string> &token);
+  void write_store_decision(const std::optional<std::string> &token);
 
   Bind bind_;
   AccessEnvironment env_;
   ConsoleStore &store_;
-  std::string env_salt_;  // the environment's token is compared through a hash too (constant time, one code path)
+  std::string file_path_;
+  // A token held in memory (the environment's, the file's) is compared through a hash too: constant time, one code path.
+  std::string held_salt_;
   std::string env_hash_;
   std::set<std::string> local_addresses_;  // this machine's addresses, for a wildcard bind
+
+  mutable std::mutex file_mu_;  // console.env's lines as last read or written
+  SignInLines file_;
+  std::string file_hash_;
 
   struct Failures {
     int count = 0;

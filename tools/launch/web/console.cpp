@@ -33,7 +33,8 @@ Console::Console(ConsoleOptions options)
               .api_keys_file = join_path(paths.console_dir, std::string(kConsoleKeysFileName))},
              catalog, models, engine, events, log, activity, alerts, [this] { return admin_token(store); }),
       relay(engine, events, alerts),
-      access(std::move(options.bind), std::move(options.environment), store) {
+      access(std::move(options.bind), std::move(options.environment), store, paths.console_env_file) {
+  ensure_admin_token(store);  // before any launch: the server and the console's own calls share it from the start
   add_all_routes(router, *this);
 }
 

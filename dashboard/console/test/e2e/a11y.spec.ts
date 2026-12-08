@@ -1,4 +1,5 @@
 /** Accessibility beyond one axe run per screen. What these cannot judge needs a manual review. */
+import { KEYS } from '../../src/lib/features.ts';
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 import { expect, go, settled, test } from './helpers.ts';
@@ -63,9 +64,9 @@ test.describe('axe, signed out', () => {
   test('the sign-in screen, also after a wrong token', async ({ page }) => {
     await go(page, '#/serve');
     expect(await violations(page)).toEqual([]);
-    await page.getByLabel('Console token').fill('nope');
+    await page.getByLabel('Console sign-in token').fill('nope');
     await page.getByRole('button', { name: 'Sign in' }).click();
-    await expect(page.getByText('That token is not the console token')).toBeVisible();
+    await expect(page.getByText('That is not the console sign-in token')).toBeVisible();
     expect(await violations(page)).toEqual([]);
   });
 });
@@ -230,7 +231,7 @@ test('with reduced motion nothing moves: not pages, dialogs, notices or bars', a
   await go(page, '#/serve');
   expect(await moving()).toEqual([]);
   const nav = page.locator('nav[aria-label="Console"]');
-  for (const name of ['Configure', 'Power and cost', 'Keys', 'Chat']) {
+  for (const name of ['Configure', 'Power and cost', ...(KEYS ? ['Keys'] : []), 'Chat']) {
     await nav.getByRole('link', { name }).click();
     expect(await moving()).toEqual([]);
   }

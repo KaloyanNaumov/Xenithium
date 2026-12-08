@@ -1,5 +1,5 @@
 <script lang="ts">
-  /** Who may use this console: anyone who reaches it, or browsers that signed in with a token. */
+  /** Who can open this console: anyone who reaches it, or people who signed in with the console sign-in token. */
   import { onMount } from 'svelte';
   import * as api from '../lib/api/console.ts';
   import { ApiError, errorText } from '../lib/api/http.ts';
@@ -66,8 +66,8 @@
     touched = true;
     if (bad) return;
     const value = token;
-    void act('Token not saved', () => api.access.useToken(value), {
-      title: changing ? 'Token changed' : 'The console asks for its token',
+    void act('Sign-in token not saved', () => api.access.useToken(value), {
+      title: changing ? 'Sign-in token changed' : 'The console asks for its sign-in token',
       text: 'This browser stays signed in. Every other browser has to sign in with the new token.',
     });
   }
@@ -80,7 +80,7 @@
   function off(confirmed: boolean): void {
     confirmOff = false;
     void act('Not turned off', () => api.access.turnOff(confirmed), {
-      title: 'The console asks for no token',
+      title: 'Sign-in is off',
       text: access?.loopback_only
         ? 'Only programs on this machine reach it.'
         : `Anyone who reaches ${access?.bind ?? 'it'} can use it.`,
@@ -110,9 +110,10 @@
   <section class="card panel" aria-labelledby="access">
     <div class="spread">
       <div>
-        <h2 class="big" id="access">Sign-in to this console</h2>
+        <h2 class="big" id="access">Who can open this console</h2>
         <span class="lbl">
-          Who may open this console. It listens on <span class="mono">{access.bind}</span>,
+          People, in a browser: they sign in once with the console sign-in token. It listens on
+          <span class="mono">{access.bind}</span>,
           {access.loopback_only ? 'reachable from this machine only' : 'reachable from the network'}
         </span>
       </div>
@@ -123,7 +124,7 @@
           access.auth === 'off' && !access.loopback_only && 'warning',
         ]}
       >
-        {access.auth === 'token' ? '✓ token required' : access.loopback_only ? 'no token' : '! no token'}
+        {access.auth === 'token' ? '✓ sign-in on' : access.loopback_only ? 'no sign-in' : '! no sign-in'}
       </span>
     </div>
 
@@ -131,23 +132,23 @@
       <Alert
         level="warning"
         title="Anyone who reaches {access.bind} can use this console"
-        text="They can start and stop the server, change its settings and read every client's requests. Turn the token on, or listen on 127.0.0.1."
+        text="They can start and stop the server, change its settings and read every client's requests. Turn sign-in on, or listen on 127.0.0.1."
       />
     {/if}
     {#if !access.can_change}
       <Alert
         level="neutral"
-        title="Access cannot be changed here"
+        title="Sign-in cannot be changed here"
         text={access.cannot_change_reason ?? 'The environment decides it.'}
       />
     {/if}
 
     <fieldset disabled={!access.can_change || busy}>
-      <legend class="vh">Access</legend>
+      <legend class="vh">Sign-in</legend>
       <label class={['choice', mode === 'off' && 'on']}>
         <input type="radio" name="auth" checked={mode === 'off'} onchange={() => pick('off')} />
         <span>
-          <b>No token</b>
+          <b>No sign-in</b>
           <span class="lbl">
             {access.loopback_only
               ? 'The default while the console listens on this machine only.'
@@ -158,7 +159,7 @@
       <label class={['choice', mode === 'token' && 'on']}>
         <input type="radio" name="auth" checked={mode === 'token'} onchange={() => pick('token')} />
         <span>
-          <b>Ask for a token</b>
+          <b>Ask for the sign-in token</b>
           <span class="lbl">
             Browsers sign in once with it. Use this when the console listens on the network.
           </span>
@@ -168,14 +169,16 @@
       {#if mode === 'token'}
         <form class="token" onsubmit={saveToken}>
           <SecretField
-            label={changing ? 'New console token' : 'Console token'}
+            label={changing ? 'New console sign-in token' : 'Console sign-in token'}
             bind:value={token}
             bind:touched
-            hint="Copy it now: only a hash of it is kept, so it cannot be shown again."
+            hint={access.token_file
+              ? `Written to ${access.token_file}, readable by you only; scripts/console.sh token prints it.`
+              : 'Copy it now: only a hash of it is kept, so it cannot be shown again.'}
           />
           <div class="row">
             <button type="submit" class="btn primary" disabled={token === ''}>
-              {changing ? 'Change token' : 'Turn the token on'}
+              {changing ? 'Change the sign-in token' : 'Turn sign-in on'}
             </button>
             {#if access.signed_in}
               <button type="button" class="btn" onclick={signOut}>Sign out of this browser</button>
@@ -184,30 +187,39 @@
         </form>
       {:else if access.auth === 'token'}
         <div class="row">
-          <button type="button" class="btn danger" onclick={turnOff}>Turn the token off</button>
+          <button type="button" class="btn danger" onclick={turnOff}>Turn sign-in off</button>
         </div>
       {/if}
     </fieldset>
 
     <details>
-      <summary>Setting it without this screen</summary>
+      <summary>Where it is kept</summary>
       <p class="lbl">
-        Start the launcher with <code class="mono">XEN_CONSOLE_TOKEN</code> set to the token, or with
-        <code class="mono">XEN_CONSOLE_AUTH=off</code> to ask for none. Either wins over this screen, which then
-        shows it and cannot change it. Listening on the network with neither set, the launcher refuses to start.
+        {#if access.token_file}
+          In <code class="mono">{access.token_file}</code>: <code class="mono">XEN_CONSOLE_TOKEN</code>, or
+          <code class="mono">XEN_CONSOLE_AUTH=off</code> for no sign-in. A change here is written there; a
+          change made in the file applies after <code class="mono">scripts/console.sh restart</code>.
+        {:else}
+          As a salted hash in the console's own files. Start the console with <code class="mono">
+            scripts/console.sh
+          </code>
+          to keep it in <code class="mono">config/console.env</code> instead.
+        {/if}
+        Exported in the shell that starts the console, either variable wins over the file and this screen, which
+        then only shows it. Listening on the network with neither decided, the console refuses to start.
       </p>
     </details>
   </section>
 {/if}
 
 {#if confirmOff && access}
-  <Dialog title="Turn the token off?" onclose={() => (confirmOff = false)}>
+  <Dialog title="Turn sign-in off?" onclose={() => (confirmOff = false)}>
     <p>
-      The console listens on <span class="mono">{access.bind}</span>. Without a token, anyone who reaches it
+      The console listens on <span class="mono">{access.bind}</span>. Without sign-in, anyone who reaches it
       can start and stop the server, change its settings and read every client's requests.
     </p>
     {#snippet actions()}
-      <button type="button" class="btn" onclick={() => (confirmOff = false)}>Keep the token</button>
+      <button type="button" class="btn" onclick={() => (confirmOff = false)}>Keep sign-in</button>
       <button type="button" class="btn danger" onclick={() => off(true)}>Turn it off</button>
     {/snippet}
   </Dialog>

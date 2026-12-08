@@ -48,9 +48,10 @@ scripts/console.sh start           # prints the address to open, from this machi
 scripts/console.sh token           # the sign-in token the browser asks for
 ```
 
-The first start writes `console.env` (the console's address and sign-in token; edit it, then
-`scripts/console.sh restart`). API keys for clients: the Keys screen, or `models/console/keys.json` by hand
-(`keys.example.json` shows the format). Pick a model on **Configure**, check its memory plan, press **Launch**.
+The first start writes `config/console.env` (the console's address and sign-in token; edit it, then
+`scripts/console.sh restart`). API keys for your programs: the Keys screen, or `models/console/keys.json` by hand
+(`config/keys.example.json` shows the format). The server's admin token is the console's own: it makes it and passes
+it to the server, nothing to set. Pick a model on **Configure**, check its memory plan, press **Launch**.
 `scripts/console.sh stop` stops the console (the model keeps serving); `status` and `logs` do what they say. The full
 guide: [docs/console.md](docs/console.md).
 

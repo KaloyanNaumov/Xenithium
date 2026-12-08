@@ -1,133 +1,108 @@
 <script lang="ts">
-  /** XEN_ADMIN_TOKEN: what lets the console read requests by client, drain, and name its own requests. */
+  /**
+   * XEN_ADMIN_TOKEN: how this console reaches the server. The console makes the token, gives it to the servers it
+   * launches and sends it with its own calls; a browser sees only its state, never the token.
+   */
   import * as api from '../lib/api/console.ts';
   import { errorText } from '../lib/api/http.ts';
   import type { ServerKeys } from '../lib/api/types.ts';
   import * as f from '../lib/format/format.ts';
-  import { badToken } from '../lib/logic/access.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
   import Alert from './Alert.svelte';
   import Dialog from './Dialog.svelte';
-  import SecretField from './SecretField.svelte';
 
   let { keys, onchange }: { keys: ServerKeys; onchange: (k: ServerKeys) => void } = $props();
   const app = getApp();
   const admin = $derived(keys.admin);
 
-  let token = $state('');
-  let touched = $state(false);
   let busy = $state(false);
-  let removing = $state(false);
+  let confirming = $state(false);
   let notice = $state.raw<{ level: 'ok' | 'error'; title: string; text: string } | null>(null);
 
-  async function act(title: string, done: string, fn: () => Promise<ServerKeys>): Promise<void> {
+  async function regenerate(): Promise<void> {
+    confirming = false;
     busy = true;
     notice = null;
     try {
-      const next = await fn();
-      onchange(next);
-      token = '';
-      touched = false;
+      onchange(await api.keys.regenerateAdmin());
       notice = {
         level: 'ok',
-        title: done,
-        text: next.admin.restart_needed
-          ? 'The running server takes it at its next start.'
-          : 'It applies from the next start of the server.',
+        title: 'Admin token regenerated',
+        text: 'The server takes it at its next start.',
       };
     } catch (e) {
-      notice = { level: 'error', title, text: errorText(e) };
+      notice = { level: 'error', title: 'Not regenerated', text: errorText(e) };
     } finally {
       busy = false;
     }
-  }
-
-  function save(e: SubmitEvent): void {
-    e.preventDefault();
-    touched = true;
-    if (badToken(token)) return;
-    const value = token;
-    void act('Not saved', admin.set ? 'Admin token changed' : 'Admin token set', () =>
-      api.keys.setAdmin(value),
-    );
   }
 </script>
 
 <section class="card panel" aria-labelledby="admin-token">
   <div class="spread">
     <div>
-      <h2 class="big" id="admin-token">Admin token of the server</h2>
-      <span class="lbl">
-        The server's own <span class="mono">XEN_ADMIN_TOKEN</span>. The console sends it, browsers never see
-        it.
-      </span>
+      <h2 class="big" id="admin-token">How this console reaches the server</h2>
+      <span class="lbl">Nothing to set: the console makes the server's admin token itself.</span>
     </div>
-    <span class={['badge', admin.set && 'ok']}>{admin.set ? '✓ set' : 'not set'}</span>
+    <span class="badge ok">
+      {admin.source === 'environment' ? '✓ set in console.env' : '✓ made by the console'}
+    </span>
   </div>
-  <p class="lbl wide">
-    With it, Chat, benchmarks and Lab appear under their own names in Power and cost, and the console may read
-    requests by client and drain the server from another machine. Without it, only programs on the server's
-    own machine may.
-    {#if admin.changed_at_ms !== null}Last changed {f.when(admin.changed_at_ms, app.now())}.{/if}
-  </p>
   {#if notice}
     <Alert level={notice.level} title={notice.title} text={notice.text} ondismiss={() => (notice = null)} />
   {/if}
   {#if admin.restart_needed}
     <Alert
       level="warning"
-      title="The running server still has the earlier one"
-      text="It takes the new one at its next start."
+      title="The running server still has the earlier admin token"
+      text="Until it restarts, Chat, benchmarks and Lab are not named in Power and cost, and while every client is asked for an API key they get 401."
     >
       {#snippet actions()}<a class="btn clear" href="#/serve">Open Serve</a>{/snippet}
     </Alert>
   {/if}
-  {#if admin.can_change}
-    <form class="form" onsubmit={save}>
-      <SecretField
-        label={admin.set ? 'New admin token' : 'Admin token'}
-        bind:value={token}
-        bind:touched
-        hint="Put in your own, or generate one. It is kept in a file only its owner can read."
-      />
-      <div class="row">
-        <button type="submit" class="btn primary" disabled={busy || token === ''}>
-          {admin.set ? 'Change admin token' : 'Set admin token'}
-        </button>
-        {#if admin.set}
-          <button type="button" class="btn danger" disabled={busy} onclick={() => (removing = true)}>
-            Remove it
+  <details>
+    <summary>What it is, and when to touch it</summary>
+    <div class="more">
+      <p class="lbl">
+        The console gives the server's admin token (<span class="mono">XEN_ADMIN_TOKEN</span>) to every server
+        it launches and sends it with Chat, benchmarks and Lab. So they go on working while every client is
+        asked for an API key, appear under their own names in Power and cost, and the console may drain the
+        server before a restart. Browsers never see it.
+        {#if admin.changed_at_ms !== null}Made {f.when(admin.changed_at_ms, app.now())}.{/if}
+      </p>
+      <p class="lbl">
+        A script on another machine that calls the server's admin endpoints (the requests log, drain) needs a
+        token it knows: put your own in <span class="mono">XEN_ADMIN_TOKEN</span> in
+        <span class="mono">config/console.env</span> and run
+        <span class="mono">scripts/console.sh restart</span>. The console then uses that one.
+      </p>
+      {#if admin.can_change}
+        <div class="row">
+          <button type="button" class="btn" disabled={busy} onclick={() => (confirming = true)}>
+            Regenerate
           </button>
-        {/if}
-      </div>
-    </form>
-  {:else}
-    <Alert
-      level="neutral"
-      title="The admin token cannot be changed here"
-      text={admin.cannot_change_reason ?? 'The environment decides it.'}
-    />
-  {/if}
+          <span class="lbl">If it may have leaked.</span>
+        </div>
+      {:else}
+        <Alert
+          level="neutral"
+          title="It is set in console.env"
+          text={admin.cannot_change_reason ?? 'The environment decides it.'}
+        />
+      {/if}
+    </div>
+  </details>
 </section>
 
-{#if removing}
-  <Dialog title="Remove the admin token?" onclose={() => (removing = false)}>
+{#if confirming}
+  <Dialog title="Regenerate the admin token?" onclose={() => (confirming = false)}>
     <p>
-      From the server's next start, Chat appears under this console's address, and a console on another
-      machine can no longer read requests by client or drain the server.
+      The running server keeps the earlier one until its next start. Until then Chat, benchmarks and Lab are
+      not named in Power and cost, and while every client is asked for an API key they get 401.
     </p>
     {#snippet actions()}
-      <button type="button" class="btn" onclick={() => (removing = false)}>Keep it</button>
-      <button
-        type="button"
-        class="btn danger"
-        onclick={() => {
-          removing = false;
-          void act('Not removed', 'Admin token removed', () => api.keys.removeAdmin());
-        }}
-      >
-        Remove token
-      </button>
+      <button type="button" class="btn" onclick={() => (confirming = false)}>Keep it</button>
+      <button type="button" class="btn danger" onclick={regenerate}>Regenerate</button>
     {/snippet}
   </Dialog>
 {/if}
@@ -139,14 +114,20 @@
     flex-direction: column;
     gap: 14px;
   }
-  .wide {
-    max-width: 86ch;
-  }
-  .form {
+  .more {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    max-width: 620px;
+    margin-top: 8px;
+    max-width: 86ch;
+  }
+  .row {
+    align-items: center;
+  }
+  summary {
+    cursor: pointer;
+    font-size: 13px;
+    color: var(--muted);
   }
   .clear {
     background: transparent;

@@ -81,6 +81,8 @@ void usage() {
       "  --check         print catalog warnings and the file's invalid settings, exit 1 if any\n"
       "  --web [ADDR]    the web console instead of the terminal screens: a browser app on ADDR (default %s; an\n"
       "                  address beyond this machine needs XEN_CONSOLE_TOKEN or XEN_CONSOLE_AUTH=off decided first)\n"
+      "  --console-env F with --web: the console's settings file (scripts/console.sh passes config/console.env); its\n"
+      "                  sign-in lines are read at start and a change on the Keys screen is written back\n"
       "  --render WxH    draw one frame as text after --keys (tests); --live watches processes\n",
       std::string(web::kDefaultBind).c_str());
 }
@@ -91,7 +93,7 @@ int main(int argc, char **argv) {
   AppConfig cfg;
   cfg.root = exe_root();
   bool check = false, live_render = false, web_console = false;
-  std::string render, keys, web_bind;
+  std::string render, keys, web_bind, console_env;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto val = [&]() -> std::string {
@@ -112,7 +114,8 @@ int main(int argc, char **argv) {
     else if (a == "--web") {
       web_console = true;
       if (i + 1 < argc && argv[i + 1][0] != '-') web_bind = argv[++i];  // the address is optional
-    } else if (a == "--render") render = val();
+    } else if (a == "--console-env") console_env = val();
+    else if (a == "--render") render = val();
     else if (a == "--keys") keys = val();
     else if (a == "--live") live_render = true;
     else if (a == "-h" || a == "--help") {
@@ -134,7 +137,8 @@ int main(int argc, char **argv) {
   }
 
   if (web_console)
-    return web::run_web_console({.root = cfg.root, .models_dir = cfg.models_dir, .model_envs_dir = cfg.model_envs_dir, .bind = web_bind});
+    return web::run_web_console(
+        {.root = cfg.root, .models_dir = cfg.models_dir, .model_envs_dir = cfg.model_envs_dir, .bind = web_bind, .console_env = console_env});
 
   if (check) {
     const Catalog cat = library_catalog();

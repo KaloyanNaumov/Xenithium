@@ -78,7 +78,9 @@ endpoints ignore `Authorization`. The endpoints under `/xenithium/v1/` (`docs/en
 `XEN_ADMIN_TOKEN` empty means only clients on this machine are admins. A request with the admin token may name its
 client with `X-Xenithium-Client: NAME` (letters, digits and `. _ @ : -`, at most 64 characters); without the token the
 header is ignored, so a local program cannot take another one's name. The token is a secret: pass it in the
-environment of a `--settings` start (the environment layer reads it), not on the command line.
+environment of a `--settings` start (the environment layer reads it), not on the command line. The web console makes
+its own token and passes it this way to every server it launches (docs/console.md, "How the console reaches the
+server").
 
 `XEN_API_KEYS_FILE` names a JSON file the console keeps (its `keys.json`):
 

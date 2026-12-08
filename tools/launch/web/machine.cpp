@@ -128,7 +128,8 @@ json::Value storage_items(const ConsolePaths &paths) {
   items.push(item("versions", "Earlier versions of them, for Undo", shown_path(root, console / "versions/<model>/"), "console", bytes_under(console / "versions")));
   items.push(item("builtin", "Built-in presets", shown_path(root, envs / "presets/<model>.env"), "engine", env_files_in(envs / "presets")));
   items.push(item("presets", "Your presets and imported ones", shown_path(root, envs / "user-presets/<model>/*.json"), "console", bytes_under(envs / "user-presets")));
-  items.push(item("console", "Access and tariff, with your token prices", shown_path(root, console / "console.json"), "console", bytes_under(console / "console.json")));
+  items.push(item("console", "The console's admin token for the server, access and tariff", shown_path(root, console / "console.json"), "console",
+                  bytes_under(console / "console.json")));
   items.push(item("keys", "API keys of the server, as hashes", shown_path(root, console / "keys.json"), "console", bytes_under(console / "keys.json")));
   items.push(item("energy", "Energy log, one file per day", shown_path(root, console / "energy/<date>.jsonl"), "console", bytes_under(console / "energy")));
   items.push(item("runs", "Benchmark runs", shown_path(root, console / "bench/runs/<id>/"), "console", bytes_under(console / "bench/runs")));
@@ -136,6 +137,9 @@ json::Value storage_items(const ConsolePaths &paths) {
   items.push(item("lab", "Lab experiments", shown_path(root, console / "lab/<id>.json"), "console", bytes_under(console / "lab")));
   items.push(item("logs", "Logs of the console and benchmarks", shown_path(root, console / "logs/<date>.log"), "console", bytes_under(console / "logs")));
   items.push(item("launch", "The last launch's settings and the server's log", shown_path(root, fs::path(paths.state_dir) / ""), "console", bytes_under(paths.state_dir)));
+  if (!paths.console_env_file.empty())
+    items.push(item("console-env", "The console's address and sign-in token", shown_path(root, paths.console_env_file), "operator",
+                    bytes_under(paths.console_env_file)));
   items.push(jobj({{"id", jstr("env")},
                    {"what", jstr("Environment of the launcher")},
                    {"path", jstr("XEN_CONSOLE_TOKEN, XEN_CONSOLE_AUTH, XEN_CONSOLE_HOSTS, XEN_ADMIN_TOKEN")},

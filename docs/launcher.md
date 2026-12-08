@@ -298,13 +298,15 @@ guide (build, start / stop / restart, access from the network, keys, every scree
 is how it works.
 
     scripts/build-console.sh                   # finds or downloads Node.js, builds the launcher with the app + the server
-    scripts/console.sh start                   # in the background, on console.env's address (the first start makes it)
-    scripts/console.sh token                   # the sign-in token from console.env
+    scripts/console.sh start                   # in the background, on config/console.env's address (the first start makes it)
+    scripts/console.sh token                   # the sign-in token from config/console.env
     scripts/console.sh stop                    # also restart, status, logs, run (foreground), stop-server
 
-`console.env` (made from `console.env.example` at the first start, mode 0600, with a random sign-in token and
-`XEN_CONSOLE_ADDR=0.0.0.0:8800`) holds the address and the variables below; the script exports them, the environment
-winning. The launcher itself reads only the environment.
+`config/console.env` (made from `config/console.example.env` at the first start, mode 0600, with a random sign-in
+token and `XEN_CONSOLE_ADDR=0.0.0.0:8800`; a `console.env` in the project folder from an earlier build is moved there)
+holds the address and the variables below. The script exports them, the environment winning, except the two sign-in
+lines: it passes the file as `--console-env FILE` and the launcher reads those itself, so a change on the Keys screen
+can be written back into the file.
 
 It launches, restarts (draining running replies first), stops and watches the server as the terminal launcher does,
 through `scripts/start-server.sh` with the model's settings file, and the two share `build/launch/` (`launch.env`,
@@ -313,25 +315,28 @@ keeps running when the console stops (Ctrl-C). The engine's own endpoints are re
 ones the app uses; the console adds the admin token), and one connection to the engine's event stream feeds every
 open tab (`/api/events`).
 
-Access. On `127.0.0.1` it needs no token until one is set under Console settings. Listening beyond this machine, it
-refuses to start until a token is decided. The environment wins over what the console saved:
+Access. On `127.0.0.1` it needs no sign-in token until one is set on the Keys screen. Listening beyond this machine, it
+refuses to start until sign-in is decided. Where it is decided, first match wins: a variable exported in the
+environment (the Keys screen shows it and cannot change it), then `--console-env FILE` (read at start; a change on
+the Keys screen rewrites the line in place, every other line kept, mode 0600), then, without a file, what the screen
+saved in `models/console/console.json`:
 
 | Variable | Meaning |
 |---|---|
-| `XEN_CONSOLE_TOKEN` | the console token (16 to 256 printable characters without spaces, 6 or more different ones); the app asks for it once per browser session |
-| `XEN_CONSOLE_AUTH=off` | no token, also on the network (a trusted network only) |
+| `XEN_CONSOLE_TOKEN` | the console sign-in token (16 to 256 printable characters without spaces, 6 or more different ones); the app asks for it once per browser session |
+| `XEN_CONSOLE_AUTH=off` | no sign-in, also on the network (a trusted network only); in the file it wins over a token kept there for later |
 | `XEN_CONSOLE_HOSTS` | host names, comma separated, the console answers to besides its address and `localhost` (others get 421: DNS rebinding) |
-| `XEN_ADMIN_TOKEN` | the engine's admin token: passed to the server the console launches and sent with the console's own engine calls |
+| `XEN_ADMIN_TOKEN` | the engine's admin token. Empty (the usual case): the console makes its own at first start (32 random bytes in `console.json`), passes it to every server it launches and sends it with its own engine calls; the Keys screen shows its state and can regenerate it, never the token. Set: the console uses this one |
 
-A token set in the app is kept as a salted SHA-256 in `models/console/console.json` (mode 0600). After 5 wrong tokens
-from one address each further try waits a second longer (up to 30 s). Every request that changes something must carry
-the header `X-Xenithium-Console: 1` (the app sends it; another site's form cannot).
+A sign-in token set in the app without a file is kept as a salted SHA-256 in `models/console/console.json` (mode 0600).
+After 5 wrong tokens from one address each further try waits a second longer (up to 30 s). Every request that changes
+something must carry the header `X-Xenithium-Console: 1` (the app sends it; another site's form cannot).
 
-Files under `models/console/` (git-ignored with the rest of `models/`): `console.json` (access, the admin token when
-set here, the tariff, and the sections later parts add), `keys.json` (the server's API keys), `energy/<date>.jsonl`
-(the energy log), `logs/<date>.log` (the console's own log lines), `versions/<model>/` (the settings files before each
-of the last 20 writes, for undo), `bench/runs/<id>/results.json` and `bench/presets/<name>.json` (benchmarks),
-`lab/exp-<n>.json` (Lab experiments).
+Files under `models/console/` (git-ignored with the rest of `models/`): `console.json` (the console's admin token,
+access when set without a file, the tariff, and the sections later parts add), `keys.json` (the server's API keys),
+`energy/<date>.jsonl` (the energy log), `logs/<date>.log` (the console's own log lines), `versions/<model>/` (the
+settings files before each of the last 20 writes, for undo), `bench/runs/<id>/results.json` and
+`bench/presets/<name>.json` (benchmarks), `lab/exp-<n>.json` (Lab experiments).
 
 Power and cost. Once a second the console reads each xe card's board energy counter (hwmon `energy<N>_input`, label
 `card`) and, where this user may read it, the host's RAPL counter (`/sys/class/powercap/intel-rapl:<N>`, on AMD too);
@@ -352,8 +357,8 @@ is already spent) raises the `budget_over` alert, and a card counter that stops 
 API keys. `keys.json` (format `xenithium.keys/1`, mode 0600, written whole and renamed into place) holds each key's
 SHA-256 and a hint, never the key; the server reads it through `XEN_API_KEYS_FILE` and picks up a change within a
 second. An entry written by hand may give `"key"` (the key itself, 16+ characters) instead of `"sha256"`: the server
-hashes it on reading, and the console's next write stores it as `sha256` + hint (`keys.example.json`). A key is the
-one the app sends or, when the request has none, 32 random bytes the console generates and
+hashes it on reading, and the console's next write stores it as `sha256` + hint (`config/keys.example.json`). A key is
+the one the app sends or, when the request has none, 32 random bytes the console generates and
 returns once. A launch from the web console writes an empty `keys.json` first when there is none, so the server it
 starts watches the file and takes the first key without a restart. Once the file exists, a launch from either
 launcher (web or terminal) names it in its settings file (`XEN_API_KEYS_FILE=<absolute path>`) unless the model's
