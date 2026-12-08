@@ -11,7 +11,9 @@
 // split, a short last split); and bit-exact identities: run-to-run; an eager pos_bound == the capacity bound (the
 // grid's split count differs, the cut does not); "4 rows at P" == "1 row at P" and "2 rows at P + 2"; two
 // segments of 2 rows (records) == one 4-row segment; identity page table == a permuted table in a pool twice the
-// size (unused pages poisoned); two cards: both cards' out bit-identical.
+// size (unused pages poisoned); two cards: both cards' out bit-identical. The attention-group and tree-vs-chain
+// identities hold the decode fa body off; the body (long chains, wide trees) is gated within a bound of the segment
+// kernels (test_decode_fa).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -419,6 +421,60 @@ std::vector<uint16_t> rand_x(int H, std::mt19937 &rng, std::vector<std::vector<f
   return xb;
 }
 
+// The decode fa body's switch (gqa_decode_fa_set) held for a scope. A segment-kernel identity (the auto group ==
+// forced groups, tree rows == the chain over their ancestors) holds it off: `auto` takes the fa body for a long chain
+// or a wide tree (gqa.cpp's kDfa* row and context thresholds), which sums in another order. test_decode_fa gates the
+// body itself.
+class DecodeFaScope {
+ public:
+  explicit DecodeFaScope(bool on) : was_on_(k::gqa_decode_fa()) { k::gqa_decode_fa_set(on); }
+  ~DecodeFaScope() { k::gqa_decode_fa_set(was_on_); }
+  DecodeFaScope(const DecodeFaScope &) = delete;
+  DecodeFaScope &operator=(const DecodeFaScope &) = delete;
+
+ private:
+  bool was_on_;
+};
+
+// A card's KV cache (identity page table: cap / 64 pages), codes and scales, to put back between steps.
+struct KvSnapshot {
+  std::vector<uint8_t> k, v;
+  std::vector<float> ks, vs;
+};
+KvSnapshot snapshot_kv(const Card &cd) {
+  const auto &s = cd.s;
+  const size_t pages = static_cast<size_t>(cd.c.max_tokens) / 64;
+  return {rd(*cd.q, cd.c.k, pages * k::gqa_page_kv_bytes(s)), rd(*cd.q, cd.c.v, pages * k::gqa_page_v_bytes(s)),
+          rd(*cd.q, cd.c.ks, pages * k::gqa_page_scale_floats(s)), rd(*cd.q, cd.c.vs, pages * k::gqa_page_vscale_floats(s))};
+}
+void restore_kv(Card &cd, const KvSnapshot &sn) {
+  cd.q->memcpy(cd.c.k, sn.k.data(), sn.k.size());
+  cd.q->memcpy(cd.c.v, sn.v.data(), sn.v.size());
+  cd.q->memcpy(cd.c.ks, sn.ks.data(), sn.ks.size() * 4);
+  cd.q->memcpy(cd.c.vs, sn.vs.data(), sn.vs.size() * 4).wait();
+}
+// x uploaded by upload_x, released before the card is (a loop of steps would otherwise hold one per step)
+void release_x(xenithium::Fabric &f, Card &cd, bf16 *x) {
+  f.release(x);
+  cd.mem.erase(std::find(cd.mem.begin(), cd.mem.end(), static_cast<void *>(x)));
+}
+// One card's context from position `from` to `to`: steps of up to 4 random rows on the auto group (under the decode
+// fa body's row thresholds, so the cache is the same with the body on or off). Returns the context's new end.
+int extend_context(Run &run, std::mt19937 &rng, int from, int to) {
+  Card &cd = run.cards[0];
+  constexpr int kContextStepRows = 4;
+  int p = from;
+  while (p < to) {
+    const int n = std::min(kContextStepRows, to - p);
+    auto x = upload_x(run.f, run.cards, rand_x(cd.s.hidden, rng));
+    run.attn_rows = 0, run.attn_grf = 0;
+    run.step(n, {p}, p + n, x);
+    release_x(run.f, cd, x[0]);
+    p += n;
+  }
+  return p;
+}
+
 // The history: steps of 1-4 rows (accepts 1-4) to past 4,096 tokens; checks on the first steps, across the
 // 4,096-token split change and at the end; then the identities at the end position.
 void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards, const std::string &name) {
@@ -529,7 +585,8 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int ncards, 
   {  // every attention group (2 / 4 / 8 rows, 128 / 256 GRF, two 2-row segments) == groups of
      // one row, bit for bit (attn and out of every row), at P and across the tiles-per-split change at 4,096 tokens
      // (rows at 4,094..4,097 and 4,090..4,097 straddle it: two classes); the per-row kernel of within
-     // the fp-order bound of it
+     // the fp-order bound of it. 8 rows at 4,090 would take the decode fa body under `auto` (DecodeFaScope).
+    const DecodeFaScope segment_kernels(false);
     const size_t ok = cards[0].s.o_k();
     auto attn_of = [&](int rows) { return rd16(*cards[0].q, cards[0].sc.attn, static_cast<size_t>(rows) * ok); };
     const int G = cards[0].s.grp();
@@ -1536,8 +1593,10 @@ void test_rows_select(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int cap
 // group (1 / 2 / 4 / 8 rows, 128 / 256 GRF); then gqa_kv_move of an accepted path == the chain's K / V bytes.
 // The same gate runs under a decode attention numerics mode (dec_qk / dec_p_lo: the tree step and
 // its chain references all run in the mode; its groups are 1 row at 128 / 256 GRF and 2 / 4 rows at 256).
+// The auto group of a 16-row tree from 1,024 tokens would take the decode fa body (DecodeFaScope).
 void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bool lo = true, const char *mode = "") {
   const std::string label = std::string("tree steps, ") + kv_name(kv) + " KV" + (*mode ? std::string(", ") + mode : std::string()) + ":";
+  const DecodeFaScope segment_kernels(false);
   const int H = m.s.hidden, cap = 4608;
   const auto rope = k::qsa_rope_table(cap, 64, 1e7, k::QsaYarn{});
   std::vector<Card> cards;
@@ -1548,21 +1607,6 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
   const auto &s = cd.s;
   Run run{f, cards};
   std::mt19937 rng(234);
-  const size_t NP = cap / 64, pb = k::gqa_page_kv_bytes(s), pbv = k::gqa_page_v_bytes(s), ps = k::gqa_page_scale_floats(s), psv = k::gqa_page_vscale_floats(s);
-  struct Snap {
-    std::vector<uint8_t> k, v;
-    std::vector<float> ks, vs;
-  };
-  auto snap = [&]() {
-    Snap sn{rd(*cd.q, cd.c.k, NP * pb), rd(*cd.q, cd.c.v, NP * pbv), rd(*cd.q, cd.c.ks, NP * ps), rd(*cd.q, cd.c.vs, NP * psv)};
-    return sn;
-  };
-  auto restore = [&](const Snap &sn) {
-    cd.q->memcpy(cd.c.k, sn.k.data(), sn.k.size());
-    cd.q->memcpy(cd.c.v, sn.v.data(), sn.v.size());
-    cd.q->memcpy(cd.c.ks, sn.ks.data(), sn.ks.size() * 4);
-    cd.q->memcpy(cd.c.vs, sn.vs.data(), sn.vs.size() * 4).wait();
-  };
   const size_t ok = s.o_k();
   auto attn_of = [&](int rows) { return rd(*cd.q, reinterpret_cast<const uint16_t *>(cd.sc.attn), static_cast<size_t>(rows) * ok); };
   auto out_of = [&](int rows) { return rd(*cd.q, reinterpret_cast<const uint16_t *>(cd.out), static_cast<size_t>(rows) * H); };
@@ -1577,16 +1621,8 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
   const std::vector<G> groups = exact ? std::vector<G>{{0, 0}, {1, 128}, {2, 256}, {4, 256}, {8, 256}, {2, 128}} : std::vector<G>{{0, 0}, {1, 128}, {1, 256}, {2, 256}, {4, 256}};
   int p = 0, bad = 0, checked = 0, bad_mv = 0, moved = 0;
   for (const int P : {57, 1020, 4090}) {
-    while (p < P) {  // the context: 4-row steps of random rows
-      const int n = std::min(4, P - p);
-      auto x = upload_x(f, cards, rand_x(H, rng));
-      run.attn_rows = 0, run.attn_grf = 0;
-      run.step(n, {p}, p + n, x);
-      f.release(x[0]);
-      cd.mem.erase(std::find(cd.mem.begin(), cd.mem.end(), static_cast<void *>(x[0])));
-      p += n;
-    }
-    const Snap base = snap();
+    p = extend_context(run, rng, p, P);
+    const KvSnapshot base = snapshot_kv(cd);
     for (size_t ti = 0; ti < trees.size(); ++ti) {
       const auto &par = trees[ti];
       const int R = static_cast<int>(par.size());
@@ -1611,18 +1647,17 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
         std::vector<uint16_t> xc(16ull * H, 0);
         for (size_t i = 0; i < path.size(); ++i) std::copy(xb.begin() + static_cast<ptrdiff_t>(path[i]) * H, xb.begin() + static_cast<ptrdiff_t>(path[i] + 1) * H, xc.begin() + static_cast<ptrdiff_t>(i) * H);
         auto xcd = upload_x(f, cards, xc);
-        restore(base);
+        restore_kv(cd, base);
         run.attn_rows = 1, run.attn_grf = 128, run.tree = false;
         const int n = static_cast<int>(path.size());
         run.step(n, {P}, P + n, xcd);
         const auto a = attn_of(n), o = out_of(n);
         ref_attn[static_cast<size_t>(j)].assign(a.end() - static_cast<ptrdiff_t>(ok), a.end());
         ref_out[static_cast<size_t>(j)].assign(o.end() - H, o.end());
-        f.release(xcd[0]);
-        cd.mem.erase(std::find(cd.mem.begin(), cd.mem.end(), static_cast<void *>(xcd[0])));
+        release_x(f, cd, xcd[0]);
       }
       for (const auto &gg : groups) {
-        restore(base);
+        restore_kv(cd, base);
         run.attn_rows = gg.rows, run.attn_grf = gg.grf, run.tree = true;
         run.step(R, rec, P + R, x, k::kSegRec, R);
         run.tree = false;
@@ -1643,16 +1678,15 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
         k::GqaMove mv;
         for (size_t i = 0; i < path.size(); ++i) mv.from[mv.n] = path[i], mv.to[mv.n] = static_cast<int>(i), ++mv.n;
         k::gqa_kv_move(*cd.q, s, &cd.c, 1, 0, P, mv).wait();
-        const Snap tree = snap();
+        const KvSnapshot tree = snapshot_kv(cd);
         std::vector<uint16_t> xc(16ull * H, 0);
         for (size_t i = 0; i < path.size(); ++i) std::copy(xb.begin() + static_cast<ptrdiff_t>(path[i]) * H, xb.begin() + static_cast<ptrdiff_t>(path[i] + 1) * H, xc.begin() + static_cast<ptrdiff_t>(i) * H);
         auto xcd = upload_x(f, cards, xc);
-        restore(base);
+        restore_kv(cd, base);
         run.attn_rows = 0, run.attn_grf = 0;
         run.step(static_cast<int>(path.size()), {P}, P + static_cast<int>(path.size()), xcd);
-        const Snap chain = snap();
-        f.release(xcd[0]);
-        cd.mem.erase(std::find(cd.mem.begin(), cd.mem.end(), static_cast<void *>(xcd[0])));
+        const KvSnapshot chain = snapshot_kv(cd);
+        release_x(f, cd, xcd[0]);
         for (size_t i = 0; i < path.size(); ++i) {
           const int t = P + static_cast<int>(i);
           for (int h = 0; h < s.hkv(); ++h) {
@@ -1672,9 +1706,8 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
           }
         }
       }
-      f.release(x[0]);
-      cd.mem.erase(std::find(cd.mem.begin(), cd.mem.end(), static_cast<void *>(x[0])));
-      restore(base);
+      release_x(f, cd, x[0]);
+      restore_kv(cd, base);
     }
   }
   run.attn_rows = 0, run.attn_grf = 0;
@@ -1684,6 +1717,109 @@ void test_tree(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int qk = 0, bo
   expect(bad == 0, what);
   std::snprintf(what, sizeof what, "%s gqa_kv_move of the accepted paths == the chain's K / V bytes (%d token-heads, %d differ)", label.c_str(), moved, bad_mv);
   expect(bad_mv == 0, what);
+  free_card(f, cd);
+}
+
+// The decode fa body (gqa_attn_fa_decode), which `auto` takes for a step's one segment past gqa.cpp's kDfa*
+// thresholds: a chain of 9+ rows from 1,024 tokens of context or of 5+ rows from 4,096, a DDTree of 12+ rows. It
+// reads K / V in the mode's numerics (int8 q.k for dec_qk 1, P lo where the mode keeps it; dec_qk 2's hi + lo q codes
+// run as bf16 q.k there) and sums the softmax in its own order, so its gate is a bound, not bit for bit: every
+// segment with the body on vs the same step on the segment kernels (whose tree rows test_tree proves equal to the
+// chain over their ancestors), rms-relative over all rows plus a cap on the worst element; the body run-to-run
+// bit-identical; and some bits differ, so the body did run.
+struct DecodeFaMode {
+  int qk = 0;
+  bool lo = true;
+  const char *name = "";
+  double rms_rel_bound = 0, worst_bound = 0;  // vs the segment kernels in the same mode
+};
+// The bounds: the worst element at 1/64 of max(|ref|, row rms) with P lo (this file's fp-order bound) and 1/32 with P
+// hi only (there the two bodies differ in 12-19 % of the attn elements, against under 0.1 % with P lo); the
+// rms-relative error at 1e-3 / 5e-3, 2-3x what both KV formats read on an Arc Pro B70 (worst 0.0082 / 0.0139,
+// rms-relative 3.2e-4 / 2.4e-3). By arithmetic, one row of the 111 compared that reads the wrong tokens (an output
+// unrelated to the reference: rms-relative ~1.4) reads ~0.13.
+const DecodeFaMode kDecodeFaModes[] = {{.qk = 0, .lo = true, .name = "exact", .rms_rel_bound = 1e-3, .worst_bound = 1.0 / 64},
+                                       {.qk = 0, .lo = false, .name = "fast", .rms_rel_bound = 5e-3, .worst_bound = 1.0 / 32},
+                                       {.qk = 1, .lo = true, .name = "int8", .rms_rel_bound = 1e-3, .worst_bound = 1.0 / 64},
+                                       {.qk = 1, .lo = false, .name = "int8-fast", .rms_rel_bound = 5e-3, .worst_bound = 1.0 / 32},
+                                       {.qk = 2, .lo = false, .name = "fast on int8 (hi + lo q codes)", .rms_rel_bound = 5e-3, .worst_bound = 1.0 / 32}};
+struct DecodeSegment {
+  int pos = 0, rows = 0;
+  std::vector<int> parents{};  // a DDTree's parent per row (row 0: -1); empty: a chain
+};
+struct DecodeStepOut {
+  std::vector<float> attn, out;
+};
+
+// One step of `seg` on card 0 from the cache `base`, the decode fa body on or off.
+DecodeStepOut run_decode_segment(Run &run, const DecodeSegment &seg, const std::vector<bf16 *> &x, const KvSnapshot &base, bool fa_body) {
+  Card &cd = run.cards[0];
+  restore_kv(cd, base);
+  const DecodeFaScope body(fa_body);
+  run.attn_rows = 0, run.attn_grf = 0;
+  if (seg.parents.empty()) {
+    run.step(seg.rows, {seg.pos}, seg.pos + seg.rows, x);
+  } else {
+    uint64_t parents_word = k::kTreeFlag;
+    for (int j = 1; j < seg.rows; ++j) parents_word |= static_cast<uint64_t>(seg.parents[static_cast<size_t>(j)]) << (4 * j);
+    std::vector<int32_t> rec(k::kSegRec, 0);
+    rec[k::kSegPos] = seg.pos;
+    k::rec_word_set(rec.data(), k::kSegTree, k::kSegTreeHi, parents_word);
+    run.tree = true;
+    run.step(seg.rows, rec, seg.pos + seg.rows, x, k::kSegRec, seg.rows);
+    run.tree = false;
+  }
+  return {rd16(*cd.q, cd.sc.attn, static_cast<size_t>(seg.rows) * cd.s.o_k()), rd16(*cd.q, cd.out, static_cast<size_t>(seg.rows) * cd.s.hidden)};
+}
+
+void test_decode_fa(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const DecodeFaMode &md) {
+  const std::string label = std::string("decode fa body, ") + kv_name(kv) + " KV, " + md.name + ":";
+  const int H = m.s.hidden, cap = 4608;
+  const auto rope = k::qsa_rope_table(cap, 64, 1e7, k::QsaYarn{});
+  std::vector<Card> cards;
+  cards.push_back(make_card(f, 0, m, kv, 1, cap, rope));
+  Card &cd = cards[0];
+  cd.s.dec_qk = md.qk, cd.s.dec_p_lo = md.lo;
+  Run run{f, cards};
+  std::mt19937 rng(911);
+  const size_t ok = cd.s.o_k();
+  const std::vector<int> tree12 = {-1, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7};
+  const std::vector<int> tree16 = {-1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 10, 11, 8, 13, 14};
+  // each step's rows across a page boundary (from 1,020) and across the 4,096-token split change (from 4,090; 6 rows
+  // are the shortest chain there that the body takes: its context then reaches 4,096)
+  const std::vector<DecodeSegment> segments = {{1020, 9}, {1020, 16}, {1020, 12, tree12}, {1020, 16, tree16},
+                                               {4090, 6}, {4090, 8},  {4090, 16},         {4090, 12, tree12}, {4090, 16, tree16}};
+  BoundCmp ba, bo;
+  bool repeatable = true;
+  int p = 0, steps = 0, engaged = 0;
+  for (const int P : {1020, 4090}) {
+    p = extend_context(run, rng, p, P);
+    const KvSnapshot base = snapshot_kv(cd);
+    for (const DecodeSegment &seg : segments) {
+      if (seg.pos != P) continue;
+      auto xb = rand_x(H, rng);
+      const auto x2 = rand_x(H, rng);  // 16 rows of x
+      xb.insert(xb.end(), x2.begin(), x2.end());
+      auto x = upload_x(f, cards, xb);
+      const DecodeStepOut on = run_decode_segment(run, seg, x, base, true);
+      const DecodeStepOut again = run_decode_segment(run, seg, x, base, true);
+      const DecodeStepOut off = run_decode_segment(run, seg, x, base, false);
+      release_x(f, cd, x[0]);
+      repeatable &= on.attn == again.attn && on.out == again.out;
+      engaged += on.attn != off.attn;
+      for (int r = 0; r < seg.rows; ++r) {
+        ba.add_rowf(&on.attn[static_cast<size_t>(r) * ok], &off.attn[static_cast<size_t>(r) * ok], static_cast<int>(ok));
+        bo.add_rowf(&on.out[static_cast<size_t>(r) * H], &off.out[static_cast<size_t>(r) * H], H);
+      }
+      ++steps;
+    }
+    restore_kv(cd, base);
+  }
+  expect(repeatable, label + " " + std::to_string(steps) + " chain and tree steps run-to-run bit-identical (attn, out)");
+  expect(engaged == steps, label + " every step differs from the segment kernels' (the fa body ran): " + std::to_string(engaged) + " of " + std::to_string(steps));
+  expect(ba.rms_rel() <= md.rms_rel_bound && bo.rms_rel() <= md.rms_rel_bound && ba.ok(md.worst_bound, 1.0) && bo.ok(md.worst_bound, 1.0),
+         label + " vs the segment kernels: attn " + ba.text() + ", rms-rel " + std::to_string(ba.rms_rel()) + "; out " + bo.text() + ", rms-rel " +
+             std::to_string(bo.rms_rel()));
   free_card(f, cd);
 }
 
@@ -1937,6 +2073,7 @@ int main(int argc, char **argv) {
     test_tree(f, m6, k::QsaKv::i8, 0, false, "fast");
     test_tree(f, m6, k::QsaKv::bf16, 0, false, "fast");
     test_tree(f, m6, k::QsaKv::i8v4, 1, false, "int8-fast");
+    for (const DecodeFaMode &md : kDecodeFaModes) test_decode_fa(f, m6, k::QsaKv::i8, md);
     test_tree_v4_partial_permuted(f, m6, 0, true, "exact");
     test_tree_v4_partial_permuted(f, m6, 1, false, "int8-fast");
     test_tree_v4_vs_int8(f, m6);
@@ -1959,6 +2096,7 @@ int main(int argc, char **argv) {
     test_decode(f, m6, k::QsaKv::i8v4, 1, "h 512, 12 q / 2 kv heads");
     if (two) test_decode(f, m6, k::QsaKv::i8v4, 2, "h 512, 12 q / 2 kv heads");
     test_long(f, m6, k::QsaKv::i8v4);
+    for (const DecodeFaMode &md : kDecodeFaModes) test_decode_fa(f, m6, k::QsaKv::i8v4, md);
     test_rows(f, m6, k::QsaKv::i8v4, 1);
     if (two) test_rows(f, m6, k::QsaKv::i8v4, 2);
   } catch (const std::exception &e) {

@@ -965,6 +965,7 @@ sycl::event gqa_lora_qkv(sycl::queue &q, int m, const bf16 *x, const GqaWeights 
 }
 
 void gqa_decode_fa_set(bool on) { g_dec_fa_on = on; }
+bool gqa_decode_fa() { return g_dec_fa_on; }
 
 GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                      const GqaStep &step, const GqaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {

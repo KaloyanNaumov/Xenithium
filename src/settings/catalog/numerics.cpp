@@ -243,7 +243,7 @@ constexpr Setting kEntries[] = {
          "to the auto KV pool.\n"
          "Note: flint takes exact or dequant; a8 runs as dequant there."},
     {.key = "XEN_ATTN_DEC_FA", .flag = "--attn-dec-fa", .label = "Decode attention: fa body", .group = Group::numerics, .kind = Kind::toggle,
-     .bind = bind<&serve::Options::attn_dec_fa>(), .value_hint = "0|1", .needs = {Capability::dense_step},
+     .bind = bind<&serve::Options::attn_dec_fa>(), .value_hint = "0|1", .needs = {Capability::dense_step}, .output = Output::numerics,
      .brief = "qwen35: a decode step with one long chain of guesses (9 or more rows from 1,024 tokens of context, 5 or more from 4,096) or "
          "a wide guess tree (12 or more rows) attends on the prompt's attention body, which does it in one pass without a merge.\n"
          "\n"
@@ -251,10 +251,12 @@ constexpr Setting kEntries[] = {
          "`off`  every decode step uses the segment kernels\n"
          "\n"
          "Gives: + decode speed with speculative chains and trees at long context.\n"
-         "Note: not used with the trained page selection or page-selected attention."},
+         "Note: the body adds up the attention in another order than the segment kernels, so `on` and `off` give slightly different "
+         "replies. With `XEN_DECODE_ATTN=fast` on an 8-bit KV cache it multiplies queries and keys in bf16, where the segment kernels use two "
+         "8-bit codes per query. Not used with the trained page selection or page-selected attention."},
     {.key = "XEN_ATTN_TAIL", .flag = "--attn-tail", .label = "Prefill attention: context splits", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kAttnTailChoices}, .bind = bind<&serve::Options::attn_tail>(), .value_hint = "0|1|2", .needs = {Capability::gqa_prefill},
-     .hidden = true,
+     .output = Output::numerics, .hidden = true,
      .brief = "qwen35 / llama: how the prompt's attention splits its work over the context when a call does not fill whole waves of GPU work-groups.\n"
          "\n"
          "`2`  as 1, and a short call (under ~640 rows on two cards: a short resumed turn, a tool result) splits every work-group\n"

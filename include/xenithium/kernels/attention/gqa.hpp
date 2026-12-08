@@ -426,8 +426,10 @@ void gqa_attn_fa_set_tail(int mode);
 int gqa_attn_fa_tail();
 
 // A decode step's one segment (a long chain, a wide DDTree) on the fa body instead of the segment kernels and the merge
-// (process-wide; XEN_ATTN_DEC_FA, default on); off keeps every decode step on the segment kernels.
+// (process-wide; XEN_ATTN_DEC_FA, default on); off keeps every decode step on the segment kernels. The body sums in
+// another order than the segment kernels and their merge, so a step it takes differs from them in the last bits.
 void gqa_decode_fa_set(bool on);
+[[nodiscard]] bool gqa_decode_fa();
 
 // page_sets (null = every page): each row block walks its pages of gqa_select_rows instead of the
 // whole context (the SEL instances: grp 6 at head_dim 256, 16 / 32 / 40 rows per group; exact numerics on either KV,
