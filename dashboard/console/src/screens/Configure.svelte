@@ -4,6 +4,7 @@
   import Alert from '../components/Alert.svelte';
   import ConfigureTabs from '../components/ConfigureTabs.svelte';
   import Dialog from '../components/Dialog.svelte';
+  import HoldHeight from '../components/HoldHeight.svelte';
   import Icon from '../components/Icon.svelte';
   import MemoryPlanCard from '../components/MemoryPlanCard.svelte';
   import ModelBar from '../components/ModelBar.svelte';
@@ -95,7 +96,7 @@
   const editorAfter = $derived.by(() => {
     const at = cards.findIndex((g) => g.name === def?.group);
     const g = cards[at];
-    if (!g || !def || !rowsOf(g).some((r) => r.def.key === def.key)) return -1;
+    if (!g || !def || !isExpanded(g) || !rowsOf(g).some((r) => r.def.key === def.key)) return -1;
     return Math.min(cards.length - 1, (Math.floor(at / columns) + 1) * columns - 1);
   });
 
@@ -115,6 +116,23 @@
 
   function isOpen(g: SettingGroup): boolean {
     return g.read.length === 0 || s.openGroups.has(g.name);
+  }
+
+  /** A search shows every card it matches unfolded: the user is looking for a row. */
+  function isExpanded(g: SettingGroup): boolean {
+    return s.query.trim() !== '' || s.expandedGroups.has(g.name);
+  }
+
+  function toggleExpanded(group: string): void {
+    if (s.expandedGroups.has(group)) s.expandedGroups.delete(group);
+    else s.expandedGroups.add(group);
+  }
+
+  const allExpanded = $derived(cards.length > 0 && cards.every((g) => s.expandedGroups.has(g.name)));
+
+  function expandAll(on: boolean): void {
+    if (on) for (const g of cards) s.expandedGroups.add(g.name);
+    else s.expandedGroups.clear();
   }
 
   function rowsOf(g: SettingGroup): SettingRow[] {
@@ -231,7 +249,14 @@
 
 <svelte:window onkeydown={shortcut} />
 
-<PageHead title="Configure" sub={draft.saved ? `Saved in ${draft.saved.file}` : null}>
+<PageHead
+  title="Configure"
+  sub={draft.saved
+    ? `Saved in ${draft.saved.file}`
+    : draft.modelId && !draft.error
+      ? `Loading the settings of ${draft.modelId}…`
+      : null}
+>
   {#snippet actions()}<ConfigureTabs on="configure" modelId={draft.modelId} />{/snippet}
 </PageHead>
 
@@ -272,26 +297,6 @@
   </Alert>
 {/if}
 
-<MemoryPlanCard
-  plan={s.plan}
-  planning={s.planning}
-  planError={s.planError}
-  unservable={s.unservable}
-  problems={s.problems.filter((p) => p.source === 'plan' && (editorAfter < 0 || p.setting !== def?.key))}
-  waiting={s.invalid.length > 0}
-  cardName={app.machine?.cards[0]?.short ?? 'card'}
-  startLabel={willRestart ? 'Save and restart' : 'Save and launch'}
-  onfix={(key, v) => draft.set(key, v)}
-  ongoto={goTo}
-/>
-
-<div class="find-row">
-  <label class="field find">
-    Find a setting
-    <input class="inp" placeholder="Name, key or what it does" bind:value={s.query} />
-  </label>
-</div>
-
 {#snippet editorCard()}
   {#if def && rows}
     <div class="editor" bind:this={editor}>
@@ -312,47 +317,81 @@
   {/if}
 {/snippet}
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div
-  class="grid"
-  bind:this={grid}
-  bind:clientWidth={gridWidth}
-  style:grid-template-columns="repeat({columns}, minmax(0, 1fr))"
-  onkeydown={arrows}
->
-  {#each cards as g, i (g.name)}
-    <SettingGroupCard
-      name={g.name}
-      rows={rowsOf(g)}
-      unread={g.unread.length}
-      open={isOpen(g)}
-      changed={changedIn(g.name)}
-      problems={problemsIn(g.name)}
-      selected={def?.key ?? null}
-      onselect={choose}
-      ontoggle={() => toggleUnread(g.name)}
-    />
-    {#if i === editorAfter}{@render editorCard()}{/if}
-  {/each}
-</div>
-{#if !draft.catalogue}
-  <p class="lbl foot">Loading settings…</p>
-{:else if groups.length === 0}
-  <p class="lbl foot">No setting matches "{s.query}".</p>
-{/if}
-{#if unreadOnly.length > 0}
-  <p class="lbl foot">
-    Not read by this model: {unreadGroupsText(unreadOnly)} ·
-    <button
-      type="button"
-      class="link"
-      aria-expanded={s.unreadGroupsShown}
-      onclick={() => (s.unreadGroupsShown = !s.unreadGroupsShown)}
-    >
-      {s.unreadGroupsShown ? 'Hide' : 'Show'}
-    </button>
-  </p>
-{/if}
+<HoldHeight holding={!draft.catalogue && !draft.error}>
+  <MemoryPlanCard
+    plan={s.plan}
+    planning={s.planning}
+    planError={s.planError}
+    unservable={s.unservable}
+    problems={s.problems.filter((p) => p.source === 'plan' && (editorAfter < 0 || p.setting !== def?.key))}
+    waiting={s.invalid.length > 0}
+    cardName={app.machine?.cards[0]?.short ?? 'card'}
+    startLabel={willRestart ? 'Save and restart' : 'Save and launch'}
+    onfix={(key, v) => draft.set(key, v)}
+    ongoto={goTo}
+  />
+
+  <div class="find-row">
+    <label class="field find">
+      Find a setting
+      <input class="inp" placeholder="Name, key or what it does" bind:value={s.query} />
+    </label>
+    {#if cards.length > 0 && s.query.trim() === ''}
+      <button
+        type="button"
+        class="btn quiet"
+        aria-expanded={allExpanded}
+        onclick={() => expandAll(!allExpanded)}
+      >
+        {allExpanded ? 'Fold all' : 'Unfold all'}
+      </button>
+    {/if}
+  </div>
+
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="grid"
+    bind:this={grid}
+    bind:clientWidth={gridWidth}
+    style:grid-template-columns="repeat({columns}, minmax(0, 1fr))"
+    onkeydown={arrows}
+  >
+    {#each cards as g, i (g.name)}
+      <SettingGroupCard
+        name={g.name}
+        rows={rowsOf(g)}
+        unread={g.unread.length}
+        open={isOpen(g)}
+        expanded={isExpanded(g)}
+        changed={changedIn(g.name)}
+        problems={problemsIn(g.name)}
+        selected={def?.key ?? null}
+        onselect={choose}
+        ontoggle={() => toggleUnread(g.name)}
+        onexpand={() => toggleExpanded(g.name)}
+      />
+      {#if i === editorAfter}{@render editorCard()}{/if}
+    {/each}
+  </div>
+  {#if !draft.catalogue}
+    <p class="lbl foot">Loading settings…</p>
+  {:else if groups.length === 0}
+    <p class="lbl foot">No setting matches "{s.query}".</p>
+  {/if}
+  {#if unreadOnly.length > 0}
+    <p class="lbl foot">
+      Not read by this model: {unreadGroupsText(unreadOnly)} ·
+      <button
+        type="button"
+        class="link"
+        aria-expanded={s.unreadGroupsShown}
+        onclick={() => (s.unreadGroupsShown = !s.unreadGroupsShown)}
+      >
+        {s.unreadGroupsShown ? 'Hide' : 'Show'}
+      </button>
+    </p>
+  {/if}
+</HoldHeight>
 
 <div class="card bar" role="region" aria-label="Unsaved changes">
   <span class="what">
@@ -472,7 +511,10 @@
 <style>
   .find-row {
     display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
     align-items: flex-end;
+    justify-content: space-between;
   }
   .find {
     flex: 0 1 420px;
@@ -483,7 +525,8 @@
   .grid {
     display: grid;
     gap: 12px;
-    align-items: stretch;
+    /* A folded card beside an unfolded one keeps its own height. */
+    align-items: start;
   }
   .editor {
     grid-column: 1 / -1;

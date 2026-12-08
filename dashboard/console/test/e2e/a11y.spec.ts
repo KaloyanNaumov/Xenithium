@@ -92,15 +92,6 @@ const DIALOGS: [string, string, (p: Page) => Promise<unknown>][] = [
     '#/power',
     (p) => p.getByRole('button', { name: 'Currency, off-peak hours and host power' }).click(),
   ],
-  ['run a benchmark', '#/benchmarks', (p) => p.getByRole('button', { name: 'Run a benchmark' }).click()],
-  [
-    'new benchmark preset',
-    '#/benchmarks',
-    async (p) => {
-      await p.getByRole('button', { name: 'Run a benchmark' }).click();
-      await p.getByRole('button', { name: 'New benchmark preset' }).click();
-    },
-  ],
   ['new experiment', '#/lab', (p) => p.getByRole('button', { name: 'New experiment' }).click()],
   ['add a key', '#/keys', (p) => p.getByRole('button', { name: 'Add a key' }).click()],
   ['delete a key', '#/keys', (p) => p.getByRole('button', { name: 'Delete key webui' }).click()],
@@ -133,6 +124,20 @@ for (const [name, hash, open] of DIALOGS)
     expect(await page.evaluate(() => document.activeElement !== document.body)).toBe(true);
   });
 
+/* ---------- Benchmarks' tabs ---------- */
+
+test("Benchmarks' Run and Presets tabs and the preset editor pass axe", async ({ page }) => {
+  await go(page, '#/benchmarks?tab=run');
+  await expect(page.getByRole('region', { name: 'Run a benchmark' })).toBeVisible();
+  await settled(page);
+  expect(await violations(page)).toEqual([]);
+  await go(page, '#/benchmarks?tab=presets');
+  await page.getByRole('button', { name: 'New benchmark preset' }).click();
+  await expect(page.getByRole('region', { name: 'New benchmark preset' })).toBeVisible();
+  await settled(page);
+  expect(await violations(page)).toEqual([]);
+});
+
 /* ---------- Configure's category cards ---------- */
 
 test('Configure with every category card open passes axe, wide and narrow, without sideways scrolling', async ({
@@ -141,6 +146,7 @@ test('Configure with every category card open passes axe, wide and narrow, witho
   await go(page, '#/configure?setting=XEN_DRAFTER_TREE');
   await page.getByRole('button', { name: 'Show', exact: true }).last().click();
   await expect(page.getByRole('group', { name: 'Adapters', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Unfold all' }).click();
   for (const width of [1440, 800]) {
     await page.setViewportSize({ width, height: 1000 });
     expect(await violations(page)).toEqual([]);
@@ -151,6 +157,7 @@ test('Configure with every category card open passes axe, wide and narrow, witho
 test('Configure with a plan the server refuses passes axe', async ({ page }) => {
   await go(page, '#/configure/qwen38-27b-swift15?setting=XEN_DRAFTER');
   await page.getByRole('button', { name: 'MTP', exact: true }).click();
+  await page.getByRole('button', { name: /^Capacity and memory/ }).click();
   await page.getByRole('button', { name: /^Streams at once/ }).click();
   await expect(page.getByRole('region', { name: 'Memory plan' })).toContainText('--drafter MTP');
   expect(await violations(page)).toEqual([]);

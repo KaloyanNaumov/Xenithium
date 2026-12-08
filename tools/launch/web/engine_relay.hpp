@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "alerts.hpp"
 #include "engine_client.hpp"
 #include "events.hpp"
 #include "xenithium/util/json.hpp"
@@ -57,7 +58,12 @@ class EngineRelay {
   // The interval the backend asks the engine for (engine-endpoints.md, the event stream: 250..5000, default 500).
   static constexpr int kTickIntervalMs = 500;
 
-  EngineRelay(EngineClient &engine, EventHub &hub);
+  // Streams the engine ends this many times in a row, each sooner than kStreamMinLife, raise the console alert
+  // kShortStreamsAlertId: the live numbers stay empty until the server is restarted.
+  static constexpr int kShortStreamsBeforeAlert = 3;
+  static constexpr const char *kShortStreamsAlertId = "engine-stream-short";
+
+  EngineRelay(EngineClient &engine, EventHub &hub, ConsoleAlerts &alerts);
   ~EngineRelay();
   EngineRelay(const EngineRelay &) = delete;
   EngineRelay &operator=(const EngineRelay &) = delete;
@@ -71,6 +77,10 @@ class EngineRelay {
   [[nodiscard]] std::vector<std::string> active_alerts() const;
   [[nodiscard]] const TickHistory &history() const { return history_; }
 
+  // The wait before asking again after the n-th stream in a row (n >= 1) that ended early: kRetry, doubled per
+  // stream up to kRetryMax, so an engine that ends every stream costs a few requests a minute, not one a second.
+  [[nodiscard]] static std::chrono::milliseconds retry_after_short_streams(int short_streams);
+
  private:
   // How a follow() ended: the stream was refused (it waited already), the engine ended it (after kStreamMinLife or
   // before), or the server it followed stopped or was replaced.
@@ -80,12 +90,19 @@ class EngineRelay {
 
   void run();
   [[nodiscard]] StreamEnd follow(const EngineEndpoint &e);
-  void wait_before_retry(std::chrono::milliseconds wait) const;
+  // Sleeps `wait`, or less when the relay stops or the endpoint is no longer server `pid`.
+  void wait_before_retry(std::chrono::milliseconds wait, int pid) const;
   void on_event(std::string_view name, std::string_view data);
   void set_connected(bool on);
+  // Counts a stream that ended early, raises the alert at kShortStreamsBeforeAlert and waits its retry delay.
+  void after_short_stream(int pid);
+  // A stream that lived, or another server: the count starts again and the alert clears.
+  void forget_short_streams();
 
   EngineClient &engine_;
   EventHub &hub_;
+  ConsoleAlerts &console_alerts_;
+  int short_streams_ = 0;  // streams in a row that ended early (the relay thread only)
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::thread thread_;

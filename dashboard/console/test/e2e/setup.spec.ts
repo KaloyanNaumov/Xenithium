@@ -27,6 +27,7 @@ test.describe('Configure', () => {
 
   test('every setting has its four rows, in order', async ({ page }) => {
     await go(page, '#/configure');
+    await page.getByRole('button', { name: 'Unfold all' }).click();
     for (const name of ['Streams at once', 'KV precision', 'MTP draft depth', 'Queue limit']) {
       await page.getByRole('button', { name: new RegExp(`^${name}`) }).click();
       await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
@@ -151,6 +152,7 @@ test.describe('Configure', () => {
     await go(page, '#/configure');
     await expect(page.getByRole('button', { name: /^Draft tree/ })).toHaveCount(0);
     const speculative = page.getByRole('group', { name: 'Speculative decoding' });
+    await speculative.getByRole('button', { name: /^Speculative decoding/ }).click();
     await expect(speculative).toContainText('2 more this model does not read');
     await speculative.getByRole('button', { name: 'Show' }).click();
     await page.getByRole('button', { name: /^Draft tree/ }).click();
@@ -168,6 +170,41 @@ test.describe('Configure', () => {
 
 test.describe('Configure, the category cards', () => {
   const card = (page: Page, name: string) => page.getByRole('group', { name, exact: true });
+
+  test('cards start folded; a heading, a search or a link unfolds one', async ({ page }) => {
+    await go(page, '#/configure');
+    const capacity = card(page, 'Capacity and memory');
+    const fold = capacity.getByRole('button', { name: /^Capacity and memory/ });
+    await expect(fold).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByRole('button', { name: /^Streams at once/ })).toHaveCount(0);
+    await fold.click();
+    await expect(fold).toHaveAttribute('aria-expanded', 'true');
+    await expect(capacity.getByRole('button', { name: /^Streams at once/ })).toBeVisible();
+    await fold.click();
+    await expect(page.getByRole('button', { name: /^Streams at once/ })).toHaveCount(0);
+    await page.getByLabel('Find a setting').fill('prefix cache');
+    await expect(
+      card(page, 'Prompt processing and cache').getByRole('button', { name: /^Prefix cache/ }),
+    ).toBeVisible();
+    await go(page, '#/configure?setting=XEN_QUEUE_LIMIT');
+    await expect(card(page, 'Queue').getByRole('button', { name: /^Queue$/ })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+  });
+
+  test('another model keeps the page where it was', async ({ page }) => {
+    await go(page, '#/configure');
+    await page.getByRole('button', { name: 'Unfold all' }).click();
+    // Not so far that the model bar leaves the window: a click on it would scroll it back into view.
+    await page.evaluate(() => window.scrollTo(0, 100));
+    const head = page.getByRole('heading', { name: 'Configure', level: 1 });
+    const top = await head.evaluate((e) => e.getBoundingClientRect().top);
+    await page.getByRole('button', { name: /^qwen38-27b-swift15/ }).click();
+    await expect(page.locator('main')).toContainText('Saved in models/qwen38-27b-swift15.env');
+    expect(await page.evaluate(() => window.scrollY)).toBe(100);
+    expect(Math.abs((await head.evaluate((e) => e.getBoundingClientRect().top)) - top)).toBeLessThan(2);
+  });
   // Where a box is on the page, not in the window: the same while the page scrolls to the selected setting.
   const place = (l: Locator) =>
     l.evaluate((e) => {
@@ -225,9 +262,13 @@ test.describe('Configure, the category cards', () => {
     await expect(main).toContainText('Not read by this model: Adapters (1) · Show');
     await expect(card(page, 'Adapters')).toHaveCount(0);
     await page.getByRole('button', { name: 'Show', exact: true }).last().click();
+    await expect(card(page, 'Adapters')).toContainText('1 setting');
+    await card(page, 'Adapters')
+      .getByRole('button', { name: /^Adapters/ })
+      .click();
     await expect(card(page, 'Adapters')).toContainText('This model does not read these');
     await card(page, 'Adapters')
-      .getByRole('button', { name: /^Adapter/ })
+      .getByRole('button', { name: /^Adapter\b/ })
       .click();
     await expect(main).toContainText('this model has no adapter support');
   });
@@ -264,6 +305,7 @@ test.describe('Configure, plans the server refuses', () => {
       'Will not load: --drafter MTP: this checkpoint has no MTP layer',
     );
     await expect(page.getByRole('button', { name: 'Save and launch' })).toBeDisabled();
+    await page.getByRole('button', { name: /^Capacity and memory/ }).click();
     await page.getByRole('button', { name: /^Streams at once/ }).click();
     await expect(plan).toContainText('Will not load: --drafter MTP: this checkpoint has no MTP layer');
     await expect(plan.locator('code')).toHaveCount(0);

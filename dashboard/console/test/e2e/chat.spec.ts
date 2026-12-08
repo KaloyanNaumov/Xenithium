@@ -86,6 +86,17 @@ test('settings belong to the chat and wrong ones are named', async ({ page }) =>
   await expect(page.locator('main')).toContainText('Greedy: the same prompt gives the same answer');
 });
 
+test('an answer cut at its token limit says so', async ({ page }) => {
+  await go(page, '#/chat');
+  const most = page.getByLabel('Most tokens in a reply');
+  await most.fill('12');
+  await most.blur();
+  await ask(page, 'Why does a bigger KV pool not slow down decode?');
+  const answer = page.locator('article');
+  await expect(answer).toContainText('The reply stopped at its token limit');
+  await expect(answer).not.toContainText('longer conversations fill those pages.');
+});
+
 test.describe('live', () => {
   test.use({ scenario: 'serving' });
   test('an answer can be stopped and what came is kept', async ({ page }) => {

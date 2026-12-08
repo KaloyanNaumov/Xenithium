@@ -670,8 +670,9 @@ void test_runs_end_to_end(const std::string &self) {
   const json::Value *results = run.get_object("results");
   const json::Value *streams = results ? results->get_array("streams") : nullptr;
   expect(streams && streams->arr.size() == 2 && number_at(streams->arr[1], "all_tok_s").value_or(0) > 0 && number_at(*results, "tokens_per_step") == 2.0 &&
-             number_at(*results, "accepted_per_step") == 1.0,
-         "bench: the run's tok/s at 1 and 2 streams, tokens and drafts accepted per step from the engine's counters");
+             number_at(*results, "accepted_per_step") == 1.0 && streams->arr[1].get("decode_tok_s") != nullptr &&
+             number_at(*results, "ttft_p95_s").value_or(0) > 0,
+         "bench: the run's tok/s at 1 and 2 streams (with the server's decode rate, null when it has no counters), tokens and drafts accepted per step from the engine's counters, the decode step's TTFT over its document prompts");
   expect(run.get_object("settings") && string_at(*run.get_object("settings"), "XEN_STUB") == "1" && int_at(*run.get_object("bench"), "prompt_tokens") == 64 &&
              bool_at(run, "exact") == true && string_at(*run.get_object("machine"), "gpu") == "Arc Pro B70" && string_at(run, "name") == "Current settings",
          "bench: settings from the config endpoint, the work, exactness and the cards recorded");

@@ -25,6 +25,10 @@ body {
   font-size: 14px;
   line-height: 1.45;
 }
+/* The scrollbar's room is kept while a page is too short to scroll, so a page never changes width as it loads. */
+html {
+  scrollbar-gutter: stable;
+}
 a {
   color: var(--link);
 }

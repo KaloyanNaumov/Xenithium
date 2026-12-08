@@ -214,6 +214,7 @@ export class ChatState {
       for await (const chunk of stream) {
         requestId = chunk.id;
         const delta = chunk.choices[0]?.delta;
+        if (chunk.choices[0]?.finish_reason === 'length') m = { ...m, cut: true };
         const text = delta?.content ?? '';
         const thought = delta?.reasoning ?? delta?.reasoning_content ?? '';
         if (text !== '' || thought !== '') {

@@ -767,7 +767,17 @@ export interface LogLine {
 /* ---------- console backend: benchmarks ---------- */
 
 export interface BenchResults {
-  streams: { streams: number; all_tok_s: number; per_stream_tok_s: number }[];
+  /**
+   * Per stream count: all_tok_s = every token over the wall time (end to end, prompt reading included; null when the
+   * sweep did not run that count), per_stream_tok_s = the median request's own decode rate, decode_tok_s = the server's
+   * tokens per second of its decode steps (null without its counters, or in runs made before it was recorded).
+   */
+  streams: {
+    streams: number;
+    all_tok_s: number | null;
+    per_stream_tok_s: number;
+    decode_tok_s?: number | null;
+  }[];
   tokens_per_step: number | null;
   accepted_per_step: number | null;
   ttft_p95_s: number | null;

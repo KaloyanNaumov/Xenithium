@@ -4,6 +4,7 @@
   import ConfigureTabs from '../components/ConfigureTabs.svelte';
   import Dialog from '../components/Dialog.svelte';
   import FilePick from '../components/FilePick.svelte';
+  import HoldHeight from '../components/HoldHeight.svelte';
   import Icon from '../components/Icon.svelte';
   import ModelBar from '../components/ModelBar.svelte';
   import NameDialog from '../components/NameDialog.svelte';
@@ -25,6 +26,8 @@
 
   const wanted = $derived(app.router.route.arg ?? app.draft.modelId ?? app.modelId);
   const askedId = $derived(app.router.route.query.get('id'));
+  /** Another model's presets are on their way: the page keeps its size until they are here. */
+  const loading = $derived(s.modelId !== null && s.catalogue === null && s.loadError === null);
 
   $effect(() => {
     if (wanted && wanted !== s.modelId) void s.open(wanted);
@@ -123,310 +126,318 @@
   </Alert>
 {/if}
 
-<div class="cols">
-  <section
-    class={['card list', dragging > 0 && 'drag']}
-    aria-label="Presets"
-    ondragenter={(e) => {
-      e.preventDefault();
-      dragging++;
-    }}
-    ondragover={(e) => e.preventDefault()}
-    ondragleave={() => (dragging = Math.max(0, dragging - 1))}
-    ondrop={drop}
-  >
-    <div class="row tools">
-      <button type="button" class="btn" disabled={!s.saved} onclick={() => (dialog = 'save')}>
-        Save current settings
-      </button>
-      <FilePick label="Import file" disabled={s.busy} onfile={(file) => void s.importFile(file)} />
-    </div>
-    {#each GROUPS as [source, title, empty] (source)}
-      {@const items = s.list.filter((x) => x.source === source && (!x.hidden || s.showHidden))}
-      <h2 class="list-head">{title}</h2>
-      {#each items as x (x.id)}
-        {@const right = side(x)}
-        <button type="button" class="list-row" aria-current={x.id === p?.id} onclick={() => s.select(x.id)}>
-          <span class={{ 't-muted': x.hidden }}>{x.name}{x.hidden ? ' (hidden)' : ''}</span>
-          <span class={['num tag', right.cls]}>{right.text}</span>
+<HoldHeight holding={loading}>
+  <div class="cols">
+    <section
+      class={['card list', dragging > 0 && 'drag']}
+      aria-label="Presets"
+      ondragenter={(e) => {
+        e.preventDefault();
+        dragging++;
+      }}
+      ondragover={(e) => e.preventDefault()}
+      ondragleave={() => (dragging = Math.max(0, dragging - 1))}
+      ondrop={drop}
+    >
+      <div class="row tools">
+        <button type="button" class="btn" disabled={!s.saved} onclick={() => (dialog = 'save')}>
+          Save current settings
         </button>
-      {:else}
-        <p class="lbl none">
-          {empty}
-          {#if source === 'bench'}<a href={href('benchmarks')}>Run quick benchmark</a>{/if}
-        </p>
-      {/each}
-    {/each}
-    {#if hiddenCount > 0}
-      <p class="lbl none">
-        <button type="button" class="link" onclick={() => (s.showHidden = !s.showHidden)}>
-          {s.showHidden ? 'Keep hidden ones out' : `Show ${f.plural(hiddenCount, 'hidden preset')}`}
-        </button>
-      </p>
-    {/if}
-    <div class="drop">
-      <b>Drop a .json here</b>
-      <span class="lbl">
-        A preset from another console, or a benchmark result. It is filed under the model it names.
-      </span>
-    </div>
-  </section>
-
-  {#if p}
-    <section class="card detail" aria-label={p.name}>
-      {#if s.notice}
-        <Alert
-          level={s.notice.level}
-          title={s.notice.title}
-          text={s.notice.text}
-          ondismiss={() => (s.notice = null)}
-        />
-      {/if}
-      <div>
-        <div class="row">
-          <h2 class="big">{p.name}</h2>
-          <span class="badge">{SOURCE[p.source]}</span>
-          {#if p.id === activeId}<span class="badge ok">✓ active</span>{/if}
-        </div>
-        <p class="lbl meta">
-          {#if p.source === 'builtin'}
-            {p.description}
-          {:else if p.source === 'bench'}
-            From <a href={href('benchmarks', null, { runs: String(p.run_id) })}>
-              run {p.run_id}
-            </a>{p.saved_at_ms ? `, ${f.day(p.saved_at_ms)}` : ''}{p.results
-              ? `, ${p.results.corpus} corpus`
-              : ''}. The preset keeps the run's settings and results.
-          {:else if p.source === 'import'}
-            Imported from <span class="mono">{p.file_name}</span>{p.engine?.commit
-              ? `, made with engine ${p.engine.commit}`
-              : ''}.
-          {:else}
-            Saved {p.saved_at_ms ? f.day(p.saved_at_ms) : ''} from Configure.
-          {/if}
-        </p>
+        <FilePick label="Import file" disabled={s.busy} onfile={(file) => void s.importFile(file)} />
       </div>
-
-      {#if applied}
-        {#if pending || restarting}
-          <Alert
-            level="ok"
-            title="Applied {f.plural(applied.n, 'change')} to {s.modelId}"
-            text={app.live || restarting
-              ? 'The server keeps running with the old settings until it restarts. Restart waits for running replies to finish.'
-              : 'They take effect at the next launch.'}
-          >
-            {#snippet actions()}
-              <button
-                type="button"
-                class="btn primary"
-                disabled={s.busy || restarting}
-                onclick={() => s.restart()}
-              >
-                <Icon name="restart" />{restarting ? 'Restarting…' : 'Restart now'}
-              </button>
-              <button type="button" class="btn" disabled={s.busy || restarting} onclick={() => s.undo()}>
-                Undo
-              </button>
-            {/snippet}
-          </Alert>
-        {:else if app.server?.state === 'stopped'}
-          <Alert
-            level="ok"
-            title="Applied {f.plural(applied.n, 'change')} to {s.modelId}"
-            text="They take effect at the next launch."
-          >
-            {#snippet actions()}
-              <button type="button" class="btn primary" disabled={s.busy} onclick={() => s.restart()}>
-                Launch
-              </button>
-              <button type="button" class="btn" disabled={s.busy} onclick={() => s.undo()}>Undo</button>
-            {/snippet}
-          </Alert>
+      {#each GROUPS as [source, title, empty] (source)}
+        {@const items = s.list.filter((x) => x.source === source && (!x.hidden || s.showHidden))}
+        <h2 class="list-head">{title}</h2>
+        {#each items as x (x.id)}
+          {@const right = side(x)}
+          <button type="button" class="list-row" aria-current={x.id === p?.id} onclick={() => s.select(x.id)}>
+            <span class={{ 't-muted': x.hidden }}>{x.name}{x.hidden ? ' (hidden)' : ''}</span>
+            <span class={['num tag', right.cls]}>{right.text}</span>
+          </button>
         {:else}
+          <p class="lbl none">
+            {empty}
+            {#if source === 'bench'}<a href={href('benchmarks')}>Run quick benchmark</a>{/if}
+          </p>
+        {/each}
+      {/each}
+      {#if hiddenCount > 0}
+        <p class="lbl none">
+          <button type="button" class="link" onclick={() => (s.showHidden = !s.showHidden)}>
+            {s.showHidden ? 'Keep hidden ones out' : `Show ${f.plural(hiddenCount, 'hidden preset')}`}
+          </button>
+        </p>
+      {/if}
+      <div class="drop">
+        <b>Drop a .json here</b>
+        <span class="lbl">
+          A preset from another console, or a benchmark result. It is filed under the model it names.
+        </span>
+      </div>
+    </section>
+
+    {#if p}
+      <section class="card detail" aria-label={p.name}>
+        {#if s.notice}
           <Alert
-            level="ok"
-            title="Serving with {app.server?.preset?.label ?? label}"
-            text="Undo is gone after a launch. The settings file keeps its earlier versions."
+            level={s.notice.level}
+            title={s.notice.title}
+            text={s.notice.text}
+            ondismiss={() => (s.notice = null)}
           />
         {/if}
-      {/if}
-
-      {#if shown?.measured}
-        {@const m = shown.measured}
-        <div class="inset">
-          <div class="spread">
-            <b>
-              {m.cmp
-                ? `Measured here, against ${m.base?.preset ?? m.base?.name ?? ''} (run ${m.base?.id})`
-                : s.elsewhere && p.machine
-                  ? `Measured on ${machineText(p.machine)}, not here`
-                  : 'Measured here'}
-            </b>
-            <span class="lbl">
-              {m.cmp ? 'same corpus, same cards, all streams' : `${m.results.corpus} corpus, all streams`}
-            </span>
+        <div>
+          <div class="row">
+            <h2 class="big">{p.name}</h2>
+            <span class="badge">{SOURCE[p.source]}</span>
+            {#if p.id === activeId}<span class="badge ok">✓ active</span>{/if}
           </div>
+          <p class="lbl meta">
+            {#if p.source === 'builtin'}
+              {p.description}
+            {:else if p.source === 'bench'}
+              From <a href={href('benchmarks', null, { runs: String(p.run_id) })}>
+                run {p.run_id}
+              </a>{p.saved_at_ms ? `, ${f.day(p.saved_at_ms)}` : ''}{p.results
+                ? `, ${p.results.corpus} corpus`
+                : ''}. The preset keeps the run's settings and results.
+            {:else if p.source === 'import'}
+              Imported from <span class="mono">{p.file_name}</span>{p.engine?.commit
+                ? `, made with engine ${p.engine.commit}`
+                : ''}.
+            {:else}
+              Saved {p.saved_at_ms ? f.day(p.saved_at_ms) : ''} from Configure.
+            {/if}
+          </p>
+        </div>
+
+        {#if applied}
+          {#if pending || restarting}
+            <Alert
+              level="ok"
+              title="Applied {f.plural(applied.n, 'change')} to {s.modelId}"
+              text={app.live || restarting
+                ? 'The server keeps running with the old settings until it restarts. Restart waits for running replies to finish.'
+                : 'They take effect at the next launch.'}
+            >
+              {#snippet actions()}
+                <button
+                  type="button"
+                  class="btn primary"
+                  disabled={s.busy || restarting}
+                  onclick={() => s.restart()}
+                >
+                  <Icon name="restart" />{restarting ? 'Restarting…' : 'Restart now'}
+                </button>
+                <button type="button" class="btn" disabled={s.busy || restarting} onclick={() => s.undo()}>
+                  Undo
+                </button>
+              {/snippet}
+            </Alert>
+          {:else if app.server?.state === 'stopped'}
+            <Alert
+              level="ok"
+              title="Applied {f.plural(applied.n, 'change')} to {s.modelId}"
+              text="They take effect at the next launch."
+            >
+              {#snippet actions()}
+                <button type="button" class="btn primary" disabled={s.busy} onclick={() => s.restart()}>
+                  Launch
+                </button>
+                <button type="button" class="btn" disabled={s.busy} onclick={() => s.undo()}>Undo</button>
+              {/snippet}
+            </Alert>
+          {:else}
+            <Alert
+              level="ok"
+              title="Serving with {app.server?.preset?.label ?? label}"
+              text="Undo is gone after a launch. The settings file keeps its earlier versions."
+            />
+          {/if}
+        {/if}
+
+        {#if shown?.measured}
+          {@const m = shown.measured}
+          <div class="inset">
+            <div class="spread">
+              <b>
+                {m.cmp
+                  ? `Measured here, against ${m.base?.preset ?? m.base?.name ?? ''} (run ${m.base?.id})`
+                  : s.elsewhere && p.machine
+                    ? `Measured on ${machineText(p.machine)}, not here`
+                    : 'Measured here'}
+              </b>
+              <span class="lbl">
+                {m.cmp ? 'same corpus, same cards, all streams' : `${m.results.corpus} corpus, all streams`}
+              </span>
+            </div>
+            <div class="scroll-x">
+              <table class="t clear">
+                <thead>
+                  <tr>
+                    <th><span class="vh">Streams</span></th>
+                    {#if m.cmp}<th class="r">{m.base?.preset ?? m.base?.name}</th>{/if}
+                    <th class="r">This preset</th>
+                    {#if m.cmp}<th class="r">Change</th>{/if}
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each m.results.streams as r (r.streams)}
+                    {@const c = m.cmp?.byStreams.find((x) => x.streams === r.streams)}
+                    <tr>
+                      <td>{f.plural(r.streams, 'stream')}</td>
+                      {#if m.cmp}<td class="r">{f.tokPerSec(c?.a)}</td>{/if}
+                      <td class="r"><b>{f.tokPerSec(r.all_tok_s)}</b></td>
+                      {#if m.cmp}
+                        <td
+                          class={[
+                            'r bold',
+                            (c?.change ?? 0) > 0.005 && 't-ok',
+                            (c?.change ?? 0) < -0.005 && 't-warning',
+                          ]}
+                        >
+                          {f.change(c?.change)}
+                        </td>
+                      {/if}
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+            {#if s.elsewhere}
+              <div class="row">
+                <button type="button" class="btn small" disabled={s.busy} onclick={() => s.benchmarkHere()}>
+                  Benchmark here
+                </button>
+                <span class="lbl">A quick run, about 6 minutes. Its results replace these.</span>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <ul class="checks">
+          {#each shown?.checks ?? [] as c (c.text)}
+            <li>
+              <span class={['icon', c.level === 'info' ? 't-muted' : `t-${c.level}`]} aria-hidden="true">
+                {ICON[c.level]}
+              </span>
+              <span><span class="vh">{WORD[c.level]}</span> {c.text}</span>
+            </li>
+          {/each}
+        </ul>
+
+        {#if rows.length > 0}
           <div class="scroll-x">
-            <table class="t clear">
+            <table class="t">
               <thead>
                 <tr>
-                  <th><span class="vh">Streams</span></th>
-                  {#if m.cmp}<th class="r">{m.base?.preset ?? m.base?.name}</th>{/if}
-                  <th class="r">This preset</th>
-                  {#if m.cmp}<th class="r">Change</th>{/if}
+                  <th class="tickcol"><span class="vh">Apply</span></th>
+                  <th>Setting</th>
+                  <th>Now</th>
+                  <th>Preset</th>
+                  <th>Effect alone</th>
                 </tr>
               </thead>
               <tbody>
-                {#each m.results.streams as r (r.streams)}
-                  {@const c = m.cmp?.byStreams.find((x) => x.streams === r.streams)}
-                  <tr>
-                    <td>{f.plural(r.streams, 'stream')}</td>
-                    {#if m.cmp}<td class="r">{f.tokPerSec(c?.a)}</td>{/if}
-                    <td class="r"><b>{f.tokPerSec(r.all_tok_s)}</b></td>
-                    {#if m.cmp}
-                      <td
-                        class={[
-                          'r bold',
-                          (c?.change ?? 0) > 0.005 && 't-ok',
-                          (c?.change ?? 0) < -0.005 && 't-warning',
-                        ]}
-                      >
-                        {f.change(c?.change)}
-                      </td>
-                    {/if}
+                {#each rows as r (r.key)}
+                  {@const on = (shown?.ticks[r.key] ?? false) && r.bad === null}
+                  <tr class={{ off: !on }}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={on}
+                        disabled={r.bad !== null || applied !== null}
+                        aria-label="Apply {r.def.name}"
+                        onchange={(e) => s.tick(r.key, e.currentTarget.checked)}
+                      />
+                    </td>
+                    <td>{r.def.name}<span class="mono lbl key">{r.key}</span></td>
+                    <td class="mono num">{display(r.def, r.from)}</td>
+                    <td class="mono num to">→ {display(r.def, r.to)}</td>
+                    <td class="eff">
+                      {#if r.bad}
+                        <span class="t-error">× {r.bad}</span>
+                      {:else}
+                        {shown?.effects[r.key]}
+                        {#if r.changesOutput}<span class="badge warning">! changes output</span>{/if}
+                        {#if r.becomesExact}<span class="badge ok">✓ exact</span>{/if}
+                      {/if}
+                    </td>
                   </tr>
                 {/each}
               </tbody>
             </table>
           </div>
-          {#if s.elsewhere}
-            <div class="row">
-              <button type="button" class="btn small" disabled={s.busy} onclick={() => s.benchmarkHere()}>
-                Benchmark here
-              </button>
-              <span class="lbl">A quick run, about 6 minutes. Its results replace these.</span>
-            </div>
-          {/if}
-        </div>
-      {/if}
+        {:else if !p.foreign_model && s.saved}
+          <p class="sub">
+            {skipped.length > 0
+              ? 'No setting would change.'
+              : 'Matches the current settings. Nothing to apply.'}
+          </p>
+        {/if}
 
-      <ul class="checks">
-        {#each shown?.checks ?? [] as c (c.text)}
-          <li>
-            <span class={['icon', c.level === 'info' ? 't-muted' : `t-${c.level}`]} aria-hidden="true">
-              {ICON[c.level]}
-            </span>
-            <span><span class="vh">{WORD[c.level]}</span> {c.text}</span>
-          </li>
-        {/each}
-      </ul>
+        {#if skipped.length > 0}
+          <div>
+            <span class="lbl">Not applied</span>
+            <ul class="skip">
+              {#each skipped as k (k.key)}<li><code class="mono">{k.key}</code>: {k.reason}</li>{/each}
+            </ul>
+          </div>
+        {/if}
 
-      {#if rows.length > 0}
-        <div class="scroll-x">
-          <table class="t">
-            <thead>
-              <tr>
-                <th class="tickcol"><span class="vh">Apply</span></th>
-                <th>Setting</th>
-                <th>Now</th>
-                <th>Preset</th>
-                <th>Effect alone</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each rows as r (r.key)}
-                {@const on = (shown?.ticks[r.key] ?? false) && r.bad === null}
-                <tr class={{ off: !on }}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={on}
-                      disabled={r.bad !== null || applied !== null}
-                      aria-label="Apply {r.def.name}"
-                      onchange={(e) => s.tick(r.key, e.currentTarget.checked)}
-                    />
-                  </td>
-                  <td>{r.def.name}<span class="mono lbl key">{r.key}</span></td>
-                  <td class="mono num">{display(r.def, r.from)}</td>
-                  <td class="mono num to">→ {display(r.def, r.to)}</td>
-                  <td class="eff">
-                    {#if r.bad}
-                      <span class="t-error">× {r.bad}</span>
-                    {:else}
-                      {shown?.effects[r.key]}
-                      {#if r.changesOutput}<span class="badge warning">! changes output</span>{/if}
-                      {#if r.becomesExact}<span class="badge ok">✓ exact</span>{/if}
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {:else if !p.foreign_model && s.saved}
-        <p class="sub">
-          {skipped.length > 0
-            ? 'No setting would change.'
-            : 'Matches the current settings. Nothing to apply.'}
-        </p>
-      {/if}
+        {#if s.planError}<Alert level="error" title="The plan did not run" text={s.planError} />{/if}
+        {#if rows.length > 0 && shown?.plan && shown.currentPlan && (n > 0 || applied)}
+          <div class="row num after">
+            <b>Free VRAM per card after applying</b>
+            <span>{freeOf(shown.currentPlan)} → {freeOf(shown.plan)}</span>
+            {#if shown.plan.kv.pool_tokens !== shown.currentPlan.kv.pool_tokens}
+              <span>
+                KV pool {f.int(shown.currentPlan.kv.pool_tokens)} → {f.tokens(shown.plan.kv.pool_tokens)}
+              </span>
+            {/if}
+            {#if shown.plan.loads}<span class="t-ok">✓ loads</span>{:else}<span class="t-error">
+                × will not load
+              </span>{/if}
+            {#if s.planning && !applied}<span class="lbl">updating…</span>{/if}
+          </div>
+        {/if}
 
-      {#if skipped.length > 0}
-        <div>
-          <span class="lbl">Not applied</span>
-          <ul class="skip">
-            {#each skipped as k (k.key)}<li><code class="mono">{k.key}</code>: {k.reason}</li>{/each}
-          </ul>
-        </div>
-      {/if}
-
-      {#if s.planError}<Alert level="error" title="The plan did not run" text={s.planError} />{/if}
-      {#if rows.length > 0 && shown?.plan && shown.currentPlan && (n > 0 || applied)}
-        <div class="row num after">
-          <b>Free VRAM per card after applying</b>
-          <span>{freeOf(shown.currentPlan)} → {freeOf(shown.plan)}</span>
-          {#if shown.plan.kv.pool_tokens !== shown.currentPlan.kv.pool_tokens}
-            <span>
-              KV pool {f.int(shown.currentPlan.kv.pool_tokens)} → {f.tokens(shown.plan.kv.pool_tokens)}
-            </span>
-          {/if}
-          {#if shown.plan.loads}<span class="t-ok">✓ loads</span>{:else}<span class="t-error">
-              × will not load
-            </span>{/if}
-          {#if s.planning && !applied}<span class="lbl">updating…</span>{/if}
-        </div>
-      {/if}
-
-      <div class="row">
-        <button
-          type="button"
-          class="btn primary"
-          disabled={s.busy || n === 0 || s.blocked !== null || applied !== null}
-          title={s.blocked}
-          onclick={() => s.apply()}
-        >
-          {applied ? 'Applied' : n > 0 ? `Apply ${f.plural(n, 'change')}` : 'Apply'}
-        </button>
-        <button type="button" class="btn" onclick={exportPreset}><Icon name="download" />Export .json</button>
-        <button type="button" class="btn" onclick={() => (dialog = 'copy')}>Save a copy</button>
-        {#if p.source === 'user' || p.source === 'import'}
-          <button type="button" class="btn" onclick={() => (dialog = 'rename')}>Rename</button>
-          <button type="button" class="btn danger" onclick={() => (dialog = 'delete')}>Delete</button>
-        {:else if p.source === 'builtin'}
-          <button type="button" class="btn quiet" disabled={s.busy} onclick={() => s.hide(!p.hidden)}>
-            {p.hidden ? 'Show in the list' : 'Hide'}
+        <div class="row">
+          <button
+            type="button"
+            class="btn primary"
+            disabled={s.busy || n === 0 || s.blocked !== null || applied !== null}
+            title={s.blocked}
+            onclick={() => s.apply()}
+          >
+            {applied ? 'Applied' : n > 0 ? `Apply ${f.plural(n, 'change')}` : 'Apply'}
           </button>
-        {/if}
-        {#if s.blocked}
-          <span class="t-error">× {s.blocked}</span>
-        {:else if s.saved}
-          <span class="lbl">Writes {s.saved.file}. Never restarts by itself.</span>
-        {/if}
-      </div>
-    </section>
-  {/if}
-</div>
+          <button type="button" class="btn" onclick={exportPreset}>
+            <Icon name="download" />Export .json
+          </button>
+          <button type="button" class="btn" onclick={() => (dialog = 'copy')}>Save a copy</button>
+          {#if p.source === 'user' || p.source === 'import'}
+            <button type="button" class="btn" onclick={() => (dialog = 'rename')}>Rename</button>
+            <button type="button" class="btn danger" onclick={() => (dialog = 'delete')}>Delete</button>
+          {:else if p.source === 'builtin'}
+            <button type="button" class="btn quiet" disabled={s.busy} onclick={() => s.hide(!p.hidden)}>
+              {p.hidden ? 'Show in the list' : 'Hide'}
+            </button>
+          {/if}
+          {#if s.blocked}
+            <span class="t-error">× {s.blocked}</span>
+          {:else if s.saved}
+            <span class="lbl">Writes {s.saved.file}. Never restarts by itself.</span>
+          {/if}
+        </div>
+      </section>
+    {:else if loading}
+      <section class="card detail" aria-label="Loading presets">
+        <p class="lbl">Loading the presets of {s.modelId}…</p>
+      </section>
+    {/if}
+  </div>
+</HoldHeight>
 
 {#if dialog === 'save'}
   <NameDialog
@@ -486,8 +497,8 @@
     align-items: flex-start;
   }
   .list {
-    flex: 1 1 300px;
-    max-width: 380px;
+    /* A fixed width: the list must not widen while no preset is open (another model loading, or none at all). */
+    flex: 0 0 300px;
     padding: 6px 0;
     display: flex;
     flex-direction: column;
@@ -592,7 +603,6 @@
   }
   @media (max-width: 800px) {
     .list {
-      max-width: none;
       flex-basis: 100%;
     }
   }

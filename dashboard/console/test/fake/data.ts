@@ -496,7 +496,7 @@ const flashModel = { id: FLASH, arch: 'qwen3x', weights_id: FLASH_W };
 const swiftModel = { id: SWIFT, arch: 'qwen35', weights_id: SWIFT_W };
 
 const streamsOf = (r: BenchRun) =>
-  r.results.streams.map(({ streams, all_tok_s }) => ({ streams, all_tok_s }));
+  r.results.streams.flatMap(({ streams, all_tok_s }) => (all_tok_s === null ? [] : [{ streams, all_tok_s }]));
 
 function bench(
   id: number,
@@ -526,7 +526,17 @@ function bench(
     results: {
       streams: [1, 2, 4, 8, 16].flatMap((n, i) => {
         const v = all[i];
-        return v === undefined ? [] : [{ streams: n, all_tok_s: v, per_stream_tok_s: v / n }];
+        // The server's decode rate leaves out prompt reading: above the end-to-end figure, more so with more streams.
+        return v === undefined
+          ? []
+          : [
+              {
+                streams: n,
+                all_tok_s: v,
+                per_stream_tok_s: v / n,
+                decode_tok_s: Math.round(v * (1 + 0.06 * (i + 1))),
+              },
+            ];
       }),
       tokens_per_step: tps,
       accepted_per_step: Math.round((tps - 1) * 100) / 100,

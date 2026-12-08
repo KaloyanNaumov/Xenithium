@@ -98,20 +98,29 @@ test.describe('an engine without the additional fields', () => {
 
 test.describe('live', () => {
   test.use({ scenario: 'serving' });
-  test('redraws at most about once a second', async ({ page }) => {
+  test('redraws with each tick, about twice a second, and glides between values', async ({ page }) => {
+    const changesIn4s = () =>
+      page.evaluate(
+        () =>
+          new Promise<number>((resolve) => {
+            let n = 0;
+            const tile = document.querySelector('main button.tile .v');
+            const o = new MutationObserver(() => n++);
+            if (tile) o.observe(tile, { characterData: true, childList: true, subtree: true });
+            setTimeout(() => resolve(n), 4000);
+          }),
+      );
+    // Without motion a value changes once per redraw: 500 ms apart.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await go(page, '#/serve');
     await page.waitForTimeout(1500);
-    const changes = await page.evaluate(
-      () =>
-        new Promise<number>((resolve) => {
-          let n = 0;
-          const tile = document.querySelector('main button.tile .v');
-          const o = new MutationObserver(() => n++);
-          if (tile) o.observe(tile, { characterData: true, childList: true, subtree: true });
-          setTimeout(() => resolve(n), 4000);
-        }),
-    );
-    expect(changes).toBeGreaterThan(0);
-    expect(changes).toBeLessThanOrEqual(5);
+    const still = await changesIn4s();
+    expect(still).toBeGreaterThan(2);
+    expect(still).toBeLessThanOrEqual(9);
+    // With motion it glides there in frames.
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await go(page, '#/serve');
+    await page.waitForTimeout(1500);
+    expect(await changesIn4s()).toBeGreaterThan(still);
   });
 });

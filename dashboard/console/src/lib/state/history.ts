@@ -2,6 +2,27 @@
 import type { EngineTick, HistoryPoint } from '../api/types.ts';
 
 export const WINDOW_MS = 15 * 60_000;
+/** The headline rate's window: long enough that a prompt read or a step landing on a tick's edge does not swing it. */
+export const RATE_WINDOW_MS = 5000;
+
+/** Each tick's gen_tok_s weighted by the time it covers: ticks of unequal length average to the true rate. */
+function weightedRate(ticks: EngineTick[]): number {
+  const ms = ticks.reduce((s, t) => s + t.interval_ms, 0);
+  if (ms <= 0) return ticks.reduce((s, t) => s + t.gen_tok_s, 0) / Math.max(1, ticks.length);
+  return ticks.reduce((s, t) => s + t.gen_tok_s * t.interval_ms, 0) / ms;
+}
+
+/** Tokens per second over the newest ticks that cover `windowMs` (all of them when they cover less). */
+export function rateOver(ticks: EngineTick[], windowMs = RATE_WINDOW_MS): number | null {
+  const recent: EngineTick[] = [];
+  let ms = 0;
+  for (let i = ticks.length - 1; i >= 0 && ms < windowMs; i--) {
+    const t = ticks[i]!;
+    recent.push(t);
+    ms += t.interval_ms;
+  }
+  return recent.length > 0 ? weightedRate(recent) : null;
+}
 
 /** Ticks that arrived between two redraws, as one point. */
 export function mergeTicks(ticks: EngineTick[]): HistoryPoint | null {
@@ -11,7 +32,7 @@ export function mergeTicks(ticks: EngineTick[]): HistoryPoint | null {
   const sum = (pick: (t: EngineTick) => number) => ticks.reduce((s, t) => s + pick(t), 0);
   return {
     t_ms: last.t_ms,
-    gen_tok_s: sum((t) => t.gen_tok_s) / ticks.length,
+    gen_tok_s: weightedRate(ticks),
     step_ms_p50:
       stepped.length > 0 ? stepped.reduce((s, t) => s + (t.step_ms?.p50 ?? 0), 0) / stepped.length : null,
     decode_floor_ms: last.decode_floor_ms,

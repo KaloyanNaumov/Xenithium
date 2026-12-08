@@ -3,13 +3,28 @@
  * The same times are in design/base.css, for what CSS alone can animate.
  */
 import { cubicOut } from 'svelte/easing';
-import { prefersReducedMotion } from 'svelte/motion';
+import { prefersReducedMotion, Tween } from 'svelte/motion';
 import type { TransitionConfig } from 'svelte/transition';
 
 export const BASE = 180;
 export const SLOW = 260;
+/** A live number glides to its next value in this time: inside one redraw of the live data (500 ms). */
+export const LIVE = 400;
 
 const time = (ms: number): number => (prefersReducedMotion.current ? 0 : ms);
+
+/**
+ * A live number that glides to each new value instead of jumping; null stays null (no value to show). Call it while
+ * a component starts: the tween follows `get` for the component's life.
+ */
+export function glide(get: () => number | null): { readonly current: number | null } {
+  const tween = Tween.of(() => get() ?? 0, { duration: () => time(LIVE), easing: cubicOut });
+  return {
+    get current() {
+      return get() === null ? null : tween.current;
+    },
+  };
+}
 
 /** Comes up into place: messages, menus, buttons that appear. */
 export function rise(

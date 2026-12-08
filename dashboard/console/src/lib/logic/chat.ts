@@ -34,6 +34,8 @@ export interface Message {
   stats: AnswerStats | null;
   error: string | null;
   stopped: boolean;
+  /** The engine ended the answer at the reply's token limit (finish_reason "length") */
+  cut?: boolean;
 }
 
 export interface ChatSettings {

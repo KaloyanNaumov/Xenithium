@@ -22,16 +22,22 @@ import type {
   ServerInfo,
 } from '../api/types.ts';
 import { fromConsole, fromEngine, order, type AlertView } from './alerts.ts';
+import { CoalescedTask } from './coalesce.ts';
 import { ConfigureDraft } from './draft.svelte.ts';
-import { backfill, mergeTicks, push, WINDOW_MS } from './history.ts';
+import { backfill, mergeTicks, push, rateOver, WINDOW_MS } from './history.ts';
 import { Router } from './router.svelte.ts';
 
 export const [getApp, setApp] = createContext<AppState>();
 
 export type StatusLevel = 'ok' | 'warning' | 'error' | 'neutral';
 
-/** Charts and tiles redraw at most this often. */
-const REDRAW_MS = 1000;
+/** Charts and tiles redraw at most this often: every engine tick (the relay asks for one per 500 ms). */
+const REDRAW_MS = 500;
+/** After the engine's stream (re)connects, its snapshot is fetched at most this often: an engine that keeps ending
+ * its stream costs three requests per this interval, not a storm. */
+const ENGINE_RELOAD_MS = 5000;
+/** Ticks kept for the headline rates: RATE_WINDOW_MS at the shortest tick the engine sends (250 ms), and some. */
+const RECENT_TICKS = 32;
 
 export class AppState {
   readonly router = new Router();
@@ -43,6 +49,10 @@ export class AppState {
   status = $state.raw<EngineStatus | null>(null);
   power = $state.raw<PowerNow | null>(null);
   tick = $state.raw<EngineTick | null>(null);
+  /** The newest ticks, enough to cover RATE_WINDOW_MS: what the headline rates average over */
+  private recentTicks = $state.raw<EngineTick[]>([]);
+  /** Tokens per second of all streams over the last RATE_WINDOW_MS, weighted by the time each tick covers */
+  readonly genTokS = $derived(rateOver(this.recentTicks));
   history = $state.raw<HistoryPoint[]>([]);
   requests = $state.raw<RequestRecord[]>([]);
   activity = $state.raw<Activity[]>([]);
@@ -68,7 +78,7 @@ export class AppState {
   private lastRedraw = 0;
   private scheduled = false;
   private stream: SseHandle | null = null;
-  private engineLoad: Promise<void> | null = null;
+  private readonly engineLoad = new CoalescedTask(() => this.loadEngine(), ENGINE_RELOAD_MS);
 
   readonly modelId = $derived(
     this.server?.model_id ?? this.models.find((m) => m.servable)?.id ?? this.models[0]?.id ?? null,
@@ -156,7 +166,10 @@ export class AppState {
         'engine.request': (d) => this.onRequest(d as RequestRecord),
       },
     });
-    return () => this.stream?.close();
+    return () => {
+      this.stream?.close();
+      this.engineLoad.cancel();
+    };
   }
 
   async signIn(token: string): Promise<void> {
@@ -221,6 +234,7 @@ export class AppState {
     this.server = s;
     if (s.state !== before && (s.state === 'stopped' || s.state === 'loading' || s.state === 'restarting')) {
       this.tick = null;
+      this.recentTicks = [];
       this.pending = [];
       this.engineAlerts = [];
       this.history = [];
@@ -231,11 +245,10 @@ export class AppState {
   /** The backend's connection to the engine started or ended: what it told before no longer holds. */
   private onEngineReset(e: { connected: boolean }): void {
     this.tick = null;
+    this.recentTicks = [];
     this.pending = [];
     this.engineAlerts = [];
-    // One load at a time: an engine that keeps ending its stream must not turn into a storm of requests.
-    if (e.connected && this.engineLoad === null)
-      this.engineLoad = this.loadEngine().finally(() => (this.engineLoad = null));
+    if (e.connected) this.engineLoad.request();
   }
 
   private onPower(p: PowerNow): void {
@@ -264,7 +277,7 @@ export class AppState {
     this.requests = [...this.requests.filter((x) => x.finished_at_ms >= start), r].slice(-1000);
   }
 
-  /** Buffers ticks and redraws at most once a second, on an animation frame. */
+  /** Buffers ticks and redraws at most once per REDRAW_MS, on an animation frame. */
   private onTick(t: EngineTick): void {
     this.sync(t.t_ms);
     this.pending.push(t);
@@ -282,6 +295,7 @@ export class AppState {
     const p = mergeTicks(ticks);
     if (!p) return;
     this.tick = ticks.at(-1) ?? this.tick;
+    this.recentTicks = [...this.recentTicks, ...ticks].slice(-RECENT_TICKS);
     this.history = push(this.history, p);
   }
 }

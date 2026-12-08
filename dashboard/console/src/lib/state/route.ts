@@ -37,3 +37,14 @@ export function href(screen: Screen, arg?: string | null, query?: Record<string,
   const q = query ? `?${new URLSearchParams(query).toString()}` : '';
   return `#/${screen}${arg ? `/${encodeURIComponent(arg)}` : ''}${q}`;
 }
+
+/** Screens whose argument is the model they show: another model is the same page. */
+const MODEL_SCREENS: ReadonlySet<Screen> = new Set<Screen>(['configure', 'presets', 'benchmarks']);
+
+/**
+ * Whether moving from one route to the other stays on the same page, so the window keeps its scroll: another query,
+ * or another model on a model's screen. Another screen, or another argument elsewhere (Lab's trace tab), is a new page.
+ */
+export function samePage(from: Route, to: Route): boolean {
+  return from.screen === to.screen && (from.arg === to.arg || MODEL_SCREENS.has(to.screen));
+}

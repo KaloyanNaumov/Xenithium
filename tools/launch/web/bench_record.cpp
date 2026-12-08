@@ -67,32 +67,38 @@ std::optional<double> one_stream_tps(const bench::Run &run) {
   return decode ? median_of(samples_of(*decode, bench::metric::kDecode)) : std::nullopt;
 }
 
-// results.streams: the sweep's rows (all streams together, and per stream), and one stream from decode when the sweep
-// did not measure it.
+json::Value rounded_or_null(const std::optional<double> &v, int digits) { return v ? jround(*v, digits) : jnull(); }
+
+// results.streams: the sweep's rows - all streams together end to end (wall time, prompt reading included), the
+// server's decode rate (its decode steps only, from its counters) and the median request's own rate - and one stream's
+// decode rate from the decode step when the sweep did not measure one stream (no end-to-end figure then: null).
 json::Value streams_of(const bench::Run &run) {
   struct Rates {
-    double all_tok_s = 0;
+    std::optional<double> all_tok_s;
     double per_stream_tok_s = 0;
+    std::optional<double> decode_tok_s;
   };
+  const auto median = [](const bench::Metric *m) { return m && !m->samples.empty() ? std::optional(bench::summarize(m->samples).median) : std::nullopt; };
   std::map<int64_t, Rates> by_streams;
   if (const bench::ScenarioResult *sweep = scenario_of(run, "concurrency"))
     for (const bench::Row &row : sweep->rows) {
       const std::optional<std::string> streams = label_of(row, "streams");
-      const bench::Metric *total = metric_of(row, bench::metric::kTotal);
-      const bench::Metric *decode = metric_of(row, bench::metric::kDecode);
-      if (!streams || !total || total->samples.empty()) continue;
-      by_streams[std::atoll(streams->c_str())] = {.all_tok_s = bench::summarize(total->samples).median,
-                                                  .per_stream_tok_s = decode && !decode->samples.empty() ? bench::summarize(decode->samples).median : 0};
+      const std::optional<double> total = median(metric_of(row, bench::metric::kTotal));
+      if (!streams || !total) continue;
+      by_streams[std::atoll(streams->c_str())] = {.all_tok_s = total,
+                                                  .per_stream_tok_s = median(metric_of(row, bench::metric::kDecode)).value_or(0),
+                                                  .decode_tok_s = median(metric_of(row, bench::metric::kServerDecode))};
     }
   if (!by_streams.contains(1))
-    if (const std::optional<double> tps = one_stream_tps(run); tps && *tps > 0) by_streams[1] = {.all_tok_s = *tps, .per_stream_tok_s = *tps};
+    if (const std::optional<double> tps = one_stream_tps(run); tps && *tps > 0) by_streams[1] = {.all_tok_s = std::nullopt, .per_stream_tok_s = *tps, .decode_tok_s = std::nullopt};
   json::Value out = jarr();
   for (const auto &[streams, r] : by_streams)
-    out.push(jobj({{"streams", jint(streams)}, {"all_tok_s", jround(r.all_tok_s, 1)}, {"per_stream_tok_s", jround(r.per_stream_tok_s, 1)}}));
+    out.push(jobj({{"streams", jint(streams)},
+                   {"all_tok_s", rounded_or_null(r.all_tok_s, 1)},
+                   {"per_stream_tok_s", jround(r.per_stream_tok_s, 1)},
+                   {"decode_tok_s", rounded_or_null(r.decode_tok_s, 1)}}));
   return out;
 }
-
-json::Value rounded_or_null(const std::optional<double> &v, int digits) { return v ? jround(*v, digits) : jnull(); }
 
 // The Run's `results`. Tokens per step: the engine's own count over the decode phase (the stats endpoint) where it
 // has one, else the tokens per streamed update the client saw (one update per step, as this engine streams).

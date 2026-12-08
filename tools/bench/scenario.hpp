@@ -60,6 +60,9 @@ inline constexpr std::string_view kUpdateGap = "update gap";  // ms between stre
 inline constexpr std::string_view kPrefill = "prefill";
 inline constexpr std::string_view kPromptTokens = "prompt";  // tokens, as the server counted them
 inline constexpr std::string_view kTotal = "total";  // tok/s of all requests of a round together
+// tok/s the server generated per second of its decode steps over a round: the decode rate without the time the server
+// spent reading prompts (from its counters; absent on a server without them)
+inline constexpr std::string_view kServerDecode = "server decode";
 inline constexpr std::string_view kPower = "power";  // W of all cards over a row's requests
 inline constexpr std::string_view kEfficiency = "efficiency";  // tokens per joule (= tok/s per watt)
 inline constexpr std::string_view kQualityScore = "score";  // % of the quality questions answered correctly

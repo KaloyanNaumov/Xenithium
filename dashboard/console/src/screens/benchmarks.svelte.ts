@@ -1,7 +1,14 @@
 /** Benchmarks' own data: the runs, which ones are compared, and the run in progress. */
 import * as api from '../lib/api/console.ts';
 import { errorText } from '../lib/api/http.ts';
-import type { BenchOptions, BenchPreset, BenchRun, Preset, SettingValues } from '../lib/api/types.ts';
+import type {
+  BenchOptions,
+  BenchPreset,
+  BenchRun,
+  BenchSpec,
+  Preset,
+  SettingValues,
+} from '../lib/api/types.ts';
 import { compare, type Comparison } from '../lib/logic/bench.ts';
 import { find } from '../lib/logic/settings.ts';
 import type { AppState } from '../lib/state/app.svelte.ts';
@@ -59,6 +66,7 @@ export class BenchmarksState {
       this.options = options;
       this.presets = presets;
       this.benchPresets = benchPresets;
+      this.keepChoice();
       this.saved = saved.values;
       this.slotsDefault = Number(find(catalogue, 'XEN_SLOTS')?.default ?? NaN) || null;
       this.error = null;
@@ -74,6 +82,32 @@ export class BenchmarksState {
 
   async loadBenchPresets(): Promise<void> {
     if (this.modelId) this.benchPresets = await api.bench.presets(this.modelId);
+    this.keepChoice();
+  }
+
+  /** The benchmark preset chosen on Run and shown on Presets: the quick one until the person picks another. */
+  chosenPresetId = $state('');
+  readonly chosenPreset = $derived.by(
+    () => this.benchPresets.find((p) => p.id === this.chosenPresetId) ?? null,
+  );
+
+  private keepChoice(): void {
+    if (!this.benchPresets.some((p) => p.id === this.chosenPresetId))
+      this.chosenPresetId = this.benchPresets[0]?.id ?? '';
+  }
+
+  /** Saves a new benchmark preset, or `editing` under its new name and spec; the saved one becomes the choice. */
+  async savePreset(editing: BenchPreset | null, name: string, spec: BenchSpec): Promise<void> {
+    const saved = editing
+      ? await api.bench.updatePreset(editing.id, name, spec)
+      : await api.bench.createPreset(name, spec);
+    await this.loadBenchPresets();
+    this.chosenPresetId = saved.id;
+  }
+
+  async removePreset(preset: BenchPreset): Promise<void> {
+    await api.bench.removePreset(preset.id);
+    await this.loadBenchPresets();
   }
 
   /** Streams at once with a settings preset on top of the saved settings. Null when unknown. */
@@ -173,7 +207,9 @@ export class BenchmarksState {
           corpus: run.corpus.name,
           run_id: run.id,
           tokens_per_step: run.results.tokens_per_step,
-          streams: run.results.streams.map(({ streams, all_tok_s }) => ({ streams, all_tok_s })),
+          streams: run.results.streams.flatMap(({ streams, all_tok_s }) =>
+            all_tok_s === null ? [] : [{ streams, all_tok_s }],
+          ),
         },
       },
       false,

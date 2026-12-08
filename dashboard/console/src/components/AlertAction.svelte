@@ -23,6 +23,9 @@
   </a>
 {:else if alert.code.startsWith('budget') || alert.code.startsWith('energy') || alert.code.startsWith('power')}
   <a class="btn" href={href('power')} onclick={onfollow}>Open Power and cost</a>
+{:else if alert.code === 'engine_stream_short'}
+  <!-- the backend's relay: the answer is a restart, which Serve offers -->
+  <a class="btn" href={href('serve')} onclick={onfollow}>Open Serve</a>
 {:else}
   <a class="btn" href={href('logs')} onclick={onfollow}>Open logs</a>
 {/if}

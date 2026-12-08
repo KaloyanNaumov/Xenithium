@@ -1,6 +1,8 @@
 // Xenithium · the backend's one connection to the engine's event stream (engine_relay.hpp).
 #include "engine_relay.hpp"
 
+#include <algorithm>
+
 #include "api_error.hpp"
 #include "json_out.hpp"
 #include "sse.hpp"
@@ -12,6 +14,8 @@ namespace {
 // Between two tries to reach a stream: soon after a server starts, slower against an engine without an event stream.
 constexpr std::chrono::milliseconds kRetry{1000};
 constexpr std::chrono::milliseconds kRetryNoStream{5000};
+// The longest wait after streams that keep ending early (a new server process ends the wait at once).
+constexpr std::chrono::milliseconds kRetryMax{30000};
 constexpr std::chrono::milliseconds kHeadTimeout{2000};
 // One read waits this long, so a stop or another server is noticed.
 constexpr std::chrono::milliseconds kReadStep{500};
@@ -72,7 +76,7 @@ std::vector<json::Value> TickHistory::points(int64_t since_ms) const {
 
 // ---- EngineRelay
 
-EngineRelay::EngineRelay(EngineClient &engine, EventHub &hub) : engine_(engine), hub_(hub) {}
+EngineRelay::EngineRelay(EngineClient &engine, EventHub &hub, ConsoleAlerts &alerts) : engine_(engine), hub_(hub), console_alerts_(alerts) {}
 
 EngineRelay::~EngineRelay() { stop(); }
 
@@ -107,20 +111,60 @@ void EngineRelay::run() {
     const std::optional<EngineEndpoint> e = engine_.endpoint();
     if (!e) {
       set_connected(false);
+      forget_short_streams();
       std::this_thread::sleep_for(kReadStep);
       continue;
     }
     if (e->pid != history_pid_) {  // another server: its ticks start a new history
       history_.clear();
       history_pid_ = e->pid;
+      forget_short_streams();
     }
-    if (follow(*e) == StreamEnd::ended_early) wait_before_retry(kRetry);
+    switch (follow(*e)) {
+      case StreamEnd::ended_early: after_short_stream(e->pid); break;
+      case StreamEnd::ended:
+      case StreamEnd::server_changed: forget_short_streams(); break;
+      case StreamEnd::refused: break;  // follow() waited already; a refusal says nothing about stream lengths
+    }
   }
   set_connected(false);
 }
 
-void EngineRelay::wait_before_retry(std::chrono::milliseconds wait) const {
-  for (auto waited = std::chrono::milliseconds(0); waited < wait && running_; waited += kReadStep) std::this_thread::sleep_for(kReadStep);
+std::chrono::milliseconds EngineRelay::retry_after_short_streams(int short_streams) {
+  std::chrono::milliseconds wait = kRetry;
+  for (int i = 1; i < short_streams && wait < kRetryMax; ++i) wait *= 2;
+  return std::min(wait, kRetryMax);
+}
+
+void EngineRelay::after_short_stream(int pid) {
+  ++short_streams_;
+  if (short_streams_ == kShortStreamsBeforeAlert)
+    console_alerts_.raise({.id = kShortStreamsAlertId,
+                           .level = AlertLevel::warn,
+                           .code = "engine_stream_short",
+                           .title = "The server keeps ending its live stream.",
+                           .text = "It ended " + std::to_string(short_streams_) +
+                                   " streams in a row right after opening them, so live numbers stay empty. A server "
+                                   "built before this console does this: rebuild it (scripts/build-console.sh) and restart "
+                                   "it from Serve. The console asks again at most every " +
+                                   std::to_string(kRetryMax.count() / 1000) + " s.",
+                           .setting = std::nullopt,
+                           .at_ms = 0});
+  wait_before_retry(retry_after_short_streams(short_streams_), pid);
+}
+
+void EngineRelay::forget_short_streams() {
+  if (short_streams_ >= kShortStreamsBeforeAlert) console_alerts_.clear(kShortStreamsAlertId);
+  short_streams_ = 0;
+}
+
+void EngineRelay::wait_before_retry(std::chrono::milliseconds wait, int pid) const {
+  const auto same_server = [&] {
+    const std::optional<EngineEndpoint> now = engine_.endpoint();
+    return now && now->pid == pid;
+  };
+  for (auto waited = std::chrono::milliseconds(0); waited < wait && running_ && same_server(); waited += kReadStep)
+    std::this_thread::sleep_for(kReadStep);
 }
 
 EngineRelay::StreamEnd EngineRelay::follow(const EngineEndpoint &e) {
@@ -133,7 +177,7 @@ EngineRelay::StreamEnd EngineRelay::follow(const EngineEndpoint &e) {
   if (!call || !call->read_head(kHeadTimeout) || call->status() != status::kOk) {
     set_connected(false);
     const bool no_stream = call && call->status() == status::kNotFound;  // an engine without the event stream
-    wait_before_retry(no_stream ? kRetryNoStream : kRetry);
+    wait_before_retry(no_stream ? kRetryNoStream : kRetry, e.pid);
     return StreamEnd::refused;
   }
   set_connected(true);
