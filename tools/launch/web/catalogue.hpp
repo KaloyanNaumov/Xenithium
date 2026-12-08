@@ -26,9 +26,16 @@ namespace xenithium::launch::web {
 // order.
 [[nodiscard]] std::vector<std::string> changed_keys(const Catalog &cat, const Values &defaults, const Values &from, const Values &to);
 
+// The folders on disk that path settings offer as their values, so a user picks one instead of typing it (the
+// launcher's drafter list).
+struct FoundFolders {
+  std::vector<ModelInfo> block_drafters{};  // XEN_DRAFTER_MODEL: DFlash 2 and DSpine checkpoints of the models folder
+  std::vector<ModelInfo> mtp_drafters{};    // XEN_MTP: the MTP drafter folders that fit the model (drafters_for)
+};
+
 // The catalogue for one model (nullptr: no model, every setting applies). `saved` are the values its settings file
 // sets: a hidden setting (a diagnostic) is listed when they move it off its default.
-[[nodiscard]] json::Value catalogue_json(const Catalog &cat, const ModelInfo *model, const Values &saved);
+[[nodiscard]] json::Value catalogue_json(const Catalog &cat, const ModelInfo *model, const Values &saved, const FoundFolders &found);
 
 // The values among `values` that are settings of this engine (a former key becomes its key, an unknown key is left
 // out), each normalised: what a preset file's settings mean to a launch.

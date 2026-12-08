@@ -48,7 +48,7 @@ export function fakePlan(modelId: string, values: SettingValues): Plan {
     ({ 2048: 0, 4096: 0.46, 8192: 1.36 }[chunk] ?? chunk / 8192) +
     (v('XEN_PREFILL_W4') === 'a8' ? 0.18 : 0);
   const drafter = flash
-    ? v('XEN_MTP') === 'off'
+    ? v('XEN_MTP') === ''
       ? 0
       : 0.6
     : ({ MTP: 0.3 + 0.02 * slots, 'DFlash 2': 0.4 + 0.1 * slots }[v('XEN_DRAFTER')] ?? 0.4 + 0.2 * slots);

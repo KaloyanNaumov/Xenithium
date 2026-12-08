@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import { KEYS } from '../../src/lib/features.ts';
 import { expect, go, test } from './helpers.ts';
 
 async function ask(page: Page, text: string): Promise<void> {
@@ -208,7 +209,7 @@ test('works on a phone', async ({ page }) => {
   await expect(page.locator('article').nth(1)).toContainText(/"speed" · accepted draft/);
   await page.getByRole('button', { name: 'Conversations' }).click();
   const drawer = page.getByRole('dialog', { name: 'Chat' });
-  await expect(drawer.getByRole('link', { name: 'Keys' })).toBeVisible();
+  await expect(drawer.getByRole('link', { name: 'Keys' })).toHaveCount(KEYS ? 1 : 0);
   await drawer.getByRole('link', { name: 'Serve' }).click();
   await expect(page.locator('main h1:visible')).toHaveText('Serve');
 });

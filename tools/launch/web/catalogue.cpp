@@ -95,6 +95,31 @@ std::vector<std::string> listed_values(const Spec &s) {
   return v;
 }
 
+// A path setting whose values are folders found on disk (FoundFolders): the app lists them and offers another folder.
+bool lists_folders(const settings::Setting *e) {
+  return e && (e->path == settings::PathRole::block_drafter || e->path == settings::PathRole::mtp);
+}
+
+// The folders a path setting lists as values, each with its size so two checkpoints of one family tell apart.
+const std::vector<ModelInfo> &folders_of(const settings::Setting *e, const FoundFolders &found) {
+  static const std::vector<ModelInfo> none;
+  if (!e) return none;
+  switch (e->path) {
+    case settings::PathRole::block_drafter: return found.block_drafters;
+    case settings::PathRole::mtp: return found.mtp_drafters;
+    default: return none;
+  }
+}
+
+// The entries a folder list starts with, as the terminal launcher's popup does: "" (none), then the words the arch
+// reads (XEN_MTP's `self`: the model's own MTP layer). The folders found follow them.
+std::vector<std::string> folder_leaders(const settings::Setting *e, std::string_view arch) {
+  std::vector<std::string> out{std::string()};
+  if (e->path == settings::PathRole::mtp && reads_mtp(arch))
+    for (const std::string_view w : e->bounds.words) out.emplace_back(w);
+  return out;
+}
+
 // A path whose meaning depends on the checkpoint (another build's drafter or ranking is not this one's).
 bool depends_on_checkpoint(const settings::Setting *e) {
   if (!e) return false;
@@ -137,7 +162,8 @@ json::Value string_array(const std::vector<std::string> &items) {
   return a;
 }
 
-json::Value setting_json(const Spec &s, const settings::Profile &profile, std::string_view arch, const Values &saved) {
+json::Value setting_json(const Spec &s, const settings::Profile &profile, std::string_view arch, const Values &saved,
+                         const FoundFolders &found) {
   const settings::Setting *e = catalog_entry(s);
   const PriceLines price = price_lines(s, e);
   json::Value labels = json::Value::object();
@@ -146,6 +172,11 @@ json::Value setting_json(const Spec &s, const settings::Profile &profile, std::s
     labels.set("0", jstr("off"));
   }
   for (const auto &[value, name] : s.names) labels.set(value, jstr(name));
+  std::vector<std::string> values = lists_folders(e) ? folder_leaders(e, arch) : listed_values(s);
+  for (const ModelInfo &folder : folders_of(e, found)) {
+    values.push_back(folder.path);
+    labels.set(folder.path, jstr(folder.name + " · " + human_bytes(folder.bytes)));
+  }
   const bool relevant = arch.empty() || applies(s, arch);
   std::optional<std::string> irrelevant;
   if (!relevant) {
@@ -158,8 +189,9 @@ json::Value setting_json(const Spec &s, const settings::Profile &profile, std::s
                {"group", jstr(s.group)},
                {"type", jstr(type_name(s.kind))},
                {"unit", s.unit.empty() ? jnull() : jstr(s.unit)},
-               {"values", string_array(listed_values(s))},
+               {"values", string_array(values)},
                {"custom", jbool(s.kind != Kind::Choice && s.kind != Kind::Bool)},
+               {"folder_list", jbool(lists_folders(e))},
                {"min", number_or_null(b.min)},
                {"max", number_or_null(b.max)},
                {"default", jstr(s.def)},
@@ -254,7 +286,7 @@ std::vector<std::string> changed_keys(const Catalog &cat, const Values &defaults
   return out;
 }
 
-json::Value catalogue_json(const Catalog &cat, const ModelInfo *model, const Values &saved) {
+json::Value catalogue_json(const Catalog &cat, const ModelInfo *model, const Values &saved, const FoundFolders &found) {
   const std::string arch = model ? model->arch : std::string();
   const settings::Profile profile =
       profile_for(arch, model ? Limits{.max_context = max_context_of(*model), .max_hot = max_hot_of(*model), .trained = trained_positions_of(*model)} : Limits{});
@@ -268,7 +300,7 @@ json::Value catalogue_json(const Catalog &cat, const ModelInfo *model, const Val
         seen_groups.push_back(g);
         groups.push(jstr(g));
       }
-      list.push(setting_json(s, profile, arch, saved));
+      list.push(setting_json(s, profile, arch, saved, found));
     }
   json::Value aliases = json::Value::object();
   for (const settings::Setting &e : settings::catalog().all())

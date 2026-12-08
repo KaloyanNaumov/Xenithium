@@ -84,6 +84,15 @@ json::Value plan_reply(Console &c, const json::Value &body) {
 
 }  // namespace
 
+// The folders a path setting lists for a model: its block drafters beside the models folder, and the MTP drafters
+// that fit the model itself (none without a model).
+namespace {
+FoundFolders folders_for(const Console &c, const ModelInfo *model) {
+  return FoundFolders{.block_drafters = c.models.block_drafters(),
+                      .mtp_drafters = model ? mtp_drafters_of(model->path) : std::vector<ModelInfo>{}};
+}
+}  // namespace
+
 void add_settings_routes(Router &router, Console &c) {
   const auto status = std::make_shared<SettingsStatus>(c.catalog, c.settings_files, c.presets, c.engine);
   c.server.set_hooks({.decorate_info = [status](json::Value &info) { status->decorate(info); },
@@ -92,11 +101,11 @@ void add_settings_routes(Router &router, Console &c) {
   router.add("GET", "/api/catalogue", [&c](Call &call) {
     const std::optional<std::string> id = call.query("model_id");
     if (!id || id->empty()) {
-      reply_json(call.res, status::kOk, catalogue_json(c.catalog, nullptr, {}));
+      reply_json(call.res, status::kOk, catalogue_json(c.catalog, nullptr, {}, folders_for(c, nullptr)));
       return;
     }
     const ModelInfo m = c.settings_files->model(*id);
-    reply_json(call.res, status::kOk, catalogue_json(c.catalog, &m, c.settings_files->read(*id).values));
+    reply_json(call.res, status::kOk, catalogue_json(c.catalog, &m, c.settings_files->read(*id).values, folders_for(c, &m)));
   });
 
   router.add("GET", "/api/settings/{model_id}", [&c](Call &call) { reply_json(call.res, status::kOk, to_json(c.settings_files->read(call.param("model_id")))); });

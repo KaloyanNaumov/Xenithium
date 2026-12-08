@@ -7,7 +7,7 @@
   import SignIn from './components/SignIn.svelte';
   import TopBar from './components/TopBar.svelte';
   import { AppState, setApp } from './lib/state/app.svelte.ts';
-  import { REQUEST_TRACE } from './lib/features.ts';
+  import { LAB, REQUEST_TRACE } from './lib/features.ts';
   import { samePage, type Screen } from './lib/state/route.ts';
   import Benchmarks from './screens/Benchmarks.svelte';
   import Chat from './screens/Chat.svelte';
@@ -81,7 +81,7 @@
       app.searchOpen = true;
     } else if (/^[1-5]$/.test(e.key)) {
       const to = DESTINATIONS[Number(e.key) - 1];
-      if (to) app.router.go(to);
+      if (to && (LAB || to !== 'lab')) app.router.go(to);
     }
   }
 

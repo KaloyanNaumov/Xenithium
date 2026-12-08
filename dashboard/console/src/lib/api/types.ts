@@ -507,6 +507,8 @@ export interface SettingDef {
   unit: string | null;
   values: string[];
   custom: boolean;
+  /** The values are folders found on the machine (with their size in `labels`): a list to choose from, and a way to name another */
+  folder_list: boolean;
   min: number | null;
   max: number | null;
   default: string;

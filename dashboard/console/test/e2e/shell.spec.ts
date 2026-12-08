@@ -1,7 +1,9 @@
 import AxeBuilder from '@axe-core/playwright';
+import { LAB, KEYS } from '../../src/lib/features.ts';
 import { expect, go, test } from './helpers.ts';
 
-const SCREENS: [string, string][] = [
+/** Lab's pages have no menu entry while it is hidden (src/lib/features.ts), so none is current there. */
+const ALL_SCREENS: [string, string][] = [
   ['configure', 'Configure'],
   ['presets', 'Presets'],
   ['serve', 'Serve'],
@@ -15,6 +17,9 @@ const SCREENS: [string, string][] = [
   ['keys', 'Keys'],
   ['console', 'Console settings'],
 ];
+const SCREENS = ALL_SCREENS.filter(
+  ([screen]) => (LAB || !screen.startsWith('lab')) && (KEYS || screen !== 'keys'),
+);
 
 for (const [screen, title] of SCREENS) {
   test(`${screen} opens, is current in the menu and passes axe`, async ({ page }) => {
@@ -63,6 +68,16 @@ test('settings search finds by name, key and meaning, and opens the setting', as
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/#\/configure\/qwen38-flash-next\?setting=XEN_KV$/);
   await expect(page.getByRole('heading', { name: 'KV precision' })).toBeVisible();
+});
+
+test('Lab has no menu entry and no number key while it is hidden', async ({ page }) => {
+  test.skip(LAB, 'Lab is shown');
+  await go(page, '#/serve');
+  await expect(page.locator('nav[aria-label="Console"]').getByRole('link', { name: 'Lab' })).toHaveCount(0);
+  await page.keyboard.press('4');
+  await expect(page.locator('main h1')).toHaveText('Serve');
+  await page.keyboard.press('5');
+  await expect(page.locator('main h1:visible').first()).toHaveText('New chat');
 });
 
 test('number keys go to the destinations, but not while typing', async ({ page }) => {
@@ -134,9 +149,10 @@ test.describe('with a console token', () => {
 test('a page change moves the focus to the page, and the pill to its place in the menu', async ({ page }) => {
   await go(page, '#/serve');
   const nav = page.locator('nav[aria-label="Console"]');
-  await nav.getByRole('link', { name: 'Keys' }).click();
+  const next = KEYS ? 'Keys' : 'Configure';
+  await nav.getByRole('link', { name: next }).click();
   await expect(page.locator('main')).toBeFocused();
-  await expect(page.getByRole('main', { name: 'Keys' })).toBeVisible();
+  await expect(page.getByRole('main', { name: next })).toBeVisible();
   const at = () =>
     nav.evaluate((n) => {
       const pill = n.querySelector('.pill')?.getBoundingClientRect();

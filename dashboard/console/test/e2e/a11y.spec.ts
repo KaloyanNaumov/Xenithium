@@ -1,4 +1,5 @@
 /** Accessibility beyond one axe run per screen. What these cannot judge needs a manual review. */
+import { KEYS } from '../../src/lib/features.ts';
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 import { expect, go, settled, test } from './helpers.ts';
@@ -230,7 +231,7 @@ test('with reduced motion nothing moves: not pages, dialogs, notices or bars', a
   await go(page, '#/serve');
   expect(await moving()).toEqual([]);
   const nav = page.locator('nav[aria-label="Console"]');
-  for (const name of ['Configure', 'Power and cost', 'Keys', 'Chat']) {
+  for (const name of ['Configure', 'Power and cost', ...(KEYS ? ['Keys'] : []), 'Chat']) {
     await nav.getByRole('link', { name }).click();
     expect(await moving()).toEqual([]);
   }

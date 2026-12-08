@@ -7,6 +7,7 @@
   import Dialog from '../components/Dialog.svelte';
   import Icon from '../components/Icon.svelte';
   import * as engine from '../lib/api/engine.ts';
+  import { KEYS } from '../lib/features.ts';
   import * as f from '../lib/format/format.ts';
   import { moving, rise, scrollBehavior } from '../lib/motion.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
@@ -64,7 +65,7 @@
     ['power', 'Power and cost'],
     ['logs', 'Logs'],
     ['configure', 'Configure'],
-    ['keys', 'Keys'],
+    ...(KEYS ? [['keys', 'Keys'] as [Screen, string]] : []),
     ['console', 'Console settings'],
   ];
 

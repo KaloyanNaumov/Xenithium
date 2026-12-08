@@ -7,6 +7,7 @@
   import * as api from '../lib/api/console.ts';
   import { errorText } from '../lib/api/http.ts';
   import type { StorageItem } from '../lib/api/types.ts';
+  import { KEYS } from '../lib/features.ts';
   import * as f from '../lib/format/format.ts';
   import { browserUse, bytesText } from '../lib/logic/access.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
@@ -44,7 +45,7 @@
 
 <PageHead title="Console settings" sub="Where this console keeps what.">
   {#snippet actions()}
-    <a class="btn" href={href('keys')}><Icon name="key" />Keys and sign-in</a>
+    {#if KEYS}<a class="btn" href={href('keys')}><Icon name="key" />Keys and sign-in</a>{/if}
   {/snippet}
 </PageHead>
 
