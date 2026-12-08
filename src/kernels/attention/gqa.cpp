@@ -13,6 +13,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/util/env.hpp"
 
 #include "attention/gqa_seg.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
@@ -26,6 +27,15 @@ using bf16 = gqa_bf16;
 
 constexpr int kD = kQsaDim, kTile = kQsaTile, kPage = kQsaPage;
 constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned rows)
+
+// Where a decode step's one segment takes the fa body (gqa_attn_fa_decode) instead of the segment kernels + merge,
+// from probes on two B60 cards: a chain of kDfaChainRows rows from kDfaChainPos tokens of context, or of
+// kDfaShortChainRows rows from kDfaShortChainPos; a DDTree only from kDfaTreeRows rows (8-row trees are faster on the
+// segment kernel: 26.2 vs 26.5 ms at 32k, 32.5 vs 35.1 at 96k; a 16-row tree gains 39.5 -> 35.2 ms per verify step).
+constexpr int kDfaChainRows = 9, kDfaChainPos = 1024;
+constexpr int kDfaShortChainRows = 5, kDfaShortChainPos = 4096;
+constexpr int kDfaTreeRows = 12;
+bool g_dec_fa_on = util::env_unless_zero("XEN_ATTN_DEC_FA");  // the switch (process-wide); gqa_decode_fa_set changes it
 
 inline float bfr(float v) { return static_cast<float>(bf16(v)); }
 
@@ -954,6 +964,8 @@ sycl::event gqa_lora_qkv(sycl::queue &q, int m, const bf16 *x, const GqaWeights 
   return e;
 }
 
+void gqa_decode_fa_set(bool on) { g_dec_fa_on = on; }
+
 GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                      const GqaStep &step, const GqaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
   if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("gqa_decode: rows 1..32");
@@ -1012,16 +1024,9 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
     if (step.attn_rows != 0) gg.rows = step.attn_rows;
     if (step.attn_grf > 0) gg.grf = step.attn_grf;
     if (step.attn_pf >= 0) gg.pf = step.attn_pf != 0;
-    static const int dfa_on = [] { const char *v = std::getenv("XEN_ATTN_DEC_FA"); return v ? std::atoi(v) : 1; }();
-    static const int dfa_rows = [] { const char *v = std::getenv("XEN_ATTN_DEC_FA_ROWS"); return v ? std::atoi(v) : 9; }();
-    static const int dfa_pos = [] { const char *v = std::getenv("XEN_ATTN_DEC_FA_POS"); return v ? std::atoi(v) : 1024; }();
-    static const int dfa_pos8 = [] { const char *v = std::getenv("XEN_ATTN_DEC_FA_POS8"); return v ? std::atoi(v) : 4096; }();
-    // DDTree steps from 12 rows (a 16-row tree on 2 x B60: 39.5 -> 35.2 ms per verify step in serving); 8-row trees stay
-    // on the segment kernel, which is faster there (probe: 26.2 vs 26.5 ms at 32k, 32.5 vs 35.1 at 96k).
-    constexpr int kDfaTreeRows = 12;
-    const bool dfa = dfa_on && !trained && !sel && (!step.tree || rows >= kDfaTreeRows) && seg == rows && rows <= 16 && s.kv != QsaKv::bf16 && s.head_dim == kD && s.grp() == 6 &&
+    const bool dfa = g_dec_fa_on && !trained && !sel && (!step.tree || rows >= kDfaTreeRows) && seg == rows && rows <= 16 && s.kv != QsaKv::bf16 && s.head_dim == kD && s.grp() == 6 &&
                      s.gate && s.window == 0 && step.attn_rows == 0 && (step.stride == 0 || step.stride >= kSegRec) &&
-                     ((rows >= dfa_rows && step.pos_bound >= dfa_pos) || (rows >= 5 && step.pos_bound >= dfa_pos8));
+                     ((rows >= kDfaChainRows && step.pos_bound >= kDfaChainPos) || (rows >= kDfaShortChainRows && step.pos_bound >= kDfaShortChainPos));
     if (dfa) {  // the fa body, gate fused (no merge)
       e.attn = gqa_attn_fa_decode(q, s, rows, c, step.pos, step.stride, sc.y, w.qkv_n(), sc.q, sc.attn, s.dec_exact() || s.dec_p_lo, s.dec_qk == 1 ? 1 : 0, step.tree);
       e.merge = e.attn;

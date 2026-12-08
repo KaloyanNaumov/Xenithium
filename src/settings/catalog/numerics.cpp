@@ -242,6 +242,16 @@ constexpr Setting kEntries[] = {
          "Takes (a8): - exactness: a small numerics change. - KV pool on the 27B: 0.18 GiB of VRAM per card for its buffers, which `exact` leaves "
          "to the auto KV pool.\n"
          "Note: flint takes exact or dequant; a8 runs as dequant there."},
+    {.key = "XEN_ATTN_DEC_FA", .flag = "--attn-dec-fa", .label = "Decode attention: fa body", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::attn_dec_fa>(), .value_hint = "0|1", .needs = {Capability::dense_step},
+     .brief = "qwen35: a decode step with one long chain of guesses (9 or more rows from 1,024 tokens of context, 5 or more from 4,096) or "
+         "a wide guess tree (12 or more rows) attends on the prompt's attention body, which does it in one pass without a merge.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  every decode step uses the segment kernels\n"
+         "\n"
+         "Gives: + decode speed with speculative chains and trees at long context.\n"
+         "Note: not used with the trained page selection or page-selected attention."},
     {.key = "XEN_ATTN_TAIL", .flag = "--attn-tail", .label = "Prefill attention: context splits", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kAttnTailChoices}, .bind = bind<&serve::Options::attn_tail>(), .value_hint = "0|1|2", .needs = {Capability::gqa_prefill},
      .hidden = true,

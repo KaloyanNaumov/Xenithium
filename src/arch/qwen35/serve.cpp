@@ -133,6 +133,7 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   kernels::w4a16_pf_set_onednn_rows(o.prefill_gemm_rows);
   // the prefill attention's last wave split over the context (the call's W mod C work-groups as merged units)
   kernels::gqa_attn_fa_set_tail(o.attn_tail);  // 0 / 1 / 2 (2 = short calls split too)
+  kernels::gqa_decode_fa_set(o.attn_dec_fa != 0);
   // a prefill call of <= prefill_short rows (1-16) runs its int4 GEMMs on the decode kernels (W4A16, decode's k split)
   mo.prefill_short = o.prefill_short;
   // the prefill two-card sums (split and rows wires, the drafters' too) on bf16 partials
