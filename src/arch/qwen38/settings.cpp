@@ -29,7 +29,7 @@ std::vector<st::Rule> option_rules() {
   const st::Condition dflash = st::set("XEN_DRAFTER_MODEL");
   return {
       // ---- needs ----
-      {.id = "drafting.needs-drafter", .keys = {"XEN_DRAFT_VOCAB", "XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP"}, .when = any_drafter,
+      {.id = "drafting.needs-drafter", .keys = {"XEN_DRAFT_VOCAB", "XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP", "XEN_LOOKUP_DEEP"}, .when = any_drafter,
        .why = "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)"},
       {.id = "mtp.replaced-by-block-drafter", .keys = {"XEN_MTP"}, .when = st::none_of({st::all_of({dflash, st::is("XEN_DRAFTER_MTP_FROM", "0")})}),
        .why = "the DFlash drafter (XEN_DRAFTER_MODEL) replaces MTP (XEN_DRAFTER_MTP_FROM 0)"},

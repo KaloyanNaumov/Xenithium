@@ -80,7 +80,7 @@ std::vector<st::Rule> shared_rules(const RuntimeShape &shape) {
     r.push_back({.id = "step-graphs.needs-switch", .keys = {"XEN_STEP_GRAPHS_MAX", "XEN_GRAPH_ROOM_MIB"},
                  .when = st::any_of({st::is("XEN_STEP_GRAPHS", "1"), st::is("XEN_GRAPHS", "0")}),  // graphs off: its own reason
                  .why = "needs XEN_STEP_GRAPHS 1"});
-  r.push_back({.id = "drafter.adaptive-needs-drafter", .keys = {"XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP"}, .when = drafter_on(), .why = "needs the drafter on"});
+  r.push_back({.id = "drafter.adaptive-needs-drafter", .keys = {"XEN_ADAPTIVE_DEPTH", "XEN_LOOKUP", "XEN_LOOKUP_DEEP"}, .when = drafter_on(), .why = "needs the drafter on"});
   r.push_back({.id = "draft-vocab.needs-checkpoint-drafter", .keys = {"XEN_DRAFT_VOCAB"}, .when = drafter_on(), .why = "needs the checkpoint drafter on"});
   r.push_back({.id = "unequal-segments.needs-drafter", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = drafter_on(), .why = "needs the drafter on"});
   r.push_back({.id = "unequal-segments.needs-adaptive", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = st::is_not("XEN_ADAPTIVE_DEPTH", "0"),

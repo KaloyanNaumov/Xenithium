@@ -419,6 +419,10 @@ struct BatchConfig {
   // model's drafter pass of that step is skipped (its context deferred). Lossless: drafts only decide how many tokens a
   // verify keeps. 0 = off; else the match length (2..8).
   int lookup = 0;
+  // Deep lookup: a copying request's lookup proposes as many tokens as the step's rows can carry for one sequence (up
+  // to kDepthMax), not only the drafter's depth for this many sequences. A copy is right far more often than a draft,
+  // so at 2-4 streams it fills segments the depth table keeps short. Needs `lookup`; lossless like it.
+  bool lookup_deep = true;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
