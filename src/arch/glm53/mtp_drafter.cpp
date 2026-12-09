@@ -29,7 +29,7 @@ namespace {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 constexpr int kRows = k::kStepRows32;  // rows of every step buffer (the kernels' row shapes read up to that many)
-constexpr int kMaxRows = 8;            // rows of one drafter step
+constexpr int kMaxRows = kMtpStepRows;  // rows of one drafter step
 
 // s = x (+ y, rounded to bf16 as the stored stream); sum (may be null) = s; out = bf16(rmsnorm(s) x w), row r at
 // out + r x out_ld. One work-group per row.
@@ -170,7 +170,7 @@ struct GlmMtpDrafter::Impl {
     if (id < 0 || id >= vocab) throw std::invalid_argument("glm53 mtp: token id " + std::to_string(id));
     std::memcpy(pin_e + static_cast<size_t>(row) * H, embed + static_cast<size_t>(id) * H, static_cast<size_t>(H) * 2);
   }
-  std::vector<int32_t> pass(int rows, int head_row);
+  std::vector<int32_t> pass(int rows, int head_row, bool pick = true);
 };
 
 GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt)
@@ -336,8 +336,9 @@ GlmMtpDrafter::Impl::~Impl() { release_all(); }
 // One step of `rows` rows at positions pos .. pos + rows - 1. pin_e holds the rows' embeddings; the hidden rows come from
 // pin_h (head_row < 0), or from the rows head_row .. head_row + rows - 1 of the head's `out` on each card (the trunk's
 // normed hidden, or the last pass's). Every card's launches of a block are queued before the next block's (the wires'
-// mailbox waits find the partner's launch queued). Waits for the picks.
-std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row) {
+// mailbox waits find the partner's launch queued). Waits for the picks. pick false: no lm_head and no picks (a pass that
+// only fills the cache); it waits for the cards and returns no tokens.
+std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row, bool pick) {
   if (pos + rows > cap) throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + rows) + " is past the drafter's context " + std::to_string(cap));
   const size_t row_bytes = static_cast<size_t>(H) * 2, cs_rows = static_cast<size_t>(rows);
   pin_pos[0] = static_cast<int32_t>(pos);
@@ -371,7 +372,7 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row) {
     Card &K = cards[static_cast<size_t>(c)];
     add_norm(fab.compute(static_cast<size_t>(c)), rows, H, K.x1, K.y, K.x2, K.head_norm, eps, head.card(c).out, H);
   }
-  head.lm_pick(rows);
+  if (pick) head.lm_pick(rows);
   head.wait();
   for (int c = 0; c < nc; ++c) {
     uint32_t e[17] = {};
@@ -381,6 +382,8 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row) {
   for (int r = 0; r < rows; ++r) ring_pos[(pos + r) % k::kMlaRing] = pos + r;
   pos += rows;
   last_rows = rows;
+  last_draft = -1;
+  if (!pick) return {};
   std::vector<int32_t> picks = head.tokens(0, rows);
   last_draft = picks.back();
   return picks;
@@ -417,11 +420,12 @@ std::vector<int32_t> GlmMtpDrafter::draft_rows(const uint16_t *hidden, const int
   return p_->pass(rows, -1);
 }
 
-std::vector<int32_t> GlmMtpDrafter::draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows) {
-  if (rows < 1 || rows > kMaxRows || first_row < 0 || first_row + rows > kMaxRows) throw std::invalid_argument("glm53 mtp: head rows outside 0.." + std::to_string(kMaxRows - 1));
+std::vector<int32_t> GlmMtpDrafter::draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows, bool pick) {
+  if (rows < 1 || rows > kMaxRows || first_row < 0 || first_row + rows > kRows)
+    throw std::invalid_argument("glm53 mtp: 1.." + std::to_string(kMaxRows) + " head rows inside 0.." + std::to_string(kRows - 1));
   if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
   for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
-  return p_->pass(rows, first_row);
+  return p_->pass(rows, first_row, pick);
 }
 
 std::vector<int32_t> GlmMtpDrafter::draft_chain(int k_) {

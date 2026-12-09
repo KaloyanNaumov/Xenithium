@@ -13,9 +13,17 @@
 //
 // 91 mailbox exchanges per step (45 attention sums, 45 FFN sums, 1 pick); every wait is bounded (comm/wait_bound.hpp).
 //
-// Placement: the arch's dense plan, the states, the MLA caches and the scratch come first; the hot experts get the VRAM
-// that is left (ModelOptions::hot_bytes_per_card). Cold experts stay in the GGUF page cache (IqExpertStore) and the
-// MoE CPU pool computes every cold expert a row routes to: no kernel reads a cold expert.
+// Placement: the arch's dense plan, the states, the MLA caches and the scratch come first, then the MTP drafter
+// (ModelOptions::mtp_dir); the hot experts get the VRAM that is left (ModelOptions::hot_bytes_per_card). Cold experts
+// stay in the GGUF page cache (IqExpertStore) and the MoE CPU pool computes every cold expert a row routes to: no kernel
+// reads a cold expert.
+//
+// The MTP drafter (mtp_drafter.hpp) follows one sequence: the one that started last (a step at position 0). Its cache
+// needs a pass at every position in order, each from the trunk's normed hidden of that position (the head's `out` row)
+// and the token after it. A step's last row has that token only when the next rows come, so the passes of a step's rows
+// run late: before the sequence's next step, between a prompt group's chunks, or in draft(). A step that writes the
+// head before those passes ran (another sequence's, or one row of each of several) ends the drafting of that sequence:
+// draft() then gives no drafts until a sequence starts.
 #pragma once
 
 #include <array>
@@ -42,6 +50,7 @@ class IqExpertStore;
 namespace xenithium::arch::glm53 {
 
 class Head;
+class GlmMtpDrafter;
 
 // The most cards the model runs on (TP4); per-card arrays hold this many entries, only [0, cards()) are used.
 inline constexpr int kMaxCards = 4;
@@ -91,13 +100,15 @@ struct ModelOptions {
   // Speculative verify steps (Model::spec_save): the most rows of one (the token + its drafts), 2..kSpecRowsMax; 0 = off
   // (no snapshot buffers).
   int spec_rows = 0;
-  bool test_draft = false;  // test only: Model::draft repeats the token (the block-45 draft pass is not in this build)
+  std::string mtp_dir;      // the block-45 sidecar's folder (mtp_drafter.hpp): Model::draft drafts with it; empty = no drafter
+  bool test_draft = false;  // test only: Model::draft repeats the token (no block-45 pass)
 };
 
 struct ModelLoadStats {
   double dense_s = 0, experts_s = 0, total_s = 0;
   std::array<uint64_t, kMaxCards> dense_bytes{};   // [card] VRAM of the dense store
   std::array<int64_t, kMaxCards> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  std::array<int64_t, kMaxCards> mtp_bytes{};      // [card] VRAM of the MTP drafter (no drafter: 0)
   int64_t hot_budget = 0;                  // VRAM per card given to the store: the hot blobs and the exchange's spares
   int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on every card or cold on every card
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
@@ -158,10 +169,13 @@ class Model {
   void spec_save(int slot = 0);
   void spec_restore(int slot = 0);
   int spec_rows() const { return opt_.spec_rows; }
-  // Up to `depth` draft tokens after `next`, the token that follows row `row` of the last step. The block-45 (MTP) draft
-  // pass is not in this build, so no drafts; with ModelOptions::test_draft: `next` repeated (a wrong draft most times, a
+  // Up to `depth` draft tokens after `next`, the token that follows row `row`, the last row of the slot's last step
+  // (fewer where the verify step would pass the context). The MTP drafter's passes of that step's rows, then its chain.
+  // They write the head: read tokens() and logits() of the step before the call. None without a drafter, and none for a
+  // sequence the drafter does not follow. With ModelOptions::test_draft: `next` repeated (a wrong draft most times, a
   // right one where the text repeats a token: both paths of the verify run on the cards).
   std::vector<int32_t> draft(int slot, int row, int32_t next, int depth);
+  bool mtp_on() const { return mtp_ != nullptr; }
 
   // The greedy token of each row of the last step (both cards agree; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -299,6 +313,11 @@ class Model {
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   void spec_copy(int slot, bool restore);  // the slot's KDA states to each card's snapshot, or back
+  // The MTP drafter's bookkeeping (model.cpp). mtp_before: before rows of the slot's sequence run, the passes of the
+  // head's rows, `next` = the first of the new rows. mtp_after: the head now holds `rows` rows of the slot from `pos`.
+  void mtp_before(int slot, int32_t next);
+  void mtp_after(int slot, int64_t pos, const int32_t *tokens, int rows);
+  int32_t mtp_passes(int32_t next, bool pick);
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
   void dump_host(const std::string &name, int layer, const float *v, size_t n);
@@ -353,6 +372,13 @@ class Model {
   std::unique_ptr<Group> group_;
   int group_rows_ = 0;
   GroupStats gst_;
+  // the MTP drafter (declared last: it goes before the head and the dense store it reads)
+  std::unique_ptr<GlmMtpDrafter> mtp_;
+  int mtp_slot_ = -1;     // the sequence it follows; -1 = none
+  int64_t mtp_fed_ = 0;   // its passes of that sequence's positions [0, mtp_fed_) ran on the trunk's hiddens and tokens
+  int head_slot_ = -1;    // the sequence whose rows the head's `out` holds; -1 = none (several sequences' rows, or a drafter pass wrote them)
+  int64_t head_pos_ = 0;  // the position of its row 0
+  std::vector<int32_t> head_tok_;  // those rows' tokens
 };
 
 }  // namespace xenithium::arch::glm53

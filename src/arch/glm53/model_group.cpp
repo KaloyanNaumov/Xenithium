@@ -503,6 +503,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   if (pos_[slot] + n > cap_) throw std::runtime_error("glm53 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
+  mtp_before(slot, tokens[0]);
   const auto t_all = std::chrono::steady_clock::now();
   // The live exchange: each card's hot tables as the store places the experts now. This needs two facts of today's code:
   // the exchange changes the store and the cards' tables only in tick(), at a decode step boundary, and prefill_group
@@ -701,10 +702,14 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     tb += ms_since(t0);
   }
-  // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post
+  // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post. The MTP drafter, when it follows
+  // this sequence, takes every chunk's normed hidden: the earlier chunks then run the norm (no lm_head unless all_heads)
+  // and the drafter's passes, the last chunk's passes run late as a step's do (model.hpp).
   const auto th = std::chrono::steady_clock::now();
-  for (int ch = all_heads ? 0 : NC - 1; ch < NC; ++ch) {
+  const bool mtp = mtp_ && (pos_[slot] == 0 || slot == mtp_slot_);
+  for (int ch = all_heads || mtp ? 0 : NC - 1; ch < NC; ++ch) {
     const int rows = rows_of(ch);
+    const bool pick = all_heads || ch == NC - 1;
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
       q.memcpy(head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
@@ -712,7 +717,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     if (prun_) part_mark(kPartMhc);
     head_->final_norm(rows);
-    head_->lm_pick(rows);
+    if (pick) head_->lm_pick(rows);
     if (prun_) part_mark(kPartRest);
     head_->wait();
     if (ch == NC - 1) {  // the checks of a step, once per call
@@ -720,7 +725,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       cpu_timeout_check();
       if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
     }
-    if (each) each(ch * cap, rows);
+    if (pick && each) each(ch * cap, rows);
+    mtp_after(slot, pos_[slot] + static_cast<int64_t>(ch) * cap, tokens + static_cast<size_t>(ch) * cap, rows);
+    if (mtp && ch < NC - 1) mtp_passes(tokens[static_cast<size_t>(ch + 1) * cap], false);
   }
   pos_[slot] += n;
   if (prun_) {

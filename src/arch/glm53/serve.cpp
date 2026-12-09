@@ -1,7 +1,8 @@
 // Xenithium · GLM-5.3-Flash's serving backend (arch glm53): TP2 on cards 0 and 1 or TP4 on cards 0-3 (--tp 4), one
 // sequence at a time. The hot experts fill the VRAM that the dense weights, the states and --reserve leave (at TP4 every
-// expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp). No drafter (the verify
-// step and the rollback are in: XEN_GLM_TEST_DRAFT), no prefix cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
+// expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp).
+// --mtp DIR: the MTP drafter (block 45 from the sidecar xenithium-glm53-mtp-pack wrote; mtp_drafter.hpp), --mtp-depth 1..3 drafts per verify step while one
+// sequence decodes. No prefix cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
 #include "xenithium/arch/glm53/serve.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "xenithium/arch/glm53/model.hpp"
+#include "xenithium/arch/glm53/mtp_drafter.hpp"
 #include "xenithium/arch/glm53/step_model.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -32,9 +34,7 @@ constexpr int kDefaultPrefillChunk = 512;
 ModelOptions model_options(const serve::Options &o) {
   if (o.hot > 0)
     throw serve::OptionError("--hot " + std::to_string(o.hot) + ": arch glm53 takes no hot-expert count. The hot experts fill the free VRAM less --reserve GIB");
-  if (!o.mtp.empty() || !o.drafter_model.empty())
-    throw serve::OptionError("--mtp / --drafter-model: arch glm53 has no drafter in this build. Block 45 (the MTP block) is in no pack: its routed "
-                             "experts are q2_k / q3_k / q4_k, which no expert kernel reads. The verify step and the rollback are in: XEN_GLM_TEST_DRAFT=1..3 runs them with the test drafter");
+  if (!o.drafter_model.empty()) throw serve::OptionError("--drafter-model: arch glm53 drafts with its own MTP block only (--mtp DIR, the sidecar of xenithium-glm53-mtp-pack)");
   if (o.vision != 0) throw serve::OptionError("--vision 1: arch glm53 has no vision tower");
   const ModelOptions def{};
   const int rows = o.step_rows_or(def.step_rows_cap);
@@ -83,9 +83,23 @@ ModelOptions model_options(const serve::Options &o) {
   mo.prompt_group.stream_xchg = true;
   mo.prompt_group.stream_few = 0;
   mo.slots = std::clamp(o.slots, 1, kMaxSlots);  // --slots: sequences at once, each with the whole --context
-  // Test only: speculative verify steps of 1 + N rows with the test drafter (Model::draft repeats the token), the check
-  // of the verify step and the rollback on the cards until the block-45 drafter is in. Unset or empty = off.
+  // --mtp DIR: the MTP drafter from the block-45 sidecar in DIR; `auto` = the folder mtp in the model folder. One
+  // decoding sequence then verifies its token + --mtp-depth drafts per step.
+  if (!o.mtp.empty()) {
+    const std::filesystem::path dir = o.mtp == "auto" ? std::filesystem::path(o.model_dir) / "mtp" : std::filesystem::path(o.mtp);
+    if (!std::filesystem::is_regular_file(dir / kMtpDenseFile) || !std::filesystem::is_regular_file(dir / kMtpExpertFile))
+      throw serve::OptionError("--mtp " + o.mtp + ": " + dir.string() + " is not an MTP sidecar (it needs " + kMtpDenseFile + " and " + kMtpExpertFile +
+                               "). Make one from the model's GGUF folder: xenithium-glm53-mtp-pack --gguf DIR --out " + dir.string());
+    const int most = std::min(kSpecRowsMax, rows) - 1;
+    if (o.mtp_depth < 1 || o.mtp_depth > most)
+      throw serve::OptionError("--mtp-depth " + std::to_string(o.mtp_depth) + ": arch glm53 drafts 1.." + std::to_string(most) + " tokens per verify step");
+    mo.mtp_dir = dir.string();
+    mo.spec_rows = 1 + o.mtp_depth;
+  }
+  // Test only: speculative verify steps of 1 + N rows with the test drafter (Model::draft repeats the token): the
+  // verify step and the rollback on the cards without the sidecar. Unset or empty = off.
   if (const char *v = std::getenv("XEN_GLM_TEST_DRAFT"); v != nullptr && v[0] != '\0') {
+    if (!mo.mtp_dir.empty()) throw serve::OptionError("XEN_GLM_TEST_DRAFT with --mtp: the test drafter takes the MTP drafter's place. Set one of them");
     char *end = nullptr;
     const long n = std::strtol(v, &end, 10);
     if (*end != '\0' || n < 1 || n >= kSpecRowsMax || n >= rows)
@@ -137,7 +151,16 @@ class Backend final : public serve::Backend {
     if (o_.slots != m.slots()) std::fprintf(stderr, "server: --slots %d: arch glm53 holds 1..%d sequences, so %d slots\n", o_.slots, kMaxSlots, m.slots());
     std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; a decode step carries one row of each of up to %d sequences\n",
                  m.step_rows_cap(), adapter_->prefill_chunk(), m.slots());
-    if (m.spec_rows() > 1)
+    if (m.mtp_on()) {
+      std::string gib;  // one figure per card
+      for (int c = 0; c < m.cards(); ++c) {
+        char b[48];
+        std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", static_cast<double>(ls.mtp_bytes[static_cast<size_t>(c)]) / kGiB);
+        gib += b;
+      }
+      std::fprintf(stderr, "server: MTP drafter: block 45 from %s (%s GiB, loaded before the hot experts); one decoding sequence verifies its token + %d drafts "
+                           "per step; with more sequences, one row each and no drafts. Prefix cache off; KV fixed for the slot\n", mo.mtp_dir.c_str(), gib.c_str(), m.spec_rows() - 1);
+    } else if (m.spec_rows() > 1)
       std::fprintf(stderr, "server: TEST: XEN_GLM_TEST_DRAFT: one decoding sequence verifies its token + %d drafts per step (the test drafter repeats the token); "
                            "with more sequences, one row each. Prefix cache off; KV fixed for the slot\n", m.spec_rows() - 1);
     else

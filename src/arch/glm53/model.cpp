@@ -17,6 +17,7 @@
 #include "head.hpp"
 #include "model_internal.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
+#include "xenithium/arch/glm53/mtp_drafter.hpp"
 #include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
@@ -221,6 +222,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     k::moe_wire_init(q, S.moe.shape_of(c), K.mw.inbox).wait();
   }
 
+  // ---- the MTP drafter: before the hot experts, which take the VRAM that is left ----
+  if (!opt.mtp_dir.empty()) {
+    MtpDrafterOptions mo;
+    mo.context = static_cast<int>(cap_);
+    mo.threads = opt.threads;
+    mtp_ = std::make_unique<GlmMtpDrafter>(fab, *dense_, *head_, cfg_, opt.mtp_dir, mo);
+    for (int c = 0; c < nc_; ++c) ls_.mtp_bytes[static_cast<size_t>(c)] = mtp_->vram_bytes(c);
+  }
+
   // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
   std::vector<double> rank;  // [MoE slot][expert]
   {
@@ -318,6 +328,7 @@ void Model::drain() { fab_.drain(); }
 
 Model::~Model() {
   drain();
+  mtp_.reset();  // it reads the head and the dense store
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
   release_group();
@@ -422,6 +433,8 @@ void Model::begin_sequence(int slot) {
   }
   pos_[slot] = 0;
   if (slot == spec_slot_) spec_slot_ = -1;
+  if (slot == mtp_slot_) mtp_slot_ = -1;
+  if (slot == head_slot_) head_slot_ = -1;
 }
 
 // Launched on the cards' in-order queues, not waited for: the next step's launches run after them. With step graphs on,
@@ -487,19 +500,69 @@ void Model::spec_restore(int slot) {
   spec_copy(slot, true);
   pos_[slot] = spec_pos_;
   spec_slot_ = -1;
+  if (slot == head_slot_) head_slot_ = -1;  // the head's rows are the undone step's
+}
+
+// ---- the MTP drafter's bookkeeping (model.hpp) ---------------------------------------------------------------------------
+
+// Before rows of the slot's sequence run: the passes of the rows the head still holds, `next` = the first new row's token.
+void Model::mtp_before(int slot, int32_t next) {
+  if (!mtp_ || slot != mtp_slot_ || mtp_fed_ == pos_[slot]) return;
+  if (head_slot_ == slot && head_pos_ == mtp_fed_) mtp_passes(next, false);
+  else mtp_slot_ = -1;  // the head lost rows of the sequence before their passes ran
+}
+
+// The head's `out` now holds `rows` rows of the slot's sequence from `pos`. A sequence that starts takes the drafter.
+void Model::mtp_after(int slot, int64_t pos, const int32_t *tokens, int rows) {
+  if (!mtp_) return;
+  if (pos == 0) {
+    mtp_->reset();
+    mtp_slot_ = slot, mtp_fed_ = 0;
+  }
+  head_slot_ = slot, head_pos_ = pos;
+  head_tok_.assign(tokens, tokens + rows);
+}
+
+// The drafter's passes of the head's rows (positions mtp_fed_ and up), kMtpStepRows at a time: row r with the token after
+// it (the next row's; `next` after the last row). pick: the last call picks, and its last row's draft is returned (else
+// -1). The passes write the head's rows.
+int32_t Model::mtp_passes(int32_t next, bool pick) {
+  const int rows = static_cast<int>(head_tok_.size());
+  std::vector<int32_t> follow(head_tok_.begin() + 1, head_tok_.end());
+  follow.push_back(next);
+  mtp_->rollback(mtp_fed_);  // the last draft's chain passes go
+  head_slot_ = -1;
+  int32_t draft = -1;
+  for (int r = 0; r < rows; r += kMtpStepRows) {
+    const int n = std::min(kMtpStepRows, rows - r);
+    const bool last = r + n == rows;
+    const std::vector<int32_t> d = mtp_->draft_rows_head(r, follow.data() + r, mtp_fed_ + r, n, pick && last);
+    if (pick && last) draft = d.back();
+  }
+  mtp_fed_ += rows;
+  return draft;
 }
 
 std::vector<int32_t> Model::draft(int slot, int row, int32_t next, int depth) {
-  (void)slot, (void)row;
-  if (!opt_.test_draft || depth < 1) return {};
-  return std::vector<int32_t>(static_cast<size_t>(std::min(depth, opt_.spec_rows - 1)), next);
+  depth = std::min(depth, opt_.spec_rows - 1);
+  if (depth < 1) return {};
+  if (opt_.test_draft) return std::vector<int32_t>(static_cast<size_t>(depth), next);
+  depth = static_cast<int>(std::min<int64_t>(depth, cap_ - pos_[slot] - 1));  // the verify step (the token + the drafts) ends inside the context
+  // the head must hold the rows up to `row` of the sequence the drafter follows, their passes not run yet
+  if (!mtp_ || depth < 1 || slot != mtp_slot_ || head_slot_ != slot || head_pos_ != mtp_fed_ || row + 1 != static_cast<int>(head_tok_.size())) return {};
+  std::vector<int32_t> out{mtp_passes(next, true)};
+  const std::vector<int32_t> more = mtp_->draft_chain(depth - 1);
+  out.insert(out.end(), more.begin(), more.end());
+  return out;
 }
 
 void Model::step(const int32_t *tokens, int rows, int slot) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   if (pos_[slot] + rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+  mtp_before(slot, tokens[0]);
   run_step(tokens, rows, &slot, 0);
+  mtp_after(slot, pos_[slot] - rows, tokens, rows);
 }
 
 void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
@@ -512,6 +575,7 @@ void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
     if (pos_[slot[r]] + 1 > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   }
   run_step(tokens, n, slot, 1);
+  head_slot_ = -1;  // one row of each sequence: no drafter pass reads them
 }
 
 // slot: seg_rows 0 = the one sequence of the rows; seg_rows 1 = each row's sequence.

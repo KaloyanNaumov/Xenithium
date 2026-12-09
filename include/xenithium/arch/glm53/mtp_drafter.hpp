@@ -44,6 +44,7 @@ class DenseStore;
 namespace xenithium::arch::glm53 {
 
 inline constexpr int kMtpLayer = 45;
+inline constexpr int kMtpStepRows = 8;  // the most rows of one draft_rows / draft_rows_head call
 inline constexpr const char *kMtpDenseFile = "mtp-00.safetensors";
 inline constexpr const char *kMtpExpertFile = "native/mtp-experts.xiq";
 
@@ -151,8 +152,10 @@ class GlmMtpDrafter {
   // (bf16 [rows][hidden]) and token: fills the cache after a verify step. Returns each row's draft.
   std::vector<int32_t> draft_rows(const uint16_t *hidden, const int32_t *token_ids, int64_t pos, int rows);
   // As draft_rows, the hiddens from the cards: rows first_row .. first_row + rows - 1 of the trunk head's `out` (the
-  // trunk's last step, before anything else writes the head). No host copy of the hidden.
-  std::vector<int32_t> draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows);
+  // trunk's last step, before anything else writes the head). No host copy of the hidden. The pass writes its own
+  // normed hiddens to rows 0 .. rows - 1 of `out`: a step of more than 8 rows goes in calls of rising first_row.
+  // pick false: the pass fills the cache only (no lm_head, no drafts returned, no draft_chain after it).
+  std::vector<int32_t> draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows, bool pick = true);
   // The normed hidden of the last pass's last row: bf16 bits [hidden]. Valid until the next step of the trunk's head.
   void last_hidden(uint16_t *dst) const;
   int64_t vram_bytes(int card) const;  // the sidecar's dense tensors + expert blobs + cache on `card`
