@@ -512,6 +512,22 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   for (int c = 0; c < nc_; ++c) G.pool[c].chunks = NC, G.pool[c].mail = G.card[c].mail, G.pool[c].x = reinterpret_cast<const uint16_t *>(G.card[c].xh);
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
+  // XEN_DS_GROUP_CHECK (default 1): after each layer's pass A wait, read every card's wire error words. A timed-out
+  // mailbox wait then stops the call at its layer, with the cards and wires in the message. 2: also a wait and a check
+  // after each pass B (to tell pass B of a layer from pass A of the next one; it costs time). 0: only the check at the end.
+  const int chk = env_int("XEN_DS_GROUP_CHECK", 1);
+  auto wire_check = [&](const std::string &where) {
+    std::string d;
+    for (int c = 0; c < nc_; ++c) {
+      uint32_t w[32] = {};
+      fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
+      const uint32_t h = head_->wire_error(c);
+      if (w[0] | w[16] | h) d += " card " + std::to_string(c) + ": pair wire " + std::to_string(w[0]) + ", MoE wire " + std::to_string(w[16]) + ", head " + std::to_string(h) + ";";
+    }
+    if (d.empty()) return;
+    for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
+    throw std::runtime_error("deepseek41 model: prompt group (" + std::to_string(n) + " rows, " + std::to_string(NC) + " chunks): a mailbox wait timed out in " + where + ":" + d);
+  };
   for (int l = 0; l < L; ++l) {
     const int m = cfg_.moe_slot(l);
     const int ei = S.eng.index_of(l);
@@ -573,6 +589,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     // one wait for both cards (their waits are bounded on the card), then both pools' group requests
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
     ta += ms_since(t0);
+    if (chk > 0) wire_check("pass A of layer " + std::to_string(l) + (l > 0 && chk < 2 ? " or pass B of layer " + std::to_string(l - 1) : "") + " (pass A " + std::to_string(static_cast<int>(ms_since(t0))) + " ms)");
     t0 = std::chrono::steady_clock::now();
     // card 0's cold pairs of this layer. A mailbox entry counts only when its layer bits are m (glm53 3088d68): a chunk
     // with no cold picks may keep an older list where the route launch does not clear it.
@@ -636,6 +653,10 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
                       y_of(c, ch), 0, 0, &cpu_link_[c]);
       }
       moe_parity_ ^= 1;
+    }
+    if (chk > 1) {
+      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+      wire_check("pass B of layer " + std::to_string(l) + " (pool " + std::to_string(static_cast<int>(tp)) + " ms in all, pass B " + std::to_string(static_cast<int>(ms_since(t0))) + " ms)");
     }
     tb += ms_since(t0);
   }
