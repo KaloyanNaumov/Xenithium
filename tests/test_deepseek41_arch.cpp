@@ -340,8 +340,8 @@ Pack make_pack(const std::string &tag, const PackOpts &o = {}) {
 }
 
 // The expert bytes per card of the IQ2_XXS build from the section sizes of delta spec D3 (gate = up section, down
-// section): independent of the module's layout code.
-double d3_expert_bytes_per_card() {
+// section): independent of the module's layout code. 4 cards: half the gate / up rows, 3 down super-blocks of a row for 5.
+double d3_expert_bytes_per_card(int cards = 2) {
   const std::map<std::string, std::pair<double, double>> sec = {
       {"iq1_m", {1290240, 1433600}}, {"iq2_xxs", {1520640, 1689600}}, {"iq2_xs", {1704960, 1894400}}};
   json::Value x;
@@ -349,7 +349,7 @@ double d3_expert_bytes_per_card() {
   double total = 0;
   // a card blob = gate | up | down sections, each at a 64 B border (all three are multiples of 64), stride at a 4 KiB border
   for (const auto &e : x.get("layers")->arr)
-    total += 384 * std::ceil((2 * sec.at(e.get("gu")->str).first + sec.at(e.get("dn")->str).second) / 4096) * 4096;
+    total += 384 * std::ceil((2 * sec.at(e.get("gu")->str).first * 2 / cards + sec.at(e.get("dn")->str).second * (cards == 4 ? 3 : 5) / 5) / 4096) * 4096;
   return total;
 }
 
@@ -472,8 +472,18 @@ void synthetic_checkpoint() {
     bad.kv_bytes = 1;
     expect(throws([&] { arch->budget(ck, bad); }), "budget: an 8-bit attention cache is refused (bf16 only in this build)");
     bad = m::DeployParams{};
-    bad.cards = 4;
-    expect(throws([&] { arch->budget(ck, bad); }), "budget: 4 cards are refused (a card's inner part of 576 is not whole or half super-blocks)");
+    bad.cards = 3;
+    expect(throws([&] { arch->budget(ck, bad); }), "budget: 3 cards are refused (the head groups do not split)");
+    // 4 cards (TP4): a card's inner part of 576 columns is 2.25 super-blocks, inside 3 whole ones of each down row
+    dp.cards = 4;
+    dp.context = 8192;
+    dp.reserve_gib = 3.5;
+    const auto b4 = arch->budget(ck, dp);
+    const double want4 = d3_expert_bytes_per_card(4);
+    expect(b4.experts_per_card == 15360 && std::abs(b4.expert_bytes * 15360 - want4) < 1,
+           "budget: 4 cards: 15,360 expert card blobs per card, " + std::to_string(static_cast<int64_t>(want4)) + " B, " +
+               std::to_string(b4.hot_experts_fit) + " fit per card at context 8,192 and a 3.5 GiB reserve");
+    for (const auto &r : b4.rows) std::printf("    4 cards: %-40s %9.1f MiB\n", r.name.c_str(), r.resident_bytes / (1 << 20));
   }
   fs::remove_all(pk.dir);
 

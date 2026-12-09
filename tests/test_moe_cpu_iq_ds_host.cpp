@@ -5,7 +5,7 @@
 // Host only. For 1 and 8 rows and both cards' parts: AVX-512 and scalar give the same bits (h and y); a card blob gives the
 // same bits as the GGUF in place; y (both cards summed) is within NMSE 1e-4 of moe_iq_ref. The pool (2 cards) gives the
 // direct calls' bits. Inputs: XEN_MOE_IN (raw fp32 [rows][5120]) if set, else heavy-tailed random rows. Skips (exit 0)
-// when the GGUF is absent.
+// when the GGUF is absent. First, with no GGUF: the 4-card split (TP4) on synthetic experts (tp4_synthetic).
 #include <sys/stat.h>
 
 #include <chrono>
@@ -64,8 +64,8 @@ struct Expert {
   k::IqExpertView gguf(int c) const {
     k::IqExpertView v;
     const size_t rb = static_cast<size_t>(l.gu_row_bytes()), bb = static_cast<size_t>(k::iq_block_bytes(l.dn));
-    v.gate = gate.data() + static_cast<size_t>(c) * Ic * rb;
-    v.up = up.data() + static_cast<size_t>(c) * Ic * rb;
+    v.gate = gate.data() + static_cast<size_t>(c) * l.inter_c() * rb;
+    v.up = up.data() + static_cast<size_t>(c) * l.inter_c() * rb;
     v.down = down.data() + static_cast<size_t>(l.dn_first(c)) * bb;
     v.dn_stride = static_cast<uint32_t>(I / 256 * bb);
     return v;
@@ -73,7 +73,7 @@ struct Expert {
   std::vector<uint8_t> blob(int c) const {  // a card blob: [gate rows][up rows][down rows of dn_nb() blocks]
     std::vector<uint8_t> b(l.stride, 0);
     const k::IqExpertView v = gguf(c);
-    const size_t gb = static_cast<size_t>(Ic) * l.gu_row_bytes();
+    const size_t gb = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
     std::memcpy(b.data() + l.gate, v.gate, gb);
     std::memcpy(b.data() + l.up, v.up, gb);
     for (int n = 0; n < H; ++n) std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), v.down + static_cast<size_t>(n) * v.dn_stride, l.dn_row_bytes());
@@ -97,12 +97,13 @@ Expert load(const std::map<std::string, xen_test_gguf::Tensor> &ix, int layer, i
   return x;
 }
 
-// One card's part with the kernels: h [32][dn_k] (this card's columns at card x h_pad) and y [32][H] for the rows of `mask`
+// One card's part with the kernels: h [32][dn_k] (this card's columns at h_off: 2 cards card x h_pad) and y [32][H] for
+// the rows of `mask`
 void run_card(k::MoeCpuIsa isa, const k::IqBlobLayout &l, const k::IqExpertView &v, int card, float clamp, const std::vector<uint16_t> &xb,
               uint32_t mask, std::vector<uint16_t> &h, std::vector<float> &y) {
   h.assign(static_cast<size_t>(32) * l.dn_k(), 0);
   y.assign(static_cast<size_t>(32) * H, 0.f);
-  k::moe_cpu_iq_gate_up(isa, l, v, clamp, xb.data(), H, mask, 0, Ic / 16, h.data() + card * l.h_pad);
+  k::moe_cpu_iq_gate_up(isa, l, v, clamp, xb.data(), H, mask, 0, l.inter_c() / 16, h.data() + l.h_off(card));
   k::moe_cpu_iq_down(isa, l, v, h.data(), mask, 0, H / 16, y.data(), H);
 }
 
@@ -133,14 +134,120 @@ k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
 }
 uint64_t handle(int m, int e) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(e); }
 
+// A whole expert of random codes (no GGUF). Every super-block's fp16 scale is 0.01 (0x211f): random scale bits give inf.
+// iq2_xxs / iq2_xs keep it in bytes 0-1, iq1_m in the top nibbles of the 4 uint16 at byte 48.
+Expert synthetic(int cards, k::IqType gu, k::IqType dn, uint32_t seed) {
+  Expert x;
+  x.l = k::iq_tp_layout(H, I, cards, gu, dn);
+  std::mt19937 rng(seed);
+  auto fill = [&](std::vector<uint8_t> &b, k::IqType t, size_t blocks) {
+    const size_t bb = static_cast<size_t>(k::iq_block_bytes(t));
+    b.resize(blocks * bb);
+    for (uint8_t &v : b) v = static_cast<uint8_t>(rng());
+    for (size_t i = 0; i < blocks; ++i) {
+      uint8_t *p = b.data() + i * bb;
+      if (t == k::IqType::iq1_m) {
+        const uint8_t nib[4] = {0xf, 0x1, 0x1, 0x2};
+        for (int n = 0; n < 4; ++n) p[48 + 2 * n + 1] = static_cast<uint8_t>((p[48 + 2 * n + 1] & 0x0f) | (nib[n] << 4));
+      } else {
+        p[0] = 0x1f, p[1] = 0x21;
+      }
+    }
+  };
+  fill(x.gate, gu, static_cast<size_t>(I) * (H / 256));
+  fill(x.up, gu, static_cast<size_t>(I) * (H / 256));
+  fill(x.down, dn, static_cast<size_t>(H) * (I / 256));
+  return x;
+}
+
+// 4 cards (TP4) on synthetic experts of DeepSeek's type pairs: a card has 576 inner columns, inside 3 whole super-blocks
+// of each down row, its h at h_off = 0, 64, 128, 192 of 768. The 4 cards' y sum to the 2 cards' sum (the same h bits and
+// 32-value groups: only the order of the float sums differs). On each card: AVX-512 = scalar, a card blob = the bytes in
+// place, and the pool = the direct calls.
+void tp4_synthetic(k::MoeCpuIsa simd) {
+  const float clamp = 10.f;
+  const k::IqType types[4][2] = {{k::IqType::iq1_m, k::IqType::iq1_m}, {k::IqType::iq2_xxs, k::IqType::iq2_xxs}, {k::IqType::iq2_xxs, k::IqType::iq2_xs},
+                                 {k::IqType::iq2_xs, k::IqType::iq2_xs}};
+  const std::vector<float> xin = inputs(8);
+  std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+  for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+  const uint32_t mask = 0xffu;
+  std::vector<Expert> xs;
+  for (int t = 0; t < 4; ++t) {
+    xs.push_back(synthetic(4, types[t][0], types[t][1], 100 + t));
+    const Expert &x4 = xs.back();
+    Expert x2 = x4;
+    x2.l = k::iq_tp_layout(H, I, 2, types[t][0], types[t][1]);
+    const k::IqBlobLayout &l = x4.l;
+    CHECK(k::iq_tp_split_ok(I, 4) && l.inter_c() == 576 && l.dn_nb() == 3 && l.dn_k() == 768 && l.h_off(1) == 64 && l.h_off(2) == 128 && l.h_off(3) == 192 &&
+              l.dn_first(1) == 2 && l.dn_first(3) == 6,
+          "tp4 types %d: layout dn_nb %d dn_k %d h_off %d %d %d", t, l.dn_nb(), l.dn_k(), l.h_off(1), l.h_off(2), l.h_off(3));
+    std::vector<float> y2(static_cast<size_t>(32) * H, 0.f), y4(y2.size(), 0.f);
+    for (int c = 0; c < 2; ++c) {
+      std::vector<uint16_t> h;
+      std::vector<float> y;
+      run_card(simd, x2.l, x2.gguf(c), c, clamp, xb, mask, h, y);
+      for (size_t i = 0; i < y.size(); ++i) y2[i] += y[i];
+    }
+    for (int c = 0; c < 4; ++c) {
+      std::vector<uint16_t> hs, hv, hb;
+      std::vector<float> ys, yv, yb;
+      run_card(k::MoeCpuIsa::none, l, x4.gguf(c), c, clamp, xb, mask, hs, ys);
+      run_card(simd, l, x4.gguf(c), c, clamp, xb, mask, hv, yv);
+      CHECK(hv == hs && yv == ys, "tp4 types %d card %d: AVX-512 differs from scalar", t, c);
+      const std::vector<uint8_t> blob = x4.blob(c);
+      run_card(simd, l, k::iq_view(l, blob.data()), c, clamp, xb, mask, hb, yb);
+      CHECK(hb == hs && yb == ys, "tp4 types %d card %d: card blob differs from the bytes in place", t, c);
+      for (size_t i = 0; i < ys.size(); ++i) y4[i] += ys[i];
+    }
+    double num = 0, den = 0;
+    for (size_t i = 0; i < y2.size(); ++i) {
+      num += (static_cast<double>(y4[i]) - y2[i]) * (static_cast<double>(y4[i]) - y2[i]);
+      den += static_cast<double>(y2[i]) * y2[i];
+    }
+    const double nmse = den > 0 ? num / den : 1.0;
+    std::printf("tp4 synthetic types %d: 4 cards against 2 cards NMSE %.3e  |y| rms %.3e\n", t, nmse, std::sqrt(den / y2.size()));
+    CHECK(den > 0 && nmse <= 1e-9, "tp4 types %d: the 4 cards' sum differs from the 2 cards' sum, NMSE %.3e", t, nmse);
+  }
+  // the pool of cards 1 and 3 of 4 (h at 64 and 192 of the 768)
+  std::vector<k::IqBlobLayout> lays;
+  for (const Expert &x : xs) lays.push_back(x.l);
+  FakeStore fs{&xs};
+  k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, (sizeof(k::MoeCpuMail) + 4095) & ~size_t(4095)));
+  std::memset(mail, 0, sizeof(k::MoeCpuMail));
+  std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
+  const uint32_t masks[4] = {0x1u, 0xffu, 0x24u, 0x8u};
+  for (int card : {1, 3}) {
+    k::MoeCpuShape s;
+    s.hidden = H, s.inter_c = I / 4, s.card = card, s.cards = 4;
+    s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+    k::MoeCpuOptions o;
+    o.isa = simd, o.threads = 3;
+    k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+    uint64_t hd[4];
+    int bad = 0;
+    for (int e = 0; e < 4; ++e) hd[e] = handle(e, e);
+    pool.run_once(4, 8, masks, hd);
+    for (int e = 0; e < 4; ++e) {
+      std::vector<uint16_t> h;
+      std::vector<float> want;
+      run_card(simd, xs[e].l, xs[e].gguf(card), card, clamp, xb, masks[e], h, want);
+      if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want.data(), want.size() * sizeof(float)) != 0) ++bad;
+    }
+    CHECK(bad == 0, "tp4 pool card %d: %d of the experts' y differ from the direct calls", card, bad);
+  }
+  std::free(mail);
+}
+
 }  // namespace
 
 int main() {
+  tp4_synthetic(k::moe_cpu_detect("avx512"));
   struct stat st;
   const auto files = xen_test_gguf::ds_files();
   if (stat(files[0].c_str(), &st) != 0) {
-    std::printf("[SKIP] no GGUF at %s\n", files[0].c_str());
-    return 0;
+    std::printf("[SKIP] no GGUF at %s (the 4-card synthetic part: %d checks, %d failures)\n", files[0].c_str(), g_checks, g_failures);
+    return g_failures ? 1 : 0;
   }
   const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
   std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));

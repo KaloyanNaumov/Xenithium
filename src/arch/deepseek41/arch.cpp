@@ -583,10 +583,8 @@ namespace {
 // is hot on both cards or cold on both), with the types of each layer from XIQ.json.
 model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   const int C = p.cards;
-  // iq_tp_layout: a card's part of the inner size is whole super-blocks, or half of one more at 2 cards (D3)
-  const int inter_c = C >= 1 ? c_.moe_inter / C : 0;
-  const bool inter_ok = C >= 1 && c_.moe_inter % C == 0 && (inter_c % 256 == 0 || (C == 2 && inter_c % 256 == 128));
-  if (C < 1 || c_.heads % (kernels::kCsaHeadGroup * C) || c_.vocab % (16 * C) || !inter_ok)
+  // iq_tp_layout: a card's part of the inner size is whole super-blocks, or a part of one more (D3: 2 cards 4.5, 4 cards 2.25)
+  if (C < 1 || c_.heads % (kernels::kCsaHeadGroup * C) || c_.vocab % (16 * C) || !kernels::iq_tp_split_ok(c_.moe_inter, C))
     throw std::runtime_error("deepseek41 budget: the head groups / vocab / inner size do not split over " + std::to_string(C) + " cards");
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
   if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("deepseek41 budget: the attention cache is bf16 (kv_bytes 2) in this build");

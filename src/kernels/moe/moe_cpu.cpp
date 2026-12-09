@@ -479,8 +479,8 @@ MoeCpuPool::MoeCpuPool(const MoeCpuShape &s, const MoeCpuOptions &o, MoeCpuMail 
   if (s.iq) {
     if (!s.resolve || s.hidden % 256 || s.inter_c % kW || s.iq[0].inter_c() != s.inter_c)
       throw std::invalid_argument("MoeCpuPool: IQ shape (resolve, hidden, inter_c)");
-    hs_ = s.iq[0].dn_k();  // DeepSeek: 1,280 = this card's 1,152 h values at card x 128, the rest 0 (spec D3)
-    hoff_ = s.card * s.iq[0].h_pad;
+    hs_ = s.iq[0].dn_k();  // DeepSeek: 1,280 = this card's 1,152 h values at card x 128, the rest 0 (spec D3). 4 cards: 768, 576
+    hoff_ = s.iq[0].h_off(s.card);
   } else if (s.hidden % kGroup || s.inter_c % kHalf || s.gu_ks < 1 || s.dn_ks < 1) {
     throw std::invalid_argument("MoeCpuPool: shape");
   }

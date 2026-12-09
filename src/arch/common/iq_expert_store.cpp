@@ -263,11 +263,10 @@ void IqExpertStore::read_manifest(const std::string &path) {
   want("inter", cfg_.inter);
   want("experts", cfg_.experts);
   want("first_layer", cfg_.first_layer);
-  // DS D3: an inter_c of 1,152 (4.5 super-blocks) is allowed on 2 cards; each card then takes 5 whole down super-blocks
-  const int ic = cfg_.inter / cards_;
-  const bool split_ok = cfg_.inter % 256 == 0 && cfg_.inter % cards_ == 0 && (ic % 256 == 0 || (cards_ == 2 && ic % 256 == 128));
-  if (cfg_.hidden % 256 != 0 || !split_ok)
-    fail("needs hidden % 256 == 0, inter % 256 == 0, and inter / cards % 256 == 0 (or 128 on 2 cards)");
+  // DS D3: an inter_c of 1,152 (4.5 super-blocks) is allowed on 2 cards (each card then takes 5 whole down super-blocks),
+  // and one of 576 on 4 cards (3 super-blocks)
+  if (cfg_.hidden % 256 != 0 || !kernels::iq_tp_split_ok(cfg_.inter, cards_))
+    fail("needs hidden % 256 == 0, inter % 256 == 0, and inter / cards % 256 == 0 (or 128 on 2 cards, 64 or 128 on 4 cards)");
 
   const json::Value *sh = v.get_array("shards");
   if (sh == nullptr || sh->arr.empty()) fail(path + ": no shards");
