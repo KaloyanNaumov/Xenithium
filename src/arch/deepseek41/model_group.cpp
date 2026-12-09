@@ -517,8 +517,13 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   // 2: also a wait and a check after each pass B. 0: only the check at the end.
   // 4 cards need the wait after pass B: without it the first 3,555-token prompt on core5's cards 0-3 ended with "a
   // mailbox wait timed out (wire error bits 1)" (344c81b, 2026-12-09); with it 6 of 6 prompts of 3,782 tokens ran
-  // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The cause is not found; XEN_DS_GROUP_CHECK=1 gives the old order.
+  // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The likely cause: the four-card sum's one launch, which now runs as
+  // three (kernels/comm/mailbox_esimd.hpp); not yet run on the cards without the wait.
+  // XEN_DS_PASSB_DRAIN (default 1 at 4 cards, else 0): the wait after each pass B without the check's reads, so
+  // XEN_DS_GROUP_CHECK=0 or 1 keeps it at 4 cards. 0 with XEN_DS_GROUP_CHECK below 2 gives the order without the wait
+  // (the test of the three launches alone); XEN_DS_GROUP_CHECK=2 always waits.
   const int chk = env_int("XEN_DS_GROUP_CHECK", nc_ >= 4 ? 2 : 1);
+  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", nc_ >= 4 ? 1 : 0) != 0;
   // (failure path only) The first chunk whose block output y holds a NaN on card c, -1 = none: a timed-out take gives
   // NaN words and a chunk reads no later chunk, so it is the chunk of the first failure.
   auto nan_chunk = [&](int c) {
@@ -672,10 +677,10 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       }
       moe_parity_ ^= 1;
     }
-    if (chk > 1) {
+    if (drain_b)
       for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (chk > 1)
       wire_check("pass B of layer " + std::to_string(l) + " (pool " + std::to_string(static_cast<int>(tp)) + " ms in all, pass B " + std::to_string(static_cast<int>(ms_since(t0))) + " ms)");
-    }
     tb += ms_since(t0);
   }
   // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post (as submit_step)

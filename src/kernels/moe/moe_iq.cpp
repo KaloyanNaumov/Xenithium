@@ -44,6 +44,20 @@ using bf16 = moe_bf16;
 constexpr int kIqSMax = 16;  // gate_up: work-items along k of gate or up, at most (SLM sizing)
 constexpr int kIqDnItems = 32;  // down: work-items of a work-group (groups x k items), at most (SLM sizing)
 
+// ---- one row, the same bits in every kernel ----------------------------------------------------------------------------
+// A row's h and partial must not depend on the kernel that computes it (the 1-row kernel, a 4-row pass, the 1-row pass
+// inside the 4-row kernel, a list kernel): greedy decode at 1 row, at 4 rows and with MTP must give the same tokens.
+// The build's fast floating point broke that: it regrouped the product (ls + 0.5) d dy p per call site, e.g.
+// ((ls + 0.5) d) dy in the 1-row kernel and (d dy) (ls + 0.5) in the 1-row pass of the 4-row kernel (vISA, type
+// iq2_xxs), a rounding difference. So:
+// - this file compiles with -fno-associative-math (src/kernels/CMakeLists.txt): the products and sums below keep the
+//   order they are written in. Contraction stays on (the mad of iq_dot).
+// - iq_rows' accumulators start from IqGuArgs / IqDnArgs::zero, a kernel argument: every 8-float slice then starts as
+//   mad(p, t, zero). From a literal 0 the compiler folded slice 0's first add away, and the add of the first two
+//   products that remained could contract on either product.
+// The written order is the one the fast build gave the 1-row kernel and the 4-row pass (iq2_xxs gate_up), so their
+// bits stay. tests/test_moe_iq.cpp, "Passes by live row count", compares the bits on a card.
+
 // acc [MR][R][8] (per 32-group partial sums) += block b of weight row r against the pass's MR activation rows.
 template <typename DEC, int NB, int R, int MR>
 inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, simd<int32_t, MR * NB * 64> &aq, simd<float, MR * NB * 8> &ad, int r,
@@ -56,11 +70,11 @@ inline void iq_dot(const simd<int32_t, 64> &w, const simd<float, DEC::NS> &sc, s
     simd<int32_t, 16> p4 = p2.template select<16, 2>(0) + p2.template select<16, 2>(1);
     simd<float, 8> dy = ad.template select<8, 1>((m * NB + b) * 8);
     if constexpr (DEC::NS == 16) {
-      simd<float, 16> t = simd<float, 16>(p4) * sc * dy.template replicate_vs_w_hs<8, 1, 2, 0>(0);
+      simd<float, 16> t = simd<float, 16>(p4) * (sc * dy.template replicate_vs_w_hs<8, 1, 2, 0>(0));
       acc.template select<8, 1>((m * R + r) * 8) += t.template select<8, 2>(0) + t.template select<8, 2>(1);
     } else {
       const simd<int32_t, 8> p8 = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
-      acc.template select<8, 1>((m * R + r) * 8) += simd<float, 8>(p8) * sc * dy;
+      acc.template select<8, 1>((m * R + r) * 8) += simd<float, 8>(p8) * (sc * dy);
     }
   }
 }
@@ -82,9 +96,9 @@ inline void iq_next_rows(uint32_t &mm, int (&row)[MR]) SYCL_ESIMD_FUNCTION {
 // the row (iq_down), so its blocks are at byte 2 + b BX.
 template <typename DEC, int LK, int SG, int NB, int R, int MR>
 inline simd<float, MR * R> iq_rows(simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, simd<int32_t, MR * NB * 64> &aq,
-                                   simd<float, MR * NB * 8> &ad) SYCL_ESIMD_FUNCTION {
+                                   simd<float, MR * NB * 8> &ad, float zero) SYCL_ESIMD_FUNCTION {
   constexpr bool kOdd = NB * DEC::BX % 4 != 0;
-  simd<float, MR * R * 8> acc(0.f);
+  simd<float, MR * R * 8> acc(zero);
 #pragma unroll
   for (int r = 0; r < R; ++r) {
     auto x8 = raw[r].template bit_cast_view<uint8_t>();
@@ -200,6 +214,7 @@ struct IqGuArgs {
   int hoff = 0;  // decode: the h column of output column 0 (DeepSeek: card x h_pad)
   int h_pad = 0, pad_at = 0;  // decode: h_pad zero columns at column pad_at of every computed h row (DeepSeek, 2 cards)
   uint32_t pad64 = 0;  // decode, DeepSeek on 4 cards: bit z = columns [64 z, 64 z + 64) of every computed h row are zero
+  float zero = 0.f;  // 0, unknown to the device compiler: iq_rows' accumulators start from it ("one row, the same bits")
 };
 
 // The work-group's rows: blob, row count and (decode) the mask. False = no work.
@@ -251,7 +266,7 @@ inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
     aq.template select<NB * 64, 1>(m * NB * 64) = qm;
     ad.template select<NB * 8, 1>(m * NB * 8) = dm;
   }
-  const simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad);
+  const simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad, a.zero);
   esimd::slm_block_store<float, PR * R>(tab + lid * PR * R * 4, sums);
   esimd::barrier();
   if (lid == 0) {
@@ -265,7 +280,7 @@ inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
       gb = esimd::min<float>(gb, simd<float, PR * R>(a.clamp));
       ub = esimd::max<float>(esimd::min<float>(ub, simd<float, PR * R>(a.clamp)), simd<float, PR * R>(-a.clamp));
     }
-    simd<bf16, PR * R> hv = gb * iq_sigmoid<PR * R>(gb) * ub;
+    simd<bf16, PR * R> hv = gb * ub * iq_sigmoid<PR * R>(gb);  // (gate x up) x sigmoid: the order is part of the bits
 #pragma unroll
     for (int m = 0; m < PR; ++m) {
       if (p0 + m >= n) break;
@@ -287,7 +302,8 @@ class IqGateUpK;
 
 // Decode (LIST false) with MR > 1: a pass with one live row left (a slot of one row, or the last row of a longer mask)
 // runs as the 1-row pass: one dot per weight block, where the MR-row pass runs MR - 1 more against copies of the row.
-// A row's sums are the same expressions in the same order at every PR, so its bits do not change.
+// A row's sums are the same expressions in the same order at every PR, and the build keeps that order ("one row, the
+// same bits"), so its bits do not change.
 template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false, bool PQ = false>
 sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
   constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
@@ -336,6 +352,7 @@ struct IqDnArgs {
   int H, HW, kM, S, G;
   uint32_t row_bytes, down_off;
   IqPq pq;  // decode: h pre-quantised (record = h row u kM + row)
+  float zero = 0.f;  // 0, unknown to the device compiler (IqGuArgs::zero)
 };
 
 // One pass of a down work-group: the slot's next PR rows (p0 rows are done). With S > 1 the items' part sums go through
@@ -357,7 +374,7 @@ inline void iq_dn_pass(const IqDnArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4>
     aq.template select<NB * 64, 1>(m * NB * 64) = qm;
     ad.template select<NB * 8, 1>(m * NB * 8) = dm;
   }
-  simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad);
+  simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad, a.zero);
   if (a.S > 1) {
     esimd::slm_block_store<float, PR * R>(tab + lid * PR * R * 4, sums);
     esimd::barrier();

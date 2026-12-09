@@ -52,9 +52,12 @@ class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
 // sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
 // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows); pair16: the pair wire with bf16 partials
-enum class CombineSum { local, pair, quad, owner, fp32, pair16 };
+// quad1: launch 1 of the four-card sum in three launches (combine_quad_split)
+enum class CombineSum { local, pair, quad, owner, fp32, pair16, quad1 };
 template <int M, CombineSum SUM>
 class MoeCombineK;
+class MoeQuadPairK;
+class MoeQuadFinishK;
 
 // Order-preserving 16-bit image of bf16 bits: -0 -> +0, NaN -> lowest.
 inline uint32_t ordered16(uint32_t b) {  // Selects only (the early return cost the route ~0.9 us per launch)
@@ -1350,11 +1353,12 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
   const int H = s.hidden, slots = kM * s.topk, chunks = H / COLS;
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
-  const mail::QuadPeers qp = SUM == CombineSum::quad ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
+  const mail::QuadPeers qp = SUM == CombineSum::quad || SUM == CombineSum::quad1 ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = 2ull * kMoeRows * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
   const mail::OwnerBoxes boxes = SUM == CombineSum::owner ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
   const uint32_t opaque0 = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument the compiler cannot know
   float *accbuf = sc.acc;
+  float *hold = sc.partial + static_cast<size_t>(slots) * kM * H;  // (quad1) the shared expert's rows, which the item read
   return q.parallel_for<MoeCombineK<kM, SUM>>(
       sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, static_cast<size_t>(chunks % 8 == 0 ? 8 : 1)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
@@ -1388,6 +1392,12 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
         }
         if constexpr (SUM == CombineSum::fp32) {  // the row's fp32 sum as the mailbox would carry it
           acc.copy_to(accbuf + static_cast<size_t>(r) * H + c0);
+          return;
+        }
+        if constexpr (SUM == CombineSum::quad1) {  // The item's sum kept where its shared operand was, and sent to the partner
+          acc.copy_to(hold + static_cast<size_t>(r) * H + c0);
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          mail::mail_send_words<COLS>(qp.partner + at, acc.template bit_cast_view<uint32_t>().read(), kMoeMailEmpty, mail::kNanWord);
           return;
         }
         if constexpr (SUM == CombineSum::owner) {  // The row's owner sums, the other cards send
@@ -1892,6 +1902,41 @@ sycl::event down_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, cons
 }  // namespace
 
 namespace {
+// Launches 2 and 3 of the four-card sum in three launches (mailbox_esimd.hpp). hold: [rows][H] fp32, each item's own sum
+// from launch 1; launch 2 leaves the pair's sum there for launch 3. The slots and the additions are quad_sum's.
+sycl::event combine_quad_rest(sycl::queue &q, int H, int rows, float *hold, const MoeWire &wire, int parity, bf16 *out) {
+  constexpr int C = kCombineCols;
+  const int chunks = H / C;
+  const mail::QuadPeers qp = mail::quad_peers(wire.quad);
+  const size_t hop_words = 2ull * kMoeRows * static_cast<size_t>(H), base = static_cast<size_t>(parity) * kMoeRows;
+  const uint64_t wait_cycles = wire.wait_cycles;
+  uint32_t *error = wire.error;
+  const sycl::nd_range<2> range({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, static_cast<size_t>(chunks % 8 == 0 ? 8 : 1)});
+  q.parallel_for<MoeQuadPairK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * C;
+    const size_t at = (base + r) * H + c0;
+    float *h = hold + static_cast<size_t>(r) * H + c0;
+    esimd::simd<uint32_t, C> got = mail::mail_take_words<C>(qp.own + at, kMoeMailEmpty, wait_cycles, error, mail::kNanWord);
+    const esimd::simd<float, C> pair = esimd::block_load<float, C>(h) + esimd::simd<float, C>(got.template bit_cast_view<float>().read());
+    pair.copy_to(h);
+    mail::quad_send2<C>(pair, qp, at, hop_words, kMoeMailEmpty);
+  });
+  return q.parallel_for<MoeQuadFinishK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * C;
+    const size_t at = (base + r) * H + c0;
+    const esimd::simd<float, C> pair = esimd::block_load<float, C>(hold + static_cast<size_t>(r) * H + c0);
+    const esimd::simd<bf16, C> o = mail::quad_take2<C>(pair, qp, at, hop_words, kMoeMailEmpty, wait_cycles, error);
+    o.copy_to(out + static_cast<size_t>(r) * H + c0);
+  });
+}
+// The four-card combine: quad_sum's one launch, or the three launches from mail::quad_split's item count. The three keep
+// each item's sum in the partial's shared-expert rows (the combine is their last reader in a step).
+template <int kM>
+sycl::event combine_quad(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire &wire, int parity, bf16 *out) {
+  if (!mail::quad_split(rows, static_cast<size_t>(rows) * (s.hidden / kCombineCols))) return combine<kM, CombineSum::quad>(q, s, rows, sc, wire, parity, out);
+  combine<kM, CombineSum::quad1>(q, s, rows, sc, wire, parity, out);
+  return combine_quad_rest(q, s.hidden, rows, sc.partial + static_cast<size_t>(kM) * s.topk * kM * s.hidden, wire, parity, out);
+}
 // The combine with the step's sum: local (one card), the owner sum, the four-card or the two-card wire.
 template <int kM>
 sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire *wire, int parity, bf16 *out) {
@@ -1903,7 +1948,7 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
   if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
-  if (wire->quad.on()) return combine<kM, CombineSum::quad>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->quad.on()) return combine_quad<kM>(q, s, rows, sc, *wire, parity & 1, out);
   if (wire->bf16) return combine<kM, CombineSum::pair16>(q, s, rows, sc, *wire, parity & 1, out);
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }

@@ -403,10 +403,13 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--min-mem-gib") min_mem_gib = std::atof(v);
     else if (a == "--warm-gib") warm_gib = std::atof(v);
     else if (a == "--prompt-wait-warm") prompt_wait_warm = std::atoi(v);
-    else throw std::invalid_argument("deepseek41: unknown flag " + a);
+    else if (a == "--tp") {
+      if (std::string(v) != "2" && std::string(v) != "4") throw std::invalid_argument("deepseek41: --tp takes 2 or 4 (got " + std::string(v) + ")");
+      g_tp = std::atoi(v);
+    } else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
-    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
+    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tp 2|4] [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
                                 "[--profile-prompt 1] [--profile-decode N] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--prompt-wait-warm 0|1] [--out-ids FILE]");

@@ -480,73 +480,122 @@ int run_test(sycl::queue &q, const std::string &dir) {
       }
     }
     // Passes by live row count (moe_iq.cpp: a pass with one live row runs the 1-row pass, not the padded 4-row one).
-    // Steps of M = 1..4 rows (shape 4), 7 routed slots over the 2 experts, two mask sets: `single` (slot u holds row
-    // u % M alone) and `shared` (2..M rows per slot at M >= 2). Every computed (slot, row), per card: h and the down
-    // partial are bit for bit what the 1-row step of that x row writes; the two cards' sum vs the references.
-    {
+    // Steps of M = 1..4 rows (shape 4) and M = 31..32 rows (shape 32), 7 routed slots over the 2 experts, two mask sets:
+    // `single` (one row per slot; shape 32: rows M - 1 down, so the mask's high bits) and `shared` (shape 4: 2..M rows
+    // per slot at M >= 2; shape 32: M, 29, 5 and 2 rows - 29 and 5 end in a pass of one row after 4-row passes).
+    // Every computed (slot, row), per card, against the 1-row step of that x row (the 1-row kernel), gate/up and down
+    // apart: h bit for bit; then down runs on the 1-row step's h (a gate/up difference cannot reach it) and its partial
+    // bit for bit. Each part prints the values whose bits differ and the largest |difference|, so a card run tells a
+    // wrong row (large) from a rounding difference (1 ulp). The two cards' sum vs the references.
+    for (const int kM : {4, 32}) {
       constexpr int kLive = kSlots - 1;
-      Dev d(q, s, 4);
-      const size_t slot_p = static_cast<size_t>(4) * H, slot_h = static_cast<size_t>(4) * d.HW;
-      auto launch = [&](int c, int rows, const uint32_t *mask, std::vector<float> &part, std::vector<bf16> &h) {
+      struct Diff {
+        long bad = 0, n = 0;
+        double max = 0;
+        void add(bool differs, double a, double b) {
+          ++n, bad += differs;
+          if (differs) max = std::max(max, std::fabs(a - b));
+        }
+      };
+      Dev d(q, s, kM);
+      const size_t slot_p = static_cast<size_t>(kM) * H, slot_h = static_cast<size_t>(kM) * d.HW;
+      auto route = [&](int c, const uint32_t *mask) {
         k::MoeRoute rt{};
         rt.count = kLive;
         for (int u = 0; u < kLive; ++u) rt.mask[u] = mask[u], rt.expert[u] = exps[u % 2], rt.blob[u] = blob[c][u % 2];
         q.memcpy(d.sc.route, &rt, sizeof rt).wait();
-        k::moe_iq_gate_up(q, s, 4, rows, d.x, w, d.sc, kLive);
-        k::moe_iq_down(q, s, 4, rows, w, d.sc, kLive);
-        q.wait();
-        part.resize(kLive * slot_p), h.resize(kLive * slot_h);
-        q.memcpy(part.data(), d.sc.partial, part.size() * 4).wait();
-        q.memcpy(h.data(), d.sc.h, h.size() * sizeof(bf16)).wait();
       };
-      // the 1-row steps: x row r alone, every slot; [card][r]
-      std::vector<float> one_p[2][4];
-      std::vector<bf16> one_h[2][4];
+      std::vector<float> part(kLive * slot_p);
+      std::vector<bf16> h(kLive * slot_h);
+      // the 1-row steps: x row r alone, every slot (its row 0); [card][r], slot u at u x H (partial) and u x Ic (h)
+      std::vector<float> one_p[2][kXRows];
+      std::vector<bf16> one_h[2][kXRows];
       const uint32_t row0[kLive] = {1, 1, 1, 1, 1, 1, 1};
-      for (int r = 0; r < 4; ++r) {
+      for (int r = 0; r < kM; ++r) {
         set_x(d, std::vector<float>(x.begin() + static_cast<std::ptrdiff_t>(r) * H, x.begin() + static_cast<std::ptrdiff_t>(r + 1) * H), 1);
-        for (int c = 0; c < 2; ++c) launch(c, 1, row0, one_p[c][r], one_h[c][r]);
+        for (int c = 0; c < 2; ++c) {
+          route(c, row0);
+          k::moe_iq_gate_up(q, s, kM, 1, d.x, w, d.sc, kLive);
+          k::moe_iq_down(q, s, kM, 1, w, d.sc, kLive);
+          q.wait();
+          q.memcpy(part.data(), d.sc.partial, part.size() * 4).wait();
+          q.memcpy(h.data(), d.sc.h, h.size() * sizeof(bf16)).wait();
+          one_p[c][r].resize(static_cast<size_t>(kLive) * H), one_h[c][r].resize(static_cast<size_t>(kLive) * Ic);
+          for (size_t u = 0; u < kLive; ++u) {
+            std::copy_n(part.data() + u * slot_p, H, one_p[c][r].data() + u * H);
+            std::copy_n(h.data() + u * slot_h, Ic, one_h[c][r].data() + u * Ic);
+          }
+        }
       }
-      auto shared_mask = [](int u, int M) {
-        const uint32_t full = (1u << M) - 1u;
+      auto single_mask = [&](int u, int M) { return 1u << (kM == 4 ? u % M : M - 1 - u * 5 % M); };
+      auto shared_mask = [&](int u, int M) {
+        const uint32_t full = M == 32 ? ~0u : (1u << M) - 1u;
+        if (kM == 32) {
+          if (u % 4 == 0) return full;  // every row
+          if (u % 4 == 1) return full & ~(1u << 1 | 1u << 9 | (M == 32 ? 1u << 17 : 0u));  // 29 rows
+          if (u % 4 == 2) return 1u | 1u << 7 | 1u << 13 | 1u << 22 | 1u << (M - 1);  // 5 rows
+          return 1u << 3 | 1u << (M - 2);  // 2 rows
+        }
         if (M < 3 || u % 3 == 0) return full;  // every row
         if (u % 3 == 1) return full & ~(1u << (u % M));  // M - 1 rows
         return 3u << (u % (M - 1));  // 2 rows
       };
-      for (int M = 1; M <= 4; ++M) {
+      for (const int M : kM == 4 ? std::vector<int>{1, 2, 3, 4} : std::vector<int>{31, 32}) {
         set_x(d, x, M);
         for (int set = 0; set < 2; ++set) {
           uint32_t mask[kLive];
-          for (int u = 0; u < kLive; ++u) mask[u] = set == 0 ? 1u << (u % M) : shared_mask(u, M);
-          std::vector<float> part[2];
-          std::vector<bf16> h[2];
-          for (int c = 0; c < 2; ++c) launch(c, M, mask, part[c], h[c]);
-          int bad_p = 0, bad_h = 0;
+          for (int u = 0; u < kLive; ++u) mask[u] = set == 0 ? single_mask(u, M) : shared_mask(u, M);
+          Diff gu, dn;
+          std::vector<float> parts[2];
+          for (int c = 0; c < 2; ++c) {
+            route(c, mask);
+            k::moe_iq_gate_up(q, s, kM, M, d.x, w, d.sc, kLive);
+            q.wait();
+            q.memcpy(h.data(), d.sc.h, h.size() * sizeof(bf16)).wait();
+            for (size_t u = 0; u < kLive; ++u)
+              for (int r = 0; r < M; ++r) {
+                if (!(mask[u] >> r & 1u)) continue;
+                bf16 *hr = h.data() + u * slot_h + static_cast<size_t>(r) * d.HW;
+                const bf16 *h1 = one_h[c][r].data() + u * Ic;
+                for (int j = 0; j < Ic; ++j) gu.add(std::memcmp(hr + j, h1 + j, sizeof(bf16)) != 0, static_cast<float>(hr[j]), static_cast<float>(h1[j]));
+                std::copy_n(h1, Ic, hr);
+              }
+            q.memcpy(d.sc.h, h.data(), h.size() * sizeof(bf16)).wait();  // down's input: the 1-row steps' h
+            k::moe_iq_down(q, s, kM, M, w, d.sc, kLive);
+            q.wait();
+            parts[c].resize(part.size());
+            q.memcpy(parts[c].data(), d.sc.partial, part.size() * 4).wait();
+            for (size_t u = 0; u < kLive; ++u)
+              for (int r = 0; r < M; ++r) {
+                if (!(mask[u] >> r & 1u)) continue;
+                const float *pr = parts[c].data() + u * slot_p + static_cast<size_t>(r) * H, *p1 = one_p[c][r].data() + u * H;
+                for (int n = 0; n < H; ++n) dn.add(std::memcmp(pr + n, p1 + n, 4) != 0, pr[n], p1[n]);
+              }
+          }
           double num = 0, den = 0, num8 = 0, den8 = 0;
-          for (int u = 0; u < kLive; ++u)
+          for (size_t u = 0; u < kLive; ++u)
             for (int r = 0; r < M; ++r) {
               if (!(mask[u] >> r & 1u)) continue;
-              const size_t op = u * slot_p + static_cast<size_t>(r) * H, oh = u * slot_h + static_cast<size_t>(r) * d.HW;
-              for (int c = 0; c < 2; ++c) {
-                bad_p += std::memcmp(part[c].data() + op, one_p[c][r].data() + u * slot_p, static_cast<size_t>(H) * 4) != 0;
-                bad_h += std::memcmp(h[c].data() + oh, one_h[c][r].data() + u * slot_h, static_cast<size_t>(Ic) * sizeof(bf16)) != 0;
-              }
+              const size_t op = u * slot_p + static_cast<size_t>(r) * H;
               const float *y = yref[u % 2].data() + static_cast<size_t>(r) * H, *y8 = yq8[u % 2].data() + static_cast<size_t>(r) * H;
               for (int n = 0; n < H; ++n) {
-                const double p = static_cast<double>(part[0][op + n]) + part[1][op + n];
+                const double p = static_cast<double>(parts[0][op + n]) + parts[1][op + n];
                 num += (p - y[n]) * (p - y[n]), den += static_cast<double>(y[n]) * y[n];
                 num8 += (p - y8[n]) * (p - y8[n]), den8 += static_cast<double>(y8[n]) * y8[n];
               }
             }
           const double nmse = den > 0 ? num / den : num, nmse8 = den8 > 0 ? num8 / den8 : num8;
           const char *what = set == 0 ? "single" : "shared";
-          CHECK(bad_p == 0 && bad_h == 0, "layer %d rows %d %s masks: %d down partials and %d h rows differ from the 1-row step's bits", layer, M, what, bad_p,
-                bad_h);
-          CHECK(nmse8 <= kBoundQ8 && std::isfinite(nmse8), "layer %d rows %d %s masks: NMSE vs the int8-activation reference %.3g > %.0e", layer, M, what, nmse8,
-                kBoundQ8);
-          CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d rows %d %s masks: NMSE %.3g > %.0e", layer, M, what, nmse, kBound);
-          std::printf("  rows %2d  %s masks  NMSE %.3g (vs int8-act ref %.3g); == the 1-row step's bits: %s\n", M, what, nmse, nmse8,
-                      bad_p == 0 && bad_h == 0 ? "yes" : "NO");
+          CHECK(gu.bad == 0, "layer %d shape %d rows %d %s masks: gate/up, %ld of %ld h values differ from the 1-row step's bits (max |diff| %.3g)", layer, kM,
+                M, what, gu.bad, gu.n, gu.max);
+          CHECK(dn.bad == 0, "layer %d shape %d rows %d %s masks: down, %ld of %ld partial values differ from the 1-row step's bits (max |diff| %.3g)", layer,
+                kM, M, what, dn.bad, dn.n, dn.max);
+          CHECK(nmse8 <= kBoundQ8 && std::isfinite(nmse8), "layer %d shape %d rows %d %s masks: NMSE vs the int8-activation reference %.3g > %.0e", layer, kM, M,
+                what, nmse8, kBoundQ8);
+          CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d shape %d rows %d %s masks: NMSE %.3g > %.0e", layer, kM, M, what, nmse, kBound);
+          std::printf("  shape %2d rows %2d  %s masks  vs the 1-row step's bits: gate/up %ld of %ld values differ, max |diff| %.3g; down %ld of %ld, max |diff| "
+                      "%.3g;  NMSE %.3g (vs int8-act ref %.3g)\n",
+                      kM, M, what, gu.bad, gu.n, gu.max, dn.bad, dn.n, dn.max, nmse, nmse8);
         }
       }
     }
