@@ -1,0 +1,75 @@
+// Xenithium · DeepSeek-V4.1 CSA on the device, part A2: the compressor, the indexer and the selection, decode (rows
+// 1..32 of one or more sequences, rows.hpp). The arch calls csa_index between csa_prep and csa_decode (csa.hpp).
+//
+// Semantics: csa_ref.hpp (the host reference, checked against llama.cpp's deepseek41 graph). Per row at position p:
+//   [v | g | w] = x . Wx^T                      v = attn_compressor_kv (kv sources), g = attn_compressor_gate (kv
+//                                               sources of ratio 2), w = indexer.proj (index sources); fp32
+//   kv source, (p + 1) % ratio == 0:            the row closes compressed row b = p / ratio (positions b ratio .. p)
+//     a[d]   = sum_j softmax_j(g_j[d]) v_j[d]   ratio 2 (fp32); ratio 1: a = v
+//     c      = rmsnorm(a) c_norm                fp32, eps CsaShape::eps
+//     k      = rmsnorm(Wik . c) ik_norm         Wik = indexer.attn_k [128][512] bf16, fp32 math
+//     lat[b] = bf16(rope(c)), ik[b] = bf16(rope(k))   rope_comp row b ratio, on the last 64 dims
+//   index source: the visible rows j < nv = (p + 1) / ratio of layer kv_src
+//     iq     = bf16(rope(qr . Wiqb^T))          [32][128], rope_comp row p
+//     score  = sum_h max(iq_h . ik[j], 0) iw_h  iw = w / 64; heads in order; DPAS (bf16 inputs, fp32 sums)
+//     the candidate source (CsaShape::cand_src) keeps the top cand_blocks blocks of 8 rows by their best score, the
+//       newest block always (ties: lowest block) -> CsaSel::blocks; it selects among every visible row
+//     a later index source scores and selects among the rows of the candidate source's blocks only
+//     the top 512 (ties: lowest row id), ascending -> CsaSel::ids; every candidate when there are 512 or fewer
+// Both cards run this part in full from replicated weights in a fixed order: the same bits on every card.
+// Rounding points (csa_ref with CsaRefOpts::bf16_points rounds at the same places): x and qr arrive as bf16; the
+// stored latent and index key, and iq after the rope, round to bf16; the rest is fp32.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <sycl/sycl.hpp>
+
+#include "xenithium/kernels/attention/csa.hpp"
+
+namespace xenithium::kernels {
+
+inline constexpr int kCsaTopK = 512;              // rows per selection (CsaShape::top_k)
+inline constexpr int kCsaBlock = 8;               // rows per candidate block (CsaShape::cand_block)
+inline constexpr int kCsaMaxCandBlocks = 2048;    // CsaShape::cand_blocks at most
+inline constexpr float kCsaIdxScale = 0.015625f;  // 1 / sqrt(32 x 128): the indexer head weights' scale
+
+// One layer's weights of this part (spec D10: bf16 on both cards; int8 also runs). Empty where the role has none.
+struct CsaIndexWeights {
+  DenseWeights x;                   // [c_kv 512 | c_gate 512 (ratio 2) | proj 32 (index source)] x hidden
+  DenseWeights iqb;                 // [32 x 128] x q_rank: indexer.attn_q_b (index sources)
+  const csa_bf16 *ik = nullptr;     // [128][512] indexer.attn_k (kv sources)
+  const float *c_norm = nullptr;    // [512] attn_compressor_norm (kv sources)
+  const float *ik_norm = nullptr;   // [128] indexer.k_norm (kv sources)
+  const float *rope = nullptr;      // [rope_positions][32 cos | 32 sin]: the rope_comp table (csa_rope_table)
+  int rope_positions = 0;
+};
+// Rows of CsaIndexWeights::x for the layer's role (0 when the layer is no source).
+int csa_index_x_rows(const CsaShape &s, int layer);
+
+// Decode scratch for 32 rows. One set serves every layer (the layers run in order on one in-order queue).
+struct CsaIndexScratch {
+  float *yx = nullptr;           // [32][1056] the x GEMM's output
+  float *yiq = nullptr;          // [32][4096] the iqb GEMM's output
+  uint32_t *score = nullptr;     // [32][score_stride] order keys of the scored rows
+  int score_stride = 0;          // >= every kv source's max_rows (csa_score_stride)
+  int32_t *cnt = nullptr;        // [32] scored rows of each row
+  uint32_t *cand_key = nullptr;  // [32][16][512] chunk candidates: steps where a row can see more than 16,384 rows
+  int32_t *cand_id = nullptr;    // [32][16][512]
+  int32_t *cand_n = nullptr;     // [32][16]
+};
+int csa_score_stride(int max_rows);  // max_rows rounded up to 64
+
+struct CsaIndexEvents {
+  sycl::event x, store, iqb, score, select, chunked;
+};
+
+// Layer `layer` of a step: at a kv source, the compressor writes the rows that the step's rows close (kv[layer]); at an
+// index source, the selection of every row (sel[layer]). Nothing at other layers. kv and sel are indexed by layer (null
+// where the layer is no source). x bf16 [row_shape(rows)][hidden] and qr bf16 [rows][q_rank]: csa_prep's input and
+// output (CsaScratch::qr). The step's compressed rows are written before any row reads them, and a row reads only the
+// rows closed at positions <= its own.
+CsaIndexEvents csa_index(sycl::queue &q, const CsaShape &s, int layer, int rows, const csa_bf16 *x, const csa_bf16 *qr,
+                         const CsaIndexWeights &w, CsaKv *kv, CsaSel *sel, const CsaStep &step, const CsaIndexScratch &sc);
+
+}  // namespace xenithium::kernels

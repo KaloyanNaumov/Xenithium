@@ -1,0 +1,310 @@
+// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1, one slot (serve.cpp).
+//
+// This header also holds the parts the host test drives without a card (tests/test_deepseek41_serve.cpp):
+//   check_options   the server options this arch takes, and the refusals of the others
+//   exchange_limit  the live expert exchange's switches (--expert-exchange, XEN_EXCHANGE_LIMIT)
+//   StepAdapter     core::StepModel over the device model. Every row goes through Model::step, the decode entries:
+//                   a prefill call runs in steps of up to Model::step_rows_cap rows (32), decode runs 1 row per step.
+//                   No drafter, no prefix cache, no KV pool (the slot owns the whole context). Greedy requests read the
+//                   device picks. Sampling, penalties and logprobs read the logits on the host (core::Sampler).
+// StepAdapter is a template, so that the test can use a fake model. M has these members, as deepseek41::Model has them:
+//   int64_t capacity() const;  const Config &config() const (with .vocab);  int step_rows_cap() const;
+//   void begin_sequence();  void step(const int32_t *tokens, int rows);
+//   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
+// Optional: int prompt_group_rows() const and prompt(tokens, n, all_heads, each): a prefill call takes the prompt group
+// pass when prompt_group_rows() > 0.
+// Optional: bool recover_after_pool_timeout(int wait_ms): after a call threw on a CPU-pool timeout, true = the model is
+// idle and ready for a fresh sequence. The engine then ends the request with an error and the server goes on.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "xenithium/core/batch_engine.hpp"
+#include "xenithium/serve/backend.hpp"
+
+namespace xenithium::arch::deepseek41 {
+
+serve::BackendEntry serve_entry();
+
+constexpr int kStepRowsCap = 32;    // rows a step may carry (the decode entries' limit)
+constexpr int kExchangeMaxLimit = 8;  // common::ExpertExchange::kMaxLimit
+constexpr int kExchangeDefaultLimit = 2;
+constexpr int kRecoverWaitMs = 10000;  // the most a recovery waits for the CPU pools' late jobs
+
+// The settings that check_options passes on to the model.
+struct ServeSettings {
+  int step_rows = kStepRowsCap;
+  std::string moe_cpu = "auto";  // the cold experts need the pool: --moe-cpu off is taken as auto
+};
+
+// Throws serve::OptionError for a setting this arch cannot honour.
+inline ServeSettings check_options(const serve::Options &o) {
+  if (o.hot > 0)
+    throw serve::OptionError("--hot " + std::to_string(o.hot) + ": arch deepseek41 takes no hot-expert count. The hot experts fill the free VRAM less --reserve GIB");
+  if (!o.mtp.empty() || !o.drafter_model.empty())
+    throw serve::OptionError("--mtp / --drafter-model: arch deepseek41 runs without a drafter (speculative decoding is off)");
+  if (o.vision != 0) throw serve::OptionError("--vision 1: arch deepseek41 has no vision tower");
+  ServeSettings s;
+  s.step_rows = o.step_rows_or(kStepRowsCap);
+  if (s.step_rows < 1 || s.step_rows > kStepRowsCap)
+    throw serve::OptionError("--step-rows " + std::to_string(o.step_rows) + ": arch deepseek41 steps carry 1.." + std::to_string(kStepRowsCap) + " rows");
+  if (o.moe_cpu_pct != 100 || o.moe_cpu_min_cold != 1 || o.moe_cpu_min_rows != 1)
+    throw serve::OptionError("--moe-cpu-pct / --moe-cpu-min-cold / --moe-cpu-min-rows: arch deepseek41 needs 100 / 1 / 1. No kernel reads a cold expert, so the CPU pool computes every one");
+  if (!o.moe_cpu_cores.empty())
+    throw serve::OptionError("--moe-cpu-cores: arch deepseek41 places its CPU pools itself (card c on cores c x --moe-cpu-threads and up)");
+  if (!o.hot_rank.empty() && !std::filesystem::is_regular_file(o.hot_rank))
+    throw serve::OptionError("--hot-rank " + o.hot_rank + ": no such file. Arch deepseek41 reads the ranking at load and records none while serving");
+  if (o.moe_cpu != "off") s.moe_cpu = o.moe_cpu;
+  return s;
+}
+
+// The live expert exchange from --expert-exchange (on|off, XEN_EXPERT_EXCHANGE through start-server.sh) and the value of
+// XEN_EXCHANGE_LIMIT (nullptr or "" = the default 2). -1 = off (--expert-exchange off or XEN_EXCHANGE_LIMIT=0). 1..8 =
+// exchanges per step.
+inline int exchange_limit(const std::string &expert_exchange, const char *limit_env) {
+  if (expert_exchange == "off") return -1;
+  if (expert_exchange != "on") throw serve::OptionError("--expert-exchange " + expert_exchange + ": on or off");
+  if (limit_env == nullptr || limit_env[0] == '\0') return kExchangeDefaultLimit;
+  char *end = nullptr;
+  const long n = std::strtol(limit_env, &end, 10);
+  if (*end != '\0' || n < 0 || n > kExchangeMaxLimit)
+    throw serve::OptionError("XEN_EXCHANGE_LIMIT=" + std::string(limit_env) + ": 0.." + std::to_string(kExchangeMaxLimit) +
+                             " exchanges per step (0 or --expert-exchange off = no exchange)");
+  return n == 0 ? -1 : static_cast<int>(n);
+}
+
+// Host counters of this process (spec D8 rule 5): bytes read from the drive (all threads, /proc/self/io read_bytes),
+// anonymous memory (/proc/self/status RssAnon) and the system's MemAvailable (/proc/meminfo). -1 when unreadable.
+inline int64_t proc_field(const char *path, const char *key) {
+  std::FILE *f = std::fopen(path, "r");
+  if (!f) return -1;
+  char line[256];
+  int64_t v = -1;
+  const size_t n = std::strlen(key);
+  while (std::fgets(line, sizeof line, f))
+    if (std::strncmp(line, key, n) == 0) {
+      v = std::strtoll(line + n, nullptr, 10);
+      break;
+    }
+  std::fclose(f);
+  return v;
+}
+inline int64_t drive_read_bytes() { return proc_field("/proc/self/io", "read_bytes:"); }
+inline int64_t anon_kib() { return proc_field("/proc/self/status", "RssAnon:"); }
+inline int64_t mem_available_kib() { return proc_field("/proc/meminfo", "MemAvailable:"); }
+
+// The decode steps (1 row) of one request or run: wall time and drive MB on the step path for each step. The drive MB of
+// a step = the process's drive reads during the step less the reads the model does off the step path (background(): the
+// n-gram table, the store prefetch, the exchange worker). Prompt steps (more rows) count only in the MemAvailable low.
+class StepMeter {
+ public:
+  using Clock = std::chrono::steady_clock;
+  explicit StepMeter(std::function<uint64_t()> background = {}) : background_(std::move(background)) { reset(); }
+  void reset() {
+    ms_.clear(), mb_.clear();
+    first_ = false;
+    avail0_ = avail_min_ = mem_available_kib();
+    n_ = 0;
+  }
+  void before() {
+    t0_ = Clock::now();
+    r0_ = drive_read_bytes();
+    b0_ = background_ ? background_() : 0;
+  }
+  void after(int rows) {
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0_).count();
+    if (rows == 1) {
+      const int64_t r = drive_read_bytes();
+      const uint64_t b = background_ ? background_() : 0;
+      const double bytes = r < 0 || r0_ < 0 ? 0.0 : static_cast<double>(r - r0_) - static_cast<double>(b - b0_);
+      if (!first_) first_ = true, w0_ = t0_;
+      w1_ = Clock::now();
+      ms_.push_back(ms);
+      mb_.push_back(std::max(0.0, bytes) / 1e6);
+    }
+    if (++n_ % 16 == 0) {
+      const int64_t a = mem_available_kib();
+      if (a >= 0 && (avail_min_ < 0 || a < avail_min_)) avail_min_ = a;
+    }
+  }
+  size_t steps() const { return ms_.size(); }
+  static double pct(std::vector<double> v, double p) {
+    if (v.empty()) return 0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size() - 1) + 0.5))];
+  }
+  // The first tok/s is 1000 / the median step (the D-MB/D-M1 numbers). "mean" is steps / the sum of the step times; "wall"
+  // is steps / (end of the last 1-row step - start of the first): it also holds the host work between the steps.
+  // "decode 512 steps: 23.10 tok/s (median 43.29 ms, p90 47.01 ms, longest 81.20 ms at step 17); mean 21.9 tok/s, wall
+  //  21.5 tok/s; drive MB per decode
+  //  token mean 17.1, p95 50.0, 301 steps with a drive read; anon 9.12 GiB; MemAvailable 84.1 GiB at the start, lowest 79.0 GiB"
+  std::string line() const {
+    double mean = 0;
+    for (double v : mb_) mean += v;
+    mean = mb_.empty() ? 0.0 : mean / static_cast<double>(mb_.size());
+    size_t with = 0, longest = 0;
+    for (size_t i = 0; i < ms_.size(); ++i) {
+      with += mb_[i] > 0 ? 1 : 0;
+      if (ms_[i] > ms_[longest]) longest = i;
+    }
+    const double med = pct(ms_, 0.5);
+    double sum = 0;
+    for (double v : ms_) sum += v;
+    const double wall = first_ ? std::chrono::duration<double, std::milli>(w1_ - w0_).count() : 0.0;
+    const double n = static_cast<double>(ms_.size());
+    char b[640];
+    std::snprintf(b, sizeof b,
+                  "decode %zu steps: %.2f tok/s (median %.2f ms, p90 %.2f ms, longest %.2f ms at step %zu); mean %.2f tok/s, wall %.2f tok/s; drive MB per decode token mean %.1f, p95 %.1f, "
+                  "%zu steps with a drive read; anon %.2f GiB; MemAvailable %.1f GiB at the start, lowest %.1f GiB",
+                  ms_.size(), med > 0 ? 1e3 / med : 0.0, med, pct(ms_, 0.9), ms_.empty() ? 0.0 : ms_[longest], longest,
+                  sum > 0 ? 1e3 * n / sum : 0.0, wall > 0 ? 1e3 * n / wall : 0.0, mean, pct(mb_, 0.95), with,
+                  static_cast<double>(anon_kib()) / 1048576.0, static_cast<double>(avail0_) / 1048576.0, static_cast<double>(avail_min_) / 1048576.0);
+    return b;
+  }
+
+ private:
+  std::function<uint64_t()> background_;
+  std::vector<double> ms_, mb_;
+  Clock::time_point t0_, w0_, w1_;
+  bool first_ = false;
+  int64_t r0_ = 0, avail0_ = -1, avail_min_ = -1;
+  uint64_t b0_ = 0, n_ = 0;
+};
+
+template <class M>
+class StepAdapter final : public core::StepModel {
+ public:
+  // prefill_chunk: the most prompt tokens one prefill call takes; rounded up to whole steps.
+  StepAdapter(M &m, int prefill_chunk) : m_(m) {
+    const int cap = std::max(1, m_.step_rows_cap());
+    chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
+  }
+  int slots() const override { return 1; }
+  int64_t capacity() const override { return m_.capacity(); }
+  int64_t vocab() const override { return m_.config().vocab; }
+  int max_rows() const override { return 1; }
+  int prefill_chunk() const override { return chunk_; }
+  // Called at the start of each sequence, before the model's begin_sequence (the server's counts for each request).
+  void on_begin(std::function<void()> f) { on_begin_ = std::move(f); }
+  // Times every step (null = none).
+  void meter(StepMeter *m) { meter_ = m; }
+  void begin(int slot) override {
+    check_slot(slot);
+    if (on_begin_) on_begin_();
+    m_.begin_sequence();
+  }
+  void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
+    (void)next;
+    run_prompt(slot, tokens, n, nullptr);
+  }
+  bool prompt_logprobs() const override { return true; }
+  void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override {
+    (void)next;
+    run_prompt(slot, tokens, n, &on_rows);
+  }
+  int32_t prefill_pick() override { return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
+  void prefill_logits(std::vector<float> &row) override {
+    m_.logits(last_ + 1, all_);
+    const auto v = static_cast<size_t>(m_.config().vocab);
+    row.assign(all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_) * v),
+               all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
+  }
+  void step(const std::vector<int> &slots, const int32_t *tokens) override {
+    if (slots.size() != 1) throw std::invalid_argument("deepseek41 adapter: a decode step carries one sequence, not " + std::to_string(slots.size()));
+    check_slot(slots[0]);
+    model_step(tokens, 1);
+  }
+  void picks(int rows, int32_t *out) override {
+    const auto t = m_.tokens(rows);
+    std::copy(t.begin(), t.begin() + rows, out);
+  }
+  void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
+  // A CPU-pool timeout ends the request, not the server: the model waits for the pools' late jobs (they write only
+  // before this returns) and drops the sequence; the engine ends the running request with Finish::error.
+  bool recover(const std::exception &e) override {
+    if constexpr (requires { m_.recover_after_pool_timeout(0); }) {
+      if (!m_.recover_after_pool_timeout(kRecoverWaitMs)) return false;
+      std::fprintf(stderr, "server: the request ends with an error, the server goes on: %s\n", e.what());
+      return true;
+    }
+    (void)e;
+    return false;
+  }
+
+ private:
+  static void check_slot(int slot) {
+    if (slot != 0) throw std::invalid_argument("deepseek41 adapter: slot " + std::to_string(slot) + " (the model holds one sequence: slot 0)");
+  }
+  // n prompt tokens after the sequence's position, in steps of up to step_rows_cap rows. on_rows (prompt logprobs) gets
+  // each step's logits, rows counted from tokens[0].
+  void run_prompt(int slot, const int32_t *tokens, int n, const RowsFn *on_rows) {
+    check_slot(slot);
+    if (n < 1 || n > chunk_) throw std::invalid_argument("deepseek41 adapter: a prefill call takes 1.." + std::to_string(chunk_) + " tokens, not " + std::to_string(n));
+    if constexpr (requires { m_.prompt_group_rows(); }) {
+      if (m_.prompt_group_rows() > 0) {  // the prompt group pass (on by default; XEN_DS_PROMPT_GROUP=0 = off); one call takes the n tokens
+        if (meter_) meter_->before();
+        m_.prompt(tokens, n, on_rows != nullptr, [&](int i, int rows) {
+          last_ = rows - 1;
+          if (on_rows) {
+            m_.logits(rows, all_);
+            (*on_rows)(i, rows, all_.data());
+          }
+        });
+        if (meter_) meter_->after(n);
+        return;
+      }
+    }
+    const int cap = m_.step_rows_cap();
+    for (int i = 0; i < n; i += cap) {
+      const int rows = std::min(cap, n - i);
+      model_step(tokens + i, rows);
+      last_ = rows - 1;
+      if (on_rows) {
+        m_.logits(rows, all_);
+        (*on_rows)(i, rows, all_.data());
+      }
+    }
+  }
+
+  void model_step(const int32_t *tokens, int rows) {
+    if (meter_) meter_->before();
+    m_.step(tokens, rows);
+    if (meter_) meter_->after(rows);
+  }
+
+  M &m_;
+  StepMeter *meter_ = nullptr;
+  int chunk_ = 0;
+  int last_ = 0;            // row of the last prompt token in the last step of the last prefill call
+  std::vector<float> all_;  // logits of one step [rows][vocab]
+  std::function<void()> on_begin_;
+};
+
+// The server's warm-up (serve.cpp start): be.warm_up(waves). A warm-up request that ended with an error is not fatal
+// when the model recovered from a CPU-pool timeout during it (m.pool_recoveries() grew; a cold page cache can stall the
+// first requests): logs it and returns -1. Any other error throws as before (the server stops).
+template <class M>
+double warm_up_or_recover(core::BatchEngine &be, M &m, const std::vector<std::vector<core::WarmRequest>> &waves) {
+  const uint64_t r0 = m.pool_recoveries();
+  try {
+    return be.warm_up(waves);
+  } catch (const std::exception &e) {
+    if (m.pool_recoveries() == r0) throw;
+    std::fprintf(stderr, "server: warm-up: %s; the model recovered, the server goes on\n", e.what());
+    return -1;
+  }
+}
+
+}  // namespace xenithium::arch::deepseek41

@@ -2,6 +2,9 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef XEN_DS41_SERVE
+#include "xenithium/arch/deepseek41/serve.hpp"
+#endif
 #include "xenithium/arch/glm53/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/arch/qwen38/serve.hpp"
@@ -14,6 +17,9 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::qwen38::serve_entry(),
       arch::qwen35::serve_entry(),  // also the llama and flint archs
       arch::glm53::serve_entry(),
+#ifdef XEN_DS41_SERVE
+      arch::deepseek41::serve_entry(),
+#endif
   };
   return entries;
 }

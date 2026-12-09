@@ -1685,6 +1685,16 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+#ifdef XEN_DS41_MODEL
+  if (argc >= 2 && std::string(argv[1]) == "deepseek41") {  // the DeepSeek-V4.1-Flash device model (deepseek41.cpp)
+    try {
+      return cmd_deepseek41(argc - 2, argv + 2);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  }
+#endif
   if (argc >= 2 && std::string(argv[1]) == "glm53") {  // the GLM-5.3-Flash device model (glm53.cpp)
     try {
       return cmd_glm53(argc - 2, argv + 2);

@@ -7,7 +7,9 @@
 //   - reads each hot expert with O_DIRECT (many reads at once: the NVMe sleeps when it is idle), cuts it into one card
 //     blob per card (spec 5.2: [gate rows][up rows][down rows]) in pinned staging, and copies the staging to VRAM;
 //   - drops the hot experts' pages from the page cache (POSIX_FADV_DONTNEED), so only cold experts stay there;
-//   - reads the cold experts' pages into the page cache at the end (MADV_POPULATE_READ), best rank first.
+//   - reads the cold experts' pages into the page cache at the end (MADV_POPULATE_READ), best rank first: all of them
+//     during load (populate), or up to warm_gib on a background thread after load (DeepSeek: the cold experts do not
+//     all fit the page cache, DS spec D8 rule 3).
 // An expert is hot on all cards or cold on all cards (TP). A kernel on a card never reads a cold expert: the CPU pool
 // reads it through resolve(handle) or cold_view, which point into the map.
 //
@@ -21,13 +23,18 @@
 // CPU pool request is active. gather, prefetch, drop, cold_view, resolve, layout and handle read only the manifest and
 // the GGUF map (which never changes): any thread may call them at any time, also during a relocate.
 //
+// The background read (warm_gib) uses only the manifest, the map and the cold list taken at load; the destructor stops
+// it and waits for it.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_iq.hpp"
@@ -52,6 +59,10 @@ struct IqStoreOptions {
   bool hash = false;                          // keep a hash of each hot card blob (for verify())
   int spares = 0;                             // live exchange: free card blobs for each distinct blob size, on each
                                               // card, taken out of hot_bytes_per_card before the placement. 0 = none
+  double warm_gib = 0;                        // > 0: after load, a background thread reads the cold experts into the
+                                              // page cache, best rank first, up to this size (and MemAvailable - 4 GiB).
+                                              // Use with populate = false
+  int warm_threads = 8;                       // threads of that read; each reads whole experts (8: 4.0 GB/s measured)
 };
 
 struct IqStoreStats {
@@ -68,6 +79,14 @@ struct IqStoreStats {
   uint64_t locked_bytes = 0;        // mlock (always 0 now)
   int buffered_reads = 0;           // reads that O_DIRECT refused and that were done buffered
   int64_t spare_bytes = 0;          // spare blobs on each card (live exchange), inside hot_bytes_per_card
+  // Counted from load on (any thread). Bytes are whole expert ranges; times are the sums of the calls' wall times.
+  uint64_t warm_bytes = 0;          // the background read (warm_gib): bytes read into the page cache so far
+  double warm_s = 0;                // its wall time so far (from the end of load)
+  bool warm_done = false;           // it ended (budget reached, all cold experts read, or stopped)
+  uint64_t prefetch_bytes = 0;      // prefetch() calls
+  double prefetch_s = 0;
+  uint64_t dropped_bytes = 0;       // drop() calls
+  double drop_s = 0;
 };
 
 // The placement rule alone (no I/O). blob_bytes[m] = one card blob of slot m (IqBlobLayout::stride); experts per slot;
@@ -135,7 +154,7 @@ class IqExpertStore {
   void spare_put(int m, uint8_t *const *blobs);
   // Free card blobs on each card now: all sizes (stride < 0), or the size `stride` only.
   int spares_free(int64_t stride = -1) const;
-  // Reads the expert's 3 GGUF ranges into the page cache (MADV_POPULATE_READ; a drive read if they are not there).
+  // Reads the expert's 3 GGUF ranges into the page cache (buffered pread; a drive read if they are not there).
   // false: the read failed (the caller drops the exchange). Any thread.
   bool prefetch(int m, int expert) const;
   // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
@@ -148,7 +167,12 @@ class IqExpertStore {
   // Needs hash = true at load. Reads every hot card blob back and compares its hash with the one taken at load; checks
   // each shard's size and mtime again (one mismatch for each changed shard). Returns the mismatches.
   int64_t verify(int threads = 16) const;
-  const IqStoreStats &stats() const { return stats_; }
+  // Pauses the background read (warm_gib) for `ms` from now: each warm thread ends the expert in hand, then waits until
+  // the pause ends; a later call moves the end. No effect when no read runs. Only deepseek41 calls it (XEN_DS_WARM_STOP_DECODE:
+  // the read then does not compete on the drive with the CPU pool's page faults in decode); never called = as before.
+  // warm_s counts the paused time too.
+  void hold_warm(double ms);
+  IqStoreStats stats() const;  // a copy: the background read and other threads update some fields
   bool host_mode() const { return fab_ == nullptr; }
   int cards() const { return cards_; }
 
@@ -176,6 +200,9 @@ class IqExpertStore {
   void open_shards();
   void gather_hot(const IqStoreOptions &opt);
   void populate_cold(const IqStoreOptions &opt);
+  void start_warm(const IqStoreOptions &opt);
+  bool read_ahead(int m, int expert) const;  // prefetch without the checks and the counters
+  void stop_warm();
   void release_all();
 
   Fabric *fab_ = nullptr;
@@ -206,6 +233,11 @@ class IqExpertStore {
   std::vector<FreeBlob> free_;       // the free list (all sizes)
   bool moved_ = false;
   IqStoreStats stats_;
+  std::vector<std::thread> warm_;
+  std::atomic<bool> warm_stop_{false};
+  std::atomic<int> warm_left_{0};  // warm threads still running
+  std::atomic<int64_t> warm_hold_ns_{0};  // hold_warm: the warm threads wait until this steady-clock time (ns)
+  mutable std::atomic<uint64_t> warm_bytes_{0}, warm_ns_{0}, prefetch_bytes_{0}, prefetch_ns_{0}, dropped_bytes_{0}, drop_ns_{0};
 };
 
 }  // namespace xenithium::arch::common
