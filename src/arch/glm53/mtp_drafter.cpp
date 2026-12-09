@@ -161,6 +161,7 @@ struct GlmMtpDrafter::Impl {
   int64_t pos = 0;   // the next pass's position
   int64_t high = 0;  // one past the highest position written since the last restart at a pool's first position
   int pair_parity = 0, moe_parity = 0, last_rows = 1;
+  int32_t last_draft = -1;  // the last pass's last pick; -1 before the first pass and after reset / rollback
 
   Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt);
   ~Impl();
@@ -168,7 +169,7 @@ struct GlmMtpDrafter::Impl {
     if (id < 0 || id >= vocab) throw std::invalid_argument("glm53 mtp: token id " + std::to_string(id));
     std::memcpy(pin_e + static_cast<size_t>(row) * H, embed + static_cast<size_t>(id) * H, static_cast<size_t>(H) * 2);
   }
-  std::vector<int32_t> pass(int rows, bool h_from_x2);
+  std::vector<int32_t> pass(int rows, int head_row);
 };
 
 GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt)
@@ -314,19 +315,21 @@ GlmMtpDrafter::Impl::~Impl() {
 }
 
 // One step of `rows` rows at positions pos .. pos + rows - 1. pin_e holds the rows' embeddings; the hidden rows come from
-// pin_h, or (h_from_x2, one row) from the last pass's last x2 row. Every card's launches of a block are queued before
-// the next block's (the wires' mailbox waits find the partner's launch queued). Waits for the picks.
-std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, bool h_from_x2) {
+// pin_h (head_row < 0), or from the rows head_row .. head_row + rows - 1 of the head's `out` on each card (the trunk's
+// normed hidden, or the last pass's). Every card's launches of a block are queued before the next block's (the wires'
+// mailbox waits find the partner's launch queued). Waits for the picks.
+std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row) {
   if (pos + rows > cap) throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + rows) + " is past the drafter's context " + std::to_string(cap));
   const size_t row_bytes = static_cast<size_t>(H) * 2, cs_rows = static_cast<size_t>(rows);
   pin_pos[0] = static_cast<int32_t>(pos);
+  if (pos == 0) std::memset(pin_e, 0, row_bytes);  // position 0 has no token input (the reference masks its embedding)
   k::MlaStep st;
   st.pos_bound = static_cast<int>(std::min<int64_t>(cap, (pos + rows + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage));
   for (int c = 0; c < nc; ++c) {
     auto &q = fab.compute(static_cast<size_t>(c));
     Card &K = cards[static_cast<size_t>(c)];
     q.memcpy(K.e, pin_e, cs_rows * row_bytes);
-    if (h_from_x2) q.memcpy(K.h, K.x2 + static_cast<size_t>(last_rows - 1) * H, row_bytes);
+    if (head_row >= 0) q.memcpy(K.h, head.card(c).out + static_cast<size_t>(head_row) * H, cs_rows * row_bytes);
     else q.memcpy(K.h, pin_h, cs_rows * row_bytes);
     q.memcpy(K.posw, pin_pos, 4);
     add_norm(q, rows, H, K.e, nullptr, nullptr, K.enorm, eps, K.eh, 2 * H);
@@ -359,7 +362,9 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, bool h_from_x2) {
   pos += rows;
   high = std::max(high, pos);
   last_rows = rows;
-  return head.tokens(0, rows);
+  std::vector<int32_t> picks = head.tokens(0, rows);
+  last_draft = picks.back();
+  return picks;
 }
 
 GlmMtpDrafter::GlmMtpDrafter(Fabric &fab, const load::DenseStore &trunk, Head &head, const Config &cfg, const std::string &sidecar_dir, const MtpDrafterOptions &opt)
@@ -367,7 +372,7 @@ GlmMtpDrafter::GlmMtpDrafter(Fabric &fab, const load::DenseStore &trunk, Head &h
 
 GlmMtpDrafter::~GlmMtpDrafter() = default;
 
-void GlmMtpDrafter::reset() { p_->pos = p_->high = 0; }
+void GlmMtpDrafter::reset() { p_->pos = p_->high = 0, p_->last_draft = -1; }
 
 int64_t GlmMtpDrafter::position() const { return p_->pos; }
 
@@ -380,7 +385,7 @@ void GlmMtpDrafter::rollback(int64_t pos) {
   else if (p_->high > pool0 + k::kMlaRing)
     throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(pos) + " after writes up to position " + std::to_string(p_->high - 1) +
                                 ": go back to position " + std::to_string(pool0) + " and run its passes again");
-  p_->pos = pos;
+  p_->pos = pos, p_->last_draft = -1;
 }
 
 std::vector<int32_t> GlmMtpDrafter::draft_rows(const uint16_t *hidden, const int32_t *token_ids, int64_t pos, int rows) {
@@ -388,7 +393,25 @@ std::vector<int32_t> GlmMtpDrafter::draft_rows(const uint16_t *hidden, const int
   if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
   for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
   std::memcpy(p_->pin_h, hidden, static_cast<size_t>(rows) * p_->H * 2);
-  return p_->pass(rows, false);
+  return p_->pass(rows, -1);
+}
+
+std::vector<int32_t> GlmMtpDrafter::draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows) {
+  if (rows < 1 || rows > kMaxRows || first_row < 0 || first_row + rows > kMaxRows) throw std::invalid_argument("glm53 mtp: head rows outside 0.." + std::to_string(kMaxRows - 1));
+  if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
+  for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
+  return p_->pass(rows, first_row);
+}
+
+std::vector<int32_t> GlmMtpDrafter::draft_chain(int k_) {
+  std::vector<int32_t> out;
+  int32_t tok = p_->last_draft;
+  if (k_ > 0 && tok < 0) throw std::invalid_argument("glm53 mtp: draft_chain needs a pass before it");
+  while (static_cast<int>(out.size()) < k_) {
+    p_->set_token(0, tok);
+    out.push_back(tok = p_->pass(1, p_->last_rows - 1)[0]);
+  }
+  return out;
 }
 
 int32_t GlmMtpDrafter::draft_step(const uint16_t *hidden, int32_t token_id, int64_t pos) { return draft_rows(hidden, &token_id, pos, 1)[0]; }
@@ -396,16 +419,13 @@ int32_t GlmMtpDrafter::draft_step(const uint16_t *hidden, int32_t token_id, int6
 std::vector<int32_t> GlmMtpDrafter::draft_k(const uint16_t *hidden, int32_t token_id, int64_t pos, int k_) {
   if (k_ < 1) throw std::invalid_argument("glm53 mtp: draft_k needs k >= 1");
   std::vector<int32_t> out{draft_step(hidden, token_id, pos)};
-  while (static_cast<int>(out.size()) < k_) {
-    p_->set_token(0, out.back());
-    out.push_back(p_->pass(1, true)[0]);
-  }
+  const std::vector<int32_t> more = draft_chain(k_ - 1);
+  out.insert(out.end(), more.begin(), more.end());
   return out;
 }
 
 void GlmMtpDrafter::last_hidden(uint16_t *dst) const {
-  const Impl::Card &K = p_->cards[0];
-  p_->fab.compute(0).memcpy(dst, K.x2 + static_cast<size_t>(p_->last_rows - 1) * p_->H, static_cast<size_t>(p_->H) * 2).wait();
+  p_->fab.compute(0).memcpy(dst, p_->head.card(0).out + static_cast<size_t>(p_->last_rows - 1) * p_->H, static_cast<size_t>(p_->H) * 2).wait();
 }
 
 int64_t GlmMtpDrafter::vram_bytes(int card) const {

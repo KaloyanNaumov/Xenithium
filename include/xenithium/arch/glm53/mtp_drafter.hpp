@@ -1,16 +1,18 @@
 // Xenithium · glm53 MTP drafter: block 45 of GLM-5.3-Flash (the GGUF's MTP block) as a draft source.
 //
 // Block 45 is one transformer block with ONE residual stream (no mHC tensors): MLA + DSA indexer attention, a MoE FFN
-// (288 routed experts, 1 shared), and the nextn tensors. One draft pass at position p takes the trunk's hidden h_p and
-// the token t_{p+1} (bf16 = round to nearest even on the cards; the host reference below is plain fp32):
+// (288 routed experts, 1 shared), and the nextn tensors. One draft pass at position p takes the trunk's hidden h_p (after
+// output_norm: the lm_head's input) and the token t_{p+1} (bf16 = round to nearest even on the cards; the host reference
+// below is plain fp32):
 //   e   = rmsnorm(embed[t]) x nextn.enorm        h' = rmsnorm(h) x nextn.hnorm          (eps = the trunk's rms_eps)
+//         (at position 0 the embedding is zero: e = 0)
 //   x0  = [e | h'] . eh_proj^T                   (eh_proj [hidden][2 hidden]: columns e first, then h)
 //   x1  = x0 + MLA(rmsnorm(x0) x attn_norm)      (kernels/attention/mla.hpp, the drafter's own cache)
 //   x2  = x1 + MoE(rmsnorm(x1) x ffn_norm)       (kernels/moe/moe.hpp, the trunk's route: sigmoid_norm, clamped SwiGLU)
-//   draft = argmax(lm_head . (rmsnorm(x2) x nextn.shared_head_norm))      (lm_head = the trunk's output.weight)
-// A chain's next pass takes x2 as its hidden and the draft as its token, at position p + 1.
-// Not checked against a llama.cpp dump yet: the column order of eh_proj (e | h), and which trunk hidden h is (this file
-// takes what the caller gives; the DeepSeek-V3 convention is the trunk's last hidden before the head).
+//   hn  = rmsnorm(x2) x nextn.shared_head_norm   draft = argmax(lm_head . hn)           (lm_head = the trunk's output.weight)
+// A chain's next pass takes hn as its hidden and the draft as its token, at position p + 1.
+// These rules (e | h order, the normed hiddens in and out, the zero embedding at position 0) are those of vLLM's
+// glm4_moe_mtp.py (Glm4MoeMultiTokenPredictorLayer.forward, read 2026-12-09). Not compared with a reference run yet.
 //
 // The sidecar (tools/glm53_mtp_pack: xenithium-glm53-mtp-pack), a folder beside the trunk's model folder:
 //   mtp-00.safetensors        every non-expert tensor of block 45 under its GGUF name (matrices BF16, vectors F32)
@@ -95,8 +97,9 @@ struct MtpRefState {
   int position() const { return mla.n; }
 };
 
-// One pass at position st.position(): embed = the token's embedding row [hidden], hidden [hidden]. x_out [hidden] = x2
-// (the next pass's hidden); head_in [hidden] = rmsnorm(x2) x shared_head_norm (the lm_head's input).
+// One pass at position st.position(): embed = the token's embedding row [hidden] (the caller gives zeros at position 0),
+// hidden [hidden]. x_out [hidden] = x2; head_in [hidden] = rmsnorm(x2) x shared_head_norm (the lm_head's input and a
+// chain's next hidden).
 void mtp_ref_step(const MtpRefWeights &w, const float *embed, const float *hidden, MtpRefState &st, float *x_out, float *head_in);
 // Keeps positions [0, pos): the next pass runs at `pos`. pos <= st.position().
 void mtp_ref_rollback(MtpRefState &st, int pos);
@@ -134,15 +137,22 @@ class GlmMtpDrafter {
   void rollback(int64_t pos);
   int64_t position() const;
 
-  // One pass at `pos` (= position()): hidden = bf16 bits [hidden] on the host. Returns the draft of token pos + 2.
+  // One pass at `pos` (= position()): hidden = the trunk's normed hidden of position pos (the lm_head's input, the row
+  // of Head::card(c).out), bf16 bits [hidden] on the host; token_id = token pos + 1. Returns the draft of token pos + 2.
   int32_t draft_step(const uint16_t *hidden, int32_t token_id, int64_t pos);
-  // A chain of k passes at pos .. pos + k - 1: pass 1 as draft_step, each next pass from the last pass's x2 and draft.
+  // A chain of k passes at pos .. pos + k - 1: pass 1 as draft_step, then draft_chain(k - 1).
   // Returns the k drafts. position() = pos + k after it: rollback(pos + 1) before the next real pass.
   std::vector<int32_t> draft_k(const uint16_t *hidden, int32_t token_id, int64_t pos, int k);
+  // k more passes after a pass, each from the last pass's normed hidden and draft (no host copy of the hidden).
+  // Returns the k drafts. Throws with no pass since the last reset / rollback.
+  std::vector<int32_t> draft_chain(int k);
   // `rows` passes of consecutive positions pos .. pos + rows - 1 in one step (rows <= 8), each from its own real hidden
   // (bf16 [rows][hidden]) and token: fills the cache after a verify step. Returns each row's draft.
   std::vector<int32_t> draft_rows(const uint16_t *hidden, const int32_t *token_ids, int64_t pos, int rows);
-  // x2 of the last pass's last row: bf16 bits [hidden].
+  // As draft_rows, the hiddens from the cards: rows first_row .. first_row + rows - 1 of the trunk head's `out` (the
+  // trunk's last step, before anything else writes the head). No host copy of the hidden.
+  std::vector<int32_t> draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows);
+  // The normed hidden of the last pass's last row: bf16 bits [hidden]. Valid until the next step of the trunk's head.
   void last_hidden(uint16_t *dst) const;
   int64_t vram_bytes(int card) const;  // the sidecar's dense tensors + expert blobs + cache on `card`
 
