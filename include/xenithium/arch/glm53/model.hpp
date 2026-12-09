@@ -48,6 +48,9 @@ inline constexpr int kMaxCards = 4;
 // The most sequences the model holds (ModelOptions::slots): each one has its own KDA states and its own part of every
 // MLA cache; a decode step carries one row of each sequence that decodes.
 inline constexpr int kMaxSlots = 16;
+// The most rows of a speculative verify step: the token + 3 drafts. A step of up to 12 rows that starts again at its
+// first position keeps the MLA ring's condition (mla.hpp); 4 is what the drafter's depth needs.
+inline constexpr int kSpecRowsMax = 4;
 
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
 // pool computes all of them: pct must be 100 and min_cold 1.
@@ -85,6 +88,10 @@ struct ModelOptions {
   common::ExchangeOptions exchange;
   PromptGroupOptions prompt_group;
   int slots = 1;  // sequences (1..kMaxSlots), each with the whole context; more than one: no prompt group (the step path)
+  // Speculative verify steps (Model::spec_save): the most rows of one (the token + its drafts), 2..kSpecRowsMax; 0 = off
+  // (no snapshot buffers).
+  int spec_rows = 0;
+  bool test_draft = false;  // test only: Model::draft repeats the token (the block-45 draft pass is not in this build)
 };
 
 struct ModelLoadStats {
@@ -139,6 +146,19 @@ class Model {
   // One token of each of n different sequences (1..slots()): row r is slot[r]'s next token. tokens() and logits() then
   // read row r for slot[r]. Each row gets what a 1-row step of its own sequence gives (the kernels' segments, rows.hpp).
   void step_slots(const int *slot, const int32_t *tokens, int n);
+
+  // Speculative rows of one sequence (ModelOptions::spec_rows > 0). spec_save copies the slot's KDA states (S and the
+  // conv tail of every KDA layer, on each card) and its position; spec_restore puts them back, so the sequence is where
+  // it was at spec_save and the rows since are undone. The MLA caches need no copy: a row's cache entries are rewritten
+  // when the real token at its position comes, and a row reads only positions up to its own (mla.hpp). One snapshot:
+  // spec_restore takes the slot of the last spec_save.
+  void spec_save(int slot = 0);
+  void spec_restore(int slot = 0);
+  int spec_rows() const { return opt_.spec_rows; }
+  // Up to `depth` draft tokens after `next`, the token that follows row `row` of the last step. The block-45 (MTP) draft
+  // pass is not in this build, so no drafts; with ModelOptions::test_draft: `next` repeated (a wrong draft most times, a
+  // right one where the text repeats a token: both paths of the verify run on the cards).
+  std::vector<int32_t> draft(int slot, int row, int32_t next, int depth);
 
   // The greedy token of each row of the last step (both cards agree; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -275,6 +295,7 @@ class Model {
   void few_split(int m, int chunks, int cap, const std::vector<std::pair<uint64_t, int>> *pe);
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
+  void spec_copy(int slot, bool restore);  // the slot's KDA states to each card's snapshot, or back
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
   void dump_host(const std::string &name, int layer, const float *v, size_t n);
@@ -291,6 +312,9 @@ class Model {
   int slots_ = 1;
   int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
   int step_cap_ = 32;
+  int spec_slot_ = -1;    // the slot of the last spec_save; -1 = none to restore
+  int64_t spec_pos_ = 0;  // its position then
+  bool spec_eager_ = false;  // a spec copy graph's finalize failed: the copies run as single launches
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;
   std::unique_ptr<Sets> sets_;
@@ -308,7 +332,7 @@ class Model {
   uint64_t recoveries_ = 0;        // successful recover_after_pool_timeout calls
   std::string test_stall_file_;    // XEN_GLM_TEST_POOL_STALL_FILE (test only; empty = off)
   // the live expert exchange
-  uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the 1-row steps (MoeScratch::hits); null = off
+  uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the 1-row steps and of the verify steps' shapes (MoeScratch::hits); null = off
   std::unique_ptr<common::ExpertExchange> exchange_;
   // step graphs
   bool graphs_on_ = true, profiling_ = false;

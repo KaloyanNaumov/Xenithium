@@ -1,7 +1,7 @@
 // Xenithium · GLM-5.3-Flash's serving backend (arch glm53): TP2 on cards 0 and 1 or TP4 on cards 0-3 (--tp 4), one
 // sequence at a time. The hot experts fill the VRAM that the dense weights, the states and --reserve leave (at TP4 every
-// expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp). No drafter, no prefix
-// cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
+// expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp). No drafter (the verify
+// step and the rollback are in: XEN_GLM_TEST_DRAFT), no prefix cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
 #include "xenithium/arch/glm53/serve.hpp"
 
 #include <algorithm>
@@ -33,7 +33,8 @@ ModelOptions model_options(const serve::Options &o) {
   if (o.hot > 0)
     throw serve::OptionError("--hot " + std::to_string(o.hot) + ": arch glm53 takes no hot-expert count. The hot experts fill the free VRAM less --reserve GIB");
   if (!o.mtp.empty() || !o.drafter_model.empty())
-    throw serve::OptionError("--mtp / --drafter-model: arch glm53 runs without a drafter (speculative decoding is off)");
+    throw serve::OptionError("--mtp / --drafter-model: arch glm53 has no drafter in this build. Block 45 (the MTP block) is in no pack: its routed "
+                             "experts are q2_k / q3_k / q4_k, which no expert kernel reads. The verify step and the rollback are in: XEN_GLM_TEST_DRAFT=1..3 runs them with the test drafter");
   if (o.vision != 0) throw serve::OptionError("--vision 1: arch glm53 has no vision tower");
   const ModelOptions def{};
   const int rows = o.step_rows_or(def.step_rows_cap);
@@ -82,6 +83,16 @@ ModelOptions model_options(const serve::Options &o) {
   mo.prompt_group.stream_xchg = true;
   mo.prompt_group.stream_few = 0;
   mo.slots = std::clamp(o.slots, 1, kMaxSlots);  // --slots: sequences at once, each with the whole --context
+  // Test only: speculative verify steps of 1 + N rows with the test drafter (Model::draft repeats the token), the check
+  // of the verify step and the rollback on the cards until the block-45 drafter is in. Unset or empty = off.
+  if (const char *v = std::getenv("XEN_GLM_TEST_DRAFT"); v != nullptr && v[0] != '\0') {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < 1 || n >= kSpecRowsMax || n >= rows)
+      throw serve::OptionError("XEN_GLM_TEST_DRAFT=" + std::string(v) + ": 1.." + std::to_string(std::min(kSpecRowsMax, rows) - 1) + " drafts per verify step (unset or empty = off)");
+    mo.spec_rows = 1 + static_cast<int>(n);
+    mo.test_draft = true;
+  }
   return mo;
 }
 
@@ -126,7 +137,11 @@ class Backend final : public serve::Backend {
     if (o_.slots != m.slots()) std::fprintf(stderr, "server: --slots %d: arch glm53 holds 1..%d sequences, so %d slots\n", o_.slots, kMaxSlots, m.slots());
     std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; a decode step carries one row of each of up to %d sequences\n",
                  m.step_rows_cap(), adapter_->prefill_chunk(), m.slots());
-    std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
+    if (m.spec_rows() > 1)
+      std::fprintf(stderr, "server: TEST: XEN_GLM_TEST_DRAFT: one decoding sequence verifies its token + %d drafts per step (the test drafter repeats the token); "
+                           "with more sequences, one row each. Prefix cache off; KV fixed for the slot\n", m.spec_rows() - 1);
+    else
+      std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
     std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
     const auto &c = m.config();
     std::fprintf(stderr, "server: stop ids %lld (eos), %lld (eot), %lld (eom) beside the tokenizer's EOS; no BOS is added (the chat template writes [gMASK]<sop>)\n",
@@ -168,7 +183,8 @@ class Backend final : public serve::Backend {
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
     const auto t0 = std::chrono::steady_clock::now();
     for (const int64_t need : {int64_t{1}, m.capacity()})
-      for (const int rows : {m.step_rows_cap(), 1}) m.record_graph(rows, need);
+      for (const int rows : {m.step_rows_cap(), 4, 3, 2, 1})  // a whole prompt step, the verify steps, one row
+        if (rows == m.step_rows_cap() || rows == 1 || rows <= m.spec_rows()) m.record_graph(rows, need);
     std::fprintf(stderr, "server: step graphs recorded ahead: %d in %.0f ms; VRAM free %.3f -> %.3f GiB\n", m.graphs_recorded() - g0,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), v0, serve::vram_free_gib(*loader_, *fab_));
     {  // per card, after the load (hot experts, the exchange's spares out of the hot budget, its tables) and the graphs

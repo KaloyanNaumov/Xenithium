@@ -4,7 +4,9 @@
 // Checks: prompt calls split into steps of up to step_rows_cap rows; the first output token is the pick of the prompt's
 // last row; one decode row per step; requests on the one slot start a fresh sequence; sampling and logprobs on the host
 // logits; prompt logprobs line up with their rows across steps and calls; a CPU-pool timeout (the fake's test hook) ends
-// only its request with an error, after the pool's late job, and the next requests run as on a fresh engine.
+// only its request with an error, after the pool's late job, and the next requests run as on a fresh engine; with
+// speculative rows (a second fake), replies equal the greedy replies and the state after each accept is the state
+// after the kept rows.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -374,6 +376,128 @@ void warm_up_pool_timeout() {
   expect(ms2 >= 0 && f2.recovered == 0 && f2.errors == 0, "warm-up: without a timeout it returns its wall time and no recovery runs");
 }
 
+// glm53::Model's interface with several slots and speculative rows. A slot's state is the hash of every row it holds
+// (as the KDA states follow every row) and its position; spec_save / spec_restore copy both. draft() gives the true
+// continuation, with one wrong draft (at a place that moves) in one call of `wrong_every`, and checks the alignment: the
+// slot's state is the state after the row the drafts follow, whatever the verify step ran past it.
+struct SpecFake {
+  struct Seq {
+    uint64_t h = kSeed;
+    int64_t pos = 0;
+  };
+  g::Config cfg;
+  int rows_max = 4, wrong_every = 3;
+  std::vector<Seq> seq = std::vector<Seq>(2);
+  Seq snap;
+  int snap_slot = -1;
+  std::vector<int32_t> picks;   // the last step's picks
+  std::vector<uint64_t> row_h;  // the state after each row of the last step
+  int errors = 0, saves = 0, restores = 0, shared_steps = 0, draft_calls = 0;
+  SpecFake() { cfg.vocab = kVocab; }
+  int64_t capacity() const { return 4096; }
+  const g::Config &config() const { return cfg; }
+  int step_rows_cap() const { return kRowsCap; }
+  int slots() const { return static_cast<int>(seq.size()); }
+  void begin_sequence(int slot) { seq[static_cast<size_t>(slot)] = Seq{}; }
+  void row(int slot, int32_t t) {
+    Seq &q = seq[static_cast<size_t>(slot)];
+    if (t < 0 || t >= kVocab || q.pos + 1 > capacity()) ++errors;
+    q.h = mix(q.h, t);
+    ++q.pos;
+    row_h.push_back(q.h);
+    picks.push_back(pick_of(q.h));
+  }
+  void step(const int32_t *t, int rows, int slot) {
+    picks.clear(), row_h.clear();
+    for (int r = 0; r < rows; ++r) row(slot, t[r]);
+  }
+  void step_slots(const int *sl, const int32_t *t, int n) {
+    picks.clear(), row_h.clear();
+    shared_steps += n > 1;
+    for (int r = 0; r < n; ++r) row(sl[r], t[r]);
+  }
+  std::vector<int32_t> tokens(int rows) { return std::vector<int32_t>(picks.begin(), picks.begin() + rows); }
+  void logits(int rows, std::vector<float> &out) {
+    out.assign(static_cast<size_t>(rows) * kVocab, 0.0f);
+    for (int r = 0; r < rows; ++r) out[static_cast<size_t>(r) * kVocab + picks[static_cast<size_t>(r)]] = kTop;
+  }
+  int spec_rows() const { return rows_max; }
+  void spec_save(int slot) {
+    snap = seq[static_cast<size_t>(slot)], snap_slot = slot;
+    ++saves;
+  }
+  void spec_restore(int slot) {
+    if (slot != snap_slot) ++errors;
+    seq[static_cast<size_t>(slot)] = snap, snap_slot = -1;
+    ++restores;
+  }
+  std::vector<int32_t> draft(int slot, int row, int32_t next, int depth) {
+    if (row < 0 || row >= static_cast<int>(row_h.size()) || row_h[static_cast<size_t>(row)] != seq[static_cast<size_t>(slot)].h ||
+        pick_of(seq[static_cast<size_t>(slot)].h) != next) {
+      ++errors;  // the state is not the state after the kept rows, or `next` does not follow them
+      return {};
+    }
+    std::vector<int32_t> d;
+    uint64_t h = seq[static_cast<size_t>(slot)].h;
+    const int wrong = draft_calls % wrong_every == 0 ? draft_calls / wrong_every % depth : -1;
+    for (int j = 0; j < depth; ++j) {
+      h = mix(h, j == 0 ? next : d.back());
+      const int32_t t = pick_of(h);
+      d.push_back(j != wrong ? t : t == 1 ? 2 : t - 1);
+    }
+    ++draft_calls;
+    return d;
+  }
+};
+
+// Speculative decoding of one sequence: the reply with drafts is the greedy reply without them, at each depth, when
+// some verify steps keep every row and some keep fewer (the rollback).
+void engine_spec_one() {
+  for (const int rows_max : {2, 3, 4}) {
+    SpecFake fm;
+    fm.rows_max = rows_max;
+    g::StepAdapter<SpecFake> a(fm, 128);
+    core::BatchEngine e(a, batch_config());
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 61;
+    const auto pr = prompt_of(rows_max, 70);
+    e.submit(1, pr, p);
+    const bool done = c.wait(1);
+    e.stop();
+    const std::string tag = "engine spec, " + std::to_string(rows_max - 1) + " drafts: ";
+    expect(a.draft_depth(1) == rows_max - 1 && a.draft_depth(2) == 0 && a.max_rows() == rows_max, tag + "one sequence drafts, two do not");
+    expect(done && c.fin[1] == core::Finish::length && c.toks[1] == reference(pr, 61), tag + "the reply is the greedy reply without drafts");
+    expect(fm.restores > 0 && fm.saves > fm.restores, tag + "some verify steps kept fewer rows (restored) and some kept all (" +
+                                                           std::to_string(fm.saves) + " verify steps, " + std::to_string(fm.restores) + " restores)");
+    expect(fm.errors == 0, tag + "after each accept the state is the state after the kept rows");
+  }
+}
+
+// Two requests at once: every step carries one row of each (no drafts); the one that goes on alone drafts again.
+void engine_spec_two() {
+  SpecFake fm;
+  g::StepAdapter<SpecFake> a(fm, 128);
+  core::BatchEngine e(a, batch_config());
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.max_tokens = 20;
+  core::SamplingParams q = p;
+  q.max_tokens = 60;
+  const auto p1 = prompt_of(5, 40), p2 = prompt_of(6, 90);
+  e.submit(1, p1, p);
+  e.submit(2, p2, q);
+  const bool done = c.wait(2);
+  e.stop();
+  expect(done && c.toks[1] == reference(p1, 20) && c.toks[2] == reference(p2, 60), "engine spec, two requests: both replies are the greedy replies");
+  expect(fm.shared_steps > 0 && fm.saves > 0 && fm.errors == 0, "engine spec, two requests: one-row steps of both, then verify steps of the one left (" +
+                                                                    std::to_string(fm.shared_steps) + " shared steps, " + std::to_string(fm.saves) + " verify steps)");
+}
+
 }  // namespace
 
 int main() {
@@ -384,6 +508,8 @@ int main() {
     engine_host_paths();
     engine_pool_timeout();
     warm_up_pool_timeout();
+    engine_spec_one();
+    engine_spec_two();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;
