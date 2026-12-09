@@ -1205,6 +1205,9 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   };
   if (!kvp_.shared()) return refuse("needs the shared KV pool");
   if (opt.kv_pool_scramble) return refuse("the pool is scrambled");
+  // Lent blobs live in the KV pool; the pool's buffers and the uncompressed peer / device memory (XEN_UNCOMPRESSED) are not
+  // reconciled on this line (b-line aliases them with FlatCCS, which is not ported): refuse rather than lend over them.
+  if (util::env_set("XEN_UNCOMPRESSED")) return refuse("XEN_UNCOMPRESSED is set");
   if (!opt.moe_tp || !experts_) return refuse("needs the expert TP layout");
   const int L = cfg_.layers, per = experts_->per_card(), PP = kvp_.pool_pages();
   // the pool's buffers per card, in the same order on both cards
