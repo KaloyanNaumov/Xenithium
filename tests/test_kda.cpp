@@ -387,6 +387,40 @@ void test_case(xenithium::Fabric &f, const Layer &m, int C, float scale, const R
   mixed.insert(mixed.end(), 24, Step{1, false});
   std::snprintf(what, sizeof what, "%s, kda_rows 40 then 24 decode steps", tag);
   check(what, cards, ref, run(cards, x, mixed));
+  // A verify step's partial acceptance (glm53 Model::spec_recover): the state from before a 4-row step, then kda_replay
+  // of the step's first `kept` rows, gives the bits of a step of those rows alone (S and the conv tail).
+  const int H = cards[0].s.hidden;
+  for (int kept = 1; kept < 4; ++kept) {
+    run(cards, x, std::vector<Step>(8, Step{1, false}));  // 8 tokens of history; the wire parity is 0 again
+    std::vector<std::vector<float>> s0, w0;
+    for (auto &d : cards) s0.push_back(rd(*d.q, d.st.S, k::kda_S_elems(d.s))), w0.push_back(rd(*d.q, d.st.win, k::kda_win_elems(d.s)));
+    const auto step = [&](int rows, int parity) {  // tokens 8 .. 8 + rows - 1
+      const auto xb = bits(std::vector<float>(x.begin() + static_cast<size_t>(8) * H, x.begin() + static_cast<size_t>(8 + rows) * H));
+      for (auto &d : cards) d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+      for (auto &d : cards) k::kda_decode(*d.q, d.s, rows, d.x, d.w, d.st, d.sc, C > 1 ? &d.wire : nullptr, parity, d.out);
+      for (auto &d : cards) d.q->wait_and_throw();
+    };
+    const auto put_back = [&] {
+      for (int c = 0; c < C; ++c) {
+        cards[c].q->memcpy(cards[c].st.S, s0[c].data(), s0[c].size() * 4).wait();
+        cards[c].q->memcpy(cards[c].st.win, w0[c].data(), w0[c].size() * 4).wait();
+      }
+    };
+    const auto state = [&] {
+      std::vector<std::vector<float>> v;
+      for (auto &d : cards) v.push_back(rd(*d.q, d.st.S, k::kda_S_elems(d.s))), v.push_back(rd(*d.q, d.st.win, k::kda_win_elems(d.s)));
+      return v;
+    };
+    step(kept, 0);
+    const auto want = state();
+    put_back();
+    step(4, 1);
+    const bool moved = state() != want;
+    put_back();
+    for (auto &d : cards) k::kda_replay(*d.q, d.s, kept, d.w, d.st, d.sc).wait();
+    std::snprintf(what, sizeof what, "%s: the state before a 4-row step + kda_replay of %d rows gives the bits of a %d-row step (S, conv tail)", tag, kept, kept);
+    expect(moved && state() == want, what);
+  }
   for (auto &d : cards) free_card(f, d);
 }
 

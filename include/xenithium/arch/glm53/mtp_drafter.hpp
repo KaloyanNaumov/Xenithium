@@ -144,8 +144,9 @@ class GlmMtpDrafter {
   // A chain of k passes at pos .. pos + k - 1: pass 1 as draft_step, then draft_chain(k - 1).
   // Returns the k drafts. position() = pos + k after it: rollback(pos + 1) before the next real pass.
   std::vector<int32_t> draft_k(const uint16_t *hidden, int32_t token_id, int64_t pos, int k);
-  // k more passes after a pass, each from the last pass's normed hidden and draft (no host copy of the hidden: it is
-  // read from the trunk head's `out`, so no trunk step between the pass and the chain).
+  // k more passes after a pass, each from the last pass's normed hidden and draft (no host copy of either: they are
+  // read from the trunk head's `out` and tokens on the cards, so no trunk step between the pass and the chain). The
+  // passes are queued one behind the other and waited for once.
   // Returns the k drafts. Throws with no pass since the last reset / rollback.
   std::vector<int32_t> draft_chain(int k);
   // `rows` passes of consecutive positions pos .. pos + rows - 1 in one step (rows <= 8), each from its own real hidden
@@ -156,6 +157,11 @@ class GlmMtpDrafter {
   // normed hiddens to rows 0 .. rows - 1 of `out`: a step of more than 8 rows goes in calls of rising first_row.
   // pick false: the pass fills the cache only (no lm_head, no drafts returned, no draft_chain after it).
   std::vector<int32_t> draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows, bool pick = true);
+  // The serving draft in one wait: the pass of draft_rows_head with the lm_head and the pick on its last row alone, then
+  // depth - 1 chain passes, each from the pick before it, read on the cards (no host round trip between the passes).
+  // Returns the `depth` drafts: the last row's, then the chain's. position() = pos + rows + depth - 1 after it.
+  // The picks go to the head's tokens[0 .. depth - 1].
+  std::vector<int32_t> draft_head_chain(int first_row, const int32_t *token_ids, int64_t pos, int rows, int depth);
   // The normed hidden of the last pass's last row: bf16 bits [hidden]. Valid until the next step of the trunk's head.
   void last_hidden(uint16_t *dst) const;
   int64_t vram_bytes(int card) const;  // the sidecar's dense tensors + expert blobs + cache on `card`

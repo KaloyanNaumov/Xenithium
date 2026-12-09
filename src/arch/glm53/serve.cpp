@@ -181,9 +181,11 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: all requests: glm53: %s\n", Model::hit_line(model_->hit_stats()).c_str());
     try {
       const auto cs = model_->moe_cpu_stats();
+      const uint32_t we = model_->wire_errors();
       std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout); MoE CPU pool: %llu requests, %llu experts, %llu timeouts, longest %.0f us\n",
-                   model_->wire_errors(), static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
+                   we, static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
                    static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+      if (we) model_->wire_captures(-1, 0);  // prints the cards' first-failure records (an error a drafter pass saw printed none)
     } catch (...) {
       std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
     }

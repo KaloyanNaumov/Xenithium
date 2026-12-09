@@ -377,7 +377,8 @@ void warm_up_pool_timeout() {
 }
 
 // glm53::Model's interface with several slots and speculative rows. A slot's state is the hash of every row it holds
-// (as the KDA states follow every row) and its position; spec_save / spec_restore copy both. draft() gives the true
+// (as the KDA states follow every row) and its position; spec_save copies both, spec_recover leaves the state after the
+// verify step's kept rows (no row runs again: a second run of them would move the state past it). draft() gives the true
 // continuation, with one wrong draft (at a place that moves) in one call of `wrong_every`, and checks the alignment: the
 // slot's state is the state after the row the drafts follow, whatever the verify step ran past it.
 struct SpecFake {
@@ -392,7 +393,7 @@ struct SpecFake {
   int snap_slot = -1;
   std::vector<int32_t> picks;   // the last step's picks
   std::vector<uint64_t> row_h;  // the state after each row of the last step
-  int errors = 0, saves = 0, restores = 0, shared_steps = 0, draft_calls = 0;
+  int errors = 0, saves = 0, recovers = 0, shared_steps = 0, draft_calls = 0;
   SpecFake() { cfg.vocab = kVocab; }
   int64_t capacity() const { return 4096; }
   const g::Config &config() const { return cfg; }
@@ -426,10 +427,13 @@ struct SpecFake {
     snap = seq[static_cast<size_t>(slot)], snap_slot = slot;
     ++saves;
   }
-  void spec_restore(int slot) {
-    if (slot != snap_slot) ++errors;
-    seq[static_cast<size_t>(slot)] = snap, snap_slot = -1;
-    ++restores;
+  void spec_recover(int slot, int kept) {
+    if (slot != snap_slot || kept < 1 || kept >= static_cast<int>(row_h.size()) || seq[static_cast<size_t>(slot)].pos != snap.pos + static_cast<int64_t>(row_h.size())) {
+      ++errors;  // not after a verify step of more rows of the saved slot
+      return;
+    }
+    seq[static_cast<size_t>(slot)] = Seq{row_h[static_cast<size_t>(kept) - 1], snap.pos + kept}, snap_slot = -1;
+    ++recovers;
   }
   std::vector<int32_t> draft(int slot, int row, int32_t next, int depth) {
     if (row < 0 || row >= static_cast<int>(row_h.size()) || row_h[static_cast<size_t>(row)] != seq[static_cast<size_t>(slot)].h ||
@@ -470,8 +474,8 @@ void engine_spec_one() {
     const std::string tag = "engine spec, " + std::to_string(rows_max - 1) + " drafts: ";
     expect(a.draft_depth(1) == rows_max - 1 && a.draft_depth(2) == 0 && a.max_rows() == rows_max, tag + "one sequence drafts, two do not");
     expect(done && c.fin[1] == core::Finish::length && c.toks[1] == reference(pr, 61), tag + "the reply is the greedy reply without drafts");
-    expect(fm.restores > 0 && fm.saves > fm.restores, tag + "some verify steps kept fewer rows (restored) and some kept all (" +
-                                                           std::to_string(fm.saves) + " verify steps, " + std::to_string(fm.restores) + " restores)");
+    expect(fm.recovers > 0 && fm.saves > fm.recovers, tag + "some verify steps kept fewer rows (recovered) and some kept all (" +
+                                                           std::to_string(fm.saves) + " verify steps, " + std::to_string(fm.recovers) + " recoveries)");
     expect(fm.errors == 0, tag + "after each accept the state is the state after the kept rows");
   }
 }

@@ -479,6 +479,77 @@ int run_test(sycl::queue &q, const std::string &dir) {
         std::printf("  rows %2d  XEN_IQ_PREQ=0 (work-items quantise)  NMSE %.3g (vs int8-act ref %.3g; vs default %.3g)\n", rows, e.first, e.second, nv);
       }
     }
+    // Passes by live row count (moe_iq.cpp: a pass with one live row runs the 1-row pass, not the padded 4-row one).
+    // Steps of M = 1..4 rows (shape 4), 7 routed slots over the 2 experts, two mask sets: `single` (slot u holds row
+    // u % M alone) and `shared` (2..M rows per slot at M >= 2). Every computed (slot, row), per card: h and the down
+    // partial are bit for bit what the 1-row step of that x row writes; the two cards' sum vs the references.
+    {
+      constexpr int kLive = kSlots - 1;
+      Dev d(q, s, 4);
+      const size_t slot_p = static_cast<size_t>(4) * H, slot_h = static_cast<size_t>(4) * d.HW;
+      auto launch = [&](int c, int rows, const uint32_t *mask, std::vector<float> &part, std::vector<bf16> &h) {
+        k::MoeRoute rt{};
+        rt.count = kLive;
+        for (int u = 0; u < kLive; ++u) rt.mask[u] = mask[u], rt.expert[u] = exps[u % 2], rt.blob[u] = blob[c][u % 2];
+        q.memcpy(d.sc.route, &rt, sizeof rt).wait();
+        k::moe_iq_gate_up(q, s, 4, rows, d.x, w, d.sc, kLive);
+        k::moe_iq_down(q, s, 4, rows, w, d.sc, kLive);
+        q.wait();
+        part.resize(kLive * slot_p), h.resize(kLive * slot_h);
+        q.memcpy(part.data(), d.sc.partial, part.size() * 4).wait();
+        q.memcpy(h.data(), d.sc.h, h.size() * sizeof(bf16)).wait();
+      };
+      // the 1-row steps: x row r alone, every slot; [card][r]
+      std::vector<float> one_p[2][4];
+      std::vector<bf16> one_h[2][4];
+      const uint32_t row0[kLive] = {1, 1, 1, 1, 1, 1, 1};
+      for (int r = 0; r < 4; ++r) {
+        set_x(d, std::vector<float>(x.begin() + static_cast<std::ptrdiff_t>(r) * H, x.begin() + static_cast<std::ptrdiff_t>(r + 1) * H), 1);
+        for (int c = 0; c < 2; ++c) launch(c, 1, row0, one_p[c][r], one_h[c][r]);
+      }
+      auto shared_mask = [](int u, int M) {
+        const uint32_t full = (1u << M) - 1u;
+        if (M < 3 || u % 3 == 0) return full;  // every row
+        if (u % 3 == 1) return full & ~(1u << (u % M));  // M - 1 rows
+        return 3u << (u % (M - 1));  // 2 rows
+      };
+      for (int M = 1; M <= 4; ++M) {
+        set_x(d, x, M);
+        for (int set = 0; set < 2; ++set) {
+          uint32_t mask[kLive];
+          for (int u = 0; u < kLive; ++u) mask[u] = set == 0 ? 1u << (u % M) : shared_mask(u, M);
+          std::vector<float> part[2];
+          std::vector<bf16> h[2];
+          for (int c = 0; c < 2; ++c) launch(c, M, mask, part[c], h[c]);
+          int bad_p = 0, bad_h = 0;
+          double num = 0, den = 0, num8 = 0, den8 = 0;
+          for (int u = 0; u < kLive; ++u)
+            for (int r = 0; r < M; ++r) {
+              if (!(mask[u] >> r & 1u)) continue;
+              const size_t op = u * slot_p + static_cast<size_t>(r) * H, oh = u * slot_h + static_cast<size_t>(r) * d.HW;
+              for (int c = 0; c < 2; ++c) {
+                bad_p += std::memcmp(part[c].data() + op, one_p[c][r].data() + u * slot_p, static_cast<size_t>(H) * 4) != 0;
+                bad_h += std::memcmp(h[c].data() + oh, one_h[c][r].data() + u * slot_h, static_cast<size_t>(Ic) * sizeof(bf16)) != 0;
+              }
+              const float *y = yref[u % 2].data() + static_cast<size_t>(r) * H, *y8 = yq8[u % 2].data() + static_cast<size_t>(r) * H;
+              for (int n = 0; n < H; ++n) {
+                const double p = static_cast<double>(part[0][op + n]) + part[1][op + n];
+                num += (p - y[n]) * (p - y[n]), den += static_cast<double>(y[n]) * y[n];
+                num8 += (p - y8[n]) * (p - y8[n]), den8 += static_cast<double>(y8[n]) * y8[n];
+              }
+            }
+          const double nmse = den > 0 ? num / den : num, nmse8 = den8 > 0 ? num8 / den8 : num8;
+          const char *what = set == 0 ? "single" : "shared";
+          CHECK(bad_p == 0 && bad_h == 0, "layer %d rows %d %s masks: %d down partials and %d h rows differ from the 1-row step's bits", layer, M, what, bad_p,
+                bad_h);
+          CHECK(nmse8 <= kBoundQ8 && std::isfinite(nmse8), "layer %d rows %d %s masks: NMSE vs the int8-activation reference %.3g > %.0e", layer, M, what, nmse8,
+                kBoundQ8);
+          CHECK(nmse <= kBound && std::isfinite(nmse), "layer %d rows %d %s masks: NMSE %.3g > %.0e", layer, M, what, nmse, kBound);
+          std::printf("  rows %2d  %s masks  NMSE %.3g (vs int8-act ref %.3g); == the 1-row step's bits: %s\n", M, what, nmse, nmse8,
+                      bad_p == 0 && bad_h == 0 ? "yes" : "NO");
+        }
+      }
+    }
     // moe_rows' list paths (moe_iq_rows_*), x rows by the row map. y (bf16, one per card) summed over the cards vs
     // moe_iq_ref. Three passes:
     // - dp4a (XEN_IQ_ROWS=dp4a, int8 activations as moe_decode), segments of <= 16 rows: expert 0 rows 0-15 and 16-31;

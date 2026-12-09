@@ -162,12 +162,15 @@ class Model {
   void step_slots(const int *slot, const int32_t *tokens, int n);
 
   // Speculative rows of one sequence (ModelOptions::spec_rows > 0). spec_save copies the slot's KDA states (S and the
-  // conv tail of every KDA layer, on each card) and its position; spec_restore puts them back, so the sequence is where
-  // it was at spec_save and the rows since are undone. The MLA caches need no copy: a row's cache entries are rewritten
-  // when the real token at its position comes, and a row reads only positions up to its own (mla.hpp). One snapshot:
-  // spec_restore takes the slot of the last spec_save.
+  // conv tail of every KDA layer, on each card) and its position. The next step of the slot's rows is the verify step
+  // (2..spec_rows rows). spec_recover(slot, kept) then keeps the step's first `kept` rows (1 <= kept < its rows): the
+  // sequence is where a step of those rows alone leaves it, bit for bit, and no layer of the trunk runs again (the KDA
+  // states go back to the copy and each KDA layer's recurrence runs the kept rows again from the step's projections).
+  // The MLA caches need no copy: a row's cache entries are rewritten when the real token at its position comes, and a
+  // row reads only positions up to its own (mla.hpp). The head keeps the step's rows: tokens() / logits() rows
+  // 0 .. kept - 1 are the kept rows'. One snapshot: spec_recover takes the slot of the last spec_save.
   void spec_save(int slot = 0);
-  void spec_restore(int slot = 0);
+  void spec_recover(int slot, int kept);
   int spec_rows() const { return opt_.spec_rows; }
   // Up to `depth` draft tokens after `next`, the token that follows row `row`, the last row of the slot's last step
   // (fewer where the verify step would pass the context). The MTP drafter's passes of that step's rows, then its chain.
@@ -187,6 +190,10 @@ class Model {
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
   uint32_t wire_errors();
+  // Each card's first timed-out take per wire since the load (comm/wire.hpp's record: slot, words, the first and last
+  // words seen), as text with the step named by pos (its first position; < 0 = none) and rows (0 = no step); "" = none.
+  // Also prints the text to stderr. Reads the cards: call it only after wire_errors() returned an error.
+  std::string wire_captures(int64_t pos, int rows);
   // Card 0's kernel time of the last step, embed start to pick end (ms); -1 when the step was a graph replay (no events).
   double gpu_span_ms() const;
   const StepTimes &times() const { return t_; }
@@ -312,12 +319,15 @@ class Model {
   void few_split(int m, int chunks, int cap, const std::vector<std::pair<uint64_t, int>> *pe);
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
-  void spec_copy(int slot, bool restore);  // the slot's KDA states to each card's snapshot, or back
+  std::string wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const;
+  void spec_copy(int slot, int kept);  // kept 0: the slot's KDA states to each card's snapshot; else back, + the kept rows' cores
+  void mtp_profile_print();
+  void mtp_profile_routes(int rows);
   // The MTP drafter's bookkeeping (model.cpp). mtp_before: before rows of the slot's sequence run, the passes of the
   // head's rows, `next` = the first of the new rows. mtp_after: the head now holds `rows` rows of the slot from `pos`.
   void mtp_before(int slot, int32_t next);
   void mtp_after(int slot, int64_t pos, const int32_t *tokens, int rows);
-  int32_t mtp_passes(int32_t next, bool pick);
+  std::vector<int32_t> mtp_passes(int32_t next, int depth);  // depth 0: no pick; else the `depth` drafts (pick + chain)
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
   void dump_host(const std::string &name, int layer, const float *v, size_t n);
@@ -336,6 +346,7 @@ class Model {
   int step_cap_ = 32;
   int spec_slot_ = -1;    // the slot of the last spec_save; -1 = none to restore
   int64_t spec_pos_ = 0;  // its position then
+  int spec_run_ = -1;     // the rows of the verify step (the one step of the slot since spec_save); 0 = not run yet, -1 = none
   bool spec_eager_ = false;  // a spec copy graph's finalize failed: the copies run as single launches
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;
@@ -379,6 +390,15 @@ class Model {
   int head_slot_ = -1;    // the sequence whose rows the head's `out` holds; -1 = none (several sequences' rows, or a drafter pass wrote them)
   int64_t head_pos_ = 0;  // the position of its row 0
   std::vector<int32_t> head_tok_;  // those rows' tokens
+  // XEN_MTP_PROFILE=1 (unset: no clock read, no wait and no card read for it): one sequence's speculative step parts,
+  // printed to stderr when the next sequence starts and when the model goes. The recovery and the drafter calls are
+  // waited for to time them.
+  struct MtpProf {
+    bool on = false;
+    uint64_t verifies = 0, verify_rows = 0, recovers = 0, recover_rows = 0, drafts = 0;
+    uint64_t experts = 0, experts_one = 0;  // the verify steps' routed experts (per MoE layer); those with one live row
+    double verify_ms = 0, recover_ms = 0, draft_ms = 0;
+  } mprof_;
 };
 
 }  // namespace xenithium::arch::glm53

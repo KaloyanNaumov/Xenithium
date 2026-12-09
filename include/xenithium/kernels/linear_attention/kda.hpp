@@ -85,6 +85,13 @@ struct KdaEvents {
 KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
                      const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out, const KdaSegs &segs = {});
 
+// The core alone, again, for the first `rows` rows of the last kda_decode on sc.proj / sc.lr (no GEMM, no wire): st is the
+// state before that call (the caller put it back), sc.proj and sc.lr still hold the call's projections. It is
+// kda_decode's core kernel on the same row inputs, so the state after it is bit for bit the state after a kda_decode of
+// those rows alone. sc.core gets the rows' y again (not used). A verify step's partial acceptance (glm53 spec_recover).
+sycl::event kda_replay(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
+                       const KdaSegs &segs = {});
+
 // Many rows (a prompt chunk): kda_decode's semantics and rounding points for m consecutive rows of one sequence, after
 // the state's history. The GEMMs run on pf_dense (XMX), so the projections differ from kda_decode's by the fp32 summation
 // order only; the core is kda_decode's (one work-group per head, the rows in order). sc holds m rows (row_shape(m) for

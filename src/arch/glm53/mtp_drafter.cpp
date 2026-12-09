@@ -3,6 +3,7 @@
 // one-layer MlaSet / MoeSet built from the sidecar's dense store; the norms, the e | h join and the residual adds are the
 // small launches below.
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,8 @@ namespace {
 using bf16 = sycl::ext::oneapi::bfloat16;
 constexpr int kRows = k::kStepRows32;  // rows of every step buffer (the kernels' row shapes read up to that many)
 constexpr int kMaxRows = kMtpStepRows;  // rows of one drafter step
+constexpr int kQueueMax = 16;  // passes queued before one wait: each has its own pinned position word and (a 1-row pick) its own entry of the head's tokens
+static_assert(kQueueMax <= k::kPickMaxRows && kQueueMax * 4 <= 4096, "the head's tokens and pin_pos hold a queue's passes");
 
 // s = x (+ y, rounded to bf16 as the stored stream); sum (may be null) = s; out = bf16(rmsnorm(s) x w), row r at
 // out + r x out_ld. One work-group per row.
@@ -157,7 +160,10 @@ struct GlmMtpDrafter::Impl {
   const uint16_t *embed = nullptr;  // the trunk's host table [vocab][hidden] bf16
   std::vector<Card> cards;
   uint16_t *pin_e = nullptr, *pin_h = nullptr;  // pinned host [kMaxRows][hidden]
-  int32_t *pin_pos = nullptr;
+  int32_t *pin_pos = nullptr;  // pinned host [kQueueMax]: the position of row 0 of each queued pass
+  int queued = 0;    // passes queued since the last drain
+  int npick = 0;     // of them, the passes with a 1-row pick: the i-th one's pick is in the head's tokens[i] on every card
+  int tok_at = 0;    // the entry of the head's tokens that holds the last pick (queued or drained)
   int64_t pos = 0;   // the next pass's position
   int64_t ring_pos[k::kMlaRing];  // the position whose index row each ring row holds (position % kMlaRing); -1 = none
   int pair_parity = 0, moe_parity = 0, last_rows = 1;
@@ -170,7 +176,13 @@ struct GlmMtpDrafter::Impl {
     if (id < 0 || id >= vocab) throw std::invalid_argument("glm53 mtp: token id " + std::to_string(id));
     std::memcpy(pin_e + static_cast<size_t>(row) * H, embed + static_cast<size_t>(id) * H, static_cast<size_t>(H) * 2);
   }
+  // rows: every row's pick, tokens[0 .. rows - 1] (Head::lm_pick). last: the last row's pick alone, tokens[npick]
+  // (Head::lm_pick_row).
+  enum class Pick { none, rows, last };
+  void queue_pass(int rows, int head_row, Pick pick, bool chain);
+  std::vector<int32_t> drain();
   std::vector<int32_t> pass(int rows, int head_row, bool pick = true);
+  std::vector<int32_t> chain(int k_);
 };
 
 GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt)
@@ -333,27 +345,31 @@ void GlmMtpDrafter::Impl::release_all() {
 
 GlmMtpDrafter::Impl::~Impl() { release_all(); }
 
-// One step of `rows` rows at positions pos .. pos + rows - 1. pin_e holds the rows' embeddings; the hidden rows come from
-// pin_h (head_row < 0), or from the rows head_row .. head_row + rows - 1 of the head's `out` on each card (the trunk's
-// normed hidden, or the last pass's). Every card's launches of a block are queued before the next block's (the wires'
-// mailbox waits find the partner's launch queued). Waits for the picks. pick false: no lm_head and no picks (a pass that
-// only fills the cache); it waits for the cards and returns no tokens.
-std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row, bool pick) {
+// Queues one step of `rows` rows at positions pos .. pos + rows - 1 and moves pos; no wait (drain() after the last
+// queued step). The rows' embeddings: pin_e (the caller filled it; it is read when the copy runs, so one such step per
+// drain), or with `chain` the row of the last pick, gathered on each card from the head's table by the id in the card's
+// own tokens[tok_at] (the pick's merge leaves every card the same global id: head.hpp of the kernels). The hidden rows:
+// pin_h (head_row < 0), or rows head_row .. head_row + rows - 1 of the head's `out` on each card (the trunk's normed
+// hidden, or the last pass's), read in place. Every card's launches of a block are queued before the next block's (the
+// wires' mailbox waits find the partner's launch queued). The step's last launch writes rows 0 .. rows - 1 of `out`.
+void GlmMtpDrafter::Impl::queue_pass(int rows, int head_row, Pick pick, bool chain) {
   if (pos + rows > cap) throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + rows) + " is past the drafter's context " + std::to_string(cap));
   const size_t row_bytes = static_cast<size_t>(H) * 2, cs_rows = static_cast<size_t>(rows);
-  pin_pos[0] = static_cast<int32_t>(pos);
-  if (pos == 0) std::memset(pin_e, 0, row_bytes);  // position 0 has no token input (the reference masks its embedding)
+  int32_t *pin = pin_pos + queued;
+  pin[0] = static_cast<int32_t>(pos);
+  if (!chain && pos == 0) std::memset(pin_e, 0, row_bytes);  // position 0 has no token input (the reference masks its embedding)
   k::MlaStep st;
   st.pos_bound = static_cast<int>(std::min<int64_t>(cap, (pos + rows + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage));
   for (int c = 0; c < nc; ++c) {
     auto &q = fab.compute(static_cast<size_t>(c));
     Card &K = cards[static_cast<size_t>(c)];
-    q.memcpy(K.e, pin_e, cs_rows * row_bytes);
-    if (head_row >= 0) q.memcpy(K.h, head.card(c).out + static_cast<size_t>(head_row) * H, cs_rows * row_bytes);
-    else q.memcpy(K.h, pin_h, cs_rows * row_bytes);
-    q.memcpy(K.posw, pin_pos, 4);
+    if (chain) k::embed_gather(q, head.embed_table(c), head.card(c).tokens + tok_at, 1, H, 1, K.e);
+    else q.memcpy(K.e, pin_e, cs_rows * row_bytes);
+    if (head_row < 0) q.memcpy(K.h, pin_h, cs_rows * row_bytes);
+    const bf16 *h = head_row < 0 ? K.h : head.card(c).out + static_cast<size_t>(head_row) * H;
+    q.memcpy(K.posw, pin, 4);
     add_norm(q, rows, H, K.e, nullptr, nullptr, K.enorm, eps, K.eh, 2 * H);
-    add_norm(q, rows, H, K.h, nullptr, nullptr, K.hnorm, eps, K.eh + H, 2 * H);
+    add_norm(q, rows, H, h, nullptr, nullptr, K.hnorm, eps, K.eh + H, 2 * H);
     k::dense_gemm(q, rows, K.eh, K.ehw, K.f);
     to_bf16(q, cs_rows * H, K.f, K.x0);
     add_norm(q, rows, H, K.x0, nullptr, nullptr, K.attn_norm, eps, K.xn, H);
@@ -372,21 +388,68 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row, bool pick
     Card &K = cards[static_cast<size_t>(c)];
     add_norm(fab.compute(static_cast<size_t>(c)), rows, H, K.x1, K.y, K.x2, K.head_norm, eps, head.card(c).out, H);
   }
-  if (pick) head.lm_pick(rows);
-  head.wait();
-  for (int c = 0; c < nc; ++c) {
-    uint32_t e[17] = {};
-    fab.compute(static_cast<size_t>(c)).memcpy(e, cards[static_cast<size_t>(c)].err, sizeof e).wait();
-    if (e[0] | e[16] | head.wire_error(c)) throw std::runtime_error("glm53 mtp: a mailbox wait timed out on card " + std::to_string(c));
+  if (pick == Pick::rows) {
+    head.lm_pick(rows);
+    tok_at = rows - 1;
+  } else if (pick == Pick::last) {
+    head.lm_pick_row(rows - 1, npick);
+    tok_at = npick++;
   }
   for (int r = 0; r < rows; ++r) ring_pos[(pos + r) % k::kMlaRing] = pos + r;
   pos += rows;
   last_rows = rows;
   last_draft = -1;
+  ++queued;
+}
+
+// One wait for everything queued. Queued behind it, so read in that wait: the 1-row picks of the queued passes (card
+// 0's tokens) and every card's sticky wire error words. Throws on a mailbox timeout.
+std::vector<int32_t> GlmMtpDrafter::Impl::drain() {
+  std::vector<int32_t> picks(static_cast<size_t>(npick));
+  std::vector<std::array<uint32_t, 18>> e(static_cast<size_t>(nc));  // per card: [0] pw, [16] mw, [17] the head's pick wire
+  for (int c = 0; c < nc; ++c) {
+    auto &q = fab.compute(static_cast<size_t>(c));
+    q.memcpy(e[static_cast<size_t>(c)].data(), cards[static_cast<size_t>(c)].err, 17 * sizeof(uint32_t));
+    q.memcpy(&e[static_cast<size_t>(c)][17], head.card(c).wire.error, sizeof(uint32_t));
+  }
+  if (npick > 0) fab.compute(0).memcpy(picks.data(), head.card(0).tokens, picks.size() * 4);
+  queued = npick = 0;
+  head.wait();
+  for (int c = 0; c < nc; ++c) {
+    const auto &w = e[static_cast<size_t>(c)];
+    if (w[0] | w[16] | w[17]) throw std::runtime_error("glm53 mtp: a mailbox wait timed out on card " + std::to_string(c));
+  }
+  return picks;
+}
+
+// One step, waited for. pick: every row's pick is returned (false: no lm_head, a pass that only fills the cache).
+std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row, bool pick) {
+  queue_pass(rows, head_row, pick ? Pick::rows : Pick::none, false);
+  drain();
   if (!pick) return {};
   std::vector<int32_t> picks = head.tokens(0, rows);
   last_draft = picks.back();
   return picks;
+}
+
+// k_ passes of one row behind the last picking pass (queued or drained), each from the pass before it: its normed
+// hidden in the head's `out` and its pick on the cards. No host wait between the passes: one drain for them and for
+// what was queued before (more than kQueueMax passes: a drain per kQueueMax). Returns the 1-row picks of every drained
+// pass, in order.
+std::vector<int32_t> GlmMtpDrafter::Impl::chain(int k_) {
+  if (pos + k_ > cap) throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + k_) + " is past the drafter's context " + std::to_string(cap));
+  std::vector<int32_t> out;
+  auto take = [&] {
+    const std::vector<int32_t> d = drain();
+    out.insert(out.end(), d.begin(), d.end());
+  };
+  for (int i = 0; i < k_; ++i) {
+    if (queued == kQueueMax) take();
+    queue_pass(1, last_rows - 1, Pick::last, true);
+  }
+  take();
+  if (!out.empty()) last_draft = out.back();
+  return out;
 }
 
 GlmMtpDrafter::GlmMtpDrafter(Fabric &fab, const load::DenseStore &trunk, Head &head, const Config &cfg, const std::string &sidecar_dir, const MtpDrafterOptions &opt)
@@ -428,15 +491,21 @@ std::vector<int32_t> GlmMtpDrafter::draft_rows_head(int first_row, const int32_t
   return p_->pass(rows, first_row, pick);
 }
 
+std::vector<int32_t> GlmMtpDrafter::draft_head_chain(int first_row, const int32_t *token_ids, int64_t pos, int rows, int depth) {
+  if (rows < 1 || rows > kMaxRows || first_row < 0 || first_row + rows > kRows || depth < 1)
+    throw std::invalid_argument("glm53 mtp: 1.." + std::to_string(kMaxRows) + " head rows inside 0.." + std::to_string(kRows - 1) + ", a depth of 1 or more");
+  if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
+  if (pos + rows + depth - 1 > p_->cap)  // before anything is queued
+    throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + rows + depth - 1) + " is past the drafter's context " + std::to_string(p_->cap));
+  for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
+  p_->queue_pass(rows, first_row, Impl::Pick::last, false);
+  return p_->chain(depth - 1);
+}
+
 std::vector<int32_t> GlmMtpDrafter::draft_chain(int k_) {
-  std::vector<int32_t> out;
-  int32_t tok = p_->last_draft;
-  if (k_ > 0 && tok < 0) throw std::invalid_argument("glm53 mtp: draft_chain needs a pass before it");
-  while (static_cast<int>(out.size()) < k_) {
-    p_->set_token(0, tok);
-    out.push_back(tok = p_->pass(1, p_->last_rows - 1)[0]);
-  }
-  return out;
+  if (k_ < 1) return {};
+  if (p_->last_draft < 0) throw std::invalid_argument("glm53 mtp: draft_chain needs a pass before it");
+  return p_->chain(k_);
 }
 
 int32_t GlmMtpDrafter::draft_step(const uint16_t *hidden, int32_t token_id, int64_t pos) { return draft_rows(hidden, &token_id, pos, 1)[0]; }

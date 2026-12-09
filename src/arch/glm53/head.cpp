@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/comm/wire.hpp"  // kWireCapAt
+
 namespace xenithium::arch::glm53 {
 
 namespace k = xenithium::kernels;
@@ -65,7 +67,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     K.scratch = dev(k::pick_scratch_bytes(vpc_));
     K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096));
     K.wire.step = static_cast<int32_t *>(dev(4));
-    K.wire.error = static_cast<uint32_t *>(dev(4));
+    K.wire.error = static_cast<uint32_t *>(dev(64));  // the error word and the capture record (16 words)
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(ids_host_, 0, 4096);
@@ -81,7 +83,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     if (C == 4) K.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
     q.memcpy(K.wire.inbox, empty.data(), 4096);
     q.memset(K.wire.step, 0, 4);
-    q.memset(K.wire.error, 0, 4);
+    q.memset(K.wire.error, 0, 64);
+    q.fill(K.wire.error + k::kWireCapAt, k::kWireCapArmed, 1);  // the first timed-out pick's record (comm/wire.hpp)
     q.wait();
   }
 }
@@ -117,6 +120,16 @@ void Head::lm_pick(int rows) {
                                  cards_[c].tokens, &ev_[c].chunks);
 }
 
+// The 1-row GEMM reads row_shape(1) = 4 rows from `row`: they must be rows of `out`.
+void Head::lm_pick_row(int row, int tok) {
+  if (row < 0 || row + k::row_shape(1) > kRows || tok < 0 || tok >= k::kPickMaxRows) throw std::invalid_argument("glm53 head: lm_pick_row row / tok");
+  for (size_t c = 0; c < cards_.size(); ++c)
+    ev_[c].lm = k::dense_gemm(fab_.compute(c), 1, cards_[c].out + static_cast<size_t>(row) * hidden_, lm_[c], cards_[c].logits);
+  for (size_t c = 0; c < cards_.size(); ++c)
+    ev_[c].pick = k::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, 1, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch, &cards_[c].wire,
+                                 cards_[c].tokens + tok, &ev_[c].chunks);
+}
+
 void Head::wait() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
 }
@@ -127,9 +140,11 @@ std::vector<int32_t> Head::tokens(int card, int rows) {
   return t;
 }
 
-uint32_t Head::wire_error(int c) {
+uint32_t Head::wire_error(int c, uint32_t *capture) {
   uint32_t e = 0;
   fab_.compute(static_cast<size_t>(c)).memcpy(&e, cards_[static_cast<size_t>(c)].wire.error, 4).wait();
+  if (capture)
+    fab_.compute(static_cast<size_t>(c)).memcpy(capture, cards_[static_cast<size_t>(c)].wire.error + k::kWireCapAt, k::kWireCapWords * 4).wait();
   return e;
 }
 

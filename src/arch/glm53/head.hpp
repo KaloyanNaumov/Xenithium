@@ -44,13 +44,20 @@ class Head {
   void embed(int rows);
   void final_norm(int rows);  // out = rmsnorm(mean of the streams) x output_norm
   void lm_pick(int rows);
+  // The lm_head and the pick of row `row` of `out` alone (the MTP drafter's passes): the logits go to row 0, the pick
+  // to tokens[tok] on every card. The pick is lm_pick's pick of that row (dense_gemm: a row's bits do not depend on
+  // the call's rows).
+  void lm_pick_row(int row, int tok);
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
-  uint32_t wire_error(int c);
+  // The pick wire's error word (one 4-byte read). capture: also the first timed-out pick's record (comm/wire.hpp,
+  // kWireCapWords words) in a second read; pass it only after an error word was seen.
+  uint32_t wire_error(int c, uint32_t *capture = nullptr);
 
   bf16 *res(int c) const { return cards_[static_cast<size_t>(c)].res; }
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }
   int vocab_per_card() const { return vpc_; }
+  const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }  // card c's view of token_embd [vocab][hidden]
   const Events &events(int c) const { return ev_[static_cast<size_t>(c)]; }
 
  private:

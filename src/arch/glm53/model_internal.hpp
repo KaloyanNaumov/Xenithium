@@ -45,6 +45,9 @@ struct Model::Card {
   kernels::KdaScratch ksc;
   std::vector<kernels::KdaState> kst;    // [layer] (KDA layers): one copy per slot (kda.hpp KdaSegs)
   float *snap = nullptr;                 // spec_save's copy of one slot: per KDA layer S, then the conv tail (null: spec off)
+  // A step of 2..spec_rows rows of one sequence writes each KDA layer's projections here instead of ksc (spec_recover
+  // runs the layers' cores again from them): per KDA layer row_shape(spec_rows) rows of proj, of lr (null: spec off).
+  float *kproj = nullptr, *klr = nullptr;
   kernels::MlaScratch lsc;
   std::vector<kernels::MlaCache> lc;     // [layer] (MLA layers)
   int32_t *pages = nullptr;              // the MLA page table [slots][capacity / 64]: slot s owns pages [s P, s P + P)
@@ -63,7 +66,7 @@ struct Model::Graphs {
     int end_pair = 0, end_moe = 0;  // parities after the recorded step
   };
   std::map<std::tuple<int, int, int, int64_t>, Entry> map;  // rows, pair parity, MoE parity, MLA bound
-  std::map<std::pair<int, bool>, std::vector<Exec>> spec;   // slot, restore: spec_copy's copies, [card]
+  std::map<std::pair<int, int>, std::vector<Exec>> spec;    // slot, kept: spec_copy's launches, [card]
 };
 
 // The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.

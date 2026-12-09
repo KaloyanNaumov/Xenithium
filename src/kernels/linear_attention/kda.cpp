@@ -198,6 +198,13 @@ KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const bf16 *x,
   return e;
 }
 
+sycl::event kda_replay(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc, const KdaSegs &segs) {
+  if (rows < 1 || rows > s.rows_cap || rows > kStepRows32) throw std::invalid_argument("kda_replay: rows 1..rows_cap (at most 32)");
+  check_args("kda_replay", s, w, st, sc, s.cards > 1);
+  if (segs.seg_rows != 0) throw std::invalid_argument("kda_replay: the rows of one sequence");
+  return core(q, s, rows, w, st, sc, segs);
+}
+
 KdaEvents kda_rows(sycl::queue &q, const KdaShape &s, int m, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
                    const PairRowsWire *wire, int wire_parity, bf16 *out) {
   if (m < 1) throw std::invalid_argument("kda_rows: rows");

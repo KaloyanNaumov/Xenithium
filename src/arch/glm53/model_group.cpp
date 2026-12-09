@@ -723,11 +723,11 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     if (ch == NC - 1) {  // the checks of a step, once per call
       for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
       cpu_timeout_check();
-      if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+      if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures(pos_[slot], n));
     }
     if (pick && each) each(ch * cap, rows);
     mtp_after(slot, pos_[slot] + static_cast<int64_t>(ch) * cap, tokens + static_cast<size_t>(ch) * cap, rows);
-    if (mtp && ch < NC - 1) mtp_passes(tokens[static_cast<size_t>(ch + 1) * cap], false);
+    if (mtp && ch < NC - 1) mtp_passes(tokens[static_cast<size_t>(ch + 1) * cap], 0);
   }
   pos_[slot] += n;
   if (prun_) {

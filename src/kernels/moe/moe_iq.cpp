@@ -233,9 +233,61 @@ inline void iq_pass_rows(const int32_t *rowmap, uint32_t &mm, int first, int n, 
   }
 }
 
+// One pass of a gate_up work-group: the slot's next PR rows (p0 rows are done). Every item: its part sums to SLM (at
+// byte `tab`); item 0 sums the parts and stores h. PR = the instance's MR, or 1 for a pass with one live row.
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ>
+inline void iq_gu_pass(const IqGuArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, uint32_t &mm, int first, int n, int p0, int lid, int s,
+                       int j, size_t hbase, int tab) SYCL_ESIMD_FUNCTION {
+  int idx[PR], xr[PR];
+  iq_pass_rows<LIST, PR>(a.rowmap, mm, first, n, p0, idx, xr);
+  simd<int32_t, PR * NB * 64> aq;
+  simd<float, PR * NB * 8> ad;
+#pragma unroll
+  for (int m = 0; m < PR; ++m) {
+    simd<int32_t, NB * 64> qm;
+    simd<float, NB * 8> dm;
+    if constexpr (PQ) iq_pq_load<NB>(a.pq, static_cast<size_t>(xr[m]), s * NB, qm, dm);
+    else iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(xr[m]) * a.H + s * NB * kQK, qm, dm);
+    aq.template select<NB * 64, 1>(m * NB * 64) = qm;
+    ad.template select<NB * 8, 1>(m * NB * 8) = dm;
+  }
+  const simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad);
+  esimd::slm_block_store<float, PR * R>(tab + lid * PR * R * 4, sums);
+  esimd::barrier();
+  if (lid == 0) {
+    simd<float, PR * R> gs(0.f), us(0.f);
+    for (int p = 0; p < a.S; ++p) {
+      gs += esimd::slm_block_load<float, PR * R>(tab + p * PR * R * 4);
+      us += esimd::slm_block_load<float, PR * R>(tab + (a.S + p) * PR * R * 4);
+    }
+    simd<float, PR * R> gb = simd<bf16, PR * R>(gs), ub = simd<bf16, PR * R>(us);
+    if (a.clamp > 0.f) {
+      gb = esimd::min<float>(gb, simd<float, PR * R>(a.clamp));
+      ub = esimd::max<float>(esimd::min<float>(ub, simd<float, PR * R>(a.clamp)), simd<float, PR * R>(-a.clamp));
+    }
+    simd<bf16, PR * R> hv = gb * iq_sigmoid<PR * R>(gb) * ub;
+#pragma unroll
+    for (int m = 0; m < PR; ++m) {
+      if (p0 + m >= n) break;
+      bf16 *hp = a.h + (hbase + idx[m]) * a.HW;
+      simd<bf16, R> hr = hv.template select<R, 1>(m * R);
+      esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(hp + a.hoff + j * R), hr.template bit_cast_view<uint32_t>().read());
+      if (j == 0) {
+        for (int z = 0; z < a.h_pad; z += 128) esimd::block_store<uint32_t, 64>(reinterpret_cast<uint32_t *>(hp + a.pad_at + z), simd<uint32_t, 64>(0u));
+        for (uint32_t zm = a.pad64; zm; zm &= zm - 1u)
+          esimd::block_store<uint32_t, 32>(reinterpret_cast<uint32_t *>(hp + __builtin_ctz(zm) * 64), simd<uint32_t, 32>(0u));
+      }
+    }
+  }
+  esimd::barrier();  // the SLM sums are free again
+}
+
 template <int T, int LK, int SG, int NB, int R, int MR, bool LIST, bool PQ>
 class IqGateUpK;
 
+// Decode (LIST false) with MR > 1: a pass with one live row left (a slot of one row, or the last row of a longer mask)
+// runs as the 1-row pass: one dot per weight block, where the MR-row pass runs MR - 1 more against copies of the row.
+// A row's sums are the same expressions in the same order at every PR, so its bits do not change.
 template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false, bool PQ = false>
 sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
   constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
@@ -262,48 +314,13 @@ sycl::event iq_gate_up(sycl::queue &q, const IqGuArgs a, int nl, int tiles) {
         if constexpr (LK == 5) iq_reg_table<DEC>(c);
         const size_t hbase = LIST ? 0 : static_cast<size_t>(u) * a.kM;
         for (int p0 = 0; p0 < n; p0 += MR) {
-          int idx[MR], xr[MR];
-          iq_pass_rows<LIST, MR>(a.rowmap, mm, first, n, p0, idx, xr);
-          simd<int32_t, MR * NB * 64> aq;
-          simd<float, MR * NB * 8> ad;
-#pragma unroll
-          for (int m = 0; m < MR; ++m) {
-            simd<int32_t, NB * 64> qm;
-            simd<float, NB * 8> dm;
-            if constexpr (PQ) iq_pq_load<NB>(a.pq, static_cast<size_t>(xr[m]), s * NB, qm, dm);
-            else iq_quant<NB, DEC::kIL>(a.x + static_cast<size_t>(xr[m]) * a.H + s * NB * kQK, qm, dm);
-            aq.template select<NB * 64, 1>(m * NB * 64) = qm;
-            ad.template select<NB * 8, 1>(m * NB * 8) = dm;
-          }
-          const simd<float, MR * R> sums = iq_rows<DEC, LK, SG, NB, R, MR>(raw, c, aq, ad);
-          esimd::slm_block_store<float, MR * R>(kTab + lid * MR * R * 4, sums);
-          esimd::barrier();
-          if (lid == 0) {
-            simd<float, MR * R> gs(0.f), us(0.f);
-            for (int p = 0; p < a.S; ++p) {
-              gs += esimd::slm_block_load<float, MR * R>(kTab + p * MR * R * 4);
-              us += esimd::slm_block_load<float, MR * R>(kTab + (a.S + p) * MR * R * 4);
-            }
-            simd<float, MR * R> gb = simd<bf16, MR * R>(gs), ub = simd<bf16, MR * R>(us);
-            if (a.clamp > 0.f) {
-              gb = esimd::min<float>(gb, simd<float, MR * R>(a.clamp));
-              ub = esimd::max<float>(esimd::min<float>(ub, simd<float, MR * R>(a.clamp)), simd<float, MR * R>(-a.clamp));
-            }
-            simd<bf16, MR * R> hv = gb * iq_sigmoid<MR * R>(gb) * ub;
-#pragma unroll
-            for (int m = 0; m < MR; ++m) {
-              if (p0 + m >= n) break;
-              bf16 *hp = a.h + (hbase + idx[m]) * a.HW;
-              simd<bf16, R> hr = hv.template select<R, 1>(m * R);
-              esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(hp + a.hoff + j * R), hr.template bit_cast_view<uint32_t>().read());
-              if (j == 0) {
-                for (int z = 0; z < a.h_pad; z += 128) esimd::block_store<uint32_t, 64>(reinterpret_cast<uint32_t *>(hp + a.pad_at + z), simd<uint32_t, 64>(0u));
-                for (uint32_t zm = a.pad64; zm; zm &= zm - 1u)
-                  esimd::block_store<uint32_t, 32>(reinterpret_cast<uint32_t *>(hp + __builtin_ctz(zm) * 64), simd<uint32_t, 32>(0u));
-              }
+          if constexpr (MR > 1 && !LIST) {
+            if (n - p0 == 1) {  // uniform per work-group, as n
+              iq_gu_pass<DEC, LK, SG, NB, R, 1, LIST, PQ>(a, raw, c, mm, first, n, p0, lid, s, j, hbase, kTab);
+              break;
             }
           }
-          esimd::barrier();  // the SLM sums are free again
+          iq_gu_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, raw, c, mm, first, n, p0, lid, s, j, hbase, kTab);
         }
       });
 }
@@ -321,9 +338,54 @@ struct IqDnArgs {
   IqPq pq;  // decode: h pre-quantised (record = h row u kM + row)
 };
 
+// One pass of a down work-group: the slot's next PR rows (p0 rows are done). With S > 1 the items' part sums go through
+// SLM (at byte `tab`) and the row group's item 0 sums them; item 0 stores the rows. n0: the work-item's first output row.
+// PR = the instance's MR, or 1 for a pass with one live row.
+template <typename DEC, int LK, int SG, int NB, int R, int PR, bool LIST, bool PQ>
+inline void iq_dn_pass(const IqDnArgs &a, simd<uint32_t, (NB * DEC::BX + 3) / 4> (&raw)[R], IqCtx &c, uint32_t &mm, int first, int n, int p0, int lid, int s,
+                       int n0, size_t hbase, int tab) SYCL_ESIMD_FUNCTION {
+  int idx[PR], xr[PR];
+  iq_pass_rows<LIST, PR>(nullptr, mm, first, n, p0, idx, xr);  // (xr unused: no row map read)
+  simd<int32_t, PR * NB * 64> aq;
+  simd<float, PR * NB * 8> ad;
+#pragma unroll
+  for (int m = 0; m < PR; ++m) {
+    simd<int32_t, NB * 64> qm;
+    simd<float, NB * 8> dm;
+    if constexpr (PQ) iq_pq_load<NB>(a.pq, hbase + idx[m], s * NB, qm, dm);
+    else iq_quant<NB, DEC::kIL>(a.h + s * NB * kQK + (hbase + idx[m]) * a.HW, qm, dm);
+    aq.template select<NB * 64, 1>(m * NB * 64) = qm;
+    ad.template select<NB * 8, 1>(m * NB * 8) = dm;
+  }
+  simd<float, PR * R> sums = iq_rows<DEC, LK, SG, NB, R, PR>(raw, c, aq, ad);
+  if (a.S > 1) {
+    esimd::slm_block_store<float, PR * R>(tab + lid * PR * R * 4, sums);
+    esimd::barrier();
+    if (s == 0) {
+      for (int p = 1; p < a.S; ++p) sums += esimd::slm_block_load<float, PR * R>(tab + (lid + p) * PR * R * 4);
+    }
+  }
+  if (s == 0) {
+#pragma unroll
+    for (int m = 0; m < PR; ++m) {
+      if (p0 + m >= n) break;
+      const simd<float, R> v = sums.template select<R, 1>(m * R);
+      if constexpr (LIST) {
+        simd<bf16, R> yb = v;
+        esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(a.y + static_cast<size_t>(idx[m]) * a.H + n0),
+                                            yb.template bit_cast_view<uint32_t>().read());
+      } else {
+        esimd::block_store<float, R>(a.partial + (hbase + idx[m]) * a.H + n0, v);
+      }
+    }
+  }
+  if (a.S > 1) esimd::barrier();
+}
+
 template <int T, int LK, int SG, int NB, int R, int MR, bool LIST, bool PQ>
 class IqDownK;
 
+// Decode with MR > 1: a pass with one live row left runs as the 1-row pass (iq_gate_up).
 template <typename DEC, int LK, int SG, int NB, int R, int MR, bool LIST = false, bool PQ = false>
 sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
   constexpr int kTab = LK >= 3 ? DEC::kTableBytes : 0;
@@ -355,44 +417,14 @@ sycl::event iq_down(sycl::queue &q, const IqDnArgs a, int nl) {
         IqCtx c = iq_ctx<DEC::kIL>();
         if constexpr (LK == 5) iq_reg_table<DEC>(c);
         const size_t hbase = LIST ? 0 : static_cast<size_t>(u) * a.kM;
-        const bf16 *hs = a.h + s * NB * kQK;
         for (int p0 = 0; p0 < n; p0 += MR) {
-          int idx[MR], xr[MR];
-          iq_pass_rows<LIST, MR>(nullptr, mm, first, n, p0, idx, xr);  // (xr unused: no row map read)
-          simd<int32_t, MR * NB * 64> aq;
-          simd<float, MR * NB * 8> ad;
-#pragma unroll
-          for (int m = 0; m < MR; ++m) {
-            simd<int32_t, NB * 64> qm;
-            simd<float, NB * 8> dm;
-            if constexpr (PQ) iq_pq_load<NB>(a.pq, hbase + idx[m], s * NB, qm, dm);
-            else iq_quant<NB, DEC::kIL>(hs + (hbase + idx[m]) * a.HW, qm, dm);
-            aq.template select<NB * 64, 1>(m * NB * 64) = qm;
-            ad.template select<NB * 8, 1>(m * NB * 8) = dm;
-          }
-          simd<float, MR * R> sums = iq_rows<DEC, LK, SG, NB, R, MR>(raw, c, aq, ad);
-          if (a.S > 1) {
-            esimd::slm_block_store<float, MR * R>(kTab + lid * MR * R * 4, sums);
-            esimd::barrier();
-            if (s == 0) {
-              for (int p = 1; p < a.S; ++p) sums += esimd::slm_block_load<float, MR * R>(kTab + (lid + p) * MR * R * 4);
+          if constexpr (MR > 1 && !LIST) {
+            if (n - p0 == 1) {
+              iq_dn_pass<DEC, LK, SG, NB, R, 1, LIST, PQ>(a, raw, c, mm, first, n, p0, lid, s, n0, hbase, kTab);
+              break;
             }
           }
-          if (s == 0) {
-#pragma unroll
-            for (int m = 0; m < MR; ++m) {
-              if (p0 + m >= n) break;
-              const simd<float, R> v = sums.template select<R, 1>(m * R);
-              if constexpr (LIST) {
-                simd<bf16, R> yb = v;
-                esimd::block_store<uint32_t, R / 2>(reinterpret_cast<uint32_t *>(a.y + static_cast<size_t>(idx[m]) * a.H + n0),
-                                                    yb.template bit_cast_view<uint32_t>().read());
-              } else {
-                esimd::block_store<float, R>(a.partial + (hbase + idx[m]) * a.H + n0, v);
-              }
-            }
-          }
-          if (a.S > 1) esimd::barrier();
+          iq_dn_pass<DEC, LK, SG, NB, R, MR, LIST, PQ>(a, raw, c, mm, first, n, p0, lid, s, n0, hbase, kTab);
         }
       });
 }

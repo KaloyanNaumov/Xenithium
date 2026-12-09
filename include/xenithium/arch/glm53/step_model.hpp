@@ -10,9 +10,9 @@
 // penalties, logprobs and prompt logprobs read the logits on the host (core::Sampler).
 // Speculative decoding (a model with spec_rows() > 1; else off): while one sequence decodes, a step verifies its token
 // and up to spec_rows() - 1 drafts as consecutive rows (verify), after the model saved the sequence's state. When the
-// engine keeps fewer rows than the step ran (accept), the model restores that state and the kept rows run again, so the
-// state is what one-row steps of the kept tokens leave: a reply is the same with and without drafts. The drafts come
-// from the model's draft(). While more sequences decode, every one runs one row per step and none drafts.
+// engine keeps fewer rows than the step ran (accept), the model's spec_recover makes the state what one-row steps of
+// the kept tokens leave: a reply is the same with and without drafts. The drafts come from the model's draft(). While
+// more sequences decode, every one runs one row per step and none drafts.
 //
 // StepAdapter is a template so that a host test can drive it with a fake model (tests/test_glm53_serve.cpp). M has
 // these members, as glm53::Model has them:
@@ -20,7 +20,7 @@
 //   void begin_sequence();  void step(const int32_t *tokens, int rows);
 //   std::vector<int32_t> tokens(int rows);  void logits(int rows, std::vector<float> &out);   // [rows][vocab]
 // Optional, for speculative decoding (with step_slots and the slot arguments, as glm53::Model has them):
-//   int spec_rows() const;  void spec_save(int slot);  void spec_restore(int slot);
+//   int spec_rows() const;  void spec_save(int slot);  void spec_recover(int slot, int kept);
 //   std::vector<int32_t> draft(int slot, int row, int32_t next, int depth);   // model.hpp
 // Optional: bool recover_after_pool_timeout(int wait_ms): after a call threw on a CPU-pool timeout, true = the model is
 // idle and ready for a fresh sequence. The engine then ends the request with an error and the server goes on.
@@ -116,7 +116,7 @@ class StepAdapter final : public core::StepModel {
         if (s.rows < 1 || s.rows > std::max(1, spec_rows())) throw std::invalid_argument("glm53 adapter: a verify segment of " + std::to_string(s.rows) + " rows");
         vslot_ = s.slot;
         vtok_.assign(s.tokens, s.tokens + s.rows);
-        if (s.rows > 1) m_.spec_save(s.slot);  // accept restores it when the engine keeps fewer rows
+        if (s.rows > 1) m_.spec_save(s.slot);  // accept recovers from it when the engine keeps fewer rows
         m_.step(s.tokens, s.rows, s.slot);
         return;
       }
@@ -137,10 +137,7 @@ class StepAdapter final : public core::StepModel {
       if (a.size() != 1 || vtok_.empty()) return out;  // several sequences: one row each, all kept, no drafts
       const int rows = static_cast<int>(vtok_.size()), n = a[0].n;
       if (n < 1 || n > rows) throw std::invalid_argument("glm53 adapter: accept keeps " + std::to_string(n) + " of " + std::to_string(rows) + " rows");
-      if (n < rows) {  // rejected drafts: the state before the verify step, then the kept rows again
-        m_.spec_restore(vslot_);
-        m_.step(vtok_.data(), n, vslot_);
-      }
+      if (n < rows) m_.spec_recover(vslot_, n);  // rejected drafts: the state after the kept rows
       if (a[0].depth > 0) out[0] = m_.draft(vslot_, n - 1, a[0].next[n - 1], a[0].depth);
       vtok_.clear();
     }
@@ -168,7 +165,7 @@ class StepAdapter final : public core::StepModel {
   static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
   static constexpr bool kSpec = kMulti && requires(M &m) {
     m.spec_save(0);
-    m.spec_restore(0);
+    m.spec_recover(0, 1);
     m.draft(0, 0, int32_t{0}, 1);
   };
   int spec_rows() const {
