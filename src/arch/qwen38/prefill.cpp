@@ -580,9 +580,20 @@ void Model::pf_lane_attention(int lane, int layer) {
   const bool sel_owner = cfg_.full_attention[layer] && nc_ == kMaxCards && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
   k::PairSplitSend send[kMaxCards];
+  k::PairRowsWire pws[kMaxCards];
+  k::QsaRowsScratch qscs[kMaxCards];
+  std::function<void(const sycl::event *)> between[kMaxCards];  // (sel_owner) card c's share of its selection
+  auto qsa_call = [&](int c, k::QsaRowsScratch::Part part) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;
+    qscs[c].call_part = part;
+    k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
+                R.pos0 + ln.r0, K.qsc, qscs[c], wire_of(pws[c]), pf_pair_parity_, K.pf.ya + at);
+  };
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
-    k::PairRowsWire pw = K.pf.pw;
+    k::PairRowsWire &pw = pws[c];
+    pw = K.pf.pw;
     pw.split = true;
     send[c] = {&*K.pf.side, &K.pf.lane[lane], ln.pend_seq};
     pw.send = &send[c];
@@ -603,7 +614,8 @@ void Model::pf_lane_attention(int lane, int layer) {
       sc.trace = stage_trace(fab_, c, R.gdn_trace);
       k::gdn_rows(fab_.compute(c), gs_.shape_of(c), ln.m, K.pf.xa + at, gs_.w[c][layer], rs, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
     } else {
-      k::QsaRowsScratch sc = K.pf.qsa;
+      k::QsaRowsScratch &sc = qscs[c];
+      sc = K.pf.qsa;
       sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.qsa_trace);
       if (sc.pair.inbox) {  // the KV split by tokens: the lane's rows of the call's merge states and mailbox
@@ -613,7 +625,6 @@ void Model::pf_lane_attention(int lane, int layer) {
         sc.pair.peer_inbox += pw0;  // (rows_max stays the parities' stride; the lane's rows end inside it)
         sc.pair_parity = pf_kv_parity_;
       }
-      std::function<void(const sycl::event *)> between;
       if (sel_owner) {
         // the lane's rows of sel / sel_n (a peer's share lands there while this card may still read the lane before)
         const size_t sel_at = static_cast<size_t>(ln.r0);
@@ -622,20 +633,28 @@ void Model::pf_lane_attention(int lane, int layer) {
         const RowRange own = lane_own_rows(c, nc_, 0, ln.m);
         sc.sel_lo = own.lo / k::kQsaRows * k::kQsaRows;
         sc.sel_hi = std::min(ln.m, (own.hi + k::kQsaRows - 1) / k::kQsaRows * k::kQsaRows);
-        between = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
+        between[c] = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
           Card &Kc = *cards_[static_cast<size_t>(c)];
           const PfShared sets[] = {pf_shared([&](Card &X) { return X.pf.qsa.sel + sel_at * k::kQsaTopBlocks; }, k::kQsaTopBlocks * sizeof(int32_t)),
                                    pf_shared([&](Card &X) { return X.pf.qsa.sel_n + sel_at; }, sizeof(int32_t))};
           const k::SplitShare shares[] = {{sets[0].bufs, sets[0].row_bytes}, {sets[1].bufs, sets[1].row_bytes}};
           k::pair_split_share(fab_.compute(c), &*Kc.pf.side, c, m, shares, Kc.pf.sel[lane], sel_seq, after);
-          k::pair_split_wait(fab_.compute(c), Kc.pf.sel[lane], sel_seq);
         };
-        sc.between = &between;
+        sc.between = &between[c];
       }
-      k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
-                  R.pos0 + ln.r0, K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
+      // With the owner selection, every card's share is queued before any card's wait for the others' rows (two
+      // passes, QsaRowsScratch::call_part). In one pass, card c's wait was queued while the host had still to submit
+      // cards c+1..3, and a submit that blocks until card c's queue drains (its partial send's flag, after the wait)
+      // then held both until the wait's bound: cards 0-2 timed out in every call past 512 blocks (Flash-Next TP4,
+      // wire error words split0-2).
+      qsa_call(c, sel_owner ? k::QsaRowsScratch::Part::select : k::QsaRowsScratch::Part::all);
     }
   }
+  if (sel_owner)
+    for (int c = 0; c < nc_; ++c) {
+      k::pair_split_wait(fab_.compute(c), cards_[static_cast<size_t>(c)]->pf.sel[lane], sel_seq);
+      qsa_call(c, k::QsaRowsScratch::Part::rest);
+    }
   pf_pair_parity_ ^= 1;
   if (cfg_.full_attention[layer]) pf_kv_parity_ ^= 1;
 }
