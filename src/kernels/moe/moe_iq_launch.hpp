@@ -12,7 +12,7 @@ namespace xenithium::kernels {
 // One configuration of the IQ launches. 0 = the default. The bench sweeps them (env XEN_IQ_GU / XEN_IQ_DN).
 // lookup: grid-table reads, 1 = global 32-bit gathers (V2's), 2 = global 64-bit gathers, 3 = the table in SLM,
 // 4 = the table in SLM with 64-bit gathers (gate_up only), 5 = the table in registers (iq2_xxs gate_up, iq3_xxs down).
-// Default: gate_up 2,2; down iq3_xxs 3,2 (iq4_xs has one form).
+// Default: gate_up 2,2 (iq3_s 5,2); down iq3_xxs 3,2 (iq4_xs has one form).
 // signs: 1 = 16-entry register table (V2's), 2 = multiply / mask arithmetic.
 // rows: weight rows per work-item (gate_up 8 or 16; DeepSeek's 5-block down 2, 4 or 8). nb: super-blocks per
 // work-item along k (down: 2 or 4).
