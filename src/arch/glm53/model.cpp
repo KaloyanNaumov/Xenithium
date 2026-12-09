@@ -871,9 +871,15 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
 // no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).
 void Model::cpu_timeout_check() const {
   for (int c = 0; c < nc_ && cpu_on_; ++c)
-    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u)
+    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) {
+      // the pool's own numbers tell a slow request (page reads of cold experts, a slow kernel) from a request not served
+      const MoeCpuStats st = moe_cpu_stats();
+      char b[160];
+      std::snprintf(b, sizeof b, "; the pools served %llu requests (%llu experts), mean %.1f ms, longest %.1f ms", static_cast<unsigned long long>(st.requests),
+                    static_cast<unsigned long long>(st.experts), st.requests ? st.busy_us / 1e3 / static_cast<double>(st.requests) : 0.0, st.max_us / 1e3);
       throw std::runtime_error("glm53 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (> " +
-                               std::to_string(opt_.moe_cpu.timeout_ms) + " ms): the step's output is wrong");
+                               std::to_string(opt_.moe_cpu.timeout_ms) + " ms): the step's output is wrong" + b);
+    }
 }
 
 // ---- debug dumps (llama.cpp tensor names; card 0; eager steps only) ----------------------------------------------------
