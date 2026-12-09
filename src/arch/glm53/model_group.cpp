@@ -309,7 +309,8 @@ void Model::stream_layer(int m, int n) {
     }
   };
   int np[kMaxCards] = {}, most = 0;
-  for (int c = 0; c < nc_; ++c) np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
+  for (int c = 0; c < nc_ && slots > 0; ++c)  // hot_only: no ring (slots 0), no piece
+    np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
   if (most > G.pieces_max) throw std::logic_error("glm53 model: prompt stream: more pieces than tables");
   auto piece_n = [&](int c, int k) { return std::min(slots, static_cast<int>(G.st[c].cold.size()) - k * slots); };
   auto start = [&](int c, int k) {
