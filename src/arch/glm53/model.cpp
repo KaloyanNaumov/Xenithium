@@ -71,8 +71,8 @@ k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
-  if (fab.size() != 2) throw std::runtime_error("glm53 model: runs on two cards (TP2)");
-  nc_ = 2;
+  if (fab.size() != 2 && fab.size() != static_cast<size_t>(kMaxCards)) throw std::runtime_error("glm53 model: runs on two cards (TP2) or four (TP4)");
+  nc_ = static_cast<int>(fab.size());
   if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("glm53 model: step_rows_cap 1..32");
   step_cap_ = opt.step_rows_cap;
   // a cold expert has no copy a card can read: the pool computes every one a row routes to
@@ -198,11 +198,18 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
     cards_.push_back(std::move(card));
   }
+  k::WireQuad pq, mq;  // TP4: the four-card wires name every card's inbox (comm/wire.hpp)
+  for (int c = 0; c < nc_ && nc_ == kMaxCards; ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
-    K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
+    if (nc_ == kMaxCards) {
+      K.pw.quad = pq, K.mw.quad = mq;
+      K.pw.quad.card = K.mw.quad.card = c;
+    } else {
+      K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
+      K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
+    }
     k::pair_wire_init(q, H, K.pw.inbox, nc_).wait();
     k::moe_wire_init(q, S.moe.shape_of(c), K.mw.inbox).wait();
   }
@@ -361,7 +368,7 @@ void Model::setup_moe_cpu() {
   cpu_on_ = true;
   char b[256];
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
-                2 * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
+                nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
   ls_.moe_cpu = b;
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
@@ -457,7 +464,7 @@ void Model::step(const int32_t *tokens, int rows) {
   }
 }
 
-// One step on both cards, every launch queued, no wait (the dumps excepted). Both cards' launches of a block are queued
+// One step on every card, every launch queued, no wait (the dumps excepted). Both cards' launches of a block are queued
 // before the next block's, so each card's mailbox waits find the partner's launch queued.
 void Model::submit_step(int rows, int64_t bound) {
   Sets &S = *sets_;
@@ -738,14 +745,16 @@ void Model::part_collect(int rows) {
 
 bool Model::cards_agree() {
   const size_t nr = static_cast<size_t>(Head::kRows) * sets_->mhc.shape.width(), no = static_cast<size_t>(Head::kRows) * cfg_.hidden;
-  std::vector<uint16_t> r[2], o[2];
+  std::vector<uint16_t> r[kMaxCards], o[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     r[c].resize(nr);
     o[c].resize(no);
     fab_.compute(static_cast<size_t>(c)).memcpy(r[c].data(), head_->res(c), nr * 2);
     fab_.compute(static_cast<size_t>(c)).memcpy(o[c].data(), head_->card(c).out, no * 2).wait();
   }
-  return r[1] == r[0] && o[1] == o[0];
+  for (int c = 1; c < nc_; ++c)
+    if (r[c] != r[0] || o[c] != o[0]) return false;
+  return true;
 }
 
 uint32_t Model::wire_errors() {

@@ -1,5 +1,5 @@
-// Xenithium · glm53 (GLM-5.3-Flash) whole model on two cards (TP2): the load, one sequence's state and one decode step
-// through every layer.
+// Xenithium · glm53 (GLM-5.3-Flash) whole model on two cards (TP2) or four (TP4: every matrix and expert in quarters,
+// the four-card sums of comm/wire.hpp): the load, one sequence's state and one decode step through every layer.
 //
 // A step carries 1..32 rows of one sequence at consecutive positions pos .. pos + rows - 1 (prompt or decode rows; all
 // final, no speculative rows):
@@ -43,6 +43,9 @@ namespace xenithium::arch::glm53 {
 
 class Head;
 
+// The most cards the model runs on (TP4); per-card arrays hold this many entries, only [0, cards()) are used.
+inline constexpr int kMaxCards = 4;
+
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
 // pool computes all of them: pct must be 100 and min_cold 1.
 struct MoeCpuOptions {
@@ -82,10 +85,10 @@ struct ModelOptions {
 
 struct ModelLoadStats {
   double dense_s = 0, experts_s = 0, total_s = 0;
-  std::array<uint64_t, 2> dense_bytes{};   // [card] VRAM of the dense store
-  std::array<int64_t, 2> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  std::array<uint64_t, kMaxCards> dense_bytes{};   // [card] VRAM of the dense store
+  std::array<int64_t, kMaxCards> hot_bytes{};      // [card] VRAM of the hot expert blobs
   int64_t hot_budget = 0;                  // VRAM per card given to the store: the hot blobs and the exchange's spares
-  int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on both cards or cold on both
+  int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on every card or cold on every card
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
   double free_after_dense_gib = 0;         // the tighter card, before the experts
   std::string moe_cpu;                     // "off (why)" or the pool's setup
@@ -112,6 +115,7 @@ class Model {
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }
   int64_t capacity() const { return cap_; }
+  int cards() const { return nc_; }  // 2 = TP2, 4 = TP4
   int64_t position() const { return pos_; }
   int step_rows_cap() const { return step_cap_; }
 
@@ -284,8 +288,8 @@ class Model {
   // the MoE CPU pool
   bool cpu_on_ = false;
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
-  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
-  kernels::MoeCpuLink cpu_link_[2];
+  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[kMaxCards];
+  kernels::MoeCpuLink cpu_link_[kMaxCards];
   uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
   uint64_t recoveries_ = 0;        // successful recover_after_pool_timeout calls
   std::string test_stall_file_;    // XEN_GLM_TEST_POOL_STALL_FILE (test only; empty = off)
