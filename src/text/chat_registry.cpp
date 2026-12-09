@@ -27,6 +27,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   if (arch_id == "flint") return make_chat_format(ChatTemplate::flint);
   // GLM-5.3-Flash: [gMASK]<sop> + role markers, reasoning always open, GLM-4.7-style tool calls
   if (arch_id == "glm53") return make_glm53_chat_format();
+  // DeepSeek-V4.1-Flash: its chat_template.jinja through the Jinja interpreter, DSML tool calls, <think> reasoning
+  if (arch_id == "deepseek41") return make_deepseek41_chat_format();
   return nullptr;
 }
 

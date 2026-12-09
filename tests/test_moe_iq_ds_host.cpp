@@ -1,0 +1,443 @@
+// Xenithium · gate moe-iq-ds-host: the IQ expert host reference with DeepSeek-V4.1-Flash's experts (ds spec D3, D4).
+// Written for this engine. Host only, on real DeepSeek experts (raw GGUF bytes and gguf-py values made by the extractor
+// extract_iq_ds.py of session 82b6443d; folder $XEN_DS_IQ_DATA). hidden 5120, inter 2304: a card's 1,152 columns are
+// 4.5 super-blocks, so a card's part of a down row is 5 whole super-blocks (card 0: 0..4, card 1: 4..8). Checks:
+//   1. iq_dequant_row == gguf-py's dequantize, bit for bit in fp32 (iq1_m, iq2_xxs, iq2_xs; 2 experts of layers 0, 10,
+//      23 and 39).
+//   2. moe_iq_ref gives the same y bits for the card blobs (iq_tp_layout, 5 down blocks from dn_first) and for the GGUF
+//      bytes in place (dn_stride = 9 blocks), rows 1, 4 and 32, act_clamp 10.
+//   3. moe_iq_ref against a plain computation (full fp32 matrices from whole GGUF rows, double sums, the same bf16
+//      rounding points): rel L2 and max-norm relative difference <= 1e-6.
+// No data: prints [SKIP] and passes.
+// --golden-moe: moe_iq_ref against llama.cpp (part V's golden set, brief ds/02 check 1): for layers 0, 10, 23, 39 and
+//   the 32 golden tokens, sum over the 6 golden experts of w x moe_iq_ref(x) (x = ffn_norm-L, ids = ffn_moe_topk-L,
+//   w = ffn_moe_weights_scaled-L) vs ffn_moe_out-L: rel L2 <= 2e-2 (llama.cpp rounds the activations to Q8_K). Experts:
+//   $XEN_DS_IQ_GOLDEN_DATA (extract_iq_ds.py --golden --no-ref), golden set: $XEN_DS_GOLDEN.
+//   Info (no check): the same sum with llama.cpp's rounding (x and h to Q8_K: int8 in blocks of 256, fp32 g, u, h).
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "xenithium/kernels/moe/moe_iq.hpp"
+
+namespace k = xenithium::kernels;
+
+namespace {
+
+int g_checks = 0, g_failures = 0;
+#define CHECK(cond, ...)                                \
+  do {                                                  \
+    ++g_checks;                                         \
+    if (!(cond)) {                                      \
+      ++g_failures;                                     \
+      std::printf("[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::printf(__VA_ARGS__);                         \
+      std::printf("\n");                                \
+    }                                                   \
+  } while (0)
+
+constexpr int H = 5120, I = 2304, Ic = I / 2, GB = H / 256, DB = I / 256, kXRows = 32;
+constexpr uint32_t kMagic = 0x45514958;  // "XIQE"
+constexpr int kHdrBytes = 128;
+// Rows of the .ref file (extract_iq_ds.py): gate 0-63, gate 1152-1215, up 0-63 (k = 5120); down 0-63, 5056-5119 (k = 2304).
+const int kGateRef[2][2] = {{0, 64}, {1152, 1216}}, kUpRef[1][2] = {{0, 64}}, kDownRef[2][2] = {{0, 64}, {5056, 5120}};
+// Both sides of check 3 use the same rounding points and double sums in the same k order (the zero h values of the
+// copied middle block add exact zeros). The expected difference is 0. 1e-6 leaves room for a 1-ulp fp32 flip of y.
+constexpr double kPlainBound = 1e-6;
+
+bool read_file(const std::string &path, std::vector<uint8_t> &out) {
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) return false;
+  std::fseek(f, 0, SEEK_END);
+  const long n = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  out.resize(n > 0 ? static_cast<size_t>(n) : 0);
+  const bool ok = n > 0 && std::fread(out.data(), 1, out.size(), f) == out.size();
+  std::fclose(f);
+  return ok;
+}
+
+float bf16_round(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  u &= 0xffff0000u;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+const char *type_name(k::IqType t) {
+  switch (t) {
+    case k::IqType::iq2_xxs: return "iq2_xxs";
+    case k::IqType::iq2_xs: return "iq2_xs";
+    case k::IqType::iq1_m: return "iq1_m";
+    default: return "?";
+  }
+}
+
+struct Expert {
+  int layer = 0, expert = 0;
+  k::IqType gu = k::IqType::none, dn = k::IqType::none;
+  std::vector<uint8_t> raw;  // header + gate | up | down (the GGUF bytes of this expert)
+  std::vector<float> ref;    // gguf-py values
+  uint64_t gate_bytes = 0, down_bytes = 0, off[3] = {0, 0, 0};
+  const uint8_t *G() const { return raw.data() + off[0]; }
+  const uint8_t *U() const { return raw.data() + off[1]; }
+  const uint8_t *D() const { return raw.data() + off[2]; }
+  int gbs() const { return k::iq_block_bytes(gu); }
+  int dbs() const { return k::iq_block_bytes(dn); }
+};
+
+bool load_expert(const std::string &dir, int layer, int e, Expert &x, bool need_ref = true) {
+  char stem[64];
+  std::snprintf(stem, sizeof stem, "/L%02d_e%03d", layer, e);
+  if (!read_file(dir + stem + ".xiq", x.raw)) return false;
+  std::vector<uint8_t> rb;
+  if (need_ref && !read_file(dir + stem + ".ref", rb)) return false;
+  uint32_t h32[14];
+  uint64_t h64[9];
+  if (x.raw.size() < kHdrBytes) return false;
+  std::memcpy(h32, x.raw.data(), sizeof h32);
+  std::memcpy(h64, x.raw.data() + 56, sizeof h64);
+  CHECK(h32[0] == kMagic && h32[1] == 1 && static_cast<int>(h32[2]) == layer && static_cast<int>(h32[3]) == e && h32[10] == H && h32[11] == I &&
+            h32[12] == kHdrBytes,
+        "%s.xiq: header", stem + 1);
+  x.layer = layer, x.expert = e;
+  x.gu = static_cast<k::IqType>(h32[6]);
+  x.dn = static_cast<k::IqType>(h32[7]);
+  x.gate_bytes = h64[0], x.down_bytes = h64[2];
+  for (int i = 0; i < 3; ++i) x.off[i] = h64[3 + i];
+  CHECK(static_cast<int>(h32[8]) == x.gbs() && static_cast<int>(h32[9]) == x.dbs(), "%s.xiq: block bytes", stem + 1);
+  CHECK(x.gate_bytes == static_cast<uint64_t>(I) * GB * x.gbs() && h64[1] == x.gate_bytes && x.down_bytes == static_cast<uint64_t>(H) * DB * x.dbs() &&
+            x.off[2] + x.down_bytes == x.raw.size(),
+        "%s.xiq: sizes", stem + 1);
+  if (!need_ref) return x.off[2] + x.down_bytes == x.raw.size();
+  const size_t nref = (128 + 64) * static_cast<size_t>(H) + 128 * static_cast<size_t>(I);
+  CHECK(rb.size() == nref * 4, "%s.ref: %zu bytes, want %zu", stem + 1, rb.size(), nref * 4);
+  if (rb.size() != nref * 4 || x.off[2] + x.down_bytes != x.raw.size()) return false;
+  x.ref.resize(nref);
+  std::memcpy(x.ref.data(), rb.data(), rb.size());
+  return true;
+}
+
+// 1. iq_dequant_row against gguf-py: returns the count of rows that differ.
+int check_dequant(const Expert &e, int &rows_checked) {
+  const size_t gr = static_cast<size_t>(GB) * e.gbs(), dr = static_cast<size_t>(DB) * e.dbs();
+  std::vector<float> buf(H);
+  const float *ref = e.ref.data();
+  int bad = 0;
+  auto one = [&](k::IqType t, const uint8_t *src, int n, const char *what, int row) {
+    k::iq_dequant_row(t, src, buf.data(), n);
+    ++rows_checked;
+    if (std::memcmp(buf.data(), ref, static_cast<size_t>(n) * 4) != 0) {
+      if (bad++ < 3) {
+        int j = 0;
+        while (j < n && std::memcmp(&buf[j], &ref[j], 4) == 0) ++j;
+        std::printf("  L%d e%d %s row %d (%s): first difference at k %d: %.9g vs gguf-py %.9g\n", e.layer, e.expert, what, row, type_name(t), j, buf[j],
+                    ref[j]);
+      }
+    }
+    ref += n;
+  };
+  for (auto &rg : kGateRef)
+    for (int r = rg[0]; r < rg[1]; ++r) one(e.gu, e.G() + r * gr, H, "gate", r);
+  for (auto &rg : kUpRef)
+    for (int r = rg[0]; r < rg[1]; ++r) one(e.gu, e.U() + r * gr, H, "up", r);
+  for (auto &rg : kDownRef)
+    for (int r = rg[0]; r < rg[1]; ++r) one(e.dn, e.D() + r * dr, I, "down", r);
+  return bad;
+}
+
+// The card blob of card c: gate and up rows c x 1152 .. + 1151, and of every down row the 5 blocks from dn_first(c).
+std::vector<uint8_t> card_blob(const Expert &e, const k::IqBlobLayout &l, int c) {
+  std::vector<uint8_t> b(l.stride, 0);
+  const size_t gub = static_cast<size_t>(Ic) * l.gu_row_bytes();
+  std::memcpy(b.data() + l.gate, e.G() + static_cast<size_t>(c) * Ic * GB * e.gbs(), gub);
+  std::memcpy(b.data() + l.up, e.U() + static_cast<size_t>(c) * Ic * GB * e.gbs(), gub);
+  for (int n = 0; n < H; ++n)
+    std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), e.D() + (static_cast<size_t>(n) * DB + l.dn_first(c)) * e.dbs(),
+                l.dn_row_bytes());
+  return b;
+}
+
+// The GGUF bytes in place.
+k::IqExpertView gguf_view(const Expert &e, const k::IqBlobLayout &l, int c) {
+  k::IqExpertView v;
+  v.gate = e.G() + static_cast<size_t>(c) * Ic * GB * e.gbs();
+  v.up = e.U() + static_cast<size_t>(c) * Ic * GB * e.gbs();
+  v.down = e.D() + static_cast<size_t>(l.dn_first(c)) * e.dbs();
+  v.dn_stride = static_cast<uint32_t>(DB * e.dbs());
+  return v;
+}
+
+// 3. the plain computation: full matrices from whole GGUF rows (gate / up 20 blocks, down 9 blocks).
+struct Plain {
+  std::vector<float> wg, wu, wd;  // [I][H], [I][H], [H][I]
+  explicit Plain(const Expert &e) : wg(static_cast<size_t>(I) * H), wu(wg.size()), wd(static_cast<size_t>(H) * I) {
+    for (int r = 0; r < I; ++r) {
+      k::iq_dequant_row(e.gu, e.G() + static_cast<size_t>(r) * GB * e.gbs(), wg.data() + static_cast<size_t>(r) * H, H);
+      k::iq_dequant_row(e.gu, e.U() + static_cast<size_t>(r) * GB * e.gbs(), wu.data() + static_cast<size_t>(r) * H, H);
+    }
+    for (int n = 0; n < H; ++n) k::iq_dequant_row(e.dn, e.D() + static_cast<size_t>(n) * DB * e.dbs(), wd.data() + static_cast<size_t>(n) * I, I);
+  }
+  std::vector<float> run(float c, int rows, const float *x) const {
+    std::vector<float> y(static_cast<size_t>(rows) * H), xb(H), h(I);
+    for (int r = 0; r < rows; ++r) {
+      for (int kk = 0; kk < H; ++kk) xb[kk] = bf16_round(x[static_cast<size_t>(r) * H + kk]);
+      for (int i = 0; i < I; ++i) {
+        double ag = 0, au = 0;
+        for (int kk = 0; kk < H; ++kk) ag += static_cast<double>(xb[kk]) * wg[static_cast<size_t>(i) * H + kk];
+        for (int kk = 0; kk < H; ++kk) au += static_cast<double>(xb[kk]) * wu[static_cast<size_t>(i) * H + kk];
+        double g = bf16_round(static_cast<float>(ag)), u = bf16_round(static_cast<float>(au));
+        if (c > 0) {
+          g = std::min<double>(g, c);
+          u = std::max<double>(-c, std::min<double>(u, c));
+        }
+        h[i] = bf16_round(static_cast<float>(g * (1.0 / (1.0 + std::exp(-g))) * u));
+      }
+      for (int n = 0; n < H; ++n) {
+        double a = 0;
+        for (int i = 0; i < I; ++i) a += static_cast<double>(h[i]) * wd[static_cast<size_t>(n) * I + i];
+        y[static_cast<size_t>(r) * H + n] = static_cast<float>(a);
+      }
+    }
+    return y;
+  }
+};
+
+void rel_diff(const std::vector<float> &a, const std::vector<float> &ref, double &l2, double &mx) {
+  double num = 0, den = 0, dmax = 0, rmax = 0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    const double d = static_cast<double>(a[i]) - ref[i];
+    num += d * d, den += static_cast<double>(ref[i]) * ref[i];
+    dmax = std::max(dmax, std::fabs(d)), rmax = std::max(rmax, std::fabs(static_cast<double>(ref[i])));
+  }
+  l2 = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+  mx = rmax > 0 ? dmax / rmax : dmax;
+}
+
+// ggml's quantize_row_q8_K rounding of n values (blocks of 256): d = max / -127 (max: the value of largest |v|).
+void round_q8k(float *v, int n) {
+  for (int b = 0; b < n; b += 256) {
+    float amax = 0.f, mx = 0.f;
+    for (int i = 0; i < 256; ++i)
+      if (std::fabs(v[b + i]) > amax) amax = std::fabs(v[b + i]), mx = v[b + i];
+    if (amax == 0.f) continue;
+    const float is = -127.f / mx;
+    for (int i = 0; i < 256; ++i) v[b + i] = std::min(127.f, std::nearbyint(is * v[b + i])) / is;
+  }
+}
+
+// One whole expert (GGUF rows) with llama.cpp's rounding: x, h to Q8_K; fp32 sums; swiglu_limited at c.
+void q8k_expert(const Expert &e, float c, int n, const float *x, float *y) {
+  std::vector<float> wg(static_cast<size_t>(I) * H), wu(wg.size()), wd(static_cast<size_t>(H) * I), xq(H), h(I);
+  for (int r = 0; r < I; ++r) {
+    k::iq_dequant_row(e.gu, e.G() + static_cast<size_t>(r) * GB * e.gbs(), wg.data() + static_cast<size_t>(r) * H, H);
+    k::iq_dequant_row(e.gu, e.U() + static_cast<size_t>(r) * GB * e.gbs(), wu.data() + static_cast<size_t>(r) * H, H);
+  }
+  for (int m = 0; m < H; ++m) k::iq_dequant_row(e.dn, e.D() + static_cast<size_t>(m) * DB * e.dbs(), wd.data() + static_cast<size_t>(m) * I, I);
+  for (int r = 0; r < n; ++r) {
+    std::copy_n(x + static_cast<size_t>(r) * H, H, xq.data());
+    round_q8k(xq.data(), H);
+    for (int i = 0; i < I; ++i) {
+      float g = 0.f, u = 0.f;
+      const float *pg = wg.data() + static_cast<size_t>(i) * H, *pu = wu.data() + static_cast<size_t>(i) * H;
+      for (int kk = 0; kk < H; ++kk) g += xq[kk] * pg[kk], u += xq[kk] * pu[kk];
+      g = std::min(g, c), u = std::max(-c, std::min(u, c));
+      h[i] = g / (1.f + std::exp(-g)) * u;
+    }
+    round_q8k(h.data(), I);
+    for (int m = 0; m < H; ++m) {
+      float a = 0.f;
+      const float *pd = wd.data() + static_cast<size_t>(m) * I;
+      for (int i = 0; i < I; ++i) a += h[i] * pd[i];
+      y[static_cast<size_t>(r) * H + m] = a;
+    }
+  }
+}
+
+bool read_f32(const std::string &path, std::vector<float> &v, size_t n) {
+  std::vector<uint8_t> b;
+  if (!read_file(path, b) || b.size() != n * 4) return false;
+  v.resize(n);
+  std::memcpy(v.data(), b.data(), b.size());
+  return true;
+}
+
+int run_golden_moe() {
+  const char *eg = std::getenv("XEN_DS_GOLDEN"), *ee = std::getenv("XEN_DS_IQ_GOLDEN_DATA");
+  const std::string gd = eg && *eg ? eg : "/srv/storage4b/coordinator-data/xen-ds-golden/full32";
+  const std::string ed = ee && *ee ? ee : "/srv/storage4b/coordinator-data/xen-ds-82b6443d/testdata/iq-golden";
+  constexpr int T = 32, K = 6;
+  constexpr double kGoldenBound = 2e-2;
+  bool any = false;
+  for (int L : {0, 10, 23, 39}) {
+    std::vector<float> x, wts, ref;
+    std::vector<uint8_t> idb;
+    const std::string sfx = "-" + std::to_string(L);
+    if (!read_f32(gd + "/ffn_norm" + sfx + ".f32", x, static_cast<size_t>(T) * H) || !read_f32(gd + "/ffn_moe_weights_scaled" + sfx + ".f32", wts, T * K) ||
+        !read_f32(gd + "/ffn_moe_out" + sfx + ".f32", ref, static_cast<size_t>(T) * H) || !read_file(gd + "/ffn_moe_topk" + sfx + ".i32", idb) ||
+        idb.size() != T * K * 4) {
+      std::printf("[SKIP] golden-moe layer %d: no golden data in %s\n", L, gd.c_str());
+      continue;
+    }
+    std::vector<int32_t> ids(T * K);
+    std::memcpy(ids.data(), idb.data(), idb.size());
+    std::map<int, std::vector<std::pair<int, float>>> use;  // expert -> (token, weight)
+    for (int t = 0; t < T; ++t)
+      for (int j = 0; j < K; ++j) use[ids[t * K + j]].push_back({t, wts[t * K + j]});
+    std::vector<double> y(static_cast<size_t>(T) * H, 0.0), y8(y.size(), 0.0);
+    int missing = 0;
+    k::IqType gu = k::IqType::none, dn = k::IqType::none;
+    for (const auto &[e, tw] : use) {
+      Expert ex;
+      if (!load_expert(ed, L, e, ex, false)) {
+        ++missing;
+        continue;
+      }
+      gu = ex.gu, dn = ex.dn;
+      const auto l = k::iq_tp_layout(H, I, 2, ex.gu, ex.dn);
+      const int n = static_cast<int>(tw.size());
+      std::vector<float> xg(static_cast<size_t>(n) * H), yg(static_cast<size_t>(n) * H);
+      for (int i = 0; i < n; ++i) std::copy_n(x.data() + static_cast<size_t>(tw[i].first) * H, H, xg.data() + static_cast<size_t>(i) * H);
+      k::moe_iq_ref(l, gguf_view(ex, l, 0), gguf_view(ex, l, 1), 10.f, n, xg.data(), yg.data());
+      for (int i = 0; i < n; ++i)
+        for (int c = 0; c < H; ++c) y[static_cast<size_t>(tw[i].first) * H + c] += static_cast<double>(tw[i].second) * yg[static_cast<size_t>(i) * H + c];
+      q8k_expert(ex, 10.f, n, xg.data(), yg.data());
+      for (int i = 0; i < n; ++i)
+        for (int c = 0; c < H; ++c) y8[static_cast<size_t>(tw[i].first) * H + c] += static_cast<double>(tw[i].second) * yg[static_cast<size_t>(i) * H + c];
+    }
+    if (missing) {
+      std::printf("[SKIP] golden-moe layer %d: %d of %zu experts are not in %s (extract_iq_ds.py --golden)\n", L, missing, use.size(), ed.c_str());
+      continue;
+    }
+    any = true;
+    double num = 0, den = 0, worst = 0;
+    int worst_t = 0;
+    for (int t = 0; t < T; ++t) {
+      double nt = 0, dt = 0;
+      for (int c = 0; c < H; ++c) {
+        const double d = y[static_cast<size_t>(t) * H + c] - ref[static_cast<size_t>(t) * H + c];
+        nt += d * d, dt += static_cast<double>(ref[static_cast<size_t>(t) * H + c]) * ref[static_cast<size_t>(t) * H + c];
+      }
+      num += nt, den += dt;
+      const double rt = dt > 0 ? std::sqrt(nt / dt) : std::sqrt(nt);
+      if (rt > worst) worst = rt, worst_t = t;
+    }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    double n8 = 0;
+    for (size_t i = 0; i < y8.size(); ++i) n8 += (y8[i] - ref[i]) * (y8[i] - ref[i]);
+    const double rel8 = den > 0 ? std::sqrt(n8 / den) : std::sqrt(n8);
+    CHECK(rel <= kGoldenBound && std::isfinite(rel), "golden-moe L%d: rel L2 %.3g > %.0e", L, rel, kGoldenBound);
+    std::printf("golden-moe layer %2d (%s / %s, %zu experts): sum of w x moe_iq_ref vs llama.cpp ffn_moe_out, %d tokens: rel L2 %.3g "
+                "(worst token %d: %.3g); with llama.cpp's Q8_K rounding (info): rel L2 %.3g\n",
+                L, type_name(gu), type_name(dn), use.size(), T, rel, worst_t, worst, rel8);
+  }
+  if (!any) std::printf("[SKIP] golden-moe: no layer had its data\n");
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "--golden-moe") return run_golden_moe();
+  // the layouts of ds spec D3's table (no data needed)
+  {
+    const auto m = k::iq_tp_layout(H, I, 2, k::IqType::iq1_m, k::IqType::iq1_m);
+    const auto x = k::iq_tp_layout(H, I, 2, k::IqType::iq2_xxs, k::IqType::iq2_xxs);
+    const auto s = k::iq_tp_layout(H, I, 2, k::IqType::iq2_xs, k::IqType::iq2_xs);
+    CHECK(m.dn_nb() == 5 && m.h_pad == 128 && m.dn_k() == 1280 && m.dn_first(0) == 0 && m.dn_first(1) == 4, "iq1_m: 5 down blocks from 0 and 4, h_pad 128");
+    CHECK(m.up == 1290240 && m.bytes - m.down == 1433600 && m.bytes == 4014080, "layout iq1_m");
+    CHECK(x.up == 1520640 && x.bytes - x.down == 1689600, "layout iq2_xxs");
+    CHECK(s.up == 1704960 && s.bytes - s.down == 1894400, "layout iq2_xs");
+    const auto g = k::iq_tp_layout(6144, 2048, 2, k::IqType::iq2_xxs, k::IqType::iq3_xxs);
+    CHECK(g.dn_blocks == 0 && g.h_pad == 0 && g.dn_nb() == 4 && g.dn_first(1) == 4, "GLM layout keeps dn_blocks 0, h_pad 0");
+  }
+
+  const char *env = std::getenv("XEN_DS_IQ_DATA");
+  const std::string dir = env && *env ? env : "/srv/storage4b/coordinator-data/xen-ds-82b6443d/testdata/iq";
+  const int layers[4] = {0, 10, 23, 39}, experts[2] = {0, 200};
+  std::map<int, std::vector<float>> xs;  // layer -> x [32][5120]
+  std::vector<Expert> ex;
+  for (int L : layers) {
+    char nm[32];
+    std::snprintf(nm, sizeof nm, "/L%02d.x", L);
+    std::vector<uint8_t> xb;
+    if (!read_file(dir + nm, xb)) continue;
+    CHECK(xb.size() == static_cast<size_t>(kXRows) * H * 4, "%s: %zu bytes", nm + 1, xb.size());
+    if (xb.size() != static_cast<size_t>(kXRows) * H * 4) continue;
+    xs[L].resize(static_cast<size_t>(kXRows) * H);
+    std::memcpy(xs[L].data(), xb.data(), xb.size());
+    for (int e : experts) {
+      Expert x;
+      if (load_expert(dir, L, e, x)) ex.push_back(std::move(x));
+    }
+  }
+  if (ex.empty()) {
+    std::printf("[SKIP] moe-iq-ds-host: no DeepSeek IQ test data in %s (make it with extract_iq_ds.py; set XEN_DS_IQ_DATA)\n", dir.c_str());
+    std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+  }
+  std::printf("data: %s, %zu experts\n", dir.c_str(), ex.size());
+
+  // 1. dequantisers vs gguf-py
+  {
+    std::map<std::string, int> per_type;
+    for (const Expert &e : ex) {
+      int rows = 0;
+      const int bad = check_dequant(e, rows);
+      CHECK(bad == 0, "L%d e%d: %d of %d rows differ from gguf-py", e.layer, e.expert, bad, rows);
+      std::printf("dequant L%02d e%03d (%s, %s): %d rows, %d differ from gguf-py\n", e.layer, e.expert, type_name(e.gu), type_name(e.dn), rows, bad);
+      ++per_type[type_name(e.gu)];
+      ++per_type[type_name(e.dn)];
+    }
+    CHECK(per_type["iq1_m"] && per_type["iq2_xxs"] && per_type["iq2_xs"], "all 3 types are covered");
+  }
+
+  // 2. card blob == GGUF in place, bit for bit
+  for (const Expert &e : ex) {
+    const auto l = k::iq_tp_layout(H, I, 2, e.gu, e.dn);
+    const auto b0 = card_blob(e, l, 0), b1 = card_blob(e, l, 1);
+    const k::IqExpertView vb0 = k::iq_view(l, b0.data()), vb1 = k::iq_view(l, b1.data());
+    const k::IqExpertView vg0 = gguf_view(e, l, 0), vg1 = gguf_view(e, l, 1);
+    const std::vector<float> &x = xs[e.layer];
+    for (int rows : {1, 4, 32}) {
+      if (rows == 32 && e.expert != experts[0]) continue;  // 32 rows on one expert of each layer (run time)
+      std::vector<float> yb(static_cast<size_t>(rows) * H, -1.f), yg(yb.size(), -2.f);
+      k::moe_iq_ref(l, vb0, vb1, 10.f, rows, x.data(), yb.data());
+      k::moe_iq_ref(l, vg0, vg1, 10.f, rows, x.data(), yg.data());
+      const bool same = std::memcmp(yb.data(), yg.data(), yb.size() * 4) == 0;
+      double ss = 0;
+      for (float v : yb) ss += static_cast<double>(v) * v;
+      CHECK(same && ss > 0, "L%d e%d rows %d: card blob y == GGUF in place y (bits), y != 0", e.layer, e.expert, rows);
+      std::printf("blob vs gguf L%02d e%03d rows %2d: %s (rms y %.4g)\n", e.layer, e.expert, rows, same ? "bit-equal" : "DIFFERENT",
+                  std::sqrt(ss / yb.size()));
+    }
+  }
+
+  // 3. against the plain computation
+  for (const Expert &e : ex) {
+    if (e.expert != experts[0]) continue;
+    const auto l = k::iq_tp_layout(H, I, 2, e.gu, e.dn);
+    const Plain p(e);
+    constexpr int R = 4;
+    const std::vector<float> &x = xs[e.layer];
+    double l2 = 0, mx = 0;
+    std::vector<float> y(static_cast<size_t>(R) * H);
+    const auto yp = p.run(10.f, R, x.data());
+    k::moe_iq_ref(l, gguf_view(e, l, 0), gguf_view(e, l, 1), 10.f, R, x.data(), y.data());
+    rel_diff(y, yp, l2, mx);
+    CHECK(l2 <= kPlainBound && mx <= kPlainBound, "L%d e%d: ref vs plain rel L2 %.3g, max %.3g > %.0e", e.layer, e.expert, l2, mx, kPlainBound);
+    std::printf("ref vs plain L%02d e%03d rows %d, c 10: rel L2 %.3g, max-norm rel %.3g\n", e.layer, e.expert, R, l2, mx);
+  }
+
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

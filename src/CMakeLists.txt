@@ -14,7 +14,7 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 deepseek41 CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()
@@ -28,7 +28,8 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_glm53.cpp
-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_glm53.cpp text/chat/formats.cpp)
+  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_glm53.cpp text/chat/parser_deepseek41.cpp
+  text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
@@ -61,6 +62,15 @@ target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithi
 add_library(xenithium_gpu_engine STATIC ${XENITHIUM_ARCH_SERVE} serve/backend.cpp serve/registry.cpp)
 xenithium_sycl(xenithium_gpu_engine)
 target_link_libraries(xenithium_gpu_engine PUBLIC xenithium_arch xenithium_serve)
+# deepseek41 is in the build only when its gates are open (src/arch/deepseek41/sources.cmake). The device model
+# (model.cpp) gives the probe subcommand. The backend (serve.cpp, needs part X's exchange.hpp) gives the registry entry
+# and the probe's exchange: XEN_DS41_SERVE reaches every target that links xenithium_gpu_engine.
+if(XENITHIUM_ARCH_DEVICE MATCHES "deepseek41/model.cpp")
+  set_property(GLOBAL PROPERTY XEN_DS41_MODEL ON)
+endif()
+if(XENITHIUM_ARCH_SERVE MATCHES "deepseek41/serve.cpp")
+  target_compile_definitions(xenithium_gpu_engine PUBLIC XEN_DS41_SERVE=1)
+endif()
 
 # ---- offline bake ----------------------------------------------------------------------------------------------------
 # Calibration mix (native parquet / snappy / JSON readers), AutoRound tuning of the routed experts on the cards and / or

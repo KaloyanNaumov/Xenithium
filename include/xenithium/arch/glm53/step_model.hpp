@@ -1,6 +1,7 @@
 // Xenithium · core::StepModel over the glm53 Model: the serving engine's view of GLM-5.3-Flash.
 //
-// One slot (the Model holds one sequence). Every row goes through Model::step, the decode entries:
+// Model::slots() slots (1 by default; a host test's fake model: one). A decode step carries one row of each sequence
+// that decodes (Model::step_slots). Every row goes through Model::step / step_slots, the decode entries:
 //   prompt   each prefill call runs in steps of up to Model::step_rows_cap rows (32) at consecutive positions; with
 //            XEN_PROMPT_GROUP on (Model::prompt_group_rows > 0), a call of more rows runs as prompt groups
 //            (Model::prefill_group: layer-major, one CPU-pool request per layer); the many-row prompt kernels come later
@@ -47,17 +48,21 @@ class StepAdapter final : public core::StepModel {
     const int cap = std::max(1, m_.step_rows_cap());
     chunk_ = std::max(cap, (prefill_chunk + cap - 1) / cap * cap);
   }
-  int slots() const override { return 1; }
+  int slots() const override {
+    if constexpr (kMulti) return m_.slots();
+    return 1;
+  }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
-  int max_rows() const override { return 1; }
+  int max_rows() const override { return slots(); }
   int prefill_chunk() const override { return chunk_; }
   // Called at the start of each sequence, before the model's begin_sequence (the server's per-request counts).
   void on_begin(std::function<void()> f) { on_begin_ = std::move(f); }
   void begin(int slot) override {
     check_slot(slot);
     if (on_begin_) on_begin_();
-    m_.begin_sequence();
+    if constexpr (kMulti) m_.begin_sequence(slot);
+    else m_.begin_sequence();
   }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override {
     (void)next;
@@ -76,9 +81,14 @@ class StepAdapter final : public core::StepModel {
                all_.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(last_ + 1) * v));
   }
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
-    if (slots.size() != 1) throw std::invalid_argument("glm53 adapter: a decode step carries one sequence, not " + std::to_string(slots.size()));
-    check_slot(slots[0]);
-    m_.step(tokens, 1);
+    if constexpr (kMulti) {
+      for (const int sl : slots) check_slot(sl);
+      m_.step_slots(slots.data(), tokens, static_cast<int>(slots.size()));
+    } else {
+      if (slots.size() != 1) throw std::invalid_argument("glm53 adapter: a decode step carries one sequence, not " + std::to_string(slots.size()));
+      check_slot(slots[0]);
+      m_.step(tokens, 1);
+    }
   }
   void picks(int rows, int32_t *out) override {
     const auto t = m_.tokens(rows);
@@ -98,8 +108,10 @@ class StepAdapter final : public core::StepModel {
   }
 
  private:
-  static void check_slot(int slot) {
-    if (slot != 0) throw std::invalid_argument("glm53 adapter: slot " + std::to_string(slot) + " (the model holds one sequence: slot 0)");
+  // The model holds several sequences (glm53::Model); a fake model with the one-sequence members holds one.
+  static constexpr bool kMulti = requires(M &m, const int *sl, const int32_t *t) { m.step_slots(sl, t, 1); };
+  void check_slot(int slot) const {
+    if (slot < 0 || slot >= slots()) throw std::invalid_argument("glm53 adapter: slot " + std::to_string(slot) + " (the model holds " + std::to_string(slots()) + ")");
   }
   // n prompt tokens after the sequence's position, in steps of up to step_rows_cap rows. on_rows (prompt logprobs) gets
   // each step's logits, rows counted from tokens[0].
@@ -112,20 +124,23 @@ class StepAdapter final : public core::StepModel {
       if (g > 0 && n > cap) {
         for (int i = 0; i < n; i += g) {
           const int rows = std::min(g, n - i);
-          m_.prefill_group(tokens + i, rows, on_rows != nullptr, [&](int r0, int r) {
+          const auto each = [&](int r0, int r) {
             last_ = r - 1;
             if (on_rows) {
               m_.logits(r, all_);
               (*on_rows)(i + r0, r, all_.data());
             }
-          });
+          };
+          if constexpr (kMulti) m_.prefill_group(tokens + i, rows, on_rows != nullptr, each, slot);
+          else m_.prefill_group(tokens + i, rows, on_rows != nullptr, each);
         }
         return;
       }
     }
     for (int i = 0; i < n; i += cap) {
       const int rows = std::min(cap, n - i);
-      m_.step(tokens + i, rows);
+      if constexpr (kMulti) m_.step(tokens + i, rows, slot);
+      else m_.step(tokens + i, rows);
       last_ = rows - 1;
       if (on_rows) {
         m_.logits(rows, all_);

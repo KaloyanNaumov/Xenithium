@@ -1,0 +1,614 @@
+// DeepSeek-V4.1-Flash arch module gate (host only): config.json parsing (delta spec D10) and its checks; the tensor
+// roles of every real GGUF name (tests/data/deepseek41/tensors.tsv); validate, the dense plan and the budget on a
+// synthetic model folder made from that list as the pack writes it (shape = the GGUF dims reversed, matrices BF16,
+// vectors and small tables F32; XIQ.json with the expert types of each layer from the list). The synthetic shard is
+// one sparse file: a real header, no tensor data written.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include "xenithium/arch/deepseek41/arch.hpp"
+#include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/arch/deepseek41/warm_hold.hpp"
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/config.hpp"
+#include "xenithium/util/json.hpp"
+
+namespace fs = std::filesystem;
+namespace m = xenithium::model;
+namespace d = xenithium::arch::deepseek41;
+namespace json = xenithium::json;
+using m::Component;
+
+namespace {
+
+int g_fail = 0, g_pass = 0;
+void expect(bool ok, const std::string &what) {
+  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+  ok ? ++g_pass : ++g_fail;
+}
+bool throws(const std::function<void()> &f, std::string *msg = nullptr) {
+  try {
+    f();
+  } catch (const std::exception &e) {
+    if (msg) *msg = e.what();
+    return true;
+  }
+  return false;
+}
+
+const fs::path kData = fs::path(XENITHIUM_SOURCE_DIR) / "tests/data/deepseek41";
+
+fs::path scratch(const std::string &tag) {
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-deepseek41-" + tag + "-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  return dir;
+}
+
+void write_file(const fs::path &p, const std::string &text) { std::ofstream(p, std::ios::binary) << text; }
+
+// ---- the real tensor list: name, GGUF type, GGUF dims (ne0 first) ----
+struct Row {
+  std::string name, type;
+  std::vector<int64_t> dims;
+};
+std::vector<Row> read_tsv() {
+  std::ifstream in(kData / "tensors.tsv");
+  std::vector<Row> out;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream ls(line);
+    Row r;
+    std::string dims;
+    std::getline(ls, r.name, '\t');
+    std::getline(ls, r.type, '\t');
+    std::getline(ls, dims, '\t');
+    std::istringstream ds(dims);
+    for (std::string x; std::getline(ds, x, 'x');) r.dims.push_back(std::stoll(x));
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+int block_of(const std::string &name) { return name.rfind("blk.", 0) == 0 ? std::stoi(name.substr(4)) : -1; }
+std::string rest_of(const std::string &name) { return block_of(name) < 0 ? name : name.substr(name.find('.', 4) + 1); }
+bool is_expert(const std::string &name) { return name.find("_exps.") != std::string::npos; }
+bool ends_with(const std::string &s, const std::string &e) { return s.size() >= e.size() && s.compare(s.size() - e.size(), e.size(), e) == 0; }
+bool is_vl(const std::string &name) { return ends_with(name, "exp_probs_b_vl.bias"); }
+bool is_table(const std::string &name) { return name == "per_layer_token_embd.weight"; }
+// Vectors and small tables stay F32 (norm weights, biases, sinks, hc_*_base, hc_*_scale, engram_gate); every other
+// tensor is a BF16 matrix.
+bool small_table(const std::string &rest) {
+  for (const char *e : {"norm.weight", ".bias", "_base.weight", "_scale.weight", "attn_sinks.weight", "engram_gate.weight"})
+    if (ends_with(rest, e)) return true;
+  return false;
+}
+
+std::string lower(std::string s) {
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+// native/XIQ.json as the pack writes it: the MoE shape, each layer's types from the GGUF list, the table entry.
+std::string make_xiq(const std::function<void(json::Value &)> &edit = nullptr) {
+  json::Value x = json::Value::object();
+  x.set("format", json::Value::string("XIQ1"));
+  x.set("hidden", json::Value::integer(5120));
+  x.set("inter", json::Value::integer(2304));
+  x.set("experts", json::Value::integer(384));
+  x.set("topk", json::Value::integer(6));
+  x.set("first_layer", json::Value::integer(0));
+  std::map<int, std::pair<std::string, std::string>> types;
+  for (const auto &r : read_tsv()) {
+    if (ends_with(r.name, "ffn_gate_exps.weight")) types[block_of(r.name)].first = lower(r.type);
+    if (ends_with(r.name, "ffn_down_exps.weight")) types[block_of(r.name)].second = lower(r.type);
+  }
+  json::Value layers = json::Value::array();
+  for (const auto &[l, t] : types) {
+    json::Value e = json::Value::object();
+    e.set("m", json::Value::integer(l));
+    e.set("layer", json::Value::integer(l));
+    e.set("gu", json::Value::string(t.first));
+    e.set("dn", json::Value::string(t.second));
+    layers.push(std::move(e));
+  }
+  x.set("layers", std::move(layers));
+  json::Value e = json::Value::object();
+  e.set("file", json::Value::string("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"));
+  e.set("offset", json::Value::integer(4096));
+  json::Value rows = json::Value::array();
+  rows.push(json::Value::integer(384006168));
+  rows.push(json::Value::integer(384016682));
+  e.set("rows", std::move(rows));
+  e.set("row_bytes", json::Value::integer(144));
+  x.set("engram", std::move(e));
+  if (edit) edit(x);
+  return json::dump(x);
+}
+
+// ---------------------------------------------------------------- config
+void parse_ok() {
+  const auto mc = m::ModelConfig::load(kData.string());
+  const d::Config c = d::Config::parse(mc);
+  expect(c.hidden == 5120 && c.vocab == 129280 && c.layers == 40 && c.rms_eps == 1e-20, "config: 40 layers x 5120, vocab 129,280, rms eps 1e-20");
+  expect(c.moe_slot(0) == 0 && c.moe_slot(39) == 39 && c.moe_slot(40) == -1 && c.moe_layers() == 40 && c.dense_layers == 0,
+         "config: every layer is MoE, moe_slot = layer");
+  expect(c.experts == 384 && c.topk == 6 && c.moe_inter == 2304 && c.shared_inter() == 2304 && c.route_scale == 1.5 && c.route_floor == 1e-20 &&
+             c.act_clamp == 10,
+         "config: 384 experts top-6, inner 2,304, shared 2,304; scale 1.5, floor 1e-20, clamp 10");
+  expect(c.q_width() == 32768 && c.o_width() == 8192 && c.hc_width() == 20480 && c.hc_mixes() == 24, "config: widths 32,768 / 8,192 / 20,480, 24 mixes");
+  expect(c.is_kv_source(2) && c.is_kv_source(20) && !c.is_kv_source(3) && c.is_index_source(36) && !c.is_index_source(37) && c.cand_src == 20 &&
+             c.is_engram(1) && c.is_engram(14) && !c.is_engram(0),
+         "config: kv sources 2, 8, 14, 20; index sources to 36; candidates at 20; table at 1 and 14");
+  expect(c.bos == 0 && c.eos == 1 && c.engram_token_map == "engram_token_map.bin", "config: bos 0, eos 1, token map file");
+  const d::MoeDims md = c.moe_dims();
+  expect(md.hidden == 5120 && md.inter == 2304 && md.experts == 384 && md.topk == 6 && md.shared_inter == 2304 && md.route_scale == 1.5f &&
+             md.route_floor == 1e-20f && md.act_clamp == 10.0f && md.route_bias && !md.shared_gate,
+         "config: MoeDims (D4)");
+  const d::MhcDims hd = c.mhc_dims();
+  expect(hd.hidden == 5120 && hd.streams == 4 && hd.sinkhorn == 20 && hd.eps == 1e-6f && hd.norm_eps == 1e-20f && hd.lag_pre, "config: MhcDims (D6)");
+  const auto &E = c.engram;
+  expect(E.rows_per_token() == 48 && E.width() == 6144 && E.rows_of_layer(0) == 384006168 && E.rows_of_layer(1) == 384016682 && E.pad_id == 2 &&
+             E.multipliers.size() == 8,
+         "config: n-gram table: 48 rows per token, 6,144 values per layer, 384,006,168 + 384,016,682 rows (D7)");
+  // the CSA roles, against the GGUF arrays (llama.cpp dsv41_kv_src / dsv41_topk_src)
+  const auto s = c.csa_shape();
+  bool roles = s.layers.size() == 40;
+  for (int l = 0; roles && l < 40; ++l) {
+    const auto &L = s.layers[static_cast<size_t>(l)];
+    const int ratio = l < 2 ? 0 : l < 20 ? 2 : 1;
+    const int kv = l < 2 ? -1 : l < 8 ? 2 : l < 14 ? 8 : l < 20 ? 14 : 20;
+    const int top = l < 2 ? -1 : l < 8 ? 2 : l < 14 ? 8 : l < 20 ? 14 : l < 24 ? 20 : l / 4 * 4;
+    roles = L.ratio == ratio && L.kv_src == kv && L.topk_src == top;
+  }
+  expect(roles && s.hidden == 5120 && s.heads == 64 && s.q_rank == 1280 && s.groups == 8 && s.o_rank == 1024 && s.top_k == 512 && s.cand_src == 20 &&
+             s.cand_blocks == 2048 && s.cand_block == 8 && s.eps == 1e-20f,
+         "config: CsaShape and the 40 layer roles (ratio, kv source, index source)");
+  expect(s.rope_plain.base == 10000.f && s.rope_plain.ext_factor == 0.f && s.rope_comp.base == 160000.f && s.rope_comp.freq_scale == 1.f / 16 &&
+             s.rope_comp.ext_factor == 1.f && s.rope_comp.n_ctx_orig == 65536 && s.rope_comp.beta_fast == 32.f && s.rope_comp.beta_slow == 1.f,
+         "config: rope plain base 10000; compressed layers base 160000 with YaRN x16, 65,536, beta 32 / 1");
+  const auto arch = m::open_arch(mc);
+  expect(arch->id() == "deepseek41" && arch->describe().find("48 rows of 256") != std::string::npos, "registry: model_type deepseek41 opens arch deepseek41");
+}
+
+// Each broken key throws, and the message names the key.
+void parse_broken() {
+  json::Value base;
+  std::ifstream in(kData / "config.json");
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  expect(json::parse(text, base), "config fixture parses");
+  const fs::path dir = scratch("cfg");
+  struct Case {
+    std::string key;
+    std::function<void(json::Value &)> edit;
+  };
+  auto set = [](const char *k, json::Value v) { return [k, v](json::Value &r) { r.set(k, v); }; };
+  auto erase = [](const char *k) { return [k](json::Value &r) { r.erase(k); }; };
+  auto arr_at = [](const char *k, size_t i, int64_t v) { return [k, i, v](json::Value &r) { r.get(k)->arr[i] = json::Value::integer(v); }; };
+  const std::vector<Case> cases = {
+      {"q_lora_rank", erase("q_lora_rank")},
+      {"engram_head_sizes", erase("engram_head_sizes")},
+      {"hc_lag_pre", set("hc_lag_pre", json::Value::boolean(false))},
+      {"num_hidden_layers", set("num_hidden_layers", json::Value::integer(43))},
+      {"moe_intermediate_size", set("moe_intermediate_size", json::Value::integer(2200))},
+      {"hidden_size", set("hidden_size", json::Value::integer(5000))},
+      {"n_routed_experts", set("n_routed_experts", json::Value::integer(2048))},
+      {"num_experts_per_tok", set("num_experts_per_tok", json::Value::integer(17))},
+      {"n_shared_experts", set("n_shared_experts", json::Value::integer(2))},
+      {"router_score", set("router_score", json::Value::string("sigmoid"))},
+      {"router_norm_floor", set("router_norm_floor", json::Value::real(0))},
+      {"hc_mult", set("hc_mult", json::Value::integer(2))},
+      {"num_attention_heads", set("num_attention_heads", json::Value::integer(56))},
+      {"head_dim", set("head_dim", json::Value::integer(256))},
+      {"o_groups", set("o_groups", json::Value::integer(4))},
+      {"compress_ratios", [](json::Value &r) { r.get("compress_ratios")->arr.push_back(json::Value::integer(0)); }},
+      {"compress_ratios", arr_at("compress_ratios", 2, 0)},  // a kv source with ratio 0
+      {"kv_source_layers", arr_at("kv_source_layers", 3, 40)},
+      {"cand_source_layer", set("cand_source_layer", json::Value::integer(21))},
+      {"index_head_dim", set("index_head_dim", json::Value::integer(64))},
+      {"engram_layers", arr_at("engram_layers", 0, 0)},
+      {"engram_multipliers", [](json::Value &r) { r.get("engram_multipliers")->arr.pop_back(); }},
+      {"engram_head_offsets", arr_at("engram_head_offsets", 5, 7)},
+      {"engram_dim", set("engram_dim", json::Value::integer(250))},
+      {"eos_token_id", set("eos_token_id", json::Value::integer(200000))},
+      {"model_type", set("model_type", json::Value::string("deepseek4"))},
+  };
+  for (const auto &cs : cases) {
+    json::Value v = base;
+    cs.edit(v);
+    write_file(dir / "config.json", json::dump(v));
+    std::string msg;
+    const bool t = throws([&] { d::Config::parse(m::ModelConfig::load(dir.string())); }, &msg);
+    expect(t && msg.find(cs.key) != std::string::npos, "config: broken " + cs.key + " throws (" + msg + ")");
+  }
+  fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------- tensor roles
+void classify_real() {
+  const auto rows = read_tsv();
+  const auto arch = m::open_arch(m::ModelConfig::load(kData.string()));
+  expect(rows.size() == 1043, "tensor list: 1,043 GGUF tensors (" + std::to_string(rows.size()) + ")");
+  std::map<Component, int> count;
+  int wrong = 0;
+  std::string first_bad;
+  for (const auto &r : rows) {
+    const auto role = arch->classify(r.name);
+    ++count[role.comp];
+    const int b = block_of(r.name);
+    const bool ok = role.comp != Component::other && role.layer == b && role.expert == -1 && is_expert(r.name) == (role.comp == Component::routed_experts);
+    if (!ok && ++wrong == 1) first_bad = r.name + " -> " + std::string(m::component_name(role.comp)) + " layer " + std::to_string(role.layer);
+  }
+  expect(wrong == 0, "classify: every real name has a class and its block's layer; experts routed_experts (" + first_bad + ")");
+  expect(count[Component::other] == 0 && count[Component::routed_experts] == 120 && count[Component::attention] == 355 &&
+             count[Component::hyper_connection] == 240 && count[Component::norm] == 81 && count[Component::router] == 120 &&
+             count[Component::shared_expert] == 120 && count[Component::ple] == 4 && count[Component::ple_table] == 1 &&
+             count[Component::embedding] == 1 && count[Component::lm_head] == 1,
+         "classify: 120 experts, 355 attention, 240 mHC, 81 norms, 120 router (with the image biases), 120 shared expert, 4 n-gram add, 1 table");
+  struct S {
+    const char *name;
+    Component comp;
+    int layer;
+  };
+  for (const S &s : {S{"blk.0.attn_kv.weight", Component::attention, 0}, S{"blk.39.attn_sinks.weight", Component::attention, 39},
+                     S{"blk.2.attn_compressor_gate.weight", Component::attention, 2}, S{"blk.20.attn_compressor_kv.weight", Component::attention, 20},
+                     S{"blk.36.indexer.proj.weight", Component::attention, 36}, S{"blk.14.engram_kv.weight", Component::ple, 14},
+                     S{"blk.39.ffn_down_exps.weight", Component::routed_experts, 39}, S{"blk.5.exp_probs_b_vl.bias", Component::router, 5},
+                     S{"per_layer_token_embd.weight", Component::ple_table, -1}, S{"output.weight", Component::lm_head, -1},
+                     // not in this model: a compressor gate at a ratio-1 source, a compressor at a reader layer, an indexer
+                     // q at a layer that is not an index source, the table add at layer 2, a block past the trunk
+                     S{"blk.20.attn_compressor_gate.weight", Component::other, 20}, S{"blk.3.attn_compressor_kv.weight", Component::other, 3},
+                     S{"blk.25.indexer.attn_q_b.weight", Component::other, 25}, S{"blk.24.indexer.attn_k.weight", Component::other, 24},
+                     S{"blk.2.engram_kv.weight", Component::other, 2}, S{"blk.40.attn_kv.weight", Component::other, -1},
+                     S{"blk.1.indexer.k_norm.bias", Component::other, 1}}) {
+    const auto role = arch->classify(s.name);
+    expect(role.comp == s.comp && role.layer == s.layer,
+           std::string("classify: ") + s.name + " -> " + std::string(m::component_name(role.comp)) + " " + std::to_string(role.layer));
+  }
+}
+
+// ---------------------------------------------------------------- synthetic model folder
+struct Pack {
+  fs::path dir;
+  size_t tensors = 0;
+  uint64_t bytes = 0;
+};
+struct PackOpts {
+  std::function<bool(const Row &)> keep;
+  std::function<std::string(const Row &, const std::string &)> dtype_of;
+  std::string xiq = make_xiq();  // empty: no XIQ.json
+  bool token_map = true;
+  bool vl = false;  // the image-token router biases in the trunk
+};
+Pack make_pack(const std::string &tag, const PackOpts &o = {}) {
+  Pack p;
+  p.dir = scratch(tag);
+  fs::copy_file(kData / "config.json", p.dir / "config.json");
+  if (!o.xiq.empty()) {
+    fs::create_directories(p.dir / "native");
+    write_file(p.dir / d::kXiqManifest, o.xiq);
+  }
+  if (o.token_map) {
+    write_file(p.dir / "engram_token_map.bin", "");
+    fs::resize_file(p.dir / "engram_token_map.bin", 129280 * 4);
+  }
+  std::string hdr = "{";
+  uint64_t off = 0;
+  for (const auto &r : read_tsv()) {
+    if (is_expert(r.name) || is_table(r.name) || (is_vl(r.name) && !o.vl)) continue;
+    if (o.keep && !o.keep(r)) continue;
+    std::string dt = small_table(rest_of(r.name)) ? "F32" : "BF16";
+    if (o.dtype_of) dt = o.dtype_of(r, dt);
+    uint64_t n = 1;
+    std::string shape;
+    for (size_t i = r.dims.size(); i-- > 0;) {  // reversed: [out][in]
+      n *= static_cast<uint64_t>(r.dims[i]);
+      shape += (shape.empty() ? "" : ",") + std::to_string(r.dims[i]);
+    }
+    const uint64_t b = n * (dt == "F32" ? 4 : 2);
+    hdr += std::string(p.tensors ? "," : "") + "\"" + r.name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[" + shape + "],\"data_offsets\":[" +
+           std::to_string(off) + "," + std::to_string(off + b) + "]}";
+    off += b;
+    ++p.tensors;
+  }
+  hdr += "}";
+  const fs::path shard = p.dir / "trunk-00.safetensors";
+  {
+    std::ofstream out(shard, std::ios::binary);
+    const uint64_t n = hdr.size();
+    for (int i = 0; i < 8; ++i) out.put(static_cast<char>((n >> (8 * i)) & 0xff));
+    out << hdr;
+  }
+  fs::resize_file(shard, 8 + hdr.size() + off);  // the data: a hole, never written or read
+  p.bytes = off;
+  return p;
+}
+
+// The expert bytes per card of the IQ2_XXS build from the section sizes of delta spec D3 (gate = up section, down
+// section): independent of the module's layout code. 4 cards: half the gate / up rows, 3 down super-blocks of a row for 5.
+double d3_expert_bytes_per_card(int cards = 2) {
+  const std::map<std::string, std::pair<double, double>> sec = {
+      {"iq1_m", {1290240, 1433600}}, {"iq2_xxs", {1520640, 1689600}}, {"iq2_xs", {1704960, 1894400}}};
+  json::Value x;
+  json::parse(make_xiq(), x);
+  double total = 0;
+  // a card blob = gate | up | down sections, each at a 64 B border (all three are multiples of 64), stride at a 4 KiB border
+  for (const auto &e : x.get("layers")->arr)
+    total += 384 * std::ceil((2 * sec.at(e.get("gu")->str).first * 2 / cards + sec.at(e.get("dn")->str).second * (cards == 4 ? 3 : 5) / 5) / 4096) * 4096;
+  return total;
+}
+
+void synthetic_checkpoint() {
+  const Pack pk = make_pack("ck");
+  const auto ck = m::Checkpoint::open(pk.dir.string());
+  const auto arch = m::open_arch(m::ModelConfig::load(pk.dir.string()));
+  expect(ck.size() == 882, "synthetic pack: 882 non-expert tensors of blocks 0-39 + 3 globals (" + std::to_string(ck.size()) + ", " +
+                               std::to_string(pk.bytes >> 20) + " MiB of holes)");
+  std::vector<std::string> warnings;
+  {  // a truncated trunk (the dev pack check): layers 0-2 plus both table layers' weights, nothing of layers 3+
+    const d::Config full = d::Config::parse(m::ModelConfig::load(pk.dir.string())), c3 = full.truncated(3);
+    const auto plan = d::dense_plan(c3, ck, m::DeployParams{});
+    int past = 0, eng = 0;
+    for (const auto &sp : plan) {
+      if (sp.name.find("engram_") != std::string::npos) ++eng;
+      else if (sp.layer >= 3) ++past;
+    }
+    expect(c3.layers == 3 && c3.ratios.size() == 3 && c3.engram.layers == full.engram.layers && past == 0 && eng == 4 &&
+               std::all_of(c3.kv_sources.begin(), c3.kv_sources.end(), [](int l) { return l < 3; }),
+           "truncated(3): 3 layers, sources cut, both table layers kept, plan has no block 3+ tensor (" + std::to_string(past) + ", " +
+               std::to_string(eng) + " engram)");
+  }
+  const auto problems = arch->validate(ck, &warnings);
+  expect(problems.empty() && warnings.empty(), "validate: no problems, no warnings on the full pack (" + std::to_string(problems.size()) + ")");
+  for (size_t i = 0; i < problems.size() && i < 10; ++i) std::printf("    %s\n", problems[i].c_str());
+
+  // ---- the dense plan: every non-expert tensor exactly once, as the dense store can take it ----
+  for (const int db : {1, 2}) {
+    m::DeployParams dp;
+    dp.dense_bytes = db;
+    const auto plan = arch->dense_plan(ck, dp);
+    std::map<std::string, int> seen;
+    int split_bad = 0;
+    std::string first_bad;
+    auto bad = [&](const std::string &why) {
+      if (++split_bad == 1) first_bad = why;
+    };
+    for (const auto &sp : plan) {
+      ++seen[sp.name];
+      for (const auto &a : sp.append) ++seen[a];
+      // the dense store's rules (load/dense_store.cpp): a matrix is bf16 with k % 16 per card; rows / cols split evenly;
+      // appended tensors need a matrix with the same columns and dtype
+      const auto &t = ck.at(sp.name);
+      const int64_t d0 = t.dim(0), cols = t.numel() / d0;
+      const bool mat = sp.store != m::DenseSpec::Store::raw;
+      if (mat && t.dtype != m::DType::bf16) bad(sp.name + ": a matrix from a non-bf16 tensor");
+      if (sp.split == m::DenseSpec::Split::rows && d0 % 2) bad(sp.name + ": rows do not split");
+      if (sp.split == m::DenseSpec::Split::cols && (cols % 2 || !mat)) bad(sp.name + ": columns do not split");
+      if (mat && (sp.split == m::DenseSpec::Split::cols ? cols / 2 : cols) % 16) bad(sp.name + ": k not a multiple of 16");
+      for (const auto &a : sp.append) {
+        const auto &at = ck.at(a);
+        if (!mat || at.dtype != t.dtype || at.numel() / at.dim(0) != cols || (sp.split == m::DenseSpec::Split::rows && at.dim(0) % 2))
+          bad(a + ": does not append to " + sp.name);
+      }
+      const bool i8_only = sp.name.find("attn_output_a") != std::string::npos || sp.name.find("_shexp") != std::string::npos;
+      if (sp.store == m::DenseSpec::Store::i8 && db != 1 && !i8_only) bad(sp.name + ": int8 at dense_bytes 2");
+      if (arch->classify(sp.name).comp != sp.comp || arch->classify(sp.name).layer != sp.layer) bad(sp.name + ": comp / layer differ from classify");
+    }
+    int once = 0, missing = 0;
+    for (const auto &t : ck.tensors()) {
+      const auto it = seen.find(t.name);
+      if (it == seen.end()) ++missing;
+      else if (it->second == 1) ++once;
+    }
+    expect(once == 882 && missing == 0 && seen.size() == 882,
+           "dense plan (dense_bytes " + std::to_string(db) + "): every non-expert tensor exactly once (" + std::to_string(once) + " once, " +
+               std::to_string(missing) + " missing, " + std::to_string(plan.size()) + " specs)");
+    expect(split_bad == 0, "dense plan (dense_bytes " + std::to_string(db) + "): splits, appends and stores fit the dense store (" + first_bad + ")");
+    if (db != 1) continue;
+    auto find = [&](const std::string &n) -> const m::DenseSpec * {
+      for (const auto &sp : plan)
+        if (sp.name == n) return &sp;
+      return nullptr;
+    };
+    using Sp = m::DenseSpec::Split;
+    using St = m::DenseSpec::Store;
+    auto is = [&](const std::string &n, Sp split, St store, std::vector<std::string> app) {
+      const auto *sp = find(n);
+      return sp && sp->split == split && sp->store == store && sp->append == app;
+    };
+    expect(is("token_embd.weight", Sp::host, St::raw, {}) && is("output.weight", Sp::rows, St::i8, {}) && is("output_norm.weight", Sp::replicate, St::raw, {}),
+           "dense plan: embedding on the host, lm_head int8 rows split, output_norm raw");
+    expect(is("blk.0.attn_q_a.weight", Sp::replicate, St::i8, {"blk.0.attn_kv.weight"}) && is("blk.0.attn_q_b.weight", Sp::rows, St::i8, {}) &&
+               is("blk.0.attn_sinks.weight", Sp::replicate, St::raw, {}) && is("blk.0.attn_output_a.weight", Sp::rows, St::i8, {}) &&
+               is("blk.0.attn_output_b.weight", Sp::cols, St::i8, {}),
+           "dense plan: CSA q_a | kv int8 replicated, q_b rows by head, sinks on both cards, output_a rows by group, output_b columns (D5)");
+    expect(is("blk.2.attn_compressor_kv.weight", Sp::replicate, St::bf16, {"blk.2.attn_compressor_gate.weight", "blk.2.indexer.proj.weight"}) &&
+               is("blk.20.attn_compressor_kv.weight", Sp::replicate, St::bf16, {"blk.20.indexer.proj.weight"}) &&
+               is("blk.20.indexer.attn_k.weight", Sp::replicate, St::raw, {}) && is("blk.36.indexer.attn_q_b.weight", Sp::replicate, St::bf16, {}) &&
+               is("blk.36.indexer.proj.weight", Sp::replicate, St::bf16, {}),
+           "dense plan: compressor kv | gate | indexer proj one bf16 matrix, indexer attn_k raw, attn_q_b bf16, replicated (D10, csa_index.hpp)");
+    expect(is("blk.3.ffn_gate_inp.weight", Sp::replicate, St::bf16, {}) && is("blk.3.exp_probs_b.bias", Sp::replicate, St::raw, {}) &&
+               is("blk.3.ffn_gate_shexp.weight", Sp::replicate, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
+               is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
+               is("blk.14.engram_kv.weight", Sp::replicate, St::i8, {}) && is("blk.14.engram_gate.weight", Sp::replicate, St::raw, {}),
+           "dense plan: router bf16 + exp_probs_b raw; shared expert int8 replicated; mHC fn raw; engram_kv int8 replicated");
+  }
+
+  // ---- the budget (2 cards, 4K context, 1 slot, int8 dense) ----
+  {
+    m::DeployParams dp;
+    dp.vram_gib = 31.85;  // the B70's free memory (util/cards.hpp), not this host's card
+    dp.context = 4096;
+    dp.rows = 1;
+    const auto b = arch->budget(ck, dp);
+    const double want = d3_expert_bytes_per_card();
+    expect(b.experts_per_card == 15360 && std::abs(b.expert_bytes * 15360 - want) < 1,
+           "budget: 15,360 expert card blobs per card, " + std::to_string(static_cast<int64_t>(want)) + " B (D3 sections, XIQ.json types)");
+    expect(b.kv_bytes_per_token == 3200, "budget: attention cache 3,200 B per token per card (D5)");
+    double dense = 0;
+    for (const auto &r : b.rows)
+      if (r.name.rfind("attention cache", 0) != 0) dense += r.resident_bytes;
+    expect(b.hot_experts_fit > 0 && b.hot_experts_fit < b.experts_per_card && b.floor_ms > 0,
+           "budget: " + std::to_string(b.hot_experts_fit) + " of 15,360 experts fit per card at a 0.75 GiB reserve, dense " +
+               std::to_string(dense / (1 << 30)).substr(0, 5) + " GiB per card (D8 estimate 5.1), floor " + std::to_string(b.floor_ms).substr(0, 5) + " ms");
+    for (const auto &r : b.rows) std::printf("    %-40s %9.1f MiB  step %8.1f MiB  %s\n", r.name.c_str(), r.resident_bytes / (1 << 20), r.step_bytes / (1 << 20), r.note.c_str());
+    for (const auto &n : b.notes) std::printf("    note: %s\n", n.c_str());
+    m::DeployParams bad;
+    bad.kv_bytes = 1;
+    expect(throws([&] { arch->budget(ck, bad); }), "budget: an 8-bit attention cache is refused (bf16 only in this build)");
+    bad = m::DeployParams{};
+    bad.cards = 3;
+    expect(throws([&] { arch->budget(ck, bad); }), "budget: 3 cards are refused (the head groups do not split)");
+    // 4 cards (TP4): a card's inner part of 576 columns is 2.25 super-blocks, inside 3 whole ones of each down row
+    dp.cards = 4;
+    dp.context = 8192;
+    dp.reserve_gib = 3.5;
+    const auto b4 = arch->budget(ck, dp);
+    const double want4 = d3_expert_bytes_per_card(4);
+    expect(b4.experts_per_card == 15360 && std::abs(b4.expert_bytes * 15360 - want4) < 1,
+           "budget: 4 cards: 15,360 expert card blobs per card, " + std::to_string(static_cast<int64_t>(want4)) + " B, " +
+               std::to_string(b4.hot_experts_fit) + " fit per card at context 8,192 and a 3.5 GiB reserve");
+    for (const auto &r : b4.rows) std::printf("    4 cards: %-40s %9.1f MiB\n", r.name.c_str(), r.resident_bytes / (1 << 20));
+  }
+  fs::remove_all(pk.dir);
+
+  // ---- validate finds what is wrong, by name ----
+  auto one_problem = [&](const std::string &tag, const PackOpts &o, const std::string &start, const std::string &what) {
+    const Pack p = make_pack(tag, o);
+    const auto pr = arch->validate(m::Checkpoint::open(p.dir.string()), nullptr);
+    expect(pr.size() == 1 && pr[0].rfind(start, 0) == 0, "validate: " + what + " (" + (pr.empty() ? "none" : pr[0]) + ")");
+    fs::remove_all(p.dir);
+  };
+  {
+    PackOpts o;
+    o.keep = [](const Row &r) { return r.name != "blk.8.attn_compressor_gate.weight"; };
+    one_problem("miss", o, "missing blk.8.attn_compressor_gate.weight", "a missing tensor is named");
+    const Pack p = make_pack("miss2", o);
+    std::string msg;
+    expect(throws([&] { arch->dense_plan(m::Checkpoint::open(p.dir.string()), m::DeployParams{}); }, &msg) &&
+               msg.find("blk.8.attn_compressor_gate.weight") != std::string::npos,
+           "dense plan: a missing tensor throws naming it");
+    fs::remove_all(p.dir);
+  }
+  {
+    PackOpts o;
+    o.dtype_of = [](const Row &r, const std::string &dt) { return r.name == "blk.5.ffn_gate_inp.weight" ? "F32" : dt; };
+    one_problem("dtype", o, "blk.5.ffn_gate_inp.weight: F32 [384, 5120], want", "a wrong dtype is named");
+  }
+  {
+    PackOpts o;
+    o.xiq.clear();
+    one_problem("noxiq", o, "native/XIQ.json: missing", "a missing XIQ.json is a problem");
+  }
+  {
+    PackOpts o;
+    o.token_map = false;
+    one_problem("notm", o, "missing engram_token_map.bin", "a missing token map is a problem");
+  }
+  {
+    PackOpts o;
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[23].set("dn", json::Value::string("iq3_xxs")); });
+    one_problem("xiqtype", o, "native/XIQ.json: layer 23: type 'iq3_xxs'", "an expert type this build cannot decode is named");
+  }
+  {
+    PackOpts o;
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr.pop_back(); });
+    one_problem("xiqlayer", o, "native/XIQ.json: layer 39 is not listed", "a layer missing from XIQ.json is named");
+  }
+  {
+    PackOpts o;
+    o.xiq = make_xiq([](json::Value &x) { x.get("engram")->get("rows")->arr[1] = json::Value::integer(384016681); });
+    one_problem("xiqrows", o, "native/XIQ.json: engram.rows", "table rows that differ from the config's heads are a problem");
+  }
+  {
+    PackOpts o;
+    o.vl = true;
+    const Pack p = make_pack("vl", o);
+    const auto ck2 = m::Checkpoint::open(p.dir.string());
+    std::vector<std::string> w;
+    const auto pr = arch->validate(ck2, &w);
+    int planned = 0;
+    for (const auto &sp : arch->dense_plan(ck2, m::DeployParams{}))
+      if (sp.name.find("exp_probs_b_vl") != std::string::npos) ++planned;
+    expect(pr.empty() && w.size() == 1 && w[0].find("exp_probs_b_vl") != std::string::npos && planned == 0,
+           "validate: the image-token router biases give a warning and are not loaded");
+    fs::remove_all(p.dir);
+  }
+}
+
+// The prompt stream switches (prompt_stream.hpp): unset = off and no VRAM taken from the hot set (so the load and the
+// group pass are those of the code before the stream path); each switch reads as documented.
+void prompt_stream_switches() {
+  namespace ds = xenithium::arch::deepseek41;
+  const char *names[] = {"XEN_DS_PROMPT_STREAM", "XEN_DS_PROMPT_STREAM_MIB", "XEN_DS_PROMPT_STREAM_EXPERTS", "XEN_DS_PROMPT_STREAM_OVERLAP",
+                         "XEN_DS_PROMPT_STREAM_XCHG", "XEN_DS_PROMPT_STREAM_PASS", "XEN_DS_PROMPT_STREAM_RATIO"};
+  for (const char *n : names) unsetenv(n);
+  ds::PromptStreamEnv e = ds::prompt_stream_env();
+  expect(!e.on && !e.experts && !e.overlap && !e.xchg && e.reserve_bytes() == 0, "prompt stream: every switch off by default, no VRAM kept");
+  setenv("XEN_DS_PROMPT_STREAM", "0", 1);
+  setenv("XEN_DS_PROMPT_STREAM_MIB", "2048", 1);
+  expect(ds::prompt_stream_env().reserve_bytes() == 0, "prompt stream: =0 keeps no VRAM, whatever the MiB");
+  setenv("XEN_DS_PROMPT_STREAM", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_EXPERTS", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_OVERLAP", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_XCHG", "1", 1);
+  setenv("XEN_DS_PROMPT_STREAM_PASS", "8", 1);
+  e = ds::prompt_stream_env();
+  expect(e.on && e.experts && e.overlap && e.xchg && e.reserve_bytes() == (int64_t{2048} << 20) && e.pass_rows == 32 && e.ratio == 12.0,
+         "prompt stream: =1 with its options (MiB, passes, overlap, exchange; pass rows at least 32)");
+  unsetenv("XEN_DS_PROMPT_STREAM_MIB");
+  expect(ds::prompt_stream_env().reserve_bytes() == (int64_t{1536} << 20), "prompt stream: 1536 MiB per card by default");
+  for (const char *n : names) unsetenv(n);
+}
+
+// XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): unset or 0 = off (no pause, the load and decode as before); 1 = 500 ms per
+// decode step; XEN_DS_WARM_HOLD_MS sets it (at least 10).
+void warm_hold_switch() {
+  namespace ds = xenithium::arch::deepseek41;
+  unsetenv("XEN_DS_WARM_STOP_DECODE");
+  unsetenv("XEN_DS_WARM_HOLD_MS");
+  expect(ds::warm_hold_ms_env() == 0, "warm stop: off by default");
+  setenv("XEN_DS_WARM_STOP_DECODE", "0", 1);
+  expect(ds::warm_hold_ms_env() == 0, "warm stop: =0 is off");
+  setenv("XEN_DS_WARM_STOP_DECODE", "1", 1);
+  expect(ds::warm_hold_ms_env() == 500, "warm stop: =1 pauses 500 ms per decode step");
+  setenv("XEN_DS_WARM_HOLD_MS", "2000", 1);
+  expect(ds::warm_hold_ms_env() == 2000, "warm stop: XEN_DS_WARM_HOLD_MS sets the pause");
+  setenv("XEN_DS_WARM_HOLD_MS", "1", 1);
+  expect(ds::warm_hold_ms_env() == 10, "warm stop: the pause is at least 10 ms");
+  unsetenv("XEN_DS_WARM_STOP_DECODE");
+  unsetenv("XEN_DS_WARM_HOLD_MS");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    parse_ok();
+    parse_broken();
+    classify_real();
+    synthetic_checkpoint();
+    prompt_stream_switches();
+    warm_hold_switch();
+  } catch (const std::exception &e) {
+    std::printf("[FAIL] exception: %s\n", e.what());
+    return 1;
+  }
+  std::printf("%s: %d passed, %d failed\n", g_fail ? "FAILED" : "OK", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}

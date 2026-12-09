@@ -1,4 +1,5 @@
-// bench_moe_cpu_iq: the CPU cold path's speed on GLM's GGUF IQ experts (brief 04, acceptance 2). No GPU. Not a ctest.
+// bench_moe_cpu_iq: the CPU cold path's speed on GGUF IQ experts of GLM-5.3 (brief 04, acceptance 2) or DeepSeek-V4.1
+// (--model ds, brief ds/04: inner 2,304, a card reads 5 super-blocks of each down row). No GPU. Not a ctest.
 // Maps the GGUF shards read-only and shared. Takes every k-th expert of the MoE layers so that the set holds --set-gb of
 // expert bytes spread over the whole map, reads the set into the page cache (MADV_POPULATE_READ, timed apart), then runs
 // --requests requests: each = --experts random experts of the set, --rows rows. --pools pools (pool c = card c's part)
@@ -6,8 +7,9 @@
 // GB/s = expert bytes the pools read (all pools' parts) / wall time from the post to the last pool's done.
 // Usage: xenithium-bench-moe-cpu-iq [--pools 2] [--threads 8] [--cores 0,8 | -1] [--set-gb 22] [--requests 2000]
 //                                   [--experts 4] [--rows 1] [--isa auto|avx512|avx2|none] [--dir GGUF_DIR] [--synthetic SLOTS]
+//                                   [--model glm|ds] [--type iq1_m|iq2_xxs|iq2_xs|...: only layers whose gate, up and down have it]
 // --synthetic N: no GGUF; N MoE slots of random IQ2_XXS / IQ3_XXS experts in RAM (2.16 GB each; computers without the GGUF).
-// The pool's env knobs (XEN_MOE_CPU_FAST, XEN_MOE_CPU_PIN0/1, ...) apply; with a PIN list, --threads and --cores are ignored.
+// The pool's env knobs (XEN_MOE_CPU_FAST, XEN_MOE_CPU_STEAL, XEN_MOE_CPU_PIN0/1, ...) apply; with a PIN list, --threads and --cores are ignored.
 // Rules on desktop: at most 24 threads, under nice, when no other session loads the CPU; a set over 2 GB needs a slot.
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -34,18 +36,30 @@ namespace k = xenithium::kernels;
 
 namespace {
 
-constexpr int H = 4096, I = 2048, E = 288, kMaxSlots = 128;
+constexpr int kMaxSlots = 128;
+int H = 4096, I = 2048, E = 288;  // GLM; --model ds: 5120, 2304, 384
 
 k::IqType iq_of(uint32_t t) {
   switch (t) {
     case 14: return k::IqType::q6_k;
     case 16: return k::IqType::iq2_xxs;
+    case 17: return k::IqType::iq2_xs;
     case 18: return k::IqType::iq3_xxs;
     case 21: return k::IqType::iq3_s;
     case 22: return k::IqType::iq2_s;
     case 23: return k::IqType::iq4_xs;
+    case 29: return k::IqType::iq1_m;
     default: return k::IqType::none;
   }
+}
+k::IqType iq_named(const std::string &n) {
+  if (n == "iq1_m") return k::IqType::iq1_m;
+  if (n == "iq2_xxs") return k::IqType::iq2_xxs;
+  if (n == "iq2_xs") return k::IqType::iq2_xs;
+  if (n == "iq2_s") return k::IqType::iq2_s;
+  if (n == "iq3_xxs") return k::IqType::iq3_xxs;
+  if (n == "iq4_xs") return k::IqType::iq4_xs;
+  return k::IqType::none;
 }
 
 struct Slot {  // one MoE layer: its layout and its three tensors in the maps
@@ -64,7 +78,7 @@ struct Store {
     k::IqExpertView v;
     v.gate = s.gate + e * s.gbytes + c * ic * rb;
     v.up = s.up + e * s.gbytes + c * ic * rb;
-    v.down = s.down + e * s.dbytes + c * static_cast<size_t>(s.l.dn_row_bytes());
+    v.down = s.down + e * s.dbytes + static_cast<size_t>(s.l.dn_first(c)) * k::iq_block_bytes(s.l.dn);
     v.dn_stride = static_cast<uint32_t>(s.l.inter / 256 * k::iq_block_bytes(s.l.dn));
     return v;
   }
@@ -102,7 +116,7 @@ inline void vstore(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RE
 int main(int argc, char **argv) {
   int pools = 2, threads = 8, requests = 2000, nexp = 4, rows = 1, synth = 0, thp = 0;
   double set_gb = 22;
-  std::string cores = "0,8", isa_s = "auto", dir = xen_test_gguf::kGlmDir;
+  std::string cores = "0,8", isa_s = "auto", dir, model = "glm", type_s;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string a = argv[i], v = argv[i + 1];
     if (a == "--pools") pools = std::atoi(v.c_str());
@@ -115,6 +129,8 @@ int main(int argc, char **argv) {
     else if (a == "--isa") isa_s = v;
     else if (a == "--dir") dir = v;
     else if (a == "--synthetic") synth = std::atoi(v.c_str());
+    else if (a == "--model") model = v;
+    else if (a == "--type") type_s = v;
     else if (a == "--thp") thp = std::atoi(v.c_str());
     else {
       std::fprintf(stderr, "unknown argument %s\n", a.c_str());
@@ -135,10 +151,18 @@ int main(int argc, char **argv) {
     return 3;
   }
   const k::MoeCpuIsa isa = k::moe_cpu_detect(isa_s);
+  const bool ds = model == "ds";
+  if (ds) H = 5120, I = 2304, E = 384;
+  if (dir.empty()) dir = ds ? xen_test_gguf::kDsDir : xen_test_gguf::kGlmDir;
+  const k::IqType only = type_s.empty() ? k::IqType::none : iq_named(type_s);
+  if (!type_s.empty() && only == k::IqType::none) {
+    std::fprintf(stderr, "unknown --type %s\n", type_s.c_str());
+    return 2;
+  }
 
   // the maps and the MoE slots
   std::vector<std::pair<void *, size_t>> fake;  // --synthetic: the slots' tensors (anonymous maps; --thp 1: MADV_HUGEPAGE)
-  const auto ix = synth > 0 ? decltype(xen_test_gguf::read_index(dir)){} : xen_test_gguf::read_index(dir);
+  const auto ix = synth > 0 ? decltype(xen_test_gguf::read_index(dir)){} : ds ? xen_test_gguf::read_files(xen_test_gguf::ds_files(dir)) : xen_test_gguf::read_index(dir);
   std::map<std::string, const uint8_t *> maps;
   auto map_of = [&](const std::string &file) {
     auto it = maps.find(file);
@@ -165,6 +189,7 @@ int main(int argc, char **argv) {
     if (!ix.count(b + "gate_exps.weight")) continue;
     const auto &tg = ix.at(b + "gate_exps.weight"), &tu = ix.at(b + "up_exps.weight"), &td = ix.at(b + "down_exps.weight");
     if (iq_of(tg.type) == k::IqType::none || iq_of(td.type) == k::IqType::none) continue;  // layer 45 (MTP): Q2_K / Q3_K
+    if (only != k::IqType::none && (iq_of(tg.type) != only || iq_of(td.type) != only)) continue;
     Slot s;
     s.layer = L;
     s.l = k::iq_tp_layout(H, I, store.cards, iq_of(tg.type), iq_of(td.type));
@@ -217,7 +242,7 @@ int main(int argc, char **argv) {
   };
   std::vector<Ref> set;
   const int total = nslots * E;
-  const int step = std::max(1, static_cast<int>(static_cast<double>(all_bytes) / (set_gb * 1e9)));
+  const int step = std::max(1, static_cast<int>(std::ceil(static_cast<double>(all_bytes) / (set_gb * 1e9))));  // the set is at most --set-gb
   size_t set_bytes = 0;
   for (int g = 0; g < total; g += step) {
     set.push_back({g / E, g % E});
@@ -304,8 +329,9 @@ int main(int argc, char **argv) {
   std::printf("requests %d: mean %.0f us, p50 %.0f, p90 %.0f, p99 %.0f, max %.0f; expert bytes %.2f MB per request; %.1f GB/s\n", requests,
               t_sum / requests, pct(0.5), pct(0.9), pct(0.99), us.back(), bytes_sum / requests / 1e6, bytes_sum / (t_sum * 1e-6) / 1e9);
   for (int c = 0; c < pools; ++c)
-    std::printf("pool %d: served %llu, busy %.0f us/request, max %.0f us\n", c, static_cast<unsigned long long>(pool[c]->served()),
-                pool[c]->busy_us() / std::max<uint64_t>(1, pool[c]->served()), pool[c]->max_us());
+    std::printf("pool %d: served %llu, busy %.0f us/request, max %.0f us, steal %s, stolen %llu jobs\n", c,
+                static_cast<unsigned long long>(pool[c]->served()), pool[c]->busy_us() / std::max<uint64_t>(1, pool[c]->served()), pool[c]->max_us(),
+                pool[c]->steal() ? "on" : "off", static_cast<unsigned long long>(pool[c]->stolen()));
   pool.clear();
   for (auto *m : mail) std::free(m);
   for (auto &f : fake) munmap(f.first, f.second);

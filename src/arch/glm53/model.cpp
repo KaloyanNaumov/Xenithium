@@ -75,6 +75,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   nc_ = static_cast<int>(fab.size());
   if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("glm53 model: step_rows_cap 1..32");
   step_cap_ = opt.step_rows_cap;
+  if (opt.slots < 1 || opt.slots > kMaxSlots || opt.slots > k::kStepRows32) throw std::invalid_argument("glm53 model: slots 1.." + std::to_string(kMaxSlots));
+  slots_ = opt.slots;
   // a cold expert has no copy a card can read: the pool computes every one a row routes to
   if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
     throw std::invalid_argument("glm53 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
@@ -111,7 +113,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
   // ---- per card: step buffers, states, MLA caches, scratch, wires ----
   const size_t R = static_cast<size_t>(k::kStepRows32);
-  const size_t P = static_cast<size_t>(cap_ / k::kMlaPage);
+  const size_t P = static_cast<size_t>(cap_ / k::kMlaPage);  // MLA pages per slot
+  const size_t NS = static_cast<size_t>(slots_);
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -128,7 +131,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
     K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
-    K.seg = static_cast<int32_t *>(dev(k::kSegRec * 4));
+    K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = static_cast<uint32_t *>(dev(256));
     K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4));
     K.mem.push_back(K.pw.inbox);
@@ -141,26 +144,27 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.ksc.partial = static_cast<float *>(dev(R * H * 4));
     K.kst.resize(static_cast<size_t>(L));
     for (int l : S.kda.layers) {
-      K.kst[static_cast<size_t>(l)].S = static_cast<float *>(dev(k::kda_S_elems(ksh) * 4));
-      K.kst[static_cast<size_t>(l)].win = static_cast<float *>(dev(k::kda_win_elems(ksh) * 4));
+      K.kst[static_cast<size_t>(l)].S = static_cast<float *>(dev(NS * k::kda_S_elems(ksh) * 4));
+      K.kst[static_cast<size_t>(l)].win = static_cast<float *>(dev(NS * k::kda_win_elems(ksh) * 4));
     }
-    // MLA: one slot, identity page table, every token of the context in every layer's cache
+    // MLA: every token of each slot's context in every layer's cache; slot s owns pages [s P, s P + P) (with one slot:
+    // the identity page table)
     const auto lsh = S.mla.shape_of(c);
     {
-      std::vector<int32_t> ident(P);
-      for (size_t i = 0; i < P; ++i) ident[i] = static_cast<int32_t>(i);
-      K.pages = static_cast<int32_t *>(dev(P * 4));
-      q.memcpy(K.pages, ident.data(), P * 4).wait();
+      std::vector<int32_t> ident(NS * P);
+      for (size_t i = 0; i < NS * P; ++i) ident[i] = static_cast<int32_t>(i);
+      K.pages = static_cast<int32_t *>(dev(NS * P * 4));
+      q.memcpy(K.pages, ident.data(), NS * P * 4).wait();
     }
     K.lc.resize(static_cast<size_t>(L));
     for (int l : S.mla.layers) {
       k::MlaCache &mc_ = K.lc[static_cast<size_t>(l)];
-      mc_.lat = static_cast<bf16 *>(dev(P * k::mla_page_lat_elems() * 2));
-      mc_.kc = static_cast<bf16 *>(dev(P * k::mla_page_kc_elems() * 2));
-      mc_.ring = static_cast<bf16 *>(dev(16 * 256 * 2));
+      mc_.lat = static_cast<bf16 *>(dev(NS * P * k::mla_page_lat_elems() * 2));
+      mc_.kc = static_cast<bf16 *>(dev(NS * P * k::mla_page_kc_elems() * 2));
+      mc_.ring = static_cast<bf16 *>(dev(NS * 16 * 256 * 2));
       mc_.pages = K.pages;
       mc_.max_tokens = static_cast<int>(cap_);
-      mc_.slot_pages = 0;
+      mc_.slot_pages = slots_ > 1 ? static_cast<int>(P) : 0;
     }
     auto &ls = K.lsc;
     ls.ya = static_cast<float *>(dev(R * lsh.a_n() * 4));
@@ -403,42 +407,66 @@ void Model::setup_exchange(const std::vector<double> &rank) {
   ls_.exchange = exchange_->setup_line();
 }
 
-void Model::begin_sequence() {
+void Model::begin_sequence(int slot) {
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(static_cast<size_t>(c));
     const Card &K = *cards_[static_cast<size_t>(c)];
-    for (int l : sets_->kda.layers) k::kda_state_reset(q, sets_->kda.shape_of(c), K.kst[static_cast<size_t>(l)]);
+    for (int l : sets_->kda.layers) k::kda_state_reset(q, sets_->kda.shape_of(c), K.kst[static_cast<size_t>(l)], slot);
     q.wait();
   }
-  pos_ = 0;
+  pos_[slot] = 0;
 }
 
-void Model::step(const int32_t *tokens, int rows) {
+void Model::step(const int32_t *tokens, int rows, int slot) {
   if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  if (pos_[slot] + rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+  run_step(tokens, rows, &slot, 0);
+}
+
+void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
+  if (n < 1 || n > slots_) throw std::invalid_argument("glm53 model: a step carries 1.." + std::to_string(slots_) + " sequences");
+  if (n == 1) return step(tokens, 1, slot[0]);  // the 1-row step (its graph, the exchange's read counts)
+  uint32_t seen = 0;
+  for (int r = 0; r < n; ++r) {
+    if (slot[r] < 0 || slot[r] >= slots_ || (seen >> slot[r] & 1u)) throw std::invalid_argument("glm53 model: a step's slots must be different slots of the model");
+    seen |= 1u << slot[r];
+    if (pos_[slot[r]] + 1 > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+  }
+  run_step(tokens, n, slot, 1);
+}
+
+// slot: seg_rows 0 = the one sequence of the rows; seg_rows 1 = each row's sequence.
+void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows) {
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
     std::fprintf(stderr, "glm53 model: TEST: %s found: the next pool request sleeps %d ms\n", test_stall_file_.c_str(), 2 * opt_.moe_cpu.timeout_ms + 100);
   }
-  if (pos_ + rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < rows; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
   head_->set_ids(tokens, rows);  // (waits for the queues)
-  seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_);
-  const int64_t need = pos_ + rows;
+  int64_t need = 0;  // the highest position of the step + 1
+  for (int g = 0; g < (seg_rows ? rows : 1); ++g) {  // one record per segment: its position and its state slot
+    int32_t *rec = seg_pin_ + static_cast<size_t>(g) * k::kSegRec;
+    rec[k::kSegPos] = static_cast<int32_t>(pos_[slot[g]]);
+    rec[k::kSegSlot] = slot[g];
+    need = std::max(need, pos_[slot[g]] + (seg_rows ? 1 : rows));
+  }
   t_ = StepTimes{};
   prun_.reset();
   const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->experts() : 0;  // the pool is idle between steps
   const auto t1 = std::chrono::steady_clock::now();
   if (graphs_on_ && !profiling_ && !part_prof_) {
     t_.replayed = true;
-    run_graph(rows, need);
+    run_graph(rows, need, seg_rows);
   } else {
     if (part_prof_) {
       prun_ = std::make_unique<PartRun>();
       part_mark(-1);
     }
     try {
-      submit_step(rows, bound_bucket(need));
+      submit_step(rows, bound_bucket(need), seg_rows);
     } catch (...) {
       prun_.reset();
       throw;
@@ -448,10 +476,13 @@ void Model::step(const int32_t *tokens, int rows) {
   head_->wait();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count() - t_.record;
   t_.wait = since_ms(t2);
-  pos_ += rows;
+  if (seg_rows)
+    for (int r = 0; r < rows; ++r) ++pos_[slot[r]];
+  else
+    pos_[slot[0]] += rows;
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
-  count_hits(rows, pool0);
+  count_hits(rows, pool0, seg_rows != 0 || rows == 1);
   if (exchange_) exchange_->tick(rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (prun_) {
     part_collect(rows);
@@ -466,12 +497,12 @@ void Model::step(const int32_t *tokens, int rows) {
 
 // One step on every card, every launch queued, no wait (the dumps excepted). Both cards' launches of a block are queued
 // before the next block's, so each card's mailbox waits find the partner's launch queued.
-void Model::submit_step(int rows, int64_t bound) {
+void Model::submit_step(int rows, int64_t bound, int seg_rows) {
   Sets &S = *sets_;
   const int L = cfg_.layers;
   const auto &hs = S.mhc.shape;
-  for (int c = 0; c < nc_; ++c)  // the position record (recorded in a graph: the replay copies the pinned word again)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, k::kSegRec * 4);
+  for (int c = 0; c < nc_; ++c)  // the segment records (recorded in a graph: the replay copies the pinned words again)
+    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows : 1) * k::kSegRec * 4);
   head_->embed(rows);
   if (prun_) part_mark(kPartRest);
   for (int l = 0; l < L; ++l) {
@@ -490,10 +521,10 @@ void Model::submit_step(int rows, int64_t bound) {
         st.pos = K.seg;
         st.pos_bound = static_cast<int>(bound);
         st.stride = k::kSegRec;
-        st.seg_rows = 0;
+        st.seg_rows = seg_rows;
         k::mla_decode(q, S.mla.shape_of(c), rows, K.x, S.mla.w[cs][ls], K.lc[ls], st, K.lsc, &K.pw, pair_parity_, K.y);
       } else {
-        k::kda_decode(q, S.kda.shape_of(c), rows, K.x, S.kda.w[cs][ls], K.kst[ls], K.ksc, &K.pw, pair_parity_, K.y);
+        k::kda_decode(q, S.kda.shape_of(c), rows, K.x, S.kda.w[cs][ls], K.kst[ls], K.ksc, &K.pw, pair_parity_, K.y, k::KdaSegs{K.seg, k::kSegRec, seg_rows});
       }
       if (prun_ && c == 0) part_mark(cfg_.is_mla(l) ? kPartMla : kPartKda);
     }
@@ -548,17 +579,20 @@ int64_t Model::bound_bucket(int64_t need) const {
   return std::min(b, cap_);
 }
 
-void Model::record_step_graph(int rows, int64_t bound) {
+// The key's rows: a step of one row per sequence (seg_rows 1) is another graph than a step of that many rows of one.
+static int graph_rows(int rows, int seg_rows) { return seg_rows ? rows + 1000 : rows; }
+
+void Model::record_step_graph(int rows, int64_t bound, int seg_rows) {
   namespace sx = sycl::ext::oneapi::experimental;
   const auto t0 = std::chrono::steady_clock::now();
-  const auto key = std::make_tuple(rows, pair_parity_, moe_parity_, bound);
+  const auto key = std::make_tuple(graph_rows(rows, seg_rows), pair_parity_, moe_parity_, bound);
   prun_.reset();  // no profiling marks in a graph
   std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
   for (int c = 0; c < nc_; ++c) g.emplace_back(fab_.compute(static_cast<size_t>(c)).get_context(), fab_.compute(static_cast<size_t>(c)).get_device());
   const int pp = pair_parity_, mp = moe_parity_;
   for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(static_cast<size_t>(c)));
   try {
-    submit_step(rows, bound);
+    submit_step(rows, bound, seg_rows);
   } catch (...) {
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
     pair_parity_ = pp, moe_parity_ = mp;
@@ -595,18 +629,18 @@ int Model::record_graph(int rows, int64_t need) {
   return 1;
 }
 
-void Model::run_graph(int rows, int64_t need) {
+void Model::run_graph(int rows, int64_t need, int seg_rows) {
   if (!graphs_) graphs_ = std::make_unique<Graphs>();
   const int64_t bound = bound_bucket(need);
-  const auto key = std::make_tuple(rows, pair_parity_, moe_parity_, bound);
+  const auto key = std::make_tuple(graph_rows(rows, seg_rows), pair_parity_, moe_parity_, bound);
   auto it = graphs_->map.find(key);
   if (it == graphs_->map.end()) {
     try {
-      record_step_graph(rows, bound);
+      record_step_graph(rows, bound, seg_rows);
     } catch (const GraphRecordError &x) {
       if (graphs_eager_++ == 0) std::fprintf(stderr, "glm53: %s; steps without a graph from here for this shape\n", x.what());
       t_.replayed = false;
-      submit_step(rows, bound);
+      submit_step(rows, bound, seg_rows);
       return;
     }
     it = graphs_->map.find(key);
@@ -651,9 +685,15 @@ void Model::route_ids(int rows, std::vector<int32_t> &ids) {
 
 // ---- hit counts and the prompt-time split ------------------------------------------------------------------------------
 
-void Model::count_hits(int rows, uint64_t pool0) {
+void Model::count_hits(int rows, uint64_t pool0, bool decode) {
   const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
   const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
+  if (ls_.cold_experts == 0) {  // every expert is in VRAM: every pick is hot, no read from the card
+    (decode ? hit_.decode_steps : hit_.prompt_steps) += 1;
+    (decode ? hit_.decode_picks : hit_.prompt_picks) += picks;
+    (decode ? hit_.decode_hot : hit_.prompt_hot) += picks;
+    return;
+  }
   if (rows == 1 && cpu_on_ && cpu_pool_[0]) {
     // the pool's counter moves after its done word; the step's later launches (combine, mHC, head, pick) and the
     // host's wake-up give its poller far more time than that
@@ -670,7 +710,7 @@ void Model::count_hits(int rows, uint64_t pool0) {
       const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
       hot += e >= 0 && e < E && experts_->hot(m, e);
     }
-  if (rows == 1) {
+  if (decode) {
     ++hit_.decode_steps;
     hit_.decode_picks += picks;
     hit_.decode_hot += hot;
@@ -872,7 +912,7 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
     if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
   }
   std::fprintf(stderr, "glm53 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
-  begin_sequence();
+  for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
   ++recoveries_;
   return true;
 }

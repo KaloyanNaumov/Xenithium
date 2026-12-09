@@ -275,20 +275,27 @@ int main() {
     std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
     const uint32_t masks[4] = {0x1u, 0xffu, 0x24u, 0x8u};
     const int slot[4] = {0, 1, 2, 1};
+    // mode 0: the default schedule; 1: XEN_MOE_CPU_STEAL=1; 2: the same with XEN_MOE_CPU_STEAL_US=0 (every helper
+    // recomputes every unfinished job at once: many lost claims) and 200 requests. Each mode: the direct calls' bits.
+    for (int mode = 0; mode < 3; ++mode)
     for (int card = 0; card < C; ++card) {
+      if (mode > 0) setenv("XEN_MOE_CPU_STEAL", "1", 1);
+      if (mode == 2) setenv("XEN_MOE_CPU_STEAL_US", "0", 1);
       k::MoeCpuShape s;
       s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 3;
       k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      unsetenv("XEN_MOE_CPU_STEAL"), unsetenv("XEN_MOE_CPU_STEAL_US");
+      CHECK(pool.steal() == (mode > 0), "pool card %d mode %d: steal %d", card, mode, static_cast<int>(pool.steal()));
       std::vector<std::vector<float>> want(4);
       for (int e = 0; e < 4; ++e) {
         std::vector<uint16_t> h;
         run_card(simd, xs[slot[e]].l, xs[slot[e]].gguf(card), clamp, xb, masks[e], h, want[e]);
       }
       int bad = 0;
-      for (int run = 0; run < 20; ++run) {
+      for (int run = 0; run < (mode == 2 ? 200 : 20); ++run) {
         std::fill(ypool.begin(), ypool.end(), 0.f);
         const int n = 1 + run % 4;
         uint64_t hd[4];
@@ -297,9 +304,10 @@ int main() {
         for (int e = 0; e < n; ++e)
           if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want[e].data(), want[e].size() * sizeof(float)) != 0) ++bad;
       }
-      CHECK(bad == 0, "pool card %d: %d of the experts' y differ from the direct calls", card, bad);
-      std::printf("pool card %d: %llu requests, %llu experts, max %.0f us\n", card, static_cast<unsigned long long>(pool.served()),
-                  static_cast<unsigned long long>(pool.experts()), pool.max_us());
+      CHECK(bad == 0, "pool card %d mode %d: %d of the experts' y differ from the direct calls", card, mode, bad);
+      std::printf("pool card %d mode %d (%s): %llu requests, %llu experts, max %.0f us, stolen %llu\n", card, mode,
+                  mode == 0 ? "default" : mode == 1 ? "steal" : "steal, 0 us", static_cast<unsigned long long>(pool.served()),
+                  static_cast<unsigned long long>(pool.experts()), pool.max_us(), static_cast<unsigned long long>(pool.stolen()));
     }
     // G14a: a stalled pool (stall_us 5 ms) still completes every request; slow() counts each one
     {

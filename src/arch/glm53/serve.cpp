@@ -81,6 +81,7 @@ ModelOptions model_options(const serve::Options &o) {
   mo.prompt_group.stream_overlap = true;
   mo.prompt_group.stream_xchg = true;
   mo.prompt_group.stream_few = 0;
+  mo.slots = std::clamp(o.slots, 1, kMaxSlots);  // --slots: sequences at once, each with the whole --context
   return mo;
 }
 
@@ -105,9 +106,9 @@ class Backend final : public serve::Backend {
       hot_gib += b;
     }
     std::fprintf(stderr,
-                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %s GiB; hot experts %lld "
+                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); %d slot(s) x %lld tokens; dense %s GiB; hot experts %lld "
                  "(%s GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; hot budget %.3f GiB per card (hot experts + exchange spares); graphs %s\n",
-                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), dense_gib.c_str(),
+                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, m.slots(), static_cast<long long>(m.capacity()), dense_gib.c_str(),
                  static_cast<long long>(ls.hot_experts), hot_gib.c_str(), static_cast<long long>(ls.cold_experts),
                  static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, static_cast<double>(ls.hot_budget) / kGiB, o_.graphs ? "on" : "off");
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
@@ -122,9 +123,9 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: prompt group %s%s\n", ls.prompt_group.c_str(),
                  g > 0 && chunk < g ? (" (--prefill-chunk " + std::to_string(chunk) + " < the group's rows: groups of " + std::to_string(chunk) + ")").c_str() : "");
     adapter_ = make_step_model(*model_, chunk, [this] { request_begin(); });
-    if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch glm53 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
-    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; one decode row per step\n",
-                 m.step_rows_cap(), adapter_->prefill_chunk());
+    if (o_.slots != m.slots()) std::fprintf(stderr, "server: --slots %d: arch glm53 holds 1..%d sequences, so %d slots\n", o_.slots, kMaxSlots, m.slots());
+    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call; a decode step carries one row of each of up to %d sequences\n",
+                 m.step_rows_cap(), adapter_->prefill_chunk(), m.slots());
     std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
     std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
     const auto &c = m.config();

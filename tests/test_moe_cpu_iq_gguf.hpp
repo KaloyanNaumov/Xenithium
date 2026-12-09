@@ -27,6 +27,14 @@ struct Tensor {
 
 inline const char *kGlmDir =
     "/srv/storage4b/coordinator-data/models-fast/models/GLM-5.3-Flash-GGUF-UD-IQ2_XXS/UD-IQ2_XXS";
+// DeepSeek-V4.1-Flash (spec D1): shards 1..5 of the IQ2_XXS build (shard 6, the n-gram table, holds no expert). The
+// folder also holds the IQ1_M build, so read_files takes the file names, not the folder.
+inline const char *kDsDir = "/srv/storage4b/coordinator-data/models-fast/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF";
+inline std::vector<std::string> ds_files(const std::string &dir = kDsDir) {
+    std::vector<std::string> f;
+    for (int i = 1; i <= 5; ++i) f.push_back(dir + "/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000" + std::to_string(i) + "-of-00006.gguf");
+    return f;
+}
 
 inline void read_bytes(const std::string &file, uint64_t off, void *dst, size_t n) {
     int fd = ::open(file.c_str(), O_RDONLY);
@@ -124,6 +132,8 @@ inline uint64_t tensor_bytes(uint32_t type, const std::vector<uint64_t> &dims) {
     case 1: case 30: return n * 2;
     case 14: return n / 256 * 210;  // Q6_K
     case 16: return n / 256 * 66;
+    case 17: return n / 256 * 74;
+    case 29: return n / 256 * 56;
     case 18: return n / 256 * 98;
     case 21: return n / 256 * 110;  // IQ3_S
     case 22: return n / 256 * 82;
@@ -175,6 +185,12 @@ inline void read_shard(const std::string &path, std::map<std::string, Tensor> &o
 }
 
 }  // namespace detail
+
+inline std::map<std::string, Tensor> read_files(const std::vector<std::string> &files) {
+    std::map<std::string, Tensor> out;
+    for (const std::string &f : files) detail::read_shard(f, out);
+    return out;
+}
 
 inline std::map<std::string, Tensor> read_index(const std::string &dir) {
     DIR *d = ::opendir(dir.c_str());

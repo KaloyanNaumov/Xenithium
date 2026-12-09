@@ -1,14 +1,18 @@
 // Xenithium · the GGUF IQ expert store on the cards (brief 03, acceptance 3).
 // xenithium-test-iq-store [--model DIR] [--hot-gib 19.1] [--rank XRC1] [--cards 0,1] [--populate 1] [--min-avail-gib 54]
-//                         [--exchanges 0] [--spares 2]
+//                         [--exchanges 0] [--spares 2] [--ds41 1] [--warm-gib 61]
 // Loads the store with a Fabric over the cards, prints the load report (seconds, bytes to each card, mapped bytes,
 // populate seconds, MemAvailable before and after), runs verify() (hash of every hot blob read back), and compares 32
 // random hot card blobs, copied back from VRAM, with gather() from the GGUF map.
 // --exchanges N (X2): then N random live exchanges (tests/iq_exchange_check.hpp): gather into pinned staging, copy to
 // the spare blob on each card, relocate, spare_put; each new blob is read back from VRAM and compared with gather().
+// --ds41 1: DeepSeek-V4.1-Flash's shape (40 layers from 0, 384 experts, hidden 5120, inter 2304). --warm-gib G: the
+// background read after load (DS D8 rule 3); the test waits for it (at most 300 s) and prints its bytes and time.
+// The load report gives Cached of /proc/meminfo before and after the load (D8 rule 2).
 // Without --model (ctest): skip. It needs a slot: it maps the whole GGUF and fills the page cache with the cold experts.
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,16 +31,17 @@
 
 namespace {
 
-double mem_available_gib() {
+double meminfo_gib(const char *key) {
   std::ifstream f("/proc/meminfo");
   std::string k;
   long v = 0;
   while (f >> k >> v) {
-    if (k == "MemAvailable:") return static_cast<double>(v) / (1024.0 * 1024.0);
+    if (k == key) return static_cast<double>(v) / (1024.0 * 1024.0);
     f.ignore(256, '\n');
   }
   return 0;
 }
+double mem_available_gib() { return meminfo_gib("MemAvailable:"); }
 
 // Copy with a time bound (l0::Queue waits have none).
 void copy_back(xenithium::l0::Queue &q, void *dst, const void *src, size_t bytes) {
@@ -52,7 +57,8 @@ void copy_back(xenithium::l0::Queue &q, void *dst, const void *src, size_t bytes
 
 int main(int argc, char **argv) {
   std::string model, rank_path, cards = "0,1";
-  double hot_gib = 19.1, min_avail = 54;
+  double hot_gib = 19.1, min_avail = 54, warm_gib = 0;
+  bool ds41 = false;
   bool populate = true;
   int exchanges = 0, spares = 2;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -65,6 +71,8 @@ int main(int argc, char **argv) {
     else if (k == "--min-avail-gib") min_avail = std::stod(v);
     else if (k == "--exchanges") exchanges = std::stoi(v);
     else if (k == "--spares") spares = std::stoi(v);
+    else if (k == "--ds41") ds41 = v != "0";
+    else if (k == "--warm-gib") warm_gib = std::stod(v);
     else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
@@ -85,12 +93,29 @@ int main(int argc, char **argv) {
 
   namespace c = xenithium::arch::common;
   c::IqStoreConfig cfg;
+  if (ds41) cfg = c::IqStoreConfig{0, 40, 384, 5120, 2304, 2};
   cfg.cards = static_cast<int>(ranks.size());
   std::vector<double> rank;
   if (!rank_path.empty()) rank = xenithium::model::read_route_counts(rank_path, cfg.layers, cfg.experts);
 
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric fab(loader, ranks, false);
+  auto vram_free = [&](const char *when) {  // free VRAM of each card (GiB); the lowest is returned
+    double lo = 1e30;
+    std::printf("iq_store: VRAM free %s:", when);
+    for (size_t k = 0; k < fab.size(); ++k) {
+      const auto vs = xenithium::l0::vram_state(loader.info(fab.rank_index(k)));
+      const double f = vs.ok ? vs.free / 1073741824.0 : -1.0;
+      std::printf(" card %zu %.2f GiB", k, f);
+      if (vs.ok) lo = std::min(lo, f);
+    }
+    std::printf("\n");
+    return lo;
+  };
+  if (const double f0 = vram_free("before load"); f0 < 1e29 && f0 < hot_gib + 3.5) {
+    std::fprintf(stderr, "iq_store: free VRAM %.2f GiB < hot %.2f + 3.5 GiB: not started\n", f0, hot_gib);
+    return 1;
+  }
   c::IqExpertStore store(fab, cfg);
   c::IqStoreOptions opt;
   opt.model_dir = model;
@@ -99,8 +124,11 @@ int main(int argc, char **argv) {
   opt.populate = populate;
   opt.hash = true;
   opt.spares = exchanges > 0 ? spares : 0;
+  opt.warm_gib = warm_gib;
+  const double cached0 = meminfo_gib("Cached:");
   store.load(opt);
-  const double avail1 = mem_available_gib();
+  const double avail1 = mem_available_gib(), cached1 = meminfo_gib("Cached:");
+  vram_free("after load");
   const auto &st = store.stats();
   int hot = 0;
   for (int m = 0; m < cfg.layers; ++m) hot += store.hot_count(m);
@@ -112,7 +140,27 @@ int main(int argc, char **argv) {
   std::printf("iq_store: load %.2f s (alloc %.2f, gather %.2f, h2d wait %.2f, populate %.2f s)\n", st.load_s, st.alloc_s, st.gather_s, st.h2d_wait_s, st.populate_s);
   std::printf("iq_store: read %.3f GB, to the cards %.3f GB, mapped %.3f GB, cold %.3f GB, populated %.3f GB, buffered reads %d\n",
               st.read_bytes / 1e9, st.h2d_bytes / 1e9, st.mapped_bytes / 1e9, st.cold_bytes / 1e9, st.populated_bytes / 1e9, st.buffered_reads);
-  std::printf("iq_store: MemAvailable before %.1f GiB, after %.1f GiB\n", avail0, avail1);
+  std::printf("iq_store: MemAvailable before %.1f GiB, after %.1f GiB; Cached before %.2f GiB, after %.2f GiB (%+.3f)\n", avail0, avail1,
+              cached0, cached1, cached1 - cached0);
+  {
+    uint64_t hot_b = 0, all_b = 0;
+    for (int m = 0; m < cfg.layers; ++m) {
+      const auto &l = store.layout(m);
+      const uint64_t ex = 2ull * l.inter * l.gu_row_bytes() + static_cast<uint64_t>(l.hidden) * (l.inter / 256) * xenithium::kernels::iq_block_bytes(l.dn);
+      hot_b += static_cast<uint64_t>(store.hot_count(m)) * ex;
+      all_b += static_cast<uint64_t>(cfg.experts) * ex;
+    }
+    std::printf("iq_store: hot share %.2f %% of the GGUF expert bytes (%.2f of %.2f GB)\n", 100.0 * hot_b / all_b, hot_b / 1e9, all_b / 1e9);
+  }
+  if (warm_gib > 0) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!store.stats().warm_done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(300))
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto w = store.stats();
+    std::printf("iq_store: warm read %.2f GB (%.2f GiB) in %.2f s (%.2f GB/s), done %d; Cached now %.2f GiB, MemAvailable %.1f GiB\n",
+                w.warm_bytes / 1e9, w.warm_bytes / 1073741824.0, w.warm_s, w.warm_s > 0 ? w.warm_bytes / 1e9 / w.warm_s : 0.0, w.warm_done ? 1 : 0,
+                meminfo_gib("Cached:"), mem_available_gib());
+  }
 
   const auto tv = std::chrono::steady_clock::now();
   const int64_t mism = store.verify(16);

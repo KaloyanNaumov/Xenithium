@@ -49,13 +49,24 @@ struct KdaWeights {
   const float *norm = nullptr;     // fp32 [dim]: ssm_norm
 };
 
-// One sequence's state for one layer on this card (device). Zeroed = empty history.
+// One sequence's state for one layer on this card (device). Zeroed = empty history. With KdaSegs the buffers hold one
+// copy per state slot, one after the other: S [slots][hc][dim][dim], win [slots][taps - 1][3 width].
 struct KdaState {
   float *S = nullptr;    // [hc][dim][dim]: S[h][v][i]
   float *win = nullptr;  // [taps - 1][3 width]: the conv tail (the last 3 inputs of each channel), oldest first
 };
-// Zero S and the conv tail (a fresh sequence).
-sycl::event kda_state_reset(sycl::queue &q, const KdaShape &s, const KdaState &st);
+// Zero S and the conv tail (a fresh sequence). slot: the state copy (0 with one sequence).
+sycl::event kda_state_reset(sycl::queue &q, const KdaShape &s, const KdaState &st, int slot = 0);
+
+// Several sequences in one step (rows.hpp): segment g = rows [g * seg_rows, + seg_rows), each one consecutive tokens of
+// its own sequence. The core reads each segment's state slot (record int kSegSlot) on the device and uses that copy of
+// S and the conv tail. The default (rec null, or a stride below kSegRec) = one segment on copy 0: kda_decode as before.
+// Each row gets what a step of its own sequence alone computes for it, bit for bit.
+struct KdaSegs {
+  const int32_t *rec = nullptr;  // device: the segment records, `stride` ints apart
+  int stride = 0;
+  int seg_rows = 0;  // rows per segment (0 = all rows, one segment)
+};
 
 // Every buffer holds row_shape(rows_cap) rows (the GEMMs' row shape).
 struct KdaScratch {
@@ -72,7 +83,7 @@ struct KdaEvents {
 // x bf16 [row_shape(rows)][hidden] (rows past `rows` readable, never used); out bf16 [rows][hidden].
 // wire: null with one card. wire_parity alternates per call on the wire's inbox.
 KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
-                     const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out);
+                     const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out, const KdaSegs &segs = {});
 
 // Many rows (a prompt chunk): kda_decode's semantics and rounding points for m consecutive rows of one sequence, after
 // the state's history. The GEMMs run on pf_dense (XMX), so the projections differ from kda_decode's by the fp32 summation
