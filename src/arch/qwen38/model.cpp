@@ -688,6 +688,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     dec_owner_init();  // after the four-card wires: the owner sums' wires start as copies of them
   }
+  pf_ready_peer_targets();  // after every prefill buffer
   // ---- the MTP drafter: before the placement (its weights, experts and KV come out of the VRAM
   // the target's hot experts would get) ----
   // both drafters only with the step count that hands the steps to the MTP layer
@@ -1084,6 +1085,26 @@ void Model::begin_sequence() {
   sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
+}
+
+// Every prefill buffer another card's copies land in, mapped on the other cards now (Fabric::ready_for_peer_copies): a
+// prompt call's first copy into an unmapped one blocks the host until the owner card's queue is idle, while that queue
+// waits for the copy's flag, so the call waits out the owner's split-sum limit (measured: the four-card warm-up's
+// first 4,096-token call took ~52 s; with the buffers ready the whole warm-up took 3.3 s).
+void Model::pf_ready_peer_targets() {
+  if (nc_ < 2) return;
+  for (int c = 0; c < nc_; ++c) {
+    const Card::Pf &P = cards_[static_cast<size_t>(c)]->pf;
+    // the split sums' receive buffers (lane 0 is pf.split's), then the sums' back copies (ya, ym) and the owners'
+    // shared rows (the pf_shared sets of prefill.cpp: the mixers' outputs, the chunk's state, the QSA selection)
+    std::vector<void *> targets;
+    for (const k::PairSplit &s : P.lane) targets.push_back(s.recv);
+    for (void *p : std::initializer_list<void *>{P.xa, P.xm, P.ya, P.ym, P.res[0], P.res[1], P.lora[0], P.lora[1], P.qsa.sel,
+                                                 P.qsa.sel_n})
+      targets.push_back(p);
+    std::erase(targets, nullptr);  // the buffers of a path this setup does not run
+    fab_.ready_for_peer_copies(static_cast<size_t>(c), targets);
+  }
 }
 
 bool Model::kv_reserve(int slot, int64_t tokens) {
@@ -1789,6 +1810,15 @@ void Model::dec_owner_init() {
     K.own.pw.copy = attn_copy[static_cast<size_t>(c)];
     K.own.mw.copy = moe_copy[static_cast<size_t>(c)];
     K.msc.acc = static_cast<float *>(zeroed(c, static_cast<size_t>(k::kMoeRows) * H * sizeof(float)));
+  }
+  // Every buffer the peers' copies land in, mapped on them now: a step's first copy into an unmapped one stalls until
+  // the owner's wait times out (Fabric::ready_for_peer_copies).
+  for (int c = 0; c < nc_; ++c) {
+    const size_t sc = static_cast<size_t>(c);
+    const Card &K = *cards_[sc];
+    const k::HcState &st = head_->state(c);
+    const std::array<void *, 8> targets{K.xa, K.xm, K.ya, head_->card(c).out, st.res[0], st.res[1], attn_copy[sc].recv[sc], moe_copy[sc].recv[sc]};
+    fab_.ready_for_peer_copies(sc, targets);
   }
 }
 
