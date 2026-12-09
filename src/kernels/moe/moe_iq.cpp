@@ -394,6 +394,10 @@ template <typename DEC, int NB, int R, int MR, bool PQ>
 sycl::event gu_by_variant(sycl::queue &q, const IqGuArgs &a, int nl, int tiles, IqConfig c) {
   if constexpr (std::is_same_v<DEC, DecIq4xs>) return iq_gate_up<DEC, 1, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);  // its one form
   if constexpr (PQ) {
+    // iq3_s's default: its 512-entry table in registers. Card 3, 2026-12-09, UD-IQ4_XS layer 3, 1 row x 8 experts:
+    // 5,2 127.7 us, 3,2 125.2, 2,2 136.5; 4 rows x 8: 182.6, 219.2, 221.4; 4 rows x 32: 626.8, 748.6, 774.9.
+    if constexpr (std::is_same_v<DEC, DecIq3s>)
+      if (c.lookup == 0) return iq_gate_up<DEC, 5, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 2 && c.signs == 1) return iq_gate_up<DEC, 2, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 3 && c.signs == 1) return iq_gate_up<DEC, 3, 1, NB, R, MR, false, PQ>(q, a, nl, tiles);
     if (c.lookup == 3 && c.signs == 2) return iq_gate_up<DEC, 3, 2, NB, R, MR, false, PQ>(q, a, nl, tiles);
