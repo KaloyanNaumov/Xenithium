@@ -26,16 +26,17 @@ inline uint64_t wait_env_ticks(const char *name, long def_ms, long max_ms) {
   return wait_ticks_ms(static_cast<uint64_t>(std::clamp(ms, 1L, max_ms)));
 }
 // One step's waits (decode, verify, draft: pair wire, owner share, head pick, drafter top-k, MoE wire, PLE, MoE CPU
-// link): the partner lags by one step's work or a host stall. XEN_STEP_WAIT_MS, default 500, at most 600.
+// link): the partner lags by one step's work or a host stall. XEN_STEP_WAIT_MS, default 500, at most 10000.
+// The cap is 10000, not 600: xe's preempt timeout is 640 ms, and at a 2.8 GHz GT clock 1,400 ms of 1.2 GHz ticks is about 600 ms wall time.
 inline uint64_t step_wait_ticks() {
-  static const uint64_t t = wait_env_ticks("XEN_STEP_WAIT_MS", 500, 600);
+  static const uint64_t t = wait_env_ticks("XEN_STEP_WAIT_MS", 500, 10000);
   return t;
 }
 // A prompt call's waits (rows wire, split send, QSA pair mail, MoE rows wire): the partner can lag by a layer of a long
-// call, or by host work between the two cards' submissions. XEN_PROMPT_WAIT_MS, default 500, at most 600 (a longer
-// bound passes the preempt timeout again; a wait that needs longer belongs on the host, as the cold-map stage wait).
+// call, or by host work between the two cards' submissions. XEN_PROMPT_WAIT_MS, default 500, at most 10000 (the
+// default stays below the preempt timeout; a wait that needs longer belongs on the host, as the cold-map stage wait).
 inline uint64_t prompt_wait_ticks() {
-  static const uint64_t t = wait_env_ticks("XEN_PROMPT_WAIT_MS", 500, 600);
+  static const uint64_t t = wait_env_ticks("XEN_PROMPT_WAIT_MS", 500, 10000);
   return t;
 }
 

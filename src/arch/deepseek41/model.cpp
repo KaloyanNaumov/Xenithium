@@ -467,7 +467,9 @@ void Model::setup_moe_cpu() {
   opt_.moe_cpu.timeout_ms = o.timeout_ms;  // the timeout message names the bound in force
   if (const char *e = std::getenv("XEN_DS_TEST_POOL_STALL_FILE"); e && e[0])  // test only: Model::step's one-shot pool stall
     test_stall_file_ = e;
-  const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms))), k::step_wait_ticks());
+  // moe_cpu.timeout_ms alone sets the bound (the step bound, XEN_STEP_WAIT_MS, does not cut it): a cold expert's first
+  // read from the drive can take longer than a step's other waits
+  const uint64_t cycles = k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms)));
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
   iq_lay_.clear();
   for (int m = 0; m < M; ++m) iq_lay_.push_back(experts_->layout(m));
@@ -496,9 +498,10 @@ void Model::setup_moe_cpu() {
     lk.min_rows = 1, lk.min_cold = 1, lk.wait_cycles = cycles, lk.no_fallback = true;
   }
   cpu_on_ = true;
-  char b[256];
-  std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
-                nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
+  char b[320];
+  std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %llu ms = %llu GT ticks (the time at %.1f GHz; less at a higher GT clock)",
+                k::moe_cpu_isa_name(isa), threads, nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts),
+                static_cast<unsigned long long>(cycles / k::kGtTicksPerMsMin), static_cast<unsigned long long>(cycles), static_cast<double>(k::kGtTicksPerMsMin) / 1e6);
   ls_.moe_cpu = b;
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
@@ -1056,9 +1059,13 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
 // no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).
 void Model::cpu_timeout_check() const {
   for (int c = 0; c < nc_ && cpu_on_; ++c)
-    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u)
-      throw std::runtime_error("deepseek41 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (> " +
-                               std::to_string(opt_.moe_cpu.timeout_ms) + " ms): the step's output is wrong");
+    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u) {
+      // the bound in force is the link's tick count; it lasts the stated ms at the lowest GT clock and less at a higher one
+      const uint64_t ticks = cpu_link_[c].wait_cycles;
+      throw std::runtime_error("deepseek41 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (bound " +
+                               std::to_string(ticks / k::kGtTicksPerMsMin) + " ms = " + std::to_string(ticks) +
+                               " GT ticks; less time at a GT clock above the lowest): the step's output is wrong");
+    }
 }
 
 // ---- debug dumps (llama.cpp tensor names, golden NAMES.md; card 0; the steps run eagerly) ------------------------------
