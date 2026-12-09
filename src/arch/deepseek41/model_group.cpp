@@ -512,10 +512,13 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   for (int c = 0; c < nc_; ++c) G.pool[c].chunks = NC, G.pool[c].mail = G.card[c].mail, G.pool[c].x = reinterpret_cast<const uint16_t *>(G.card[c].xh);
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
-  // XEN_DS_GROUP_CHECK (default 1): after each layer's pass A wait, read every card's wire error words. A timed-out
-  // mailbox wait then stops the call at its layer, with the cards and wires in the message. 2: also a wait and a check
-  // after each pass B (to tell pass B of a layer from pass A of the next one; it costs time). 0: only the check at the end.
-  const int chk = env_int("XEN_DS_GROUP_CHECK", 1);
+  // XEN_DS_GROUP_CHECK (default 1 at 2 cards, 2 at 4 cards): after each layer's pass A wait, read every card's wire
+  // error words. A timed-out mailbox wait then stops the call at its layer, with the cards and wires in the message.
+  // 2: also a wait and a check after each pass B. 0: only the check at the end.
+  // 4 cards need the wait after pass B: without it the first 3,555-token prompt on core5's cards 0-3 ended with "a
+  // mailbox wait timed out (wire error bits 1)" (344c81b, 2026-12-09); with it 6 of 6 prompts of 3,782 tokens ran
+  // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The cause is not found; XEN_DS_GROUP_CHECK=1 gives the old order.
+  const int chk = env_int("XEN_DS_GROUP_CHECK", nc_ >= 4 ? 2 : 1);
   auto wire_check = [&](const std::string &where) {
     std::string d;
     for (int c = 0; c < nc_; ++c) {
