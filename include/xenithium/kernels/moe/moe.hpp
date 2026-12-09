@@ -284,6 +284,8 @@ sycl::event moe_route(sycl::queue &q, const MoeShape &s, int rows, const float *
 // a device state of its own), the chunk's pool list and x rows, as moe_decode's route does; no pool polls that mailbox.
 // sc.hits is not counted. bf16 x only (no a8, no rot), tp, MoeWeights::cold.
 MoeEvents moe_route_group(sycl::queue &q, const MoeShape &s, int rows, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeCpuLink &cpu);
+void moe_set_full256(bool on);  // XEN_MOE_FULL256's value (tests: the 256-expert full route vs the generic one, bit for bit)
+void moe_set_gemv1(bool on);  // XEN_MOE_GEMV1's value (tests: the 1-row path vs the default one, bit for bit)
 
 // ---- host reference ----------------------------------------------------------------------------
 // One expert as the checkpoint stores it, dequantised: w[k][n] = (q - 8) * scale (float).

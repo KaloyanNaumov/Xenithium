@@ -1,5 +1,6 @@
 // Xenithium · QSA decode (see qsa.hpp for the semantics, the cache layout and the row protocol).
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/attention/gqa.hpp"  // GqaShape / GqaCache of qsa_dense_fa (XEN_PF_ATTN2)
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 
 #include <algorithm>
@@ -19,6 +20,26 @@
 #include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
+
+// The QSA prefill's dense rows (qsa_rows with XEN_PF_ATTN2; defined in gqa_fa.cpp, the 256-GRF library): gqa_attn_fa's
+// body (exact numerics: bf16 q.k, P hi + lo) on a QSA cache (int8-v4, grp 8, head_dim 256, gate), rows 0 .. m - 1 at
+// positions rec[kSegPos] + r, each attending every position up to its own (the rows whose selection is every block).
+// rec: the chunk's slice-0 segment record (the slot's page table c.pages + rec[kSegSlot] x c.slot_pages; c.slot_pages 0 =
+// one slot). q [m][hq][256], y the projections (gate columns, ldy), attn [m][hq x 256] =
+// bf16(bf16(o / l) bf16(sigmoid(bf16(gate)))). rows_per_group 16 or 32. Not the bits of attn + merge (one online
+// softmax over the row, q.k chained over the dims).
+sycl::event qsa_dense_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, const float *y, int ldy,
+                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group);
+// The dense rows bit for bit (XEN_PF_ATTN2=1; qsa_fa.cpp, 256 GRF): rows r0 .. r0 + n - 1 of the chunk (at most
+// kQsaMaxSel tokens each), attn<int8-v4, 8, kQsaPfTiles>'s partials into part [n][hkv][kQsaDenseXG][8][kPartStride]
+// (merge with row_tiles kQsaDenseXG finishes); q rows from qb's row 0 (aq heads per row).
+constexpr int kQsaDenseXG = (kQsaTiles + kQsaPfTiles - 1) / kQsaPfTiles;
+sycl::event qsa_dense_x(sycl::queue &q, int hkv, int aq, int r0, int n, const GqaCache &c, const int32_t *rec, const gqa_bf16 *qb, float *part);
+// The sparse rows (XEN_PF_ATTN2=3; qsa_fa.cpp, 256 GRF): rows r0 .. r0 + n - 1 of the chunk, each on one work-group per
+// kv head walking its own selection (sel [row][kQsaTopBlocks], sel_n [row] of the chunk's rows; a row of at most
+// kQsaTopBlocks complete blocks walks every position) with an online softmax, the gate fused: attn as qsa_dense_fa's.
+sycl::event qsa_sparse_fa(sycl::queue &q, const GqaShape &s, int r0, int n, const GqaCache &c, const int32_t *rec, const int32_t *sel,
+                          const int32_t *sel_n, const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn);
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -368,6 +389,84 @@ sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, i
       });
 }
 
+// ---- score of a prefill batch (qsa_rows with XEN_QSA_PFSEL): QsaScoreK's keys with the DPAS operands swapped. One
+// work-item = one page's 16 blocks as B (transposed 2-D loads, read once per batch), A = the 8 query columns (2 rows x 4
+// indexer heads) of each row pair of the batch: one key read serves every row instead of one per 4-row group. Each key
+// is the same products summed in the same k order (bf16 products are exact) and the same head sum, so the same bits.
+// Chains of one segment only (the prefill chunk). Keys of blocks the batch's last row has complete are written for every
+// row (a row reads its own nblk only). Few blocks (a short context): the row pairs split over up to 16 work-items per
+// page, so the grid keeps about 8,192 items (each key's bits do not depend on the split).
+class QsaScoreRowsK;
+// gmax (set): also each row's largest key per page of 16 blocks, [rows][stride / 16] (sel_rows' threshold).
+sycl::event score_rows(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride,
+                       uint32_t *gmax = nullptr) {
+  constexpr int NB = kQsaPageBlocks, WG = 16;
+  const int wgs = std::max(1, (blk_bound + NB * WG - 1) / (NB * WG));
+  const int pairs = (rows + 1) / 2, split = std::clamp(8192 / (wgs * WG), 1, std::min(16, pairs)), tp = (pairs + split - 1) / split;
+  const bf16 *iq0 = sc.iq, *kc = c.kc;
+  const int32_t *pages0 = c.pages, *rec = sw.rec;
+  const int slot_pages = c.slot_pages, rstride = sw.stride;
+  uint32_t *out0 = sc.score;
+  if (gmax && stride % NB) throw std::invalid_argument("score_rows: the score stride must be a multiple of 16 blocks");
+  return q.parallel_for<QsaScoreRowsK>(
+      sycl::nd_range<2>({static_cast<size_t>(split), static_cast<size_t>(wgs) * WG}, {1, WG}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int b0 = static_cast<int>(it.get_global_id(1)) * NB;
+    const int t0 = static_cast<int>(it.get_group(0)) * tp, t1 = t0 + tp < pairs ? t0 + tp : pairs;
+    const SegRow srw = seg_row(rec, rstride, 0, 0);
+    const int nmax = (srw.pos + rows) / kQsaCompress;
+    if (b0 >= nmax) return;
+    const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
+    const uint32_t *base = reinterpret_cast<const uint32_t *>(kc + static_cast<size_t>(pages[b0 / kQsaPageBlocks]) * kQsaPageBlocks * kID);
+    // B: dword (t, block) at j * 128 + t * 16 + block = the dims 16 j + 2 t, 16 j + 2 t + 1 of the block's key
+    esimd::simd<uint32_t, 1024> bk;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      bk.template select<128, 1>(j * 128) = esimd::load_2d<uint32_t, 8, NB, 1, true, false>(base, kID * 2 - 1, NB - 1, kID * 2 - 1, j * 8, 0);
+    const float inv = 1.f / sycl::sqrt(static_cast<float>(kID));
+    const int cnt = nmax - b0 < NB ? nmax - b0 : NB;
+    const esimd::simd<uint32_t, NB> lane(0, 1);
+    for (int t = t0; t < t1; ++t) {
+      const bf16 *src = iq0 + static_cast<size_t>(t) * 2 * kQsaIdxHeads * kID;  // rows 2 t, 2 t + 1: [row][head][128]
+      esimd::simd<float, 128> acc(0.f);  // C (8 query columns x 16 blocks)
+      esimd::simd<bf16, 1024> qa;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) qa.template select<256, 1>(j * 256) = esimd::block_load<bf16, 256>(src + j * 256);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        esimd::simd<bf16, 128> a;
+#pragma unroll
+        for (int m = 0; m < 8; ++m) a.template select<16, 1>(m * 16) = qa.template select<16, 1>(m * kID + j * 16);
+        esimd::simd<uint32_t, 128> bj = bk.template select<128, 1>(j * 128);
+        esimd::simd<bf16, 256> b = bj.template bit_cast_view<bf16>();
+        acc = xmx::dpas<8, 8, float, float, bf16, bf16>(acc, b, a);
+      }
+#pragma unroll
+      for (int rr = 0; rr < 2; ++rr) {
+        const int r = 2 * t + rr;
+        if (r >= rows) break;
+        esimd::simd<float, NB> s(0.f);
+#pragma unroll
+        for (int hh = 0; hh < kQsaIdxHeads; ++hh) {
+          esimd::simd<float, NB> v = acc.template select<NB, 1>((rr * kQsaIdxHeads + hh) * NB);
+          v.merge(esimd::simd<float, NB>(0.f), v < 0.f);
+          s += v;
+        }
+        s *= inv;
+        esimd::simd<uint32_t, NB> key = s.template bit_cast_view<uint32_t>();
+        key &= 0x7FFFFFFFu;
+        uint32_t *dst = out0 + static_cast<size_t>(r) * stride + b0;
+        if (cnt == NB) esimd::block_store<uint32_t, NB>(dst, key);
+        else esimd::scatter<uint32_t, NB>(dst, lane * 4u, key, lane < static_cast<uint32_t>(cnt));
+        if (gmax) {
+          key.merge(esimd::simd<uint32_t, NB>(0u), lane >= static_cast<uint32_t>(cnt));
+          const esimd::simd<uint32_t, 1> mx(esimd::hmax<uint32_t>(key));
+          esimd::scatter<uint32_t, 1>(gmax + static_cast<size_t>(r) * (stride / NB) + b0 / NB, esimd::simd<uint32_t, 1>(0u), mx);
+        }
+      }
+    }
+  });
+}
+
 using topk::SelSlm;
 using topk::topk_wg;
 
@@ -636,6 +735,113 @@ sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stri
 
 namespace {
 
+// ---- select of a prefill batch by page maxima (qsa_rows with XEN_QSA_PFSEL): one work-group per row, the same
+// selection as qsa_select (an exact top-512, ties to the lowest block, ascending). A row of n <= kSelPageMin blocks:
+// the plain select. Past it: T = the 512th largest of the row's page maxima (gmax from score_rows; the last page's from
+// the row's own blocks). At least 512 pages hold a key >= T, so the 512th largest key is >= T, and every key >= T sits in
+// a page whose maximum is >= T: the exact top-512 of those keys (gathered in block order) is the row's. Too many of
+// them (heavy ties): kQsaPfChunk-block chunks, each an exact top-512 of its keys >= T, then their merge (the chunked
+// select's form).
+class QsaSelRowsK;
+constexpr int kSelPageMin = 16384;  // blocks (64K tokens): past it a row selects by page maxima
+sycl::event sel_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const uint32_t *gmax, const int32_t *nblk, const QsaScratch &sc) {
+  constexpr int K = kQsaTopBlocks, G = kQsaPageBlocks, C = kQsaPfChunk, kCh = kQsaMaxBlocks / kQsaChunk;
+  static_assert(kQsaMaxBlocks / C <= kCh, "the fallback's chunk lists fit the candidate buffers");
+  int32_t *sel = sc.sel, *sel_n = sc.sel_n, *cid = sc.cand_id, *cn = sc.cand_n;
+  uint32_t *ckey = sc.cand_key;
+  return q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(512), h);
+    sycl::local_accessor<int32_t, 1> sh(sycl::range<1>(8), h);
+    sycl::local_accessor<uint32_t, 1> fkey(sycl::range<1>(kSelFiltMax), h);
+    sycl::local_accessor<int32_t, 1> fidx(sycl::range<1>(kSelFiltMax), h);
+    h.parallel_for<QsaSelRowsK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
+      const int r = static_cast<int>(it.get_group(0)), n = nblk[r];
+      const uint32_t *keys = score + static_cast<size_t>(r) * stride;
+      SelSlm m{&hist[0], &sh[0]};
+      int32_t *o = sel + r * K, *on = sel_n + r;
+      const auto grp = it.get_group();
+      const int li = static_cast<int>(it.get_local_id(0));
+      if (n <= kSelPageMin) {
+        topk_wg(
+            it, m, n, [](int) { return true; }, [&](int i) { return keys[i]; }, [](int i) { return i; }, K, o, on);
+        return;
+      }
+      const int ng = (n + G - 1) / G;
+      const uint32_t *gm_r = gmax + static_cast<size_t>(r) * (stride / G);
+      uint32_t lmax = 0;  // the last page's maximum over the row's own blocks
+      for (int b = (ng - 1) * G; b < n; ++b) lmax = keys[b] > lmax ? keys[b] : lmax;
+      auto gm = [&](int i) { return i == ng - 1 ? lmax : gm_r[i]; };
+      topk_wg(
+          it, m, ng, [](int) { return true; }, gm, [](int i) { return i; }, K, o, on);  // o: the pages, for now
+      sycl::group_barrier(grp, sycl::memory_scope::device);
+      uint32_t tmin = 0xFFFFFFFFu;
+      for (int j = li; j < K; j += kSelItems) {
+        const uint32_t v = gm(o[j]);
+        tmin = v < tmin ? v : tmin;
+      }
+      const uint32_t T = sycl::reduce_over_group(grp, tmin, sycl::minimum<uint32_t>());
+      const int per = (ng + kSelItems - 1) / kSelItems, g0 = sycl::min(ng, li * per), g1 = sycl::min(ng, g0 + per);
+      int cnt = 0;
+      for (int g = g0; g < g1; ++g)
+        if (gm(g) >= T)
+          for (int b = g * G, e = sycl::min(n, b + G); b < e; ++b) cnt += keys[b] >= T;
+      int at = sycl::exclusive_scan_over_group(grp, cnt, sycl::plus<int>());
+      const int nc = sycl::reduce_over_group(grp, cnt, sycl::plus<int>());
+      if (nc <= kSelFiltMax) {
+        for (int g = g0; g < g1; ++g)
+          if (gm(g) >= T)
+            for (int b = g * G, e = sycl::min(n, b + G); b < e; ++b)
+              if (keys[b] >= T) fkey[at] = keys[b], fidx[at] = b, ++at;
+        sycl::group_barrier(grp, sycl::memory_scope::device);  // the candidates stored, o's pages read
+        topk_wg(
+            it, m, nc, [](int) { return true; }, [&](int i) { return fkey[i]; }, [&](int i) { return fidx[i]; }, K, o, on);
+        return;
+      }
+      const int nch = (n + C - 1) / C;
+      uint32_t *ck = ckey + static_cast<size_t>(r) * kCh * K;
+      int32_t *ci = cid + static_cast<size_t>(r) * kCh * K, *cc = cn + r * kCh;
+      for (int ch = 0; ch < nch; ++ch) {
+        const int c0 = ch * C, nn = sycl::min(C, n - c0);
+        topk_wg(
+            it, m, nn, [&](int i) { return keys[c0 + i] >= T; }, [&](int i) { return keys[c0 + i]; }, [](int i) { return i; }, K, ci + ch * K, cc + ch);
+        sycl::group_barrier(grp, sycl::memory_scope::device);
+        for (int i = li; i < cc[ch]; i += kSelItems) {
+          const int b = ci[ch * K + i];
+          ck[ch * K + i] = keys[c0 + b];
+          ci[ch * K + i] = c0 + b;
+        }
+        sycl::group_barrier(grp, sycl::memory_scope::device);
+      }
+      topk_wg(
+          it, m, nch * K, [&](int i) { return (i % K) < cc[i / K]; }, [&](int i) { return ck[i]; }, [&](int i) { return ci[i]; }, K, o, on);
+    });
+  });
+}
+
+// XEN_PF_ATTN2 (default 0 = off), the prefill attention of the chunk's whole 64-row batches of dense rows (every row
+// of the batch sees at most kQsaTopBlocks complete blocks: positions <= 4 x kQsaTopBlocks + 2), not while a graph
+// records (bound), not with the split by tokens or the decode's tiling:
+//   1: qsa_dense_x (qsa_fa.cpp: K / V of a tile staged once in SLM per 16 rows, attn's arithmetic per row) + merge:
+//      bit-identical to 0 (the same partials, the same merge).
+//   2: one causal flash attention (qsa_dense_fa, gqa_fa.cpp: 16 / 32-row blocks, one online softmax per row, the gate
+//      fused) instead of attn + merge. Another fp32 order: NOT bit-identical.
+//   3: 2, and the other rows, after every batch's select, on qsa_sparse_fa (qsa_fa.cpp: one work-group per row and kv
+//      head over the row's selection, no partials, no merge). NOT bit-identical.
+// Read at every call (host, once per layer), so a setenv before the first prefill takes effect.
+// XEN_PF_ATTN2_QB: qsa_dense_fa's rows per work-group (16 or 32, default 32).
+int pf_attn2_mode() {
+  const char *e = std::getenv("XEN_PF_ATTN2");
+  return e ? std::atoi(e) : 0;
+}
+// qsa_dense_x's rows per call: its partials (kQsaDenseXG groups per row and kv head) fit the batch's attn partials
+// (kQsaRowsBatch rows x kT tiles, qsa_rows' scratch part)
+constexpr int kDenseXRows = kQsaRowsBatch * kT / kQsaDenseXG / 16 * 16;
+static_assert(kDenseXRows >= 64 && kDenseXRows % kM == 0, "whole 16-row blocks, the merge's words on a row slice");
+int pf_attn2_qb() {
+  const char *b = std::getenv("XEN_PF_ATTN2_QB");
+  return b && std::atoi(b) == 16 ? 16 : 32;
+}
+
 // ---- attention: one work-group per (row, kv head, 64-token tile of the row's selection).
 // 16 items x 16 dims: each K / V byte is read once; partial q.k per item, summed in SLM in item
 // order; softmax per head over the tile; P V per item; (o, max, sum) per head to `part`.
@@ -676,7 +882,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
-  constexpr bool kLines = I8 && (G == 6 || SPLIT || LINES);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
+  constexpr bool kLines = I8 && (G <= 8 || SPLIT || LINES);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
   constexpr int kLq = 4;                               // kLines: an item = 1 / kLq of the dims x 1 / kLq of the tile's tokens
   constexpr int kSubs = kTile / 16;
   static_assert(kI == kLq * kLq && kD == kLq * 64 && kSubs == kLq, "kLines: 16 items = 4 dim quarters (a 64-byte line each) x 4 x 16 tokens");
@@ -727,9 +933,9 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         // sum 0, o 0: the partner's combine waits for them)
         if (!kWhole && tg * TPW * kTile >= ntok) return;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
-        // the DPAS split: 12 heads = 8 + 4 rows; 6 heads (TP4) = one 8-row call, rows 6-7 zero (a DPAS
-        // row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
-        static_assert(G == 12 || G == 6, "attention DPAS split: 8 + 4 heads, or 6 in 8 rows");
+        // the DPAS split: 12 heads = 8 + 4 rows; 8 heads (Qwen4) = one 8-row call; 6 heads (TP4) = one 8-row call,
+        // rows 6-7 zero (a DPAS row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
+        static_assert(G == 12 || G == 8 || G == 6, "attention DPAS split: 8 + 4 heads, 8, or 6 in 8 rows");
         constexpr int kQA = G > 8 ? G : 8;  // A operand rows
         // q of this item's dims, [head][dims]: its 16-dim group, or (kLines) its quarter of the dims = four groups
         constexpr int kQd = kLines ? kD / kLq : 16;
@@ -1079,7 +1285,8 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
 template <bool TREE>
 class QsaMergeK;
 template <bool TREE = false>
-sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
+// row_tiles: partial slots per (row, kv head) in sc.part (attn's kT; qsa_dense_x's kXG)
+sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, int tpw = 1, int row_tiles = kT) {
   const int hq = s.hq(), hkv = s.hkv(), G = s.lgrp();  // this card's q heads per kv head (6 at TP4)
   const float *part = sc.part, *y = sc.y;
   const int32_t *sel_n = sc.sel_n, *rec = sw.rec;
@@ -1095,7 +1302,7 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
     const int nblk = (p + 1) / kQsaCompress;
     const int ntok = (nblk <= kQsaTopBlocks ? nblk : sel_n[r]) * kQsaCompress + (p + 1 - nblk * kQsaCompress);
     const int nt = ((ntok + kTile - 1) / kTile + tpw - 1) / tpw;  // partials: one per tpw tiles
-    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kT * G + hh) * kPartStride;
+    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * row_tiles * G + hh) * kPartStride;
     const size_t ts = static_cast<size_t>(G) * kPartStride;
     // loads first (8 tiles per round, dead slots re-read the last tile with weight 0): the
     // sum order is fixed, the loads overlap.
@@ -1256,6 +1463,13 @@ int pf_tiles() {
   return e && std::atoi(e) == 1 ? 1 : kQsaPfTiles;
 }
 
+// XEN_QSA_PFSEL=1: the prefill batches score on score_rows (one key read per batch), and past kSelPageMin blocks (with
+// QsaRowsScratch::gmax) score_rows writes page maxima and sel_rows selects. The same bits as 0.
+bool pf_sel() {
+  const char *e = std::getenv("XEN_QSA_PFSEL");  // read per call (host, once per layer): a test switches it
+  return e && std::atoi(e) != 0;
+}
+
 // The KV dtype's prep / attention instances (TREE: decode steps with tree segments).
 template <bool TREE = false>
 sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
@@ -1302,10 +1516,12 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     default: return attn<QsaKv::bf16, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
   }
 }
-// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 6 (four cards)
+// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 6 (four cards),
+// 8 (Qwen4: 16 q / 2 kv heads, one / two cards)
 template <bool TREE = false>
 sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
   if (s.kv_ways() > 1) return attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
+  if (s.lgrp() == 8) return attn_kv_g<8, TREE>(q, s, rows, c, sw, sc, tpw);
   return s.lgrp() == 6 ? attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE>(q, s, rows, c, sw, sc, tpw);
 }
 // XEN_DEC_PROFILE: the stage's stamp word (QsaScratch::stamps), when the caller asked for stamps (stamp_stage)
@@ -1358,11 +1574,13 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
   }
   stamp_stage(q, sc, QsaStage::attention);
 }
-// The heads' split and the attention kernel's groups (12 or 6 q heads per card and kv head).
+// The heads' split and the attention kernel's groups (12 or 6 q heads per card and kv head; 8 with whole kv heads per card).
 void check_heads(const QsaShape &s, const char *who) {
-  if (!s.split_ok() || s.grp() != 12 || (s.lgrp() != 12 && s.lgrp() != 6))
+  const bool g12 = s.grp() == 12 && (s.lgrp() == 12 || s.lgrp() == 6);
+  const bool g8 = s.grp() == 8 && s.lgrp() == 8 && s.kv_ways() == 1;
+  if (!s.split_ok() || !(g12 || g8))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12 q heads per kv head, 12 or 6 per card");
+                                "the attention kernel is built for 12 q heads per kv head (12 or 6 per card), or 8 (whole kv heads per card)");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {
@@ -1609,6 +1827,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     u.part = rs.part;
     return u;
   };
+  const bool psel = pf_sel();
   // score + select of rows [b, b + rows) (only when a row of them has more than 512 complete blocks: below that the
   // selection is every block, which attn / merge take directly); returns whether it launched
   auto select_rows = [&](int b, int rows) {
@@ -1616,7 +1835,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     const QsaScratch u = batch_of(b);
     const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);  // >= the batch's largest nblk
     if (blk_bound <= kQsaTopBlocks) return false;
-    e.score = traced(QsaStage::score, score<false>(q, rows, c, pos, blk_bound, u, stride));
+    if (psel && rs.gmax && blk_bound > kSelPageMin) {  // score_rows with page maxima, then sel_rows
+      e.score = traced(QsaStage::score, score_rows(q, rows, c, pos, blk_bound, u, stride, rs.gmax));
+      e.select = e.merge_sel = traced(QsaStage::select, sel_rows(q, rows, u.score, stride, rs.gmax, u.nblk, u));
+      return true;
+    }
+    e.score = traced(QsaStage::score, psel ? score_rows(q, rows, c, pos, blk_bound, u, stride) : score<false>(q, rows, c, pos, blk_bound, u, stride));
     // prefill batches: one select launch up to kQsaPfChunk blocks (no merge launch); past it kQsaChunk-block chunks.
     // An exact top-k: the same bits either way.
     const int pf_chunk = blk_bound <= kQsaPfChunk ? kQsaPfChunk : kQsaChunk;
@@ -1638,11 +1862,36 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
   const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
+  // XEN_PF_ATTN2 (above): rows [0, dense_end) on qsa_dense_x + merge (1) or qsa_dense_fa (2, 3). Not while a graph
+  // records (bound: the position is the replay's) nor with the split by tokens / the decode's tiling.
+  int dense_end = 0;
+  bool sparse_fa = false;  // XEN_PF_ATTN2=3: rows [dense_end, m) on qsa_sparse_fa after the loop's selects
+  GqaShape gs;
+  GqaCache gc;
+  if (const int mode = pf_attn2_mode(); mode >= 1 && !bound && !split && tpw == kQsaPfTiles && s.kv == QsaKv::i8v4 && s.lgrp() == 8 && s.hkv() <= 2) {
+    const int qb = pf_attn2_qb();
+    gs.hidden = s.hidden, gs.q_heads = s.attn_hq(), gs.kv_heads = s.hkv(), gs.cards = 1, gs.kv = s.kv, gs.head_dim = kD, gs.gate = true;
+    gc.k = c.k, gc.v = c.v, gc.ks = c.ks, gc.vs = c.vs, gc.pages = c.pages, gc.max_tokens = c.max_tokens;
+    gc.slot_pages = rec_stride >= kSegRec ? c.slot_pages : 0;  // bare position words: slot 0
+    sparse_fa = mode >= 3 && rec_stride >= kSegRec;            // (it reads the slot from the record)
+    const int64_t nd = std::clamp<int64_t>(int64_t{kQsaTopBlocks} * kQsaCompress + kQsaCompress - 1 - pos0, 0, m);
+    dense_end = static_cast<int>(nd / kQsaRowsBatch * kQsaRowsBatch);
+    if (dense_end > 0 && mode >= 2) e.attn = traced(QsaStage::attention, qsa_dense_fa(q, gs, dense_end, gc, words, rs.y, w.qkv.n, rs.q, rs.attn, qb));
+    if (dense_end > 0 && mode == 1) {  // bit for bit: attn's partials (K / V staged once per 16 rows), then merge
+      for (int c0 = 0; c0 < dense_end; c0 += kDenseXRows) {
+        const int n = std::min(kDenseXRows, dense_end - c0);
+        e.attn = traced(QsaStage::attention, qsa_dense_x(q, s.hkv(), s.attn_hq(), c0, n, gc, words, rs.q, rs.part));
+        const SegW pos{words + static_cast<size_t>(c0 / kM) * word_stride, rec_stride, 0};  // == pos0 + c0
+        const QsaScratch u = batch_of(c0);  // (u.part = rs.part)
+        e.merge = traced(QsaStage::attention, merge(q, s, n, w.qkv.n, pos, u, tpw, kQsaDenseXG));
+      }
+    }
+  }
   for (int b = 0; b < m; b += kQsaRowsBatch) {
     const int rows = std::min(kQsaRowsBatch, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
     if (!owner) select_rows(b, rows);
-    if (whole) continue;
+    if (whole || b < dense_end || sparse_fa) continue;  // (a dense batch selects nothing: its rows hold <= kQsaTopBlocks blocks)
     const QsaScratch u = batch_of(b);
     e.attn = traced(QsaStage::attention, attn_kv(q, s, rows, c, pos, u, tpw));
     if (split)  // the batch's states to the partner / pend
@@ -1650,6 +1899,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     else
       e.merge = traced(QsaStage::attention, merge(q, s, rows, w.qkv.n, pos, u, tpw));
   }
+  if (sparse_fa && dense_end < m)
+    e.attn = traced(QsaStage::attention, qsa_sparse_fa(q, gs, dense_end, m - dense_end, gc, words, rs.sel, rs.sel_n, rs.y, w.qkv.n, rs.q, rs.attn));
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;

@@ -30,6 +30,14 @@
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 
+namespace {
+// qwen4_moe's default switches (see the model constructor): HC norm in registers at hidden 2048, the 256-expert full route,
+// the 1-row MoE step in 3 launches (XEN_MOE_GEMV1), the prefill's QSA score and select in one key read (XEN_QSA_PFSEL),
+// the prefill's MoE block kernels at one card's inter 512 (XEN_PF_MOE2: the same bits as the segment kernels), and the
+// prefill's QSA rows at positions <= 2050 with K/V staged once per 16 rows (XEN_PF_ATTN2=1: the same bits as attn + merge).
+constexpr const char *kQwen4Defaults[] = {"XEN_HC_REG2048", "XEN_MOE_FULL256", "XEN_MOE_GEMV1", "XEN_QSA_PFSEL", "XEN_PF_MOE2", "XEN_PF_ATTN2"};
+}  // namespace
+
 namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
@@ -108,6 +116,22 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  // The DFlash drafter's target features (taps). Qwen4-35B-A3B's DFlash2 drafter (RadixArk, SpecForge) reads tap layer t
+  // as the attention mixer output of layer t + 1 (the hyper-connection read of the streams: per-stream norm, gated sum):
+  // greedy AL 4.25 on 24 chat prompts against 3.13 for the streams' mean (2026-12-04, its published values 4.66 pooled).
+  // Flash-Next (qwen4_exp) keeps the mean (not measured with the mixer output). XEN_DF_TAP=mean|mix overrides; s0..s3 =
+  // one stream instead of the mean (df_mean_cols).
+  df_tap_mix_ = mc.model_type() == "qwen4_moe";
+  if (const char *v = std::getenv("XEN_DF_TAP"); v && *v) df_tap_mix_ = std::string(v) == "mix";
+  // Qwen4-35B-A3B (qwen4_moe): its decode fast paths on by default (fed check and spec-decode equality on card B,
+  // 2026-12-04), and the prefill's XEN_QSA_PFSEL (the same bits: test_qsa's pf_compare). The list: kQwen4Defaults. An explicit XEN_...=0 turns one off. The kernels read these switches on first
+  // use, after this point; the MoE ones are read at library load, so they are set here as well.
+  if (mc.model_type() == "qwen4_moe") {
+    for (const char *k : kQwen4Defaults) setenv(k, "1", 0);
+    auto on = [](const char *k) { const char *v = std::getenv(k); return v && std::atoi(v) != 0; };
+    k::moe_set_full256(on("XEN_MOE_FULL256"));
+    k::moe_set_gemv1(on("XEN_MOE_GEMV1"));
+  }
   cap_ = std::max<int64_t>(64, (opt.context + 63) / 64 * 64);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
@@ -573,6 +597,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.cand_key = static_cast<uint32_t *>(dev(B * 16 * k::kQsaTopBlocks * 4));
         r.cand_id = static_cast<int32_t *>(dev(B * 16 * k::kQsaTopBlocks * 4));
         r.cand_n = static_cast<int32_t *>(dev(B * 16 * 4));
+        r.gmax = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_)) / 64 * B * 4));
         r.part = static_cast<float *>(dev(k::qsa_part_floats(qs_.shape_of(c)) / k::kQsaRows * B * 4));
         if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
           const int RR = static_cast<int>(rr);
@@ -1855,6 +1880,11 @@ void Model::dec_feature(int c, int rows, int feature) {
   auto &q = fab_.compute(c);
   Card &K = *cards_[static_cast<size_t>(c)];
   const bf16 *res = head_->residual(c);
+  if (df_tap_mix_) {  // the mixer's output (K.xa: every row on every card when the rows are not split by owner)
+    if (dec_by_owner(rows)) throw std::runtime_error("qwen38 model: the DFlash mixer-output tap on four cards (rows by owner) is not implemented");
+    dflash_->capture(c, q, feature, K.xa, rows, dflash_->step_features(c));
+    return;
+  }
   if (!dec_by_owner(rows)) {
     dflash_->capture_mean(c, q, feature, res, hs_.shape.streams, rows, dflash_->step_features(c));
     return;
