@@ -60,15 +60,19 @@ inline uint32_t ordered32(uint32_t b) {
   return (b & 0x7fffffffu) > 0x7f800000u ? 1u : o;
 }
 inline float route_sigmoid(float l) { return 1.f / (1.f + sycl::exp(-l)); }
+// MoeRouteMode::sqrt_softplus_norm (DeepSeek), as moe.cpp's route_sqrt_softplus: sqrt(softplus(l)), l > 20 gives l.
+inline float route_sqrt_softplus(float l) { return sycl::sqrt(l > 20.f ? l : sycl::log1p(sycl::exp(l))); }
 // The route fields of MoeShape (spec 6.1) for topk.
 struct RowsRoute {
   bool sig = false, sg_on = true;
+  bool sq = false;  // sqrt_softplus_norm (sig is also true): p = sqrt(softplus(l)), w = p / (sum + floor) * scale
   const float *bias = nullptr;  // sigmoid_norm with route_bias: device fp32 [experts]
   float scale = 1.f, floor = 0.f;
 };
 inline RowsRoute rows_route(const MoeShape &s, const MoeWeights &w) {
   RowsRoute r;
-  r.sig = s.route == MoeRouteMode::sigmoid_norm, r.sg_on = s.shared_gate;
+  r.sq = s.route == MoeRouteMode::sqrt_softplus_norm;
+  r.sig = s.route == MoeRouteMode::sigmoid_norm || r.sq, r.sg_on = s.shared_gate;
   r.bias = s.route_bias ? w.route_bias : nullptr, r.scale = s.route_scale, r.floor = s.route_floor;
   return r;
 }
@@ -197,7 +201,7 @@ inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const f
     const int e = x * kLanes + lane;
     uint32_t k = 0u;
     if (e < E) {
-      const float p = route_sigmoid(lr[e]);
+      const float p = rp.sq ? route_sqrt_softplus(lr[e]) : route_sigmoid(lr[e]);
       k = ordered32(sycl::bit_cast<uint32_t>(rp.bias ? p + rp.bias[e] : p));
     }
     key[x] = k;
@@ -217,10 +221,10 @@ inline void topk_row_sig(const sycl::sub_group &sg, int r, int E, int K, const f
     for (int x = 0; x < PER; ++x) key[x] = x * kLanes + lane == win ? 0u : key[x];
     if (lane == j) my_e = win == kNone ? 0 : win;
   }
-  const float pv = lane < K ? route_sigmoid(lr[my_e]) : 0.f;
+  const float pv = lane < K ? (rp.sq ? route_sqrt_softplus(lr[my_e]) : route_sigmoid(lr[my_e])) : 0.f;
   float z = 0.f;
   for (int k2 = 0; k2 < K; ++k2) z += sycl::select_from_group(sg, pv, k2);
-  const float d = z < rp.floor ? rp.floor : z;
+  const float d = rp.sq ? z + rp.floor : z < rp.floor ? rp.floor : z;
   if (lane < K) {
     ids[static_cast<size_t>(r) * K + lane] = my_e;
     topw[static_cast<size_t>(r) * K + lane] = pv / d * rp.scale;
@@ -956,7 +960,7 @@ MoeRowsSizes moe_rows_sizes(const MoeShape &s, int rows_max, int router_n) {
   z.sg = R;
   z.row = A;
   z.seg = static_cast<size_t>(moe_rows_max_segs(s, rows_max)) * 4;
-  z.h = A * s.inter_local();
+  z.h = A * (s.iq ? iq_h_cols(s.inter_local()) : s.inter_local());  // IQ: dn_k columns (DeepSeek 1,280; GLM inter_c)
   z.y = A * s.hidden;
   z.sgu = Rs * 2 * s.shared_inter;
   z.sh = Rs * s.shared_inter;
@@ -984,8 +988,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     throw std::invalid_argument("moe_rows: W4A8 and rot need 64-column cards (TP4's 160 columns per card run W4A16 without rot)");
   if (a8 && (!sc.xq || !sc.xs || !sc.hq || !sc.hs)) throw std::invalid_argument("moe_rows: W4A8 without its scratch");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
+  if (s.route != MoeRouteMode::softmax_topk && s.route != MoeRouteMode::sigmoid_norm && s.route != MoeRouteMode::sqrt_softplus_norm)
+    throw std::invalid_argument("moe_rows: MoeShape::route must be softmax_topk, sigmoid_norm or sqrt_softplus_norm");
   if (s.route == MoeRouteMode::softmax_topk && (s.route_bias || s.route_scale != 1.f || s.route_floor != 0.f))
-    throw std::invalid_argument("moe_rows: route_bias, route_scale and route_floor need MoeRouteMode::sigmoid_norm");
+    throw std::invalid_argument("moe_rows: route_bias, route_scale and route_floor need MoeRouteMode::sigmoid_norm or sqrt_softplus_norm");
   if (s.route_bias && !w.route_bias) throw std::invalid_argument("moe_rows: MoeShape::route_bias needs MoeWeights::route_bias");
   if (w.router.n < s.experts + (s.shared_gate ? 1 : 0)) throw std::invalid_argument("moe_rows: the router has too few rows");
   if (!(s.route_floor >= 0.f) || !std::isfinite(s.route_scale) || s.topk < 1 || s.topk > s.experts)

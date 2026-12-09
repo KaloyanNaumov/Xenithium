@@ -2,7 +2,8 @@
 // synthetic weights, 90 calls chained (45 layers x 2, distinct fn per call: 71 MB, more than the L2).
 // Prints the median GPU time of each launch, the span per pair with host submission and with a recorded graph, and the
 // share of the read floor (590 GB/s). Target (spec 9): 13 us for the pair, pass at 20 us.
-// Usage: xenithium-bench-mhc [--rows N] [--reps R]   (pick the card with ZE_AFFINITY_MASK)
+// --ds 1: DeepSeek-V4.1 (hidden 5120, eps 1e-6, norm_eps 1e-20, lag_pre with prev = the mix buffer); target 15 us, pass 22 us.
+// Usage: xenithium-bench-mhc [--rows N] [--reps R] [--ds 1]   (pick the card with ZE_AFFINITY_MASK)
 #include <algorithm>
 #include <cstdio>
 #include <random>
@@ -32,11 +33,12 @@ double median(std::vector<double> v) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  int rows = 1, reps = 20;
+  int rows = 1, reps = 20, ds = 0;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string a = argv[i], v = argv[i + 1];
     if (a == "--rows") rows = std::stoi(v);
     else if (a == "--reps") reps = std::stoi(v);
+    else if (a == "--ds") ds = std::stoi(v);
     else {
       std::fprintf(stderr, "unknown argument %s\n", a.c_str());
       return 2;
@@ -49,6 +51,8 @@ int main(int argc, char **argv) {
     auto &q = f.compute(0);
     k::MhcShape s;
     s.rows_cap = std::max(rows, 32);
+    if (ds) s.hidden = 5120, s.eps = 1e-6f, s.norm_eps = 1e-20f, s.lag_pre = true;
+    const double target = ds ? 15.0 : 13.0, pass = ds ? 22.0 : 20.0;
     const int H = s.hidden, K = s.width();
     std::mt19937 rng(7);
     std::normal_distribution<float> n01(0.f, 1.f);
@@ -82,7 +86,7 @@ int main(int argc, char **argv) {
 
     auto chain = [&](std::vector<sycl::event> *pre, std::vector<sycl::event> *post) {
       for (int c = 0; c < NC; ++c) {
-        sycl::event a = k::mhc_pre(q, s, rows, resd, w[c], sc, nwd, xd, mixd).done;
+        sycl::event a = k::mhc_pre(q, s, rows, resd, w[c], sc, nwd, xd, mixd, mixd).done;
         sycl::event b = k::mhc_post(q, s, rows, resd, blockd, mixd);
         if (pre) pre->push_back(a);
         if (post) post->push_back(b);
@@ -90,10 +94,10 @@ int main(int argc, char **argv) {
     };
     // the decode step's sequence with the fused launch: pre, post_pre x (NC - 1), post
     auto fused = [&](std::vector<sycl::event> *ev) {
-      sycl::event e = k::mhc_pre(q, s, rows, resd, w[0], sc, nwd, xd, mixd).done;
+      sycl::event e = k::mhc_pre(q, s, rows, resd, w[0], sc, nwd, xd, mixd, mixd).done;
       if (ev) ev->push_back(e);
       for (int c = 1; c < NC; ++c) {
-        e = k::mhc_post_pre(q, s, rows, resd, blockd, w[c], sc, nwd, xd, mixd).done;
+        e = k::mhc_post_pre(q, s, rows, resd, blockd, w[c], sc, nwd, xd, mixd, mixd).done;
         if (ev) ev->push_back(e);
       }
       e = k::mhc_post(q, s, rows, resd, blockd, mixd);
@@ -150,7 +154,8 @@ int main(int argc, char **argv) {
                 mp, mq, mp + mq, median(span), median(gspan), floor_us, 100.0 * floor_us / (mp + mq));
     std::printf("fused: post_pre %.2f us | graph span per mixer (pre, post_pre x %d, post) %.2f us\n", median(tfused), NC - 1, median(fspan));
     const double best = std::min(median(gspan), median(fspan));
-    std::printf("target 13 us, pass 20 us (graph span per pair, best of the two sequences: %.2f us): %s\n", best, best <= 20.0 ? "PASS" : "FAIL");
+    std::printf("%starget %.0f us, pass %.0f us (graph span per pair, best of the two sequences: %.2f us): %s\n", ds ? "ds41 lag: " : "", target, pass, best,
+                best <= pass ? "PASS" : "FAIL");
     for (auto *p : mem) f.release(p);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

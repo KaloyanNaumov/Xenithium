@@ -33,12 +33,38 @@ struct IqBlobLayout {
   int hidden = 0, inter = 0, cards = 2;
   size_t gate = 0, up = 0, down = 0;  // section offsets in a card blob (each a multiple of 64)
   size_t bytes = 0, stride = 0;  // payload; stride = bytes rounded up to 4 KiB
+  // An inter_c that is not a multiple of 256 (DeepSeek: 1,152 = 4.5 super-blocks on 2 cards, 576 = 2.25 on 4). Card c
+  // takes the whole super-blocks dn_first(c) .. dn_first(c) + dn_nb() - 1 of every down row (DeepSeek, 2 cards: card 0
+  // blocks 0..4, card 1 blocks 4..8; 4 cards: blocks 0..2, 2..4, 4..6, 6..8). Its down input is a buffer of dn_k()
+  // values: its inter_c h values at offset h_off(c), the other values 0.
+  int dn_blocks = 0;  // super-blocks of one card's part of a down row. 0 = inter_c() / 256 (GLM). DeepSeek: 5 (4 cards: 3)
+  int h_pad = 0;  // dn_k() - inter_c(). 0 (GLM). DeepSeek: 128 (4 cards: 192)
   int inter_c() const { return inter / cards; }
+  int dn_nb() const { return dn_blocks ? dn_blocks : inter_c() / 256; }
+  int dn_k() const { return dn_nb() * 256; }  // k of one card's part of a down row
+  int dn_first(int card) const { return card * inter_c() / 256; }  // first super-block of the card's part of a down row
+  // The card's first h column in its dn_k() window. 2 cards: card x h_pad. DeepSeek on 4 cards: 0, 64, 128, 192
+  int h_off(int card) const { return card * inter_c() - dn_first(card) * 256; }
   int gu_row_bytes() const { return hidden / 256 * iq_block_bytes(gu); }  // one gate or up row (k = hidden)
-  int dn_row_bytes() const { return inter_c() / 256 * iq_block_bytes(dn); }  // one card's part of a down row
+  int dn_row_bytes() const { return dn_nb() * iq_block_bytes(dn); }  // one card's part of a down row
 };
 
-// Requirements: hidden % 256 == 0, inter % (256 * cards) == 0.
+// Columns of one h row for an IQ layout of inter_c columns per card: dn_k() (inter_c rounded up to 256; GLM: inter_c).
+inline int iq_h_cols(int inter_c) { return (inter_c + 255) / 256 * 256; }
+
+// True when every card's inter / cards columns are inside its dn_nb() whole super-blocks of a down row (iq_tp_layout's
+// requirement on inter): inter_c % 256 == 0 (GLM), 2 cards with inter_c % 256 == 128 (DeepSeek), or 4 cards with
+// inter_c % 256 == 64 (DeepSeek: 576) or 128.
+inline bool iq_tp_split_ok(int inter, int cards) {
+  if (cards < 1 || inter <= 0 || inter % 256 || inter % cards) return false;
+  const int ic = inter / cards, nb = (ic + 255) / 256;
+  for (int c = 0; c < cards; ++c)
+    if (c * ic % 256 + ic > nb * 256) return false;
+  return true;
+}
+
+// Requirements: hidden % 256 == 0 and iq_tp_split_ok(inter, cards). An inter_c that is not a multiple of 256 (DeepSeek):
+// dn_blocks = inter_c / 256 + 1, h_pad = dn_k - inter_c.
 inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, IqType dn) {
   auto up64 = [](size_t v) { return (v + 63) / 64 * 64; };
   IqBlobLayout l;
@@ -47,6 +73,10 @@ inline IqBlobLayout iq_tp_layout(int hidden, int inter, int cards, IqType gu, Iq
   l.hidden = hidden;
   l.inter = inter;
   l.cards = cards;
+  if (l.inter_c() % 256) {
+    l.dn_blocks = l.inter_c() / 256 + 1;
+    l.h_pad = l.dn_k() - l.inter_c();
+  }
   const size_t gu_bytes = size_t(l.inter_c()) * l.gu_row_bytes();
   l.gate = 0;
   l.up = up64(l.gate + gu_bytes);
@@ -61,6 +91,7 @@ struct IqExpertView {
   const uint8_t *gate = nullptr;  // inter_c rows x gu_row_bytes, contiguous: this card's gate rows
   const uint8_t *up = nullptr;  // the same for up
   const uint8_t *down = nullptr;  // row n (n = 0..hidden-1) at down + n * dn_stride: dn_row_bytes of this card's k range
+  // (GGUF in place: the row's super-blocks from dn_first(card))
   uint32_t dn_stride = 0;  // card blob: dn_row_bytes. GGUF in place: inter / 256 * iq_block_bytes(dn)
 };
 
@@ -83,7 +114,8 @@ void moe_iq_ref(const IqBlobLayout &, const IqExpertView &card0, const IqExpertV
                 const float *x, float *y);
 
 // Dequantise one row of n weights (n % 256 == 0) of type t into fp32, with the values of llama.cpp's
-// dequantize_row_iq*, bit for bit. For iq2_xxs, iq2_s, iq3_xxs, iq4_xs; other types throw std::invalid_argument.
+// dequantize_row_iq*, bit for bit. For iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq4_xs, iq1_m; other types throw
+// std::invalid_argument.
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n);
 
 }  // namespace xenithium::kernels

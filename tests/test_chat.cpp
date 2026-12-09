@@ -322,6 +322,32 @@ int main(int argc, char **argv) {
     }
   }
 
+  // DeepSeek-V4.1-Flash (arch deepseek41): the Jinja renderer over its template (tests/data/deepseek41_chat_template.jinja)
+  // against llama.cpp's renders, and its DSML parser. It has no built-in renderer.
+  size_t ds_render = 0, ds_parser = 0;
+  {
+    json::Value ds;
+    auto fmt_ds = text::open_chat_format("deepseek41");
+    if (check(fmt_ds != nullptr, "open_chat_format(deepseek41)") && load_golden(default_golden("chat_golden_deepseek41.json"), ds)) {
+      auto named = [](const json::Value &c, const std::string &prefix) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string(prefix + *c.get_string("name")));
+        return cc;
+      };
+      const auto &r = ds.get_array("render")->arr;
+      std::string note;
+      auto jf = text::open_chat_format("deepseek41", "", default_golden("deepseek41_chat_template.jinja"), &note);
+      if (check(jf != nullptr, "jinja deepseek41: " + note)) {
+        for (const auto &c : r) render_case(*jf, named(c, "jinja-deepseek41/"));
+      }
+      const auto &pc = ds.get_array("parser")->arr;
+      for (const auto &c : pc) parser_case(*fmt_ds, named(c, "deepseek41/"));
+      ds_render = r.size(), ds_parser = pc.size();
+    } else {
+      check(false, "chat_golden_deepseek41.json");
+    }
+  }
+
   // The Jinja renderer (text/jinja.hpp) over each checkpoint's own template against the same golden renders: the
   // interpreter's gate. A checkpoint that is not on this machine is skipped.
   size_t jinja_cases = 0;
@@ -356,8 +382,9 @@ int main(int argc, char **argv) {
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
-              "glm53 %zu render (+ jinja), %zu parser; jinja %zu render cases\n",
-              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, glm_render, glm_parser, jinja_cases);
+              "glm53 %zu render (+ jinja), %zu parser; deepseek41 %zu jinja render, %zu parser; jinja %zu render cases\n",
+              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, glm_render, glm_parser, ds_render, ds_parser,
+              jinja_cases);
   std::printf("chat: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

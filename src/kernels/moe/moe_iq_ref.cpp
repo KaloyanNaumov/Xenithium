@@ -1,6 +1,6 @@
 // Xenithium · host reference of the routed IQ expert math at TP (moe_iq.hpp, spec 6.2) and the IQ dequantisers.
-// The dequantisers give the values of llama.cpp's dequantize_row_iq2_xxs / iq2_s / iq3_xxs / iq4_xs bit for bit: the
-// same fp32 operations in the same order (layouts and tables: kernels/tile/iq_tile.hpp).
+// The dequantisers give the values of llama.cpp's dequantize_row_iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq4_xs / iq1_m bit
+// for bit: the same fp32 operations in the same order (layouts and tables: kernels/tile/iq_tile.hpp).
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/iq_tile.hpp"
 
@@ -70,6 +70,41 @@ void dq_iq2_xxs(const uint8_t *b, float *y) {
   }
 }
 
+void dq_iq2_xs(const uint8_t *b, float *y) {
+  const float d = half2f(ld16(b));
+  const uint8_t *sc = b + iq::kIq2xsScales;
+  for (int ib = 0; ib < 8; ++ib) {
+    const float db[2] = {d * (0.5f + static_cast<float>(sc[ib] & 0xf)) * 0.25f, d * (0.5f + static_cast<float>(sc[ib] >> 4)) * 0.25f};
+    for (int l = 0; l < 4; ++l) {
+      const uint16_t q = ld16(b + iq::kIq2xsQs + 2 * (4 * ib + l));
+      const uint64_t g = iq::iq2xs_grid[q & 511];
+      const uint8_t s = iq::ksigns_iq2xs[q >> 9];
+      for (int j = 0; j < 8; ++j) y[j] = db[l / 2] * grid_byte(g, j) * sgn(s, j);
+      y += 8;
+    }
+  }
+}
+
+void dq_iq1_m(const uint8_t *b, float *y) {
+  uint16_t sc[4];
+  for (int i = 0; i < 4; ++i) sc[i] = ld16(b + iq::kIq1mScales + 2 * i);
+  const float d = half2f(static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)));
+  const uint8_t *qs = b + iq::kIq1mQs, *qh = b + iq::kIq1mQh;
+  for (int ib = 0; ib < 8; ++ib) {
+    const float dl[2] = {d * static_cast<float>(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1),
+                         d * static_cast<float>(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1)};
+    for (int l = 0; l < 4; ++l) {
+      const int nib = (qh[l / 2] >> (4 * (l % 2))) & 0xf;
+      const uint64_t g = iq::iq1s_grid[qs[l] | (nib & 7) << 8];
+      const float delta = nib & 8 ? -iq::kIq1mDelta : iq::kIq1mDelta;
+      for (int j = 0; j < 8; ++j) y[j] = dl[l / 2] * (static_cast<float>(static_cast<int8_t>((g >> (8 * j)) & 0xffu)) + delta);
+      y += 8;
+    }
+    qs += 4;
+    qh += 2;
+  }
+}
+
 void dq_iq2_s(const uint8_t *b, float *y) {
   const float d = half2f(ld16(b));
   const uint8_t *qs = b + iq::kIq2sQs, *signs = b + iq::kIq2sSigns, *qh = b + iq::kIq2sQh, *sc = b + iq::kIq2sScales;
@@ -126,25 +161,28 @@ void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
   void (*f)(const uint8_t *, float *) = nullptr;
   switch (t) {
     case IqType::iq2_xxs: f = dq_iq2_xxs; break;
+    case IqType::iq2_xs: f = dq_iq2_xs; break;
     case IqType::iq2_s: f = dq_iq2_s; break;
     case IqType::iq3_xxs: f = dq_iq3_xxs; break;
     case IqType::iq4_xs: f = dq_iq4_xs; break;
-    default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_s, iq3_xxs, iq4_xs only)");
+    case IqType::iq1_m: f = dq_iq1_m; break;
+    default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq4_xs, iq1_m only)");
   }
   const int bs = iq_block_bytes(t);
   for (int i = 0; i < n / 256; ++i) f(src + static_cast<size_t>(i) * bs, dst + static_cast<size_t>(i) * 256);
 }
 
 // Dots accumulate in double (a float x float product is exact in double, so an FMA contraction gives the same bits).
-// h: [rows][2 inter_c], card 0's columns first, then card 1's (the order of the k sum of y).
+// h: [rows][2 inter_c], card 0's columns first, then card 1's (the order of the k sum of y). A card's part of a down row
+// has dn_k() weights: its inter_c columns start at c * h_pad (the other weights meet the zero h values of the card).
 void moe_iq_ref(const IqBlobLayout &l, const IqExpertView &card0, const IqExpertView &card1, float act_clamp, int rows,
                 const float *x, float *y) {
-  if (l.cards != 2 || l.hidden <= 0 || l.hidden % 256 || l.inter <= 0 || l.inter % (256 * l.cards) || rows < 0)
-    throw std::invalid_argument("moe_iq_ref: needs cards == 2, hidden % 256 == 0, inter % 512 == 0, rows >= 0");
-  const int H = l.hidden, Ic = l.inter_c(), I2 = 2 * Ic;
+  if (l.cards != 2 || l.hidden <= 0 || l.hidden % 256 || l.inter <= 0 || l.inter % 256 || l.dn_k() != l.inter_c() + l.h_pad || rows < 0)
+    throw std::invalid_argument("moe_iq_ref: needs cards == 2, hidden % 256 == 0, inter % 256 == 0, dn_k == inter_c + h_pad, rows >= 0");
+  const int H = l.hidden, Ic = l.inter_c(), I2 = 2 * Ic, K = l.dn_k();
   const size_t gub = static_cast<size_t>(l.gu_row_bytes());
   const double c = act_clamp;
-  std::vector<float> xb(static_cast<size_t>(rows) * H), h(static_cast<size_t>(rows) * I2), wg(H), wu(H), wd(I2);
+  std::vector<float> xb(static_cast<size_t>(rows) * H), h(static_cast<size_t>(rows) * I2), wg(H), wu(H), wd(I2), wk(K);
   for (size_t i = 0; i < xb.size(); ++i) xb[i] = bf16_round(x[i]);
   const IqExpertView *v[2] = {&card0, &card1};
   for (int cd = 0; cd < 2; ++cd) {
@@ -165,8 +203,10 @@ void moe_iq_ref(const IqBlobLayout &l, const IqExpertView &card0, const IqExpert
     }
   }
   for (int n = 0; n < H; ++n) {
-    iq_dequant_row(l.dn, card0.down + static_cast<size_t>(n) * card0.dn_stride, wd.data(), Ic);
-    iq_dequant_row(l.dn, card1.down + static_cast<size_t>(n) * card1.dn_stride, wd.data() + Ic, Ic);
+    iq_dequant_row(l.dn, card0.down + static_cast<size_t>(n) * card0.dn_stride, wk.data(), K);
+    std::copy(wk.begin(), wk.begin() + Ic, wd.begin());
+    iq_dequant_row(l.dn, card1.down + static_cast<size_t>(n) * card1.dn_stride, wk.data(), K);
+    std::copy(wk.begin() + l.h_pad, wk.begin() + l.h_pad + Ic, wd.begin() + Ic);
     for (int r = 0; r < rows; ++r) {
       const float *hr = h.data() + static_cast<size_t>(r) * I2;
       double a = 0;

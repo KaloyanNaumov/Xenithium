@@ -10,9 +10,9 @@ xenithium_kernel_family(gemm
   SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp
   XL      w4a16_rows.cpp onednn_pf.cpp)
 xenithium_kernel_family(attention
-  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp mla.cpp
+  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp mla.cpp csa.cpp csa_proj.cpp csa_index.cpp
   XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp
-  REF     qsa_ref.cpp mla_ref.cpp)
+  REF     qsa_ref.cpp mla_ref.cpp csa_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp kda.cpp
   XL      gdn_scan.cpp gdn_core8.cpp gdn_core16.cpp
@@ -25,8 +25,8 @@ xenithium_kernel_family(residual
   SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp mhc.cpp
   REF     mhc_ref.cpp)
 xenithium_kernel_family(embed
-  SOURCES embed_aff.cpp ple.cpp
-  REF     ple_ref.cpp)
+  SOURCES embed_aff.cpp ple.cpp engram.cpp
+  REF     ple_ref.cpp engram_ref.cpp)
 xenithium_kernel_family(head
   SOURCES head.cpp logprob.cpp)
 xenithium_kernel_family(drafter

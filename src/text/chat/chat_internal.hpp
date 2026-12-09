@@ -210,4 +210,7 @@ std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools,
 namespace xenithium::text {
 // GLM-5.3-Flash's format (parser_glm53.cpp): its template rendered by hand + the GLM-4.7 parser, reasoning always on.
 std::unique_ptr<ChatFormat> make_glm53_chat_format();
+// DeepSeek-V4.1-Flash's format (parser_deepseek41.cpp): DSML tool calls + <think> reasoning; the prompt comes from the
+// checkpoint's chat_template.jinja (no built-in renderer).
+std::unique_ptr<ChatFormat> make_deepseek41_chat_format();
 }  // namespace xenithium:text
