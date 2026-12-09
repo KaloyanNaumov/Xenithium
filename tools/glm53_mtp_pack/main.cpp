@@ -1,10 +1,11 @@
-// xenithium-glm53-mtp-pack --gguf DIR --out OUT [--threads 8] [--experts N]
+// xenithium-glm53-mtp-pack --gguf DIR --out OUT [--format iq4|iq3|iq2] [--threads 8] [--experts N]
 // The MTP sidecar of GLM-5.3-Flash (arch/glm53/mtp_drafter.hpp) from the GGUF files (UD-IQ2_XXS or UD-IQ4_XS): block 45
 // only, the trunk is not read.
 //   OUT/mtp-00.safetensors       every non-expert tensor of block 45 under its GGUF name (matrices BF16, vectors F32)
-//   OUT/native/mtp-experts.xiq   the 288 routed experts: gate and up as IQ4_XS, down as Q6_K (from Q2_K / Q3_K / Q4_K)
+//   OUT/native/mtp-experts.xiq   the 288 routed experts (from Q2_K / Q3_K / Q4_K) in the types of --format: iq4 (default) =
+//                                gate and up IQ4_XS, down Q6_K; iq3 = IQ3_S, IQ4_XS; iq2 = IQ2_XXS, IQ3_XXS
 //   OUT/native/XIQ.json          the expert manifest (one layer, first_layer 45)
-//   OUT/SOURCE.txt               the source shards and the repack error of each expert tensor
+//   OUT/SOURCE.txt               the format, the source shards and the repack error of each expert tensor
 // --experts N (development): repack the first N experts only; the others' bytes stay zero.
 // Safe to run again: every file is written as NAME.part and renamed at its end.
 #include <fcntl.h>
@@ -143,7 +144,7 @@ struct Section {
 };
 
 int run(int argc, char **argv) {
-  std::string src, out;
+  std::string src, out, format = "iq4";
   int threads = 8, limit = -1;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -153,11 +154,16 @@ int run(int argc, char **argv) {
     };
     if (a == "--gguf") src = val();
     else if (a == "--out") out = val();
+    else if (a == "--format") format = val();
     else if (a == "--threads") threads = std::stoi(val());
     else if (a == "--experts") limit = std::stoi(val());
     else throw std::runtime_error("unknown option " + a);
   }
-  if (src.empty() || out.empty()) throw std::runtime_error("usage: xenithium-glm53-mtp-pack --gguf DIR --out OUT [--threads 8] [--experts N]");
+  if (src.empty() || out.empty()) throw std::runtime_error("usage: xenithium-glm53-mtp-pack --gguf DIR --out OUT [--format iq4|iq3|iq2] [--threads 8] [--experts N]");
+  const g53::MtpFormat *fmt = nullptr;
+  for (const g53::MtpFormat &f : g53::kMtpFormats)
+    if (format == f.name) fmt = &f;
+  if (!fmt) throw std::runtime_error("--format " + format + " (iq4, iq3, iq2)");
   const GgufModel g = GgufModel::open(src);
   const std::string A = g.get_str("general.architecture") + ".";
   const int hidden = static_cast<int>(g.get_int(A + "embedding_length")), inter = static_cast<int>(g.get_int(A + "expert_feed_forward_length"));
@@ -178,7 +184,7 @@ int run(int argc, char **argv) {
   std::printf("mtp-pack: %s: %zu tensors, %.3f GB\n", g53::kMtpDenseFile, dense.size(), static_cast<double>(dense_bytes) / 1e9);
   std::fflush(stdout);
 
-  Section sec[3] = {{&G, "gate", k::IqType::iq4_xs, hidden, inter, 0, 0, {}}, {&U, "up", k::IqType::iq4_xs, hidden, inter, 0, 0, {}}, {&D, "down", k::IqType::q6_k, inter, hidden, 0, 0, {}}};
+  Section sec[3] = {{&G, "gate", fmt->gu, hidden, inter, 0, 0, {}}, {&U, "up", fmt->gu, hidden, inter, 0, 0, {}}, {&D, "down", fmt->dn, inter, hidden, 0, 0, {}}};
   uint64_t off = 0;
   for (Section &s : sec) {
     s.offset = off;
@@ -240,9 +246,9 @@ int run(int argc, char **argv) {
   Value layer = Value::object();
   layer.set("m", Value::integer(0));
   layer.set("layer", Value::integer(g53::kMtpLayer));
-  layer.set("gu", Value::string("iq4_xs"));
-  layer.set("dn", Value::string("q6_k"));
-  std::string source = "MTP sidecar of block " + std::to_string(g53::kMtpLayer) + (limit < experts ? " (the first " + std::to_string(limit) + " experts only)\n" : "\n");
+  layer.set("gu", Value::string(g53::mtp_type_name(fmt->gu)));
+  layer.set("dn", Value::string(g53::mtp_type_name(fmt->dn)));
+  std::string source = "MTP sidecar of block " + std::to_string(g53::kMtpLayer) + ", format " + fmt->name + (limit < experts ? " (the first " + std::to_string(limit) + " experts only)\n" : "\n");
   for (const auto &sh : g.shards()) source += "gguf " + sh.path + " size " + std::to_string(sh.file_bytes) + " mtime " + std::to_string(sh.mtime) + "\n";
   for (const Section &s : sec) {
     Value r = Value::object();
@@ -252,7 +258,7 @@ int run(int argc, char **argv) {
     layer.set(s.key, std::move(r));
     char line[256];
     std::snprintf(line, sizeof line, "%s %s -> %s: %lld weights, rel rms error %.6f, max abs error %.4g, not finite %lld\n", s.key,
-                  xenithium::model::ggml_type_name(s.t->type), s.dst == k::IqType::q6_k ? "q6_k" : "iq4_xs", static_cast<long long>(s.st.n), s.st.rel_rms(),
+                  xenithium::model::ggml_type_name(s.t->type), g53::mtp_type_name(s.dst), static_cast<long long>(s.st.n), s.st.rel_rms(),
                   s.st.max_abs, static_cast<long long>(s.st.bad));
     source += line;
     std::printf("mtp-pack: %s", line);

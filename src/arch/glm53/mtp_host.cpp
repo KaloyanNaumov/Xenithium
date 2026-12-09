@@ -1,5 +1,5 @@
-// Xenithium · glm53 MTP drafter, host part: the expert repack (Q2_K / Q3_K / Q4_K -> IQ4_XS / Q6_K) and the fp32
-// reference of one draft pass. Semantics and the sidecar format: xenithium/arch/glm53/mtp_drafter.hpp.
+// Xenithium · glm53 MTP drafter, host part: the expert repack (Q2_K / Q3_K / Q4_K -> IQ4_XS / Q6_K / IQ3_S / IQ3_XXS /
+// IQ2_XXS) and the fp32 reference of one draft pass. Semantics and the sidecar format: xenithium/arch/glm53/mtp_drafter.hpp.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -8,6 +8,7 @@
 #include <string>
 
 #include "xenithium/arch/glm53/mtp_drafter.hpp"
+#include "xenithium/kernels/tile/iq_tile.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -129,7 +130,159 @@ double iq4_assign(const float *v, float dl, uint8_t *idx) {
   return err;
 }
 
+// ---- IQ2_XXS / IQ3_XXS / IQ3_S ------------------------------------------------------------------------------------------
+// A grid as float columns: entry e holds G magnitudes mag[j][e]; hn[e] = half its squared norm.
+template <int G, int N>
+struct IqGrid {
+  alignas(64) float mag[G][N] = {}, hn[N] = {};
+  template <typename T>
+  constexpr explicit IqGrid(const T *table) {
+    for (int e = 0; e < N; ++e)
+      for (int j = 0; j < G; ++j) {
+        mag[j][e] = static_cast<float>((table[e] >> (8 * j)) & 0xff);
+        hn[e] += 0.5f * mag[j][e] * mag[j][e];
+      }
+  }
+};
+constexpr IqGrid<8, 256> kGrid2xxs(k::iq::iq2xxs_grid);
+constexpr IqGrid<4, 256> kGrid3xxs(k::iq::iq3xxs_grid);
+constexpr IqGrid<4, 512> kGrid3s(k::iq::iq3s_grid);
+constexpr int kIqScaleTries = 10;  // real scales tried per 32 weights: the largest |weight| at 0.5 .. 1.4 of the grid's top
+
+// The largest dot[e] - s x hn[e] over a grid's entries: a group's squared error at scale s is |a|^2 - 2 s x it.
+// entry (may be null) gets that entry. 16 independent maxima: the loops vectorise with no reordering.
+template <int N>
+float grid_best(const float *dot, const float *hn, float s, uint16_t *entry) {
+  alignas(64) float sc[N];
+  for (int e = 0; e < N; ++e) sc[e] = dot[e] - s * hn[e];
+  float m[16];
+  for (int l = 0; l < 16; ++l) m[l] = sc[l];
+  for (int e = 16; e < N; e += 16)
+    for (int l = 0; l < 16; ++l) m[l] = m[l] < sc[e + l] ? sc[e + l] : m[l];
+  float best = m[0];
+  for (int l = 1; l < 16; ++l) best = std::max(best, m[l]);
+  if (entry) {
+    int e = 0;
+    while (e < N - 1 && sc[e] != best) ++e;
+    *entry = static_cast<uint16_t>(e);
+  }
+  return best;
+}
+
+// The search of one super-block on a grid of N entries of G weights; weight = d x unit x (0.5 + scale) x magnitude x
+// sign. Per 32 weights: the real scale of least squared error (kIqScaleTries tries, each group on its nearest entry).
+// d = the fp16 that puts the largest real scale at code 15. Then per 32 weights the code (the nearest and its two
+// neighbours) and the entries of least squared error. sign[32]: bit j = weight j of the 8 is negative. parity: only sign
+// bytes with an even count of bits exist (ksigns_iq2xs); an odd one flips the weight of smallest magnitude, and the
+// search takes that weight's target as negative. Returns d's fp16 bits; 0 = an all-zero block (nothing else is set).
+template <int G, int N>
+uint16_t iq_grid_search(const IqGrid<G, N> &t, const float *v, float unit, float top, bool parity, uint8_t *scale, uint16_t *entry, uint8_t *sign) {
+  constexpr int kGroups = 32 / G;
+  alignas(64) float dot[8][kGroups][N];
+  float r[8], rmax = 0;
+  for (int ib = 0; ib < 8; ++ib) {
+    float a[32], amax = 0;
+    for (int l = 0; l < 4; ++l) {
+      const float *x = v + ib * 32 + l * 8;
+      float *al = a + l * 8;
+      int bits = 0, small = 0;
+      for (int j = 0; j < 8; ++j) {
+        al[j] = std::fabs(x[j]);
+        bits |= (x[j] < 0.f) << j;
+        if (al[j] < al[small]) small = j;
+        amax = std::max(amax, al[j]);
+      }
+      if (parity && __builtin_popcount(static_cast<unsigned>(bits)) % 2) al[small] = -al[small], bits ^= 1 << small;
+      sign[ib * 4 + l] = static_cast<uint8_t>(bits);
+    }
+    for (int g = 0; g < kGroups; ++g) {
+      float *d = dot[ib][g];
+      for (int e = 0; e < N; ++e) d[e] = a[g * G] * t.mag[0][e];
+      for (int j = 1; j < G; ++j)
+        for (int e = 0; e < N; ++e) d[e] += a[g * G + j] * t.mag[j][e];
+    }
+    r[ib] = 0;
+    if (amax == 0.f) continue;
+    float best = 0;
+    for (int c = 0; c < kIqScaleTries; ++c) {
+      const float s = amax / top * (0.5f + 0.1f * static_cast<float>(c));
+      float sum = 0;
+      for (int g = 0; g < kGroups; ++g) sum += grid_best<N>(dot[ib][g], t.hn, s, nullptr);
+      if (s * sum > best) best = s * sum, r[ib] = s;
+    }
+    rmax = std::max(rmax, r[ib]);
+  }
+  if (!(rmax > 0.f)) return 0;
+  const uint16_t d_bits = half_at_least(rmax / (15.5f * unit));
+  const float d = half_to_float(d_bits) * unit;
+  for (int ib = 0; ib < 8; ++ib) {
+    const int s0 = static_cast<int>(std::nearbyint(r[ib] / d - 0.5f));
+    float best = 0;
+    int code = -1;
+    for (int s = std::max(0, s0 - 1); s <= std::min(15, s0 + 1); ++s) {
+      const float db = d * (0.5f + static_cast<float>(s));
+      float sum = 0;
+      for (int g = 0; g < kGroups; ++g) sum += grid_best<N>(dot[ib][g], t.hn, db, nullptr);
+      if (code < 0 || db * sum > best) best = db * sum, code = s;
+    }
+    scale[ib] = static_cast<uint8_t>(code);
+    for (int g = 0; g < kGroups; ++g) grid_best<N>(dot[ib][g], t.hn, d * (0.5f + static_cast<float>(code)), entry + ib * kGroups + g);
+  }
+  return d_bits;
+}
+
+// The u32 of 32 weights in IQ2_XXS / IQ3_XXS: four 7-bit sign codes (ksigns_iq2xs[code] = the sign byte), the scale on top.
+uint32_t iq_sign_word(const uint8_t *sign, uint8_t scale) {
+  uint32_t a = static_cast<uint32_t>(scale) << 28;
+  for (int l = 0; l < 4; ++l) a |= static_cast<uint32_t>(sign[l] & 127) << (7 * l);
+  return a;
+}
+
 }  // namespace
+
+void mtp_iq2xxs_encode(const float *v, uint8_t *out) {
+  uint8_t scale[8], sign[32];
+  uint16_t entry[32];
+  std::memset(out, 0, 66);
+  const uint16_t d_bits = iq_grid_search(kGrid2xxs, v, 0.25f, 43.f, true, scale, entry, sign);
+  if (!d_bits) return;
+  std::memcpy(out, &d_bits, 2);
+  for (int ib = 0; ib < 8; ++ib) {
+    uint8_t *q = out + k::iq::kIq2xxsQs + 8 * ib;
+    for (int l = 0; l < 4; ++l) q[l] = static_cast<uint8_t>(entry[4 * ib + l]);
+    const uint32_t a1 = iq_sign_word(sign + 4 * ib, scale[ib]);
+    std::memcpy(q + 4, &a1, 4);
+  }
+}
+
+void mtp_iq3xxs_encode(const float *v, uint8_t *out) {
+  uint8_t scale[8], sign[32];
+  uint16_t entry[64];
+  std::memset(out, 0, 98);
+  const uint16_t d_bits = iq_grid_search(kGrid3xxs, v, 0.5f, 62.f, true, scale, entry, sign);
+  if (!d_bits) return;
+  std::memcpy(out, &d_bits, 2);
+  for (int g = 0; g < 64; ++g) out[k::iq::kIq3xxsQs + g] = static_cast<uint8_t>(entry[g]);
+  for (int ib = 0; ib < 8; ++ib) {
+    const uint32_t a = iq_sign_word(sign + 4 * ib, scale[ib]);
+    std::memcpy(out + k::iq::kIq3xxsSs + 4 * ib, &a, 4);
+  }
+}
+
+void mtp_iq3s_encode(const float *v, uint8_t *out) {
+  uint8_t scale[8], sign[32];
+  uint16_t entry[64];
+  std::memset(out, 0, 110);
+  const uint16_t d_bits = iq_grid_search(kGrid3s, v, 2.f, 15.f, false, scale, entry, sign);
+  if (!d_bits) return;
+  std::memcpy(out, &d_bits, 2);
+  for (int g = 0; g < 64; ++g) {
+    out[k::iq::kIq3sQs + g] = static_cast<uint8_t>(entry[g]);
+    out[k::iq::kIq3sQh + g / 8] |= static_cast<uint8_t>((entry[g] >> 8) << (g % 8));
+  }
+  std::memcpy(out + k::iq::kIq3sSigns, sign, 32);
+  for (int ib = 0; ib < 8; ++ib) out[k::iq::kIq3sScales + ib / 2] |= static_cast<uint8_t>(scale[ib] << (4 * (ib % 2)));
+}
 
 void mtp_q6k_encode(const float *v, uint16_t d_hint, uint8_t *out) {
   int8_t scale[16], code[256];
@@ -198,22 +351,45 @@ void mtp_iq4xs_encode(const float *v, uint8_t *out) {
   std::memcpy(out + 2, &scales_h, 2);
 }
 
+const char *mtp_type_name(k::IqType t) {
+  switch (t) {
+    case k::IqType::iq4_xs: return "iq4_xs";
+    case k::IqType::q6_k: return "q6_k";
+    case k::IqType::iq3_s: return "iq3_s";
+    case k::IqType::iq3_xxs: return "iq3_xxs";
+    case k::IqType::iq2_xxs: return "iq2_xxs";
+    default: throw std::invalid_argument("mtp_type_name: not a sidecar type");
+  }
+}
+
+void mtp_encode_block(k::IqType dst, const float *v, uint8_t *out) {
+  switch (dst) {
+    case k::IqType::iq4_xs: return mtp_iq4xs_encode(v, out);
+    case k::IqType::q6_k: return mtp_q6k_encode(v, 0, out);
+    case k::IqType::iq3_s: return mtp_iq3s_encode(v, out);
+    case k::IqType::iq3_xxs: return mtp_iq3xxs_encode(v, out);
+    case k::IqType::iq2_xxs: return mtp_iq2xxs_encode(v, out);
+    default: throw std::invalid_argument("mtp_encode_block: target type (iq4_xs, q6_k, iq3_s, iq3_xxs, iq2_xxs)");
+  }
+}
+
 void mtp_repack_row(model::GgmlType src, const uint8_t *row, int n, k::IqType dst, uint8_t *out, MtpRepackStats *st) {
   using model::GgmlType;
   if (src != GgmlType::q2_k && src != GgmlType::q3_k && src != GgmlType::q4_k)
     throw std::invalid_argument(std::string("mtp_repack_row: source type ") + model::ggml_type_name(src) + " (q2_k, q3_k, q4_k)");
-  if (dst != k::IqType::iq4_xs && dst != k::IqType::q6_k) throw std::invalid_argument("mtp_repack_row: target type (iq4_xs, q6_k)");
+  if (dst != k::IqType::iq4_xs && dst != k::IqType::q6_k && dst != k::IqType::iq3_s && dst != k::IqType::iq3_xxs && dst != k::IqType::iq2_xxs)
+    throw std::invalid_argument("mtp_repack_row: target type (iq4_xs, q6_k, iq3_s, iq3_xxs, iq2_xxs)");
   if (n <= 0 || n % 256) throw std::invalid_argument("mtp_repack_row: n % 256");
   const int sb = model::ggml_block_bytes(src), db = k::iq_block_bytes(dst);
   float v[256], back[256];
   for (int b = 0; b < n / 256; ++b, row += sb, out += db) {
     model::gguf_dequant_row(src, row, v, 256);
-    if (dst == k::IqType::q6_k) {
-      uint16_t hint = 0;
-      if (src == GgmlType::q3_k) std::memcpy(&hint, row + 108, 2);  // block_q3_K's d: the same grid
+    if (dst == k::IqType::q6_k && src == GgmlType::q3_k) {
+      uint16_t hint;
+      std::memcpy(&hint, row + 108, 2);  // block_q3_K's d: the same grid
       mtp_q6k_encode(v, hint, out);
     } else {
-      mtp_iq4xs_encode(v, out);
+      mtp_encode_block(dst, v, out);
     }
     if (!st) continue;
     k::iq_dequant_row(dst, out, back, 256);

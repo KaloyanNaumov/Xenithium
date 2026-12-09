@@ -25,6 +25,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/host_mem.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -60,11 +61,32 @@ double span_ms(const sycl::event &e) {
 // request sleeps before its first expert, once (the card's wait then times out, the late job ends after it).
 std::atomic<int> g_test_stall_ms{0};
 
+constexpr size_t kMlaRingElems = 16 * 256;  // one slot's ring of one MLA layer (MlaCache::ring), bf16
+constexpr int kPrefixSnapsMax = 256;        // prefix-cache snapshots the model holds at most
+
 // The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
 k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
   if (g_test_stall_ms.load(std::memory_order_relaxed) != 0)
     if (const int ms = g_test_stall_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
+}
+
+// Starts the store's cold pre-warm: the cold experts' GGUF ranges go to the page cache on a thread of the store, inside
+// MemAvailable - kIqPrewarmKeep. XEN_PRELOAD_COLD = 0: never. 1 (any other value): up to the bound, best rank first,
+// also when only a part of the cold experts fits. Unset or empty: only when all the cold experts fit the bound.
+void start_cold_prewarm(common::IqExpertStore &st, uint64_t cold) {
+  const char *v = std::getenv("XEN_PRELOAD_COLD");
+  const bool whole_only = v == nullptr || v[0] == '\0';
+  if (cold == 0) return;
+  if (!whole_only && std::string(v) == "0") {
+    std::fprintf(stderr, "glm53: cold pre-warm: off (XEN_PRELOAD_COLD=0)\n");
+    return;
+  }
+  const uint64_t bound = common::IqExpertStore::cold_prewarm_bound();
+  const uint64_t planned = st.start_cold_prewarm(bound, whole_only, "glm53");
+  std::fprintf(stderr, "glm53: cold pre-warm: cold experts %.2f GiB, bound %.2f GiB (MemAvailable - %.0f GiB), planned %.2f GiB, mode %s\n",
+               static_cast<double>(cold) / kGiB, static_cast<double>(bound) / kGiB, static_cast<double>(common::kIqPrewarmKeep) / kGiB,
+               static_cast<double>(planned) / kGiB, whole_only ? "all or nothing (XEN_PRELOAD_COLD unset)" : "up to the bound (XEN_PRELOAD_COLD=1)");
 }
 
 }  // namespace
@@ -171,7 +193,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       k::MlaCache &mc_ = K.lc[static_cast<size_t>(l)];
       mc_.lat = static_cast<bf16 *>(dev(NS * P * k::mla_page_lat_elems() * 2));
       mc_.kc = static_cast<bf16 *>(dev(NS * P * k::mla_page_kc_elems() * 2));
-      mc_.ring = static_cast<bf16 *>(dev(NS * 16 * 256 * 2));
+      mc_.ring = static_cast<bf16 *>(dev(NS * kMlaRingElems * 2));
       mc_.pages = K.pages;
       mc_.max_tokens = static_cast<int>(cap_);
       mc_.slot_pages = slots_ > 1 ? static_cast<int>(P) : 0;
@@ -330,6 +352,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     std::fprintf(stderr, "%s\n", v.c_str());
   }
+  start_cold_prewarm(*experts_, ls_.cold_bytes);  // after every host allocation of the load: its bound is MemAvailable now
+  if (opt.snap_gib > 0 && !mtp_) {
+    double one = 0;
+    for (int c = 0; c < nc_; ++c) one += static_cast<double>(snap_bytes(c));
+    psnap_.resize(static_cast<size_t>(std::min(util::snap_capacity(opt.snap_gib, one), kPrefixSnapsMax)));
+  }
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }
@@ -337,6 +365,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 void Model::drain() { fab_.drain(); }
 
 Model::~Model() {
+  experts_->stop_cold_prewarm();  // the store's thread; it uses nothing of the model
   drain();
   mtp_profile_print();
   mtp_.reset();  // it reads the head and the dense store
@@ -350,6 +379,9 @@ Model::~Model() {
     for (void *ptr : card->mem) fab_.release(ptr);
   for (void *ptr : set_mem_) fab_.release(ptr);
   if (seg_pin_) fab_.release(seg_pin_);
+  for (const PrefixSnap &s : psnap_)  // (drain: no copy into them runs)
+    for (void *ptr : s.host)
+      if (ptr) fab_.release(ptr);
 }
 
 void Model::setup_moe_cpu() {
@@ -368,7 +400,9 @@ void Model::setup_moe_cpu() {
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   if (const char *e = std::getenv("XEN_GLM_TEST_POOL_STALL_FILE"); e && e[0])  // test only: Model::step's one-shot pool stall
     test_stall_file_ = e;
-  const uint64_t cycles = std::min<uint64_t>(k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms))), k::step_wait_ticks());
+  // moe_cpu.timeout_ms alone sets the bound (the step bound, XEN_STEP_WAIT_MS, does not cut it): a cold expert's first
+  // read from the drive can take longer than a step's other waits
+  const uint64_t cycles = k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms)));
   const int M = cfg_.moe_layers(), H = cfg_.hidden;
   iq_lay_.clear();
   for (int m = 0; m < M; ++m) iq_lay_.push_back(experts_->layout(m));
@@ -397,15 +431,16 @@ void Model::setup_moe_cpu() {
     lk.min_rows = 1, lk.min_cold = 1, lk.wait_cycles = cycles, lk.no_fallback = true;
   }
   cpu_on_ = true;
-  char b[256];
-  std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
-                nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
+  char b[320];
+  std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %llu ms = %llu GT ticks (the time at %.1f GHz; less at a higher GT clock)",
+                k::moe_cpu_isa_name(isa), threads, nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts),
+                static_cast<unsigned long long>(cycles / k::kGtTicksPerMsMin), static_cast<unsigned long long>(cycles), static_cast<double>(k::kGtTicksPerMsMin) / 1e6);
   ls_.moe_cpu = b;
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
 
-// The live expert exchange: card 0 counts the reads of the 1-row steps (submit_step gives them hits_), the exchange
-// changes both cards' tables at step boundaries (Model::step calls tick).
+// The live expert exchange: card 0 counts the reads of the decode steps (submit_step gives them hits_: decode_reads; an
+// expert counts once per step), the exchange changes both cards' tables at step boundaries (run_step calls tick).
 void Model::setup_exchange(const std::vector<double> &rank) {
   if (!cpu_on_) {
     ls_.exchange = "off (every expert is in VRAM)";
@@ -444,9 +479,82 @@ void Model::begin_sequence(int slot) {
     q.wait();
   }
   pos_[slot] = 0;
+  slot_replaced(slot);
+}
+
+void Model::slot_replaced(int slot) {
   if (slot == spec_slot_) spec_slot_ = -1;
   if (slot == mtp_slot_) mtp_slot_ = -1;
   if (slot == head_slot_) head_slot_ = -1;
+}
+
+// ---- the prefix cache's snapshots (model.hpp) ----------------------------------------------------------------------------
+
+size_t Model::snap_bytes(int card) const {
+  const auto sh = sets_->kda.shape_of(card);
+  return sets_->kda.layers.size() * (k::kda_S_elems(sh) + k::kda_win_elems(sh)) * 4 + sets_->mla.layers.size() * kMlaRingElems * 2;
+}
+
+void Model::snap_copy(int slot, int id, bool save) {
+  const size_t s = static_cast<size_t>(slot);
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    const auto sh = sets_->kda.shape_of(c);
+    const size_t ns = k::kda_S_elems(sh), nw = k::kda_win_elems(sh);
+    char *host = static_cast<char *>(psnap_[static_cast<size_t>(id)].host[c]);
+    const auto copy = [&](void *dev, size_t bytes) {
+      if (save) q.memcpy(host, dev, bytes);
+      else q.memcpy(dev, host, bytes);
+      host += bytes;
+    };
+    for (int l : sets_->kda.layers) {
+      const k::KdaState &st = K.kst[static_cast<size_t>(l)];
+      copy(st.S + s * ns, ns * 4);
+      copy(st.win + s * nw, nw * 4);
+    }
+    for (int l : sets_->mla.layers) copy(K.lc[static_cast<size_t>(l)].ring + s * kMlaRingElems, kMlaRingElems * 2);
+  }
+}
+
+int Model::snap_save(int slot) {
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  const auto it = std::find_if(psnap_.begin(), psnap_.end(), [](const PrefixSnap &p) { return !p.used; });
+  if (it == psnap_.end()) return -1;
+  for (int c = 0; c < nc_; ++c)
+    if (!it->host[c]) it->host[c] = fab_.alloc_host(snap_bytes(c));
+  it->pos = pos_[slot];
+  it->used = true;
+  const int id = static_cast<int>(it - psnap_.begin());
+  snap_copy(slot, id, true);
+  return id;
+}
+
+void Model::snap_restore(int slot, int id) { snap_fork(slot, slot, id); }
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= slots_ || src < 0 || src >= slots_) throw std::invalid_argument("glm53 model: a snapshot's slots are slots of the model");
+  if (id < 0 || id >= snap_capacity() || !psnap_[static_cast<size_t>(id)].used) throw std::invalid_argument("glm53 model: snapshot " + std::to_string(id) + " is not held");
+  const int64_t pos = psnap_[static_cast<size_t>(id)].pos;
+  if (dst != src) {  // the pages that hold positions [0, pos): slot s owns the physical pages [s P, s P + P) of each layer
+    const size_t P = static_cast<size_t>(cap_ / k::kMlaPage), n = static_cast<size_t>((pos + k::kMlaPage - 1) / k::kMlaPage);
+    const size_t lat = k::mla_page_lat_elems(), kc = k::mla_page_kc_elems(), d = static_cast<size_t>(dst) * P, s = static_cast<size_t>(src) * P;
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      for (int l : sets_->mla.layers) {
+        const k::MlaCache &mc = cards_[static_cast<size_t>(c)]->lc[static_cast<size_t>(l)];
+        q.memcpy(mc.lat + d * lat, mc.lat + s * lat, n * lat * 2);
+        q.memcpy(mc.kc + d * kc, mc.kc + s * kc, n * kc * 2);
+      }
+    }
+  }
+  snap_copy(dst, id, false);
+  pos_[dst] = pos;
+  slot_replaced(dst);
+}
+
+void Model::snap_free(int id) {
+  if (id >= 0 && id < snap_capacity()) psnap_[static_cast<size_t>(id)].used = false;  // its buffers stay for the id's next use
 }
 
 // kept 0 (spec_save): the slot's KDA states to each card's snapshot. kept >= 1 (spec_recover): the snapshot back, then
@@ -677,7 +785,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   }
   t_ = StepTimes{};
   prun_.reset();
-  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->experts() : 0;  // the pool is idle between steps
+  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;  // the pool is idle between steps
   const auto t1 = std::chrono::steady_clock::now();
   if (graphs_on_ && !profiling_ && !part_prof_) {
     t_.replayed = true;
@@ -707,11 +815,12 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   cpu_timeout_check();
   if (const uint32_t e = wire_errors())
     throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures(seg_pin_[k::kSegPos], rows));
-  // A verify step's shape (ModelOptions::spec_rows; a prompt's last step of that few rows too) is a decode step for the
-  // counts and the exchange: with drafts no step has one row, and the exchange follows the steps whose reads it gets.
-  const bool spec = seg_rows == 0 && rows <= opt_.spec_rows;
-  count_hits(rows, pool0, seg_rows != 0 || rows == 1 || spec);
-  if (exchange_) exchange_->tick(spec ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
+  // A verify step's shape (ModelOptions::spec_rows; a prompt's last step of that few rows too) and a step of several
+  // sequences (seg_rows) are decode steps for the counts and the exchange: with drafts or several requests no step has
+  // one row, and the exchange follows the steps whose reads it gets (submit_step: decode_reads).
+  const bool decode = decode_reads(rows, seg_rows);
+  count_hits(rows, pool0, decode);
+  if (exchange_) exchange_->tick(decode ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (prun_) {
     part_collect(rows);
     prun_.reset();
@@ -780,7 +889,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       } else {
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
-        if (c == 0 && hits_ && (rows == 1 || (seg_rows == 0 && rows <= opt_.spec_rows))) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
+        if (c == 0 && hits_ && decode_reads(rows, seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
         const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                       cpu_on_ ? &cpu_link_[c] : nullptr);
         if (prun_ && c == 0) {
@@ -923,7 +1032,7 @@ void Model::route_ids(int rows, std::vector<int32_t> &ids) {
 // ---- hit counts and the prompt-time split ------------------------------------------------------------------------------
 
 void Model::count_hits(int rows, uint64_t pool0, bool decode) {
-  const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
+  const int M = cfg_.moe_layers(), K = cfg_.topk;
   const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
   if (ls_.cold_experts == 0) {  // every expert is in VRAM: every pick is hot, no read from the card
     (decode ? hit_.decode_steps : hit_.prompt_steps) += 1;
@@ -931,22 +1040,11 @@ void Model::count_hits(int rows, uint64_t pool0, bool decode) {
     (decode ? hit_.decode_hot : hit_.prompt_hot) += picks;
     return;
   }
-  if (rows == 1 && cpu_on_ && cpu_pool_[0]) {
-    // the pool's counter moves after its done word; the step's later launches (combine, mHC, head, pick) and the
-    // host's wake-up give its poller far more time than that
-    const uint64_t cold = std::min(cpu_pool_[0]->experts() - pool0, picks);
-    ++hit_.decode_steps;
-    hit_.decode_picks += picks;
-    hit_.decode_hot += picks - cold;
-    return;
-  }
-  route_ids(rows, ids_host_);
-  uint64_t hot = 0;
-  for (int m = 0; m < M; ++m)
-    for (size_t i = 0; i < static_cast<size_t>(rows) * K; ++i) {
-      const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
-      hot += e >= 0 && e < E && experts_->hot(m, e);
-    }
+  // Cold experts run on the pool only (setup_moe_cpu: every cold expert, every row, no fallback), and card 0's route
+  // sends the pool each cold expert of a layer with its rows' mask. The pool adds the masks' bits before the request's
+  // done word (MoeCpuPool::row_picks), and the step is complete: the difference is the step's cold picks, exact. No read
+  // from the card.
+  const uint64_t hot = picks - std::min(cpu_pool_[0]->row_picks() - pool0, picks);
   if (decode) {
     ++hit_.decode_steps;
     hit_.decode_picks += picks;
@@ -1206,8 +1304,11 @@ void Model::cpu_timeout_check() const {
       char b[160];
       std::snprintf(b, sizeof b, "; the pools served %llu requests (%llu experts), mean %.1f ms, longest %.1f ms", static_cast<unsigned long long>(st.requests),
                     static_cast<unsigned long long>(st.experts), st.requests ? st.busy_us / 1e3 / static_cast<double>(st.requests) : 0.0, st.max_us / 1e3);
-      throw std::runtime_error("glm53 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (> " +
-                               std::to_string(opt_.moe_cpu.timeout_ms) + " ms): the step's output is wrong" + b);
+      // the bound in force is the link's tick count; it lasts the stated ms at the lowest GT clock and less at a higher one
+      const uint64_t ticks = cpu_link_[c].wait_cycles;
+      throw std::runtime_error("glm53 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (bound " +
+                               std::to_string(ticks / k::kGtTicksPerMsMin) + " ms = " + std::to_string(ticks) +
+                               " GT ticks; less time at a GT clock above the lowest): the step's output is wrong" + b);
     }
 }
 

@@ -2,7 +2,7 @@
 // sequence at a time. The hot experts fill the VRAM that the dense weights, the states and --reserve leave (at TP4 every
 // expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp).
 // --mtp DIR: the MTP drafter (block 45 from the sidecar xenithium-glm53-mtp-pack wrote; mtp_drafter.hpp), --mtp-depth 1..3 drafts per verify step while one
-// sequence decodes. No prefix cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
+// sequence decodes. The prefix cache (--prefix-cache, --prefix-cache-gib) without the drafter. No vision. The warm-up records the main step graphs ahead and runs two short requests.
 #include "xenithium/arch/glm53/serve.hpp"
 
 #include <algorithm>
@@ -107,6 +107,8 @@ ModelOptions model_options(const serve::Options &o) {
     mo.spec_rows = 1 + static_cast<int>(n);
     mo.test_draft = true;
   }
+  // the prefix cache's snapshots; none with the MTP drafter (its own cache is not in a snapshot)
+  mo.snap_gib = o.prefix_cache && mo.mtp_dir.empty() ? o.prefix_cache_gib : 0;
   return mo;
 }
 
@@ -159,12 +161,14 @@ class Backend final : public serve::Backend {
         gib += b;
       }
       std::fprintf(stderr, "server: MTP drafter: block 45 from %s (%s GiB, loaded before the hot experts); one decoding sequence verifies its token + %d drafts "
-                           "per step; with more sequences, one row each and no drafts. Prefix cache off; KV fixed for the slot\n", mo.mtp_dir.c_str(), gib.c_str(), m.spec_rows() - 1);
+                           "per step; with more sequences, one row each and no drafts. Prefix cache off (the drafter's cache is not in a snapshot); KV fixed for the slot\n", mo.mtp_dir.c_str(), gib.c_str(), m.spec_rows() - 1);
     } else if (m.spec_rows() > 1)
       std::fprintf(stderr, "server: TEST: XEN_GLM_TEST_DRAFT: one decoding sequence verifies its token + %d drafts per step (the test drafter repeats the token); "
-                           "with more sequences, one row each. Prefix cache off; KV fixed for the slot\n", m.spec_rows() - 1);
+                           "with more sequences, one row each. KV fixed for the slot\n", m.spec_rows() - 1);
     else
-      std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
+      std::fprintf(stderr, "server: speculative decoding off (no drafter); KV fixed for the slot\n");
+    // every card holds the same state bytes; a request continues a cached prefix in place or as a copy of its MLA pages
+    if (!m.mtp_on()) serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), static_cast<double>(m.snap_bytes(1)), o_, true, m.cards() - 2);
     std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
     const auto &c = m.config();
     std::fprintf(stderr, "server: stop ids %lld (eos), %lld (eot), %lld (eom) beside the tokenizer's EOS; no BOS is added (the chat template writes [gMASK]<sop>)\n",

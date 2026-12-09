@@ -738,6 +738,16 @@ void MoeCpuPool::serve_stage(uint32_t r) {
   stage_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count()), std::memory_order_relaxed);
 }
 
+// A request's experts and their rows, counted before its done word (the poller: the one writer). The card's step ends
+// only after it read `done`, so a reader that waited for the step sees every request of it (x86: the stores keep their
+// order).
+void MoeCpuPool::count_request(const uint32_t *mask, int n) {
+  uint64_t rows = 0;
+  for (int i = 0; i < n; ++i) rows += static_cast<uint64_t>(__builtin_popcount(mask[i]));
+  row_picks_.fetch_add(rows);
+  experts_.fetch_add(static_cast<uint64_t>(n));
+}
+
 void MoeCpuPool::serve(uint32_t r) {
   if (serve_from_group(r)) return;
   const auto t0 = clk::now();
@@ -781,9 +791,9 @@ void MoeCpuPool::serve(uint32_t r) {
   gen_.store(g);  // the workers go
   compute(q, g);
   while (q.left_dn.load() > 0) cpu_relax();
+  count_request(q.mask, n);
   vstore(&mail_->done, r);
   served_.fetch_add(1, std::memory_order_relaxed);
-  experts_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
   const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count());
   busy_ns_.fetch_add(ns, std::memory_order_relaxed);
   if (ns > max_ns_.load(std::memory_order_relaxed)) max_ns_.store(ns, std::memory_order_relaxed);  // only the poller writes it
@@ -1101,10 +1111,10 @@ bool MoeCpuPool::serve_from_group(uint32_t r) {
       const int rr = __builtin_ctz(mk);
       std::memcpy(y_ + (static_cast<size_t>(i) * kMoeCpuRows + rr) * H, g->y.data() + static_cast<size_t>(g->at[static_cast<size_t>(k++)]) * H, H * 4);
     }
+  count_request(m.mask, n);
   vstore(&mail_->done, r);
   group_served_.fetch_add(1, std::memory_order_relaxed);
   served_.fetch_add(1, std::memory_order_relaxed);
-  experts_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
   busy_ns_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now() - t0).count()), std::memory_order_relaxed);
   return true;
 }

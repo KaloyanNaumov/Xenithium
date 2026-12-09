@@ -26,6 +26,10 @@
 // The background read (warm_gib) uses only the manifest, the map and the cold list taken at load; the destructor stops
 // it and waits for it.
 //
+// The cold pre-warm (start_cold_prewarm; load never starts it, glm53 does): one thread gives the cold experts' GGUF
+// ranges to the kernel (POSIX_FADV_WILLNEED: the kernel reads them into the page cache, the call does not wait), inside
+// a byte bound. It uses only a copy of the ranges taken at the start; the destructor stops it and waits for it.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
@@ -87,7 +91,30 @@ struct IqStoreStats {
   double prefetch_s = 0;
   uint64_t dropped_bytes = 0;       // drop() calls
   double drop_s = 0;
+  uint64_t prewarm_planned_bytes = 0;  // start_cold_prewarm: the whole pages of the experts it took (<= max_bytes)
+  uint64_t prewarm_bytes = 0;       // of them: given to POSIX_FADV_WILLNEED so far
+  double prewarm_s = 0;             // its wall time (set when it ends)
+  bool prewarm_done = false;        // it ended (all given, stopped, or MemAvailable under the keep); false = never started
 };
+
+// The cold pre-warm keeps this much MemAvailable: its bound is MemAvailable less this, and it ends when MemAvailable
+// falls below this.
+constexpr uint64_t kIqPrewarmKeep = 20ull << 30;
+
+// One byte range of an open file.
+struct IqFileRange {
+  int fd;
+  uint64_t offset, bytes;
+};
+enum class IqAdviseEnd { all, bound, stopped, low_memory };
+// The range walker of the cold pre-warm. Gives the whole pages of each range, in order, to POSIX_FADV_WILLNEED in calls
+// of at most 128 KiB (the kernel reads them into the page cache; the call does not wait for the reads). `advised` = the
+// bytes given so far (whole pages; a page that two ranges share counts twice); it never passes max_bytes. Before each
+// call it reads `stop`. min_avail > 0: after each 1 GiB it reads MemAvailable and ends when that is below min_avail.
+// 128 KiB, not more: one WILLNEED call reads at most max(read_ahead_kb, max_sectors_kb) of its range and ignores the
+// rest with no error (Linux 7.3, both 128 KiB, the kernel's defaults: a 64 MiB call read 128 KiB).
+IqAdviseEnd iq_advise_ranges(const std::vector<IqFileRange> &ranges, uint64_t max_bytes, uint64_t min_avail, const std::atomic<bool> &stop,
+                             std::atomic<uint64_t> &advised);
 
 // The placement rule alone (no I/O). blob_bytes[m] = one card blob of slot m (IqBlobLayout::stride); experts per slot;
 // budget = bytes of card blobs for each card (-1 = all). Returns hot flags [m][expert].
@@ -172,6 +199,16 @@ class IqExpertStore {
   // the read then does not compete on the drive with the CPU pool's page faults in decode); never called = as before.
   // warm_s counts the paused time too.
   void hold_warm(double ms);
+  // The cold pre-warm (engine thread: it reads the placement). Takes the experts that are cold now, best rank first
+  // (the populate order; no rank: by m, expert), while the whole pages of their 3 GGUF ranges fit max_bytes; whole_only:
+  // takes none unless all of them fit. One background thread then runs iq_advise_ranges on a copy of those ranges with
+  // min_avail = kIqPrewarmKeep, and prints one line "<tag>: cold pre-warm: ..." at its end. Returns the bytes it took
+  // (0: no thread started). A call while a pre-warm runs does nothing and returns 0.
+  uint64_t start_cold_prewarm(uint64_t max_bytes, bool whole_only, const std::string &tag);
+  // Stops the pre-warm and waits for it (at most one advise call). Safe when none was started. Also in the destructor.
+  void stop_cold_prewarm();
+  // The max_bytes for start_cold_prewarm: MemAvailable - kIqPrewarmKeep (0: MemAvailable is below it or not readable).
+  static uint64_t cold_prewarm_bound();
   IqStoreStats stats() const;  // a copy: the background read and other threads update some fields
   bool host_mode() const { return fab_ == nullptr; }
   int cards() const { return cards_; }
@@ -238,6 +275,9 @@ class IqExpertStore {
   std::atomic<int> warm_left_{0};  // warm threads still running
   std::atomic<int64_t> warm_hold_ns_{0};  // hold_warm: the warm threads wait until this steady-clock time (ns)
   mutable std::atomic<uint64_t> warm_bytes_{0}, warm_ns_{0}, prefetch_bytes_{0}, prefetch_ns_{0}, dropped_bytes_{0}, drop_ns_{0};
+  std::thread prewarm_;  // the cold pre-warm: of the store it uses only prewarm_stop_, prewarm_done_, prewarm_bytes_, prewarm_ns_
+  std::atomic<bool> prewarm_stop_{false}, prewarm_done_{false};
+  std::atomic<uint64_t> prewarm_planned_{0}, prewarm_bytes_{0}, prewarm_ns_{0};
 };
 
 }  // namespace xenithium::arch::common

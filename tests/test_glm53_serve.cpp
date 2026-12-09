@@ -502,6 +502,145 @@ void engine_spec_two() {
                                                                     std::to_string(fm.shared_steps) + " shared steps, " + std::to_string(fm.saves) + " verify steps)");
 }
 
+// glm53::Model's interface with several slots and the prefix cache's snapshots. A slot's state has the two parts the
+// model's has: the recurrent part (the hash of every row, as the KDA states and the MLA rings; with the position, all a
+// snapshot holds) and the pages (each position's token, as the MLA cache: a fork copies them, a restore finds them in
+// place, begin_sequence leaves them). Every row checks that the two agree: the slot's pages below its position give its
+// recurrent state. A restore to a wrong state or position, or a fork without the source's pages, fails that check.
+struct PrefixFake {
+  struct Seq {
+    uint64_t h = kSeed;
+    int64_t pos = 0;
+    std::vector<int32_t> page;
+  };
+  struct Snap {
+    uint64_t h = 0;
+    int64_t pos = 0;
+    bool used = false;
+  };
+  g::Config cfg;
+  std::vector<Seq> seq = std::vector<Seq>(3);
+  std::vector<Snap> snap = std::vector<Snap>(16);
+  std::vector<int32_t> picks;
+  int errors = 0, restores = 0, forks = 0;
+  int64_t rows = 0;
+  PrefixFake() { cfg.vocab = kVocab; }
+  int64_t capacity() const { return 4096; }
+  const g::Config &config() const { return cfg; }
+  int step_rows_cap() const { return kRowsCap; }
+  int slots() const { return static_cast<int>(seq.size()); }
+  void begin_sequence(int slot) { seq[static_cast<size_t>(slot)].h = kSeed, seq[static_cast<size_t>(slot)].pos = 0; }
+  void row(int slot, int32_t t) {
+    Seq &q = seq[static_cast<size_t>(slot)];
+    uint64_t h = kSeed;
+    for (int64_t i = 0; i < q.pos; ++i) h = mix(h, q.page[static_cast<size_t>(i)]);
+    errors += h != q.h;
+    if (static_cast<int64_t>(q.page.size()) <= q.pos) q.page.resize(static_cast<size_t>(q.pos) + 1);
+    q.page[static_cast<size_t>(q.pos++)] = t;
+    q.h = mix(q.h, t);
+    picks.push_back(pick_of(q.h));
+    ++rows;
+  }
+  void step(const int32_t *t, int n, int slot) {
+    picks.clear();
+    for (int r = 0; r < n; ++r) row(slot, t[r]);
+  }
+  void step_slots(const int *sl, const int32_t *t, int n) {
+    picks.clear();
+    for (int r = 0; r < n; ++r) row(sl[r], t[r]);
+  }
+  std::vector<int32_t> tokens(int n) { return std::vector<int32_t>(picks.begin(), picks.begin() + n); }
+  void logits(int n, std::vector<float> &out) {
+    out.assign(static_cast<size_t>(n) * kVocab, 0.0f);
+    for (int r = 0; r < n; ++r) out[static_cast<size_t>(r) * kVocab + picks[static_cast<size_t>(r)]] = kTop;
+  }
+  int snap_capacity() const { return static_cast<int>(snap.size()); }
+  int snap_save(int slot) {
+    for (size_t i = 0; i < snap.size(); ++i)
+      if (!snap[i].used) {
+        snap[i] = Snap{seq[static_cast<size_t>(slot)].h, seq[static_cast<size_t>(slot)].pos, true};
+        return static_cast<int>(i);
+      }
+    return -1;
+  }
+  void snap_restore(int slot, int id) {
+    const Snap &s = snap[static_cast<size_t>(id)];
+    errors += !s.used;
+    seq[static_cast<size_t>(slot)].h = s.h, seq[static_cast<size_t>(slot)].pos = s.pos;
+    ++restores;
+  }
+  void snap_fork(int dst, int src, int id) {
+    const Snap &s = snap[static_cast<size_t>(id)];
+    errors += !s.used || dst == src;
+    Seq &d = seq[static_cast<size_t>(dst)];
+    const Seq &f = seq[static_cast<size_t>(src)];
+    d.page.resize(std::max(d.page.size(), static_cast<size_t>(s.pos)));
+    std::copy_n(f.page.begin(), s.pos, d.page.begin());
+    d.h = s.h, d.pos = s.pos;
+    ++forks;
+  }
+  void snap_free(int id) { snap[static_cast<size_t>(id)].used = false; }
+  bool snap_live(int slot) const { return seq[static_cast<size_t>(slot)].pos > 0; }
+};
+
+// The prefix cache: requests that share a prompt prefix continue it from a snapshot, in place on the parked slot
+// (restore) and as a copy on another slot (fork), and each reply is the reply of the same request with the cache off
+// (the full prefill from position 0).
+void engine_prefix_cache() {
+  std::vector<int32_t> common = prompt_of(11, 330);
+  auto with_tail = [&](int seed, int n) {
+    std::vector<int32_t> p = common;
+    const auto t = prompt_of(seed, n);
+    p.insert(p.end(), t.begin(), t.end());
+    return p;
+  };
+  const std::vector<std::vector<int32_t>> prompts = {with_tail(21, 50), with_tail(22, 41), with_tail(23, 77), with_tail(24, 33)};
+  core::SamplingParams sp;
+  sp.temperature = 0;
+  sp.max_tokens = 24;
+  struct Run {
+    std::map<uint64_t, std::vector<int32_t>> toks;
+    core::Stats st;
+    int errors = 0, restores = 0, forks = 0;
+    int64_t rows = 0;
+    bool done = false, cache = false;
+  };
+  auto run = [&](bool cache) {
+    PrefixFake fm;
+    g::StepAdapter<PrefixFake> a(fm, 128);
+    core::BatchConfig bc = batch_config();
+    bc.prefix_cache = cache;
+    core::BatchEngine e(a, bc);
+    Collect c;
+    e.start(&c);
+    e.submit(1, prompts[0], sp);  // fills the cache
+    bool done = c.wait(1);
+    e.submit(2, prompts[1], sp);  // alone: in place on the parked slot
+    done = done && c.wait(2);
+    e.submit(3, prompts[2], sp);  // two at once: one in place, one on another slot
+    e.submit(4, prompts[3], sp);
+    done = done && c.wait(4);
+    Run r;
+    r.st = e.stats();
+    e.stop();
+    r.toks = c.toks, r.errors = fm.errors, r.restores = fm.restores, r.forks = fm.forks, r.rows = fm.rows, r.done = done;
+    r.cache = a.snap_capacity() > 0 && a.snap_align() == 64;
+    return r;
+  };
+  const Run off = run(false), on = run(true);
+  expect(on.cache, "prefix cache: the adapter passes the model's snapshot store on, snapshots at multiples of 64");
+  bool same = off.done && on.done;
+  for (uint64_t id = 1; id <= 4 && same; ++id)
+    same = on.toks.at(id) == off.toks.at(id) && on.toks.at(id) == reference(prompts[static_cast<size_t>(id) - 1], sp.max_tokens);
+  expect(same, "prefix cache: every reply is the reply with the cache off (the full prefill) and the fresh sequence's greedy reply");
+  expect(off.restores == 0 && off.forks == 0 && on.restores >= 1 && on.forks >= 1 && on.st.prefix_restores + on.st.prefix_forks == 3,
+         "prefix cache: the three later requests continue the shared prefix, in place (" + std::to_string(on.restores) + " restores) and as a copy (" +
+             std::to_string(on.forks) + " forks)");
+  expect(on.st.prefix_hits == 3 * 256 && off.rows - on.rows == 3 * 256, "prefix cache: 256 prompt rows of each later request do not run again (" +
+                                                                              std::to_string(off.rows) + " rows without the cache, " + std::to_string(on.rows) + " with it)");
+  expect(on.errors == 0 && off.errors == 0, "prefix cache: after each restore and fork the slot's pages and its recurrent state agree at every row");
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +653,7 @@ int main() {
     warm_up_pool_timeout();
     engine_spec_one();
     engine_spec_two();
+    engine_prefix_cache();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

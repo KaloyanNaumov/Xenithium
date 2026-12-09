@@ -68,7 +68,7 @@ struct MoeCpuOptions {
   int threads = 8;            // per card, the poller included
   int pct = 100;
   int min_cold = 1;
-  int timeout_ms = 100;       // the card's wait bound per MoE layer (capped by the step bound); a timeout stops the model
+  int timeout_ms = 100;       // the card's wait bound per MoE layer (in ticks at the lowest GT clock); a timeout stops the model
 };
 
 // The prompt group pass (model_group.cpp): the model's defaults, all off. Each XEN_PROMPT_* env value that is set and not
@@ -93,13 +93,17 @@ struct ModelOptions {
   std::string dump_dir;              // debug: per-layer f32 dumps of every step (llama.cpp names); turns graphs off
   int threads = 16;                  // dense load threads and the expert store's readers
   // The live expert exchange (arch/common/exchange.hpp): off unless exchange.on. On: card 0 counts the experts each
-  // 1-row step reads, and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
+  // decode step reads (one row, one row of each of several sequences, or a verify step's shape; the exchange sees each
+  // as a 1-row step), and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
   common::ExchangeOptions exchange;
   PromptGroupOptions prompt_group;
   int slots = 1;  // sequences (1..kMaxSlots), each with the whole context; more than one: no prompt group (the step path)
   // Speculative verify steps (Model::spec_save): the most rows of one (the token + its drafts), 2..kSpecRowsMax; 0 = off
   // (no snapshot buffers).
   int spec_rows = 0;
+  // The prefix cache's snapshot store (Model::snap_save): pinned host memory for the snapshots, GiB; 0 = none. A model
+  // with the MTP drafter holds none (the drafter's own cache is not in a snapshot).
+  double snap_gib = 0;
   std::string mtp_dir;      // the block-45 sidecar's folder (mtp_drafter.hpp): Model::draft drafts with it; empty = no drafter
   bool test_draft = false;  // test only: Model::draft repeats the token (no block-45 pass)
 };
@@ -172,6 +176,25 @@ class Model {
   void spec_save(int slot = 0);
   void spec_recover(int slot, int kept);
   int spec_rows() const { return opt_.spec_rows; }
+  // The prefix cache's snapshots (ModelOptions::snap_gib; snap_capacity() 0 = none). A snapshot holds what a slot's
+  // sequence state is beside its MLA pages: each KDA layer's S and conv tail and each MLA layer's ring, on each card,
+  // and the position. It lives in pinned host memory (an id's buffers are allocated at its first use): no VRAM, and
+  // nothing shared with the verify step's KDA copy on the cards (spec_save). The copies are launched on the cards'
+  // in-order queues and not waited for: the next step runs after them.
+  //   snap_save(slot)           the slot's state at its position: an id, or -1 when the store is full
+  //   snap_restore(slot, id)    the slot back at the snapshot's position; its pages below that position must be the
+  //                             ones the snapshot was taken over (the same slot, no write below it since)
+  //   snap_fork(dst, src, id)   slot dst gets src's MLA pages below the snapshot's position and the snapshot's state
+  //                             (src may be decoding: it writes only at or past its own position)
+  //   snap_live(slot)           the slot holds a sequence that a step can continue at its position
+  int snap_capacity() const { return static_cast<int>(psnap_.size()); }
+  size_t snap_bytes(int card) const;  // one snapshot's bytes of the card's state
+  int snap_save(int slot);
+  void snap_restore(int slot, int id);
+  void snap_fork(int dst, int src, int id);
+  void snap_free(int id);
+  bool snap_live(int slot) const { return !psnap_.empty() && slot >= 0 && slot < slots_ && pos_[slot] > 0; }
+
   // Up to `depth` draft tokens after `next`, the token that follows row `row`, the last row of the slot's last step
   // (fewer where the verify step would pass the context). The MTP drafter's passes of that step's rows, then its chain.
   // They write the head: read tokens() and logits() of the step before the call. None without a drafter, and none for a
@@ -304,7 +327,10 @@ class Model {
   struct PartRun;
   void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1: one sequence per row (step_slots)
   void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);  // from the token ids to the waits and checks
-  void count_hits(int rows, uint64_t pool_experts, bool decode);
+  void count_hits(int rows, uint64_t pool_picks, bool decode);  // pool_picks: card 0's pool's row_picks before the step
+  // A step whose reads train the exchange and count as decode: one row, one row of each of several sequences, or a
+  // verify step's shape.
+  bool decode_reads(int rows, int seg_rows) const { return rows == 1 || seg_rows != 0 || rows <= opt_.spec_rows; }
   void part_mark(int part);
   void part_collect(int rows);
   void record_step_graph(int rows, int64_t bound, int seg_rows = 0);
@@ -320,6 +346,14 @@ class Model {
   void setup_exchange(const std::vector<double> &rank);
   void cpu_timeout_check() const;
   std::string wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const;
+  struct PrefixSnap {
+    void *host[kMaxCards] = {};  // per card: [KDA layer](S | conv tail), then [MLA layer] ring; null = not allocated yet
+    int64_t pos = 0;
+    bool used = false;
+  };
+  std::vector<PrefixSnap> psnap_;  // the prefix cache's snapshots, by id
+  void snap_copy(int slot, int id, bool save);  // the slot's KDA states and MLA rings to the snapshot's buffers, or back
+  void slot_replaced(int slot);  // the slot's sequence is another one now: nothing saved of the old one applies
   void spec_copy(int slot, int kept);  // kept 0: the slot's KDA states to each card's snapshot; else back, + the kept rows' cores
   void mtp_profile_print();
   void mtp_profile_routes(int rows);
@@ -365,7 +399,7 @@ class Model {
   uint64_t recoveries_ = 0;        // successful recover_after_pool_timeout calls
   std::string test_stall_file_;    // XEN_GLM_TEST_POOL_STALL_FILE (test only; empty = off)
   // the live expert exchange
-  uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the 1-row steps and of the verify steps' shapes (MoeScratch::hits); null = off
+  uint32_t *hits_ = nullptr;  // card 0 [slot][experts]: the reads of the decode steps (decode_reads; MoeScratch::hits); null = off
   std::unique_ptr<common::ExpertExchange> exchange_;
   // step graphs
   bool graphs_on_ = true, profiling_ = false;

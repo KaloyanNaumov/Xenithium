@@ -19,8 +19,10 @@
 //   native/mtp-experts.xiq    the routed experts as XIQ super-blocks: [gate][up][down], each expert-major as in a GGUF
 //   native/XIQ.json           the expert manifest (spec 5.2, one layer: first_layer 45), read by common::IqExpertStore
 // The GGUF stores block 45's routed experts as Q2_K / Q2_K / Q3_K (UD-IQ2_XXS) or Q3_K / Q3_K / Q4_K (UD-IQ4_XS): the
-// engine has no kernel for those. The packer stores them again in types that have ESIMD kernels: gate and up as IQ4_XS
-// (the gate / up kernels take IQ types only; lossy), down as Q6_K (bit-exact from Q3_K, near-exact from Q4_K).
+// engine has no kernel for those. The packer stores them again in types that have ESIMD kernels (--format, kMtpFormats):
+//   iq4 (default)  gate and up IQ4_XS (lossy), down Q6_K (bit-exact from Q3_K, near-exact from Q4_K)
+//   iq3            gate and up IQ3_S, down IQ4_XS        iq2   gate and up IQ2_XXS, down IQ3_XXS
+// The drafter takes the types from the manifest: the three formats load with no option.
 #pragma once
 
 #include <cmath>
@@ -47,6 +49,14 @@ inline constexpr int kMtpLayer = 45;
 inline constexpr int kMtpStepRows = 8;  // the most rows of one draft_rows / draft_rows_head call
 inline constexpr const char *kMtpDenseFile = "mtp-00.safetensors";
 inline constexpr const char *kMtpExpertFile = "native/mtp-experts.xiq";
+// The sidecar formats: the types of gate / up and of down.
+struct MtpFormat {
+  const char *name;
+  kernels::IqType gu, dn;
+};
+inline constexpr MtpFormat kMtpFormats[3] = {{"iq4", kernels::IqType::iq4_xs, kernels::IqType::q6_k},
+                                             {"iq3", kernels::IqType::iq3_s, kernels::IqType::iq4_xs},
+                                             {"iq2", kernels::IqType::iq2_xxs, kernels::IqType::iq3_xxs}};
 
 // ---- repack (host; src/arch/glm53/mtp_host.cpp) --------------------------------------------------------------------------
 
@@ -71,7 +81,19 @@ void mtp_q6k_encode(const float *v, uint16_t d_hint, uint8_t *out);
 // One super-block of 256 fp32 weights to an IQ4_XS block (136 bytes): per 32 weights the scale (both signs) and the
 // codes of least squared error, then the 6-bit scales against one block scale.
 void mtp_iq4xs_encode(const float *v, uint8_t *out);
-// A row of n weights (n % 256 == 0) of GGUF type src (q2_k, q3_k, q4_k) to the XIQ type dst (iq4_xs, q6_k): `out` gets
+// One super-block of 256 fp32 weights to an IQ3_S (110 bytes), IQ3_XXS (98 bytes) or IQ2_XXS (66 bytes) block. Per 32
+// weights: the real scale, then the 4-bit scale code, of least squared error with every group of 4 (IQ2_XXS: 8) weights
+// on its nearest grid entry (all 512 / 256 / 256 entries compared); the block scale puts the largest real scale at
+// code 15. IQ3_XXS and IQ2_XXS store 7 sign bits per 8 weights (even parity): an odd sign byte flips the weight of
+// smallest magnitude.
+void mtp_iq3s_encode(const float *v, uint8_t *out);
+void mtp_iq3xxs_encode(const float *v, uint8_t *out);
+void mtp_iq2xxs_encode(const float *v, uint8_t *out);
+// One super-block to the sidecar type dst (iq4_xs, q6_k with no d_hint, iq3_s, iq3_xxs, iq2_xxs).
+void mtp_encode_block(kernels::IqType dst, const float *v, uint8_t *out);
+// The name of a sidecar type in XIQ.json ("gu" / "dn", as common::IqExpertStore reads them).
+const char *mtp_type_name(kernels::IqType t);
+// A row of n weights (n % 256 == 0) of GGUF type src (q2_k, q3_k, q4_k) to the XIQ type dst (a sidecar type): `out` gets
 // n / 256 x iq_block_bytes(dst) bytes. st (may be null) adds the row's error.
 void mtp_repack_row(model::GgmlType src, const uint8_t *row, int n, kernels::IqType dst, uint8_t *out, MtpRepackStats *st = nullptr);
 
