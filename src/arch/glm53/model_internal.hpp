@@ -84,9 +84,9 @@ struct Model::Group {
     kernels::MoeCpuMail *mail = nullptr;  // pinned [chunks]
     sycl::ext::oneapi::bfloat16 *xh = nullptr;         // pinned [chunks x kMoeCpuRows][hidden]
     std::vector<void *> mem;
-  } card[2];
+  } card[kMaxCards];
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
-  kernels::MoeCpuGroup pool[2];
+  kernels::MoeCpuGroup pool[kMaxCards];
   // The stream path (the cold experts to the card; XEN_PROMPT_STREAM, default on): per MoE layer, when the group's cold
   // pairs are at least `ratio` x its cold experts. Per card: the picks of the group (moe_route_picks of each chunk's
   // record), the fp32 partial, moe_rows_picks' scratch for pass_rows rows, the hot table of each MoE slot (a cold expert:
@@ -123,7 +123,7 @@ struct Model::Group {
     // layout at vram[1]); the layer's pairs and rows (0: none)
     uint8_t *few_pin = nullptr;
     int few_n = 0, few_u = 0;
-  } st[2];
+  } st[kMaxCards];
 };
 
 }  // namespace xenithium::arch::glm53

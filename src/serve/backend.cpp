@@ -65,9 +65,9 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
 
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
   char b[160];
-  if (tp == 4) {  // qwen38 at TP4 (devices 0-3)
+  if (tp == 4) {  // qwen38, glm53 at TP4 (devices 0-3)
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38 only)", static_cast<int>(arch.size()), arch.data());
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38 and glm53)", static_cast<int>(arch.size()), arch.data());
       throw OptionError(b);
     }
     if (loader.size() < 4) {

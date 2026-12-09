@@ -43,6 +43,32 @@ int env_int(const char *name, int def) {
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request (a P1 layer takes about 0.5 s)
 }  // namespace
 
+// The pools' group requests at the same time: fn(c) for each card c that want(c) names, cards 1.. on their own threads and
+// card 0 on the caller's. Every thread ends before the first error is thrown again.
+template <class Want, class Fn>
+void each_pool(int nc, Want want, Fn fn) {
+  std::exception_ptr err[kMaxCards];
+  std::thread t[kMaxCards];
+  for (int c = 1; c < nc; ++c)
+    if (want(c))
+      t[c] = std::thread([&, c] {
+        try {
+          fn(c);
+        } catch (...) {
+          err[c] = std::current_exception();
+        }
+      });
+  try {
+    if (want(0)) fn(0);
+  } catch (...) {
+    err[0] = std::current_exception();
+  }
+  for (int c = 1; c < nc; ++c)
+    if (t[c].joinable()) t[c].join();
+  for (int c = 0; c < nc; ++c)
+    if (err[c]) std::rethrow_exception(err[c]);
+}
+
 void Model::setup_group(const l0::Loader &loader) {
   const int want = env_int("XEN_PROMPT_GROUP", opt_.prompt_group.rows);
   if (want <= 0) {
@@ -275,7 +301,7 @@ void Model::stream_layer(int m, int n) {
       std::this_thread::yield();
     }
   };
-  int np[2] = {0, 0}, most = 0;
+  int np[kMaxCards] = {}, most = 0;
   for (int c = 0; c < nc_; ++c) np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
   if (most > G.pieces_max) throw std::logic_error("glm53 model: prompt stream: more pieces than tables");
   auto piece_n = [&](int c, int k) { return std::min(slots, static_cast<int>(G.st[c].cold.size()) - k * slots); };
@@ -396,7 +422,7 @@ void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<ui
   Group &G = *group_;
   const size_t H = static_cast<size_t>(cfg_.hidden);
   const auto t0 = std::chrono::steady_clock::now();
-  std::vector<uint64_t> few[2];
+  std::vector<uint64_t> few[kMaxCards];
   bool any = false;
   for (int c = 0; c < nc_; ++c) {
     Group::StreamCard &T = G.st[c];
@@ -425,24 +451,7 @@ void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<ui
     if (c == 0) gst_.few_pool_experts += few[c].size(), gst_.few_pool_pairs += static_cast<uint64_t>(tot);
   }
   if (!any) return;
-  std::exception_ptr err;
-  std::thread t1;
-  if (nc_ > 1 && !few[1].empty())
-    t1 = std::thread([&] {
-      try {
-        cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
-      } catch (...) {
-        err = std::current_exception();
-      }
-    });
-  try {
-    if (!few[0].empty()) cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
-  } catch (...) {
-    if (t1.joinable()) t1.join();
-    throw;
-  }
-  if (t1.joinable()) t1.join();
-  if (err) std::rethrow_exception(err);
+  each_pool(nc_, [&](int c) { return !few[c].empty(); }, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
   struct Pair {
     int row, e, a;
   };
@@ -606,7 +615,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     // The layer's cold experts and pairs from the chunks' mailboxes. Card 0's counts choose the path for both cards (the
     // cards route the same rows the same way; each card streams its own list).
     uint64_t pairs0 = 0;
-    std::vector<std::pair<uint64_t, int>> pe[2];  // stream path: each card's cold experts (first-seen order) and their pairs
+    std::vector<std::pair<uint64_t, int>> pe[kMaxCards];  // stream path: each card's cold experts (first-seen order) and their pairs
     for (int c = 0; c < nc_; ++c) {
       if (G.stream) G.st[c].cold.clear();
       for (int ch = 0; ch < NC; ++ch) {
@@ -656,22 +665,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       continue;
     }
     ++gst_.pool_layers;
-    std::exception_ptr err;
-    std::thread t1([&] {
-      try {
-        cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
-      } catch (...) {
-        err = std::current_exception();
-      }
-    });
-    try {
-      cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
-    } catch (...) {
-      t1.join();
-      throw;
-    }
-    t1.join();
-    if (err) std::rethrow_exception(err);
+    each_pool(nc_, [](int) { return true; }, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);  // pass A is done: no request is in flight
     tp += ms_since(t0);
     // pass B

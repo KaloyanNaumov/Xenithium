@@ -1,6 +1,6 @@
-// Xenithium · GLM-5.3-Flash's serving backend (arch glm53): TP2 on cards 0 and 1, one sequence at a time.
-// The hot experts fill the VRAM that the dense weights, the states and --reserve leave; the MoE CPU pool computes every
-// cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp). No drafter, no prefix
+// Xenithium · GLM-5.3-Flash's serving backend (arch glm53): TP2 on cards 0 and 1 or TP4 on cards 0-3 (--tp 4), one
+// sequence at a time. The hot experts fill the VRAM that the dense weights, the states and --reserve leave (at TP4 every
+// expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp). No drafter, no prefix
 // cache, no vision. The warm-up records the main step graphs ahead and runs two short requests.
 #include "xenithium/arch/glm53/serve.hpp"
 
@@ -90,17 +90,25 @@ class Backend final : public serve::Backend {
     (void)cfg;  // the model reads config.json itself
     const ModelOptions mo = model_options(o_);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "glm53", false);  // TP2 only
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "glm53", false, true);  // TP2 or TP4
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
     const Model &m = *model_;
     const auto &ls = m.load_stats();
+    std::string dense_gib, hot_gib;  // "4.81 / 4.81", one figure per card
+    for (int c = 0; c < m.cards(); ++c) {
+      char b[48];
+      std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", static_cast<double>(ls.dense_bytes[static_cast<size_t>(c)]) / kGiB);
+      dense_gib += b;
+      std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", static_cast<double>(ls.hot_bytes[static_cast<size_t>(c)]) / kGiB);
+      hot_gib += b;
+    }
     std::fprintf(stderr,
-                 "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
-                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; hot budget %.3f GiB per card (hot experts + exchange spares); graphs %s\n",
-                 ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
-                 static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
+                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %s GiB; hot experts %lld "
+                 "(%s GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB; hot budget %.3f GiB per card (hot experts + exchange spares); graphs %s\n",
+                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), dense_gib.c_str(),
+                 static_cast<long long>(ls.hot_experts), hot_gib.c_str(), static_cast<long long>(ls.cold_experts),
                  static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib, static_cast<double>(ls.hot_budget) / kGiB, o_.graphs ? "on" : "off");
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch glm53 computes every cold expert on the CPU pool\n");
