@@ -77,6 +77,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   step_cap_ = opt.step_rows_cap;
   if (opt.slots < 1 || opt.slots > kMaxSlots || opt.slots > k::kStepRows32) throw std::invalid_argument("glm53 model: slots 1.." + std::to_string(kMaxSlots));
   slots_ = opt.slots;
+  if (opt.spec_rows != 0 && (opt.spec_rows < 2 || opt.spec_rows > std::min(kSpecRowsMax, step_cap_)))
+    throw std::invalid_argument("glm53 model: spec_rows 0 or 2.." + std::to_string(std::min(kSpecRowsMax, step_cap_)));
   // a cold expert has no copy a card can read: the pool computes every one a row routes to
   if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
     throw std::invalid_argument("glm53 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
@@ -147,6 +149,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.kst[static_cast<size_t>(l)].S = static_cast<float *>(dev(NS * k::kda_S_elems(ksh) * 4));
       K.kst[static_cast<size_t>(l)].win = static_cast<float *>(dev(NS * k::kda_win_elems(ksh) * 4));
     }
+    if (opt.spec_rows > 0) K.snap = static_cast<float *>(dev(S.kda.layers.size() * (k::kda_S_elems(ksh) + k::kda_win_elems(ksh)) * 4));
     // MLA: every token of each slot's context in every layer's cache; slot s owns pages [s P, s P + P) (with one slot:
     // the identity page table)
     const auto lsh = S.mla.shape_of(c);
@@ -418,6 +421,78 @@ void Model::begin_sequence(int slot) {
     q.wait();
   }
   pos_[slot] = 0;
+  if (slot == spec_slot_) spec_slot_ = -1;
+}
+
+// Launched on the cards' in-order queues, not waited for: the next step's launches run after them. With step graphs on,
+// a card's copies (two per KDA layer) are one recorded graph per slot and direction: one launch.
+void Model::spec_copy(int slot, bool restore) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  const bool graph = graphs_on_ && !profiling_ && !part_prof_ && !spec_eager_;
+  if (graph) {
+    if (!graphs_) graphs_ = std::make_unique<Graphs>();
+    if (const auto it = graphs_->spec.find({slot, restore}); it != graphs_->spec.end()) {
+      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second[static_cast<size_t>(c)]);
+      return;
+    }
+  }
+  std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+  for (int c = 0; c < nc_ && graph; ++c) {
+    g.emplace_back(fab_.compute(static_cast<size_t>(c)).get_context(), fab_.compute(static_cast<size_t>(c)).get_device());
+    g.back().begin_recording(fab_.compute(static_cast<size_t>(c)));
+  }
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    const auto sh = sets_->kda.shape_of(c);
+    const size_t ns = k::kda_S_elems(sh), nw = k::kda_win_elems(sh);
+    float *snap = K.snap;
+    for (int l : sets_->kda.layers) {
+      const k::KdaState &st = K.kst[static_cast<size_t>(l)];
+      float *S = st.S + static_cast<size_t>(slot) * ns, *win = st.win + static_cast<size_t>(slot) * nw;
+      if (restore) {
+        q.memcpy(S, snap, ns * 4);
+        q.memcpy(win, snap + ns, nw * 4);
+      } else {
+        q.memcpy(snap, S, ns * 4);
+        q.memcpy(snap + ns, win, nw * 4);
+      }
+      snap += ns + nw;
+    }
+  }
+  if (!graph) return;
+  for (auto &one : g) one.end_recording();
+  std::vector<Graphs::Exec> exec;
+  try {
+    for (auto &one : g) exec.push_back(one.finalize());
+  } catch (const std::exception &x) {
+    std::fprintf(stderr, "glm53: spec copy graph finalize: %s; the copies run without a graph from here\n", x.what());
+    spec_eager_ = true;
+    return spec_copy(slot, restore);
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(exec[static_cast<size_t>(c)]);
+  graphs_->spec.emplace(std::make_pair(slot, restore), std::move(exec));
+}
+
+void Model::spec_save(int slot) {
+  if (opt_.spec_rows < 1) throw std::logic_error("glm53 model: spec_save without ModelOptions::spec_rows");
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  spec_copy(slot, false);
+  spec_slot_ = slot;
+  spec_pos_ = pos_[slot];
+}
+
+void Model::spec_restore(int slot) {
+  if (slot < 0 || slot != spec_slot_) throw std::logic_error("glm53 model: spec_restore without a spec_save of slot " + std::to_string(slot));
+  spec_copy(slot, true);
+  pos_[slot] = spec_pos_;
+  spec_slot_ = -1;
+}
+
+std::vector<int32_t> Model::draft(int slot, int row, int32_t next, int depth) {
+  (void)slot, (void)row;
+  if (!opt_.test_draft || depth < 1) return {};
+  return std::vector<int32_t>(static_cast<size_t>(std::min(depth, opt_.spec_rows - 1)), next);
 }
 
 void Model::step(const int32_t *tokens, int rows, int slot) {
@@ -484,8 +559,11 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     pos_[slot[0]] += rows;
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
-  count_hits(rows, pool0, seg_rows != 0 || rows == 1);
-  if (exchange_) exchange_->tick(rows);  // after count_hits: a prompt step's picks count against this step's placement
+  // A verify step's shape (ModelOptions::spec_rows; a prompt's last step of that few rows too) is a decode step for the
+  // counts and the exchange: with drafts no step has one row, and the exchange follows the steps whose reads it gets.
+  const bool spec = seg_rows == 0 && rows <= opt_.spec_rows;
+  count_hits(rows, pool0, seg_rows != 0 || rows == 1 || spec);
+  if (exchange_) exchange_->tick(spec ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (prun_) {
     part_collect(rows);
     prun_.reset();
@@ -545,7 +623,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       } else {
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
-        if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
+        if (c == 0 && hits_ && (rows == 1 || (seg_rows == 0 && rows <= opt_.spec_rows))) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
         const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                       cpu_on_ ? &cpu_link_[c] : nullptr);
         if (prun_ && c == 0) {
