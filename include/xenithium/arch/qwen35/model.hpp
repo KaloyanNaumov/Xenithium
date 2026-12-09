@@ -545,6 +545,8 @@ class Model {
   double submit_ms() const { return submit_ms_; }
   int step_graphs() const { return graphs_recorded(); }  // recorded step graphs (arch flint)
   uint32_t wire_errors();
+  // Calls that met a timed-out wait (core::WaitTimeout thrown, mailboxes put back) since the load.
+  int wait_recoveries() const { return wait_recoveries_; }
   // Diagnostic (the probe's select35): of the given whole pages of a slot, how many (page, attention layer, card, kv
   // head) units hold key bounds other than the min / max of the page's keys as stored (bf16). 0 with page selection for
   // every page the slot's position has left. Reads the pages back: waits for the cards.
@@ -689,6 +691,7 @@ class Model {
                PfNorm mode = PfNorm::both);
   bool pf_codes_only(int m) const;
   void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
+  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)
 
   Fabric &fab_;
   Config cfg_;
@@ -831,6 +834,12 @@ class Model {
   };
   // snapshots move through two device staging buffers per card: state <-> staging on the compute queue, staging <-> host
   // as one copy on snap_q_ (snap_copy)
+  // After a call's sync: a set wait error word (comm/wait_bound.hpp) -> drain the cards, put the mailboxes back
+  // (Fabric::mail_restore) and throw core::WaitTimeout naming the call.
+  void check_waits(const char *call);
+  void pf_check_waits();
+  int wait_recoveries_ = 0;
+  int fault_ms_ = 0;  // this step's XEN_FAULT_STALL sleep (tests only)
   std::vector<std::optional<sycl::queue>> snap_q_;  // [card]
   std::vector<std::array<void *, 2>> snap_stage_;  // [card]
   std::vector<std::array<sycl::event, 2>> snap_stage_ev_;  // [card]: each staging buffer's last user done

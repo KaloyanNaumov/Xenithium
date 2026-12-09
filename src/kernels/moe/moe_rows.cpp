@@ -488,9 +488,9 @@ sycl::event hs_plan(sycl::queue &q, const MoeShape &s, int m, const MoeWeights &
 // raised mail->req before the task runs (n = 0: req unchanged, and done already equals it). Bounded by hs_wait_ms:
 // a timeout sets the mailbox's timeouts word, and the model stops after the call (its outputs are wrong).
 // With hs_peer (TP2), the task also waits for the peer card's copy of the same call (its gen, then its done), so the
-// peer's GPU wait in the combine covers only the GPU lag, not the pool's drive reads. No deadlock with one host-task
-// thread: the peer's plan launch and its pool need no host task (the peer is past its previous call's task, because
-// this card's combine of that call had the peer's rows), and the peer cannot be past this call (its combine needs ours).
+// peer's GPU wait in the combine covers only the GPU lag, not the pool's drive reads. The caller gives the runtime a
+// host-task thread per card (qwen38 Model: SYCL_QUEUE_THREAD_POOL_SIZE): with one thread for both cards, card 0's split
+// wait ran out in some prompt calls (3976cf2b, 2026-11-30).
 sycl::event hs_wait(sycl::queue &q, const MoeRowsScratch &sc) {
   MoeStageMail *mail = sc.hs_mail;
   const MoeStageMail *peer = sc.hs_peer;

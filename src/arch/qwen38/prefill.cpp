@@ -29,6 +29,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "model_internal.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -98,6 +99,7 @@ bool Model::prefill_advance(int layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
     // last part waits in the head
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+    if (wire_errors() != 0) check_waits("prompt call");  // (it ends the pending call before it throws)
     return false;
   }
   pf_finish();
@@ -578,9 +580,20 @@ void Model::pf_lane_attention(int lane, int layer) {
   const bool sel_owner = cfg_.full_attention[layer] && nc_ == kMaxCards && (R.pos0 + ln.r0 + ln.m) / k::kQsaCompress > k::kQsaTopBlocks;
   const uint32_t sel_seq = sel_owner ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
   k::PairSplitSend send[kMaxCards];
+  k::PairRowsWire pws[kMaxCards];
+  k::QsaRowsScratch qscs[kMaxCards];
+  std::function<void(const sycl::event *)> between[kMaxCards];  // (sel_owner) card c's share of its selection
+  auto qsa_call = [&](int c, k::QsaRowsScratch::Part part) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;
+    qscs[c].call_part = part;
+    k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
+                R.pos0 + ln.r0, K.qsc, qscs[c], wire_of(pws[c]), pf_pair_parity_, K.pf.ya + at);
+  };
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
-    k::PairRowsWire pw = K.pf.pw;
+    k::PairRowsWire &pw = pws[c];
+    pw = K.pf.pw;
     pw.split = true;
     send[c] = {&*K.pf.side, &K.pf.lane[lane], ln.pend_seq};
     pw.send = &send[c];
@@ -601,7 +614,8 @@ void Model::pf_lane_attention(int lane, int layer) {
       sc.trace = stage_trace(fab_, c, R.gdn_trace);
       k::gdn_rows(fab_.compute(c), gs_.shape_of(c), ln.m, K.pf.xa + at, gs_.w[c][layer], rs, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
     } else {
-      k::QsaRowsScratch sc = K.pf.qsa;
+      k::QsaRowsScratch &sc = qscs[c];
+      sc = K.pf.qsa;
       sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.qsa_trace);
       if (sc.pair.inbox) {  // the KV split by tokens: the lane's rows of the call's merge states and mailbox
@@ -611,7 +625,6 @@ void Model::pf_lane_attention(int lane, int layer) {
         sc.pair.peer_inbox += pw0;  // (rows_max stays the parities' stride; the lane's rows end inside it)
         sc.pair_parity = pf_kv_parity_;
       }
-      std::function<void(const sycl::event *)> between;
       if (sel_owner) {
         // the lane's rows of sel / sel_n (a peer's share lands there while this card may still read the lane before)
         const size_t sel_at = static_cast<size_t>(ln.r0);
@@ -620,20 +633,28 @@ void Model::pf_lane_attention(int lane, int layer) {
         const RowRange own = lane_own_rows(c, nc_, 0, ln.m);
         sc.sel_lo = own.lo / k::kQsaRows * k::kQsaRows;
         sc.sel_hi = std::min(ln.m, (own.hi + k::kQsaRows - 1) / k::kQsaRows * k::kQsaRows);
-        between = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
+        between[c] = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
           Card &Kc = *cards_[static_cast<size_t>(c)];
           const PfShared sets[] = {pf_shared([&](Card &X) { return X.pf.qsa.sel + sel_at * k::kQsaTopBlocks; }, k::kQsaTopBlocks * sizeof(int32_t)),
                                    pf_shared([&](Card &X) { return X.pf.qsa.sel_n + sel_at; }, sizeof(int32_t))};
           const k::SplitShare shares[] = {{sets[0].bufs, sets[0].row_bytes}, {sets[1].bufs, sets[1].row_bytes}};
           k::pair_split_share(fab_.compute(c), &*Kc.pf.side, c, m, shares, Kc.pf.sel[lane], sel_seq, after);
-          k::pair_split_wait(fab_.compute(c), Kc.pf.sel[lane], sel_seq);
         };
-        sc.between = &between;
+        sc.between = &between[c];
       }
-      k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
-                  R.pos0 + ln.r0, K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
+      // With the owner selection, every card's share is queued before any card's wait for the others' rows (two
+      // passes, QsaRowsScratch::call_part). In one pass, card c's wait was queued while the host had still to submit
+      // cards c+1..3, and a submit that blocks until card c's queue drains (its partial send's flag, after the wait)
+      // then held both until the wait's bound: cards 0-2 timed out in every call past 512 blocks (Flash-Next TP4,
+      // wire error words split0-2).
+      qsa_call(c, sel_owner ? k::QsaRowsScratch::Part::select : k::QsaRowsScratch::Part::all);
     }
   }
+  if (sel_owner)
+    for (int c = 0; c < nc_; ++c) {
+      k::pair_split_wait(fab_.compute(c), cards_[static_cast<size_t>(c)]->pf.sel[lane], sel_seq);
+      qsa_call(c, k::QsaRowsScratch::Part::rest);
+    }
   pf_pair_parity_ ^= 1;
   if (cfg_.full_attention[layer]) pf_kv_parity_ ^= 1;
 }
@@ -1364,8 +1385,8 @@ void Model::pf_finish() {
     static const char *names[4] = {"gdn", "qsa", "moe", "rows shared"};  // (the last: kPfSpanShared, pf_lane_wait)
     for (int kind = 0; kind < 4; ++kind)
       for (int c = 0; c < nc_; ++c) {
-        double recv = 0, rows = 0;
-        int n = 0, spun = 0;
+        double recv = 0, rows = 0, max_a = 0, max_b = 0;
+        int n = 0, spun = 0, at_a = -1, at_b = -1;
         for (const auto &s : R.split_span) {
           if (s.kind != kind) continue;
           const uint64_t *w = st[c].data() + s.at[c];
@@ -1373,12 +1394,17 @@ void Model::pf_finish() {
           recv += a;
           rows += b;
           spun += (a > 0.002) + (b > 0.002);
+          if (a > max_a) max_a = a, at_a = n;
+          if (b > max_b) max_b = b, at_b = n;
           ++n;
         }
-        if (n)
-          std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us\n", names[kind], c, n, recv, rows,
-                      (recv + rows) / n, spun, 2 * n);
+        if (n)  // the longest wait of each side, and its sum's index among this kind's sums (in layer order)
+          std::printf("  split %s card %d, %d sums (stamps): wait recv %.3f, wait rows %.3f ms (%.4f per sum); %d of %d waits > 2 us; longest recv %.3f ms at #%d, rows %.3f ms at #%d\n",
+                      names[kind], c, n, recv, rows, (recv + rows) / n, spun, 2 * n, max_a, at_a, max_b, at_b);
       }
+    std::printf("  split error words after the call: card 0 %u, card 1 %u\n", nc_ > 0 ? k::wait_error(cards_[0]->pf.split.error) : 0u,
+                nc_ > 1 ? k::wait_error(cards_[1]->pf.split.error) : 0u);
+    std::fflush(stdout);
   }
   if (dprof && R.dmarks.size() > 1) {
     fab_.compute(0).wait();
@@ -1421,6 +1447,10 @@ void Model::pf_finish() {
   if (cold_map_) {  // a host stage that timed out or ran out of slots left wrong outputs (model.cpp cold_map_check)
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
     cold_map_check();
+  }
+  if (wire_errors() != 0) {  // (the heads above waited: their picks' inputs are covered)
+    sq.broken = true;
+    check_waits("prompt call");
   }
 }
 

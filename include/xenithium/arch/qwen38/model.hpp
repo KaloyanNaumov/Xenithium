@@ -707,6 +707,11 @@ class Model {
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
   uint32_t wire_errors();
+  // After a call's sync: a set wait error word (comm/wait_bound.hpp, the PLE rows' words too) -> drain the cards, put
+  // the mailboxes back (Fabric::mail_restore) and throw core::WaitTimeout naming the call. No error: nothing.
+  void check_waits(const char *call);
+  // Calls that met a timed-out wait since the load.
+  int wait_recoveries() const { return wait_recoveries_; }
 
   // The last step's routing (card 0's records; both cards route identically): ids
   // [layer][rows][topk], global expert ids, descending weight.
@@ -870,6 +875,7 @@ class Model {
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
   void pf_lane_sum(int lane);                    // the lane's pending sum, each card's own rows
+  void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other cards (two or four cards)
   // each card's own rows of the lane to the other cards; written: per card the event of its last kernel that writes them
   // (empty = the copies follow everything on the card's queue so far)
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {});
@@ -901,6 +907,7 @@ class Model {
   // The step's PLE rows are read while it runs (kernels::ple_wait_rows): pinned words [0] the step's number (before the
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
   uint32_t *ple_words_ = nullptr;
+  int wait_recoveries_ = 0;
   uint32_t ple_seq_ = 0;
   int64_t bound_bucket(int64_t need) const;  // the QSA grid bound a graph is recorded for (>= need)
   void load_mtp(const std::string &dir);

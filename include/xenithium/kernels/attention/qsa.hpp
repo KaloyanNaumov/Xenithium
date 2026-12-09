@@ -322,6 +322,14 @@ struct QsaRowsScratch {
   // none ran), then attention for every row.
   int sel_lo = 0, sel_hi = 0;
   const std::function<void(const sycl::event *)> *between = nullptr;
+  // The owner indexer in two calls per card (needs `between`). QsaRowsPart::select queues the projections, the cache
+  // writes, this card's selects and `between` (then only the share), and returns. QsaRowsPart::rest queues the rest:
+  // the caller queues its wait for the other cards' rows on q first. A caller that submits the cards one after the
+  // other must run select on every card before rest on any: a card whose wait is queued while the host has still to
+  // submit another card's share can hold the host (a copy or flag submit that blocks until the card's queue drains)
+  // until its wait times out.
+  enum class Part : uint8_t { all, select, rest };
+  Part call_part = Part::all;
   // The split by tokens: as QsaScratch's, for the call's m rows (the attention sends every row's states, then one
   // combine); the mailbox's rows_max >= m.
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]

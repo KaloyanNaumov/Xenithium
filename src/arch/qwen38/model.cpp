@@ -17,6 +17,8 @@
 #include <tuple>
 
 #include "xenithium/util/env.hpp"
+#include "xenithium/core/wait_timeout.hpp"
+#include "xenithium/kernels/comm/wait_check.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -120,6 +122,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   cold_map_ = util::env_flag("XEN_COLD_MAP");
   if (cold_map_ && opt.prefill_graphs)  // the host stage waits in a host task, which a recorded graph cannot hold
     throw std::invalid_argument("qwen38 model: XEN_COLD_MAP does not work with --prefill-graphs 1");
+  // The host stage's host tasks (moe_rows hs_wait), one per card per MoE layer. The SYCL runtime runs host tasks on one
+  // thread unless SYCL_QUEUE_THREAD_POOL_SIZE says more (read when the first host task is submitted, after this): a
+  // thread per card, so that one card's task does not wait behind the other's. With one thread, card 0's split-sum wait
+  // ran out (split0) in prompt calls whose host thread also blocks on a queue (the prompt-logprobs head, the
+  // XEN_PF_PROFILE=3 read-back): the peer's rows came after the bound. 3976cf2b, 2026-11-30 GPU rows: with 4 threads,
+  // no timeout in the warm-up and the same texts.
+  if (cold_map_) setenv("SYCL_QUEUE_THREAD_POOL_SIZE", std::to_string(std::max(4, nc_)).c_str(), 0);
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
@@ -281,7 +290,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::pair_wire_words(H, nc_) * 4));
       K.mem.push_back(K.pw.inbox);
     }
-    K.pw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.error = static_cast<uint32_t *>(fab.alloc_mailbox(c, 64));  // wait_check.hpp
+    K.mem.push_back(K.pw.error);
+    q.memset(K.pw.error, 0, 64);
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
     const auto msh = ms_.shape_of(c);
@@ -305,7 +316,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::moe_wire_words(msh) * 4));
       K.mem.push_back(K.mw.inbox);
     }
-    K.mw.error = static_cast<uint32_t *>(dev(64));
+    K.mw.error = static_cast<uint32_t *>(fab.alloc_mailbox(c, 64));  // wait_check.hpp
+    K.mem.push_back(K.mw.error);
+    q.memset(K.mw.error, 0, 64);
     K.pw.bf16 = K.mw.bf16 = opt.decode_wire_bf16;
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
@@ -450,7 +463,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           mr.stage_list = static_cast<int32_t *>(dev(static_cast<size_t>(k::kMoeStageMax + 1) * 4));
           mr.hs_state = static_cast<uint32_t *>(dev(64));
           // The hot experts run while the pool copies the cold blobs (MoeRowsScratch::tab_hot). XEN_COLD_MAP_SPLIT=0: one pass.
-          const char *sp = util::env_value("XEN_COLD_MAP_SPLIT");
+          const char *sp = std::getenv("XEN_COLD_MAP_SPLIT");  // not util::env_value: it maps "0" to nullptr (= on)
           if (!sp || std::strcmp(sp, "0") != 0) mr.tab_hot = static_cast<const uint8_t **>(dev(static_cast<size_t>(cfg_.experts) * 8));
         } else if (opt.prefill_cold_stage > 0) {
           size_t st = ExpertLayout::of(cfg_).stride;
@@ -528,7 +541,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             q.memset(sets, 0, kSetStride * kPfGraphsMax);
             for (int i = 0; i < kPfGraphsMax; ++i) K.pf.flag_lines[1 + i] = reinterpret_cast<uint32_t *>(sets + kSetStride * static_cast<size_t>(i));
           }
-          K.pf.split.error = K.pw.error;
+          K.pf.split.error = static_cast<uint32_t *>(fab.alloc_mailbox(c, 64));  // its own word: the log names it (check_waits)
+          K.mem.push_back(K.pf.split.error);
+          std::memset(K.pf.split.error, 0, 64);
           if (opt.prefill_wire_bf16) {  // the bf16 wire's stage (the peer's rows converted before the copy)
             K.pf.split.bf16 = true;
             K.pf.split.stage = static_cast<bf16 *>(dev(k::pair_split_stage_elems(R, H, nc_) * 2));
@@ -673,6 +688,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     dec_owner_init();  // after the four-card wires: the owner sums' wires start as copies of them
   }
+  pf_ready_peer_targets();  // after every prefill buffer
   // ---- the MTP drafter: before the placement (its weights, experts and KV come out of the VRAM
   // the target's hot experts would get) ----
   // both drafters only with the step count that hands the steps to the MTP layer
@@ -986,6 +1002,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     use_slot(s);
     begin_sequence();
   }
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
+  fab_.mail_seal();  // the mailboxes' load contents, for check_waits
 }
 
 Model::~Model() {
@@ -1067,6 +1085,26 @@ void Model::begin_sequence() {
   sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
+}
+
+// Every prefill buffer another card's copies land in, mapped on the other cards now (Fabric::ready_for_peer_copies): a
+// prompt call's first copy into an unmapped one blocks the host until the owner card's queue is idle, while that queue
+// waits for the copy's flag, so the call waits out the owner's split-sum limit (measured: the four-card warm-up's
+// first 4,096-token call took ~52 s; with the buffers ready the whole warm-up took 3.3 s).
+void Model::pf_ready_peer_targets() {
+  if (nc_ < 2) return;
+  for (int c = 0; c < nc_; ++c) {
+    const Card::Pf &P = cards_[static_cast<size_t>(c)]->pf;
+    // the split sums' receive buffers (lane 0 is pf.split's), then the sums' back copies (ya, ym) and the owners'
+    // shared rows (the pf_shared sets of prefill.cpp: the mixers' outputs, the chunk's state, the QSA selection)
+    std::vector<void *> targets;
+    for (const k::PairSplit &s : P.lane) targets.push_back(s.recv);
+    for (void *p : std::initializer_list<void *>{P.xa, P.xm, P.ya, P.ym, P.res[0], P.res[1], P.lora[0], P.lora[1], P.qsa.sel,
+                                                 P.qsa.sel_n})
+      targets.push_back(p);
+    std::erase(targets, nullptr);  // the buffers of a path this setup does not run
+    fab_.ready_for_peer_copies(static_cast<size_t>(c), targets);
+  }
 }
 
 bool Model::kv_reserve(int slot, int64_t tokens) {
@@ -1630,6 +1668,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     } catch (...) {
       err = std::current_exception();
     }
+    // tests only (XEN_FAULT_STALL): the rows late, as from a drive that slept (the cards' PLE waits time out)
+    if (const int ms = k::fault_stall_ms(); ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     std::atomic_thread_fence(std::memory_order_seq_cst);
     __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
     t_.ple_read = since_ms(t2);
@@ -1639,9 +1679,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
   }
   head_->wait();
-  for (int c = 0; c < nc_; ++c)
-    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
-      throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
+  check_waits("decode step");  // a pair sum's or the PLE rows' wait timed out: no output of this step is used
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
@@ -1772,6 +1810,15 @@ void Model::dec_owner_init() {
     K.own.pw.copy = attn_copy[static_cast<size_t>(c)];
     K.own.mw.copy = moe_copy[static_cast<size_t>(c)];
     K.msc.acc = static_cast<float *>(zeroed(c, static_cast<size_t>(k::kMoeRows) * H * sizeof(float)));
+  }
+  // Every buffer the peers' copies land in, mapped on them now: a step's first copy into an unmapped one stalls until
+  // the owner's wait times out (Fabric::ready_for_peer_copies).
+  for (int c = 0; c < nc_; ++c) {
+    const size_t sc = static_cast<size_t>(c);
+    const Card &K = *cards_[sc];
+    const k::HcState &st = head_->state(c);
+    const std::array<void *, 8> targets{K.xa, K.xm, K.ya, head_->card(c).out, st.res[0], st.res[1], attn_copy[sc].recv[sc], moe_copy[sc].recv[sc]};
+    fab_.ready_for_peer_copies(sc, targets);
   }
 }
 
@@ -1958,9 +2005,11 @@ void Model::submit_step(int rows, int seg_key, int bound) {
 // step's start, and the QSA grid bound (score work-groups, select chunks). The bound is a bucket >=
 // every segment's pos + rows: the kernels read the true positions from the device and skip the
 // rest, and the select is exact either way (direct or chunked), so a bucket changes no result.
-// One bucket up to 65,536 tokens (the direct select's range): the extra score work-groups return
-// at once, so the powers of two below it would only cost graph recordings (and their VRAM). Past
-// 65,536 the bucket is a 64K multiple (chunked select: a larger bound means more work-groups).
+// Buckets: 2,048 (no score, no select), 16,384 (the one-launch select's range, kQsaMinChunk blocks: the
+// select is one radix pass without the merge launch, and the score grid is 16 work-groups), 65,536,
+// then 64K multiples (chunked select: a larger bound means more work-groups). At a 4K context the
+// 16,384 bucket takes the merge (a 2,048-candidate radix pass) off every QSA layer of the step; more
+// powers of two would only cost graph recordings (and their VRAM).
 
 int64_t Model::bound_bucket(int64_t need) const {
   // A first bucket at the selection's size (kDecEveryBound = 2,048 tokens = 512 blocks). A step whose rows all sit below
@@ -1968,6 +2017,8 @@ int64_t Model::bound_bucket(int64_t need) const {
   // QSA layer's eight. The same bits (the attention never reads a selection there). Cost: every recorded shape gets
   // this bucket's graph too.
   if (need <= kDecEveryBound) return std::min<int64_t>(kDecEveryBound, cap_);
+  constexpr int64_t kShortBound = static_cast<int64_t>(k::kQsaMinChunk) * k::kQsaCompress;  // 16,384 tokens: a one-launch select
+  if (need <= kShortBound) return std::min<int64_t>(kShortBound, cap_);
   const int64_t b = need <= 65536 ? 65536 : (need + 65535) / 65536 * 65536;  // one select chunk (16,384 blocks) per bucket past 64K
   return std::min(b, cap_);
 }
@@ -2922,12 +2973,42 @@ uint32_t Model::wire_errors() {
   for (int c = 0; c < nc_; ++c) {
     e |= head_->wire_error(c);
     const Card &K = *cards_[static_cast<size_t>(c)];
-    uint32_t w[2] = {0, 0};
-    fab_.compute(c).memcpy(&w[0], K.pw.error, 4);
-    fab_.compute(c).memcpy(&w[1], K.mw.error, 4).wait();
-    e |= w[0] | w[1];
+    e |= k::wait_error(K.pw.error) | k::wait_error(K.mw.error) | (K.pf.split.error != K.pw.error ? k::wait_error(K.pf.split.error) : 0u);
   }
   return e;
+}
+
+void Model::check_waits(const char *call) {
+  uint32_t e = wire_errors();
+  std::string ple;  // the cards that gave up waiting for the step's PLE rows (the host reads them from the drive)
+  for (int c = 0; c < nc_; ++c)
+    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u) ple += (ple.empty() ? "" : ",") + std::to_string(c);
+  if (e == 0 && ple.empty()) return;
+  std::string parts;  // which waits ran out (the log names them)
+  auto part = [&](const char *name, int c, uint32_t w) {
+    if (w) parts += (parts.empty() ? "" : ",") + std::string(name) + (c >= 0 ? std::to_string(c) : std::string()) + "=" + std::to_string(w);
+  };
+  for (int c = 0; c < nc_; ++c) {
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    part("head", c, head_->wire_error(c));
+    part("pair", c, k::wait_error(K.pw.error));
+    part("moe", c, k::wait_error(K.mw.error));
+    if (K.pf.split.error != K.pw.error) part("split", c, k::wait_error(K.pf.split.error));
+  }
+  if (dflash_) part("dflash", -1, dflash_->wire_error());
+  if (pf_run_slot() >= 0) prefill_abort();  // a split prompt call pending (a decode step between its parts): it ends here
+  for (size_t c = 0; c < cards_.size(); ++c) {  // every wait is bounded: the queues end
+    fab_.compute(c).wait_and_throw();
+    if (cards_[c]->pf.side) cards_[c]->pf.side->wait_and_throw();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));  // a peer store may still be on the link after its kernel ended
+  fab_.mail_restore();
+  for (int c = 0; c < nc_; ++c) __atomic_store_n(&ple_words_[32 + 16 * c], 0u, __ATOMIC_RELEASE);
+  ++wait_recoveries_;
+  std::string what = std::string("qwen38 model: a wait timed out in a ") + call + " (";
+  what += e ? "wire error words " + parts : std::string();
+  what += ple.empty() ? std::string() : std::string(e ? "; " : "") + "card " + ple + " waited too long for the step's PLE rows";
+  throw core::WaitTimeout(what + "); its sequences must be computed again");
 }
 
 }  // namespace xenithium::arch::qwen38

@@ -30,8 +30,11 @@ constexpr int kPartStride = kD + 16;  // o[256] | max, sum (16-float aligned row
 constexpr int kSelItems = 1024;       // select work-group
 constexpr int kSelStride = 8, kSelFiltMin = 8192, kSelFiltMax = 8192;  // the select's pre-filter
 constexpr int kScoreItems = 16, kScoreBlocks = 64;  // blocks per score work-item (8 DPAS groups of 8)
-// Up to 4,096 blocks (16K tokens) an item takes 16 blocks; above it 64.
-constexpr int kScoreBlocksShort = 16, kScoreShortBound = 4096;
+// Up to 16,384 blocks (64K tokens) an item takes 16 blocks; above it 64. An item scores its blocks in independent
+// groups of 8 (the same DPAS and sum per group whatever the item), so the split changes no bit; at a short context in a
+// 64K bound bucket (4K tokens: about 1,150 real blocks) 16 blocks per item give 72 active items of 2 passes instead of
+// 18 items of 8 dependent passes.
+constexpr int kScoreBlocksShort = 16, kScoreShortBound = 16384;
 
 inline float bfr(float v) { return static_cast<float>(bf16(v)); }
 
@@ -91,7 +94,7 @@ inline int i4_enc(float v, float inv) {
 template <QsaKv KV, bool TREE>
 sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
                  const QsaScratch &sc, int ring_from = 0) {
-  const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), units = aq + hkv + 1, ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
+  const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), units = aq + hkv + kQsaIdxHeads + 1, ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
   const int kvq = qn + s.peer_q_n();  // k's first column
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens(), tree_row0 = c.tree_row0;
   const float eps = s.eps;
@@ -209,12 +212,16 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           reinterpret_cast<bf16 *>(kp)[slot * kD + d] = bf16(kn);
           reinterpret_cast<bf16 *>(vp)[slot * kD + d] = bf16(vv);
         }
-      } else {
+      } else if (u < aq + hkv + kQsaIdxHeads) {
+        // an indexer head per work-group (they ran one after another in one work-group: the prep's critical path)
+        const int hh = u - aq - hkv;
         const float *yir = yi + static_cast<size_t>(r) * ldi;
-        for (int hh = 0; hh < kQsaIdxHeads; ++hh) {
-          const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, vpos);
-          if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
-        }
+        const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, vpos);
+        if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
+      } else {
+        // the raw index key to the ring, the row's complete blocks, and the block it closes (reads the ring at
+        // positions before the step only: no other work-group of the launch writes them)
+        const float *yir = yi + static_cast<size_t>(r) * ldi;
         if (d < kID && r >= ring_from) ring[(p % kQsaRing) * kID + d] = bf16(bfr(yir[kQsaIdxHeads * kID + d]));
         if (d == 0) nblk[r] = (vpos + 1) / kQsaCompress;
         if ((vpos + 1) % kQsaCompress == 0) {
@@ -650,7 +657,7 @@ namespace {
 // its running state is the row's final one and goes straight to the pair, in merge_send's message layout: an own
 // head's (o, max, sum) to sc.pend, a partner's head's to its inbox slot (sc.pair, sc.pair_parity). No partials are
 // stored and no fold is launched; pair_combine follows.
-template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT>
+template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT, bool LINES>
 class QsaAttnK;
 
 // The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words (qsa.hpp, QsaPairMail).
@@ -662,13 +669,14 @@ inline size_t pair_slot(int parity, int rows_max, int row, int hq, int h) {
 // the merge reads ceil(tiles / TPW) partials). TPW 1 is the decode's shape and its bits (alpha = 0, beta = 1 exactly).
 // TREE: a tree row's counts from its virtual position, its path's tokens >= p0 at its ancestors'
 // row slots (decode only: TPW 1).
-template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false>
+// LINES: kLines at 12 q heads per kv head too (the heads split's decode at few rows, attn_kv_g): the same bits (above).
+template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false, bool LINES = false>
 sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc) {
   constexpr bool I8 = KV != QsaKv::bf16;  // int8 K codes (V int8 or int4) + per-token scales
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
-  constexpr bool kLines = I8 && (G == 6 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
+  constexpr bool kLines = I8 && (G == 6 || SPLIT || LINES);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
   constexpr int kLq = 4;                               // kLines: an item = 1 / kLq of the dims x 1 / kLq of the tile's tokens
   constexpr int kSubs = kTile / 16;
   static_assert(kI == kLq * kLq && kD == kLq * 64 && kSubs == kLq, "kLines: 16 items = 4 dim quarters (a 64-byte line each) x 4 x 16 tokens");
@@ -696,7 +704,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   float *part = sc.part;
   static_assert(!TREE || TPW == 1, "tree rows run in decode steps (one tile per work-group)");
   static_assert(!kWhole || kQsaSplitSel <= TPW * kTile, "kWhole: one work-group holds the half's tiles");
-  return q.parallel_for<QsaAttnK<KV, G, TPW, TREE, SPLIT>>(
+  return q.parallel_for<QsaAttnK<KV, G, TPW, TREE, SPLIT, LINES>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kI}, {1, 1, kI}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -1258,6 +1266,14 @@ sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeight
     default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
   }
 }
+constexpr int kLinesG12RowHeads = 2;  // rows x kv heads of a decode attention launch with kLines at G = 12
+bool lines_g12() {
+  static const bool on = [] {
+    const char *e = std::getenv("XEN_QSA_LINES");
+    return !(e && std::atoi(e) == 0);
+  }();
+  return on;
+}
 template <int G, bool TREE, bool SPLIT = false>
 sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw) {
   if constexpr (!TREE) {
@@ -1272,6 +1288,14 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     }
   }
   if (tpw != 1) throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(tpw) + " tiles per work-group here");
+  if constexpr (G == 12 && !TREE && !SPLIT) {
+    // kLines at G = 12 (two barriers per tile's scores instead of eight, the same bits) while its 55 KB of SLM per
+    // work-group costs no occupancy: at most kLinesG12RowHeads x 33 work-groups (two per Xe core). XEN_QSA_LINES=0: off.
+    if (rows * s.hkv() <= kLinesG12RowHeads && lines_g12()) {
+      if (s.kv == QsaKv::i8) return attn<QsaKv::i8, 12, 1, false, false, true>(q, s, rows, c, sw, sc);
+      if (s.kv == QsaKv::i8v4) return attn<QsaKv::i8v4, 12, 1, false, false, true>(q, s, rows, c, sw, sc);
+    }
+  }
   switch (s.kv) {
     case QsaKv::i8: return attn<QsaKv::i8, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
     case QsaKv::i8v4: return attn<QsaKv::i8v4, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
@@ -1535,19 +1559,25 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
+  // the owner selection's part of a call split in two (QsaRowsScratch::call_part)
+  const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
+  if (rs.call_part != QsaRowsScratch::Part::all && !owner) throw std::invalid_argument("qsa_rows: a call in two parts needs the owner selection");
+  const bool first_part = rs.call_part != QsaRowsScratch::Part::rest, last_part = rs.call_part != QsaRowsScratch::Part::select;
   // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
   const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
   QsaEvents e;
-  // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
-  e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
-                        rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
-  e.qkv = e.idx;
   // prefill profiling (rs.trace): each launch's event under its stage
   auto traced = [&](QsaStage stage, const sycl::event &ev) {
     if (rs.trace) rs.trace->add(static_cast<int>(stage), ev);
     return ev;
   };
-  traced(QsaStage::projections, e.idx);
+  if (first_part) {
+    // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
+    e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
+                          rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
+    e.qkv = e.idx;
+    traced(QsaStage::projections, e.idx);
+  }
   // prep over the chunk: every row's K / V / compressed keys are in the cache before any row reads
   QsaScratch v = sc;
   v.y = rs.y;
@@ -1558,8 +1588,10 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // the chunk is one segment: slice 0's word (a record with word_stride >= kSegRec) names the slot
   const int rec_stride = word_stride >= kSegRec ? word_stride : 0;
   const SegW all{words, rec_stride, 0};
-  e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m));
-  traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  if (first_part) {
+    e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m));
+    traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  }
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
   auto batch_of = [&](int b) {
     QsaScratch u = v;
@@ -1593,13 +1625,13 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     return true;
   };
   // the selects of this card's rows first, then the caller's share, then every row's attention
-  const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
-  if (owner) {
+  if (owner && first_part) {
     if (rs.sel_lo % kM || rs.sel_lo < 0 || rs.sel_hi > m) throw std::invalid_argument("qsa_rows: the owner rows [sel_lo, sel_hi) of the call (sel_lo on a 4-row slice)");
     bool any = false;
     for (int b = rs.sel_lo; b < rs.sel_hi; b += kQsaRowsBatch) any |= select_rows(b, std::min(kQsaRowsBatch, rs.sel_hi - b));
     (*rs.between)(any ? &e.merge_sel : nullptr);
   }
+  if (!last_part) return e;
   // The prefill walks pf_tiles() tiles per work-group (online softmax), a batch of rows per launch, then the batch's
   // merge. The split by tokens instead walks a row's whole half in one work-group whose states go straight to the pair
   // (attn's kWhole): one launch over the call's rows after every select, no partials and no fold. With the decode's
