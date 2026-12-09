@@ -524,6 +524,63 @@ void synthetic_checkpoint() {
     PackOpts o;
     o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[23].set("dn", json::Value::string("iq3_xxs")); });
     one_problem("xiqtype", o, "native/XIQ.json: layer 23: type 'iq3_xxs'", "an expert type this build cannot decode is named");
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[7].set("gu", json::Value::string("q5_k")); });
+    one_problem("xiqq5k", o, "native/XIQ.json: layer 7: type 'q5_k'", "a K type that is not an expert type (q5_k) is named");
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[7].set("gu", json::Value::string("q6_k")); });
+    one_problem("xiqgu6", o, "native/XIQ.json: layer 7: type 'q6_k'", "q6_k for gate / up (a down type only) is named");
+  }
+  {
+    // Q4_K_M: gate and up Q4_K in every layer; down Q6_K in 20 layers (here the even ones) and Q4_K in the other 20.
+    PackOpts o;
+    o.xiq = make_xiq([](json::Value &x) {
+      auto &layers = x.get("layers")->arr;
+      for (size_t l = 0; l < layers.size(); ++l) {
+        layers[l].set("gu", json::Value::string("q4_k"));
+        layers[l].set("dn", json::Value::string(l % 2 ? "q4_k" : "q6_k"));
+      }
+    });
+    const Pack p = make_pack("q4km", o);
+    const auto ck4 = m::Checkpoint::open(p.dir.string());
+    const auto types = d::read_layer_types(p.dir.string(), 40);
+    expect(types.size() == 40 && types[0].gu == "q4_k" && types[0].dn == "q6_k" && types[39].gu == "q4_k" && types[39].dn == "q4_k" &&
+               arch->validate(ck4, nullptr).empty(),
+           "Q4_K_M: XIQ.json with q4_k gate / up and q4_k or q6_k down is read and validates");
+    // One super-block of 256 weights is 144 B (Q4_K) or 210 B (Q6_K). A card blob = its 2,304 / cards gate rows and up rows
+    // (5,120 / 256 = 20 super-blocks each) and, of each of the 5,120 down rows, the whole super-blocks that hold its
+    // 2,304 / cards columns (2 cards: 4.5 -> 5; 4 cards: 2.25 -> 3). The gate and up sections are multiples of 64 B; the
+    // stride is at a 4 KiB border.
+    auto blob = [](int cards, double dn_block) {
+      const double gu = 2304.0 / cards * 20 * 144, dn = 5120.0 * (cards == 4 ? 3 : 5) * dn_block;
+      return std::ceil((2 * gu + dn) / 4096) * 4096;
+    };
+    {
+      // 2 cards: 5 super-blocks per card row. The q4_k and q6_k down kernels run the 3-block rows of 4 cards only.
+      m::DeployParams dp;
+      dp.cards = 2;
+      dp.vram_gib = 31.85;
+      dp.context = 4096;
+      dp.rows = 1;
+      std::string what;
+      try {
+        (void)arch->budget(ck4, dp);
+      } catch (const std::exception &e) {
+        what = e.what();
+      }
+      expect(what.find("runs on 4 cards only") != std::string::npos, "Q4_K_M budget: 2 cards are refused (" + what + ")");
+    }
+    for (const int cards : {4}) {
+      m::DeployParams dp;
+      dp.cards = cards;
+      dp.vram_gib = 31.85;
+      dp.context = 4096;
+      dp.rows = 1;
+      const auto b = arch->budget(ck4, dp);
+      const double want = 384.0 * 20 * (blob(cards, 144) + blob(cards, 210));
+      expect(b.experts_per_card == 15360 && std::abs(b.expert_bytes * 15360 - want) < 1 && b.hot_experts_fit > 0 && b.hot_experts_fit < 15360,
+             "Q4_K_M budget: " + std::to_string(cards) + " cards: all expert card blobs " + std::to_string(static_cast<int64_t>(want)) +
+                 " B per card (144 B and 210 B super-blocks), " + std::to_string(b.hot_experts_fit) + " of 15,360 fit per card");
+    }
+    fs::remove_all(p.dir);
   }
   {
     PackOpts o;

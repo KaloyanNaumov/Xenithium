@@ -111,7 +111,7 @@ void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, c
 void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
 
 // The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s,
-// iq4_xs, q6_k):
+// iq4_xs, q6_k, q4_k):
 // gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride l.dn_k()
 //   (with h_pad, the caller passes h + card x h_pad, and the other dn_k() - inter_c values of each row stay 0)
 // down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part: dn_nb() super-blocks), row stride ldy

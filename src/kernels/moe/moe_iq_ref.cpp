@@ -1,6 +1,6 @@
 // Xenithium · host reference of the routed IQ expert math at TP (moe_iq.hpp, spec 6.2) and the IQ dequantisers.
 // The dequantisers give the values of llama.cpp's dequantize_row_iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq4_xs /
-// iq1_m / q6_K bit for bit: the same fp32 operations in the same order (layouts and tables: kernels/tile/iq_tile.hpp).
+// iq1_m / q6_K / q4_K bit for bit: the same fp32 operations in the same order (layouts and tables: kernels/tile/iq_tile.hpp).
 #include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/kernels/tile/iq_tile.hpp"
 
@@ -191,6 +191,17 @@ void dq_q6_k(const uint8_t *b, float *y) {
   }
 }
 
+void dq_q4_k(const uint8_t *b, float *y) {
+  const float d = half2f(ld16(b + iq::kQ4kD)), min = half2f(ld16(b + iq::kQ4kDmin));
+  const uint8_t *s = b + iq::kQ4kScales, *q = b + iq::kQ4kQs;
+  for (int g = 0; g < 8; ++g) {
+    const uint8_t sc = g < 4 ? s[g] & 63 : (s[g + 4] & 0xF) | ((s[g - 4] >> 6) << 4);
+    const uint8_t m = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+    const float dl = d * sc, ml = min * m;
+    for (int l = 0; l < 32; ++l) y[32 * g + l] = dl * ((q[32 * (g / 2) + l] >> (4 * (g % 2))) & 0xF) - ml;
+  }
+}
+
 }  // namespace
 
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
@@ -204,8 +215,9 @@ void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n) {
     case IqType::iq3_s: f = dq_iq3_s; break;
     case IqType::iq4_xs: f = dq_iq4_xs; break;
     case IqType::q6_k: f = dq_q6_k; break;
+    case IqType::q4_k: f = dq_q4_k; break;
     case IqType::iq1_m: f = dq_iq1_m; break;
-    default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq1_m, q6_k only)");
+    default: throw std::invalid_argument("iq_dequant_row: type not supported (iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_xs, iq1_m, q6_k, q4_k only)");
   }
   const int bs = iq_block_bytes(t);
   for (int i = 0; i < n / 256; ++i) f(src + static_cast<size_t>(i) * bs, dst + static_cast<size_t>(i) * 256);

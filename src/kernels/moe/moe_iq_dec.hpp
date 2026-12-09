@@ -1,5 +1,5 @@
-// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ1_M, Q6_K
-// card blobs):
+// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ1_M, Q6_K,
+// Q4_K card blobs):
 // private to the moe family. moe_iq.cpp (the decode launches and moe_rows' dp4a list path) and moe_iq_rows.cpp (moe_rows'
 // DPAS path) use them.
 #pragma once
@@ -340,6 +340,52 @@ struct DecQ6k {
     }
     simd<uint8_t, 256> q8 = v;  // the low byte: the signed 6-bit weight
     w = q8.template bit_cast_view<int32_t>();
+  }
+};
+
+// Q4_K: d, dmin, scales[12] (a 6-bit scale and a 6-bit min per 32 values: iq_tile.hpp), qs[128]. 64-chunk j: values l =
+// the low nibbles of qs[32 j + l], values 32 + l = the high nibbles. Weight = d sc q - dmin m with the code q = 0..15:
+// weights() gives the codes and the scales d sc, mins() gives dmin m. A 32-group's dot is then
+// scale x (codes . a) - min x sum(a): the launch that uses this decoder subtracts the min part (moe_iq.cpp, kIqMin).
+// No table (one form).
+struct DecQ4k {
+  static constexpr IqType kType = IqType::q4_k;
+  static constexpr int BX = 144, NS = 8, kTableBytes = 0;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return nullptr; }
+  // The 6-bit scale and min of each 32-group (llama.cpp's get_scale_min_k4).
+  template <typename V8>
+  static void fields(V8 x8, int o, simd<uint32_t, 8> &sc, simd<uint32_t, 8> &mn) SYCL_ESIMD_FUNCTION {
+    const simd<uint32_t, 4> a = simd<uint8_t, 4>(x8.template select<4, 1>(o + iq::kQ4kScales));
+    const simd<uint32_t, 4> b = simd<uint8_t, 4>(x8.template select<4, 1>(o + iq::kQ4kScales + 4));
+    const simd<uint32_t, 4> c = simd<uint8_t, 4>(x8.template select<4, 1>(o + iq::kQ4kScales + 8));
+    sc.template select<4, 1>(0) = a & 63u;
+    sc.template select<4, 1>(4) = (c & 15u) | ((a >> 6u) << 4u);
+    mn.template select<4, 1>(0) = b & 63u;
+    mn.template select<4, 1>(4) = (c >> 4u) | ((b >> 6u) << 4u);
+  }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2])));
+    simd<uint32_t, 8> s, m;
+    fields(x8, o, s, m);
+    sc = simd<float, 8>(s) * d;
+    simd<uint16_t, 256> v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const simd<uint16_t, 32> qs = simd<uint8_t, 32>(x8.template select<32, 1>(o + iq::kQ4kQs + 32 * j));
+      v.template select<32, 1>(64 * j) = qs & static_cast<uint16_t>(15);
+      v.template select<32, 1>(64 * j + 32) = qs >> static_cast<uint16_t>(4);
+    }
+    simd<uint8_t, 256> q8 = v;
+    w = q8.template bit_cast_view<int32_t>();
+  }
+  template <typename V8, typename V16>
+  static simd<float, 8> mins(V8 x8, V16 x16, int o) SYCL_ESIMD_FUNCTION {
+    const float dmin = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2 + 1])));
+    simd<uint32_t, 8> s, m;
+    fields(x8, o, s, m);
+    return simd<float, 8>(m) * dmin;
   }
 };
 
