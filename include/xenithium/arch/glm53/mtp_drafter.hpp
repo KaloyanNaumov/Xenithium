@@ -131,9 +131,9 @@ class GlmMtpDrafter {
   // A new sequence: the next pass runs at position 0.
   void reset();
   // The next pass runs at `pos` (0 <= pos <= position()). Always possible when pos % 4 == 0. Inside a pool of 4 positions
-  // (mla.hpp: the pool's earlier index rows come from a ring of 16 positions) only while no pass ran at position
-  // (pos & ~3) + 16 or later: a chain of up to 12 drafts can always be taken back. Else it throws: go back to pos & ~3
-  // and run the passes of pos & ~3 .. pos - 1 again.
+  // (mla.hpp: the pool's earlier index rows come from a ring of the last 16 positions written) only while those rows are
+  // still in the ring: a chain of up to 12 drafts can always be taken back. Else it throws: go back to pos & ~3 and run
+  // the passes of pos & ~3 .. pos - 1 again.
   void rollback(int64_t pos);
   int64_t position() const;
 
@@ -143,7 +143,8 @@ class GlmMtpDrafter {
   // A chain of k passes at pos .. pos + k - 1: pass 1 as draft_step, then draft_chain(k - 1).
   // Returns the k drafts. position() = pos + k after it: rollback(pos + 1) before the next real pass.
   std::vector<int32_t> draft_k(const uint16_t *hidden, int32_t token_id, int64_t pos, int k);
-  // k more passes after a pass, each from the last pass's normed hidden and draft (no host copy of the hidden).
+  // k more passes after a pass, each from the last pass's normed hidden and draft (no host copy of the hidden: it is
+  // read from the trunk head's `out`, so no trunk step between the pass and the chain).
   // Returns the k drafts. Throws with no pass since the last reset / rollback.
   std::vector<int32_t> draft_chain(int k);
   // `rows` passes of consecutive positions pos .. pos + rows - 1 in one step (rows <= 8), each from its own real hidden

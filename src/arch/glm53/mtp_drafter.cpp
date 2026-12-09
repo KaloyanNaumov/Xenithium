@@ -159,12 +159,13 @@ struct GlmMtpDrafter::Impl {
   uint16_t *pin_e = nullptr, *pin_h = nullptr;  // pinned host [kMaxRows][hidden]
   int32_t *pin_pos = nullptr;
   int64_t pos = 0;   // the next pass's position
-  int64_t high = 0;  // one past the highest position written since the last restart at a pool's first position
+  int64_t ring_pos[k::kMlaRing];  // the position whose index row each ring row holds (position % kMlaRing); -1 = none
   int pair_parity = 0, moe_parity = 0, last_rows = 1;
   int32_t last_draft = -1;  // the last pass's last pick; -1 before the first pass and after reset / rollback
 
   Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt);
   ~Impl();
+  void release_all();
   void set_token(int row, int32_t id) const {
     if (id < 0 || id >= vocab) throw std::invalid_argument("glm53 mtp: token id " + std::to_string(id));
     std::memcpy(pin_e + static_cast<size_t>(row) * H, embed + static_cast<size_t>(id) * H, static_cast<size_t>(H) * 2);
@@ -174,6 +175,13 @@ struct GlmMtpDrafter::Impl {
 
 GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt)
     : fab(fab_), head(head_), cfg(block_config(trunk_cfg)), ck(model::Checkpoint::open(dir, false)), dense(fab_) {
+  struct Guard {  // a throw below: the buffers taken so far go back
+    Impl *p;
+    ~Guard() {
+      if (p) p->release_all();
+    }
+  } guard{this};
+  std::fill(std::begin(ring_pos), std::end(ring_pos), int64_t{-1});
   if (trunk_cfg.layers != kMtpLayer) throw std::runtime_error("glm53 mtp: the MTP block is block " + std::to_string(kMtpLayer) + ", the trunk has " + std::to_string(trunk_cfg.layers) + " layers");
   nc = static_cast<int>(fab.size());
   H = cfg.hidden;
@@ -303,16 +311,27 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     k::pair_wire_init(q, H, K.pw.inbox, nc).wait();
     k::moe_wire_init(q, moe.shape_of(c), K.mw.inbox).wait();
   }
+  guard.p = nullptr;
 }
 
-GlmMtpDrafter::Impl::~Impl() {
-  for (size_t c = 0; c < cards.size(); ++c) fab.compute(c).wait();
+void GlmMtpDrafter::Impl::release_all() {
+  for (size_t c = 0; c < cards.size(); ++c) {
+    try {
+      fab.compute(c).wait();
+    } catch (...) {
+    }
+  }
   experts.reset();
-  for (Card &K : cards)
+  for (Card &K : cards) {
     for (void *ptr : K.mem) fab.release(ptr);
+    K.mem.clear();
+  }
   for (void *ptr : {static_cast<void *>(pin_e), static_cast<void *>(pin_h), static_cast<void *>(pin_pos)})
     if (ptr) fab.release(ptr);
+  pin_e = pin_h = nullptr, pin_pos = nullptr;
 }
+
+GlmMtpDrafter::Impl::~Impl() { release_all(); }
 
 // One step of `rows` rows at positions pos .. pos + rows - 1. pin_e holds the rows' embeddings; the hidden rows come from
 // pin_h (head_row < 0), or from the rows head_row .. head_row + rows - 1 of the head's `out` on each card (the trunk's
@@ -359,8 +378,8 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row) {
     fab.compute(static_cast<size_t>(c)).memcpy(e, cards[static_cast<size_t>(c)].err, sizeof e).wait();
     if (e[0] | e[16] | head.wire_error(c)) throw std::runtime_error("glm53 mtp: a mailbox wait timed out on card " + std::to_string(c));
   }
+  for (int r = 0; r < rows; ++r) ring_pos[(pos + r) % k::kMlaRing] = pos + r;
   pos += rows;
-  high = std::max(high, pos);
   last_rows = rows;
   std::vector<int32_t> picks = head.tokens(0, rows);
   last_draft = picks.back();
@@ -372,19 +391,21 @@ GlmMtpDrafter::GlmMtpDrafter(Fabric &fab, const load::DenseStore &trunk, Head &h
 
 GlmMtpDrafter::~GlmMtpDrafter() = default;
 
-void GlmMtpDrafter::reset() { p_->pos = p_->high = 0, p_->last_draft = -1; }
+void GlmMtpDrafter::reset() {
+  p_->pos = 0, p_->last_draft = -1;
+  std::fill(std::begin(p_->ring_pos), std::end(p_->ring_pos), int64_t{-1});
+}
 
 int64_t GlmMtpDrafter::position() const { return p_->pos; }
 
 void GlmMtpDrafter::rollback(int64_t pos) {
   if (pos < 0 || pos > p_->pos) throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(pos) + " outside [0, " + std::to_string(p_->pos) + "]");
   // mla.hpp: the ring holds the raw index rows of a slot's last 16 positions. A restart inside a pool reads the pool's
-  // earlier rows from it: they are there only when no write reached the pool's first position + 16.
-  const int64_t pool0 = pos / k::kMlaPool * k::kMlaPool;
-  if (pos == pool0) p_->high = pos;
-  else if (p_->high > pool0 + k::kMlaRing)
-    throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(pos) + " after writes up to position " + std::to_string(p_->high - 1) +
-                                ": go back to position " + std::to_string(pool0) + " and run its passes again");
+  // earlier rows from it: each must still be the row of its position.
+  for (int64_t t = pos / k::kMlaPool * k::kMlaPool; t < pos; ++t)
+    if (p_->ring_pos[t % k::kMlaRing] != t)
+      throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(pos) + ": the index row of position " + std::to_string(t) +
+                                  " is no longer in the ring; go back to position " + std::to_string(pos / k::kMlaPool * k::kMlaPool) + " and run its passes again");
   p_->pos = pos, p_->last_draft = -1;
 }
 
