@@ -525,7 +525,7 @@ void Model::spec_save(int slot) {
 // step runs again: the MLA caches hold the kept rows' entries (model.hpp: a later row rewrites the others by position),
 // and rows 0 .. kept - 1 of the head's `out`, picks and logits are the kept rows'.
 void Model::spec_recover(int slot, int kept) {
-  if (slot < 0 || slot != spec_slot_ || spec_run_ < 2 || pos_[slot] != spec_pos_ + spec_run_)
+  if (slot < 0 || slot != spec_slot_ || spec_run_ < 2 || spec_run_ > opt_.spec_rows || pos_[slot] != spec_pos_ + spec_run_)  // (more rows: no kproj rows)
     throw std::logic_error("glm53 model: spec_recover without a verify step after a spec_save of slot " + std::to_string(slot));
   if (kept < 1 || kept >= spec_run_)
     throw std::invalid_argument("glm53 model: spec_recover keeps 1.." + std::to_string(spec_run_ - 1) + " rows, not " + std::to_string(kept));

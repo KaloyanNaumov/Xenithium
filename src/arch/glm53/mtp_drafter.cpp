@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
 
@@ -414,7 +415,15 @@ std::vector<int32_t> GlmMtpDrafter::Impl::drain() {
   }
   if (npick > 0) fab.compute(0).memcpy(picks.data(), head.card(0).tokens, picks.size() * 4);
   queued = npick = 0;
-  head.wait();
+  std::exception_ptr failed;  // every card's copies end before `e` and `picks` go, also when a card throws
+  for (int c = 0; c < nc; ++c) {
+    try {
+      fab.compute(static_cast<size_t>(c)).wait_and_throw();
+    } catch (...) {
+      if (!failed) failed = std::current_exception();
+    }
+  }
+  if (failed) std::rethrow_exception(failed);
   for (int c = 0; c < nc; ++c) {
     const auto &w = e[static_cast<size_t>(c)];
     if (w[0] | w[16] | w[17]) throw std::runtime_error("glm53 mtp: a mailbox wait timed out on card " + std::to_string(c));
