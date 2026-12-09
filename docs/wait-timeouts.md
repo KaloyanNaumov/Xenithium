@@ -2,7 +2,6 @@
 
 3976cf2b, 2026-11-30. Branch `wire-3976cf2b` @ bd390bb, on integ 0aed443 (e840be9 + 108c7f5, merged).
 Binary: `bin/wire3` (bd390bb).
-Clone: /srv/storage4b/coordinator-data/xen-wire-3976cf2b/xenithium
 
 ## Cause
 
@@ -129,7 +128,7 @@ tok/s per call before, 102.7 after (one sample each, 200 W): in the noise. See t
 
 ## Results
 
-### Host test (core4, no GPU), tree 6130553 (2026-11-30 16:58 UTC; also 9557e7a at 10:39)
+### Host test (a build host, no GPU), tree 6130553 (2026-11-30 16:58 UTC; also 9557e7a at 10:39)
 `xenithium-test-server`: 372 checks, 0 failed. The `test_wait_timeouts` cases:
 - Timeouts at model calls 2, 9, 30, 31 and 47 (a prompt call, decode steps, two in a row), 6 requests on 4 slots, with
   no drafter and with a drafter (depth 3): every request runs to max_tokens, and every output is equal to the run with
@@ -139,7 +138,7 @@ tok/s per call before, 102.7 after (one sample each, 200 W): in the noise. See t
 - No KV pool, a timeout in a decode step: the 3 requests with output end with "error"; the other 3 are equal to the run
   with no timeout.
 
-### GPU tests (desktop, slot 17:08-17:50 UTC, caps 200 W on both cards, read only)
+### GPU tests (the test machine with two B70 cards, slot 17:08-17:50 UTC, caps 200 W on both cards, read only)
 No xe line in the kernel log from 17:08 to the end. No hang. The caps were not written.
 
 1. Dry run, 27B TP2 probe, XEN_STEP_WAIT_MS=100, no fault (`scripts/dry-wire.sh`): rows-4 ppl 2.9959, wire errors

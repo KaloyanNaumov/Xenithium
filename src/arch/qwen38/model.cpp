@@ -714,7 +714,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (opt.dflash_tree < 0 || opt.dflash_tree > 7) throw std::invalid_argument("qwen38 model: dflash_tree 0..7 (nodes of the drafter's 8-row block)");
     if (opt.dflash_tree > 0 && !opt.mtp_dir.empty()) throw std::invalid_argument("qwen38 model: DFlash draft trees beside the MTP layer (drafters: one with trees)");
     dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
-    dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp;
+    dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
     arch::DFlashTarget tg;  // the target's sizes, its pinned embedding table, its int8 lm_head rows per card
     tg.hidden = cfg_.hidden, tg.layers = L, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < nc_; ++c) {
@@ -1094,20 +1094,23 @@ void Model::begin_sequence() {
 
 // Every prefill buffer another card's copies land in, mapped on the other cards now (Fabric::ready_for_peer_copies): a
 // prompt call's first copy into an unmapped one blocks the host until the owner card's queue is idle, while that queue
-// waits for the copy's flag, so the call waits out the owner's split-sum limit (measured: the four-card warm-up's
-// first 4,096-token call took ~52 s; with the buffers ready the whole warm-up took 3.3 s).
+// waits for the copy's flag, so the call waits out the owner's split-sum limit (upstream 4239ccc, measured there: the
+// four-card warm-up's first 4,096-token call took ~52 s; with the buffers ready the whole warm-up took 3.3 s).
+// ce5d9f01 port: this tree has no pf_gdn_owner_init and no by-owner MoE input (gx_* / moe.xq...), so the list is the
+// buffers this tree's pf_lane_share sets and split sums write into (prefill.cpp): the lanes' receive buffers, xa / xm /
+// ya / ym, both res and lora buffers, the QSA selection; plus the PLE output as upstream has it (harmless if unused).
 void Model::pf_ready_peer_targets() {
   if (nc_ < 2) return;
   for (int c = 0; c < nc_; ++c) {
     const Card::Pf &P = cards_[static_cast<size_t>(c)]->pf;
-    // the split sums' receive buffers (lane 0 is pf.split's), then the sums' back copies (ya, ym) and the owners'
-    // shared rows (the pf_shared sets of prefill.cpp: the mixers' outputs, the chunk's state, the QSA selection)
     std::vector<void *> targets;
     for (const k::PairSplit &s : P.lane) targets.push_back(s.recv);
-    for (void *p : std::initializer_list<void *>{P.xa, P.xm, P.ya, P.ym, P.res[0], P.res[1], P.lora[0], P.lora[1], P.qsa.sel,
-                                                 P.qsa.sel_n})
+    for (void *p : std::initializer_list<void *>{P.xa, P.xm, P.ya, P.ym, P.res[0], P.res[1], P.lora[0], P.lora[1], P.qsa.sel, P.qsa.sel_n,
+                                                 P.ple.x})
       targets.push_back(p);
     std::erase(targets, nullptr);  // the buffers of a path this setup does not run
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());  // lane 0's recv is pf.split's
     fab_.ready_for_peer_copies(static_cast<size_t>(c), targets);
   }
 }
@@ -2510,7 +2513,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
   // cold map: a timeout cannot fall back to the card, so it stops the model. The bound stays far below the xe driver's
-  // preempt timeout (640 ms on desktop's B70s): a GPU kernel that waits long can end in a GT reset. XEN_COLD_MAP_WAIT_MS
+  // preempt timeout (640 ms on our B70 test machine): a GPU kernel that waits long can end in a GT reset. XEN_COLD_MAP_WAIT_MS
   // (1..200, default 100: well below the 640 ms preempt timeout and the 500 ms step cap; 20 ms stopped 2 of 4 x5 runs with
   // the game VM on, 06:30 UTC 2026-11-30); a request takes 0.1-3 ms when its pages are in memory.
   int timeout_ms = o.timeout_ms;

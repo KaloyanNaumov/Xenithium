@@ -62,7 +62,7 @@ Task from the lead, 17:36 UTC. GPU slot 18:48-19:18 UTC (7d1355ca), caps 200 W A
   XEN_HOT to the same value.
 
 ## GLM port
-glm53-integ (/srv/storage4b/coordinator-data/xen-glm-c3bca911/xenithium, be97716) does not share this path:
+glm53-integ (be97716) does not share this path:
 src/arch/glm53 has no `host_task`, `hs_mail`, `cold_map` or `pair_split`. Its cold experts are read from the GGUF page
 cache by the CPU pool. Branches 9b5e9c36, e7f654ad and eb53fe2b have no such code either. If GLM adds SYCL host tasks
 later, it needs the same thread setting. The GLM step() reads the wire error words and throws, so after the merge it

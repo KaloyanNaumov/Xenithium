@@ -97,6 +97,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     // draft trees (XEN_DRAFTER_TREE / _SEQS); chains beside the MTP layer (its pass 1 writes KV over the verify's rows)
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
+    mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -276,6 +277,7 @@ class Backend final : public serve::Backend {
     const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
+    serve::log_warm_up_wire_errors(m.wire_errors());
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. Bucket by bucket, ascending, while the tighter card keeps
     // kGraphVramFloorGiB free: the graphs hold VRAM outside the placement budget. Buckets past the floor record on

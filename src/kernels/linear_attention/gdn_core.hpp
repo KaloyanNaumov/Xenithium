@@ -25,7 +25,8 @@ constexpr int kAbItems = 32;
 // Experiment switches (WP4), read once. XEN_GDN_VR2=1: 2 value rows per item (64 items per head) for 1-row steps with
 // 1 previous row. VR2 GIVES WRONG BITS (test_gdn fails): do not set it. XEN_GDN_PF=N: N more work-groups prefetch
 // out_proj into L2 while the core runs (no net gain measured on card B, 2026-11-30).
-// XEN_GDN_SWB (default 1): the committed S store goes write-back to L2; 0 = uncached (the old store, 3-5x slower core). XEN_GDN_NO2D=1: the a / b rows by
+// XEN_GDN_SWB (default 1): the committed S store goes write-back to L2; 0 = uncached (the old store, 3-5x slower core);
+// 2 = upstream cadc95f's pair (kStateStore: L1 streaming, L2 uncached). XEN_GDN_NO2D=1: the a / b rows by
 // 1D loads even when aligned. SWB, PF and NO2D keep the same bits.
 struct CoreTune {
   int vr2 = 0, pf = 0, swb = 1, no2d = 0;
@@ -36,7 +37,7 @@ inline const CoreTune &core_tune() {
     CoreTune c;
     c.vr2 = g("XEN_GDN_VR2");
     c.pf = g("XEN_GDN_PF");
-    if (const char *v = std::getenv("XEN_GDN_SWB")) c.swb = std::atoi(v);  // default 1 (write-back); 0 = the old uncached store
+    if (const char *v = std::getenv("XEN_GDN_SWB")) c.swb = std::atoi(v);  // default 1 (write-back); 0 = the old uncached store; 2 = kStateStore
     c.no2d = g("XEN_GDN_NO2D");
     return c;
   }();
@@ -50,6 +51,11 @@ struct CoreExtra {
   int swb = 0;
   int ab2d = 0;  // a / b rows and x 64-byte aligned (hidden x 2 bytes a multiple of 64): 2D block loads, one message per row set
 };
+// The committed S's store: past L2, through L1 as a stream. Where device memory is compressed (the runtime's default
+// on host kernel 7.2.7 at any card count; on 7.0 with one card visible) an L1- and L2-uncached store runs ~4x slower:
+// the core at 16 x 1 on one TP4 card, 211 us a layer with both uncached against 58 with this pair (59-60 with either
+// on uncompressed memory).
+inline constexpr auto kStateStore = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::uncached>};
 
 template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE>
 class GdnCoreK;
@@ -156,7 +162,8 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int npf = ex.pf;
   const uint8_t *pfp = static_cast<const uint8_t *>(ex.pfp);
   const size_t pfb = ex.pfb;
-  const bool swb = ex.swb != 0, ab2d = ex.ab2d != 0;
+  const int swb = ex.swb;
+  const bool ab2d = ex.ab2d != 0;
   return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE>>(
       sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh + npf) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -527,12 +534,13 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
           if (t == last) {
 #pragma unroll
             for (int j = 0; j < VR; ++j) {
-              // the committed S bypasses L1 and L2 (uncached; LSC hint stores take <= 64 elements):
-              // nothing reads it before the next step, and the 1.5 MB per layer does not drain through L2 into the next
-              // GEMM's weight stream. Same bits.
+              // the committed S (LSC hint stores take <= 64 elements), by XEN_GDN_SWB: 2 = kStateStore (past L2),
+              // 1 = write-back to L2, 0 = L1 and L2 uncached (slow on compressed memory). Same bits in each mode.
 #pragma unroll
               for (int h = 0; h < kD; h += 64) {
-                if (swb)
+                if (swb == 2)
+                  esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h), kStateStore);
+                else if (swb)
                   esimd::block_store<float, 64>(Sp + j * kD + h, Sb.template select<64, 1>(j * kD + h),
                                                 esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::write_back>});
                 else

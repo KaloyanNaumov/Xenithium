@@ -3,8 +3,8 @@
 // The waits count esimd::rdtsc ticks. The tick rate follows the GT clock: on our B70 pair it was measured at
 // 1.2-1.35 GHz (card B, near idle, 2026-11-30); the upstream bounds assumed 2.8 GHz (the top GT clock). So a bound
 // is set here in ticks at the lowest measured rate: its real time is at most the stated ms (about 0.43x of it at
-// 2.8 GHz). The floor is desktop's GT min_freq (1200 MHz in tile0/gt0/freq0/min_freq; max 2800): with min_freq at the
-// hardware's 400 MHz a bound could last 3x the stated ms. The desktop's xe limits: preempt timeout 640 ms, job timeout 5 s. A wait that runs into its bound sets the
+// 2.8 GHz). The floor is the test machine's GT min_freq (1200 MHz in tile0/gt0/freq0/min_freq; max 2800): with min_freq at the
+// hardware's 400 MHz a bound could last 3x the stated ms. The test machine's xe limits: preempt timeout 640 ms, job timeout 5 s. A wait that runs into its bound sets the
 // struct's error word and the host stops the model; a bound below the preempt timeout lets a hung wait end before the
 // teardown's preemption gives up and resets the engine.
 //

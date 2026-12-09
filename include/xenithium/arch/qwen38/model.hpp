@@ -225,6 +225,7 @@ struct ModelOptions {
   double dflash_tree_cut = 0;
   int dflash_tree_seqs = 1;
   double dflash_tree_temp = 1.5;
+  arch::DFlashOptions::TreeNoise dflash_tree_noise = arch::DFlashOptions::TreeNoise::off;  // DFlashOptions::tree_noise
   // The target state a feature is (the capture point): 0 = the completed output of layer id (the multi-stream residual
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
@@ -708,7 +709,7 @@ class Model {
   void multi_hidden(int rows, std::vector<uint16_t> &out);
   // Do the two cards hold bit-identical residuals and final-mixer outputs now?
   bool cards_agree();
-  // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
+  // Mailbox timeouts on any wire (pick, pair sums, MoE, the drafter's << 4), OR over the cards; 0 = none.
   uint32_t wire_errors();
   // After a call's sync: a set wait error word (comm/wait_bound.hpp, the PLE rows' words too) -> drain the cards, put
   // the mailboxes back (Fabric::mail_restore) and throw core::WaitTimeout naming the call. No error: nothing.

@@ -29,8 +29,9 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
     embed_.push_back(reinterpret_cast<const bf16 *>(get(kP + "embed_tokens.weight").ptr));
     kernels::HcWeights m;
     m.norm = reinterpret_cast<const bf16 *>(get(kP + "hyper_connection_mixer.hc_norm.weight").ptr);
-    m.down = get(kP + "hyper_connection_mixer.input_mix_weight_down.weight").dense();
-    m.up = get(kP + "hyper_connection_mixer.input_mix_weight_up.weight").dense();
+    // the final mixer streams past L2 at 1-8 rows (read once a step); lm_head loads through L2: past it, it read slower
+    m.down = kernels::streamed(get(kP + "hyper_connection_mixer.input_mix_weight_down.weight").dense());
+    m.up = kernels::streamed(get(kP + "hyper_connection_mixer.input_mix_weight_up.weight").dense());
     mix_.push_back(m);
     lm_.push_back(get("lm_head.weight").dense());
     if (lm_.back().n != vpc_ || m.down.n != R || m.up.n != W) throw std::runtime_error("qwen38 head: unexpected weight shapes");
