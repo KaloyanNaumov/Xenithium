@@ -124,13 +124,15 @@ class StepAdapter final : public core::StepModel {
       if (g > 0 && n > cap) {
         for (int i = 0; i < n; i += g) {
           const int rows = std::min(g, n - i);
-          m_.prefill_group(tokens + i, rows, on_rows != nullptr, [&](int r0, int r) {
+          const auto each = [&](int r0, int r) {
             last_ = r - 1;
             if (on_rows) {
               m_.logits(r, all_);
               (*on_rows)(i + r0, r, all_.data());
             }
-          });
+          };
+          if constexpr (kMulti) m_.prefill_group(tokens + i, rows, on_rows != nullptr, each, slot);
+          else m_.prefill_group(tokens + i, rows, on_rows != nullptr, each);
         }
         return;
       }

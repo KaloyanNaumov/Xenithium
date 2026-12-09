@@ -221,15 +221,18 @@ class Model {
 
   // The prompt group pass (ModelOptions::prompt_group.rows, or env XEN_PROMPT_GROUP=<rows>; 0 = off, the step path). prompt_group_rows: the group's
   // size in rows (whole steps of step_rows_cap, lowered to fit the VRAM budget XEN_PROMPT_GROUP_MIB, default 400 MiB per
-  // card), 0 = off (also without the CPU pool). prefill_group runs n tokens (1..prompt_group_rows) at the sequence's
-  // position, layer by layer over their chunks of step_rows_cap rows: per layer, every chunk's attention and router
+  // card), 0 = off. prefill_group runs n tokens (1..prompt_group_rows) at the position of the sequence in `slot`,
+  // layer by layer over their chunks of step_rows_cap rows: per layer, every chunk's attention and router
   // (moe_route_group: the chunk's cold list into its own mailbox), then ONE pool request per card with all the chunks'
   // rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests are answered from that group's store. The
   // results are the step path's bits. each(i, rows) is called after the head of the chunk at prompt row i ran (tokens()
   // and logits() then read that chunk, as after a step of `rows` rows); all_heads false: the last chunk's head only.
   // Throws on a wire or CPU-pool timeout, as step does.
+  // Without the CPU pool (every expert in VRAM) each MoE layer runs the group's rows on the hot tables (moe_rows_picks:
+  // an expert's weights decoded about once per pass, not once per row), then pair_reduce per chunk: the stream path's
+  // sums, so its rows differ from the step path's by the fp32 summation order. XEN_PROMPT_GROUP_HOT=0: the step path.
   int prompt_group_rows() const { return group_rows_; }
-  void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
+  void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot = 0);
   struct GroupStats {
     int calls = 0, chunks = 0;
     double pass_a_ms = 0, pool_ms = 0, pass_b_ms = 0, head_ms = 0, total_ms = 0;  // host wall time, summed over the calls

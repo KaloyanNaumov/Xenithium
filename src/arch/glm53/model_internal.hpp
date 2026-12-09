@@ -93,6 +93,7 @@ struct Model::Group {
   // null), the ring (two halves of `slots` blobs: pinned host, which the pool fills, and VRAM, which the card copies it
   // to), and one table per ring piece of the layer (device, and its pinned host copy).
   bool stream = false;
+  bool hot_only = false;  // every expert is in VRAM (no CPU pool): each MoE layer = the hot call, no pool request, no ring
   // XEN_PROMPT_STREAM_OVERLAP=1: the ring copies run on the card's copy engine (Fabric::copy), so piece k + 1's copy runs
   // while piece k's call runs on the compute queue. 0 (the default for now): the copies run on the compute queue.
   bool overlap = false;
