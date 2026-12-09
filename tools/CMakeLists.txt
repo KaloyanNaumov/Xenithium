@@ -51,6 +51,10 @@ xenithium_tool(xenithium-kl HOST SOURCES kl/main.cpp LIBS xenithium_eval)
 
 xenithium_tool(xenithium-quant HOST SOURCES quant/main.cpp LIBS xenithium_model)
 
+# The GLM-5.3-Flash MTP sidecar: block 45 from the GGUF, its routed experts stored again as IQ4_XS / Q6_K (arch/glm53/mtp_drafter.hpp).
+xenithium_tool(xenithium-glm53-mtp-pack HOST SOURCES glm53_mtp_pack/main.cpp LIBS xenithium_model Threads::Threads)
+target_compile_options(xenithium-glm53-mtp-pack PRIVATE -O3)
+
 # Offline bake (docs: references/offline-bake.md in the engine skill).
 xenithium_tool(xenithium-bake
   SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp bake/gguf_pack.cpp bake/gguf_pack_ds41.cpp
