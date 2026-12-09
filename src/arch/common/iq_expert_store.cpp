@@ -132,6 +132,30 @@ uint64_t mem_available() {
   return 0;
 }
 
+// The room for new pages in this process's own cgroup (v2): memory.high, or memory.max when it is lower, less
+// memory.current, in bytes. UINT64_MAX when there is no limit or it cannot be read. Page-cache pages are charged to the
+// cgroup that reads them first, and the kernel reclaims a cgroup's oldest pages when it passes memory.high.
+uint64_t cgroup_room() {
+  constexpr uint64_t none = std::numeric_limits<uint64_t>::max();
+  std::ifstream f("/proc/self/cgroup");
+  std::string line, path;
+  while (std::getline(f, line))
+    if (line.rfind("0::", 0) == 0) path = line.substr(3);
+  if (path.empty()) return none;
+  const std::string d = "/sys/fs/cgroup" + path + "/";
+  const auto rd = [&](const char *name) -> uint64_t {
+    std::ifstream g(d + name);
+    std::string s;
+    if (!(g >> s) || s == "max") return none;
+    char *end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    return end != nullptr && *end == '\0' ? v : none;
+  };
+  const uint64_t lim = std::min(rd("memory.high"), rd("memory.max")), cur = rd("memory.current");
+  if (lim == none || cur == none) return none;
+  return lim > cur ? lim - cur : 0;
+}
+
 // The card parts of one expert, cut from the expert's full tensor data (src = the expert's first byte in the tensor).
 void cut_gu(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint8_t *dst) {
   const size_t n = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
@@ -610,7 +634,10 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
 
 // The cold experts' pages into the page cache (MADV_POPULATE_READ: read from the drive when not there), on many
 // threads, so that the CPU pool's first use takes no page faults. Order: best rank first (else by m, expert). Stops
-// when the populated bytes would leave less than 4 GiB of MemAvailable.
+// when the populated bytes would leave less than 4 GiB of MemAvailable, or less than 4 GiB below the limit of the
+// process's cgroup (memory.high / memory.max). Above that limit the kernel reclaims the cgroup's oldest pages, which
+// are the best-ranked experts: UD-IQ4_XS on 2 cards (88 GiB cold) in a 41 GiB unit lost them, and its first prompt step
+// passed the CPU pool's wait bound on page reads.
 void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
   constexpr int kPopulateRead = 22;  // MADV_POPULATE_READ (Linux 5.14)
   const int E = cfg_.experts;
@@ -619,8 +646,8 @@ void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
     if (!is_hot_[i]) cold.push_back(i);
   if (!order_key_.empty())
     std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
-  const uint64_t avail = mem_available(), keep = 4ull << 30;
-  const uint64_t budget = avail > keep ? avail - keep : 0;
+  const uint64_t avail = mem_available(), room = cgroup_room(), keep = 4ull << 30;
+  const uint64_t budget = std::min(avail, room) > keep ? std::min(avail, room) - keep : 0;
   struct Range {
     const uint8_t *p;
     uint64_t n;
@@ -644,9 +671,13 @@ void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
     if (::madvise(reinterpret_cast<void *>(lo), hi - lo, kPopulateRead) != 0) errors.fetch_add(1);
   });
   if (errors.load() > 0) std::fprintf(stderr, "iq expert store: MADV_POPULATE_READ failed on %d of %zu ranges\n", errors.load(), ranges.size());
-  if (total < stats_.cold_bytes)
-    std::fprintf(stderr, "iq expert store: populated %.2f of %.2f GB of cold experts (MemAvailable %.2f GB)\n", total / 1e9,
-                 stats_.cold_bytes / 1e9, avail / 1e9);
+  if (total < stats_.cold_bytes) {
+    char rb[48] = "no limit";
+    if (room != std::numeric_limits<uint64_t>::max()) std::snprintf(rb, sizeof rb, "%.2f GB", room / 1e9);
+    std::fprintf(stderr, "iq expert store: populated %.2f of %.2f GB of cold experts (MemAvailable %.2f GB, room in this cgroup %s; 4 GiB kept); "
+                         "the CPU pool reads the other cold experts from the drive at their first use\n",
+                 total / 1e9, stats_.cold_bytes / 1e9, avail / 1e9, rb);
+  }
   stats_.populated_bytes = total;
 }
 
