@@ -311,8 +311,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   begin_sequence();
 }
 
+void Model::drain() { fab_.drain(); }
+
 Model::~Model() {
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  drain();
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
   for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
   release_group();

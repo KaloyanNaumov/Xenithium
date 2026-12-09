@@ -435,6 +435,36 @@ int main() {
       }
       CHECK(lbad == 0 && pool.group_missed() == 1, "serve card %d: a changed request: %d rows differ, %llu missed (want 0, 1)", card, lbad,
             static_cast<unsigned long long>(pool.group_missed()));
+      // [empty, A, A]: a chunk with no CPU expert sends no request (moe.cpp's route: n_cpu == 0); the next two chunks have
+      // the same list with other x rows. Each request's y = the direct calls on that chunk's x, and both come from the store.
+      std::vector<k::MoeCpuMail> em(3);
+      em[0].rows = 32;
+      for (int c = 1; c < 3; ++c) {
+        em[c].n = 2, em[c].rows = 32;
+        em[c].mask[0] = 0x00ff00ffu, em[c].blob[0] = handle(0, experts[0]);
+        em[c].mask[1] = 0x80000001u, em[c].blob[1] = handle(1, experts[1]);
+      }
+      k::MoeCpuGroup eg;
+      eg.chunks = 3, eg.mail = em.data(), eg.x = gx.data();  // chunk c's x = gx's rows [32 c, 32 c + 32)
+      pool.run_group(eg, 20000);
+      pool.serve_group(&eg);
+      const uint64_t served0 = pool.group_served(), missed0 = pool.group_missed();
+      int ebad = 0;
+      for (int c = 1; c < 3; ++c) {
+        std::memcpy(xb.data(), gx.data() + static_cast<size_t>(c) * 32 * H, xb.size() * 2);
+        std::fill(ypool.begin(), ypool.end(), 0.f);
+        pool.run_once(em[c].n, em[c].rows, em[c].mask, em[c].blob);
+        for (int i = 0; i < em[c].n; ++i) {
+          run_card(simd, xs[i].l, xs[i].gguf(card), clamp, xb, em[c].mask[i], h, want);
+          for (uint32_t mk = em[c].mask[i]; mk; mk &= mk - 1) {
+            const size_t off = static_cast<size_t>(__builtin_ctz(mk)) * H;
+            if (std::memcmp(ypool.data() + static_cast<size_t>(i) * 32 * H + off, want.data() + off, H * 4) != 0) ++ebad;
+          }
+        }
+      }
+      CHECK(ebad == 0 && pool.group_served() - served0 == 2 && pool.group_missed() == missed0,
+            "serve card %d: [empty, A, A]: %d rows differ from the direct calls, %llu served, %llu missed (want 0, 2, 0)", card, ebad,
+            static_cast<unsigned long long>(pool.group_served() - served0), static_cast<unsigned long long>(pool.group_missed() - missed0));
       pool.serve_group(nullptr);
       // the stream fill: the 3 experts (and one twice) into ring slots = their card blobs (the sections; padding is not written)
       {

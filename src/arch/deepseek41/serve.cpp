@@ -119,6 +119,9 @@ class Backend final : public serve::Backend {
     mem_thread_ = std::thread([this] { mem_log(); });
   }
 
+  void drain() override {
+    if (model_) model_->drain();
+  }
   // The last request's counts, the wire error words (sticky, OR of both cards; 0 = none) and the CPU pool's counts.
   ~Backend() override {
     {

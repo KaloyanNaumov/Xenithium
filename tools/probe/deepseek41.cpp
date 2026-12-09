@@ -742,5 +742,6 @@ int cmd_deepseek41(int argc, char **argv) {
   std::printf("deepseek41: wire errors 0x%x; cards agree %s; MoE CPU pool since load: %llu requests, %llu experts, %llu slow, %llu over 100 ms, %llu timeouts, longest %.0f us\n",
               m.wire_errors(), m.cards_agree() ? "yes" : "NO", static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
               static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.late), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+  if (const std::string cap = m.wire_captures(); !cap.empty()) std::printf("deepseek41: wire first failures:%s\n", cap.c_str());
   return 0;
 }

@@ -133,6 +133,9 @@ class Backend final : public serve::Backend {
                  static_cast<long long>(c.eos), static_cast<long long>(c.eot), static_cast<long long>(c.eom));
   }
 
+  void drain() override {
+    if (model_) model_->drain();
+  }
   // The wire error words (sticky, OR of both cards; 0 = none) and the CPU pool's counts, once at exit.
   ~Backend() override {
     if (!model_) return;

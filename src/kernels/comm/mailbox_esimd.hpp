@@ -35,6 +35,16 @@ inline void mail_send(uint32_t *peer_slot, esimd::simd<uint32_t, N> words, uint3
   esimd::block_store<uint32_t, N>(peer_slot, words, kUc);
 }
 
+// The first timed-out take's record (comm/wire.hpp, kWireCapAt). Only a timeout path calls it. It writes only where the
+// host armed the error word, in one block store: takes that time out together each store a whole record.
+inline void mail_capture(uint32_t *error, const uint32_t *slot, uint32_t words, uint32_t first, uint32_t last) SYCL_ESIMD_FUNCTION {
+  if (error[kWireCapAt] != kWireCapArmed) return;
+  const uint64_t a = reinterpret_cast<uint64_t>(slot);
+  esimd::simd<uint32_t, kWireCapWords> rec(0u);
+  rec[0] = kWireCapDone, rec[1] = static_cast<uint32_t>(a), rec[2] = static_cast<uint32_t>(a >> 32), rec[3] = words, rec[4] = first, rec[5] = last;
+  esimd::block_store<uint32_t, kWireCapWords>(error + kWireCapAt, rec, esimd::properties{esimd::alignment<4>});
+}
+
 template <int N>
 inline esimd::simd<uint32_t, N> mail_take(uint32_t *slot, uint32_t empty, uint64_t wait_cycles, uint32_t *error, uint32_t nan_word) SYCL_ESIMD_FUNCTION {
   esimd::simd<uint32_t, N> got = esimd::block_load<uint32_t, N>(slot, kUc);
@@ -49,6 +59,7 @@ inline esimd::simd<uint32_t, N> mail_take(uint32_t *slot, uint32_t empty, uint64
     }
   }
   if (!ok) {
+    mail_capture(error, slot, N, got[0], got[N - 1]);
     error[0] = 1u;
     got = nan_word;
   }

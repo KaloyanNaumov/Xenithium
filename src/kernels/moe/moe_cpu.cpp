@@ -1079,7 +1079,10 @@ void MoeCpuPool::compute_group(Req &q) {
 bool MoeCpuPool::serve_from_group(uint32_t r) {
   const MoeCpuGroup *g = serve_g_.load(std::memory_order_acquire);
   if (g == nullptr) return false;
-  const int c = serve_c_.load(std::memory_order_relaxed);
+  int c = serve_c_.load(std::memory_order_relaxed);
+  // a chunk with no CPU expert sent no request (moe.cpp's route: n_cpu == 0, the list count cleared): this request is
+  // the next chunk's that has one
+  while (c < g->chunks && g->mail[c].n <= 0) ++c;
   if (c >= g->chunks) return false;
   serve_c_.store(c + 1, std::memory_order_relaxed);
   const auto t0 = clk::now();

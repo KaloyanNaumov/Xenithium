@@ -194,16 +194,22 @@ void stop_cleanly(std::unique_ptr<core::Engine> &engine, std::unique_ptr<serve::
   std::thread waiter([&] {
     try {
       if (backend) backend->drain();
-    } catch (const std::exception &e) {
-      std::fprintf(stderr, "server: stop: a card's queue wait failed: %s\n", e.what());
+      idle.set_value();
+    } catch (...) {
+      idle.set_exception(std::current_exception());
     }
-    idle.set_value();
   });
   if (idle_f.wait_for(std::chrono::seconds(kStopLimitS)) != std::future_status::ready) {
     std::fprintf(stderr, "server: stop: the cards were not idle after %d s: exiting without freeing (the kernel can log a GPU fault)\n", kStopLimitS);
     std::_Exit(1);
   }
   waiter.join();
+  try {
+    idle_f.get();
+  } catch (const std::exception &e) {  // work may be left on a card: the free is what a clean stop must not do then
+    std::fprintf(stderr, "server: stop: a card's queue wait failed: %s: exiting without freeing (the kernel can log a GPU fault)\n", e.what());
+    std::_Exit(1);
+  }
   const double idle_ms = ms_since(t0);
   engine.reset();
   backend.reset();

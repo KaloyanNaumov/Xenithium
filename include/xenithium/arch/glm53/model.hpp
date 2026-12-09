@@ -115,6 +115,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until each card's compute queue and copy queue (the expert exchange's and the prompt stream's copies) are idle.
+  // No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }

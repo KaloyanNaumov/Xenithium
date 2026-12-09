@@ -524,8 +524,11 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     for (int c = 0; c < nc_; ++c) {
       uint32_t w[32] = {};
       fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
-      const uint32_t h = head_->wire_error(c);
-      if (w[0] | w[16] | h) d += " card " + std::to_string(c) + ": pair wire " + std::to_string(w[0]) + ", MoE wire " + std::to_string(w[16]) + ", head " + std::to_string(h) + ";";
+      uint32_t hw[k::kWireCapWords] = {};
+      const uint32_t h = head_->wire_error(c, hw);
+      if (w[0] | w[16] | h)
+        d += " card " + std::to_string(c) + ": pair wire " + std::to_string(w[0]) + ", MoE wire " + std::to_string(w[16]) + ", head " + std::to_string(h) +
+             wire_capture_text(c, w, hw) + ";";
     }
     if (d.empty()) return;
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
@@ -680,7 +683,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     if (ch == NC - 1) {  // the checks of a step, once per call
       for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
       cpu_timeout_check();
-      if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+      if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
     }
     if (each) each(ch * cap, rows);
   }

@@ -263,6 +263,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
+    // the first timed-out take's record of each wire (comm/wire.hpp): armed here, read with the error words
+    q.memset(K.err, 0, 256);
+    q.fill(K.err + k::kWireCapAt, k::kWireCapArmed, 1);
+    q.fill(K.err + 16 + k::kWireCapAt, k::kWireCapArmed, 1);
     q.wait();
     cards_.push_back(std::move(card));
   }
@@ -393,13 +397,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   begin_sequence();
 }
 
+void Model::drain() { fab_.drain(); }
+
 Model::~Model() {
-  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  drain();  // with the CPU pools alive: a kernel still on a card may wait for a pool's answer
 #if XEN_DS_EXCHANGE
   exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
 #endif
+  // the pools' threads end before the group goes: they read its mailboxes, x rows and pinned ring halves, and the host
+  // buffers freed below
+  for (auto &p : cpu_pool_) p.reset();
   release_group();
-  for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
   experts_.reset();
   head_.reset();
   for (auto &card : cards_)
@@ -563,7 +571,7 @@ void Model::step(const int32_t *tokens, int rows) {
   t_.wait = since_ms(t2);
   pos_ += rows;
   cpu_timeout_check();
-  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
   count_hits(rows, pool0);
 #if XEN_DS_EXCHANGE
   if (exchange_) exchange_->tick(rows);  // after count_hits: a prompt step's picks count against this step's placement
@@ -867,6 +875,46 @@ bool Model::cards_agree() {
   return true;
 }
 
+// Card c's first-failure records as text ("" = none): w = its 32 error words (pair wire at 0, MoE wire at 16), hw = the
+// head's record. A slot is named by its word offset in the card's inbox of that wire; the MoE wire's layout is fixed
+// (moe.cpp: [hop][parity][kMoeRows][hidden]), the pair wire's hop region and row shape are the kernel's (wire.cpp).
+std::string Model::wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const {
+  const Card &K = *cards_[static_cast<size_t>(c)];
+  std::string d;
+  auto one = [&](const char *wire, const uint32_t *r, const uint32_t *inbox, size_t words, bool moe) {
+    if (r[0] != k::kWireCapDone) return;
+    const uint64_t a = (static_cast<uint64_t>(r[2]) << 32) | r[1], b = reinterpret_cast<uint64_t>(inbox);
+    char t[320];
+    if (a < b || a >= b + words * 4) {
+      std::snprintf(t, sizeof t, " [first failure, %s: slot 0x%llx outside this card's inbox, %u words, first word 0x%08x, last 0x%08x]", wire,
+                    static_cast<unsigned long long>(a), r[3], r[4], r[5]);
+    } else if (moe) {
+      const size_t off = (a - b) / 4, H = static_cast<size_t>(cfg_.hidden), hop = 2 * k::kMoeRows * H;
+      std::snprintf(t, sizeof t, " [first failure, %s: hop %zu, parity %zu, row %zu, column %zu (slot word %zu of %zu), %u words, first word 0x%08x, last 0x%08x]",
+                    wire, off / hop + 1, off % hop / (k::kMoeRows * H), off % (k::kMoeRows * H) / H, off % H, off, words, r[3], r[4], r[5]);
+    } else {
+      std::snprintf(t, sizeof t, " [first failure, %s: slot word %zu of %zu, %u words, first word 0x%08x, last 0x%08x]", wire, static_cast<size_t>((a - b) / 4),
+                    words, r[3], r[4], r[5]);
+    }
+    d += t;
+  };
+  one("pair wire", w + k::kWireCapAt, K.pw.inbox, k::pair_wire_words(cfg_.hidden, nc_), false);
+  one("MoE wire", w + 16 + k::kWireCapAt, K.mw.inbox, k::moe_wire_words(sets_->moe.shape_of(c)), true);
+  one("head pick", hw, head_->card(c).wire.inbox, 1024, false);
+  return d;
+}
+
+std::string Model::wire_captures() {
+  std::string d;
+  for (int c = 0; c < nc_; ++c) {
+    uint32_t w[32] = {}, hw[k::kWireCapWords] = {};
+    head_->wire_error(c, hw);
+    fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
+    if (const std::string t = wire_capture_text(c, w, hw); !t.empty()) d += " card " + std::to_string(c) + ":" + t;
+  }
+  return d;
+}
+
 uint32_t Model::wire_errors() {
   uint32_t e = 0;
   for (int c = 0; c < nc_; ++c) {
@@ -961,7 +1009,7 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
   if (cpu_on_)
     for (const auto &e : ev) t.cpu_wait_ms += (ns(e.cpu_wait, true) - ns(e.cpu_wait, false)) / 1e6;
   cpu_timeout_check();
-  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 moe_only: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+  if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 moe_only: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
   count_hits(rows, pool0);  // R: the probe's hit rate counts these picks
 #if XEN_DS_EXCHANGE
   if (exchange_) exchange_->tick(rows);  // D-MB's exchange row: the exchange learns from these steps as from decode steps

@@ -124,6 +124,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until each card's compute queue and copy queue (the expert exchange's and the prompt stream's copies) are idle.
+  // No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }
@@ -178,6 +181,9 @@ class Model {
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
   uint32_t wire_errors();
+  // Each card's first timed-out take per wire since the load (comm/wire.hpp's record: slot, words, the words seen), as
+  // text; "" = none. Reads the cards: call it where wire_errors() is called.
+  std::string wire_captures();
   // Card 0's kernel time of the last step, embed start to pick end (ms); -1 when the step was a graph replay (no events).
   double gpu_span_ms() const;
   const StepTimes &times() const { return t_; }
@@ -259,6 +265,7 @@ class Model {
   void part_collect(int rows);
   void setup_moe_cpu();
   void cpu_timeout_check() const;
+  std::string wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const;
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
   void dump_host(const std::string &name, int layer, const float *v, size_t n, const char *ext = ".f32");
 
