@@ -1416,6 +1416,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
             }
           }
           if (!ok) {
+            mail::mail_capture(wire.error, wire.inbox + at, COLS, got[0], got[COLS - 1]);
             wire.error[0] = 1u;
             got = 0x7fc00000u;
           }
