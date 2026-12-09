@@ -39,14 +39,14 @@ struct Model::Card {
   bf16 *y = nullptr;                     // [rows][hidden]: a block's output (both cards the same)
   kernels::MhcMix *mix = nullptr;        // [rows]
   kernels::MhcScratch hsc;
-  int32_t *seg = nullptr;                // the step's segment record (rows.hpp): [kSegPos] = position of row 0
+  int32_t *seg = nullptr;                // the step's segment records (rows.hpp), kMaxSlots of them: [kSegPos] = position of a segment's row 0, [kSegSlot] = its state slot
   uint32_t *err = nullptr;               // the wires' error words: [0] pw, [16] mw
   kernels::PairWire pw;                  // the attention and dense-FFN two-card sums
   kernels::KdaScratch ksc;
-  std::vector<kernels::KdaState> kst;    // [layer] (KDA layers)
+  std::vector<kernels::KdaState> kst;    // [layer] (KDA layers): one copy per slot (kda.hpp KdaSegs)
   kernels::MlaScratch lsc;
   std::vector<kernels::MlaCache> lc;     // [layer] (MLA layers)
-  int32_t *pages = nullptr;              // the MLA page table: identity, [capacity / 64]
+  int32_t *pages = nullptr;              // the MLA page table [slots][capacity / 64]: slot s owns pages [s P, s P + P)
   FfnScratch fsc;
   kernels::MoeScratch msc;               // msc.route: one record per MoE slot
   kernels::MoeWire mw;

@@ -70,7 +70,7 @@ void each_pool(int nc, Want want, Fn fn) {
 }
 
 void Model::setup_group(const l0::Loader &loader) {
-  const int want = env_int("XEN_PROMPT_GROUP", opt_.prompt_group.rows);
+  const int want = slots_ > 1 ? 0 : env_int("XEN_PROMPT_GROUP", opt_.prompt_group.rows);  // the group pass holds one sequence (slot 0)
   if (want <= 0) {
     ls_.prompt_group = "off";
     return;
@@ -491,7 +491,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   if (!group_) throw std::logic_error("glm53 model: prefill_group without XEN_PROMPT_GROUP");
   Group &G = *group_;
   if (n < 1 || n > G.rows) throw std::invalid_argument("glm53 model: prefill_group takes 1.." + std::to_string(G.rows) + " tokens");
-  if (pos_ + n > cap_) throw std::runtime_error("glm53 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
+  if (pos_[0] + n > cap_) throw std::runtime_error("glm53 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
   const auto t_all = std::chrono::steady_clock::now();
@@ -528,7 +528,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     part_mark(-1);
   }
   // The chunks' position records and embeddings (set_ids waits for the queues: the ids' pinned buffer is read at run time)
-  for (int ch = 0; ch < NC; ++ch) G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos_ + ch * cap);
+  for (int ch = 0; ch < NC; ++ch) G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos_[0] + ch * cap);
   for (int c = 0; c < nc_; ++c)
     fab_.compute(static_cast<size_t>(c)).memcpy(G.card[c].seg, G.seg_host, static_cast<size_t>(NC) * k::kSegRec * 4);
   for (int ch = 0; ch < NC; ++ch) {
@@ -550,7 +550,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     auto t0 = std::chrono::steady_clock::now();
     for (int ch = 0; ch < NC; ++ch) {
       const int rows = rows_of(ch);
-      const int64_t bound = bound_bucket(pos_ + static_cast<int64_t>(ch) * cap + rows);
+      const int64_t bound = bound_bucket(pos_[0] + static_cast<int64_t>(ch) * cap + rows);
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         Card &K = *cards_[static_cast<size_t>(c)];
@@ -709,7 +709,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     if (each) each(ch * cap, rows);
   }
-  pos_ += n;
+  pos_[0] += n;
   if (prun_) {
     part_collect(n);
     prun_.reset();

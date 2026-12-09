@@ -6,6 +6,7 @@
 //                       [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]
 // --feed-text FILE: the decode steps take the ids of this file's text (tokenized as --text) in place of the picks, up to
 // --gen of them (test b: llama.cpp's G0 answer after the G0 prompt).
+// --tp 4: the model on cards 0-3 (default 2: cards 0, 1). The load line prints cards 0 and 1 only.
 // --step-cap N: rows per step at most (1..32, default 32). 1 = the prompt runs as 1-row steps (the exchange then runs from
 // the first token).
 // --exchange N: the live expert exchange (arch/common/exchange.hpp) with a limit of N exchanges per step (0 = count the hit
@@ -227,7 +228,7 @@ int cmd_glm53(int argc, char **argv) {
   double xchg_cache = 4;
   int xchg_read_ms = 25;
   uint64_t xchg_seed = 1;
-  int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0;
+  int prompt_len = -1, gen = 32, graphs = 1, cpu_threads = 8, moe_steps = 0, feed = 0, tp = 2;
   int64_t context = 4096;
   double hot_gib = -1, reserve_gib = 3.5;
   for (int i = 0; i < argc; ++i) {
@@ -261,6 +262,7 @@ int cmd_glm53(int argc, char **argv) {
     else if (a == "--cpu-threads") cpu_threads = std::atoi(v);
     else if (a == "--moe-bench") moe_src = v;
     else if (a == "--moe-steps") moe_steps = std::atoi(v);
+    else if (a == "--tp") tp = std::atoi(v);
     else throw std::invalid_argument("glm53: unknown flag " + a);
   }
   if (dir.empty()) throw std::invalid_argument("usage: xenithium-probe glm53 --model DIR [--tokens FILE [--feed N] | --text FILE] [--prompt-len N] [--save-rank FILE] [--profile-prompt 1] [--logits-out FILE] [--ids-out FILE] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] [--moe-bench DIR|synthetic [--moe-steps N]] [--feed-text FILE] [--step-cap N] [--exchange N [--exchange-sync 0|1] [--exchange-test N] [--exchange-cache-gib G] [--exchange-read-ms T] [--exchange-seed S]]");
@@ -289,7 +291,8 @@ int cmd_glm53(int argc, char **argv) {
   if (!dump.empty()) std::filesystem::create_directories(dump);
 
   const auto loader = xenithium::l0::Loader::open();
-  xenithium::Fabric fab(loader, {0, 1});
+  if (tp != 2 && tp != 4) throw std::invalid_argument("glm53: --tp 2 or 4");
+  xenithium::Fabric fab(loader, tp == 4 ? std::vector<size_t>{0, 1, 2, 3} : std::vector<size_t>{0, 1});  // --tp 4: cards 0-3
   g53::Model m(loader, fab, dir, mo);
   const auto &cfg = m.config();
   const auto &ls = m.load_stats();

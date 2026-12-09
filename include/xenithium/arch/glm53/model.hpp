@@ -45,6 +45,9 @@ class Head;
 
 // The most cards the model runs on (TP4); per-card arrays hold this many entries, only [0, cards()) are used.
 inline constexpr int kMaxCards = 4;
+// The most sequences the model holds (ModelOptions::slots): each one has its own KDA states and its own part of every
+// MLA cache; a decode step carries one row of each sequence that decodes.
+inline constexpr int kMaxSlots = 16;
 
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
 // pool computes all of them: pct must be 100 and min_cold 1.
@@ -81,6 +84,7 @@ struct ModelOptions {
   // 1-row step reads, and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
   common::ExchangeOptions exchange;
   PromptGroupOptions prompt_group;
+  int slots = 1;  // sequences (1..kMaxSlots), each with the whole context; more than one: no prompt group (the step path)
 };
 
 struct ModelLoadStats {
@@ -116,11 +120,12 @@ class Model {
   const ModelLoadStats &load_stats() const { return ls_; }
   int64_t capacity() const { return cap_; }
   int cards() const { return nc_; }  // 2 = TP2, 4 = TP4
-  int64_t position() const { return pos_; }
+  int slots() const { return slots_; }
+  int64_t position(int slot = 0) const { return pos_[slot]; }
   int step_rows_cap() const { return step_cap_; }
 
-  // A fresh sequence: KDA states zero, position 0 (the MLA cache is rewritten as the positions come).
-  void begin_sequence();
+  // A fresh sequence on the slot: KDA states zero, position 0 (the MLA cache is rewritten as the positions come).
+  void begin_sequence(int slot = 0);
   // After a step or prompt call threw on a CPU-pool timeout (the server's request then ends with an error): waits for the
   // cards' queues and for each pool to answer the card's last request (the late job writes y and done; no step reads them
   // after this wait), clears the group serve and the mailboxes' timeouts words (counted on in moe_cpu_stats), then
@@ -128,8 +133,12 @@ class Model {
   // wait_ms): the caller stops.
   bool recover_after_pool_timeout(int wait_ms);
   uint64_t pool_recoveries() const { return recoveries_; }  // successful recover_after_pool_timeout calls
-  // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
-  void step(const int32_t *tokens, int rows);
+  // `rows` tokens of the slot's sequence at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or
+  // CPU-pool timeout.
+  void step(const int32_t *tokens, int rows, int slot = 0);
+  // One token of each of n different sequences (1..slots()): row r is slot[r]'s next token. tokens() and logits() then
+  // read row r for slot[r]. Each row gets what a 1-row step of its own sequence gives (the kernels' segments, rows.hpp).
+  void step_slots(const int *slot, const int32_t *tokens, int n);
 
   // The greedy token of each row of the last step (both cards agree; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -246,12 +255,13 @@ class Model {
   struct Sets;
   struct Graphs;
   struct PartRun;
-  void submit_step(int rows, int64_t bound);
-  void count_hits(int rows, uint64_t pool_experts);
+  void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1: one sequence per row (step_slots)
+  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);  // from the token ids to the waits and checks
+  void count_hits(int rows, uint64_t pool_experts, bool decode);
   void part_mark(int part);
   void part_collect(int rows);
-  void record_step_graph(int rows, int64_t bound);
-  void run_graph(int rows, int64_t bound);
+  void record_step_graph(int rows, int64_t bound, int seg_rows = 0);
+  void run_graph(int rows, int64_t bound, int seg_rows = 0);
   int64_t bound_bucket(int64_t need) const;
   void setup_moe_cpu();
   void setup_group(const l0::Loader &loader);  // loader: the free VRAM per card (the floor XEN_PROMPT_GROUP_FLOOR_GIB)
@@ -275,7 +285,8 @@ class Model {
   ModelLoadStats ls_;
   StepTimes t_;
   int nc_ = 2;
-  int64_t cap_ = 0, pos_ = 0;
+  int slots_ = 1;
+  int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
   int step_cap_ = 32;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;
