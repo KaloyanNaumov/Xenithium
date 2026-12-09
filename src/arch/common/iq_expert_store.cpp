@@ -137,28 +137,12 @@ uint64_t mem_available() {
   return 0;
 }
 
-// The room for new pages in this process's own cgroup (v2): memory.high, or memory.max when it is lower, less
-// memory.current, in bytes. UINT64_MAX when there is no limit or it cannot be read. Page-cache pages are charged to the
-// cgroup that reads them first, and the kernel reclaims a cgroup's oldest pages when it passes memory.high.
 uint64_t cgroup_room() {
-  constexpr uint64_t none = std::numeric_limits<uint64_t>::max();
   std::ifstream f("/proc/self/cgroup");
   std::string line, path;
   while (std::getline(f, line))
     if (line.rfind("0::", 0) == 0) path = line.substr(3);
-  if (path.empty()) return none;
-  const std::string d = "/sys/fs/cgroup" + path + "/";
-  const auto rd = [&](const char *name) -> uint64_t {
-    std::ifstream g(d + name);
-    std::string s;
-    if (!(g >> s) || s == "max") return none;
-    char *end = nullptr;
-    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
-    return end != nullptr && *end == '\0' ? v : none;
-  };
-  const uint64_t lim = std::min(rd("memory.high"), rd("memory.max")), cur = rd("memory.current");
-  if (lim == none || cur == none) return none;
-  return lim > cur ? lim - cur : 0;
+  return path.empty() ? std::numeric_limits<uint64_t>::max() : iq_cgroup_room("/sys/fs/cgroup", path);
 }
 
 // The card parts of one expert, cut from the expert's full tensor data (src = the expert's first byte in the tensor).
@@ -181,6 +165,28 @@ void zero_pad(const kernels::IqBlobLayout &l, uint8_t *blob) {
 }
 
 }  // namespace
+
+uint64_t iq_cgroup_room(const std::string &root, const std::string &path) {
+  constexpr uint64_t none = std::numeric_limits<uint64_t>::max();
+  const auto rd = [](const std::string &d, const char *name) -> uint64_t {
+    std::ifstream g(d + name);
+    std::string s;
+    if (!(g >> s) || s == "max") return none;
+    char *end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    return end != nullptr && *end == '\0' ? v : none;
+  };
+  uint64_t room = none;
+  for (std::string p = path;;) {
+    const std::string d = root + p + (p.empty() || p.back() != '/' ? "/" : "");
+    const uint64_t lim = std::min(rd(d, "memory.high"), rd(d, "memory.max")), cur = rd(d, "memory.current");
+    if (lim != none && cur != none) room = std::min(room, lim > cur ? lim - cur : 0);
+    const size_t k = p.find_last_of('/');
+    if (p.empty() || p == "/" || k == std::string::npos) break;
+    p.resize(k);
+  }
+  return room;
+}
 
 std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
                                 const std::vector<double> *rank) {
@@ -384,6 +390,7 @@ void IqExpertStore::open_shards() {
     void *p = ::mmap(nullptr, s.size, PROT_READ, MAP_SHARED, s.fd, 0);
     if (p == MAP_FAILED) fail("cannot map " + s.path);
     s.map = static_cast<uint8_t *>(p);
+    s.mincore_ok = st.st_uid == ::geteuid() || ::access(s.path.c_str(), W_OK) == 0;
     stats_.mapped_bytes += s.size;
   }
 }
@@ -396,6 +403,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   const int L = cfg_.layers, E = cfg_.experts;
   read_manifest(opt.model_dir + "/native/XIQ.json");
   open_shards();
+  advised_ms_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(L) * E);
 
   // ---- placement ----
   std::vector<size_t> bb(static_cast<size_t>(L));
@@ -484,14 +492,15 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
 }
 
 // DS spec D8 rule 3: the cold experts (as at load), best rank first (else by m, expert), read into the page cache by
-// warm_threads threads, each taking the next whole expert, until warm_gib (or MemAvailable - 4 GiB) is taken.
+// warm_threads threads, each taking the next whole expert, until warm_gib (or min(MemAvailable, cgroup room) - 4 GiB) is
+// taken.
 void IqExpertStore::start_warm(const IqStoreOptions &opt) {
   std::vector<size_t> cold;
   for (size_t i = 0; i < is_hot_.size(); ++i)
     if (!is_hot_[i]) cold.push_back(i);
   if (!order_key_.empty())
     std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
-  const uint64_t avail = mem_available(), keep = 4ull << 30;
+  const uint64_t avail = std::min(mem_available(), cgroup_room()), keep = 4ull << 30;
   const uint64_t budget = std::min(static_cast<uint64_t>(opt.warm_gib * static_cast<double>(1ull << 30)), avail > keep ? avail - keep : 0);
   auto list = std::make_shared<std::vector<size_t>>();
   uint64_t total = 0;
@@ -517,7 +526,7 @@ void IqExpertStore::start_warm(const IqStoreOptions &opt) {
         const size_t i = (*list)[k];
         const int m = static_cast<int>(i / static_cast<size_t>(cfg_.experts)), e = static_cast<int>(i % static_cast<size_t>(cfg_.experts));
         const Slot &s = slots_[static_cast<size_t>(m)];
-        read_ahead(m, e);
+        if (!read_ahead(m, e)) ++warm_errors_;
         warm_bytes_ += 2 * s.gu_expert + s.dn_expert;
         warm_ns_ = ns_since(t0);
       }
@@ -537,8 +546,8 @@ void IqExpertStore::stop_warm() {
 }
 
 uint64_t IqExpertStore::cold_prewarm_bound() {
-  const uint64_t avail = mem_available();
-  return avail > kIqPrewarmKeep ? avail - kIqPrewarmKeep : 0;
+  const uint64_t avail = mem_available(), room = cgroup_room(), keep = 4ull << 30;
+  return std::min(avail > kIqPrewarmKeep ? avail - kIqPrewarmKeep : 0, room > keep ? room - keep : 0);
 }
 
 uint64_t IqExpertStore::start_cold_prewarm(uint64_t max_bytes, bool whole_only, const std::string &tag) {
@@ -594,6 +603,18 @@ void IqExpertStore::stop_cold_prewarm() {
   if (prewarm_.joinable()) prewarm_.join();
 }
 
+bool IqExpertStore::wait_warm(double max_s, const std::string &tag) const {
+  const auto t0 = clk::now();
+  const auto running = [&] { return warm_left_ > 0 || (prewarm_.joinable() && !prewarm_done_); };
+  while (running() && static_cast<double>(ns_since(t0)) * 1e-9 < max_s) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool ended = !running();
+  std::fprintf(stderr, "%s: --wait-warm: background reads %s after %.1f s (limit %.0f s): warm read %.2f GB in %.1f s, %llu read errors; "
+                       "cold pre-warm %.2f of %.2f GB advised\n",
+               tag.c_str(), ended ? "ended" : "NOT ended", static_cast<double>(ns_since(t0)) * 1e-9, max_s, warm_bytes_.load() * 1e-9,
+               warm_ns_.load() * 1e-9, static_cast<unsigned long long>(warm_errors_.load()), prewarm_bytes_.load() * 1e-9, prewarm_planned_.load() * 1e-9);
+  return ended;
+}
+
 IqStoreStats IqExpertStore::stats() const {
   IqStoreStats s = stats_;
   s.prewarm_planned_bytes = prewarm_planned_;
@@ -603,7 +624,9 @@ IqStoreStats IqExpertStore::stats() const {
   s.warm_bytes = warm_bytes_;
   s.warm_s = static_cast<double>(warm_ns_) / 1e9;
   s.warm_done = warm_left_ == 0;
+  s.warm_errors = warm_errors_;
   s.prefetch_bytes = prefetch_bytes_;
+  s.cold_advise_bytes = cold_advise_bytes_;
   s.prefetch_s = static_cast<double>(prefetch_ns_) / 1e9;
   s.dropped_bytes = dropped_bytes_;
   s.drop_s = static_cast<double>(drop_ns_) / 1e9;
@@ -800,7 +823,7 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
 // The cold experts' pages into the page cache (MADV_POPULATE_READ: read from the drive when not there), on many
 // threads, so that the CPU pool's first use takes no page faults. Order: best rank first (else by m, expert). Stops
 // when the populated bytes would leave less than 4 GiB of MemAvailable, or less than 4 GiB below the limit of the
-// process's cgroup (memory.high / memory.max). Above that limit the kernel reclaims the cgroup's oldest pages, which
+// process's cgroup or an ancestor (iq_cgroup_room). Above that limit the kernel reclaims the cgroup's oldest pages, which
 // are the best-ranked experts: UD-IQ4_XS on 2 cards (88 GiB cold) in a 41 GiB unit lost them, and its first prompt step
 // passed the CPU pool's wait bound on page reads.
 void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
@@ -995,6 +1018,54 @@ bool IqExpertStore::prefetch(int m, int e) const {
   prefetch_bytes_ += 2 * s.gu_expert + s.dn_expert;
   prefetch_ns_ += ns_since(t0);
   return ok;
+}
+
+int IqExpertStore::advise_cold_max() {
+  static const int cap = [] {
+    const char *v = std::getenv("XEN_COLD_PREFETCH_MAX");
+    return v && *v ? std::max(0, std::atoi(v)) : 16;
+  }();
+  return cap;
+}
+
+int IqExpertStore::advise_cold(const uint64_t *handles, int n) const {
+  const int cap = advise_cold_max();
+  // The cards of one step send the same list within a fraction of a ms. A later step that names the expert again
+  // finds its pages in the page cache (mincore), so a longer window only loses a re-read of evicted pages.
+  constexpr uint64_t kWindowMs = 50;
+  thread_local std::vector<unsigned char> vec;
+  const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(clk::now().time_since_epoch()).count());
+  int advised = 0;
+  for (int i = 0; i < n && advised < cap; ++i) {
+    const int m = static_cast<int>((handles[i] >> 32) & 0x7FFFFFFFu), e = static_cast<int>(handles[i] & 0xFFFFFFFFu);
+    check(m, e, 0);
+    std::atomic<uint64_t> &last = advised_ms_[key(m, e)];
+    uint64_t was = last.load(std::memory_order_relaxed);
+    if (was + kWindowMs > now || !last.compare_exchange_strong(was, now, std::memory_order_relaxed)) continue;  // another card has it
+    const Slot &s = slots_[static_cast<size_t>(m)];
+    const Part *parts[3] = {&s.gate, &s.up, &s.down};
+    const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
+    uint64_t lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) {
+      const uint64_t a = parts[k]->offset + e * per[k];
+      lo[k] = a & ~(kPage - 1), hi[k] = (a + per[k] + kPage - 1) & ~(kPage - 1);
+    }
+    bool cached = true;
+    for (int k = 0; k < 3 && cached; ++k) {
+      const Shard &sh = shards_[static_cast<size_t>(parts[k]->shard)];
+      vec.resize((hi[k] - lo[k]) / kPage);
+      cached = sh.mincore_ok && ::mincore(sh.map + lo[k], hi[k] - lo[k], vec.data()) == 0 &&
+               std::all_of(vec.begin(), vec.end(), [](unsigned char b) { return (b & 1) != 0; });
+    }
+    if (cached) continue;
+    for (int k = 0; k < 3; ++k)  // 128 KiB calls: one call reads at most read_ahead_kb of its range (iq_advise_ranges)
+      for (uint64_t a = lo[k]; a < hi[k]; a += 128ull << 10)
+        (void)::posix_fadvise(shards_[static_cast<size_t>(parts[k]->shard)].fd, static_cast<off_t>(a),
+                              static_cast<off_t>(std::min<uint64_t>(128ull << 10, hi[k] - a)), POSIX_FADV_WILLNEED);
+    cold_advise_bytes_ += 2 * s.gu_expert + s.dn_expert;
+    ++advised;
+  }
+  return advised;
 }
 
 // Buffered pread into a scratch buffer: the pages land in the page cache. Measured on the DeepSeek drive (nvme1n1,

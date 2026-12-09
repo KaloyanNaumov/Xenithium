@@ -72,6 +72,8 @@ k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
 }
 
+void advise_cold(void *ctx, const uint64_t *handles, int n) { static_cast<const common::IqExpertStore *>(ctx)->advise_cold(handles, n); }
+
 float bf16_to_f32(uint16_t b) {
   const uint32_t u = static_cast<uint32_t>(b) << 16;
   float f;
@@ -467,6 +469,8 @@ void Model::setup_moe_cpu() {
   opt_.moe_cpu.timeout_ms = o.timeout_ms;  // the timeout message names the bound in force
   if (const char *e = std::getenv("XEN_DS_TEST_POOL_STALL_FILE"); e && e[0])  // test only: Model::step's one-shot pool stall
     test_stall_file_ = e;
+  const char *bp = std::getenv("XEN_COLD_BATCH_PREFETCH");  // 0: off, for A/B runs
+  const bool batch_prefetch = !(bp && std::strcmp(bp, "0") == 0);
   // moe_cpu.timeout_ms alone sets the bound (the step bound, XEN_STEP_WAIT_MS, does not cut it): a cold expert's first
   // read from the drive can take longer than a step's other waits
   const uint64_t cycles = k::wait_ticks_ms(static_cast<uint64_t>(std::max(1, o.timeout_ms)));
@@ -488,6 +492,7 @@ void Model::setup_moe_cpu() {
     cs.iq = iq_lay_.data();
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();
+    if (batch_prefetch) cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
@@ -503,6 +508,9 @@ void Model::setup_moe_cpu() {
                 k::moe_cpu_isa_name(isa), threads, nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts),
                 static_cast<unsigned long long>(cycles / k::kGtTicksPerMsMin), static_cast<unsigned long long>(cycles), static_cast<double>(k::kGtTicksPerMsMin) / 1e6);
   ls_.moe_cpu = b;
+  ls_.moe_cpu += batch_prefetch ? "; cold batch prefetch on (XEN_COLD_BATCH_PREFETCH=0 turns it off, at most " +
+                                      std::to_string(common::IqExpertStore::advise_cold_max()) + " experts per request)"
+                                : std::string("; cold batch prefetch off (XEN_COLD_BATCH_PREFETCH=0)");
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
 
@@ -965,6 +973,8 @@ uint64_t Model::background_read_bytes() const {
   const auto st = experts_->stats();
   return table + st.warm_bytes + st.prefetch_bytes;
 }
+
+bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "deepseek41"); }
 
 Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
   if (rows < 1 || rows > k::kStepRows32) throw std::invalid_argument("deepseek41 moe_only: rows 1..32");

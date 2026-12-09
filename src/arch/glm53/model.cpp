@@ -84,7 +84,7 @@ void start_cold_prewarm(common::IqExpertStore &st, uint64_t cold) {
   }
   const uint64_t bound = common::IqExpertStore::cold_prewarm_bound();
   const uint64_t planned = st.start_cold_prewarm(bound, whole_only, "glm53");
-  std::fprintf(stderr, "glm53: cold pre-warm: cold experts %.2f GiB, bound %.2f GiB (MemAvailable - %.0f GiB), planned %.2f GiB, mode %s\n",
+  std::fprintf(stderr, "glm53: cold pre-warm: cold experts %.2f GiB, bound %.2f GiB (min of MemAvailable - %.0f GiB and cgroup room - 4 GiB), planned %.2f GiB, mode %s\n",
                static_cast<double>(cold) / kGiB, static_cast<double>(bound) / kGiB, static_cast<double>(common::kIqPrewarmKeep) / kGiB,
                static_cast<double>(planned) / kGiB, whole_only ? "all or nothing (XEN_PRELOAD_COLD unset)" : "up to the bound (XEN_PRELOAD_COLD=1)");
 }
@@ -1263,6 +1263,8 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
   }
   return t;
 }
+
+bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "glm53"); }
 
 bool Model::recover_after_pool_timeout(int wait_ms) {
   try {

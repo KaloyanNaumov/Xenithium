@@ -39,6 +39,8 @@
 //   layer: a row routing to fewer of the set's experts keeps them on the cards; a row's own count, so a sequence's
 //   tokens do not depend on its batch-mates), --moe-cpu-min-rows N [1] (> 1 makes them depend on the batch again),
 //   --moe-cpu-timeout-ms MS [500] (a card's wait per layer; on a timeout it computes them itself and the path goes off)
+// --wait-warm S [0] deepseek41, glm53: before the first request, wait up to S seconds for the store's ranked read of
+//   the cold experts into the page cache (deepseek41 --warm-gib, glm53 cold pre-warm). 0 = XEN_WAIT_WARM_S, else no wait
 // --reserve GIB [0.25] --graphs 0|1 [1] --prefill-chunk N [0 = the arch's: qwen38 4,096, qwen35 2,048] --threads N [16]
 // --mtp DIR [none] the MTP drafter checkpoint (runtime/mtp-int4-g32): speculative steps, MTP-3 for one decoding
 //   request and MTP-1 each for two, plain rows for three or four; --mtp-depth N [3] its depth for one sequence, 1..3
@@ -291,6 +293,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--moe-cpu-min-rows", "N", i32(o.moe_cpu_min_rows)},
       {"--moe-cpu-min-cold", "N", i32(o.moe_cpu_min_cold)},
       {"--moe-cpu-timeout-ms", "MS", i32(o.moe_cpu_timeout_ms)},
+      {"--wait-warm", "S", i32(o.wait_warm_s)},
       // drafters
       {"--mtp", "DIR", str(o.mtp)},
       {"--mtp-depth", "N", i32(o.mtp_depth)},
@@ -406,8 +409,9 @@ int validate(const serve::Options &o) {
     return bad("--attn-select runs with --decode-attn auto, exact or int8-fast (fast and int8 run on dense attention only)");
   if (!one_of(o.decode_w4, {"exact", "a8"})) return bad("--decode-w4 takes exact|a8");
   if (!one_of(o.moe_cpu, {"off", "auto", "avx512", "avx2"}) || o.moe_cpu_threads < 1 || o.moe_cpu_threads > 64 || o.moe_cpu_pct < 0 || o.moe_cpu_pct > 100 ||
-      o.moe_cpu_min_rows < 1 || o.moe_cpu_min_rows > 8 || o.moe_cpu_min_cold < 1 || o.moe_cpu_timeout_ms < 1)
-    return bad("--moe-cpu takes off|auto|avx512|avx2, --moe-cpu-threads 1..64, --moe-cpu-pct 0..100, --moe-cpu-min-rows 1..8, --moe-cpu-min-cold >= 1, --moe-cpu-timeout-ms >= 1");
+      o.moe_cpu_min_rows < 1 || o.moe_cpu_min_rows > 8 || o.moe_cpu_min_cold < 1 || o.moe_cpu_timeout_ms < 1 ||
+      o.wait_warm_s < 0)
+    return bad("--moe-cpu takes off|auto|avx512|avx2, --moe-cpu-threads 1..64, --moe-cpu-pct 0..100, --moe-cpu-min-rows 1..8, --moe-cpu-min-cold >= 1, --moe-cpu-timeout-ms >= 1, --wait-warm >= 0");
   if (o.adaptive_depth != 0 && o.adaptive_depth != 1) return bad("--adaptive-depth takes 0 or 1");
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");

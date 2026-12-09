@@ -352,12 +352,35 @@ void test_advise() {
   }
 }
 
+// iq_cgroup_room on a fake cgroup tree: the tightest level counts (a 68 GiB slice above a 72 GiB scope), "max" and
+// missing files are no limit, and a level over its limit gives 0.
+void test_cgroup_room() {
+  namespace fs = std::filesystem;
+  using arch::common::iq_cgroup_room;
+  constexpr uint64_t G = 1ull << 30;
+  const fs::path root = fs::temp_directory_path() / ("xen-cg-" + std::to_string(::getpid()));
+  const auto put = [&](const std::string &dir, const char *name, const std::string &v) {
+    fs::create_directories(root / dir);
+    std::ofstream(root / dir / name) << v << "\n";
+  };
+  put("a", "memory.high", "max"), put("a", "memory.max", std::to_string(72 * G)), put("a", "memory.current", std::to_string(10 * G));
+  put("a/b", "memory.high", std::to_string(68 * G)), put("a/b", "memory.max", "max"), put("a/b", "memory.current", std::to_string(9 * G));
+  put("a/b/c", "memory.high", "max"), put("a/b/c", "memory.max", "max"), put("a/b/c", "memory.current", std::to_string(8 * G));
+  CHECK(iq_cgroup_room(root.string(), "/a/b/c") == 59 * G, "cgroup: the 68 GiB level above the leaf gives %llu", (unsigned long long)iq_cgroup_room(root.string(), "/a/b/c"));
+  CHECK(iq_cgroup_room(root.string(), "/a") == 62 * G, "cgroup: one level, memory.max");
+  CHECK(iq_cgroup_room(root.string(), "/none") == UINT64_MAX, "cgroup: no files = no limit");
+  put("a/b", "memory.current", std::to_string(70 * G));
+  CHECK(iq_cgroup_room(root.string(), "/a/b/c") == 0, "cgroup: a level over its limit gives 0");
+  fs::remove_all(root);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   test_rule();
   test_copy_ops();
   test_advise();
+  test_cgroup_room();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");
   const std::string gguf = gd && *gd ? gd : kGgufDir;
@@ -566,6 +589,11 @@ int main(int argc, char **argv) {
       const int after_pf = resident(v.gate, gu);
       std::printf("iq_store_host: drop/prefetch: gate pages in the cache %d %% after drop, %d %% after prefetch\n", after_drop, after_pf);
       CHECK(pf && after_drop <= 10 && after_pf == 100, "drop then prefetch (%d %%, %d %%)", after_drop, after_pf);
+      sx.drop(m, e);
+      // advise_cold: the first call advises the dropped expert, a second one within the window (another card's) does not
+      const uint64_t hd = IqExpertStore::handle(m, e);
+      const int first = sx.advise_cold(&hd, 1), second = sx.advise_cold(&hd, 1);
+      CHECK(first == 1 && second == 0, "advise_cold: %d then %d experts advised", first, second);
       sx.drop(m, e);
       for (int mm : x.slots)
         for (int ee = 0; ee < 16; ++ee) sx.drop(mm, ee);  // give the page cache back

@@ -1407,7 +1407,8 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
 // --q4k-tp4: Q4_K_M's types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304: 576 inner columns per card inside
 // 3-block card rows of 768), synthetic experts (random codes, no data): q4_k gate / up with q4_k, q6_k or iq4_xs down.
 // One device runs the 4 cards' blobs one after the other and adds the 4 partials. y vs a double reference on
-// iq_dequant_row's weights (bf16 x, g, u, h): NMSE <= kBound (the int8 rounding of x and h). Steps of 1 and 8 rows,
+// iq_dequant_row's weights (bf16 x, g, u, h; x and h rounded to int8 in groups of 32 as the kernels do): NMSE <= kBound.
+// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 and 8 rows,
 // 3 slots: 2 experts with different row masks and a null blob (a host-pool expert: its partial must stay untouched).
 int run_q4k_tp4(sycl::queue &q) {
   constexpr int Hd = 5120, Id = 2304, C = 4, kN = 3;
@@ -1451,18 +1452,20 @@ int run_q4k_tp4(sycl::queue &q) {
         blob[c][e] = sycl::malloc_device<uint8_t>(b.size(), q);
         q.memcpy(blob[c][e], b.data(), b.size()).wait();
       }
-      std::vector<float> wg(Hd), wu(Hd), wd(Id), hf(static_cast<size_t>(8) * Id);
+      std::vector<float> wg(Hd), wu(Hd), wd(Id), hf(static_cast<size_t>(8) * Id), xq(x);
+      for (int r = 0; r < 8; ++r) quant_groups(xq.data() + static_cast<size_t>(r) * Hd, Hd, 32);
       for (int i = 0; i < Id; ++i) {
         k::iq_dequant_row(k::IqType::q4_k, G[e].data() + i * grb, wg.data(), Hd);
         k::iq_dequant_row(k::IqType::q4_k, U[e].data() + i * grb, wu.data(), Hd);
         for (int r = 0; r < 8; ++r) {
           double g = 0, u = 0;
-          for (int n = 0; n < Hd; ++n) g += static_cast<double>(wg[n]) * x[static_cast<size_t>(r) * Hd + n], u += static_cast<double>(wu[n]) * x[static_cast<size_t>(r) * Hd + n];
+          for (int n = 0; n < Hd; ++n) g += static_cast<double>(wg[n]) * xq[static_cast<size_t>(r) * Hd + n], u += static_cast<double>(wu[n]) * xq[static_cast<size_t>(r) * Hd + n];
           const float gb = std::min(static_cast<float>(bf16(static_cast<float>(g))), kClamp);
           const float ub = std::min(std::max(static_cast<float>(bf16(static_cast<float>(u))), -kClamp), kClamp);
           hf[static_cast<size_t>(r) * Id + i] = static_cast<float>(bf16(gb / (1.f + std::exp(-gb)) * ub));
         }
       }
+      for (int r = 0; r < 8; ++r) quant_groups(hf.data() + static_cast<size_t>(r) * Id, Id, 32);  // 32 divides 576: no group spans the cards
       yref[e].resize(static_cast<size_t>(8) * Hd);
       for (int n = 0; n < Hd; ++n) {
         k::iq_dequant_row(dn, D[e].data() + n * drb, wd.data(), Id);

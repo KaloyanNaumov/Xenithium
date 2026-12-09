@@ -2,7 +2,7 @@
 // steps of up to 32 rows, then greedy decode steps of one row, and prints the step times, the drive reads, the memory,
 // the hit rate, the exchange's work, the wire errors and the MoE CPU pool's work.
 // xenithium-probe deepseek41 --model DIR [--tokens FILE | --prompt-len N | --text FILE [--chat 1 [--think 1]]] [--gen N] [--dump DIR]
-//                       [--hot-gib G] [--rank FILE] [--save-rank FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N]
+//                       [--hot-gib G] [--rank FILE] [--save-rank FILE] [--save-rank-decode FILE] [--profile-prompt 1] [--feed N] [--reserve-gib G] [--context N]
 //                       [--graphs 0|1] [--cpu-threads N] [--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]]
 //                       [--exchange N [--exchange-cache-gib G]] [--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G]
 //                       [--out-ids FILE]
@@ -16,6 +16,8 @@
 // 1-row steps with the part profiler on (as --profile-prompt) and print the decode split per step. N is cut to the room
 // left in the context (raise --context by N for all N).
 // --save-rank FILE: count the routing of every step (prompt and decode) and write it as XRC1 route counts.
+// --save-rank-decode FILE: the same for the decode steps only (no prompt picks): the decode routing alone. The prompt
+// group pass stays on with it alone.
 // --feed N: the last N ids of --tokens are not prompt: the first N decode steps take them in place of the picks
 // (golden run: 32 ids, --feed 8 --gen 8 = the same 24-row step and 8 one-row steps as llama.cpp).
 // With --feed N the probe compares each fed id with its own prediction for that position (D-M1 end-to-end check): the
@@ -357,7 +359,7 @@ std::string chat_prompt(const std::string &dir, const std::string &text, bool th
 
 int cmd_deepseek41(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // line-buffered: a run stopped by a time limit keeps the lines printed so far
-  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, out_ids;
+  std::string dir, tokens_file, text_file, dump, rank, moe_src, save_rank, save_rank_decode, out_ids;
   int profile_prompt = 0, profile_decode = 0, chat = 0, think = 0;
   int step_cap = 32, xchg = -1;  // -1 = not given
   double xchg_cache = 4;
@@ -377,6 +379,7 @@ int cmd_deepseek41(int argc, char **argv) {
     else if (a == "--chat") chat = std::atoi(v);
     else if (a == "--think") think = std::atoi(v);
     else if (a == "--save-rank") save_rank = v;
+    else if (a == "--save-rank-decode") save_rank_decode = v;
     else if (a == "--profile-prompt") profile_prompt = std::atoi(v);
     else if (a == "--profile-decode") profile_decode = std::atoi(v);
     else if (a == "--step-cap") step_cap = std::atoi(v);
@@ -409,7 +412,7 @@ int cmd_deepseek41(int argc, char **argv) {
     } else throw std::invalid_argument("deepseek41: unknown flag " + a);
   }
   if (dir.empty())
-    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tp 2|4] [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] "
+    throw std::invalid_argument("usage: xenithium-probe deepseek41 --model DIR [--tp 2|4] [--tokens FILE [--feed N | --ppl N] | --text FILE [--chat 1 [--think 1]]] [--prompt-len N] [--save-rank FILE] [--save-rank-decode FILE] "
                                 "[--profile-prompt 1] [--profile-decode N] [--gen N] [--dump DIR] [--hot-gib G] [--reserve-gib G] [--reserve-gib-b G] [--rank FILE] [--context N] [--graphs 0|1] [--cpu-threads N] "
                                 "[--step-cap N] [--moe-bench DIR|synthetic [--moe-steps N] [--moe-warm N]] [--exchange N [--exchange-cache-gib G]] "
                                 "[--host-attn 0|1] [--layers N] [--min-mem-gib G] [--warm-gib G] [--prompt-wait-warm 0|1] [--out-ids FILE]");
@@ -505,16 +508,20 @@ int cmd_deepseek41(int argc, char **argv) {
   if (prompt.empty()) throw std::invalid_argument("deepseek41: empty prompt");
   if (static_cast<int64_t>(prompt.size()) + gen + 1 > m.capacity()) throw std::invalid_argument("deepseek41: prompt + gen past the context");
 
-  std::vector<double> counts;  // [layer][expert], XRC1
+  std::vector<double> counts, counts_dec;  // [layer][expert], XRC1: every step, decode steps only
   std::vector<int32_t> ids;
   const int dl = cfg.dense_layers, ne = cfg.experts, nk = cfg.topk;
-  auto count = [&](int rows) {
-    if (save_rank.empty()) return;
-    if (counts.empty()) counts.assign(static_cast<size_t>(cfg.layers) * ne, 0.0);
+  auto count = [&](int rows, bool decode) {
+    const bool all = !save_rank.empty(), dec = decode && !save_rank_decode.empty();
+    if (!all && !dec) return;
+    if (all && counts.empty()) counts.assign(static_cast<size_t>(cfg.layers) * ne, 0.0);
+    if (dec && counts_dec.empty()) counts_dec.assign(static_cast<size_t>(cfg.layers) * ne, 0.0);
     m.route_ids(rows, ids);  // [MoE slot][rows][topk]
     for (size_t i = 0; i < ids.size(); ++i) {
       const int slot = static_cast<int>(i / (static_cast<size_t>(rows) * nk)), e = ids[i];
-      if (e >= 0 && e < ne) counts[static_cast<size_t>(dl + slot) * ne + e] += 1;
+      if (e < 0 || e >= ne) continue;
+      if (all) counts[static_cast<size_t>(dl + slot) * ne + e] += 1;
+      if (dec) counts_dec[static_cast<size_t>(dl + slot) * ne + e] += 1;
     }
   };
 
@@ -589,7 +596,7 @@ int cmd_deepseek41(int argc, char **argv) {
       m.step(prompt.data() + i, n);
       meter.after(n);
       next = m.tokens(n).back();
-      if (count_routes) count(n);
+      if (count_routes) count(n, false);
       if (feed > 0 && i + static_cast<size_t>(n) >= prompt.size()) {
         top5.assign(1, top5_of(n));
         if (count_routes) score(n);
@@ -635,7 +642,7 @@ int cmd_deepseek41(int argc, char **argv) {
     m.step(&next, 1);
     meter.after(1);
     next = m.tokens(1)[0];
-    count(1);
+    count(1, true);
     picks.push_back(next);
     if (i + 1 < feed) top5.push_back(top5_of(1));
     if (i < feed) score(1);
@@ -697,6 +704,11 @@ int cmd_deepseek41(int argc, char **argv) {
     xenithium::model::write_route_counts(save_rank, cfg.layers, ne, counts);
     std::printf("deepseek41: route counts of %zu tokens (%d MoE layers x top %d) written to %s\n", prompt.size() + static_cast<size_t>(gen), cfg.layers - dl, nk,
                 save_rank.c_str());
+  }
+  if (!save_rank_decode.empty()) {
+    if (counts_dec.empty()) counts_dec.assign(static_cast<size_t>(cfg.layers) * ne, 0.0);  // --gen 0: an empty file, not none
+    xenithium::model::write_route_counts(save_rank_decode, cfg.layers, ne, counts_dec);
+    std::printf("deepseek41: decode-only route counts of %d tokens (%d MoE layers x top %d) written to %s\n", gen, cfg.layers - dl, nk, save_rank_decode.c_str());
   }
   if (gen > 0) std::printf("deepseek41: %s\n", meter.line().c_str());
   {  // decode: the steps above; prompt: the first prompt run (a 1-row last prompt step counts as decode, so it is not in either)

@@ -88,6 +88,7 @@ struct Options {
   int moe_cpu_min_rows = 1;
   int moe_cpu_min_cold = 1;
   int moe_cpu_timeout_ms = 500;
+  int wait_warm_s = 0;  // deepseek41, glm53: wait up to this long for the cold-expert warm read before serving (0 = no wait)
 
   // ---- drafters ----
   std::string mtp;  // qwen38: the MTP drafter checkpoint

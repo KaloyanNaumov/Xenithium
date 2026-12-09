@@ -244,6 +244,8 @@ class Model {
   };
   MoeOnlyTimes moe_only(const uint16_t *x, int rows, uint16_t *out);
   bool expert_hot(int slot, int expert) const;
+  // Server --wait-warm: waits up to max_s seconds for the store's warm read and cold pre-warm (IqExpertStore::wait_warm).
+  bool wait_warm(double max_s) const;
   // Bytes read off the step path so far: the n-gram table's drive reads + the expert store's background reads.
   uint64_t background_read_bytes() const;
 

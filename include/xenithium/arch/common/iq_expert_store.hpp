@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -87,7 +88,9 @@ struct IqStoreStats {
   uint64_t warm_bytes = 0;          // the background read (warm_gib): bytes read into the page cache so far
   double warm_s = 0;                // its wall time so far (from the end of load)
   bool warm_done = false;           // it ended (budget reached, all cold experts read, or stopped)
+  uint64_t warm_errors = 0;         // of its experts: a pread failed or came short (the rest of that expert is not read)
   uint64_t prefetch_bytes = 0;      // prefetch() calls
+  uint64_t cold_advise_bytes = 0;   // advise_cold(): expert bytes given to POSIX_FADV_WILLNEED
   double prefetch_s = 0;
   uint64_t dropped_bytes = 0;       // drop() calls
   double drop_s = 0;
@@ -100,6 +103,13 @@ struct IqStoreStats {
 // The cold pre-warm keeps this much MemAvailable: its bound is MemAvailable less this, and it ends when MemAvailable
 // falls below this.
 constexpr uint64_t kIqPrewarmKeep = 20ull << 30;
+
+// The room for new pages under the cgroup v2 limits, in bytes: the smallest min(memory.high, memory.max) -
+// memory.current (0 when over) of the cgroup `path` (as in /proc/self/cgroup, "/a/b") and each ancestor up to the root,
+// read under `root` (/sys/fs/cgroup). A level with no limit or no readable file is skipped. UINT64_MAX when no level has
+// a limit. The ancestors count: a 68 GiB slice above a 72 GiB scope stops the scope at 68 GiB. Page-cache pages are
+// charged to the cgroup that reads them first, and the kernel reclaims a cgroup's oldest pages above memory.high.
+uint64_t iq_cgroup_room(const std::string &root, const std::string &path);
 
 // One byte range of an open file.
 struct IqFileRange {
@@ -184,6 +194,12 @@ class IqExpertStore {
   // Reads the expert's 3 GGUF ranges into the page cache (buffered pread; a drive read if they are not there).
   // false: the read failed (the caller drops the exchange). Any thread.
   bool prefetch(int m, int expert) const;
+  // The CPU pool's batch read-ahead of one request's cold experts (handles as for resolve). Each card's pool calls it with
+  // the same list: only the first call within 50 ms advises an expert, and only when mincore finds a page of
+  // its 3 GGUF ranges out of the page cache (POSIX_FADV_WILLNEED; at most XEN_COLD_PREFETCH_MAX experts, default 16).
+  // Returns the experts it advised. Any thread.
+  int advise_cold(const uint64_t *handles, int n) const;
+  static int advise_cold_max();  // XEN_COLD_PREFETCH_MAX (default 16), read once
   // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
   // POSIX_FADV_DONTNEED). The bytes stay valid: a later read takes them from the drive again. Any thread. The kernel
   // keeps a page that another map still maps (another process, or another store of this process).
@@ -207,8 +223,13 @@ class IqExpertStore {
   uint64_t start_cold_prewarm(uint64_t max_bytes, bool whole_only, const std::string &tag);
   // Stops the pre-warm and waits for it (at most one advise call). Safe when none was started. Also in the destructor.
   void stop_cold_prewarm();
-  // The max_bytes for start_cold_prewarm: MemAvailable - kIqPrewarmKeep (0: MemAvailable is below it or not readable).
+  // The max_bytes for start_cold_prewarm: the smaller of MemAvailable - kIqPrewarmKeep and the room of this process's
+  // cgroup tree (iq_cgroup_room) - 4 GiB (0: below either keep, or MemAvailable not readable).
   static uint64_t cold_prewarm_bound();
+  // Waits up to max_s seconds for the background read (warm_gib) and the cold pre-warm to end (server --wait-warm), and
+  // prints one line "<tag>: --wait-warm: ..." with the bytes each read, the seconds waited and the warm read's errors
+  // (the pre-warm's WILLNEED calls give no read result). true = both ended or never started. Engine thread.
+  bool wait_warm(double max_s, const std::string &tag) const;
   IqStoreStats stats() const;  // a copy: the background read and other threads update some fields
   bool host_mode() const { return fab_ == nullptr; }
   int cards() const { return cards_; }
@@ -229,6 +250,7 @@ class IqExpertStore {
     int64_t mtime = 0;
     int fd = -1, fd_direct = -1;
     uint8_t *map = nullptr;
+    bool mincore_ok = false;  // mincore says "all resident" for a file that we neither own nor may write
   };
   size_t key(int m, int e) const { return static_cast<size_t>(m) * cfg_.experts + e; }
   size_t loc_idx(int card, int m, int e) const { return (static_cast<size_t>(card) * cfg_.layers + m) * cfg_.experts + e; }
@@ -274,10 +296,12 @@ class IqExpertStore {
   std::atomic<bool> warm_stop_{false};
   std::atomic<int> warm_left_{0};  // warm threads still running
   std::atomic<int64_t> warm_hold_ns_{0};  // hold_warm: the warm threads wait until this steady-clock time (ns)
-  mutable std::atomic<uint64_t> warm_bytes_{0}, warm_ns_{0}, prefetch_bytes_{0}, prefetch_ns_{0}, dropped_bytes_{0}, drop_ns_{0};
+  mutable std::atomic<uint64_t> warm_errors_{0}, warm_bytes_{0}, warm_ns_{0}, prefetch_bytes_{0}, prefetch_ns_{0}, dropped_bytes_{0}, drop_ns_{0};
   std::thread prewarm_;  // the cold pre-warm: of the store it uses only prewarm_stop_, prewarm_done_, prewarm_bytes_, prewarm_ns_
   std::atomic<bool> prewarm_stop_{false}, prewarm_done_{false};
   std::atomic<uint64_t> prewarm_planned_{0}, prewarm_bytes_{0}, prewarm_ns_{0};
+  mutable std::atomic<uint64_t> cold_advise_bytes_{0};
+  std::unique_ptr<std::atomic<uint64_t>[]> advised_ms_;  // [m][expert]: advise_cold's last claim (steady-clock ms)
 };
 
 }  // namespace xenithium::arch::common

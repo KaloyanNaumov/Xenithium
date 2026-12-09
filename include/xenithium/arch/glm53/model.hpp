@@ -285,6 +285,8 @@ class Model {
   };
   MoeOnlyTimes moe_only(const uint16_t *x, int rows, uint16_t *out);
   bool expert_hot(int slot, int expert) const;
+  // Server --wait-warm: waits up to max_s seconds for the store's warm read and cold pre-warm (IqExpertStore::wait_warm).
+  bool wait_warm(double max_s) const;
 
   // The prompt group pass (ModelOptions::prompt_group.rows, or env XEN_PROMPT_GROUP=<rows>; 0 = off, the step path). prompt_group_rows: the group's
   // size in rows (whole steps of step_rows_cap, lowered to fit the VRAM budget XEN_PROMPT_GROUP_MIB, default 400 MiB per

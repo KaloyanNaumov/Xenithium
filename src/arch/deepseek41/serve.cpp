@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -116,6 +117,10 @@ class Backend final : public serve::Backend {
                  o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows); --prefill-chunk 512 = the old size" : "the default 512");
     std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
     std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call)\n");
+    // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
+    const char *ww = util::env_value("XEN_WAIT_WARM_S");
+    const int wait_s = o_.wait_warm_s > 0 ? o_.wait_warm_s : ww != nullptr ? std::atoi(ww) : 0;
+    if (wait_s > 0) m.wait_warm(wait_s);
     mem_thread_ = std::thread([this] { mem_log(); });
   }
 

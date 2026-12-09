@@ -170,6 +170,10 @@ class Backend final : public serve::Backend {
     // every card holds the same state bytes; a request continues a cached prefix in place or as a copy of its MLA pages
     if (!m.mtp_on()) serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), static_cast<double>(m.snap_bytes(1)), o_, true, m.cards() - 2);
     std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
+    // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
+    const char *ww = util::env_value("XEN_WAIT_WARM_S");
+    const int wait_s = o_.wait_warm_s > 0 ? o_.wait_warm_s : ww != nullptr ? std::atoi(ww) : 0;
+    if (wait_s > 0) m.wait_warm(wait_s);
     const auto &c = m.config();
     std::fprintf(stderr, "server: stop ids %lld (eos), %lld (eot), %lld (eom) beside the tokenizer's EOS; no BOS is added (the chat template writes [gMASK]<sop>)\n",
                  static_cast<long long>(c.eos), static_cast<long long>(c.eot), static_cast<long long>(c.eom));
