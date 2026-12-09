@@ -389,7 +389,7 @@ int validate(const serve::Options &o) {
     }
   }
   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
-    return bad("--tp takes 1, 2 or 4 (4: qwen38), --card a device index (TP1 only; TP2 runs on cards 0 and 1, TP4 on 0-3)");
+    return bad("--tp takes 1, 2 or 4 (4: qwen38, glm53, deepseek41), --card a device index (TP1 only; TP2 runs on cards 0 and 1, TP4 on 0-3)");
   if (!util::emu_card_valid(o.emu_card) || o.emu_card == "b70") return bad("--emu-card takes off, b60 or b65");
   if (o.attn_select != 0 && (o.attn_select < 32 || o.attn_select > 4096)) return bad("--attn-select takes 0 (dense) or 32..4096 pages");
   if (!one_of(o.decode_attn, {"auto", "exact", "fast", "int8", "int8-fast"}) || (o.decode_attn.rfind("int8", 0) == 0 && o.kv == "bf16"))

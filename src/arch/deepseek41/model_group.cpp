@@ -46,6 +46,30 @@ int env_int(const char *name, int def) {
   return v && v[0] ? std::atoi(v) : def;
 }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
+
+// The pools' group requests at the same time (glm53's each_pool): fn(c) for each card, cards 1.. on their own threads and
+// card 0 on the caller's. Every thread ends before the first error is thrown again.
+template <class Fn>
+void each_pool(int nc, Fn fn) {
+  std::exception_ptr err[kMaxCards];
+  std::thread t[kMaxCards];
+  for (int c = 1; c < nc; ++c)
+    t[c] = std::thread([&, c] {
+      try {
+        fn(c);
+      } catch (...) {
+        err[c] = std::current_exception();
+      }
+    });
+  try {
+    fn(0);
+  } catch (...) {
+    err[0] = std::current_exception();
+  }
+  for (int c = 1; c < nc; ++c) t[c].join();
+  for (int c = 0; c < nc; ++c)
+    if (err[c]) std::rethrow_exception(err[c]);
+}
 }  // namespace
 
 void Model::setup_group(const l0::Loader &loader) {
@@ -178,7 +202,9 @@ void Model::setup_group(const l0::Loader &loader) {
       const double room = (fmin - floor_gib) * 1073741824.0 - 64.0 * 1048576.0;
       sbudget = room > 0 ? std::min(sbudget, static_cast<size_t>(room)) : 0;
     }
-    if (opt_.exchange.on && !pse.xchg) {
+    if (nc_ != 2) {  // moe_rows' DPAS kernels take the 2-card expert layout only (moe_iq_rows.cpp); no VRAM was kept
+      stream_note = "; stream off (XEN_DS_PROMPT_STREAM runs on two cards only: the pool computes the cold experts of a group)";
+    } else if (opt_.exchange.on && !pse.xchg) {
       stream_note = "; stream off (the live expert exchange is on; XEN_DS_PROMPT_STREAM_XCHG=1 keeps it on)";
     } else if (sbudget > 0) {
       const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk, PR = pse.pass_rows;
@@ -314,7 +340,7 @@ void Model::stream_layer(int m, int n) {
       std::this_thread::yield();
     }
   };
-  int np[2] = {0, 0}, most = 0;
+  int np[kMaxCards] = {}, most = 0;
   for (int c = 0; c < nc_; ++c) np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
   if (most > G.pieces_max) throw std::logic_error("deepseek41 model: prompt stream: more pieces than tables");
   auto piece_n = [&](int c, int k) { return std::min(slots, static_cast<int>(G.st[c].cold.size()) - k * slots); };
@@ -515,9 +541,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         }
       }
       {
-        bf16 *xs[2] = {}, *ys[2] = {};
-        int32_t *segs[2] = {};
-        k::CsaSel *sels[2] = {};
+        bf16 *xs[kMaxCards] = {}, *ys[kMaxCards] = {};
+        int32_t *segs[kMaxCards] = {};
+        k::CsaSel *sels[kMaxCards] = {};
         for (int c = 0; c < nc_; ++c)
           xs[c] = x_of(c, ch), ys[c] = y_of(c, ch), segs[c] = G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec,
           sels[c] = G.card[c].sel[static_cast<size_t>(ch)].data();
@@ -593,22 +619,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       }
       ++gst_.pool_layers;
     }
-    std::exception_ptr err;
-    std::thread t1([&] {
-      try {
-        if (nc_ > 1) cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
-      } catch (...) {
-        err = std::current_exception();
-      }
-    });
-    try {
-      cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
-    } catch (...) {
-      t1.join();
-      throw;
-    }
-    t1.join();
-    if (err) std::rethrow_exception(err);
+    each_pool(nc_, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);  // pass A is done: no request is in flight
     tp += ms_since(t0);
     // pass B

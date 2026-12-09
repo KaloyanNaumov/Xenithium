@@ -106,8 +106,8 @@ std::string table_gguf(const std::string &dir) {
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
-  if (fab.size() != 2) throw std::runtime_error("deepseek41 model: runs on two cards (TP2)");
-  nc_ = 2;
+  if (fab.size() != 2 && fab.size() != kMaxCards) throw std::runtime_error("deepseek41 model: runs on two cards (TP2) or four (TP4)");
+  nc_ = static_cast<int>(fab.size());
   if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("deepseek41 model: step_rows_cap 1..32");
   step_cap_ = opt.host_attention ? 1 : opt.step_rows_cap;  // csa_ref runs one position at a time through every layer
 #if !XEN_DS_DEVICE_CSA
@@ -266,11 +266,18 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
     cards_.push_back(std::move(card));
   }
+  k::WireQuad pq, mq;  // TP4: the four-card wires name every card's inbox (comm/wire.hpp)
+  for (int c = 0; c < nc_ && nc_ == kMaxCards; ++c) pq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->pw.inbox, mq.inbox[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->mw.inbox;
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
-    K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
+    if (nc_ == kMaxCards) {
+      K.pw.quad = pq, K.mw.quad = mq;
+      K.pw.quad.card = K.mw.quad.card = c;
+    } else {
+      K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
+      K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
+    }
     k::pair_wire_init(q, H, K.pw.inbox, nc_).wait();
     k::moe_wire_init(q, S.moe.shape_of(c), K.mw.inbox).wait();
   }
@@ -302,7 +309,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const PromptStreamEnv pse = prompt_stream_env();
       const char *gv = std::getenv("XEN_DS_PROMPT_GROUP");
       const bool group_may = !(gv && gv[0] && std::atoi(gv) <= 0) && !opt.host_attention && opt.dump_dir.empty();
-      if (pse.on && group_may && hot >= 0) {
+      if (pse.on && group_may && hot >= 0 && nc_ == 2) {  // two cards only (setup_group)
         stream_reserve_ = std::min<int64_t>(hot, pse.reserve_bytes());
         hot -= stream_reserve_;
       }
@@ -483,7 +490,7 @@ void Model::setup_moe_cpu() {
   cpu_on_ = true;
   char b[256];
   std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
-                2 * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
+                nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), o.timeout_ms);
   ls_.moe_cpu = b;
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
@@ -584,9 +591,9 @@ void Model::submit_attention(int l, int rows, int64_t bound) {
     host_attention(l);
     return;
   }
-  bf16 *x[2] = {}, *y[2] = {};
-  int32_t *seg[2] = {};
-  kernels::CsaSel *sel[2] = {};
+  bf16 *x[kMaxCards] = {}, *y[kMaxCards] = {};
+  int32_t *seg[kMaxCards] = {};
+  kernels::CsaSel *sel[kMaxCards] = {};
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     x[c] = K.x, y[c] = K.y, seg[c] = K.seg, sel[c] = K.sel.data();
@@ -848,14 +855,16 @@ void Model::part_collect(int rows) {
 
 bool Model::cards_agree() {
   const size_t nr = static_cast<size_t>(Head::kRows) * sets_->mhc.shape.width(), no = static_cast<size_t>(Head::kRows) * cfg_.hidden;
-  std::vector<uint16_t> r[2], o[2];
+  std::vector<uint16_t> r[kMaxCards], o[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     r[c].resize(nr);
     o[c].resize(no);
     fab_.compute(static_cast<size_t>(c)).memcpy(r[c].data(), head_->res(c), nr * 2);
     fab_.compute(static_cast<size_t>(c)).memcpy(o[c].data(), head_->card(c).out, no * 2).wait();
   }
-  return r[1] == r[0] && o[1] == o[0];
+  for (int c = 1; c < nc_; ++c)
+    if (r[c] != r[0] || o[c] != o[0]) return false;
+  return true;
 }
 
 uint32_t Model::wire_errors() {

@@ -1,4 +1,4 @@
-// xenithium-probe deepseek41: the DeepSeek-V4.1-Flash device model on two cards (TP2). Loads the model, runs a prompt in
+// xenithium-probe deepseek41: the DeepSeek-V4.1-Flash device model on two cards (TP2) or four (--tp 4). Loads the model, runs a prompt in
 // steps of up to 32 rows, then greedy decode steps of one row, and prints the step times, the drive reads, the memory,
 // the hit rate, the exchange's work, the wire errors and the MoE CPU pool's work.
 // xenithium-probe deepseek41 --model DIR [--tokens FILE | --prompt-len N | --text FILE [--chat 1 [--think 1]]] [--gen N] [--dump DIR]
@@ -447,7 +447,7 @@ int cmd_deepseek41(int argc, char **argv) {
   if (!dump.empty()) std::filesystem::create_directories(dump);
 
   const auto loader = xenithium::l0::Loader::open();
-  xenithium::Fabric fab(loader, {0, 1});
+  xenithium::Fabric fab(loader, tp_devices("deepseek41", true));  // --tp 2 (the default) or 4
   ds::Model m(loader, fab, dir, mo);
   const auto &cfg = m.config();
   const auto &ls = m.load_stats();

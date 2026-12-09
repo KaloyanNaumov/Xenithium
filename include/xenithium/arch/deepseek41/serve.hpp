@@ -1,4 +1,4 @@
-// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1, one slot (serve.cpp).
+// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1 or TP4 on cards 0-3, one slot (serve.cpp).
 //
 // This header also holds the parts the host test drives without a card (tests/test_deepseek41_serve.cpp):
 //   check_options   the server options this arch takes, and the refusals of the others

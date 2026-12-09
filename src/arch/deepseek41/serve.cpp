@@ -67,17 +67,25 @@ class Backend final : public serve::Backend {
       throw serve::OptionError("MemAvailable " + std::to_string(avail / 1048576) +
                                " GiB: arch deepseek41 loads at 60 GiB or more (below it the page cache for the cold experts is under 40 GiB, spec D8 rule 4)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false);  // TP2 only
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false, true);  // TP2 or TP4
     // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
     Model &m = *model_;
     const auto &ls = m.load_stats();
+    std::string dense_gib, hot_gib;  // "4.81 / 4.81", one figure per card
+    for (int c = 0; c < m.cards(); ++c) {
+      char b[48];
+      std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", static_cast<double>(ls.dense_bytes[static_cast<size_t>(c)]) / kGiB);
+      dense_gib += b;
+      std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", static_cast<double>(ls.hot_bytes[static_cast<size_t>(c)]) / kGiB);
+      hot_gib += b;
+    }
     std::fprintf(stderr,
-                 "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
-                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB (card B %.2f GiB); graphs %s\n",
-                 ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
-                 static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
+                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %s GiB; hot experts %lld "
+                 "(%s GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB (card B %.2f GiB); graphs %s\n",
+                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), dense_gib.c_str(),
+                 static_cast<long long>(ls.hot_experts), hot_gib.c_str(), static_cast<long long>(ls.cold_experts),
                  static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib,
                  mo.reserve_gib_b < 0 ? mo.reserve_gib : mo.reserve_gib_b, o_.graphs ? "on" : "off");
     if (o_.moe_cpu == "off" && m.moe_cpu_on())

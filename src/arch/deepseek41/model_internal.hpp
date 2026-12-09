@@ -67,10 +67,10 @@ struct Model::Group {
     sycl::ext::oneapi::bfloat16 *xh = nullptr;       // pinned [chunks x kMoeCpuRows][hidden]
     std::vector<std::vector<kernels::CsaSel>> sel;   // [chunks][layer]: set at the index sources
     std::vector<void *> mem;
-  } card[2];
+  } card[kMaxCards];
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
   uint16_t *eng = nullptr;      // pinned [chunks][table layer][step_cap][6144]
-  kernels::MoeCpuGroup pool[2];
+  kernels::MoeCpuGroup pool[kMaxCards];
   // The stream path (glm53's; XEN_DS_PROMPT_STREAM=1, default off): per MoE layer, when the group's cold pairs are at
   // least `ratio` x its cold experts. Per card: the group's picks (moe_route_picks of each chunk's record), the fp32
   // partial, moe_rows_picks' scratch for pass_rows rows, the hot table of each MoE slot (a cold expert: null), the ring
@@ -95,7 +95,7 @@ struct Model::Group {
     kernels::MoeCpuFill fill;
     sycl::event dma[2];
     sycl::event cmp[2];  // overlap: the compute queue's barrier after the call that read vram[h]
-  } st[2];
+  } st[kMaxCards];
 };
 
 // The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.

@@ -12,7 +12,7 @@ namespace k = xenithium::kernels;
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc) {
   const int C = static_cast<int>(fab.size());
-  if (C != 2) throw std::runtime_error("deepseek41 head: runs on two cards");
+  if (C != 2 && C != 4) throw std::runtime_error("deepseek41 head: runs on two or four cards");
   if (cfg.vocab % (16 * C)) throw std::runtime_error("deepseek41 head: vocab does not split into 16-row tiles per card");
   vpc_ = static_cast<int>(cfg.vocab / C);
   const size_t H = static_cast<size_t>(hidden_), R = static_cast<size_t>(kRows);
@@ -41,7 +41,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(ids_host_, 0, 4096);
-  static_assert(k::kPickWireWords * 4 <= 4096, "the pick inbox fits its page");
+  static_assert(k::kPickWireWords4 * 4 <= 4096, "the pick inbox holds both hops' regions");
   const std::vector<uint32_t> empty(1024, k::kMailEmpty);
   for (int c = 0; c < C; ++c) {
     Card &K = cards_[static_cast<size_t>(c)];
@@ -50,6 +50,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     q.memset(K.res, 0, R * streams_ * H * 2);
     q.memset(K.out, 0, R * H * 2);
     K.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
+    if (C == 4) K.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
     q.memcpy(K.wire.inbox, empty.data(), 4096);
     q.memset(K.wire.step, 0, 4);
     q.memset(K.wire.error, 0, 4);

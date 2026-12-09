@@ -1,4 +1,4 @@
-// Xenithium · deepseek41 (DeepSeek-V4.1-Flash) whole model on two cards (TP2): the load, one sequence's state and one
+// Xenithium · deepseek41 (DeepSeek-V4.1-Flash) whole model on two or four cards (TP2, TP4): the load, one sequence's state and one
 // decode step through every layer (delta spec D9).
 //
 // A step carries 1..32 rows of one sequence at consecutive positions pos .. pos + rows - 1:
@@ -52,6 +52,8 @@ class IqExpertStore;
 
 namespace xenithium::arch::deepseek41 {
 
+inline constexpr int kMaxCards = 4;
+
 class Head;
 class HostAttn;
 class EngramTable;
@@ -95,8 +97,8 @@ struct ModelOptions {
 
 struct ModelLoadStats {
   double dense_s = 0, experts_s = 0, total_s = 0;
-  std::array<uint64_t, 2> dense_bytes{};   // [card] VRAM of the dense store
-  std::array<int64_t, 2> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  std::array<uint64_t, kMaxCards> dense_bytes{};   // [card] VRAM of the dense store
+  std::array<int64_t, kMaxCards> hot_bytes{};      // [card] VRAM of the hot expert blobs
   int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on both cards or cold on both
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
   double free_after_dense_gib = 0;         // the tighter card, before the experts
@@ -126,6 +128,7 @@ class Model {
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }
   int64_t capacity() const { return cap_; }
+  int cards() const { return nc_; }
   int64_t position() const { return pos_; }
   int step_rows_cap() const { return step_cap_; }
 
@@ -290,8 +293,8 @@ class Model {
   void setup_exchange(const std::vector<double> &rank);
 #endif
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
-  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
-  kernels::MoeCpuLink cpu_link_[2];
+  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[kMaxCards];
+  kernels::MoeCpuLink cpu_link_[kMaxCards];
   std::string test_stall_file_;  // XEN_DS_TEST_POOL_STALL_FILE (test only; empty = off)
   uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
   uint64_t recoveries_ = 0;        // successful recover_after_pool_timeout calls
