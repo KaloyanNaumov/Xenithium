@@ -220,7 +220,9 @@ sycl::event moe_iq_rows_gate_up_dpas(sycl::queue &q, const MoeShape &s, int max_
   switch (l.gu) {
     case IqType::iq2_xxs: return iq_dp_nt<DecIq2xxs, false>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq2_s: return iq_dp_nt<DecIq2s, false>(q, a, max_lst, tiles, blocks, blk_rows);
-    default: throw std::invalid_argument("moe_iq_rows_gate_up_dpas: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_s)");
+    case IqType::iq3_s: return iq_dp_nt<DecIq3s, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, false>(q, a, max_lst, tiles, blocks, blk_rows);
+    default: throw std::invalid_argument("moe_iq_rows_gate_up_dpas: gate / up type " + std::to_string(static_cast<int>(l.gu)) + " has no kernel (iq2_xxs, iq2_s, iq3_s, iq4_xs)");
   }
 }
 
@@ -235,7 +237,8 @@ sycl::event moe_iq_rows_down_dpas(sycl::queue &q, const MoeShape &s, int max_lst
   switch (l.dn) {
     case IqType::iq3_xxs: return iq_dp_nt<DecIq3xxs, true>(q, a, max_lst, tiles, blocks, blk_rows);
     case IqType::iq4_xs: return iq_dp_nt<DecIq4xs, true>(q, a, max_lst, tiles, blocks, blk_rows);
-    default: throw std::invalid_argument("moe_iq_rows_down_dpas: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs)");
+    case IqType::q6_k: return iq_dp_nt<DecQ6k, true>(q, a, max_lst, tiles, blocks, blk_rows);
+    default: throw std::invalid_argument("moe_iq_rows_down_dpas: down type " + std::to_string(static_cast<int>(l.dn)) + " has no kernel (iq3_xxs, iq4_xs, q6_k)");
   }
 }
 

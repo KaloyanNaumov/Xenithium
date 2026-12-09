@@ -48,8 +48,10 @@ uint16_t f2bf(float f) {
 
 k::IqType iq_of(uint32_t ggml) {
   switch (ggml) {
+    case 14: return k::IqType::q6_k;
     case 16: return k::IqType::iq2_xxs;
     case 18: return k::IqType::iq3_xxs;
+    case 21: return k::IqType::iq3_s;
     case 22: return k::IqType::iq2_s;
     case 23: return k::IqType::iq4_xs;
     default: return k::IqType::none;
@@ -211,13 +213,16 @@ void golden(const std::map<std::string, xen_test_gguf::Tensor> &ix, k::MoeCpuIsa
 
 int main() {
   struct stat st;
-  if (stat(xen_test_gguf::kGlmDir, &st) != 0) {
-    std::printf("[SKIP] no GGUF at %s\n", xen_test_gguf::kGlmDir);
+  const char *genv = std::getenv("XEN_GLM_GGUF");  // the directory of another GGUF of this model (UD-IQ4_XS: iq3_s, iq4_xs, q6_k)
+  const char *gdir = genv && *genv ? genv : xen_test_gguf::kGlmDir;
+  if (stat(gdir, &st) != 0) {
+    std::printf("[SKIP] no GGUF at %s\n", gdir);
     return 0;
   }
+  std::printf("GGUF: %s\n", gdir);
   const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
   std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));
-  const auto ix = xen_test_gguf::read_index(xen_test_gguf::kGlmDir);
+  const auto ix = xen_test_gguf::read_index(gdir);
   const float clamp = 10.f;
   const int layers[3] = {3, 11, 12}, experts[3] = {0, 141, 287};
   std::vector<Expert> xs;

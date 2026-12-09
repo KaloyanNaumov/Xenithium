@@ -7,7 +7,9 @@
 // (vdpbf16ps = the odd pair's product, then the even one's, each rounded): the two give the same bits on normal inputs.
 // AVX-512 needs F, BW, VL, BF16 and VBMI: the grid of IQ2_XXS and IQ3_XXS is decoded from the in-register codebooks of
 // llama.cpp's iq-avx512-v4 patch to 2- or 3-bit codes, and a 32-entry word table gives the signed bf16 weight;
-// IQ2_S takes its 1024-entry grid by masked broadcast loads; IQ4_XS maps its nibbles through the same kind of table.
+// IQ2_S takes its 1024-entry grid by masked broadcast loads; IQ4_XS maps its nibbles through the same kind of table;
+// IQ3_S gathers its 512-entry grid (the magnitudes are their own codes); Q6_K builds its 6-bit codes from the nibbles
+// and the 2 high bits and maps them through a 64-entry word table.
 #include <immintrin.h>
 
 #include <algorithm>
@@ -103,8 +105,18 @@ void scales<IqType::iq4_xs>(const uint8_t *b, float *sh) {  // ls - 32
   for (int ib = 0; ib < 8; ++ib)
     sh[2 * ib] = sh[2 * ib + 1] = d * static_cast<float>(static_cast<int>(((lo[ib / 2] >> (4 * (ib % 2))) & 15) | (((hi >> (2 * ib)) & 3) << 4)) - 32);
 }
+template <>
+void scales<IqType::iq3_s>(const uint8_t *b, float *sh) {  // 2s + 1, a nibble for each 32 weights
+  const float d = half2f(ld<uint16_t>(b));
+  for (int ib = 0; ib < 8; ++ib) sh[2 * ib] = sh[2 * ib + 1] = d * static_cast<float>(2 * ((b[iq::kIq3sScales + ib / 2] >> (4 * (ib % 2))) & 15) + 1);
+}
+template <>
+void scales<IqType::q6_k>(const uint8_t *b, float *sh) {  // an int8 for each 16 weights
+  const float d = half2f(ld<uint16_t>(b + iq::kQ6kD));
+  for (int h = 0; h < 16; ++h) sh[h] = d * static_cast<float>(static_cast<int8_t>(b[iq::kQ6kScales + h]));
+}
 template <IqType T>
-constexpr bool split_scale = T == IqType::iq2_s;  // the two halves of a sub-block have their own scales
+constexpr bool split_scale = T == IqType::iq2_s || T == IqType::q6_k;  // the two halves of a sub-block have their own scales
 
 // ---- scalar: the signed integer weights of a super-block ---------------------------------------------------------------
 template <IqType T>
@@ -158,6 +170,30 @@ void weights<IqType::iq4_xs>(const uint8_t *b, int8_t *w) {
       w[32 * ib + j] = iq::kvalues_iq4nl[qs[16 * ib + j] & 15];
       w[32 * ib + 16 + j] = iq::kvalues_iq4nl[qs[16 * ib + j] >> 4];
     }
+}
+
+template <>
+void weights<IqType::iq3_s>(const uint8_t *b, int8_t *w) {
+  const uint8_t *qs = b + iq::kIq3sQs, *qh = b + iq::kIq3sQh, *sg = b + iq::kIq3sSigns;
+  for (int g = 0; g < 64; ++g) {
+    const uint32_t grid = iq::iq3s_grid[qs[g] | (((qh[g / 8] >> (g % 8)) & 1) << 8)];
+    for (int j = 0; j < 4; ++j) {
+      const int v = static_cast<int>((grid >> 8 * j) & 255);
+      w[4 * g + j] = static_cast<int8_t>((sg[g / 2] >> (4 * (g % 2) + j)) & 1 ? -v : v);
+    }
+  }
+}
+template <>
+void weights<IqType::q6_k>(const uint8_t *b, int8_t *w) {
+  for (int n = 0; n < 2; ++n) {
+    const uint8_t *ql = b + iq::kQ6kQl + 64 * n, *qh = b + iq::kQ6kQh + 32 * n;
+    for (int l = 0; l < 32; ++l) {
+      w[128 * n + l] = static_cast<int8_t>(((ql[l] & 15) | ((qh[l] & 3) << 4)) - 32);
+      w[128 * n + 32 + l] = static_cast<int8_t>(((ql[l + 32] & 15) | (((qh[l] >> 2) & 3) << 4)) - 32);
+      w[128 * n + 64 + l] = static_cast<int8_t>(((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
+      w[128 * n + 96 + l] = static_cast<int8_t>(((ql[l + 32] >> 4) | ((qh[l] >> 6) << 4)) - 32);
+    }
+  }
 }
 
 inline float hsum16_scalar(const float *a) {
@@ -381,6 +417,55 @@ struct Dec512<IqType::iq4_xs> {
   }
 };
 
+// IQ3_S: qs[64] grid index bits 0..7 (4 weights each), qh[8] index bit 8 (bit g % 8 of qh[g / 8]), signs[32] (bit j of
+// byte i = weight 8 i + j: the chunk's 64-bit mask as is). The grid magnitudes are the odd numbers 1..15: their own codes.
+template <>
+struct Dec512<IqType::iq3_s> {
+  __m512i tbl;
+  XEN_IQ512 Dec512() : tbl(word_table({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})) {}
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<iq3_s>: lane j = nibble j / 2 of the 4 scale bytes
+    const __m512i s = _mm512_set1_epi32(static_cast<int>(ld<uint32_t>(b + iq::kIq3sScales)));
+    const __m512i n = _mm512_and_si512(_mm512_srlv_epi32(s, _mm512_set_epi32(28, 28, 24, 24, 20, 20, 16, 16, 12, 12, 8, 8, 4, 4, 0, 0)), _mm512_set1_epi32(15));
+    const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(n, 1), _mm512_set1_epi32(1));
+    _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(half2f(ld<uint16_t>(b))), _mm512_cvtepi32_ps(v)));
+  }
+  XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
+    __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b + iq::kIq3sQs + 16 * c)));
+    idx = _mm512_mask_or_epi32(idx, _cvtu32_mask16(ld<uint16_t>(b + iq::kIq3sQh + 2 * c)), idx, _mm512_set1_epi32(256));
+    __m512i codes = _mm512_i32gather_epi32(idx, iq::iq3s_grid, 4);
+    codes = _mm512_mask_add_epi8(codes, _cvtu64_mask64(ld<uint64_t>(b + iq::kIq3sSigns + 8 * c)), codes, _mm512_set1_epi8(16));
+    to_bf16(codes, tbl, lo, hi);
+  }
+};
+
+// Q6_K: chunk c = 64 weights of half c / 2: the low (c even) or high (c odd) nibbles of the half's 64 ql bytes, with bits
+// 0-1 and 2-3 (c even) or 4-5 and 6-7 (c odd) of its 32 qh bytes as bits 4-5. A 64-entry word table gives bf16(code - 32).
+template <>
+struct Dec512<IqType::q6_k> {
+  __m512i t0, t1;
+  XEN_IQ512 Dec512() {
+    alignas(64) uint16_t a[32], b[32];
+    for (int e = 0; e < 32; ++e) a[e] = bf_int(e - 32), b[e] = bf_int(e);
+    t0 = _mm512_load_si512(a);
+    t1 = _mm512_load_si512(b);
+  }
+  XEN_IQ512 void prep(const uint8_t *b, float *sh) {  // sh = scales<q6_k>
+    const __m512i s = _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(b + iq::kQ6kScales)));
+    _mm512_store_ps(sh, _mm512_mul_ps(_mm512_set1_ps(half2f(ld<uint16_t>(b + iq::kQ6kD))), _mm512_cvtepi32_ps(s)));
+  }
+  XEN_IQ512 void chunk(const uint8_t *b, int c, __m512i &lo, __m512i &hi) const {
+    const int n = c / 2, p = c % 2;
+    const __m512i m4 = _mm512_set1_epi8(15), m2 = _mm512_set1_epi8(3);
+    __m512i ql = ld512(b + iq::kQ6kQl + 64 * n);
+    const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + iq::kQ6kQh + 32 * n));
+    __m512i h2 = _mm512_inserti64x4(_mm512_castsi256_si512(qh), _mm256_srli_epi16(qh, 2), 1);  // weights 0..31: bits 0-1; 32..63: bits 2-3
+    if (p) ql = _mm512_srli_epi16(ql, 4), h2 = _mm512_srli_epi16(h2, 4);
+    const __m512i codes = _mm512_or_si512(_mm512_and_si512(ql, m4), _mm512_slli_epi16(_mm512_and_si512(h2, m2), 4));
+    lo = _mm512_permutex2var_epi16(t0, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(codes)), t1);
+    hi = _mm512_permutex2var_epi16(t0, _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(codes, 1)), t1);
+  }
+};
+
 XEN_IQ512 inline float hsum16_512(__m512 a) {
   const __m256 s8 = _mm256_add_ps(_mm512_castps512_ps256(a), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a), 1)));
   const __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
@@ -457,6 +542,8 @@ Rows16 pick(IqType t, bool simd, int r) {
     case IqType::iq3_xxs: return pick_r<IqType::iq3_xxs>(simd, r);
     case IqType::iq2_s: return pick_r<IqType::iq2_s>(simd, r);
     case IqType::iq4_xs: return pick_r<IqType::iq4_xs>(simd, r);
+    case IqType::iq3_s: return pick_r<IqType::iq3_s>(simd, r);
+    case IqType::q6_k: return pick_r<IqType::q6_k>(simd, r);
     default: throw std::invalid_argument("moe_cpu_iq: expert type not supported on the CPU");
   }
 }

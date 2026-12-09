@@ -115,7 +115,7 @@ kernels::IqType type_of(const std::string &s) {
   using kernels::IqType;
   static const std::pair<const char *, IqType> names[] = {{"iq2_xxs", IqType::iq2_xxs}, {"iq2_xs", IqType::iq2_xs}, {"iq2_s", IqType::iq2_s},
                                                           {"iq3_xxs", IqType::iq3_xxs}, {"iq3_s", IqType::iq3_s},   {"iq4_xs", IqType::iq4_xs},
-                                                          {"iq1_s", IqType::iq1_s},     {"iq1_m", IqType::iq1_m}};
+                                                          {"iq1_s", IqType::iq1_s},     {"iq1_m", IqType::iq1_m},   {"q6_k", IqType::q6_k}};
   for (const auto &[n, t] : names)
     if (s == n) return t;
   fail("XIQ.json: unknown type \"" + s + "\"");

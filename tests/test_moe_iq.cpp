@@ -105,7 +105,9 @@ const char *type_name(k::IqType t) {
     case k::IqType::iq2_xxs: return "iq2_xxs";
     case k::IqType::iq2_s: return "iq2_s";
     case k::IqType::iq3_xxs: return "iq3_xxs";
+    case k::IqType::iq3_s: return "iq3_s";
     case k::IqType::iq4_xs: return "iq4_xs";
+    case k::IqType::q6_k: return "q6_k";
     default: return "?";
   }
 }

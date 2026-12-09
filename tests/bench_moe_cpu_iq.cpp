@@ -38,8 +38,10 @@ constexpr int H = 4096, I = 2048, E = 288, kMaxSlots = 128;
 
 k::IqType iq_of(uint32_t t) {
   switch (t) {
+    case 14: return k::IqType::q6_k;
     case 16: return k::IqType::iq2_xxs;
     case 18: return k::IqType::iq3_xxs;
+    case 21: return k::IqType::iq3_s;
     case 22: return k::IqType::iq2_s;
     case 23: return k::IqType::iq4_xs;
     default: return k::IqType::none;

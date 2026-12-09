@@ -110,7 +110,7 @@ struct MoeCpuShape {
 void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h);
 void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
 
-// The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq2_xxs, iq2_s, iq3_xxs, iq4_xs):
+// The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq2_xxs, iq2_s, iq3_xxs, iq3_s, iq4_xs, q6_k):
 // gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride inter_c
 // down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part), row stride ldy
 // The dots take x and h as bf16 (no quantisation): the weights are exact bf16 integers, d x sub-scale an exact fp32 factor

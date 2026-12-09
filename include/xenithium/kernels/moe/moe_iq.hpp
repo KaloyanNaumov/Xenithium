@@ -9,9 +9,10 @@
 
 namespace xenithium::kernels {
 
-enum class IqType : uint8_t { none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6, iq1_s = 7, iq1_m = 8 };
+// q6_k is not an IQ type: UD-IQ4_XS stores some routed down experts as Q6_K super-blocks (256 weights, as the IQ types).
+enum class IqType : uint8_t { none = 0, iq2_xxs = 1, iq2_xs = 2, iq2_s = 3, iq3_xxs = 4, iq3_s = 5, iq4_xs = 6, iq1_s = 7, iq1_m = 8, q6_k = 9 };
 
-// Bytes of one super-block (256 weights): 66, 74, 82, 98, 110, 136, 50, 56. 0 for none.
+// Bytes of one super-block (256 weights): 66, 74, 82, 98, 110, 136, 50, 56, 210. 0 for none.
 constexpr int iq_block_bytes(IqType t) {
   switch (t) {
     case IqType::iq2_xxs: return 66;
@@ -22,6 +23,7 @@ constexpr int iq_block_bytes(IqType t) {
     case IqType::iq4_xs: return 136;
     case IqType::iq1_s: return 50;
     case IqType::iq1_m: return 56;
+    case IqType::q6_k: return 210;
     case IqType::none: return 0;
   }
   return 0;
@@ -83,7 +85,8 @@ void moe_iq_ref(const IqBlobLayout &, const IqExpertView &card0, const IqExpertV
                 const float *x, float *y);
 
 // Dequantise one row of n weights (n % 256 == 0) of type t into fp32, with the values of llama.cpp's
-// dequantize_row_iq*, bit for bit. For iq2_xxs, iq2_s, iq3_xxs, iq4_xs; other types throw std::invalid_argument.
+// dequantize_row_iq* (q6_k: dequantize_row_q6_K), bit for bit. For iq2_xxs, iq2_s, iq3_xxs, iq3_s, iq4_xs, q6_k; other
+// types throw std::invalid_argument.
 void iq_dequant_row(IqType t, const uint8_t *src, float *dst, int n);
 
 }  // namespace xenithium::kernels

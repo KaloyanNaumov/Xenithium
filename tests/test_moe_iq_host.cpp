@@ -2,7 +2,7 @@
 // Written for this engine. Host only, on real GLM experts (raw GGUF bytes and gguf-py values made by the extractor
 // tools/extract_iq.py of session e7f654ad; folder $XEN_GLM_IQ_DATA). Checks:
 //   1. iq_dequant_row == gguf-py's dequantize, bit for bit in fp32, on all extracted rows (iq2_xxs, iq2_s, iq3_xxs,
-//      iq4_xs; 2 experts of layers 3, 11, 12 and 44).
+//      iq4_xs from UD-IQ2_XXS, or iq3_s, iq4_xs, q6_k from UD-IQ4_XS; 2 experts of layers 3, 11, 12 and 44).
 //   2. moe_iq_ref gives the same y bits for the card blobs (iq_tp_layout, gathered at the spec 5.2 addresses) and for
 //      the GGUF bytes in place (dn_stride = 8 blocks), rows 1, 4 and 32, act_clamp 10.
 //   3. moe_iq_ref against a plain computation (full fp32 matrices from whole GGUF rows, double sums, the same bf16
@@ -73,7 +73,9 @@ const char *type_name(k::IqType t) {
     case k::IqType::iq2_xxs: return "iq2_xxs";
     case k::IqType::iq2_s: return "iq2_s";
     case k::IqType::iq3_xxs: return "iq3_xxs";
+    case k::IqType::iq3_s: return "iq3_s";
     case k::IqType::iq4_xs: return "iq4_xs";
+    case k::IqType::q6_k: return "q6_k";
     default: return "?";
   }
 }
@@ -244,7 +246,7 @@ int main() {
     }
   }
   if (ex.empty()) {
-    std::printf("[SKIP] moe-iq-host: no GLM IQ test data in %s (make it with extract_iq.py; set XEN_GLM_IQ_DATA)\n", dir.c_str());
+    std::printf("[SKIP] moe-iq-host: no GLM IQ test data in %s (make it with tools/testdata/extract_iq.py; set XEN_GLM_IQ_DATA)\n", dir.c_str());
     std::printf("PASS: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
   }
@@ -275,7 +277,9 @@ int main() {
     }
     CHECK(per_layer[3] >= 2 && per_layer[11] >= 2 && per_layer[12] >= 2, "spec 6.2: 2 experts of layers 3, 11 and 12 (have %d, %d, %d)", per_layer[3],
           per_layer[11], per_layer[12]);
-    CHECK(per_type["iq2_xxs"] && per_type["iq2_s"] && per_type["iq3_xxs"] && per_type["iq4_xs"], "all 4 types are covered");
+    // UD-IQ2_XXS data has iq2_xxs, iq2_s, iq3_xxs and iq4_xs. UD-IQ4_XS data has iq3_s, iq4_xs and q6_k.
+    CHECK((per_type["iq2_xxs"] && per_type["iq2_s"] && per_type["iq3_xxs"] && per_type["iq4_xs"]) || (per_type["iq3_s"] && per_type["iq4_xs"] && per_type["q6_k"]),
+          "all types of the file are covered (UD-IQ2_XXS: 4 types, UD-IQ4_XS: 3 types)");
   }
 
   // 2. card blob == GGUF in place, bit for bit
