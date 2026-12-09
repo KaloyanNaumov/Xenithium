@@ -29,6 +29,7 @@
 // host reference: one table; the hot table + 2 ring-piece tables (accumulate); one pass. NMSE <= 5e-5 (kBoundDp). Also
 // moe_route_picks bit for bit. Also the 64-row blocks (XEN_PICKS_BLK=64) and the expert passes (MoeRowsScratch pk_*).
 // --picks-bench [layer]: the card model above: moe_rows_picks at G = 512, 1024, 4096 vs moe_decode in 32-row steps.
+// --q4k-tp4: Q4_K_M's types on DeepSeek's 4-card layout, synthetic experts, no data (run_q4k_tp4).
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -108,6 +109,7 @@ const char *type_name(k::IqType t) {
     case k::IqType::iq3_s: return "iq3_s";
     case k::IqType::iq4_xs: return "iq4_xs";
     case k::IqType::q6_k: return "q6_k";
+    case k::IqType::q4_k: return "q4_k";
     default: return "?";
   }
 }
@@ -1402,6 +1404,134 @@ int run_picks_bench(sycl::queue &q, const std::string &dir, int layer) {
 
 }  // namespace
 
+// --q4k-tp4: Q4_K_M's types on DeepSeek's 4-card layout (hidden 5,120, inner 2,304: 576 inner columns per card inside
+// 3-block card rows of 768), synthetic experts (random codes, no data): q4_k gate / up with q4_k, q6_k or iq4_xs down.
+// One device runs the 4 cards' blobs one after the other and adds the 4 partials. y vs a double reference on
+// iq_dequant_row's weights (bf16 x, g, u, h): NMSE <= kBound (the int8 rounding of x and h). Steps of 1 and 8 rows,
+// 3 slots: 2 experts with different row masks and a null blob (a host-pool expert: its partial must stay untouched).
+int run_q4k_tp4(sycl::queue &q) {
+  constexpr int Hd = 5120, Id = 2304, C = 4, kN = 3;
+  const k::IqType dns[3] = {k::IqType::q4_k, k::IqType::q6_k, k::IqType::iq4_xs};
+  std::mt19937 rng(11);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> x(static_cast<size_t>(8) * Hd);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(bf16(nd(rng) * (i % 509 == 3 ? 25.f : 1.f) * 0.08f));
+  // random codes; every super-block's fp16 d is 0.01 (0x211f), q4_k's dmin 0.005 (0x1d1f), negative in every second block
+  auto fill = [&](std::vector<uint8_t> &b, k::IqType t, size_t blocks) {
+    const size_t bb = static_cast<size_t>(k::iq_block_bytes(t));
+    b.resize(blocks * bb);
+    for (uint8_t &v : b) v = static_cast<uint8_t>(rng());
+    for (size_t i = 0; i < blocks; ++i) {
+      uint8_t *p = b.data() + i * bb + (t == k::IqType::q6_k ? 208 : 0);
+      p[0] = 0x1f, p[1] = 0x21;
+      if (t == k::IqType::q4_k) p[2] = 0x1f, p[3] = static_cast<uint8_t>(0x1d | ((i & 1) << 7));
+    }
+  };
+  for (const k::IqType dn : dns) {
+    k::MoeShape s;
+    s.hidden = Hd, s.inter = Id, s.experts = 384, s.topk = kN, s.shared_inter = Id;
+    s.cards = C, s.tp = true, s.iq = true, s.act_clamp = kClamp;
+    k::MoeWeights w;
+    w.iq = k::iq_tp_layout(Hd, Id, C, k::IqType::q4_k, dn);
+    const k::IqBlobLayout &l = w.iq;
+    const size_t grb = static_cast<size_t>(l.gu_row_bytes()), bb = static_cast<size_t>(k::iq_block_bytes(dn)), drb = Id / 256 * bb;
+    std::vector<uint8_t> G[2], U[2], D[2];
+    std::vector<float> yref[2];
+    uint8_t *blob[C][2];
+    for (int e = 0; e < 2; ++e) {
+      fill(G[e], k::IqType::q4_k, static_cast<size_t>(Id) * (Hd / 256));
+      fill(U[e], k::IqType::q4_k, static_cast<size_t>(Id) * (Hd / 256));
+      fill(D[e], dn, static_cast<size_t>(Hd) * (Id / 256));
+      for (int c = 0; c < C; ++c) {  // a card blob: [gate rows][up rows][down rows of dn_nb() blocks from dn_first(c)]
+        std::vector<uint8_t> b(l.stride, 0);
+        const size_t gb = static_cast<size_t>(l.inter_c()) * grb;
+        std::memcpy(b.data() + l.gate, G[e].data() + c * gb, gb);
+        std::memcpy(b.data() + l.up, U[e].data() + c * gb, gb);
+        for (int n = 0; n < Hd; ++n) std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), D[e].data() + n * drb + l.dn_first(c) * bb, l.dn_row_bytes());
+        blob[c][e] = sycl::malloc_device<uint8_t>(b.size(), q);
+        q.memcpy(blob[c][e], b.data(), b.size()).wait();
+      }
+      std::vector<float> wg(Hd), wu(Hd), wd(Id), hf(static_cast<size_t>(8) * Id);
+      for (int i = 0; i < Id; ++i) {
+        k::iq_dequant_row(k::IqType::q4_k, G[e].data() + i * grb, wg.data(), Hd);
+        k::iq_dequant_row(k::IqType::q4_k, U[e].data() + i * grb, wu.data(), Hd);
+        for (int r = 0; r < 8; ++r) {
+          double g = 0, u = 0;
+          for (int n = 0; n < Hd; ++n) g += static_cast<double>(wg[n]) * x[static_cast<size_t>(r) * Hd + n], u += static_cast<double>(wu[n]) * x[static_cast<size_t>(r) * Hd + n];
+          const float gb = std::min(static_cast<float>(bf16(static_cast<float>(g))), kClamp);
+          const float ub = std::min(std::max(static_cast<float>(bf16(static_cast<float>(u))), -kClamp), kClamp);
+          hf[static_cast<size_t>(r) * Id + i] = static_cast<float>(bf16(gb / (1.f + std::exp(-gb)) * ub));
+        }
+      }
+      yref[e].resize(static_cast<size_t>(8) * Hd);
+      for (int n = 0; n < Hd; ++n) {
+        k::iq_dequant_row(dn, D[e].data() + n * drb, wd.data(), Id);
+        for (int r = 0; r < 8; ++r) {
+          double y = 0;
+          for (int i = 0; i < Id; ++i) y += static_cast<double>(wd[i]) * hf[static_cast<size_t>(r) * Id + i];
+          yref[e][static_cast<size_t>(r) * Hd + n] = static_cast<float>(y);
+        }
+      }
+    }
+    for (int rows : {1, 8}) {
+      const int kM = rows == 1 ? 4 : 8, HW = std::max(s.inter, s.shared_inter), slots = kM * s.topk + 1;
+      const size_t h_elems = static_cast<size_t>(slots) * kM * HW, p_elems = static_cast<size_t>(slots) * kM * Hd;
+      k::MoeScratch sc;
+      sc.route = sycl::malloc_device<k::MoeRoute>(1, q);
+      sc.h = sycl::malloc_device<bf16>(h_elems, q);
+      sc.partial = sycl::malloc_device<float>(p_elems, q);
+      bf16 *dx = sycl::malloc_device<bf16>(static_cast<size_t>(kM) * Hd, q);
+      std::vector<bf16> xb(static_cast<size_t>(kM) * Hd, bf16(0.f));
+      for (size_t i = 0; i < static_cast<size_t>(rows) * Hd; ++i) xb[i] = bf16(x[i]);
+      q.memcpy(dx, xb.data(), xb.size() * sizeof(bf16)).wait();
+      k::MoeRoute rt{};
+      rt.count = kN;
+      for (int u = 0; u < kN; ++u) {
+        rt.expert[u] = u;
+        for (int r = 0; r < rows; ++r)
+          if (rows == 1 || (r + u) % 3 != 2) rt.mask[u] |= 1u << r;
+      }
+      std::vector<float> part(p_elems, 0.f), one(p_elems);
+      for (int c = 0; c < C; ++c) {
+        s.card = c;
+        for (int u = 0; u < kN; ++u) rt.blob[u] = u == kN - 1 ? nullptr : blob[c][u];
+        q.memcpy(sc.route, &rt, sizeof rt).wait();
+        q.fill(sc.partial, 7.f, p_elems).wait();
+        q.fill(sc.h, bf16(7.f), h_elems).wait();  // a pad column not zeroed by gate_up would change y
+        k::moe_iq_gate_up(q, s, kM, rows, dx, w, sc, kN, k::IqConfig{});
+        k::moe_iq_down(q, s, kM, rows, w, sc, kN, k::IqConfig{});
+        q.wait();
+        q.memcpy(one.data(), sc.partial, p_elems * 4).wait();
+        for (size_t i = 0; i < p_elems; ++i) part[i] += one[i];
+      }
+      double num = 0, den = 0;
+      bool pool_ok = true;
+      for (int u = 0; u < kN; ++u)
+        for (int r = 0; r < rows; ++r) {
+          if (!(rt.mask[u] >> r & 1u)) continue;
+          const float *p = part.data() + (static_cast<size_t>(u) * kM + r) * Hd;
+          for (int n = 0; n < Hd; ++n) {
+            if (u == kN - 1) {
+              pool_ok = pool_ok && p[n] == 7.f * C;
+              continue;
+            }
+            const double ref = yref[u][static_cast<size_t>(r) * Hd + n], d = p[n] - ref;
+            num += d * d, den += ref * ref;
+          }
+        }
+      const double nmse = den > 0 ? num / den : 1.0;
+      std::printf("q4k-tp4 q4_k / %s rows %d: 4 cards' y vs the reference NMSE %.3e\n", type_name(dn), rows, nmse);
+      CHECK(nmse <= kBound && std::isfinite(nmse), "q4k-tp4 q4_k / %s rows %d: NMSE %.3g > %.0e", type_name(dn), rows, nmse, kBound);
+      CHECK(pool_ok, "q4k-tp4 q4_k / %s rows %d: the null-blob slot's partial changed", type_name(dn), rows);
+      sycl::free(sc.route, q), sycl::free(sc.h, q), sycl::free(sc.partial, q), sycl::free(dx, q);
+    }
+    for (int c = 0; c < C; ++c)
+      for (int e = 0; e < 2; ++e) sycl::free(blob[c][e], q);
+  }
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "OK", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
   const char *env = std::getenv("XEN_GLM_IQ_DATA");
   const std::string dir = env && *env ? env : "/srv/storage4b/coordinator-data/xen-glm-e7f654ad/testdata/iq";
@@ -1413,6 +1543,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && std::string(argv[1]) == "--rows-check") return run_rows_check(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
     if (argc > 1 && std::string(argv[1]) == "--bench") return run_bench(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
     if (argc > 1 && std::string(argv[1]) == "--picks") return run_picks(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
+    if (argc > 1 && std::string(argv[1]) == "--q4k-tp4") return run_q4k_tp4(q);
     if (argc > 1 && std::string(argv[1]) == "--picks-bench") return run_picks_bench(q, dir, argc > 2 ? std::atoi(argv[2]) : 3);
     return run_test(q, dir);
   } catch (const std::exception &e) {

@@ -5,7 +5,8 @@
 // Host only. For 1 and 8 rows and both cards' parts: AVX-512 and scalar give the same bits (h and y); a card blob gives the
 // same bits as the GGUF in place; y (both cards summed) is within NMSE 1e-4 of moe_iq_ref. The pool (2 cards) gives the
 // direct calls' bits. Inputs: XEN_MOE_IN (raw fp32 [rows][5120]) if set, else heavy-tailed random rows. Skips (exit 0)
-// when the GGUF is absent. First, with no GGUF: the 4-card split (TP4) on synthetic experts (tp4_synthetic).
+// when the GGUF is absent. First, with no GGUF: the 4-card split (TP4) on synthetic experts (tp4_synthetic), and Q4_K_M's
+// types on 4 cards against gguf_dequant_row's weights (tp4_q4k).
 #include <sys/stat.h>
 
 #include <chrono>
@@ -23,6 +24,7 @@
 #include "test_moe_cpu_iq_gguf.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
+#include "xenithium/model/gguf.hpp"
 
 namespace k = xenithium::kernels;
 
@@ -135,7 +137,8 @@ k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
 uint64_t handle(int m, int e) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(e); }
 
 // A whole expert of random codes (no GGUF). Every super-block's fp16 scale is 0.01 (0x211f): random scale bits give inf.
-// iq2_xxs / iq2_xs keep it in bytes 0-1, iq1_m in the top nibbles of the 4 uint16 at byte 48.
+// iq2_xxs / iq2_xs / q4_k keep it in bytes 0-1, iq1_m in the top nibbles of the 4 uint16 at byte 48, q6_k in bytes 208-209.
+// q4_k's dmin (bytes 2-3) is 0.005 (0x1d1f), negative in every second block.
 Expert synthetic(int cards, k::IqType gu, k::IqType dn, uint32_t seed) {
   Expert x;
   x.l = k::iq_tp_layout(H, I, cards, gu, dn);
@@ -149,8 +152,11 @@ Expert synthetic(int cards, k::IqType gu, k::IqType dn, uint32_t seed) {
       if (t == k::IqType::iq1_m) {
         const uint8_t nib[4] = {0xf, 0x1, 0x1, 0x2};
         for (int n = 0; n < 4; ++n) p[48 + 2 * n + 1] = static_cast<uint8_t>((p[48 + 2 * n + 1] & 0x0f) | (nib[n] << 4));
+      } else if (t == k::IqType::q6_k) {
+        p[208] = 0x1f, p[209] = 0x21;
       } else {
         p[0] = 0x1f, p[1] = 0x21;
+        if (t == k::IqType::q4_k) p[2] = 0x1f, p[3] = static_cast<uint8_t>(0x1d | ((i & 1) << 7));
       }
     }
   };
@@ -239,10 +245,117 @@ void tp4_synthetic(k::MoeCpuIsa simd) {
   std::free(mail);
 }
 
+// Q4_K_M's types on 4 cards (TP4): q4_k gate / up with q4_k or q6_k down, synthetic experts, 5 rows (a pass of 4 rows and
+// a pass of 1). The kernels' q4_k dequantiser gives gguf_dequant_row's bits. On each card: AVX-512 = scalar, a card blob =
+// the bytes in place. The 4 cards' y sum (576 inner columns each, in 3-block card rows of 768) is within NMSE 1e-6 of a
+// double reference on gguf_dequant_row's weights of the whole expert. The pool = the direct calls.
+void tp4_q4k(k::MoeCpuIsa simd) {
+  namespace xm = xenithium::model;
+  const float clamp = 10.f;
+  const k::IqType dns[2] = {k::IqType::q4_k, k::IqType::q6_k};
+  const xm::GgmlType dts[2] = {xm::GgmlType::q4_k, xm::GgmlType::q6_k};
+  auto bf2f = [](uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  const std::vector<float> xin = inputs(8);
+  std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+  for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+  const uint32_t mask = 0xa7u;
+  const int rr[5] = {0, 1, 2, 5, 7};
+  std::vector<Expert> xs;
+  for (int t = 0; t < 2; ++t) {
+    xs.push_back(synthetic(4, k::IqType::q4_k, dns[t], 200 + t));
+    const Expert &x = xs.back();
+    const k::IqBlobLayout &l = x.l;
+    const size_t grb = static_cast<size_t>(H / 256) * 144, drb = static_cast<size_t>(I / 256) * (t ? 210 : 144);
+    CHECK(l.inter_c() == 576 && l.dn_nb() == 3 && l.dn_k() == 768 && static_cast<size_t>(l.gu_row_bytes()) == grb && l.dn_row_bytes() == 3 * (t ? 210 : 144),
+          "q4k types %d: layout dn_nb %d dn_k %d row bytes %d %d", t, l.dn_nb(), l.dn_k(), l.gu_row_bytes(), l.dn_row_bytes());
+    std::vector<float> wg(H), wu(H), wd(I);
+    int bad = 0;
+    for (int i = 0; i < 8; ++i) {
+      k::iq_dequant_row(k::IqType::q4_k, x.gate.data() + i * grb, wg.data(), H);
+      xm::gguf_dequant_row(xm::GgmlType::q4_k, x.gate.data() + i * grb, wu.data(), H);
+      if (std::memcmp(wg.data(), wu.data(), H * sizeof(float)) != 0) ++bad;
+    }
+    CHECK(bad == 0, "q4k types %d: iq_dequant_row differs from gguf_dequant_row on %d of 8 rows", t, bad);
+    std::vector<float> y4(static_cast<size_t>(32) * H, 0.f);
+    for (int c = 0; c < 4; ++c) {
+      std::vector<uint16_t> hs, hv, hb;
+      std::vector<float> ys, yv, yb;
+      run_card(k::MoeCpuIsa::none, l, x.gguf(c), c, clamp, xb, mask, hs, ys);
+      run_card(simd, l, x.gguf(c), c, clamp, xb, mask, hv, yv);
+      CHECK(hv == hs && yv == ys, "q4k types %d card %d: AVX-512 differs from scalar", t, c);
+      const std::vector<uint8_t> blob = x.blob(c);
+      run_card(simd, l, k::iq_view(l, blob.data()), c, clamp, xb, mask, hb, yb);
+      CHECK(hb == hs && yb == ys, "q4k types %d card %d: card blob differs from the bytes in place", t, c);
+      for (size_t i = 0; i < ys.size(); ++i) y4[i] += ys[i];
+    }
+    std::vector<float> hf(static_cast<size_t>(5) * I);
+    for (int i = 0; i < I; ++i) {
+      xm::gguf_dequant_row(xm::GgmlType::q4_k, x.gate.data() + i * grb, wg.data(), H);
+      xm::gguf_dequant_row(xm::GgmlType::q4_k, x.up.data() + i * grb, wu.data(), H);
+      for (int r = 0; r < 5; ++r) {
+        const uint16_t *xr = xb.data() + static_cast<size_t>(rr[r]) * H;
+        double g = 0, u = 0;
+        for (int n = 0; n < H; ++n) {
+          const double xv = bf2f(xr[n]);
+          g += wg[n] * xv, u += wu[n] * xv;
+        }
+        const float gb = std::min(bf2f(f2bf(static_cast<float>(g))), clamp), ub = std::min(std::max(bf2f(f2bf(static_cast<float>(u))), -clamp), clamp);
+        hf[static_cast<size_t>(r) * I + i] = bf2f(f2bf(gb / (1.f + std::exp(-gb)) * ub));
+      }
+    }
+    double num = 0, den = 0;
+    for (int n = 0; n < H; ++n) {
+      xm::gguf_dequant_row(dts[t], x.down.data() + n * drb, wd.data(), I);
+      for (int r = 0; r < 5; ++r) {
+        double y = 0;
+        for (int i = 0; i < I; ++i) y += static_cast<double>(wd[i]) * hf[static_cast<size_t>(r) * I + i];
+        const double d = y4[static_cast<size_t>(rr[r]) * H + n] - y;
+        num += d * d, den += y * y;
+      }
+    }
+    const double nmse = den > 0 ? num / den : 1.0;
+    std::printf("tp4 q4k types %d (q4_k / %s): 4 cards against gguf_dequant_row's weights NMSE %.3e  |y| rms %.3e\n", t, t ? "q6_k" : "q4_k", nmse,
+                std::sqrt(den / (5.0 * H)));
+    CHECK(den > 0 && nmse <= 1e-6, "q4k types %d: the 4 cards' sum differs from the reference, NMSE %.3e", t, nmse);
+  }
+  std::vector<k::IqBlobLayout> lays;
+  for (const Expert &x : xs) lays.push_back(x.l);
+  FakeStore fs{&xs};
+  k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, (sizeof(k::MoeCpuMail) + 4095) & ~size_t(4095)));
+  std::memset(mail, 0, sizeof(k::MoeCpuMail));
+  std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
+  const uint32_t masks[2] = {0x1u, 0xa7u};
+  k::MoeCpuShape s;
+  s.hidden = H, s.inter_c = I / 4, s.card = 2, s.cards = 4;
+  s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+  k::MoeCpuOptions o;
+  o.isa = simd, o.threads = 3;
+  {
+    k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+    const uint64_t hd[2] = {handle(0, 0), handle(1, 1)};
+    pool.run_once(2, 8, masks, hd);
+    int bad = 0;
+    for (int e = 0; e < 2; ++e) {
+      std::vector<uint16_t> h;
+      std::vector<float> want;
+      run_card(simd, xs[e].l, xs[e].gguf(2), 2, clamp, xb, masks[e], h, want);
+      if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want.data(), want.size() * sizeof(float)) != 0) ++bad;
+    }
+    CHECK(bad == 0, "q4k pool card 2: %d of the experts' y differ from the direct calls", bad);
+  }
+  std::free(mail);
+}
+
 }  // namespace
 
 int main() {
   tp4_synthetic(k::moe_cpu_detect("avx512"));
+  tp4_q4k(k::moe_cpu_detect("avx512"));
   struct stat st;
   const auto files = xen_test_gguf::ds_files();
   if (stat(files[0].c_str(), &st) != 0) {

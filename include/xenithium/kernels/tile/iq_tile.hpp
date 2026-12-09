@@ -38,6 +38,12 @@
 //   w(128 n + l) = (ql[64 n + l] & 15) | (qh[32 n + l] & 3) << 4, w(128 n + 32 + l) = (ql[64 n + 32 + l] & 15) | ((qh[32 n + l] >> 2) & 3) << 4,
 //   w(128 n + 64 + l) = (ql[64 n + l] >> 4) | ((qh[32 n + l] >> 4) & 3) << 4, w(128 n + 96 + l) = (ql[64 n + 32 + l] >> 4) | (qh[32 n + l] >> 6) << 4.
 //   Weight w = d * scales[w / 16] * (q - 32).
+// Q4_K, 144 bytes (not an IQ type; the routed experts of Q4_K_M use it): d[2] | dmin[2] | scales[12] | qs[128].
+//   32-group g = 0..7 has a 6-bit scale sc and a 6-bit min m (llama.cpp's get_scale_min_k4):
+//   g < 4: sc = scales[g] & 63, m = scales[g + 4] & 63.
+//   g >= 4: sc = (scales[g + 4] & 15) | (scales[g - 4] >> 6) << 4, m = (scales[g + 4] >> 4) | (scales[g] >> 6) << 4.
+//   l = 0..31, 4-bit codes q: q(32 g + l) = the low (g even) or high (g odd) nibble of qs[32 (g / 2) + l].
+//   Weight w = d * sc * q - dmin * m.
 //
 // The tables: MIT License. Copyright (c) 2023-2026 The ggml authors.
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
@@ -63,6 +69,7 @@ inline constexpr int kIq3xxsQs = 2, kIq3xxsSs = 66;                     // 64 + 
 inline constexpr int kIq4xsScalesH = 2, kIq4xsScalesL = 4, kIq4xsQs = 8;
 inline constexpr int kIq3sQs = 2, kIq3sQh = 66, kIq3sSigns = 74, kIq3sScales = 106;  // 64 + 8 + 32 + 4 bytes
 inline constexpr int kQ6kQl = 0, kQ6kQh = 128, kQ6kScales = 192, kQ6kD = 208;     // 128 + 64 + 16 + 2 bytes (Q6_K)
+inline constexpr int kQ4kD = 0, kQ4kDmin = 2, kQ4kScales = 4, kQ4kQs = 16;        // 2 + 2 + 12 + 128 bytes (Q4_K)
 inline constexpr int kIq2xsQs = 2, kIq2xsScales = 66;                   // 32 x u16 + 8 bytes
 inline constexpr int kIq1mQs = 0, kIq1mQh = 32, kIq1mScales = 48;       // 32 + 16 + 8 bytes (no d field)
 inline constexpr float kIq1mDelta = 0.125f;                             // IQ1M_DELTA

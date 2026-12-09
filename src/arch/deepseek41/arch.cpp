@@ -221,7 +221,7 @@ namespace {
 json::Value read_xiq(const std::string &dir) {
   namespace fs = std::filesystem;
   const fs::path p = fs::path(dir) / kXiqManifest;
-  if (!fs::exists(p)) xiq_fail("missing (the routed experts' manifest, made by xenithium-bake gguf-pack)");
+  if (!fs::exists(p)) xiq_fail("missing (the routed experts' manifest, made by xenithium-bake gguf-pack-ds41)");
   json::Value root;
   std::string err;
   if (!json::parse(model::read_text_file(p.string()), root, &err) || !root.is_object()) xiq_fail("not a JSON object (" + err + ")");
@@ -234,13 +234,18 @@ int64_t xiq_int(const json::Value &o, const std::string &key, const std::string 
   return static_cast<int64_t>(x->num);
 }
 
-// The expert types this build decodes (delta spec D4).
-kernels::IqType xiq_type(const std::string &s, const std::string &where) {
+// The expert types this build decodes (delta spec D4). The kernels have iq3_s for gate and up only, and q6_k for down only.
+kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
   if (s == "iq1_m") return IqType::iq1_m;
   if (s == "iq2_xxs") return IqType::iq2_xxs;
   if (s == "iq2_xs") return IqType::iq2_xs;
-  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq2_xxs and iq2_xs)");
+  if (s == "iq3_s" && !down) return IqType::iq3_s;
+  if (s == "iq4_xs") return IqType::iq4_xs;
+  if (s == "q4_k") return IqType::q4_k;
+  if (s == "q6_k" && down) return IqType::q6_k;
+  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq2_xxs, iq2_xs, iq4_xs and q4_k, and " +
+           (down ? "q6_k for down)" : "iq3_s for gate and up)"));
 }
 
 }  // namespace
@@ -259,8 +264,8 @@ std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers) {
     seen[static_cast<size_t>(l)] = true;
     const json::Value *gu = e.get("gu"), *dn = e.get("dn");
     if (!gu || !gu->is_string() || !dn || !dn->is_string()) xiq_fail(where + "key 'gu' or 'dn' missing or not a string");
-    (void)xiq_type(gu->str, where);
-    (void)xiq_type(dn->str, where);
+    (void)xiq_type(gu->str, where, false);
+    (void)xiq_type(dn->str, where, true);
     out[static_cast<size_t>(l)] = {gu->str, dn->str};
   }
   for (int l = 0; l < layers; ++l)
@@ -674,7 +679,11 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
   double expert_total = 0, blob_min = 0, blob_max = 0;
   for (int l = 0; l < c_.layers; ++l) {
     const LayerTypes &t = types[static_cast<size_t>(l)];
-    const double stride = static_cast<double>(kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, xiq_type(t.gu, ""), xiq_type(t.dn, "")).stride);
+    const kernels::IqBlobLayout lay = kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, xiq_type(t.gu, "", false), xiq_type(t.dn, "", true));
+    if (!kernels::iq_tp_down_runs(lay))
+      xiq_fail("layer " + std::to_string(l) + ": down type '" + t.dn + "' runs on 4 cards only (no kernel for the " + std::to_string(lay.dn_nb()) +
+               " super-blocks per card row of " + std::to_string(C) + " cards)");
+    const double stride = static_cast<double>(lay.stride);
     expert_total += stride * c_.experts;
     blob_min = blob_min == 0 ? stride : std::min(blob_min, stride);
     blob_max = std::max(blob_max, stride);

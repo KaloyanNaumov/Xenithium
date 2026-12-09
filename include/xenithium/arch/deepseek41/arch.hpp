@@ -111,7 +111,7 @@ inline constexpr const char *kXiqManifest = "native/XIQ.json";
 
 // One layer's expert types, from XIQ.json (the pack writes them from the GGUF; no table in the code).
 struct LayerTypes {
-  std::string gu, dn;  // "iq1_m", "iq2_xxs", "iq2_xs"
+  std::string gu, dn;  // "iq1_m", "iq2_xxs", "iq2_xs", "iq3_s", "iq4_xs", "q4_k", "q6_k" (Q4_K_M: q4_k, and q6_k for half of the down tensors)
 };
 // Reads `layers` entries of XIQ.json in the folder `dir`. Throws naming the file and the key.
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers);

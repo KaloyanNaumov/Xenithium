@@ -115,7 +115,8 @@ kernels::IqType type_of(const std::string &s) {
   using kernels::IqType;
   static const std::pair<const char *, IqType> names[] = {{"iq2_xxs", IqType::iq2_xxs}, {"iq2_xs", IqType::iq2_xs}, {"iq2_s", IqType::iq2_s},
                                                           {"iq3_xxs", IqType::iq3_xxs}, {"iq3_s", IqType::iq3_s},   {"iq4_xs", IqType::iq4_xs},
-                                                          {"iq1_s", IqType::iq1_s},     {"iq1_m", IqType::iq1_m},   {"q6_k", IqType::q6_k}};
+                                                          {"iq1_s", IqType::iq1_s},     {"iq1_m", IqType::iq1_m},   {"q6_k", IqType::q6_k},
+                                                          {"q4_k", IqType::q4_k}};
   for (const auto &[n, t] : names)
     if (s == n) return t;
   fail("XIQ.json: unknown type \"" + s + "\"");
@@ -322,6 +323,9 @@ void IqExpertStore::read_manifest(const std::string &path) {
     if (json_int(o.get("layer"), where + " layer") != cfg_.first_layer + m) fail(path + ": " + where + " is not layer first_layer + m");
     Slot &s = slots_[static_cast<size_t>(m)];
     s.lay = kernels::iq_tp_layout(cfg_.hidden, cfg_.inter, cards_, type_of(json_str(o, "gu", where)), type_of(json_str(o, "dn", where)));
+    if (!kernels::iq_tp_down_runs(s.lay))
+      fail(path + ": " + where + ": down type " + json_str(o, "dn", where) + " has no kernel for " + std::to_string(s.lay.dn_nb()) +
+           " super-blocks per card row (" + std::to_string(cards_) + " cards); iq4_xs, q4_k and q6_k down run this model on 4 cards");
     s.gu_expert = static_cast<uint64_t>(cfg_.inter) * s.lay.gu_row_bytes();
     s.dn_expert = static_cast<uint64_t>(cfg_.hidden) * (cfg_.inter / 256) * kernels::iq_block_bytes(s.lay.dn);
     auto part = [&](const char *name, uint64_t per_expert) {
