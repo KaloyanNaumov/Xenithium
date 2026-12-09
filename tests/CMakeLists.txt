@@ -46,7 +46,7 @@ xenithium_test(deepseek41-arch LIBS xenithium_model)  # DeepSeek-V4.1-Flash arch
 target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches
-xenithium_test(glm53-mtp-host LIBS xenithium_model)  # GLM-5.3 MTP block 45: the expert repack (Q2_K / Q3_K / Q4_K -> IQ4_XS / Q6_K), the reference pass and its rollback
+xenithium_test(glm53-mtp-host LIBS xenithium_model)  # GLM-5.3 MTP block 45: the expert repack (Q2_K / Q3_K / Q4_K -> the types of the iq4 / iq3 / iq2 sidecar formats), the reference pass and its rollback
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)

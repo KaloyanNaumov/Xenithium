@@ -212,6 +212,9 @@ class MoeCpuPool {
 
   uint64_t served() const { return served_.load(std::memory_order_relaxed); }
   uint64_t experts() const { return experts_.load(std::memory_order_relaxed); }
+  // Rows of the served experts (the bits of their request masks): the picks the pool computed. Both counts move before
+  // a request's done word: after a step is complete on the card, they hold all of the step's requests.
+  uint64_t row_picks() const { return row_picks_.load(std::memory_order_relaxed); }
   double busy_us() const { return static_cast<double>(busy_ns_.load(std::memory_order_relaxed)) * 1e-3; }
   double max_us() const { return static_cast<double>(max_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the longest request
   uint64_t slow() const { return slow_.load(std::memory_order_relaxed); }
@@ -276,6 +279,7 @@ class MoeCpuPool {
   void compute_steal(Req &q, uint32_t g);  // XEN_MOE_CPU_STEAL=1: see the class comment
   bool steal_job(Req &q, uint32_t g, int j);  // computes job j into scratch; true = this thread won the claim
   void serve(uint32_t r);  // thread 0: one request of the mailbox
+  void count_request(const uint32_t *mask, int n);  // thread 0: experts_ and row_picks_, before the request's done word
   void serve_stage(uint32_t r);  // thread 0: one request of the stage mailbox
   void copy(Req &q);
   void compute_group(Req &q);
@@ -313,6 +317,7 @@ class MoeCpuPool {
   std::atomic<uint64_t> group_runs_{0}, group_pairs_{0}, group_ns_{0}, group_served_{0}, group_missed_{0};
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
+  std::atomic<uint64_t> row_picks_{0};
   std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, staged_{0}, staged_blobs_{0}, stage_ns_{0}, max_ns_{0}, slow_{0}, late_{0}, step_max_ns_{0};
 };
 

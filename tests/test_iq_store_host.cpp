@@ -1,5 +1,6 @@
 // Xenithium · the GGUF IQ expert store in host mode (no card): brief 03, acceptance 2.
 //   - The placement rule (iq_hot_set) on small synthetic cases.
+//   - The cold pre-warm's range walker (iq_advise_ranges) on a temporary file.
 //   - The real GLM-5.3-Flash GGUF: 50 random hot (m, expert, card): the card blob the store gathered equals the bytes at
 //     the GGUF addresses of spec 5.2 (read here with pread). 50 random (m, expert, card) of all experts: resolve(handle)
 //     and gather() give the same bytes. With a synthetic rank the hot set is the best by count / bytes and fits the budget.
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -301,11 +303,61 @@ void test_copy_ops() {
   CHECK(ops.size() == 3, "copy ops: gaps in src or dst break the run (%zu ops)", ops.size());
 }
 
+// The range walker of the cold pre-warm on a 4 MiB file: whole pages, the bound, the stop flag, and the advised pages
+// are in the page cache after it (a walker with calls above the kernel's read-ahead size leaves most of them out). On a
+// tmpfs that last check cannot fail: set TMPDIR to a folder on a drive to make it count.
+void test_advise() {
+  using arch::common::iq_advise_ranges;
+  using arch::common::IqAdviseEnd;
+  using arch::common::IqFileRange;
+  constexpr size_t size = 4u << 20;
+  std::string path = (std::filesystem::temp_directory_path() / "iq-advise-test-XXXXXX").string();
+  const int fd = ::mkstemp(path.data());
+  const std::vector<uint8_t> data(size, 0x5a);
+  void *map = MAP_FAILED;
+  if (fd >= 0 && ::write(fd, data.data(), size) == static_cast<ssize_t>(size) && ::fsync(fd) == 0) map = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+  CHECK(map != MAP_FAILED, "advise: the temporary file");
+  if (map != MAP_FAILED) {
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    // range 0 = pages [0, 257), range 1 = pages [513, 880)
+    const std::vector<IqFileRange> ranges{{fd, 100, (1u << 20) + 37}, {fd, (2u << 20) + 5000, 1500000}};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> advised{0};
+    CHECK(iq_advise_ranges(ranges, 0, 0, stop, advised) == IqAdviseEnd::bound && advised == 0, "advise: max_bytes 0 gives nothing");
+    stop = true;
+    CHECK(iq_advise_ranges(ranges, size, 0, stop, advised) == IqAdviseEnd::stopped && advised == 0, "advise: a set stop flag ends it");
+    stop = false;
+    const uint64_t bound = 329 * 4096 + 1000;  // range 0 and 72 pages of range 1
+    const IqAdviseEnd end = iq_advise_ranges(ranges, bound, 0, stop, advised);
+    CHECK(end == IqAdviseEnd::bound && advised == 329 * 4096, "advise: bound %llu gives %llu bytes", (unsigned long long)bound,
+          (unsigned long long)advised.load());
+    const auto cached = [&](size_t first, size_t n) {
+      std::vector<unsigned char> v(n, 0);
+      ::mincore(static_cast<uint8_t *>(map) + first * 4096, n * 4096, v.data());
+      return std::count_if(v.begin(), v.end(), [](unsigned char c) { return (c & 1) != 0; });
+    };
+    long got = 0;
+    for (int t = 0; t < 100 && got < 329; ++t) {  // the kernel reads them without a wait in the call
+      if (t > 0) ::usleep(50000);
+      got = cached(0, 257) + cached(513, 72);
+    }
+    CHECK(got == 329, "advise: %ld of the 329 advised pages are in the page cache", got);
+    CHECK(iq_advise_ranges(ranges, size, 0, stop, advised) == IqAdviseEnd::all && advised == (257 + 367) * 4096, "advise: both ranges give %llu bytes",
+          (unsigned long long)advised.load());
+    ::munmap(map, size);
+  }
+  if (fd >= 0) {
+    ::close(fd);
+    ::unlink(path.c_str());
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   test_rule();
   test_copy_ops();
+  test_advise();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");
   const std::string gguf = gd && *gd ? gd : kGgufDir;

@@ -6,8 +6,12 @@
 //            XEN_PROMPT_GROUP on (Model::prompt_group_rows > 0), a call of more rows runs as prompt groups
 //            (Model::prefill_group: layer-major, one CPU-pool request per layer); the many-row prompt kernels come later
 //   decode   one row per step
-// No prefix cache, no KV pool (the slot owns the whole context). Greedy requests read the device picks. Sampling,
-// penalties, logprobs and prompt logprobs read the logits on the host (core::Sampler).
+// No KV pool (the slot owns the whole context). Greedy requests read the device picks. Sampling, penalties, logprobs and
+// prompt logprobs read the logits on the host (core::Sampler).
+// The prefix cache (a model with snap_capacity() > 0: glm53::Model with ModelOptions::snap_gib and no MTP drafter; else
+// off): the engine's snapshot calls go to the model's (model.hpp: the KDA states, the MLA rings and the position; a fork
+// copies the source's MLA pages). Snapshots sit at multiples of 64 positions (snap_align: an MLA page, and two steps of
+// 32 rows, so a continued prompt runs the steps a cold prefill runs).
 // Speculative decoding (a model with spec_rows() > 1; else off): while one sequence decodes, a step verifies its token
 // and up to spec_rows() - 1 drafts as consecutive rows (verify), after the model saved the sequence's state. When the
 // engine keeps fewer rows than the step ran (accept), the model's spec_recover makes the state what one-row steps of
@@ -22,6 +26,9 @@
 // Optional, for speculative decoding (with step_slots and the slot arguments, as glm53::Model has them):
 //   int spec_rows() const;  void spec_save(int slot);  void spec_recover(int slot, int kept);
 //   std::vector<int32_t> draft(int slot, int row, int32_t next, int depth);   // model.hpp
+// Optional, for the prefix cache (with step_slots):
+//   int snap_capacity() const;  int snap_save(int slot);  void snap_restore(int slot, int id);
+//   void snap_fork(int dst, int src, int id);  void snap_free(int id);  bool snap_live(int slot) const;
 // Optional: bool recover_after_pool_timeout(int wait_ms): after a call threw on a CPU-pool timeout, true = the model is
 // idle and ready for a fresh sequence. The engine then ends the request with an error and the server goes on.
 // The server makes its adapter with make_step_model (step_model.cpp).
@@ -98,6 +105,46 @@ class StepAdapter final : public core::StepModel {
       m_.step(tokens, 1);
     }
   }
+  int snap_capacity() const override {
+    if constexpr (kSnap) return m_.snap_capacity();
+    return 0;
+  }
+  int snap_save(int slot) override {
+    if constexpr (kSnap) {
+      check_slot(slot);
+      return m_.snap_save(slot);
+    }
+    return -1;
+  }
+  // A sequence continued in place starts a request as begin() does (no begin_sequence: the slot keeps its state).
+  void snap_restore(int slot, int id) override {
+    if constexpr (kSnap) {
+      check_slot(slot);
+      if (on_begin_) on_begin_();
+      m_.snap_restore(slot, id);
+    }
+    (void)slot, (void)id;
+  }
+  void snap_fork(int dst, int src, int id) override {  // after the engine's begin(dst)
+    if constexpr (kSnap) {
+      check_slot(dst), check_slot(src);
+      m_.snap_fork(dst, src, id);
+    }
+    (void)dst, (void)src, (void)id;
+  }
+  void snap_free(int id) override {
+    if constexpr (kSnap) m_.snap_free(id);
+    (void)id;
+  }
+  bool snap_live(int slot) const override {
+    if constexpr (kSnap) return m_.snap_live(slot);
+    return false;
+  }
+  void resume(int slot) override {
+    check_slot(slot);
+    if (on_begin_) on_begin_();
+  }
+  int snap_align() const override { return snap_capacity() > 0 ? 64 : 1; }
   int draft_depth(int sequences) const override { return sequences == 1 ? std::max(0, spec_rows() - 1) : 0; }
   int64_t kv_ahead(int depth) const override { return 1 + depth; }  // the verify step's rows; draft() writes no position
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
@@ -167,6 +214,14 @@ class StepAdapter final : public core::StepModel {
     m.spec_save(0);
     m.spec_recover(0, 1);
     m.draft(0, 0, int32_t{0}, 1);
+  };
+  static constexpr bool kSnap = kMulti && requires(M &m) {
+    m.snap_capacity();
+    m.snap_save(0);
+    m.snap_restore(0, 0);
+    m.snap_fork(0, 0, 0);
+    m.snap_free(0);
+    m.snap_live(0);
   };
   int spec_rows() const {
     if constexpr (kSpec) return m_.spec_rows();

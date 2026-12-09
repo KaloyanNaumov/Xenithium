@@ -238,6 +238,30 @@ std::vector<IqCopy> iq_copy_ops(const std::vector<IqCopyBlob> &blobs, size_t chu
   return ops;
 }
 
+IqAdviseEnd iq_advise_ranges(const std::vector<IqFileRange> &ranges, uint64_t max_bytes, uint64_t min_avail, const std::atomic<bool> &stop,
+                             std::atomic<uint64_t> &advised) {
+  constexpr uint64_t kCall = 128ull << 10, kCheck = 1ull << 30;  // one WILLNEED call; bytes between two MemAvailable reads
+  uint64_t done = 0, checked = 0;
+  for (const IqFileRange &r : ranges) {
+    if (r.bytes == 0) continue;
+    const uint64_t hi = (r.offset + r.bytes + kPage - 1) & ~(kPage - 1);
+    for (uint64_t a = r.offset & ~(kPage - 1); a < hi;) {
+      if (stop.load(std::memory_order_relaxed)) return IqAdviseEnd::stopped;
+      const uint64_t n = std::min(std::min(kCall, hi - a), (max_bytes - done) & ~(kPage - 1));
+      if (n == 0) return IqAdviseEnd::bound;
+      (void)::posix_fadvise(r.fd, static_cast<off_t>(a), static_cast<off_t>(n), POSIX_FADV_WILLNEED);
+      a += n;
+      done += n;
+      advised.store(done, std::memory_order_relaxed);
+      if (min_avail > 0 && done - checked >= kCheck) {
+        checked = done;
+        if (mem_available() < min_avail) return IqAdviseEnd::low_memory;
+      }
+    }
+  }
+  return IqAdviseEnd::all;
+}
+
 IqExpertStore::IqExpertStore(Fabric &fab, const IqStoreConfig &cfg) : fab_(&fab), cfg_(cfg), cards_(static_cast<int>(fab.size())) {
   if (cards_ != cfg.cards) fail("the fabric has " + std::to_string(cards_) + " cards, the config " + std::to_string(cfg.cards));
 }
@@ -248,6 +272,7 @@ IqExpertStore::~IqExpertStore() { release_all(); }
 
 void IqExpertStore::release_all() {
   stop_warm();
+  stop_cold_prewarm();  // before the shard fds close
   if (fab_ != nullptr)
     for (int c = 0; c < cards_; ++c) try {
         settle(fab_->copy(static_cast<size_t>(c)), "store teardown");
@@ -511,8 +536,70 @@ void IqExpertStore::stop_warm() {
   warm_.clear();
 }
 
+uint64_t IqExpertStore::cold_prewarm_bound() {
+  const uint64_t avail = mem_available();
+  return avail > kIqPrewarmKeep ? avail - kIqPrewarmKeep : 0;
+}
+
+uint64_t IqExpertStore::start_cold_prewarm(uint64_t max_bytes, bool whole_only, const std::string &tag) {
+  if (!loaded_) fail("not loaded");
+  if (prewarm_.joinable()) {
+    if (!prewarm_done_) return 0;
+    prewarm_.join();
+  }
+  const size_t E = static_cast<size_t>(cfg_.experts);
+  std::vector<size_t> cold;
+  for (size_t i = 0; i < is_hot_.size(); ++i)
+    if (!is_hot_[i]) cold.push_back(i);
+  if (!order_key_.empty())
+    std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+  const auto pages = [](const IqFileRange &r) { return ((r.offset + r.bytes + kPage - 1) & ~(kPage - 1)) - (r.offset & ~(kPage - 1)); };
+  std::vector<IqFileRange> ranges;
+  uint64_t planned = 0;
+  bool all = true;
+  for (const size_t i : cold) {
+    const Slot &s = slots_[i / E];
+    const uint64_t e = i % E;
+    const IqFileRange r[3] = {{shards_[static_cast<size_t>(s.gate.shard)].fd, s.gate.offset + e * s.gu_expert, s.gu_expert},
+                              {shards_[static_cast<size_t>(s.up.shard)].fd, s.up.offset + e * s.gu_expert, s.gu_expert},
+                              {shards_[static_cast<size_t>(s.down.shard)].fd, s.down.offset + e * s.dn_expert, s.dn_expert}};
+    const uint64_t n = pages(r[0]) + pages(r[1]) + pages(r[2]);
+    if (planned + n > max_bytes) {
+      all = false;
+      break;
+    }
+    planned += n;
+    ranges.insert(ranges.end(), r, r + 3);
+  }
+  if (ranges.empty() || (whole_only && !all)) return 0;
+  prewarm_planned_ = planned;
+  prewarm_bytes_ = 0;
+  prewarm_ns_ = 0;
+  prewarm_stop_ = false;
+  prewarm_done_ = false;
+  prewarm_ = std::thread([this, ranges = std::move(ranges), max_bytes, tag] {
+    const auto t0 = clk::now();
+    const IqAdviseEnd end = iq_advise_ranges(ranges, max_bytes, kIqPrewarmKeep, prewarm_stop_, prewarm_bytes_);
+    prewarm_ns_ = ns_since(t0);
+    const char *const why = end == IqAdviseEnd::stopped ? " (stopped)" : end == IqAdviseEnd::low_memory ? " (MemAvailable fell below the keep)" : "";
+    std::fprintf(stderr, "%s: cold pre-warm: advised %.2f GiB in %.1f s%s\n", tag.c_str(),
+                 static_cast<double>(prewarm_bytes_.load()) / static_cast<double>(1ull << 30), static_cast<double>(prewarm_ns_.load()) / 1e9, why);
+    prewarm_done_ = true;
+  });
+  return planned;
+}
+
+void IqExpertStore::stop_cold_prewarm() {
+  prewarm_stop_ = true;
+  if (prewarm_.joinable()) prewarm_.join();
+}
+
 IqStoreStats IqExpertStore::stats() const {
   IqStoreStats s = stats_;
+  s.prewarm_planned_bytes = prewarm_planned_;
+  s.prewarm_bytes = prewarm_bytes_;
+  s.prewarm_s = static_cast<double>(prewarm_ns_) / 1e9;
+  s.prewarm_done = prewarm_done_;
   s.warm_bytes = warm_bytes_;
   s.warm_s = static_cast<double>(warm_ns_) / 1e9;
   s.warm_done = warm_left_ == 0;
