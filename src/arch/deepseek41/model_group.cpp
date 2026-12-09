@@ -519,6 +519,18 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   // mailbox wait timed out (wire error bits 1)" (344c81b, 2026-12-09); with it 6 of 6 prompts of 3,782 tokens ran
   // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The cause is not found; XEN_DS_GROUP_CHECK=1 gives the old order.
   const int chk = env_int("XEN_DS_GROUP_CHECK", nc_ >= 4 ? 2 : 1);
+  // (failure path only) The first chunk whose block output y holds a NaN on card c, -1 = none: a timed-out take gives
+  // NaN words and a chunk reads no later chunk, so it is the chunk of the first failure.
+  auto nan_chunk = [&](int c) {
+    std::vector<uint16_t> yb(static_cast<size_t>(cap) * H);
+    for (int ch = 0; ch < NC; ++ch) {
+      const size_t nv = static_cast<size_t>(rows_of(ch)) * H;
+      fab_.compute(static_cast<size_t>(c)).memcpy(yb.data(), y_of(c, ch), nv * 2).wait();
+      for (size_t i = 0; i < nv; ++i)
+        if ((yb[i] & 0x7f80u) == 0x7f80u && (yb[i] & 0x7fu)) return ch;
+    }
+    return -1;
+  };
   auto wire_check = [&](const std::string &where) {
     std::string d;
     for (int c = 0; c < nc_; ++c) {
@@ -528,7 +540,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       const uint32_t h = head_->wire_error(c, hw);
       if (w[0] | w[16] | h)
         d += " card " + std::to_string(c) + ": pair wire " + std::to_string(w[0]) + ", MoE wire " + std::to_string(w[16]) + ", head " + std::to_string(h) +
-             wire_capture_text(c, w, hw) + ";";
+             wire_capture_text(c, w, hw) + ", first chunk with a NaN in y " + std::to_string(nan_chunk(c)) + ";";
     }
     if (d.empty()) return;
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);

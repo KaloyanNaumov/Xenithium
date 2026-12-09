@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/comm/wire.hpp"  // kWireCapAt
+
 namespace xenithium::arch::deepseek41 {
 
 namespace k = xenithium::kernels;
