@@ -287,6 +287,9 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash debug switch: the CPU pool's wait bound in ms, in place of --moe-cpu-timeout-ms (a cold page cache makes the first "
          "runs read the drive). Unset: --moe-cpu-timeout-ms. A value below 1, or an empty value, gives 1 ms."},
+    {.key = "XEN_SPLIT_FLUSH", .label = "Split copy readback", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "If a split wire uses host mailbox flags, read back each peer copy before sending its flag. On by default; `0` skips the readback."},
     {.key = "XEN_IQ_PREQ", .label = "IQ activations quantised once", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the IQ expert kernels read one pre-quantised copy of the activations per step. On by default; "

@@ -10,6 +10,7 @@
 
 #include "comm/mailbox_esimd.hpp"
 #include "comm/split_sum_esimd.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -343,6 +344,13 @@ sycl::event to_bf16(sycl::queue &q, const float *part, bf16 *st, int lo, int hi,
 }
 // a source card's slot in a four-card recv
 size_t quad_slot(const PairSplit &sp, int src) { return static_cast<size_t>(src) * ((sp.rows_max + sp.cards - 1) / sp.cards) * sp.n_max; }
+
+// A host flag can arrive before a copy into peer VRAM. Read back on the copy queue before publishing the flag.
+void split_flush(sycl::queue &q, const PairSplit &sp, const void *dst, size_t bytes = sizeof(uint32_t)) {
+  if (!sp.flush_scratch || !dst || bytes == 0) return;
+  static const bool on = util::env_unless_zero("XEN_SPLIT_FLUSH");
+  if (on) q.memcpy(sp.flush_scratch, dst, std::min(bytes, sizeof(*sp.flush_scratch)));
+}
 // The flag after a copy: on the side queue a 16-byte copy of the table's line (the copy engine, in
 // order after the data's copy); on the compute queue the store kernel.
 // after (side only): an event of another queue the copy follows.
@@ -383,6 +391,7 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
         void *dst = sp.bf16 ? static_cast<void *>(reinterpret_cast<bf16 *>(sp.recv_of[d]) + quad_slot(sp, card)) : static_cast<void *>(sp.recv_of[d] + quad_slot(sp, card));
         const size_t bytes = static_cast<size_t>(r1 - r0) * n * (sp.bf16 ? 2 : 4);
         e = after_open ? cq.memcpy(dst, src, bytes, after) : cq.memcpy(dst, src, bytes);
+        split_flush(cq, sp, dst);
         after_open = false;
       }
       flag_after(cq, sp.flags_of[d] + kPairSplitRecvWord + 4 * card, seq, side != nullptr, sp.seq_tab, after_open ? &after : nullptr);
@@ -417,6 +426,7 @@ sycl::event pair_split_send(sycl::queue &q, sycl::queue *side, int card, int m, 
       e = cq.memcpy(sp.peer_recv, sp.stage, static_cast<size_t>(hi - lo) * n * 2);
     else
       e = cq.memcpy(sp.peer_recv, part + static_cast<size_t>(lo) * n, static_cast<size_t>(hi - lo) * n * 4);
+    split_flush(cq, sp, sp.peer_recv);
   }
   flag_after(cq, sp.peer_flags + kPairSplitRecvWord, seq, side != nullptr, sp.seq_tab);
   return e;
@@ -502,6 +512,7 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
       for (int k = 1; k < C; ++k) {  // (rotated as the sends)
         const int d = pair_split_send_order(c, k, C);
         ev.back[c] = cq.memcpy(out[d] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
+        split_flush(cq, sp[c], out[d] + static_cast<size_t>(r0) * n);
       }
     } else if (rows == SplitRows::owner) {
       continue;
@@ -597,6 +608,7 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
       if (rows == SplitRows::owner) continue;  // the sum stays with its owner
       if (&cq != q[c]) cq.ext_oneapi_submit_barrier({ev.sum[c]});
       ev.back[c] = cq.memcpy(out[1 - c] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
+      split_flush(cq, sp[c], out[1 - c] + static_cast<size_t>(r0) * n);
     } else if (rows == SplitRows::owner) {
       continue;
     } else if (&cq != q[c]) {
@@ -633,14 +645,19 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
   sycl::event last;
   for (int k = 1; k < sp.cards; ++k) {
     const int d = pair_split_send_order(card, k, sp.cards);
+    const void *sent = nullptr;
+    size_t sent_bytes = 0;
     for (const SplitShare &set : sets) {
       if (hi <= lo) break;
       const size_t at = static_cast<size_t>(lo) * set.row_bytes, bytes = static_cast<size_t>(hi - lo) * set.row_bytes;
       const std::byte *src = static_cast<const std::byte *>(set.bufs[card]) + at;
       std::byte *dst = static_cast<std::byte *>(set.bufs[d]) + at;
       last = dep_open ? cq.memcpy(dst, src, bytes, dep) : cq.memcpy(dst, src, bytes);
+      sent = dst;
+      sent_bytes = bytes;
       dep_open = false;
     }
+    split_flush(cq, sp, sent, sent_bytes);
     uint32_t *line = quad ? sp.flags_of[d] + kPairSplitOutWord + 4 * card : sp.peer_flags + kPairSplitOutWord;
     if (!line) throw std::invalid_argument("pair_split_share: the destination card's flag line");
     last = flag_after(cq, line, seq, side != nullptr, sp.seq_tab, dep_open ? &dep : nullptr);

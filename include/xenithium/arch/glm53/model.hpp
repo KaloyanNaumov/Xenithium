@@ -115,6 +115,7 @@ struct ModelOptions {
   int mtp_batch_depth = -1;
   std::string mtp_dir;      // the block-45 sidecar's folder (mtp_drafter.hpp): Model::draft drafts with it; empty = no drafter
   bool test_draft = false;  // test only: Model::draft repeats the token (no block-45 pass)
+  bool retain_layer_routes = true;  // retain per-layer picks for route_ids(); the server only needs them for MTP profiling
 };
 
 struct ModelLoadStats {

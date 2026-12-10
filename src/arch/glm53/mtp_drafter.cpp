@@ -378,7 +378,7 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     if (c == 0) K.picks = static_cast<int32_t *>(dev(static_cast<size_t>(kPinInts) * 4));
     K.keep = static_cast<bf16 *>(dev(NS * Hs * 2));
     K.err = static_cast<uint32_t *>(dev(256));
-    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc) * 4));
+    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc) * 4, true));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
     // the MLA caches and the scratch, as the trunk's (model.cpp): state s owns the pages [s P, s P + P) (with one state:
@@ -423,7 +423,7 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
-    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4));
+    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     std::vector<const uint8_t *> t(static_cast<size_t>(E));

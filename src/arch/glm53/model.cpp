@@ -193,7 +193,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = static_cast<uint32_t *>(dev(256));
-    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4));
+    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, true));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
     // KDA
@@ -256,13 +256,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.fsc.gu = static_cast<float *>(dev(R * 2 * S.ffn.inter_c * 4));
     K.fsc.h = static_cast<bf16 *>(dev(R * S.ffn.inter_c * 2));
     K.fsc.partial = static_cast<float *>(dev(R * H * 4));
-    // MoE: one routing record per slot (route_ids and the dumps read them after the step)
+    // Only route_ids needs records after the layer. It reads card 0.
     const auto msh = S.moe.shape_of(c);
     K.msc.logits = static_cast<float *>(dev(R * S.moe.w[static_cast<size_t>(c)][0].router.n * 4));
-    K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(M)));
+    K.retain_layer_routes = c == 0 && (opt.retain_layer_routes || mprof_.on);
+    const int routes = K.retain_layer_routes ? M : 1;
+    K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(routes)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
-    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4));
+    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     // the first timed-out take's record of each wire (comm/wire.hpp): armed here (dev zeroed the words between), read
@@ -403,6 +405,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     for (int c = 0; c < nc_; ++c) one += static_cast<double>(snap_bytes(c));
     psnap_.resize(static_cast<size_t>(std::min(util::snap_capacity(opt.snap_gib, one), kPrefixSnapsMax)));
   }
+  fab_.mail_seal();  // all peer inbox fills have completed
   ls_.total_s = since_s(t_all);
   begin_sequence();
 }
@@ -1045,7 +1048,7 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
         if (prun_) part_mark(kPartDenseFfn, c, &ev);
       } else {
         k::MoeScratch sc = K.msc;
-        sc.route = K.msc.route + m;
+        sc.route = K.route(m);
         if (c == 0 && hits_ && decode_reads(rows, seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
         const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                       cpu_on_ ? &cpu_link_[c] : nullptr);
@@ -1175,6 +1178,7 @@ void Model::logits(int rows, std::vector<float> &out) {
 }
 
 void Model::route_ids(int rows, std::vector<int32_t> &ids) {
+  if (!cards_[0]->retain_layer_routes) throw std::logic_error("glm53: per-layer route records are disabled");
   const int M = cfg_.moe_layers(), K = cfg_.topk, T = k::kMoeMaxTopk;
   // only the ids field of each layer's route record (rows x kMoeMaxTopk ints), not the whole records
   std::vector<int32_t> raw(static_cast<size_t>(M) * rows * T);
@@ -1487,7 +1491,7 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
       k::MoeScratch sc = K.msc;
-      sc.route = K.msc.route + m;
+      sc.route = K.route(m);
       if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
       const auto e = k::moe_decode(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), rows, K.bx + m * slot, S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)],
                                    sc, &K.mw, moe_parity_, K.by + m * slot, 0, 0, cpu_on_ ? &cpu_link_[c] : nullptr);
@@ -1543,6 +1547,7 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
     if (cpu_pool_[c]) cpu_pool_[c]->serve_group(nullptr);  // a group call that threw before its end left it set
     if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
   }
+  fab_.mail_restore();
   std::fprintf(stderr, "glm53 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
   for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
   ++recoveries_;
@@ -1613,7 +1618,7 @@ void Model::dump_ffn(int l, int rows) {
   const int m = cfg_.moe_slot(l);
   if (m < 0) return;
   auto rec = std::make_unique<k::MoeRoute>();
-  fab_.compute(0).memcpy(rec.get(), K.msc.route + m, sizeof(k::MoeRoute)).wait();
+  fab_.compute(0).memcpy(rec.get(), K.route(m), sizeof(k::MoeRoute)).wait();
   const int T = cfg_.topk;
   std::vector<float> ids(static_cast<size_t>(rows) * T), w(ids.size());
   for (int r = 0; r < rows; ++r)

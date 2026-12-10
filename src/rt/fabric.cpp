@@ -1,5 +1,8 @@
 #include "xenithium/rt/fabric.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <stdexcept>
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
@@ -65,7 +68,17 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
   }
 }
 
-void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
+void *Fabric::alloc_mailbox(size_t r, size_t bytes, bool host_mailbox) {
+  if (host_mailbox) {
+    void *p = alloc_host(bytes);
+    try {
+      mail_.push_back({p, bytes});
+    } catch (...) {
+      ctx_.free(p);
+      throw;
+    }
+    return p;
+  }
   // XEN_UNCOMPRESSED=peer (diagnostic): the memory the other cards write is allocated as not compressible
   static const bool plain = util::env_text("XEN_UNCOMPRESSED") == "peer";
   void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r), plain);
@@ -104,6 +117,7 @@ void Fabric::ready_for_peer_copies(size_t r, std::span<void *const> ps) {
 }
 
 void Fabric::release(void *ptr) {
+  std::erase_if(mail_, [ptr](const HostMail &m) { return m.ptr == ptr; });
   if (auto it = exported_.find(ptr); it != exported_.end()) {
     (void)zeMemPutIpcHandle(ctx_.handle(), it->second);
     exported_.erase(it);
@@ -116,6 +130,30 @@ void Fabric::drain() {
     compute_[r].wait();
     copy_[r].wait();
   }
+}
+
+void Fabric::mail_seal() {
+  for (HostMail &m : mail_) {
+    if (m.sealed) continue;
+    const auto *base = static_cast<const std::byte *>(m.ptr);
+    bool uniform = m.bytes >= sizeof(m.fill) && m.bytes % sizeof(m.fill) == 0;
+    if (uniform) std::memcpy(&m.fill, base, sizeof(m.fill));
+    for (size_t at = sizeof(m.fill); uniform && at < m.bytes; at += sizeof(m.fill))
+      uniform = std::memcmp(base + at, &m.fill, sizeof(m.fill)) == 0;
+    if (!uniform) m.image.assign(base, base + m.bytes);
+    m.sealed = true;
+  }
+}
+
+void Fabric::mail_restore() {
+  for (const HostMail &m : mail_) {
+    if (!m.sealed) continue;
+    if (m.image.empty())
+      std::fill_n(static_cast<uint32_t *>(m.ptr), m.bytes / sizeof(m.fill), m.fill);
+    else
+      std::memcpy(m.ptr, m.image.data(), m.bytes);
+  }
+  std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 bool Fabric::can_access(size_t from, size_t to) const {

@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "prompt_group_memory.hpp"
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/arch/glm53/mtp_drafter.hpp"
 #include "xenithium/arch/glm53/step_model.hpp"
@@ -106,7 +107,8 @@ ModelOptions model_options(const serve::Options &o) {
   // The prompt group pass, on by default in the server: on a long prompt it reaches the first token about 5x sooner than
   // the step path, with the same greedy picks. Each XEN_PROMPT_* env value overrides its field; XEN_PROMPT_GROUP=0 = off.
   // The probe keeps the model's defaults (all off): it is the measuring tool.
-  mo.prompt_group.rows = 4096;
+  mo.prompt_group.rows = kDefaultPromptGroupRows;
+  mo.retain_layer_routes = false;
   mo.prompt_group.stream_experts = true;
   mo.prompt_group.stream_overlap = true;
   mo.prompt_group.stream_xchg = true;

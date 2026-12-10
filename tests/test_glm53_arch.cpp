@@ -18,10 +18,12 @@
 
 #include "xenithium/arch/glm53/arch.hpp"
 #include "xenithium/kernels/attention/mla_ref.hpp"
+#include "xenithium/kernels/moe/moe_iq.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/json.hpp"
+#include "../src/arch/glm53/prompt_group_memory.hpp"
 
 namespace fs = std::filesystem;
 namespace m = xenithium::model;
@@ -95,6 +97,22 @@ bool small_table(const std::string &rest) {
 }
 
 std::unique_ptr<m::Arch> open_fixture() { return m::open_arch(m::ModelConfig::load(kData.string())); }
+
+void prompt_group_budget() {
+  namespace k = xenithium::kernels;
+  const auto cfg = g::Config::parse(m::ModelConfig::load(kData.string()));
+  const int rows = g::kDefaultPromptGroupRows;
+  const int chunks = rows / k::kStepRows32;
+  const auto layout = k::iq_tp_layout(cfg.hidden, cfg.moe_inter, 4, k::IqType::iq4_xs, k::IqType::q6_k);
+  // Device scratch for the TP4 512-row expert pass with the shared expert split over four cards.
+  constexpr size_t scratch = 48807072;
+  const size_t base = g::kPromptGroupStateBytes + chunks * g::prompt_chunk_bytes(k::kStepRows32, cfg.hidden, cfg.hc_width());
+  const size_t fixed = g::prompt_stream_fixed_bytes(rows, cfg.hidden, cfg.experts, cfg.moe_layers(), cfg.topk, scratch, true);
+  const size_t budget = static_cast<size_t>(g::kDefaultPromptGroupMiB) << 20;
+  const size_t room = budget > base + fixed ? budget - base - fixed : 0;
+  const int slots = g::prompt_ring_slots(room, cfg.experts, layout.stride, g::kDefaultPromptRingSlots);
+  expect(rows == 4096 && slots == 7, "prompt group: 4096 rows and a 2 x 7 expert ring fit in 400 MiB per card");
+}
 
 // ---------------------------------------------------------------- config
 void parse_ok() {
@@ -463,6 +481,7 @@ void synthetic_checkpoint() {
 int main() {
   try {
     parse_ok();
+    prompt_group_budget();
     parse_broken();
     classify_real();
     synthetic_checkpoint();

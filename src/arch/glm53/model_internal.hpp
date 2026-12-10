@@ -52,7 +52,9 @@ struct Model::Card {
   std::vector<kernels::MlaCache> lc;     // [layer] (MLA layers)
   int32_t *pages = nullptr;              // the MLA page table [slots][capacity / 64]: slot s owns pages [s P, s P + P)
   FfnScratch fsc;
-  kernels::MoeScratch msc;               // msc.route: one record per MoE slot
+  kernels::MoeScratch msc;
+  bool retain_layer_routes = false;
+  kernels::MoeRoute *route(int m) const { return msc.route + (retain_layer_routes ? m : 0); }
   kernels::MoeWire mw;
   const uint8_t **tab = nullptr;         // [slot][experts]: hot = the card blob, cold = IqExpertStore::handle
   uint8_t *cold = nullptr;               // [slot][experts]: 0 hot, 2 cold (the CPU pool's)
@@ -112,7 +114,6 @@ struct Model::Group {
     sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
     kernels::MhcMix *mix = nullptr;
     int32_t *seg = nullptr;    // [chunks][kSegRec]
-    kernels::MoeRoute *route = nullptr;  // [chunks]: pass A's route records of the layer (the group kernel's picks)
     uint32_t *state = nullptr;  // pass A's route state (moe_cpu_state_init: on)
     kernels::MoeCpuMail *mail = nullptr;  // pinned [chunks]
     sycl::ext::oneapi::bfloat16 *xh = nullptr;         // pinned [chunks x kMoeCpuRows][hidden]

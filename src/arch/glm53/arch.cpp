@@ -592,7 +592,7 @@ settings::Profile settings_profile(const ModelConfig *) {
   p.arch = "glm53";
   using C = settings::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs};
-  p.reads = {"XEN_MTP"};
+  p.reads = {"XEN_MTP", "XEN_SPLIT_FLUSH"};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }

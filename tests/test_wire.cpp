@@ -21,6 +21,7 @@
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace k = xenithium::kernels;
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -133,8 +134,10 @@ static void test_quad(const xenithium::l0::Loader &loader) {
 // on a side queue, pair_split_finish without the rows' wait, then pair_split_wait)., a third path: the
 // sum left with its owner (SplitRows:owner: a card's other rows of out stay as they were), then pair_split_share of out
 // + pair_split_wait: every card holds every row again.
-static void test_quad_split(const xenithium::l0::Loader &loader) {
-  constexpr int kC = 4, kRowsMax = 1040, kNMax = 2560, kCalls = 2;
+static void test_quad_split(const xenithium::l0::Loader &loader, bool host_flags = false) {
+  constexpr int kC = 4, kNMax = 2560, kCalls = 2;
+  constexpr uint32_t kUnread = 0xffffffffu;
+  const int rows_max = host_flags ? 24 : 1040;
   xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
   float *part[kC], *addp[kC], *adds[kC];
   bf16 *out[kC];
@@ -143,22 +146,27 @@ static void test_quad_split(const xenithium::l0::Loader &loader) {
   for (int c = 0; c < kC; ++c) side.emplace_back(f.card_context(c), f.device(c), xenithium::Fabric::queue_props(false));
   for (int c = 0; c < kC; ++c) {
     auto &q = f.compute(c);
-    part[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * kNMax * 4));
-    addp[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * kNMax * 4));
-    adds[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * 4));
-    out[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kNMax * 2));
+    part[c] = static_cast<float *>(f.alloc(c, size_t(rows_max) * kNMax * 4));
+    addp[c] = static_cast<float *>(f.alloc(c, size_t(rows_max) * kNMax * 4));
+    adds[c] = static_cast<float *>(f.alloc(c, size_t(rows_max) * 4));
+    out[c] = static_cast<bf16 *>(f.alloc(c, size_t(rows_max) * kNMax * 2));
     k::PairSplit &s = sp[c];
-    s.cards = kC, s.card = c, s.rows_max = kRowsMax, s.n_max = kNMax;
-    s.recv = static_cast<float *>(f.alloc(c, k::pair_split_recv_elems(kRowsMax, kNMax, kC) * 4));
-    s.flags = static_cast<uint32_t *>(f.alloc_mailbox(c, k::kPairSplitFlagBytes));
+    s.cards = kC, s.card = c, s.rows_max = rows_max, s.n_max = kNMax;
+    s.recv = static_cast<float *>(f.alloc(c, k::pair_split_recv_elems(rows_max, kNMax, kC) * 4));
+    s.flags = static_cast<uint32_t *>(f.alloc_mailbox(c, k::kPairSplitFlagBytes, host_flags));
     q.memset(s.flags, 0, k::kPairSplitFlagBytes).wait();
+    if (host_flags) {
+      s.flush_scratch = static_cast<uint32_t *>(f.alloc_host(64));
+      *s.flush_scratch = kUnread;
+    }
     s.error = static_cast<uint32_t *>(f.alloc(c, 4096));
     q.memset(s.error, 0, 64).wait();
-    s.stage = static_cast<bf16 *>(f.alloc(c, k::pair_split_stage_elems(kRowsMax, kNMax, kC) * 2));
+    s.stage = static_cast<bf16 *>(f.alloc(c, k::pair_split_stage_elems(rows_max, kNMax, kC) * 2));
     auto *tab = static_cast<uint32_t *>(f.alloc(c, k::kPairSplitSeqTabBytes));
     k::pair_split_seq_tab_init(q, tab).wait();
     s.seq_tab = tab;
   }
+  if (host_flags) f.mail_seal();
   for (int c = 0; c < kC; ++c)
     for (int d = 0; d < kC; ++d) sp[c].recv_of[d] = sp[d].recv, sp[c].flags_of[d] = sp[d].flags;
   std::mt19937 rng(17);
@@ -172,6 +180,7 @@ static void test_quad_split(const xenithium::l0::Loader &loader) {
     for (const int n : {2560, 1152})
       for (const int rows : {24, 61, 256, 1031})
         for (const int path : {0, 1, 2}) {  // pair_split_rows; send + finish + wait; send + finish (owner) + share + wait
+          if (host_flags && (n != 2560 || rows != 24)) continue;
           const bool producers = path >= 1, owner = path == 2;
           if (md.b16 && n % 256) continue;  // the bf16 wire takes n % 256 == 0
           constexpr uint16_t kPoison = 0x7fc1;  // what the rows no copy may touch hold before an owner-only sum
@@ -261,7 +270,7 @@ static void test_quad_split(const xenithium::l0::Loader &loader) {
             e |= x;
           }
           static const char *const kPaths[] = {"pair_split_rows", "send + finish + wait, side queues", "send + finish (owner rows) + share + wait"};
-          expect(bad == 0 && differ == 0 && touched == 0 && e == 0, std::string("pair_split four cards (") + kPaths[path] +
+          expect(bad == 0 && differ == 0 && touched == 0 && e == 0, std::string(host_flags ? "host flags: " : "") + "pair_split four cards (" + kPaths[path] +
                                                         "), " + md.name + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " + std::to_string(kCalls) +
                                                         " calls: every card == host (p0 + p1) + (p2 + p3)" + (bad ? " (" + std::to_string(bad) + " differ)" : "") +
                                                         (differ ? " (cards disagree in " + std::to_string(differ) + ")" : "") +
@@ -271,6 +280,15 @@ static void test_quad_split(const xenithium::l0::Loader &loader) {
   for (int c = 0; c < kC; ++c) {
     f.compute(c).wait();
     side[static_cast<size_t>(c)].wait();
+  }
+  if (host_flags) {
+    f.mail_restore();
+    const bool flush = xenithium::util::env_unless_zero("XEN_SPLIT_FLUSH");
+    for (const auto &s : sp) {
+      expect((*s.flush_scratch != kUnread) == flush, "host flags: split-copy readback follows XEN_SPLIT_FLUSH");
+      expect(std::all_of(s.flags, s.flags + k::kPairSplitFlagBytes / sizeof(*s.flags), [](uint32_t x) { return x == 0; }),
+             "host flags: restore the sealed flag lines");
+    }
   }
 }
 
@@ -897,6 +915,7 @@ int main() {
     }
   test_pair_sum_norm(loader, 2);
   if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_pair_sum_norm(loader, 4), test_owner(loader);
+  if (loader.size() >= 4) test_quad_split(loader, true);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;

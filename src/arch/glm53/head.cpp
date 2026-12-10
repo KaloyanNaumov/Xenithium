@@ -48,7 +48,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
     K.logits = static_cast<float *>(dev(R * vpc_ * 4));
     K.tokens = static_cast<int32_t *>(dev(k::kPickMaxRows * 4));
     K.scratch = dev(k::pick_scratch_bytes(vpc_));
-    K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096));
+    K.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096, true));
     K.wire.step = static_cast<int32_t *>(dev(4));
     K.wire.error = static_cast<uint32_t *>(dev(64));  // the error word and the capture record (16 words)
   }

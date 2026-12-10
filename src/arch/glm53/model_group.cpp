@@ -22,6 +22,7 @@
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "model_internal.hpp"
+#include "prompt_group_memory.hpp"
 #include "xenithium/arch/glm53/model.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_pairs.hpp"
@@ -82,8 +83,9 @@ void Model::setup_group(const l0::Loader &loader) {
   }
   const int H = cfg_.hidden, cap = step_cap_;
   const size_t W = sets_->mhc.shape.width();
-  const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix), per_chunk = k::kSegRec * 4 + sizeof(k::MoeRoute);
-  size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_GROUP_MIB", 400))) << 20;
+  const size_t chunk_bytes = prompt_chunk_bytes(cap, H, W);
+  const int budget_mib = std::max(1, env_int("XEN_PROMPT_GROUP_MIB", kDefaultPromptGroupMiB));
+  size_t budget = static_cast<size_t>(budget_mib) << 20;
   // The floor: each card keeps XEN_PROMPT_GROUP_FLOOR_GIB (3.0) of VRAM free after the group buffers and the ring (room
   // for the driver and other users of the card). The budget is cut to the free VRAM now less the floor less 64 MiB for the allocation rounding.
   const double floor_gib = util::env_real_or("XEN_PROMPT_GROUP_FLOOR_GIB", 3.0);
@@ -111,12 +113,12 @@ void Model::setup_group(const l0::Loader &loader) {
       floor_note += ": budget cut";
     }
   }
-  if (budget < 4096 + per_row * cap + per_chunk) {
+  if (budget < kPromptGroupStateBytes + chunk_bytes) {
     ls_.prompt_group = "off (no VRAM room for one step above the floor" + floor_note + ")";
     std::fprintf(stderr, "glm53: prompt group %s\n", ls_.prompt_group.c_str());
     return;
   }
-  const int fit = static_cast<int>((budget - 4096) / (per_row * cap + per_chunk)) * cap;
+  const int fit = static_cast<int>((budget - kPromptGroupStateBytes) / chunk_bytes) * cap;
   const int G = std::min(want / cap * cap < cap ? cap : want / cap * cap, fit);
   if (G < cap) {
     ls_.prompt_group = "off (XEN_PROMPT_GROUP_MIB too small for one step)";
@@ -149,8 +151,7 @@ void Model::setup_group(const l0::Loader &loader) {
     P.y = static_cast<bf16 *>(dev(R * H * 2));
     P.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
     P.seg = static_cast<int32_t *>(dev(NC * k::kSegRec * 4));
-    P.route = static_cast<k::MoeRoute *>(dev(NC * sizeof(k::MoeRoute)));
-    P.state = static_cast<uint32_t *>(dev(4096));
+    P.state = static_cast<uint32_t *>(dev(kPromptGroupStateBytes));
     k::moe_cpu_state_init(q, P.state);
     P.mail = static_cast<k::MoeCpuMail *>(pin(NC * sizeof(k::MoeCpuMail)));
     P.xh = static_cast<bf16 *>(pin(NC * k::kMoeCpuRows * H * 2));  // chunk c at rows [c x kMoeCpuRows, ...) (MoeCpuGroup::x)
@@ -167,15 +168,16 @@ void Model::setup_group(const l0::Loader &loader) {
     grp->pass_rows = PR;
     for (int m = 0; m < M; ++m) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
     const auto z = k::moe_rows_sizes(sets_->moe.shape_of(0), PR, sets_->moe.w[0][0].router.n);
-    const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 256 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
+    const size_t scratch = (z.ids + z.row + z.seg + z.blk) * 4 + 128 + (z.h + z.y + z.sh) * 2 + (z.sgu + z.sy) * 4;
     // XEN_PROMPT_STREAM_EXPERTS=1: moe_rows_picks' expert passes (one sort of the call's picks; each expert decoded about once
     // per call): 3 more index arrays per card, sized for the group's rows. 0 (the model's default; the server's is 1): row passes.
     const bool xp = env_int("XEN_PROMPT_STREAM_EXPERTS", opt_.prompt_group.stream_experts ? 1 : 0) != 0;
-    const size_t xpb = xp ? R * K * 4 * 2 + static_cast<size_t>(E) * 8 : 0;
-    const size_t fixed = R * H * 4 + R * K * 8 + R * 4 + scratch + static_cast<size_t>(M) * E * 8 + xpb;
-    const size_t used = dev_bytes + fixed + static_cast<size_t>(E) * 8 * 16;  // + the piece tables (at most E / 4 + 1 of E pointers; about)
+    const size_t fixed = prompt_stream_fixed_bytes(R, H, E, M, K, scratch, xp);
+    const size_t used = dev_bytes + fixed;
     const size_t ring = budget > used ? budget - used : 0;
-    const int slots = hot_only ? 0 : grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
+    // Keep the measured ring depth for the default group. A custom group size or budget can use the available room.
+    const int limit = want == kDefaultPromptGroupRows && budget_mib == kDefaultPromptGroupMiB ? kDefaultPromptRingSlots : k::kMoeCpuMax;
+    const int slots = hot_only ? 0 : prompt_ring_slots(ring, E, grp->stride, limit);
     if (!hot_only && slots < 4) {
       char b[160];
       std::snprintf(b, sizeof b, "stream off (ring %.1f MiB < 8 blobs of %.2f MiB: lower XEN_PROMPT_GROUP)", static_cast<double>(ring) / 1048576.0,
@@ -594,7 +596,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
           if (prun_ && c == 0) part_mark(kPartDenseFfn);
         } else {
           k::MoeScratch sc = K.msc;
-          sc.route = G.card[c].route + ch;
+          // The in-order queue extracts the picks before the next chunk overwrites the layer's record.
+          // The CPU pool keeps only its own mail and x for each chunk.
+          sc.route = K.route(m);
           sc.hits = nullptr;
           k::MoeCpuLink lk = cpu_link_[c];
           lk.mail = G.card[c].mail + ch;
@@ -685,7 +689,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         auto &q = fab_.compute(static_cast<size_t>(c));
         Card &K = *cards_[static_cast<size_t>(c)];
         k::MoeScratch sc = K.msc;
-        sc.route = K.msc.route + m;
+        sc.route = K.route(m);
         const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, x_of(c, ch), S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)], sc, &K.mw,
                                       moe_parity_, y_of(c, ch), 0, 0, &cpu_link_[c]);
         if (prun_ && c == 0) {

@@ -261,6 +261,8 @@ struct PairSplit {
   int cards = 2, card = 0;
   float *recv_of[kWireCardsMax] = {};
   uint32_t *flags_of[kWireCardsMax] = {};
+  // Host-USM flag lines only: one caller-owned host USM word for peer copy readback.
+  uint32_t *flush_scratch = nullptr;
 };
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
 size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage

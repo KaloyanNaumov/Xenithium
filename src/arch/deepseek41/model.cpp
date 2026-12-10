@@ -206,7 +206,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
     K.seg = static_cast<int32_t *>(dev(k::kSegRec * kMaxSlots * 4));
     K.err = static_cast<uint32_t *>(dev(256));
-    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4));
+    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4, true));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
     // CSA, for each slot: every layer's window ring, every kv source's compressed rows and open block. Slot s of a kv
@@ -273,7 +273,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(M)));
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
-    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4));
+    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4, true));
     K.mem.push_back(K.mw.inbox);
     K.mw.error = K.err + 16;
     // the first timed-out take's record of each wire (comm/wire.hpp): armed here, read with the error words
@@ -401,6 +401,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     ls_.attention = "device (csa_prep, csa_index, csa_decode)";
   }
   setup_group(loader);
+  fab_.mail_seal();  // all peer inbox fills have completed
   ls_.total_s = since_s(t_all);
   for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
 }
@@ -1107,6 +1108,7 @@ bool Model::recover_after_pool_timeout(int wait_ms) {
     if (cpu_pool_[c]) cpu_pool_[c]->serve_group(nullptr);  // a group call that threw before its end left it set
     if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
   }
+  fab_.mail_restore();
   std::fprintf(stderr, "deepseek41 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
   for (int sl = 0; sl < slots_; ++sl) begin_sequence(sl);
   ++recoveries_;
