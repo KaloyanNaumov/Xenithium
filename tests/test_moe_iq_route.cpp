@@ -545,6 +545,32 @@ void device_route(sycl::queue &q) {
                       same ? "bit-identical" : "DIFFERS");
         expect(c.bad_ids == 0 && c.worst <= 1e-6 && c.worst_low <= 3e-6 && c.record && same, what);
       }
+  {  // MoeShape::iq: the record's hot list = the slots whose blob is not null, ascending (moe_iq's XEN_IQ_GRID6 grid)
+    std::vector<const uint8_t *> bl(E);
+    for (int e = 0; e < E; ++e) bl[e] = e % 3 == 1 ? nullptr : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(4096) * (e + 1));  // never read
+    auto **bl_d = sycl::malloc_device<const uint8_t *>(E, q);
+    q.memcpy(bl_d, bl.data(), E * sizeof(bl[0])).wait();
+    k::MoeShape s = route_shape(E, K, true, kGlmFloor, false);
+    s.iq = true;
+    for (int rows : {1, 12, 32, 64}) {
+      q.memset(rt_d, 0xff, sizeof(k::MoeRoute)).wait();
+      k::moe_route(q, s, rows, logits, E, bl_d, rt_d, bias);
+      q.wait_and_throw();
+      q.memcpy(&rt, rt_d, sizeof rt).wait();
+      int n = 0;
+      bool ok = rt.count >= K && rt.count <= rows * K;
+      for (int u = 0; ok && u < rt.count; ++u) {
+        ok &= rt.blob[u] == bl[rt.expert[u]];
+        if (rt.blob[u]) ok &= rt.hot[n] == u, ++n;
+      }
+      ok &= rt.hot_n == n && (rows < 12 || (n > 0 && n < rt.count));
+      char what[200];
+      std::snprintf(what, sizeof what, "device route, MoeShape::iq, rows %d: the hot list = the %d slots with a blob of %d, ascending (hot_n %d)", rows, n,
+                    rt.count, rt.hot_n);
+      expect(ok, what);
+    }
+    sycl::free(bl_d, q);
+  }
   {  // the shared gate column in sigmoid mode (ld 304): shared_gate = sigmoid(bf16 logit), routing unchanged
     const auto l = upload(ld_gate, -1.f);
     const k::MoeShape s = route_shape(E, K, true, kGlmFloor, true);

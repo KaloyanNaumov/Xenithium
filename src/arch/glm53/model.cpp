@@ -475,6 +475,7 @@ void Model::setup_moe_cpu() {
     k::MoeCpuLink &lk = cpu_link_[c];
     lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state;
     lk.min_rows = 1, lk.min_cold = 1, lk.wait_cycles = cycles, lk.no_fallback = true;
+    lk.join = true;  // the combine joins the pool's rows: no wait launch (XEN_MOE_CPU_JOIN)
   }
   cpu_on_ = true;
   char b[320];
@@ -509,6 +510,8 @@ void Model::setup_exchange(const std::vector<double> &rank) {
   t.hits = hits_;
   t.rank = rank.empty() ? nullptr : &rank;
   common::ExchangeOptions o = opt_.exchange;
+  // The copy of the read counters at a step boundary is not waited (exchange.hpp). XEN_XCHG_ASYNC_TICK=0: the waited copy.
+  if (const char *v = std::getenv("XEN_XCHG_ASYNC_TICK"); v == nullptr || std::strcmp(v, "0") != 0) o.async_tick = true;
   // the worker on the first core after the pools (card c's pool takes cores c x threads and up)
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
   const int first_free = nc_ * std::clamp(opt_.moe_cpu.threads, 1, 64);
@@ -1474,7 +1477,7 @@ Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) 
   };
   t.span_ms = (ns(ev.back().combine, true) - ns(ev.front().router, false)) / 1e6;
   if (cpu_on_)
-    for (const auto &e : ev) t.cpu_wait_ms += (ns(e.cpu_wait, true) - ns(e.cpu_wait, false)) / 1e6;
+    for (const auto &e : ev) t.cpu_wait_ms += span_ms(e.cpu_wait);  // 0 when the combine joins the pool (no wait launch)
   cpu_timeout_check();
   if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 moe_only: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures(-1, rows));
   if (exchange_) exchange_->tick(rows);  // a step boundary: both cards are done and no CPU pool request is active

@@ -45,7 +45,18 @@ std::array<Span, 3> gguf_spans(const IqExpertStore &s, int m, int e) {
   return {span(v.gate, gu), span(v.up, gu), span(v.down, dn)};
 }
 
+bool event_done(const sycl::event &e) {
+  return e.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+}
+
 }  // namespace
+
+// async_tick. ev[b] is the last copy into buf[b]. The engine thread writes ev[b] for the buffer that the scorer fills;
+// the scorer's thread reads the event of its job's buffer. These are never the same buffer (exchange_score.hpp).
+struct ExpertExchange::Counters {
+  uint32_t *buf[2] = {nullptr, nullptr};
+  sycl::event ev[2];
+};
 
 ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const ExchangeTables &t, const ExchangeOptions &o)
     : fab_(fab), store_(store), t_(t), o_(o), M_(t.slots), E_(t.experts), C_(store.cards()) {
@@ -72,6 +83,15 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   const int hw = static_cast<int>(std::thread::hardware_concurrency());
   so.async = !o.sync, so.cpu = o.worker_cpu >= 0 && o.worker_cpu + 1 < hw ? o.worker_cpu + 1 : o.worker_cpu;
   score_ = std::make_unique<ExchangeScorer>(M_, E_, std::move(hot), t.rank, so, seen.data());
+  if (o.async_tick && !o.sync) {
+    dma_ = std::make_unique<Counters>();
+    for (auto &b : dma_->buf) {
+      b = static_cast<uint32_t *>(fab.alloc_host(n * 4));
+      std::memset(b, 0, n * 4);
+    }
+    Counters *d = dma_.get();
+    score_->use_buffers(d->buf[0], d->buf[1], [d](int b) { return event_done(d->ev[b]); });
+  }
   if (o.limit > 0) {
     for (Batch &b : batch_)
       for (int i = 0; i < (store.full() ? 2 : 1) * o.limit * C_; ++i) {
@@ -93,6 +113,18 @@ ExpertExchange::~ExpertExchange() {
     cv_.notify_all();
     worker_.join();
   }
+  if (dma_) {
+    // the scorer's thread reads the buffers, and a copy may still write to them: stop the one, poll the other
+    score_.reset();
+    const auto t0 = clk::now();
+    auto done = [&] { return event_done(dma_->ev[0]) && event_done(dma_->ev[1]); };
+    while (!done() && ms_since(t0) < o_.sync_wait_ms) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    if (done()) {
+      for (uint32_t *b : dma_->buf) fab_.release(b);
+    } else {
+      std::fprintf(stderr, "expert exchange: the read counters' copy is not done after %d ms at exit; its pinned buffers are not freed\n", o_.sync_wait_ms);
+    }
+  }
   // a copy may still write from the staging: free it only when every copy queue is done
   const auto t0 = clk::now();
   while (!copies_done() && ms_since(t0) < o_.sync_wait_ms) std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -110,7 +142,12 @@ void ExpertExchange::tick(int rows) {
   const auto t0 = clk::now();
   // The reads of the step that just ran (card 0's counters; 1-row steps only) belong to the placement of that step:
   // the snapshot comes before this boundary's finish stage. One copy and no scan here: the scorer counts them.
-  if (rows == 1) fab_.compute(0).memcpy(score_->begin_snapshot(), t_.hits, score_->counters() * 4).wait();
+  if (rows == 1 && dma_) {
+    uint32_t *dst = score_->begin_snapshot(true);  // no wait: the queue is in order, the scorer's thread sees the event
+    dma_->ev[score_->fill()] = fab_.compute(0).memcpy(dst, t_.hits, score_->counters() * 4);
+  } else if (rows == 1) {
+    fab_.compute(0).memcpy(score_->begin_snapshot(), t_.hits, score_->counters() * 4).wait();
+  }
   if (o_.sync) {
     score_->submit();  // inline
     choose();
@@ -138,12 +175,12 @@ void ExpertExchange::tick(int rows) {
     // 1. finish: the copy stage's batch, when its copies are done on all cards (full slab: the worker then writes the
     //    leaving experts' bytes into their extents, and the finish is one boundary later)
     if (copy_ && copy_->backing) {
-      if (back_done_.load(std::memory_order_acquire)) {
+      if (!back_done_.load(std::memory_order_acquire)) {
+        ++st_.late_worker;
+      } else if (may_finish()) {
         st_.worker_ms += copy_->worker_ms;
         finish(*copy_);
         copy_ = nullptr;
-      } else {
-        ++st_.late_worker;
       }
     } else if (copy_) {
       if (copies_done() && store_.full()) {
@@ -155,8 +192,10 @@ void ExpertExchange::tick(int rows) {
         }
         cv_.notify_one();
       } else if (copies_done()) {
-        finish(*copy_);
-        copy_ = nullptr;
+        if (may_finish()) {
+          finish(*copy_);
+          copy_ = nullptr;
+        }
       } else {
         ++st_.late_copy;
         if (++copy_->age > o_.late_limit) {
@@ -183,6 +222,15 @@ void ExpertExchange::tick(int rows) {
     score_->submit();
   }
   st_.tick_ms += ms_since(t0);
+}
+
+// A finish publishes a new placement, and the scorer then needs the counters of the snapshot that it fills, unless
+// stages 3 and 4 of this boundary give that snapshot to the scorer. False: the counters are in flight and the snapshot
+// waits, so the finish waits one boundary (the tables did not change: each step stays correct).
+bool ExpertExchange::may_finish() {
+  if (score_->can_publish()) return true;
+  ++st_.late_counters;
+  return false;
 }
 
 void ExpertExchange::read_score_stats() {
@@ -450,7 +498,7 @@ void ExpertExchange::turn_off(const std::string &why) {
 // ---- reports ---------------------------------------------------------------------------------------------------------
 
 std::string ExpertExchange::setup_line() const {
-  char b[512];
+  char b[640];
   if (o_.limit == 0) {
     std::snprintf(b, sizeof b, "on, count only (limit 0): the hit rate of the 1-row steps, no exchange; counted %s", o_.sync ? "inline" : "on the scorer thread");
     return b;
@@ -461,23 +509,24 @@ std::string ExpertExchange::setup_line() const {
                 o_.limit, o_.test_random ? ("TEST: " + std::to_string(o_.test_random) + " random exchanges per step").c_str() : "policy model::Placement",
                 spares_for(o_.limit), static_cast<double>(staging_mem_.size() * max_stride_) / 1e6, o_.half_life, o_.prior_tokens * t_.topk,
                 o_.cache_gib > 0 ? (std::to_string(o_.cache_gib).substr(0, 4) + " GiB").c_str() : "no limit", o_.sync ? o_.sync_wait_ms : o_.read_ms,
-                o_.sync ? "inline" : "on its own thread (an exchange is in the tables 3 steps after its reads)",
+                o_.sync ? "inline" : dma_ ? "on its own thread (an exchange is in the tables 3 steps after its reads; the read counters' copy is not waited)"
+                                          : "on its own thread (an exchange is in the tables 3 steps after its reads)",
                 o_.sync ? "inline (SYNC mode: an exchange is in the tables at the next step)" : (o_.worker_cpu >= 0 ? ("on CPU " + std::to_string(o_.worker_cpu)).c_str() : "not pinned"));
   return b;
 }
 
 std::string ExpertExchange::stats_line() const {
-  char b[768];
+  char b[832];
   const auto &s = st_;
   std::snprintf(b, sizeof b,
                 "hit rate %.4f (%llu of %llu picks hot, %lld 1-row steps); %lld exchanges in %lld batches, %lld dropped (%lld: pages not in the cache "
-                "in %d ms); late: worker %lld, copies %lld boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (wait for "
+                "in %d ms); late: worker %lld, copies %lld, counters %lld boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (wait for "
                 "the page cache %.2f), scorer %.3f ms per step off the step path (%lld snapshots waited; %lld results re-based on a newer placement, %lld of their exchanges "
                 "dropped)%s%s",
                 s.hit_rate(), static_cast<unsigned long long>(s.hot_picks), static_cast<unsigned long long>(s.picks), static_cast<long long>(s.steps),
                 static_cast<long long>(s.exchanges), static_cast<long long>(s.batches), static_cast<long long>(s.dropped),
                 static_cast<long long>(s.skipped_cold), o_.sync ? o_.sync_wait_ms : o_.read_ms, static_cast<long long>(s.late_worker),
-                static_cast<long long>(s.late_copy), static_cast<long long>(s.page_drops), s.steps ? s.tick_ms / static_cast<double>(s.steps) : 0.0,
+                static_cast<long long>(s.late_copy), static_cast<long long>(s.late_counters), static_cast<long long>(s.page_drops), s.steps ? s.tick_ms / static_cast<double>(s.steps) : 0.0,
                 s.batches ? s.worker_ms / static_cast<double>(s.batches) : 0.0, s.batches ? s.prefetch_ms / static_cast<double>(s.batches) : 0.0,
                 s.steps ? s.score_ms / static_cast<double>(s.steps) : 0.0, static_cast<long long>(s.late_score), static_cast<long long>(s.rebased),
                 static_cast<long long>(s.stale),

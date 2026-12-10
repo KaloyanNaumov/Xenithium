@@ -2,8 +2,9 @@
 // experts, read in place from the GGUF (layers 3, 11, 12: IQ2_XXS + IQ3_XXS, IQ2_S + IQ4_XS, IQ2_XXS + IQ4_XS).
 // Host only. For 1 and 8 rows and both cards' parts: AVX-512 and scalar give the same bits (h and y); a card blob gives
 // the same bits as the GGUF in place (dn_stride differs); y (both cards summed) is within NMSE 1e-4 of the fp32 reference
-// (moe_iq_ref, spec 6.2). Inputs: XEN_MOE_IN (raw fp32 [rows][4096] file) if set, else heavy-tailed random rows. Skips (exit 0) when
-// the GGUF is absent.
+// (moe_iq_ref, spec 6.2). Inputs: XEN_MOE_IN (raw fp32 [rows][4096] file) if set, else heavy-tailed random rows. Those checks
+// are skipped (exit 0) when the GGUF is absent. First, with no GGUF (packed_down): the down kernel on the full slab's rows
+// by card gives the bits of the GGUF order.
 #include <sys/stat.h>
 
 #include <chrono>
@@ -209,19 +210,64 @@ void golden(const std::map<std::string, xen_test_gguf::Tensor> &ix, k::MoeCpuIsa
   }
 }
 
+// The full slab's down rows by card (IqExpertStore, XEN_IQ_DN_PACK) on 4 cards: one card's part of every output row, one
+// after the other (stride 272 B for iq4_xs, 420 B for q6_k), against the GGUF order (stride = the row of all cards:
+// 1,088 B, 1,680 B). moe_cpu_iq_down gives the same bits on both, for each card, 1 and 8 rows, scalar and AVX-512, and
+// with the fast schedule's prefetch. Random super-blocks with finite scales: needs no GGUF.
+void packed_down(k::MoeCpuIsa simd) {
+  constexpr int kC = 4;
+  std::mt19937 rng(23);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (const k::IqType dn : {k::IqType::iq4_xs, k::IqType::q6_k}) {
+    const k::IqBlobLayout l = k::iq_tp_layout(H, I, kC, k::IqType::iq4_xs, dn);
+    const size_t bb = static_cast<size_t>(k::iq_block_bytes(dn)), part = static_cast<size_t>(l.dn_row_bytes()), full = kC * part;
+    CHECK(part == (dn == k::IqType::q6_k ? 420u : 272u) && full == (dn == k::IqType::q6_k ? 1680u : 1088u), "down row: %zu of %zu B", part, full);
+    std::vector<uint8_t> gguf(static_cast<size_t>(H) * full), packed(gguf.size());
+    for (uint8_t &b : gguf) b = static_cast<uint8_t>(rng());
+    for (size_t sb = 0; sb < gguf.size() / bb; ++sb) gguf[sb * bb + (dn == k::IqType::q6_k ? 209 : 1)] &= 0x3f;  // the block's fp16 d: below 2
+    for (int c = 0; c < kC; ++c)
+      for (int n = 0; n < H; ++n) std::memcpy(packed.data() + (static_cast<size_t>(c) * H + n) * part, gguf.data() + n * full + c * part, part);
+    std::vector<uint16_t> h(static_cast<size_t>(32) * l.dn_k());
+    for (uint16_t &v : h) v = f2bf(nd(rng) * 0.3f);
+    int bad = 0;
+    for (int c = 0; c < kC; ++c) {
+      k::IqExpertView vg, vp;
+      vg.down = gguf.data() + c * part, vg.dn_stride = static_cast<uint32_t>(full);
+      vp.down = packed.data() + static_cast<size_t>(c) * H * part, vp.dn_stride = static_cast<uint32_t>(part);
+      for (const uint32_t mask : {0x1u, 0xffu})
+        for (const k::MoeCpuIsa isa : {k::MoeCpuIsa::none, simd}) {
+          std::vector<float> yg(static_cast<size_t>(32) * H, 0.f), yp(yg.size(), 0.f), yf(yg.size(), 0.f);
+          k::moe_cpu_iq_down(isa, l, vg, h.data(), mask, 0, H / 16, yg.data(), H);
+          k::moe_cpu_iq_down(isa, l, vp, h.data(), mask, 0, H / 16, yp.data(), H);
+          const uint16_t *hr[8];
+          float *yr[8];
+          int nr = 0;
+          for (uint32_t mk = mask; mk; mk &= mk - 1, ++nr) {
+            const size_t r = static_cast<size_t>(__builtin_ctz(mk));
+            hr[nr] = h.data() + r * l.dn_k(), yr[nr] = yf.data() + r * H;
+          }
+          k::moe_cpu_iq_down_rows(isa, l, vp, hr, nr, 0, H / 16, yr, true);
+          if (std::memcmp(yg.data(), yp.data(), yg.size() * 4) != 0 || std::memcmp(yg.data(), yf.data(), yg.size() * 4) != 0) ++bad;
+        }
+    }
+    CHECK(bad == 0, "down type %d: %d of 16 runs on the rows by card differ from the GGUF order", static_cast<int>(dn), bad);
+  }
+}
+
 }  // namespace
 
 int main() {
+  const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
+  std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));
+  packed_down(simd);
   struct stat st;
   const char *genv = std::getenv("XEN_GLM_GGUF");  // the directory of another GGUF of this model (UD-IQ4_XS: iq3_s, iq4_xs, q6_k)
   const char *gdir = genv && *genv ? genv : xen_test_gguf::kGlmDir;
   if (stat(gdir, &st) != 0) {
-    std::printf("[SKIP] no GGUF at %s\n", gdir);
-    return 0;
+    std::printf("[SKIP] no GGUF at %s; the rows by card: %d checks, %d failures\n", gdir, g_checks, g_failures);
+    return g_failures ? 1 : 0;
   }
   std::printf("GGUF: %s\n", gdir);
-  const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
-  std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));
   const auto ix = xen_test_gguf::read_index(gdir);
   const float clamp = 10.f;
   const int layers[3] = {3, 11, 12}, experts[3] = {0, 141, 287};

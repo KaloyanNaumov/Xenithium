@@ -59,6 +59,18 @@ class MoeCombineK;
 class MoeQuadPairK;
 class MoeQuadFinishK;
 
+// XEN_MOE_CPU_JOIN (default 1; 0 = off): a step whose CPU link has no fallback and asks for the join
+// (MoeCpuLink::no_fallback and ::join: GLM's full cold slab) runs no wait launch. Its combine joins the pool: an item whose row has pool rows waits for the request
+// (cpu_wait's poll of the done word: the same request number, uncached loads, fences, bound and timeouts word) and
+// reads each pool row from the pool's y where it reads the other slots' partials, in the same slot order with the same
+// weights. The same sum: one launch fewer and no copy of the pool's rows into the partial. 0: the wait launch
+// (cpu_wait) copies them, as before. A link with a fallback always takes the wait launch.
+const bool g_cpu_join = [] {
+  const char *v = std::getenv("XEN_MOE_CPU_JOIN");
+  return !(v && *v && std::atoi(v) == 0);
+}();
+inline bool cpu_join(const MoeCpuLink &l) { return l.mail != nullptr && l.no_fallback && l.join && g_cpu_join; }
+
 // Order-preserving 16-bit image of bf16 bits: -0 -> +0, NaN -> lowest.
 inline uint32_t ordered16(uint32_t b) {  // Selects only (the early return cost the route ~0.9 us per launch)
   b = b == 0x8000u ? 0u : b;
@@ -367,12 +379,14 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
   const int T = s.shared_inter / kW;
   const int m0 = l0, m1 = l1;  // the presence table covers the list's experts
   constexpr int kItems = kM * kRouteLanes;
+  const bool iq_hot = s.iq;  // MoeRoute::hot (uniform)
   // The 64-row shape (kWide): an expert's rows are two mask words (rows 0-31, 32-63), and the table of
   // weights per (expert, row) is gone - 512 experts x 64 rows would be all of the SLM - so each lane writes its own
   // weight into the record once its expert's slot is known (rt->weight then holds a row's own slots only).
   constexpr bool kWide = kM > kStepRows32;
   constexpr int kMaskWords = kWide ? 2 : 1;
   static_assert(!kWide || !kCpu, "moe route: the CPU path stops at 32 rows");
+  const bool join = kCpu && cpu_join(cpu);  // MoeRoute::join: the combine joins the pool (XEN_MOE_CPU_JOIN)
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t, 1> mask(sycl::range<1>(kMoeMaxExperts * kMaskWords), h);  // [expert][word]
     sycl::local_accessor<uint32_t, 1> cmask(sycl::range<1>(kCpu ? kMoeMaxExperts : 1), h);  // The pool's rows per expert
@@ -548,6 +562,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             const uint8_t *b = blobs ? blobs[e - l0] : nullptr;
             uint32_t cm = 0u;
             if constexpr (kCpu) cm = cmask[e - m0];
+            if constexpr (kCpu) rt->join.at[u] = static_cast<int16_t>(cm != 0u && cr < kMoeCpuMax ? cr : -1);  // cpu_slot's reverse
             if (kCpu && cm != 0u && cr < kMoeCpuMax) {  // the pool's rows of it
               rt->cpu_slot[cr] = u;
               rt->cpu_blob[cr] = b;
@@ -568,6 +583,14 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             }
             slot_of[e - m0] = static_cast<int16_t>(u);
             ++u;
+          }
+          if (iq_hot) {  // moe_iq's hot list: this item's slots [u - cnt, u) that kept a blob, at their rank among all
+            int nh = 0;
+            for (int uu = u - cnt; uu < u; ++uu) nh += rt->blob[uu] != nullptr ? 1 : 0;
+            int hs = sycl::exclusive_scan_over_group(it.get_group(), nh, sycl::plus<int>());
+            if (i == kItems - 1) rt->hot_n = hs + nh;
+            for (int uu = u - cnt; uu < u; ++uu)
+              if (rt->blob[uu] != nullptr) rt->hot[hs++] = static_cast<int16_t>(uu);
           }
           // Each row's slots in ascending order: lane k's slot at its expert's rank among the row's listed
           // experts (ascending id = ascending slot), the ranks from the sub-group's other lanes
@@ -592,6 +615,10 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             // earlier layer's list. Safe for the pool: it reads n only when it sees a new req, and serve() copies n,
             // mask and blob at its start (a late serve of a timed-out request then serves 0 experts).
             if (n_cpu == 0) cpu.mail->n = 0;
+          }
+          if (i == 0) {  // every route launch: the combine reads join.mail (null: no join in this step)
+            rt->join.mail = join && n_cpu > 0 ? cpu.mail : nullptr;
+            rt->join.y = cpu.y, rt->join.wait_cycles = cpu.wait_cycles;
           }
           if (kCpu && n_cpu > 0) {  // uniform: x's rows to the pool, then the request
             using v4 = sycl::vec<uint32_t, 4>;
@@ -1350,6 +1377,40 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
       });
 }
 
+// ---- the CPU path's join inside the combine (XEN_MOE_CPU_JOIN) ----------------------------------------
+// cpu_wait's poll, for one combine item: uncached loads of the mailbox's done word until it holds the step's request
+// number, a system fence before each further load, bounded by `cycles`. false: timed out, and the mailbox's timeouts
+// word is raised for the host (the item then sums the partial's stale rows, as the no-fallback wait launch leaves them,
+// and still completes its wire).
+inline bool cpu_join_wait(MoeCpuMail *m, uint32_t req, uint64_t cycles) SYCL_ESIMD_FUNCTION {
+  constexpr auto uc64 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                          esimd::alignment<64>};
+  const uint32_t *dp = &m->done;
+  esimd::simd<uint32_t, 16> d = esimd::block_load<uint32_t, 16>(dp, uc64);
+  bool ok = d[0] == req;
+  if (!ok) {
+    const uint64_t t0 = esimd::rdtsc();
+    while (!ok) {
+      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+      d = esimd::block_load<uint32_t, 16>(dp, uc64);
+      ok = d[0] == req;
+      if (!ok && esimd::rdtsc() - t0 > cycles) break;
+    }
+  }
+  if (!ok) esimd::block_store<uint32_t, 16>(&m->timeouts, esimd::simd<uint32_t, 16>(1u), uc64);
+  return ok;
+}
+// N columns of one row of the pool's y (host memory): cpu_wait's uncached loads of 64 columns.
+template <int N>
+inline esimd::simd<float, N> cpu_join_row(const float *p) SYCL_ESIMD_FUNCTION {
+  constexpr auto uc256 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                           esimd::alignment<256>};
+  esimd::simd<float, N> v;
+#pragma unroll
+  for (int k = 0; k < N; k += 64) v.template select<64, 1>(k) = esimd::block_load<float, 64>(p + k, uc256);
+  return v;
+}
+
 // ---- launch 5: combine (+ all-reduce) -----------------------------------------------------------
 template <int kM, CombineSum SUM>
 sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, MoeWire wire, int parity, bf16 *out) {
@@ -1375,6 +1436,22 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
         const int n = rt->row_n[r];
         const int16_t *rs = &rt->row_slot[r][0];
         const float *wrow = &rt->weight[r][0];
+        // The pool's join (XEN_MOE_CPU_JOIN). ja[k]: the place in the pool's list of the row's slot k when the pool
+        // computed this row of it, else -1. jy: the pool's y once the request is done, for a row with pool rows; null:
+        // every slot's row comes from the partial (no join, or a timeout: the stale rows).
+        const float *jy = nullptr;
+        int16_t ja[kMoeMaxTopk];
+        if constexpr (kM <= kMoeCpuRows) {
+          if (rt->join.mail != nullptr) {
+            bool pool = false;
+            for (int k = 0; k < n; ++k) {
+              const int ci = rt->join.at[rs[k]];
+              ja[k] = static_cast<int16_t>(ci >= 0 && ((rt->cpu_mask[ci] >> r) & 1u) != 0u ? ci : -1);
+              pool = pool || ja[k] >= 0;
+            }
+            if (pool && cpu_join_wait(rt->join.mail, rt->cpu_req, rt->join.wait_cycles)) jy = rt->join.y;
+          }
+        }
         esimd::simd<float, COLS> acc(0.f);
         const float *pr = part + static_cast<size_t>(r) * H + c0;
         for (int k0 = 0; k0 < n; k0 += 8) {
@@ -1383,7 +1460,9 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
             const int u = rs[k0 + j < n ? k0 + j : n - 1];
-            pv[j] = esimd::block_load<float, COLS>(pr + static_cast<size_t>(u) * kM * H);
+            const int ci = jy != nullptr && k0 + j < n ? ja[k0 + j] : -1;
+            if (ci >= 0) pv[j] = cpu_join_row<COLS>(jy + (static_cast<size_t>(ci) * kMoeCpuRows + r) * H + c0);
+            else pv[j] = esimd::block_load<float, COLS>(pr + static_cast<size_t>(u) * kM * H);
             wv[j] = k0 + j < n ? wrow[u] : 0.f;
           }
 #pragma unroll
@@ -2036,7 +2115,9 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     // MoeShape::iq: the routed slots run moe_iq.cpp's launches; gate_up and down below then run the shared slot only
     // (live 0). Pool experts (null blob) are skipped by both, cpu_wait writes their partials as before.
     const int live_r = std::min(rows, kM) * s.topk, live = s.iq ? 0 : live_r;
-    if (s.iq) moe_iq_gate_up(q, s, kM, rows, x, w, sc, live_r);
+    IqConfig iq_cfg;
+    iq_cfg.hot = 1;  // the route launch above wrote MoeRoute::hot
+    if (s.iq) moe_iq_gate_up(q, s, kM, rows, x, w, sc, live_r, iq_cfg);
     // 5-7 rows on the 8-row shape likewise
     const int mc = (kM == 4 && rows <= 2) || (kM == 8 && rows >= 5 && rows <= 7) ? rows : 0;
     bool done = false;
@@ -2051,7 +2132,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     if (!done) e.gate_up = gate_up_ks<kM, false>(q, s, x, xr, w, sc, ks, live);
     if (s.rot)  // the routed slots' h, this card's inter_local columns ([slot][row][max(inter, shared_inter)])
       moe_hadamard_rows(q, hrows, s.inter_local(), HW, sc.h, sc.h, kHalf);
-    if (s.iq) moe_iq_down(q, s, kM, rows, w, sc, live_r);
+    if (s.iq) moe_iq_down(q, s, kM, rows, w, sc, live_r, iq_cfg);
     done = false;
     if constexpr (kM == 4) {
       if (mc == 1) e.down = down_ks<4, false, false, 1>(q, s, w, sc, dks, live, rows), done = true;
@@ -2062,7 +2143,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       if (mc == 7) e.down = down_ks<8, false, false, 7>(q, s, w, sc, dks, live, rows), done = true;
     }
     if (!done) e.down = down_ks<kM, false>(q, s, w, sc, dks, live, rows);
-    if (link.mail) e.cpu_wait = cpu_wait<kM>(q, s, x, w, sc, link);  // The pool's experts into the partials
+    if (link.mail && !cpu_join(link)) e.cpu_wait = cpu_wait<kM>(q, s, x, w, sc, link);  // The pool's experts into the partials (else: the combine joins them)
   }
   if (sc.stamps) stamp(q, sc.stamps + 2);
   e.combine = combine_by_wire<kM>(q, s, rows, sc, wire, parity, out);

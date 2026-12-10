@@ -18,8 +18,8 @@
 // Rows: a call carries 1..rows_cap consecutive tokens of ONE sequence, all final (no speculative rows: this build runs
 // without speculative decoding). The state after the call is the state after its last row.
 // Launches: qkv GEMM (int8), lr GEMM (bf16: fa | ga | beta), core (conv, decay, recurrence, gated norm; one work-group
-// per head), out GEMM (int8, fp32 partials), pair_reduce. The core reads its head's f_b and g_b rows itself (2 x 32 KB per
-// head) instead of through two more launches.
+// per head, or per segment and head: KdaSegs), out GEMM (int8, fp32 partials), pair_reduce. The core reads its head's
+// f_b and g_b rows itself (2 x 32 KB per head) instead of through two more launches.
 // Rounding: the projections stay fp32 from the GEMMs, except fa and ga, which round to bf16 before the f_b and g_b dots
 // (the prompt path runs those dots as bf16 GEMMs). The other bf16 points are y (the out GEMM's input) and out.
 #pragma once
@@ -62,10 +62,15 @@ sycl::event kda_state_reset(sycl::queue &q, const KdaShape &s, const KdaState &s
 // its own sequence. The core reads each segment's state slot (record int kSegSlot) on the device and uses that copy of
 // S and the conv tail. The default (rec null, or a stride below kSegRec) = one segment on copy 0: kda_decode as before.
 // Each row gets what a step of its own sequence alone computes for it, bit for bit.
+// The segments of one call are different sequences: no two of them have the same state slot. The caller checks it (the
+// records are device memory; glm53 Model::step_segs does). With more than one segment the core runs one work-group per
+// (segment, head), and two segments on one slot would load and store the same state at the same time
+// (XEN_KDA_SEG_GRID, kda.cpp; 0 = one work-group per head, the segments in order).
 struct KdaSegs {
   const int32_t *rec = nullptr;  // device: the segment records, `stride` ints apart
   int stride = 0;
   int seg_rows = 0;  // rows per segment (0 = all rows, one segment)
+  int grid = -1;     // the gate only: 0 / 1 = this call's grid without / with the segment dimension (-1: XEN_KDA_SEG_GRID)
 };
 
 // Every buffer holds row_shape(rows_cap) rows (the GEMMs' row shape).

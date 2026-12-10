@@ -15,6 +15,9 @@
 //   out: against the sum over cards of kda_ref_out of each card's device y: within 2^-7 of max(|ref|, row rms), <= 1 %
 //   differ (each card quantises its own attn_output slice, so a one-card run is a different model: no comparison).
 // - two cards: both cards' out are the same bits.
+// - several sequences in one call (KdaSegs): 4 sequences on 4 state slots, one step of 4 segments of 1, 2 and 3 rows.
+//   One work-group per (segment, head) (XEN_KDA_SEG_GRID, the default) and one per head give the same bits (y, out,
+//   every slot's S and conv tail), and both give the bits of each sequence's rows in a call of their own.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -105,6 +108,7 @@ Layer load_layer(int layer) {
 
 // ---- one card's buffers ----
 constexpr int kTokens = 64;
+constexpr int kSlots = 4;  // state copies (KdaSegs); the runs of one sequence use copy 0
 
 struct Card {
   sycl::queue *q = nullptr;
@@ -116,6 +120,7 @@ struct Card {
   k::PairWire wire;
   k::PairRowsWire rwire;  // kda_rows' sum
   bf16 *x = nullptr, *out = nullptr;
+  int32_t *seg = nullptr;  // [kSlots][kSegRec]: the segment records
   std::vector<void *> mem;
 };
 template <typename T>
@@ -206,8 +211,9 @@ Card make_card(xenithium::Fabric &f, int c, const Layer &m, int cards) {
     return p;
   };
   constexpr size_t kR = kTokens;  // kda_rows takes up to all the tokens in one call
-  d.st.S = static_cast<float *>(dev(k::kda_S_elems(s) * 4));
-  d.st.win = static_cast<float *>(dev(k::kda_win_elems(s) * 4));
+  d.st.S = static_cast<float *>(dev(kSlots * k::kda_S_elems(s) * 4));
+  d.st.win = static_cast<float *>(dev(kSlots * k::kda_win_elems(s) * 4));
+  d.seg = static_cast<int32_t *>(dev(kSlots * k::kSegRec * 4));
   d.sc.proj = static_cast<float *>(dev(kR * s.qkv_n() * 4));
   d.sc.lr = static_cast<float *>(dev(kR * s.lr_n() * 4));
   d.sc.core = static_cast<bf16 *>(dev(kR * W * 2));
@@ -359,6 +365,99 @@ void check(const char *tag, std::vector<Card> &cards, const Ref &ref, const Trac
   }
 }
 
+// ---- several sequences in one call ----
+// Sequence g: the tokens [g x kSeqTok, ...) of x on state slot kSeqSlot[g]: 8 tokens of history (one call of one
+// segment), then the step's `sr` rows. What the step left: its y and out rows (segment g = rows [g sr, + sr)) and
+// every slot's S and conv tail, per card.
+constexpr int kSeqTok = 12, kSeqHist = 8;
+constexpr int kSeqSlot[kSlots] = {2, 0, 3, 1};
+constexpr int kAlone = -2;  // run_segs' grid: each sequence's rows in a call of their own (one segment)
+struct SegRun {
+  std::vector<std::vector<float>> y, out, S, win;
+  bool operator==(const SegRun &o) const { return y == o.y && out == o.out && S == o.S && win == o.win; }
+};
+// One kda_decode on every card: the rows of the tokens `tok`, the segments from record seg0 on. parity: the wire's.
+void segs_call(std::vector<Card> &cards, const std::vector<float> &x, const std::vector<int> &tok, int seg0, int seg_rows, int grid, int &parity) {
+  const int C = static_cast<int>(cards.size()), H = cards[0].s.hidden;
+  std::vector<float> xs;
+  for (const int t : tok) xs.insert(xs.end(), x.begin() + static_cast<size_t>(t) * H, x.begin() + static_cast<size_t>(t + 1) * H);
+  const auto xb = bits(xs);
+  for (auto &d : cards) d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
+  for (auto &d : cards)
+    k::kda_decode(*d.q, d.s, static_cast<int>(tok.size()), d.x, d.w, d.st, d.sc, C > 1 ? &d.wire : nullptr, parity, d.out,
+                  k::KdaSegs{d.seg + static_cast<size_t>(seg0) * k::kSegRec, k::kSegRec, seg_rows, grid});
+  for (auto &d : cards) d.q->wait_and_throw();
+  parity ^= 1;
+}
+// The 4 sequences' histories from empty states (the records go to the cards first).
+void segs_history(std::vector<Card> &cards, const std::vector<float> &x, int &parity) {
+  std::vector<int32_t> rec(static_cast<size_t>(kSlots) * k::kSegRec, 0);
+  for (int g = 0; g < kSlots; ++g) rec[static_cast<size_t>(g) * k::kSegRec + k::kSegSlot] = kSeqSlot[g];
+  for (auto &d : cards) {
+    d.q->memcpy(d.seg, rec.data(), rec.size() * 4).wait();
+    for (int sl = 0; sl < kSlots; ++sl) k::kda_state_reset(*d.q, d.s, d.st, sl).wait();
+  }
+  for (int g = 0; g < kSlots; ++g) {
+    std::vector<int> tok(kSeqHist);
+    for (int j = 0; j < kSeqHist; ++j) tok[static_cast<size_t>(j)] = g * kSeqTok + j;
+    segs_call(cards, x, tok, g, 0, -1, parity);
+  }
+}
+std::vector<int> segs_tokens(int g0, int n, int sr) {  // the step's rows of sequences [g0, g0 + n)
+  std::vector<int> tok;
+  for (int g = g0; g < g0 + n; ++g)
+    for (int j = 0; j < sr; ++j) tok.push_back(g * kSeqTok + kSeqHist + j);
+  return tok;
+}
+void segs_states(std::vector<Card> &cards, SegRun &r) {
+  r.S.clear(), r.win.clear();
+  for (auto &d : cards) {
+    r.S.push_back(rd(*d.q, d.st.S, kSlots * k::kda_S_elems(d.s)));
+    r.win.push_back(rd(*d.q, d.st.win, kSlots * k::kda_win_elems(d.s)));
+  }
+}
+SegRun run_segs(std::vector<Card> &cards, const std::vector<float> &x, int sr, int grid, int &parity) {
+  const int C = static_cast<int>(cards.size()), H = cards[0].s.hidden, W = cards[0].s.width();
+  segs_history(cards, x, parity);
+  SegRun r;
+  r.y.assign(C, std::vector<float>(static_cast<size_t>(kSlots) * sr * W));
+  r.out.assign(C, std::vector<float>(static_cast<size_t>(kSlots) * sr * H));
+  const auto take = [&](int row0, int rows) {  // the last call's rows -> the run's rows from row0
+    for (int c = 0; c < C; ++c) {
+      const auto y = rd16(*cards[c].q, cards[c].sc.core, static_cast<size_t>(rows) * W);
+      const auto o = rd16(*cards[c].q, cards[c].out, static_cast<size_t>(rows) * H);
+      std::copy(y.begin(), y.end(), r.y[c].begin() + static_cast<size_t>(row0) * W);
+      std::copy(o.begin(), o.end(), r.out[c].begin() + static_cast<size_t>(row0) * H);
+    }
+  };
+  if (grid == kAlone) {
+    for (int g = 0; g < kSlots; ++g) {
+      segs_call(cards, x, segs_tokens(g, 1, sr), g, 0, -1, parity);
+      take(g * sr, sr);
+    }
+  } else {
+    segs_call(cards, x, segs_tokens(0, kSlots, sr), 0, sr, grid, parity);
+    take(0, kSlots * sr);
+  }
+  segs_states(cards, r);
+  return r;
+}
+
+// The last test of a case: it leaves the wire's parity as it comes.
+void test_segs(std::vector<Card> &cards, const std::vector<float> &x, const char *tag) {
+  char what[256];
+  int parity = 0;
+  for (int sr = 1; sr <= 3; ++sr) {
+    const SegRun alone = run_segs(cards, x, sr, kAlone, parity), heads = run_segs(cards, x, sr, 0, parity), grid = run_segs(cards, x, sr, 1, parity);
+    std::snprintf(what, sizeof what, "%s: %d sequences x %d row(s), one work-group per head: each sequence's bits of a call of its own (y, out, S, conv tail)", tag, kSlots, sr);
+    expect(heads == alone, what);
+    std::snprintf(what, sizeof what, "%s: %d sequences x %d row(s), one work-group per (segment, head): the bits of one per head (y, out, S, conv tail)", tag, kSlots, sr);
+    expect(grid == heads, what);
+  }
+  for (auto &d : cards)
+    if (d.wire.error) expect(rd(*d.q, d.wire.error, 1)[0] == 0, "segments: no timed-out wait");
+}
+
 void test_case(xenithium::Fabric &f, const Layer &m, int C, float scale, const Ref &ref, const std::vector<float> &x) {
   std::vector<Card> cards;
   for (int c = 0; c < C; ++c) cards.push_back(make_card(f, c, m, C));
@@ -421,6 +520,7 @@ void test_case(xenithium::Fabric &f, const Layer &m, int C, float scale, const R
     std::snprintf(what, sizeof what, "%s: the state before a 4-row step + kda_replay of %d rows gives the bits of a %d-row step (S, conv tail)", tag, kept, kept);
     expect(moved && state() == want, what);
   }
+  test_segs(cards, x, tag);
   for (auto &d : cards) free_card(f, d);
 }
 

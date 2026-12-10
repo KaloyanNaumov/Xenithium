@@ -19,6 +19,11 @@
 //         from its extent; the leaving expert's bytes go from its card blobs into a spare extent, and its pins read the
 //         map's bytes there. No read reaches the drive. An extent that an older pin holds is not given out.
 //      d. The extents do not fit (host_reserve_bytes): the cache of slots and its warm read.
+//   6. XEN_IQ_DN_PACK, on a second pack whose cards' parts tile a down row (inner 2,048 on 4 cards, as glm53; iq4_xs and
+//      q6_k down). On (default): a pinned view's down rows have the stride of one card's part (272 B of 1,088 B; 420 B of
+//      1,680 B), card c's rows start at c x (rows x part) of the expert's down data, and they are the map's bytes. An
+//      exchange and its reverse (an expert comes back from the extent that back_fill wrote) give the map's bytes, and no
+//      read reaches the drive. =0: the same with the GGUF row stride. (Pack 1's cards share super-blocks: never packed.)
 // The folder: XEN_TEST_DIR, else /srv/data when it can be written (tmpfs refuses O_DIRECT: the store then reads
 // buffered, and the test prints that), else /tmp.
 #include <unistd.h>
@@ -65,23 +70,26 @@ using kernels::IqType;
 constexpr int kHidden = 256, kInter = 2304, kExperts = 8, kCards = 4, kSlots = 2;
 uint64_t g_at[kSlots][3], g_per[kSlots][3];  // make_pack: each tensor's offset in the shard and one expert's bytes
 
-IqStoreConfig config() {
+constexpr int kInterTile = 2048;  // test 6's pack: 512 inner columns for each card, so the cards' parts tile a down row (glm53)
+
+IqStoreConfig config(int inter = kInter) {
   IqStoreConfig c;
-  c.first_layer = 3, c.layers = kSlots, c.experts = kExperts, c.hidden = kHidden, c.inter = kInter, c.cards = kCards;
+  c.first_layer = 3, c.layers = kSlots, c.experts = kExperts, c.hidden = kHidden, c.inter = inter, c.cards = kCards;
   return c;
 }
 
-// Writes <dir>/shard.bin and <dir>/native/XIQ.json.
-void make_pack(const std::string &dir) {
-  const IqType dn[kSlots] = {IqType::q4_k, IqType::q6_k};
-  const char *dn_name[kSlots] = {"q4_k", "q6_k"};
+// Writes <dir>/shard.bin and <dir>/native/XIQ.json: q4_k gate / up, down rows of types dn0 (slot 0) and dn1 (slot 1).
+void make_pack(const std::string &dir, int inter = kInter, IqType dn0 = IqType::q4_k, IqType dn1 = IqType::q6_k) {
+  const IqType dn[kSlots] = {dn0, dn1};
+  const auto name_of = [](IqType t) { return t == IqType::q4_k ? "q4_k" : t == IqType::q6_k ? "q6_k" : "iq4_xs"; };
+  const char *dn_name[kSlots] = {name_of(dn0), name_of(dn1)};
   std::vector<uint8_t> bytes(1000);  // the first tensor starts at 1,000
   std::string layers;
   const std::string file = dir + "/shard.bin";
   for (int m = 0; m < kSlots; ++m) {
-    const kernels::IqBlobLayout l = kernels::iq_tp_layout(kHidden, kInter, kCards, IqType::q4_k, dn[m]);
-    const uint64_t gu = static_cast<uint64_t>(kInter) * l.gu_row_bytes() * kExperts;
-    const uint64_t down = static_cast<uint64_t>(kHidden) * (kInter / 256) * kernels::iq_block_bytes(dn[m]) * kExperts;
+    const kernels::IqBlobLayout l = kernels::iq_tp_layout(kHidden, inter, kCards, IqType::q4_k, dn[m]);
+    const uint64_t gu = static_cast<uint64_t>(inter) * l.gu_row_bytes() * kExperts;
+    const uint64_t down = static_cast<uint64_t>(kHidden) * (inter / 256) * kernels::iq_block_bytes(dn[m]) * kExperts;
     const uint64_t n[3] = {gu, gu, down};
     const char *name[3] = {"gate", "up", "down"};
     layers += std::string(m ? "," : "") + "{\"m\":" + std::to_string(m) + ",\"layer\":" + std::to_string(3 + m) + ",\"gu\":\"q4_k\",\"dn\":\"" + dn_name[m] + "\"";
@@ -101,7 +109,7 @@ void make_pack(const std::string &dir) {
   struct stat st {};
   ::stat(file.c_str(), &st);
   std::filesystem::create_directories(dir + "/native");
-  std::ofstream(dir + "/native/XIQ.json") << "{\"format\":\"XIQ1\",\"hidden\":" << kHidden << ",\"inter\":" << kInter << ",\"experts\":" << kExperts
+  std::ofstream(dir + "/native/XIQ.json") << "{\"format\":\"XIQ1\",\"hidden\":" << kHidden << ",\"inter\":" << inter << ",\"experts\":" << kExperts
                                           << ",\"first_layer\":3,\"shards\":[{\"file\":\"" << file << "\",\"size\":" << bytes.size()
                                           << ",\"mtime\":" << static_cast<long long>(st.st_mtime) << "}],\"layers\":[" << layers << "]}";
   CHECK(bytes.size() % 4096 != 0, "the shard must end off a 4 KiB border");
@@ -112,12 +120,12 @@ bool wait_ready(const IqPin &p) {
   return p.ready == nullptr || p.ready->load() != 0;
 }
 
-// One card's view against the map's view of the same expert.
-bool same_bytes(const IqExpertStore &st, int m, int e, int c, const kernels::IqExpertView &v) {
+// One card's view against the map's view of the same expert. stride: the view's down row stride (0: the map's).
+bool same_bytes(const IqExpertStore &st, int m, int e, int c, const kernels::IqExpertView &v, uint32_t stride = 0) {
   const kernels::IqBlobLayout &l = st.layout(m);
   const kernels::IqExpertView w = st.cold_view(m, e, c);
   const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes(), row = static_cast<size_t>(l.dn_row_bytes());
-  bool ok = v.dn_stride == w.dn_stride && std::memcmp(v.gate, w.gate, gu) == 0 && std::memcmp(v.up, w.up, gu) == 0;
+  bool ok = v.dn_stride == (stride ? stride : w.dn_stride) && std::memcmp(v.gate, w.gate, gu) == 0 && std::memcmp(v.up, w.up, gu) == 0;
   for (int n = 0; ok && n < l.hidden; ++n) ok = std::memcmp(v.down + static_cast<size_t>(n) * v.dn_stride, w.down + static_cast<size_t>(n) * w.dn_stride, row) == 0;
   return ok;
 }
@@ -268,6 +276,30 @@ void test_lru(const std::string &dir, uint64_t slot_bytes) {
   CHECK(after_decode >= 1, "the control: the same reads as decode reads must evict a warm expert (the clock), %llu did", static_cast<unsigned long long>(after_decode));
 }
 
+// One exchange in the full slab with the store calls of ExpertExchange (start_copies, fill_back, finish), host blobs in
+// place of VRAM: expert `in` enters (its card blobs from its extent), expert `out` leaves (its bytes into a spare extent).
+// Returns the leaving expert's extent, or -1 when the entering expert's blobs or the leaving expert's pinned views
+// (down rows at `stride`; 0: the map's) differ from the map's bytes.
+int exchange(IqExpertStore &st, int m, int in, int out, uint32_t stride = 0) {
+  uint8_t *to[kCards], *old[kCards];
+  const int x = st.back_take(m);
+  if (x < 0 || !st.spare_take(m, to) || !st.gather_cards(m, in, to)) return -1;
+  for (int c = 0; c < kCards; ++c) old[c] = const_cast<uint8_t *>(st.card_blob(m, out, c));
+  st.back_fill(m, out, x, old);
+  st.relocate(m, in, to, true);
+  st.relocate(m, out, nullptr, false, x);
+  st.spare_put(m, old);
+  bool ok = true;
+  std::vector<uint8_t> blob(st.layout(m).stride);
+  for (int c = 0; c < kCards; ++c) {
+    st.gather(m, in, c, blob.data());
+    const IqPin p = st.pin(IqExpertStore::handle(m, out), c);
+    ok = ok && std::memcmp(st.card_blob(m, in, c), blob.data(), blob.size()) == 0 && p.slot == x && p.ready->load() == 1 && same_bytes(st, m, out, c, p.view, stride);
+    if (p.slot >= 0) st.unpin(p.slot);
+  }
+  return ok ? x : -1;
+}
+
 // 5: the full slab. lru_slot_bytes: one slot of the cache of slots on this pack
 void test_full(const std::string &dir, uint64_t lru_slot_bytes) {
   std::vector<double> rank(static_cast<size_t>(kSlots) * kExperts, 0.0);
@@ -330,32 +362,13 @@ void test_full(const std::string &dir, uint64_t lru_slot_bytes) {
         static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.shared), static_cast<unsigned long long>(s.overflow),
         static_cast<unsigned long long>(s.late_reads), static_cast<unsigned long long>(s.late_read_bytes), static_cast<unsigned long long>(s.reads));
 
-  // c: the store calls of ExpertExchange (start_copies, fill_back, finish). Returns the leaving expert's extent, or -1
-  const auto exchange = [&](int m, int in, int out) {
-    uint8_t *to[kCards], *old[kCards];
-    const int x = st.back_take(m);
-    if (x < 0 || !st.spare_take(m, to) || !st.gather_cards(m, in, to)) return -1;
-    for (int c = 0; c < kCards; ++c) old[c] = const_cast<uint8_t *>(st.card_blob(m, out, c));
-    st.back_fill(m, out, x, old);
-    st.relocate(m, in, to, true);
-    st.relocate(m, out, nullptr, false, x);
-    st.spare_put(m, old);
-    bool ok = true;
-    std::vector<uint8_t> blob(st.layout(m).stride);
-    for (int c = 0; c < kCards; ++c) {
-      st.gather(m, in, c, blob.data());
-      const IqPin p = st.pin(IqExpertStore::handle(m, out), c);
-      ok = ok && std::memcmp(st.card_blob(m, in, c), blob.data(), blob.size()) == 0 && p.slot == x && p.ready->load() == 1 && same_bytes(st, m, out, c, p.view);
-      if (p.slot >= 0) st.unpin(p.slot);
-    }
-    return ok ? x : -1;
-  };
+  // c
   const IqPin held = st.pin(IqExpertStore::handle(0, 3), 0);  // a pool request from before the exchange
-  CHECK(exchange(0, 3, 1) >= 0, "exchange in slot 0: the entering expert's blobs or the leaving expert's extent differ from the map's bytes");
+  CHECK(exchange(st, 0, 3, 1) >= 0, "exchange in slot 0: the entering expert's blobs or the leaving expert's extent differ from the map's bytes");
   CHECK(st.back_take(0) < 0 && same_bytes(st, 0, 3, 0, held.view), "a pin holds the extent that expert 3 left: it must not be given out, and its bytes must stay");
   st.unpin(held.slot);
-  CHECK(exchange(0, 5, 4) == held.slot, "the second exchange in slot 0 must write the leaving expert into the extent that expert 3 left");
-  CHECK(exchange(1, 6, 2) >= 0, "exchange in slot 1 (q6_k down): the blobs or the extent differ from the map's bytes");
+  CHECK(exchange(st, 0, 5, 4) == held.slot, "the second exchange in slot 0 must write the leaving expert into the extent that expert 3 left");
+  CHECK(exchange(st, 1, 6, 2) >= 0, "exchange in slot 1 (q6_k down): the blobs or the extent differ from the map's bytes");
   bool threw = false;
   try {
     st.relocate(0, 6, nullptr, false);
@@ -383,6 +396,66 @@ void test_full(const std::string &dir, uint64_t lru_slot_bytes) {
         "8 KiB reserved: the cache of slots (on %d, full %d, slot %llu B), warm read of the 2 cold experts with a count (%llu experts, %d of %d slots free)",
         static_cast<int>(lru.direct()), static_cast<int>(lru.full()), static_cast<unsigned long long>(s.slot_bytes),
         static_cast<unsigned long long>(s.warm_experts), s.free_slots, s.slots);
+}
+
+// 6: the full slab's down data by card (XEN_IQ_DN_PACK), on the pack whose cards' parts tile a down row. `dir`: that pack.
+void test_pack(const std::string &dir) {
+  std::vector<double> rank(static_cast<size_t>(kSlots) * kExperts, 0.0);
+  rank[1] = 900, rank[4] = 800, rank[6] = 700, rank[kExperts + 2] = 900, rank[kExperts + 5] = 800, rank[kExperts + 7] = 700;  // the 6 hot experts
+  const IqType dn[kSlots] = {IqType::iq4_xs, IqType::q6_k};
+  uint32_t part[kSlots], full[kSlots];  // a down row's bytes: one card's part, all cards
+  int64_t blobs = 4096;
+  for (int m = 0; m < kSlots; ++m) {
+    const kernels::IqBlobLayout l = kernels::iq_tp_layout(kHidden, kInterTile, kCards, IqType::q4_k, dn[m]);
+    part[m] = static_cast<uint32_t>(l.dn_row_bytes()), full[m] = static_cast<uint32_t>(kCards * l.dn_row_bytes());
+    blobs += 4 * static_cast<int64_t>(l.stride);  // 3 hot, 1 spare
+  }
+  CHECK(part[0] == 272 && full[0] == 1088 && part[1] == 420 && full[1] == 1680, "down row bytes: iq4_xs %u of %u, q6_k %u of %u (272 of 1,088; 420 of 1,680)",
+        part[0], full[0], part[1], full[1]);
+  setenv("XEN_DIRECT_CACHE_GIB", "0.25", 1);
+  IqStoreOptions o;
+  o.model_dir = dir, o.hot_bytes_per_card = blobs, o.populate = false, o.threads = 2, o.rank = &rank, o.spares = 1;
+  o.direct_lru = o.direct_full = true;
+  for (const bool pack : {true, false}) {
+    setenv("XEN_IQ_DN_PACK", pack ? "1" : "0", 1);
+    IqExpertStore st(config(kInterTile));
+    st.load(o);
+    CHECK(st.full() && st.hot_count(0) == 3 && st.hot_count(1) == 3, "pack %d: full slab %d, %d and %d hot experts (3 and 3)", static_cast<int>(pack),
+          static_cast<int>(st.full()), st.hot_count(0), st.hot_count(1));
+    // every cold expert's pins: the map's bytes; packed: card c's rows start at c x (rows x part) and follow each other
+    int bad = 0, order_bad = 0;
+    for (int m = 0; m < kSlots; ++m) {
+      const uint32_t stride = pack ? part[m] : full[m];
+      for (int e = 0; e < kExperts; ++e) {
+        if (st.hot(m, e)) continue;
+        const uint8_t *down0 = nullptr;
+        for (int c = 0; c < kCards; ++c) {
+          const IqPin p = st.pin(IqExpertStore::handle(m, e), c);
+          if (p.ready == nullptr || p.ready->load() != 1 || !same_bytes(st, m, e, c, p.view, stride)) ++bad;
+          if (c == 0) down0 = p.view.down;
+          if (p.view.down != down0 + static_cast<size_t>(c) * (pack ? static_cast<size_t>(kHidden) * part[m] : part[m])) ++order_bad;
+          if (p.slot >= 0) st.unpin(p.slot);
+        }
+      }
+    }
+    CHECK(bad == 0 && order_bad == 0, "pack %d: %d pinned views differ from the map's bytes or stride, %d cards' rows are not at their place", static_cast<int>(pack),
+          bad, order_bad);
+    // promote + evict, then the evicted expert back (its card blobs from the extent that back_fill wrote)
+    for (int m = 0; m < kSlots; ++m) {
+      const uint32_t stride = pack ? part[m] : full[m];
+      const int in = 3, out = m ? 2 : 1;
+      CHECK(exchange(st, m, in, out, stride) >= 0, "pack %d slot %d: the entering expert's blobs or the leaving expert's extent differ from the map's bytes",
+            static_cast<int>(pack), m);
+      CHECK(exchange(st, m, out, in, stride) >= 0, "pack %d slot %d: the expert that left does not come back from its extent with the map's bytes",
+            static_cast<int>(pack), m);
+    }
+    const IqDirectStats s = st.direct_stats();
+    CHECK(s.backs == 4 && s.late_reads == 0 && s.late_read_bytes == 0 && s.misses == 0 && s.overflow == 0 && s.reads == 10,
+          "pack %d: after 4 exchanges: %llu back, %llu late reads (%llu B), %llu misses, %llu overflow, %llu reads", static_cast<int>(pack),
+          static_cast<unsigned long long>(s.backs), static_cast<unsigned long long>(s.late_reads), static_cast<unsigned long long>(s.late_read_bytes),
+          static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.overflow), static_cast<unsigned long long>(s.reads));
+  }
+  unsetenv("XEN_IQ_DN_PACK");
 }
 
 // XEN_DIRECT_LRU=0: the map, as before
@@ -416,6 +489,9 @@ int main() {
     test_lru(tmpl, slot_bytes);
     test_full(tmpl, slot_bytes);
     test_off(tmpl, slot_bytes);
+    std::filesystem::create_directories(tmpl + "/tile");
+    make_pack(tmpl + "/tile", kInterTile, IqType::iq4_xs, IqType::q6_k);
+    test_pack(tmpl + "/tile");
   } catch (const std::exception &e) {
     ++g_failures;
     std::printf("[FAIL] exception: %s\n", e.what());

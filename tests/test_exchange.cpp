@@ -261,6 +261,7 @@ int main(int argc, char **argv) {
     xo.on = true;
     xo.limit = limit;
     xo.cache_gib = cache_gib;
+    if (const char *v = std::getenv("XEN_XCHG_ASYNC_TICK"); v == nullptr || std::strcmp(v, "0") != 0) xo.async_tick = true;  // as glm53 sets it
     c::ExpertExchange xchg(fab, store, t, xo);
     std::printf("exchange: %s\n", xchg.setup_line().c_str());
 

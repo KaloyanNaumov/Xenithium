@@ -240,6 +240,7 @@ int run(sycl::queue &q, const std::string &dir) {
   link.mail = mail, link.x = xh, link.y = yh, link.state = state;
   link.min_rows = 1, link.min_cold = 1;  // every cold pick goes to the pool: no kernel can read a handle
   link.no_fallback = true;               // the same after a timeout
+  link.join = true;                      // as glm53: the combine joins the pool's rows (XEN_MOE_CPU_JOIN=0: the wait launch)
   const k::MoeCpuIsa isa = k::moe_cpu_detect("auto");
   const char *core_env = std::getenv("XEN_CPU_IQ_CORE");
   std::unique_ptr<k::MoeCpuPool> pool;

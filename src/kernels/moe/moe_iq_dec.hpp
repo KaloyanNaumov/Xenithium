@@ -45,14 +45,12 @@ inline simd<float, G *W / 2> half_sum(simd<float, G * W> v) SYCL_ESIMD_FUNCTION 
   return a + b;
 }
 
-// NB x 256 bf16 values -> int8 per 32-group (q, 4 per dword) and the group scales d (v = d q).
+// G groups of 32 values (bf16 values in fp32) -> int8 per 32-group (q, 4 per dword) and the group scales d (v = d q).
 // IL: each 32-group in pair order (v0, v16, v1, v17, ...), the order of IQ4_XS's pair table.
-template <int NB, bool IL>
-inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB * 8> &d) SYCL_ESIMD_FUNCTION {
-  constexpr int N = NB * kQK, G = NB * 8;
-  simd<float, N> v;
-#pragma unroll
-  for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(128 * i) = simd<float, 128>(esimd::block_load<bf16, 128>(src + 128 * i));
+// The one rule of every quantiser (iq_quant, gate_up's fused h record): the same expressions, so the same bits.
+template <int G, bool IL>
+inline void iq_quant_v(simd<float, G * 32> v, simd<int32_t, G * 8> &q, simd<float, G> &d) SYCL_ESIMD_FUNCTION {
+  constexpr int N = G * 32;
   const simd<float, G> amax = half_max<G, 2>(half_max<G, 4>(half_max<G, 8>(half_max<G, 16>(half_max<G, 32>(esimd::abs(v))))));
   d = amax * (1.f / 127.f);
   simd<float, G> id = 127.f / amax;
@@ -68,6 +66,15 @@ inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB 
   }
   simd<int8_t, N> q8 = r;
   q = q8.template bit_cast_view<int32_t>();
+}
+// NB x 256 bf16 values at src.
+template <int NB, bool IL>
+inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB * 8> &d) SYCL_ESIMD_FUNCTION {
+  constexpr int N = NB * kQK;
+  simd<float, N> v;
+#pragma unroll
+  for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(128 * i) = simd<float, 128>(esimd::block_load<bf16, 128>(src + 128 * i));
+  iq_quant_v<NB * 8, IL>(v, q, d);
 }
 
 // ---- decoders: one super-block -> 64 dwords of signed int8 weights + scales ------------------------------------------

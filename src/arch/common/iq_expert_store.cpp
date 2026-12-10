@@ -169,6 +169,29 @@ void uncut_dn(const kernels::IqBlobLayout &l, int card, const uint8_t *src, uint
   uint8_t *d = dst + static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
   for (int n = 0; n < l.hidden; ++n) std::memcpy(d + static_cast<size_t>(n) * full, src + static_cast<size_t>(n) * row, row);
 }
+// The full slab's packed down data (XEN_IQ_DN_PACK, full_setup): an expert's down data from the GGUF order
+// [output row][card] to [card][output row], in place (one element = one card's dn_row_bytes of one row; the cards' parts
+// tile the row). Each element goes straight to its place, round the cycles of the transposition: no second copy of the
+// data (a bit for each element and one element of scratch).
+void pack_dn(const kernels::IqBlobLayout &l, uint8_t *d) {
+  const size_t row = static_cast<size_t>(l.dn_row_bytes()), R = static_cast<size_t>(l.hidden), C = static_cast<size_t>(l.cards), n = R * C;
+  std::vector<uint64_t> seen((n + 63) / 64, 0);
+  std::vector<uint8_t> a(row);
+  for (size_t i = 0; i < n; ++i) {
+    if ((seen[i / 64] >> (i % 64)) & 1u) continue;
+    std::memcpy(a.data(), d + i * row, row);
+    for (size_t j = i;;) {  // the element in `a` came from place j = row j / C, card j % C
+      const size_t to = j % C * R + j / C;
+      seen[to / 64] |= 1ull << (to % 64);
+      if (to == i) {
+        std::memcpy(d + i * row, a.data(), row);
+        break;
+      }
+      std::swap_ranges(a.begin(), a.end(), d + to * row);
+      j = to;
+    }
+  }
+}
 // Zero the bytes of a card blob that no section covers (the 64-byte gaps, the tail up to the stride).
 void zero_pad(const kernels::IqBlobLayout &l, uint8_t *blob) {
   const size_t gu = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
@@ -1202,6 +1225,13 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   const char *rd = std::getenv("XEN_DIRECT_READERS");
   dreaders_n_ = rd != nullptr && *rd ? std::clamp(std::atoi(rd), 1, 64) : 4;
   dfull_ = direct_ = true;
+  // XEN_IQ_DN_PACK (default on; 0 = off): an extent holds its expert's down data as [card][output row][the card's bytes
+  // of the row] in place of the GGUF order [output row][card], in the slots where the cards' parts tile a row (h_pad 0:
+  // GLM). A card's pool then reads its rows next to each other: stride 272 B in place of 1,088 B (iq4_xs on 4 cards),
+  // 420 B in place of 1,680 B (q6_k). The same bytes in the same memory: the readers repack each expert in place before
+  // its `ready`. 0: every extent keeps the GGUF order, and a pin's view has the map's stride.
+  const char *pk = std::getenv("XEN_IQ_DN_PACK");
+  dpack_ = pk == nullptr || std::strcmp(pk, "0") != 0;
   const auto t0 = clk::now();
   for (const int x : order) dq_warm_.push_back({x, false, true});
   dwarm_out_ = cold;
@@ -1218,6 +1248,9 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
                cold, static_cast<double>(cold_bytes) / g, static_cast<double>(stats_.cold_bytes) / g, static_cast<double>(one_size_bytes) / g,
                static_cast<int>(dfree_.size()), static_cast<double>(need - cold_bytes) / g, static_cast<double>(bound) / g, sec, dreaders_n_,
                sec > 0 ? static_cast<double>(dready_bytes_) * 1e-6 / sec : 0.0, static_cast<unsigned long long>(dbuffered_.load()));
+  int packed = 0;
+  for (int m = 0; m < L; ++m) packed += dn_packed(m) ? 1 : 0;
+  std::fprintf(stderr, "iq store: full slab: down rows packed by card in %d of %d slots (XEN_IQ_DN_PACK)\n", packed, L);
   return true;
 }
 
@@ -1285,6 +1318,10 @@ void IqExpertStore::direct_reader() {
       // The CPU pool's workers wait for this expert and have no other source: as a failed read under the map (SIGBUS)
       std::fprintf(stderr, "iq store: direct cache: the read of slot %d expert %d failed (%s)\n", m, e, std::strerror(errno));
       std::abort();
+    }
+    if (dn_packed(m)) {
+      const DirectParts dp = direct_parts(m, e);
+      pack_dn(slots_[static_cast<size_t>(m)].lay, dslot_ptr(j.slot) + dp.at[2] + dp.lead[2]);
     }
     {
       std::lock_guard<std::mutex> lk(dmu_);
@@ -1383,6 +1420,10 @@ kernels::IqPin IqExpertStore::pin(uint64_t h, int card) {
   const DirectParts dp = direct_parts(m, e);
   const uint8_t *b = dslot_ptr(s);
   p.view = view_of(m, card, b + dp.at[0] + dp.lead[0], b + dp.at[1] + dp.lead[1], b + dp.at[2] + dp.lead[2]);
+  if (dn_packed(m)) {  // this card's rows, one after the other
+    p.view.down = b + dp.at[2] + dp.lead[2] + static_cast<size_t>(card) * dn_card_bytes(m);
+    p.view.dn_stride = static_cast<uint32_t>(slots_[static_cast<size_t>(m)].lay.dn_row_bytes());
+  }
   p.ready = &dslots_[s].ready, p.slot = s;
   return p;
 }
@@ -1443,7 +1484,8 @@ void IqExpertStore::back_fill(int m, int e, int extent, const uint8_t *const *bl
   for (int c = 0; c < cards_; ++c) {
     uncut_gu(l, c, blobs[c] + l.gate, b + dp.at[0] + dp.lead[0]);
     uncut_gu(l, c, blobs[c] + l.up, b + dp.at[1] + dp.lead[1]);
-    uncut_dn(l, c, blobs[c] + l.down, b + dp.at[2] + dp.lead[2]);
+    if (dn_packed(m)) std::memcpy(b + dp.at[2] + dp.lead[2] + static_cast<size_t>(c) * dn_card_bytes(m), blobs[c] + l.down, dn_card_bytes(m));
+    else uncut_dn(l, c, blobs[c] + l.down, b + dp.at[2] + dp.lead[2]);
   }
   ++dbacks_;
 }
@@ -1489,7 +1531,9 @@ bool IqExpertStore::gather_cards(int m, int e, uint8_t *const *dst) {
   for (int c = 0; c < cards_; ++c) {
     cut_gu(l, c, b + dp.at[0] + dp.lead[0], dst[c] + l.gate);
     cut_gu(l, c, b + dp.at[1] + dp.lead[1], dst[c] + l.up);
-    cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down);
+    // an extent's packed down data = the card blobs' down sections; the read buffer (s < 0) has the GGUF order
+    if (s >= 0 && dn_packed(m)) std::memcpy(dst[c] + l.down, b + dp.at[2] + dp.lead[2] + static_cast<size_t>(c) * dn_card_bytes(m), dn_card_bytes(m));
+    else cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down);
     zero_pad(l, dst[c]);
   }
   if (s >= 0) unpin(s);

@@ -47,6 +47,15 @@
 //
 // No GPU-side wait: the copies are polled with l0::Queue::done(). The sync mode and the destructor poll with a time
 // bound (ExchangeOptions::sync_wait_ms).
+//
+// THE READ COUNTERS' COPY (ExchangeOptions::async_tick). tick() copied the counters (GLM: 48 KB) with a wait. With
+// async_tick it starts the copy on card 0's compute queue into one of two pinned buffers and does not wait. The queue
+// is in order, so the copy reads the counters of step k before a kernel of step k+1 changes them, and it is done when
+// step k+1 is. Each buffer has its completion event and the scorer's tag (step, placement generation). The scorer's
+// thread starts the job when the copy is done, so the stages keep their boundaries. A finish (it publishes a new
+// placement) waits one boundary when the scorer needs counters that are still in flight
+// (ExchangeScorer::can_publish; ExchangeStats::late_counters). The destructor stops the scorer and polls the events
+// before it frees the buffers.
 #pragma once
 
 #include <array>
@@ -89,6 +98,8 @@ struct ExchangeOptions {
   int read_ms = 25;            // worker: wait bound for the page reads of one batch (no sync mode). Keep it under one
                                // decode step, or the copy stage waits for the worker
   int worker_cpu = -1;         // CPU of the worker thread; the scorer thread takes the next one; -1 = not pinned
+  bool async_tick = false;     // the read counters' copy is not waited (two pinned buffers). Not in sync mode. glm53
+                               // sets it (XEN_XCHG_ASYNC_TICK=0: the waited copy)
 };
 
 // What the exchange changes and reads on the cards.
@@ -113,6 +124,7 @@ struct ExchangeStats {
   int64_t late_copy = 0;              // boundaries where the finish stage waited for the copies
   int64_t page_drops = 0;             // experts in VRAM whose pages the worker dropped (cache_gib)
   int64_t late_score = 0;             // boundaries where a snapshot waited for the scorer
+  int64_t late_counters = 0;          // async_tick: boundaries where the finish stage waited for the counters' copy
   int64_t rebased = 0, stale = 0;     // scorer results of an older placement generation; their exchanges dropped
   double tick_ms = 0;                 // engine thread, all ticks
   double worker_ms = 0, prefetch_ms = 0;  // worker thread: all its work, and the page reads part (wait + prefetch)
@@ -130,7 +142,7 @@ class ExpertExchange {
   ExpertExchange(Fabric &fab, IqExpertStore &store, const ExchangeTables &t, const ExchangeOptions &o);
   ExpertExchange(const ExpertExchange &) = delete;
   ExpertExchange &operator=(const ExpertExchange &) = delete;
-  // Stops the worker and polls the copy queues (bound sync_wait_ms) before it frees the staging.
+  // Stops the worker and the scorer and polls the copies (bound sync_wait_ms) before it frees the pinned memory.
   ~ExpertExchange();
 
   // At each step boundary, after the step of `rows` rows is complete on all cards.
@@ -171,6 +183,8 @@ class ExpertExchange {
   };
 
   size_t idx(int m, int e) const { return static_cast<size_t>(m) * static_cast<size_t>(E_) + static_cast<size_t>(e); }
+  struct Counters;  // async_tick: the two pinned buffers and their events
+  bool may_finish();
   void choose();
   void read_score_stats();
   void run_worker_job(Batch &b);  // page reads + gather (worker thread; inline in sync mode)
@@ -194,6 +208,7 @@ class ExpertExchange {
   std::string off_reason_;
   ExchangeStats st_;
 
+  std::unique_ptr<Counters> dma_;          // null: the waited copy. Before score_: the scorer's thread reads it
   std::unique_ptr<ExchangeScorer> score_;  // the read counts, the policy, the target placement and its masks
   std::vector<ExchangeScorer::Swap> chosen_;  // the scorer's last result (choose)
 

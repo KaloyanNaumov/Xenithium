@@ -480,15 +480,68 @@ int run_test(sycl::queue &q, const std::string &dir) {
         const double nv = check_var(part, def, "XEN_IQ_PREQ=0");
         std::printf("  rows %2d  XEN_IQ_PREQ=0 (work-items quantise)  NMSE %.3g (vs int8-act ref %.3g; vs default %.3g)\n", rows, e.first, e.second, nv);
       }
+      // The four switched launch forms (XEN_IQ_ROW2, XEN_IQ_GRID6, XEN_IQ_HPQ, 16 down groups), one at a time and
+      // together, against the forms before them: per card, the whole h buffer (the h rows with their pre-quantised
+      // records) and the whole partial buffer from the same fill, bit for bit. The hot list = slots 0..6 (slot 7 is the
+      // pool's). At 1 row the grid has 6 work-group rows, so slot 6 runs as work-group 0's second slot. The masks hold
+      // 2 rows at 4 rows (slots 2 and 5), and 21 or 22 rows at 32 rows (last passes of 1 and of 2 rows).
+      {
+        const size_t hb = d.h_elems * sizeof(bf16), pb = d.p_elems * 4;
+        auto raw = [&](bool row2, bool grid6, bool hpq, int groups, std::vector<uint8_t> &out) {
+          setenv("XEN_IQ_ROW2", row2 ? "1" : "0", 1), setenv("XEN_IQ_GRID6", grid6 ? "1" : "0", 1), setenv("XEN_IQ_HPQ", hpq ? "1" : "0", 1);
+          k::IqConfig gc, dc;
+          gc.hot = dc.hot = 1, dc.groups = groups;
+          out.assign(2 * (hb + pb), 0);
+          for (int c = 0; c < 2; ++c) {
+            rt.hot_n = 0;
+            for (int u = 0; u < kSlots; ++u) {
+              rt.blob[u] = u == kSlots - 1 ? nullptr : blob[c][u % 2];
+              if (rt.blob[u]) rt.hot[rt.hot_n++] = static_cast<int16_t>(u);
+            }
+            q.memcpy(d.sc.route, &rt, sizeof rt).wait();
+            q.fill(d.sc.partial, 7.f, d.p_elems).wait();
+            q.memset(d.sc.h, 0, hb).wait();
+            k::moe_iq_gate_up(q, s, kM, rows, d.x, w, d.sc, kSlots, gc);
+            k::moe_iq_down(q, s, kM, rows, w, d.sc, kSlots, dc);
+            q.wait();
+            q.memcpy(out.data() + c * (hb + pb), d.sc.h, hb).wait();
+            q.memcpy(out.data() + c * (hb + pb) + hb, d.sc.partial, pb).wait();
+          }
+          unsetenv("XEN_IQ_ROW2"), unsetenv("XEN_IQ_GRID6"), unsetenv("XEN_IQ_HPQ");
+        };
+        struct Form {
+          const char *name;
+          bool row2, grid6, hpq;
+          int groups;
+        };
+        const Form forms[5] = {{"XEN_IQ_ROW2", true, false, false, 4},
+                               {"XEN_IQ_GRID6", false, true, false, 4},
+                               {"XEN_IQ_HPQ", false, false, true, 4},
+                               {"16 down groups", false, false, false, 16},
+                               {"all four", true, true, true, 16}};
+        std::vector<uint8_t> old, now;
+        raw(false, false, false, 4, old);
+        for (const Form &f : forms) {
+          raw(f.row2, f.grid6, f.hpq, f.groups, now);
+          size_t bad_h = 0, bad_p = 0;
+          for (size_t i = 0; i < old.size(); ++i) (i % (hb + pb) < hb ? bad_h : bad_p) += old[i] != now[i];
+          CHECK(bad_h == 0 && bad_p == 0, "layer %d rows %d %s: %zu bytes of h (with its records) and %zu bytes of the partials differ from the forms before",
+                layer, rows, f.name, bad_h, bad_p);
+          std::printf("  rows %2d  %-14s vs the forms before: %zu of %zu h bytes (with the records), %zu of %zu partial bytes differ\n", rows, f.name, bad_h,
+                      2 * hb, bad_p, 2 * pb);
+        }
+      }
     }
     // Passes by live row count (moe_iq.cpp: a pass with one live row runs the 1-row pass, not the padded 4-row one).
     // Steps of M = 1..4 rows (shape 4) and M = 31..32 rows (shape 32), 7 routed slots over the 2 experts, two mask sets:
     // `single` (one row per slot; shape 32: rows M - 1 down, so the mask's high bits) and `shared` (shape 4: 2..M rows
-    // per slot at M >= 2; shape 32: M, 29, 5 and 2 rows - 29 and 5 end in a pass of one row after 4-row passes).
+    // per slot at M >= 2; shape 32: M, 29, 5, 2 and 6 rows - 29 and 5 end in a pass of one row after 4-row passes, 6 in
+    // a pass of two rows, and 2 rows are one 2-row pass: XEN_IQ_ROW2).
     // Every computed (slot, row), per card, against the 1-row step of that x row (the 1-row kernel), gate/up and down
     // apart: h bit for bit; then down runs on the 1-row step's h (a gate/up difference cannot reach it) and its partial
     // bit for bit. Each part prints the values whose bits differ and the largest |difference|, so a card run tells a
     // wrong row (large) from a rounding difference (1 ulp). The two cards' sum vs the references.
+    // That down runs with XEN_IQ_HPQ=0: it quantises the h it is given (gate_up's own records are of its own h).
     for (const int kM : {4, 32}) {
       constexpr int kLive = kSlots - 1;
       struct Diff {
@@ -534,6 +587,7 @@ int run_test(sycl::queue &q, const std::string &dir) {
         const uint32_t full = M == 32 ? ~0u : (1u << M) - 1u;
         if (kM == 32) {
           if (u % 4 == 0) return full;  // every row
+          if (u == 6) return 1u | 1u << 4 | 1u << 7 | 1u << 13 | 1u << 22 | 1u << (M - 1);  // 6 rows
           if (u % 4 == 1) return full & ~(1u << 1 | 1u << 9 | (M == 32 ? 1u << 17 : 0u));  // 29 rows
           if (u % 4 == 2) return 1u | 1u << 7 | 1u << 13 | 1u << 22 | 1u << (M - 1);  // 5 rows
           return 1u << 3 | 1u << (M - 2);  // 2 rows
@@ -563,7 +617,9 @@ int run_test(sycl::queue &q, const std::string &dir) {
                 std::copy_n(h1, Ic, hr);
               }
             q.memcpy(d.sc.h, h.data(), h.size() * sizeof(bf16)).wait();  // down's input: the 1-row steps' h
+            setenv("XEN_IQ_HPQ", "0", 1);
             k::moe_iq_down(q, s, kM, M, w, d.sc, kLive);
+            unsetenv("XEN_IQ_HPQ");
             q.wait();
             parts[c].resize(part.size());
             q.memcpy(parts[c].data(), d.sc.partial, part.size() * 4).wait();

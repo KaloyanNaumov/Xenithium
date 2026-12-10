@@ -8,7 +8,9 @@
 //   3. moe_iq_ref against a plain computation (full fp32 matrices from whole GGUF rows, double sums, the same bf16
 //      rounding points): rel L2 and max-norm relative difference <= 1e-6. Also with x scaled so that some |g| or |u|
 //      exceed 10: the clamp changes y, and the clamped y still meets the bound.
-// No data: prints [SKIP] and passes.
+//   0. The launch shapes of moe_iq.cpp's decode kernels (moe_iq.hpp's inline rules; no data needed): passes by live row
+//      count, the 6R grid over the hot list, the down row groups, the h row's pre-quantised record.
+// No data: prints [SKIP] for checks 1-3 and passes.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -223,9 +225,67 @@ void rel_diff(const std::vector<float> &a, const std::vector<float> &ref, double
   mx = rmax > 0 ? dmax / rmax : dmax;
 }
 
+// 0. The rules moe_iq.cpp's decode kernels take their launch shapes from.
+void launch_shapes() {
+  // Passes of a slot with n live rows in the 4-row kernel: (n + 3) / 4 passes; a last pass of 1 row, and of 2 rows with
+  // XEN_IQ_ROW2, has that size (no copied rows); every other pass has 4 rows.
+  for (int row2 = 0; row2 < 2; ++row2)
+    for (int n = 1; n <= 32; ++n) {
+      int done = 0, last = 0, passes = 0;
+      bool full = true;  // the passes before the last have 4 rows
+      while (done < n) {
+        full &= done == 0 || last == 4;
+        last = k::iq_pass_rows_n(n - done, 4, row2 != 0), done += last, ++passes;
+      }
+      const int tail = n % 4, want = tail == 1 ? 1 : tail == 2 && row2 ? 2 : 4;
+      CHECK(full && last == want && passes == (n + 3) / 4 && done - n == (want == 4 ? (4 - tail) % 4 : 0),
+            "passes of %d rows, row2 %d: %d passes, the last of %d rows (want %d), %d copied rows", n, row2, passes, last, want, done - n);
+      CHECK(k::iq_pass_rows_n(n, 1, row2 != 0) == 1, "the 1-row kernel's pass at %d rows left", n);
+    }
+  // The 6R grid: work-group row g takes the hot list's entries g, g + cap, ...: every entry once, for a list shorter
+  // than, equal to and longer than the grid.
+  for (int rows : {1, 2, 4, 12, 16, 32})
+    for (int topk : {6, 8}) {
+      const int live = rows * topk, cap = k::iq_grid_rows(live, rows);
+      CHECK(cap == std::min(live, 6 * rows), "grid rows of %d slots at %d rows: %d", live, rows, cap);
+      for (int hot_n : {0, 1, cap - 1, cap, cap + 1, live}) {
+        std::vector<int> seen(static_cast<size_t>(live), 0);
+        for (int g = 0; g < cap; ++g)
+          for (int hi = g; hi < hot_n; hi += cap) ++seen[hi];
+        bool once = true;
+        for (int i = 0; i < live; ++i) once &= seen[i] == (i < hot_n ? 1 : 0);
+        CHECK(once, "6R grid, %d rows, top-%d, %d hot slots on %d work-group rows: every hot slot once", rows, topk, hot_n, cap);
+      }
+    }
+  CHECK(k::iq_grid_rows(12 * 8, 12) == 72 && k::iq_grid_rows(8, 1) == 6 && k::iq_grid_rows(7, 4) == 7, "6R grid: 72 of 96 rows at 12 rows, 6 of 8 at 1");
+  // down's row groups: 16 on GLM's 512-column shard (4 cards), 4 elsewhere and by XEN_IQ_DN; the items of a
+  // work-group cover every output row once (n0 = (tile x groups + group) x R).
+  CHECK(k::iq_dn_groups(512, 0, 0) == 16 && k::iq_dn_groups(512, 0, 4) == 4 && k::iq_dn_groups(1024, 0, 0) == 4 && k::iq_dn_groups(576, 192, 0) == 4 &&
+            k::iq_dn_groups(1024, 0, 8) == 8,
+        "down row groups");
+  for (int R : {8, 4})
+    for (int G : {4, 16}) {
+      const int tiles = H / (R * G);
+      std::vector<int> seen(H, 0);
+      for (int j = 0; j < tiles; ++j)
+        for (int g = 0; g < G; ++g)
+          for (int r = 0; r < R; ++r) ++seen[(j * G + g) * R + r];
+      CHECK(std::count(seen.begin(), seen.end(), 1) == H && H % (R * G) == 0, "down, %d rows x %d groups: every output row once", R, G);
+      CHECK(R != 8 || tiles == (G == 16 ? 32 : 128), "down, 8 rows x %d groups: %d work-groups per slot", G, tiles);
+    }
+  // The h row's pre-quantised record (codes at byte 2 K, scales at 3 K, in a row of 2 HW bytes): GLM on 4 and on 2 cards
+  // has room and no padding, so gate_up's epilogue writes it; DeepSeek's padded rows keep the launch.
+  const k::IqBlobLayout g4 = k::iq_tp_layout(H, I, 4, k::IqType::iq4_xs, k::IqType::iq4_xs), g2 = k::iq_tp_layout(H, I, 2, k::IqType::iq4_xs, k::IqType::q6_k);
+  const k::IqBlobLayout ds = k::iq_tp_layout(H, 2304, 4, k::IqType::iq2_xs, k::IqType::iq2_xs);
+  CHECK(g4.dn_k() == 512 && k::iq_h_pq_fused(g4, I) && k::iq_h_pq_fused(g2, I) && !k::iq_h_pq_fused(g2, 1536) && k::iq_h_pq_fits(1024, 1600) && ds.h_pad == 192 &&
+            !k::iq_h_pq_fused(ds, 4096),
+        "the fused h record: GLM rows only, HW >= 1.5625 K");
+}
+
 }  // namespace
 
 int main() {
+  launch_shapes();
   const char *env = std::getenv("XEN_GLM_IQ_DATA");
   const std::string dir = env && *env ? env : "/srv/storage4b/coordinator-data/xen-glm-e7f654ad/testdata/iq";
   const int layers[4] = {3, 11, 12, 44}, experts[2] = {0, 200};
@@ -247,7 +307,7 @@ int main() {
   }
   if (ex.empty()) {
     std::printf("[SKIP] moe-iq-host: no GLM IQ test data in %s (make it with tools/testdata/extract_iq.py; set XEN_GLM_IQ_DATA)\n", dir.c_str());
-    std::printf("PASS: %d checks, %d failures\n", g_checks, g_failures);
+    std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
     return g_failures ? 1 : 0;
   }
   std::printf("data: %s, %zu experts\n", dir.c_str(), ex.size());

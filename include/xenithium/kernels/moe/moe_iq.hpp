@@ -98,6 +98,29 @@ inline bool iq_tp_down_runs(const IqBlobLayout &l) {
   return !(four_bit && l.h_pad && l.dn_nb() != 3);
 }
 
+// ---- the shapes of the decode launches (moe_iq.cpp); host-checked by tests/test_moe_iq_host.cpp --------------------------
+// Rows of a slot's next pass when `left` of its rows remain, in a kernel with passes of mr rows: 1 row alone, 2 rows
+// alone (row2: XEN_IQ_ROW2), else mr (3 rows run the mr-row pass against a copy of the last row).
+inline constexpr int iq_pass_rows_n(int left, int mr, bool row2) { return left == 1 || mr == 1 ? 1 : row2 && left == 2 ? 2 : mr; }
+
+// XEN_IQ_GRID6: the work-group rows of a decode launch for `live` slots at a step of `rows` rows: at most 6 per row.
+// Work-group row g takes entries g, g + cap, g + 2 cap, ... of MoeRoute::hot, so a longer list is still covered.
+inline constexpr int iq_grid_rows(int live, int rows) {
+  const int cap = 6 * (rows < 1 ? 1 : rows);
+  return live < cap ? live : cap;
+}
+
+// Row groups of one down work-group. cfg_groups > 0 (the groups field of XEN_IQ_DN) is taken as given. Default: 16 on a
+// card shard of 512 columns without padding (GLM on 4 cards: one work-item along k per group), else 4.
+inline constexpr int iq_dn_groups(int inter_c, int h_pad, int cfg_groups) { return cfg_groups > 0 ? cfg_groups : h_pad == 0 && inter_c == 512 ? 16 : 4; }
+
+// The pre-quantised record of an h row of HW bf16 columns with K = dn_k values: K int8 codes at byte 2 K, K / 32 fp32
+// scales at byte 3 K. False = the row has no room for it.
+inline constexpr bool iq_h_pq_fits(int K, int HW) { return static_cast<size_t>(HW) * 2 >= 3 * static_cast<size_t>(K) + static_cast<size_t>(K) / 8; }
+// XEN_IQ_HPQ: gate_up's epilogue can write that record (a work-group = the tiles of 32 h columns) when the h row has
+// no padding (GLM) and the record fits.
+inline bool iq_h_pq_fused(const IqBlobLayout &l, int HW) { return l.h_pad == 0 && l.inter_c() % 32 == 0 && iq_h_pq_fits(l.dn_k(), HW); }
+
 // One card's part of one expert, wherever it is stored.
 struct IqExpertView {
   const uint8_t *gate = nullptr;  // inter_c rows x gu_row_bytes, contiguous: this card's gate rows

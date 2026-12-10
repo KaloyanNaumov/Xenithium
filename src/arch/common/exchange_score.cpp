@@ -26,7 +26,7 @@ ExchangeScorer::ExchangeScorer(int slots, int experts, std::vector<uint8_t> hot,
   if (o.limit < 0 || o.test_random < 0 || o.test_random > o.limit) throw std::invalid_argument("exchange scorer: limit >= 0, test_random 0..limit");
   placed_ = target_;
   no_enter_.assign(n, 0), no_leave_.assign(n, 0);
-  for (int i = 0; i < 2; ++i) counts_[i].assign(n, 0u), hot_[i] = placed_;
+  for (int i = 0; i < 2; ++i) counts_[i].assign(n, 0u), buf_[i] = counts_[i].data(), hot_[i] = placed_;
   job_.no_enter.assign(n, 0), job_.no_leave.assign(n, 0);
   fix_.reserve(64), new_fix_.reserve(64), job_.fix.reserve(64);
   seen_.assign(n, 0u), last_.assign(n, 0u);
@@ -41,6 +41,7 @@ ExchangeScorer::ExchangeScorer(int slots, int experts, std::vector<uint8_t> hot,
 
 ExchangeScorer::~ExchangeScorer() {
   if (!thread_.joinable()) return;
+  quit_.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(mu_);
     stop_ = true;
@@ -49,12 +50,45 @@ ExchangeScorer::~ExchangeScorer() {
   thread_.join();
 }
 
-uint32_t *ExchangeScorer::begin_snapshot() {
+void ExchangeScorer::use_buffers(uint32_t *b0, uint32_t *b1, std::function<bool(int)> landed) {
+  if (!b0 || !b1 || b0 == b1 || !landed) throw std::invalid_argument("exchange scorer: two snapshot buffers and the test of their copies");
+  if (snap_no_ != 0) throw std::logic_error("exchange scorer: use_buffers after a snapshot");
+  buf_[0] = b0, buf_[1] = b1;
+  landed_ = std::move(landed);
+  for (auto &c : counts_) std::vector<uint32_t>().swap(c);
+}
+
+uint32_t *ExchangeScorer::begin_snapshot(bool in_flight) {
+  if (in_flight && !landed_) throw std::logic_error("exchange scorer: a copy in flight needs use_buffers");
+  // A snapshot that waited is written again. An earlier copy into its buffer may still be in flight: the caller's
+  // queue is in order, so the new copy is the last one. No fix can read that copy: can_publish() was false.
   if (snap_steps_ > 0) fix_.insert(fix_.end(), new_fix_.begin(), new_fix_.end());
   new_fix_.clear();
   hot_[fill_] = placed_;
   ++snap_steps_;
-  return counts_[fill_].data();
+  tag_[fill_] = {++snap_no_, gen_, in_flight};
+  return buf_[fill_];
+}
+
+bool ExchangeScorer::can_publish() {
+  SnapTag &t = tag_[fill_];
+  if (snap_steps_ == 0 || !t.flying) return true;
+  if (landed_(fill_)) {
+    t.flying = false;
+    return true;
+  }
+  return !busy_ || done_.load(std::memory_order_acquire);
+}
+
+// Until the copy into the job's buffer is done (the scorer's thread; the caller with async false). False: the scorer
+// stops (the destructor).
+bool ExchangeScorer::wait_landed(const Job &j) {
+  if (!j.flying) return true;
+  while (!landed_(j.buf)) {
+    if (quit_.load(std::memory_order_acquire)) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(20));
+  }
+  return true;
 }
 
 void ExchangeScorer::submit() {
@@ -64,7 +98,8 @@ void ExchangeScorer::submit() {
     return;
   }
   Job &j = job_;
-  j.counts = counts_[fill_].data(), j.hot = &hot_[fill_];
+  j.counts = buf_[fill_], j.hot = &hot_[fill_];
+  j.buf = fill_, j.flying = tag_[fill_].flying;
   j.steps = snap_steps_, j.gen = gen_;
   j.no_enter = no_enter_, j.no_leave = no_leave_;
   if (o_.test_random > 0) j.target = target_;
@@ -75,6 +110,7 @@ void ExchangeScorer::submit() {
   fill_ ^= 1, snap_steps_ = 0;
   busy_ = true;
   if (!o_.async) {
+    wait_landed(j);
     score(j);
     done_.store(true, std::memory_order_release);
     return;
@@ -97,6 +133,7 @@ bool ExchangeScorer::take(std::vector<Swap> &out) {
   if (!busy_ || !done_.load(std::memory_order_acquire)) return false;
   busy_ = false;
   const Job &j = job_;
+  tag_[j.buf].flying = false;  // the job read it
   st_.steps += j.steps, st_.picks += j.picks, st_.hot_picks += j.hot_picks;
   st_.ms += j.ms, ++st_.jobs;
   scored_on_ = j.thread;
@@ -122,9 +159,11 @@ void ExchangeScorer::accept(const Swap &w) {
 void ExchangeScorer::reject(const Swap &w) { undo_.push_back(w); }
 
 void ExchangeScorer::published(const Swap &w) {
-  if (snap_steps_ > 0) {  // needed only if this snapshot has to wait and gets one more step
+  // The fix is needed only if this snapshot has to wait and gets one more step. With its copy in flight it does not
+  // wait (can_publish), and its counters are not there to read.
+  if (snap_steps_ > 0 && !tag_[fill_].flying) {
     const auto in = static_cast<uint32_t>(idx(w.m, w.in)), out = static_cast<uint32_t>(idx(w.m, w.out));
-    new_fix_.push_back({in, counts_[fill_][in], false}), new_fix_.push_back({out, counts_[fill_][out], true});
+    new_fix_.push_back({in, buf_[fill_][in], false}), new_fix_.push_back({out, buf_[fill_][out], true});
   }
   placed_[idx(w.m, w.in)] = 1, placed_[idx(w.m, w.out)] = 0;
   no_leave_[idx(w.m, w.in)] = 0, no_enter_[idx(w.m, w.out)] = 0;
@@ -221,6 +260,7 @@ void ExchangeScorer::thread_main() {
       if (stop_) return;
       go_ = false;
     }
+    if (!wait_landed(job_)) return;
     score(job_);
     done_.store(true, std::memory_order_release);
   }

@@ -70,6 +70,12 @@
 //     extent as GGUF bytes (the inverse of the card cut: the card blobs of an expert cover each of its bytes), and
 //     relocate(m, expert, nullptr, false, extent) makes the extent the expert's place. relocate(m, expert, to, true)
 //     makes the entering expert's extent a spare.
+//   - XEN_IQ_DN_PACK (default on; 0 = off). In a slot whose cards' parts tile a down row (IqBlobLayout::h_pad 0: glm53),
+//     an extent holds the expert's down data by card: [card][output row][dn_row_bytes], the card blobs' down sections
+//     one after the other, in place of the GGUF order [output row][card]. The same bytes in the same memory (a reader
+//     repacks an expert in place before its `ready`). A pin's view then has dn_stride = dn_row_bytes (iq4_xs on 4 cards:
+//     272 B in place of 1,088 B; q6_k: 420 B in place of 1,680 B), gather_cards copies a card's section whole, and
+//     back_fill writes this layout. The map and the buffer of an O_DIRECT read keep the GGUF order.
 //   - SPARE RULE. A spare extent still holds the bytes of the expert that left it, and a pool request that pinned that
 //     expert before the relocate can still read them. So back_take gives only an extent that no pin holds, and after
 //     load() only back_fill writes to the slab (to an extent that back_take gave).
@@ -288,8 +294,8 @@ class IqExpertStore {
   bool full() const { return dfull_; }
   std::string full_line() const;
   // One exchange in slot m, the leaving expert. back_take: a spare extent of slot m's size that no pin holds (-1: none,
-  // or no full slab). back_fill: writes the expert's GGUF bytes into the taken extent from its card blobs (blobs[c]:
-  // layout(m).stride bytes of host memory, as card_blob's bytes).
+  // or no full slab). back_fill: writes the expert's bytes into the taken extent from its card blobs (blobs[c]:
+  // layout(m).stride bytes of host memory, as card_blob's bytes), in the extent's layout (the header comment).
   int back_take(int m);
   void back_fill(int m, int expert, int extent, const uint8_t *const *blobs);
   // The exchange's entering expert: its card blobs of all cards to dst[c] (each as gather). Cache on: from the cache
@@ -484,6 +490,12 @@ class IqExpertStore {
   bool dfull_ = false;
   std::vector<size_t> dext_off_, dext_bytes_;  // [slot] the extent's place in the slab, its size
   std::vector<size_t> dclass_;                 // [m] the extent size of slot m's experts
+  bool dpack_ = false;                         // XEN_IQ_DN_PACK: the extents hold the down data by card (the header comment)
+  bool dn_packed(int m) const { return dpack_ && cards_ > 1 && slots_[static_cast<size_t>(m)].lay.h_pad == 0; }
+  size_t dn_card_bytes(int m) const {  // one card's down section: every output row's dn_row_bytes
+    const kernels::IqBlobLayout &l = slots_[static_cast<size_t>(m)].lay;
+    return static_cast<size_t>(l.hidden) * static_cast<size_t>(l.dn_row_bytes());
+  }
   mutable std::atomic<uint64_t> dread_calls_{0}, dbacks_{0};  // direct_read calls; back_fill calls
   uint64_t dready_calls_ = 0, dready_bytes_ = 0;              // dread_calls_ and dread_bytes_ at the end of load()
 };
