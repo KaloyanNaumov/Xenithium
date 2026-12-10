@@ -839,6 +839,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
   size_t stride = 0;
   expert_card_layout(cfg_, nc_, opt.moe_tp, &stride);
+  // the drafters' warm-up graphs: in the room a pool that keeps the step graphs' room leaves, else out of the hot experts
+  double warm_up_keep_gib = drafter_warm_up_gib(opt);
   {
     const std::vector<double> vram_free = opt.calib ? std::vector<double>{} : vram_free_per_card(loader, fab, nc_);
     if (!vram_free.empty()) ls_.onednn_gib = onednn_cap_gib(*dense_, nc_);
@@ -846,8 +848,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // committed once the warm-up and the graph capture ran (kv_commit_after_capture); here only the least. The routed
     // experts take their place first, as before: whatever they leave is what the commit measures.
     const bool extensible = opt.kv_pool_fill && kvp_.shared() && !opt.kv_pool_scramble;
-    kv_pool_alloc(extensible ? kvp_.pool_pages()
-                             : kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride)));
+    const memory::PoolAfterExpertsPages pool = kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride));
+    kv_pool_alloc(extensible ? kvp_.pool_pages() : static_cast<int>(pool.pages));
+    if (pool.keeps_graph_room) warm_up_keep_gib = 0;
   }
 
   // ---- calibration mode: one layer's TP blobs per card, filled by the caller ----
@@ -917,7 +920,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     double room = 0, extra_cold = 0;
     if (known) {
       ls_.free_after_dense_gib = free_now / 1073741824.0;
-      room = free_now - (opt.reserve_gib + ls_.onednn_gib) * 1073741824.0;
+      ls_.warm_up_keep_gib = warm_up_keep_gib;
+      room = free_now - (opt.reserve_gib + ls_.onednn_gib + warm_up_keep_gib) * 1073741824.0;
       fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)), 0, per_total);
     }
     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
@@ -1534,13 +1538,14 @@ size_t Model::kv_page_bytes(int c) const {
 
 // The auto pool's rule (memory::pool_after_experts, the plan's too): the pool asked for (kv_pool_tokens); with
 // kv_pool_fill, from the tightest card's free VRAM once every routed expert blob, the reserve and the oneDNN repack slots
-// are set aside: the least while experts stay cold, else what pool_fill_keep_gib (the step graphs) leaves too, at most
-// slots x context, at least one context.
-int Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const {
+// are set aside: the least while experts stay cold, else what pool_fill_keep_gib (the step graphs) and the drafters'
+// warm-up graphs leave too, at most slots x context, at least one context.
+memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const {
   const int asked = kvp_.pool_pages();
-  if (!opt_.kv_pool_fill || !kvp_.shared() || vram_free.empty()) return asked;
+  if (!opt_.kv_pool_fill || !kvp_.shared() || vram_free.empty()) return {.pages = asked, .keeps_graph_room = false};
   const int64_t one_context = cap_ / k::kQsaPage, all = static_cast<int64_t>(opt_.slots) * one_context;
-  const double graphs_bytes = pool_fill_keep_gib(cap_) * kGiB;
+  const double graphs_gib = pool_fill_keep_gib(cap_) + drafter_warm_up_gib(opt_);
+  const double graphs_bytes = graphs_gib * kGiB;
   int64_t beside_experts = all, beside_graphs = all;
   for (int c = 0; c < nc_; ++c) {
     const double page = static_cast<double>(kv_page_bytes(c));
@@ -1552,8 +1557,8 @@ int Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert
       {.least_pages = asked, .one_context_pages = one_context, .all_pages = all, .beside_experts_pages = beside_experts, .beside_graphs_pages = beside_graphs});
   if (pool.pages < asked)
     std::fprintf(stderr, "qwen38: KV pool %lld tokens, under the auto pool's least of %lld: every expert is hot, the step graphs keep %.2f GiB\n",
-                 static_cast<long long>(pool.pages * k::kQsaPage), static_cast<long long>(asked) * k::kQsaPage, pool_fill_keep_gib(cap_));
-  return static_cast<int>(pool.pages);
+                 static_cast<long long>(pool.pages * k::kQsaPage), static_cast<long long>(asked) * k::kQsaPage, graphs_gib);
+  return pool;
 }
 
 // The pool's K / V / scales / compressed keys for every QSA layer and the MTP drafter's layer (zeroed), and the page

@@ -143,6 +143,17 @@ void test_moe() {
   CHECK(!yielded.first_error() && yielded.kv_tokens == 7680 * 64 && yielded.hot_experts == 24576 && std::fabs(yielded.runtime_gib - 4.75) < 1e-12,
         "MoE, every expert hot beside the least: the pool keeps the graphs' room under its least (%lld tokens, %lld hot)",
         static_cast<long long>(yielded.kv_tokens), static_cast<long long>(yielded.hot_experts));
+  // the experts' keep (a drafter's warm-up graphs, 0.25 GiB): out of the hot experts while some stay cold (256 fewer of
+  // 1 MiB); inside the graphs' room, counted once, when the pool keeps that room
+  mem::Demand keep = moe();
+  keep.experts->keep_gib = 0.25;
+  const mem::Plan kept_cold = mem::fit(keep, idle_cards(2));
+  CHECK(kept_cold.kv_tokens == 524288 && kept_cold.hot_experts == 21094 - 256 && std::fabs(kept_cold.runtime_gib - 4.5) < 1e-12,
+        "experts cold: their keep comes out of the hot experts (%lld hot)", static_cast<long long>(kept_cold.hot_experts));
+  keep.kv.grown_keep_gib = 0.5 + 0.25;
+  const mem::Plan kept_grown = mem::fit(keep, roomy);
+  CHECK(kept_grown.pool_keeps_graph_room && kept_grown.hot_experts == 24576 && std::fabs(kept_grown.runtime_gib - 5.0) < 1e-12,
+        "every expert hot: the keep is in the graphs' room, counted once (%.3f GiB runtime)", kept_grown.runtime_gib);
   // the rule itself: cold experts keep the least; never under one context, and then no graph room is counted
   constexpr mem::PoolAfterExpertsRoom kRoom{.least_pages = 100, .one_context_pages = 25, .all_pages = 400, .beside_experts_pages = 90, .beside_graphs_pages = 80};
   CHECK(mem::pool_after_experts(kRoom).pages == 100 && !mem::pool_after_experts(kRoom).keeps_graph_room, "experts cold beside the least: the least");

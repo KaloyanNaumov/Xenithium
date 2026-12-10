@@ -120,7 +120,10 @@ bool fit_pool_after_experts(const Demand &d, double card_gib, Plan &p) {
                                                          .beside_experts_pages = pages_in(beside_experts),
                                                          .beside_graphs_pages = pages_in(beside_graphs)});
   const int64_t pages = pool.pages;
-  if (pool.keeps_graph_room) p.runtime_gib += kv.grown_keep_gib;  // the bound-bucket graphs then take it (it shows in the VRAM total)
+  if (pool.keeps_graph_room) {
+    p.runtime_gib += kv.grown_keep_gib;  // the bound-bucket graphs then take it (it shows in the VRAM total)
+    p.pool_keeps_graph_room = true;
+  }
   if (fixed_gib >= card_gib) {
     p.findings.push_back(model_exceeds_card(d, card_gib, 0, d.card.reserve_gib));
     return false;
@@ -136,11 +139,13 @@ bool fit_pool_after_experts(const Demand &d, double card_gib, Plan &p) {
   return true;
 }
 
-// The hot experts: what the card holds after everything else, at most every expert; a pinned count is cut to it. Once
-// some stay cold the load sets blobs aside for them first, out of the same room.
+// The hot experts: what the card holds after everything else (their keep too, unless the pool's graph room holds it),
+// at most every expert; a pinned count is cut to it. Once some stay cold the load sets blobs aside for them first, out
+// of the same room.
 void fit_experts(const Demand &d, double card_gib, Plan &p) {
   if (!d.experts) return;
   const ExpertDemand &e = *d.experts;
+  if (!p.pool_keeps_graph_room) p.runtime_gib += e.keep_gib;  // (it shows in the VRAM total)
   const double room = (card_gib - d.card.weights_gib - p.kv_gib - d.card.state_gib - p.runtime_gib) * kGiB;
   const auto fit_in = [&](double bytes) { return std::clamp<int64_t>(static_cast<int64_t>(std::max(0.0, bytes) / e.card_bytes_each), 0, e.total); };
   int64_t fit = fit_in(room);

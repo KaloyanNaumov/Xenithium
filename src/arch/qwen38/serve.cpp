@@ -338,13 +338,14 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                  .least_tokens = mo.kv_pool_tokens,
                  // a pool of a set size: the load books it with the rest, the reserve kept free
                  .first_check_keep_gib = o.reserve_gib,
-                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage)},
+                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage) + Model::drafter_warm_up_gib(mo)},
           .experts = memory::ExpertDemand{.total = static_cast<int64_t>(c.layers) * c.experts,
                                           .moe_layers = c.layers,
                                           .card_bytes_each = static_cast<double>(stride),
                                           .host_bytes_each = static_cast<double>(stride) * cards,
                                           .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
-                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride)},
+                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride),
+                                          .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
                    .process_gib = util::kLoadHostOverheadGib,
@@ -437,6 +438,8 @@ class Backend final : public serve::Backend {
     if (ls.onednn_gib > 0)
       std::fprintf(stderr, "server: prefill trunk GEMMs on oneDNN from %d rows per call (--prefill-gemm onednn; %.3f GiB per card of repack slots)\n",
                    mo.prefill_dense_onednn, ls.onednn_gib);
+    if (ls.warm_up_keep_gib > 0)
+      std::fprintf(stderr, "server: %.3f GiB per card kept out of the hot experts for the drafter's warm-up graphs\n", ls.warm_up_keep_gib);
     serve::log_rope(m.capacity(), m.config().max_positions, m.yarn_factor(), nullptr, m.rope_tiers() > 1);
     {
       std::vector<std::pair<int64_t, double>> tiers;

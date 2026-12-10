@@ -38,7 +38,8 @@ struct KvDemand {
   // VRAM the warm-up takes later is still free then), and what an auto pool leaves free (the reserve)
   double first_check_keep_gib = 0;
   double auto_keep_gib = 0;
-  // after_experts: what the load keeps free for the step graphs once every expert is hot beside the least
+  // after_experts: what the load keeps free for the step graphs once every expert is hot beside the least (the
+  // experts' keep_gib among it)
   double grown_keep_gib = 0;
 };
 
@@ -52,6 +53,9 @@ struct ExpertDemand {
   // Blobs the load sets aside out of the hot experts' VRAM once some experts stay cold (the prompt reads' cold-expert
   // stage, the live exchange's spares, the fetch buffers); none while every expert is hot.
   int64_t cold_set_aside = 0;
+  // VRAM the hot experts leave free for graphs recorded after the load (a drafter's warm-up), unless the pool already
+  // keeps it in the step graphs' room (Plan::pool_keeps_graph_room)
+  double keep_gib = 0;
 };
 
 struct HostDemand {
