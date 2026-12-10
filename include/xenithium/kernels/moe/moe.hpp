@@ -139,6 +139,14 @@ struct MoeShape {
   float act_clamp = 0.0f;
   // The routed experts are GGUF IQ card blobs (MoeWeights::iq, moe_iq.hpp). Needs tp.
   bool iq = false;
+  // The shared expert's weights hold only this card's 1/cards of its columns (glm53): MoeWeights::shared_gu
+  // [2 shared_inter / cards][hidden] (the card's gate rows, then its up rows), shared_down [hidden][shared_inter / cards].
+  // The card computes the same columns as with all the weights (MoeRoute::shared_lo / shared_hi), with the same bits when
+  // the int8 codes and row scales are those of the whole matrices (DenseSpec::row_scale_all). moe_decode, moe_route_group
+  // and moe_rows_picks (there every card adds its columns' term on every row; moe_rows refuses it).
+  bool shared_split = false;
+  int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
+  int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
@@ -157,8 +165,8 @@ struct MoeWeights {
   DenseWeights router;  // bf16 [E + 1 -> padded][hidden]; row E = the shared gate ([E -> padded] when !MoeShape::shared_gate)
   const uint8_t *const *blobs = nullptr;  // device array [per_card]: this card's experts' blobs
   MoeBlobLayout blob;
-  DenseWeights shared_gu;  // int8 [2 shared_inter][hidden]: gate rows, then up rows
-  DenseWeights shared_down;  // int8 [hidden][shared_inter]
+  DenseWeights shared_gu;  // int8 [2 shared_inter][hidden]: gate rows, then up rows (MoeShape::shared_split: [2 shared_w()][hidden])
+  DenseWeights shared_down;  // int8 [hidden][shared_inter] (MoeShape::shared_split: [hidden][shared_w()])
   const uint8_t *cold = nullptr;  // device [per_card]: != 0 = the blob is cold (pinned host); moe_rows staging; 2 = the
                                         // decode CPU path's set (MoeCpuLink)
   const float *route_bias = nullptr;  // device fp32 [experts] (MoeShape::route_bias)
@@ -184,6 +192,10 @@ struct MoeRoute {
   // partials).
   int16_t row_slot[kMoeRows][kMoeMaxTopk];
   int32_t row_n[kMoeRows];
+  // The slots the card computes (blob[] not null), ascending: hot_n of them. Written by moe_decode's route when
+  // MoeShape::iq; moe_iq.cpp's launches run their work-groups over this list (XEN_IQ_GRID6).
+  int32_t hot_n;
+  int16_t hot[kMoeMaxSlots];
   // MoeCpuLink: the experts this step hands to the host pool, and the rows of each the pool computes. An expert whose
   // every row is the pool's has a null blob[] entry (gate_up and down skip it); the wait launch writes the pool's rows
   // of each into its partial.
@@ -192,6 +204,16 @@ struct MoeRoute {
   int32_t cpu_slot[kMoeCpuMax];
   const uint8_t *cpu_blob[kMoeCpuMax];
   uint32_t cpu_mask[kMoeCpuMax];
+  // The combine's join of the pool's rows (moe.cpp: XEN_MOE_CPU_JOIN, for MoeCpuLink::join). Every route launch
+  // of moe_decode writes mail: null = no join in this step (no request, or the wait launch joins). Else the combine waits
+  // for request cpu_req itself and reads the pool's rows of slot u from y at place at[u] of the pool's list (the
+  // reverse of cpu_slot; -1: the card computed every row of slot u), so no launch copies them into the partial.
+  struct CpuJoin {
+    MoeCpuMail *mail;
+    const float *y;  // MoeCpuLink::y
+    uint64_t wait_cycles;  // MoeCpuLink::wait_cycles
+    int16_t at[kMoeMaxSlots];
+  } join;
 };
 
 // The decode MoE's optional CPU path for cold experts (moe_cpu.hpp: the pool, the mailbox, the numerics). Needs
@@ -209,6 +231,9 @@ struct MoeCpuLink {
   // A timeout neither computes the expert on the card nor turns the path off (for experts no kernel can read, such as
   // GGUF IQ experts outside VRAM): the expert's partial keeps stale values and the mailbox's timeouts word tells the host.
   bool no_fallback = false;
+  // With no_fallback: the combine joins the pool's rows itself and no wait launch runs (MoeRoute::join; moe.cpp:
+  // XEN_MOE_CPU_JOIN=0 gives the wait launch again). glm53 sets it. The other models keep the wait launch.
+  bool join = false;
 };
 
 struct MoeCombine;

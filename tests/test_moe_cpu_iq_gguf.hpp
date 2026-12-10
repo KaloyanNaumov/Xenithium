@@ -137,10 +137,12 @@ inline uint64_t tensor_bytes(uint32_t type, const std::vector<uint64_t> &dims) {
     switch (type) {
     case 0: return n * 4;
     case 1: case 30: return n * 2;
+    case 14: return n / 256 * 210;  // Q6_K
     case 16: return n / 256 * 66;
     case 17: return n / 256 * 74;
     case 29: return n / 256 * 56;
     case 18: return n / 256 * 98;
+    case 21: return n / 256 * 110;  // IQ3_S
     case 22: return n / 256 * 82;
     case 23: return n / 256 * 136;
     default: return 0;

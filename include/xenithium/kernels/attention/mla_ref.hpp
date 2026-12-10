@@ -4,7 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
+
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 
@@ -27,6 +30,26 @@ inline constexpr float kMlaIdxScale = 0.015625f;  // 1 / sqrt(idx_heads x idx_di
 
 // Order-preserving key of an fp32 score (larger score = larger key; the select takes the largest keys).
 inline uint32_t mla_score_key(uint32_t bits) { return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u); }
+
+// ---- the latent's format in the cache --------------------------------------------------------------
+// XEN_MLA_INT8 (default 1): a token's 512 latent values are int8 codes with one fp16 scale (514 B per token and layer in
+// place of the 1,024 B of bf16). 0: bf16 values. The codes of a token come from its bf16 latent b (mla.hpp):
+//   scale = fp16(amax x kMlaI8Inv)                 amax = the largest |b|; fp16() rounds to nearest even
+//   code  = clip(rne(b x (1 / scale)), -127, 127)  fp32 math; a zero scale (a zero row, or amax below fp16's range)
+//                                                  gives zero codes
+//   the attention reads bf16(code x scale) as the key and as the value (code x scale is exact in fp32).
+// A value is within half a code step of b while the scale is a normal fp16 (amax >= 0.0078; below, the top codes clip).
+// The pooled index keys and the ring stay bf16.
+inline bool mla_int8() { return !util::env_text("XEN_MLA_INT8").value_or("").starts_with('0'); }
+inline constexpr float kMlaI8Inv = 1.f / 127.f;
+// Bytes of one page's latent rows, of its scales (none with bf16), and of one token's latent with its scale.
+constexpr size_t mla_page_lat_bytes(bool int8) { return static_cast<size_t>(kMlaPage) * kMlaLat * (int8 ? 1 : 2); }
+constexpr size_t mla_page_scale_bytes(bool int8) { return int8 ? static_cast<size_t>(kMlaPage) * 2 : 0; }
+constexpr size_t mla_lat_token_bytes(bool int8) { return (mla_page_lat_bytes(int8) + mla_page_scale_bytes(int8)) / kMlaPage; }
+// b [512] bf16 values -> codes [512]; returns the scale's fp16 bits.
+uint16_t mla_lat_quant(const float *b, int8_t *codes);
+// bf16(code x scale): the value the attention reads.
+float mla_lat_value(int8_t code, uint16_t scale_bits);
 
 // ---- host reference ------------------------------------------------------------------------------
 // One layer's weights as fp32 values, all heads, in the safetensors order ([out][in]; GGUF dims reversed).
@@ -52,7 +75,9 @@ struct MlaRefWeights {
 
 // The cache of one sequence, filled position by position by mla_ref_step.
 struct MlaRefState {
-  std::vector<float> lat;     // [positions][512]
+  std::vector<float> lat;     // [positions][512] (lat_i8: the values the attention reads, mla_lat_value of the codes)
+  std::vector<int8_t> lat8;   // [positions][512] int8 codes (lat_i8 only)
+  std::vector<uint16_t> lscale;  // [positions] fp16 scale bits (lat_i8 only)
   std::vector<float> key;     // [positions][128] indexer keys after the LayerNorm
   std::vector<float> gate;    // [positions][128] pool gate logits
   std::vector<float> pooled;  // [pools][128] pooled keys of the complete pools
@@ -73,6 +98,7 @@ struct MlaRefTrace {
 
 // Options of the reference.
 //   bf16_points: round to bf16 where mla_decode rounds (mla.hpp); false = plain fp32 (llama.cpp's f32 graph).
+//   lat_i8: with bf16_points, the int8 latent of a cache with MlaCache::lat8 (the format above).
 //   head0, nheads: the q heads whose output enters `out` (a card's half: hq c, hq); all others still run the indexer.
 //   lc_cpu: llama.cpp's CPU rounding instead (the golden dumps; GLM-5.3-Flash UD-IQ2_XXS types): the activations of the
 //     Q5_K matrices (q_a, o) round to Q8_K, those of the Q8_0 matrices (kv_a, indexer k / gate / q_b, q_b, k_b, v_b)
@@ -80,6 +106,7 @@ struct MlaRefTrace {
 //     rounds q_absorbed to f16.
 struct MlaRefOpts {
   bool bf16_points = false;
+  bool lat_i8 = false;
   bool lc_cpu = false;
   int head0 = 0, nheads = -1;  // -1 = all heads
 };
@@ -92,6 +119,8 @@ void mla_ref_step(const MlaRefWeights &w, const float *x, MlaRefState &st, float
 // The cache writes of mla_ref_step only (latent, index rows, the pool it completes): the state a step needs from
 // earlier positions.
 void mla_ref_store(const MlaRefWeights &w, const float *x, MlaRefState &st, const MlaRefOpts &opt = {});
+// Keeps positions [0, n): what a fork at n copies, and the state before the real tokens overwrite rejected rows.
+void mla_ref_truncate(MlaRefState &st, int n);
 
 // Top-k of scores (ties: lowest index), ascending ids; all of them when n <= k.
 std::vector<int> mla_ref_select(const float *score, int n, int k);

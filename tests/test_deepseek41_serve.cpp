@@ -128,6 +128,62 @@ struct FakeModel {
   }
 };
 
+// deepseek41::Model's interface of several sequences: each slot has its own history, so a row's pick depends only on
+// the tokens of its own sequence. step_slots records the slots of every decode step.
+struct FakeMultiModel {
+  static constexpr int kSlots = 4;
+  FakeConfig cfg;
+  int64_t cap = 4096;
+  int64_t pos[kSlots] = {};
+  uint64_t h[kSlots] = {};
+  bool begun[kSlots] = {};
+  std::vector<int32_t> picks;
+  std::vector<std::vector<int>> decode;  // the slots of every step_slots call
+  int most = 0;                          // the most sequences in one decode step
+  int errors = 0;
+  FakeMultiModel() { cfg.vocab = kVocab; }
+  int slots() const { return kSlots; }
+  int64_t capacity() const { return cap; }
+  const FakeConfig &config() const { return cfg; }
+  int step_rows_cap() const { return kRowsCap; }
+  void begin_sequence(int slot) { pos[slot] = 0, h[slot] = kSeed, begun[slot] = true; }
+  void step(const int32_t *t, int rows, int slot) {
+    if (slot < 0 || slot >= kSlots || !begun[slot] || rows < 1 || rows > kRowsCap || pos[slot] + rows > cap) ++errors;
+    picks.assign(static_cast<size_t>(rows), 0);
+    for (int r = 0; r < rows; ++r) {
+      h[slot] = mix(h[slot], t[r]);
+      picks[static_cast<size_t>(r)] = pick_of(h[slot]);
+    }
+    pos[slot] += rows;
+  }
+  void step_slots(const int *slot, const int32_t *t, int n) {
+    if (n < 1 || n > kSlots) ++errors;
+    decode.emplace_back(slot, slot + n);
+    most = std::max(most, n);
+    picks.assign(static_cast<size_t>(n), 0);
+    uint32_t seen = 0;
+    for (int r = 0; r < n; ++r) {
+      const int sl = slot[r];
+      if (sl < 0 || sl >= kSlots || !begun[sl] || (seen >> sl & 1u) || pos[sl] + 1 > cap) {
+        ++errors;
+        continue;
+      }
+      seen |= 1u << sl;
+      h[sl] = mix(h[sl], t[r]);
+      picks[static_cast<size_t>(r)] = pick_of(h[sl]);
+      ++pos[sl];
+    }
+  }
+  std::vector<int32_t> tokens(int rows) {
+    if (rows < 1 || rows > static_cast<int>(picks.size())) ++errors;
+    return std::vector<int32_t>(picks.begin(), picks.begin() + std::min<size_t>(static_cast<size_t>(rows), picks.size()));
+  }
+  void logits(int rows, std::vector<float> &out) {
+    out.assign(static_cast<size_t>(rows) * kVocab, 0.0f);
+    for (int r = 0; r < rows && r < static_cast<int>(picks.size()); ++r) out[static_cast<size_t>(r) * kVocab + picks[static_cast<size_t>(r)]] = kTop;
+  }
+};
+
 // The greedy reply of a fresh sequence: n tokens after the prompt.
 std::vector<int32_t> reference(const std::vector<int32_t> &prompt, int n) {
   uint64_t h = kSeed;
@@ -221,6 +277,59 @@ void adapter_alone() {
   a.prefill(0, p.data(), 1, -1);
   expect(a.prefill_pick() == reference({p[0]}, 1)[0], "adapter: begin starts a fresh sequence");
   expect(fm.errors == 0, "adapter: the model saw no bad call");
+}
+
+// A model of 4 sequences. The adapter alone: each slot keeps its own sequence through steps of several slots in any
+// row order. The engine: 6 requests at once decode 4 to a step (2 wait for a slot), and every reply is the one the
+// request gets alone.
+void multi_slots() {
+  {
+    FakeMultiModel fm;
+    d::StepAdapter<FakeMultiModel> a(fm, 128);
+    expect(a.slots() == 4 && a.max_rows() == 4, "multi adapter: 4 slots, 4 decode rows (one of each sequence)");
+    const auto p0 = prompt_of(1, 40), p2 = prompt_of(2, 5);
+    a.begin(0);
+    a.prefill(0, p0.data(), 40, -1);
+    const int32_t f0 = a.prefill_pick();
+    a.begin(2);
+    a.prefill(2, p2.data(), 5, -1);
+    const int32_t f2 = a.prefill_pick();
+    expect(f0 == reference(p0, 1)[0] && f2 == reference(p2, 1)[0] && fm.pos[0] == 40 && fm.pos[2] == 5 && fm.pos[1] == 0,
+           "multi adapter: the prompts of slots 0 and 2 run on their own slots");
+    const std::vector<int> s20 = {2, 0};
+    const int32_t t20[2] = {f2, f0};
+    a.step(s20, t20);
+    int32_t out[2] = {-1, -1};
+    a.picks(2, out);
+    expect(out[0] == reference(p2, 2)[1] && out[1] == reference(p0, 2)[1], "multi adapter: a step of slots {2, 0}: row r is slot[r]'s next token");
+    const std::vector<int> s0 = {0};
+    a.step(s0, &out[1]);
+    int32_t third = -1;
+    a.picks(1, &third);
+    expect(third == reference(p0, 3)[2] && fm.pos[2] == 6, "multi adapter: a step of slot 0 alone leaves slot 2 as it was");
+    expect(throws([&] { a.begin(4); }) && throws([&] { a.prefill(-1, p0.data(), 1, -1); }), "multi adapter: slots outside 0..3 are refused");
+    expect(fm.errors == 0, "multi adapter: the model saw no bad call");
+  }
+  FakeMultiModel fm;
+  d::StepAdapter<FakeMultiModel> a(fm, 128);
+  core::BatchEngine e(a, batch_config());
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  const int lens[6] = {3, 40, 64, 7, 100, 12};
+  std::vector<std::vector<int32_t>> pr;
+  for (int i = 0; i < 6; ++i) {
+    pr.push_back(prompt_of(10 + i, lens[i]));
+    p.max_tokens = 24 + 3 * i;
+    e.submit(static_cast<uint64_t>(i + 1), pr.back(), p);
+  }
+  const bool done = c.wait(6);
+  e.stop();
+  bool same = done;
+  for (int i = 0; i < 6 && same; ++i) same = c.fin[static_cast<uint64_t>(i + 1)] == core::Finish::length && c.toks[static_cast<uint64_t>(i + 1)] == reference(pr[static_cast<size_t>(i)], 24 + 3 * i);
+  expect(same, "multi engine: each of 6 requests at once gets the reply it gets alone (the slots do not mix)");
+  expect(fm.most == 4 && fm.errors == 0, "multi engine: decode steps carry up to 4 sequences, one row each (most " + std::to_string(fm.most) + ")");
 }
 
 // One request alone on a fresh engine: the reply and every step.
@@ -401,6 +510,16 @@ void options() {
          "options: --moe-cpu-pct and --moe-cpu-min-cold are ignored (the pool computes every cold expert)");
   expect(refused([](serve::Options &x) { x.moe_cpu_cores = "0,8"; }), "options: --moe-cpu-cores is refused");
   expect(refused([](serve::Options &x) { x.hot_rank = "/no/such/rank.xrc"; }), "options: a --hot-rank file that does not exist is refused");
+  serve::Options sl;
+  sl.step_rows = 0;
+  expect(d::check_options(sl).slots == 4, "options: the default --slots 4 gives 4 slots");
+  sl.slots = 1;
+  const int one = d::check_options(sl).slots;
+  sl.slots = 16;
+  expect(one == 1 && d::check_options(sl).slots == 4, "options: --slots 1 is kept, --slots 16 gives the model's 4");
+  expect(d::rank_file("/m/hot-rank-0.xrc", nullptr) == "/m/hot-rank-0.xrc" && d::rank_file("/m/hot-rank-0.xrc", "") == "/m/hot-rank-0.xrc" &&
+             d::rank_file("/m/hot-rank-0.xrc", "/t/new.xrc") == "/t/new.xrc" && d::rank_file("", "/t/new.xrc") == "/t/new.xrc",
+         "options: XEN_HOT_RANK_FILE takes the place of --hot-rank, which is kept when the variable is unset or empty");
 }
 
 void exchange() {
@@ -416,6 +535,7 @@ void exchange() {
 int main() {
   try {
     adapter_alone();
+    multi_slots();
     engine_greedy();
     meter();
     options();

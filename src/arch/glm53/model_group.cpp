@@ -26,6 +26,7 @@
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_pairs.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -36,12 +37,35 @@ namespace {
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
-int env_int(const char *name, int def) {
-  const char *v = std::getenv(name);
-  return v && v[0] ? std::atoi(v) : def;
-}
+int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request (a long prompt's layer takes about 0.5 s)
 }  // namespace
+
+// The pools' group requests at the same time: fn(c) for each card c that want(c) names, cards 1.. on their own threads and
+// card 0 on the caller's. Every thread ends before the first error is thrown again.
+template <class Want, class Fn>
+void each_pool(int nc, Want want, Fn fn) {
+  std::exception_ptr err[kMaxCards];
+  std::thread t[kMaxCards];
+  for (int c = 1; c < nc; ++c)
+    if (want(c))
+      t[c] = std::thread([&, c] {
+        try {
+          fn(c);
+        } catch (...) {
+          err[c] = std::current_exception();
+        }
+      });
+  try {
+    if (want(0)) fn(0);
+  } catch (...) {
+    err[0] = std::current_exception();
+  }
+  for (int c = 1; c < nc; ++c)
+    if (t[c].joinable()) t[c].join();
+  for (int c = 0; c < nc; ++c)
+    if (err[c]) std::rethrow_exception(err[c]);
+}
 
 void Model::setup_group(const l0::Loader &loader) {
   const int want = env_int("XEN_PROMPT_GROUP", opt_.prompt_group.rows);
@@ -49,8 +73,11 @@ void Model::setup_group(const l0::Loader &loader) {
     ls_.prompt_group = "off";
     return;
   }
-  if (!cpu_on_) {
-    ls_.prompt_group = "off (no CPU pool: every expert is in VRAM)";
+  // Every expert in VRAM (no CPU pool): the group runs the stream path's hot call only (moe_rows_picks on the hot tables:
+  // each expert decoded about once per pass, not once per row). XEN_PROMPT_GROUP_HOT=0: the step path.
+  const bool hot_only = !cpu_on_;
+  if (hot_only && env_int("XEN_PROMPT_GROUP_HOT", 1) == 0) {
+    ls_.prompt_group = "off (no CPU pool: every expert is in VRAM; XEN_PROMPT_GROUP_HOT=0)";
     return;
   }
   const int H = cfg_.hidden, cap = step_cap_;
@@ -59,8 +86,7 @@ void Model::setup_group(const l0::Loader &loader) {
   size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_GROUP_MIB", 400))) << 20;
   // The floor: each card keeps XEN_PROMPT_GROUP_FLOOR_GIB (3.0) of VRAM free after the group buffers and the ring (room
   // for the driver and other users of the card). The budget is cut to the free VRAM now less the floor less 64 MiB for the allocation rounding.
-  const char *fv = std::getenv("XEN_PROMPT_GROUP_FLOOR_GIB");
-  const double floor_gib = fv && fv[0] ? std::atof(fv) : 3.0;
+  const double floor_gib = util::env_real_or("XEN_PROMPT_GROUP_FLOOR_GIB", 3.0);
   auto free_gib = [&](int c) {
     const auto v = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
     return v.ok ? static_cast<double>(v.free) / 1073741824.0 : -1.0;
@@ -134,11 +160,10 @@ void Model::setup_group(const l0::Loader &loader) {
   // The stream path builds each MoE slot's hot table once, here: with the live expert exchange on (hot sets change), off.
   const bool xchg_stream = env_int("XEN_PROMPT_STREAM_XCHG", opt_.prompt_group.stream_xchg ? 1 : 0) != 0;
   std::string stream_note = opt_.exchange.on && !xchg_stream ? "stream off (the live expert exchange is on; XEN_PROMPT_STREAM_XCHG=1 keeps it on)" : "stream off (XEN_PROMPT_STREAM=0)";
-  if (env_int("XEN_PROMPT_STREAM", 1) != 0 && (!opt_.exchange.on || xchg_stream)) {
+  if (hot_only || (env_int("XEN_PROMPT_STREAM", 1) != 0 && (!opt_.exchange.on || xchg_stream))) {
     const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk;
     const int PR = std::max(32, env_int("XEN_PROMPT_STREAM_PASS", 512));
-    const char *rv = std::getenv("XEN_PROMPT_STREAM_RATIO");
-    grp->ratio = rv && rv[0] ? std::atof(rv) : 12.0;
+    grp->ratio = util::env_real_or("XEN_PROMPT_STREAM_RATIO", 12.0);
     grp->pass_rows = PR;
     for (int m = 0; m < M; ++m) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
     const auto z = k::moe_rows_sizes(sets_->moe.shape_of(0), PR, sets_->moe.w[0][0].router.n);
@@ -150,17 +175,17 @@ void Model::setup_group(const l0::Loader &loader) {
     const size_t fixed = R * H * 4 + R * K * 8 + R * 4 + scratch + static_cast<size_t>(M) * E * 8 + xpb;
     const size_t used = dev_bytes + fixed + static_cast<size_t>(E) * 8 * 16;  // + the piece tables (at most E / 4 + 1 of E pointers; about)
     const size_t ring = budget > used ? budget - used : 0;
-    const int slots = grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
-    if (slots < 4) {
+    const int slots = hot_only ? 0 : grp->stride ? static_cast<int>(std::min<size_t>(ring / (2 * grp->stride), k::kMoeCpuMax)) : 0;
+    if (!hot_only && slots < 4) {
       char b[160];
       std::snprintf(b, sizeof b, "stream off (ring %.1f MiB < 8 blobs of %.2f MiB: lower XEN_PROMPT_GROUP)", static_cast<double>(ring) / 1048576.0,
                     static_cast<double>(grp->stride) / 1048576.0);
       stream_note = b;
     } else {
-      grp->stream = true, grp->slots = slots, grp->pieces_max = (E + slots - 1) / slots;
-      grp->overlap = env_int("XEN_PROMPT_STREAM_OVERLAP", opt_.prompt_group.stream_overlap ? 1 : 0) != 0;
-      grp->rehot = opt_.exchange.on;
-      grp->few = std::max(0, env_int("XEN_PROMPT_STREAM_FEW", opt_.prompt_group.stream_few));
+      grp->stream = true, grp->hot_only = hot_only, grp->slots = slots, grp->pieces_max = hot_only ? 0 : (E + slots - 1) / slots;
+      grp->overlap = !hot_only && env_int("XEN_PROMPT_STREAM_OVERLAP", opt_.prompt_group.stream_overlap ? 1 : 0) != 0;
+      grp->rehot = !hot_only && opt_.exchange.on;
+      grp->few = hot_only ? 0 : std::max(0, env_int("XEN_PROMPT_STREAM_FEW", opt_.prompt_group.stream_few));
       if (grp->few > 0) {  // the outputs and the lists fit in ring half 1 (VRAM)
         const size_t per = static_cast<size_t>(H) * 4 + 12;
         grp->few_cap = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, env_int("XEN_PROMPT_STREAM_FEW_PAIRS", 1024))),
@@ -210,6 +235,7 @@ void Model::setup_group(const l0::Loader &loader) {
             if (experts_->hot(m, e)) hot[static_cast<size_t>(m) * E + e] = experts_->card_blob(m, e, c);
         T.hot = static_cast<const uint8_t **>(dev(hot.size() * 8));
         q.memcpy(T.hot, hot.data(), hot.size() * 8).wait();
+        if (hot_only) continue;  // no cold expert: no piece tables, no ring
         const size_t tb = static_cast<size_t>(grp->pieces_max) * E * 8;
         T.tab = static_cast<const uint8_t **>(dev(tb));
         T.tab_host = static_cast<const uint8_t **>(pin(tb));
@@ -224,8 +250,11 @@ void Model::setup_group(const l0::Loader &loader) {
       if (grp->few > 0) std::snprintf(fw, sizeof fw, ", cold experts with < %d pairs on the pool (at most %d pairs)", grp->few, grp->few_cap);
       if (grp->rehot) std::snprintf(fw + std::strlen(fw), sizeof fw - std::strlen(fw), ", hot tables rebuilt at each group prompt (live exchange)");
       char b[460];
-      std::snprintf(b, sizeof b, "stream on: ring 2 x %d blobs of %.2f MiB per card, pass %d rows (%s), copies on the %s, a layer streams when its cold pairs >= %.1f x its cold experts%s", slots,
-                    static_cast<double>(grp->stride) / 1048576.0, PR, xp ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio, fw);
+      if (hot_only)
+        std::snprintf(b, sizeof b, "every expert in VRAM: each MoE layer runs the group's rows on the hot tables, pass %d rows (%s), no pool, no ring", PR, xp ? "expert passes" : "row passes");
+      else
+        std::snprintf(b, sizeof b, "stream on: ring 2 x %d blobs of %.2f MiB per card, pass %d rows (%s), copies on the %s, a layer streams when its cold pairs >= %.1f x its cold experts%s", slots,
+                      static_cast<double>(grp->stride) / 1048576.0, PR, xp ? "expert passes" : "row passes", grp->overlap ? "copy engine (overlap)" : "compute queue", grp->ratio, fw);
       stream_note = b;
     }
   }
@@ -275,8 +304,9 @@ void Model::stream_layer(int m, int n) {
       std::this_thread::yield();
     }
   };
-  int np[2] = {0, 0}, most = 0;
-  for (int c = 0; c < nc_; ++c) np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
+  int np[kMaxCards] = {}, most = 0;
+  for (int c = 0; c < nc_ && slots > 0; ++c)  // hot_only: no ring (slots 0), no piece
+    np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
   if (most > G.pieces_max) throw std::logic_error("glm53 model: prompt stream: more pieces than tables");
   auto piece_n = [&](int c, int k) { return std::min(slots, static_cast<int>(G.st[c].cold.size()) - k * slots); };
   auto start = [&](int c, int k) {
@@ -396,7 +426,7 @@ void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<ui
   Group &G = *group_;
   const size_t H = static_cast<size_t>(cfg_.hidden);
   const auto t0 = std::chrono::steady_clock::now();
-  std::vector<uint64_t> few[2];
+  std::vector<uint64_t> few[kMaxCards];
   bool any = false;
   for (int c = 0; c < nc_; ++c) {
     Group::StreamCard &T = G.st[c];
@@ -425,24 +455,7 @@ void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<ui
     if (c == 0) gst_.few_pool_experts += few[c].size(), gst_.few_pool_pairs += static_cast<uint64_t>(tot);
   }
   if (!any) return;
-  std::exception_ptr err;
-  std::thread t1;
-  if (nc_ > 1 && !few[1].empty())
-    t1 = std::thread([&] {
-      try {
-        cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
-      } catch (...) {
-        err = std::current_exception();
-      }
-    });
-  try {
-    if (!few[0].empty()) cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
-  } catch (...) {
-    if (t1.joinable()) t1.join();
-    throw;
-  }
-  if (t1.joinable()) t1.join();
-  if (err) std::rethrow_exception(err);
+  each_pool(nc_, [&](int c) { return !few[c].empty(); }, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
   struct Pair {
     int row, e, a;
   };
@@ -478,13 +491,15 @@ void Model::few_split(int m, int chunks, int cap, const std::vector<std::pair<ui
   gst_.few_pool_ms += ms_since(t0);
 }
 
-void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
+void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("glm53 model: prefill_group without XEN_PROMPT_GROUP");
   Group &G = *group_;
   if (n < 1 || n > G.rows) throw std::invalid_argument("glm53 model: prefill_group takes 1.." + std::to_string(G.rows) + " tokens");
-  if (pos_ + n > cap_) throw std::runtime_error("glm53 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  if (pos_[slot] + n > cap_) throw std::runtime_error("glm53 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
+  mtp_before(slot, tokens[0]);
   const auto t_all = std::chrono::steady_clock::now();
   // The live exchange: each card's hot tables as the store places the experts now. This needs two facts of today's code:
   // the exchange changes the store and the cards' tables only in tick(), at a decode step boundary, and prefill_group
@@ -519,7 +534,10 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     part_mark(-1);
   }
   // The chunks' position records and embeddings (set_ids waits for the queues: the ids' pinned buffer is read at run time)
-  for (int ch = 0; ch < NC; ++ch) G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos_ + ch * cap);
+  for (int ch = 0; ch < NC; ++ch) {  // each chunk's record: its first position, the sequence's state slot
+    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos_[slot] + ch * cap);
+    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegSlot] = slot;
+  }
   for (int c = 0; c < nc_; ++c)
     fab_.compute(static_cast<size_t>(c)).memcpy(G.card[c].seg, G.seg_host, static_cast<size_t>(NC) * k::kSegRec * 4);
   for (int ch = 0; ch < NC; ++ch) {
@@ -541,7 +559,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     auto t0 = std::chrono::steady_clock::now();
     for (int ch = 0; ch < NC; ++ch) {
       const int rows = rows_of(ch);
-      const int64_t bound = bound_bucket(pos_ + static_cast<int64_t>(ch) * cap + rows);
+      const int64_t bound = bound_bucket(pos_[slot] + static_cast<int64_t>(ch) * cap + rows);
       for (int c = 0; c < nc_; ++c) {
         auto &q = fab_.compute(static_cast<size_t>(c));
         Card &K = *cards_[static_cast<size_t>(c)];
@@ -559,7 +577,8 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
           st.seg_rows = 0;
           k::mla_decode(q, S.mla.shape_of(c), rows, x_of(c, ch), S.mla.w[cs][ls], K.lc[ls], st, K.lsc, &K.pw, pair_parity_, y_of(c, ch));
         } else {
-          k::kda_decode(q, S.kda.shape_of(c), rows, x_of(c, ch), S.kda.w[cs][ls], K.kst[ls], K.ksc, &K.pw, pair_parity_, y_of(c, ch));
+          k::kda_decode(q, S.kda.shape_of(c), rows, x_of(c, ch), S.kda.w[cs][ls], K.kst[ls], K.ksc, &K.pw, pair_parity_, y_of(c, ch),
+                        k::KdaSegs{G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec, k::kSegRec, 0});
         }
         if (prun_ && c == 0) part_mark(cfg_.is_mla(l) ? kPartMla : kPartKda);
       }
@@ -606,7 +625,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     // The layer's cold experts and pairs from the chunks' mailboxes. Card 0's counts choose the path for both cards (the
     // cards route the same rows the same way; each card streams its own list).
     uint64_t pairs0 = 0;
-    std::vector<std::pair<uint64_t, int>> pe[2];  // stream path: each card's cold experts (first-seen order) and their pairs
+    std::vector<std::pair<uint64_t, int>> pe[kMaxCards];  // stream path: each card's cold experts (first-seen order) and their pairs
     for (int c = 0; c < nc_; ++c) {
       if (G.stream) G.st[c].cold.clear();
       for (int ch = 0; ch < NC; ++ch) {
@@ -630,7 +649,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     const auto &pe0 = pe[0];
     cold_pairs += pairs0;
-    if (G.stream && !G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size())) {
+    if (G.hot_only || (G.stream && !G.st[0].cold.empty() && static_cast<double>(pairs0) >= G.ratio * static_cast<double>(G.st[0].cold.size()))) {
       for (const auto &p : pe0) {
         const int b = p.second < 4 ? 0 : p.second < 8 ? 1 : p.second < 16 ? 2 : p.second < 32 ? 3 : 4;
         ++gst_.few_experts[b], gst_.few_pairs[b] += static_cast<uint64_t>(p.second);
@@ -655,22 +674,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       continue;
     }
     ++gst_.pool_layers;
-    std::exception_ptr err;
-    std::thread t1([&] {
-      try {
-        cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
-      } catch (...) {
-        err = std::current_exception();
-      }
-    });
-    try {
-      cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
-    } catch (...) {
-      t1.join();
-      throw;
-    }
-    t1.join();
-    if (err) std::rethrow_exception(err);
+    each_pool(nc_, [](int) { return true; }, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);  // pass A is done: no request is in flight
     tp += ms_since(t0);
     // pass B
@@ -693,10 +697,14 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     tb += ms_since(t0);
   }
-  // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post
+  // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post. The MTP drafter, when it follows
+  // this sequence, takes every chunk's normed hidden: the earlier chunks then run the norm (no lm_head unless all_heads)
+  // and the drafter's passes, the last chunk's passes run late as a step's do (model.hpp).
   const auto th = std::chrono::steady_clock::now();
-  for (int ch = all_heads ? 0 : NC - 1; ch < NC; ++ch) {
+  const bool mtp = mtp_follows(slot);
+  for (int ch = all_heads || mtp ? 0 : NC - 1; ch < NC; ++ch) {
     const int rows = rows_of(ch);
+    const bool pick = all_heads || ch == NC - 1;
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
       q.memcpy(head_->res(c), res_of(c, ch), static_cast<size_t>(rows) * W * 2);
@@ -704,17 +712,19 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     if (prun_) part_mark(kPartMhc);
     head_->final_norm(rows);
-    head_->lm_pick(rows);
+    if (pick) head_->lm_pick(rows);
     if (prun_) part_mark(kPartRest);
     head_->wait();
     if (ch == NC - 1) {  // the checks of a step, once per call
-      for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
+      for (int c = 0; c < nc_ && cpu_on_; ++c) cpu_pool_[c]->serve_group(nullptr);
       cpu_timeout_check();
-      if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+      if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures(pos_[slot], n));
     }
-    if (each) each(ch * cap, rows);
+    if (pick && each) each(ch * cap, rows);
+    mtp_after(slot, pos_[slot] + static_cast<int64_t>(ch) * cap, tokens + static_cast<size_t>(ch) * cap, rows);
+    if (mtp && ch < NC - 1) mtp_feed(slot, tokens[static_cast<size_t>(ch + 1) * cap]);
   }
-  pos_ += n;
+  pos_[slot] += n;
   if (prun_) {
     part_collect(n);
     prun_.reset();
@@ -727,9 +737,11 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   gst_.calls += 1, gst_.chunks += NC;
   gst_.pass_a_ms += ta, gst_.pool_ms += tp, gst_.pass_b_ms += tb, gst_.head_ms += ms_since(th), gst_.total_ms += ms_since(t_all);
   gst_.cold_pairs += cold_pairs;
-  gst_.served = cpu_pool_[0]->group_served(), gst_.missed = cpu_pool_[0]->group_missed();
-  gst_.store_bytes = G.pool[0].bytes();
-  gst_.fill_ms = cpu_pool_[0]->fill_us() * 1e-3;
+  if (cpu_on_) {
+    gst_.served = cpu_pool_[0]->group_served(), gst_.missed = cpu_pool_[0]->group_missed();
+    gst_.store_bytes = G.pool[0].bytes();
+    gst_.fill_ms = cpu_pool_[0]->fill_us() * 1e-3;
+  }
 }
 
 }  // namespace xenithium::arch::glm53

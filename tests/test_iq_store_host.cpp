@@ -1,5 +1,6 @@
 // Xenithium · the GGUF IQ expert store in host mode (no card).
 //   - The placement rule (iq_hot_set) on small synthetic cases.
+//   - The cold pre-warm's range walker (iq_advise_ranges) on a temporary file.
 //   - The real GLM-5.3-Flash GGUF: 50 random hot (m, expert, card): the card blob the store gathered equals the bytes at
 //     the GGUF addresses of its iq_tp_layout parts (read here with pread). 50 random (m, expert, card) of all experts:
 //     resolve(handle) and gather() give the same bytes. With a synthetic rank the hot set is the best by count / bytes
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -301,11 +303,152 @@ void test_copy_ops() {
   CHECK(ops.size() == 3, "copy ops: gaps in src or dst break the run (%zu ops)", ops.size());
 }
 
+// The range walker of the cold pre-warm on a 4 MiB file: whole pages, the bound, the stop flag, and the advised pages
+// are in the page cache after it (a walker with calls above the kernel's read-ahead size leaves most of them out). On a
+// tmpfs that last check cannot fail: set TMPDIR to a folder on a drive to make it count.
+void test_advise() {
+  using arch::common::iq_advise_ranges;
+  using arch::common::IqAdviseEnd;
+  using arch::common::IqFileRange;
+  constexpr size_t size = 4u << 20;
+  std::string path = (std::filesystem::temp_directory_path() / "iq-advise-test-XXXXXX").string();
+  const int fd = ::mkstemp(path.data());
+  const std::vector<uint8_t> data(size, 0x5a);
+  void *map = MAP_FAILED;
+  if (fd >= 0 && ::write(fd, data.data(), size) == static_cast<ssize_t>(size) && ::fsync(fd) == 0) map = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+  CHECK(map != MAP_FAILED, "advise: the temporary file");
+  if (map != MAP_FAILED) {
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    // range 0 = pages [0, 257), range 1 = pages [513, 880)
+    const std::vector<IqFileRange> ranges{{fd, 100, (1u << 20) + 37}, {fd, (2u << 20) + 5000, 1500000}};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> advised{0};
+    CHECK(iq_advise_ranges(ranges, 0, 0, stop, advised) == IqAdviseEnd::bound && advised == 0, "advise: max_bytes 0 gives nothing");
+    stop = true;
+    CHECK(iq_advise_ranges(ranges, size, 0, stop, advised) == IqAdviseEnd::stopped && advised == 0, "advise: a set stop flag ends it");
+    stop = false;
+    const uint64_t bound = 329 * 4096 + 1000;  // range 0 and 72 pages of range 1
+    const IqAdviseEnd end = iq_advise_ranges(ranges, bound, 0, stop, advised);
+    CHECK(end == IqAdviseEnd::bound && advised == 329 * 4096, "advise: bound %llu gives %llu bytes", (unsigned long long)bound,
+          (unsigned long long)advised.load());
+    const auto cached = [&](size_t first, size_t n) {
+      std::vector<unsigned char> v(n, 0);
+      ::mincore(static_cast<uint8_t *>(map) + first * 4096, n * 4096, v.data());
+      return std::count_if(v.begin(), v.end(), [](unsigned char c) { return (c & 1) != 0; });
+    };
+    long got = 0;
+    for (int t = 0; t < 100 && got < 329; ++t) {  // the kernel reads them without a wait in the call
+      if (t > 0) ::usleep(50000);
+      got = cached(0, 257) + cached(513, 72);
+    }
+    CHECK(got == 329, "advise: %ld of the 329 advised pages are in the page cache", got);
+    CHECK(iq_advise_ranges(ranges, size, 0, stop, advised) == IqAdviseEnd::all && advised == (257 + 367) * 4096, "advise: both ranges give %llu bytes",
+          (unsigned long long)advised.load());
+    ::munmap(map, size);
+  }
+  if (fd >= 0) {
+    ::close(fd);
+    ::unlink(path.c_str());
+  }
+}
+
+// IqAdviseWorker: post() returns while the thread's call is blocked (a WILLNEED in the kernel's reclaim), a list not yet
+// taken is replaced by a newer one, and the destructor ends the thread.
+void test_advise_worker() {
+  using arch::common::IqAdviseWorker;
+  std::mutex mu;
+  std::condition_variable cv;
+  bool entered = false, release = false;
+  std::vector<std::vector<uint64_t>> ran;
+  {
+    IqAdviseWorker w([&](const uint64_t *h, int n) {
+      std::unique_lock<std::mutex> lk(mu);
+      ran.emplace_back(h, h + n);
+      entered = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return release; });
+    });
+    const uint64_t a[2] = {1, 2}, b[1] = {3}, c[3] = {4, 5, 6};
+    CHECK(!w.post(a, 0), "advise worker: an empty list is dropped");
+    CHECK(w.post(a, 2), "advise worker: the first list is taken");
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return entered; });
+    }
+    // the thread is inside the blocked call now: both posts return, and the second replaces the first
+    CHECK(w.post(b, 1) && w.post(c, 3), "advise worker: post returns while the call is blocked");
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      release = true;
+    }
+    cv.notify_all();
+  }  // the destructor joins: the thread ran list c or stopped before it
+  CHECK(!ran.empty() && ran[0] == std::vector<uint64_t>({1, 2}), "advise worker: the first list ran");
+  CHECK(ran.size() <= 2 && (ran.size() < 2 || ran[1] == std::vector<uint64_t>({4, 5, 6})), "advise worker: the newest list replaced the waiting one (%zu calls)", ran.size());
+}
+
+// iq_cgroup_room on a fake cgroup tree: the tightest level counts (a 68 GiB slice above a 72 GiB scope), "max" and
+// missing files are no limit, a level over its limit gives 0, and page cache that the kernel reclaims first (the
+// cgroup's pages read once, an ancestor's file pages of other units) takes no room.
+void test_cgroup_room() {
+  namespace fs = std::filesystem;
+  using arch::common::iq_cgroup_room;
+  constexpr uint64_t G = 1ull << 30;
+  const fs::path root = fs::temp_directory_path() / ("xen-cg-" + std::to_string(::getpid()));
+  const auto put = [&](const std::string &dir, const char *name, const std::string &v) {
+    fs::create_directories(root / dir);
+    std::ofstream(root / dir / name) << v << "\n";
+  };
+  put("a", "memory.high", "max"), put("a", "memory.max", std::to_string(72 * G)), put("a", "memory.current", std::to_string(10 * G));
+  put("a/b", "memory.high", std::to_string(68 * G)), put("a/b", "memory.max", "max"), put("a/b", "memory.current", std::to_string(9 * G));
+  put("a/b/c", "memory.high", "max"), put("a/b/c", "memory.max", "max"), put("a/b/c", "memory.current", std::to_string(8 * G));
+  CHECK(iq_cgroup_room(root.string(), "/a/b/c") == 59 * G, "cgroup: the 68 GiB level above the leaf gives %llu", (unsigned long long)iq_cgroup_room(root.string(), "/a/b/c"));
+  CHECK(iq_cgroup_room(root.string(), "/a") == 62 * G, "cgroup: one level, memory.max");
+  CHECK(iq_cgroup_room(root.string(), "/none") == UINT64_MAX, "cgroup: no files = no limit");
+  put("a/b", "memory.current", std::to_string(70 * G));
+  CHECK(iq_cgroup_room(root.string(), "/a/b/c") == 0, "cgroup: a level over its limit gives 0");
+  // core5's slice (68.76 GiB limit): 70.58 GB in use, 37.80 GB of it inactive and 31.21 GB active file pages that exited
+  // scopes left, above a clean 64 GiB / 68 GiB scope (1 GiB, half of it pages read once). The scope's own limit sets
+  // the room (memory.current alone gave 3.0 GiB at the slice).
+  constexpr uint64_t M = 1ull << 20, GB = 1000000000ull, slice = 68 * G + 778 * M;
+  const auto stat = [&](const std::string &dir, uint64_t anon, uint64_t inactive, uint64_t active) {
+    put(dir, "memory.stat", "anon " + std::to_string(anon) + "\nfile " + std::to_string(inactive + active) + "\ninactive_file " + std::to_string(inactive) +
+                                "\nactive_file " + std::to_string(active));
+  };
+  const auto room = [&] { return iq_cgroup_room(root.string(), "/s/x"); };
+  put("s", "memory.high", "max"), put("s", "memory.max", std::to_string(slice)), put("s", "memory.current", std::to_string(7058 * GB / 100));
+  stat("s", 157 * GB / 100, 3780 * GB / 100, 3121 * GB / 100);
+  put("s/x", "memory.high", std::to_string(64 * G)), put("s/x", "memory.max", std::to_string(68 * G)), put("s/x", "memory.current", std::to_string(1 * G));
+  stat("s/x", 512 * M, 512 * M, 0);
+  CHECK(room() == 64 * G - 512 * M, "cgroup: a slice's stale page cache (inactive and active) takes no room: %llu", (unsigned long long)room());
+  // the same scope under a slice that holds 55 GiB of pages read once and 2 GiB of anonymous memory beside it
+  put("s", "memory.current", std::to_string(58 * G));
+  stat("s", 2 * G + 512 * M, 55 * G + 512 * M, 0);
+  CHECK(room() == 64 * G - 512 * M, "cgroup: 55 GiB of inactive file pages in the slice take no room: %llu", (unsigned long long)room());
+  // the slice's anonymous memory grows by 10 GiB: it is in use, so the slice's level sets the room
+  put("s", "memory.current", std::to_string(7058 * GB / 100 + 10 * G));
+  stat("s", 157 * GB / 100 + 10 * G, 3780 * GB / 100, 3121 * GB / 100);
+  CHECK(room() == slice - (157 * GB / 100 + 10 * G), "cgroup: an ancestor's anonymous memory takes room: %llu", (unsigned long long)room());
+  // The scope holds 40 GiB: 1 GiB anonymous, 9 GiB read once, 30 GiB of active file pages (cold experts in use). Beside
+  // it the slice holds 2 GiB anonymous and 20 GiB of other units' page cache. The scope's 31 GiB count at both levels.
+  put("s/x", "memory.current", std::to_string(40 * G));
+  stat("s/x", 1 * G, 9 * G, 30 * G);
+  put("s", "memory.current", std::to_string(62 * G));
+  stat("s", 3 * G, 19 * G, 40 * G);
+  CHECK(room() == 33 * G, "cgroup: the scope's anonymous and active file pages take room: %llu", (unsigned long long)room());
+  put("s/x", "memory.high", "max"), put("s/x", "memory.max", "max");
+  CHECK(room() == slice - 33 * G, "cgroup: the scope's active file pages take room at the slice: %llu", (unsigned long long)room());
+  fs::remove_all(root);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   test_rule();
   test_copy_ops();
+  test_advise();
+  test_cgroup_room();
+  test_advise_worker();
 
   const char *gd = std::getenv("XEN_GGUF_DIR");
   const std::string gguf = gd ? gd : "";
@@ -514,6 +657,11 @@ int main(int argc, char **argv) {
       const int after_pf = resident(v.gate, gu);
       std::printf("iq_store_host: drop/prefetch: gate pages in the cache %d %% after drop, %d %% after prefetch\n", after_drop, after_pf);
       CHECK(pf && after_drop <= 10 && after_pf == 100, "drop then prefetch (%d %%, %d %%)", after_drop, after_pf);
+      sx.drop(m, e);
+      // advise_cold gives the dropped expert to the store's thread and returns at once (test_advise_worker has the thread)
+      const uint64_t hd = IqExpertStore::handle(m, e);
+      const int first = sx.advise_cold(&hd, 1);
+      CHECK(first == 1, "advise_cold: %d experts given to the advise thread", first);
       sx.drop(m, e);
       for (int mm : x.slots)
         for (int ee = 0; ee < 16; ++ee) sx.drop(mm, ee);  // give the page cache back

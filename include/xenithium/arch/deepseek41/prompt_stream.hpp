@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "xenithium/util/env.hpp"
+
 namespace xenithium::arch::deepseek41 {
 
 struct PromptStreamEnv {
@@ -28,10 +30,7 @@ struct PromptStreamEnv {
 };
 
 inline PromptStreamEnv prompt_stream_env() {
-  auto num = [](const char *name, double def) {
-    const char *v = std::getenv(name);
-    return v && v[0] ? std::atof(v) : def;
-  };
+  auto num = [](const char *name, double def) { return util::env_real_or(name, def); };
   PromptStreamEnv e;
   e.on = num("XEN_DS_PROMPT_STREAM", 0) != 0;
   e.experts = num("XEN_DS_PROMPT_STREAM_EXPERTS", 0) != 0;

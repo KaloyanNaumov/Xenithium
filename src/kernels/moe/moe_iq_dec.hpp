@@ -1,4 +1,5 @@
-// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_XS, IQ1_M card blobs):
+// Xenithium · the IQ super-block decoders of the MoE kernels (GGUF IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ1_M, Q6_K,
+// Q4_K card blobs):
 // private to the moe family. moe_iq.cpp (the decode launches and moe_rows' dp4a list path) and moe_iq_rows.cpp (moe_rows'
 // DPAS path) use them.
 // Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
@@ -45,14 +46,12 @@ inline simd<float, G *W / 2> half_sum(simd<float, G * W> v) SYCL_ESIMD_FUNCTION 
   return a + b;
 }
 
-// NB x 256 bf16 values -> int8 per 32-group (q, 4 per dword) and the group scales d (v = d q).
+// G groups of 32 values (bf16 values in fp32) -> int8 per 32-group (q, 4 per dword) and the group scales d (v = d q).
 // IL: each 32-group in pair order (v0, v16, v1, v17, ...), the order of IQ4_XS's pair table.
-template <int NB, bool IL>
-inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB * 8> &d) SYCL_ESIMD_FUNCTION {
-  constexpr int N = NB * kQK, G = NB * 8;
-  simd<float, N> v;
-#pragma unroll
-  for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(128 * i) = simd<float, 128>(esimd::block_load<bf16, 128>(src + 128 * i));
+// The one rule of every quantiser (iq_quant, gate_up's fused h record): the same expressions, so the same bits.
+template <int G, bool IL>
+inline void iq_quant_v(simd<float, G * 32> v, simd<int32_t, G * 8> &q, simd<float, G> &d) SYCL_ESIMD_FUNCTION {
+  constexpr int N = G * 32;
   const simd<float, G> amax = half_max<G, 2>(half_max<G, 4>(half_max<G, 8>(half_max<G, 16>(half_max<G, 32>(esimd::abs(v))))));
   d = amax * (1.f / 127.f);
   simd<float, G> id = 127.f / amax;
@@ -69,11 +68,20 @@ inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB 
   simd<int8_t, N> q8 = r;
   q = q8.template bit_cast_view<int32_t>();
 }
+// NB x 256 bf16 values at src.
+template <int NB, bool IL>
+inline void iq_quant(const bf16 *src, simd<int32_t, NB * 64> &q, simd<float, NB * 8> &d) SYCL_ESIMD_FUNCTION {
+  constexpr int N = NB * kQK;
+  simd<float, N> v;
+#pragma unroll
+  for (int i = 0; i < N / 128; ++i) v.template select<128, 1>(128 * i) = simd<float, 128>(esimd::block_load<bf16, 128>(src + 128 * i));
+  iq_quant_v<NB * 8, IL>(v, q, d);
+}
 
 // ---- decoders: one super-block -> 64 dwords of signed int8 weights + scales ------------------------------------------
 // LK (lookup): 1 = global 32-bit gathers, 2 = global 64-bit gathers, 3 = the table in SLM at byte 0 (32-bit gathers),
 // 4 = the table in SLM, 64-bit gathers (64-bit tables only), 5 = the table in registers (IqCtx tg, indexed register
-// reads; iq2_xxs and iq3_xxs only: 2 KB and 1 KB).
+// reads; iq2_xxs, iq3_xxs and iq3_s only: 2 KB, 1 KB and 2 KB).
 // SG (signs): 1 = 16-entry register table, 2 = multiply / mask arithmetic.
 
 struct IqCtx {
@@ -286,6 +294,109 @@ struct DecIq4xs {
   }
 };
 
+// IQ3_S: d, qs[64] grid index bits 0..7 (4 values each), qh[8] (bit g % 8 of qh[g / 8] = bit 8 of index g), signs[32]
+// (bit j of byte i = value 8 i + j), scales[4] (4 bits per 32 values). The grid has 512 entries of 32 bits: LK 2 and 4
+// (64-bit gathers) read it as LK 1 and 3.
+struct DecIq3s {
+  static constexpr IqType kType = IqType::iq3_s;
+  static constexpr int BX = 110, NS = 8, kTableBytes = 512 * 4;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return iq::iq3s_grid; }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &c, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2])));
+    simd<uint16_t, 64> idx = simd<uint8_t, 64>(x8.template select<64, 1>(o + 2));
+    simd<uint16_t, 8> qh = simd<uint8_t, 8>(x8.template select<8, 1>(o + 66));
+    const simd<uint16_t, 64> qhb = qh.template replicate_vs_w_hs<8, 1, 8, 0>(0);
+    const simd<uint16_t, 64> sh = simd<uint16_t, 64>(0, 1) & static_cast<uint16_t>(7);
+    idx |= ((qhb >> sh) & static_cast<uint16_t>(1)) << static_cast<uint16_t>(8);
+    const simd<uint16_t, 32> sb = simd<uint8_t, 32>(x8.template select<32, 1>(o + 74));
+    simd<uint32_t, 4> s4 = simd<uint8_t, 4>(x8.template select<4, 1>(o + 106));
+    const simd<uint32_t, 8> slb = s4.template replicate_vs_w_hs<4, 1, 2, 0>(0);
+    const simd<uint32_t, 8> ls = (slb >> ((simd<uint32_t, 8>(0, 1) & 1u) * 4u)) & 15u;
+    sc = (simd<float, 8>(ls) * 2.f + 1.f) * d;
+    if constexpr (LK == 5) w = iq_signs<SG>(iq_reg_lookup32(idx, c), sb, c);
+    else w = iq_signs<SG>(iq_lookup32<LK >= 3 ? 3 : 1>(idx, iq::iq3s_grid), sb, c);
+  }
+};
+
+// Q6_K: ql[128] (bits 0..3 of the 6-bit codes), qh[64] (bits 4..5), scales[16] (int8, one per 16 values), d at byte 208.
+// Half n (128 values): values l, 32 + l = the low nibbles of ql[64 n + l], ql[64 n + 32 + l] with bits 0-1, 2-3 of
+// qh[32 n + l]; values 64 + l, 96 + l = the high nibbles with bits 4-5, 6-7. Weight = code - 32. No table (one form).
+struct DecQ6k {
+  static constexpr IqType kType = IqType::q6_k;
+  static constexpr int BX = 210, NS = 16, kTableBytes = 0;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return nullptr; }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2 + 104])));
+    simd<uint8_t, 16> su = x8.template select<16, 1>(o + 192);
+    sc = simd<float, 16>(simd<int8_t, 16>(su.template bit_cast_view<int8_t>())) * d;
+    simd<uint16_t, 256> v;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const simd<uint16_t, 64> ql = simd<uint8_t, 64>(x8.template select<64, 1>(o + 64 * n));
+      const simd<uint16_t, 32> qh = simd<uint8_t, 32>(x8.template select<32, 1>(o + 128 + 32 * n));
+      simd<uint16_t, 64> hb;
+      hb.template select<32, 1>(0) = qh & static_cast<uint16_t>(3);
+      hb.template select<32, 1>(32) = (qh >> static_cast<uint16_t>(2)) & static_cast<uint16_t>(3);
+      v.template select<64, 1>(128 * n) = ((ql & static_cast<uint16_t>(15)) | (hb << static_cast<uint16_t>(4))) - static_cast<uint16_t>(32);
+      hb.template select<32, 1>(0) = (qh >> static_cast<uint16_t>(4)) & static_cast<uint16_t>(3);
+      hb.template select<32, 1>(32) = qh >> static_cast<uint16_t>(6);
+      v.template select<64, 1>(128 * n + 64) = ((ql >> static_cast<uint16_t>(4)) | (hb << static_cast<uint16_t>(4))) - static_cast<uint16_t>(32);
+    }
+    simd<uint8_t, 256> q8 = v;  // the low byte: the signed 6-bit weight
+    w = q8.template bit_cast_view<int32_t>();
+  }
+};
+
+// Q4_K: d, dmin, scales[12] (a 6-bit scale and a 6-bit min per 32 values: iq_tile.hpp), qs[128]. 64-chunk j: values l =
+// the low nibbles of qs[32 j + l], values 32 + l = the high nibbles. Weight = d sc q - dmin m with the code q = 0..15:
+// weights() gives the codes and the scales d sc, mins() gives dmin m. A 32-group's dot is then
+// scale x (codes . a) - min x sum(a): the launch that uses this decoder subtracts the min part (moe_iq.cpp, kIqMin).
+// No table (one form).
+struct DecQ4k {
+  static constexpr IqType kType = IqType::q4_k;
+  static constexpr int BX = 144, NS = 8, kTableBytes = 0;
+  static constexpr bool kIL = false;
+  static const uint32_t *table32() SYCL_ESIMD_FUNCTION { return nullptr; }
+  // The 6-bit scale and min of each 32-group (llama.cpp's get_scale_min_k4).
+  template <typename V8>
+  static void fields(V8 x8, int o, simd<uint32_t, 8> &sc, simd<uint32_t, 8> &mn) SYCL_ESIMD_FUNCTION {
+    const simd<uint32_t, 4> a = simd<uint8_t, 4>(x8.template select<4, 1>(o + iq::kQ4kScales));
+    const simd<uint32_t, 4> b = simd<uint8_t, 4>(x8.template select<4, 1>(o + iq::kQ4kScales + 4));
+    const simd<uint32_t, 4> c = simd<uint8_t, 4>(x8.template select<4, 1>(o + iq::kQ4kScales + 8));
+    sc.template select<4, 1>(0) = a & 63u;
+    sc.template select<4, 1>(4) = (c & 15u) | ((a >> 6u) << 4u);
+    mn.template select<4, 1>(0) = b & 63u;
+    mn.template select<4, 1>(4) = (c >> 4u) | ((b >> 6u) << 4u);
+  }
+  template <int LK, int SG, typename V8, typename V16>
+  static void weights(V8 x8, V16 x16, int o, IqCtx &, simd<int32_t, 64> &w, simd<float, NS> &sc) SYCL_ESIMD_FUNCTION {
+    const float d = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2])));
+    simd<uint32_t, 8> s, m;
+    fields(x8, o, s, m);
+    sc = simd<float, 8>(s) * d;
+    simd<uint16_t, 256> v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const simd<uint16_t, 32> qs = simd<uint8_t, 32>(x8.template select<32, 1>(o + iq::kQ4kQs + 32 * j));
+      v.template select<32, 1>(64 * j) = qs & static_cast<uint16_t>(15);
+      v.template select<32, 1>(64 * j + 32) = qs >> static_cast<uint16_t>(4);
+    }
+    simd<uint8_t, 256> q8 = v;
+    w = q8.template bit_cast_view<int32_t>();
+  }
+  template <typename V8, typename V16>
+  static simd<float, 8> mins(V8 x8, V16 x16, int o) SYCL_ESIMD_FUNCTION {
+    const float dmin = static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(x16[o / 2 + 1])));
+    simd<uint32_t, 8> s, m;
+    fields(x8, o, s, m);
+    return simd<float, 8>(m) * dmin;
+  }
+};
+
 // IQ1_M: qs[32] (grid index bits 0-7 of each 8 values), qh[16] (a nibble per 8 values: index bits 8-10, bit 3 =
 // delta sign), scales[8] as 4 u16 (3 bits per 16 values; the top nibbles of the 4 u16 = fp16 d). No sign bits.
 // w = dl (grid + delta), grid in {-1, 0, 1}, delta +-1/8, dl = d (2 s + 1): the decoder gives the integer 8 (grid + delta)
@@ -323,7 +434,7 @@ struct DecIq1m {
   }
 };
 
-// LK 5: the grid table into IqCtx tg (iq2_xxs 512 dwords, iq3_xxs 256).
+// LK 5: the grid table into IqCtx tg (iq2_xxs and iq3_s 512 dwords, iq3_xxs 256).
 template <typename DEC>
 inline void iq_reg_table(IqCtx &c) SYCL_ESIMD_FUNCTION {
   constexpr int NW = DEC::kTableBytes / 4;

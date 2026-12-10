@@ -49,7 +49,9 @@ class Head {
   void lm_pick(int rows);
   void wait();
   std::vector<int32_t> tokens(int card, int rows);
-  uint32_t wire_error(int c);
+  // The pick wire's error word; capture: the first timed-out pick's record (comm/wire.hpp, kWireCapWords words), read
+  // with it.
+  uint32_t wire_error(int c, uint32_t *capture = nullptr);
 
   bf16 *res(int c) const { return cards_[static_cast<size_t>(c)].res; }
   const Card &card(int c) const { return cards_[static_cast<size_t>(c)]; }

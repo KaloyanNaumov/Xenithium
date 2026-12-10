@@ -331,6 +331,7 @@ const char *iq_name(GgmlType t) {
     case GgmlType::iq3_xxs: return "iq3_xxs";
     case GgmlType::iq4_xs: return "iq4_xs";
     case GgmlType::iq1_m: return "iq1_m";
+    case GgmlType::q6_k: return "q6_k";  // not an IQ type: the engine has kernels for Q6_K down experts (UD-IQ4_XS)
     default: break;
   }
   throw std::runtime_error(std::string("routed experts of type ") + model::ggml_type_name(t) + " are not an XIQ type");

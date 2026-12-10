@@ -103,6 +103,16 @@ struct Config {
 // The dense tensors of `c` (DeepseekArch::dense_plan for the parsed config; the model passes a truncated one).
 std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoint &ck, const model::DeployParams &p);
 
+// One sequence's attention state on a card. The sizes are the kernels' (csa.hpp kCsaRing, kCsaPage, kCsaOpen: the model
+// asserts them): the window rows of a layer, the compressed rows of a cache page, the open-block entries of a ratio-2
+// compressor.
+inline constexpr int kSlotRing = 160, kSlotPage = 64, kSlotOpen = 32;
+// Its VRAM per card in bytes at `context` tokens: every layer's window ring (bf16 rows of 512) and, at each kv source,
+// the pages of its compressed rows (bf16 rows of 512 + 128, one per `ratio` tokens) and a ratio-2 compressor's open
+// block (fp32, 2 x 512 per entry). The model holds one for each slot (ModelOptions::slots), all taken before the hot
+// experts fill the VRAM that is left.
+int64_t slot_state_bytes(const Config &c, int64_t context);
+
 // GGUF tensor name of block `layer`: "blk.<layer>.<rest>".
 std::string block_name(int layer, const std::string &rest);
 
@@ -111,7 +121,7 @@ inline constexpr const char *kXiqManifest = "native/XIQ.json";
 
 // One layer's expert types, from XIQ.json (the pack writes them from the GGUF; no table in the code).
 struct LayerTypes {
-  std::string gu, dn;  // "iq1_m", "iq2_xxs", "iq2_xs"
+  std::string gu, dn;  // "iq1_m", "iq2_xxs", "iq2_xs", "iq3_s", "iq4_xs", "q4_k", "q6_k" (Q4_K_M: q4_k, and q6_k for half of the down tensors)
 };
 // Reads `layers` entries of XIQ.json in the folder `dir`. Throws naming the file and the key.
 std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers);

@@ -319,6 +319,8 @@ constexpr std::string_view kToolVariables[] = {
     "XEN_BENCH_RUNS",  // xenithium-bench's runs folder (the launcher shows them)
     // the web console's access (xenithium-launch --web; docs/launcher.md, "Web console")
     "XEN_CONSOLE_TOKEN", "XEN_CONSOLE_AUTH", "XEN_CONSOLE_HOSTS"};
+// Test hooks of the GPU tests, not settings: read only when a test sets them.
+constexpr std::string_view kTestHooks[] = {"XEN_GLM_TEST_POOL_STALL_FILE", "XEN_DS_TEST_POOL_STALL_FILE", "XEN_GLM_TEST_DRAFT"};
 // A floor that fails when the scan stops matching the reads (a renamed helper): the engine read 45 names at the
 // catalog's introduction, some of them only through a name held in a variable.
 constexpr std::size_t kSwitchNamesReadAtLeast = 40;
@@ -385,6 +387,7 @@ void test_env_reads() {
   for (const EnvRead &r : reads) {
     names.insert(r.name);
     if (std::ranges::find(kToolVariables, r.name) != std::end(kToolVariables)) continue;
+    if (std::ranges::find(kTestHooks, r.name) != std::end(kTestHooks)) continue;
     const st::Setting *s = st::catalog().find(r.name);
     if (!s) {
       unknown += r.name + " (" + r.where + ") ";

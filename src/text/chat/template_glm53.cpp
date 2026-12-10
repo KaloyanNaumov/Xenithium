@@ -176,7 +176,7 @@ class Glm53Chat final : public text::ChatFormat {
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
     // developer turns are kept as they are and rendered as <|system|> in place (llama.cpp's mapping)
-    if (!normalise_messages(messages, msgs, err, true, opt.images)) return false;
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images})) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;

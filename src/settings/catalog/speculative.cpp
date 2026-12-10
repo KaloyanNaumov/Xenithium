@@ -377,6 +377,22 @@ constexpr Setting kEntries[] = {
         "off by default.<br><br>Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low "
         "single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as "
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+    // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_MTP_BATCH_DEPTH", .label = "Batched MTP depth (GLM-5.3)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter and 2 or more slots: how many tokens the drafter guesses for each stream while several streams "
+         "generate. Empty: the engine picks 0, 1 or 2 for each stream count from its step times. 1 or 2: always that many. 0: no guesses while "
+         "several streams generate, and one drafter state for all slots.\n"
+         "\n"
+         "Takes: - VRAM: with a value other than 0, each slot keeps its own drafter cache and KDA copy, so fewer experts fit in VRAM."},
+    {.key = "XEN_MTP_GRAPH", .label = "MTP draft graphs (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: the launches of a draft call run as one recorded graph per card. On by default; `0`: eager "
+         "launches."},
+    {.key = "XEN_MTP_NORM_FUSE", .label = "MTP fused norms (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: in a draft call, the drafting segments' last-row norms run as one launch and a block's two input "
+         "norms as one grid. The same sums in the same order. On by default; `0`: the single launches."},
 };
 
 }  // namespace

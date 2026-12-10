@@ -836,8 +836,8 @@ MoeRowsSizes moe_rows_sizes(const MoeShape &s, int rows_max, int router_n) {
   z.seg = static_cast<size_t>(moe_rows_max_segs(s, rows_max)) * 4;
   z.h = A * (s.iq ? iq_h_cols(s.inter_local()) : s.inter_local());  // IQ: dn_k columns (DeepSeek 1,280; GLM inter_c)
   z.y = A * s.hidden;
-  z.sgu = Rs * 2 * s.shared_inter;
-  z.sh = Rs * s.shared_inter;
+  z.sgu = Rs * 2 * s.shared_w();
+  z.sh = Rs * s.shared_w();
   z.sy = Rs * s.hidden;
   z.xq = R * s.hidden;
   z.xs = R * (s.hidden / kGroup);
@@ -858,6 +858,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (!s.tp) throw std::invalid_argument("moe_rows: expert TP layout only");
   if (s.w8() && (s.rot || s.w4_bias || (a8 && !s.i8())))
     throw std::invalid_argument("moe_rows: FP8 / int8 experts: no rotation, no w4_bias; a8 (int8 activations) with int8 experts only (moe_i8.hpp)");
+  if (s.shared_split) throw std::invalid_argument("moe_rows: MoeShape::shared_split is not implemented (moe_rows_picks has it)");
   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
   if (s.hidden % kCombineCols || s.inter_local() % kQuarter || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
   // W4A8 on the block list (160, 256 or 320 columns per card): the block kernels with per-segment h scales; without it the
@@ -1082,9 +1083,12 @@ MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows
   const int want = list_rows >= 64L * s.experts ? 64 : kMoeBlkRows;
   const int blk_rows = s.iq && sc.blk && sc.blk_n && want == 64 ? 64 : kMoeBlkRows;
   MoeEvents ev;
-  const int K = s.topk, SI = s.shared_inter;
-  int own_lo = 0, own_hi = 0;  // the card's rows of the shared term: [m c / cards, m (c + 1) / cards)
-  if (shared_gate) pair_split_owner_rows(s.card, m, &own_lo, &own_hi, s.cards);
+  // The shared term. With all the weights on every card: the whole expert on the card's own rows [m c / cards,
+  // m (c + 1) / cards). MoeShape::shared_split: the card's columns on every row (the caller's sum over the cards adds the
+  // columns' terms of a row; the same work in all).
+  const int K = s.topk, SI = s.shared_w();
+  int own_lo = 0, own_hi = shared_gate && s.shared_split ? m : 0;
+  if (shared_gate && !s.shared_split) pair_split_owner_rows(s.card, m, &own_lo, &own_hi, s.cards);
   auto shared_rows = [&](const bf16 *xs, int mc) {  // the shared expert on mc rows from xs: gate|up, swiglu, down -> sy
     const float *sgu = sc.sgu;
     bf16 *sh = sc.sh;

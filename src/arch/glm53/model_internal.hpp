@@ -39,14 +39,18 @@ struct Model::Card {
   bf16 *y = nullptr;                     // [rows][hidden]: a block's output (both cards the same)
   kernels::MhcMix *mix = nullptr;        // [rows]
   kernels::MhcScratch hsc;
-  int32_t *seg = nullptr;                // the step's segment record (rows.hpp): [kSegPos] = position of row 0
+  int32_t *seg = nullptr;                // the step's segment records (rows.hpp), kMaxSlots of them: [kSegPos] = position of a segment's row 0, [kSegSlot] = its state slot
   uint32_t *err = nullptr;               // the wires' error words: [0] pw, [16] mw
   kernels::PairWire pw;                  // the attention and dense-FFN two-card sums
   kernels::KdaScratch ksc;
-  std::vector<kernels::KdaState> kst;    // [layer] (KDA layers)
+  std::vector<kernels::KdaState> kst;    // [layer] (KDA layers): one copy per slot (kda.hpp KdaSegs)
+  float *snap = nullptr;                 // spec_save's copy of one slot: per KDA layer S, then the conv tail (null: spec off)
+  // A step of 2..spec_rows rows of one sequence writes each KDA layer's projections here instead of ksc (spec_recover
+  // runs the layers' cores again from them): per KDA layer row_shape(spec_rows) rows of proj, of lr (null: spec off).
+  float *kproj = nullptr, *klr = nullptr;
   kernels::MlaScratch lsc;
   std::vector<kernels::MlaCache> lc;     // [layer] (MLA layers)
-  int32_t *pages = nullptr;              // the MLA page table: identity, [capacity / 64]
+  int32_t *pages = nullptr;              // the MLA page table [slots][capacity / 64]: slot s owns pages [s P, s P + P)
   FfnScratch fsc;
   kernels::MoeScratch msc;               // msc.route: one record per MoE slot
   kernels::MoeWire mw;
@@ -62,12 +66,41 @@ struct Model::Graphs {
     int end_pair = 0, end_moe = 0;  // parities after the recorded step
   };
   std::map<std::tuple<int, int, int, int64_t>, Entry> map;  // rows, pair parity, MoE parity, MLA bound
+  std::map<std::tuple<int, int, int>, std::vector<Exec>> spec;  // slot, kept, the segment's place: spec_copy's launches, [card]
 };
 
 // The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.
 struct Model::PartRun {
   std::vector<std::pair<int, sycl::event>> marks;  // (part, barrier); marks[0] = the step's start (part -1)
   std::vector<kernels::MoeEvents> moe;             // card 0's moe_decode events
+  // a step of XEN_PROFILE_STEP only (StepProf)
+  std::vector<PartRun> more;                       // cards 1 and up; empty = only card 0 has marks
+  std::vector<std::pair<int, sycl::event>> wire;   // (part, the launch of its card exchange: pair_reduce)
+};
+
+// XEN_PROFILE_STEP: one decode step in `period` runs as single launches with a barrier after each part on every card
+// (the part profile's marks, on all cards). Each kBlock of them gives one stderr line per card and one for the host.
+// Per card, device ms: a part's time is the time between its barrier and the one before, less its wire launches.
+struct Model::StepProf {
+  static constexpr int kBlock = 16;
+  struct CardSum {
+    double kda = 0, mla = 0, hot = 0, cold = 0, wait = 0, wire = 0, other = 0, total = 0, total_max = 0;
+    int slowest = 0;  // profiled steps in which the card had the most time of its own (total - wire)
+  };
+  int period = 32;
+  int64_t decode_steps = 0;       // since the load
+  int steps = 0;                  // profiled steps of the block
+  CardSum card[kMaxCards];
+  double busy0[kMaxCards] = {};   // each card's pool busy time before the profiled step (us)
+  double wall = 0;                // the profiled steps' host time, submit + wait (ms)
+  bool plain_last = false;        // the last step was a decode step without marks
+  int64_t plain = 0;              // such steps of the block, and their host time
+  double plain_wall = 0;
+  // the exchange's and the MTP profile's counters at the last look; the MTP sums of the block
+  double xchg_tick = 0, xchg_score = 0;
+  int64_t xchg_steps = 0;
+  uint64_t m_drafts = 0, m_recovers = 0, drafts = 0, recovers = 0;
+  double m_draft_ms = 0, m_recover_ms = 0, draft_ms = 0, recover_ms = 0;
 };
 
 // The group's buffers. Device, per card: each chunk's residual streams, block input / output and mHC mix (the step
@@ -84,15 +117,16 @@ struct Model::Group {
     kernels::MoeCpuMail *mail = nullptr;  // pinned [chunks]
     sycl::ext::oneapi::bfloat16 *xh = nullptr;         // pinned [chunks x kMoeCpuRows][hidden]
     std::vector<void *> mem;
-  } card[2];
+  } card[kMaxCards];
   int32_t *seg_host = nullptr;  // pinned [chunks][kSegRec]
-  kernels::MoeCpuGroup pool[2];
+  kernels::MoeCpuGroup pool[kMaxCards];
   // The stream path (the cold experts to the card; XEN_PROMPT_STREAM, default on): per MoE layer, when the group's cold
   // pairs are at least `ratio` x its cold experts. Per card: the picks of the group (moe_route_picks of each chunk's
   // record), the fp32 partial, moe_rows_picks' scratch for pass_rows rows, the hot table of each MoE slot (a cold expert:
   // null), the ring (two halves of `slots` blobs: pinned host, which the pool fills, and VRAM, which the card copies it
   // to), and one table per ring piece of the layer (device, and its pinned host copy).
   bool stream = false;
+  bool hot_only = false;  // every expert is in VRAM (no CPU pool): each MoE layer = the hot call, no pool request, no ring
   // XEN_PROMPT_STREAM_OVERLAP=1: the ring copies run on the card's copy engine (Fabric::copy), so piece k + 1's copy runs
   // while piece k's call runs on the compute queue. 0 (the model's default; the server sets 1): the copies run on the
   // compute queue.
@@ -124,7 +158,7 @@ struct Model::Group {
     // layout at vram[1]); the layer's pairs and rows (0: none)
     uint8_t *few_pin = nullptr;
     int few_n = 0, few_u = 0;
-  } st[2];
+  } st[kMaxCards];
 };
 
 }  // namespace xenithium::arch::glm53

@@ -49,6 +49,7 @@ xenithium_test(mhc-host LIBS xenithium_model)  # GLM-5.3 mHC reference vs the go
 xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs gguf-py
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
+xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
@@ -61,7 +62,8 @@ xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-iq-ds-host LIBS xenithium_pack)  # DeepSeek IQ experts (iq1_m, iq2_xxs, iq2_xs, inter 2304): dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-cpu-iq-host LIBS xenithium_pack)  # the CPU cold path's IQ kernels: AVX-512 == scalar bits, NMSE vs moe_iq_ref on GGUF experts
-xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack)  # the same on DeepSeek-V4.1-Flash experts (IQ1_M, IQ2_XS, inner 2,304)
+xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack xenithium_model)  # the same on DeepSeek-V4.1-Flash experts (IQ1_M, IQ2_XS, inner 2,304); Q4_K_M's types on 4 cards vs gguf_dequant_row
+xenithium_test(moe-shared-split-host LIBS xenithium_pack)  # glm53's shared expert split over the cards: the kernels' calls and scales == the replicated matrices'
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
@@ -76,6 +78,7 @@ xenithium_test(deepseek41-arch LIBS xenithium_model)  # DeepSeek-V4.1-Flash arch
 target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches
+xenithium_test(glm53-mtp-host LIBS xenithium_model)  # GLM-5.3 MTP block 45: the expert repack (Q2_K / Q3_K / Q4_K -> the types of the iq4 / iq3 / iq2 sidecar formats), the reference pass and its rollback
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
@@ -154,6 +157,10 @@ set_tests_properties(iq-store-host PROPERTIES LABELS host)
 # The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
 xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
+# The store's direct cache (XEN_DIRECT_LRU: O_DIRECT readers, the slots' clock) and its full slab (direct_full: extent
+# sizes, the read of every cold expert, the exchange's way back from the card blobs) on a pack that the test writes. No card.
+xenithium_test(iq-store-direct-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-direct-host PROPERTIES LABELS host)
 # The store on the cards: load report, verify(), VRAM read-back. Skips without --model.
 xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
 # The live expert exchange on the cards with recorded routes: blob bytes at each table change, check_tables, hit rate

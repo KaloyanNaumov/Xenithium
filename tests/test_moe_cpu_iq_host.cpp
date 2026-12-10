@@ -3,7 +3,8 @@
 // Host only. For 1 and 8 rows and both cards' parts: AVX-512 and scalar give the same bits (h and y); a card blob gives
 // the same bits as the GGUF in place (dn_stride differs); y (both cards summed) is within NMSE 1e-4 of the fp32 reference
 // (moe_iq_ref). Inputs: XEN_MOE_IN (raw fp32 [rows][4096] file) if set, else heavy-tailed random rows. GGUF folder:
-// $XEN_GLM_GGUF; skips (exit 0) when it is unset or absent.
+// $XEN_GLM_GGUF; those checks are skipped (exit 0) when it is unset or absent. First, with no GGUF (packed_down): the
+// down kernel on the full slab's rows by card gives the bits of the GGUF order.
 #include <sys/stat.h>
 
 #include <chrono>
@@ -48,8 +49,10 @@ uint16_t f2bf(float f) {
 
 k::IqType iq_of(uint32_t ggml) {
   switch (ggml) {
+    case 14: return k::IqType::q6_k;
     case 16: return k::IqType::iq2_xxs;
     case 18: return k::IqType::iq3_xxs;
+    case 21: return k::IqType::iq3_s;
     case 22: return k::IqType::iq2_s;
     case 23: return k::IqType::iq4_xs;
     default: return k::IqType::none;
@@ -207,17 +210,65 @@ void golden(const std::map<std::string, xen_test_gguf::Tensor> &ix, k::MoeCpuIsa
   }
 }
 
+// The full slab's down rows by card (IqExpertStore, XEN_IQ_DN_PACK) on 4 cards: one card's part of every output row, one
+// after the other (stride 272 B for iq4_xs, 420 B for q6_k), against the GGUF order (stride = the row of all cards:
+// 1,088 B, 1,680 B). moe_cpu_iq_down gives the same bits on both, for each card, 1 and 8 rows, scalar and AVX-512, and
+// with the fast schedule's prefetch. Random super-blocks with finite scales: needs no GGUF.
+void packed_down(k::MoeCpuIsa simd) {
+  constexpr int kC = 4;
+  std::mt19937 rng(23);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (const k::IqType dn : {k::IqType::iq4_xs, k::IqType::q6_k}) {
+    const k::IqBlobLayout l = k::iq_tp_layout(H, I, kC, k::IqType::iq4_xs, dn);
+    const size_t bb = static_cast<size_t>(k::iq_block_bytes(dn)), part = static_cast<size_t>(l.dn_row_bytes()), full = kC * part;
+    CHECK(part == (dn == k::IqType::q6_k ? 420u : 272u) && full == (dn == k::IqType::q6_k ? 1680u : 1088u), "down row: %zu of %zu B", part, full);
+    std::vector<uint8_t> gguf(static_cast<size_t>(H) * full), packed(gguf.size());
+    for (uint8_t &b : gguf) b = static_cast<uint8_t>(rng());
+    for (size_t sb = 0; sb < gguf.size() / bb; ++sb) gguf[sb * bb + (dn == k::IqType::q6_k ? 209 : 1)] &= 0x3f;  // the block's fp16 d: below 2
+    for (int c = 0; c < kC; ++c)
+      for (int n = 0; n < H; ++n) std::memcpy(packed.data() + (static_cast<size_t>(c) * H + n) * part, gguf.data() + n * full + c * part, part);
+    std::vector<uint16_t> h(static_cast<size_t>(32) * l.dn_k());
+    for (uint16_t &v : h) v = f2bf(nd(rng) * 0.3f);
+    int bad = 0;
+    for (int c = 0; c < kC; ++c) {
+      k::IqExpertView vg, vp;
+      vg.down = gguf.data() + c * part, vg.dn_stride = static_cast<uint32_t>(full);
+      vp.down = packed.data() + static_cast<size_t>(c) * H * part, vp.dn_stride = static_cast<uint32_t>(part);
+      for (const uint32_t mask : {0x1u, 0xffu})
+        for (const k::MoeCpuIsa isa : {k::MoeCpuIsa::none, simd}) {
+          std::vector<float> yg(static_cast<size_t>(32) * H, 0.f), yp(yg.size(), 0.f), yf(yg.size(), 0.f);
+          k::moe_cpu_iq_down(isa, l, vg, h.data(), mask, 0, H / 16, yg.data(), H);
+          k::moe_cpu_iq_down(isa, l, vp, h.data(), mask, 0, H / 16, yp.data(), H);
+          const uint16_t *hr[8];
+          float *yr[8];
+          int nr = 0;
+          for (uint32_t mk = mask; mk; mk &= mk - 1, ++nr) {
+            const size_t r = static_cast<size_t>(__builtin_ctz(mk));
+            hr[nr] = h.data() + r * l.dn_k(), yr[nr] = yf.data() + r * H;
+          }
+          k::moe_cpu_iq_down_rows(isa, l, vp, hr, nr, 0, H / 16, yr, true);
+          if (std::memcmp(yg.data(), yp.data(), yg.size() * 4) != 0 || std::memcmp(yg.data(), yf.data(), yg.size() * 4) != 0) ++bad;
+        }
+    }
+    CHECK(bad == 0, "down type %d: %d of 16 runs on the rows by card differ from the GGUF order", static_cast<int>(dn), bad);
+  }
+}
+
 }  // namespace
 
 int main() {
-  struct stat st;
-  if (stat(xen_test_gguf::kGlmDir, &st) != 0) {
-    std::printf("[SKIP] no GGUF at '%s' (XEN_GLM_GGUF)\n", xen_test_gguf::kGlmDir);
-    return 0;
-  }
   const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
   std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));
-  const auto ix = xen_test_gguf::read_index(xen_test_gguf::kGlmDir);
+  packed_down(simd);
+  struct stat st;
+  const char *genv = std::getenv("XEN_GLM_GGUF");  // the directory of another GGUF of this model (UD-IQ4_XS: iq3_s, iq4_xs, q6_k)
+  const char *gdir = genv && *genv ? genv : xen_test_gguf::kGlmDir;
+  if (stat(gdir, &st) != 0) {
+    std::printf("[SKIP] no GGUF at '%s' (XEN_GLM_GGUF); the rows by card: %d checks, %d failures\n", gdir, g_checks, g_failures);
+    return g_failures ? 1 : 0;
+  }
+  std::printf("GGUF: %s\n", gdir);
+  const auto ix = xen_test_gguf::read_index(gdir);
   const float clamp = 10.f;
   const int layers[3] = {3, 11, 12}, experts[3] = {0, 141, 287};
   std::vector<Expert> xs;
@@ -270,20 +321,27 @@ int main() {
     std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
     const uint32_t masks[4] = {0x1u, 0xffu, 0x24u, 0x8u};
     const int slot[4] = {0, 1, 2, 1};
+    // mode 0: the default schedule; 1: XEN_MOE_CPU_STEAL=1; 2: the same with XEN_MOE_CPU_STEAL_US=0 (every helper
+    // recomputes every unfinished job at once: many lost claims) and 200 requests. Each mode: the direct calls' bits.
+    for (int mode = 0; mode < 3; ++mode)
     for (int card = 0; card < C; ++card) {
+      if (mode > 0) setenv("XEN_MOE_CPU_STEAL", "1", 1);
+      if (mode == 2) setenv("XEN_MOE_CPU_STEAL_US", "0", 1);
       k::MoeCpuShape s;
       s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 3;
       k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      unsetenv("XEN_MOE_CPU_STEAL"), unsetenv("XEN_MOE_CPU_STEAL_US");
+      CHECK(pool.steal() == (mode > 0), "pool card %d mode %d: steal %d", card, mode, static_cast<int>(pool.steal()));
       std::vector<std::vector<float>> want(4);
       for (int e = 0; e < 4; ++e) {
         std::vector<uint16_t> h;
         run_card(simd, xs[slot[e]].l, xs[slot[e]].gguf(card), clamp, xb, masks[e], h, want[e]);
       }
       int bad = 0;
-      for (int run = 0; run < 20; ++run) {
+      for (int run = 0; run < (mode == 2 ? 200 : 20); ++run) {
         std::fill(ypool.begin(), ypool.end(), 0.f);
         const int n = 1 + run % 4;
         uint64_t hd[4];
@@ -292,9 +350,10 @@ int main() {
         for (int e = 0; e < n; ++e)
           if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want[e].data(), want[e].size() * sizeof(float)) != 0) ++bad;
       }
-      CHECK(bad == 0, "pool card %d: %d of the experts' y differ from the direct calls", card, bad);
-      std::printf("pool card %d: %llu requests, %llu experts, max %.0f us\n", card, static_cast<unsigned long long>(pool.served()),
-                  static_cast<unsigned long long>(pool.experts()), pool.max_us());
+      CHECK(bad == 0, "pool card %d mode %d: %d of the experts' y differ from the direct calls", card, mode, bad);
+      std::printf("pool card %d mode %d (%s): %llu requests, %llu experts, max %.0f us, stolen %llu\n", card, mode,
+                  mode == 0 ? "default" : mode == 1 ? "steal" : "steal, 0 us", static_cast<unsigned long long>(pool.served()),
+                  static_cast<unsigned long long>(pool.experts()), pool.max_us(), static_cast<unsigned long long>(pool.stolen()));
     }
     // a stalled pool (stall_us 5 ms) still completes every request; slow() counts each one
     {
@@ -422,6 +481,36 @@ int main() {
       }
       CHECK(lbad == 0 && pool.group_missed() == 1, "serve card %d: a changed request: %d rows differ, %llu missed (want 0, 1)", card, lbad,
             static_cast<unsigned long long>(pool.group_missed()));
+      // [empty, A, A]: a chunk with no CPU expert sends no request (moe.cpp's route: n_cpu == 0); the next two chunks have
+      // the same list with other x rows. Each request's y = the direct calls on that chunk's x, and both come from the store.
+      std::vector<k::MoeCpuMail> em(3);
+      em[0].rows = 32;
+      for (int c = 1; c < 3; ++c) {
+        em[c].n = 2, em[c].rows = 32;
+        em[c].mask[0] = 0x00ff00ffu, em[c].blob[0] = handle(0, experts[0]);
+        em[c].mask[1] = 0x80000001u, em[c].blob[1] = handle(1, experts[1]);
+      }
+      k::MoeCpuGroup eg;
+      eg.chunks = 3, eg.mail = em.data(), eg.x = gx.data();  // chunk c's x = gx's rows [32 c, 32 c + 32)
+      pool.run_group(eg, 20000);
+      pool.serve_group(&eg);
+      const uint64_t served0 = pool.group_served(), missed0 = pool.group_missed();
+      int ebad = 0;
+      for (int c = 1; c < 3; ++c) {
+        std::memcpy(xb.data(), gx.data() + static_cast<size_t>(c) * 32 * H, xb.size() * 2);
+        std::fill(ypool.begin(), ypool.end(), 0.f);
+        pool.run_once(em[c].n, em[c].rows, em[c].mask, em[c].blob);
+        for (int i = 0; i < em[c].n; ++i) {
+          run_card(simd, xs[i].l, xs[i].gguf(card), clamp, xb, em[c].mask[i], h, want);
+          for (uint32_t mk = em[c].mask[i]; mk; mk &= mk - 1) {
+            const size_t off = static_cast<size_t>(__builtin_ctz(mk)) * H;
+            if (std::memcmp(ypool.data() + static_cast<size_t>(i) * 32 * H + off, want.data() + off, H * 4) != 0) ++ebad;
+          }
+        }
+      }
+      CHECK(ebad == 0 && pool.group_served() - served0 == 2 && pool.group_missed() == missed0,
+            "serve card %d: [empty, A, A]: %d rows differ from the direct calls, %llu served, %llu missed (want 0, 2, 0)", card, ebad,
+            static_cast<unsigned long long>(pool.group_served() - served0), static_cast<unsigned long long>(pool.group_missed() - missed0));
       pool.serve_group(nullptr);
       // the stream fill: the 3 experts (and one twice) into ring slots = their card blobs (the sections; padding is not written)
       {

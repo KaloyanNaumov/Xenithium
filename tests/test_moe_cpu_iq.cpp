@@ -65,8 +65,10 @@ constexpr float kClamp = 10.f, kBound = 3e-3f;
 
 k::IqType iq_of(uint32_t t) {
   switch (t) {
+    case 14: return k::IqType::q6_k;
     case 16: return k::IqType::iq2_xxs;
     case 18: return k::IqType::iq3_xxs;
+    case 21: return k::IqType::iq3_s;
     case 22: return k::IqType::iq2_s;
     case 23: return k::IqType::iq4_xs;
     default: return k::IqType::none;
@@ -237,6 +239,7 @@ int run(sycl::queue &q, const std::string &dir) {
   link.mail = mail, link.x = xh, link.y = yh, link.state = state;
   link.min_rows = 1, link.min_cold = 1;  // every cold pick goes to the pool: no kernel can read a handle
   link.no_fallback = true;               // the same after a timeout
+  link.join = true;                      // as glm53: the combine joins the pool's rows (XEN_MOE_CPU_JOIN=0: the wait launch)
   const k::MoeCpuIsa isa = k::moe_cpu_detect("auto");
   const char *core_env = std::getenv("XEN_CPU_IQ_CORE");
   std::unique_ptr<k::MoeCpuPool> pool;

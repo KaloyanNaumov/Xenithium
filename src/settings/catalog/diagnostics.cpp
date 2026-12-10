@@ -10,6 +10,7 @@ namespace {
 constexpr Choice kPfProfileChoices[] = {{"", "off"}, {"1", "1 (host wall per phase)"}, {"2", "2 (device time, barriers)"}, {"3", "3 (GT stamps)"}};
 constexpr Choice kUncompressedChoices[] = {{"", "off (the driver decides)"}, {"peer", "peer (the cards' mailboxes)"}, {"all", "all (every allocation)"}};
 constexpr Choice kQsaPfTilesChoices[] = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
+constexpr Choice kIqRowsChoices[] = {{"", "DPAS (default)"}, {"dp4a", "dp4a (the decode kernels' int8 form)"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_REPORT_LAUNCH", .flag = "--report-launch", .label = "Report the launch (benchmarks)", .group = Group::diagnostics, .kind = Kind::toggle,
@@ -216,6 +217,110 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::moe_numerics}, .hidden = true,
      .brief = "Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value "
          "here is only its initial state."},
+    // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_STEP_WAIT_MS", .label = "GPU wait bound in a step", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 10000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
+     .brief = "Every model: the bound of each GPU-side wait in a decode, verify or draft step, in ms (1 to 10000), counted in ticks at 1.2 GHz. A wait "
+         "that runs into its bound stops the model.\n"
+         "\n"
+         "`empty`  qwen38, qwen35, flint and llama wait 1000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_PROMPT_WAIT_MS", .label = "GPU wait bound in a prompt call", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 10000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
+     .brief = "Every model: the bound of each GPU-side wait in a prompt call, in ms (1 to 10000), counted in ticks at 1.2 GHz. The partner card can lag "
+         "by a layer of a long call.\n"
+         "\n"
+         "`empty`  qwen38, qwen35, flint and llama wait 4000 ms at 2.8 GHz; glm53 and deepseek41 wait 500 ms at 1.2 GHz\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_STORE_COPY_WAIT_MS", .label = "IQ expert store copy wait", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 600000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: how long the IQ expert store waits for one copy to a card before it stops with an error, in ms. "
+         "Empty: 10000. At most 600000."},
+    {.key = "XEN_PROFILE_STEP", .label = "Decode step profile (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash diagnostic: the GPU time of each part of the generation step, per card. One generation step in 32 (or in the number given, 2 "
+         "or more) runs as single kernel launches with a barrier after each part, not as a recorded graph. For each 16 such steps the log gets one "
+         "line per card (KDA and MLA attention, experts on the GPU, experts on the CPU, the wait for the CPU results, the sums between the cards) and "
+         "one for the host (the slowest card, the expert exchange, and with `XEN_MTP_PROFILE=1` the draft pass and the KDA recovery). Empty or 0: "
+         "off.\n"
+         "\n"
+         "Takes: - decode speed: a profiled step is slower than the others, and every queue collects timestamps. Never use it to measure speed."},
+    {.key = "XEN_MTP_PROFILE", .label = "MTP draft profile (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash diagnostic with XEN_PROFILE_STEP: the step profile's host line also times the draft pass and the KDA recovery. On only with "
+         "the value `1`."},
+    {.key = "XEN_MLA_INT8", .label = "INT8 latent cache (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash: how the attention cache stores the 512 latent values of each token. Empty or 1: 8-bit codes with one scale per token. 0: "
+         "bf16 values, to compare its output and speed.\n"
+         "\n"
+         "Gives (empty or 1): + VRAM: 510 bytes less per token for each attention layer on each card, so more experts fit in VRAM.\n"
+         "Output: not the bits of 0. Each latent value has a rounding error of at most half a code step (1/254 of the token's largest value)."},
+    {.key = "XEN_HEAD_FUSE", .label = "Fused head norm (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash: the decode step's last mHC post and the head's mean and norm run as one launch, with the same bits. On by default; `0` "
+         "gives the two launches."},
+    {.key = "XEN_MHC_CACHE", .label = "mHC norm in registers", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the mHC block-input norm keeps the values of its first pass in registers for its second pass, so "
+         "it reads the four streams once. The same operations in the same order. On by default; `0` reads them again (hidden size 4096 only)."},
+    {.key = "XEN_KDA_SEG_GRID", .label = "KDA decode grid per segment (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash: a KDA decode call of several segments launches one work-group per segment and head, not one per head. Every row keeps "
+         "its bits. On by default; `0`: one work-group per head, the segments one after the other."},
+    {.key = "XEN_KDA_INLINE_SAVE", .label = "KDA snapshot in the step (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: the step's KDA cores write the state snapshot for a draft's rollback, so the separate copies do "
+         "not run. The states hold the same bits. On by default; `0`: the copies to the snapshot and back."},
+    {.key = "XEN_XCHG_ASYNC_TICK", .label = "Exchange counters without a wait (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the live expert exchange: the copy of the read counters at a step boundary runs without a wait, into one of two "
+         "pinned buffers. On by default; `0`: the copy with a wait."},
+    {.key = "XEN_COLD_BATCH_PREFETCH", .label = "Cold expert read-ahead (DeepSeek-V4.1)", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: the CPU pool hands each request's cold experts to the expert store, which asks the kernel to read the ones not in "
+         "the page cache (POSIX_FADV_WILLNEED, at most XEN_COLD_PREFETCH_MAX of a list). On by default; `0` turns it off, for A/B runs. With the "
+         "direct cache it does nothing."},
+    {.key = "XEN_DS_CPU_TIMEOUT_MS", .label = "CPU pool wait bound (DeepSeek-V4.1)", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash debug switch: the CPU pool's wait bound in ms, in place of --moe-cpu-timeout-ms (a cold page cache makes the first "
+         "runs read the drive). Unset: --moe-cpu-timeout-ms. A value below 1, or an empty value, gives 1 ms."},
+    {.key = "XEN_IQ_PREQ", .label = "IQ activations quantised once", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the IQ expert kernels read one pre-quantised copy of the activations per step. On by default; "
+         "`0` makes each work-item quantise its own activations (the tests check that both give the same bits)."},
+    {.key = "XEN_IQ_ROW2", .label = "IQ two-row pass", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: an IQ decode pass with two live rows left runs the 2-row pass. On by default; `0`: the 4-row pass "
+         "against copies of the second row, with the same bits."},
+    {.key = "XEN_IQ_GRID6", .label = "IQ grid over the hot list", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the IQ decode kernels' work-group rows run over the route's hot list on a capped grid. On by "
+         "default; `0`: one work-group row per route slot, with the same bits."},
+    {.key = "XEN_IQ_HPQ", .label = "IQ down input quantised in gate/up", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the IQ gate/up kernel's epilogue writes the quantised input of the down kernel, so that launch "
+         "does not run (where the layout allows it). On by default; `0`: a separate quantise launch, with the same bits."},
+    {.key = "XEN_IQ_GU", .label = "IQ gate/up launch form", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "L,S,R,NB,G", .delivery = Delivery::environment, .hidden = true,
+     .brief = "Test switch (GLM-5.3-Flash and DeepSeek-V4.1-Flash): the launch form of the IQ gate/up kernel as five numbers, "
+         "`lookup,signs,rows,nb,groups` (IqConfig). Empty: the form the engine picks for the expert type."},
+    {.key = "XEN_IQ_DN", .label = "IQ down launch form", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "L,S,R,NB,G", .delivery = Delivery::environment, .hidden = true,
+     .brief = "Test switch (GLM-5.3-Flash and DeepSeek-V4.1-Flash): the launch form of the IQ down kernel as five numbers, "
+         "`lookup,signs,rows,nb,groups` (IqConfig). Empty: the form the engine picks for the expert type."},
+    {.key = "XEN_IQ_ROWS", .label = "IQ prompt rows kernel", .group = Group::diagnostics, .kind = Kind::choice,
+     .bounds = {.choices = kIqRowsChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Test switch (GLM-5.3-Flash and DeepSeek-V4.1-Flash): the kernel of the IQ prompt rows.\n"
+         "\n"
+         "`empty`  DPAS (the default)\n"
+         "`dp4a`  the decode kernels' int8 form, for the tests; it has no kernel for the DeepSeek down layout"},
+    {.key = "XEN_IQ_DN_PACK", .label = "Down rows per card in the slab (GLM-5.3)", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the full slab of cold experts (XEN_DIRECT_FULL): each expert's down rows are stored per card, so a card's CPU pool "
+         "reads its rows next to each other. The same bytes. On by default; `0` keeps the GGUF order."},
 };
 
 }  // namespace

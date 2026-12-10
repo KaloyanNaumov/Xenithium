@@ -30,6 +30,14 @@ inline constexpr uint32_t kPairMailEmpty = 0xFFFFFFFFu;
 // holds a slot region per hop (its words x kQuadHops, hop 2's region after hop 1's).
 inline constexpr int kWireCardsMax = 4;
 inline constexpr int kQuadHops = 2;
+
+// The first timed-out take's record (diagnostics; no cost on a take that succeeds). A host that keeps 16 words at a
+// wire's `error` arms it: error[kWireCapAt] = kWireCapArmed, the words between 0. The first take that times out on that
+// error word then leaves kWireCapWords words at error + kWireCapAt: kWireCapDone, the slot's address (low, high), the
+// message's words, its first and its last word as last read (the empty pattern = that word never came), 0, 0. An error
+// word that is not armed gets no record (mailbox_esimd.hpp: mail_capture).
+inline constexpr int kWireCapAt = 8, kWireCapWords = 8;
+inline constexpr uint32_t kWireCapArmed = 0xca970a11u, kWireCapDone = 0xca97d0e5u;
 struct WireQuad {
   int card = -1;                                  // this card in [0, 4); -1 = off (the two-card wire: peer_inbox)
   std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox, this card's included

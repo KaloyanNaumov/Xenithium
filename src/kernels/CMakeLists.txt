@@ -22,6 +22,9 @@ xenithium_kernel_family(moe
   SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_i8.cpp moe_iq.cpp moe_pairs.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_iq_rows.cpp
   REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp moe_iq_ref.cpp moe_cpu_iq.cpp)
+# the IQ MoE kernels keep the written order of their products and sums (no reassociation; contraction stays): a row has
+# the same bits in every kernel that computes it (moe_iq.cpp, "one row, the same bits")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_iq.cpp PROPERTIES COMPILE_OPTIONS "-fno-associative-math")
 xenithium_kernel_family(residual
   SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp mhc.cpp
   REF     mhc_ref.cpp)

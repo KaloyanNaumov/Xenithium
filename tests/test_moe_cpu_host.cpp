@@ -165,14 +165,20 @@ int main() {
     }
   }
 
-  // 3. the pool: a mailbox request gives the direct calls' y, every run
+  // 3. the pool: a mailbox request gives the direct calls' y, every run. Mode 0: the default schedule; 1: work stealing
+  // (XEN_MOE_CPU_STEAL=1); 2: the same with XEN_MOE_CPU_STEAL_US=0 (many lost claims). The same bits in each mode.
+  for (int mode = 0; mode < 3; ++mode)
   if (best != k::MoeCpuIsa::none) {
     k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, 4096));
     std::memset(mail, 0, 4096);
     std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * k::kStepRows32 * H, 0.f);
     k::MoeCpuOptions o;
     o.isa = best, o.threads = 4, o.first_core = -1;
+    if (mode > 0) setenv("XEN_MOE_CPU_STEAL", "1", 1);
+    if (mode == 2) setenv("XEN_MOE_CPU_STEAL_US", "0", 1);
     k::MoeCpuPool pool(s0, o, mail, x.data(), ypool.data());
+    unsetenv("XEN_MOE_CPU_STEAL"), unsetenv("XEN_MOE_CPU_STEAL_US");
+    CHECK(pool.steal() == (mode > 0), "pool mode %d: steal %d", mode, static_cast<int>(pool.steal()));
     const uint32_t masks[4] = {0x1u, 0x3u, 0x8001u, 0xffffu};
     const uint8_t *bl[4] = {blobs[2], blobs[3], blobs[4], blobs[5]};
     std::vector<float> want(4 * static_cast<size_t>(k::kStepRows32) * H, 0.f);
@@ -190,10 +196,11 @@ int main() {
         for (int r = 0; r < 16; ++r)
           if ((masks[e] >> r) & 1u)
             same = same && std::memcmp(ypool.data() + (static_cast<size_t>(e) * k::kStepRows32 + r) * H, want.data() + (static_cast<size_t>(e) * k::kStepRows32 + r) * H, H * 4) == 0;
-      CHECK(same, "pool run %d (%d experts): y == the direct calls' y, done == req", run, n);
+      CHECK(same, "pool mode %d run %d (%d experts): y == the direct calls' y, done == req", mode, run, n);
     }
-    CHECK(pool.served() == 50 && pool.experts() == 123, "pool counters: %llu requests, %llu experts", static_cast<unsigned long long>(pool.served()),
-          static_cast<unsigned long long>(pool.experts()));
+    CHECK(pool.served() == 50 && pool.experts() == 123, "pool mode %d counters: %llu requests, %llu experts", mode,
+          static_cast<unsigned long long>(pool.served()), static_cast<unsigned long long>(pool.experts()));
+    std::printf("pool mode %d: stolen %llu\n", mode, static_cast<unsigned long long>(pool.stolen()));
     std::free(mail);
   }
   for (auto p : blobs) std::free(p);

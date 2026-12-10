@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/kernels/attention/mla_ref.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -364,16 +365,19 @@ void synthetic_checkpoint() {
            "dense plan: MLA q_a | kv_a int8 replicated, q_b rows, k_b / v_b raw rows by head, output columns, indexer bf16 replicated");
     expect(is("blk.1.ffn_gate.weight", Sp::rows, St::i8, {"blk.1.ffn_up.weight"}) && is("blk.1.ffn_down.weight", Sp::cols, St::i8, {}) &&
                is("blk.3.ffn_gate_inp.weight", Sp::replicate, St::bf16, {}) && is("blk.3.exp_probs_b.bias", Sp::replicate, St::raw, {}) &&
-               is("blk.3.ffn_gate_shexp.weight", Sp::replicate, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
-               is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
+               is("blk.3.ffn_gate_shexp.weight", Sp::rows, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
+               is("blk.3.ffn_down_shexp.weight", Sp::cols, St::i8, {}) && find("blk.3.ffn_down_shexp.weight")->row_scale_all &&
+               !find("blk.1.ffn_down.weight")->row_scale_all && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
                is("blk.9.hc_attn_base.weight", Sp::replicate, St::raw, {}),
-           "dense plan: dense FFN gate | up rows, down columns; router bf16 + exp_probs_b raw; shared expert int8 replicated (as qwen38); mHC fn raw");
+           "dense plan: dense FFN gate | up rows, down columns; router bf16 + exp_probs_b raw; shared expert int8 gate | up rows, down columns with "
+           "whole-row scales; mHC fn raw");
   }
 
   // ---- the budget (2 cards, defaults: 8K context, 1 slot, int8 dense) ----
   {
     m::DeployParams dp;
     dp.vram_gib = 31.85;  // the B70's free memory (util/cards.hpp), not this host's card
+    setenv("XEN_MLA_INT8", "0", 1);  // the bf16 latent first: the budget before the int8 latent
     const auto b = arch->budget(ck, dp);
     expect(b.experts_per_card == 12096 && std::abs(b.expert_bytes * 12096 - 46270513152.0) < 1, "budget: 12,096 expert card blobs per card, 46,270,513,152 B");
     expect(b.kv_bytes_per_token == 11 * (512 * 2 + 128 * 2 / 4), "budget: latent cache 11 x (512 bf16 + 128 bf16 / 4 tokens) = 11,968 B per token per card");
@@ -385,9 +389,47 @@ void synthetic_checkpoint() {
            "budget: " + std::to_string(b.hot_experts_fit) + " of 12,096 experts hot per card, " + std::to_string(b.resident_non_expert / (1 << 30)).substr(0, 5) +
                " GiB non-expert, floor " + std::to_string(b.floor_ms).substr(0, 5) + " ms");
     for (const auto &r : b.rows) std::printf("    %-40s %9.1f MiB  step %8.1f MiB  %s\n", r.name.c_str(), r.resident_bytes / (1 << 20), r.step_bytes / (1 << 20), r.note.c_str());
+    // The shared expert's inner columns split: on 4 cards a card holds 1/4 of it, and the 3/4 it no longer holds
+    // (0.739 GiB) is room for hot experts. 16 GiB cards: the hot pool must not hold every expert.
+    m::DeployParams d4 = dp;
+    d4.cards = 4;
+    d4.vram_gib = 16;
+    const auto b4 = arch->budget(ck, d4);
+    double shared4 = -1;
+    for (const auto &r : b4.rows)
+      if (r.name.rfind("shared expert", 0) == 0) shared4 = r.resident_bytes;
+    const double shared_all = 42.0 * (3.0 * 2048 * 4096 + (2 * 2048 + 4096) * 4);  // int8 gate | up and down + one fp32 scale per row
+    const double room4 = d4.vram_gib * (1ull << 30) - d4.reserve_gib * (1ull << 30) - b4.resident_non_expert;
+    const auto fit_replicated = static_cast<int64_t>((room4 - 0.75 * shared_all) / b4.expert_bytes);
+    expect(shared4 == shared_all / 4 && std::abs(0.75 * shared_all / (1ull << 30) - 0.739) < 0.001 && b4.hot_experts_fit < b4.experts_per_card &&
+               b4.hot_experts_fit - fit_replicated >= static_cast<int64_t>(0.75 * shared_all / b4.expert_bytes),
+           "budget, 4 cards: the shared expert takes 1/4 per card; the 0.739 GiB saved holds " + std::to_string(b4.hot_experts_fit - fit_replicated) +
+               " more hot experts per card");
     m::DeployParams bad;
     bad.kv_bytes = 1;
-    expect(throws([&] { arch->budget(ck, bad); }), "budget: an 8-bit latent cache is refused (bf16 only in this build)");
+    expect(throws([&] { arch->budget(ck, bad); }), "budget: kv_bytes 1 is refused (XEN_MLA_INT8 picks the latent cache's format)");
+    // The int8 latent (XEN_MLA_INT8, the default): 514 B per token and layer in place of 1,024 B. 4 cards, 4 slots of
+    // 32K context (131,072 tokens per card): 11 layers free 0.685 GiB per card; a drafter cache per slot (1 layer, not
+    // in this budget) frees 0.062 GiB more.
+    namespace k = xenithium::kernels;
+    m::DeployParams s4 = d4;
+    s4.context = 32768;
+    s4.seqs = 4;
+    const auto bf = arch->budget(ck, s4);
+    unsetenv("XEN_MLA_INT8");
+    const bool on = k::mla_int8();
+    const auto i8 = arch->budget(ck, s4);
+    setenv("XEN_MLA_INT8", "1", 1);
+    const auto i8_1 = arch->budget(ck, s4);
+    const double tokens = 131072, trunk = 11 * 510 * tokens, drafter = 510 * tokens, gib = static_cast<double>(1ull << 30);
+    expect(on && k::mla_lat_token_bytes(false) == 1024 && k::mla_lat_token_bytes(true) == 514 && i8.kv_bytes_per_token == 11 * (512 + 2 + 128 * 2 / 4) &&
+               i8_1.kv_bytes_per_token == i8.kv_bytes_per_token && bf.kv_bytes_per_token == 11 * (512 * 2 + 128 * 2 / 4),
+           "budget: the int8 latent is the default: 11 x (512 codes + 1 fp16 scale + 128 bf16 / 4 tokens) = 6,358 B per token per card; XEN_MLA_INT8=0: 11,968 B");
+    const int64_t more = i8.hot_experts_fit - bf.hot_experts_fit, want = static_cast<int64_t>(trunk / bf.expert_bytes);
+    expect(std::abs(bf.resident_non_expert - i8.resident_non_expert - trunk) < 1 && std::abs(trunk / gib - 0.685) < 0.0005 && std::abs(drafter / gib - 0.062) < 0.0005 &&
+               (more == want || more == want + 1),
+           "budget, 4 cards x 4 slots x 32K: the int8 latent frees 0.685 GiB per card (" + std::to_string(more) + " more hot experts per card; with the drafter's 0.062 GiB " +
+               std::to_string(static_cast<int64_t>((trunk + drafter) / bf.expert_bytes)) + ")");
   }
   fs::remove_all(pk.dir);
 

@@ -38,6 +38,18 @@ constexpr int kMaxExperts = 1024, kMaxTopk = 16;  // kernels::kMoeMaxExperts / k
 
 }  // namespace
 
+int64_t slot_state_bytes(const Config &c, int64_t context) {
+  const int64_t lat = kernels::kCsaLat, idx = kernels::kCsaIdxDim;
+  int64_t bytes = static_cast<int64_t>(c.layers) * kSlotRing * lat * 2;
+  for (const int l : c.kv_sources) {
+    const int ratio = c.ratios[static_cast<size_t>(l)];
+    const int64_t pages = (context / ratio + kSlotPage - 1) / kSlotPage;
+    bytes += pages * kSlotPage * (lat + idx) * 2;
+    if (ratio > 1) bytes += static_cast<int64_t>(kSlotOpen) * 2 * lat * 4;
+  }
+  return bytes;
+}
+
 std::string block_name(int layer, const std::string &rest) { return "blk." + std::to_string(layer) + "." + rest; }
 
 int64_t EngramDims::rows_of_layer(int i) const {
@@ -234,13 +246,18 @@ int64_t xiq_int(const json::Value &o, const std::string &key, const std::string 
   return static_cast<int64_t>(x->num);
 }
 
-// The expert types this build decodes.
-kernels::IqType xiq_type(const std::string &s, const std::string &where) {
+// The expert types this build decodes. The kernels have iq3_s for gate and up only, and q6_k for down only.
+kernels::IqType xiq_type(const std::string &s, const std::string &where, bool down) {
   using kernels::IqType;
   if (s == "iq1_m") return IqType::iq1_m;
   if (s == "iq2_xxs") return IqType::iq2_xxs;
   if (s == "iq2_xs") return IqType::iq2_xs;
-  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq2_xxs and iq2_xs)");
+  if (s == "iq3_s" && !down) return IqType::iq3_s;
+  if (s == "iq4_xs") return IqType::iq4_xs;
+  if (s == "q4_k") return IqType::q4_k;
+  if (s == "q6_k" && down) return IqType::q6_k;
+  xiq_fail(where + "type '" + s + "' (this build decodes iq1_m, iq2_xxs, iq2_xs, iq4_xs and q4_k, and " +
+           (down ? "q6_k for down)" : "iq3_s for gate and up)"));
 }
 
 }  // namespace
@@ -259,8 +276,8 @@ std::vector<LayerTypes> read_layer_types(const std::string &dir, int layers) {
     seen[static_cast<size_t>(l)] = true;
     const json::Value *gu = e.get("gu"), *dn = e.get("dn");
     if (!gu || !gu->is_string() || !dn || !dn->is_string()) xiq_fail(where + "key 'gu' or 'dn' missing or not a string");
-    (void)xiq_type(gu->str, where);
-    (void)xiq_type(dn->str, where);
+    (void)xiq_type(gu->str, where, false);
+    (void)xiq_type(dn->str, where, true);
     out[static_cast<size_t>(l)] = {gu->str, dn->str};
   }
   for (int l = 0; l < layers; ++l)
@@ -583,10 +600,8 @@ namespace {
 // is hot on both cards or cold on both), with the types of each layer from XIQ.json.
 model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   const int C = p.cards;
-  // iq_tp_layout: a card's part of the inner size is whole super-blocks, or half of one more at 2 cards
-  const int inter_c = C >= 1 ? c_.moe_inter / C : 0;
-  const bool inter_ok = C >= 1 && c_.moe_inter % C == 0 && (inter_c % 256 == 0 || (C == 2 && inter_c % 256 == 128));
-  if (C < 1 || c_.heads % (kernels::kCsaHeadGroup * C) || c_.vocab % (16 * C) || !inter_ok)
+  // iq_tp_layout: a card's part of the inner size is whole super-blocks, or a part of one more (2 cards 4.5, 4 cards 2.25)
+  if (C < 1 || c_.heads % (kernels::kCsaHeadGroup * C) || c_.vocab % (16 * C) || !kernels::iq_tp_split_ok(c_.moe_inter, C))
     throw std::runtime_error("deepseek41 budget: the head groups / vocab / inner size do not split over " + std::to_string(C) + " cards");
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
   if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("deepseek41 budget: the attention cache is bf16 (kv_bytes 2) in this build");
@@ -676,7 +691,11 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
   double expert_total = 0, blob_min = 0, blob_max = 0;
   for (int l = 0; l < c_.layers; ++l) {
     const LayerTypes &t = types[static_cast<size_t>(l)];
-    const double stride = static_cast<double>(kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, xiq_type(t.gu, ""), xiq_type(t.dn, "")).stride);
+    const kernels::IqBlobLayout lay = kernels::iq_tp_layout(c_.hidden, c_.moe_inter, C, xiq_type(t.gu, "", false), xiq_type(t.dn, "", true));
+    if (!kernels::iq_tp_down_runs(lay))
+      xiq_fail("layer " + std::to_string(l) + ": down type '" + t.dn + "' runs on 4 cards only (no kernel for the " + std::to_string(lay.dn_nb()) +
+               " super-blocks per card row of " + std::to_string(C) + " cards)");
+    const double stride = static_cast<double>(lay.stride);
     expert_total += stride * c_.experts;
     blob_min = blob_min == 0 ? stride : std::min(blob_min, stride);
     blob_max = std::max(blob_max, stride);
@@ -721,6 +740,8 @@ model::ArchEntry entry() {
       "deepseek41",
       [](const ModelConfig &mc) { return mc.model_type() == "deepseek41"; },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Deepseek41>(Config::parse(mc)); },
+      nullptr,  // no settings profile yet: the open profile, every setting applies (serve.hpp refuses what it cannot take)
+      "DeepSeek-V4.1-Flash MoE",
   };
 }
 

@@ -1,7 +1,8 @@
-// Xenithium · deepseek41 (DeepSeek-V4.1-Flash) whole model on two cards (TP2): the load, one sequence's state and one
+// Xenithium · deepseek41 (DeepSeek-V4.1-Flash) whole model on two or four cards (TP2, TP4): the load, the sequences' states and one
 // decode step through every layer.
 //
-// A step carries 1..32 rows of one sequence at consecutive positions pos .. pos + rows - 1:
+// A step carries 1..32 rows of one sequence at consecutive positions pos .. pos + rows - 1, or one row of each of
+// 2..kMaxSlots sequences (step_slots: each row at its own sequence's position, the kernels' segments, rows.hpp):
 //
 //   embed                                          ids -> the 4 residual streams (Head); the step's n-gram rows (host)
 //   per layer l:
@@ -28,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/common/exchange.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
@@ -47,6 +49,11 @@ class IqExpertStore;
 
 namespace xenithium::arch::deepseek41 {
 
+inline constexpr int kMaxCards = 4;
+// The most sequences the model holds (ModelOptions::slots): each one has its own attention state (every layer's window
+// ring, the kv sources' compressed rows and open blocks) and its own token history for the n-gram rows.
+inline constexpr int kMaxSlots = 4;
+
 class Head;
 class HostAttn;
 class EngramTable;
@@ -58,11 +65,12 @@ struct MoeCpuOptions {
   int threads = 8;            // per card, the poller included
   int pct = 100;
   int min_cold = 1;
-  int timeout_ms = 100;       // the card's wait per MoE layer, at most XEN_STEP_WAIT_MS; a timeout stops the model
+  int timeout_ms = 100;       // the card's wait bound per MoE layer (alone: the step bound does not cut it); a timeout stops the model
 };
 
 struct ModelOptions {
-  int64_t context = 4096;            // tokens of the sequence (rounded up to 64)
+  int64_t context = 4096;            // tokens of each sequence (rounded up to 64)
+  int slots = 1;                     // sequences (1..kMaxSlots), each with the whole context (host_attention: 1)
   int step_rows_cap = 32;            // rows a step may carry, 1..32 (host_attention: 1)
   int64_t hot_bytes_per_card = -1;   // VRAM for hot expert blobs per card; -1 = the free VRAM after the rest, minus reserve_gib
   double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card)
@@ -86,10 +94,11 @@ struct ModelOptions {
 
 struct ModelLoadStats {
   double dense_s = 0, experts_s = 0, total_s = 0;
-  std::array<uint64_t, 2> dense_bytes{};   // [card] VRAM of the dense store
-  std::array<int64_t, 2> hot_bytes{};      // [card] VRAM of the hot expert blobs
+  std::array<uint64_t, kMaxCards> dense_bytes{};   // [card] VRAM of the dense store
+  std::array<int64_t, kMaxCards> hot_bytes{};      // [card] VRAM of the hot expert blobs
   int64_t hot_experts = 0, cold_experts = 0;  // (slot, expert) pairs; hot on both cards or cold on both
   uint64_t cold_bytes = 0;                 // the cold experts' bytes in the GGUF
+  uint64_t slot_bytes = 0;                 // VRAM per card of one sequence's attention state (slot_state_bytes)
   double free_after_dense_gib = 0;         // the tighter card, before the experts
   std::string moe_cpu;                     // "off (why)" or the pool's setup
   std::string attention;                   // "device" or "host (csa_ref)"
@@ -105,33 +114,48 @@ struct StepTimes {
 };
 
 class Model {
+  // The first member: the GPU-side waits of this process take the floor defaults (500 ms at 1.2 GHz,
+  // kernels/comm/wait_bound.hpp) before another member builds a kernel option struct.
+  struct WaitFloor {
+    WaitFloor() { kernels::wait_floor_defaults(); }
+  } wait_floor_;
+
  public:
   // loader: the one the fabric was opened from (live free VRAM per card for the hot fit).
   Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir, const ModelOptions &opt);
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until each card's compute queue and copy queue (the expert exchange's and the prompt stream's copies) are idle.
+  // No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   const Config &config() const { return cfg_; }
   const ModelLoadStats &load_stats() const { return ls_; }
   int64_t capacity() const { return cap_; }
-  int64_t position() const { return pos_; }
+  int cards() const { return nc_; }
+  int slots() const { return slots_; }
+  int64_t position(int slot = 0) const { return pos_[slot]; }
   int step_rows_cap() const { return step_cap_; }
 
-  // A fresh sequence: position 0, no tokens (the attention states are rewritten as the positions come).
-  void begin_sequence();
+  // A fresh sequence on the slot: position 0, no tokens (the attention states are rewritten as the positions come).
+  void begin_sequence(int slot = 0);
   // After a step or prompt call threw on a CPU-pool timeout (the server's request then ends with an error): waits for the
   // cards' queues and for each pool to answer the card's last request (the late job writes y and done; no step reads them
-  // after this wait), clears the group serve and the mailboxes' timeouts words, then begin_sequence. false = it cannot
+  // after this wait), clears the group serve and the mailboxes' timeouts words, then begin_sequence on every slot. false = it cannot
   // recover (a wire error, a device error, or a pool still busy after wait_ms): the caller stops.
   bool recover_after_pool_timeout(int wait_ms);
   uint64_t pool_recoveries() const { return recoveries_; }  // successful recover_after_pool_timeout calls
-  // `rows` tokens at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or CPU-pool timeout.
-  void step(const int32_t *tokens, int rows);
-  // A prompt of n tokens at the sequence's position: the prompt group pass when it is on (below), else steps of
-  // step_rows_cap rows. each(i, rows) is called after the head of the chunk at prompt row i ran (tokens() and logits()
+  // `rows` tokens of the slot's sequence at positions pos .. pos + rows - 1; waits for the cards. Throws on a wire or
+  // CPU-pool timeout.
+  void step(const int32_t *tokens, int rows, int slot = 0);
+  // One token of each of n different sequences (1..slots()): row r is slot[r]'s next token. tokens() and logits() then
+  // read row r for slot[r]. Each row gets what a 1-row step of its own sequence gives (csa.hpp). n = 1 is step().
+  void step_slots(const int *slot, const int32_t *tokens, int n);
+  // A prompt of n tokens at the position of the slot's sequence: the prompt group pass when it is on (below), else steps
+  // of step_rows_cap rows. each(i, rows) is called after the head of the chunk at prompt row i ran (tokens() and logits()
   // then read that chunk, as after a step of `rows` rows); all_heads false: only for the last chunk.
-  void prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
+  void prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot = 0);
   // The prompt group pass (as glm53's, model_group.cpp). On by default; env XEN_DS_PROMPT_GROUP=0 turns it off (the
   // step path). Also off with the host attention, a dump or no CPU pool. XEN_DS_PROMPT_GROUP_ROWS (4096): the group's
   // rows, lowered to whole steps that fit XEN_DS_PROMPT_GROUP_MIB (512) of VRAM per card above the floor
@@ -139,7 +163,7 @@ class Model {
   // ONE pool request per card with all the chunks' rows (MoeCpuGroup), then every chunk's moe_decode, whose pool requests
   // are answered from that store. The step path's bits. prefill_group takes 1..prompt_group_rows tokens.
   int prompt_group_rows() const { return group_rows_; }
-  void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each);
+  void prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot = 0);
   struct GroupStats {
     int calls = 0, chunks = 0;
     double pass_a_ms = 0, pool_ms = 0, pass_b_ms = 0, head_ms = 0, total_ms = 0;  // host wall time, summed over the calls
@@ -164,6 +188,9 @@ class Model {
   bool cards_agree();
   // Mailbox timeouts on any wire (pick, pair sums, MoE), OR over both cards; 0 = none.
   uint32_t wire_errors();
+  // Each card's first timed-out take per wire since the load (comm/wire.hpp's record: slot, words, the words seen), as
+  // text; "" = none. Reads the cards: call it where wire_errors() is called.
+  std::string wire_captures();
   // Card 0's kernel time of the last step, embed start to pick end (ms); -1 when profiling is off.
   double gpu_span_ms() const;
   const StepTimes &times() const { return t_; }
@@ -171,6 +198,8 @@ class Model {
     uint64_t requests = 0, experts = 0, timeouts = 0;
     uint64_t slow = 0;  // requests above 3 ms (MoeCpuPool::slow)
     uint64_t late = 0;  // requests above 100 ms (MoeCpuPool::late)
+    uint64_t stolen = 0;  // work stealing (XEN_MOE_CPU_STEAL=1): jobs a helper finished first
+    bool steal = false;
     double busy_us = 0, max_us = 0;
   };
   MoeCpuStats moe_cpu_stats() const;
@@ -179,7 +208,8 @@ class Model {
   common::ExpertExchange *exchange() { return exchange_.get(); }
 
   // The routed-expert picks of the steps (rows x top-k per MoE layer), hot (a card computes it) or cold (the CPU pool
-  // does). A step of 1 row counts as decode, a step of more rows as prompt (as glm53::Model).
+  // does). A step of 1 row or of one row of each of several sequences counts as decode, a step of more rows of one
+  // sequence as prompt (as glm53::Model).
   struct HitStats {
     uint64_t decode_steps = 0, decode_picks = 0, decode_hot = 0;
     uint64_t prompt_steps = 0, prompt_picks = 0, prompt_hot = 0;
@@ -216,27 +246,37 @@ class Model {
   };
   MoeOnlyTimes moe_only(const uint16_t *x, int rows, uint16_t *out);
   bool expert_hot(int slot, int expert) const;
+  // Server --wait-warm: waits up to max_s seconds for the store's warm read and cold pre-warm (IqExpertStore::wait_warm).
+  bool wait_warm(double max_s) const;
   // Bytes read off the step path so far: the n-gram table's drive reads + the expert store's background reads.
   uint64_t background_read_bytes() const;
+  // The expert store's direct cache (IqExpertStore::direct_stats); on = false without one.
+  common::IqDirectStats direct_stats(bool take_max = false) const;
 
  private:
   struct Card;
   struct Sets;
   struct PartRun;
-  void submit_step(int rows, int64_t bound);
-  void submit_attention(int l, int rows, int64_t bound);
+  void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1: one sequence per row (step_slots)
+  void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);  // from the token ids to the waits and checks
+  void submit_attention(int l, int rows, int64_t bound, int seg_rows);
   void submit_attention(int l, int rows, int64_t bound, sycl::ext::oneapi::bfloat16 *const *x, sycl::ext::oneapi::bfloat16 *const *y,
-                        int32_t *const *seg, kernels::CsaSel *const *sel);
+                        int32_t *const *seg, kernels::CsaSel *const *sel, int seg_rows = 0);
   void setup_group(const l0::Loader &loader);
   void release_group();
   void stream_layer(int m, int n);
   void host_attention(int l);
-  void table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows = 32);
-  void count_hits(int rows, uint64_t pool_experts);
+  // The n-gram rows: table_ids = the ids of `rows` tokens of the slot's sequence at pos, into eng_ids_ from row0;
+  // table_gather = the rows of eng_ids_'s first `rows` tokens into dst; table_rows = both, one sequence.
+  void table_ids(const int32_t *tokens, int rows, int64_t pos, int slot, int row0);
+  void table_gather(int rows, uint16_t *dst, int ld_rows);
+  void table_rows(const int32_t *tokens, int rows, int64_t pos, uint16_t *dst, int ld_rows = 32, int slot = 0);
+  void count_hits(int rows, uint64_t pool0, bool decode);
   void part_mark(int part);
   void part_collect(int rows);
   void setup_moe_cpu();
   void cpu_timeout_check() const;
+  std::string wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const;
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
   void dump_host(const std::string &name, int layer, const float *v, size_t n, const char *ext = ".f32");
 
@@ -247,7 +287,8 @@ class Model {
   ModelLoadStats ls_;
   StepTimes t_;
   int nc_ = 2;
-  int64_t cap_ = 0, pos_ = 0;
+  int slots_ = 1;
+  int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
   int step_cap_ = 32;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;
@@ -257,21 +298,21 @@ class Model {
   std::unique_ptr<EngramTable> table_;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<void *> set_mem_;    // device buffers the layer sets made (rope tables)
-  int32_t *seg_pin_ = nullptr;     // pinned: the step's segment record (position); the step's first command copies it
+  int32_t *seg_pin_ = nullptr;     // pinned: the step's segment records (position, slot); the step's first command copies them
   uint16_t *eng_pin_ = nullptr;    // pinned: the step's n-gram rows, [table layer][rows][6144] bf16
-  std::vector<int32_t> seq_;       // the sequence's tokens from position 0 (the n-gram ids read back 3 tokens)
+  std::vector<int32_t> seq_[kMaxSlots];  // each sequence's tokens from position 0 (the n-gram ids read back 3 tokens)
   std::vector<int64_t> eng_ids_;   // [rows][48]
   std::vector<uint16_t> eng_rows_; // [rows][2][6144] (EngramTable::finish)
   int pair_parity_ = 0, moe_parity_ = 0;
   // the MoE CPU pool
   bool cpu_on_ = false;
-  int cpu_wait_ms_ = 0;  // the cards' wait for the pool per MoE layer: moe_cpu.timeout_ms, at most XEN_STEP_WAIT_MS
-  uint32_t *hits_ = nullptr;  // card 0, device [slots][experts]: the 1-row steps' reads (the exchange's ranking)
+  uint32_t *hits_ = nullptr;  // card 0, device [slots][experts]: the decode steps' reads (the exchange's ranking)
   std::unique_ptr<common::ExpertExchange> exchange_;
   void setup_exchange(const std::vector<double> &rank);
   std::vector<kernels::IqBlobLayout> iq_lay_;  // [slot]: MoeCpuShape::iq's table
-  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[2];
-  kernels::MoeCpuLink cpu_link_[2];
+  std::unique_ptr<kernels::MoeCpuPool> cpu_pool_[kMaxCards];
+  kernels::MoeCpuLink cpu_link_[kMaxCards];
+  std::string test_stall_file_;  // XEN_DS_TEST_POOL_STALL_FILE (test only; empty = off)
   uint64_t timeouts_cleared_ = 0;  // mailbox timeouts words cleared by recover_after_pool_timeout
   uint64_t recoveries_ = 0;        // successful recover_after_pool_timeout calls
   bool profiling_ = false;
@@ -285,6 +326,9 @@ class Model {
   struct Group;
   std::unique_ptr<Group> group_;
   int group_rows_ = 0;
+  double warm_hold_ms_ = 0;      // XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): pause of the warm read per decode step; 0 = off
+  bool in_prompt_ = false;       // inside prompt(): its steps are not decode steps
+  bool warm_held_ = false;       // the first pause was logged
   int64_t stream_reserve_ = 0;  // the VRAM per card the load kept out of the hot set for the stream (0: stream off)
   GroupStats gst_;
 };

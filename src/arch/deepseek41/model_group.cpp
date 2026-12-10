@@ -30,6 +30,7 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -40,11 +41,32 @@ namespace {
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
-int env_int(const char *name, int def) {
-  const char *v = std::getenv(name);
-  return v && v[0] ? std::atoi(v) : def;
-}
+int env_int(const char *name, int def) { return util::env_int_or(name, def); }
 constexpr int kGroupWaitMs = 60000;  // the host's bound on one pool group request
+
+// The pools' group requests at the same time (glm53's each_pool): fn(c) for each card, cards 1.. on their own threads and
+// card 0 on the caller's. Every thread ends before the first error is thrown again.
+template <class Fn>
+void each_pool(int nc, Fn fn) {
+  std::exception_ptr err[kMaxCards];
+  std::thread t[kMaxCards];
+  for (int c = 1; c < nc; ++c)
+    t[c] = std::thread([&, c] {
+      try {
+        fn(c);
+      } catch (...) {
+        err[c] = std::current_exception();
+      }
+    });
+  try {
+    fn(0);
+  } catch (...) {
+    err[0] = std::current_exception();
+  }
+  for (int c = 1; c < nc; ++c) t[c].join();
+  for (int c = 0; c < nc; ++c)
+    if (err[c]) std::rethrow_exception(err[c]);
+}
 }  // namespace
 
 void Model::setup_group(const l0::Loader &loader) {
@@ -72,8 +94,7 @@ void Model::setup_group(const l0::Loader &loader) {
   const size_t per_row = W * 2 + static_cast<size_t>(H) * 2 * 2 + sizeof(k::MhcMix);
   const size_t per_chunk = k::kSegRec * 4 + sizeof(k::MoeRoute) + sel_bytes + 64 * 8;  // + the allocations' rounding
   size_t budget = static_cast<size_t>(std::max(1, env_int("XEN_DS_PROMPT_GROUP_MIB", 512))) << 20;
-  const char *fv = std::getenv("XEN_DS_PROMPT_GROUP_FLOOR_GIB");
-  const double floor_gib = fv && fv[0] ? std::atof(fv) : 3.0;
+  const double floor_gib = util::env_real_or("XEN_DS_PROMPT_GROUP_FLOOR_GIB", 3.0);
   auto free_gib = [&](int c) {
     const auto v = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c))));
     return v.ok ? static_cast<double>(v.free) / 1073741824.0 : -1.0;
@@ -172,7 +193,9 @@ void Model::setup_group(const l0::Loader &loader) {
       const double room = (fmin - floor_gib) * 1073741824.0 - 64.0 * 1048576.0;
       sbudget = room > 0 ? std::min(sbudget, static_cast<size_t>(room)) : 0;
     }
-    if (opt_.exchange.on && !pse.xchg) {
+    if (nc_ != 2) {  // moe_rows' DPAS kernels take the 2-card expert layout only (moe_iq_rows.cpp); no VRAM was kept
+      stream_note = "; stream off (XEN_DS_PROMPT_STREAM runs on two cards only: the pool computes the cold experts of a group)";
+    } else if (opt_.exchange.on && !pse.xchg) {
       stream_note = "; stream off (the live expert exchange is on; XEN_DS_PROMPT_STREAM_XCHG=1 keeps it on)";
     } else if (sbudget > 0) {
       const int E = cfg_.experts, M = cfg_.moe_layers(), K = cfg_.topk, PR = pse.pass_rows;
@@ -307,7 +330,7 @@ void Model::stream_layer(int m, int n) {
       std::this_thread::yield();
     }
   };
-  int np[2] = {0, 0}, most = 0;
+  int np[kMaxCards] = {}, most = 0;
   for (int c = 0; c < nc_; ++c) np[c] = (static_cast<int>(G.st[c].cold.size()) + slots - 1) / slots, most = std::max(most, np[c]);
   if (most > G.pieces_max) throw std::logic_error("deepseek41 model: prompt stream: more pieces than tables");
   auto piece_n = [&](int c, int k) { return std::min(slots, static_cast<int>(G.st[c].cold.size()) - k * slots); };
@@ -401,30 +424,38 @@ void Model::stream_layer(int m, int n) {
   }
 }
 
-void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
+void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (n < 1) throw std::invalid_argument("deepseek41 model: prompt of 0 tokens");
+  in_prompt_ = true;  // its 1-row steps are not decode steps (XEN_DS_WARM_STOP_DECODE)
+  if (experts_) experts_->scan(true);  // the direct cache: the prompt's reads do not evict the decode experts
+  struct InPrompt {
+    bool &f;
+    ~InPrompt() { f = false; }
+  } in_prompt{in_prompt_};
   if (group_) {
     for (int i = 0; i < n; i += group_rows_) {
       const int g = std::min(group_rows_, n - i);
       const bool last = i + g >= n;
       prefill_group(tokens + i, g, all_heads, [&](int r, int rows) {
         if (each && (all_heads || last)) each(i + r, rows);
-      });
+      }, slot);
     }
     return;
   }
   for (int i = 0; i < n; i += step_cap_) {
     const int rows = std::min(step_cap_, n - i);
-    step(tokens + i, rows);
+    step(tokens + i, rows, slot);
     if (each && (all_heads || i + rows >= n)) each(i, rows);
   }
 }
 
-void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
+void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("deepseek41 model: prefill_group without the prompt group pass");
   Group &G = *group_;
   if (n < 1 || n > G.rows) throw std::invalid_argument("deepseek41 model: prefill_group takes 1.." + std::to_string(G.rows) + " tokens");
-  if (pos_ + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  const int64_t pos0 = pos_[slot];  // the sequence's position at the call
+  if (pos0 + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
   const auto t_all = std::chrono::steady_clock::now();
@@ -460,8 +491,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   // The chunks' position records, n-gram rows and embeddings (set_ids waits for the queues: the ids' pinned buffer is read
   // at run time)
   for (int ch = 0; ch < NC; ++ch) {
-    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos_ + ch * cap);
-    table_rows(tokens + static_cast<size_t>(ch) * cap, rows_of(ch), pos_ + static_cast<int64_t>(ch) * cap, G.eng + static_cast<size_t>(ch) * eng_chunk, cap);
+    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos0 + ch * cap);
+    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegSlot] = slot;
+    table_rows(tokens + static_cast<size_t>(ch) * cap, rows_of(ch), pos0 + static_cast<int64_t>(ch) * cap, G.eng + static_cast<size_t>(ch) * eng_chunk, cap, slot);
   }
   for (int c = 0; c < nc_; ++c)
     fab_.compute(static_cast<size_t>(c)).memcpy(G.card[c].seg, G.seg_host, static_cast<size_t>(NC) * k::kSegRec * 4);
@@ -474,6 +506,45 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   for (int c = 0; c < nc_; ++c) G.pool[c].chunks = NC, G.pool[c].mail = G.card[c].mail, G.pool[c].x = reinterpret_cast<const uint16_t *>(G.card[c].xh);
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
+  // XEN_DS_GROUP_CHECK (default 1 at 2 cards, 2 at 4 cards): after each layer's pass A wait, read every card's wire
+  // error words. A timed-out mailbox wait then stops the call at its layer, with the cards and wires in the message.
+  // 2: also a wait and a check after each pass B. 0: only the check at the end.
+  // 4 cards need the wait after pass B: without it the first 3,555-token prompt on core5's cards 0-3 ended with "a
+  // mailbox wait timed out (wire error bits 1)" (344c81b, 2026-12-09); with it 6 of 6 prompts of 3,782 tokens ran
+  // (0b462cc, XEN_DS_GROUP_CHECK=2: 125-127 tok/s). The likely cause: the four-card sum's one launch, which now runs as
+  // three (kernels/comm/mailbox_esimd.hpp); not yet run on the cards without the wait.
+  // XEN_DS_PASSB_DRAIN (default 1 at 4 cards, else 0): the wait after each pass B without the check's reads, so
+  // XEN_DS_GROUP_CHECK=0 or 1 keeps it at 4 cards. 0 with XEN_DS_GROUP_CHECK below 2 gives the order without the wait
+  // (the test of the three launches alone); XEN_DS_GROUP_CHECK=2 always waits.
+  const int chk = env_int("XEN_DS_GROUP_CHECK", nc_ >= 4 ? 2 : 1);
+  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", nc_ >= 4 ? 1 : 0) != 0;
+  // (failure path only) The first chunk whose block output y holds a NaN on card c, -1 = none: a timed-out take gives
+  // NaN words and a chunk reads no later chunk, so it is the chunk of the first failure.
+  auto nan_chunk = [&](int c) {
+    std::vector<uint16_t> yb(static_cast<size_t>(cap) * H);
+    for (int ch = 0; ch < NC; ++ch) {
+      const size_t nv = static_cast<size_t>(rows_of(ch)) * H;
+      fab_.compute(static_cast<size_t>(c)).memcpy(yb.data(), y_of(c, ch), nv * 2).wait();
+      for (size_t i = 0; i < nv; ++i)
+        if ((yb[i] & 0x7f80u) == 0x7f80u && (yb[i] & 0x7fu)) return ch;
+    }
+    return -1;
+  };
+  auto wire_check = [&](const std::string &where) {
+    std::string d;
+    for (int c = 0; c < nc_; ++c) {
+      uint32_t w[32] = {};
+      fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
+      uint32_t hw[k::kWireCapWords] = {};
+      const uint32_t h = head_->wire_error(c, hw);
+      if (w[0] | w[16] | h)
+        d += " card " + std::to_string(c) + ": pair wire " + std::to_string(w[0]) + ", MoE wire " + std::to_string(w[16]) + ", head " + std::to_string(h) +
+             wire_capture_text(c, w, hw) + ", first chunk with a NaN in y " + std::to_string(nan_chunk(c)) + ";";
+    }
+    if (d.empty()) return;
+    for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
+    throw std::runtime_error("deepseek41 model: prompt group (" + std::to_string(n) + " rows, " + std::to_string(NC) + " chunks): a mailbox wait timed out in " + where + ":" + d);
+  };
   for (int l = 0; l < L; ++l) {
     const int m = cfg_.moe_slot(l);
     const int ei = S.eng.index_of(l);
@@ -483,7 +554,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     auto t0 = std::chrono::steady_clock::now();
     for (int ch = 0; ch < NC; ++ch) {
       const int rows = rows_of(ch);
-      const int64_t bound = pos_ + static_cast<int64_t>(ch) * cap + rows;
+      const int64_t bound = pos0 + static_cast<int64_t>(ch) * cap + rows;
       for (int c = 0; c < nc_; ++c) {  // as submit_step: the previous layer's FFN post (and the n-gram add), this layer's attention pre
         auto &q = fab_.compute(static_cast<size_t>(c));
         Card &K = *cards_[static_cast<size_t>(c)];
@@ -503,9 +574,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
         }
       }
       {
-        bf16 *xs[2] = {}, *ys[2] = {};
-        int32_t *segs[2] = {};
-        k::CsaSel *sels[2] = {};
+        bf16 *xs[kMaxCards] = {}, *ys[kMaxCards] = {};
+        int32_t *segs[kMaxCards] = {};
+        k::CsaSel *sels[kMaxCards] = {};
         for (int c = 0; c < nc_; ++c)
           xs[c] = x_of(c, ch), ys[c] = y_of(c, ch), segs[c] = G.card[c].seg + static_cast<size_t>(ch) * k::kSegRec,
           sels[c] = G.card[c].sel[static_cast<size_t>(ch)].data();
@@ -535,6 +606,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     // one wait for both cards (their waits are bounded on the card), then both pools' group requests
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
     ta += ms_since(t0);
+    if (chk > 0) wire_check("pass A of layer " + std::to_string(l) + (l > 0 && chk < 2 ? " or pass B of layer " + std::to_string(l - 1) : "") + " (pass A " + std::to_string(static_cast<int>(ms_since(t0))) + " ms)");
     t0 = std::chrono::steady_clock::now();
     // card 0's cold pairs of this layer. A mailbox entry counts only when its layer bits are m (as in glm53): a chunk
     // with no cold picks may keep an older list where the route launch does not clear it.
@@ -581,22 +653,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       }
       ++gst_.pool_layers;
     }
-    std::exception_ptr err;
-    std::thread t1([&] {
-      try {
-        if (nc_ > 1) cpu_pool_[1]->run_group(G.pool[1], kGroupWaitMs);
-      } catch (...) {
-        err = std::current_exception();
-      }
-    });
-    try {
-      cpu_pool_[0]->run_group(G.pool[0], kGroupWaitMs);
-    } catch (...) {
-      t1.join();
-      throw;
-    }
-    t1.join();
-    if (err) std::rethrow_exception(err);
+    each_pool(nc_, [&](int c) { cpu_pool_[c]->run_group(G.pool[c], kGroupWaitMs); });
     for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(&G.pool[c]);  // pass A is done: no request is in flight
     tp += ms_since(t0);
     // pass B
@@ -614,6 +671,10 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
       }
       moe_parity_ ^= 1;
     }
+    if (drain_b)
+      for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (chk > 1)
+      wire_check("pass B of layer " + std::to_string(l) + " (pool " + std::to_string(static_cast<int>(tp)) + " ms in all, pass B " + std::to_string(static_cast<int>(ms_since(t0))) + " ms)");
     tb += ms_since(t0);
   }
   // the head: the last chunk (all_heads: every chunk), after the last layer's FFN post (as submit_step)
@@ -633,11 +694,11 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     if (ch == NC - 1) {  // the checks of a step, once per call
       for (int c = 0; c < nc_; ++c) cpu_pool_[c]->serve_group(nullptr);
       cpu_timeout_check();
-      if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+      if (const uint32_t e = wire_errors()) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures());
     }
     if (each) each(ch * cap, rows);
   }
-  pos_ += n;
+  pos_[slot] += n;
   // hit counts: the group's own (every pick of a pass A list is cold)
   const uint64_t picks = static_cast<uint64_t>(n) * cfg_.topk * cfg_.moe_layers();
   hit_.prompt_steps += static_cast<uint64_t>(NC);

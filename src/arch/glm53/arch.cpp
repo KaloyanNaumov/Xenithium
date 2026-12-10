@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "xenithium/kernels/attention/mla_ref.hpp"  // mla_int8 (host-only header)
 #include "xenithium/kernels/moe/moe_iq.hpp"  // IqType, iq_tp_layout (host-only header)
 
 namespace xenithium::arch::glm53 {
@@ -359,8 +360,9 @@ class Glm53 final : public model::Arch {
   //        matrix would get one scale per head. The whole indexer replicated bf16, its three x projections one matrix
   //        (attn_k | compressor_gate | proj).
   //   MoE: the router has exactly `experts` rows (no shared gate row: the shared expert has weight 1) and exp_probs_b
-  //        rides beside it raw. The shared expert as qwen38: gate | up one int8 matrix and down, both replicated; the
-  //        MoE kernel takes each card's fixed 1/cards of its columns (MoeRoute::shared_lo / shared_hi).
+  //        rides beside it raw. The shared expert: gate | up one int8 matrix (rows split) and down (columns split, each
+  //        row's scale from the whole row): each card holds the fixed 1/cards of the inner columns that the MoE kernel
+  //        computes on it (MoeRoute::shared_lo / shared_hi, MoeShape::shared_split), with the replicated matrices' bits.
   //   Dense FFN (layers 0-2): gate | up rows split, down columns split (the qwen35 dense MLP).
   //   mHC: hc_*_fn raw (bf16 row-major) replicated, base / scale raw; norms raw replicated.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
@@ -438,9 +440,10 @@ class Glm53 final : public model::Arch {
       } else {
         add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
         add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
-        add(B("ffn_gate_shexp.weight"), R, mat, Component::shared_expert, l);
+        add(B("ffn_gate_shexp.weight"), ROWS, mat, Component::shared_expert, l);
         append({B("ffn_up_shexp.weight")});
-        add(B("ffn_down_shexp.weight"), R, mat, Component::shared_expert, l);
+        add(B("ffn_down_shexp.weight"), COLS, mat, Component::shared_expert, l);
+        out.back().row_scale_all = true;
       }
     }
     return out;
@@ -451,7 +454,7 @@ class Glm53 final : public model::Arch {
 
 // ---------------------------------------------------------------- budget
 // Per-card bytes: TP over the cards for the attention heads, the dense FFN and the vocab; the latent cache,
-// the index rows, the router, the indexer, mHC and the shared expert on every card; every routed expert as one card blob
+// the index rows, the router, the indexer and mHC on every card; the shared expert's inner columns split; every routed expert as one card blob
 // per card (an expert is hot on both cards or cold on both).
 model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   (void)ck;  // shapes from the config; expert bytes from the IQ layouts
@@ -459,7 +462,8 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
   if (C < 1 || c_.kda_heads % C || c_.mla_heads % C || c_.idx_heads < 1 || c_.inter % C || c_.vocab % C || c_.moe_inter % (256 * C))
     throw std::runtime_error("glm53 budget: the head / inner / vocab counts do not split over " + std::to_string(C) + " cards");
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
-  if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("glm53 budget: the latent cache is bf16 (kv_bytes 2) in this build");
+  if (p.kv_bytes != 2 || p.kv_v4)
+    throw std::runtime_error("glm53 budget: XEN_MLA_INT8 picks the latent cache's format (int8 codes + fp16 scale, or bf16 with 0), not kv_bytes");
   if (p.kv_shard == model::DeployParams::KvShard::tokens) throw std::runtime_error("glm53 budget: every card holds every token's latent (no token split)");
   if (p.drafter) throw std::runtime_error("glm53 budget: the MTP block is not loaded in this build");
 
@@ -501,8 +505,8 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
     row("router x" + std::to_string(moe), per * moe, per * moe, "replicated, bf16 (routing must match on every card) + exp_probs_b");
   }
   {
-    const double S = c_.shared_inter(), per = dense(2 * S, H, 1) + dense(H, S, 1);
-    row("shared expert x" + std::to_string(moe), per * moe, per * moe / Cd, "replicated; each card computes a fixed 1/cards of its columns");
+    const double S = c_.shared_inter(), per = dense(2 * S, H, Cd) + dense(H, S, Cd);
+    row("shared expert x" + std::to_string(moe), per * moe, per * moe, "inner columns split (each card holds and computes a fixed 1/cards)");
   }
   {
     const double per = 2 * (bf16(c_.hc_mixes(), c_.hc_width(), 1) + f32(c_.hc_mixes() + 3, 1));
@@ -513,18 +517,22 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
     row("norms", norms, norms, "replicated fp32");
   }
 
-  // Latent cache: per MLA layer and token, the 512 bf16 latent values and the indexer's pooled key (idx_dim bf16 values
-  // per idx_pool tokens), both on every card (each card attends with its heads over all tokens and makes the same
-  // selection). The open pool's per-token key | gate rows (< idx_pool tokens) are not counted.
-  const double kv_tok = mla * (c_.latent * 2.0 + c_.idx_dim * 2.0 / c_.idx_pool);
+  // Latent cache: per MLA layer and token, the 512 latent values (int8 codes + one fp16 scale; bf16 with XEN_MLA_INT8=0)
+  // and the indexer's pooled key (idx_dim bf16 values per idx_pool tokens), both on every card (each card attends with
+  // its heads over all tokens and makes the same selection). The open pool's per-token key | gate rows (< idx_pool
+  // tokens) are not counted.
+  const bool lat_i8 = kernels::mla_int8();
+  const double lat_tok = lat_i8 ? c_.latent + 2.0 : c_.latent * 2.0;
+  const double kv_tok = mla * (lat_tok + c_.idx_dim * 2.0 / c_.idx_pool);
   b.kv_bytes_per_token = kv_tok;
   {
     const double ctx = static_cast<double>(p.context);
     const double tokens = p.kv_tokens > 0 ? static_cast<double>(p.kv_tokens) : ctx * p.seqs;
     const double attended = std::min(ctx, static_cast<double>(c_.idx_topk + c_.idx_pool - 1));
-    const double step = mla * (attended * c_.latent * 2.0 + ctx / c_.idx_pool * c_.idx_dim * 2.0) * p.seqs;
+    const double step = mla * (attended * lat_tok + ctx / c_.idx_pool * c_.idx_dim * 2.0) * p.seqs;
     row("latent cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot)", kv_tok * tokens, step,
-        std::to_string(mla) + " MLA layers, bf16, every token on every card; a step reads <= " + std::to_string(static_cast<int>(attended)) +
+        std::to_string(mla) + " MLA layers, " + (lat_i8 ? "int8 + fp16 scale" : "bf16") + ", every token on every card; a step reads <= " +
+            std::to_string(static_cast<int>(attended)) +
             " tokens + all pooled keys");
   }
   {
@@ -585,6 +593,8 @@ model::ArchEntry entry() {
       "glm53",
       [](const ModelConfig &mc) { return mc.model_type() == "glm53"; },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Glm53>(Config::parse(mc)); },
+      nullptr,  // no settings profile yet: the open profile, every setting applies (serve.cpp refuses what it cannot take)
+      "GLM-5.3-Flash MoE",
   };
 }
 

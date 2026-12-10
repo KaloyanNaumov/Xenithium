@@ -490,7 +490,7 @@ RecordCheck check_record(const k::MoeRoute &rt, const k::MoeShape &s, int rows, 
   int u = 0;
   for (const auto &[e, mk] : want) {  // ascending expert id
     if (u >= rt.count) break;
-    c.record &= rt.expert[u] == e && rt.mask[u] == mk.first && (!wide || rt.mask_hi[u] == mk.second);
+    c.record &= rt.expert[u] == e && rt.mask[u] == mk.first && (!wide || rt.mask_hi[0][u] == mk.second);
     for (int r = 0; r < rows; ++r) {
       const bool in = r < 32 ? (mk.first >> r) & 1u : (mk.second >> (r - 32)) & 1u;
       float w = 0.f;
@@ -556,6 +556,32 @@ void device_route(sycl::queue &q) {
                       same ? "bit-identical" : "DIFFERS");
         expect(c.bad_ids == 0 && c.worst <= 1e-6 && c.worst_low <= 3e-6 && c.record && same, what);
       }
+  {  // MoeShape::iq: the record's hot list = the slots whose blob is not null, ascending (moe_iq's XEN_IQ_GRID6 grid)
+    std::vector<const uint8_t *> bl(E);
+    for (int e = 0; e < E; ++e) bl[e] = e % 3 == 1 ? nullptr : reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(4096) * (e + 1));  // never read
+    auto **bl_d = sycl::malloc_device<const uint8_t *>(E, q);
+    q.memcpy(bl_d, bl.data(), E * sizeof(bl[0])).wait();
+    k::MoeShape s = route_shape(E, K, true, kGlmFloor, false);
+    s.iq = true;
+    for (int rows : {1, 12, 32, 64}) {
+      q.memset(rt_d, 0xff, sizeof(k::MoeRoute)).wait();
+      k::moe_route(q, s, rows, logits, E, bl_d, rt_d, bias);
+      q.wait_and_throw();
+      q.memcpy(&rt, rt_d, sizeof rt).wait();
+      int n = 0;
+      bool ok = rt.count >= K && rt.count <= rows * K;
+      for (int u = 0; ok && u < rt.count; ++u) {
+        ok &= rt.blob[u] == bl[rt.expert[u]];
+        if (rt.blob[u]) ok &= rt.hot[n] == u, ++n;
+      }
+      ok &= rt.hot_n == n && (rows < 12 || (n > 0 && n < rt.count));
+      char what[200];
+      std::snprintf(what, sizeof what, "device route, MoeShape::iq, rows %d: the hot list = the %d slots with a blob of %d, ascending (hot_n %d)", rows, n,
+                    rt.count, rt.hot_n);
+      expect(ok, what);
+    }
+    sycl::free(bl_d, q);
+  }
   {  // the shared gate column in sigmoid mode (ld 304): shared_gate = sigmoid(bf16 logit), routing unchanged
     const auto l = upload(ld_gate, -1.f);
     const k::MoeShape s = route_shape(E, K, true, kGlmFloor, true);
@@ -683,8 +709,9 @@ Expert make_expert(std::mt19937 &rng, int H, int I, const k::MoeBlobLayout &lay,
   std::memcpy(e.blob.data() + lay.dn_scales, sd.data(), sd.size() * 2);
   return e;
 }
-void make_i8(std::mt19937 &rng, int n, int kk, float smax, std::vector<int8_t> &packed, std::vector<float> &scale, std::vector<float> &deq) {
-  std::vector<int8_t> codes(static_cast<size_t>(n) * kk);
+void make_i8(std::mt19937 &rng, int n, int kk, float smax, std::vector<int8_t> &codes, std::vector<int8_t> &packed, std::vector<float> &scale,
+             std::vector<float> &deq) {
+  codes.resize(static_cast<size_t>(n) * kk);
   std::uniform_int_distribution<int> uc(-127, 127);
   for (auto &v : codes) v = static_cast<int8_t>(uc(rng));
   std::uniform_real_distribution<float> us(0.5f * smax, smax);
@@ -708,7 +735,7 @@ struct Model {
   std::vector<Expert> ex;
   std::vector<uint16_t> router_bits;  // [router_n][H]
   int router_n = 0;
-  std::vector<int8_t> sgu_p, sdn_p;
+  std::vector<int8_t> sgu_c, sdn_c, sgu_p, sdn_p;  // the shared expert's codes [2 SI][H], [H][SI] and their packs
   std::vector<float> sgu_s, sdn_s;
   k::MoeRefWeights ref;
 };
@@ -739,10 +766,10 @@ Model make_model(int H, int I, int SI, int E, int K, int distinct, uint32_t seed
   m.ref.route_bias.resize(E);
   for (auto &v : m.ref.route_bias) v = ub(rng);
   std::vector<float> sgu_deq;
-  make_i8(rng, 2 * SI, H, 0.0006f, m.sgu_p, m.sgu_s, sgu_deq);
+  make_i8(rng, 2 * SI, H, 0.0006f, m.sgu_c, m.sgu_p, m.sgu_s, sgu_deq);
   m.ref.s_gate.assign(sgu_deq.begin(), sgu_deq.begin() + static_cast<size_t>(SI) * H);
   m.ref.s_up.assign(sgu_deq.begin() + static_cast<size_t>(SI) * H, sgu_deq.end());
-  make_i8(rng, H, SI, 0.0006f, m.sdn_p, m.sdn_s, m.ref.s_down);
+  make_i8(rng, H, SI, 0.0006f, m.sdn_c, m.sdn_p, m.sdn_s, m.ref.s_down);
   m.ref.experts.resize(E);
   for (int e = 0; e < E; ++e) m.ref.experts[e] = &m.ex[alias(m, e)].ref;
   return m;
@@ -772,6 +799,20 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
   d.w.route_bias = up(f, c, m.ref.route_bias, d.mem);
   d.w.shared_gu = k::DenseWeights{up(f, c, m.sgu_p, d.mem), up(f, c, m.sgu_s, d.mem), k::DenseKind::i8, 2 * s.shared_inter, s.hidden};
   d.w.shared_down = k::DenseWeights{up(f, c, m.sdn_p, d.mem), up(f, c, m.sdn_s, d.mem), k::DenseKind::i8, s.hidden, s.shared_inter};
+  if (s.shared_split) {  // this card's 1/cards of the shared columns, with the whole matrices' codes and row scales
+    const size_t SI = static_cast<size_t>(s.shared_inter), SW = SI / cards, H = static_cast<size_t>(s.hidden);
+    std::vector<int8_t> gu(2 * SW * H), dn(H * SW), gup(k::dense_packed_elems(static_cast<int>(2 * SW), s.hidden)), dnp(k::dense_packed_elems(s.hidden, static_cast<int>(SW)));
+    std::vector<float> gs(2 * SW);
+    for (size_t p = 0; p < 2; ++p) {
+      std::memcpy(&gu[p * SW * H], &m.sgu_c[(p * SI + c * SW) * H], SW * H);
+      std::memcpy(&gs[p * SW], &m.sgu_s[p * SI + c * SW], SW * 4);
+    }
+    for (size_t r = 0; r < H; ++r) std::memcpy(&dn[r * SW], &m.sdn_c[r * SI + c * SW], SW);
+    k::pack_dense_i8(gu.data(), static_cast<int>(2 * SW), s.hidden, gup.data());
+    k::pack_dense_i8(dn.data(), s.hidden, static_cast<int>(SW), dnp.data());
+    d.w.shared_gu = k::DenseWeights{up(f, c, gup, d.mem), up(f, c, gs, d.mem), k::DenseKind::i8, static_cast<int>(2 * SW), s.hidden};
+    d.w.shared_down = k::DenseWeights{up(f, c, dnp, d.mem), up(f, c, m.sdn_s, d.mem), k::DenseKind::i8, s.hidden, static_cast<int>(SW)};
+  }
   std::vector<uint8_t> all;
   size_t stride = m.stride;
   k::MoeBlobLayout lay = m.lay;
@@ -1354,6 +1395,9 @@ int main(int argc, char **argv) {
       refusals(f, small, "small");
       if (two) {
         test_cards(f, tp, "small, TP2", {1, 4, 8});
+        Model split = tp;  // glm53's plan: each card holds its half of the shared expert's columns
+        split.s.shared_split = true;
+        test_cards(f, split, "small, TP2, shared expert split", {1, 4, 8});
         test_cards(f, small, "small, EP2", {1, 4, 8});
       }
     }
@@ -1362,8 +1406,12 @@ int main(int argc, char **argv) {
       glm.s.tp = true;
       glm.s.rows_cap = 4;  // the scratch for steps of 1-4 rows
       test_one(f, glm, "GLM dims (h 4096, inter 2048, 288 experts, top-8, shared 2048), TP one card", {1, 4}, {0});
-      if (two) test_cards(f, glm, "GLM dims, TP2", {1, 4});
-      else std::printf("[SKIP] two-card cases: %zu card visible\n", loader.size());
+      if (two) {
+        test_cards(f, glm, "GLM dims, TP2", {1, 4});
+        glm.s.shared_split = true;
+        test_cards(f, glm, "GLM dims, TP2, shared expert split", {1, 4});
+      } else
+        std::printf("[SKIP] two-card cases: %zu card visible\n", loader.size());
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

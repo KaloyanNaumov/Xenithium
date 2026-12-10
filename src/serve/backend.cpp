@@ -19,12 +19,6 @@
 
 namespace xenithium::serve {
 
-OptionError::OptionError(const settings::Rule &rule, const std::string &message)
-    : std::runtime_error(message),
-      finding_{.rule = std::string(rule.id), .keys = {rule.keys.begin(), rule.keys.end()}, .message = message, .stage = rule.stage} {}
-
-OptionError::OptionError(settings::Finding finding, const std::string &message) : std::runtime_error(message), finding_(std::move(finding)) {}
-
 std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots) {
   const auto para = tok.encode(
       "The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from "
@@ -76,9 +70,9 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
 
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
   char b[160];
-  if (tp == 4) {  // qwen38 at TP4 (devices 0-3)
+  if (tp == 4) {  // qwen38, glm53, deepseek41 at TP4 (devices 0-3)
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38 only)", static_cast<int>(arch.size()), arch.data());
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on one or two cards (TP4: qwen38, glm53 and deepseek41)", static_cast<int>(arch.size()), arch.data());
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
     if (loader.size() < 4) {

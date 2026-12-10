@@ -170,6 +170,8 @@ MoeEvents moe_rows_route(sycl::queue &q, const MoeShape &s, int lo, int hi, cons
 // (w.shared_gu / shared_down, sc.sgu / sh / sy; W8A8 when sc.da8) x shared_gate[r] to this card's rows
 // [m c / cards, m (c + 1) / cards) (pair_split_owner_rows), after the experts' sum and before y. So the cards' y sum has
 // it once per row and each card runs it on 1/cards of the rows. Give it to one call per layer only.
+// MoeShape::shared_split (the card holds 1/cards of the shared columns): the card adds its columns' term to every row,
+// so the cards' y sum again has the whole expert once per row (fp32 sums in another order than without the split).
 MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows, const moe_bf16 *x, const int32_t *ids, const float *topw,
                          const MoeWeights &w, const MoeRowsScratch &sc, float *y, bool accumulate, const float *shared_gate = nullptr);
 // Copies rows [0, rows) of a route record's ids / topw / shared_gate (moe_decode's or moe_route_group's route launch) to

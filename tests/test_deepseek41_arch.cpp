@@ -21,6 +21,7 @@
 
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
+#include "xenithium/arch/deepseek41/warm_hold.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -339,8 +340,8 @@ Pack make_pack(const std::string &tag, const PackOpts &o = {}) {
 }
 
 // The expert bytes per card of the IQ2_XXS build from the section sizes of the IQ card-blob layout (gate = up
-// section, down section): independent of the module's layout code.
-double expert_bytes_per_card() {
+// section, down section): independent of the module's layout code. 4 cards: half the gate / up rows, 3 down super-blocks of a row for 5.
+double expert_bytes_per_card(int cards = 2) {
   const std::map<std::string, std::pair<double, double>> sec = {
       {"iq1_m", {1290240, 1433600}}, {"iq2_xxs", {1520640, 1689600}}, {"iq2_xs", {1704960, 1894400}}};
   json::Value x;
@@ -348,7 +349,7 @@ double expert_bytes_per_card() {
   double total = 0;
   // a card blob = gate | up | down sections, each at a 64 B border (all three are multiples of 64), stride at a 4 KiB border
   for (const auto &e : x.get("layers")->arr)
-    total += 384 * std::ceil((2 * sec.at(e.get("gu")->str).first + sec.at(e.get("dn")->str).second) / 4096) * 4096;
+    total += 384 * std::ceil((2 * sec.at(e.get("gu")->str).first * 2 / cards + sec.at(e.get("dn")->str).second * (cards == 4 ? 3 : 5) / 5) / 4096) * 4096;
   return total;
 }
 
@@ -459,6 +460,15 @@ void synthetic_checkpoint() {
     expect(b.experts_per_card == 15360 && std::abs(b.expert_bytes * 15360 - want) < 1,
            "budget: 15,360 expert card blobs per card, " + std::to_string(static_cast<int64_t>(want)) + " B (IQ sections, XIQ.json types)");
     expect(b.kv_bytes_per_token == 3200, "budget: attention cache 3,200 B per token per card");
+    // One sequence's attention state per card: 40 window rings of 160 rows x 512 bf16 (6,553,600 B) + 3,200 B per
+    // token + one open block of 32 x 2 x 512 fp32 (131,072 B) for each ratio-2 kv source.
+    const d::Config sc = d::Config::parse(m::ModelConfig::load(kData.string()));
+    int64_t open = 0;
+    for (const int l : sc.kv_sources) open += sc.ratios[static_cast<size_t>(l)] > 1 ? 131072 : 0;
+    const int64_t s4k = d::slot_state_bytes(sc, 4096), s32k = d::slot_state_bytes(sc, 32768);
+    expect(s4k == 6553600 + 3200 * 4096 + open && s32k - s4k == 3200 * (32768 - 4096),
+           "budget: a slot's attention state is " + std::to_string(s4k) + " B per card at 4K and " + std::to_string(s32k) + " B at 32K (4 slots at 4K: " +
+               std::to_string(4 * s4k) + " B)");
     double dense = 0;
     for (const auto &r : b.rows)
       if (r.name.rfind("attention cache", 0) != 0) dense += r.resident_bytes;
@@ -471,8 +481,18 @@ void synthetic_checkpoint() {
     bad.kv_bytes = 1;
     expect(throws([&] { arch->budget(ck, bad); }), "budget: an 8-bit attention cache is refused (bf16 only in this build)");
     bad = m::DeployParams{};
-    bad.cards = 4;
-    expect(throws([&] { arch->budget(ck, bad); }), "budget: 4 cards are refused (a card's inner part of 576 is not whole or half super-blocks)");
+    bad.cards = 3;
+    expect(throws([&] { arch->budget(ck, bad); }), "budget: 3 cards are refused (the head groups do not split)");
+    // 4 cards (TP4): a card's inner part of 576 columns is 2.25 super-blocks, inside 3 whole ones of each down row
+    dp.cards = 4;
+    dp.context = 8192;
+    dp.reserve_gib = 3.5;
+    const auto b4 = arch->budget(ck, dp);
+    const double want4 = expert_bytes_per_card(4);
+    expect(b4.experts_per_card == 15360 && std::abs(b4.expert_bytes * 15360 - want4) < 1,
+           "budget: 4 cards: 15,360 expert card blobs per card, " + std::to_string(static_cast<int64_t>(want4)) + " B, " +
+               std::to_string(b4.hot_experts_fit) + " fit per card at context 8,192 and a 3.5 GiB reserve");
+    for (const auto &r : b4.rows) std::printf("    4 cards: %-40s %9.1f MiB\n", r.name.c_str(), r.resident_bytes / (1 << 20));
   }
   fs::remove_all(pk.dir);
 
@@ -513,6 +533,63 @@ void synthetic_checkpoint() {
     PackOpts o;
     o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[23].set("dn", json::Value::string("iq3_xxs")); });
     one_problem("xiqtype", o, "native/XIQ.json: layer 23: type 'iq3_xxs'", "an expert type this build cannot decode is named");
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[7].set("gu", json::Value::string("q5_k")); });
+    one_problem("xiqq5k", o, "native/XIQ.json: layer 7: type 'q5_k'", "a K type that is not an expert type (q5_k) is named");
+    o.xiq = make_xiq([](json::Value &x) { x.get("layers")->arr[7].set("gu", json::Value::string("q6_k")); });
+    one_problem("xiqgu6", o, "native/XIQ.json: layer 7: type 'q6_k'", "q6_k for gate / up (a down type only) is named");
+  }
+  {
+    // Q4_K_M: gate and up Q4_K in every layer; down Q6_K in 20 layers (here the even ones) and Q4_K in the other 20.
+    PackOpts o;
+    o.xiq = make_xiq([](json::Value &x) {
+      auto &layers = x.get("layers")->arr;
+      for (size_t l = 0; l < layers.size(); ++l) {
+        layers[l].set("gu", json::Value::string("q4_k"));
+        layers[l].set("dn", json::Value::string(l % 2 ? "q4_k" : "q6_k"));
+      }
+    });
+    const Pack p = make_pack("q4km", o);
+    const auto ck4 = m::Checkpoint::open(p.dir.string());
+    const auto types = d::read_layer_types(p.dir.string(), 40);
+    expect(types.size() == 40 && types[0].gu == "q4_k" && types[0].dn == "q6_k" && types[39].gu == "q4_k" && types[39].dn == "q4_k" &&
+               arch->validate(ck4, nullptr).empty(),
+           "Q4_K_M: XIQ.json with q4_k gate / up and q4_k or q6_k down is read and validates");
+    // One super-block of 256 weights is 144 B (Q4_K) or 210 B (Q6_K). A card blob = its 2,304 / cards gate rows and up rows
+    // (5,120 / 256 = 20 super-blocks each) and, of each of the 5,120 down rows, the whole super-blocks that hold its
+    // 2,304 / cards columns (2 cards: 4.5 -> 5; 4 cards: 2.25 -> 3). The gate and up sections are multiples of 64 B; the
+    // stride is at a 4 KiB border.
+    auto blob = [](int cards, double dn_block) {
+      const double gu = 2304.0 / cards * 20 * 144, dn = 5120.0 * (cards == 4 ? 3 : 5) * dn_block;
+      return std::ceil((2 * gu + dn) / 4096) * 4096;
+    };
+    {
+      // 2 cards: 5 super-blocks per card row. The q4_k and q6_k down kernels run the 3-block rows of 4 cards only.
+      m::DeployParams dp;
+      dp.cards = 2;
+      dp.vram_gib = 31.85;
+      dp.context = 4096;
+      dp.rows = 1;
+      std::string what;
+      try {
+        (void)arch->budget(ck4, dp);
+      } catch (const std::exception &e) {
+        what = e.what();
+      }
+      expect(what.find("runs on 4 cards only") != std::string::npos, "Q4_K_M budget: 2 cards are refused (" + what + ")");
+    }
+    for (const int cards : {4}) {
+      m::DeployParams dp;
+      dp.cards = cards;
+      dp.vram_gib = 31.85;
+      dp.context = 4096;
+      dp.rows = 1;
+      const auto b = arch->budget(ck4, dp);
+      const double want = 384.0 * 20 * (blob(cards, 144) + blob(cards, 210));
+      expect(b.experts_per_card == 15360 && std::abs(b.expert_bytes * 15360 - want) < 1 && b.hot_experts_fit > 0 && b.hot_experts_fit < 15360,
+             "Q4_K_M budget: " + std::to_string(cards) + " cards: all expert card blobs " + std::to_string(static_cast<int64_t>(want)) +
+                 " B per card (144 B and 210 B super-blocks), " + std::to_string(b.hot_experts_fit) + " of 15,360 fit per card");
+    }
+    fs::remove_all(p.dir);
   }
   {
     PackOpts o;
@@ -565,6 +642,25 @@ void prompt_stream_switches() {
   for (const char *n : names) unsetenv(n);
 }
 
+// XEN_DS_WARM_STOP_DECODE (warm_hold.hpp): unset or 0 = off (no pause, the load and decode as before); 1 = 500 ms per
+// decode step; XEN_DS_WARM_HOLD_MS sets it (at least 10).
+void warm_hold_switch() {
+  namespace ds = xenithium::arch::deepseek41;
+  unsetenv("XEN_DS_WARM_STOP_DECODE");
+  unsetenv("XEN_DS_WARM_HOLD_MS");
+  expect(ds::warm_hold_ms_env() == 0, "warm stop: off by default");
+  setenv("XEN_DS_WARM_STOP_DECODE", "0", 1);
+  expect(ds::warm_hold_ms_env() == 0, "warm stop: =0 is off");
+  setenv("XEN_DS_WARM_STOP_DECODE", "1", 1);
+  expect(ds::warm_hold_ms_env() == 500, "warm stop: =1 pauses 500 ms per decode step");
+  setenv("XEN_DS_WARM_HOLD_MS", "2000", 1);
+  expect(ds::warm_hold_ms_env() == 2000, "warm stop: XEN_DS_WARM_HOLD_MS sets the pause");
+  setenv("XEN_DS_WARM_HOLD_MS", "1", 1);
+  expect(ds::warm_hold_ms_env() == 10, "warm stop: the pause is at least 10 ms");
+  unsetenv("XEN_DS_WARM_STOP_DECODE");
+  unsetenv("XEN_DS_WARM_HOLD_MS");
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +670,7 @@ int main() {
     classify_real();
     synthetic_checkpoint();
     prompt_stream_switches();
+    warm_hold_switch();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;
