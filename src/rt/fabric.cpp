@@ -6,6 +6,7 @@
 
 #include "xenithium/rt/card.hpp"
 #include "xenithium/rt/device.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium {
 
@@ -65,7 +66,9 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
-  void *p = alloc(r, bytes);
+  // XEN_UNCOMPRESSED=peer (diagnostic): the memory the other cards write is allocated as not compressible
+  static const bool plain = util::env_text("XEN_UNCOMPRESSED") == "peer";
+  void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r), plain);
   for (size_t o = 0; o < devs_.size(); ++o) {
     if (o == r) continue;
     if (zeContextMakeMemoryResident(ctx_.handle(), devs_[o], p, bytes) != ZE_RESULT_SUCCESS) {
@@ -106,6 +109,13 @@ void Fabric::release(void *ptr) {
     exported_.erase(it);
   }
   ctx_.free(ptr);
+}
+
+void Fabric::drain() {
+  for (size_t r = 0; r < compute_.size(); ++r) {
+    compute_[r].wait();
+    copy_[r].wait();
+  }
 }
 
 bool Fabric::can_access(size_t from, size_t to) const {

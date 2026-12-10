@@ -3,6 +3,7 @@
 #include <level_zero/zes_api.h>
 
 #include "xenithium/rt/card.hpp"
+#include "xenithium/util/env.hpp"
 
 #include <mutex>
 
@@ -204,9 +205,14 @@ Context::~Context() {
   if (ctx_ && owns_) zeContextDestroy(ctx_);
 }
 
-void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device) const {
+void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device, bool plain) const {
   ze_device_mem_alloc_desc_t device_desc{};
   device_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+  ze_memory_compression_hints_ext_desc_t hint{};
+  hint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+  hint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+  static const bool all_plain = util::env_text("XEN_UNCOMPRESSED") == "all";
+  if (plain || all_plain) device_desc.pNext = &hint;
   ze_host_mem_alloc_desc_t host_desc{};
   host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
 

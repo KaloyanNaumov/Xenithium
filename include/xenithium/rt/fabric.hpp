@@ -66,6 +66,9 @@ class Fabric {
   void ready_for_peer_copies(size_t r, std::span<void *const> ps);
   static constexpr size_t kPeerCopyReadyBytes = 64;  // one cache line
   void release(void *ptr);
+  // Waits until each card's compute queue and copy queue are idle. A model's own queues (side, snapshot) are the
+  // model's to wait (Model::drain).
+  void drain();
 
   // Driver's answer, not a promise: a peer copy across VMM blocks can still hang
   // (compute-runtime #995), which is exactly what the probe is for.

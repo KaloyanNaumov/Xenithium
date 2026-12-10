@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/attention/qsa_parts.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 #include "xenithium/kernels/attention/trained_qsa_pages.hpp"
 
@@ -190,8 +191,26 @@ void test_trained_plan_regressions() {
 
 }  // namespace
 
+// qsa_rows in two calls per card (the prefill's owner selection): every card's select is submitted before any card's
+// rest, whose wait for the other cards' rows the caller queues first. One pass (select and rest card by card) made
+// cards 0-2 of four time out in that wait.
+void test_rows_call_order() {
+  for (int cards = 1; cards <= 4; ++cards) {
+    k::QsaRowsCall calls[8];
+    int n = k::qsa_rows_call_order(cards, true, calls);
+    bool ok = n == 2 * cards;
+    for (int i = 0; ok && i < n; ++i) ok = calls[i].card == i % cards && calls[i].part == (i < cards ? k::QsaRowsPart::select : k::QsaRowsPart::rest);
+    expect(ok, "qsa_rows call order, " + std::to_string(cards) + " card(s), owner selection: select on every card, then rest on every card");
+    n = k::qsa_rows_call_order(cards, false, calls);
+    ok = n == cards;
+    for (int i = 0; ok && i < n; ++i) ok = calls[i].card == i && calls[i].part == k::QsaRowsPart::all;
+    expect(ok, "qsa_rows call order, " + std::to_string(cards) + " card(s), no owner selection: one whole call per card");
+  }
+}
+
 int main() {
   test_host();
+  test_rows_call_order();
   test_trained_pages();
   test_trained_plan_regressions();
   if (g_failures) {

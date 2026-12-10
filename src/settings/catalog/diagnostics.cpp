@@ -8,6 +8,7 @@ namespace xenithium::settings::entries {
 namespace {
 
 constexpr Choice kPfProfileChoices[] = {{"", "off"}, {"1", "1 (host wall per phase)"}, {"2", "2 (device time, barriers)"}, {"3", "3 (GT stamps)"}};
+constexpr Choice kUncompressedChoices[] = {{"", "off (the driver decides)"}, {"peer", "peer (the cards' mailboxes)"}, {"all", "all (every allocation)"}};
 constexpr Choice kQsaPfTilesChoices[] = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
 
 constexpr Setting kEntries[] = {
@@ -51,6 +52,16 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (1): + bit-equality of prompt reading with generation.\n"
          "Takes (1): - a little prompt reading speed."},
+    {.key = "XEN_UNCOMPRESSED", .label = "Uncompressed card memory", .group = Group::diagnostics, .kind = Kind::choice,
+     .bounds = {.choices = kUncompressedChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Diagnostic for a driver that corrupts compressed card memory: asks Level Zero for memory that is not compressible "
+         "(ZE_extension_memory_compression_hints).\n"
+         "\n"
+         "`empty`  the driver decides (the default)\n"
+         "`peer`  the mailboxes the other cards write\n"
+         "`all`  every device allocation\n"
+         "\n"
+         "Note: a hint. A driver without the extension ignores it. Try it when sums between cards are wrong after a kernel or driver change."},
     {.key = "XEN_DEC_PROFILE", .label = "Decode profile", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic: GPU clock stamps around every module of the generation step. The log gets one line of times per module every 512 "

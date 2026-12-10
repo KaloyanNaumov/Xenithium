@@ -492,6 +492,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until every queue of every card is idle: compute, side (the split's copies and the layer-ahead fetch) and
+  // copy. No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   // The MTP layer's per-pass buffers and KV ring on one card (load_mtp allocates them; model_vram counts them).
   [[nodiscard]] static MtpPassBytes mtp_pass_bytes(const Config &cfg, const ModelDims &d);

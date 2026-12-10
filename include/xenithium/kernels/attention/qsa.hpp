@@ -79,6 +79,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/attention/qsa_parts.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -352,6 +353,9 @@ struct QsaRowsScratch {
   // none ran), then attention for every row.
   int sel_lo = 0, sel_hi = 0;
   const std::function<void(const sycl::event *)> *between = nullptr;
+  // The owner indexer in two calls per card (needs `between`): select, then rest (qsa_parts.hpp, with the order of the
+  // calls over the cards).
+  QsaRowsPart call_part = QsaRowsPart::all;
   // The split by tokens: as QsaScratch's, for the call's m rows (the attention sends every row's states, then one
   // combine); the mailbox's rows_max >= m.
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]
