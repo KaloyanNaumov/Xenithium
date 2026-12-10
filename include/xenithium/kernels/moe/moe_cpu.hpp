@@ -105,6 +105,13 @@ struct MoeCpuShape {
   // the list to the store's advise thread, a batch read-ahead before the workers' page faults reach the drive).
   void (*advise)(void *ctx, const uint64_t *handles, int n) = nullptr;
   void *advise_ctx = nullptr;
+  // IQ, optional (null = resolve gives every view): a cache holds the cold experts (IqExpertStore's direct cache). `pin`
+  // (ctx = resolve_ctx) gives the view and starts the read of an expert that the cache does not hold; it does not wait.
+  // The pool pins every expert of a request before its workers start, the workers take the experts that are ready
+  // first and wait for IqPin::ready before they read another one, and the pool gives each slot back (unpin) when the
+  // request is done.
+  IqPin (*pin)(void *ctx, uint64_t handle, int card) = nullptr;
+  void (*unpin)(void *ctx, int slot) = nullptr;
   float act_clamp = 0.0f;  // h = silu(min(g, c)) clamp(u, -c, c); 0 = no clamp
 };
 
@@ -165,6 +172,8 @@ struct MoeCpuGroup {
   std::vector<uint16_t> h;  // [pairs][inter_c] bf16
   std::vector<const IqBlobLayout *> lay;  // [experts] (IQ)
   std::vector<IqExpertView> view;  // [experts] (IQ)
+  std::vector<const std::atomic<int> *> ready;  // [experts] (IQ, MoeCpuShape::pin): IqPin::ready
+  std::vector<int> pin_slot, ord;  // [experts] IqPin::slot; the job order (the experts that were ready first)
   std::unique_ptr<std::atomic<int>[]> left;  // [experts] gate_up jobs not yet done
   int left_cap = 0;
   int experts() const { return static_cast<int>(handle.size()); }
@@ -267,6 +276,9 @@ class MoeCpuPool {
     const uint8_t *blob[kMoeStageMax] = {};
     const IqBlobLayout *lay[kMoeCpuMax] = {};  // IQ path: the expert's layout and this card's part (resolve)
     IqExpertView view[kMoeCpuMax] = {};
+    const std::atomic<int> *ready[kMoeCpuMax] = {};  // MoeCpuShape::pin: IqPin::ready (null: in place)
+    int pin_slot[kMoeCpuMax] = {};
+    int ord[kMoeCpuMax] = {};  // job order -> expert: the experts that were ready at the pin first
     alignas(64) std::atomic<int> next_gu{0};
     alignas(64) std::atomic<int> next_dn{0};
     alignas(64) std::atomic<int> left_gu{0};
@@ -281,10 +293,16 @@ class MoeCpuPool {
   void worker(int t);
   void compute(Req &q, uint32_t g);
   void compute_fast(Req &q);  // XEN_MOE_CPU_FAST=1 (IQ path): see moe_cpu.cpp
+  void compute_pinned(Req &q);  // MoeCpuShape::pin (not with work stealing): see moe_cpu.cpp
   void compute_steal(Req &q, uint32_t g);  // XEN_MOE_CPU_STEAL=1: see the class comment
   bool steal_job(Req &q, uint32_t g, int j);  // computes job j into scratch; true = this thread won the claim
   void serve(uint32_t r);  // thread 0: one request of the mailbox
   void count_request(const uint32_t *mask, int n);  // thread 0: experts_ and row_picks_, before the request's done word
+  // Thread 0: the views of n handles (pin when the shape has one, else resolve), and the job order.
+  void views(const uint64_t *handle, int n, const IqBlobLayout **lay, IqExpertView *view, const std::atomic<int> **ready, int *slot, int *ord);
+  void unpin(const int *slot, int n);
+  // A worker, before it reads an expert: waits for the cache's read. false: the pool stops or `abort` is set.
+  bool wait_ready(const std::atomic<int> *ready, const std::atomic<bool> *abort = nullptr) const;
   void serve_stage(uint32_t r);  // thread 0: one request of the stage mailbox
   void copy(Req &q);
   void compute_group(Req &q);

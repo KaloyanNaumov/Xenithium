@@ -292,6 +292,18 @@ int64_t ExpertExchange::read_pages(int m, int e) {
 // Only store calls that read the manifest and the map.
 void ExpertExchange::run_worker_job(Batch &b) {
   const auto t0 = clk::now();
+  if (store_.direct()) {
+    // The store's direct cache holds the cold experts, and the page cache holds none: no page drop, no read through the
+    // map. The entering expert comes from the cache or from an O_DIRECT read; the leaving one is read into the cache.
+    for (Move &x : b.moves) {
+      x.cold = false;
+      x.ok = store_.gather_cards(x.m, x.in, x.stage.data());
+      if (x.ok) store_.prefetch(x.m, x.out);
+    }
+    b.prefetch_ms = 0;
+    b.worker_ms = ms_since(t0);
+    return;
+  }
   for (const auto &[m, e] : b.drops) store_.drop(m, e);
   const auto tp = clk::now();
   bool waiting = false;

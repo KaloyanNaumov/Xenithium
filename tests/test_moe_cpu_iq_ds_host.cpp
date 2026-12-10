@@ -9,6 +9,7 @@
 // types on 4 cards against gguf_dequant_row's weights (tp4_q4k).
 #include <sys/stat.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -128,8 +129,28 @@ std::vector<float> inputs(int rows) {
 }
 
 struct FakeStore {  // slot m = experts[m], this card's part in place in the GGUF
+  explicit FakeStore(const std::vector<Expert> *v) : x(v) {}
   const std::vector<Expert> *x;
+  // MoeCpuShape::pin: the bytes of an expert in an odd slot are "read" 2 ms after its pin; held = pins less unpins
+  std::atomic<int> ready[8] = {}, held{0};
+  std::vector<std::thread> late;
 };
+k::IqPin fake_pin(void *ctx, uint64_t hd, int card) {
+  FakeStore &f = *static_cast<FakeStore *>(ctx);
+  const int m = static_cast<int>((hd >> 32) & 0x7fffffffu);
+  k::IqPin p;
+  p.view = (*f.x)[static_cast<size_t>(m)].gguf(card), p.slot = m;
+  ++f.held;
+  if (m % 2 == 1) {
+    f.ready[m] = 0, p.ready = &f.ready[m];
+    f.late.emplace_back([&f, m] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      f.ready[m] = 1;
+    });
+  }
+  return p;
+}
+void fake_unpin(void *ctx, int) { --static_cast<FakeStore *>(ctx)->held; }
 k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
   const FakeStore &f = *static_cast<const FakeStore *>(ctx);
   return (*f.x)[(hd >> 32) & 0x7fffffffu].gguf(card);
@@ -223,24 +244,38 @@ void tp4_synthetic(k::MoeCpuIsa simd) {
   std::memset(mail, 0, sizeof(k::MoeCpuMail));
   std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
   const uint32_t masks[4] = {0x1u, 0xffu, 0x24u, 0x8u};
+  // pin 0: resolve. 1: MoeCpuShape::pin, experts 1 and 3 arrive 2 ms after the request starts (the pool computes experts
+  // 0 and 2 first). 2: the same with XEN_MOE_CPU_STEAL=1. 3: the same with XEN_MOE_CPU_FAST=1. Each: the direct calls' bits,
+  // and every pin given back.
+  for (int pin = 0; pin < 4; ++pin)
   for (int card : {1, 3}) {
     k::MoeCpuShape s;
     s.hidden = H, s.inter_c = I / 4, s.card = card, s.cards = 4;
     s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+    if (pin > 0) s.pin = fake_pin, s.unpin = fake_unpin;
+    if (pin == 2) setenv("XEN_MOE_CPU_STEAL", "1", 1);
+    if (pin == 3) setenv("XEN_MOE_CPU_FAST", "1", 1);
     k::MoeCpuOptions o;
     o.isa = simd, o.threads = 3;
     k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+    unsetenv("XEN_MOE_CPU_STEAL"), unsetenv("XEN_MOE_CPU_FAST");
     uint64_t hd[4];
     int bad = 0;
     for (int e = 0; e < 4; ++e) hd[e] = handle(e, e);
-    pool.run_once(4, 8, masks, hd);
-    for (int e = 0; e < 4; ++e) {
-      std::vector<uint16_t> h;
-      std::vector<float> want;
-      run_card(simd, xs[e].l, xs[e].gguf(card), card, clamp, xb, masks[e], h, want);
-      if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want.data(), want.size() * sizeof(float)) != 0) ++bad;
+    for (int run = 0; run < (pin > 0 ? 5 : 1); ++run) {
+      std::fill(ypool.begin(), ypool.end(), 0.f);
+      pool.run_once(4, 8, masks, hd);
+      for (auto &t : fs.late) t.join();
+      fs.late.clear();
+      for (int e = 0; e < 4; ++e) {
+        std::vector<uint16_t> h;
+        std::vector<float> want;
+        run_card(simd, xs[e].l, xs[e].gguf(card), card, clamp, xb, masks[e], h, want);
+        if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want.data(), want.size() * sizeof(float)) != 0) ++bad;
+      }
     }
-    CHECK(bad == 0, "tp4 pool card %d: %d of the experts' y differ from the direct calls", card, bad);
+    CHECK(bad == 0 && fs.held == 0, "tp4 pool card %d pin %d: %d of the experts' y differ from the direct calls; %d pins not given back", card, pin, bad,
+          fs.held.load());
   }
   std::free(mail);
 }

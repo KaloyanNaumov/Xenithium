@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #if __has_include("xenithium/arch/common/exchange.hpp")  // part X; until it is merged, the model has no exchange
 #include "xenithium/arch/common/exchange.hpp"
@@ -260,6 +261,8 @@ class Model {
   bool wait_warm(double max_s) const;
   // Bytes read off the step path so far: the n-gram table's drive reads + the expert store's background reads.
   uint64_t background_read_bytes() const;
+  // The expert store's direct cache (IqExpertStore::direct_stats); on = false without one.
+  common::IqDirectStats direct_stats(bool take_max = false) const;
 
  private:
   struct Card;

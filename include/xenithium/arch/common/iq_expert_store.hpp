@@ -30,12 +30,34 @@
 // ranges to the kernel (POSIX_FADV_WILLNEED: the kernel reads them into the page cache, the call does not wait), inside
 // a byte bound. It uses only a copy of the ranges taken at the start; the destructor stops it and waits for it.
 //
+// The direct cache (IqStoreOptions::direct_lru; deepseek41: the cold experts do not fit the page cache). The cold experts
+// then live in a slab of anonymous memory, one slot for each cached expert, and the page cache holds none of them: no
+// read of a cold expert goes through the map, and no WILLNEED / DONTNEED call names an expert shard.
+//   - XEN_DIRECT_LRU: 0 = off (the map, as before); 1 = on; not set = on when the cold experts' bytes are above the
+//     cache's size.
+//   - XEN_DIRECT_CACHE_GIB: the slab's size; not set = min(room of the cgroup tree (iq_cgroup_room) - 10 GiB,
+//     MemAvailable - 22 GiB). A slot = the largest expert's three 4 KiB-aligned ranges (DeepSeek Q4_K_M: 22,962,176 B).
+//   - XEN_DIRECT_READERS (default 4): the reader threads. Each read is one expert: three O_DIRECT preads (gate, up,
+//     down; each range grown outward to 4 KiB) on the shard's O_DIRECT descriptor into the expert's slot, for all
+//     cards and all rows at once. The views of the cards point into the slot (the leading bytes skipped, the down rows at
+//     the GGUF's full row stride).
+//   - pin(handle, card): the view, held in place until unpin. A cached expert is a hit; another one takes a free slot or
+//     evicts an expert that nobody holds (a clock: counter 2 for a warm expert and for a decode hit, 1 for a decode
+//     miss) and queues its read. It never waits. When every slot is held, it gives the map's view (overflow).
+//   - scan(true) (deepseek41: inside a prompt): a miss gets counter 0 and takes a free slot, else the slot with the
+//     lowest counter that nobody holds; it lowers no counter, and a hit raises none. So a long prompt reuses its own
+//     slots and the decode experts stay.
+//   - The warm read (warm_gib) fills at most 80 % of the slots, through the same readers, behind the pins' reads.
+// pin, unpin, scan, gather_cards and prefetch may run on any thread.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -71,6 +93,25 @@ struct IqStoreOptions {
                                               // page cache, best rank first, up to this size (and MemAvailable - 4 GiB).
                                               // Use with populate = false
   int warm_threads = 8;                       // threads of that read; each reads whole experts (8: 4.0 GB/s measured)
+  bool direct_lru = false;                    // the direct cache may be used (the header comment; XEN_DIRECT_LRU decides)
+};
+
+// The direct cache's counters, from load on. A pin counts once for each card that asks.
+struct IqDirectStats {
+  bool on = false;
+  int slots = 0, free_slots = 0, readers = 0;
+  uint64_t slot_bytes = 0;
+  uint64_t hits = 0;         // pins of an expert whose bytes were in place
+  uint64_t shared = 0;       // pins of an expert whose read ran (another card's miss, the warm read)
+  uint64_t misses = 0;       // pins that started a read
+  uint64_t overflow = 0;     // pins that got the map's view: every slot was held
+  uint64_t evictions = 0;
+  uint64_t reads = 0;        // experts read (pins' misses, the warm read, the exchange)
+  uint64_t read_bytes = 0;   // bytes the O_DIRECT preads returned (the 4 KiB-aligned ranges)
+  uint64_t buffered = 0;     // ranges that O_DIRECT refused and a buffered pread read
+  double busy_s = 0;         // wall time with one read or more in flight: read_bytes / busy_s = the drive's rate
+  double max_read_ms = 0;    // the longest pread
+  uint64_t warm_experts = 0; // experts the warm read put in the cache
 };
 
 struct IqStoreStats {
@@ -199,6 +240,17 @@ class IqExpertStore {
   int64_t hot_bytes(int card) const;  // bytes of the hot card blobs on this card now (sum of hot count x stride)
   int max_cold(int *m = nullptr) const;  // the largest cold count of one slot; *m = the first slot with it
   bool hot(int m, int expert) const;
+  // The direct cache (the header comment). direct() is fixed at load. pin: for the CPU pool, in place of resolve (cache
+  // off: resolve's view, nothing held). unpin: the slot of a pin (IqPin::slot >= 0).
+  bool direct() const { return direct_; }
+  kernels::IqPin pin(uint64_t handle, int card);
+  void unpin(int slot);
+  void scan(bool on) { scan_.store(on, std::memory_order_relaxed); }
+  IqDirectStats direct_stats(bool take_max = false) const;  // take_max: max_read_ms starts again at 0
+  // The exchange's entering expert: its card blobs of all cards to dst[c] (each as gather). Cache on: from the cache
+  // when it holds the expert (no drive read; that slot is then the first to go), else from an O_DIRECT read into a
+  // buffer of the calling thread. false: the read failed.
+  bool gather_cards(int m, int expert, uint8_t *const *dst);
   // Hot only: the device pointer (host mode: a host pointer). nullptr for a cold expert.
   const uint8_t *card_blob(int m, int expert, int card) const;
   // A view into the GGUF map (dn_stride = inter / 256 * iq_block_bytes(dn)). Valid for every expert; kernels on the
@@ -222,18 +274,20 @@ class IqExpertStore {
   // Free card blobs on each card now: all sizes (stride < 0), or the size `stride` only.
   int spares_free(int64_t stride = -1) const;
   // Reads the expert's 3 GGUF ranges into the page cache (buffered pread; a drive read if they are not there).
-  // false: the read failed (the caller drops the exchange). Any thread.
-  bool prefetch(int m, int expert) const;
+  // false: the read failed (the caller drops the exchange). Any thread. Direct cache on: queues the expert's read into
+  // the cache (no wait; nothing when no slot is free of holders) and returns true.
+  bool prefetch(int m, int expert);
   // The CPU pool's batch read-ahead of one request's cold experts (handles as for resolve). It only hands the list to
   // the store's advise thread (IqAdviseWorker: no wait, the newest list wins) and returns the experts handed over (0:
   // dropped). That thread advises an expert when no list named it in the last 50 ms (each card's pool sends the same
   // list) and mincore finds a page of its 3 GGUF ranges out of the page cache (POSIX_FADV_WILLNEED; at most
-  // XEN_COLD_PREFETCH_MAX experts of a list, default 16). Any thread.
+  // XEN_COLD_PREFETCH_MAX experts of a list, default 16). Any thread. Direct cache on: does nothing, returns 0.
   int advise_cold(const uint64_t *handles, int n) const;
   static int advise_cold_max();  // XEN_COLD_PREFETCH_MAX (default 16), read once
   // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
   // POSIX_FADV_DONTNEED). The bytes stay valid: a later read takes them from the drive again. Any thread. The kernel
-  // keeps a page that another map still maps (another process, or another store of this process).
+  // keeps a page that another map still maps (another process, or another store of this process). Direct cache on: does
+  // nothing (no page of a cold expert is in the page cache).
   void drop(int m, int expert) const;
   // Writes the card blob of (m, expert, card) to host memory dst (layout(m).stride bytes; padding = 0), from the map.
   // For the exchange (a cold expert that becomes hot) and for tests.
@@ -291,6 +345,31 @@ class IqExpertStore {
   void gather_hot(const IqStoreOptions &opt);
   void populate_cold(const IqStoreOptions &opt);
   void start_warm(const IqStoreOptions &opt);
+  // ---- the direct cache ----
+  struct DirectParts {  // an expert's gate, up, down: the 4 KiB-aligned file range, the bytes of it that must arrive (the
+    int shard[3];       // last range of a shard ends past the file), the range's place in a slot, the expert's first byte in it
+    uint64_t lo[3], len[3], need[3], at[3], lead[3];
+  };
+  struct DirectSlot {
+    std::atomic<int> ready{0};  // 1: the expert's bytes are in the slot (IqPin::ready)
+    int64_t key = -1;           // key(m, expert); -1 = empty (on the free list)
+    int pins = 0;
+    int ref = 0;                // the clock's counter
+  };
+  struct DirectJob {
+    int slot;
+    bool hold, warm;  // hold: the pin stays after the read (the pool's unpin ends it); warm: the warm read's job
+  };
+  enum class DirectUse { decode, scan, warm, exchange };
+  DirectParts direct_parts(int m, int e) const;
+  void direct_setup();
+  void direct_stop();
+  void direct_reader();
+  bool direct_read(int m, int e, uint8_t *buf) const;
+  int direct_victim(bool scan, bool free_only);  // dmu_ held: a slot for a new expert, -1 = none
+  int direct_insert(size_t k, DirectUse use, bool hold);  // dmu_ held: a slot and a queued read for an expert not cached
+  kernels::IqExpertView view_of(int m, int card, const uint8_t *gate, const uint8_t *up, const uint8_t *down) const;
+  void warm_direct(std::shared_ptr<std::vector<size_t>> list);
   bool read_ahead(int m, int expert) const;  // prefetch without the checks and the counters
   void stop_warm();
   void release_all();
@@ -335,6 +414,24 @@ class IqExpertStore {
   void advise_cold_now(const uint64_t *handles, int n) const;  // the advise thread's work on one list
   std::unique_ptr<IqAdviseWorker> advise_;  // made by load(), stopped before the shard fds close
   std::unique_ptr<std::atomic<uint64_t>[]> advised_ms_;  // [m][expert]: advise_cold's last claim (steady-clock ms)
+  // ---- the direct cache. dmu_ guards the slots' key / pins / ref, the queues, the free list and the plain counters ----
+  bool direct_ = false;
+  std::atomic<bool> scan_{false};
+  uint8_t *slab_ = nullptr;
+  size_t slab_bytes_ = 0, dslot_bytes_ = 0;
+  int dslots_n_ = 0, dreaders_n_ = 0;
+  std::unique_ptr<DirectSlot[]> dslots_;
+  std::vector<int32_t> dslot_of_;  // [m][expert]: the expert's slot, -1 = not cached
+  std::vector<int> dfree_;
+  mutable std::mutex dmu_;
+  std::condition_variable dcv_, ddone_cv_;  // a job is queued; a read ended
+  std::deque<DirectJob> dq_, dq_warm_;      // the readers take dq_ (pins, exchange) first
+  std::vector<std::thread> dreaders_;
+  bool dstop_ = false;
+  int dhand_ = 0, dwarm_out_ = 0, dinflight_ = 0;
+  std::chrono::steady_clock::time_point dbusy_t0_{};
+  uint64_t dhits_ = 0, dshared_ = 0, dmisses_ = 0, doverflow_ = 0, devictions_ = 0, dreads_ = 0, dbusy_ns_ = 0, dwarm_experts_ = 0;
+  mutable std::atomic<uint64_t> dread_bytes_{0}, dbuffered_{0}, dmax_ns_{0};
 };
 
 }  // namespace xenithium::arch::common

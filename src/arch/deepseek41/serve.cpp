@@ -219,18 +219,21 @@ class Backend final : public serve::Backend {
     Model::HitStats hit;
     Model::MoeCpuStats cpu;
     common::ExchangeStats xchg;
+    common::IqDirectStats direct;
   };
   Counts counts() const {
     Counts c;
     c.hit = model_->hit_stats();
     c.cpu = model_->moe_cpu_stats();
     if (const auto *x = model_->exchange()) c.xchg = x->stats();
+    c.direct = model_->direct_stats();
     return c;
   }
   // The counts of one request: from its begin to the next request's begin (or the exit).
   void request_begin() {
     request_end();
     req0_ = counts();
+    model_->direct_stats(true);  // the longest read counts from here
     meter_->reset();
     req_open_ = true;
     ++req_n_;
@@ -244,6 +247,8 @@ class Backend final : public serve::Backend {
     const char *w = warm_ ? "warm-up " : "";
     std::fprintf(stderr, "server: %srequest %d: deepseek41: %s\n", w, req_n_, Model::hit_line(d).c_str());
     std::fprintf(stderr, "server: %srequest %d: %s\n", w, req_n_, meter_->line().c_str());
+    if (now.direct.on)
+      std::fprintf(stderr, "server: %srequest %d: %s\n", w, req_n_, direct_line(now.direct, req0_.direct, meter_->tokens()).c_str());
     const auto &c1 = now.cpu, &c0 = req0_.cpu;
     std::fprintf(stderr, "server: %srequest %d: MoE CPU pool: %llu requests, %llu experts, %llu slow, %llu timeouts\n", w, req_n_,
                  static_cast<unsigned long long>(c1.requests - c0.requests), static_cast<unsigned long long>(c1.experts - c0.experts),

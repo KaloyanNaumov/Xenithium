@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/serve/backend.hpp"
 
@@ -115,6 +116,26 @@ inline int64_t drive_read_bytes() { return proc_field("/proc/self/io", "read_byt
 inline int64_t anon_kib() { return proc_field("/proc/self/status", "RssAnon:"); }
 inline int64_t mem_available_kib() { return proc_field("/proc/meminfo", "MemAvailable:"); }
 
+// The expert store's direct cache between two counts (one request): the pins of the CPU pools (one for each card that asks
+// for an expert), the O_DIRECT bytes read (prompt and decode steps, the exchange) and the drive's rate while a read ran.
+// "direct cache: 9,216 pins: 8,900 RAM hits (96.6 %), 237 shared reads, 79 O_DIRECT misses, 0 overflow; O_DIRECT 1,813.2 MB
+//  (3.5 MB for each of 512 decode tokens), 5,210 MB/s, longest read 9.8 ms; 612 of 2,684 slots free"
+inline std::string direct_line(const common::IqDirectStats &now, const common::IqDirectStats &was, uint64_t decode_tokens) {
+  const uint64_t hits = now.hits - was.hits, shared = now.shared - was.shared, misses = now.misses - was.misses, over = now.overflow - was.overflow;
+  const uint64_t pins = hits + shared + misses + over;
+  const double mb = static_cast<double>(now.read_bytes - was.read_bytes) / 1e6, busy = now.busy_s - was.busy_s;
+  char b[400];
+  std::snprintf(b, sizeof b,
+                "direct cache: %llu pins: %llu RAM hits (%.1f %%), %llu shared reads, %llu O_DIRECT misses, %llu overflow; O_DIRECT %.1f MB (%.1f MB for "
+                "each of %llu decode tokens), %.0f MB/s, longest read %.1f ms; %d of %d slots free",
+                static_cast<unsigned long long>(pins), static_cast<unsigned long long>(hits),
+                pins > 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(pins) : 0.0, static_cast<unsigned long long>(shared),
+                static_cast<unsigned long long>(misses), static_cast<unsigned long long>(over), mb,
+                decode_tokens > 0 ? mb / static_cast<double>(decode_tokens) : 0.0, static_cast<unsigned long long>(decode_tokens),
+                busy > 0 ? mb / busy : 0.0, now.max_read_ms, now.free_slots, now.slots);
+  return b;
+}
+
 // The decode steps (one row of each of `seqs` sequences) of one request or run: wall time and drive MB on the step path
 // for each step. The drive MB of a step = the process's drive reads during the step less the reads the model does off
 // the step path (background(): the n-gram table, the store prefetch, the exchange worker). Prompt steps (more rows of
@@ -153,6 +174,7 @@ class StepMeter {
     }
   }
   size_t steps() const { return ms_.size(); }
+  uint64_t tokens() const { return tokens_; }  // the decode steps' rows
   static double pct(std::vector<double> v, double p) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());

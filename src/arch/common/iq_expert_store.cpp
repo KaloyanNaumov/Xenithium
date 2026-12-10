@@ -343,6 +343,9 @@ IqExpertStore::~IqExpertStore() { release_all(); }
 
 void IqExpertStore::release_all() {
   stop_warm();
+  direct_stop();        // after the warm read (it feeds the readers), before the shard fds close
+  if (slab_ != nullptr) ::munmap(slab_, slab_bytes_);
+  slab_ = nullptr;
   stop_cold_prewarm();  // before the shard fds close
   advise_.reset();      // also before: its thread advises on those fds
   if (fab_ != nullptr)
@@ -553,6 +556,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
     stats_.populate_s = secs(t_p);
   }
   loaded_ = true;
+  if (opt.direct_lru) direct_setup();
   stats_.load_s = secs(t_all);
   advise_ = std::make_unique<IqAdviseWorker>([this](const uint64_t *handles, int n) { advise_cold_now(handles, n); });
   if (opt.warm_gib > 0) start_warm(opt);
@@ -565,18 +569,34 @@ void IqExpertStore::start_warm(const IqStoreOptions &opt) {
   std::vector<size_t> cold;
   for (size_t i = 0; i < is_hot_.size(); ++i)
     if (!is_hot_[i]) cold.push_back(i);
-  if (!order_key_.empty())
+  if (!order_key_.empty()) {
     std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
+    // The read ends at the first expert that the route counts never picked (XEN_WARM_ZERO_COUNT=1: it goes on, as
+    // before). core5, v3: 1,140 such experts took 25 GB, and the cgroup's limit then dropped the experts in use.
+    const char *zero = std::getenv("XEN_WARM_ZERO_COUNT");
+    if (zero == nullptr || std::strcmp(zero, "1") != 0)
+      cold.erase(std::find_if(cold.begin(), cold.end(), [&](size_t i) { return !(order_key_[i] > 0); }), cold.end());
+  }
   const uint64_t avail = std::min(mem_available(), cgroup_room()), keep = 4ull << 30;
-  const uint64_t budget = std::min(static_cast<uint64_t>(opt.warm_gib * static_cast<double>(1ull << 30)), avail > keep ? avail - keep : 0);
+  // Direct cache: the slab has its memory bound already; the read fills at most 80 % of the slots, so a session's first
+  // misses find free slots and evict no warm expert.
+  const uint64_t budget = std::min(static_cast<uint64_t>(opt.warm_gib * static_cast<double>(1ull << 30)),
+                                   direct_ ? std::numeric_limits<uint64_t>::max() : avail > keep ? avail - keep : 0);
+  const size_t cap = direct_ ? static_cast<size_t>(dslots_n_) * 4 / 5 : cold.size();
   auto list = std::make_shared<std::vector<size_t>>();
   uint64_t total = 0;
   for (const size_t i : cold) {
     const Slot &s = slots_[i / static_cast<size_t>(cfg_.experts)];
     const uint64_t n = 2 * s.gu_expert + s.dn_expert;
-    if (total + n > budget) break;
+    if (list->size() >= cap || total + n > budget) break;
     total += n;
     list->push_back(i);
+  }
+  if (direct_) {
+    warm_stop_ = false;
+    warm_left_ = 1;
+    warm_.emplace_back([this, list] { warm_direct(list); });
+    return;
   }
   const int threads = std::max(1, std::min<int>(opt.warm_threads, static_cast<int>(list->size())));
   auto next = std::make_shared<std::atomic<size_t>>(0);
@@ -606,8 +626,39 @@ void IqExpertStore::hold_warm(double ms) {
   warm_hold_ns_.store(now + static_cast<int64_t>(ms * 1e6), std::memory_order_relaxed);
 }
 
+// The warm read into the direct cache: one feeder for the readers. It takes free slots only and keeps at most one job for
+// each reader in the warm queue, so a pin that finds its expert there waits for few reads.
+void IqExpertStore::warm_direct(std::shared_ptr<std::vector<size_t>> list) {
+  const auto t0 = clk::now();
+  for (const size_t k : *list) {
+    while (!warm_stop_ && std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count() <
+                              warm_hold_ns_.load(std::memory_order_relaxed))
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::unique_lock<std::mutex> lk(dmu_);
+    ddone_cv_.wait(lk, [&] { return warm_stop_ || dwarm_out_ < dreaders_n_; });
+    if (warm_stop_) break;
+    if (dslot_of_[k] >= 0) continue;  // a pin read it first
+    if (direct_insert(k, DirectUse::warm, false) < 0) break;  // the pins took the free slots
+  }
+  uint64_t experts = 0;
+  size_t free_slots = 0;
+  {
+    std::unique_lock<std::mutex> lk(dmu_);
+    ddone_cv_.wait(lk, [&] { return warm_stop_ || dwarm_out_ == 0; });
+    experts = dwarm_experts_, free_slots = dfree_.size();
+  }
+  warm_ns_ = ns_since(t0);
+  const double sec = static_cast<double>(warm_ns_.load()) * 1e-9, bytes = static_cast<double>(warm_bytes_.load());
+  std::fprintf(stderr, "iq store: direct cache: warm read %llu of %zu experts, %.2f GiB in %.1f s (%.0f MB/s), %zu of %d slots free%s\n",
+               static_cast<unsigned long long>(experts), list->size(), bytes / static_cast<double>(1ull << 30), sec, sec > 0 ? bytes * 1e-6 / sec : 0.0,
+               free_slots, dslots_n_, warm_stop_ ? " (stopped)" : "");
+  --warm_left_;
+}
+
 void IqExpertStore::stop_warm() {
   warm_stop_ = true;
+  { std::lock_guard<std::mutex> lk(dmu_); }  // the direct feeder reads warm_stop_ under dmu_
+  ddone_cv_.notify_all();
   for (auto &t : warm_) t.join();
   warm_.clear();
 }
@@ -978,18 +1029,316 @@ const uint8_t *IqExpertStore::card_blob(int m, int e, int card) const {
   return loc_[loc_idx(card, m, e)];
 }
 
+// One card's view of an expert whose gate, up and down data (all cards, as in the GGUF) start at these addresses.
+kernels::IqExpertView IqExpertStore::view_of(int m, int card, const uint8_t *gate, const uint8_t *up, const uint8_t *down) const {
+  const kernels::IqBlobLayout &l = slots_[static_cast<size_t>(m)].lay;
+  const size_t gu_card = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
+  kernels::IqExpertView v;
+  v.gate = gate + card * gu_card;
+  v.up = up + card * gu_card;
+  v.down = down + static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
+  v.dn_stride = static_cast<uint32_t>(l.inter / 256 * kernels::iq_block_bytes(l.dn));
+  return v;
+}
+
 kernels::IqExpertView IqExpertStore::cold_view(int m, int e, int card) const {
   check(m, e, card);
   const Slot &s = slots_[static_cast<size_t>(m)];
-  const kernels::IqBlobLayout &l = s.lay;
-  const size_t gu_card = static_cast<size_t>(l.inter_c()) * l.gu_row_bytes();
-  kernels::IqExpertView v;
-  v.gate = shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert + card * gu_card;
-  v.up = shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert + card * gu_card;
-  v.down = shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert +
-           static_cast<size_t>(l.dn_first(card)) * kernels::iq_block_bytes(l.dn);
-  v.dn_stride = static_cast<uint32_t>(l.inter / 256 * kernels::iq_block_bytes(l.dn));
-  return v;
+  return view_of(m, card, shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert,
+                 shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert,
+                 shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert);
+}
+
+// ---- the direct cache (the header comment) ------------------------------------------------------------------------
+
+IqExpertStore::DirectParts IqExpertStore::direct_parts(int m, int e) const {
+  const Slot &s = slots_[static_cast<size_t>(m)];
+  const Part *parts[3] = {&s.gate, &s.up, &s.down};
+  const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
+  DirectParts p;
+  uint64_t at = 0;
+  for (int k = 0; k < 3; ++k) {
+    const uint64_t a = parts[k]->offset + static_cast<uint64_t>(e) * per[k];
+    p.shard[k] = parts[k]->shard;
+    p.lo[k] = a & ~(kPage - 1);
+    p.len[k] = ((a + per[k] + kPage - 1) & ~(kPage - 1)) - p.lo[k];
+    p.lead[k] = a - p.lo[k];
+    p.need[k] = p.lead[k] + per[k];
+    p.at[k] = at;
+    at += p.len[k];
+  }
+  return p;
+}
+
+void IqExpertStore::direct_setup() {
+  const char *on = std::getenv("XEN_DIRECT_LRU");
+  if (on != nullptr && std::strcmp(on, "0") == 0) return;
+  const bool force = on != nullptr && std::strcmp(on, "1") == 0;
+  uint64_t slot = 0, cold = 0;
+  for (size_t m = 0; m < slots_.size(); ++m) {
+    // a range that starts off a 4 KiB border takes one page more than its bytes
+    const auto pages = [](uint64_t n) { return ((n + kPage - 1) & ~(kPage - 1)) + kPage; };
+    slot = std::max(slot, 2 * pages(slots_[m].gu_expert) + pages(slots_[m].dn_expert));
+    cold += static_cast<uint64_t>(cfg_.experts - hot_[m]);
+  }
+  constexpr uint64_t kRoomKeep = 10ull << 30, kAvailKeep = 22ull << 30;
+  const uint64_t room = cgroup_room(), avail = mem_available();
+  uint64_t bytes = std::min(room > kRoomKeep ? room - kRoomKeep : 0, avail > kAvailKeep ? avail - kAvailKeep : 0);
+  const char *gib = std::getenv("XEN_DIRECT_CACHE_GIB");
+  const bool fixed = gib != nullptr && std::atof(gib) > 0;
+  if (fixed) bytes = static_cast<uint64_t>(std::atof(gib) * static_cast<double>(1ull << 30));
+  if (!force && stats_.cold_bytes <= bytes) return;  // the cold experts fit the page cache: the map
+  const uint64_t n = std::min(bytes / slot, cold);
+  const double g = static_cast<double>(1ull << 30);
+  if (n < (force ? 1u : 256u)) {  // not forced: a cache below 256 experts (4 requests of 64) is no gain over the map
+    std::fprintf(stderr, "iq store: direct cache off: %.2f GiB hold %llu experts (cgroup room %.2f GiB, MemAvailable %.2f GiB)\n",
+                 static_cast<double>(bytes) / g, static_cast<unsigned long long>(n),
+                 room == std::numeric_limits<uint64_t>::max() ? -1.0 : static_cast<double>(room) / g, static_cast<double>(avail) / g);
+    return;
+  }
+  // NORESERVE: a page takes memory at its first read from the drive, not here
+  void *p = ::mmap(nullptr, n * slot, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (p == MAP_FAILED) fail("cannot map " + std::to_string(n * slot) + " bytes for the direct cache");
+  slab_ = static_cast<uint8_t *>(p), slab_bytes_ = n * slot, dslot_bytes_ = slot, dslots_n_ = static_cast<int>(n);
+  dslots_ = std::make_unique<DirectSlot[]>(n);
+  dslot_of_.assign(is_hot_.size(), -1);
+  for (int s = dslots_n_ - 1; s >= 0; --s) dfree_.push_back(s);
+  const char *rd = std::getenv("XEN_DIRECT_READERS");
+  dreaders_n_ = rd != nullptr && *rd ? std::clamp(std::atoi(rd), 1, 64) : 4;  // 4: 5,532 MB/s, longest read 17 ms (core5)
+  direct_ = true;
+  for (int r = 0; r < dreaders_n_; ++r) dreaders_.emplace_back([this] { direct_reader(); });
+  std::fprintf(stderr, "iq store: direct cache on: %d slots x %llu B = %.2f GiB (%s; cgroup room %.2f GiB - 10, MemAvailable %.2f GiB - 22), "
+                       "%d O_DIRECT readers, %llu cold experts of %.2f GiB\n",
+               dslots_n_, static_cast<unsigned long long>(slot), static_cast<double>(slab_bytes_) / g, fixed ? "XEN_DIRECT_CACHE_GIB" : "auto",
+               room == std::numeric_limits<uint64_t>::max() ? -1.0 : static_cast<double>(room) / g, static_cast<double>(avail) / g, dreaders_n_,
+               static_cast<unsigned long long>(cold), static_cast<double>(stats_.cold_bytes) / g);
+}
+
+void IqExpertStore::direct_stop() {
+  {
+    std::lock_guard<std::mutex> lk(dmu_);
+    dstop_ = true;
+  }
+  dcv_.notify_all();
+  ddone_cv_.notify_all();
+  for (auto &t : dreaders_) t.join();
+  dreaders_.clear();
+}
+
+// One expert into a slot (or a buffer of a slot's size): its three ranges, each one O_DIRECT pread from the 4 KiB border
+// below its first byte to the border above its last. The read of a shard's last range ends at the file's end (short).
+bool IqExpertStore::direct_read(int m, int e, uint8_t *buf) const {
+  const DirectParts p = direct_parts(m, e);
+  for (int k = 0; k < 3; ++k) {
+    const Shard &sh = shards_[static_cast<size_t>(p.shard[k])];
+    const auto t0 = clk::now();
+    uint64_t got = 0;
+    bool ok = sh.fd_direct >= 0;
+    while (ok && got < p.need[k]) {
+      const ssize_t r = ::pread(sh.fd_direct, buf + p.at[k] + got, p.len[k] - got, static_cast<off_t>(p.lo[k] + got));
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) ok = false;
+      else got += static_cast<uint64_t>(r);
+    }
+    if (ok) dread_bytes_ += got;
+    else {  // O_DIRECT refused here (tmpfs): a buffered read of the same range
+      ++dbuffered_;
+      for (got = 0; got < p.need[k];) {
+        const ssize_t r = ::pread(sh.fd, buf + p.at[k] + got, p.need[k] - got, static_cast<off_t>(p.lo[k] + got));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += static_cast<uint64_t>(r);
+      }
+    }
+    const uint64_t ns = ns_since(t0);
+    for (uint64_t was = dmax_ns_.load(std::memory_order_relaxed); ns > was && !dmax_ns_.compare_exchange_weak(was, ns, std::memory_order_relaxed);) {
+    }
+  }
+  return true;
+}
+
+void IqExpertStore::direct_reader() {
+  const size_t E = static_cast<size_t>(cfg_.experts);
+  for (;;) {
+    DirectJob j;
+    size_t k = 0;
+    {
+      std::unique_lock<std::mutex> lk(dmu_);
+      dcv_.wait(lk, [&] { return dstop_ || !dq_.empty() || !dq_warm_.empty(); });
+      if (dstop_) return;
+      std::deque<DirectJob> &q = dq_.empty() ? dq_warm_ : dq_;
+      j = q.front();
+      q.pop_front();
+      k = static_cast<size_t>(dslots_[j.slot].key);
+      if (dinflight_++ == 0) dbusy_t0_ = clk::now();
+    }
+    const int m = static_cast<int>(k / E), e = static_cast<int>(k % E);
+    if (!direct_read(m, e, slab_ + static_cast<size_t>(j.slot) * dslot_bytes_)) {
+      // The CPU pool's workers wait for this expert and have no other source: as a failed read under the map (SIGBUS)
+      std::fprintf(stderr, "iq store: direct cache: the read of slot %d expert %d failed (%s)\n", m, e, std::strerror(errno));
+      std::abort();
+    }
+    {
+      std::lock_guard<std::mutex> lk(dmu_);
+      DirectSlot &d = dslots_[j.slot];
+      d.ready.store(1, std::memory_order_release);
+      if (!j.hold) --d.pins;
+      if (j.warm) {
+        const Slot &s = slots_[static_cast<size_t>(m)];
+        --dwarm_out_, ++dwarm_experts_;
+        warm_bytes_ += 2 * s.gu_expert + s.dn_expert;
+      }
+      ++dreads_;
+      if (--dinflight_ == 0) dbusy_ns_ += ns_since(dbusy_t0_);
+    }
+    ddone_cv_.notify_all();
+  }
+}
+
+// dmu_ held. The clock: a slot that nobody holds and whose counter is 0 goes; the hand lowers the other counters on its
+// way. scan: the slot with the lowest counter that nobody holds goes, and no counter falls. A prompt's reads enter with
+// counter 0, so they reuse each other's slots and take a decode expert only while all their own slots are held.
+int IqExpertStore::direct_victim(bool scan, bool free_only) {
+  if (!dfree_.empty()) {
+    const int s = dfree_.back();
+    dfree_.pop_back();
+    return s;
+  }
+  if (free_only) return -1;
+  const int n = dslots_n_;
+  const auto idle = [](const DirectSlot &d) { return d.pins == 0 && d.ready.load(std::memory_order_relaxed) != 0; };
+  int found = -1;
+  for (int i = 0; scan && i < n && (found < 0 || dslots_[found].ref > 0); ++i) {
+    const int s = (dhand_ + i) % n;
+    if (idle(dslots_[s]) && (found < 0 || dslots_[s].ref < dslots_[found].ref)) found = s;
+  }
+  for (int i = 0; !scan && found < 0 && i < 3 * n; ++i) {  // 3 rounds: a counter of 2 is at 0 after two
+    const int s = (dhand_ + i) % n;
+    DirectSlot &d = dslots_[s];
+    if (!idle(d)) continue;
+    if (d.ref > 0) --d.ref;
+    else found = s;
+  }
+  if (found < 0) return -1;
+  dhand_ = (found + 1) % n;
+  dslot_of_[static_cast<size_t>(dslots_[found].key)] = -1;
+  dslots_[found].key = -1;
+  ++devictions_;
+  return found;
+}
+
+// dmu_ held. A slot for expert k, which the cache does not hold, with one pin (hold: until the caller's unpin; else until
+// the read ends), and its read in a queue. -1: no slot.
+int IqExpertStore::direct_insert(size_t k, DirectUse use, bool hold) {
+  const int s = direct_victim(use == DirectUse::scan, use == DirectUse::warm);
+  if (s < 0) return -1;
+  DirectSlot &d = dslots_[s];
+  d.key = static_cast<int64_t>(k), d.pins = 1, d.ref = use == DirectUse::scan ? 0 : use == DirectUse::warm ? 2 : 1;
+  d.ready.store(0, std::memory_order_relaxed);
+  dslot_of_[k] = s;
+  (use == DirectUse::warm ? dq_warm_ : dq_).push_back({s, hold, use == DirectUse::warm});
+  if (use == DirectUse::warm) ++dwarm_out_;
+  dcv_.notify_one();
+  return s;
+}
+
+kernels::IqPin IqExpertStore::pin(uint64_t h, int card) {
+  if ((h >> 63) == 0) fail("pin: not an expert handle");
+  const int m = static_cast<int>((h >> 32) & 0x7FFFFFFFu), e = static_cast<int>(h & 0xFFFFFFFFu);
+  kernels::IqPin p;
+  p.view = cold_view(m, e, card);  // (checks m, e, card) cache off, or every slot held: the map
+  if (!direct_) return p;
+  const bool scan = scan_.load(std::memory_order_relaxed);
+  int s = -1;
+  {
+    std::lock_guard<std::mutex> lk(dmu_);
+    const size_t k = key(m, e);
+    s = dslot_of_[k];
+    if (s >= 0) {
+      DirectSlot &d = dslots_[s];
+      ++d.pins;
+      if (!scan) d.ref = 2;
+      if (d.ready.load(std::memory_order_relaxed) != 0) ++dhits_;
+      else {
+        ++dshared_;
+        // its read is in the warm queue: to the pins' queue
+        const auto it = std::find_if(dq_warm_.begin(), dq_warm_.end(), [s](const DirectJob &j) { return j.slot == s; });
+        if (it != dq_warm_.end()) dq_.push_back(*it), dq_warm_.erase(it);
+      }
+    } else if ((s = direct_insert(k, scan ? DirectUse::scan : DirectUse::decode, true)) >= 0) ++dmisses_;
+    else ++doverflow_;
+  }
+  if (s < 0) return p;
+  const DirectParts dp = direct_parts(m, e);
+  const uint8_t *b = slab_ + static_cast<size_t>(s) * dslot_bytes_;
+  p.view = view_of(m, card, b + dp.at[0] + dp.lead[0], b + dp.at[1] + dp.lead[1], b + dp.at[2] + dp.lead[2]);
+  p.ready = &dslots_[s].ready, p.slot = s;
+  return p;
+}
+
+void IqExpertStore::unpin(int slot) {
+  if (slot < 0 || slot >= dslots_n_) fail("unpin: not a slot of the direct cache");
+  std::lock_guard<std::mutex> lk(dmu_);
+  --dslots_[slot].pins;
+}
+
+IqDirectStats IqExpertStore::direct_stats(bool take_max) const {
+  IqDirectStats s;
+  if (!direct_) return s;
+  std::lock_guard<std::mutex> lk(dmu_);
+  s.on = true, s.slots = dslots_n_, s.free_slots = static_cast<int>(dfree_.size()), s.readers = dreaders_n_, s.slot_bytes = dslot_bytes_;
+  s.hits = dhits_, s.shared = dshared_, s.misses = dmisses_, s.overflow = doverflow_, s.evictions = devictions_, s.reads = dreads_;
+  s.read_bytes = dread_bytes_, s.buffered = dbuffered_, s.warm_experts = dwarm_experts_;
+  s.busy_s = static_cast<double>(dbusy_ns_ + (dinflight_ > 0 ? ns_since(dbusy_t0_) : 0)) * 1e-9;
+  s.max_read_ms = static_cast<double>(take_max ? dmax_ns_.exchange(0) : dmax_ns_.load()) * 1e-6;
+  return s;
+}
+
+bool IqExpertStore::gather_cards(int m, int e, uint8_t *const *dst) {
+  check(m, e, 0);
+  if (!direct_) {
+    for (int c = 0; c < cards_; ++c) gather(m, e, c, dst[c]);
+    return true;
+  }
+  int s = -1;
+  {
+    std::unique_lock<std::mutex> lk(dmu_);
+    s = dslot_of_[key(m, e)];
+    if (s >= 0) {
+      DirectSlot &d = dslots_[s];
+      ++d.pins;
+      d.ref = 0;  // it goes to VRAM: the first slot to go
+      ddone_cv_.wait(lk, [&] { return dstop_ || d.ready.load(std::memory_order_relaxed) != 0; });
+      if (d.ready.load(std::memory_order_relaxed) == 0) {
+        --d.pins;
+        return false;
+      }
+    }
+  }
+  struct Free {
+    void operator()(uint8_t *p) const { std::free(p); }
+  };
+  thread_local std::unique_ptr<uint8_t, Free> tmp;
+  thread_local size_t tmp_bytes = 0;
+  const uint8_t *b = s >= 0 ? slab_ + static_cast<size_t>(s) * dslot_bytes_ : nullptr;
+  if (b == nullptr) {
+    if (tmp_bytes < dslot_bytes_) {
+      tmp.reset(static_cast<uint8_t *>(std::aligned_alloc(kPage, dslot_bytes_)));
+      tmp_bytes = tmp ? dslot_bytes_ : 0;
+    }
+    if (!tmp || !direct_read(m, e, tmp.get())) return false;
+    b = tmp.get();
+  }
+  const DirectParts dp = direct_parts(m, e);
+  const kernels::IqBlobLayout &l = slots_[static_cast<size_t>(m)].lay;
+  for (int c = 0; c < cards_; ++c) {
+    cut_gu(l, c, b + dp.at[0] + dp.lead[0], dst[c] + l.gate);
+    cut_gu(l, c, b + dp.at[1] + dp.lead[1], dst[c] + l.up);
+    cut_dn(l, c, b + dp.at[2] + dp.lead[2], dst[c] + l.down);
+    zero_pad(l, dst[c]);
+  }
+  if (s >= 0) unpin(s);
+  return true;
 }
 
 kernels::IqExpertView IqExpertStore::resolve(uint64_t h, int card) const {
@@ -1077,8 +1426,13 @@ int IqExpertStore::spares_free(int64_t stride) const {
   return n;
 }
 
-bool IqExpertStore::prefetch(int m, int e) const {
+bool IqExpertStore::prefetch(int m, int e) {
   check(m, e, 0);
+  if (direct_) {
+    std::lock_guard<std::mutex> lk(dmu_);
+    if (dslot_of_[key(m, e)] < 0) direct_insert(key(m, e), DirectUse::exchange, false);
+    return true;
+  }
   const auto t0 = clk::now();
   const bool ok = read_ahead(m, e);
   const Slot &s = slots_[static_cast<size_t>(m)];
@@ -1095,7 +1449,7 @@ int IqExpertStore::advise_cold_max() {
   return cap;
 }
 
-int IqExpertStore::advise_cold(const uint64_t *handles, int n) const { return advise_ && advise_->post(handles, n) ? n : 0; }
+int IqExpertStore::advise_cold(const uint64_t *handles, int n) const { return !direct_ && advise_ && advise_->post(handles, n) ? n : 0; }
 
 void IqExpertStore::advise_cold_now(const uint64_t *handles, int n) const {
   const int cap = advise_cold_max();
@@ -1160,6 +1514,7 @@ bool IqExpertStore::read_ahead(int m, int e) const {
 
 void IqExpertStore::drop(int m, int e) const {
   check(m, e, 0);
+  if (direct_) return;
   const auto t0 = clk::now();
   const Slot &s = slots_[static_cast<size_t>(m)];
   const Part *parts[3] = {&s.gate, &s.up, &s.down};

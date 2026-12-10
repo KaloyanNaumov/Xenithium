@@ -4,6 +4,7 @@
 // A card blob = [gate rows][up rows][down rows] at the offsets of IqBlobLayout.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -104,6 +105,14 @@ struct IqExpertView {
   const uint8_t *down = nullptr;  // row n (n = 0..hidden-1) at down + n * dn_stride: dn_row_bytes of this card's k range
   // (GGUF in place: the row's super-blocks from dn_first(card))
   uint32_t dn_stride = 0;  // card blob: dn_row_bytes. GGUF in place: inter / 256 * iq_block_bytes(dn)
+};
+
+// A cold expert's view from a cache that can move it (IqExpertStore::pin). ready null: the bytes are in place and
+// nothing is held. Else the bytes are in place when *ready != 0, and they stay there until `slot` goes back to unpin.
+struct IqPin {
+  IqExpertView view;
+  const std::atomic<int> *ready = nullptr;
+  int slot = -1;
 };
 
 // A card blob (VRAM or host copy).

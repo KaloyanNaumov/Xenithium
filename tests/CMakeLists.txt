@@ -126,6 +126,9 @@ set_tests_properties(iq-store-host PROPERTIES LABELS host)
 # The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
 xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
+# The store's direct cache (XEN_DIRECT_LRU: O_DIRECT readers, the slots' clock) on a pack that the test writes. No card.
+xenithium_test(iq-store-direct-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-direct-host PROPERTIES LABELS host)
 # The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).
 xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
 # The live expert exchange on the cards with recorded routes (DeepSeek brief 09, packages 1 and 4): blob bytes at each

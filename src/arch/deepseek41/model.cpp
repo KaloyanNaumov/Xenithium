@@ -72,6 +72,13 @@ k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
 }
 
+// The same through the store's direct cache (MoeCpuShape::pin / unpin).
+k::IqPin pin_cold(void *ctx, uint64_t handle, int card) {
+  if (g_test_stall_ms.load(std::memory_order_relaxed) != 0)
+    if (const int ms = g_test_stall_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  return static_cast<common::IqExpertStore *>(ctx)->pin(handle, card);
+}
+void unpin_cold(void *ctx, int slot) { static_cast<common::IqExpertStore *>(ctx)->unpin(slot); }
 void advise_cold(void *ctx, const uint64_t *handles, int n) { static_cast<const common::IqExpertStore *>(ctx)->advise_cold(handles, n); }
 
 float bf16_to_f32(uint16_t b) {
@@ -343,6 +350,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.threads = opt.threads;
     so.populate = false;  // part S: MADV_POPULATE_READ reads only 1.3 GB/s; the warm read after load is faster
     so.warm_gib = opt.warm_gib;
+    so.direct_lru = true;  // XEN_DIRECT_LRU and the cold experts' size decide (iq_expert_store.hpp)
 #if XEN_DS_EXCHANGE
     if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
 #endif
@@ -500,7 +508,8 @@ void Model::setup_moe_cpu() {
     cs.iq = iq_lay_.data();
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();
-    if (batch_prefetch) cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
+    if (experts_->direct()) cs.pin = &pin_cold, cs.unpin = &unpin_cold;  // the cache reads ahead of the workers itself
+    else if (batch_prefetch) cs.advise = &advise_cold, cs.advise_ctx = experts_.get();
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
@@ -516,7 +525,8 @@ void Model::setup_moe_cpu() {
                 k::moe_cpu_isa_name(isa), threads, nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts),
                 static_cast<unsigned long long>(cycles / k::kGtTicksPerMsMin), static_cast<unsigned long long>(cycles), static_cast<double>(k::kGtTicksPerMsMin) / 1e6);
   ls_.moe_cpu = b;
-  ls_.moe_cpu += batch_prefetch ? "; cold batch prefetch on (XEN_COLD_BATCH_PREFETCH=0 turns it off, at most " +
+  if (experts_->direct()) ls_.moe_cpu += "; cold experts in the direct cache (XEN_DIRECT_LRU=0 turns it off)";
+  else ls_.moe_cpu += batch_prefetch ? "; cold batch prefetch on (XEN_COLD_BATCH_PREFETCH=0 turns it off, at most " +
                                       std::to_string(common::IqExpertStore::advise_cold_max()) + " experts per request)"
                                 : std::string("; cold batch prefetch off (XEN_COLD_BATCH_PREFETCH=0)");
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
@@ -588,6 +598,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
   // A decode step: one row, or one row of each of several sequences (the counts, the exchange's reads, the warm pause)
   const bool decode = rows == 1 || seg_rows != 0;
+  if (experts_) experts_->scan(!decode || in_prompt_);  // the direct cache: a prompt's reads do not evict the decode experts
   if (warm_hold_ms_ > 0 && decode && !in_prompt_ && experts_) {  // pause the warm read (warm_hold.hpp)
     experts_->hold_warm(warm_hold_ms_);
     if (!warm_held_) {
@@ -1033,6 +1044,10 @@ uint64_t Model::background_read_bytes() const {
   if (!experts_) return table;
   const auto st = experts_->stats();
   return table + st.warm_bytes + st.prefetch_bytes;
+}
+
+common::IqDirectStats Model::direct_stats(bool take_max) const {
+  return experts_ ? experts_->direct_stats(take_max) : common::IqDirectStats{};
 }
 
 bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "deepseek41"); }

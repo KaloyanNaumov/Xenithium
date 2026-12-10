@@ -437,6 +437,7 @@ void Model::stream_layer(int m, int n) {
 void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (n < 1) throw std::invalid_argument("deepseek41 model: prompt of 0 tokens");
   in_prompt_ = true;  // its 1-row steps are not decode steps (XEN_DS_WARM_STOP_DECODE)
+  if (experts_) experts_->scan(true);  // the direct cache: the prompt's reads do not evict the decode experts
   struct InPrompt {
     bool &f;
     ~InPrompt() { f = false; }
