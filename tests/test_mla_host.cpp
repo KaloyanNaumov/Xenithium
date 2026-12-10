@@ -249,6 +249,129 @@ void test_reference() {
   expect(sel_ok, "positions 2,048..2,059: 2,048 + tail tokens past 512 pools, the top 512 pools of the scores, finite outputs");
 }
 
+// The int8 latent (mla_ref.hpp): a row's codes and scale; the reference with lat_i8 at the last position without a
+// selection (2,050: 2,051 tokens) and the first with one (2,051); a state cut back to 2,051 positions (what a fork
+// copies, and the state under rejected rows) that other tokens then write over.
+void test_int8() {
+  const int L = k::kMlaLat;
+  auto h2f = [](uint16_t bits) {
+    _Float16 h;
+    std::memcpy(&h, &bits, 2);
+    return static_cast<float>(h);
+  };
+  std::vector<int8_t> c(L);
+  {
+    const std::vector<float> z(L, 0.f);
+    const uint16_t s = k::mla_lat_quant(z.data(), c.data());
+    expect(s == 0 && std::all_of(c.begin(), c.end(), [](int8_t v) { return v == 0; }) && k::mla_lat_value(c[0], s) == 0.f,
+           "int8 latent: a zero row has scale 0 and zero codes");
+  }
+  {
+    // amax = 127 / 32: the scale is 2^-5, so b x 32 is exact and the .5 quotients are ties
+    std::vector<float> b(L, 0.f);
+    const float q[] = {127.f, 0.5f, 1.5f, 2.5f, -2.5f, 3.5f, -127.f, -0.5f, 126.5f};
+    const int want[] = {127, 0, 2, 2, -2, 4, -127, 0, 126};
+    for (int i = 0; i < 9; ++i) b[i] = q[i] / 32;
+    const uint16_t s = k::mla_lat_quant(b.data(), c.data());
+    bool ok = s == 0x2800;
+    for (int i = 0; i < 9; ++i) ok &= c[i] == want[i] && k::mla_lat_value(c[i], s) == static_cast<float>(want[i]) / 32;
+    expect(ok, "int8 latent: scale = fp16(amax / 127), ties round to the even code, the value is code x scale");
+  }
+  {
+    // amax below fp16's normal range: the scale rounds to fp16's smallest step (2^-24) and the quotient passes 127
+    std::vector<float> b(L, 0.f);
+    b[0] = k::bf16_value(k::bf16_bits(1e-5f)), b[1] = -b[0];
+    const uint16_t s = k::mla_lat_quant(b.data(), c.data());
+    b[0] = k::bf16_value(k::bf16_bits(2e-6f)), b[1] = 0.f;
+    std::vector<int8_t> c0(L);
+    const uint16_t s0 = k::mla_lat_quant(b.data(), c0.data());
+    expect(s == 0x0001 && c[0] == 127 && c[1] == -127 && s0 == 0 && c0[0] == 0,
+           "int8 latent: a quotient above 127 clips to +-127; an amax that rounds to scale 0 gives zero codes");
+  }
+  {
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    bool ok = true;
+    double worst = 0;
+    for (int row = 0; row < 200; ++row) {
+      std::vector<float> b(L);
+      const float gain = std::exp(nd(rng));  // amax stays above 0.0078: the scale is a normal fp16
+      for (auto &v : b) v = k::bf16_value(k::bf16_bits(gain * nd(rng)));
+      const uint16_t s = k::mla_lat_quant(b.data(), c.data());
+      const float sf = h2f(s);
+      int top = 0;
+      for (int i = 0; i < L; ++i) {
+        const float v = k::mla_lat_value(c[i], s);
+        const double e = std::fabs(static_cast<double>(v) - b[i]) - std::fabs(v) / 256;  // less the value's bf16 rounding
+        worst = std::max(worst, e / sf);
+        top = std::max(top, std::abs(static_cast<int>(c[i])));
+        ok &= is_bf16(v);
+      }
+      ok &= top == 127;
+    }
+    expect(ok && worst <= 0.5001, "int8 latent, 200 random rows: the largest value has code +-127, every value is within half a code step (worst " +
+                                      std::to_string(worst) + " steps) and a bf16 value");
+  }
+
+  Layer Ly = synthetic(128, 2, 64, 7);
+  std::mt19937 rng(13);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  const int H = 128, N = 2060, cut = k::kMlaMaxSel;
+  std::vector<float> xs(static_cast<size_t>(N) * H), ys(static_cast<size_t>(N - cut) * H);
+  for (auto &v : xs) v = nd(rng);
+  for (auto &v : ys) v = nd(rng);
+  auto x_at = [&](int p) { return xs.data() + static_cast<size_t>(p) * H; };
+  k::MlaRefOpts bfo, i8o;
+  bfo.bf16_points = true;
+  i8o.bf16_points = i8o.lat_i8 = true;
+  k::MlaRefState a, b;
+  for (int p = 0; p < cut - 1; ++p) {
+    k::mla_ref_store(Ly.w, x_at(p), a, i8o);
+    k::mla_ref_store(Ly.w, x_at(p), b, bfo);
+  }
+  {
+    bool codes = a.lat8.size() == a.lat.size() && a.lscale.size() == static_cast<size_t>(a.n), values = codes;
+    for (int p = 0; codes && p < a.n; ++p) {
+      const uint16_t s = k::mla_lat_quant(&b.lat[static_cast<size_t>(p) * L], c.data());
+      codes &= s == a.lscale[p] && std::equal(c.begin(), c.end(), a.lat8.begin() + static_cast<size_t>(p) * L);
+      for (int i = 0; i < L; ++i) values &= a.lat[static_cast<size_t>(p) * L + i] == k::mla_lat_value(c[i], s);
+    }
+    expect(codes && values, "lat_i8: a token's codes and scale come from its bf16 latent; the attention's values are code x scale");
+    expect(a.key == b.key && a.gate == b.gate && a.pooled == b.pooled, "lat_i8: the index keys, the gates and the pooled keys are the bf16 path's");
+  }
+  std::vector<float> oa(H), ob(H);
+  bool sel_ok = true;
+  double worst = 0;
+  k::MlaRefState at_cut;
+  for (int p = cut - 1; p <= cut; ++p) {  // 2,050: every token; 2,051: the first selection
+    k::MlaRefTrace ta, tb;
+    k::mla_ref_step(Ly.w, x_at(p), a, oa.data(), &ta, i8o);
+    k::mla_ref_step(Ly.w, x_at(p), b, ob.data(), &tb, bfo);
+    sel_ok &= ta.tokens == tb.tokens && ta.pools == tb.pools && ta.tokens.size() == static_cast<size_t>(k::kMlaMaxSel + (p == cut ? -3 : 0));
+    worst = std::max(worst, rel_err(oa.data(), ob.data(), H));
+    if (p == cut - 1) at_cut = a;
+  }
+  expect(sel_ok && worst <= 3e-2, "lat_i8 at positions 2,050 and 2,051: the bf16 path's tokens and pools; out within 3e-2 of the bf16 path (rel err " +
+                                      std::to_string(worst) + ")");
+  for (int p = cut + 1; p < N; ++p) k::mla_ref_step(Ly.w, x_at(p), a, oa.data(), nullptr, i8o);
+  k::MlaRefState cutback = a;
+  k::mla_ref_truncate(cutback, cut);
+  auto same = [](const k::MlaRefState &x, const k::MlaRefState &y) {
+    return x.n == y.n && x.lat == y.lat && x.lat8 == y.lat8 && x.lscale == y.lscale && x.key == y.key && x.gate == y.gate && x.pooled == y.pooled;
+  };
+  expect(same(cutback, at_cut), "lat_i8: a state cut back from 2,060 to 2,051 positions is the state at 2,051 (codes, scales, index rows, 512 pools)");
+  bool out_same = true;
+  for (int p = cut; p < N; ++p) {  // other tokens at the positions of the rejected rows
+    const float *y = ys.data() + static_cast<size_t>(p - cut) * H;
+    k::mla_ref_step(Ly.w, y, cutback, oa.data(), nullptr, i8o);
+    k::mla_ref_step(Ly.w, y, at_cut, ob.data(), nullptr, i8o);
+    out_same &= oa == ob;
+  }
+  const size_t row = static_cast<size_t>(cut) * L;
+  expect(out_same && same(cutback, at_cut) && !std::equal(cutback.lat8.begin() + row, cutback.lat8.begin() + row + L, a.lat8.begin() + row),
+         "lat_i8: tokens written over rejected rows 2,051 .. 2,059 give the codes, scales and outputs of a sequence that never held those rows");
+}
+
 // The reference against llama.cpp's dumps (32 tokens: 24 prompt + 8 generated) for layers 3 and 7.
 void test_golden() {
   const char *we = std::getenv("XEN_MLA_WTS");
@@ -441,6 +564,7 @@ void test_golden4k() {
 int main() {
   test_basics();
   test_reference();
+  test_int8();
   test_golden();
   test_golden4k();
   std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);

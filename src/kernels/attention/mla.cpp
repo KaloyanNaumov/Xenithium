@@ -43,10 +43,15 @@ inline int lat_slot(const int32_t *pages, int tok) { return pages[tok / kMlaPage
 // comes later, see ring_copy), head weights, and the pool the row completes. A pool member older than the step is read
 // from the ring; a member in the step is recomputed from its row's projections by the same code (the same bits as that
 // row's own unit stores), so no work-group reads what another one writes in this launch.
+// I8: unit 1 stores the int8 latent (mla_ref.hpp): the codes of the bf16-rounded latent and the row's fp16 scale.
+template <bool I8>
 class MlaPrepK;
-sycl::event prep(sycl::queue &q, const MlaShape &s, int rows, const MlaWeights &w, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
+template <bool I8>
+sycl::event prep_t(sycl::queue &q, const MlaShape &s, int rows, const MlaWeights &w, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
   const float *ya = sc.ya, *yi = sc.yi, *qn = w.q_norm, *kvn = w.kv_norm, *ikw = w.ik_w, *ikb = w.ik_b, *ape = w.ape;
   bf16 *qr = sc.qr, *lat = c.lat, *kc = c.kc, *kg = sc.kg;
+  int8_t *lat8 = c.lat8;
+  sycl::half *lscale = c.lscale;
   const bf16 *ring = c.ring;
   float *iw = sc.iw;
   int32_t *nblk_out = sc.nblk;
@@ -54,7 +59,7 @@ sycl::event prep(sycl::queue &q, const MlaShape &s, int rows, const MlaWeights &
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const int a_n = s.a_n(), ia_n = s.ia_n(), QR = s.q_rank;
   const float eps = s.eps, ieps = s.idx_eps;
-  return q.parallel_for<MlaPrepK>(sycl::nd_range<2>({static_cast<size_t>(rows), 3 * kPrepItems}, {1, kPrepItems}), [=](sycl::nd_item<2> it) {
+  return q.parallel_for<MlaPrepK<I8>>(sycl::nd_range<2>({static_cast<size_t>(rows), 3 * kPrepItems}, {1, kPrepItems}), [=](sycl::nd_item<2> it) {
     const int r = static_cast<int>(it.get_group(0)), u = static_cast<int>(it.get_group(1)), i = static_cast<int>(it.get_local_id(1));
     const auto g = it.get_group();
     const SegRow srw = seg_row(rec, rstride, seg_rows, r);
@@ -84,9 +89,27 @@ sycl::event prep(sycl::queue &q, const MlaShape &s, int rows, const MlaWeights &
       }
       ss = sycl::reduce_over_group(g, ss, sycl::plus<float>());
       const float inv = sycl::rsqrt(ss / kL + eps);
-      bf16 *dst = lat + static_cast<size_t>(lat_slot(pages, p)) * kL;
+      const size_t slot = static_cast<size_t>(lat_slot(pages, p));
+      if constexpr (I8) {
+        float am = 0.f;
 #pragma unroll
-      for (int j = 0; j < kPer; ++j) dst[i + j * kPrepItems] = bf16(v[j] * inv * kvn[i + j * kPrepItems]);
+        for (int j = 0; j < kPer; ++j) {
+          v[j] = bfr(v[j] * inv * kvn[i + j * kPrepItems]);
+          am = sycl::fmax(am, sycl::fabs(v[j]));
+        }
+        am = sycl::reduce_over_group(g, am, sycl::maximum<float>());
+        const sycl::half hs = static_cast<sycl::half>(am * kMlaI8Inv);
+        const float sf = static_cast<float>(hs);
+        const float is = sf > 0.f ? 1.f / sf : 0.f;  // a zero scale: zero codes
+        if (i == 0) lscale[slot] = hs;
+        int8_t *dst = lat8 + slot * kL;
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) dst[i + j * kPrepItems] = static_cast<int8_t>(sycl::clamp(sycl::rint(v[j] * is), -127.f, 127.f));
+      } else {
+        bf16 *dst = lat + slot * kL;
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) dst[i + j * kPrepItems] = bf16(v[j] * inv * kvn[i + j * kPrepItems]);
+      }
     } else {
       // the indexer key of step row `row` (bf16 value), item i = dim i
       auto key_of = [&](int row) {
@@ -134,6 +157,9 @@ sycl::event prep(sycl::queue &q, const MlaShape &s, int rows, const MlaWeights &
       }
     }
   });
+}
+sycl::event prep(sycl::queue &q, const MlaShape &s, int rows, const MlaWeights &w, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
+  return c.lat8 ? prep_t<true>(q, s, rows, w, c, sw, sc) : prep_t<false>(q, s, rows, w, c, sw, sc);
 }
 
 // The ring rows of the step: each segment's last 16 rows copy their key | gate (kg) to ring row position % 16. Runs after
@@ -290,19 +316,23 @@ sycl::event score(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c
 // (o, max, sum) per head to `part`.
 // NB = 8-head blocks per work-group (1 or 2): with 2, a work-group reads each latent value once for 16 heads (half the
 // work-groups and half the latent reads; the part layout stays per 8-head group). NB = 2 is the default; XEN_MLA_AG=8 picks NB = 1.
-template <int NB>
+// I8: the int8 latent. The items that write the tile's token slots to SLM also write the tokens' scales there; an item
+// loads its 16 codes of a token, widens them and multiplies by the scale into the same bf16 tile (bf16(code x scale)).
+template <int NB, bool I8>
 class MlaAttnK;
-template <int NB>
+template <int NB, bool I8>
 sycl::event attn_t(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c, const SegW &sw, const MlaScratch &sc) {
   constexpr int kI = kAttnItems, kH = NB * kG, kO = NB * 4;  // heads per work-group, score outputs per item and sub-tile
-  constexpr int kTokOff = 0, kSpOff = kTokOff + kTile, kScOff = kSpOff + kI * NB * 128, kPvOff = kScOff + kH * kTile;
-  constexpr int kSlm = (kPvOff + kH * kTile) * 4;
+  constexpr int kTokOff = 0, kTsOff = kTokOff + kTile, kSpOff = kTsOff + (I8 ? kTile : 0), kScOff = kSpOff + kI * NB * 128;
+  constexpr int kPvOff = kScOff + kH * kTile, kSlm = (kPvOff + kH * kTile) * 4;
   const int hq = s.hq(), hgn = hq / kG;
   const bf16 *latp = c.lat, *qabs = sc.qabs;
+  const int8_t *lat8p = c.lat8;
+  const sycl::half *lscalep = c.lscale;
   const int32_t *pages0 = c.pages, *sel = sc.sel, *sel_n = sc.sel_n, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   float *part = sc.part;
-  return q.parallel_for<MlaAttnK<NB>>(
+  return q.parallel_for<MlaAttnK<NB, I8>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hgn / NB), static_cast<size_t>(kT) * kI}, {1, 1, kI}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -327,6 +357,13 @@ sycl::event attn_t(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &
             sl[j] = lat_slot(pages, sel_token(every, t0 + t, nsel, nblk, sel + static_cast<size_t>(r) * kMlaTopPools));
           }
           esimd::slm_block_store<int32_t, 4>(so(kTokOff + i * 4), sl);
+          if constexpr (I8) {
+            const esimd::simd<int32_t, 4> slc = sl;
+            esimd::simd<float, 4> ts;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) ts[j] = static_cast<float>(lscalep[slc[j]]);
+            esimd::slm_block_store<float, 4>(so(kTsOff + i * 4), ts);
+          }
         }
         esimd::barrier();
         esimd::simd<bf16, NB * kG * 16> qa;  // [NB x 8 heads][this item's 16 dims]
@@ -339,8 +376,17 @@ sycl::event attn_t(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &
         for (int sub = 0; sub < kSubs; ++sub) {
           if (sub * 16 < nt) {
             const esimd::simd<int32_t, 16> sl = esimd::slm_block_load<int32_t, 16>(so(kTokOff + sub * 16));
+            if constexpr (I8) {
+              const esimd::simd<float, 16> ts = esimd::slm_block_load<float, 16>(so(kTsOff + sub * 16));
 #pragma unroll
-            for (int tl = 0; tl < 16; ++tl) lt[sub].template select<16, 1>(tl * 16) = esimd::block_load<bf16, 16>(latp + static_cast<size_t>(sl[tl]) * kL + i * 16);
+              for (int tl = 0; tl < 16; ++tl) {
+                const esimd::simd<int8_t, 16> codes = esimd::block_load<int8_t, 16>(lat8p + static_cast<size_t>(sl[tl]) * kL + i * 16);
+                lt[sub].template select<16, 1>(tl * 16) = esimd::simd<float, 16>(codes) * static_cast<float>(ts[tl]);
+              }
+            } else {
+#pragma unroll
+              for (int tl = 0; tl < 16; ++tl) lt[sub].template select<16, 1>(tl * 16) = esimd::block_load<bf16, 16>(latp + static_cast<size_t>(sl[tl]) * kL + i * 16);
+            }
           }
         }
         // ---- scores ----
@@ -430,8 +476,9 @@ sycl::event attn(sycl::queue &q, const MlaShape &s, int rows, const MlaCache &c,
     const char *e = std::getenv("XEN_MLA_AG");
     return !(e && std::atoi(e) == 8);
   }();
-  if (ag16 && (s.hq() / kG) % 2 == 0) return attn_t<2>(q, s, rows, c, sw, sc);
-  return attn_t<1>(q, s, rows, c, sw, sc);
+  const bool i8 = c.lat8 != nullptr;
+  if (ag16 && (s.hq() / kG) % 2 == 0) return i8 ? attn_t<2, true>(q, s, rows, c, sw, sc) : attn_t<2, false>(q, s, rows, c, sw, sc);
+  return i8 ? attn_t<1, true>(q, s, rows, c, sw, sc) : attn_t<1, false>(q, s, rows, c, sw, sc);
 }
 
 // ---- merge: LSE over the tiles -> the attended latent (SIMT, one work-group of 512 items per (row, q head)) ---------
@@ -604,14 +651,26 @@ void check_step(const MlaShape &s, int rows, const MlaCache &c, const MlaStep &s
     throw std::invalid_argument(n + ": pos_bound must lie in [rows, cache.max_tokens], capacity a multiple of 64");
   if (!seg_rows_ok(rows, step.seg_rows, step.stride) || (step.seg_rows != 0 && step.stride < kSegRec))
     throw std::invalid_argument(n + ": segments need records (stride >= kSegRec)");
-  if (!c.lat || !c.kc || !c.ring || !c.pages || !sc.ya || !sc.yi || !sc.qr || !sc.kg || !sc.iw || !sc.nblk)
+  if (!c.kc || !c.ring || !c.pages || !sc.ya || !sc.yi || !sc.qr || !sc.kg || !sc.iw || !sc.nblk)
     throw std::invalid_argument(n + ": missing cache or scratch buffers");
+  if ((c.lat != nullptr) == (c.lat8 != nullptr) || (c.lat8 != nullptr) != (c.lscale != nullptr))
+    throw std::invalid_argument(n + ": the cache holds the bf16 latent (lat) or the int8 latent (lat8 with lscale), one of the two");
 }
 
 }  // namespace
 
 size_t mla_page_lat_elems() { return static_cast<size_t>(kMlaPage) * kL; }
 size_t mla_page_kc_elems() { return static_cast<size_t>(kMlaPagePools) * kID; }
+void mla_copy_pages(sycl::queue &q, const MlaCache &c, size_t dst, size_t src, size_t n) {
+  const size_t lat = mla_page_lat_elems(), kc = mla_page_kc_elems();
+  if (c.lat8) {
+    q.memcpy(c.lat8 + dst * lat, c.lat8 + src * lat, n * lat);
+    q.memcpy(c.lscale + dst * kMlaPage, c.lscale + src * kMlaPage, n * kMlaPage * sizeof(sycl::half));
+  } else {
+    q.memcpy(c.lat + dst * lat, c.lat + src * lat, n * lat * 2);
+  }
+  q.memcpy(c.kc + dst * kc, c.kc + src * kc, n * kc * 2);
+}
 size_t mla_score_words(int max_tokens, int rows) {
   const size_t pools = (static_cast<size_t>(max_tokens) / kMlaPool + 63) / 64 * 64;
   return static_cast<size_t>(rows) * pools;

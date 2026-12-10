@@ -7,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "xenithium/kernels/attention/mla_ref.hpp"  // mla_int8 (host-only header)
 #include "xenithium/kernels/moe/moe_iq.hpp"  // IqType, iq_tp_layout (host-only header)
 
 namespace xenithium::arch::glm53 {
@@ -461,7 +462,8 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
   if (C < 1 || c_.kda_heads % C || c_.mla_heads % C || c_.idx_heads < 1 || c_.inter % C || c_.vocab % C || c_.moe_inter % (256 * C))
     throw std::runtime_error("glm53 budget: the head / inner / vocab counts do not split over " + std::to_string(C) + " cards");
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
-  if (p.kv_bytes != 2 || p.kv_v4) throw std::runtime_error("glm53 budget: the latent cache is bf16 (kv_bytes 2) in this build");
+  if (p.kv_bytes != 2 || p.kv_v4)
+    throw std::runtime_error("glm53 budget: XEN_MLA_INT8 picks the latent cache's format (int8 codes + fp16 scale, or bf16 with 0), not kv_bytes");
   if (p.kv_shard == model::DeployParams::KvShard::tokens) throw std::runtime_error("glm53 budget: every card holds every token's latent (no token split)");
   if (p.drafter) throw std::runtime_error("glm53 budget: the MTP block is not loaded in this build");
 
@@ -515,18 +517,22 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
     row("norms", norms, norms, "replicated fp32");
   }
 
-  // Latent cache: per MLA layer and token, the 512 bf16 latent values and the indexer's pooled key (idx_dim bf16 values
-  // per idx_pool tokens), both on every card (each card attends with its heads over all tokens and makes the same
-  // selection). The open pool's per-token key | gate rows (< idx_pool tokens) are not counted.
-  const double kv_tok = mla * (c_.latent * 2.0 + c_.idx_dim * 2.0 / c_.idx_pool);
+  // Latent cache: per MLA layer and token, the 512 latent values (int8 codes + one fp16 scale; bf16 with XEN_MLA_INT8=0)
+  // and the indexer's pooled key (idx_dim bf16 values per idx_pool tokens), both on every card (each card attends with
+  // its heads over all tokens and makes the same selection). The open pool's per-token key | gate rows (< idx_pool
+  // tokens) are not counted.
+  const bool lat_i8 = kernels::mla_int8();
+  const double lat_tok = lat_i8 ? c_.latent + 2.0 : c_.latent * 2.0;
+  const double kv_tok = mla * (lat_tok + c_.idx_dim * 2.0 / c_.idx_pool);
   b.kv_bytes_per_token = kv_tok;
   {
     const double ctx = static_cast<double>(p.context);
     const double tokens = p.kv_tokens > 0 ? static_cast<double>(p.kv_tokens) : ctx * p.seqs;
     const double attended = std::min(ctx, static_cast<double>(c_.idx_topk + c_.idx_pool - 1));
-    const double step = mla * (attended * c_.latent * 2.0 + ctx / c_.idx_pool * c_.idx_dim * 2.0) * p.seqs;
+    const double step = mla * (attended * lat_tok + ctx / c_.idx_pool * c_.idx_dim * 2.0) * p.seqs;
     row("latent cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot)", kv_tok * tokens, step,
-        std::to_string(mla) + " MLA layers, bf16, every token on every card; a step reads <= " + std::to_string(static_cast<int>(attended)) +
+        std::to_string(mla) + " MLA layers, " + (lat_i8 ? "int8 + fp16 scale" : "bf16") + ", every token on every card; a step reads <= " +
+            std::to_string(static_cast<int>(attended)) +
             " tokens + all pooled keys");
   }
   {

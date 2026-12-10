@@ -1233,6 +1233,11 @@ const char *brief_of(std::string_view key) {
        "GLM-5.3 with the MTP drafter and 2 or more slots: how many tokens the drafter guesses for each stream while several streams generate. Empty: the engine picks 0, 1 or 2 for each stream count from its measured step times. 1 or 2: always that many. 0: no guesses while several streams generate, and one drafter state for all slots (the server before batched drafting).\n"
        "\n"
        "Takes: - VRAM: with a value other than 0, each slot keeps its own drafter cache and KDA copy (about 70 MiB per slot per card at 32K context on 4 cards), so fewer experts fit in VRAM."},
+      {"XEN_MLA_INT8",
+       "GLM-5.3: how the attention cache stores the 512 latent values of each token. Empty or 1: 8-bit codes with one scale per token. 0: bf16 values (the server before this setting), to compare its output and speed.\n"
+       "\n"
+       "Gives (empty or 1): + VRAM: 510 bytes less per token for each attention layer on each card (at 4 slots of 32K context: 0.685 GiB per card, and 0.062 GiB more with a drafter cache for each slot), so more experts fit in VRAM.\n"
+       "Output: not the bits of 0. Each latent value has a rounding error of at most half a code step (1/254 of the token's largest value)."},
       {"XEN_QSA_TRIAL_ROUTE_LOG",
        "Trained page selection diagnostic: one log line per stream per verifier step with the route its attention took and why: `covered` or `covered-tree` (selected), `short` (under the threshold), `incomplete` (history missing, e.g. resumed from the cache), `tree` (tree steps without XEN_TRAINED_QSA_TREE), `mixed`.\n"
        "\n"
@@ -2184,6 +2189,12 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_MTP_BATCH_DEPTH", "Batched MTP depth (GLM-5.3)", dg, Kind::Int);
     s.diag = true;
     s.lo = 0, s.hi = 2;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_MLA_INT8", "INT8 latent cache (GLM-5.3)", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 0, s.hi = 1;
     s.allow_empty = true;
   }
   {

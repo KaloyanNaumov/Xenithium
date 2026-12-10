@@ -73,6 +73,19 @@ struct KdaSegs {
   int grid = -1;     // the gate only: 0 / 1 = this call's grid without / with the segment dimension (-1: XEN_KDA_SEG_GRID)
 };
 
+// A snapshot of the states that the core itself writes and reads: no copy commands (glm53 XEN_KDA_INLINE_SAVE, the KDA
+// states of a verify step). One copy of S and of the conv tail per slot, `stride` floats from a slot's copy to the next
+// slot's. stride 0: one copy for every slot, for calls of one segment. Null S: no snapshot.
+//   kda_decode   the core writes each segment's state, as it first loads it, to its slot's copy: the state before the
+//                call. The rows and the live state after them are the same as without a snapshot.
+//   kda_replay   the core loads the state from the slot's copy, not from the live state, and stores the live state
+//                after the rows. That is, bit for bit, a copy of the snapshot back to the live state, then kda_replay.
+struct KdaSnap {
+  float *S = nullptr;    // device: slot 0's copy of S [hc][dim][dim]
+  float *win = nullptr;  // device: slot 0's copy of the conv tail [taps - 1][3 width]
+  size_t stride = 0;
+};
+
 // Every buffer holds row_shape(rows_cap) rows (the GEMMs' row shape).
 struct KdaScratch {
   float *proj = nullptr;      // [rows][qkv_n]
@@ -86,16 +99,18 @@ struct KdaEvents {
 };
 
 // x bf16 [row_shape(rows)][hidden] (rows past `rows` readable, never used); out bf16 [rows][hidden].
-// wire: null with one card. wire_parity alternates per call on the wire's inbox.
+// wire: null with one card. wire_parity alternates per call on the wire's inbox. save: KdaSnap (the states before the call).
 KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const kda_bf16 *x, const KdaWeights &w, const KdaState &st,
-                     const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out, const KdaSegs &segs = {});
+                     const KdaScratch &sc, const PairWire *wire, int wire_parity, kda_bf16 *out, const KdaSegs &segs = {},
+                     const KdaSnap &save = {});
 
 // The core alone, again, for the first `rows` rows of the last kda_decode on sc.proj / sc.lr (no GEMM, no wire): st is the
-// state before that call (the caller put it back), sc.proj and sc.lr still hold the call's projections. It is
-// kda_decode's core kernel on the same row inputs, so the state after it is bit for bit the state after a kda_decode of
-// those rows alone. sc.core gets the rows' y again (not used). A verify step's partial acceptance (glm53 spec_recover).
+// state before that call (the caller put it back, or `from` holds it: KdaSnap), sc.proj and sc.lr still hold the call's
+// projections. It is kda_decode's core kernel on the same row inputs, so the state after it is bit for bit the state
+// after a kda_decode of those rows alone. sc.core gets the rows' y again (not used). A verify step's partial acceptance
+// (glm53 spec_recover).
 sycl::event kda_replay(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
-                       const KdaSegs &segs = {});
+                       const KdaSegs &segs = {}, const KdaSnap &from = {});
 
 // Many rows (a prompt chunk): kda_decode's semantics and rounding points for m consecutive rows of one sequence, after
 // the state's history. The GEMMs run on pf_dense (XMX), so the projections differ from kda_decode's by the fp32 summation

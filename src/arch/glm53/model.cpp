@@ -225,7 +225,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.lc.resize(static_cast<size_t>(L));
     for (int l : S.mla.layers) {
       k::MlaCache &mc_ = K.lc[static_cast<size_t>(l)];
-      mc_.lat = static_cast<bf16 *>(dev(NS * P * k::mla_page_lat_elems() * 2));
+      k::mla_alloc_latent(mc_, NS * P, k::mla_int8(), dev);
       mc_.kc = static_cast<bf16 *>(dev(NS * P * k::mla_page_kc_elems() * 2));
       mc_.ring = static_cast<bf16 *>(dev(NS * kMlaRingElems * 2));
       mc_.pages = K.pages;
@@ -615,14 +615,10 @@ void Model::snap_fork(int dst, int src, int id) {
   const int64_t pos = psnap_[static_cast<size_t>(id)].pos;
   if (dst != src) {  // the pages that hold positions [0, pos): slot s owns the physical pages [s P, s P + P) of each layer
     const size_t P = static_cast<size_t>(cap_ / k::kMlaPage), n = static_cast<size_t>((pos + k::kMlaPage - 1) / k::kMlaPage);
-    const size_t lat = k::mla_page_lat_elems(), kc = k::mla_page_kc_elems(), d = static_cast<size_t>(dst) * P, s = static_cast<size_t>(src) * P;
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));
-      for (int l : sets_->mla.layers) {
-        const k::MlaCache &mc = cards_[static_cast<size_t>(c)]->lc[static_cast<size_t>(l)];
-        q.memcpy(mc.lat + d * lat, mc.lat + s * lat, n * lat * 2);
-        q.memcpy(mc.kc + d * kc, mc.kc + s * kc, n * kc * 2);
-      }
+      for (int l : sets_->mla.layers)
+        k::mla_copy_pages(q, cards_[static_cast<size_t>(c)]->lc[static_cast<size_t>(l)], static_cast<size_t>(dst) * P, static_cast<size_t>(src) * P, n);
     }
   }
   snap_copy(dst, id, false);
@@ -643,8 +639,26 @@ void Model::snap_free(int id) {
   if (id >= 0 && id < snap_capacity()) psnap_[static_cast<size_t>(id)].used = false;  // its buffers stay for the id's next use
 }
 
-// kept 0 (spec_save): the slot's KDA states to each card's snapshot. kept >= 1 (spec_recover): the snapshot back, then
-// each KDA layer's core again on the first `kept` rows of the projections the verify step left in Card::kproj / klr.
+// XEN_KDA_INLINE_SAVE (default 1): the KDA cores keep a verify step's snapshot themselves (k::KdaSnap), without copy
+// commands. spec_save only arms the slot. A step of a verify step's shape (kda_keep) hands each KDA layer's core the
+// snapshot, and the core writes each segment's state to its slot's copy as it first loads it: two copy commands per
+// KDA layer and card less for each armed slot. spec_recover's cores load the snapshot and store the live state after
+// the kept rows: two copy commands per KDA layer and card less for each recovered slot. The snapshot and the recovered
+// states hold the bits that the copies give. A step of that shape without a spec_save writes the snapshot too, and
+// nothing reads it (run_step leaves the slots' spec_run_ at -1). With one snapshot (no batched drafting) such a step
+// has one segment, so the one copy gets one state.
+// 0: spec_save copies the states to the snapshot, spec_recover copies them back and then runs the cores.
+static bool kda_inline_save() {
+  static const bool on = [] {
+    const char *e = std::getenv("XEN_KDA_INLINE_SAVE");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  return on;
+}
+
+// kept 0 (spec_save, XEN_KDA_INLINE_SAVE=0 only): the slot's KDA states to each card's snapshot. kept >= 1
+// (spec_recover): the snapshot back, then each KDA layer's core again on the first `kept` rows of the projections the
+// verify step left in Card::kproj / klr; with the inline save no copy back, the cores load the snapshot themselves.
 // Launched on the cards' in-order queues, not waited for: the next step's launches run after them. With step graphs on,
 // a card's launches (two copies per KDA layer, and the cores) are one recorded graph per slot and `kept`: one launch.
 void Model::spec_copy(int slot, int kept) {
@@ -672,7 +686,9 @@ void Model::spec_copy(int slot, int kept) {
     const auto sh = sets_->kda.shape_of(c);
     const size_t ns = k::kda_S_elems(sh), nw = k::kda_win_elems(sh);
     float *snap = K.snap + (batch_on_ ? static_cast<size_t>(slot) : 0) * layers.size() * (ns + nw);  // batched: a copy per slot
+    const bool inl = kda_inline_save();
     for (int l : layers) {
+      if (inl) break;  // no copy commands: the replay's cores load the snapshot
       const k::KdaState &st = K.kst[static_cast<size_t>(l)];
       float *S = st.S + static_cast<size_t>(slot) * ns, *win = st.win + static_cast<size_t>(slot) * nw;
       if (kept > 0) {
@@ -689,7 +705,9 @@ void Model::spec_copy(int slot, int kept) {
       const size_t l = static_cast<size_t>(layers[i]), at = i * static_cast<size_t>(keep_rows_) + static_cast<size_t>(row0);
       k::KdaScratch ks = K.ksc;
       ks.proj = K.kproj + at * sh.qkv_n(), ks.lr = K.klr + at * sh.lr_n();
-      k::kda_replay(q, sh, kept, sets_->kda.w[static_cast<size_t>(c)][l], K.kst[l], ks, k::KdaSegs{K.seg + static_cast<size_t>(seg) * k::kSegRec, k::kSegRec, 0});
+      k::KdaSnap from;  // inline: layer i's copies of the slots' states (the verify step's cores wrote them)
+      if (inl) from = k::KdaSnap{K.snap + i * (ns + nw), K.snap + i * (ns + nw) + ns, batch_on_ ? layers.size() * (ns + nw) : 0};
+      k::kda_replay(q, sh, kept, sets_->kda.w[static_cast<size_t>(c)][l], K.kst[l], ks, k::KdaSegs{K.seg + static_cast<size_t>(seg) * k::kSegRec, k::kSegRec, 0}, from);
     }
   }
   if (!graph) return;
@@ -709,7 +727,7 @@ void Model::spec_copy(int slot, int kept) {
 void Model::spec_save(int slot) {
   if (opt_.spec_rows < 1) throw std::logic_error("glm53 model: spec_save without ModelOptions::spec_rows");
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
-  spec_copy(slot, 0);
+  if (!kda_inline_save()) spec_copy(slot, 0);  // inline: the verify step's KDA cores write the snapshot (submit_step)
   if (!batch_on_) std::fill(std::begin(spec_run_), std::end(spec_run_), -1);  // one copy
   spec_pos_[slot] = pos_[slot];
   spec_run_[slot] = 0;
@@ -1005,7 +1023,13 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
           const size_t at = static_cast<size_t>(kd) * static_cast<size_t>(keep_rows_);
           ks.proj = K.kproj + at * ksh.qkv_n(), ks.lr = K.klr + at * ksh.lr_n();
         }
-        const auto ev = k::kda_decode(q, ksh, rows, K.x, S.kda.w[cs][ls], K.kst[ls], ks, &K.pw, pair_parity_, K.y, k::KdaSegs{K.seg, k::kSegRec, seg_rows});
+        k::KdaSnap save;  // XEN_KDA_INLINE_SAVE: the core writes each segment's state before the step to its slot's snapshot
+        if (keep && kda_inline_save()) {
+          const size_t ns = k::kda_S_elems(ksh), one = ns + k::kda_win_elems(ksh);
+          save = k::KdaSnap{K.snap + static_cast<size_t>(kd) * one, K.snap + static_cast<size_t>(kd) * one + ns, batch_on_ ? S.kda.layers.size() * one : 0};
+        }
+        const auto ev =
+            k::kda_decode(q, ksh, rows, K.x, S.kda.w[cs][ls], K.kst[ls], ks, &K.pw, pair_parity_, K.y, k::KdaSegs{K.seg, k::kSegRec, seg_rows}, save);
         if (prun_) part_mark(kPartKda, c, &ev.reduce);
       }
     }

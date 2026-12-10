@@ -4,8 +4,11 @@
 // small launches below.
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -35,7 +38,15 @@ constexpr int kMaxRows = kMtpStepRows;  // rows of one drafter step
 constexpr int kQueueMax = 16;  // passes queued before one wait: each has its own pinned position word and (a 1-row pick) its own entry of the head's tokens
 constexpr int kPinInts = 2048;  // pin_pos: a segment record (k::kSegRec ints) per queued pass, or per segment of a draft_segs call's passes
 constexpr size_t kRingElems = static_cast<size_t>(k::kMlaRing) * 256;  // a state's ring (mla.hpp)
+constexpr size_t kGraphCap = 256;  // recorded draft_segs graphs (keys): at the cap all of them go and the calls record again
 static_assert(kQueueMax <= k::kPickMaxRows && kQueueMax * k::kSegRec <= kPinInts, "the head's tokens and pin_pos hold a queue's passes");
+static_assert(kMtpMapLast == kRows && kMtpMapInts == 2 * kRows, "the row map holds a step's rows twice");
+
+// A switch that is on unless the environment sets it to 0.
+bool env_default_on(const char *name) {
+  const char *v = std::getenv(name);
+  return v == nullptr || std::strcmp(v, "0") != 0;
+}
 
 // s = x (+ y, rounded to bf16 as the stored stream); sum (may be null) = s; out = bf16(rmsnorm(s) x w), row r at
 // out + r x out_ld. One work-group per row.
@@ -66,6 +77,70 @@ sycl::event add_norm(sycl::queue &q, int rows, int hidden, const bf16 *x, const 
 
 sycl::event to_bf16(sycl::queue &q, size_t n, const float *f, bf16 *x) {
   return q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { x[i] = bf16(f[i]); });
+}
+
+// ---- the fused norms (XEN_MTP_NORM_FUSE) and the row map's launches -------------------------------------------------------
+
+constexpr int kNormWg = 256;  // add_norm's work-group
+
+// One work-group of a fused norm: add_norm's sums in add_norm's order over the row's values val(i), then
+// put(i, the value, bf16(rmsnorm x w)) for each.
+template <class Val, class Put>
+void norm_group(const sycl::nd_item<1> &it, int hidden, const float *w, float eps, Val val, Put put) {
+  const int t = static_cast<int>(it.get_local_id(0));
+  float ss = 0.f;
+  for (int i = t; i < hidden; i += kNormWg) {
+    const float v = val(i);
+    ss += v * v;
+  }
+  ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+  const float scale = sycl::rsqrt(ss / static_cast<float>(hidden) + eps);
+  for (int i = t; i < hidden; i += kNormWg) {
+    const float v = val(i);
+    put(i, v, bf16(v * scale * w[i]));
+  }
+}
+
+// A block's two input norms in one grid: work-group g < rows = add_norm of row g of e x we to out[g][0 .. hidden),
+// g >= rows = add_norm of row g - rows of h x wh to out[g - rows][hidden .. 2 hidden).
+sycl::event in_norm(sycl::queue &q, int rows, int hidden, const bf16 *e, const bf16 *h, const float *we, const float *wh, float eps, bf16 *out) {
+  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * 2 * kNormWg, kNormWg), [=](sycl::nd_item<1> it) {
+    const int g = static_cast<int>(it.get_group(0)), r = g < rows ? g : g - rows;
+    const bf16 *x = (g < rows ? e : h) + static_cast<size_t>(r) * hidden;
+    bf16 *o = out + static_cast<size_t>(r) * 2 * hidden + (g < rows ? 0 : hidden);
+    norm_group(it, hidden, g < rows ? we : wh, eps, [=](int i) { return static_cast<float>(x[i]); }, [=](int i, float, bf16 n) { o[i] = n; });
+  });
+}
+
+// to_bf16 and add_norm in one launch: x = bf16(f), stored (the residual reads it); out = bf16(rmsnorm(x) x w) from the
+// rounded values.
+sycl::event cast_norm(sycl::queue &q, int rows, int hidden, const float *f, bf16 *x, const float *w, float eps, bf16 *out) {
+  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kNormWg, kNormWg), [=](sycl::nd_item<1> it) {
+    const size_t base = it.get_group(0) * static_cast<size_t>(hidden);
+    norm_group(it, hidden, w, eps, [=](int i) { return static_cast<float>(bf16(f[base + i])); },
+               [=](int i, float v, bf16 n) { x[base + i] = bf16(v), out[base + i] = n; });
+  });
+}
+
+// add_norm of x + y (no stored sum) on n single rows that the map names: work-group g = row map[j0 + g] of x and y,
+// to row j0 + g of out.
+sycl::event map_norm(sycl::queue &q, int j0, int n, int hidden, const int32_t *map, const bf16 *x, const bf16 *y, const float *w, float eps, bf16 *out) {
+  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n) * kNormWg, kNormWg), [=](sycl::nd_item<1> it) {
+    const int j = j0 + static_cast<int>(it.get_group(0));
+    const size_t base = static_cast<size_t>(map[j]) * hidden;
+    bf16 *o = out + static_cast<size_t>(j) * hidden;
+    norm_group(it, hidden, w, eps, [=](int i) { return static_cast<float>(bf16(static_cast<float>(x[base + i]) + static_cast<float>(y[base + i]))); },
+               [=](int i, float, bf16 sn) { o[i] = sn; });
+  });
+}
+
+// h row r = the row that map[r] names: row m >= 0 of the head's `out`, or row -1 - m of `keep` (mtp_seg_map).
+sycl::event row_gather(sycl::queue &q, int rows, int hidden, const int32_t *map, const bf16 *out, const bf16 *keep, bf16 *h) {
+  return q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(hidden)), [=](sycl::id<2> id) {
+    const int m = map[id[0]];
+    const bf16 *src = m >= 0 ? out + static_cast<size_t>(m) * hidden : keep + static_cast<size_t>(-1 - m) * hidden;
+    h[id[0] * hidden + id[1]] = src[id[1]];
+  });
 }
 
 // The sidecar's dense tensors, placed as the trunk places an MLA + MoE layer (arch.cpp dense_plan); the nextn tensors
@@ -137,6 +212,8 @@ struct GlmMtpDrafter::Impl {
     bf16 *x0 = nullptr, *x1 = nullptr, *x2 = nullptr;  // [kRows][hidden]: the stream after eh_proj, the attention, the MoE
     bf16 *xn = nullptr, *y = nullptr;     // [kRows][hidden]: a block's normed input, its output
     int32_t *posw = nullptr;              // the pass's segment records (rows.hpp): [kSegPos] the position of row 0, [kSegSlot] the state
+    int32_t *map = nullptr;               // [kMtpMapInts]: a draft_segs call's row map (mtp_seg_map)
+    int32_t *picks = nullptr;             // card 0, [kPinInts]: a graph's picks, [pass][drafting segment]
     bf16 *keep = nullptr;                 // [states][hidden]: each state's kept row (GlmMtpDrafter::keep)
     uint32_t *err = nullptr;              // the wires' error words: [0] pw, [16] mw
     const float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
@@ -165,6 +242,19 @@ struct GlmMtpDrafter::Impl {
   std::vector<Card> cards;
   uint16_t *pin_e = nullptr, *pin_h = nullptr;  // pinned host [kRows][hidden], [kMaxRows][hidden]
   int32_t *pin_pos = nullptr;  // pinned host [kPinInts]: the segment record of each queued pass
+  int32_t *pin_map = nullptr;  // pinned host [kMtpMapInts]: a draft_segs call's row map
+  // XEN_MTP_GRAPH (default on): the launches of a draft_segs call run as one recorded graph per card and MtpGraphKey.
+  // They take what a call changes from the row map and the pinned records, and the MLA bounds are buckets
+  // (mtp_bound_bucket). 0: eager launches that hold the host's values, with a page's bounds.
+  bool graph_on = env_default_on("XEN_MTP_GRAPH");
+  // XEN_MTP_NORM_FUSE (default on), in a draft_segs call: the drafting segments' last-row norms are one launch, a
+  // block's two input norms are one grid, and the attention norm's launch also makes the BF16 x0 from eh_proj's FP32
+  // (7 launches fewer per card with 4 drafting sequences at depth 2). Same sums in the same order, same rounding.
+  // 0: the single launches.
+  bool norm_fuse = env_default_on("XEN_MTP_NORM_FUSE");
+  using Exec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+  std::map<MtpGraphKey, std::vector<Exec>> graphs;  // [card]
+  bool graph_failed = false;  // a graph's finalize failed (device memory): eager launches from then on
   int queued = 0;    // passes queued since the last drain
   int npick = 0;     // of them, the passes with a 1-row pick: the i-th one's pick is in the head's tokens[i] on every card
   int tok_at = 0;    // the entry of the head's tokens that holds the last pick (queued or drained)
@@ -207,6 +297,12 @@ struct GlmMtpDrafter::Impl {
   // one block-45 step of `rows` rows from K.e and h (a card's rows: K.h, or null = the head's `out` in place), the
   // segment records at pin: up to the MoE (x1 = the stream after the attention, y = the MoE's output)
   void queue_block(int rows, bool head_h, const int32_t *pin, int recs, int seg_rows, int64_t bound);
+  // The launches of a draft_segs call, no wait: the first pass of `segs`, each padded to S rows; the picks of the
+  // drafting segments ds; `chains` chain passes. bounds: each block's MLA bound. picks [1 + chains][drafting segments]:
+  // where the copies of card 0's picks go. With graph_on the launches hold the counts of segs and ds and nothing else
+  // of them (the cards read pin_pos, pin_e and the row map).
+  void launch_segs(const std::vector<MtpSeg> &segs, int S, const std::vector<int> &ds, int chains, const int64_t *bounds, int32_t *picks);
+  void run_segs(const MtpGraphKey &key, const std::vector<MtpSeg> &segs, int S, const std::vector<int> &ds, int chains);
 };
 
 GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt)
@@ -251,6 +347,7 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
   pin_e = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(kRows) * H * 2));
   pin_h = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(kMaxRows) * H * 2));
   pin_pos = static_cast<int32_t *>(fab.alloc_host(static_cast<size_t>(kPinInts) * 4));
+  pin_map = static_cast<int32_t *>(fab.alloc_host(static_cast<size_t>(kMtpMapInts) * 4));
   const size_t R = static_cast<size_t>(kRows), Hs = static_cast<size_t>(H), P = static_cast<size_t>(cap / k::kMlaPage), NS = states.size();
   pages = P;
   cards.resize(static_cast<size_t>(nc));
@@ -279,6 +376,8 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     K.x0 = static_cast<bf16 *>(dev(R * Hs * 2)), K.x1 = static_cast<bf16 *>(dev(R * Hs * 2)), K.x2 = static_cast<bf16 *>(dev(R * Hs * 2));
     K.xn = static_cast<bf16 *>(dev(R * Hs * 2)), K.y = static_cast<bf16 *>(dev(R * Hs * 2));
     K.posw = static_cast<int32_t *>(dev(R * k::kSegRec * 4));
+    K.map = static_cast<int32_t *>(dev(static_cast<size_t>(kMtpMapInts) * 4));
+    if (c == 0) K.picks = static_cast<int32_t *>(dev(static_cast<size_t>(kPinInts) * 4));
     K.keep = static_cast<bf16 *>(dev(NS * Hs * 2));
     K.err = static_cast<uint32_t *>(dev(256));
     K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc) * 4));
@@ -294,7 +393,7 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
       q.memcpy(table, ident.data(), NS * P * 4).wait();
       K.lc.pages = table;
     }
-    K.lc.lat = static_cast<bf16 *>(dev(NS * P * k::mla_page_lat_elems() * 2));
+    k::mla_alloc_latent(K.lc, NS * P, k::mla_int8(), dev);
     K.lc.kc = static_cast<bf16 *>(dev(NS * P * k::mla_page_kc_elems() * 2));
     K.lc.ring = static_cast<bf16 *>(dev(NS * kRingElems * 2));
     K.lc.max_tokens = static_cast<int>(cap);
@@ -364,14 +463,15 @@ void GlmMtpDrafter::Impl::release_all() {
     } catch (...) {
     }
   }
+  graphs.clear();
   experts.reset();
   for (Card &K : cards) {
     for (void *ptr : K.mem) fab.release(ptr);
     K.mem.clear();
   }
-  for (void *ptr : {static_cast<void *>(pin_e), static_cast<void *>(pin_h), static_cast<void *>(pin_pos)})
+  for (void *ptr : {static_cast<void *>(pin_e), static_cast<void *>(pin_h), static_cast<void *>(pin_pos), static_cast<void *>(pin_map)})
     if (ptr) fab.release(ptr);
-  pin_e = pin_h = nullptr, pin_pos = nullptr;
+  pin_e = pin_h = nullptr, pin_pos = pin_map = nullptr;
 }
 
 GlmMtpDrafter::Impl::~Impl() { release_all(); }
@@ -447,11 +547,18 @@ void GlmMtpDrafter::Impl::queue_block(int rows, bool head_h, const int32_t *pin,
     auto &q = fab.compute(static_cast<size_t>(c));
     Card &K = cards[static_cast<size_t>(c)];
     q.memcpy(K.posw, pin, static_cast<size_t>(recs) * k::kSegRec * 4);
-    add_norm(q, rows, H, K.e, nullptr, nullptr, K.enorm, eps, K.eh, 2 * H);
-    add_norm(q, rows, H, head_h ? head.card(c).out : K.h, nullptr, nullptr, K.hnorm, eps, K.eh + H, 2 * H);
-    k::dense_gemm(q, rows, K.eh, K.ehw, K.f);
-    to_bf16(q, static_cast<size_t>(rows) * H, K.f, K.x0);
-    add_norm(q, rows, H, K.x0, nullptr, nullptr, K.attn_norm, eps, K.xn, H);
+    const bf16 *h = head_h ? head.card(c).out : K.h;
+    if (norm_fuse) {
+      in_norm(q, rows, H, K.e, h, K.enorm, K.hnorm, eps, K.eh);
+      k::dense_gemm(q, rows, K.eh, K.ehw, K.f);
+      cast_norm(q, rows, H, K.f, K.x0, K.attn_norm, eps, K.xn);
+    } else {
+      add_norm(q, rows, H, K.e, nullptr, nullptr, K.enorm, eps, K.eh, 2 * H);
+      add_norm(q, rows, H, h, nullptr, nullptr, K.hnorm, eps, K.eh + H, 2 * H);
+      k::dense_gemm(q, rows, K.eh, K.ehw, K.f);
+      to_bf16(q, static_cast<size_t>(rows) * H, K.f, K.x0);
+      add_norm(q, rows, H, K.x0, nullptr, nullptr, K.attn_norm, eps, K.xn, H);
+    }
     st.pos = K.posw;
     k::mla_decode(q, mla.shape_of(c), rows, K.xn, mla.w[static_cast<size_t>(c)][static_cast<size_t>(kMtpLayer)], K.lc, st, K.lsc, &K.pw, pair_parity, K.y);
   }
@@ -463,6 +570,102 @@ void GlmMtpDrafter::Impl::queue_block(int rows, bool head_h, const int32_t *pin,
     k::moe_decode(q, moe.shape_of(c), rows, K.xn, moe.w[static_cast<size_t>(c)][0], K.msc, &K.mw, moe_parity, K.y);
   }
   moe_parity ^= 1;
+}
+
+void GlmMtpDrafter::Impl::launch_segs(const std::vector<MtpSeg> &segs, int S, const std::vector<int> &ds, int chains, const int64_t *bounds, int32_t *picks) {
+  const int N = static_cast<int>(segs.size()), nd = static_cast<int>(ds.size()), rows = N * S;
+  const size_t row_bytes = static_cast<size_t>(H) * 2;
+  // pass 1: the embeddings and the hiddens (a padding row repeats the segment's last row), read before a launch
+  // writes the head
+  for (int c = 0; c < nc; ++c) {
+    auto &q = fab.compute(static_cast<size_t>(c));
+    Card &K = cards[static_cast<size_t>(c)];
+    q.memcpy(K.e, pin_e, static_cast<size_t>(rows) * row_bytes);
+    if (graph_on || norm_fuse) q.memcpy(K.map, pin_map, static_cast<size_t>(kMtpMapInts) * 4);
+    if (graph_on) {
+      row_gather(q, rows, H, K.map, head.card(c).out, K.keep, K.h);
+      continue;
+    }
+    for (int g = 0; g < N; ++g) {
+      const MtpSeg &sg = segs[static_cast<size_t>(g)];
+      const bf16 *src = sg.head_row < 0 ? K.keep + static_cast<size_t>(sg.state) * H : head.card(c).out + static_cast<size_t>(sg.head_row) * H;
+      q.memcpy(K.h + static_cast<size_t>(g * S) * H, src, static_cast<size_t>(sg.rows) * row_bytes);
+      for (int r = sg.rows; r < S; ++r) q.memcpy(K.h + static_cast<size_t>(g * S + r) * H, src + static_cast<size_t>(sg.rows - 1) * H, row_bytes);
+    }
+  }
+  queue_block(rows, false, pin_pos, N, N > 1 ? S : 0, bounds[0]);
+  if (nd > 0) {
+    // the drafting segments' last rows, packed: row j of the head's `out` = the j-th drafting segment's
+    for (int c = 0; c < nc; ++c) {
+      auto &q = fab.compute(static_cast<size_t>(c));
+      Card &K = cards[static_cast<size_t>(c)];
+      bf16 *out = head.card(c).out;
+      if (norm_fuse) {
+        map_norm(q, 0, nd, H, K.map + kMtpMapLast, K.x1, K.y, K.head_norm, eps, out);
+        continue;
+      }
+      for (int j = 0; j < nd; ++j) {
+        if (graph_on) {
+          map_norm(q, j, 1, H, K.map + kMtpMapLast, K.x1, K.y, K.head_norm, eps, out);
+          continue;
+        }
+        const size_t at = static_cast<size_t>(ds[static_cast<size_t>(j)] * S + segs[static_cast<size_t>(ds[static_cast<size_t>(j)])].rows - 1) * H;
+        add_norm(q, 1, H, K.x1 + at, K.y + at, nullptr, K.head_norm, eps, out + static_cast<size_t>(j) * H, H);
+      }
+    }
+    head.lm_pick(nd);
+    fab.compute(0).memcpy(picks, head.card(0).tokens, static_cast<size_t>(nd) * 4);
+  }
+  // the chain: one row per drafting sequence, from the pass before it (its normed hidden in `out`, its pick in the
+  // head's tokens, both read on the cards)
+  for (int i = 0; i < chains; ++i) {
+    for (int c = 0; c < nc; ++c)
+      k::embed_gather(fab.compute(static_cast<size_t>(c)), head.embed_table(c), head.card(c).tokens, nd, H, 1, cards[static_cast<size_t>(c)].e);
+    queue_block(nd, true, pin_pos + (N + i * nd) * k::kSegRec, nd, nd > 1 ? 1 : 0, bounds[1 + i]);
+    for (int c = 0; c < nc; ++c) {
+      Card &K = cards[static_cast<size_t>(c)];
+      add_norm(fab.compute(static_cast<size_t>(c)), nd, H, K.x1, K.y, nullptr, K.head_norm, eps, head.card(c).out, H);
+    }
+    head.lm_pick(nd);
+    fab.compute(0).memcpy(picks + static_cast<size_t>(i + 1) * nd, head.card(0).tokens, static_cast<size_t>(nd) * 4);
+  }
+}
+
+// launch_segs as one graph per card: recorded on the key's first call, replayed on the later ones (the pattern of
+// model.cpp's step graphs). Every card's graph is in flight with the others': the mailbox waits inside them pair up.
+// The picks go to card 0's `picks`.
+void GlmMtpDrafter::Impl::run_segs(const MtpGraphKey &key, const std::vector<MtpSeg> &segs, int S, const std::vector<int> &ds, int chains) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  auto it = graphs.find(key);
+  if (it == graphs.end() && !graph_failed) {
+    std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+    for (int c = 0; c < nc; ++c) g.emplace_back(fab.compute(static_cast<size_t>(c)).get_context(), fab.compute(static_cast<size_t>(c)).get_device());
+    const int pp = pair_parity, mp = moe_parity;
+    for (int c = 0; c < nc; ++c) g[static_cast<size_t>(c)].begin_recording(fab.compute(static_cast<size_t>(c)));
+    try {
+      launch_segs(segs, S, ds, chains, key.bounds.data(), cards[0].picks);
+    } catch (...) {
+      for (auto &one : g) one.end_recording();
+      pair_parity = pp, moe_parity = mp;
+      throw;
+    }
+    for (auto &one : g) one.end_recording();
+    const bool ends = pair_parity == key.end_pair() && moe_parity == key.end_moe();
+    pair_parity = pp, moe_parity = mp;  // recording ran nothing
+    if (!ends) throw std::logic_error("glm53 mtp: a recorded draft's launches do not end at its key's wire parities");
+    try {
+      std::vector<Exec> exec;
+      for (auto &one : g) exec.push_back(one.finalize());
+      if (graphs.size() >= kGraphCap) graphs.clear();  // none is in flight: every draft_segs call ends with a wait
+      it = graphs.emplace(key, std::move(exec)).first;
+    } catch (const std::exception &x) {
+      std::fprintf(stderr, "glm53 mtp: draft graph finalize: %s; the drafts run without a graph from here\n", x.what());
+      graph_failed = true;
+    }
+  }
+  if (it == graphs.end()) return launch_segs(segs, S, ds, chains, key.bounds.data(), cards[0].picks);
+  for (int c = 0; c < nc; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second[static_cast<size_t>(c)]);
+  pair_parity = key.end_pair(), moe_parity = key.end_moe();
 }
 
 // One wait for everything queued. Queued behind it, so read in that wait: the 1-row picks of the queued passes (card
@@ -618,7 +821,9 @@ std::vector<std::vector<int32_t>> GlmMtpDrafter::draft_segs(const std::vector<Mt
   if (rows > kRows || (N + chains * nd) * k::kSegRec > kPinInts || p.queued != 0 || (N > 1 && states() == 1))
     throw std::invalid_argument("glm53 mtp: a draft_segs call of " + std::to_string(N) + " segments, " + std::to_string(rows) + " rows");
   const auto bound_of = [&](int64_t need) { return std::min<int64_t>(p.cap, (need + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage); };
-  // pass 1: the records, the tokens' embeddings (a padding row repeats the segment's last row), the hiddens
+  const MtpGraphKey key = mtp_graph_key(segs, depth, p.pair_parity, p.moe_parity, p.cap);
+  std::vector<int64_t> bounds = key.bounds;  // each block's MLA bound; without the graphs: a page's, below
+  // pass 1: the records, the tokens' embeddings (a padding row repeats the segment's last row)
   std::fill(p.pin_pos, p.pin_pos + (N + chains * nd) * k::kSegRec, 0);
   int64_t need = 0;
   for (int g = 0; g < N; ++g) {
@@ -631,65 +836,43 @@ std::vector<std::vector<int32_t>> GlmMtpDrafter::draft_segs(const std::vector<Mt
       if (sg.pos + r == 0) std::memset(p.pin_e + static_cast<size_t>(g * S + r) * H, 0, static_cast<size_t>(H) * 2);  // position 0 has no token input
     }
   }
-  const size_t row_bytes = static_cast<size_t>(H) * 2;
-  for (int c = 0; c < p.nc; ++c) {
-    auto &q = p.fab.compute(static_cast<size_t>(c));
-    Impl::Card &K = p.cards[static_cast<size_t>(c)];
-    q.memcpy(K.e, p.pin_e, static_cast<size_t>(rows) * row_bytes);
-    for (int g = 0; g < N; ++g) {
-      const MtpSeg &sg = segs[static_cast<size_t>(g)];
-      const bf16 *src = sg.head_row < 0 ? K.keep + static_cast<size_t>(sg.state) * H : p.head.card(c).out + static_cast<size_t>(sg.head_row) * H;
-      q.memcpy(K.h + static_cast<size_t>(g * S) * H, src, static_cast<size_t>(sg.rows) * row_bytes);
-      for (int r = sg.rows; r < S; ++r) q.memcpy(K.h + static_cast<size_t>(g * S + r) * H, src + static_cast<size_t>(sg.rows - 1) * H, row_bytes);
+  if (!p.graph_on) bounds[0] = bound_of(need);
+  std::vector<int> ds;  // the drafting segments
+  for (int g = 0; g < N && nd > 0; ++g)
+    if (segs[static_cast<size_t>(g)].draft) ds.push_back(g);
+  // the chain passes' records: pass i has one row per drafting sequence, i positions after its last row
+  const auto chain_at = [&](int i, int j) {
+    const MtpSeg &sg = segs[static_cast<size_t>(ds[static_cast<size_t>(j)])];
+    return sg.pos + sg.rows + i;
+  };
+  for (int i = 0; i < chains; ++i) {
+    int32_t *rec = p.pin_pos + (N + i * nd) * k::kSegRec;
+    need = 0;
+    for (int j = 0; j < nd; ++j) {
+      rec[j * k::kSegRec + k::kSegPos] = static_cast<int32_t>(chain_at(i, j));
+      rec[j * k::kSegRec + k::kSegSlot] = segs[static_cast<size_t>(ds[static_cast<size_t>(j)])].state;
+      need = std::max(need, chain_at(i, j) + 1);
     }
+    if (!p.graph_on) bounds[static_cast<size_t>(1 + i)] = bound_of(need);
   }
-  p.queue_block(rows, false, p.pin_pos, N, N > 1 ? S : 0, bound_of(need));
+  if (p.graph_on || p.norm_fuse) mtp_seg_map(segs, S, nd > 0, p.pin_map);
+  std::vector<int32_t> picks(static_cast<size_t>(depth) * static_cast<size_t>(nd));
+  if (p.graph_on) {
+    p.run_segs(key, segs, S, ds, chains);
+    if (nd > 0) p.fab.compute(0).memcpy(picks.data(), p.cards[0].picks, picks.size() * 4);
+  } else {
+    p.launch_segs(segs, S, ds, chains, bounds.data(), picks.data());
+  }
   for (const MtpSeg &sg : segs) {
     Impl::State &st = p.states[static_cast<size_t>(sg.state)];
     for (int r = 0; r < S; ++r) st.ring_pos[(sg.pos + r) % k::kMlaRing] = r < sg.rows ? sg.pos + r : -1;
     st.pos = sg.pos + sg.rows;
     st.last_draft = -1;
   }
+  for (int i = 0; i < chains; ++i)
+    for (int j = 0; j < nd; ++j)
+      p.states[static_cast<size_t>(segs[static_cast<size_t>(ds[static_cast<size_t>(j)])].state)].ring_pos[chain_at(i, j) % k::kMlaRing] = -1;  // a draft's index row, not the text's
   p.last_rows = 1;
-  std::vector<int32_t> picks(static_cast<size_t>(depth) * static_cast<size_t>(nd));
-  std::vector<int> ds;  // the drafting segments
-  for (int g = 0; g < N && nd > 0; ++g)
-    if (segs[static_cast<size_t>(g)].draft) ds.push_back(g);
-  if (nd > 0) {
-    // the drafting segments' last rows, packed: row j of the head's `out` = the j-th drafting segment's
-    for (int c = 0; c < p.nc; ++c) {
-      Impl::Card &K = p.cards[static_cast<size_t>(c)];
-      for (int j = 0; j < nd; ++j) {
-        const size_t at = static_cast<size_t>(ds[static_cast<size_t>(j)] * S + segs[static_cast<size_t>(ds[static_cast<size_t>(j)])].rows - 1) * H;
-        add_norm(p.fab.compute(static_cast<size_t>(c)), 1, H, K.x1 + at, K.y + at, nullptr, K.head_norm, p.eps, p.head.card(c).out + static_cast<size_t>(j) * H, H);
-      }
-    }
-    p.head.lm_pick(nd);
-    p.fab.compute(0).memcpy(picks.data(), p.head.card(0).tokens, static_cast<size_t>(nd) * 4);
-  }
-  // the chain: one row per drafting sequence, from the pass before it (its normed hidden in `out`, its pick in the
-  // head's tokens, both read on the cards)
-  for (int i = 0; i < chains; ++i) {
-    int32_t *rec = p.pin_pos + (N + i * nd) * k::kSegRec;
-    need = 0;
-    for (int j = 0; j < nd; ++j) {
-      const MtpSeg &sg = segs[static_cast<size_t>(ds[static_cast<size_t>(j)])];
-      const int64_t at = sg.pos + sg.rows + i;
-      rec[j * k::kSegRec + k::kSegPos] = static_cast<int32_t>(at);
-      rec[j * k::kSegRec + k::kSegSlot] = sg.state;
-      need = std::max(need, at + 1);
-      p.states[static_cast<size_t>(sg.state)].ring_pos[at % k::kMlaRing] = -1;  // a draft's index row, not the text's
-    }
-    for (int c = 0; c < p.nc; ++c)
-      k::embed_gather(p.fab.compute(static_cast<size_t>(c)), p.head.embed_table(c), p.head.card(c).tokens, nd, H, 1, p.cards[static_cast<size_t>(c)].e);
-    p.queue_block(nd, true, rec, nd, nd > 1 ? 1 : 0, bound_of(need));
-    for (int c = 0; c < p.nc; ++c) {
-      Impl::Card &K = p.cards[static_cast<size_t>(c)];
-      add_norm(p.fab.compute(static_cast<size_t>(c)), nd, H, K.x1, K.y, nullptr, K.head_norm, p.eps, p.head.card(c).out, H);
-    }
-    p.head.lm_pick(nd);
-    p.fab.compute(0).memcpy(picks.data() + static_cast<size_t>(i + 1) * nd, p.head.card(0).tokens, static_cast<size_t>(nd) * 4);
-  }
   p.queued = 1;
   p.drain();  // one wait: the picks' copies above are queued before it
   for (int j = 0; j < nd; ++j) {
@@ -739,14 +922,9 @@ void GlmMtpDrafter::set_cursor(int state, const MtpCursor &c) {
 void GlmMtpDrafter::fork(int dst, int src, int64_t pos) {
   if (dst < 0 || dst >= states() || src < 0 || src >= states() || pos < 0 || pos > p_->cap) throw std::invalid_argument("glm53 mtp: fork: two states and a position of the context");
   if (dst == src) return;
-  const size_t P = p_->pages, n = static_cast<size_t>((pos + k::kMlaPage - 1) / k::kMlaPage), lat = k::mla_page_lat_elems(), kc = k::mla_page_kc_elems();
-  const size_t d = static_cast<size_t>(dst) * P, s = static_cast<size_t>(src) * P;
-  for (int c = 0; c < p_->nc; ++c) {
-    auto &q = p_->fab.compute(static_cast<size_t>(c));
-    const k::MlaCache &mc = p_->cards[static_cast<size_t>(c)].lc;
-    q.memcpy(mc.lat + d * lat, mc.lat + s * lat, n * lat * 2);
-    q.memcpy(mc.kc + d * kc, mc.kc + s * kc, n * kc * 2);
-  }
+  const size_t P = p_->pages, n = static_cast<size_t>((pos + k::kMlaPage - 1) / k::kMlaPage);
+  for (int c = 0; c < p_->nc; ++c)
+    k::mla_copy_pages(p_->fab.compute(static_cast<size_t>(c)), p_->cards[static_cast<size_t>(c)].lc, static_cast<size_t>(dst) * P, static_cast<size_t>(src) * P, n);
 }
 
 int64_t GlmMtpDrafter::vram_bytes(int card) const {
@@ -755,8 +933,9 @@ int64_t GlmMtpDrafter::vram_bytes(int card) const {
 }
 
 int64_t GlmMtpDrafter::state_bytes(int card) const {
-  (void)card;
-  return static_cast<int64_t>(p_->pages * (k::mla_page_lat_elems() + k::mla_page_kc_elems()) * 2 + p_->pages * 4 + kRingElems * 2 + static_cast<size_t>(p_->H) * 2);
+  const bool i8 = p_->cards.at(static_cast<size_t>(card)).lc.lat8 != nullptr;
+  return static_cast<int64_t>(p_->pages * (k::mla_page_lat_bytes(i8) + k::mla_page_scale_bytes(i8) + k::mla_page_kc_elems() * 2) + p_->pages * 4 + kRingElems * 2 +
+                              static_cast<size_t>(p_->H) * 2);
 }
 
 }  // namespace xenithium::arch::glm53

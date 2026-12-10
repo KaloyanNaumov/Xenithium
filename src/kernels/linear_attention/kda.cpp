@@ -68,7 +68,11 @@ inline esimd::simd<float, kVR> dot4(const bf16 *rows, const esimd::simd<float, k
 // slot's copy; one segment on slot 0 (the default) loads once before row 0 and stores once after the last row, as before.
 // The (segment, head) grid (XEN_KDA_SEG_GRID): work-group g hc + h runs segment g's rows of head h, so it meets one
 // segment start (its first row) and stores once. One kernel for both grids: a work-group's rows are [t0, t1).
-sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc, const KdaSegs &sg = {}) {
+// sn, snap (kda.hpp KdaSnap): snap 1 = a segment start also writes the state it loaded to the slot's snapshot copy (the
+// state before the call: every work-item writes its own S rows and tail channels, so the copy is whole); snap 2 = a
+// segment start loads from the slot's snapshot copy, and the stores go to the live state as always.
+sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc, const KdaSegs &sg = {},
+                 const KdaSnap &sn = {}, int snap = 0) {
   const int W = s.width(), CC = s.qkv_n(), R = s.rank, ldp = w.qkv.n, ldl = w.lr.n;
   const float lb = s.gate_lower_bound, scale = 1.f / std::sqrt(static_cast<float>(kD));
   const float *proj = sc.proj, *lrp = sc.lr, *conv = w.conv, *av = w.a, *dtb = w.dt_bias, *nw = w.norm;
@@ -83,6 +87,8 @@ sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &
   const bool grid = n_seg > 1 && (sg.grid < 0 ? seg_grid_env() : sg.grid != 0);
   const int grp_rows = grid ? seg_rows : rows;  // the rows of one work-group
   const size_t groups = static_cast<size_t>(grid ? n_seg : 1) * hc;
+  float *zS = sn.S, *zW = sn.win;
+  const size_t z_el = sn.stride;
   return q.parallel_for<KdaCoreK>(sycl::nd_range<1>(groups * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kSlm>();
     const int grp = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
@@ -114,12 +120,27 @@ sycl::event core(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &
         const size_t slot = segs ? static_cast<size_t>(rec[static_cast<size_t>(seg_rows > 0 ? t / seg_rows : 0) * rstride + kSegSlot]) : 0;
         Sp = S + slot * s_el + static_cast<size_t>(c0) * kD;
         wp = win + slot * w_el;
+        const float *Sl = Sp, *wl = wp;      // the load's source: the live state, or the slot's snapshot copy (snap 2)
+        float *Sz = nullptr, *wz = nullptr;  // the slot's snapshot copy: this item's S rows, the conv tail
+        if (snap != 0) {
+          Sz = zS + slot * z_el + static_cast<size_t>(c0) * kD;
+          wz = zW + slot * z_el;
+          if (snap == 2) Sl = Sz, wl = wz;
+        }
 #pragma unroll
-        for (int j = 0; j < kVR; ++j) Sb.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(Sp + j * kD);
+        for (int j = 0; j < kVR; ++j) Sb.template select<kD, 1>(j * kD) = esimd::block_load<float, kD>(Sl + j * kD);
 #pragma unroll
         for (int G = 0; G < 3; ++G)
 #pragma unroll
-          for (int j = 0; j < 3; ++j) tail[G][j] = esimd::block_load<float, kVR>(wp + static_cast<size_t>(j) * CC + ch[G]);
+          for (int j = 0; j < 3; ++j) tail[G][j] = esimd::block_load<float, kVR>(wl + static_cast<size_t>(j) * CC + ch[G]);
+        if (snap == 1) {  // the state before the call -> the snapshot
+#pragma unroll
+          for (int j = 0; j < kVR; ++j) esimd::block_store<float, kD>(Sz + j * kD, Sb.template select<kD, 1>(j * kD));
+#pragma unroll
+          for (int G = 0; G < 3; ++G)
+#pragma unroll
+            for (int j = 0; j < 3; ++j) esimd::block_store<float, kVR>(wz + static_cast<size_t>(j) * CC + ch[G], tail[G][j]);
+        }
       }
       const int pb = (t & 1) * kRowF;  // this row's SLM copy
       const float *pr = proj + static_cast<size_t>(t) * ldp, *lr = lrp + static_cast<size_t>(t) * ldl;
@@ -207,25 +228,29 @@ void check_args(const char *fn, const KdaShape &s, const KdaWeights &w, const Kd
 }  // namespace
 
 KdaEvents kda_decode(sycl::queue &q, const KdaShape &s, int rows, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,
-                     const PairWire *wire, int wire_parity, bf16 *out, const KdaSegs &segs) {
+                     const PairWire *wire, int wire_parity, bf16 *out, const KdaSegs &segs, const KdaSnap &save) {
   if (rows < 1 || rows > s.rows_cap || rows > kStepRows32) throw std::invalid_argument("kda_decode: rows 1..rows_cap (at most 32)");
   check_args("kda_decode", s, w, st, sc, wire != nullptr);
   if (segs.seg_rows < 0 || segs.seg_rows > rows || (segs.seg_rows != 0 && (!segs.rec || segs.stride < kSegRec)))
     throw std::invalid_argument("kda_decode: segments of 1..rows rows need records (stride >= kSegRec)");
+  if (save.S && (!save.win || (save.stride == 0 && segs.seg_rows != 0 && segs.seg_rows < rows)))
+    throw std::invalid_argument("kda_decode: a snapshot needs both buffers, and a copy per slot for more than one segment");
   KdaEvents e;
   e.qkv = dense_gemm(q, rows, x, w.qkv, sc.proj);
   e.lr = dense_gemm(q, rows, x, w.lr, sc.lr);
-  e.core = core(q, s, rows, w, st, sc, segs);
+  e.core = core(q, s, rows, w, st, sc, segs, save, save.S ? 1 : 0);
   e.out = dense_gemm(q, rows, sc.core, w.out, sc.partial);
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
 
-sycl::event kda_replay(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc, const KdaSegs &segs) {
+sycl::event kda_replay(sycl::queue &q, const KdaShape &s, int rows, const KdaWeights &w, const KdaState &st, const KdaScratch &sc, const KdaSegs &segs,
+                       const KdaSnap &from) {
   if (rows < 1 || rows > s.rows_cap || rows > kStepRows32) throw std::invalid_argument("kda_replay: rows 1..rows_cap (at most 32)");
   check_args("kda_replay", s, w, st, sc, s.cards > 1);
   if (segs.seg_rows != 0) throw std::invalid_argument("kda_replay: the rows of one sequence");
-  return core(q, s, rows, w, st, sc, segs);
+  if (from.S && !from.win) throw std::invalid_argument("kda_replay: a snapshot needs both buffers");
+  return core(q, s, rows, w, st, sc, segs, from, from.S ? 2 : 0);
 }
 
 KdaEvents kda_rows(sycl::queue &q, const KdaShape &s, int m, const bf16 *x, const KdaWeights &w, const KdaState &st, const KdaScratch &sc,

@@ -227,7 +227,7 @@ struct Bench {
     std::vector<int32_t> pt(pages);
     std::iota(pt.begin(), pt.end(), 0);
     const size_t ring = static_cast<size_t>(k::kMlaRing) * k::kMlaRingRow;
-    c.lat = static_cast<bf16 *>(dev(pages * k::mla_page_lat_elems() * 2));
+    k::mla_alloc_latent(c, pages, k::mla_int8(), [&](size_t bytes) { return dev(bytes); });  // XEN_MLA_INT8=0: the bf16 latent
     c.kc = static_cast<bf16 *>(dev(pages * k::mla_page_kc_elems() * 2));
     c.ring = static_cast<bf16 *>(dev(ring * 2));
     c.pages = up(pt.data(), pt.size());
@@ -293,7 +293,7 @@ struct Bench {
     const int nblk = (p + 1) / k::kMlaPool;
     const bool sel = nblk > k::kMlaTopPools;
     const int nt = sel ? k::kMlaTopPools * k::kMlaPool + (p + 1 - nblk * k::kMlaPool) : p + 1;
-    return static_cast<size_t>(nt) * kLat * 2 + (sel ? static_cast<size_t>(nblk) * kID * 2 : 0);
+    return static_cast<size_t>(nt) * k::mla_lat_token_bytes(k::mla_int8()) + (sel ? static_cast<size_t>(nblk) * kID * 2 : 0);
   }
 
   void time(int ctx) {
@@ -359,8 +359,8 @@ int main() {
     std::printf("device %zu: %s, pci %04x:%02x:%02x.%x\n", card, info.name.c_str(), info.pci_domain, info.pci_bus, info.pci_device, info.pci_function);
     xenithium::Fabric f(loader, {card});
     const Layer L = load_layer();
-    std::printf("MLA decode bench: %s weights, cards 1 x 32 q heads (the TP2 half), 1 row. The two-card pair_reduce is not included.\n",
-                L.real ? "real layer-3" : "synthetic");
+    std::printf("MLA decode bench: %s weights, %s latent, cards 1 x 32 q heads (the TP2 half), 1 row. The two-card pair_reduce is not included.\n",
+                L.real ? "real layer-3" : "synthetic", k::mla_int8() ? "int8" : "bf16 (XEN_MLA_INT8=0)");
     Bench b(f, L);
     std::printf("weights per card: %.2f MB\n", b.weight_bytes() / 1e6);
     int filled = 0;

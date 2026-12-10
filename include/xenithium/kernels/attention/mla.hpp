@@ -23,7 +23,9 @@
 //
 // Cache (one layer, one card; every card holds every token): pages of 64 tokens named by a per-slot device page table
 // (logical page -> physical page). One page id names the latent rows [64][512] bf16 and the pooled keys [16][128] bf16 of
-// its 64 tokens. The ring holds the raw [key | gate] rows of each slot's last 16 positions (by position % 16): a pool
+// its 64 tokens. With MlaCache::lat8 (XEN_MLA_INT8, the default; the format is in mla_ref.hpp) the latent rows are int8
+// codes [64][512] with one fp16 scale per token [64]: prep rounds the latent to bf16 as before, then stores its codes
+// and scale; the attention widens 16 codes x scale into the bf16 tile that serves the scores and P V. The ring holds the raw [key | gate] rows of each slot's last 16 positions (by position % 16): a pool
 // reads its first members from it when they are older than the step. A row reads only positions <= its own, all
 // written before they are read (prep runs first). A rejected speculative row's state is rewritten when the real token at
 // its position comes. The ring is right for a step that starts at position p only when no earlier write reached
@@ -88,8 +90,10 @@ struct MlaWeights {
 // The sequences' state for one layer on this card. Pools are indexed by physical page and shared by every slot; each
 // slot (rows.hpp) has its own page table row and ring.
 struct MlaCache {
-  mla_bf16 *lat = nullptr;          // [pages][64][512]
-  mla_bf16 *kc = nullptr;           // [pages][16][128] pooled keys: pool b at page b / 16, row b % 16
+  mla_bf16 *lat = nullptr;          // [pages][64][512] the bf16 latent; null with lat8
+  int8_t *lat8 = nullptr;           // [pages][64][512] the int8 latent's codes; null with lat
+  sycl::half *lscale = nullptr;     // [pages][64] the codes' scale per token (with lat8)
+  mla_bf16 *kc = nullptr;          // [pages][16][128] pooled keys: pool b at page b / 16, row b % 16
   mla_bf16 *ring = nullptr;         // [slots][16][256] raw key | gate, row position % 16
   const int32_t *pages = nullptr;   // [slots][slot_pages]: logical page -> physical page (device)
   int max_tokens = 0;               // capacity per slot: logical pages x 64
@@ -97,6 +101,18 @@ struct MlaCache {
 };
 size_t mla_page_lat_elems();  // 64 x 512
 size_t mla_page_kc_elems();   // 16 x 128
+// The latent buffers of a cache of `pages` pages from alloc(bytes): codes and scales (int8), or bf16 values.
+template <typename Alloc>
+void mla_alloc_latent(MlaCache &c, size_t pages, bool int8, Alloc &&alloc) {
+  if (int8) {
+    c.lat8 = static_cast<int8_t *>(alloc(pages * mla_page_lat_bytes(true)));
+    c.lscale = static_cast<sycl::half *>(alloc(pages * mla_page_scale_bytes(true)));
+  } else {
+    c.lat = static_cast<mla_bf16 *>(alloc(pages * mla_page_lat_bytes(false)));
+  }
+}
+// Pages [dst, dst + n) get the latent rows (bf16, or codes and scales) and the pooled keys of pages [src, src + n).
+void mla_copy_pages(sycl::queue &q, const MlaCache &c, size_t dst, size_t src, size_t n);
 
 // Decode scratch for R = rows_cap rows (the GEMM outputs hold row_shape(rows) rows).
 struct MlaScratch {

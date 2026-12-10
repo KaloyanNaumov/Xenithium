@@ -25,10 +25,12 @@
 // The drafter takes the types from the manifest: the three formats load with no option.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "xenithium/arch/glm53/arch.hpp"
@@ -152,6 +154,69 @@ struct MtpCursor {
   int64_t pos = 0;
   int64_t ring_pos[16] = {};
 };
+
+// ---- a draft_segs call's graph: the host side (the launches: mtp_drafter.cpp) ------------------------------------------
+
+// The MLA bound of a block whose rows end before position `need`, in a graph: a bucket at or above the eager bound
+// (`need` rounded up to a page) and on its side of kMlaMaxSel (mla_decode selects only past it). The kernels read the
+// true positions on the card: a bucket changes the score grid's size and no result. cap: a multiple of a page.
+inline int64_t mtp_bound_bucket(int64_t need, int64_t cap) {
+  const int64_t page = kernels::kMlaPage, eager = std::min(cap, (need + page - 1) / page * page);
+  if (eager <= kernels::kMlaMaxSel) return std::min(cap, kernels::kMlaMaxSel / page * page);
+  return std::min(cap, (need + 65535) / 65536 * 65536);
+}
+
+// The key of a draft_segs call's recorded graph: every host value that its launches hold. What else a call changes is
+// read again by a replay: the segment records (positions, states), the embeddings and the row map (mtp_seg_map).
+struct MtpGraphKey {
+  int segs = 0;      // the segments
+  int seg_rows = 0;  // the longest segment's rows: the others are padded to it
+  int drafting = 0;  // the segments that draft
+  int depth = 0;     // the drafts of each (0 with no drafting segment)
+  int pair_parity = 0, moe_parity = 0;  // the wires' parities before the first block
+  std::vector<int64_t> bounds;          // each block's mtp_bound_bucket: the first pass, then the depth - 1 chain passes
+  // The parities after the call: a block's attention uses the pair wire once and its MoE the MoE wire once.
+  int end_pair() const { return pair_parity ^ static_cast<int>(bounds.size() & 1); }
+  int end_moe() const { return moe_parity ^ static_cast<int>(bounds.size() & 1); }
+  bool operator<(const MtpGraphKey &o) const {
+    return std::tie(segs, seg_rows, drafting, depth, pair_parity, moe_parity, bounds) <
+           std::tie(o.segs, o.seg_rows, o.drafting, o.depth, o.pair_parity, o.moe_parity, o.bounds);
+  }
+};
+
+// segs, depth: a draft_segs call's (depth >= 0). cap: the drafter's cache positions.
+inline MtpGraphKey mtp_graph_key(const std::vector<MtpSeg> &segs, int depth, int pair_parity, int moe_parity, int64_t cap) {
+  MtpGraphKey key;
+  key.segs = static_cast<int>(segs.size());
+  for (const MtpSeg &g : segs) key.seg_rows = std::max(key.seg_rows, g.rows), key.drafting += g.draft && depth > 0;
+  key.depth = key.drafting > 0 ? depth : 0;
+  key.pair_parity = pair_parity, key.moe_parity = moe_parity;
+  int64_t need = 0;
+  for (const MtpSeg &g : segs) need = std::max(need, g.pos + key.seg_rows);
+  key.bounds.push_back(mtp_bound_bucket(need, cap));
+  for (int i = 1; i < key.depth; ++i) {  // chain pass i: one row per drafting segment, i positions after its last row
+    need = 0;
+    for (const MtpSeg &g : segs)
+      if (g.draft) need = std::max(need, g.pos + g.rows + i);
+    key.bounds.push_back(mtp_bound_bucket(need, cap));
+  }
+  return key;
+}
+
+// The row map of a draft_segs call (kMtpMapInts ints, copied to every card before the launches):
+//   [r], r < segments x seg_rows   the source of the first pass's hidden row r: a row of the head's `out`, or
+//                                  -1 - state = that state's kept row. A padding row repeats its segment's last row.
+//   [kMtpMapLast + j]              the row of the first pass that is the j-th drafting segment's last row; its normed
+//                                  hidden goes to row j of the head's `out`, its pick to entry j of the tokens
+inline constexpr int kMtpMapLast = 32, kMtpMapInts = 64;
+inline void mtp_seg_map(const std::vector<MtpSeg> &segs, int seg_rows, bool drafts, int32_t *map) {
+  int j = 0;
+  for (int g = 0; g < static_cast<int>(segs.size()); ++g) {
+    const MtpSeg &sg = segs[static_cast<size_t>(g)];
+    for (int r = 0; r < seg_rows; ++r) map[g * seg_rows + r] = sg.head_row < 0 ? -1 - sg.state : sg.head_row + std::min(r, sg.rows - 1);
+    if (drafts && sg.draft) map[kMtpMapLast + j++] = g * seg_rows + sg.rows - 1;
+  }
+}
 
 // Block 45 on the trunk's cards (TP2 or TP4, as the trunk): every routed expert in VRAM as a card blob, the dense
 // tensors split as the trunk's MLA / MoE layers, its own MLA cache (one sequence) and its own wires. The embedding

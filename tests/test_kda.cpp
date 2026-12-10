@@ -18,6 +18,8 @@
 // - several sequences in one call (KdaSegs): 4 sequences on 4 state slots, one step of 4 segments of 1, 2 and 3 rows.
 //   One work-group per (segment, head) (XEN_KDA_SEG_GRID, the default) and one per head give the same bits (y, out,
 //   every slot's S and conv tail), and both give the bits of each sequence's rows in a call of their own.
+// - a verify step's snapshot and recovery in the cores (KdaSnap, glm53 XEN_KDA_INLINE_SAVE) against the copies' way
+//   (test_inline_save): the same snapshot, step and recovered states, bit for bit.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -121,6 +123,8 @@ struct Card {
   k::PairRowsWire rwire;  // kda_rows' sum
   bf16 *x = nullptr, *out = nullptr;
   int32_t *seg = nullptr;  // [kSlots][kSegRec]: the segment records
+  float *snap = nullptr;   // [kSlots][S | conv tail]: KdaSnap
+  k::KdaSnap snap_of() const { return k::KdaSnap{snap, snap + k::kda_S_elems(s), k::kda_S_elems(s) + k::kda_win_elems(s)}; }
   std::vector<void *> mem;
 };
 template <typename T>
@@ -214,6 +218,7 @@ Card make_card(xenithium::Fabric &f, int c, const Layer &m, int cards) {
   d.st.S = static_cast<float *>(dev(kSlots * k::kda_S_elems(s) * 4));
   d.st.win = static_cast<float *>(dev(kSlots * k::kda_win_elems(s) * 4));
   d.seg = static_cast<int32_t *>(dev(kSlots * k::kSegRec * 4));
+  d.snap = static_cast<float *>(dev(kSlots * (k::kda_S_elems(s) + k::kda_win_elems(s)) * 4));
   d.sc.proj = static_cast<float *>(dev(kR * s.qkv_n() * 4));
   d.sc.lr = static_cast<float *>(dev(kR * s.lr_n() * 4));
   d.sc.core = static_cast<bf16 *>(dev(kR * W * 2));
@@ -377,7 +382,9 @@ struct SegRun {
   bool operator==(const SegRun &o) const { return y == o.y && out == o.out && S == o.S && win == o.win; }
 };
 // One kda_decode on every card: the rows of the tokens `tok`, the segments from record seg0 on. parity: the wire's.
-void segs_call(std::vector<Card> &cards, const std::vector<float> &x, const std::vector<int> &tok, int seg0, int seg_rows, int grid, int &parity) {
+// save: the cores write the states before the call to the cards' snapshots (KdaSnap).
+void segs_call(std::vector<Card> &cards, const std::vector<float> &x, const std::vector<int> &tok, int seg0, int seg_rows, int grid, int &parity,
+               bool save = false) {
   const int C = static_cast<int>(cards.size()), H = cards[0].s.hidden;
   std::vector<float> xs;
   for (const int t : tok) xs.insert(xs.end(), x.begin() + static_cast<size_t>(t) * H, x.begin() + static_cast<size_t>(t + 1) * H);
@@ -385,7 +392,7 @@ void segs_call(std::vector<Card> &cards, const std::vector<float> &x, const std:
   for (auto &d : cards) d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
   for (auto &d : cards)
     k::kda_decode(*d.q, d.s, static_cast<int>(tok.size()), d.x, d.w, d.st, d.sc, C > 1 ? &d.wire : nullptr, parity, d.out,
-                  k::KdaSegs{d.seg + static_cast<size_t>(seg0) * k::kSegRec, k::kSegRec, seg_rows, grid});
+                  k::KdaSegs{d.seg + static_cast<size_t>(seg0) * k::kSegRec, k::kSegRec, seg_rows, grid}, save ? d.snap_of() : k::KdaSnap{});
   for (auto &d : cards) d.q->wait_and_throw();
   parity ^= 1;
 }
@@ -416,9 +423,11 @@ void segs_states(std::vector<Card> &cards, SegRun &r) {
     r.win.push_back(rd(*d.q, d.st.win, kSlots * k::kda_win_elems(d.s)));
   }
 }
-SegRun run_segs(std::vector<Card> &cards, const std::vector<float> &x, int sr, int grid, int &parity) {
+// before: the states before the step, when asked for. save: the step's cores write the snapshots (KdaSnap).
+SegRun run_segs(std::vector<Card> &cards, const std::vector<float> &x, int sr, int grid, int &parity, SegRun *before = nullptr, bool save = false) {
   const int C = static_cast<int>(cards.size()), H = cards[0].s.hidden, W = cards[0].s.width();
   segs_history(cards, x, parity);
+  if (before) segs_states(cards, *before);
   SegRun r;
   r.y.assign(C, std::vector<float>(static_cast<size_t>(kSlots) * sr * W));
   r.out.assign(C, std::vector<float>(static_cast<size_t>(kSlots) * sr * H));
@@ -436,11 +445,68 @@ SegRun run_segs(std::vector<Card> &cards, const std::vector<float> &x, int sr, i
       take(g * sr, sr);
     }
   } else {
-    segs_call(cards, x, segs_tokens(0, kSlots, sr), 0, sr, grid, parity);
+    segs_call(cards, x, segs_tokens(0, kSlots, sr), 0, sr, grid, parity, save);
     take(0, kSlots * sr);
   }
   segs_states(cards, r);
   return r;
+}
+
+// A verify step's snapshot and recovery in the cores (KdaSnap; glm53 XEN_KDA_INLINE_SAVE) against the copies' way: a
+// step of 4 sequences x sr rows, then sequence g keeps 1 + g % sr rows (sr rows: all of them, no recovery).
+//   the copies   the states before the step (read here), the step, then per recovered sequence its state back and
+//                kda_replay of its kept rows
+//   inline       the step's cores write the snapshots; kda_replay loads a slot's snapshot and stores the live state
+// The same bits: the snapshots = the states before the step, the step's y and out, every slot's S and conv tail after
+// the step and after the recoveries. The inline step runs on both grids.
+void test_inline_save(std::vector<Card> &cards, const std::vector<float> &x, const char *tag, int sr, int &parity) {
+  const int C = static_cast<int>(cards.size());
+  char what[320];
+  const auto replay = [&](int g, bool from_snap) {
+    for (auto &d : cards) {
+      k::KdaScratch ks = d.sc;  // the step's projection rows of segment g
+      ks.proj = d.sc.proj + static_cast<size_t>(g) * sr * d.s.qkv_n(), ks.lr = d.sc.lr + static_cast<size_t>(g) * sr * d.s.lr_n();
+      k::kda_replay(*d.q, d.s, 1 + g % sr, d.w, d.st, ks, k::KdaSegs{d.seg + static_cast<size_t>(g) * k::kSegRec, k::kSegRec, 0}, from_snap ? d.snap_of() : k::KdaSnap{})
+          .wait();
+    }
+  };
+  SegRun before, want;
+  const SegRun plain = run_segs(cards, x, sr, 0, parity, &before);
+  for (int g = 0; g < kSlots; ++g) {
+    if (1 + g % sr == sr) continue;
+    for (int c = 0; c < C; ++c) {  // the slot's state back
+      const Card &d = cards[c];
+      const size_t ns = k::kda_S_elems(d.s), nw = k::kda_win_elems(d.s), sl = static_cast<size_t>(kSeqSlot[g]);
+      d.q->memcpy(d.st.S + sl * ns, before.S[c].data() + sl * ns, ns * 4).wait();
+      d.q->memcpy(d.st.win + sl * nw, before.win[c].data() + sl * nw, nw * 4).wait();
+    }
+    replay(g, false);
+  }
+  segs_states(cards, want);
+  for (const int grid : {0, 1}) {
+    for (auto &d : cards) d.q->memset(d.snap, 0, kSlots * (k::kda_S_elems(d.s) + k::kda_win_elems(d.s)) * 4).wait();
+    SegRun before2, got;
+    const SegRun step = run_segs(cards, x, sr, grid, parity, &before2, true);
+    bool snap_ok = before2.S == before.S && before2.win == before.win;
+    for (int c = 0; c < C; ++c) {
+      const Card &d = cards[c];
+      const size_t ns = k::kda_S_elems(d.s), nw = k::kda_win_elems(d.s);
+      const auto sn = rd(*d.q, d.snap, kSlots * (ns + nw));
+      for (size_t sl = 0; sl < kSlots; ++sl)
+        snap_ok = snap_ok && std::equal(sn.begin() + sl * (ns + nw), sn.begin() + sl * (ns + nw) + ns, before.S[c].begin() + sl * ns) &&
+                  std::equal(sn.begin() + sl * (ns + nw) + ns, sn.begin() + (sl + 1) * (ns + nw), before.win[c].begin() + sl * nw);
+    }
+    std::snprintf(what, sizeof what, "%s: %d sequences x %d rows, grid %d: the cores' snapshots hold the states before the step (S, conv tail)", tag, kSlots, sr, grid);
+    expect(snap_ok, what);
+    std::snprintf(what, sizeof what, "%s: %d sequences x %d rows, grid %d: the step with the snapshots gives the bits of the step without (y, out, S, conv tail)", tag, kSlots, sr, grid);
+    expect(step == plain, what);
+    for (int g = 0; g < kSlots; ++g)
+      if (1 + g % sr < sr) replay(g, true);
+    segs_states(cards, got);
+    std::snprintf(what, sizeof what, "%s: %d sequences x %d rows, grid %d: kda_replay from the snapshot gives the bits of the state back + kda_replay (every slot's S, conv tail)", tag,
+                  kSlots, sr, grid);
+    expect(want.S != plain.S && got.S == want.S && got.win == want.win, what);
+  }
 }
 
 // The last test of a case: it leaves the wire's parity as it comes.
@@ -454,6 +520,7 @@ void test_segs(std::vector<Card> &cards, const std::vector<float> &x, const char
     std::snprintf(what, sizeof what, "%s: %d sequences x %d row(s), one work-group per (segment, head): the bits of one per head (y, out, S, conv tail)", tag, kSlots, sr);
     expect(grid == heads, what);
   }
+  for (int sr = 2; sr <= 3; ++sr) test_inline_save(cards, x, tag, sr, parity);
   for (auto &d : cards)
     if (d.wire.error) expect(rd(*d.q, d.wire.error, 1)[0] == 0, "segments: no timed-out wait");
 }

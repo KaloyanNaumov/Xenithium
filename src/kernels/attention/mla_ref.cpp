@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -70,6 +71,36 @@ void rmsnorm(const double *x, const float *w, int n, float eps, bool bf, float *
 
 }  // namespace
 
+uint16_t mla_lat_quant(const float *b, int8_t *codes) {
+  float amax = 0;
+  for (int i = 0; i < kMlaLat; ++i) amax = std::max(amax, std::fabs(b[i]));
+  const _Float16 hs = static_cast<_Float16>(amax * kMlaI8Inv);
+  const float sf = static_cast<float>(hs);
+  const float is = sf > 0 ? 1.f / sf : 0.f;
+  for (int i = 0; i < kMlaLat; ++i) codes[i] = static_cast<int8_t>(std::clamp(std::nearbyint(b[i] * is), -127.f, 127.f));
+  uint16_t bits;
+  std::memcpy(&bits, &hs, 2);
+  return bits;
+}
+
+float mla_lat_value(int8_t code, uint16_t scale_bits) {
+  _Float16 hs;
+  std::memcpy(&hs, &scale_bits, 2);
+  return bf16_value(bf16_bits(static_cast<float>(code) * static_cast<float>(hs)));
+}
+
+void mla_ref_truncate(MlaRefState &st, int n) {
+  st.n = n;
+  st.lat.resize(static_cast<size_t>(n) * kMlaLat);
+  st.key.resize(static_cast<size_t>(n) * kMlaIdxDim);
+  st.gate.resize(static_cast<size_t>(n) * kMlaIdxDim);
+  st.pooled.resize(static_cast<size_t>(n / kMlaPool) * kMlaIdxDim);
+  if (!st.lscale.empty()) {
+    st.lat8.resize(static_cast<size_t>(n) * kMlaLat);
+    st.lscale.resize(static_cast<size_t>(n));
+  }
+}
+
 std::vector<int> mla_ref_select(const float *score, int n, int k) {
   std::vector<int> id(n);
   std::iota(id.begin(), id.end(), 0);
@@ -105,6 +136,13 @@ void mla_ref_store(const MlaRefWeights &w, const float *x, MlaRefState &st, cons
   rmsnorm(kv.data(), w.kv_norm, L, w.eps, bf, lat.data());
   if (lc)
     for (auto &v : lat) v = h16(v);
+  if (bf && opt.lat_i8) {
+    int8_t codes[kMlaLat];
+    const uint16_t sb = mla_lat_quant(lat.data(), codes);
+    for (int i = 0; i < L; ++i) lat[i] = mla_lat_value(codes[i], sb);
+    st.lat8.insert(st.lat8.end(), codes, codes + L);
+    st.lscale.push_back(sb);
+  }
   {
     double mean = 0, var = 0;
     for (int i = 0; i < ID; ++i) mean += ik[i];

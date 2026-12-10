@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/kernels/attention/mla_ref.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -377,6 +378,7 @@ void synthetic_checkpoint() {
   {
     m::DeployParams dp;
     dp.vram_gib = 31.85;  // the B70's free memory (util/cards.hpp), not this host's card
+    setenv("XEN_MLA_INT8", "0", 1);  // the bf16 latent first: the budget before the int8 latent
     const auto b = arch->budget(ck, dp);
     expect(b.experts_per_card == 12096 && std::abs(b.expert_bytes * 12096 - 46270513152.0) < 1, "budget: 12,096 expert card blobs per card, 46,270,513,152 B (spec 5.2)");
     expect(b.kv_bytes_per_token == 11 * (512 * 2 + 128 * 2 / 4), "budget: latent cache 11 x (512 bf16 + 128 bf16 / 4 tokens) = 11,968 B per token per card");
@@ -406,7 +408,29 @@ void synthetic_checkpoint() {
                " more hot experts per card");
     m::DeployParams bad;
     bad.kv_bytes = 1;
-    expect(throws([&] { arch->budget(ck, bad); }), "budget: an 8-bit latent cache is refused (bf16 only in this build)");
+    expect(throws([&] { arch->budget(ck, bad); }), "budget: kv_bytes 1 is refused (XEN_MLA_INT8 picks the latent cache's format)");
+    // The int8 latent (XEN_MLA_INT8, the default): 514 B per token and layer in place of 1,024 B. 4 cards, 4 slots of
+    // 32K context (131,072 tokens per card): 11 layers free 0.685 GiB per card; a drafter cache per slot (1 layer, not
+    // in this budget) frees 0.062 GiB more.
+    namespace k = xenithium::kernels;
+    m::DeployParams s4 = d4;
+    s4.context = 32768;
+    s4.seqs = 4;
+    const auto bf = arch->budget(ck, s4);
+    unsetenv("XEN_MLA_INT8");
+    const bool on = k::mla_int8();
+    const auto i8 = arch->budget(ck, s4);
+    setenv("XEN_MLA_INT8", "1", 1);
+    const auto i8_1 = arch->budget(ck, s4);
+    const double tokens = 131072, trunk = 11 * 510 * tokens, drafter = 510 * tokens, gib = static_cast<double>(1ull << 30);
+    expect(on && k::mla_lat_token_bytes(false) == 1024 && k::mla_lat_token_bytes(true) == 514 && i8.kv_bytes_per_token == 11 * (512 + 2 + 128 * 2 / 4) &&
+               i8_1.kv_bytes_per_token == i8.kv_bytes_per_token && bf.kv_bytes_per_token == 11 * (512 * 2 + 128 * 2 / 4),
+           "budget: the int8 latent is the default: 11 x (512 codes + 1 fp16 scale + 128 bf16 / 4 tokens) = 6,358 B per token per card; XEN_MLA_INT8=0: 11,968 B");
+    const int64_t more = i8.hot_experts_fit - bf.hot_experts_fit, want = static_cast<int64_t>(trunk / bf.expert_bytes);
+    expect(std::abs(bf.resident_non_expert - i8.resident_non_expert - trunk) < 1 && std::abs(trunk / gib - 0.685) < 0.0005 && std::abs(drafter / gib - 0.062) < 0.0005 &&
+               (more == want || more == want + 1),
+           "budget, 4 cards x 4 slots x 32K: the int8 latent frees 0.685 GiB per card (" + std::to_string(more) + " more hot experts per card; with the drafter's 0.062 GiB " +
+               std::to_string(static_cast<int64_t>((trunk + drafter) / bf.expert_bytes)) + ")");
   }
   fs::remove_all(pk.dir);
 

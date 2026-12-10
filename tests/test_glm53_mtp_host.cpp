@@ -2,7 +2,8 @@
 //   (a) the expert repack: Q2_K / Q3_K / Q4_K blocks -> the types of the three sidecar formats -> fp32 against the
 //       source's fp32 values;
 //   (b) mtp_ref_step and mtp_ref_rollback against a plain fp32 pass written here (full attention, dense experts);
-//   (c) the pass on each format's packed experts against the plain pass on the same experts before the pack.
+//   (c) the pass on each format's packed experts against the plain pass on the same experts before the pack;
+//   (d) the host side of a draft_segs graph: the key, the MLA bound buckets, the wire parities and the row map.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "xenithium/arch/glm53/mtp_drafter.hpp"
+#include "xenithium/kernels/linear_attention/kda_ref.hpp"
 
 namespace g = xenithium::arch::glm53;
 namespace k = xenithium::kernels;
@@ -373,12 +375,224 @@ void test_formats() {
   }
 }
 
+// ---- (d) a verify step's KDA states: the inline save and recovery against the copy commands ----------------------------
+// XEN_KDA_INLINE_SAVE (model.cpp, kda.hpp KdaSnap): a verify-shaped step's cores write each state to the snapshot as they
+// first load it, and the recovery's cores load the snapshot and store the live state once. =0: spec_save copies the
+// states to the snapshot, spec_recover copies them back, then the cores run. The cards are not here, so this is a host
+// model of both sequences on the KDA host reference (one layer, one head) with Model's bookkeeping (spec_save, run_step,
+// spec_recover, slot_replaced), driven as StepModel::verify / accept drive the model: steps of 1..4 sequences x 1..3
+// rows that keep all rows or some, a save whose verify never runs (cancel), a verify without an accept, a prefix fork
+// between the save and the step, steps without a save. After each round both models hold, bit for bit, the states of
+// a model that ran only the kept rows, and the inline one sent no copy command.
+struct KdaSpecSim {
+  static constexpr int kSlots = 4;
+  bool inl = false, batch = false;
+  k::KdaShape sh;
+  const k::KdaRefWeights *w = nullptr;
+  std::vector<k::KdaRefState> live, snap;  // snap: one copy per slot (batch), else one
+  int64_t pos[kSlots] = {}, spec_pos[kSlots] = {};
+  int run[kSlots] = {-1, -1, -1, -1}, seg[kSlots] = {};
+  std::vector<float> kq, kl;  // the last verify-shaped step's projection rows (Card::kproj, klr)
+  int copies = 0;             // copy commands (per layer and card: 2 per saved or restored state)
+
+  KdaSpecSim(bool inl_, bool batch_, const k::KdaShape &s, const k::KdaRefWeights &w_) : inl(inl_), batch(batch_), sh(s), w(&w_) {
+    live.resize(kSlots);
+    snap.resize(batch ? kSlots : 1);
+    for (auto &st : live) st.reset(s);
+    for (auto &st : snap) st.reset(s);
+  }
+  k::KdaRefState &snap_of(int slot) { return snap[batch ? static_cast<size_t>(slot) : 0]; }
+  // One core launch (kda.cpp): each segment loads its slot's state once, runs its rows and stores the live state once.
+  // mode 0: no snapshot; 1: the loaded state goes to the snapshot (kda_decode); 2: the load is the snapshot (kda_replay).
+  void core(const int *slot, int n, int rows, const float *q, const float *l, int row_stride, int mode) {
+    const size_t CC = static_cast<size_t>(sh.qkv_n()), LR = static_cast<size_t>(2 * sh.rank + sh.hc());
+    std::vector<float> o(static_cast<size_t>(sh.width())), y(o.size());
+    for (int g = 0; g < n; ++g) {
+      k::KdaRefState reg = mode == 2 ? snap_of(slot[g]) : live[static_cast<size_t>(slot[g])];
+      if (mode == 1) snap_of(slot[g]) = reg;
+      for (int r = 0; r < rows; ++r) {
+        const size_t at = static_cast<size_t>(g) * row_stride + r;
+        k::kda_ref_core(sh, *w, reg, q + at * CC, l + at * LR, o.data(), y.data());
+      }
+      live[static_cast<size_t>(slot[g])] = reg;
+    }
+  }
+  void spec_save(int slot) {
+    if (!inl) snap_of(slot) = live[static_cast<size_t>(slot)], copies += 2;
+    if (!batch) std::fill(std::begin(run), std::end(run), -1);
+    spec_pos[slot] = pos[slot];
+    run[slot] = 0;
+  }
+  // run_step: n sequences x `per` rows; q, l: the rows' projections. A step of more than one row keeps them (kda_keep).
+  void step(const int *slot, int n, int per, const std::vector<float> &q, const std::vector<float> &l) {
+    const bool keep = per > 1;
+    core(slot, n, per, q.data(), l.data(), per, keep && inl ? 1 : 0);
+    if (keep) kq = q, kl = l;
+    for (int g = 0; g < n; ++g) pos[slot[g]] += per;
+    for (int s = 0; s < kSlots; ++s) {
+      const int g = static_cast<int>(std::find(slot, slot + n, s) - slot);
+      run[s] = keep && g < n && run[s] == 0 ? per : -1;
+      seg[s] = g < n ? g : 0;
+    }
+  }
+  // spec_recover; false = the model refuses it (no verify step after a spec_save of the slot)
+  bool recover(int slot, int kept) {
+    const int r = run[slot];
+    if (r < 2 || pos[slot] != spec_pos[slot] + r || kept < 1 || kept >= r) return false;
+    const size_t CC = static_cast<size_t>(sh.qkv_n()), LR = static_cast<size_t>(2 * sh.rank + sh.hc()), row0 = static_cast<size_t>(seg[slot]) * r;
+    if (!inl) live[static_cast<size_t>(slot)] = snap_of(slot), copies += 2;
+    core(&slot, 1, kept, kq.data() + row0 * CC, kl.data() + row0 * LR, r, inl ? 2 : 0);
+    pos[slot] = spec_pos[slot] + kept;
+    run[slot] = -1;
+    return true;
+  }
+  // snap_save of src's boundary, then snap_fork into dst (slot_replaced)
+  void fork(int dst, int src) {
+    live[static_cast<size_t>(dst)] = live[static_cast<size_t>(src)];
+    pos[dst] = pos[src];
+    run[dst] = -1;
+  }
+};
+
+void test_kda_inline_save() {
+  constexpr int NS = KdaSpecSim::kSlots;
+  k::KdaShape sh;
+  sh.hidden = 64, sh.heads = 1, sh.cards = 1, sh.card = 0;
+  const size_t W = static_cast<size_t>(sh.width()), CC = static_cast<size_t>(sh.qkv_n()), LR = static_cast<size_t>(2 * sh.rank + sh.hc());
+  k::KdaRefWeights w;
+  w.conv = randn(CC * static_cast<size_t>(sh.taps), 0.5f);
+  w.fb = randn(W * static_cast<size_t>(sh.rank), 0.1f);
+  w.gb = randn(W * static_cast<size_t>(sh.rank), 0.1f);
+  w.a = {1.3f};
+  w.dt_bias = randn(W, 0.5f);
+  w.norm = norm_w(static_cast<size_t>(sh.dim));
+  for (const bool batch : {true, false}) {
+    KdaSpecSim old(false, batch, sh, w), inl(true, batch, sh, w);
+    std::vector<k::KdaRefState> truth(NS);  // the kept rows only, no snapshot
+    for (auto &st : truth) st.reset(sh);
+    int64_t tpos[NS] = {};
+    bool armed[NS] = {};  // the slot has a spec_save, and no step, fork or (one snapshot) other save since
+    int recovers = 0, refused = 0, saves = 0;
+    std::vector<float> o(W), y(W);
+    for (int round = 0; round < 240; ++round) {
+      int slot[NS] = {0, 1, 2, 3};
+      std::shuffle(slot, slot + NS, rng);
+      const int n = batch || pick(0, 3) == 0 ? pick(1, NS) : 1, kind = pick(0, 9);
+      int per = pick(1, 3);
+      if (!batch && n > 1) per = 1;  // (step_segs: several sequences x several rows need the batched drafting)
+      if (kind != 2 && per > 1)  // StepModel::verify; kind 2: a step without a save
+        for (int g = 0; g < n; ++g) {
+          old.spec_save(slot[g]), inl.spec_save(slot[g]), ++saves;
+          if (!batch) std::fill(std::begin(armed), std::end(armed), false);
+          armed[slot[g]] = true;
+        }
+      if (kind != 0) {  // kind 0: cancel, the verify never runs
+        if (kind == 1) {  // a prefix fork into the step's first slot between its save and the step
+          const int src = slot[n < NS ? n : 1];
+          old.fork(slot[0], src), inl.fork(slot[0], src);
+          truth[static_cast<size_t>(slot[0])] = truth[static_cast<size_t>(src)], tpos[slot[0]] = tpos[src];
+          armed[slot[0]] = false;
+        }
+        const std::vector<float> q = randn(static_cast<size_t>(n * per) * CC, 1.f), l = randn(static_cast<size_t>(n * per) * LR, 1.f);
+        old.step(slot, n, per, q, l), inl.step(slot, n, per, q, l);
+        bool verify[NS] = {};  // the step was the slot's verify step
+        for (int g = 0; g < n; ++g) verify[g] = armed[slot[g]];
+        std::fill(std::begin(armed), std::end(armed), false);
+        for (int g = 0; g < n; ++g) {  // StepModel::accept (kind 3: no accept, the rows stay)
+          int kept = kind == 3 || pick(0, 1) ? per : pick(1, per);
+          if (kept < per) {
+            const bool ro = old.recover(slot[g], kept), ri = inl.recover(slot[g], kept);
+            CHECK(ro == verify[g] && ri == verify[g]);
+            if (ro && ri) ++recovers;
+            else ++refused, kept = per;
+          }
+          for (int r = 0; r < kept; ++r) {
+            const size_t at = static_cast<size_t>(g * per + r);
+            k::kda_ref_core(sh, w, truth[static_cast<size_t>(slot[g])], q.data() + at * CC, l.data() + at * LR, o.data(), y.data());
+          }
+          tpos[slot[g]] += kept;
+        }
+      }
+      for (int s = 0; s < NS; ++s) {
+        const size_t i = static_cast<size_t>(s);
+        CHECK(old.pos[s] == tpos[s] && inl.pos[s] == tpos[s]);
+        CHECK(old.live[i].S == truth[i].S && old.live[i].win == truth[i].win);
+        CHECK(inl.live[i].S == truth[i].S && inl.live[i].win == truth[i].win);
+      }
+    }
+    std::printf("kda inline save (%s): %d saves, %d recoveries, %d refused; copy commands per layer and card: %d with the copies, %d inline\n",
+                batch ? "a snapshot per slot" : "one snapshot", saves, recovers, refused, old.copies, inl.copies);
+    CHECK(recovers > 10 && refused > 0 && old.copies == 2 * (saves + recovers) && inl.copies == 0);
+  }
+}
+
+// (e) A draft_segs graph replays for every call of its key: the key must hold each host value of the launches, and the
+// row map what the cards read in place of the segments.
+void test_segs_graph() {
+  const int32_t tok[4] = {1, 2, 3, 4};
+  const int64_t cap = 8192;
+  // four sequences: 1, 3 and 2 rows of the head that draft, and a kept row that does not
+  const std::vector<g::MtpSeg> segs = {{0, 100, 1, 5, tok, true}, {1, 40, 3, 8, tok, true}, {2, 7, 2, 12, tok, true}, {3, 900, 1, -1, tok, false}};
+  const g::MtpGraphKey key = g::mtp_graph_key(segs, 2, 0, 0, cap);
+  CHECK(key.segs == 4 && key.seg_rows == 3 && key.drafting == 3 && key.depth == 2 && key.bounds == std::vector<int64_t>({2048, 2048}));
+  const auto same = [&](std::vector<g::MtpSeg> v, int depth, int pair, int moe) {
+    const g::MtpGraphKey o = g::mtp_graph_key(v, depth, pair, moe, cap);
+    return !(key < o) && !(o < key);
+  };
+  CHECK(same(segs, 2, 0, 0));
+  // other states, positions, head rows, short lengths and drafting places: the same graph
+  CHECK(same({{3, 0, 2, 0, tok, true}, {2, 1500, 3, 4, tok, false}, {1, 0, 1, -1, tok, true}, {0, 64, 3, 20, tok, true}}, 2, 0, 0));
+  // each field of the key
+  CHECK(!same({segs[0], segs[1], segs[2]}, 2, 0, 0));
+  CHECK(!same({segs[0], {1, 40, 4, 8, tok, true}, segs[2], segs[3]}, 2, 0, 0));
+  CHECK(!same({segs[0], segs[1], segs[2], {3, 900, 1, -1, tok, true}}, 2, 0, 0));
+  CHECK(!same(segs, 3, 0, 0));
+  CHECK(!same(segs, 2, 1, 0));
+  CHECK(!same(segs, 2, 0, 1));
+  CHECK(!same({segs[0], segs[1], segs[2], {3, 3000, 1, -1, tok, false}}, 2, 0, 0));  // the first pass past the select's start
+  const g::MtpGraphKey late = g::mtp_graph_key({segs[0], {1, 2045, 3, 8, tok, true}, segs[2], segs[3]}, 2, 0, 0, cap);
+  CHECK(late.bounds == std::vector<int64_t>({2048, cap}) && (key < late || late < key));  // the chain pass alone past it
+  CHECK(g::mtp_graph_key(segs, 0, 0, 0, cap).depth == 0 && g::mtp_graph_key({segs[3]}, 4, 0, 0, cap).bounds.size() == 1);  // nothing drafts: one block
+
+  // A bucket never changes what mla_decode launches for the eager bound (a page): it is at or above it, inside the
+  // cache, and on the same side of the select's start.
+  for (const int64_t c : {int64_t{64}, int64_t{2048}, int64_t{8192}, int64_t{131072}, int64_t{200000 / 64 * 64}})
+    for (int64_t need = 1; need <= c; need += need < 4200 ? 1 : 997) {
+      const int64_t eager = std::min<int64_t>(c, (need + 63) / 64 * 64), b = g::mtp_bound_bucket(need, c);
+      CHECK(b >= eager && b <= c && (b > k::kMlaMaxSel) == (eager > k::kMlaMaxSel));
+    }
+
+  // A replay moves the wires' parities as the eager launches do: each block flips both once (the first pass, then one
+  // chain pass per further draft).
+  for (int depth = 0; depth <= 5; ++depth)
+    for (int start = 0; start < 4; ++start) {
+      int pair = start & 1, moe = start >> 1;
+      const g::MtpGraphKey kd = g::mtp_graph_key(segs, depth, pair, moe, cap);
+      for (int block = 0; block < std::max(depth, 1); ++block) pair ^= 1, moe ^= 1;
+      CHECK(kd.end_pair() == pair && kd.end_moe() == moe);
+    }
+  CHECK(g::mtp_graph_key({segs[3]}, 4, 1, 0, cap).end_pair() == 0);
+
+  // The row map: a padding row repeats its segment's last row, a kept row is -1 - state; then the drafting segments'
+  // last rows in the padded step.
+  std::vector<int32_t> map(g::kMtpMapInts, 77);
+  g::mtp_seg_map(segs, key.seg_rows, true, map.data());
+  const int32_t src[12] = {5, 5, 5, 8, 9, 10, 12, 13, 13, -4, -4, -4};
+  CHECK(std::equal(src, src + 12, map.begin()) && map[12] == 77);
+  CHECK(map[g::kMtpMapLast] == 0 && map[g::kMtpMapLast + 1] == 5 && map[g::kMtpMapLast + 2] == 7 && map[g::kMtpMapLast + 3] == 77);
+  std::fill(map.begin(), map.end(), 77);
+  g::mtp_seg_map(segs, key.seg_rows, false, map.data());  // depth 0: no last rows
+  CHECK(std::equal(src, src + 12, map.begin()) && map[g::kMtpMapLast] == 77);
+}
+
 }  // namespace
 
 int main() {
   test_repack();
   test_pass();
   test_formats();
+  test_kda_inline_save();
+  test_segs_graph();
   if (g_fail) {
     std::printf("glm53-mtp-host: %d checks failed\n", g_fail);
     return 1;

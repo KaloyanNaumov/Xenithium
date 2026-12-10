@@ -9,6 +9,12 @@
 // decode steps of 1, 4 and 32 rows at position N - 1 are compared with the reference:
 //   out     per-row relative L2 <= 2e-2 (the test prints each row's value and the max abs difference)
 //   cache   latent rows <= 2 bf16 ulps, pooled keys <= 4 (at most 1 in 10^4 over 2), or <= 2^-8 x the row's rms (values near zero)
+//           int8 latent: each value code x scale within 1.25 code steps + 2 bf16 ulps of the reference's, each scale
+//           within 2 bf16 ulps of the reference's (the device's bf16 latent is within 2 ulps of the reference's)
+// The latent is int8 (the default) and the reference runs with lat_i8; XEN_MLA_INT8=0: the bf16 latent, the reference
+// without lat_i8 (the bits and the bounds before the int8 latent).
+// A fork: mla_copy_pages copies every page to a free physical page and the page table names the copies; the decode at
+// position 8,191 must give the bits it gave before.
 //   select  device sel vs the reference pools. A pool in only one of the two sets must be a near-tie: its reference
 //           score is within 1e-5 relative of the 512th score (scale at least 1e-3 x the largest |score|).
 // XEN_MLA_CARDS = 1: one card with all 64 heads. 2 (default): two cards with 32 heads each and the pair wire. Then both
@@ -356,13 +362,19 @@ Card make_card(xenithium::Fabric &f, int c, int cards, const Host &h, const Laye
   std::shuffle(all.begin(), all.end(), std::mt19937(77 + c));
   d.pages.assign(all.begin(), all.begin() + lp);
   const size_t P = d.pool_pages, ring = static_cast<size_t>(k::kMlaRing) * k::kMlaRingRow;
-  d.cache.lat = static_cast<bf16 *>(dev(f, c, P * k::mla_page_lat_elems() * 2, m));
+  const bool i8 = k::mla_int8();
+  k::mla_alloc_latent(d.cache, P, i8, [&](size_t bytes) { return dev(f, c, bytes, m); });
   d.cache.kc = static_cast<bf16 *>(dev(f, c, P * k::mla_page_kc_elems() * 2, m));
   d.cache.ring = static_cast<bf16 *>(dev(f, c, ring * 2, m));
   d.cache.pages = upn(f, c, d.pages.data(), d.pages.size(), m);
   d.cache.max_tokens = kCap;
   d.cache.slot_pages = 0;
-  d.q->memset(d.cache.lat, 0xA5, P * k::mla_page_lat_elems() * 2);
+  if (i8) {
+    d.q->memset(d.cache.lat8, 0xA5, P * k::mla_page_lat_bytes(true));
+    d.q->memset(d.cache.lscale, 0xA5, P * k::mla_page_scale_bytes(true));
+  } else {
+    d.q->memset(d.cache.lat, 0xA5, P * k::mla_page_lat_bytes(false));
+  }
   d.q->memset(d.cache.kc, 0xA5, P * k::mla_page_kc_elems() * 2);
   d.q->memset(d.cache.ring, 0xA5, ring * 2).wait();
   auto &sc = d.sc;
@@ -444,14 +456,6 @@ void decode(std::vector<Card> &cs, const Layer &L, int p0, int rows) {
   }
   ++g_parity;
   for (auto &d : cs) d.q->wait_and_throw();
-}
-
-void truncate(k::MlaRefState &st, int n) {
-  st.n = n;
-  st.lat.resize(static_cast<size_t>(n) * kLat);
-  st.key.resize(static_cast<size_t>(n) * kID);
-  st.gate.resize(static_cast<size_t>(n) * kID);
-  st.pooled.resize(static_cast<size_t>(n / k::kMlaPool) * kID);
 }
 
 // ---------------------------------------------------------------- checks
@@ -568,19 +572,42 @@ void check_cache(std::vector<Card> &cs, const k::MlaRefState &st, int N) {
   for (size_t c = 0; c < cs.size(); ++c) {
     auto &d = cs[c];
     const size_t P = d.pool_pages;
-    const auto lat = rd16(*d.q, d.cache.lat, P * k::mla_page_lat_elems());
     const auto kc = rd16(*d.q, d.cache.kc, P * k::mla_page_kc_elems());
     UlpCmp cl, ck;
     ck.bound = 4;  // a pooled key = softmax-weighted sum of 4 keys: the device exp differs from the host's in the last fp32 bits
-    for (int p = 0; p < n; ++p) {
-      const size_t row = static_cast<size_t>(d.pages[p / k::kMlaPage]) * k::kMlaPage + p % k::kMlaPage;
-      cl.add_row(&lat[row * kLat], &st.lat[static_cast<size_t>(p) * kLat], kLat);
+    if (d.cache.lat8) {
+      const auto codes = rd(*d.q, d.cache.lat8, P * k::mla_page_lat_elems());
+      const auto scales = rd(*d.q, reinterpret_cast<const uint16_t *>(d.cache.lscale), P * k::kMlaPage);
+      auto h2f = [](uint16_t b) { return static_cast<float>(sycl::bit_cast<sycl::half>(b)); };
+      size_t bad = 0, scale_bad = 0, exact = 0;
+      for (int p = 0; p < n; ++p) {
+        const size_t row = static_cast<size_t>(d.pages[p / k::kMlaPage]) * k::kMlaPage + p % k::kMlaPage, r0 = static_cast<size_t>(p) * kLat;
+        const double sd = h2f(scales[row]), sr = h2f(st.lscale[p]);
+        scale_bad += !(std::fabs(sd - sr) <= sr / 50);
+        bool same = scales[row] == st.lscale[p];
+        for (int i = 0; i < kLat; ++i) {
+          const double vr = st.lat[r0 + i];
+          same &= codes[row * kLat + i] == st.lat8[r0 + i];
+          bad += !(std::fabs(codes[row * kLat + i] * sd - vr) <= 1.25 * sr + std::fabs(vr) / 48);
+        }
+        exact += same;
+      }
+      expect(bad == 0 && scale_bad == 0,
+             fmt("context %d, card %zu: int8 latent rows 0 .. %d: values within 1.25 code steps + 2 bf16 ulps, scales within 2 bf16 ulps of the reference's: "
+                 "%zu value(s), %zu scale(s) over the bound; %zu of %d rows have the reference's codes and scale",
+                 N, c, n - 1, bad, scale_bad, exact, n));
+    } else {
+      const auto lat = rd16(*d.q, d.cache.lat, P * k::mla_page_lat_elems());
+      for (int p = 0; p < n; ++p) {
+        const size_t row = static_cast<size_t>(d.pages[p / k::kMlaPage]) * k::kMlaPage + p % k::kMlaPage;
+        cl.add_row(&lat[row * kLat], &st.lat[static_cast<size_t>(p) * kLat], kLat);
+      }
+      expect(cl.bad == 0, fmt("context %d, card %zu: latent rows 0 .. %d <= %d ulps: %s", N, c, n - 1, kUlps, cl.text().c_str()));
     }
     for (int b = 0; b < n / k::kMlaPool; ++b) {
       const size_t row = static_cast<size_t>(d.pages[b / k::kMlaPagePools]) * k::kMlaPagePools + b % k::kMlaPagePools;
       ck.add_row(&kc[row * kID], &st.pooled[static_cast<size_t>(b) * kID], kID);
     }
-    expect(cl.bad == 0, fmt("context %d, card %zu: latent rows 0 .. %d <= %d ulps: %s", N, c, n - 1, kUlps, cl.text().c_str()));
     expect(ck.bad == 0 && ck.over2 * 10000 <= ck.n, fmt("context %d, card %zu: pooled keys 0 .. %d <= 4 ulps, at most 1 in 10^4 over 2: %s", N, c,
                                                        n / k::kMlaPool - 1, ck.text().c_str()));
   }
@@ -591,6 +618,7 @@ void test_contexts(std::vector<Card> &cs, const Layer &L) {
   const k::MlaRefWeights rw = ref_weights(L);
   k::MlaRefOpts opt;
   opt.bf16_points = true;
+  opt.lat_i8 = k::mla_int8();
   k::MlaRefState st;
   std::vector<uint16_t> xb(kH);
   std::vector<float> xf(kH);
@@ -614,8 +642,33 @@ void test_contexts(std::vector<Card> &cs, const Layer &L) {
       check_select(cs, tr, N, R);
     }
     check_cache(cs, st, N);  // after the 32-row step: positions 0 .. P + 31
-    truncate(st, P);
+    k::mla_ref_truncate(st, P);
   }
+}
+
+// A fork's copy: every logical page goes to a free physical page (the pool has twice the logical pages; the free ones
+// hold the poison) and the page table names the copies. The 4-row decode at position 8,191 reads the copied latent
+// rows (codes and scales with the int8 latent) and pooled keys: the same out bits as before the copy.
+void test_fork(std::vector<Card> &cs, const Layer &L) {
+  const int p0 = 8191, R = 4;
+  store_range(cs, L, p0, p0);  // the open pool's members back in the ring
+  decode(cs, L, p0, R);
+  std::vector<std::vector<uint16_t>> before;
+  for (auto &d : cs) before.push_back(rd16(*d.q, d.out, static_cast<size_t>(R) * kH));
+  for (auto &d : cs) {
+    std::vector<char> used(d.pool_pages, 0);
+    for (const int32_t pg : d.pages) used[pg] = 1;
+    std::vector<int32_t> copy;
+    for (int pg = 0; pg < d.pool_pages; ++pg)
+      if (!used[pg]) copy.push_back(pg);
+    for (size_t i = 0; i < d.pages.size(); ++i) k::mla_copy_pages(*d.q, d.cache, static_cast<size_t>(copy[i]), static_cast<size_t>(d.pages[i]), 1);
+    d.q->memcpy(const_cast<int32_t *>(d.cache.pages), copy.data(), copy.size() * 4).wait();
+    d.pages = copy;
+  }
+  decode(cs, L, p0, R);
+  for (size_t c = 0; c < cs.size(); ++c)
+    expect(rd16(*cs[c].q, cs[c].out, static_cast<size_t>(R) * kH) == before[c],
+           fmt("card %zu: after mla_copy_pages to other physical pages, the %d-row decode at position %d gives the same out bits", c, R, p0));
 }
 
 // Two cards: 1,000 one-row steps from position 2,099. Both cards must select the same pools and give the same out.
@@ -647,7 +700,8 @@ int main() {
       throw std::runtime_error(fmt("XEN_MLA_CARDS = %d, but %zu card(s) are visible", cards, loader.size()));
     xenithium::Fabric f(loader, cards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
     Layer L = load_layer();
-    std::printf("MLA decode: %s weights, %d card(s), %d q heads per card\n", L.real ? "real layer-3" : "synthetic", cards, kHeads / cards);
+    std::printf("MLA decode: %s weights, %s latent, %d card(s), %d q heads per card\n", L.real ? "real layer-3" : "synthetic",
+                k::mla_int8() ? "int8" : "bf16 (XEN_MLA_INT8=0)", cards, kHeads / cards);
     std::vector<Card> cs;
     {
       const Host h = prepare(L, cards);
@@ -658,6 +712,7 @@ int main() {
       cs[1].wire.peer_inbox = cs[0].wire.inbox;
     }
     test_contexts(cs, L);
+    test_fork(cs, L);
     if (cards == 2) {
       test_steps(cs, L);
       for (size_t c = 0; c < cs.size(); ++c) {
