@@ -1349,8 +1349,10 @@ void Model::step_prof_collect() {
     if (s.slowest > p.card[slowest].slowest) slowest = c;
     std::fprintf(stderr,
                  "glm53 step profile: card %d: dense KDA %.2f, dense MLA %.2f, hot MoE (GPU) %.2f, cold MoE ready (CPU pool) %.2f, wait for the "
-                 "CPU results + combine %.2f, wire reduction %.2f, other %.2f; total %.2f mean, %.2f max; slowest card in %d of %d\n",
-                 c, s.kda / n, s.mla / n, s.hot / n, s.cold / n, s.wait / n, s.wire / n, s.other / n, s.total / n, s.total_max, s.slowest, p.steps);
+                 "CPU results + combine %.2f, wire reduction %.2f, other %.2f; total %.2f mean, %.2f max; slowest card in %d of %d%s\n",
+                 c, s.kda / n, s.mla / n, s.hot / n, s.cold / n, s.wait / n, s.wire / n, s.other / n, s.total / n, s.total_max, s.slowest, p.steps,
+                 // XEN_MOE_CPU_JOIN: no wait launch ran, the combine waited for the pool itself, and its time is a wire time
+                 cpu_pool_[c] && s.wait == 0 ? "; the combine joined the CPU pool: its wait for the CPU results is in the wire reduction" : "");
   }
   char x[160] = "exchange off", m[160] = "draft pass and KDA recovery not timed (XEN_MTP_PROFILE=1)";
   if (exchange_) {
