@@ -515,6 +515,45 @@ void test_sampler_fast() {
 
 // ---------------------------------------------------------------- a fake model for BatchEngine
 
+// A one-shot rendezvous with the engine's loop thread. The model call that meets an armed hold blocks until the
+// test releases it; the loop takes its queued submits and cancels in one swap per iteration, so everything the
+// test queues while the loop is held arrives in the same iteration. A test orders "these prompts arrive together"
+// or "this cancel lands mid-call" by construction instead of by sleeps.
+class LoopHold {
+ public:
+  void arm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    armed_ = true;
+    held_ = released_ = false;
+  }
+  // the loop thread, from inside a model call: blocks once while armed
+  void pass() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!armed_) return;
+    armed_ = false;
+    held_ = true;
+    cv_.notify_all();
+    cv_.wait(lk, [&] { return released_; });
+  }
+  // the test thread: true once the loop is held; false after the timeout, with the hold disarmed so no later call
+  // blocks on a release that never comes
+  [[nodiscard]] bool wait_held(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout, [&] { return held_; })) armed_ = false;
+    return held_;
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool armed_ = false, held_ = false, released_ = false;
+};
+
 // Every slot holds the tokens it was fed; the pick of a row is a hash of the slot's whole history,
 // so any mix-up of slots, positions or fed tokens changes the output. Logits put 8 on the pick.
 class FakeModel final : public core::StepModel {
@@ -814,6 +853,7 @@ class FakeModel final : public core::StepModel {
   // Split prefill calls: split_layers > 0 enables them; the call commits (as prefill) when
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
+  LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0) ++errors;
@@ -826,6 +866,7 @@ class FakeModel final : public core::StepModel {
     ++split_begins;
   }
   bool prefill_advance(int layers) override {
+    if (pend_done_ + layers < split_layers) part_hold.pass();
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
@@ -5481,7 +5522,6 @@ void test_prefix_cache() {
       fm.split_layers = 4;
       fm.snap_cap = 16;
       fm.pf_us_fixed = 3000;
-      fm.part_us = 500;  // a part takes ~0.5 ms, so the cancel below lands inside the call (not after its last part)
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
       bc.prefill_part_ms = 1e-6;  // every single-call prompt beside decoding runs in parts
@@ -5516,13 +5556,12 @@ void test_prefix_cache() {
     lp.max_tokens = 100000;
     fm.step_us = 300;
     e.submit(9, prompt_of(9, 30), lp);  // decodes beside: the next prompt runs in parts
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (int k = 0; k < 2000 && fm.steps < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    fm.part_hold.arm();  // the cancel is queued while a part of request 1's call runs: it lands mid-call
     e.submit(1, pr, p);
-    for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    for (int k = 0; k < 400 && fm.split_aborts == 0; ++k) {  // one cancel could land after the last part: 0 aborts
-      e.cancel(1);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const bool held = fm.part_hold.wait_held(std::chrono::seconds(10));
+    e.cancel(1);
+    fm.part_hold.release();
     c.wait(1);
     e.submit(2, pr, p);
     for (int k = 0; k < 2000; ++k) {
@@ -5535,7 +5574,7 @@ void test_prefix_cache() {
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    expect(held && fm.split_aborts == 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
