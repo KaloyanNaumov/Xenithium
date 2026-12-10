@@ -144,6 +144,10 @@ struct DenseSpec {
   std::vector<std::pair<int64_t, int64_t>> row_ranges;
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
+  // i8 under a cols split: each row's scale and codes come from the whole source row, and the card keeps its columns of
+  // them. The cards then hold exactly the replicated matrix's codes and scales (glm53's shared expert: the same bits as
+  // before the split). Off: each card's own scale from its columns.
+  bool row_scale_all = false;
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
 };
 

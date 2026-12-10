@@ -25,6 +25,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 
 namespace xenithium::arch::glm53 {
@@ -71,6 +72,14 @@ k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
   return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
 }
 
+// The same through the store's direct cache (MoeCpuShape::pin / unpin): the full slab, or the cache of slots.
+k::IqPin pin_cold(void *ctx, uint64_t handle, int card) {
+  if (g_test_stall_ms.load(std::memory_order_relaxed) != 0)
+    if (const int ms = g_test_stall_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  return static_cast<common::IqExpertStore *>(ctx)->pin(handle, card);
+}
+void unpin_cold(void *ctx, int slot) { static_cast<common::IqExpertStore *>(ctx)->unpin(slot); }
+
 // Starts the store's cold pre-warm: the cold experts' GGUF ranges go to the page cache on a thread of the store, inside
 // MemAvailable - kIqPrewarmKeep. XEN_PRELOAD_COLD = 0: never. 1 (any other value): up to the bound, best rank first,
 // also when only a part of the cold experts fits. Unset or empty: only when all the cold experts fit the bound.
@@ -99,6 +108,21 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("glm53 model: step_rows_cap 1..32");
   step_cap_ = opt.step_rows_cap;
   if (const char *e = std::getenv("XEN_MTP_PROFILE"); e && std::string(e) == "1") mprof_.on = true;
+  if (const char *e = util::env_value("XEN_PROFILE_STEP")) {
+    if (!fab.profiling()) {
+      std::fprintf(stderr, "glm53 step profile: off: XEN_PROFILE_STEP needs a Fabric with queue profiling\n");
+    } else {
+      sprof_ = std::make_unique<StepProf>();
+      if (const int n = std::atoi(e); n >= 2) sprof_->period = n;
+      std::fprintf(stderr,
+                   "glm53 step profile: on (XEN_PROFILE_STEP): 1 decode step in %d is a profiled step. COST: a profiled step runs as single "
+                   "launches with a barrier after each part on each card, not as a graph replay: it is slower than the other steps, and its "
+                   "parts hold the host's submit gaps (each block's host line gives both wall times). The other steps run as before, on "
+                   "queues with profiling on. One block of lines for each %d profiled steps; ms per profiled step. The draft pass and KDA "
+                   "recovery times come from XEN_MTP_PROFILE=1 (it waits for each recovery)\n",
+                   sprof_->period, StepProf::kBlock);
+    }
+  }
   if (opt.slots < 1 || opt.slots > kMaxSlots || opt.slots > k::kStepRows32) throw std::invalid_argument("glm53 model: slots 1.." + std::to_string(kMaxSlots));
   slots_ = opt.slots;
   if (opt.spec_rows != 0 && (opt.spec_rows < 2 || opt.spec_rows > std::min(kSpecRowsMax, step_cap_)))
@@ -296,6 +320,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
     if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
+    // The cold experts in host memory, read with O_DIRECT: the store's full slab when they all fit, else its cache of
+    // slots (iq_expert_store.hpp). XEN_DIRECT_FULL=0: the page cache, as before (populate at load, then the pre-warm).
+    if (const char *v = std::getenv("XEN_DIRECT_FULL"); v == nullptr || std::strcmp(v, "0") != 0)
+      so.populate = false, so.direct_lru = so.direct_full = true;
+    so.host_reserve_bytes = static_cast<uint64_t>(std::max(0.0, opt.snap_gib) * static_cast<double>(1ull << 30));  // the prefix cache's snapshots come later
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     ls_.cold_bytes = experts_->stats().cold_bytes;
@@ -352,7 +381,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     std::fprintf(stderr, "%s\n", v.c_str());
   }
-  start_cold_prewarm(*experts_, ls_.cold_bytes);  // after every host allocation of the load: its bound is MemAvailable now
+  // after every host allocation of the load: its bound is MemAvailable now. Not with the direct cache: the page cache
+  // then holds no cold expert
+  if (!experts_->direct()) start_cold_prewarm(*experts_, ls_.cold_bytes);
   if (opt.snap_gib > 0 && !mtp_) {
     double one = 0;
     for (int c = 0; c < nc_; ++c) one += static_cast<double>(snap_bytes(c));
@@ -421,6 +452,7 @@ void Model::setup_moe_cpu() {
     cs.iq = iq_lay_.data();
     cs.resolve = &resolve_cold;
     cs.resolve_ctx = experts_.get();
+    if (experts_->direct()) cs.pin = &pin_cold, cs.unpin = &unpin_cold;
     cs.act_clamp = sets_->moe.shape.act_clamp;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
@@ -436,6 +468,8 @@ void Model::setup_moe_cpu() {
                 k::moe_cpu_isa_name(isa), threads, nc_ * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts),
                 static_cast<unsigned long long>(cycles / k::kGtTicksPerMsMin), static_cast<unsigned long long>(cycles), static_cast<double>(k::kGtTicksPerMsMin) / 1e6);
   ls_.moe_cpu = b;
+  if (experts_->full()) ls_.moe_cpu += "; every cold expert in host memory (the store's full slab; XEN_DIRECT_FULL=0 turns it off)";
+  else if (experts_->direct()) ls_.moe_cpu += "; cold experts in the direct cache (the full slab did not fit; XEN_DIRECT_FULL=0 turns both off)";
   if (!test_stall_file_.empty()) ls_.moe_cpu += "; TEST: a pool stall when " + test_stall_file_ + " exists";
 }
 
@@ -783,16 +817,18 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     rec[k::kSegSlot] = slot[g];
     need = std::max(need, pos_[slot[g]] + (seg_rows ? 1 : rows));
   }
+  const bool sp = sprof_ && step_prof_begin(rows, seg_rows);  // before t_ starts again: it reads the last step's times
   t_ = StepTimes{};
   prun_.reset();
   const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->row_picks() : 0;  // the pool is idle between steps
   const auto t1 = std::chrono::steady_clock::now();
-  if (graphs_on_ && !profiling_ && !part_prof_) {
+  if (graphs_on_ && !profiling_ && !part_prof_ && !sp) {
     t_.replayed = true;
     run_graph(rows, need, seg_rows);
   } else {
-    if (part_prof_) {
+    if (part_prof_ || sp) {
       prun_ = std::make_unique<PartRun>();
+      if (sp) prun_->more.resize(static_cast<size_t>(nc_) - 1);
       part_mark(-1);
     }
     try {
@@ -822,7 +858,8 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   count_hits(rows, pool0, decode);
   if (exchange_) exchange_->tick(decode ? 1 : rows);  // after count_hits: a prompt step's picks count against this step's placement
   if (prun_) {
-    part_collect(rows);
+    if (part_prof_) part_collect(rows);
+    if (sp) step_prof_collect();
     prun_.reset();
   }
   if (!opt_.dump_dir.empty()) {
@@ -854,14 +891,15 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
         k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
       else  // the previous layer's FFN post, then this layer's attention pre
         k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
-      if (prun_ && c == 0) part_mark(kPartMhc);
+      if (prun_) part_mark(kPartMhc, c);
       if (cfg_.is_mla(l)) {
         k::MlaStep st;
         st.pos = K.seg;
         st.pos_bound = static_cast<int>(bound);
         st.stride = k::kSegRec;
         st.seg_rows = seg_rows;
-        k::mla_decode(q, S.mla.shape_of(c), rows, K.x, S.mla.w[cs][ls], K.lc[ls], st, K.lsc, &K.pw, pair_parity_, K.y);
+        const auto ev = k::mla_decode(q, S.mla.shape_of(c), rows, K.x, S.mla.w[cs][ls], K.lc[ls], st, K.lsc, &K.pw, pair_parity_, K.y);
+        if (prun_) part_mark(kPartMla, c, &ev.reduce);
       } else {
         const auto ksh = S.kda.shape_of(c);
         k::KdaScratch ks = K.ksc;
@@ -869,9 +907,9 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
           const size_t at = static_cast<size_t>(kd) * static_cast<size_t>(k::row_shape(opt_.spec_rows));
           ks.proj = K.kproj + at * ksh.qkv_n(), ks.lr = K.klr + at * ksh.lr_n();
         }
-        k::kda_decode(q, ksh, rows, K.x, S.kda.w[cs][ls], K.kst[ls], ks, &K.pw, pair_parity_, K.y, k::KdaSegs{K.seg, k::kSegRec, seg_rows});
+        const auto ev = k::kda_decode(q, ksh, rows, K.x, S.kda.w[cs][ls], K.kst[ls], ks, &K.pw, pair_parity_, K.y, k::KdaSegs{K.seg, k::kSegRec, seg_rows});
+        if (prun_) part_mark(kPartKda, c, &ev.reduce);
       }
-      if (prun_ && c == 0) part_mark(cfg_.is_mla(l) ? kPartMla : kPartKda);
     }
     if (!cfg_.is_mla(l)) ++kd;
     pair_parity_ ^= 1;
@@ -882,20 +920,17 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       Card &K = *cards_[static_cast<size_t>(c)];
       const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
       k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix);
-      if (prun_ && c == 0) part_mark(kPartMhc);
+      if (prun_) part_mark(kPartMhc, c);
       if (m < 0) {
-        ffn_decode(q, rows, K.x, S.ffn.w[cs][ls], S.ffn.inter_c, S.ffn.act_clamp, K.fsc, &K.pw, pair_parity_, K.y);
-        if (prun_ && c == 0) part_mark(kPartDenseFfn);
+        const sycl::event ev = ffn_decode(q, rows, K.x, S.ffn.w[cs][ls], S.ffn.inter_c, S.ffn.act_clamp, K.fsc, &K.pw, pair_parity_, K.y);
+        if (prun_) part_mark(kPartDenseFfn, c, &ev);
       } else {
         k::MoeScratch sc = K.msc;
         sc.route = K.msc.route + m;
         if (c == 0 && hits_ && decode_reads(rows, seg_rows)) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
         const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
                                       cpu_on_ ? &cpu_link_[c] : nullptr);
-        if (prun_ && c == 0) {
-          prun_->moe.push_back(ev);
-          part_mark(kPartMoe);
-        }
+        if (prun_) part_mark(kPartMoe, c, nullptr, &ev);
       }
     }
     if (m < 0) pair_parity_ ^= 1;
@@ -1088,7 +1123,15 @@ void Model::set_part_profile(bool on) {
   part_prof_ = on;
 }
 
-void Model::part_mark(int part) { prun_->marks.emplace_back(part, fab_.compute(0).ext_oneapi_submit_barrier()); }
+void Model::part_mark(int part, int c, const sycl::event *wire, const k::MoeEvents *moe) {
+  for (int i = std::max(c, 0); i < (c < 0 ? nc_ : c + 1); ++i) {
+    PartRun *r = i == 0 ? prun_.get() : static_cast<size_t>(i) <= prun_->more.size() ? &prun_->more[static_cast<size_t>(i) - 1] : nullptr;
+    if (!r) continue;
+    r->marks.emplace_back(part, fab_.compute(static_cast<size_t>(i)).ext_oneapi_submit_barrier());
+    if (wire) r->wire.emplace_back(part, *wire);
+    if (moe) r->moe.push_back(*moe);
+  }
+}
 
 void Model::part_collect(int rows) {
   namespace ep = sycl::info::event_profiling;
@@ -1116,6 +1159,87 @@ void Model::part_collect(int rows) {
   };
   add(prof_all_);
   if (rows == step_cap_) add(prof_full_);
+}
+
+// XEN_PROFILE_STEP, at each step's start: the last step's host time when it was a decode step without marks, then: is
+// this step a profiled one?
+bool Model::step_prof_begin(int rows, int seg_rows) {
+  StepProf &p = *sprof_;
+  if (p.plain_last) p.plain_wall += t_.submit + t_.wait, ++p.plain;
+  p.plain_last = false;
+  if (!decode_reads(rows, seg_rows)) return false;
+  const bool now = ++p.decode_steps % p.period == 0;
+  p.plain_last = !now;
+  for (int c = 0; now && c < nc_; ++c) p.busy0[c] = cpu_pool_[c] ? cpu_pool_[c]->busy_us() : 0.0;
+  return now;
+}
+
+// The profiled step is complete on every card: its parts per card, and after kBlock steps the lines. A card's cold
+// MoE ready time is its pool's request time in the step (request seen to results ready). The card with the most time
+// of its own (total - wire: a wire launch waits for the other cards) is the one that the others wait for.
+void Model::step_prof_collect() {
+  namespace ep = sycl::info::event_profiling;
+  StepProf &p = *sprof_;
+  int slowest = 0;
+  double own_max = -1;
+  for (int c = 0; c < nc_; ++c) {
+    const PartRun &r = c == 0 ? *prun_ : prun_->more[static_cast<size_t>(c) - 1];
+    double ms[kParts] = {}, wire[kParts] = {}, wait = 0;
+    uint64_t t0 = 0, last = 0;
+    for (size_t i = 0; i < r.marks.size(); ++i) {
+      const uint64_t t = r.marks[i].second.get_profiling_info<ep::command_end>();
+      if (i == 0) t0 = t;
+      else ms[r.marks[i].first] += static_cast<double>(static_cast<int64_t>(t - last)) * 1e-6;
+      last = t;
+    }
+    for (const auto &w : r.wire) wire[w.first] += span_ms(w.second);
+    for (const auto &e : r.moe) wait += span_ms(e.cpu_wait), wire[kPartMoe] += span_ms(e.combine);
+    const double total = static_cast<double>(static_cast<int64_t>(last - t0)) * 1e-6;
+    const double wires = wire[kPartKda] + wire[kPartMla] + wire[kPartDenseFfn] + wire[kPartMoe];
+    StepProf::CardSum &s = p.card[c];
+    s.kda += ms[kPartKda] - wire[kPartKda], s.mla += ms[kPartMla] - wire[kPartMla];
+    s.hot += ms[kPartMoe] - wire[kPartMoe] - wait, s.wait += wait, s.wire += wires;
+    s.cold += cpu_pool_[c] ? (cpu_pool_[c]->busy_us() - p.busy0[c]) * 1e-3 : 0.0;
+    s.other += ms[kPartDenseFfn] - wire[kPartDenseFfn] + ms[kPartMhc] + ms[kPartRest];
+    s.total += total, s.total_max = std::max(s.total_max, total);
+    if (total - wires > own_max) own_max = total - wires, slowest = c;
+  }
+  ++p.card[slowest].slowest;
+  p.wall += t_.submit + t_.wait;
+  if (mprof_.on) {  // XEN_MTP_PROFILE's counts start again at each sequence: the calls after a sequence's last look are not seen
+    if (mprof_.drafts < p.m_drafts || mprof_.recovers < p.m_recovers) p.m_drafts = p.m_recovers = 0, p.m_draft_ms = p.m_recover_ms = 0;
+    p.drafts += mprof_.drafts - p.m_drafts, p.draft_ms += mprof_.draft_ms - p.m_draft_ms;
+    p.recovers += mprof_.recovers - p.m_recovers, p.recover_ms += mprof_.recover_ms - p.m_recover_ms;
+    p.m_drafts = mprof_.drafts, p.m_recovers = mprof_.recovers, p.m_draft_ms = mprof_.draft_ms, p.m_recover_ms = mprof_.recover_ms;
+  }
+  if (++p.steps < StepProf::kBlock) return;
+  const double n = p.steps;
+  slowest = 0;
+  for (int c = 0; c < nc_; ++c) {
+    const StepProf::CardSum &s = p.card[c];
+    if (s.slowest > p.card[slowest].slowest) slowest = c;
+    std::fprintf(stderr,
+                 "glm53 step profile: card %d: dense KDA %.2f, dense MLA %.2f, hot MoE (GPU) %.2f, cold MoE ready (CPU pool) %.2f, wait for the "
+                 "CPU results + combine %.2f, wire reduction %.2f, other %.2f; total %.2f mean, %.2f max; slowest card in %d of %d\n",
+                 c, s.kda / n, s.mla / n, s.hot / n, s.cold / n, s.wait / n, s.wire / n, s.other / n, s.total / n, s.total_max, s.slowest, p.steps);
+  }
+  char x[160] = "exchange off", m[160] = "draft pass and KDA recovery not timed (XEN_MTP_PROFILE=1)";
+  if (exchange_) {
+    const auto &st = exchange_->stats();
+    const double ds = static_cast<double>(std::max<int64_t>(1, st.steps - p.xchg_steps));
+    std::snprintf(x, sizeof x, "exchange %.3f ms per decode step on the engine thread, %.3f on the scorer thread", (st.tick_ms - p.xchg_tick) / ds,
+                  (st.score_ms - p.xchg_score) / ds);
+    p.xchg_tick = st.tick_ms, p.xchg_score = st.score_ms, p.xchg_steps = st.steps;
+  }
+  if (mprof_.on)
+    std::snprintf(m, sizeof m, "draft pass %.3f ms x %llu, KDA recovery %.3f ms x %llu", p.drafts ? p.draft_ms / static_cast<double>(p.drafts) : 0.0,
+                  static_cast<unsigned long long>(p.drafts), p.recovers ? p.recover_ms / static_cast<double>(p.recovers) : 0.0,
+                  static_cast<unsigned long long>(p.recovers));
+  std::fprintf(stderr, "glm53 step profile: host: slowest card %d; profiled step %.2f ms wall, the other %lld decode steps %.2f ms; %s; %s\n", slowest,
+               p.wall / n, static_cast<long long>(p.plain), p.plain ? p.plain_wall / static_cast<double>(p.plain) : 0.0, x, m);
+  for (int c = 0; c < nc_; ++c) p.card[c] = StepProf::CardSum{};
+  p.steps = 0, p.wall = 0, p.plain = 0, p.plain_wall = 0;
+  p.drafts = p.recovers = 0, p.draft_ms = p.recover_ms = 0;
 }
 
 bool Model::cards_agree() {

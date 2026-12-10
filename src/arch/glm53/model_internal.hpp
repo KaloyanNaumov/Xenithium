@@ -73,6 +73,34 @@ struct Model::Graphs {
 struct Model::PartRun {
   std::vector<std::pair<int, sycl::event>> marks;  // (part, barrier); marks[0] = the step's start (part -1)
   std::vector<kernels::MoeEvents> moe;             // card 0's moe_decode events
+  // a step of XEN_PROFILE_STEP only (StepProf)
+  std::vector<PartRun> more;                       // cards 1 and up; empty = only card 0 has marks
+  std::vector<std::pair<int, sycl::event>> wire;   // (part, the launch of its card exchange: pair_reduce)
+};
+
+// XEN_PROFILE_STEP: one decode step in `period` runs as single launches with a barrier after each part on every card
+// (the part profile's marks, on all cards). Each kBlock of them gives one stderr line per card and one for the host.
+// Per card, device ms: a part's time is the time between its barrier and the one before, less its wire launches.
+struct Model::StepProf {
+  static constexpr int kBlock = 16;
+  struct CardSum {
+    double kda = 0, mla = 0, hot = 0, cold = 0, wait = 0, wire = 0, other = 0, total = 0, total_max = 0;
+    int slowest = 0;  // profiled steps in which the card had the most time of its own (total - wire)
+  };
+  int period = 32;
+  int64_t decode_steps = 0;       // since the load
+  int steps = 0;                  // profiled steps of the block
+  CardSum card[kMaxCards];
+  double busy0[kMaxCards] = {};   // each card's pool busy time before the profiled step (us)
+  double wall = 0;                // the profiled steps' host time, submit + wait (ms)
+  bool plain_last = false;        // the last step was a decode step without marks
+  int64_t plain = 0;              // such steps of the block, and their host time
+  double plain_wall = 0;
+  // the exchange's and the MTP profile's counters at the last look; the MTP sums of the block
+  double xchg_tick = 0, xchg_score = 0;
+  int64_t xchg_steps = 0;
+  uint64_t m_drafts = 0, m_recovers = 0, drafts = 0, recovers = 0;
+  double m_draft_ms = 0, m_recover_ms = 0, draft_ms = 0, recover_ms = 0;
 };
 
 // The group's buffers. Device, per card: each chunk's residual streams, block input / output and mHC mix (the step

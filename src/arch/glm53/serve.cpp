@@ -119,8 +119,8 @@ class Backend final : public serve::Backend {
     const ModelOptions mo = model_options(o_);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "glm53", false, true);  // TP2 or TP4
-    // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
-    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
+    // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps) and XEN_PROFILE_STEP (the model's step profile)
+    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE") || util::env_flag("XEN_PROFILE_STEP"));
     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
     const Model &m = *model_;
     const auto &ls = m.load_stats();

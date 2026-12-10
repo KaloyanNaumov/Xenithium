@@ -365,10 +365,12 @@ void synthetic_checkpoint() {
            "dense plan: MLA q_a | kv_a int8 replicated, q_b rows, k_b / v_b raw rows by head, output columns, indexer bf16 replicated");
     expect(is("blk.1.ffn_gate.weight", Sp::rows, St::i8, {"blk.1.ffn_up.weight"}) && is("blk.1.ffn_down.weight", Sp::cols, St::i8, {}) &&
                is("blk.3.ffn_gate_inp.weight", Sp::replicate, St::bf16, {}) && is("blk.3.exp_probs_b.bias", Sp::replicate, St::raw, {}) &&
-               is("blk.3.ffn_gate_shexp.weight", Sp::replicate, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
-               is("blk.3.ffn_down_shexp.weight", Sp::replicate, St::i8, {}) && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
+               is("blk.3.ffn_gate_shexp.weight", Sp::rows, St::i8, {"blk.3.ffn_up_shexp.weight"}) &&
+               is("blk.3.ffn_down_shexp.weight", Sp::cols, St::i8, {}) && find("blk.3.ffn_down_shexp.weight")->row_scale_all &&
+               !find("blk.1.ffn_down.weight")->row_scale_all && is("blk.9.hc_attn_fn.weight", Sp::replicate, St::raw, {}) &&
                is("blk.9.hc_attn_base.weight", Sp::replicate, St::raw, {}),
-           "dense plan: dense FFN gate | up rows, down columns; router bf16 + exp_probs_b raw; shared expert int8 replicated (as qwen38); mHC fn raw");
+           "dense plan: dense FFN gate | up rows, down columns; router bf16 + exp_probs_b raw; shared expert int8 gate | up rows, down columns with "
+           "whole-row scales; mHC fn raw");
   }
 
   // ---- the budget (2 cards, defaults: 8K context, 1 slot, int8 dense) ----
@@ -386,6 +388,22 @@ void synthetic_checkpoint() {
            "budget: " + std::to_string(b.hot_experts_fit) + " of 12,096 experts hot per card, " + std::to_string(b.resident_non_expert / (1 << 30)).substr(0, 5) +
                " GiB non-expert, floor " + std::to_string(b.floor_ms).substr(0, 5) + " ms");
     for (const auto &r : b.rows) std::printf("    %-40s %9.1f MiB  step %8.1f MiB  %s\n", r.name.c_str(), r.resident_bytes / (1 << 20), r.step_bytes / (1 << 20), r.note.c_str());
+    // The shared expert's inner columns split: on 4 cards a card holds 1/4 of it, and the 3/4 it no longer holds
+    // (0.739 GiB) is room for hot experts. 16 GiB cards: the hot pool must not hold every expert.
+    m::DeployParams d4 = dp;
+    d4.cards = 4;
+    d4.vram_gib = 16;
+    const auto b4 = arch->budget(ck, d4);
+    double shared4 = -1;
+    for (const auto &r : b4.rows)
+      if (r.name.rfind("shared expert", 0) == 0) shared4 = r.resident_bytes;
+    const double shared_all = 42.0 * (3.0 * 2048 * 4096 + (2 * 2048 + 4096) * 4);  // int8 gate | up and down + one fp32 scale per row
+    const double room4 = d4.vram_gib * (1ull << 30) - d4.reserve_gib * (1ull << 30) - b4.resident_non_expert;
+    const auto fit_replicated = static_cast<int64_t>((room4 - 0.75 * shared_all) / b4.expert_bytes);
+    expect(shared4 == shared_all / 4 && std::abs(0.75 * shared_all / (1ull << 30) - 0.739) < 0.001 && b4.hot_experts_fit < b4.experts_per_card &&
+               b4.hot_experts_fit - fit_replicated >= static_cast<int64_t>(0.75 * shared_all / b4.expert_bytes),
+           "budget, 4 cards: the shared expert takes 1/4 per card; the 0.739 GiB saved holds " + std::to_string(b4.hot_experts_fit - fit_replicated) +
+               " more hot experts per card");
     m::DeployParams bad;
     bad.kv_bytes = 1;
     expect(throws([&] { arch->budget(ck, bad); }), "budget: an 8-bit latent cache is refused (bf16 only in this build)");

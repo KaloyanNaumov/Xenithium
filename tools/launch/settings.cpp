@@ -1024,6 +1024,10 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (1): + bit-equality of prompt reading with generation.\n"
        "Takes (1): - a little prompt reading speed."},
+      {"XEN_PROFILE_STEP",
+       "GLM-5.3 diagnostic: the GPU time of each part of the generation step, per card. One generation step in 32 (or in the number given, 2 or more) runs as single kernel launches with a barrier after each part, not as a recorded graph. For each 16 such steps the log gets one line per card (KDA and MLA attention, experts on the GPU, experts on the CPU, the wait for the CPU results, the sums between the cards) and one for the host (the slowest card, the expert exchange, and with `XEN_MTP_PROFILE=1` the draft pass and the KDA recovery).\n"
+       "\n"
+       "Takes: - decode speed: a profiled step is slower than the others, and every queue collects timestamps. Never use it to measure speed."},
       {"XEN_DEC_PROFILE",
        "qwen38 diagnostic: GPU clock stamps around every module of the generation step. The log gets one line of times per module every 512 steps.\n"
        "\n"
@@ -2020,6 +2024,12 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_DEC_PROFILE", "Decode profile", dg, Kind::Bool);
     s.diag = true;
     s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_PROFILE_STEP", "Decode step profile (GLM-5.3)", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 1;
     s.allow_empty = true;
   }
   {

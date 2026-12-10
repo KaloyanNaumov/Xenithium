@@ -114,6 +114,14 @@ struct MoeShape {
   float act_clamp = 0.0f;
   // The routed experts are GGUF IQ card blobs (MoeWeights::iq, moe_iq.hpp). Needs tp.
   bool iq = false;
+  // The shared expert's weights hold only this card's 1/cards of its columns (glm53): MoeWeights::shared_gu
+  // [2 shared_inter / cards][hidden] (the card's gate rows, then its up rows), shared_down [hidden][shared_inter / cards].
+  // The card computes the same columns as with all the weights (MoeRoute::shared_lo / shared_hi), with the same bits when
+  // the int8 codes and row scales are those of the whole matrices (DenseSpec::row_scale_all). moe_decode, moe_route_group
+  // and moe_rows_picks (there every card adds its columns' term on every row; moe_rows refuses it).
+  bool shared_split = false;
+  int shared_w() const { return shared_split ? shared_inter / cards : shared_inter; }  // shared columns in the weights
+  int shared_w0() const { return shared_split ? card * (shared_inter / 16) / cards : 0; }  // their first 16-column tile
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
@@ -131,8 +139,8 @@ struct MoeWeights {
   DenseWeights router;  // bf16 [E + 1 -> padded][hidden]; row E = the shared gate ([E -> padded] when !MoeShape::shared_gate)
   const uint8_t *const *blobs = nullptr;  // device array [per_card]: this card's experts' blobs
   MoeBlobLayout blob;
-  DenseWeights shared_gu;  // int8 [2 shared_inter][hidden]: gate rows, then up rows
-  DenseWeights shared_down;  // int8 [hidden][shared_inter]
+  DenseWeights shared_gu;  // int8 [2 shared_inter][hidden]: gate rows, then up rows (MoeShape::shared_split: [2 shared_w()][hidden])
+  DenseWeights shared_down;  // int8 [hidden][shared_inter] (MoeShape::shared_split: [hidden][shared_w()])
   const uint8_t *cold = nullptr;  // device [per_card]: != 0 = the blob is cold (pinned host); moe_rows staging; 2 = the
                                         // decode CPU path's set (MoeCpuLink)
   const float *route_bias = nullptr;  // device fp32 [experts] (MoeShape::route_bias)

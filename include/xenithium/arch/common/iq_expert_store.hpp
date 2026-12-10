@@ -50,6 +50,31 @@
 //   - The warm read (warm_gib) fills at most 80 % of the slots, through the same readers, behind the pins' reads.
 // pin, unpin, scan, gather_cards and prefetch may run on any thread.
 //
+// The full slab (IqStoreOptions::direct_full; glm53: all the cold experts fit the host memory). The direct cache then
+// holds EVERY cold expert, and no cold expert is read from the drive after load():
+//   - Each cold expert has its own extent of the slab: the three 4 KiB-aligned ranges of the largest expert of its slot
+//     m (a size class for each slot; glm53: an expert's bytes are a multiple of 4 KiB, so every expert of a slot has
+//     the same ranges and the class is exact). UD-IQ4_XS on 4 cards: 42-46 GiB, where slots of the largest expert's
+//     size would take 56-60 GiB.
+//   - It is used when the extents (and the spare extents below) fit the cache's size (XEN_DIRECT_CACHE_GIB, or the
+//     automatic bound above) less IqStoreOptions::host_reserve_bytes. If they do not fit, the cache above (slots of one
+//     size, the clock) is made in its place, and its warm read starts. XEN_DIRECT_LRU=0 turns both off.
+//   - load() reads every cold expert before it returns (XEN_DIRECT_READERS readers, best rank first; an expert that the
+//     route counts never picked is read too). There is no eviction, no warm cutoff and no 80 % cap.
+//   - pin() of a cold expert is always a hit. pin() of a hot expert (a late pool request after an exchange) gets the
+//     map's view and counts as overflow. IqDirectStats::late_reads and ::overflow stay 0 when no read reached the drive
+//     after load().
+//   - Live exchange, no drive read. `spares` spare extents exist for each extent size. The entering expert's card blobs
+//     come from its extent (gather_cards). The leaving expert's bytes come back from VRAM: back_take gives a spare
+//     extent, the caller copies the expert's card blobs from the cards to host memory, back_fill writes them into the
+//     extent as GGUF bytes (the inverse of the card cut: the card blobs of an expert cover each of its bytes), and
+//     relocate(m, expert, nullptr, false, extent) makes the extent the expert's place. relocate(m, expert, to, true)
+//     makes the entering expert's extent a spare.
+//   - SPARE RULE. A spare extent still holds the bytes of the expert that left it, and a pool request that pinned that
+//     expert before the relocate can still read them. So back_take gives only an extent that no pin holds, and after
+//     load() only back_fill writes to the slab (to an extent that back_take gave).
+// back_take and back_fill may run on any thread.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
@@ -94,6 +119,9 @@ struct IqStoreOptions {
                                               // Use with populate = false
   int warm_threads = 8;                       // threads of that read; each reads whole experts (8: 4.0 GB/s measured)
   bool direct_lru = false;                    // the direct cache may be used (the header comment; XEN_DIRECT_LRU decides)
+  bool direct_full = false;                   // with direct_lru: the full slab when it fits (the header comment)
+  uint64_t host_reserve_bytes = 0;            // host memory that the caller takes later (prefix-cache snapshots): the
+                                              // direct cache's size is smaller by this
 };
 
 // The direct cache's counters, from load on. A pin counts once for each card that asks.
@@ -112,6 +140,13 @@ struct IqDirectStats {
   double busy_s = 0;         // wall time with one read or more in flight: read_bytes / busy_s = the drive's rate
   double max_read_ms = 0;    // the longest pread
   uint64_t warm_experts = 0; // experts the warm read put in the cache
+  // The full slab (slots = the cold experts' extents + the spare extents, free_slots = the spare extents, slot_bytes =
+  // the largest extent).
+  bool full = false;
+  uint64_t slab_bytes = 0;      // all extents
+  uint64_t late_reads = 0;      // experts read from the drive after load() (0 = every read came from the slab)
+  uint64_t late_read_bytes = 0; // their O_DIRECT bytes
+  uint64_t backs = 0;           // leaving experts written into an extent from their card blobs (back_fill)
 };
 
 struct IqStoreStats {
@@ -247,6 +282,15 @@ class IqExpertStore {
   void unpin(int slot);
   void scan(bool on) { scan_.store(on, std::memory_order_relaxed); }
   IqDirectStats direct_stats(bool take_max = false) const;  // take_max: max_read_ms starts again at 0
+  // The full slab (the header comment). full() is fixed at load. full_line: "full slab: 4,136 extents (32 spare) in
+  // 45.71 GiB; after load: 0 experts read from the drive (0 B), 0 pins through the map, 12 experts back from VRAM; ...".
+  bool full() const { return dfull_; }
+  std::string full_line() const;
+  // One exchange in slot m, the leaving expert. back_take: a spare extent of slot m's size that no pin holds (-1: none,
+  // or no full slab). back_fill: writes the expert's GGUF bytes into the taken extent from its card blobs (blobs[c]:
+  // layout(m).stride bytes of host memory, as card_blob's bytes).
+  int back_take(int m);
+  void back_fill(int m, int expert, int extent, const uint8_t *const *blobs);
   // The exchange's entering expert: its card blobs of all cards to dst[c] (each as gather). Cache on: from the cache
   // when it holds the expert (no drive read; that slot is then the first to go), else from an O_DIRECT read into a
   // buffer of the calling thread. false: the read failed.
@@ -261,8 +305,9 @@ class IqExpertStore {
   kernels::IqExpertView resolve(uint64_t handle, int card) const;
   // The live exchange, all cards together. hot = true: the expert's card blob on card c is at to[c] from now (the caller
   // wrote it there, for example with gather). hot = false: the expert is cold (to is not used; it may be null).
-  // The hot counts follow. verify() refuses after a move.
-  void relocate(int m, int expert, uint8_t *const *to, bool hot);
+  // The hot counts follow. verify() refuses after a move. Full slab: hot = true makes the expert's extent a spare;
+  // hot = false needs `extent`, taken with back_take and written with back_fill for this expert.
+  void relocate(int m, int expert, uint8_t *const *to, bool hot, int extent = -1);
   // Live exchange (engine thread). spare_take: a free card blob on each card whose stride fits slot m (the smallest
   // such size that has a free blob; the same index on every card), to to[0 .. cards-1]. false: none free.
   bool spare_take(int m, uint8_t **to);
@@ -362,7 +407,9 @@ class IqExpertStore {
   };
   enum class DirectUse { decode, scan, warm, exchange };
   DirectParts direct_parts(int m, int e) const;
-  void direct_setup();
+  void direct_setup(const IqStoreOptions &opt);
+  bool full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes);
+  uint8_t *dslot_ptr(int s) const { return slab_ + (dfull_ ? dext_off_[static_cast<size_t>(s)] : static_cast<size_t>(s) * dslot_bytes_); }
   void direct_stop();
   void direct_reader();
   bool direct_read(int m, int e, uint8_t *buf) const;
@@ -432,6 +479,12 @@ class IqExpertStore {
   std::chrono::steady_clock::time_point dbusy_t0_{};
   uint64_t dhits_ = 0, dshared_ = 0, dmisses_ = 0, doverflow_ = 0, devictions_ = 0, dreads_ = 0, dbusy_ns_ = 0, dwarm_experts_ = 0;
   mutable std::atomic<uint64_t> dread_bytes_{0}, dbuffered_{0}, dmax_ns_{0};
+  // ---- the full slab. A slot is an extent: dext_off_ and dext_bytes_ are fixed at load; dfree_ holds the spare extents ----
+  bool dfull_ = false;
+  std::vector<size_t> dext_off_, dext_bytes_;  // [slot] the extent's place in the slab, its size
+  std::vector<size_t> dclass_;                 // [m] the extent size of slot m's experts
+  mutable std::atomic<uint64_t> dread_calls_{0}, dbacks_{0};  // direct_read calls; back_fill calls
+  uint64_t dready_calls_ = 0, dready_bytes_ = 0;              // dread_calls_ and dread_bytes_ at the end of load()
 };
 
 }  // namespace xenithium::arch::common

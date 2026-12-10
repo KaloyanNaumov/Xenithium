@@ -10,7 +10,7 @@
 //   - the engine's hit rate equals the one of the tables that the kernels read;
 //   - tick() never waits for the worker: its longest call is under --tick-max-ms;
 //   - without --slow: the hit rate is within 0.02 of a replay of the same routes through model::Placement, with the same
-//     start placement and a delay of 2 (tools/probe/xchg_replay.cpp);
+//     start placement and a delay of 3 (tools/probe/xchg_replay.cpp --delay 3);
 //   - --slow 1 (a run in a scope with IOReadBandwidthMax on the GGUF drive, package 4): skipped_cold + late_worker > 0
 //     (moves whose pages were not in the cache within read_ms, or boundaries where the copy stage waited).
 // The start hot set's pages are dropped after their checksums, so an expert that leaves VRAM needs a drive read (the
@@ -106,7 +106,8 @@ struct PickOut {
   uint32_t flag, pad;
 };
 
-// The same routes through model::Placement with the store's start placement, a delay of 2 (the engine's pipeline).
+// The same routes through model::Placement with the store's start placement, a delay of 3 (the engine's pipeline:
+// score, choose, copy, finish).
 double replay(const std::vector<int16_t> &dec, int L, int E, int K, int steps, const std::vector<uint8_t> &start,
               const std::vector<double> &rank, int limit, double half_life, double prior_tokens) {
   using xenithium::model::Placement;
@@ -133,7 +134,7 @@ double replay(const std::vector<int16_t> &dec, int L, int E, int K, int steps, c
     std::fill(ne.begin(), ne.end(), uint8_t{0});
     std::fill(nl.begin(), nl.end(), uint8_t{0});
     for (const auto &f : flight) ne[static_cast<size_t>(f.m) * E + f.out] = 1, nl[static_cast<size_t>(f.m) * E + f.in] = 1;
-    for (const auto &w : pl.round(&ne, &nl)) flight.push_back({t + 3, w.layer, w.hot, w.cold});
+    for (const auto &w : pl.round(&ne, &nl)) flight.push_back({t + 4, w.layer, w.hot, w.cold});
   }
   return hits / picks;
 }
@@ -325,12 +326,13 @@ int main(int argc, char **argv) {
     }
     for (int k = 0; k < C; ++k) fab.compute(static_cast<size_t>(k)).wait();
     const int64_t tab_bad = xchg.check_tables();
+    xchg.settle();  // the last step's reads are still with the scorer
     const auto &x = xchg.stats();
     const double table_rate = static_cast<double>(table_hits) / static_cast<double>(table_picks);
     const double pred = replay(dec, L, E, K, steps, start, rank, limit, xo.half_life, xo.prior_tokens);
     std::printf("exchange: %s\n", xchg.stats_line().c_str());
     std::printf("exchange: step work %.2f ms mean (padded to %.0f ms), tick %.3f ms mean, %.3f ms max; %lld hot picks checked, %lld blobs "
-                "wrong, %lld cold entries wrong; check_tables %lld wrong; hit rate engine %.4f, tables %.4f, replay (delay 2) %.4f\n",
+                "wrong, %lld cold entries wrong; check_tables %lld wrong; hit rate engine %.4f, tables %.4f, replay (delay 3) %.4f\n",
                 step_sum / steps, step_ms, tick_sum / steps, tick_max, static_cast<long long>(hot_seen), static_cast<long long>(blob_bad),
                 static_cast<long long>(ptr_bad), static_cast<long long>(tab_bad), x.hit_rate(), table_rate, pred);
     bool ok = blob_bad == 0 && ptr_bad == 0 && tab_bad == 0 && xchg.on() && x.exchanges > 0 && tick_max < tick_max_ms &&

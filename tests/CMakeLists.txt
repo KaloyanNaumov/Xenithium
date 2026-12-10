@@ -25,12 +25,14 @@ xenithium_test(mhc-host LIBS xenithium_model)  # GLM-5.3 mHC reference vs the go
 xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs gguf-py
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
+xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference on real GLM layers vs numpy and llama.cpp golden data (skips without the files)
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-iq-ds-host LIBS xenithium_pack)  # DeepSeek IQ experts (iq1_m, iq2_xxs, iq2_xs, inter 2304): dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
 xenithium_test(moe-cpu-iq-host LIBS xenithium_pack)  # the CPU cold path's IQ kernels: AVX-512 == scalar bits, NMSE vs moe_iq_ref on GGUF experts
 xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack xenithium_model)  # the same on DeepSeek-V4.1-Flash experts (IQ1_M, IQ2_XS, inner 2,304); Q4_K_M's types on 4 cards vs gguf_dequant_row
+xenithium_test(moe-shared-split-host LIBS xenithium_pack)  # glm53's shared expert split over the cards: the kernels' calls and scales == the replicated matrices'
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -126,7 +128,8 @@ set_tests_properties(iq-store-host PROPERTIES LABELS host)
 # The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
 xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
-# The store's direct cache (XEN_DIRECT_LRU: O_DIRECT readers, the slots' clock) on a pack that the test writes. No card.
+# The store's direct cache (XEN_DIRECT_LRU: O_DIRECT readers, the slots' clock) and its full slab (direct_full: extent
+# sizes, the read of every cold expert, the exchange's way back from the card blobs) on a pack that the test writes. No card.
 xenithium_test(iq-store-direct-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-direct-host PROPERTIES LABELS host)
 # The store on the cards (acceptance 3): load report, verify(), VRAM read-back. Skips without --model (needs a slot).

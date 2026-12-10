@@ -655,8 +655,22 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
                   w = tmp.data();
                 }
                 float sc;
-                kernels::quantize_i8_rows(w, 1, static_cast<int>(it2.cols),
-                                          &codes[ii][static_cast<size_t>(r * it2.cols)], &sc, 1);
+                if (sp2.row_scale_all && it2.cols != src_cols) {  // DenseSpec::row_scale_all: the whole row's codes, this card's columns
+                  thread_local std::vector<uint16_t> all;
+                  thread_local std::vector<int8_t> q;
+                  const auto *full = reinterpret_cast<const uint16_t *>(row - static_cast<size_t>(it2.col0) * it2.esize);
+                  if (f16src) {
+                    all.resize(static_cast<size_t>(src_cols));
+                    for (int64_t c2 = 0; c2 < src_cols; ++c2) all[c2] = f16_to_bf16(full[c2]);
+                    full = all.data();
+                  }
+                  q.resize(static_cast<size_t>(src_cols));
+                  kernels::quantize_i8_rows(full, 1, static_cast<int>(src_cols), q.data(), &sc, 1);
+                  std::memcpy(&codes[ii][static_cast<size_t>(r * it2.cols)], q.data() + it2.col0, static_cast<size_t>(it2.cols));
+                } else {
+                  kernels::quantize_i8_rows(w, 1, static_cast<int>(it2.cols),
+                                            &codes[ii][static_cast<size_t>(r * it2.cols)], &sc, 1);
+                }
                 std::memcpy(dst(it2) + it2.scale_off + static_cast<size_t>(r) * 4, &sc, 4);
               }
             }

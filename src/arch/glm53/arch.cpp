@@ -359,8 +359,9 @@ class Glm53 final : public model::Arch {
   //        matrix would get one scale per head. The whole indexer replicated bf16, its three x projections one matrix
   //        (attn_k | compressor_gate | proj).
   //   MoE: the router has exactly `experts` rows (no shared gate row: the shared expert has weight 1) and exp_probs_b
-  //        rides beside it raw. The shared expert as qwen38: gate | up one int8 matrix and down, both replicated; the
-  //        MoE kernel takes each card's fixed 1/cards of its columns (MoeRoute::shared_lo / shared_hi).
+  //        rides beside it raw. The shared expert: gate | up one int8 matrix (rows split) and down (columns split, each
+  //        row's scale from the whole row): each card holds the fixed 1/cards of the inner columns that the MoE kernel
+  //        computes on it (MoeRoute::shared_lo / shared_hi, MoeShape::shared_split), with the replicated matrices' bits.
   //   Dense FFN (layers 0-2): gate | up rows split, down columns split (the qwen35 dense MLP).
   //   mHC: hc_*_fn raw (bf16 row-major) replicated, base / scale raw; norms raw replicated.
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
@@ -438,9 +439,10 @@ class Glm53 final : public model::Arch {
       } else {
         add(B("ffn_gate_inp.weight"), R, BF, Component::router, l);
         add(B("exp_probs_b.bias"), R, RAW, Component::router, l);
-        add(B("ffn_gate_shexp.weight"), R, mat, Component::shared_expert, l);
+        add(B("ffn_gate_shexp.weight"), ROWS, mat, Component::shared_expert, l);
         append({B("ffn_up_shexp.weight")});
-        add(B("ffn_down_shexp.weight"), R, mat, Component::shared_expert, l);
+        add(B("ffn_down_shexp.weight"), COLS, mat, Component::shared_expert, l);
+        out.back().row_scale_all = true;
       }
     }
     return out;
@@ -451,7 +453,7 @@ class Glm53 final : public model::Arch {
 
 // ---------------------------------------------------------------- budget
 // Per-card bytes (spec 8.3): TP over the cards for the attention heads, the dense FFN and the vocab; the latent cache,
-// the index rows, the router, the indexer, mHC and the shared expert on every card; every routed expert as one card blob
+// the index rows, the router, the indexer and mHC on every card; the shared expert's inner columns split; every routed expert as one card blob
 // per card (spec 5.2: an expert is hot on both cards or cold on both).
 model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployParams &p) const {
   (void)ck;  // shapes from the config; expert bytes from the IQ layouts
@@ -501,8 +503,8 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
     row("router x" + std::to_string(moe), per * moe, per * moe, "replicated, bf16 (routing must match on every card) + exp_probs_b");
   }
   {
-    const double S = c_.shared_inter(), per = dense(2 * S, H, 1) + dense(H, S, 1);
-    row("shared expert x" + std::to_string(moe), per * moe, per * moe / Cd, "replicated; each card computes a fixed 1/cards of its columns");
+    const double S = c_.shared_inter(), per = dense(2 * S, H, Cd) + dense(H, S, Cd);
+    row("shared expert x" + std::to_string(moe), per * moe, per * moe, "inner columns split (each card holds and computes a fixed 1/cards)");
   }
   {
     const double per = 2 * (bf16(c_.hc_mixes(), c_.hc_width(), 1) + f32(c_.hc_mixes() + 3, 1));

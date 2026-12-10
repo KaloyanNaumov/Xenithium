@@ -327,14 +327,19 @@ class Model {
   struct Sets;
   struct Graphs;
   struct PartRun;
+  struct StepProf;
   void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1: one sequence per row (step_slots)
   void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);  // from the token ids to the waits and checks
   void count_hits(int rows, uint64_t pool_picks, bool decode);  // pool_picks: card 0's pool's row_picks before the step
   // A step whose reads train the exchange and count as decode: one row, one row of each of several sequences, or a
   // verify step's shape.
   bool decode_reads(int rows, int seg_rows) const { return rows == 1 || seg_rows != 0 || rows <= opt_.spec_rows; }
-  void part_mark(int part);
+  // A barrier after the launches of one part, on card c or (c < 0) on every card; only card 0 has marks outside a step
+  // of XEN_PROFILE_STEP. wire, moe: the part's card exchange launch, its moe_decode events.
+  void part_mark(int part, int c = -1, const sycl::event *wire = nullptr, const kernels::MoeEvents *moe = nullptr);
   void part_collect(int rows);
+  bool step_prof_begin(int rows, int seg_rows);
+  void step_prof_collect();
   void record_step_graph(int rows, int64_t bound, int seg_rows = 0);
   void run_graph(int rows, int64_t bound, int seg_rows = 0);
   int64_t bound_bucket(int64_t need) const;
@@ -413,6 +418,7 @@ class Model {
   std::vector<int32_t> ids_host_;
   bool part_prof_ = false;
   std::unique_ptr<PartRun> prun_;  // the marks of the step being profiled (null: not marking)
+  std::unique_ptr<StepProf> sprof_;  // XEN_PROFILE_STEP; null = off (run_step tests it once per step)
   PartProfile prof_all_, prof_full_;
   // the prompt group pass
   struct Group;

@@ -1,4 +1,5 @@
-// Xenithium · host test of the expert store's direct cache (IqExpertStore, XEN_DIRECT_LRU): no card, no model.
+// Xenithium · host test of the expert store's direct cache (IqExpertStore, XEN_DIRECT_LRU) and of its full slab
+// (IqStoreOptions::direct_full): no card, no model.
 //
 // A pack of its own: one shard of random bytes with 2 MoE slots (q4_k gate / up; q4_k and q6_k down), 8 experts each,
 // hidden 256, inner 2,304 on 4 cards (576 inner columns for each card: the cards' down rows share super-blocks). Every
@@ -8,10 +9,21 @@
 //   2. The warm read ends at the first expert with route count 0, and fills at most 80 % of the slots.
 //   3. A held slot is never evicted (every slot held: the map's view); 4 threads that pin one expert start one read.
 //   4. A prompt's one-time reads (scan) evict no warm expert; the same reads as decode reads do.
+//   5. The full slab, with 3 hot experts in each slot (host blobs) and 10 cold ones, 8 of them with route count 0:
+//      a. The slab = the cold experts' extents + one spare extent of each size; an extent = the largest sum of an
+//         expert's three 4 KiB-aligned ranges in its slot. It fits a cache of that size, and it is smaller than the same
+//         number of slots of the largest size.
+//      b. load() reads every cold expert, also one with count 0. Then each card's pin of each cold expert is a hit
+//         with the map's bytes, and no read reaches the drive.
+//      c. An exchange as ExpertExchange does it, host blobs in place of VRAM: the entering expert's card blobs come
+//         from its extent; the leaving expert's bytes go from its card blobs into a spare extent, and its pins read the
+//         map's bytes there. No read reaches the drive. An extent that an older pin holds is not given out.
+//      d. The extents do not fit (host_reserve_bytes): the cache of slots and its warm read.
 // The folder: XEN_TEST_DIR, else /srv/data when it can be written (tmpfs refuses O_DIRECT: the store then reads
 // buffered, and the test prints that), else /tmp.
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -51,6 +63,7 @@ using kernels::IqPin;
 using kernels::IqType;
 
 constexpr int kHidden = 256, kInter = 2304, kExperts = 8, kCards = 4, kSlots = 2;
+uint64_t g_at[kSlots][3], g_per[kSlots][3];  // make_pack: each tensor's offset in the shard and one expert's bytes
 
 IqStoreConfig config() {
   IqStoreConfig c;
@@ -73,6 +86,7 @@ void make_pack(const std::string &dir) {
     const char *name[3] = {"gate", "up", "down"};
     layers += std::string(m ? "," : "") + "{\"m\":" + std::to_string(m) + ",\"layer\":" + std::to_string(3 + m) + ",\"gu\":\"q4_k\",\"dn\":\"" + dn_name[m] + "\"";
     for (int k = 0; k < 3; ++k) {
+      g_at[m][k] = bytes.size(), g_per[m][k] = n[k] / kExperts;
       layers += std::string(",\"") + name[k] + "\":{\"file\":\"" + file + "\",\"offset\":" + std::to_string(bytes.size()) + ",\"bytes\":" + std::to_string(n[k]) + "}";
       bytes.resize(bytes.size() + n[k] + (m == kSlots - 1 && k == 2 ? 0 : 777));  // 777: the next tensor is off a border too
     }
@@ -254,6 +268,123 @@ void test_lru(const std::string &dir, uint64_t slot_bytes) {
   CHECK(after_decode >= 1, "the control: the same reads as decode reads must evict a warm expert (the clock), %llu did", static_cast<unsigned long long>(after_decode));
 }
 
+// 5: the full slab. lru_slot_bytes: one slot of the cache of slots on this pack
+void test_full(const std::string &dir, uint64_t lru_slot_bytes) {
+  std::vector<double> rank(static_cast<size_t>(kSlots) * kExperts, 0.0);
+  rank[1] = 900, rank[4] = 800, rank[6] = 700, rank[kExperts + 2] = 900, rank[kExperts + 5] = 800, rank[kExperts + 7] = 700;  // the 6 hot experts
+  rank[2] = 5, rank[kExperts] = 4;  // 2 of the 10 cold ones have a count
+  uint64_t ext[kSlots], want = 0;
+  int64_t blobs = 4096;
+  for (int m = 0; m < kSlots; ++m) {
+    ext[m] = 0;
+    for (int e = 0; e < kExperts; ++e) {
+      uint64_t sum = 0;
+      for (int k = 0; k < 3; ++k) {
+        const uint64_t a = g_at[m][k] + static_cast<uint64_t>(e) * g_per[m][k];
+        sum += ((a + g_per[m][k] + 4095) & ~4095ull) - (a & ~4095ull);
+      }
+      ext[m] = std::max(ext[m], sum);
+    }
+    want += 6 * ext[m];  // 5 cold experts and 1 spare extent
+    blobs += 4 * static_cast<int64_t>(kernels::iq_tp_layout(kHidden, kInter, kCards, IqType::q4_k, m ? IqType::q6_k : IqType::q4_k).stride);  // 3 hot, 1 spare
+  }
+  char gib[32];
+  std::snprintf(gib, sizeof gib, "%.9f", static_cast<double>(want + 4096) / static_cast<double>(1ull << 30));
+  setenv("XEN_DIRECT_CACHE_GIB", gib, 1);
+  IqStoreOptions o;
+  o.model_dir = dir, o.hot_bytes_per_card = blobs, o.populate = false, o.threads = 2, o.rank = &rank, o.spares = 1;
+  o.direct_lru = o.direct_full = true;
+  IqExpertStore st(config());
+  st.load(o);
+
+  // a
+  IqDirectStats s = st.direct_stats();
+  CHECK(st.hot_count(0) == 3 && st.hot_count(1) == 3, "the pack's placement: %d and %d hot experts (3 and 3)", st.hot_count(0), st.hot_count(1));
+  CHECK(st.full() && s.full && s.slab_bytes == want && s.slots == 12 && s.free_slots == 2 && s.readers == 4,
+        "full slab: on %d, %llu B (10 cold and 2 spare extents of the experts' page-aligned ranges: %llu B), %d extents, %d spare, %d readers",
+        static_cast<int>(st.full()), static_cast<unsigned long long>(s.slab_bytes), static_cast<unsigned long long>(want), s.slots, s.free_slots, s.readers);
+  CHECK(ext[0] < ext[1] && s.slot_bytes == ext[1] && s.slot_bytes <= lru_slot_bytes && s.slab_bytes < 12 * s.slot_bytes,
+        "extents of %llu and %llu B: the slab (%llu B) must be smaller than 12 slots of the largest (%llu B; a slot of the cache of slots: %llu B)",
+        static_cast<unsigned long long>(ext[0]), static_cast<unsigned long long>(ext[1]), static_cast<unsigned long long>(s.slab_bytes),
+        static_cast<unsigned long long>(s.slot_bytes), static_cast<unsigned long long>(lru_slot_bytes));
+
+  // b
+  CHECK(s.reads == 10 && s.warm_experts == 10 && (s.buffered > 0 || s.read_bytes >= st.stats().cold_bytes), "load read %llu of the 10 cold experts (%llu B)",
+        static_cast<unsigned long long>(s.reads), static_cast<unsigned long long>(s.read_bytes));
+  const uint64_t load_bytes = s.read_bytes;
+  int cold = 0, zero = 0, bad = 0;
+  for (int m = 0; m < kSlots; ++m)
+    for (int e = 0; e < kExperts; ++e) {
+      if (st.hot(m, e)) continue;
+      ++cold, zero += rank[static_cast<size_t>(m) * kExperts + e] == 0 ? 1 : 0;
+      for (int c = 0; c < kCards; ++c) {
+        const IqPin p = st.pin(IqExpertStore::handle(m, e), c);
+        if (p.ready == nullptr || p.ready->load() != 1 || p.view.gate == st.cold_view(m, e, c).gate || !same_bytes(st, m, e, c, p.view)) ++bad;
+        if (p.slot >= 0) st.unpin(p.slot);
+      }
+    }
+  s = st.direct_stats();
+  CHECK(cold == 10 && zero == 8 && bad == 0, "%d pins of the %d cold experts (%d with count 0) are not ready views of the map's bytes in the slab", bad, cold, zero);
+  CHECK(s.hits == 40 && s.misses == 0 && s.shared == 0 && s.overflow == 0 && s.late_reads == 0 && s.late_read_bytes == 0 && s.reads == 10 && s.read_bytes == load_bytes,
+        "after load: %llu hits, %llu misses, %llu shared, %llu overflow, %llu late reads (%llu B), %llu reads", static_cast<unsigned long long>(s.hits),
+        static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.shared), static_cast<unsigned long long>(s.overflow),
+        static_cast<unsigned long long>(s.late_reads), static_cast<unsigned long long>(s.late_read_bytes), static_cast<unsigned long long>(s.reads));
+
+  // c: the store calls of ExpertExchange (start_copies, fill_back, finish). Returns the leaving expert's extent, or -1
+  const auto exchange = [&](int m, int in, int out) {
+    uint8_t *to[kCards], *old[kCards];
+    const int x = st.back_take(m);
+    if (x < 0 || !st.spare_take(m, to) || !st.gather_cards(m, in, to)) return -1;
+    for (int c = 0; c < kCards; ++c) old[c] = const_cast<uint8_t *>(st.card_blob(m, out, c));
+    st.back_fill(m, out, x, old);
+    st.relocate(m, in, to, true);
+    st.relocate(m, out, nullptr, false, x);
+    st.spare_put(m, old);
+    bool ok = true;
+    std::vector<uint8_t> blob(st.layout(m).stride);
+    for (int c = 0; c < kCards; ++c) {
+      st.gather(m, in, c, blob.data());
+      const IqPin p = st.pin(IqExpertStore::handle(m, out), c);
+      ok = ok && std::memcmp(st.card_blob(m, in, c), blob.data(), blob.size()) == 0 && p.slot == x && p.ready->load() == 1 && same_bytes(st, m, out, c, p.view);
+      if (p.slot >= 0) st.unpin(p.slot);
+    }
+    return ok ? x : -1;
+  };
+  const IqPin held = st.pin(IqExpertStore::handle(0, 3), 0);  // a pool request from before the exchange
+  CHECK(exchange(0, 3, 1) >= 0, "exchange in slot 0: the entering expert's blobs or the leaving expert's extent differ from the map's bytes");
+  CHECK(st.back_take(0) < 0 && same_bytes(st, 0, 3, 0, held.view), "a pin holds the extent that expert 3 left: it must not be given out, and its bytes must stay");
+  st.unpin(held.slot);
+  CHECK(exchange(0, 5, 4) == held.slot, "the second exchange in slot 0 must write the leaving expert into the extent that expert 3 left");
+  CHECK(exchange(1, 6, 2) >= 0, "exchange in slot 1 (q6_k down): the blobs or the extent differ from the map's bytes");
+  bool threw = false;
+  try {
+    st.relocate(0, 6, nullptr, false);
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  CHECK(threw && st.hot(0, 6), "a hot expert must not become cold without an extent");
+  s = st.direct_stats();
+  CHECK(s.backs == 3 && s.free_slots == 2 && s.late_reads == 0 && s.late_read_bytes == 0 && s.overflow == 0 && s.misses == 0 && s.reads == 10,
+        "after 3 exchanges: %llu back, %d spare extents, %llu late reads (%llu B), %llu overflow, %llu misses, %llu reads", static_cast<unsigned long long>(s.backs),
+        s.free_slots, static_cast<unsigned long long>(s.late_reads), static_cast<unsigned long long>(s.late_read_bytes),
+        static_cast<unsigned long long>(s.overflow), static_cast<unsigned long long>(s.misses), static_cast<unsigned long long>(s.reads));
+  const IqPin hot = st.pin(IqExpertStore::handle(0, 3), 2);
+  CHECK(hot.slot < 0 && hot.ready == nullptr && hot.view.gate == st.cold_view(0, 3, 2).gate && st.direct_stats().overflow == 1,
+        "a pin of a hot expert must give the map's view and count as overflow");
+  std::printf("%s\n", st.full_line().c_str());
+
+  // d
+  o.host_reserve_bytes = 8192;
+  IqExpertStore lru(config());
+  lru.load(o);
+  CHECK(lru.wait_warm(30, "test"), "the warm read did not end");
+  s = lru.direct_stats();
+  CHECK(lru.direct() && !lru.full() && s.slot_bytes == lru_slot_bytes && s.warm_experts == 2 && s.free_slots == s.slots - 2,
+        "8 KiB reserved: the cache of slots (on %d, full %d, slot %llu B), warm read of the 2 cold experts with a count (%llu experts, %d of %d slots free)",
+        static_cast<int>(lru.direct()), static_cast<int>(lru.full()), static_cast<unsigned long long>(s.slot_bytes),
+        static_cast<unsigned long long>(s.warm_experts), s.free_slots, s.slots);
+}
+
 // XEN_DIRECT_LRU=0: the map, as before
 void test_off(const std::string &dir, uint64_t slot_bytes) {
   setenv("XEN_DIRECT_LRU", "0", 1);
@@ -283,6 +414,7 @@ int main() {
     const uint64_t slot_bytes = test_bytes(tmpl);
     test_warm_cutoff(tmpl, slot_bytes);
     test_lru(tmpl, slot_bytes);
+    test_full(tmpl, slot_bytes);
     test_off(tmpl, slot_bytes);
   } catch (const std::exception &e) {
     ++g_failures;

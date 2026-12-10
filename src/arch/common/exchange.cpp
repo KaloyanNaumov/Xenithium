@@ -15,7 +15,6 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/arch/common/iq_expert_store.hpp"
-#include "xenithium/model/placement.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::common {
@@ -49,7 +48,7 @@ std::array<Span, 3> gguf_spans(const IqExpertStore &s, int m, int e) {
 }  // namespace
 
 ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const ExchangeTables &t, const ExchangeOptions &o)
-    : fab_(fab), store_(store), t_(t), o_(o), M_(t.slots), E_(t.experts), C_(store.cards()), rng_(o.seed) {
+    : fab_(fab), store_(store), t_(t), o_(o), M_(t.slots), E_(t.experts), C_(store.cards()) {
   if (o.limit < 0 || o.limit > kMaxLimit) throw std::invalid_argument("expert exchange: limit 0.." + std::to_string(kMaxLimit));
   if (M_ < 1 || E_ < 1 || t.topk < 1) throw std::invalid_argument("expert exchange: slots, experts and topk must be > 0");
   if (static_cast<int>(t.tab.size()) != C_ || static_cast<int>(t.cold.size()) != C_ || !t.hits)
@@ -58,25 +57,22 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   if (o.read_ms < 0) throw std::invalid_argument("expert exchange: read_ms >= 0");
   if (o.test_random < 0 || o.test_random > o.limit) throw std::invalid_argument("expert exchange: test_random 0..limit");
   const size_t n = static_cast<size_t>(M_) * static_cast<size_t>(E_);
-  target_.assign(n, 0);
+  std::vector<uint8_t> hot(n, 0);
   for (int m = 0; m < M_; ++m) {
     max_stride_ = std::max(max_stride_, store.layout(m).stride);
-    for (int e = 0; e < E_; ++e) target_[idx(m, e)] = store.hot(m, e) ? 1 : 0;
+    for (int e = 0; e < E_; ++e) hot[idx(m, e)] = store.hot(m, e) ? 1 : 0;
   }
-  no_enter_.assign(n, 0);
-  no_leave_.assign(n, 0);
-  seen_.assign(n, 0u);
-  last_.assign(n, 0u);
-  fab.compute(0).memcpy(seen_.data(), t.hits, n * 4).wait();
+  if (o.limit > 0 && store.spares_free() < spares_for(o.limit)) throw std::invalid_argument("expert exchange: the store has fewer spare blobs than spares_for(limit)");
+  std::vector<uint32_t> seen(n);
+  fab.compute(0).memcpy(seen.data(), t.hits, n * 4).wait();
+  ExchangeScoreOptions so;
+  so.limit = o.limit, so.half_life = o.half_life, so.prior_reads = o.prior_tokens * t.topk;
+  so.test_random = o.test_random, so.seed = o.seed;
+  so.async = !o.sync, so.cpu = o.worker_cpu;
+  score_ = std::make_unique<ExchangeScorer>(M_, E_, std::move(hot), t.rank, so, seen.data());
   if (o.limit > 0) {
-    if (store.spares_free() < spares_for(o.limit)) throw std::invalid_argument("expert exchange: the store has fewer spare blobs than spares_for(limit)");
-    if (o.test_random == 0) {
-      const auto po = model::PlacementOptions::per_step(o.limit, o.half_life);
-      const bool prior = t.rank && t.rank->size() == n;
-      pl_ = std::make_unique<model::Placement>(M_, E_, target_, prior ? t.rank : nullptr, po, o.prior_tokens * t.topk);
-    }
     for (Batch &b : batch_)
-      for (int i = 0; i < o.limit * C_; ++i) {
+      for (int i = 0; i < (store.full() ? 2 : 1) * o.limit * C_; ++i) {
         void *p = fab.alloc_host(max_stride_);
         staging_mem_.push_back(p);
         b.staging.push_back(static_cast<uint8_t *>(p));
@@ -110,118 +106,121 @@ ExpertExchange::~ExpertExchange() {
 void ExpertExchange::tick(int rows) {
   if (!on_) return;
   const auto t0 = clk::now();
-  if (rows == 1) count();
-  if (o_.limit > 0) {
-    if (o_.sync) {
-      if (rows == 1) choose();
-      if (work_) {
-        run_worker_job(*work_);
-        Batch *b = work_;
-        work_ = nullptr;
-        st_.worker_ms += b->worker_ms, st_.prefetch_ms += b->prefetch_ms;
-        if (start_copies(*b)) {
-          const auto tc = clk::now();
-          while (!copies_done()) {
-            if (ms_since(tc) > o_.sync_wait_ms) {
-              copy_ = b;
-              turn_off("copies not done after " + std::to_string(o_.sync_wait_ms) + " ms (sync mode)");
-              st_.tick_ms += ms_since(t0);
-              return;
-            }
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-          }
-          finish(*b);
-        }
-      }
-    } else {
-      // 1. finish: the copy stage's batch, when its copies are done on all cards
-      if (copy_) {
-        if (copies_done()) {
-          finish(*copy_);
-          copy_ = nullptr;
-        } else {
-          ++st_.late_copy;
-          if (++copy_->age > o_.late_limit) {
-            turn_off("copies not done after " + std::to_string(o_.late_limit) + " boundaries");
+  // The reads of the step that just ran (card 0's counters; 1-row steps only) belong to the placement of that step:
+  // the snapshot comes before this boundary's finish stage. One copy and no scan here: the scorer counts them.
+  if (rows == 1) fab_.compute(0).memcpy(score_->begin_snapshot(), t_.hits, score_->counters() * 4).wait();
+  if (o_.sync) {
+    score_->submit();  // inline
+    choose();
+    if (work_) {
+      run_worker_job(*work_);
+      Batch *b = work_;
+      work_ = nullptr;
+      st_.worker_ms += b->worker_ms, st_.prefetch_ms += b->prefetch_ms;
+      if (start_copies(*b)) {
+        const auto tc = clk::now();
+        while (!copies_done()) {
+          if (ms_since(tc) > o_.sync_wait_ms) {
+            copy_ = b;
+            turn_off("copies not done after " + std::to_string(o_.sync_wait_ms) + " ms (sync mode)");
             st_.tick_ms += ms_since(t0);
             return;
           }
+          std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
+        if (store_.full()) fill_back(*b), st_.worker_ms += b->worker_ms;
+        finish(*b);
       }
-      // 2. copy: the worker's batch, when the worker is done and the copy stage is free
-      if (work_ && job_done_.load(std::memory_order_acquire)) {
-        if (!copy_) {
-          Batch *b = work_;
-          work_ = nullptr;
-          st_.worker_ms += b->worker_ms, st_.prefetch_ms += b->prefetch_ms;
-          if (start_copies(*b)) copy_ = b;
-        }
-      } else if (work_) {
+    }
+  } else {
+    // 1. finish: the copy stage's batch, when its copies are done on all cards (full slab: the worker then writes the
+    //    leaving experts' bytes into their extents, and the finish is one boundary later)
+    if (copy_ && copy_->backing) {
+      if (back_done_.load(std::memory_order_acquire)) {
+        st_.worker_ms += copy_->worker_ms;
+        finish(*copy_);
+        copy_ = nullptr;
+      } else {
         ++st_.late_worker;
       }
-      // 3. choose (a 1-row step): a new batch for the worker
-      if (rows == 1) choose();
+    } else if (copy_) {
+      if (copies_done() && store_.full()) {
+        copy_->backing = true;
+        back_done_.store(false, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          back_ = copy_;
+        }
+        cv_.notify_one();
+      } else if (copies_done()) {
+        finish(*copy_);
+        copy_ = nullptr;
+      } else {
+        ++st_.late_copy;
+        if (++copy_->age > o_.late_limit) {
+          turn_off("copies not done after " + std::to_string(o_.late_limit) + " boundaries");
+          st_.tick_ms += ms_since(t0);
+          return;
+        }
+      }
     }
+    // 2. copy: the worker's batch, when the worker is done and the copy stage is free
+    if (work_ && job_done_.load(std::memory_order_acquire)) {
+      if (!copy_) {
+        Batch *b = work_;
+        work_ = nullptr;
+        st_.worker_ms += b->worker_ms, st_.prefetch_ms += b->prefetch_ms;
+        if (start_copies(*b)) copy_ = b;
+      }
+    } else if (work_) {
+      ++st_.late_worker;
+    }
+    // 3. choose: the scorer's result of the last snapshot, when it is there: a new batch for the worker
+    choose();
+    // 4. score: the snapshot to the scorer, with the masks that stages 1-3 left
+    score_->submit();
   }
   st_.tick_ms += ms_since(t0);
 }
 
-// The reads of the step that just ran (card 0's counters; 1-row steps only), counted against the placement of that
-// step: the finish stage of this boundary runs after.
-void ExpertExchange::count() {
-  const size_t n = seen_.size();
-  std::vector<uint32_t> now(n);
-  fab_.compute(0).memcpy(now.data(), t_.hits, n * 4).wait();
-  std::vector<double> delta(pl_ ? n : 0);
-  for (int m = 0; m < M_; ++m)
-    for (int e = 0; e < E_; ++e) {
-      const size_t i = idx(m, e);
-      const uint32_t d = now[i] - seen_[i];  // uint32 wrap-safe
-      last_[i] = d;
-      if (d == 0) continue;
-      st_.picks += d;
-      if (store_.hot(m, e)) st_.hot_picks += d;
-      if (pl_) delta[i] = d;
-    }
-  seen_ = std::move(now);
-  ++st_.steps;
-  if (pl_) pl_->add_counts(delta);
+void ExpertExchange::read_score_stats() {
+  const auto &s = score_->stats();
+  st_.steps = s.steps, st_.picks = s.picks, st_.hot_picks = s.hot_picks;
+  st_.late_score = s.late, st_.rebased = s.rebased, st_.stale = s.stale, st_.score_ms = s.ms;
 }
 
+void ExpertExchange::settle() {
+  score_->settle(o_.sync_wait_ms);
+  read_score_stats();
+}
+
+// The scorer's result, when it has one: the exchanges of its round (the round also decays the scores, so the scorer
+// runs it for every snapshot). While the worker is still busy they are rejected: no new batch this step.
 void ExpertExchange::choose() {
-  std::vector<Move> mv;
-  if (pl_) {
-    auto sw = pl_->round(&no_enter_, &no_leave_);  // the round also decays the scores, so it runs at every 1-row step
-    if (work_) {  // the worker is still busy: no new batch this step
-      for (const auto &w : sw) pl_->undo(w);
-      return;
-    }
-    for (const auto &w : sw) {
-      Move x;
-      x.m = w.layer, x.in = w.cold, x.out = w.hot, x.gain = w.gain;
-      mv.push_back(std::move(x));
-    }
-  } else if (o_.test_random > 0) {
-    if (work_) return;
-    choose_random(mv);
+  if (!score_->take(chosen_)) return;
+  read_score_stats();
+  if (chosen_.empty()) return;
+  if (work_) {
+    for (const auto &w : chosen_) score_->reject(w);
+    return;
   }
-  if (mv.empty()) return;
   Batch *b = &batch_[0] == copy_ ? &batch_[1] : &batch_[0];
   b->moves.clear();
   b->drops.clear();
   b->age = 0;
   b->worker_ms = b->prefetch_ms = 0;
-  for (Move &x : mv) {
+  for (const auto &w : chosen_) {
+    Move x;
+    static_cast<ExchangeScorer::Swap &>(x) = w;
     x.to.assign(static_cast<size_t>(C_), nullptr);
     if (!store_.spare_take(x.m, x.to.data())) {
-      if (pl_) pl_->undo({x.m, x.out, x.in, x.gain});
+      score_->reject(w);
       ++st_.dropped;
       continue;
     }
     x.stage.assign(static_cast<size_t>(C_), nullptr);
     for (int c = 0; c < C_; ++c) x.stage[static_cast<size_t>(c)] = b->staging[b->moves.size() * static_cast<size_t>(C_) + static_cast<size_t>(c)];
-    target_[idx(x.m, x.in)] = 1, target_[idx(x.m, x.out)] = 0;
-    no_leave_[idx(x.m, x.in)] = 1, no_enter_[idx(x.m, x.out)] = 1;
+    score_->accept(w);
     forget_pages(x.m, x.out);  // its pages are needed again: never drop them
     b->moves.push_back(std::move(x));
   }
@@ -235,31 +234,6 @@ void ExpertExchange::choose() {
     job_ = b;
   }
   cv_.notify_one();
-}
-
-// Test (a): exchanges among the experts the last step read, so that the moved experts are read again soon. At most one
-// in a slot; the slots in random order.
-void ExpertExchange::choose_random(std::vector<Move> &mv) {
-  std::vector<int> slots(static_cast<size_t>(M_));
-  for (int m = 0; m < M_; ++m) slots[static_cast<size_t>(m)] = m;
-  std::shuffle(slots.begin(), slots.end(), rng_);
-  std::vector<int> ins, outs;
-  for (int m : slots) {
-    if (static_cast<int>(mv.size()) >= o_.test_random) break;
-    ins.clear(), outs.clear();
-    for (int e = 0; e < E_; ++e) {
-      const size_t i = idx(m, e);
-      if (!last_[i]) continue;
-      if (!target_[i] && !no_enter_[i]) ins.push_back(e);
-      else if (target_[i] && !no_leave_[i]) outs.push_back(e);
-    }
-    if (ins.empty() || outs.empty()) continue;
-    Move x;
-    x.m = m;
-    x.in = ins[std::uniform_int_distribution<size_t>(0, ins.size() - 1)(rng_)];
-    x.out = outs[std::uniform_int_distribution<size_t>(0, outs.size() - 1)(rng_)];
-    mv.push_back(std::move(x));
-  }
 }
 
 // The GGUF pages of the expert not in the page cache (mincore), and MADV_WILLNEED for each 128 KiB piece that has
@@ -294,11 +268,12 @@ void ExpertExchange::run_worker_job(Batch &b) {
   const auto t0 = clk::now();
   if (store_.direct()) {
     // The store's direct cache holds the cold experts, and the page cache holds none: no page drop, no read through the
-    // map. The entering expert comes from the cache or from an O_DIRECT read; the leaving one is read into the cache.
+    // map. The entering expert comes from the cache or from an O_DIRECT read; the leaving one is read into the cache
+    // (full slab: the entering one is always in the slab, and the leaving one comes back from VRAM, start_copies).
     for (Move &x : b.moves) {
       x.cold = false;
       x.ok = store_.gather_cards(x.m, x.in, x.stage.data());
-      if (x.ok) store_.prefetch(x.m, x.out);
+      if (x.ok && !store_.full()) store_.prefetch(x.m, x.out);
     }
     b.prefetch_ms = 0;
     b.worker_ms = ms_since(t0);
@@ -329,6 +304,14 @@ void ExpertExchange::run_worker_job(Batch &b) {
   b.worker_ms = ms_since(t0);
 }
 
+// Worker thread (inline in sync mode), full slab: the copies are done, so the staging holds the leaving experts' card
+// blobs as they are in VRAM. They go into the experts' extents as GGUF bytes.
+void ExpertExchange::fill_back(Batch &b) {
+  const auto t0 = clk::now();
+  for (const Move &x : b.moves) store_.back_fill(x.m, x.out, x.extent, x.back.data());
+  b.worker_ms = ms_since(t0);
+}
+
 void ExpertExchange::worker_main() {
   if (o_.worker_cpu >= 0) {
     cpu_set_t set;
@@ -337,13 +320,18 @@ void ExpertExchange::worker_main() {
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
   }
   for (;;) {
-    Batch *b = nullptr;
+    Batch *b = nullptr, *back = nullptr;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      cv_.wait(lk, [this] { return stop_ || job_ != nullptr; });
+      cv_.wait(lk, [this] { return stop_ || job_ != nullptr || back_ != nullptr; });
       if (stop_) return;
-      b = job_;
-      job_ = nullptr;
+      if (back_ != nullptr) back = back_, back_ = nullptr;  // first: a finish waits for it
+      else b = job_, job_ = nullptr;
+    }
+    if (back != nullptr) {
+      fill_back(*back);
+      back_done_.store(true, std::memory_order_release);
+      continue;
     }
     run_worker_job(*b);
     job_done_.store(true, std::memory_order_release);
@@ -353,7 +341,11 @@ void ExpertExchange::worker_main() {
 bool ExpertExchange::start_copies(Batch &b) {
   std::vector<Move> keep;
   for (Move &x : b.moves) {
+    // full slab: a spare extent for the leaving expert (none free of pins: no exchange), and the staging of its card blobs
+    if (x.ok && store_.full() && (x.extent = store_.back_take(x.m)) < 0) x.ok = false;
     if (x.ok) {
+      for (int c = 0; c < C_ && store_.full(); ++c)
+        x.back.push_back(b.staging[(static_cast<size_t>(o_.limit) + keep.size()) * static_cast<size_t>(C_) + static_cast<size_t>(c)]);
       keep.push_back(std::move(x));
       continue;
     }
@@ -364,11 +356,15 @@ bool ExpertExchange::start_copies(Batch &b) {
   if (b.moves.empty()) return false;
   for (int c = 0; c < C_; ++c) {
     std::vector<l0::Queue::CopyOp> ops;
-    for (const Move &x : b.moves)
+    for (const Move &x : b.moves) {
       ops.push_back({x.to[static_cast<size_t>(c)], x.stage[static_cast<size_t>(c)], store_.layout(x.m).stride});
+      if (x.extent >= 0)  // the leaving expert is hot until finish: its card blob, VRAM -> staging
+        ops.push_back({x.back[static_cast<size_t>(c)], store_.card_blob(x.m, x.out, c), store_.layout(x.m).stride});
+    }
     fab_.copy(static_cast<size_t>(c)).copy_batch(ops, false);
   }
   b.age = 0;
+  b.backing = false;
   return true;
 }
 
@@ -387,7 +383,7 @@ void ExpertExchange::finish(Batch &b) {
   for (const Move &x : b.moves) {
     store_.relocate(x.m, x.in, x.to.data(), true);
     for (int c = 0; c < C_; ++c) old[static_cast<size_t>(c)] = const_cast<uint8_t *>(store_.card_blob(x.m, x.out, c));
-    store_.relocate(x.m, x.out, nullptr, false);
+    store_.relocate(x.m, x.out, nullptr, false, x.extent);
     store_.spare_put(x.m, old.data());
     const auto hin = static_cast<uint32_t>(idx(x.m, x.in)), hout = static_cast<uint32_t>(idx(x.m, x.out));
     for (int c = 0; c < C_; ++c) {
@@ -396,7 +392,7 @@ void ExpertExchange::finish(Batch &b) {
       ec[static_cast<size_t>(n) + 1] = {hout, kColdFlag, reinterpret_cast<const uint8_t *>(IqExpertStore::handle(x.m, x.out))};
     }
     n += 2;
-    no_leave_[hin] = 0, no_enter_[hout] = 0;
+    score_->published(x);
     // the entering expert's pages (read by the gather) are not needed now; the leaving expert's are
     cache_.emplace_back(x.m, x.in);
     cache_bytes_ += static_cast<int64_t>(store_.layout(x.m).bytes) * C_;
@@ -425,9 +421,7 @@ void ExpertExchange::finish(Batch &b) {
 
 // A chosen exchange that cannot be made: the policy, the target and the masks as before; the spare back.
 void ExpertExchange::drop_move(const Move &x) {
-  if (pl_) pl_->undo({x.m, x.out, x.in, x.gain});
-  target_[idx(x.m, x.in)] = 0, target_[idx(x.m, x.out)] = 1;
-  no_leave_[idx(x.m, x.in)] = 0, no_enter_[idx(x.m, x.out)] = 0;
+  score_->dropped(x);
   store_.spare_put(x.m, x.to.data());
   ++st_.dropped;
 }
@@ -456,33 +450,37 @@ void ExpertExchange::turn_off(const std::string &why) {
 std::string ExpertExchange::setup_line() const {
   char b[512];
   if (o_.limit == 0) {
-    std::snprintf(b, sizeof b, "on, count only (limit 0): the hit rate of the 1-row steps, no exchange");
+    std::snprintf(b, sizeof b, "on, count only (limit 0): the hit rate of the 1-row steps, no exchange; counted %s", o_.sync ? "inline" : "on the scorer thread");
     return b;
   }
   std::snprintf(b, sizeof b,
                 "on: limit %d per step, %s, %d spare blobs for each blob size per card (store), staging %.0f MB pinned, half-life %.0f steps, "
-                "prior %.0f reads per slot, page cache for experts in VRAM %s, page reads bound %d ms per batch, worker %s",
+                "prior %.0f reads per slot, page cache for experts in VRAM %s, page reads bound %d ms per batch, scoring %s, worker %s",
                 o_.limit, o_.test_random ? ("TEST: " + std::to_string(o_.test_random) + " random exchanges per step").c_str() : "policy model::Placement",
                 spares_for(o_.limit), static_cast<double>(staging_mem_.size() * max_stride_) / 1e6, o_.half_life, o_.prior_tokens * t_.topk,
                 o_.cache_gib > 0 ? (std::to_string(o_.cache_gib).substr(0, 4) + " GiB").c_str() : "no limit", o_.sync ? o_.sync_wait_ms : o_.read_ms,
+                o_.sync ? "inline" : "on its own thread (an exchange is in the tables 3 steps after its reads)",
                 o_.sync ? "inline (SYNC mode: an exchange is in the tables at the next step)" : (o_.worker_cpu >= 0 ? ("on CPU " + std::to_string(o_.worker_cpu)).c_str() : "not pinned"));
   return b;
 }
 
 std::string ExpertExchange::stats_line() const {
-  char b[640];
+  char b[768];
   const auto &s = st_;
   std::snprintf(b, sizeof b,
                 "hit rate %.4f (%llu of %llu picks hot, %lld 1-row steps); %lld exchanges in %lld batches, %lld dropped (%lld: pages not in the cache "
                 "in %d ms); late: worker %lld, copies %lld boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (wait for "
-                "the page cache %.2f)%s%s",
+                "the page cache %.2f), scorer %.3f ms per step off the step path (%lld snapshots waited; %lld results re-based on a newer placement, %lld of their exchanges "
+                "dropped)%s%s",
                 s.hit_rate(), static_cast<unsigned long long>(s.hot_picks), static_cast<unsigned long long>(s.picks), static_cast<long long>(s.steps),
                 static_cast<long long>(s.exchanges), static_cast<long long>(s.batches), static_cast<long long>(s.dropped),
                 static_cast<long long>(s.skipped_cold), o_.sync ? o_.sync_wait_ms : o_.read_ms, static_cast<long long>(s.late_worker),
                 static_cast<long long>(s.late_copy), static_cast<long long>(s.page_drops), s.steps ? s.tick_ms / static_cast<double>(s.steps) : 0.0,
                 s.batches ? s.worker_ms / static_cast<double>(s.batches) : 0.0, s.batches ? s.prefetch_ms / static_cast<double>(s.batches) : 0.0,
+                s.steps ? s.score_ms / static_cast<double>(s.steps) : 0.0, static_cast<long long>(s.late_score), static_cast<long long>(s.rebased),
+                static_cast<long long>(s.stale),
                 on_ ? "" : "; OFF: ", on_ ? "" : off_reason_.c_str());
-  return b;
+  return store_.full() ? std::string(b) + "; " + store_.full_line() : std::string(b);
 }
 
 int64_t ExpertExchange::check_tables() {
