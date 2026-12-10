@@ -467,8 +467,8 @@ void Model::setup_moe_cpu() {
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-  if (const std::optional<std::string_view> e = util::env_text("XEN_DS_CPU_TIMEOUT_MS"))  // debug: a cold page cache (first full-pack runs) reads the drive
-    o.timeout_ms = std::max(1, std::atoi(e->data()));
+  if (const std::optional<long long> e = util::env_int("XEN_DS_CPU_TIMEOUT_MS"))  // debug: a cold page cache (first full-pack runs) reads the drive
+    o.timeout_ms = static_cast<int>(std::clamp<long long>(*e, 1, 600000));  // empty: --moe-cpu-timeout-ms
   opt_.moe_cpu.timeout_ms = o.timeout_ms;  // the timeout message names the bound in force
   if (const std::optional<std::string_view> e = util::env_text("XEN_DS_TEST_POOL_STALL_FILE"); e && !e->empty())  // test only: Model::step's one-shot pool stall
     test_stall_file_ = std::string(*e);

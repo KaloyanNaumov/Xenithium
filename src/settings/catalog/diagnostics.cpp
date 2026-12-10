@@ -302,7 +302,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_IQ_HPQ", .label = "IQ down input quantised in gate/up", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the IQ gate/up kernel's epilogue writes the quantised input of the down kernel, so that launch "
-         "does not run (where the layout allows it). On by default; `0`: a separate quantise launch, with the same bits."},
+         "does not run (where the layout allows it). Off by default (GLM B4 with the MTP drafter on four cards ran faster with the separate launch: "
+         "+6 % output at draft depth 1, +18 % at depth 2); `1`: on, with the same bits."},
     {.key = "XEN_IQ_GU", .label = "IQ gate/up launch form", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .value_hint = "L,S,R,NB,G", .delivery = Delivery::environment, .hidden = true,
      .brief = "Test switch (GLM-5.3-Flash and DeepSeek-V4.1-Flash): the launch form of the IQ gate/up kernel as five numbers, "

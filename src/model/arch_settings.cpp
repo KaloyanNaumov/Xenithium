@@ -47,8 +47,8 @@ bool holds_trained_bank(const std::string &dir) {
 std::optional<st::PathVerdict> check_model_path(st::PathRole role, const std::string &dir) {
   switch (role) {
     case st::PathRole::mtp:
-      if (is_file(dir + "/mtp-dense.safetensors")) return std::nullopt;
-      return st::PathVerdict{.message = "no mtp-dense.safetensors: not an MTP drafter checkpoint?", .warning = true};
+      if (is_file(dir + "/mtp-dense.safetensors") || is_file(dir + "/mtp-00.safetensors")) return std::nullopt;  // qwen38's, glm53's sidecar
+      return st::PathVerdict{.message = "no mtp-dense.safetensors (qwen38) or mtp-00.safetensors (glm53 sidecar): not an MTP drafter?", .warning = true};
     case st::PathRole::block_drafter:
       if (names_block_drafter(dir)) return std::nullopt;
       return st::PathVerdict{.message = "config.json names no block drafter (" + arch::block_drafter_arch_names() + ")", .warning = true};
@@ -79,7 +79,8 @@ st::Profile arch_settings(std::string_view arch_id, const ModelConfig *cfg) {
 
 std::vector<st::Profile> arch_profiles() {
   std::vector<st::Profile> out;
-  for (const auto &e : arch_registry()) out.push_back(arch_settings(e.id));
+  for (const auto &e : arch_registry())  // an arch without a profile (glm53, deepseek41) takes the open one: it narrows no list
+    if (e.settings) out.push_back(arch_settings(e.id));
   return out;
 }
 

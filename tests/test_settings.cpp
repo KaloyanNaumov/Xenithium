@@ -284,6 +284,19 @@ void test_unread_flags() {
   expect(!finding(open, "unread.command-line"), "no model: every setting is read, no flag refused");
 }
 
+// glm53 and deepseek41 serve with the open profile: their four-card launches (core5) pass the catalog check, and TP4
+// stays refused for the dense runtime.
+void test_moe_gguf_launch() {
+  for (const char *arch : {"glm53", "deepseek41"}) {
+    const st::Values values = {{"XEN_TP", "4"}, {"XEN_Q38_TP", "4"}, {"XEN_SLOTS", "4"}, {"XEN_MOE_CPU_THREADS", "16"}, {"XEN_MTP", "auto"}};
+    const st::Report r = st::check({.values = values, .profile = xenithium::model::arch_settings(arch)});
+    const st::Finding *e = r.first_error();
+    expect(r.ok(), std::string(arch) + ": --tp 4 --slots 4 --moe-cpu-threads 16 --mtp auto pass the check" + (e ? " (" + e->headline(e->keys.empty() ? "" : e->keys[0]) + ")" : ""));
+  }
+  const st::Report dense = st::check({.values = {{"XEN_TP", "4"}}, .profile = xenithium::model::arch_settings("qwen35")});
+  expect(!dense.ok(), "qwen35: --tp 4 is refused (the dense runtime runs on one or two cards)");
+}
+
 void test_flag_spelling() {
   const st::Report r = st::check({.values = {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "9"}},
                                   .profile = xenithium::model::arch_settings("qwen38"),
@@ -506,6 +519,7 @@ int main() {
   test_refuses_and_warns();
   test_unsupported();
   test_unread_flags();
+  test_moe_gguf_launch();
   test_flag_spelling();
   test_snapshot();
   test_docs();

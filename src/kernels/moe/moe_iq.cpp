@@ -233,11 +233,12 @@ bool iq_row2_on() { return iq_env_on("XEN_IQ_ROW2"); }
 // once); default: the work-group rows run over MoeRoute::hot on iq_grid_rows' capped grid. Needs IqConfig::hot.
 // GLM at 12 rows: 72 work-group rows for 96, which were 24 x (64 gate_up + 128 down) work-groups that only returned.
 int iq_grid_cap(const IqConfig &c, int nl, int rows) { return c.hot && iq_env_on("XEN_IQ_GRID6") ? iq_grid_rows(nl, rows) : 0; }
-// XEN_IQ_HPQ=0: down's h is pre-quantised by iq_prequant's launch; default (GLM's h rows: iq_h_pq_fused): gate_up's
-// epilogue writes the same record, so that launch does not run. 0 = off, 1 = on, 2 = on with the codes in pair order
-// (an iq4_xs down). moe_iq_gate_up and moe_iq_down take the same answer.
+// Default (XEN_IQ_HPQ unset or 0): down's h is pre-quantised by iq_prequant's launch. XEN_IQ_HPQ=1 (GLM's h rows:
+// iq_h_pq_fused): gate_up's epilogue writes the same record, so that launch does not run. Off by default: on core5 the
+// separate launch was faster (GLM B4 MTP: +6 % output at depth 1, +18 % at depth 2). 0 = off, 1 = on, 2 = on with the
+// codes in pair order (an iq4_xs down). moe_iq_gate_up and moe_iq_down take the same answer.
 int iq_hq_mode(const IqBlobLayout &l, int HW) {
-  if (!iq_env_on("XEN_IQ_HPQ") || !iq_preq_on() || !iq_h_pq_fused(l, HW)) return 0;
+  if (!util::env_is_one("XEN_IQ_HPQ") || !iq_preq_on() || !iq_h_pq_fused(l, HW)) return 0;
   return l.dn == IqType::iq4_xs ? 2 : 1;
 }
 

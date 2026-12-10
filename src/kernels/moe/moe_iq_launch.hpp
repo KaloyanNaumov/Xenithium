@@ -30,7 +30,7 @@ IqConfig iq_config_from_env(const char *name, IqConfig def);
 // x bf16 [kM][hidden].
 // Default: x is pre-quantised by a small launch first (into the shared slot's sc.partial rows: the shared down writes them later);
 // XEN_IQ_PREQ=0: every work-item quantises its own range (tests). pre (optional): the first launch's event (timing).
-// XEN_IQ_HPQ (default on; GLM's h rows, iq_h_pq_fused): the epilogue also writes each h row's pre-quantised record, so
+// XEN_IQ_HPQ=1 (default off; GLM's h rows, iq_h_pq_fused): the epilogue also writes each h row's pre-quantised record, so
 // moe_iq_down launches no pre-quant: a moe_iq_down that runs with XEN_IQ_HPQ on needs the h rows of a moe_iq_gate_up
 // that ran with it on, unchanged.
 sycl::event moe_iq_gate_up(sycl::queue &q, const MoeShape &s, int kM, int rows, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc, int live,
