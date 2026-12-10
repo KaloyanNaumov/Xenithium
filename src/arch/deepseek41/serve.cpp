@@ -1,0 +1,267 @@
+// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1, one sequence at a time.
+// The hot experts fill the VRAM that the dense weights, the states and --reserve leave. The MoE CPU pool computes every
+// cold expert from the GGUF page cache (the cold tier). The live expert exchange is on by default (limit 2;
+// XEN_EXCHANGE_LIMIT=0 or --expert-exchange off turns it off).
+// Prompts run as prompt groups (model_group.cpp), or with XEN_DS_PROMPT_GROUP=0 through the decode entries in steps of up
+// to 32 rows. No drafter, no prefix cache, no vision, no step graphs (each step runs eagerly). The warm-up runs two
+// short requests.
+// For each request the server logs: the hit rate, the decode steps (tok/s, median, p90, the longest step), the drive MB
+// for each decode token, the exchange's copies and late boundaries, the CPU pool's counts, the anonymous memory and
+// MemAvailable. A thread logs MemAvailable every 10 s.
+#include "xenithium/arch/deepseek41/serve.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "xenithium/arch/common/exchange.hpp"
+#include "xenithium/arch/deepseek41/model.hpp"
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
+#include "xenithium/util/env.hpp"
+
+namespace xenithium::arch::deepseek41 {
+
+namespace {
+
+constexpr double kGiB = 1073741824.0;
+// Prompt tokens per prefill call when --prefill-chunk is 0. With one slot no request decodes beside a prompt, so the
+// size only sets how often the engine looks at cancels and new submits between calls (16 steps of 32 rows).
+constexpr int kDefaultPrefillChunk = 512;
+
+// A numeric env setting: `def` when unset or empty. Throws serve::OptionError when it is not a number in [lo, hi].
+double env_number(const char *name, double def, double lo, double hi, const char *what) {
+  const char *v = std::getenv(name);  // not util::env_value: "0" is a value here
+  if (v == nullptr || v[0] == '\0') return def;
+  char *end = nullptr;
+  const double x = std::strtod(v, &end);
+  if (end == v || *end != '\0' || !(x >= lo && x <= hi))
+    throw serve::OptionError(std::string(name) + "=" + v + ": " + what);
+  return x;
+}
+
+ModelOptions model_options(const serve::Options &o) {
+  const ServeSettings s = check_options(o);
+  ModelOptions mo;
+  mo.context = o.context;
+  mo.step_rows_cap = s.step_rows;
+  mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
+  // The server's --reserve default (0.25) is too small here: the prompt group's scratch is placed after the hot experts.
+  // Unset, the model's default applies.
+  if (o.reserve_gib != serve::Options{}.reserve_gib) mo.reserve_gib = o.reserve_gib;
+  // The model refuses to load below this much MemAvailable (ModelOptions::min_mem_avail_gib, 60 GiB): the cold experts
+  // are read through the page cache. XEN_DS_MIN_MEM_GIB lowers or raises the bound; 0 = no check.
+  mo.min_mem_avail_gib = env_number("XEN_DS_MIN_MEM_GIB", mo.min_mem_avail_gib, 0, 1e6, "GiB, 0 = no check");
+  mo.rank_file = o.hot_rank;
+  mo.moe_cpu.mode = s.moe_cpu;
+  mo.moe_cpu.threads = o.moe_cpu_threads;
+  mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;
+  mo.threads = o.threads;
+  const int limit = exchange_limit(o.expert_exchange, std::getenv("XEN_EXCHANGE_LIMIT"));
+  mo.exchange.on = limit >= 0;
+  mo.exchange.limit = std::max(0, limit);
+  mo.exchange.cache_gib = env_number("XEN_EXCHANGE_CACHE_GIB", mo.exchange.cache_gib, 0, 1e6, "GiB, 0 = no limit");
+  return mo;
+}
+
+class Backend final : public serve::Backend {
+ public:
+  Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
+    (void)cfg;  // the model reads config.json itself
+    const ModelOptions mo = model_options(o_);
+    loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+    const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "deepseek41", false);  // TP2 only
+    // queue profiling only for XEN_PF_PROFILE (Model::gpu_span_ms on eager steps)
+    fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
+    model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
+    Model &m = *model_;
+    const auto &ls = m.load_stats();
+    std::fprintf(stderr,
+                 "server: model loaded in %.1f s (TP2; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %.2f / %.2f GiB; hot experts %lld "
+                 "(%.2f / %.2f GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB\n",
+                 ls.total_s, ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), ls.dense_bytes[0] / kGiB, ls.dense_bytes[1] / kGiB,
+                 static_cast<long long>(ls.hot_experts), ls.hot_bytes[0] / kGiB, ls.hot_bytes[1] / kGiB, static_cast<long long>(ls.cold_experts),
+                 static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib);
+    if (o_.moe_cpu == "off" && m.moe_cpu_on())
+      std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch deepseek41 computes every cold expert on the CPU pool\n");
+    std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
+    const char *xl = std::getenv("XEN_EXCHANGE_LIMIT");
+    std::fprintf(stderr, "server: expert exchange %s (%s)\n", ls.exchange.c_str(),
+                 o_.expert_exchange == "off" ? "--expert-exchange off"
+                 : (xl == nullptr || xl[0] == '\0') ? "the default limit 2; XEN_EXCHANGE_LIMIT=0 turns it off"
+                                                    : "XEN_EXCHANGE_LIMIT");
+    std::fprintf(stderr, "server: prompt group pass %s\n", ls.prompt_group.c_str());
+    std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
+    std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,
+                 static_cast<double>(mem_available_kib()) / 1048576.0);
+    // With the prompt group pass on, one call takes up to the group's rows (max(512, group rows), as glm53): each call
+    // reads the cold experts once, so 512-token calls read them 8 times for a 4K prompt.
+    const int chunk = o_.prefill_chunk > 0         ? o_.prefill_chunk
+                      : m.prompt_group_rows() > 0 ? std::max(kDefaultPrefillChunk, m.prompt_group_rows())
+                                                  : kDefaultPrefillChunk;
+    auto a = std::make_unique<StepAdapter<Model>>(m, chunk);
+    a->on_begin([this] { request_begin(); });
+    meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
+    a->meter(meter_.get());
+    adapter_ = std::move(a);
+    if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch deepseek41 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
+    std::fprintf(stderr, "server: prompts run %s, %d tokens per prefill call (%s)\n",
+                 m.prompt_group_rows() > 0 ? "as prompt groups" : ("on the decode kernels in steps of up to " + std::to_string(m.step_rows_cap()) + " rows").c_str(),
+                 adapter_->prefill_chunk(),
+                 o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows)" : "the default 512");
+    std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
+    std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call)\n");
+    mem_thread_ = std::thread([this] { mem_log(); });
+  }
+
+  // The last request's counts, the wire error words (sticky, OR of both cards; 0 = none) and the CPU pool's counts.
+  ~Backend() override {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (mem_thread_.joinable()) mem_thread_.join();
+    if (!model_) return;
+    request_end();
+    std::fprintf(stderr, "server: all requests: deepseek41: %s\n", Model::hit_line(model_->hit_stats()).c_str());
+    if (auto *x = model_->exchange()) std::fprintf(stderr, "server: expert exchange since load: %s\n", x->stats_line().c_str());
+    try {
+      const auto cs = model_->moe_cpu_stats();
+      std::fprintf(stderr, "server: wire errors at exit: %u (0 = no mailbox/wire timeout); MoE CPU pool: %llu requests, %llu experts, %llu slow, %llu timeouts, longest %.0f us\n",
+                   model_->wire_errors(), static_cast<unsigned long long>(cs.requests), static_cast<unsigned long long>(cs.experts),
+                   static_cast<unsigned long long>(cs.slow), static_cast<unsigned long long>(cs.timeouts), cs.max_us);
+    } catch (...) {
+      std::fprintf(stderr, "server: wire errors at exit: unknown (the read failed)\n");
+    }
+  }
+
+  core::StepModel &step_model() override { return *adapter_; }
+  std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
+  std::string drafter() const override { return "none"; }
+  int64_t vocab() const override { return model_->config().vocab; }
+  double prefill_part_ms() const override { return 0; }  // prompt calls never split (one slot, prefill_layers 0)
+  std::vector<int32_t> stop_ids() const override {
+    const auto &c = model_->config();
+    std::vector<int32_t> ids;
+    if (c.eos >= 0 && c.eos < c.vocab) ids.push_back(static_cast<int32_t>(c.eos));
+    return ids;
+  }
+
+  void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    if (!warmup) return;
+    Model &m = *model_;
+    // Two short requests through the engine: greedy (a whole prompt step, then decode steps), and sampled with
+    //    logprobs (the host logits path). The CPU pool and the first-use costs are paid before the first user request.
+    const auto para = tok.encode("The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from the farms. ");
+    std::vector<int32_t> text;
+    while (!para.empty() && static_cast<int>(text.size()) < m.step_rows_cap()) text.insert(text.end(), para.begin(), para.end());
+    text.resize(static_cast<size_t>(std::min<int64_t>(m.step_rows_cap(), m.capacity() / 2)));
+    core::WarmRequest g;
+    g.prompt = text;
+    g.params.temperature = 0;
+    g.params.max_tokens = 8;
+    g.params.ignore_eos = true;
+    core::WarmRequest s = g;
+    s.params.temperature = 0.7f;
+    s.params.top_p = 0.9f;
+    s.params.has_seed = true;
+    s.params.seed = 1;
+    s.params.max_tokens = 4;
+    s.params.logprobs = 2;
+    warm_ = true;
+    const double ms = warm_up_or_recover(be, m, {{g}, {s}});  // a pool timeout in it: the model recovers, the server goes on
+    request_end();
+    warm_ = false;
+    m.reset_hit_stats();  // the totals count the user requests only
+    req_n_ = 0;
+    std::fprintf(stderr, "server: warm-up took %.0f ms\n", ms);
+  }
+
+ private:
+  struct Counts {
+    Model::HitStats hit;
+    Model::MoeCpuStats cpu;
+    common::ExchangeStats xchg;
+  };
+  Counts counts() const {
+    Counts c;
+    c.hit = model_->hit_stats();
+    c.cpu = model_->moe_cpu_stats();
+    if (const auto *x = model_->exchange()) c.xchg = x->stats();
+    return c;
+  }
+  // The counts of one request: from its begin to the next request's begin (or the exit).
+  void request_begin() {
+    request_end();
+    req0_ = counts();
+    meter_->reset();
+    req_open_ = true;
+    ++req_n_;
+  }
+  void request_end() {
+    if (!req_open_) return;
+    req_open_ = false;
+    const Counts now = counts();
+    const auto d = Model::hit_delta(now.hit, req0_.hit);
+    if (d.decode_steps + d.prompt_steps == 0) return;
+    const char *w = warm_ ? "warm-up " : "";
+    std::fprintf(stderr, "server: %srequest %d: deepseek41: %s\n", w, req_n_, Model::hit_line(d).c_str());
+    std::fprintf(stderr, "server: %srequest %d: %s\n", w, req_n_, meter_->line().c_str());
+    const auto &c1 = now.cpu, &c0 = req0_.cpu;
+    std::fprintf(stderr, "server: %srequest %d: MoE CPU pool: %llu requests, %llu experts, %llu slow, %llu timeouts\n", w, req_n_,
+                 static_cast<unsigned long long>(c1.requests - c0.requests), static_cast<unsigned long long>(c1.experts - c0.experts),
+                 static_cast<unsigned long long>(c1.slow - c0.slow), static_cast<unsigned long long>(c1.timeouts - c0.timeouts));
+    if (model_->exchange()) {
+      const auto &x1 = now.xchg, &x0 = req0_.xchg;
+      const int64_t steps = x1.steps - x0.steps;
+      std::fprintf(stderr, "server: %srequest %d: expert exchange: hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped (%lld not in "
+                   "the page cache), late boundaries %lld (worker) + %lld (copies), %lld page drops\n", w, req_n_,
+                   x1.picks > x0.picks ? 100.0 * static_cast<double>(x1.hot_picks - x0.hot_picks) / static_cast<double>(x1.picks - x0.picks) : 0.0,
+                   static_cast<long long>(steps), static_cast<long long>(x1.exchanges - x0.exchanges),
+                   steps > 0 ? static_cast<double>(x1.exchanges - x0.exchanges) / static_cast<double>(steps) : 0.0,
+                   static_cast<long long>(x1.dropped - x0.dropped), static_cast<long long>(x1.skipped_cold - x0.skipped_cold),
+                   static_cast<long long>(x1.late_worker - x0.late_worker), static_cast<long long>(x1.late_copy - x0.late_copy),
+                   static_cast<long long>(x1.page_drops - x0.page_drops));
+    }
+  }
+  // MemAvailable every 10 s: other processes can grow and take page cache from the cold experts.
+  void mem_log() {
+    std::unique_lock<std::mutex> lk(mu_);
+    while (!cv_.wait_for(lk, std::chrono::seconds(10), [this] { return stop_; }))
+      std::fprintf(stderr, "server: MemAvailable %.1f GiB, anon %.2f GiB\n", static_cast<double>(mem_available_kib()) / 1048576.0,
+                   static_cast<double>(anon_kib()) / 1048576.0);
+  }
+
+  serve::Options o_;
+  std::unique_ptr<l0::Loader> loader_;
+  std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<Model> model_;
+  std::unique_ptr<StepMeter> meter_;
+  std::unique_ptr<core::StepModel> adapter_;
+  Counts req0_;  // the counts at the open request's begin
+  int req_n_ = 0;
+  bool req_open_ = false, warm_ = false;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool stop_ = false;
+  std::thread mem_thread_;
+};
+
+}  // namespace
+
+serve::BackendEntry serve_entry() {
+  return {"deepseek41", {"deepseek41"},
+          [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view) -> std::unique_ptr<serve::Backend> { return std::make_unique<Backend>(o, cfg); },
+          nullptr};
+}
+
+}  // namespace xenithium::arch::deepseek41

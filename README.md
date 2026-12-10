@@ -229,6 +229,8 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
 | **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
+| **GLM-5.3-Flash** | `glm53` | 2 | A folder made by `xenithium-bake gguf-pack` from the llama.cpp GGUF (tested: UD-IQ2_XXS). The experts stay in the GGUF ([details](docs/models.md#glm-53-flash-and-deepseek-v41-flash-gguf)) | *None* |
+| **DeepSeek-V4.1-Flash** | `deepseek41` | 2 | A folder made by `xenithium-bake gguf-pack-ds41` from the llama.cpp GGUF (tested: IQ2_XXS with IQ1_M / IQ2_XS layers) | *None* |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -239,6 +241,8 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
 - **Qwen4-35B-A3B** *(the Flash-Next network at hidden 2048, 256 experts top-8)*: two drafters. Its own MTP layer (`XEN_MTP=self`), or the DFlash 2 block drafter [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`XEN_DRAFTER_MODEL`, on by default; 8-token blocks, which the engine runs as 8-row segments on its own). The DFlash 2 drafter was trained against the NVFP4 build of this network, so its acceptance on other quantisations is not verified here. Every expert stays in VRAM on two cards; the published FP8 checkpoint loads as it is (W8A16 experts, the quality reference).
+- **GLM-5.3-Flash** *(MoE, 288 experts top-8, KDA linear attention + MLA with sparse index selection, mHC)*: GGUF IQ experts, hot ones in VRAM and cold ones on the CPU (AVX-512 or AVX2), live expert exchange, prompt group pass with streamed experts, chat, reasoning and tool calls. One slot.
+- **DeepSeek-V4.1-Flash** *(MoE, 384 experts top-6, CSA compressed attention, mHC, n-gram table)*: the same GGUF expert path as GLM-5.3-Flash, chat, reasoning and tool calls. One slot.
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
 

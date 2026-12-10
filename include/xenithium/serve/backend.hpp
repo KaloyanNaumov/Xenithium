@@ -72,6 +72,10 @@ class Backend {
   virtual std::vector<server::Device> devices() const { return {}; }
   // The drafter it runs, for GET /v1/models: "none", "mtp", "dflash2", "dspine" (with "+mtp" when both draft)
   virtual std::string drafter() const { return {}; }
+  // Token ids that also end a reply, added to the server's EOS ids (generation_config.json, else <|im_end|> /
+  // <|endoftext|>): for a model folder without generation_config.json, or a model whose turns can end at more than one
+  // token. Default: none.
+  virtual std::vector<int32_t> stop_ids() const { return {}; }
 };
 
 struct BackendEntry {

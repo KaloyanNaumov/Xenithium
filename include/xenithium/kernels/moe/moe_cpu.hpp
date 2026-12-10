@@ -21,12 +21,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "xenithium/kernels/moe/moe_iq.hpp"  // IqBlobLayout, IqExpertView (the IQ path)
 #include "xenithium/kernels/rows.hpp"  // kStepRows32 (kMoeCpuRows)
 
 
@@ -65,6 +68,13 @@ struct MoeCpuShape {
   int card = 0, cards = 1;
   int gu_ks = 8, dn_ks = 2;  // the GPU path's k splits (the parts are summed in the same order)
   size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0;  // MoeBlobLayout's offsets (moe_tp_layout)
+  // GGUF IQ experts (GLM): table [MoE slots] of layouts; null = the int4 path above. MoeCpuMail:blob[i] then holds a
+  // handle (IqExpertStore:handle: bit 63 set, MoE slot in bits 32-62, expert in bits 0-31) and the pool asks `resolve`
+  // for the bytes of this card's part. inter_c = the layouts' inter_c().
+  const IqBlobLayout *iq = nullptr;
+  IqExpertView (*resolve)(void *ctx, uint64_t handle, int card) = nullptr;
+  void *resolve_ctx = nullptr;
+  float act_clamp = 0.0f;  // h = silu(min(g, c)) clamp(u, -c, c); 0 = no clamp
 };
 
 // The expert math on one blob, for the rows set in `mask` (bit r -> x row r, y row r):
@@ -73,6 +83,76 @@ struct MoeCpuShape {
 // x, h: bf16 bits. isa none = the scalar code (tests; same summation order as avx2).
 void moe_cpu_gate_up(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *x, int ldx, uint32_t mask, int t0, int t1, uint16_t *h);
 void moe_cpu_down(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *h, uint32_t mask, int t0, int t1, float *y, int ldy);
+
+// The same jobs on one card's part of a GGUF IQ expert (moe_cpu_iq.cpp; types iq1_m, iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq4_xs):
+// gate_up tiles [t0, t1) of inter_c / 16: h[r][16 t + c] = bf16(silu(min(g, c)) clamp(u, -c, c)), g and u bf16, row stride l.dn_k()
+//   (with h_pad, the caller passes h + card x h_pad, and the other dn_k() - inter_c values of each row stay 0)
+// down tiles [t0, t1) of hidden / 16: y[r][16 t + c] (fp32, this card's k part: dn_nb() super-blocks), row stride ldy
+// The dots take x and h as bf16 (no quantisation): the weights are exact bf16 integers, d x sub-scale an exact fp32 factor
+// for each 16 weights, the sums fp32 (vdpbf16ps lanes). isa avx512bf16: the AVX-512 kernels
+// (they need VBMI too; without it, and for avx2 and none, the scalar code, which gives the same bits).
+void moe_cpu_iq_gate_up(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *x, int ldx, uint32_t mask,
+                        int t0, int t1, uint16_t *h);
+void moe_cpu_iq_down(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *h, uint32_t mask, int t0, int t1, float *y,
+                     int ldy);
+
+inline constexpr int kMoeCpuLateUs = 100000;  // MoeCpuPool::late counts the requests that took longer (a card waits past 100 ms)
+
+// Row-list forms (any row count; the prompt group): x row xr[i] -> h row hr[i] -> y row yr[i]. A row's sums do not depend
+// on the other rows, so these give the mask forms' bits. pf: the fast schedule's prefetch (IQ only; same sums).
+void moe_cpu_gate_up_rows(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *xr, int nr, int t0, int t1,
+                          uint16_t *const *hr);
+void moe_cpu_down_rows(MoeCpuIsa isa, const MoeCpuShape &s, const uint8_t *blob, const uint16_t *const *hr, int nr, int t0, int t1,
+                       float *const *yr);
+void moe_cpu_iq_gate_up_rows(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, float act_clamp, const uint16_t *const *xr, int nr,
+                             int t0, int t1, uint16_t *const *hr, bool pf = false);
+void moe_cpu_iq_down_rows(MoeCpuIsa isa, const IqBlobLayout &l, const IqExpertView &v, const uint16_t *const *hr, int nr, int t0, int t1,
+                          float *const *yr, bool pf = false);
+
+// The prompt group (XEN_PROMPT_GROUP): a prompt call runs layer by layer over a group of chunks (steps of up to
+// kMoeCpuRows rows). For each chunk, the card's route launch writes the chunk's expert list into the chunk's own
+// mailbox (mail[c]; no pool polls it) and the chunk's x rows into x (chunk c at rows [c x kMoeCpuRows, ...)).
+// MoeCpuPool::run_group then computes each listed expert ONCE, with all its rows of all chunks, into the y store: a cold
+// expert's weights are read once per group, not once per chunk. With serve_group on, the pool answers the card's
+// requests for the same chunks (the same lists again, chunk 0 first) from the store; a request that does not match the
+// next chunk's list is computed as before. Same bits as the per-chunk requests (the row-list forms).
+struct MoeCpuGroup {
+  int chunks = 0;  // set by the caller
+  const MoeCpuMail *mail = nullptr;  // [chunks], host memory the card writes
+  const uint16_t *x = nullptr;  // [chunks x kMoeCpuRows][hidden] bf16, host memory the card writes
+  // The plan and the store (run_group fills them; the memory stays for the next layer)
+  std::vector<uint64_t> handle;  // the group's experts (the mailbox words), in first-seen order
+  std::vector<int> pair0;  // [experts + 1]: expert e's pairs (rows) are [pair0[e], pair0[e + 1])
+  std::vector<const uint16_t *> xr;  // [pairs] the pair's x row
+  std::vector<uint16_t *> hr;  // [pairs] its h row (in h): the down input (IQ: dn_k values)
+  std::vector<uint16_t *> hg;  // [pairs] where gate_up writes it: hr + card x h_pad (DeepSeek), else hr
+  std::vector<float *> yr;  // [pairs] its y row (in y)
+  std::vector<int> chunk0;  // [chunks + 1]: chunk c's (slot, row) pairs in the mailbox's order are [chunk0[c], chunk0[c + 1])
+  std::vector<int> at;  // [pairs, chunk order] -> the pair's row in the store
+  std::vector<float> y;  // [pairs][hidden] fp32: the store
+  std::vector<uint16_t> h;  // [pairs][inter_c] bf16
+  std::vector<const IqBlobLayout *> lay;  // [experts] (IQ)
+  std::vector<IqExpertView> view;  // [experts] (IQ)
+  std::unique_ptr<std::atomic<int>[]> left;  // [experts] gate_up jobs not yet done
+  int left_cap = 0;
+  int experts() const { return static_cast<int>(handle.size()); }
+  int pairs() const { return static_cast<int>(xr.size()); }
+  size_t bytes() const {  // the host memory the plan and store hold now
+    return y.capacity() * 4 + h.capacity() * 2 + (xr.capacity() + hr.capacity() + yr.capacity()) * 8 + at.capacity() * 4;
+  }
+};
+
+// A prompt group's stream fill (IQ path): the pool's threads write the card blob (IqBlobLayout, this card's part) of each
+// listed expert into ring slot i (at i x stride, pinned host), from the store's view (MoeCpuShape::resolve). The card then
+// copies the ring into VRAM and computes the experts there (moe_rows_picks). Padding between sections is not written.
+struct MoeCpuFill {
+  int n = 0;  // experts (at most kMoeCpuMax)
+  const uint64_t *handle = nullptr;  // [n] the mailbox words (IqExpertStore handles)
+  uint8_t *ring = nullptr;
+  size_t stride = 0;  // >= every listed expert's IqBlobLayout::bytes
+};
+
+inline constexpr int kMoeCpuSlowUs = 3000;  // MoeCpuPool::slow counts the requests that took longer
 
 struct MoeCpuOptions {
   MoeCpuIsa isa = MoeCpuIsa::none;
@@ -98,37 +178,88 @@ class MoeCpuPool {
   uint64_t served() const { return served_.load(std::memory_order_relaxed); }
   uint64_t experts() const { return experts_.load(std::memory_order_relaxed); }
   double busy_us() const { return static_cast<double>(busy_ns_.load(std::memory_order_relaxed)) * 1e-3; }
+  double max_us() const { return static_cast<double>(max_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the longest request
+  uint64_t slow() const { return slow_.load(std::memory_order_relaxed); }
+  uint64_t late() const { return late_.load(std::memory_order_relaxed); }  // requests above kMoeCpuLateUs
+  // The longest request since the last call, and a reset: the step code calls it once for each step (a drive read of a
+  // cold expert outside the page cache shows here).
+  double take_step_max_us() { return static_cast<double>(step_max_ns_.exchange(0, std::memory_order_relaxed)) * 1e-3; }
   // Runs one request now on the calling thread plus the pool (tests and the micro: no card involved).
   void run_once(int n, int rows, const uint32_t *mask, const uint8_t *const *blob);
+  void run_once(int n, int rows, const uint32_t *mask, const uint64_t *blob);  // the mailbox words as given (IQ: handles)
+  // The prompt group (MoeCpuGroup): plans g on the calling thread, then the pool's threads compute every expert of it
+  // into g's store; waits at most timeout_ms, then throws (the pool leaves the group first: jobs are short).
+  // Call it while no request of the card is in flight.
+  void run_group(MoeCpuGroup &g, int timeout_ms);
+  // Serve the card's next requests from g's store, chunk 0 first; null = off. Set it while no request is in flight.
+  void serve_group(const MoeCpuGroup *g);
+  // The stream fill (MoeCpuFill; IQ path only): start_fill returns at once (f must stay valid until wait_fill returns);
+  // wait_fill waits at most timeout_ms, then throws (the pool skips the jobs left first). One fill at a time, and no
+  // run_group meanwhile.
+  void start_fill(const MoeCpuFill &f);
+  void wait_fill(int timeout_ms);
+  uint64_t fill_blobs() const { return fill_blobs_.load(std::memory_order_relaxed); }
+  double fill_us() const { return static_cast<double>(fill_ns_.load(std::memory_order_relaxed)) * 1e-3; }  // the pool's fill time
+  uint64_t group_runs() const { return group_runs_.load(std::memory_order_relaxed); }
+  uint64_t group_pairs() const { return group_pairs_.load(std::memory_order_relaxed); }  // (row, expert) pairs computed in groups
+  double group_us() const { return static_cast<double>(group_ns_.load(std::memory_order_relaxed)) * 1e-3; }
+  uint64_t group_served() const { return group_served_.load(std::memory_order_relaxed); }  // requests answered from a store
+  uint64_t group_missed() const { return group_missed_.load(std::memory_order_relaxed); }  // requests that did not match it
 
  private:
   // One request; two of them (by the generation's parity) so a worker that is still leaving request G - 1 never reads
   // a slot thread 0 is filling for G + 1 (`users` counts the workers inside a slot).
   struct Req {
     int n = 0;
+    MoeCpuGroup *group = nullptr;  // a prompt group's compute (run_group): jobs over g's experts; left_dn counts its jobs
+    const MoeCpuFill *fill = nullptr;  // a stream fill (start_fill): kFillJobs jobs per expert; left_dn counts them
     uint32_t mask[kMoeCpuMax] = {};
     const uint8_t *blob[kMoeCpuMax] = {};
+    const IqBlobLayout *lay[kMoeCpuMax] = {};  // IQ path: the expert's layout and this card's part (resolve)
+    IqExpertView view[kMoeCpuMax] = {};
     alignas(64) std::atomic<int> next_gu{0};
     alignas(64) std::atomic<int> next_dn{0};
     alignas(64) std::atomic<int> left_gu{0};
     alignas(64) std::atomic<int> left_dn{0};
     alignas(64) std::atomic<int> users{0};
+    alignas(64) std::atomic<int> left_e[kMoeCpuMax];  // fast schedule: expert e's gate_up jobs not yet done
   };
   void worker(int t);
   void compute(Req &q);
+  void compute_fast(Req &q);  // XEN_MOE_CPU_FAST=1 (IQ path): see moe_cpu.cpp
   void serve(uint32_t r);  // thread 0: one request of the mailbox
+  void compute_group(Req &q);
+  void serve_group_compute(MoeCpuGroup &g);  // thread 0: one run_group
+  void serve_fill(const MoeCpuFill &f);  // thread 0: one start_fill
+  void fill(Req &q);
+  bool serve_from_group(uint32_t r);  // thread 0: request r from the serve group's store (false: no match)
+  void run(Req &q) { q.fill ? fill(q) : q.group ? compute_group(q) : compute(q); }
   MoeCpuShape s_;
   MoeCpuOptions o_;
   MoeCpuMail *mail_;
   const uint16_t *x_;
   float *y_;
   std::vector<std::thread> th_;
-  std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][inter_c]
+  std::vector<uint16_t> h_;  // [kMoeCpuMax][kStepRows32][hs_]
+  int hs_ = 0, hoff_ = 0;  // h row stride (IQ: IqBlobLayout::dn_k, else inter_c), this card's offset in a row (card x h_pad)
   Req req_[2];
   uint32_t seen0_ = 0;  // the mailbox's request number when the pool started
+  bool fast_ = false;  // the fast schedule (env XEN_MOE_CPU_FAST=1; IQ path only)
+  int gu_job_ = 1, dn_job_ = 4, lead_ = 2048;  // fast schedule: tiles per gate_up / down job, lead-in bytes per stream
+  std::vector<int> pin_;  // env XEN_MOE_CPU_PIN<card> (a core list): thread t on pin_[t], threads = its size
+  alignas(64) std::atomic<MoeCpuGroup *> group_job_{nullptr};  // run_group -> thread 0
+  alignas(64) std::atomic<uint32_t> group_seq_{0}, group_done_{0};
+  alignas(64) std::atomic<bool> group_abort_{false};
+  alignas(64) std::atomic<const MoeCpuFill *> fill_job_{nullptr};  // start_fill -> thread 0
+  alignas(64) std::atomic<uint32_t> fill_seq_{0}, fill_done_{0};
+  std::chrono::steady_clock::time_point fill_t0_{};
+  std::atomic<uint64_t> fill_blobs_{0}, fill_ns_{0};
+  std::atomic<const MoeCpuGroup *> serve_g_{nullptr};
+  std::atomic<int> serve_c_{0};  // the next chunk serve_g_ answers
+  std::atomic<uint64_t> group_runs_{0}, group_pairs_{0}, group_ns_{0}, group_served_{0}, group_missed_{0};
   alignas(64) std::atomic<uint32_t> gen_{0};
   alignas(64) std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0};
+  std::atomic<uint64_t> served_{0}, experts_{0}, busy_ns_{0}, max_ns_{0}, slow_{0}, late_{0}, step_max_ns_{0};
 };
 
 }  // namespace xenithium:kernels

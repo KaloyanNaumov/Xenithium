@@ -1,0 +1,922 @@
+#include "xenithium/arch/glm53/model.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+
+#include "head.hpp"
+#include "model_internal.hpp"
+#include "xenithium/arch/common/iq_expert_store.hpp"
+#include "xenithium/kernels/comm/wait_bound.hpp"
+#include "xenithium/kernels/rows.hpp"
+#include "xenithium/load/dense_store.hpp"
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/config.hpp"
+#include "xenithium/model/route_counts.hpp"
+#include "xenithium/rt/l0.hpp"
+
+namespace xenithium::arch::glm53 {
+
+namespace k = xenithium::kernels;
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+namespace {
+
+double since_s(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) * 1e3; }
+
+constexpr double kGiB = 1073741824.0;
+
+std::string grouped(uint64_t v) {  // 172032 -> "172,032"
+  std::string s = std::to_string(v);
+  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(static_cast<size_t>(i), ",");
+  return s;
+}
+
+// A launch's device span (ms); 0 for an event without profiling info (a part that did not launch).
+double span_ms(const sycl::event &e) {
+  try {
+    namespace ep = sycl::info::event_profiling;
+    return static_cast<double>(static_cast<int64_t>(e.get_profiling_info<ep::command_end>() - e.get_profiling_info<ep::command_start>())) * 1e-6;
+  } catch (const sycl::exception &) {
+    return 0;
+  }
+}
+
+// The CPU pool's view of a cold expert: the GGUF map through the store (MoeCpuShape::resolve).
+k::IqExpertView resolve_cold(void *ctx, uint64_t handle, int card) {
+  return static_cast<const common::IqExpertStore *>(ctx)->resolve(handle, card);
+}
+
+}  // namespace
+
+Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
+    : fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
+  const auto t_all = std::chrono::steady_clock::now();
+  if (fab.size() != 2) throw std::runtime_error("glm53 model: runs on two cards (TP2)");
+  nc_ = 2;
+  if (opt.step_rows_cap < 1 || opt.step_rows_cap > k::kStepRows32) throw std::invalid_argument("glm53 model: step_rows_cap 1..32");
+  step_cap_ = opt.step_rows_cap;
+  // a cold expert has no copy a card can read: the pool computes every one a row routes to
+  if (opt.moe_cpu.pct != 100 || opt.moe_cpu.min_cold != 1)
+    throw std::invalid_argument("glm53 model: moe_cpu pct must be 100 and min_cold 1 (no kernel may read a cold expert)");
+  const auto mc = model::ModelConfig::load(dir);
+  const auto arch = model::open_arch(mc);
+  cfg_ = Config::parse(mc);
+  cap_ = std::max<int64_t>(k::kMlaPage, (opt.context + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage);
+  if (cap_ > (int64_t{1} << 30)) throw std::invalid_argument("glm53 model: context too large");
+  graphs_on_ = opt.graphs && opt.dump_dir.empty();
+  const int H = cfg_.hidden, L = cfg_.layers, M = cfg_.moe_layers(), E = cfg_.experts;
+
+  // ---- dense weights, the head, the layer sets ----
+  model::DeployParams p;
+  p.cards = nc_;
+  p.rows = step_cap_;
+  p.context = cap_;
+  p.seqs = 1;
+  const auto plan = arch->dense_plan(ck_, p);
+  dense_ = std::make_unique<load::DenseStore>(fab);
+  dense_->load(ck_, plan, opt.threads);
+  ls_.dense_s = dense_->stats().total_s;
+  for (int c = 0; c < nc_; ++c) ls_.dense_bytes[static_cast<size_t>(c)] = dense_->stats().card_alloc.at(static_cast<size_t>(c));
+  head_ = std::make_unique<Head>(fab, *dense_, cfg_);
+  const SetAlloc set_alloc = [this](int c, size_t bytes) {
+    void *ptr = fab_.alloc(static_cast<size_t>(c), bytes);
+    set_mem_.push_back(ptr);
+    return ptr;
+  };
+  sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), KdaSet::from(fab, *dense_, cfg_, nc_, set_alloc),
+                                      MlaSet::from(*dense_, cfg_, nc_), FfnSet::from(*dense_, cfg_, nc_), MoeSet::from(*dense_, cfg_, nc_)});
+  Sets &S = *sets_;
+  seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
+  std::memset(seg_pin_, 0, 4096);
+
+  // ---- per card: step buffers, states, MLA caches, scratch, wires ----
+  const size_t R = static_cast<size_t>(k::kStepRows32);
+  const size_t P = static_cast<size_t>(cap_ / k::kMlaPage);
+  for (int c = 0; c < nc_; ++c) {
+    auto card = std::make_unique<Card>();
+    Card &K = *card;
+    auto &q = fab.compute(static_cast<size_t>(c));
+    auto dev = [&](size_t bytes) {
+      bytes = std::max<size_t>(bytes, 64);
+      void *ptr = fab.alloc(static_cast<size_t>(c), bytes);
+      q.memset(ptr, 0, bytes);
+      K.mem.push_back(ptr);
+      return ptr;
+    };
+    K.x = static_cast<bf16 *>(dev(R * H * 2));
+    K.y = static_cast<bf16 *>(dev(R * H * 2));
+    K.mix = static_cast<k::MhcMix *>(dev(R * sizeof(k::MhcMix)));
+    K.hsc.part = static_cast<float *>(dev(k::mhc_part_floats(S.mhc.shape) * 4));
+    K.hsc.count = static_cast<uint32_t *>(dev(k::mhc_count_words(S.mhc.shape) * 4));  // zero (the kernel keeps it so)
+    K.seg = static_cast<int32_t *>(dev(k::kSegRec * 4));
+    K.err = static_cast<uint32_t *>(dev(256));
+    K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc_) * 4));
+    K.mem.push_back(K.pw.inbox);
+    K.pw.error = K.err;
+    // KDA
+    const auto ksh = S.kda.shape_of(c);
+    K.ksc.proj = static_cast<float *>(dev(R * ksh.qkv_n() * 4));
+    K.ksc.lr = static_cast<float *>(dev(R * ksh.lr_n() * 4));
+    K.ksc.core = static_cast<bf16 *>(dev(R * ksh.width() * 2));
+    K.ksc.partial = static_cast<float *>(dev(R * H * 4));
+    K.kst.resize(static_cast<size_t>(L));
+    for (int l : S.kda.layers) {
+      K.kst[static_cast<size_t>(l)].S = static_cast<float *>(dev(k::kda_S_elems(ksh) * 4));
+      K.kst[static_cast<size_t>(l)].win = static_cast<float *>(dev(k::kda_win_elems(ksh) * 4));
+    }
+    // MLA: one slot, identity page table, every token of the context in every layer's cache
+    const auto lsh = S.mla.shape_of(c);
+    {
+      std::vector<int32_t> ident(P);
+      for (size_t i = 0; i < P; ++i) ident[i] = static_cast<int32_t>(i);
+      K.pages = static_cast<int32_t *>(dev(P * 4));
+      q.memcpy(K.pages, ident.data(), P * 4).wait();
+    }
+    K.lc.resize(static_cast<size_t>(L));
+    for (int l : S.mla.layers) {
+      k::MlaCache &mc_ = K.lc[static_cast<size_t>(l)];
+      mc_.lat = static_cast<bf16 *>(dev(P * k::mla_page_lat_elems() * 2));
+      mc_.kc = static_cast<bf16 *>(dev(P * k::mla_page_kc_elems() * 2));
+      mc_.ring = static_cast<bf16 *>(dev(16 * 256 * 2));
+      mc_.pages = K.pages;
+      mc_.max_tokens = static_cast<int>(cap_);
+      mc_.slot_pages = 0;
+    }
+    auto &ls = K.lsc;
+    ls.ya = static_cast<float *>(dev(R * lsh.a_n() * 4));
+    ls.yi = static_cast<float *>(dev(R * lsh.ia_n() * 4));
+    ls.qr = static_cast<bf16 *>(dev(R * lsh.q_rank * 2));
+    ls.yq = static_cast<float *>(dev(R * lsh.q_n() * 4));
+    ls.yiq = static_cast<float *>(dev(R * lsh.iq_n() * 4));
+    ls.qabs = static_cast<bf16 *>(dev(R * lsh.hq() * lsh.latent * 2));
+    ls.kg = static_cast<bf16 *>(dev(R * 2 * lsh.idx_dim * 2));
+    ls.iw = static_cast<float *>(dev(R * lsh.idx_heads * 4));
+    ls.nblk = static_cast<int32_t *>(dev(R * 4));
+    ls.score = static_cast<uint32_t *>(dev(k::mla_score_words(static_cast<int>(cap_), k::kStepRows32) * 4));
+    ls.cand_key = static_cast<uint32_t *>(dev(R * 16 * 512 * 4));
+    ls.cand_id = static_cast<int32_t *>(dev(R * 16 * 512 * 4));
+    ls.cand_n = static_cast<int32_t *>(dev(R * 16 * 4));
+    ls.sel = static_cast<int32_t *>(dev(R * 512 * 4));
+    ls.sel_n = static_cast<int32_t *>(dev(R * 4));
+    ls.part = static_cast<float *>(dev(k::mla_part_floats(lsh, k::kStepRows32) * 4));
+    ls.ol = static_cast<bf16 *>(dev(R * lsh.hq() * lsh.latent * 2));
+    ls.attn = static_cast<bf16 *>(dev(R * lsh.o_k() * 2));
+    ls.partial = static_cast<float *>(dev(R * H * 4));
+    // dense FFN
+    K.fsc.gu = static_cast<float *>(dev(R * 2 * S.ffn.inter_c * 4));
+    K.fsc.h = static_cast<bf16 *>(dev(R * S.ffn.inter_c * 2));
+    K.fsc.partial = static_cast<float *>(dev(R * H * 4));
+    // MoE: one routing record per slot (route_ids and the dumps read them after the step)
+    const auto msh = S.moe.shape_of(c);
+    K.msc.logits = static_cast<float *>(dev(R * S.moe.w[static_cast<size_t>(c)][0].router.n * 4));
+    K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(M)));
+    K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
+    K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
+    K.mw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::moe_wire_words(msh) * 4));
+    K.mem.push_back(K.mw.inbox);
+    K.mw.error = K.err + 16;
+    q.wait();
+    cards_.push_back(std::move(card));
+  }
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    auto &q = fab.compute(static_cast<size_t>(c));
+    K.pw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->pw.inbox;
+    K.mw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)]->mw.inbox;
+    k::pair_wire_init(q, H, K.pw.inbox, nc_).wait();
+    k::moe_wire_init(q, S.moe.shape_of(c), K.mw.inbox).wait();
+  }
+
+  // ---- the routed experts: hot ones in the VRAM that is left, cold ones in the GGUF page cache ----
+  std::vector<double> rank;  // [MoE slot][expert]
+  {
+    double free_now = -1;
+    for (int c = 0; c < nc_; ++c) {
+      const auto v = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
+      if (!v.ok) {
+        free_now = -1;
+        break;
+      }
+      free_now = free_now < 0 ? static_cast<double>(v.free) : std::min(free_now, static_cast<double>(v.free));
+    }
+    if (free_now < 0 && opt.hot_bytes_per_card < 0) throw std::runtime_error("glm53 model: sysman free VRAM unavailable; set hot_bytes_per_card");
+    int64_t hot = opt.hot_bytes_per_card;
+    if (free_now >= 0) {
+      ls_.free_after_dense_gib = free_now / kGiB;
+      const int64_t room = std::max<int64_t>(0, static_cast<int64_t>(free_now - opt.reserve_gib * kGiB));
+      hot = hot < 0 ? room : std::min(hot, room);
+    }
+    if (!opt.rank_file.empty()) {
+      const auto all = model::read_route_counts(opt.rank_file, L, E);
+      rank.assign(all.begin() + static_cast<std::ptrdiff_t>(cfg_.dense_layers) * E, all.end());
+    }
+    common::IqStoreConfig sc;
+    sc.first_layer = cfg_.dense_layers, sc.layers = M, sc.experts = E, sc.hidden = H, sc.inter = cfg_.moe_inter, sc.cards = nc_;
+    experts_ = std::make_unique<common::IqExpertStore>(fab, sc);
+    common::IqStoreOptions so;
+    so.model_dir = dir;
+    so.hot_bytes_per_card = hot;
+    ls_.hot_budget = hot;
+    so.rank = rank.empty() ? nullptr : &rank;
+    so.threads = opt.threads;
+    if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
+    experts_->load(so);
+    ls_.experts_s = experts_->stats().load_s;
+    ls_.cold_bytes = experts_->stats().cold_bytes;
+  }
+  for (int m = 0; m < M; ++m) {
+    if (experts_->layout(m).inter_c() != S.moe.shape.inter_local())
+      throw std::runtime_error("glm53 model: XIQ card blobs of slot " + std::to_string(m) + " do not split the inner size as the MoE shape does");
+    ls_.hot_experts += experts_->hot_count(m);
+  }
+  ls_.cold_experts = static_cast<int64_t>(M) * E - ls_.hot_experts;
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    auto &q = fab.compute(static_cast<size_t>(c));
+    ls_.hot_bytes[static_cast<size_t>(c)] = experts_->hot_bytes(c);
+    std::vector<const uint8_t *> t(static_cast<size_t>(M) * E);
+    std::vector<uint8_t> cf(t.size(), 0);
+    for (int m = 0; m < M; ++m)
+      for (int e = 0; e < E; ++e) {
+        const size_t i = static_cast<size_t>(m) * E + e;
+        if (experts_->hot(m, e)) {
+          t[i] = experts_->card_blob(m, e, c);
+        } else {  // the pool's (flag 2): the route hands the handle to the pool, no kernel reads it
+          t[i] = reinterpret_cast<const uint8_t *>(common::IqExpertStore::handle(m, e));
+          cf[i] = 2;
+        }
+      }
+    K.tab = static_cast<const uint8_t **>(fab.alloc(static_cast<size_t>(c), t.size() * 8));
+    K.cold = static_cast<uint8_t *>(fab.alloc(static_cast<size_t>(c), std::max<size_t>(cf.size(), 4096)));
+    K.mem.push_back(K.tab);
+    K.mem.push_back(K.cold);
+    q.memcpy(K.tab, t.data(), t.size() * 8);
+    q.memcpy(K.cold, cf.data(), cf.size()).wait();
+    for (int m = 0; m < M; ++m) {
+      k::MoeWeights &w = S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)];
+      w.blobs = K.tab + static_cast<size_t>(m) * E;
+      w.cold = K.cold + static_cast<size_t>(m) * E;
+      w.iq = experts_->layout(m);
+    }
+  }
+  setup_moe_cpu();
+  if (opt.exchange.on) setup_exchange(rank);
+  setup_group(loader);  // after the exchange: the group budget sees the final free VRAM
+  {  // each card's VRAM after the whole load (sysman; the used figure counts every process on the card)
+    std::string v = "glm53: VRAM after the load:";
+    for (int c = 0; c < nc_; ++c) {
+      const auto st = l0::vram_state(loader.info(fab.rank_index(static_cast<size_t>(c))));
+      char b[96];
+      if (st.ok)
+        std::snprintf(b, sizeof b, " card %d used %.2f GiB free %.2f GiB of %.2f GiB;", c, static_cast<double>(st.size - st.free) / kGiB,
+                      static_cast<double>(st.free) / kGiB, static_cast<double>(st.size) / kGiB);
+      else
+        std::snprintf(b, sizeof b, " card %d unknown (no sysman);", c);
+      v += b;
+    }
+    std::fprintf(stderr, "%s\n", v.c_str());
+  }
+  ls_.total_s = since_s(t_all);
+  begin_sequence();
+}
+
+Model::~Model() {
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  exchange_.reset();  // stops its worker and waits for its copies; it uses the store and the tables
+  for (auto &p : cpu_pool_) p.reset();  // the pools read the host buffers freed below
+  release_group();
+  graphs_.reset();
+  experts_.reset();
+  head_.reset();
+  for (auto &card : cards_)
+    for (void *ptr : card->mem) fab_.release(ptr);
+  for (void *ptr : set_mem_) fab_.release(ptr);
+  if (seg_pin_) fab_.release(seg_pin_);
+}
+
+void Model::setup_moe_cpu() {
+  const auto &o = opt_.moe_cpu;
+  if (ls_.cold_experts == 0) {
+    ls_.moe_cpu = "off (every expert is in VRAM)";
+    return;
+  }
+  const std::string cold = std::to_string(ls_.cold_experts) + " cold experts";
+  if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2")
+    throw std::invalid_argument("glm53 model: " + cold + " need the MoE CPU pool; moe_cpu mode must be auto, avx512 or avx2");
+  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) throw std::runtime_error("glm53 model: top-k past the CPU pool's request size");
+  // isa none runs the scalar IQ code, which gives the same bits (moe_cpu.hpp)
+  const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
+  const int threads = std::clamp(o.threads, 1, 64);
+  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  cpu_wait_ms_ = static_cast<int>(std::min<long>(std::max(1, o.timeout_ms), k::step_wait_ms()));
+  const uint64_t cycles = k::wait_ticks_ms(static_cast<uint64_t>(cpu_wait_ms_));
+  const int M = cfg_.moe_layers(), H = cfg_.hidden;
+  iq_lay_.clear();
+  for (int m = 0; m < M; ++m) iq_lay_.push_back(experts_->layout(m));
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    auto *mail = static_cast<k::MoeCpuMail *>(fab_.alloc_host(std::max<size_t>(4096, sizeof(k::MoeCpuMail))));
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
+    auto *xh = static_cast<bf16 *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuRows) * H * 2));
+    std::memset(static_cast<void *>(xh), 0, static_cast<size_t>(k::kMoeCpuRows) * H * 2);
+    auto *yh = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(k::kMoeCpuMax) * k::kMoeCpuRows * H * 4));
+    auto *state = static_cast<uint32_t *>(fab_.alloc(static_cast<size_t>(c), 4096));
+    K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
+    k::moe_cpu_state_init(fab_.compute(static_cast<size_t>(c)), state).wait();
+    k::MoeCpuShape cs;
+    cs.hidden = H, cs.inter_c = iq_lay_[0].inter_c(), cs.card = c, cs.cards = nc_;
+    cs.iq = iq_lay_.data();
+    cs.resolve = &resolve_cold;
+    cs.resolve_ctx = experts_.get();
+    cs.act_clamp = sets_->moe.shape.act_clamp;
+    k::MoeCpuOptions po;
+    po.isa = isa, po.threads = threads, po.pct = 100, po.min_rows = 1, po.timeout_ms = o.timeout_ms;
+    po.first_core = (c + 1) * threads <= hw ? c * threads : -1;
+    cpu_pool_[c] = std::make_unique<k::MoeCpuPool>(cs, po, mail, reinterpret_cast<const uint16_t *>(xh), yh);
+    k::MoeCpuLink &lk = cpu_link_[c];
+    lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state;
+    lk.min_rows = 1, lk.min_cold = 1, lk.wait_cycles = cycles, lk.no_fallback = true;
+  }
+  cpu_on_ = true;
+  char b[256];
+  std::snprintf(b, sizeof b, "on: %s, %d threads per card (%s), every cold expert (%lld), wait bound %d ms", k::moe_cpu_isa_name(isa), threads,
+                2 * threads <= hw ? "pinned" : "unpinned", static_cast<long long>(ls_.cold_experts), cpu_wait_ms_);
+  ls_.moe_cpu = b;
+}
+
+// The live expert exchange: card 0 counts the reads of the 1-row steps (submit_step gives them hits_), the exchange
+// changes both cards' tables at step boundaries (Model::step calls tick).
+void Model::setup_exchange(const std::vector<double> &rank) {
+  if (!cpu_on_) {
+    ls_.exchange = "off (every expert is in VRAM)";
+    return;
+  }
+  const int M = cfg_.moe_layers(), E = cfg_.experts;
+  const size_t n = static_cast<size_t>(M) * E;
+  auto &q = fab_.compute(0);
+  hits_ = static_cast<uint32_t *>(fab_.alloc(0, n * 4));
+  cards_[0]->mem.push_back(hits_);
+  q.memset(hits_, 0, n * 4).wait();
+  common::ExchangeTables t;
+  t.slots = M, t.experts = E, t.topk = cfg_.topk;
+  for (int c = 0; c < nc_; ++c) {
+    t.tab.push_back(cards_[static_cast<size_t>(c)]->tab);
+    t.cold.push_back(cards_[static_cast<size_t>(c)]->cold);
+  }
+  t.hits = hits_;
+  t.rank = rank.empty() ? nullptr : &rank;
+  common::ExchangeOptions o = opt_.exchange;
+  // the worker on the first core after the pools (card c's pool takes cores c x threads and up)
+  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  const int first_free = nc_ * std::clamp(opt_.moe_cpu.threads, 1, 64);
+  if (o.worker_cpu < 0 && first_free < hw) o.worker_cpu = first_free;
+  exchange_ = std::make_unique<common::ExpertExchange>(fab_, *experts_, t, o);
+  ls_.exchange = exchange_->setup_line();
+}
+
+void Model::begin_sequence() {
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    const Card &K = *cards_[static_cast<size_t>(c)];
+    for (int l : sets_->kda.layers) k::kda_state_reset(q, sets_->kda.shape_of(c), K.kst[static_cast<size_t>(l)]);
+    q.wait();
+  }
+  pos_ = 0;
+}
+
+void Model::step(const int32_t *tokens, int rows) {
+  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
+  if (pos_ + rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+  for (int r = 0; r < rows; ++r)
+    if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
+  head_->set_ids(tokens, rows);  // (waits for the queues)
+  seg_pin_[k::kSegPos] = static_cast<int32_t>(pos_);
+  const int64_t need = pos_ + rows;
+  t_ = StepTimes{};
+  prun_.reset();
+  const uint64_t pool0 = cpu_on_ && cpu_pool_[0] ? cpu_pool_[0]->experts() : 0;  // the pool is idle between steps
+  const auto t1 = std::chrono::steady_clock::now();
+  if (graphs_on_ && !profiling_ && !part_prof_) {
+    t_.replayed = true;
+    run_graph(rows, need);
+  } else {
+    if (part_prof_) {
+      prun_ = std::make_unique<PartRun>();
+      part_mark(-1);
+    }
+    try {
+      submit_step(rows, bound_bucket(need));
+    } catch (...) {
+      prun_.reset();
+      throw;
+    }
+  }
+  const auto t2 = std::chrono::steady_clock::now();
+  head_->wait();
+  t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count() - t_.record;
+  t_.wait = since_ms(t2);
+  pos_ += rows;
+  cpu_timeout_check();
+  if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+  count_hits(rows, pool0);
+  if (exchange_) exchange_->tick(rows);  // after count_hits: a prompt step's picks count against this step's placement
+  if (prun_) {
+    part_collect(rows);
+    prun_.reset();
+  }
+  if (!opt_.dump_dir.empty()) {
+    std::vector<float> lg;
+    logits(rows, lg);
+    dump_host("result_output", -1, lg.data(), lg.size());
+  }
+}
+
+// One step on both cards, every launch queued, no wait (the dumps excepted). Both cards' launches of a block are queued
+// before the next block's, so each card's mailbox waits find the partner's launch queued.
+void Model::submit_step(int rows, int64_t bound) {
+  Sets &S = *sets_;
+  const int L = cfg_.layers;
+  const auto &hs = S.mhc.shape;
+  for (int c = 0; c < nc_; ++c)  // the position record (recorded in a graph: the replay copies the pinned word again)
+    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, k::kSegRec * 4);
+  head_->embed(rows);
+  if (prun_) part_mark(kPartRest);
+  for (int l = 0; l < L; ++l) {
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      Card &K = *cards_[static_cast<size_t>(c)];
+      bf16 *res = head_->res(c);
+      const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
+      if (l == 0)
+        k::mhc_pre(q, hs, rows, res, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
+      else  // the previous layer's FFN post, then this layer's attention pre
+        k::mhc_post_pre(q, hs, rows, res, K.y, S.mhc.attn[cs][ls], K.hsc, S.mhc.attn_norm[cs][ls], K.x, K.mix);
+      if (prun_ && c == 0) part_mark(kPartMhc);
+      if (cfg_.is_mla(l)) {
+        k::MlaStep st;
+        st.pos = K.seg;
+        st.pos_bound = static_cast<int>(bound);
+        st.stride = k::kSegRec;
+        st.seg_rows = 0;
+        k::mla_decode(q, S.mla.shape_of(c), rows, K.x, S.mla.w[cs][ls], K.lc[ls], st, K.lsc, &K.pw, pair_parity_, K.y);
+      } else {
+        k::kda_decode(q, S.kda.shape_of(c), rows, K.x, S.kda.w[cs][ls], K.kst[ls], K.ksc, &K.pw, pair_parity_, K.y);
+      }
+      if (prun_ && c == 0) part_mark(cfg_.is_mla(l) ? kPartMla : kPartKda);
+    }
+    pair_parity_ ^= 1;
+    if (!opt_.dump_dir.empty()) dump_attn(l, rows);
+    const int m = cfg_.moe_slot(l);
+    for (int c = 0; c < nc_; ++c) {
+      auto &q = fab_.compute(static_cast<size_t>(c));
+      Card &K = *cards_[static_cast<size_t>(c)];
+      const size_t cs = static_cast<size_t>(c), ls = static_cast<size_t>(l);
+      k::mhc_post_pre(q, hs, rows, head_->res(c), K.y, S.mhc.ffn[cs][ls], K.hsc, S.mhc.ffn_norm[cs][ls], K.x, K.mix);
+      if (prun_ && c == 0) part_mark(kPartMhc);
+      if (m < 0) {
+        ffn_decode(q, rows, K.x, S.ffn.w[cs][ls], S.ffn.inter_c, S.ffn.act_clamp, K.fsc, &K.pw, pair_parity_, K.y);
+        if (prun_ && c == 0) part_mark(kPartDenseFfn);
+      } else {
+        k::MoeScratch sc = K.msc;
+        sc.route = K.msc.route + m;
+        if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
+        const auto ev = k::moe_decode(q, S.moe.shape_of(c), rows, K.x, S.moe.w[cs][static_cast<size_t>(m)], sc, &K.mw, moe_parity_, K.y, 0, 0,
+                                      cpu_on_ ? &cpu_link_[c] : nullptr);
+        if (prun_ && c == 0) {
+          prun_->moe.push_back(ev);
+          part_mark(kPartMoe);
+        }
+      }
+    }
+    if (m < 0) pair_parity_ ^= 1;
+    else moe_parity_ ^= 1;
+    if (!opt_.dump_dir.empty()) dump_ffn(l, rows);
+  }
+  for (int c = 0; c < nc_; ++c)
+    k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), cards_[static_cast<size_t>(c)]->y, cards_[static_cast<size_t>(c)]->mix);
+  if (prun_) part_mark(kPartMhc);
+  if (!opt_.dump_dir.empty())
+    dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
+  head_->final_norm(rows);
+  head_->lm_pick(rows);
+  if (prun_) part_mark(kPartRest);
+}
+
+// ---- step graphs ------------------------------------------------------------------------------------------------------
+// One recorded graph per card per key. What a step changes lives in device words (the position record, the token ids'
+// pinned buffer, the wires' and the pick's counters), so a graph replays at any position. Host values baked in at
+// record time make the key: rows, the two wire parities at the step's start, and the MLA bound (the select runs only
+// past 2,051 positions; the score grid follows the bound). A bound is a bucket >= every row's position + 1; the kernels
+// read the true positions on the card, so a bucket changes no result.
+
+int64_t Model::bound_bucket(int64_t need) const {
+  if (need <= k::kMlaMaxSel) return std::min<int64_t>(k::kMlaMaxSel, cap_);
+  const int64_t b = need <= 65536 ? 65536 : (need + 65535) / 65536 * 65536;
+  return std::min(b, cap_);
+}
+
+void Model::record_step_graph(int rows, int64_t bound) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto key = std::make_tuple(rows, pair_parity_, moe_parity_, bound);
+  prun_.reset();  // no profiling marks in a graph
+  std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+  for (int c = 0; c < nc_; ++c) g.emplace_back(fab_.compute(static_cast<size_t>(c)).get_context(), fab_.compute(static_cast<size_t>(c)).get_device());
+  const int pp = pair_parity_, mp = moe_parity_;
+  for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(static_cast<size_t>(c)));
+  try {
+    submit_step(rows, bound);
+  } catch (...) {
+    for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
+    pair_parity_ = pp, moe_parity_ = mp;
+    throw;
+  }
+  for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
+  Graphs::Entry e;
+  e.end_pair = pair_parity_;
+  e.end_moe = moe_parity_;
+  pair_parity_ = pp, moe_parity_ = mp;
+  try {
+    for (int c = 0; c < nc_; ++c) e.exec.push_back(g[static_cast<size_t>(c)].finalize());
+  } catch (const std::exception &x) {
+    throw GraphRecordError(std::string("glm53 model: step graph finalize: ") + x.what());
+  }
+  graphs_->map.emplace(key, std::move(e));
+  ++graphs_n_;
+  t_.record = since_ms(t0);
+}
+
+// Recording runs nothing and changes no host state but the parities, which record_step_graph puts back.
+int Model::record_graph(int rows, int64_t need) {
+  if (!graphs_on_ || profiling_ || part_prof_) return 0;
+  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 model: rows 1.." + std::to_string(step_cap_));
+  if (!graphs_) graphs_ = std::make_unique<Graphs>();
+  const int64_t bound = bound_bucket(std::clamp<int64_t>(need, 1, cap_));
+  if (graphs_->map.count(std::make_tuple(rows, pair_parity_, moe_parity_, bound))) return 0;
+  try {
+    record_step_graph(rows, bound);
+  } catch (const GraphRecordError &x) {
+    std::fprintf(stderr, "glm53: %s; this shape records on its first use\n", x.what());
+    return 0;
+  }
+  return 1;
+}
+
+void Model::run_graph(int rows, int64_t need) {
+  if (!graphs_) graphs_ = std::make_unique<Graphs>();
+  const int64_t bound = bound_bucket(need);
+  const auto key = std::make_tuple(rows, pair_parity_, moe_parity_, bound);
+  auto it = graphs_->map.find(key);
+  if (it == graphs_->map.end()) {
+    try {
+      record_step_graph(rows, bound);
+    } catch (const GraphRecordError &x) {
+      if (graphs_eager_++ == 0) std::fprintf(stderr, "glm53: %s; steps without a graph from here for this shape\n", x.what());
+      t_.replayed = false;
+      submit_step(rows, bound);
+      return;
+    }
+    it = graphs_->map.find(key);
+  }
+  // both cards' graphs in flight together: the mailbox waits inside them pair up across the cards
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
+  pair_parity_ = it->second.end_pair;
+  moe_parity_ = it->second.end_moe;
+}
+
+// ---- reads after a step ----------------------------------------------------------------------------------------------
+
+std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(0, rows); }
+
+void Model::logits(int rows, std::vector<float> &out) {
+  if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("glm53 model logits: rows 0..32");
+  const size_t V = static_cast<size_t>(head_->vocab_per_card());
+  std::vector<float> part(static_cast<size_t>(rows) * V);
+  out.resize(static_cast<size_t>(rows) * nc_ * V);
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(static_cast<size_t>(c)).memcpy(part.data(), head_->card(c).logits, part.size() * 4).wait();
+    for (int r = 0; r < rows; ++r)
+      std::copy_n(part.data() + static_cast<size_t>(r) * V, V, out.data() + (static_cast<size_t>(r) * nc_ + c) * V);
+  }
+}
+
+void Model::route_ids(int rows, std::vector<int32_t> &ids) {
+  const int M = cfg_.moe_layers(), K = cfg_.topk, T = k::kMoeMaxTopk;
+  // only the ids field of each layer's route record (rows x kMoeMaxTopk ints), not the whole records
+  std::vector<int32_t> raw(static_cast<size_t>(M) * rows * T);
+  auto &q = fab_.compute(0);
+  const auto *base = reinterpret_cast<const char *>(cards_[0]->msc.route);
+  for (int m = 0; m < M; ++m)
+    q.memcpy(raw.data() + static_cast<size_t>(m) * rows * T, base + static_cast<size_t>(m) * sizeof(k::MoeRoute) + offsetof(k::MoeRoute, ids),
+             static_cast<size_t>(rows) * T * sizeof(int32_t));
+  q.wait();
+  ids.resize(static_cast<size_t>(M) * rows * K);
+  for (int m = 0; m < M; ++m)
+    for (int r = 0; r < rows; ++r)
+      for (int j = 0; j < K; ++j) ids[(static_cast<size_t>(m) * rows + r) * K + j] = raw[(static_cast<size_t>(m) * rows + r) * T + j];
+}
+
+// ---- hit counts and the prompt-time split ------------------------------------------------------------------------------
+
+void Model::count_hits(int rows, uint64_t pool0) {
+  const int M = cfg_.moe_layers(), K = cfg_.topk, E = cfg_.experts;
+  const uint64_t picks = static_cast<uint64_t>(M) * K * rows;
+  if (rows == 1 && cpu_on_ && cpu_pool_[0]) {
+    // the pool's counter moves after its done word; the step's later launches (combine, mHC, head, pick) and the
+    // host's wake-up give its poller far more time than that
+    const uint64_t cold = std::min(cpu_pool_[0]->experts() - pool0, picks);
+    ++hit_.decode_steps;
+    hit_.decode_picks += picks;
+    hit_.decode_hot += picks - cold;
+    return;
+  }
+  route_ids(rows, ids_host_);
+  uint64_t hot = 0;
+  for (int m = 0; m < M; ++m)
+    for (size_t i = 0; i < static_cast<size_t>(rows) * K; ++i) {
+      const int e = ids_host_[static_cast<size_t>(m) * rows * K + i];
+      hot += e >= 0 && e < E && experts_->hot(m, e);
+    }
+  if (rows == 1) {
+    ++hit_.decode_steps;
+    hit_.decode_picks += picks;
+    hit_.decode_hot += hot;
+  } else {
+    ++hit_.prompt_steps;
+    hit_.prompt_picks += picks;
+    hit_.prompt_hot += hot;
+  }
+}
+
+Model::HitStats Model::hit_delta(const HitStats &a, const HitStats &b) {
+  HitStats d;
+  d.decode_steps = a.decode_steps - b.decode_steps, d.decode_picks = a.decode_picks - b.decode_picks, d.decode_hot = a.decode_hot - b.decode_hot;
+  d.prompt_steps = a.prompt_steps - b.prompt_steps, d.prompt_picks = a.prompt_picks - b.prompt_picks, d.prompt_hot = a.prompt_hot - b.prompt_hot;
+  return d;
+}
+
+std::string Model::hit_line(const HitStats &h) {
+  auto one = [](const char *name, uint64_t hot, uint64_t picks, uint64_t steps) {
+    char b[192];
+    if (picks == 0) std::snprintf(b, sizeof b, "%s - (no steps)", name);
+    else
+      std::snprintf(b, sizeof b, "%s %.1f %% (hot %s of %s picks, %s steps)", name, 100.0 * static_cast<double>(hot) / static_cast<double>(picks),
+                    grouped(hot).c_str(), grouped(picks).c_str(), grouped(steps).c_str());
+    return std::string(b);
+  };
+  return "hit rate " + one("decode", h.decode_hot, h.decode_picks, h.decode_steps) + ", " + one("prompt", h.prompt_hot, h.prompt_picks, h.prompt_steps);
+}
+
+const char *Model::part_name(int part) {
+  // each block's card exchange runs inside its own launches, so it is in that block's part; the attention and FFN norms
+  // run inside the mHC launches
+  static const char *const names[kParts] = {"routed MoE",          "dense FFN (layers 0-2, + exchange)", "MLA attention (+ exchange)",
+                                            "KDA attention (+ exchange)", "mHC (+ the attn and ffn norms)", "rest (embed, final norm, head, pick)"};
+  return part >= 0 && part < kParts ? names[part] : "?";
+}
+
+void Model::set_part_profile(bool on) {
+  if (on && !fab_.profiling()) throw std::runtime_error("glm53 model: the prompt-time split needs a Fabric with queue profiling");
+  part_prof_ = on;
+}
+
+void Model::part_mark(int part) { prun_->marks.emplace_back(part, fab_.compute(0).ext_oneapi_submit_barrier()); }
+
+void Model::part_collect(int rows) {
+  namespace ep = sycl::info::event_profiling;
+  const auto &mk = prun_->marks;
+  if (mk.size() < 2) return;
+  std::vector<uint64_t> t(mk.size());
+  for (size_t i = 0; i < mk.size(); ++i) t[i] = mk[i].second.get_profiling_info<ep::command_end>();
+  PartProfile one;
+  one.steps = 1;
+  one.rows = rows;
+  for (size_t i = 1; i < mk.size(); ++i) one.ms[mk[i].first] += static_cast<double>(static_cast<int64_t>(t[i] - t[i - 1])) * 1e-6;
+  one.total = static_cast<double>(static_cast<int64_t>(t.back() - t.front())) * 1e-6;
+  for (const auto &e : prun_->moe) {
+    one.moe_route += span_ms(e.router) + span_ms(e.route);
+    one.moe_shared += span_ms(e.gate_up) + span_ms(e.down);
+    one.moe_cpu_wait += span_ms(e.cpu_wait);
+    one.moe_combine += span_ms(e.combine);
+  }
+  auto add = [&](PartProfile &p) {
+    p.steps += one.steps;
+    p.rows += one.rows;
+    for (int i = 0; i < kParts; ++i) p.ms[i] += one.ms[i];
+    p.moe_route += one.moe_route, p.moe_shared += one.moe_shared, p.moe_cpu_wait += one.moe_cpu_wait, p.moe_combine += one.moe_combine;
+    p.total += one.total;
+  };
+  add(prof_all_);
+  if (rows == step_cap_) add(prof_full_);
+}
+
+bool Model::cards_agree() {
+  const size_t nr = static_cast<size_t>(Head::kRows) * sets_->mhc.shape.width(), no = static_cast<size_t>(Head::kRows) * cfg_.hidden;
+  std::vector<uint16_t> r[2], o[2];
+  for (int c = 0; c < nc_; ++c) {
+    r[c].resize(nr);
+    o[c].resize(no);
+    fab_.compute(static_cast<size_t>(c)).memcpy(r[c].data(), head_->res(c), nr * 2);
+    fab_.compute(static_cast<size_t>(c)).memcpy(o[c].data(), head_->card(c).out, no * 2).wait();
+  }
+  return r[1] == r[0] && o[1] == o[0];
+}
+
+uint32_t Model::wire_errors() {
+  uint32_t e = 0;
+  for (int c = 0; c < nc_; ++c) {
+    e |= head_->wire_error(c);
+    uint32_t w[32] = {};
+    fab_.compute(static_cast<size_t>(c)).memcpy(w, cards_[static_cast<size_t>(c)]->err, sizeof w).wait();
+    e |= w[0] | w[16];
+  }
+  return e;
+}
+
+double Model::gpu_span_ms() const {
+  if (t_.replayed || !fab_.profiling()) return -1;
+  const auto &e = head_->events(0);
+  return static_cast<double>(e.pick.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                             e.embed.get_profiling_info<sycl::info::event_profiling::command_start>()) /
+         1e6;
+}
+
+Model::MoeCpuStats Model::moe_cpu_stats() const {
+  MoeCpuStats st;
+  for (int c = 0; c < nc_; ++c) {
+    if (!cpu_pool_[c]) continue;
+    st.requests += cpu_pool_[c]->served();
+    st.experts += cpu_pool_[c]->experts();
+    st.busy_us += cpu_pool_[c]->busy_us();
+    st.max_us = std::max(st.max_us, cpu_pool_[c]->max_us());
+    st.timeouts += __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED);
+  }
+  st.timeouts += timeouts_cleared_;  // the words recover_after_pool_timeout cleared
+  return st;
+}
+
+bool Model::expert_hot(int slot, int expert) const { return experts_->hot(slot, expert); }
+
+Model::MoeOnlyTimes Model::moe_only(const uint16_t *x, int rows, uint16_t *out) {
+  if (rows < 1 || rows > step_cap_) throw std::invalid_argument("glm53 moe_only: rows 1.." + std::to_string(step_cap_));
+  if (!fab_.profiling()) throw std::runtime_error("glm53 moe_only: needs a fabric with profiling queues");
+  Sets &S = *sets_;
+  const int M = cfg_.moe_layers(), H = cfg_.hidden;
+  const size_t slot = static_cast<size_t>(k::kStepRows32) * H, part = static_cast<size_t>(rows) * H;
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    auto &q = fab_.compute(static_cast<size_t>(c));
+    if (!K.bx) {
+      for (bf16 **b : {&K.bx, &K.by}) {
+        *b = static_cast<bf16 *>(fab_.alloc(static_cast<size_t>(c), M * slot * 2));
+        K.mem.push_back(*b);
+        q.memset(*b, 0, M * slot * 2);
+      }
+    }
+    for (int m = 0; m < M; ++m) q.memcpy(K.bx + m * slot, x + m * part, part * 2);
+    q.wait();
+  }
+  std::vector<k::MoeEvents> ev(static_cast<size_t>(M));  // card 0's
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int m = 0; m < M; ++m) {
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      k::MoeScratch sc = K.msc;
+      sc.route = K.msc.route + m;
+      if (c == 0 && hits_ && rows == 1) sc.hits = hits_ + static_cast<size_t>(m) * cfg_.experts;  // the exchange's reads
+      const auto e = k::moe_decode(fab_.compute(static_cast<size_t>(c)), S.moe.shape_of(c), rows, K.bx + m * slot, S.moe.w[static_cast<size_t>(c)][static_cast<size_t>(m)],
+                                   sc, &K.mw, moe_parity_, K.by + m * slot, 0, 0, cpu_on_ ? &cpu_link_[c] : nullptr);
+      if (c == 0) ev[static_cast<size_t>(m)] = e;
+    }
+    moe_parity_ ^= 1;
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+  MoeOnlyTimes t;
+  t.wall_ms = since_ms(t0);
+  namespace event_profiling = sycl::info::event_profiling;
+  auto ns = [](const sycl::event &e, bool end) {
+    return static_cast<double>(end ? e.get_profiling_info<event_profiling::command_end>() : e.get_profiling_info<event_profiling::command_start>());
+  };
+  t.span_ms = (ns(ev.back().combine, true) - ns(ev.front().router, false)) / 1e6;
+  if (cpu_on_)
+    for (const auto &e : ev) t.cpu_wait_ms += (ns(e.cpu_wait, true) - ns(e.cpu_wait, false)) / 1e6;
+  cpu_timeout_check();
+  if (const uint32_t e = wire_errors()) throw std::runtime_error("glm53 moe_only: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")");
+  if (exchange_) exchange_->tick(rows);  // a step boundary: both cards are done and no CPU pool request is active
+  if (out) {
+    auto &q = fab_.compute(0);
+    for (int m = 0; m < M; ++m) q.memcpy(out + m * part, cards_[0]->by + m * slot, part * 2);
+    q.wait();
+  }
+  return t;
+}
+
+bool Model::recover_after_pool_timeout(int wait_ms) {
+  try {
+    for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
+    if (wire_errors() != 0u) return false;
+  } catch (...) {
+    return false;
+  }
+  bool timed_out = false;  // only the mailbox's timeout is recovered: any other error stops the model
+  for (int c = 0; c < nc_ && cpu_on_; ++c)
+    timed_out = timed_out || (cpu_link_[c].mail && __atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_ACQUIRE) != 0u);
+  if (!timed_out) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    k::MoeCpuMail *mail = cpu_link_[c].mail;
+    if (!cpu_pool_[c] || !mail) continue;
+    // the cards are idle, so req is the last request; the poller serves the newest req and then writes done = req
+    while (__atomic_load_n(&mail->done, __ATOMIC_ACQUIRE) != __atomic_load_n(&mail->req, __ATOMIC_ACQUIRE)) {
+      if (since_ms(t0) > wait_ms) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  for (int c = 0; c < nc_ && cpu_on_; ++c) {
+    if (cpu_pool_[c]) cpu_pool_[c]->serve_group(nullptr);  // a group call that threw before its end left it set
+    if (cpu_link_[c].mail) timeouts_cleared_ += __atomic_exchange_n(&cpu_link_[c].mail->timeouts, 0u, __ATOMIC_ACQ_REL);
+  }
+  std::fprintf(stderr, "glm53 model: recovered from a CPU-pool timeout: the pools are idle after %.0f ms; a fresh sequence\n", since_ms(t0));
+  begin_sequence();
+  ++recoveries_;
+  return true;
+}
+
+// no_fallback: a timed-out wait left a layer's cold experts out of its sum, so the model stops (after the step's wait).
+void Model::cpu_timeout_check() const {
+  for (int c = 0; c < nc_ && cpu_on_; ++c)
+    if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u)
+      throw std::runtime_error("glm53 model: card " + std::to_string(c) + " timed out waiting for the MoE CPU pool (> " +
+                               std::to_string(cpu_wait_ms_) + " ms): the step's output is wrong");
+}
+
+// ---- dumps (dump_dir; llama.cpp tensor names; card 0; eager steps only) ---------------------------------------------
+
+void Model::dump_host(const std::string &name, int layer, const float *v, size_t n) {
+  const std::string file = opt_.dump_dir + "/" + name + (layer >= 0 ? "-" + std::to_string(layer) : std::string()) + ".f32";
+  const bool first = dumped_.insert(file).second;
+  std::FILE *f = std::fopen(file.c_str(), first ? "wb" : "ab");
+  if (!f) throw std::runtime_error("glm53 model: cannot write " + file);
+  const size_t w = std::fwrite(v, 4, n, f);
+  std::fclose(f);
+  if (w != n) throw std::runtime_error("glm53 model: short write to " + file);
+}
+
+void Model::dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16) {
+  auto &q = fab_.compute(0);
+  q.wait_and_throw();
+  std::vector<float> f(n);
+  if (is_bf16) {
+    std::vector<uint16_t> b(n);
+    q.memcpy(b.data(), dev, n * 2).wait();
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+      std::memcpy(&f[i], &u, 4);
+    }
+  } else {
+    q.memcpy(f.data(), dev, n * 4).wait();
+  }
+  dump_host(name, layer, f.data(), n);
+}
+
+// After layer l's attention: the streams after layer l - 1 (its FFN post ran in this layer's pre launch), the attention
+// input and its output.
+void Model::dump_attn(int l, int rows) {
+  const Card &K = *cards_[0];
+  const size_t n = static_cast<size_t>(rows) * cfg_.hidden;
+  if (l > 0) dump_dev("l_out", l - 1, head_->res(0), static_cast<size_t>(rows) * sets_->mhc.shape.width(), true);
+  dump_dev("attn_norm", l, K.x, n, true);
+  dump_dev(cfg_.is_mla(l) ? "attn_out" : "kda_out", l, K.y, n, true);
+}
+
+void Model::dump_ffn(int l, int rows) {
+  const Card &K = *cards_[0];
+  const size_t n = static_cast<size_t>(rows) * cfg_.hidden;
+  dump_dev("ffn_norm", l, K.x, n, true);
+  dump_dev("ffn_out", l, K.y, n, true);
+  const int m = cfg_.moe_slot(l);
+  if (m < 0) return;
+  auto rec = std::make_unique<k::MoeRoute>();
+  fab_.compute(0).memcpy(rec.get(), K.msc.route + m, sizeof(k::MoeRoute)).wait();
+  const int T = cfg_.topk;
+  std::vector<float> ids(static_cast<size_t>(rows) * T), w(ids.size());
+  for (int r = 0; r < rows; ++r)
+    for (int j = 0; j < T; ++j) {
+      ids[static_cast<size_t>(r) * T + j] = static_cast<float>(rec->ids[r][j]);
+      w[static_cast<size_t>(r) * T + j] = rec->topw[r][j];
+    }
+  dump_host("ffn_moe_topk", l, ids.data(), ids.size());
+  dump_host("ffn_moe_weights_scaled", l, w.data(), w.size());
+}
+
+}  // namespace xenithium::arch::glm53

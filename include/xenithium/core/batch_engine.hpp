@@ -44,6 +44,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,10 @@ class StepModel {
   virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // A model call threw e. true = the model recovered (its device and host work is idle, every slot is ready for begin()):
+  // the engine ends every running request with Finish::error and goes on with the queue. false (the default) = e leaves
+  // the engine's loop (the server stops), as before.
+  virtual bool recover(const std::exception &e) { (void)e; return false; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
@@ -557,6 +562,7 @@ class BatchEngine final : public Engine {
   int cands_for(const std::vector<const Req *> &reqs) const;
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
+  void fail_active(const std::string &what);  // after StepModel::recover
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). A request no preemption can
   // serve ends with length (appended to done). Returns the requests that decode this step.

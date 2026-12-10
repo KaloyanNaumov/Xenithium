@@ -129,17 +129,21 @@ const ByteLevel &byte_level() {
 // kSplitPattern: letters \p{L}.
 // kSplitPatternLM (newer Qwen checkpoints): letter runs [\p{L}\p{M}]+ and \p{M} out of the punctuation class; its
 // optional lead still excludes only \p{L} \p{N} (a mark there starts the run either way: same end).
+// kSplitPatternN3 (GLM-4.x / GLM-5.x, llama.cpp pre-tokenizer "glm4"): kSplitPattern with digit runs in groups of up to 3
+// (\p{N}{1,3}).
 constexpr std::string_view kSplitPattern =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 constexpr std::string_view kSplitPatternLM =
     R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+constexpr std::string_view kSplitPatternN3 =
+    R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 bool is_nl(char32_t c) { return c == U'\r' || c == U'\n'; }
 
 // End of the pattern's match at c[i] (alternatives in order, each with the backtracking its
 // quantifiers imply). Every code point starts some alternative, so pieces tile the text.
-// marks: the kSplitPatternLM variant.
-size_t match_at(const char32_t *c, size_t n, size_t i, bool marks) {
+// marks: the kSplitPatternLM variant. max_digits: 1, or 3 for kSplitPatternN3 (\p{N}{1,3}).
+size_t match_at(const char32_t *c, size_t n, size_t i, bool marks, size_t max_digits = 1) {
   auto word = [&](char32_t ch) { return uni::is_letter(ch) || (marks && uni::is_mark(ch)); };
   // [^\s\p{L}\p{N}] / [^\s\p{L}\p{M}\p{N}]
   auto other = [&](char32_t ch) { return !uni::is_space(ch) && !word(ch) && !uni::is_number(ch); };
@@ -167,8 +171,12 @@ size_t match_at(const char32_t *c, size_t n, size_t i, bool marks) {
     while (j < n && word(c[j])) ++j;
     return j;
   }
-  // \p{N}
-  if (uni::is_number(x)) return i + 1;
+  // \p{N} / \p{N}{1,3} (greedy: a digit run splits in groups of max_digits from its start)
+  if (uni::is_number(x)) {
+    j = i + 1;
+    while (j < n && j - i < max_digits && uni::is_number(c[j])) ++j;
+    return j;
+  }
   // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
   j = n + 1;
   if (x == U' ' && i + 1 < n && other(c[i + 1]))
@@ -197,6 +205,31 @@ constexpr std::string_view kFlintWords =
     R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
 
 bool is_cjk(char32_t c) { return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF); }
+
+// End of the alternatives ' ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+' at c[i] inside the piece [i, hi), or 0 (the tail of
+// kFlintWords and kJoyaiWords).
+size_t match_punct_space(const char32_t *c, size_t hi, size_t i) {
+  const char32_t x = c[i];
+  // ' ?[\p{P}\p{S}]+[\r\n]*'
+  {
+    size_t j = hi + 1;
+    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
+    else if (uni::is_punct_symbol(x)) j = i;
+    if (j <= hi) {
+      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
+      while (j < hi && is_nl(c[j])) ++j;
+      return j;
+    }
+  }
+  if (!uni::is_space(x)) return 0;
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
+  size_t k = i;
+  while (k < hi && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == hi || k - 1 == i) return k;
+  return k - 1;
+}
 
 // End of kFlintWords' match at c[i] inside the piece [i, hi) (the regex sees only the piece), or 0 when nothing matches
 // there (every alternative consumes at least one code point, so 0 is never a real end). Alternatives in order, each with
@@ -247,34 +280,44 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
   if (lead && i + 1 < hi)
     if (size_t e = word2(i + 1)) return e;
   if (size_t e = word2(i)) return e;
-  // ' ?[\p{P}\p{S}]+[\r\n]*'
-  {
-    size_t j = hi + 1;
-    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
-    else if (uni::is_punct_symbol(x)) j = i;
-    if (j <= hi) {
-      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
-      while (j < hi && is_nl(c[j])) ++j;
-      return j;
-    }
-  }
-  if (!uni::is_space(x)) return 0;
-  // \s*[\r\n]+ | \s+(?!\S) | \s+
-  size_t k = i;
-  while (k < hi && uni::is_space(c[k])) ++k;
-  for (size_t q = k; q > i; --q)
-    if (is_nl(c[q - 1])) return q;
-  if (k == hi || k - 1 == i) return k;
-  return k - 1;
+  return match_punct_space(c, hi, i);
 }
 
-// Piece ends of the Flint pre-tokenizer over c[0, n), in order.
-void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends) {
+// ---- the joyai-llm pre-tokenizer (DeepSeek-V3 / V4.1; llama.cpp pre-tokenizer "joyai-llm"): the Flint sequence with
+// kJoyaiWords as split 3. Written as in the Hugging Face DeepSeek-V3 tokenizer.json (CR and LF as raw characters; the
+// escapes \r \n are accepted too).
+constexpr std::string_view kJoyaiWords =
+    R"x([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)x";
+
+// End of kJoyaiWords' match at c[i] inside the piece [i, hi), or 0 (as match_flint).
+size_t match_joyai(const char32_t *c, size_t hi, size_t i) {
+  auto ascii_letter = [&](size_t k) { return k < hi && ((c[k] >= U'A' && c[k] <= U'Z') || (c[k] >= U'a' && c[k] <= U'z')); };
+  auto letter_mark = [&](size_t k) { return k < hi && (uni::is_letter(c[k]) || uni::is_mark(c[k])); };
+  const char32_t x = c[i];
+  // [<the 32 ASCII punctuation and symbol characters>][A-Za-z]+
+  const bool ascii_ps = x > U' ' && x < 0x7F && !ascii_letter(i) && !(x >= U'0' && x <= U'9');
+  if (ascii_ps && ascii_letter(i + 1)) {
+    size_t e = i + 2;
+    while (ascii_letter(e)) ++e;
+    return e;
+  }
+  // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ (a mark matches the lead too: the same end either way)
+  const bool lead = !is_nl(x) && !uni::is_letter(x) && !uni::is_punct_symbol(x);
+  if ((lead && letter_mark(i + 1)) || letter_mark(i)) {
+    size_t e = i + 1;
+    while (letter_mark(e)) ++e;
+    return e;
+  }
+  return match_punct_space(c, hi, i);
+}
+
+// Piece ends of the Flint (or joyai-llm: words = match_joyai) pre-tokenizer over c[0, n), in order.
+void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends, size_t (*match_words)(const char32_t *, size_t, size_t) = match_flint) {
   // Split 3 over one piece [lo, hi): matches, and the gaps between them as pieces of their own.
   auto words = [&](size_t lo, size_t hi) {
     size_t gap = lo;
     for (size_t i = lo; i < hi;) {
-      const size_t e = match_flint(c, hi, i);
+      const size_t e = match_words(c, hi, i);
       if (!e) {
         ++i;
         continue;
@@ -380,8 +423,10 @@ struct Tokenizer::Impl {
   };
   bool nfc = true;
   bool split_marks = false;  // the pre-tokenizer is kSplitPatternLM
+  size_t split_digits = 1;  // 3: the pre-tokenizer is kSplitPatternN3
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
+  bool joyai = false;  // with flint: the joyai-llm sequence (split 3 is kJoyaiWords)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
@@ -457,15 +502,22 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
     if (!behavior || *behavior != "Isolated" || !is_false(sv.get("invert"))) return nullptr;
     return pat ? pat->get_string("Regex") : nullptr;
   };
-  if (seq->arr.size() == 4) {  // Flint: digits, CJK runs, cased words, then ByteLevel
+  if (seq->arr.size() == 4) {  // Flint / joyai-llm: digits, CJK runs, words, then ByteLevel
     const std::string *r0 = split_rx(seq->arr[0]), *r1 = split_rx(seq->arr[1]), *r2 = split_rx(seq->arr[2]);
-    if (!r0 || !r1 || !r2 || *r0 != kFlintDigits || *r1 != kFlintCjk || *r2 != kFlintWords) return fail("pre_tokenizer: split pattern sequence not implemented");
+    std::string w2;  // split 3 with raw CR / LF written as \r \n
+    if (r2)
+      for (char ch : *r2) w2 += ch == '\r' ? std::string("\\r") : ch == '\n' ? std::string("\\n") : std::string(1, ch);
+    joyai = r2 && w2 == kJoyaiWords;
+    if (!r0 || !r1 || !r2 || *r0 != kFlintDigits || *r1 != kFlintCjk || (*r2 != kFlintWords && !joyai))
+      return fail("pre_tokenizer: split pattern sequence not implemented");
     flint = true;
   }
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
-  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM))) return fail("pre_tokenizer: split pattern not implemented");
+  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM && *rx != kSplitPatternN3)))
+    return fail("pre_tokenizer: split pattern not implemented");
+  split_digits = !flint && *rx == kSplitPatternN3 ? 3 : 1;
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
   // tests/data/tokenizer_golden_lm.json). So the mark-aware split applies only to a kSplitPatternLM
   // tokenizer.json whose tokenizer_config.json names another class.
@@ -826,7 +878,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
   std::string piece;
   if (flint) {
     std::vector<size_t> ends;
-    flint_pieces(cps.data(), cps.size(), ends);
+    flint_pieces(cps.data(), cps.size(), ends, joyai ? match_joyai : match_flint);
     size_t i = 0;
     for (size_t j : ends) {
       if (ascii) {
@@ -841,7 +893,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     return;
   }
   for (size_t i = 0; i < cps.size();) {
-    size_t j = match_at(cps.data(), cps.size(), i, split_marks);
+    size_t j = match_at(cps.data(), cps.size(), i, split_marks, split_digits);
     if (ascii) {
       bpe(text.substr(i, j - i), out);  // code points are bytes
     } else {

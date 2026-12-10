@@ -363,7 +363,7 @@ int server_main(int argc, char **argv) {
                      ? " (generation_config.json)"
                      : " (launch settings over generation_config.json)");
   }
-  const auto eos = eos_ids(o.model_dir, tok);
+  auto eos = eos_ids(o.model_dir, tok);  // + the backend's stop ids (Backend::stop_ids), after its load
 
   if (g_stop_signal != 0) {
     std::fprintf(stderr, "server: signal %d before the load: not loading\n", static_cast<int>(g_stop_signal));
@@ -393,6 +393,8 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
+    for (const int32_t id : backend->stop_ids())
+      if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
     core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();

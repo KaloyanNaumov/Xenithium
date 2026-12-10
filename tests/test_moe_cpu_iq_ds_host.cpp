@@ -1,0 +1,258 @@
+// Xenithium · gate moe-cpu-iq-ds-host: the CPU cold path's IQ kernels on real DeepSeek-V4.1-Flash experts,
+// read in place from the GGUF: layers 0 (IQ1_M, IQ1_M), 10 (IQ2_XXS, IQ2_XXS), 23 (IQ2_XXS, IQ2_XS), 39 (IQ2_XS, IQ2_XS).
+// Inner 2,304: a card's h is 1,152 values in a buffer of dn_k() = 1,280 (card 0 at 0, card 1 at 128, the rest 0), and its
+// down part is 5 whole super-blocks of each row (card 0 blocks 0..4, card 1 blocks 4..8).
+// Host only. For 1 and 8 rows and both cards' parts: AVX-512 and scalar give the same bits (h and y); a card blob gives the
+// same bits as the GGUF in place; y (both cards summed) is within NMSE 1e-4 of moe_iq_ref. The pool (2 cards) gives the
+// direct calls' bits. Inputs: XEN_MOE_IN (raw fp32 [rows][5120]) if set, else heavy-tailed random rows. GGUF: the
+// folder $XEN_DS_GGUF (xen_test_gguf::ds_files()). Skips (exit 0) when the GGUF is absent.
+#include <sys/stat.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "test_moe_cpu_iq_gguf.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_iq.hpp"
+
+namespace k = xenithium::kernels;
+
+namespace {
+
+int g_checks = 0, g_failures = 0;
+#define CHECK(cond, ...)                                 \
+  do {                                                   \
+    ++g_checks;                                          \
+    if (!(cond)) {                                       \
+      ++g_failures;                                      \
+      std::printf("[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::printf(__VA_ARGS__);                          \
+      std::printf("\n");                                 \
+    }                                                    \
+  } while (0)
+
+constexpr int H = 5120, I = 2304, C = 2, Ic = I / C, E = 384;
+
+uint16_t f2bf(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+
+k::IqType iq_of(uint32_t ggml) {
+  switch (ggml) {
+    case 16: return k::IqType::iq2_xxs;
+    case 17: return k::IqType::iq2_xs;
+    case 29: return k::IqType::iq1_m;
+    default: return k::IqType::none;
+  }
+}
+
+struct Expert {
+  k::IqBlobLayout l;
+  std::vector<uint8_t> gate, up, down;  // the whole expert, GGUF order
+  k::IqExpertView gguf(int c) const {
+    k::IqExpertView v;
+    const size_t rb = static_cast<size_t>(l.gu_row_bytes()), bb = static_cast<size_t>(k::iq_block_bytes(l.dn));
+    v.gate = gate.data() + static_cast<size_t>(c) * Ic * rb;
+    v.up = up.data() + static_cast<size_t>(c) * Ic * rb;
+    v.down = down.data() + static_cast<size_t>(l.dn_first(c)) * bb;
+    v.dn_stride = static_cast<uint32_t>(I / 256 * bb);
+    return v;
+  }
+  std::vector<uint8_t> blob(int c) const {  // a card blob: [gate rows][up rows][down rows of dn_nb() blocks]
+    std::vector<uint8_t> b(l.stride, 0);
+    const k::IqExpertView v = gguf(c);
+    const size_t gb = static_cast<size_t>(Ic) * l.gu_row_bytes();
+    std::memcpy(b.data() + l.gate, v.gate, gb);
+    std::memcpy(b.data() + l.up, v.up, gb);
+    for (int n = 0; n < H; ++n) std::memcpy(b.data() + l.down + static_cast<size_t>(n) * l.dn_row_bytes(), v.down + static_cast<size_t>(n) * v.dn_stride, l.dn_row_bytes());
+    return b;
+  }
+};
+
+Expert load(const std::map<std::string, xen_test_gguf::Tensor> &ix, int layer, int e) {
+  const auto &tg = ix.at("blk." + std::to_string(layer) + ".ffn_gate_exps.weight");
+  const auto &tu = ix.at("blk." + std::to_string(layer) + ".ffn_up_exps.weight");
+  const auto &td = ix.at("blk." + std::to_string(layer) + ".ffn_down_exps.weight");
+  Expert x;
+  x.l = k::iq_tp_layout(H, I, C, iq_of(tg.type), iq_of(td.type));
+  const size_t gbytes = tg.bytes / E, dbytes = td.bytes / E;
+  x.gate.resize(gbytes);
+  x.up.resize(gbytes);
+  x.down.resize(dbytes);
+  xen_test_gguf::read_bytes(tg.file, tg.offset + static_cast<uint64_t>(e) * gbytes, x.gate.data(), gbytes);
+  xen_test_gguf::read_bytes(tu.file, tu.offset + static_cast<uint64_t>(e) * gbytes, x.up.data(), gbytes);
+  xen_test_gguf::read_bytes(td.file, td.offset + static_cast<uint64_t>(e) * dbytes, x.down.data(), dbytes);
+  return x;
+}
+
+// One card's part with the kernels: h [32][dn_k] (this card's columns at card x h_pad) and y [32][H] for the rows of `mask`
+void run_card(k::MoeCpuIsa isa, const k::IqBlobLayout &l, const k::IqExpertView &v, int card, float clamp, const std::vector<uint16_t> &xb,
+              uint32_t mask, std::vector<uint16_t> &h, std::vector<float> &y) {
+  h.assign(static_cast<size_t>(32) * l.dn_k(), 0);
+  y.assign(static_cast<size_t>(32) * H, 0.f);
+  k::moe_cpu_iq_gate_up(isa, l, v, clamp, xb.data(), H, mask, 0, Ic / 16, h.data() + card * l.h_pad);
+  k::moe_cpu_iq_down(isa, l, v, h.data(), mask, 0, H / 16, y.data(), H);
+}
+
+std::vector<float> inputs(int rows) {
+  std::vector<float> x(static_cast<size_t>(rows) * H);
+  if (const char *p = std::getenv("XEN_MOE_IN")) {
+    FILE *f = std::fopen(p, "rb");
+    if (!f || std::fread(x.data(), sizeof(float), x.size(), f) != x.size()) {
+      std::printf("[FAIL] XEN_MOE_IN %s: cannot read %d rows\n", p, rows);
+      std::exit(1);
+    }
+    std::fclose(f);
+    return x;
+  }
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (int r = 0; r < rows; ++r)
+    for (int i = 0; i < H; ++i) x[static_cast<size_t>(r) * H + i] = nd(rng) * (i % 509 == 3 ? 25.f : 1.f) * 0.08f;
+  return x;
+}
+
+struct FakeStore {  // slot m = experts[m], this card's part in place in the GGUF
+  const std::vector<Expert> *x;
+};
+k::IqExpertView fake_resolve(void *ctx, uint64_t hd, int card) {
+  const FakeStore &f = *static_cast<const FakeStore *>(ctx);
+  return (*f.x)[(hd >> 32) & 0x7fffffffu].gguf(card);
+}
+uint64_t handle(int m, int e) { return 0x8000000000000000ull | (uint64_t(m) << 32) | uint32_t(e); }
+
+}  // namespace
+
+int main() {
+  struct stat st;
+  const auto files = xen_test_gguf::ds_files();
+  if (stat(files[0].c_str(), &st) != 0) {
+    std::printf("[SKIP] no GGUF at %s (set XEN_DS_GGUF to the DeepSeek-V4.1-Flash GGUF folder)\n", files[0].c_str());
+    return 0;
+  }
+  const k::MoeCpuIsa simd = k::moe_cpu_detect("avx512");
+  std::printf("isa: %s\n", k::moe_cpu_isa_name(simd));
+  const auto ix = xen_test_gguf::read_files(files);
+  const float clamp = 10.f;
+  const int layers[4] = {0, 10, 23, 39};
+  const int experts[2] = {3, 377};
+  std::vector<Expert> xs;
+  std::vector<int> xs_layer, xs_e;
+  for (int L : layers)
+    for (int e : experts) xs.push_back(load(ix, L, e)), xs_layer.push_back(L), xs_e.push_back(e);
+  for (size_t xi = 0; xi < xs.size(); ++xi) {
+    const Expert &x = xs[xi];
+    const int L = xs_layer[xi];
+    CHECK(x.l.dn_nb() == 5 && x.l.h_pad == 128 && x.l.dn_k() == 1280, "layer %d: layout dn_nb %d h_pad %d", L, x.l.dn_nb(), x.l.h_pad);
+    for (int rows : {1, 8}) {
+      const std::vector<float> xin = inputs(rows);
+      std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+      for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+      const uint32_t mask = (1u << rows) - 1u;
+      std::vector<float> yref(static_cast<size_t>(rows) * H);
+      bool have_ref = true;
+      try {
+        k::moe_iq_ref(x.l, x.gguf(0), x.gguf(1), clamp, rows, xin.data(), yref.data());
+      } catch (const std::exception &ex) {
+        have_ref = false;
+        CHECK(false, "layer %d: moe_iq_ref: %s", L, ex.what());
+      }
+      std::vector<float> ysum(static_cast<size_t>(rows) * H, 0.f);
+      for (int c = 0; c < C; ++c) {
+        std::vector<uint16_t> hs, hv, hb;
+        std::vector<float> ys, yv, yb;
+        run_card(k::MoeCpuIsa::none, x.l, x.gguf(c), c, clamp, xb, mask, hs, ys);
+        if (simd != k::MoeCpuIsa::none) {
+          run_card(simd, x.l, x.gguf(c), c, clamp, xb, mask, hv, yv);
+          CHECK(hv == hs && yv == ys, "layer %d expert %d rows %d card %d: AVX-512 differs from scalar", L, xs_e[xi], rows, c);
+        }
+        const std::vector<uint8_t> blob = x.blob(c);
+        run_card(simd, x.l, k::iq_view(x.l, blob.data()), c, clamp, xb, mask, hb, yb);
+        CHECK(hb == hs && yb == ys, "layer %d expert %d rows %d card %d: card blob differs from GGUF in place", L, xs_e[xi], rows, c);
+        for (size_t i = 0; i < ysum.size(); ++i) ysum[i] += ys[i];
+      }
+      if (!have_ref) continue;
+      double num = 0, den = 0;
+      for (size_t i = 0; i < ysum.size(); ++i) {
+        num += (static_cast<double>(ysum[i]) - yref[i]) * (static_cast<double>(ysum[i]) - yref[i]);
+        den += static_cast<double>(yref[i]) * yref[i];
+      }
+      const double nmse = den > 0 ? num / den : 1.0;
+      std::printf("layer %2d expert %3d (gu %s, dn %s) rows %d: NMSE %.3e  |y| rms %.3e\n", L, xs_e[xi], x.l.gu == k::IqType::iq1_m ? "iq1_m" : x.l.gu == k::IqType::iq2_xs ? "iq2_xs" : "iq2_xxs",
+                  x.l.dn == k::IqType::iq1_m ? "iq1_m" : x.l.dn == k::IqType::iq2_xs ? "iq2_xs" : "iq2_xxs", rows, nmse, std::sqrt(den / ysum.size()));
+      CHECK(nmse <= 1e-4, "layer %d expert %d rows %d: NMSE %.3e > 1e-4", L, xs_e[xi], rows, nmse);
+    }
+  }
+
+  // The pool, both cards (card 1 writes its h at 128 of the 1,280): y = the direct calls' y, every run.
+  {
+    const std::vector<float> xin = inputs(8);
+    std::vector<uint16_t> xb(static_cast<size_t>(32) * H, 0);
+    for (size_t i = 0; i < xin.size(); ++i) xb[i] = f2bf(xin[i]);
+    std::vector<k::IqBlobLayout> lays;
+    for (const Expert &x : xs) lays.push_back(x.l);
+    FakeStore fs{&xs};
+    k::MoeCpuMail *mail = static_cast<k::MoeCpuMail *>(std::aligned_alloc(4096, (sizeof(k::MoeCpuMail) + 4095) & ~size_t(4095)));
+    std::memset(mail, 0, sizeof(k::MoeCpuMail));
+    std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
+    const uint32_t masks[4] = {0x1u, 0xffu, 0x24u, 0x8u};
+    const int slot[4] = {0, 3, 5, 7};
+    // Slots of layers 0 / 10 / 23 / 39: the IQ1_M, IQ2_XXS and IQ2_XS paths; card 1's h at 128 of the 1,280.
+    for (int card = 0; card < C; ++card) {
+      k::MoeCpuShape s;
+      s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
+      s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+      k::MoeCpuOptions o;
+      o.isa = simd, o.threads = 3;
+      k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      std::vector<std::vector<float>> want(4);
+      for (int e = 0; e < 4; ++e) {
+        std::vector<uint16_t> h;
+        run_card(simd, xs[slot[e]].l, xs[slot[e]].gguf(card), card, clamp, xb, masks[e], h, want[e]);
+      }
+      int bad = 0;
+      for (int run = 0; run < 20; ++run) {
+        std::fill(ypool.begin(), ypool.end(), 0.f);
+        const int n = 1 + run % 4;
+        uint64_t hd[4];
+        for (int e = 0; e < n; ++e) hd[e] = handle(slot[e], xs_e[slot[e]]);
+        pool.run_once(n, 8, masks, hd);
+        for (int e = 0; e < n; ++e)
+          if (std::memcmp(ypool.data() + static_cast<size_t>(e) * 32 * H, want[e].data(), want[e].size() * sizeof(float)) != 0) ++bad;
+      }
+      CHECK(bad == 0, "pool card %d: %d of the experts' y differ from the direct calls", card, bad);
+      std::printf("pool card %d: %llu requests, %llu experts, max %.0f us\n", card, static_cast<unsigned long long>(pool.served()),
+                  static_cast<unsigned long long>(pool.experts()), pool.max_us());
+    }
+    // A stalled pool (5 ms for each request): slow() counts each one, take_step_max_us gives the longest and resets
+    {
+      k::MoeCpuShape s;
+      s.hidden = H, s.inter_c = Ic, s.card = 1, s.cards = C;
+      s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
+      k::MoeCpuOptions o;
+      o.isa = simd, o.threads = 3, o.stall_us = 5000;
+      k::MoeCpuPool pool(s, o, mail, xb.data(), ypool.data());
+      const uint64_t hd = handle(0, xs_e[0]);
+      for (int i = 0; i < 3; ++i) pool.run_once(1, 8, masks, &hd);
+      for (int i = 0; i < 100 && pool.slow() < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // counted after done
+      const double m1 = pool.take_step_max_us(), m2 = pool.take_step_max_us();
+      CHECK(pool.served() == 3 && pool.slow() == 3 && m1 >= 5000 && m2 == 0, "stalled pool: served %llu, slow %llu, step max %.0f then %.0f us",
+            static_cast<unsigned long long>(pool.served()), static_cast<unsigned long long>(pool.slow()), m1, m2);
+    }
+    std::free(mail);
+  }
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

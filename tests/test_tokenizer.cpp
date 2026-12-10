@@ -449,6 +449,140 @@ int run_qwen4(const std::string &model, const std::string &golden_path) {
   return 0;
 }
 
+// GLM-5.3-Flash (split pattern kSplitPatternN3: digit runs in groups of up to 3, BPE ignore_merges): ids equal to
+// llama.cpp's llama-tokenize (pre-tokenizer "glm4") on tests/data/tokenizer_golden_glm53.json (200 texts: digit runs,
+// CJK, code, emoji, whitespace runs, special-token text). The tokenizer.json is made from the GGUF header; skips without it.
+int run_glm(const std::string &model, const std::string &golden_path) {
+  if (!exists(model + "/tokenizer.json")) {
+    std::printf("SKIP glm53 golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL_GLM)\n", model.c_str());
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  bool ok = tok.load(model, err);
+  CHECK(ok, "glm53 load: %s", err.c_str());
+  if (!ok) return 1;
+  json::Value g;
+  CHECK(json::parse(read_all(golden_path), g, &err), "glm53 golden parse (%s): %s", golden_path.c_str(), err.c_str());
+  const json::Value *cases = g.get_array("cases"), *meta = g.get_object("meta");
+  if (!cases || !meta) {
+    std::printf("golden missing: %s\n", golden_path.c_str());
+    return 1;
+  }
+  CHECK(std::to_string(tok.vocab_size()) == meta->get("vocab_size")->str, "glm53 vocab_size %d", tok.vocab_size());
+  for (const json::Value &sid : meta->get_array("special_ids")->arr)
+    CHECK(tok.is_special(std::stoi(sid.str)), "glm53 special id %s", sid.str.c_str());
+  size_t n_tokens = 0, enc_bad = 0, dec_bad = 0;
+  for (const json::Value &c : cases->arr) {
+    const std::string &text = *c.get_string("text");
+    std::vector<int32_t> want = to_ids(*c.get("ids")), got = tok.encode(text);
+    n_tokens += want.size();
+    if (got != want) {
+      ++enc_bad;
+      size_t k = 0;
+      while (k < got.size() && k < want.size() && got[k] == want[k]) ++k;
+      std::vector<int32_t> gt(got.begin() + std::min(k, got.size()), got.end()), wt(want.begin() + std::min(k, want.size()), want.end());
+      std::printf("  glm53 encode %s: first diff at %zu: got %s want %s\n", hex(text.substr(0, 24)).c_str(), k, ids_str(gt, 8).c_str(),
+                  ids_str(wt, 8).c_str());
+    }
+    dec_bad += tok.decode(want, false) != text;  // byte-level, no normaliser: lossless
+  }
+  CHECK(enc_bad == 0, "glm53 encode mismatches: %zu", enc_bad);
+  CHECK(dec_bad == 0, "glm53 decode mismatches: %zu", dec_bad);
+  std::printf("glm53 golden: %zu cases, %zu tokens, %zu encode mismatches, %zu decode mismatches\n", cases->arr.size(), n_tokens, enc_bad,
+              dec_bad);
+  // \p{N}{1,4} is not implemented: load refuses it
+  std::string js = read_all(model + "/tokenizer.json");
+  const std::string mark = R"(\\p{N}{1,3}|)";
+  size_t at = js.find(mark);
+  CHECK(at != std::string::npos, "glm53 pattern located in tokenizer.json");
+  if (at != std::string::npos) {
+    js.replace(at, mark.size(), R"(\\p{N}{1,4}|)");
+    const char *tmp = std::getenv("TMPDIR");
+    std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/xenithium-tok-XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (::mkdtemp(buf.data())) {
+      std::string d = buf.data();
+      std::ofstream(d + "/tokenizer.json", std::ios::binary) << js;
+      tx::Tokenizer other;
+      std::string e;
+      CHECK(!other.load(d, e) && e.find("split pattern") != std::string::npos, "glm53 refuses \\p{N}{1,4}: %s", e.c_str());
+      std::remove((d + "/tokenizer.json").c_str());
+      ::rmdir(d.c_str());
+    }
+  }
+  return 0;
+}
+
+// DeepSeek-V4.1-Flash (pre-tokenizer Sequence[Split digits, Split CJK, Split words (kJoyaiWords), ByteLevel]): ids equal to
+// llama.cpp's llama-tokenize (pre-tokenizer "joyai-llm", no BOS) on tests/data/tokenizer_golden_ds41.json (200 texts: digit
+// runs, CJK, code, emoji, whitespace runs, contractions, special-token text). The tokenizer.json is made from the GGUF
+// header; skips without it.
+int run_ds(const std::string &model, const std::string &golden_path) {
+  if (!exists(model + "/tokenizer.json")) {
+    std::printf("SKIP ds41 golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL_DS)\n", model.c_str());
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  bool ok = tok.load(model, err);
+  CHECK(ok, "ds41 load: %s", err.c_str());
+  if (!ok) return 1;
+  json::Value g;
+  CHECK(json::parse(read_all(golden_path), g, &err), "ds41 golden parse (%s): %s", golden_path.c_str(), err.c_str());
+  const json::Value *cases = g.get_array("cases"), *meta = g.get_object("meta");
+  if (!cases || !meta) {
+    std::printf("golden missing: %s\n", golden_path.c_str());
+    return 1;
+  }
+  CHECK(std::to_string(tok.vocab_size()) == meta->get("vocab_size")->str, "ds41 vocab_size %d", tok.vocab_size());
+  // bos 0, eos 1: special; encode adds neither
+  CHECK(tok.token_id("<\xEF\xBD\x9C" "begin\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") == 0 && tok.is_special(0), "ds41 bos id 0");
+  CHECK(tok.token_id("<\xEF\xBD\x9C" "end\xE2\x96\x81" "of\xE2\x96\x81" "sentence\xEF\xBD\x9C>") == 1 && tok.is_special(1), "ds41 eos id 1");
+  size_t n_tokens = 0, enc_bad = 0, dec_bad = 0;
+  for (const json::Value &c : cases->arr) {
+    const std::string &text = *c.get_string("text");
+    std::vector<int32_t> want = to_ids(*c.get("ids")), got = tok.encode(text);
+    n_tokens += want.size();
+    if (got != want) {
+      ++enc_bad;
+      size_t k = 0;
+      while (k < got.size() && k < want.size() && got[k] == want[k]) ++k;
+      std::vector<int32_t> gt(got.begin() + std::min(k, got.size()), got.end()), wt(want.begin() + std::min(k, want.size()), want.end());
+      std::printf("  ds41 encode %s: first diff at %zu: got %s want %s\n", hex(text.substr(0, 24)).c_str(), k, ids_str(gt, 8).c_str(),
+                  ids_str(wt, 8).c_str());
+    }
+    dec_bad += tok.decode(want, false) != text;  // byte-level, no normaliser: lossless
+  }
+  CHECK(enc_bad == 0, "ds41 encode mismatches: %zu", enc_bad);
+  CHECK(dec_bad == 0, "ds41 decode mismatches: %zu", dec_bad);
+  std::printf("ds41 golden: %zu cases, %zu tokens, %zu encode mismatches, %zu decode mismatches\n", cases->arr.size(), n_tokens, enc_bad,
+              dec_bad);
+  // a changed word split (\p{P}\p{S} lead allowed) is not implemented: load refuses it
+  std::string js = read_all(model + "/tokenizer.json");
+  const std::string mark = R"(\\p{L}\\p{P}\\p{S}]?)";
+  size_t at = js.find(mark);
+  CHECK(at != std::string::npos, "ds41 pattern located in tokenizer.json");
+  if (at != std::string::npos) {
+    js.replace(at, mark.size(), R"(\\p{L}]?)");
+    const char *tmp = std::getenv("TMPDIR");
+    std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/xenithium-tok-XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (::mkdtemp(buf.data())) {
+      std::string d = buf.data();
+      std::ofstream(d + "/tokenizer.json", std::ios::binary) << js;
+      tx::Tokenizer other;
+      std::string e;
+      CHECK(!other.load(d, e) && e.find("split pattern") != std::string::npos, "ds41 refuses a changed word split: %s", e.c_str());
+      std::remove((d + "/tokenizer.json").c_str());
+      ::rmdir(d.c_str());
+    }
+  }
+  return 0;
+}
+
 // The golden sits next to this source (CMake compiles it by absolute path), so ctest finds it from the build dir.
 std::string golden(const char *env, const char *file) {
   if (std::getenv(env)) return std::getenv(env);
@@ -475,6 +609,10 @@ int main() {
   // Qwen4 (its checkpoint folder: tokenizer-compat/tokenizer.json); XENITHIUM_TOKENIZER_MODEL_QWEN4 overrides
   const char *env_q4 = std::getenv("XENITHIUM_TOKENIZER_MODEL_QWEN4");
   rc |= run_qwen4(env_q4 ? env_q4 : models + "qwen4-35b-a3b-fp8", golden("XENITHIUM_TOKENIZER_GOLDEN_QWEN4", "tokenizer_golden_qwen4.json"));
+  const char *env_glm = std::getenv("XENITHIUM_TOKENIZER_MODEL_GLM");
+  rc |= run_glm(env_glm ? env_glm : models + "glm53-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_GLM", "tokenizer_golden_glm53.json"));
+  const char *env_ds = std::getenv("XENITHIUM_TOKENIZER_MODEL_DS");
+  rc |= run_ds(env_ds ? env_ds : models + "ds41-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_DS", "tokenizer_golden_ds41.json"));
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }
