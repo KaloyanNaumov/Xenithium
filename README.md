@@ -229,7 +229,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
 | **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
-| **GLM-5.3-Flash** | `glm53` | 4 / 2 | A folder made by `xenithium-bake gguf-pack` from the llama.cpp GGUF (tested: UD-IQ2_XXS). The experts stay in the GGUF ([details](docs/models.md#glm-53-flash-and-deepseek-v41-flash-gguf)) | `--mtp DIR` *(the GGUF's MTP block 45, packed by `xenithium-glm53-mtp-pack`)* |
+| **GLM-5.3-Flash** | `glm53` | 4 / 2 | A folder made by `xenithium-bake gguf-pack` from the llama.cpp GGUF (tested: UD-IQ2_XXS). The experts stay in the GGUF ([details](docs/models.md#glm-53-flash-and-deepseek-v41-flash-gguf)) | `--mtp DIR` or `--mtp self` (the model folder's `mtp`) *(the GGUF's MTP block 45, packed by `xenithium-glm53-mtp-pack`)* |
 | **DeepSeek-V4.1-Flash** | `deepseek41` | 4 / 2 | A folder made by `xenithium-bake gguf-pack-ds41` from the llama.cpp GGUF (tested: IQ2_XXS with IQ1_M / IQ2_XS layers) | *None* |
 
 <details>

@@ -732,6 +732,17 @@ model::Budget Deepseek41::budget(const model::Checkpoint &ck, const model::Deplo
 
 }  // namespace
 
+// The settings the deepseek41 runtime reads (serve.hpp refuses the rest it is given): the MoE cards (XEN_Q38_TP: 2 or
+// 4) and the expert tiers (CPU pool, hot ranking, --expert-exchange; --hot itself is refused). No drafter.
+settings::Profile settings_profile(const ModelConfig *) {
+  settings::Profile p;
+  p.arch = "deepseek41";
+  using C = settings::Capability;
+  p.has = {C::moe_runtime_cards, C::expert_tiering};
+  p.setup_key = "XEN_Q38_TP";
+  return p;
+}
+
 model::ArchEntry entry() {
   return {
       "deepseek41",
@@ -740,7 +751,7 @@ model::ArchEntry entry() {
       "deepseek41",
       [](const ModelConfig &mc) { return mc.model_type() == "deepseek41"; },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Deepseek41>(Config::parse(mc)); },
-      nullptr,  // no settings profile yet: the open profile, every setting applies (serve.hpp refuses what it cannot take)
+      settings_profile,
       "DeepSeek-V4.1-Flash MoE",
   };
 }

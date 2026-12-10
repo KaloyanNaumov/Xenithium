@@ -585,6 +585,18 @@ model::Budget Glm53::budget(const model::Checkpoint &ck, const model::DeployPara
 
 }  // namespace
 
+// The settings the glm53 runtime reads (serve.cpp refuses the rest it is given): the MoE cards (XEN_Q38_TP: 2 or 4),
+// the expert tiers (CPU pool, hot ranking, exchange; --hot itself is refused), the step graphs and its MTP sidecar.
+settings::Profile settings_profile(const ModelConfig *) {
+  settings::Profile p;
+  p.arch = "glm53";
+  using C = settings::Capability;
+  p.has = {C::moe_runtime_cards, C::expert_tiering, C::step_graphs};
+  p.reads = {"XEN_MTP"};
+  p.setup_key = "XEN_Q38_TP";
+  return p;
+}
+
 model::ArchEntry entry() {
   return {
       "glm53",
@@ -593,7 +605,7 @@ model::ArchEntry entry() {
       "glm53",
       [](const ModelConfig &mc) { return mc.model_type() == "glm53"; },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Glm53>(Config::parse(mc)); },
-      nullptr,  // no settings profile yet: the open profile, every setting applies (serve.cpp refuses what it cannot take)
+      settings_profile,
       "GLM-5.3-Flash MoE",
   };
 }

@@ -206,8 +206,7 @@ std::unique_ptr<Arch> open_arch(const ModelConfig &cfg);
 // The profile of the checkpoint in `model_dir` (the arch its config.json names); the open profile when the folder
 // holds no checkpoint this engine serves.
 [[nodiscard]] settings::Profile arch_settings_of(const std::string &model_dir);
-// Every registered arch's profile without a checkpoint, in registry order (the snapshot's applies lists, the docs). An
-// arch with no profile of its own (ArchEntry::settings null) serves with the open profile and is not listed.
+// Every registered arch's profile without a checkpoint, in registry order (the snapshot's applies lists, the docs).
 [[nodiscard]] std::vector<settings::Profile> arch_profiles();
 
 }  // namespace xenithium:model

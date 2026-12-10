@@ -284,17 +284,22 @@ void test_unread_flags() {
   expect(!finding(open, "unread.command-line"), "no model: every setting is read, no flag refused");
 }
 
-// glm53 and deepseek41 serve with the open profile: their four-card launches (core5) pass the catalog check, and TP4
-// stays refused for the dense runtime.
+// glm53 and deepseek41 read the MoE runtime's cards (XEN_Q38_TP): their four-card launches (core5) pass the check, and
+// TP4 stays refused for the dense runtime (XEN_TP: 2 / 1).
 void test_moe_gguf_launch() {
   for (const char *arch : {"glm53", "deepseek41"}) {
-    const st::Values values = {{"XEN_TP", "4"}, {"XEN_Q38_TP", "4"}, {"XEN_SLOTS", "4"}, {"XEN_MOE_CPU_THREADS", "16"}, {"XEN_MTP", "auto"}};
-    const st::Report r = st::check({.values = values, .profile = xenithium::model::arch_settings(arch)});
-    const st::Finding *e = r.first_error();
-    expect(r.ok(), std::string(arch) + ": --tp 4 --slots 4 --moe-cpu-threads 16 --mtp auto pass the check" + (e ? " (" + e->headline(e->keys.empty() ? "" : e->keys[0]) + ")" : ""));
+    st::Values values = {{"XEN_Q38_TP", "4"}, {"XEN_SLOTS", "4"}, {"XEN_MOE_CPU_THREADS", "16"}};
+    if (std::string_view(arch) == "glm53") values["XEN_MTP"] = "self";
+    const std::vector<std::string> given = {"XEN_Q38_TP", "XEN_SLOTS", "XEN_MOE_CPU_THREADS"};
+    const st::Report r = st::check({.values = values, .profile = xenithium::model::arch_settings(arch), .command_line = given});
+    std::string bad;
+    for (const st::Finding &f : r.findings)
+      if (f.severity == st::Severity::error && !f.keys.empty() && values.count(f.keys.front())) bad += " " + f.headline(f.keys.front());
+    expect(bad.empty(), std::string(arch) + ": --tp 4 --slots 4 --moe-cpu-threads 16 (glm53: --mtp self) pass the check" + bad);
   }
   const st::Report dense = st::check({.values = {{"XEN_TP", "4"}}, .profile = xenithium::model::arch_settings("qwen35")});
-  expect(!dense.ok(), "qwen35: --tp 4 is refused (the dense runtime runs on one or two cards)");
+  const st::Finding *tp = finding_on(dense, "XEN_TP");
+  expect(tp && tp->severity == st::Severity::error, "qwen35: --tp 4 is refused (the dense runtime runs on one or two cards)");
 }
 
 void test_flag_spelling() {

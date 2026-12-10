@@ -79,8 +79,7 @@ st::Profile arch_settings(std::string_view arch_id, const ModelConfig *cfg) {
 
 std::vector<st::Profile> arch_profiles() {
   std::vector<st::Profile> out;
-  for (const auto &e : arch_registry())  // an arch without a profile (glm53, deepseek41) takes the open one: it narrows no list
-    if (e.settings) out.push_back(arch_settings(e.id));
+  for (const auto &e : arch_registry()) out.push_back(arch_settings(e.id));
   return out;
 }
 

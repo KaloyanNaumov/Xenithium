@@ -7,8 +7,8 @@ namespace xenithium::settings::entries {
 
 namespace {
 
-constexpr std::string_view kMtpWords[] = {"self", "auto"};
-constexpr Choice kMtpNames[] = {{"", "off"}, {"self", "the model's own MTP layer"}, {"auto", "glm53: the sidecar in the model's mtp folder"}};
+constexpr std::string_view kMtpWords[] = {"self"};
+constexpr Choice kMtpNames[] = {{"", "off"}, {"self", "the model's own MTP layer"}};
 constexpr Choice kDrafterModelNames[] = {{"", "MTP layer"}};
 constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"}};
 constexpr Choice kDrafterMtpFromChoices[] = {{"0", "DFlash alone"}, {"5"}, {"9"}, {"13"}};
@@ -31,13 +31,12 @@ constexpr Choice kMtpDepthChoices[] = {{"3", "MTP-3 (default)"}, {"2", "MTP-2"},
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_MTP", .flag = "--mtp", .label = "MTP drafter", .group = Group::speculative, .kind = Kind::path,
-     .bounds = {.words = kMtpWords, .empty_ok = true}, .names = kMtpNames, .bind = bind<&serve::Options::mtp>(), .value_hint = "DIR|self|auto",
+     .bounds = {.words = kMtpWords, .empty_ok = true}, .names = kMtpNames, .bind = bind<&serve::Options::mtp>(), .value_hint = "DIR|self",
      .needs = {Capability::arch_listed}, .moves_memory = true, .path = PathRole::mtp,
      .brief = "qwen38: the MTP drafter checkpoint for speculative decoding. It guesses several tokens and the model checks them in one step.\n"
          "\n"
          "`empty`  off\n"
-         "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one)\n"
-         "`auto`  glm53: the MTP sidecar in the model folder's `mtp` (xenithium-glm53-mtp-pack); a DIR names another sidecar\n"
+         "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one); glm53: its block-45 sidecar in the model folder's `mtp`\n"
          "\n"
          "Gives: + decode speed at 1-2 streams.\n"
          "Takes: - decode speed from about 4 streams (the checks crowd the step), - VRAM: about 0.7 GiB per card, taken from the hot experts.\n"

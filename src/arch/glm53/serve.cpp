@@ -112,10 +112,10 @@ ModelOptions model_options(const serve::Options &o) {
   mo.prompt_group.stream_xchg = true;
   mo.prompt_group.stream_few = 0;
   mo.slots = std::clamp(o.slots, 1, kMaxSlots);  // --slots: sequences at once, each with the whole --context
-  // --mtp DIR: the MTP drafter from the block-45 sidecar in DIR; `auto` = the folder mtp in the model folder. One
-  // decoding sequence then verifies its token + --mtp-depth drafts per step.
+  // --mtp DIR: the MTP drafter from the block-45 sidecar in DIR; `self` (the catalog's word) or `auto` = the folder mtp
+  // in the model folder. One decoding sequence then verifies its token + --mtp-depth drafts per step.
   if (!o.mtp.empty()) {
-    const std::filesystem::path dir = o.mtp == "auto" ? std::filesystem::path(o.model_dir) / "mtp" : std::filesystem::path(o.mtp);
+    const std::filesystem::path dir = o.mtp == "self" || o.mtp == "auto" ? std::filesystem::path(o.model_dir) / "mtp" : std::filesystem::path(o.mtp);
     if (!std::filesystem::is_regular_file(dir / kMtpDenseFile) || !std::filesystem::is_regular_file(dir / kMtpExpertFile))
       throw serve::OptionError(option_rule(),"--mtp " + o.mtp + ": " + dir.string() + " is not an MTP sidecar (it needs " + kMtpDenseFile + " and " + kMtpExpertFile +
                                "). Make one from the model's GGUF folder: xenithium-glm53-mtp-pack --gguf DIR --out " + dir.string());
