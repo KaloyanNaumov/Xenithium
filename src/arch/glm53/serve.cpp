@@ -2,7 +2,10 @@
 // sequence at a time. The hot experts fill the VRAM that the dense weights, the states and --reserve leave (at TP4 every
 // expert of the UD-IQ2_XXS set fits); the MoE CPU pool computes every cold expert. Prompts run through the decode entries in steps of up to 32 rows (step_model.hpp).
 // --mtp DIR: the MTP drafter (block 45 from the sidecar xenithium-glm53-mtp-pack wrote; mtp_drafter.hpp), --mtp-depth 1..3 drafts per verify step while one
-// sequence decodes. The prefix cache (--prefix-cache, --prefix-cache-gib) without the drafter. No vision. The warm-up records the main step graphs ahead and runs two short requests.
+// sequence decodes. With --slots 2.. every decoding sequence drafts (model.hpp: batched drafting): up to 2 drafts each, the
+// engine picks 0, 1 or 2 per number of sequences from its step times; XEN_MTP_BATCH_DEPTH=1|2 fixes the depth, 0 turns
+// batched drafting off (one row of each sequence, no drafts). The prefix cache (--prefix-cache, --prefix-cache-gib), with
+// the drafter too. No vision. The warm-up records the main step graphs ahead and runs two short requests.
 #include "xenithium/arch/glm53/serve.hpp"
 
 #include <algorithm>
@@ -107,8 +110,16 @@ ModelOptions model_options(const serve::Options &o) {
     mo.spec_rows = 1 + static_cast<int>(n);
     mo.test_draft = true;
   }
-  // the prefix cache's snapshots; none with the MTP drafter (its own cache is not in a snapshot)
-  mo.snap_gib = o.prefix_cache && mo.mtp_dir.empty() ? o.prefix_cache_gib : 0;
+  // Drafts per sequence while several decode: unset or empty = the engine picks 0..kBatchDepthMax; 1..kBatchDepthMax =
+  // that many (fewer with --mtp-depth below it); 0 = none (one drafter state: the server before batched drafting).
+  if (const char *v = std::getenv("XEN_MTP_BATCH_DEPTH"); v != nullptr && v[0] != '\0') {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (*end != '\0' || n < 0 || n > kBatchDepthMax)
+      throw serve::OptionError("XEN_MTP_BATCH_DEPTH=" + std::string(v) + ": 0.." + std::to_string(kBatchDepthMax) + " drafts per sequence in a step of several (unset or empty = the engine picks)");
+    mo.mtp_batch_depth = static_cast<int>(n);
+  }
+  mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshots
   return mo;
 }
 
@@ -161,14 +172,24 @@ class Backend final : public serve::Backend {
         gib += b;
       }
       std::fprintf(stderr, "server: MTP drafter: block 45 from %s (%s GiB, loaded before the hot experts); one decoding sequence verifies its token + %d drafts "
-                           "per step; with more sequences, one row each and no drafts. Prefix cache off (the drafter's cache is not in a snapshot); KV fixed for the slot\n", mo.mtp_dir.c_str(), gib.c_str(), m.spec_rows() - 1);
+                           "per step; KV fixed for the slot\n", mo.mtp_dir.c_str(), gib.c_str(), m.spec_rows() - 1);
     } else if (m.spec_rows() > 1)
       std::fprintf(stderr, "server: TEST: XEN_GLM_TEST_DRAFT: one decoding sequence verifies its token + %d drafts per step (the test drafter repeats the token); "
-                           "with more sequences, one row each. KV fixed for the slot\n", m.spec_rows() - 1);
+                           "KV fixed for the slot\n", m.spec_rows() - 1);
     else
       std::fprintf(stderr, "server: speculative decoding off (no drafter); KV fixed for the slot\n");
+    if (m.mtp_batched()) {
+      std::string mib, depths;  // one figure per card; the most drafts per number of sequences
+      for (int c = 0; c < m.cards(); ++c) mib += (c ? " / " : "") + std::to_string(m.mtp_slot_bytes(c) / (1 << 20));
+      for (int n = 2; n <= m.slots(); ++n) depths += (n > 2 ? ", " : "") + std::to_string(n) + ": " + std::to_string(m.batch_depth(n));
+      std::fprintf(stderr, "server: batched drafting: %d slots, each its own drafter cache and KDA copy (%s MiB per slot per card); drafts per sequence by decoding "
+                           "sequences, at most {%s}; %s\n", m.slots(), mib.c_str(), depths.c_str(),
+                   m.batch_depth_fixed() ? "fixed (XEN_MTP_BATCH_DEPTH)" : "the engine picks 0..that from its step times (XEN_MTP_BATCH_DEPTH=0|1|2 fixes it)");
+    } else if (m.spec_rows() > 1 && m.slots() > 1) {
+      std::fprintf(stderr, "server: batched drafting off (XEN_MTP_BATCH_DEPTH=0): with more decoding sequences, one row each and no drafts\n");
+    }
     // every card holds the same state bytes; a request continues a cached prefix in place or as a copy of its MLA pages
-    if (!m.mtp_on()) serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), static_cast<double>(m.snap_bytes(1)), o_, true, m.cards() - 2);
+    serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), static_cast<double>(m.snap_bytes(1)), o_, true, m.cards() - 2);
     std::fprintf(stderr, "server: hot-expert hit rate per request: logged when the next request starts and at exit (the engine has no end-of-request call)\n");
     // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
     const char *ww = util::env_value("XEN_WAIT_WARM_S");

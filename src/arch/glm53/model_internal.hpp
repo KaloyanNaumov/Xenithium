@@ -66,7 +66,7 @@ struct Model::Graphs {
     int end_pair = 0, end_moe = 0;  // parities after the recorded step
   };
   std::map<std::tuple<int, int, int, int64_t>, Entry> map;  // rows, pair parity, MoE parity, MLA bound
-  std::map<std::pair<int, int>, std::vector<Exec>> spec;    // slot, kept: spec_copy's launches, [card]
+  std::map<std::tuple<int, int, int>, std::vector<Exec>> spec;  // slot, kept, the segment's place: spec_copy's launches, [card]
 };
 
 // The marks of one profiled step (Model::set_part_profile): card 0's barriers, each after the launches of one part.

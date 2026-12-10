@@ -157,6 +157,12 @@ class StepModel {
   // ratios at one sequence count are used, to scale the engine's measured time of another depth). 0 = unknown: the
   // adaptive depth then only chooses among the shapes it has measured.
   virtual double spec_cost(int sequences, int rows) const { (void)sequences; (void)rows; return 0; }
+  // depth_fixed: the engine drafts draft_depth(sequences) at that count, whatever adaptive_depth says (a forced depth).
+  // depth_probe: at that count the adaptive depth's exploring steps (two in a row, so that one whole step runs at the
+  // probed depth) draft each depth in [0, draft_depth(sequences)] in turn instead of the full depth: for a model with no
+  // spec_cost, whose lower depths the engine would never time.
+  virtual bool depth_fixed(int sequences) const { (void)sequences; return false; }
+  virtual bool depth_probe(int sequences) const { (void)sequences; return false; }
   // True when the last verify recorded a step graph (a first use of its shape / bound); the adaptive depth then
   // leaves that step out of its measured times.
   virtual bool step_recorded() const { return false; }

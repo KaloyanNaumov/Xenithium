@@ -125,6 +125,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   if (opt.slots < 1 || opt.slots > kMaxSlots || opt.slots > k::kStepRows32) throw std::invalid_argument("glm53 model: slots 1.." + std::to_string(kMaxSlots));
   slots_ = opt.slots;
+  std::fill(std::begin(spec_run_), std::end(spec_run_), -1);
   if (opt.spec_rows != 0 && (opt.spec_rows < 2 || opt.spec_rows > std::min(kSpecRowsMax, step_cap_)))
     throw std::invalid_argument("glm53 model: spec_rows 0 or 2.." + std::to_string(std::min(kSpecRowsMax, step_cap_)));
   // a cold expert has no copy a card can read: the pool computes every one a row routes to
@@ -160,6 +161,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   Sets &S = *sets_;
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
   std::memset(seg_pin_, 0, 4096);
+
+  // Batched drafting (model.hpp): a KDA copy and a drafter state per slot, and each KDA layer's projection rows for the
+  // largest verify step of several sequences.
+  batch_on_ = slots_ > 1 && opt.spec_rows > 1 && opt.mtp_batch_depth != 0 && (!opt.mtp_dir.empty() || opt.test_draft);
+  {
+    int keep = std::max(1, opt.spec_rows);
+    for (int n = 2; n <= slots_; ++n) keep = std::max(keep, n * (1 + batch_depth(n)));
+    keep_rows_ = k::row_shape(keep);
+  }
 
   // ---- per card: step buffers, states, MLA caches, scratch, wires ----
   const size_t R = static_cast<size_t>(k::kStepRows32);
@@ -198,8 +208,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.kst[static_cast<size_t>(l)].win = static_cast<float *>(dev(NS * k::kda_win_elems(ksh) * 4));
     }
     if (opt.spec_rows > 0) {
-      K.snap = static_cast<float *>(dev(S.kda.layers.size() * (k::kda_S_elems(ksh) + k::kda_win_elems(ksh)) * 4));
-      const size_t kr = S.kda.layers.size() * static_cast<size_t>(k::row_shape(opt.spec_rows));
+      K.snap = static_cast<float *>(dev((batch_on_ ? NS : 1) * S.kda.layers.size() * (k::kda_S_elems(ksh) + k::kda_win_elems(ksh)) * 4));
+      const size_t kr = S.kda.layers.size() * static_cast<size_t>(keep_rows_);
       K.kproj = static_cast<float *>(dev(kr * ksh.qkv_n() * 4));
       K.klr = static_cast<float *>(dev(kr * ksh.lr_n() * 4));
     }
@@ -283,7 +293,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     MtpDrafterOptions mo;
     mo.context = static_cast<int>(cap_);
     mo.threads = opt.threads;
+    mo.states = batch_on_ ? slots_ : 1;
     mtp_ = std::make_unique<GlmMtpDrafter>(fab, *dense_, *head_, cfg_, opt.mtp_dir, mo);
+    track_ = std::make_unique<MtpTrack<GlmMtpDrafter>>(*mtp_, slots_, !batch_on_);
     for (int c = 0; c < nc_; ++c) ls_.mtp_bytes[static_cast<size_t>(c)] = mtp_->vram_bytes(c);
   }
 
@@ -324,7 +336,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // slots (iq_expert_store.hpp). XEN_DIRECT_FULL=0: the page cache, as before (populate at load, then the pre-warm).
     if (const char *v = std::getenv("XEN_DIRECT_FULL"); v == nullptr || std::strcmp(v, "0") != 0)
       so.populate = false, so.direct_lru = so.direct_full = true;
-    so.host_reserve_bytes = static_cast<uint64_t>(std::max(0.0, opt.snap_gib) * static_cast<double>(1ull << 30));  // the prefix cache's snapshots come later
+    // The prefix cache's snapshots are pinned host memory beside the cold experts' slab, allocated at each id's first
+    // use, after this load. Their most bytes are known here (the layer sets and the drafter exist): the store leaves them.
+    so.host_reserve_bytes = snap_host_max();
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
     ls_.cold_bytes = experts_->stats().cold_bytes;
@@ -384,7 +398,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // after every host allocation of the load: its bound is MemAvailable now. Not with the direct cache: the page cache
   // then holds no cold expert
   if (!experts_->direct()) start_cold_prewarm(*experts_, ls_.cold_bytes);
-  if (opt.snap_gib > 0 && !mtp_) {
+  if (opt.snap_gib > 0) {
     double one = 0;
     for (int c = 0; c < nc_; ++c) one += static_cast<double>(snap_bytes(c));
     psnap_.resize(static_cast<size_t>(std::min(util::snap_capacity(opt.snap_gib, one), kPrefixSnapsMax)));
@@ -517,16 +531,30 @@ void Model::begin_sequence(int slot) {
 }
 
 void Model::slot_replaced(int slot) {
-  if (slot == spec_slot_) spec_slot_ = -1;
-  if (slot == mtp_slot_) mtp_slot_ = -1;
-  if (slot == head_slot_) head_slot_ = -1;
+  spec_run_[slot] = -1;
+  if (track_) track_->drop(slot);
 }
 
 // ---- the prefix cache's snapshots (model.hpp) ----------------------------------------------------------------------------
 
-size_t Model::snap_bytes(int card) const {
+size_t Model::snap_trunk_bytes(int card) const {
   const auto sh = sets_->kda.shape_of(card);
   return sets_->kda.layers.size() * (k::kda_S_elems(sh) + k::kda_win_elems(sh)) * 4 + sets_->mla.layers.size() * kMlaRingElems * 2;
+}
+
+size_t Model::snap_bytes(int card) const { return snap_trunk_bytes(card) + (mtp_ ? mtp_->snap_bytes() : 0); }
+
+// ModelOptions::snap_gib's whole snapshots (at most kPrefixSnapsMax). The store's real count is this or less
+// (util::snap_capacity at the end of the load: the host RAM free then).
+size_t Model::snap_host_max() const {
+  if (opt_.snap_gib <= 0) return 0;
+  size_t one = 0;
+  for (int c = 0; c < nc_; ++c) one += snap_bytes(c);
+  return std::min(static_cast<size_t>(opt_.snap_gib * kGiB / static_cast<double>(one)), static_cast<size_t>(kPrefixSnapsMax)) * one;
+}
+
+bool Model::snap_live(int slot) const {
+  return !psnap_.empty() && slot >= 0 && slot < slots_ && pos_[slot] > 0 && (!track_ || track_->open(slot, pos_[slot]));
 }
 
 void Model::snap_copy(int slot, int id, bool save) {
@@ -561,6 +589,18 @@ int Model::snap_save(int slot) {
   it->used = true;
   const int id = static_cast<int>(it - psnap_.begin());
   snap_copy(slot, id, true);
+  it->mtp = {};
+  if (track_) {  // the drafter at the boundary: the passes of the rows before the last one, then its ring and kept row
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t c0 = track_->calls();
+    it->mtp = track_->save(slot, pos_[slot]);
+    mtp_count(c0, since_ms(t0));
+    if (it->mtp.on) {
+      const int st = track_->state(slot);
+      it->mtp_ring = mtp_->cursor(st);
+      for (int c = 0; c < nc_; ++c) mtp_->snap_copy(st, c, static_cast<char *>(it->host[c]) + snap_trunk_bytes(c), true);
+    }
+  }
   return id;
 }
 
@@ -585,6 +625,15 @@ void Model::snap_fork(int dst, int src, int id) {
   snap_copy(dst, id, false);
   pos_[dst] = pos;
   slot_replaced(dst);
+  const PrefixSnap &sn = psnap_[static_cast<size_t>(id)];
+  if (track_ && track_->load(dst, src, sn.mtp)) {  // the drafter's rows below its cursor, its ring, kept row and cursor
+    const int sd = track_->state(dst);
+    mtp_->fork(sd, track_->state(src), sn.mtp.fed);
+    for (int c = 0; c < nc_; ++c) mtp_->snap_copy(sd, c, static_cast<char *>(sn.host[c]) + snap_trunk_bytes(c), false);
+    MtpCursor cur = sn.mtp_ring;
+    cur.pos = sn.mtp.fed;
+    mtp_->set_cursor(sd, cur);
+  }
 }
 
 void Model::snap_free(int id) {
@@ -597,10 +646,13 @@ void Model::snap_free(int id) {
 // a card's launches (two copies per KDA layer, and the cores) are one recorded graph per slot and `kept`: one launch.
 void Model::spec_copy(int slot, int kept) {
   namespace sx = sycl::ext::oneapi::experimental;
+  // the slot's segment of the verify step: its record and its first row of the projections (one sequence: 0, 0)
+  const int seg = kept > 0 ? spec_seg_[slot] : 0, row0 = kept > 0 ? seg * spec_run_[slot] : 0;
+  const int place = seg * k::kStepRows32 + row0;  // the graph's key (row0 < kStepRows32)
   const bool graph = graphs_on_ && !profiling_ && !part_prof_ && !spec_eager_;
   if (graph) {
     if (!graphs_) graphs_ = std::make_unique<Graphs>();
-    if (const auto it = graphs_->spec.find({slot, kept}); it != graphs_->spec.end()) {
+    if (const auto it = graphs_->spec.find({slot, kept, place}); it != graphs_->spec.end()) {
       for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(it->second[static_cast<size_t>(c)]);
       return;
     }
@@ -616,7 +668,7 @@ void Model::spec_copy(int slot, int kept) {
     const Card &K = *cards_[static_cast<size_t>(c)];
     const auto sh = sets_->kda.shape_of(c);
     const size_t ns = k::kda_S_elems(sh), nw = k::kda_win_elems(sh);
-    float *snap = K.snap;
+    float *snap = K.snap + (batch_on_ ? static_cast<size_t>(slot) : 0) * layers.size() * (ns + nw);  // batched: a copy per slot
     for (int l : layers) {
       const k::KdaState &st = K.kst[static_cast<size_t>(l)];
       float *S = st.S + static_cast<size_t>(slot) * ns, *win = st.win + static_cast<size_t>(slot) * nw;
@@ -629,13 +681,12 @@ void Model::spec_copy(int slot, int kept) {
       }
       snap += ns + nw;
     }
-    // K.seg still holds the verify step's record (its slot): no step ran since (spec_recover checks it)
-    const size_t rs = static_cast<size_t>(k::row_shape(opt_.spec_rows));
+    // K.seg still holds the verify step's records (the segment's: its slot): no step ran since (spec_recover checks it)
     for (size_t i = 0; i < layers.size() && kept > 0; ++i) {
-      const size_t l = static_cast<size_t>(layers[i]);
+      const size_t l = static_cast<size_t>(layers[i]), at = i * static_cast<size_t>(keep_rows_) + static_cast<size_t>(row0);
       k::KdaScratch ks = K.ksc;
-      ks.proj = K.kproj + i * rs * sh.qkv_n(), ks.lr = K.klr + i * rs * sh.lr_n();
-      k::kda_replay(q, sh, kept, sets_->kda.w[static_cast<size_t>(c)][l], K.kst[l], ks, k::KdaSegs{K.seg, k::kSegRec, 0});
+      ks.proj = K.kproj + at * sh.qkv_n(), ks.lr = K.klr + at * sh.lr_n();
+      k::kda_replay(q, sh, kept, sets_->kda.w[static_cast<size_t>(c)][l], K.kst[l], ks, k::KdaSegs{K.seg + static_cast<size_t>(seg) * k::kSegRec, k::kSegRec, 0});
     }
   }
   if (!graph) return;
@@ -649,33 +700,33 @@ void Model::spec_copy(int slot, int kept) {
     return spec_copy(slot, kept);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).ext_oneapi_graph(exec[static_cast<size_t>(c)]);
-  graphs_->spec.emplace(std::make_pair(slot, kept), std::move(exec));
+  graphs_->spec.emplace(std::make_tuple(slot, kept, place), std::move(exec));
 }
 
 void Model::spec_save(int slot) {
   if (opt_.spec_rows < 1) throw std::logic_error("glm53 model: spec_save without ModelOptions::spec_rows");
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   spec_copy(slot, 0);
-  spec_slot_ = slot;
-  spec_pos_ = pos_[slot];
-  spec_run_ = 0;
+  if (!batch_on_) std::fill(std::begin(spec_run_), std::end(spec_run_), -1);  // one copy
+  spec_pos_[slot] = pos_[slot];
+  spec_run_[slot] = 0;
 }
 
-// The verify step (the one step since spec_save, of the saved slot's rows) keeps its first `kept` rows. The KDA states
-// become, bit for bit, the states after a step of the kept rows alone: the snapshot, then each layer's core on the
+// The verify step (the one step since spec_save, with the saved slot's rows) keeps the slot's first `kept` rows. The KDA
+// states become, bit for bit, the states after a step of the kept rows alone: the snapshot, then each layer's core on the
 // rows' own projections (k::kda_replay; a row's projections do not depend on the rows after it). Nothing else of the
 // step runs again: the MLA caches hold the kept rows' entries (model.hpp: a later row rewrites the others by position),
-// and rows 0 .. kept - 1 of the head's `out`, picks and logits are the kept rows'.
+// and the first `kept` rows of the slot's segment of the head's `out`, picks and logits are the kept rows'.
 void Model::spec_recover(int slot, int kept) {
-  if (slot < 0 || slot != spec_slot_ || spec_run_ < 2 || spec_run_ > opt_.spec_rows || pos_[slot] != spec_pos_ + spec_run_)  // (more rows: no kproj rows)
+  const int run = slot >= 0 && slot < slots_ ? spec_run_[slot] : -1;
+  if (run < 2 || pos_[slot] != spec_pos_[slot] + run)
     throw std::logic_error("glm53 model: spec_recover without a verify step after a spec_save of slot " + std::to_string(slot));
-  if (kept < 1 || kept >= spec_run_)
-    throw std::invalid_argument("glm53 model: spec_recover keeps 1.." + std::to_string(spec_run_ - 1) + " rows, not " + std::to_string(kept));
+  if (kept < 1 || kept >= run) throw std::invalid_argument("glm53 model: spec_recover keeps 1.." + std::to_string(run - 1) + " rows, not " + std::to_string(kept));
   const auto t0 = mprof_.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   spec_copy(slot, kept);
-  pos_[slot] = spec_pos_ + kept;
-  spec_slot_ = -1;
-  if (slot == head_slot_) head_tok_.resize(static_cast<size_t>(kept));  // the drafter's passes read the kept rows of the head
+  pos_[slot] = spec_pos_[slot] + kept;
+  spec_run_[slot] = -1;
+  if (track_) track_->recover(slot, kept);  // the drafter's passes read the kept rows of the head
   if (mprof_.on) {
     for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait_and_throw();
     mprof_.recover_ms += since_ms(t0);
@@ -717,57 +768,74 @@ void Model::mtp_profile_routes(int rows) {
 
 // ---- the MTP drafter's bookkeeping (model.hpp) ---------------------------------------------------------------------------
 
-// Before rows of the slot's sequence run: the passes of the rows the head still holds, `next` = the first new row's token.
+// XEN_MTP_PROFILE: the drafter calls a tracker call made (each ends with its own wait) and their time.
+void Model::mtp_count(uint64_t calls0, double ms) {
+  if (!mprof_.on || track_->calls() == calls0) return;
+  mprof_.draft_ms += ms;
+  mprof_.drafts += track_->calls() - calls0;
+}
+
+// Before rows of the slot's sequence run: the passes of its rows that wait, `next` = the first new row's token.
 void Model::mtp_before(int slot, int32_t next) {
-  if (!mtp_ || slot != mtp_slot_ || mtp_fed_ == pos_[slot]) return;
-  if (head_slot_ == slot && head_pos_ == mtp_fed_) mtp_passes(next, 0);
-  else mtp_slot_ = -1;  // the head lost rows of the sequence before their passes ran
+  if (!track_) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t c0 = track_->calls();
+  track_->before(&slot, &next, 1);
+  mtp_count(c0, since_ms(t0));
 }
 
-// The head's `out` now holds `rows` rows of the slot's sequence from `pos`. A sequence that starts takes the drafter.
+// The head's `out` now holds `rows` rows of the slot's sequence from `pos`. A sequence that starts takes its drafter state.
 void Model::mtp_after(int slot, int64_t pos, const int32_t *tokens, int rows) {
-  if (!mtp_) return;
-  if (pos == 0) {
-    mtp_->reset();
-    mtp_slot_ = slot, mtp_fed_ = 0;
-  }
-  head_slot_ = slot, head_pos_ = pos;
-  head_tok_.assign(tokens, tokens + rows);
+  if (track_) track_->after(&slot, &pos, tokens, 1, rows);
 }
 
-// The drafter's passes of the head's rows (positions mtp_fed_ and up), kMtpStepRows at a time: row r with the token after
-// it (the next row's; `next` after the last row). depth 0: the passes fill the drafter's cache only. depth > 0: the last
-// call picks its last row's draft and runs the depth - 1 chain passes behind it in the same wait (GlmMtpDrafter::
-// draft_head_chain); the `depth` drafts are returned. The passes write the head's rows and (depth > 0) its tokens.
-std::vector<int32_t> Model::mtp_passes(int32_t next, int depth) {
-  const auto t0 = mprof_.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  const int rows = static_cast<int>(head_tok_.size());
-  std::vector<int32_t> follow(head_tok_.begin() + 1, head_tok_.end());
-  follow.push_back(next);
-  mtp_->rollback(mtp_fed_);  // the last draft's chain passes go
-  head_slot_ = -1;
-  std::vector<int32_t> drafts;
-  for (int r = 0; r < rows; r += kMtpStepRows) {
-    const int n = std::min(kMtpStepRows, rows - r);
-    if (depth > 0 && r + n == rows) drafts = mtp_->draft_head_chain(r, follow.data() + r, mtp_fed_ + r, n, depth);
-    else mtp_->draft_rows_head(r, follow.data() + r, mtp_fed_ + r, n, false);
-  }
-  mtp_fed_ += rows;
-  if (mprof_.on) {  // every drafter call ends with its own wait
-    mprof_.draft_ms += since_ms(t0);
-    ++mprof_.drafts;
-  }
-  return drafts;
+void Model::mtp_feed(int slot, int32_t next) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t c0 = track_->calls();
+  track_->feed(slot, next);
+  mtp_count(c0, since_ms(t0));
 }
 
-std::vector<int32_t> Model::draft(int slot, int row, int32_t next, int depth) {
-  depth = std::min(depth, opt_.spec_rows - 1);
-  if (depth < 1) return {};
-  if (opt_.test_draft) return std::vector<int32_t>(static_cast<size_t>(depth), next);
-  depth = static_cast<int>(std::min<int64_t>(depth, cap_ - pos_[slot] - 1));  // the verify step (the token + the drafts) ends inside the context
-  // the head must hold the rows up to `row` of the sequence the drafter follows, their passes not run yet
-  if (!mtp_ || depth < 1 || slot != mtp_slot_ || head_slot_ != slot || head_pos_ != mtp_fed_ || row + 1 != static_cast<int>(head_tok_.size())) return {};
-  return mtp_passes(next, depth);
+bool Model::mtp_follows(int slot) const { return track_ && (pos_[slot] == 0 || track_->on(slot)); }
+
+int Model::batch_depth(int sequences) const {
+  if (!batch_on_ || sequences < 2) return 0;
+  int d = std::min(opt_.spec_rows - 1, kBatchDepthMax);
+  if (opt_.mtp_batch_depth > 0) d = std::min(d, opt_.mtp_batch_depth);
+  return std::max(0, std::min(d, step_cap_ / sequences - 1));
+}
+
+int64_t Model::mtp_slot_bytes(int card) const {
+  if (!batch_on_) return 0;
+  const auto sh = sets_->kda.shape_of(card);
+  return static_cast<int64_t>(sets_->kda.layers.size() * (k::kda_S_elems(sh) + k::kda_win_elems(sh)) * 4) + (mtp_ ? mtp_->state_bytes(card) : 0);
+}
+
+std::vector<int32_t> Model::draft(int slot, int row, int32_t next, int depth) { return std::move(draft_slots(&slot, &row, &next, &depth, 1)[0]); }
+
+std::vector<std::vector<int32_t>> Model::draft_slots(const int *slot, const int *row, const int32_t *next, const int *depth, int n) {
+  std::vector<std::vector<int32_t>> out(static_cast<size_t>(n));
+  std::vector<uint8_t> want(static_cast<size_t>(n), 0);
+  int d = opt_.spec_rows - 1;  // the one depth of the sequences that draft
+  bool any = false;
+  for (int g = 0; g < n; ++g) {
+    if (slot[g] < 0 || slot[g] >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot[g]) + " of " + std::to_string(slots_));
+    int dg = std::min(depth[g], opt_.spec_rows - 1);
+    if (dg < 1) continue;
+    if (opt_.test_draft) {
+      out[static_cast<size_t>(g)].assign(static_cast<size_t>(dg), next[g]);
+      continue;
+    }
+    dg = static_cast<int>(std::min<int64_t>(dg, cap_ - pos_[slot[g]] - 1));  // the verify step (the token + the drafts) ends inside the context
+    if (dg < 1) continue;
+    want[static_cast<size_t>(g)] = 1, d = std::min(d, dg), any = true;
+  }
+  if (!track_ || !any) return out;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t c0 = track_->calls();
+  out = track_->draft(slot, row, next, want.data(), n, d);
+  mtp_count(c0, since_ms(t0));
+  return out;
 }
 
 void Model::step(const int32_t *tokens, int rows, int slot) {
@@ -775,7 +843,7 @@ void Model::step(const int32_t *tokens, int rows, int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("glm53 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
   if (pos_[slot] + rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
   mtp_before(slot, tokens[0]);
-  if (mprof_.on && slot == spec_slot_ && rows > 1) {  // a verify step
+  if (mprof_.on && spec_run_[slot] == 0 && rows > 1) {  // a verify step
     const auto t0 = std::chrono::steady_clock::now();
     run_step(tokens, rows, &slot, 0);
     mprof_.verify_ms += since_ms(t0);
@@ -788,20 +856,43 @@ void Model::step(const int32_t *tokens, int rows, int slot) {
   mtp_after(slot, pos_[slot] - rows, tokens, rows);
 }
 
-void Model::step_slots(const int *slot, const int32_t *tokens, int n) {
+void Model::step_slots(const int *slot, const int32_t *tokens, int n) { step_segs(slot, tokens, n, 1); }
+
+void Model::step_segs(const int *slot, const int32_t *tokens, int n, int seg_rows) {
   if (n < 1 || n > slots_) throw std::invalid_argument("glm53 model: a step carries 1.." + std::to_string(slots_) + " sequences");
-  if (n == 1) return step(tokens, 1, slot[0]);  // the 1-row step (its graph, the exchange's read counts)
+  if (seg_rows < 1 || n * seg_rows > step_cap_ || (seg_rows > 1 && n > 1 && (!batch_on_ || seg_rows > opt_.spec_rows)))
+    throw std::invalid_argument("glm53 model: a step of " + std::to_string(n) + " sequences x " + std::to_string(seg_rows) + " rows");
+  if (n == 1) return step(tokens, seg_rows, slot[0]);  // the one-sequence step (its graph, the exchange's read counts)
   uint32_t seen = 0;
-  for (int r = 0; r < n; ++r) {
-    if (slot[r] < 0 || slot[r] >= slots_ || (seen >> slot[r] & 1u)) throw std::invalid_argument("glm53 model: a step's slots must be different slots of the model");
-    seen |= 1u << slot[r];
-    if (pos_[slot[r]] + 1 > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+  int32_t first[kMaxSlots];
+  int64_t pos0[kMaxSlots];
+  for (int g = 0; g < n; ++g) {
+    if (slot[g] < 0 || slot[g] >= slots_ || (seen >> slot[g] & 1u)) throw std::invalid_argument("glm53 model: a step's slots must be different slots of the model");
+    seen |= 1u << slot[g];
+    if (pos_[slot[g]] + seg_rows > cap_) throw std::runtime_error("glm53 model: the step passes the context (" + std::to_string(cap_) + " tokens)");
+    first[g] = tokens[static_cast<size_t>(g) * seg_rows], pos0[g] = pos_[slot[g]];
   }
-  run_step(tokens, n, slot, 1);
-  head_slot_ = -1;  // one row of each sequence: no drafter pass reads them
+  if (track_) {  // the waiting passes of every sequence, before the step writes the head
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t c0 = track_->calls();
+    track_->before(slot, first, n);
+    mtp_count(c0, since_ms(t0));
+  }
+  const int rows = n * seg_rows;
+  if (mprof_.on && seg_rows > 1) {  // a verify step
+    const auto t0 = std::chrono::steady_clock::now();
+    run_step(tokens, rows, slot, seg_rows);
+    mprof_.verify_ms += since_ms(t0);
+    ++mprof_.verifies;
+    mprof_.verify_rows += static_cast<uint64_t>(rows);
+    mtp_profile_routes(rows);
+  } else {
+    run_step(tokens, rows, slot, seg_rows);
+  }
+  if (track_) track_->after(slot, pos0, tokens, n, seg_rows);
 }
 
-// slot: seg_rows 0 = the one sequence of the rows; seg_rows 1 = each row's sequence.
+// slot: seg_rows 0 = the one sequence of the rows; seg_rows 1.. = the sequence of each segment of that many rows.
 void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows) {
   if (!test_stall_file_.empty() && ::unlink(test_stall_file_.c_str()) == 0) {  // test only: this step's pool request stalls
     g_test_stall_ms.store(2 * opt_.moe_cpu.timeout_ms + 100);
@@ -811,11 +902,12 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("glm53 model: token id outside the vocabulary");
   head_->set_ids(tokens, rows);  // (waits for the queues)
   int64_t need = 0;  // the highest position of the step + 1
-  for (int g = 0; g < (seg_rows ? rows : 1); ++g) {  // one record per segment: its position and its state slot
+  const int segs = seg_rows ? rows / seg_rows : 1, per = seg_rows ? seg_rows : rows;
+  for (int g = 0; g < segs; ++g) {  // one record per segment: its position and its state slot
     int32_t *rec = seg_pin_ + static_cast<size_t>(g) * k::kSegRec;
     rec[k::kSegPos] = static_cast<int32_t>(pos_[slot[g]]);
     rec[k::kSegSlot] = slot[g];
-    need = std::max(need, pos_[slot[g]] + (seg_rows ? 1 : rows));
+    need = std::max(need, pos_[slot[g]] + per);
   }
   const bool sp = sprof_ && step_prof_begin(rows, seg_rows);  // before t_ starts again: it reads the last step's times
   t_ = StepTimes{};
@@ -842,12 +934,15 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   head_->wait();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count() - t_.record;
   t_.wait = since_ms(t2);
-  if (seg_rows)
-    for (int r = 0; r < rows; ++r) ++pos_[slot[r]];
-  else
-    pos_[slot[0]] += rows;
-  // the first step of the saved slot's rows since spec_save is the verify step; any other step ends the chance to recover
-  spec_run_ = seg_rows == 0 && slot[0] == spec_slot_ && spec_run_ == 0 ? rows : -1;
+  for (int g = 0; g < segs; ++g) pos_[slot[g]] += per;
+  // the first step with a saved slot's rows since its spec_save is its verify step; any other step ends the chance to
+  // recover (the cards hold one step's projections and records)
+  const bool keep = kda_keep(rows, seg_rows);
+  for (int s = 0; s < slots_; ++s) {
+    const int g = static_cast<int>(std::find(slot, slot + segs, s) - slot);
+    spec_run_[s] = keep && g < segs && spec_run_[s] == 0 ? per : -1;
+    spec_seg_[s] = g < segs ? g : 0;
+  }
   cpu_timeout_check();
   if (const uint32_t e = wire_errors())
     throw std::runtime_error("glm53 model: a mailbox wait timed out (wire error bits " + std::to_string(e) + ")" + wire_captures(seg_pin_[k::kSegPos], rows));
@@ -876,10 +971,10 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
   const int L = cfg_.layers;
   const auto &hs = S.mhc.shape;
   for (int c = 0; c < nc_; ++c)  // the segment records (recorded in a graph: the replay copies the pinned words again)
-    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows : 1) * k::kSegRec * 4);
+    fab_.compute(static_cast<size_t>(c)).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, static_cast<size_t>(seg_rows ? rows / seg_rows : 1) * k::kSegRec * 4);
   head_->embed(rows);
   if (prun_) part_mark(kPartRest);
-  const bool kda_keep = seg_rows == 0 && rows > 1 && rows <= opt_.spec_rows;  // a verify step's shape
+  const bool keep = kda_keep(rows, seg_rows);  // a verify step's shape
   int kd = 0;  // KDA layers before layer l
   for (int l = 0; l < L; ++l) {
     for (int c = 0; c < nc_; ++c) {
@@ -903,8 +998,8 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
       } else {
         const auto ksh = S.kda.shape_of(c);
         k::KdaScratch ks = K.ksc;
-        if (kda_keep) {  // this layer's own projection rows: spec_recover reads them
-          const size_t at = static_cast<size_t>(kd) * static_cast<size_t>(k::row_shape(opt_.spec_rows));
+        if (keep) {  // this layer's own projection rows: spec_recover reads them
+          const size_t at = static_cast<size_t>(kd) * static_cast<size_t>(keep_rows_);
           ks.proj = K.kproj + at * ksh.qkv_n(), ks.lr = K.klr + at * ksh.lr_n();
         }
         const auto ev = k::kda_decode(q, ksh, rows, K.x, S.kda.w[cs][ls], K.kst[ls], ks, &K.pw, pair_parity_, K.y, k::KdaSegs{K.seg, k::kSegRec, seg_rows});
@@ -960,8 +1055,11 @@ int64_t Model::bound_bucket(int64_t need) const {
   return std::min(b, cap_);
 }
 
-// The key's rows: a step of one row per sequence (seg_rows 1) is another graph than a step of that many rows of one.
-static int graph_rows(int rows, int seg_rows) { return seg_rows ? rows + 1000 : rows; }
+// A verify step's shape: its KDA layers keep their projection rows for spec_recover.
+bool Model::kda_keep(int rows, int seg_rows) const { return seg_rows == 0 ? rows > 1 && rows <= opt_.spec_rows : seg_rows > 1; }
+
+// The key's rows: a step of seg_rows rows per sequence is another graph than a step of that many rows of one.
+static int graph_rows(int rows, int seg_rows) { return rows + 1000 * seg_rows; }
 
 void Model::record_step_graph(int rows, int64_t bound, int seg_rows) {
   namespace sx = sycl::ext::oneapi::experimental;

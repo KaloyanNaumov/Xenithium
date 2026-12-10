@@ -47,6 +47,7 @@ namespace xenithium::arch::glm53 {
 
 inline constexpr int kMtpLayer = 45;
 inline constexpr int kMtpStepRows = 8;  // the most rows of one draft_rows / draft_rows_head call
+inline constexpr int kMtpSegRows = 4;   // the most rows of one sequence in a draft_segs call (a verify segment: kSpecRowsMax)
 inline constexpr const char *kMtpDenseFile = "mtp-00.safetensors";
 inline constexpr const char *kMtpExpertFile = "native/mtp-experts.xiq";
 // The sidecar formats: the types of gate / up and of down.
@@ -133,12 +134,32 @@ class Head;  // src/arch/glm53/head.hpp
 struct MtpDrafterOptions {
   int context = 8192;  // positions of the drafter's MLA cache (rounded up to 64)
   int threads = 8;     // loader threads
+  int states = 1;      // sequences the drafter holds: each its own MLA cache, ring, position and kept row
+};
+
+// One sequence's rows of a GlmMtpDrafter::draft_segs call.
+struct MtpSeg {
+  int state = 0;       // the sequence
+  int64_t pos = 0;     // the position of its first row (<= the state's position: the rows from there go, as rollback)
+  int rows = 1;        // 1..kMtpSegRows consecutive positions
+  int head_row = -1;   // the row of the trunk head's `out` that holds the first row's hidden; -1 = the state's kept row (rows 1)
+  const int32_t *tok = nullptr;  // [rows]: the token after each row
+  bool draft = false;  // drafts after its last row
+};
+
+// What a prefix-cache snapshot holds of a state beside the bytes of GlmMtpDrafter::snap_copy.
+struct MtpCursor {
+  int64_t pos = 0;
+  int64_t ring_pos[16] = {};
 };
 
 // Block 45 on the trunk's cards (TP2 or TP4, as the trunk): every routed expert in VRAM as a card blob, the dense
 // tensors split as the trunk's MLA / MoE layers, its own MLA cache (one sequence) and its own wires. The embedding
 // table and the lm_head are the trunk's: a pass writes the head's `out` rows and runs Head::lm_pick, so the trunk's
 // tokens of the last step must be read before a draft call.
+// MtpDrafterOptions::states sequences, each with its own cache (the trunk's layout: state s owns the pages [s P, s P + P)),
+// ring, position and kept row. use(state) names the sequence of the one-sequence calls (reset .. last_hidden); draft_segs
+// runs rows of several sequences in one step. With one state every launch is the one-sequence drafter's.
 // The cache holds one row per position. A pass at position p reads positions <= p. The caller runs a pass at every
 // position of the text in order (a rejected draft's positions again with the real hidden and token, after rollback).
 class GlmMtpDrafter {
@@ -151,6 +172,9 @@ class GlmMtpDrafter {
   GlmMtpDrafter &operator=(const GlmMtpDrafter &) = delete;
   ~GlmMtpDrafter();
 
+  int states() const;
+  // The sequence of the calls below, up to last_hidden (0 at the start).
+  void use(int state);
   // A new sequence: the next pass runs at position 0.
   void reset();
   // The next pass runs at `pos` (0 <= pos <= position()). Always possible when pos % 4 == 0. Inside a pool of 4 positions
@@ -186,7 +210,26 @@ class GlmMtpDrafter {
   std::vector<int32_t> draft_head_chain(int first_row, const int32_t *token_ids, int64_t pos, int rows, int depth);
   // The normed hidden of the last pass's last row: bf16 bits [hidden]. Valid until the next step of the trunk's head.
   void last_hidden(uint16_t *dst) const;
-  int64_t vram_bytes(int card) const;  // the sidecar's dense tensors + expert blobs + cache on `card`
+  // Rows of several sequences in one step and one wait: segment g = segs[g].rows passes of its sequence at consecutive
+  // positions, the hiddens from the head's rows or the state's kept row, read before the step writes the head. Segments
+  // of fewer rows than the longest run padding rows (their cache rows are past the sequence's position: written again
+  // later). depth > 0: the segments with `draft` get `depth` drafts each: the pick of the last row, then depth - 1 chain
+  // passes of one row per drafting sequence. Returns the drafts per segment (none where draft is false). A state's
+  // position is the one after its real rows: the chain's rows are past it, no rollback needed. The drafting passes write
+  // the head's `out`, logits and tokens rows 0 .. (drafting segments) - 1; with depth 0 the head stays as it is.
+  std::vector<std::vector<int32_t>> draft_segs(const std::vector<MtpSeg> &segs, int depth);
+  // The row `head_row` of the head's `out` becomes the state's kept row (queued on the cards: read before a later launch
+  // writes the head).
+  void keep(int state, int head_row);
+  // A prefix-cache snapshot of a state: the ring and the kept row (snap_bytes() bytes per card: snap_copy to or from
+  // `host`, queued, no wait) and the cursor. fork: state dst gets src's cache pages of positions [0, pos).
+  size_t snap_bytes() const;
+  void snap_copy(int state, int card, void *host, bool save);
+  MtpCursor cursor(int state) const;
+  void set_cursor(int state, const MtpCursor &c);
+  void fork(int dst, int src, int64_t pos);
+  int64_t vram_bytes(int card) const;   // the sidecar's dense tensors + expert blobs + caches on `card`
+  int64_t state_bytes(int card) const;  // of them, one state's cache, ring and kept row
 
  private:
   struct Impl;

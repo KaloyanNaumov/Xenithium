@@ -18,12 +18,15 @@
 // stay in the GGUF page cache (IqExpertStore) and the MoE CPU pool computes every cold expert a row routes to: no kernel
 // reads a cold expert.
 //
-// The MTP drafter (mtp_drafter.hpp) follows one sequence: the one that started last (a step at position 0). Its cache
-// needs a pass at every position in order, each from the trunk's normed hidden of that position (the head's `out` row)
-// and the token after it. A step's last row has that token only when the next rows come, so the passes of a step's rows
-// run late: before the sequence's next step, between a prompt group's chunks, or in draft(). A step that writes the
-// head before those passes ran (another sequence's, or one row of each of several) ends the drafting of that sequence:
-// draft() then gives no drafts until a sequence starts.
+// The MTP drafter (mtp_drafter.hpp). Its cache needs a pass at every position in order, each from the trunk's normed
+// hidden of that position (the head's `out` row) and the token after it. A step's last row has that token only when the
+// next rows come, so the passes of a step's rows run late: before the sequence's next step, between a prompt group's
+// chunks, or in draft() / draft_slots(). mtp_slots.hpp holds the bookkeeping (MtpTrack).
+//   one drafter state (one slot, or ModelOptions::mtp_batch_depth 0): the drafter follows the sequence that started last
+//     (a step at position 0); a step of one row of each of several sequences ends the drafting until a sequence starts.
+//   batched (more slots, mtp_batch_depth != 0): a drafter state, a KDA copy (spec_save) and a kept hidden row per slot.
+//     A verify step carries a segment of each decoding sequence (step_segs: its token + its drafts), each slot recovers
+//     its own kept rows (spec_recover), and one drafter call drafts for all of them (draft_slots).
 #pragma once
 
 #include <array>
@@ -36,6 +39,7 @@
 
 #include "xenithium/arch/common/exchange.hpp"
 #include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/arch/glm53/mtp_slots.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -50,7 +54,6 @@ class IqExpertStore;
 namespace xenithium::arch::glm53 {
 
 class Head;
-class GlmMtpDrafter;
 
 // The most cards the model runs on (TP4); per-card arrays hold this many entries, only [0, cards()) are used.
 inline constexpr int kMaxCards = 4;
@@ -60,6 +63,9 @@ inline constexpr int kMaxSlots = 16;
 // The most rows of a speculative verify step: the token + 3 drafts. A step of up to 12 rows that starts again at its
 // first position keeps the MLA ring's condition (mla.hpp); 4 is what the drafter's depth needs.
 inline constexpr int kSpecRowsMax = 4;
+static_assert(kMtpSegRows == kSpecRowsMax, "a verify segment's rows are one drafter segment");
+// The most drafts per sequence in a verify step of several sequences (batched drafting): 4 sequences x (1 + 2) rows = 12.
+inline constexpr int kBatchDepthMax = 2;
 
 // The MoE CPU pool for the cold experts (kernels/moe/moe_cpu.hpp). A cold expert has no copy a card can read, so the
 // pool computes all of them: pct must be 100 and min_cold 1.
@@ -101,9 +107,12 @@ struct ModelOptions {
   // Speculative verify steps (Model::spec_save): the most rows of one (the token + its drafts), 2..kSpecRowsMax; 0 = off
   // (no snapshot buffers).
   int spec_rows = 0;
-  // The prefix cache's snapshot store (Model::snap_save): pinned host memory for the snapshots, GiB; 0 = none. A model
-  // with the MTP drafter holds none (the drafter's own cache is not in a snapshot).
+  // The prefix cache's snapshot store (Model::snap_save): pinned host memory for the snapshots, GiB; 0 = none.
   double snap_gib = 0;
+  // Drafts per sequence while more than one decodes (slots > 1, spec_rows > 1): -1 = up to kBatchDepthMax, the engine
+  // picks (StepModel::depth_probe); 1..kBatchDepthMax = that many, fixed; 0 = none (one drafter state, one row of each
+  // sequence). Never more than spec_rows - 1.
+  int mtp_batch_depth = -1;
   std::string mtp_dir;      // the block-45 sidecar's folder (mtp_drafter.hpp): Model::draft drafts with it; empty = no drafter
   bool test_draft = false;  // test only: Model::draft repeats the token (no block-45 pass)
 };
@@ -164,6 +173,12 @@ class Model {
   // One token of each of n different sequences (1..slots()): row r is slot[r]'s next token. tokens() and logits() then
   // read row r for slot[r]. Each row gets what a 1-row step of its own sequence gives (the kernels' segments, rows.hpp).
   void step_slots(const int *slot, const int32_t *tokens, int n);
+  // seg_rows consecutive tokens of each of n different sequences: rows [g x seg_rows, + seg_rows) are slot[g]'s. With
+  // seg_rows > 1 (batched drafting): a verify step, each slot after its own spec_save.
+  void step_segs(const int *slot, const int32_t *tokens, int n, int seg_rows);
+  // The most drafts per sequence in a verify step of `sequences` (> 1) sequences; 0 = one row of each (step_slots).
+  int batch_depth(int sequences) const;
+  bool batch_depth_fixed() const { return batch_on_ && opt_.mtp_batch_depth > 0; }
 
   // Speculative rows of one sequence (ModelOptions::spec_rows > 0). spec_save copies the slot's KDA states (S and the
   // conv tail of every KDA layer, on each card) and its position. The next step of the slot's rows is the verify step
@@ -172,28 +187,37 @@ class Model {
   // states go back to the copy and each KDA layer's recurrence runs the kept rows again from the step's projections).
   // The MLA caches need no copy: a row's cache entries are rewritten when the real token at its position comes, and a
   // row reads only positions up to its own (mla.hpp). The head keeps the step's rows: tokens() / logits() rows
-  // 0 .. kept - 1 are the kept rows'. One snapshot: spec_recover takes the slot of the last spec_save.
+  // 0 .. kept - 1 are the kept rows'. One snapshot: spec_recover takes the slot of the last spec_save. Batched drafting:
+  // a snapshot per slot; the step after the spec_saves is the verify step of every saved slot in it (step_segs), and
+  // each slot recovers on its own (the head's rows of its segment stay).
   void spec_save(int slot = 0);
   void spec_recover(int slot, int kept);
   int spec_rows() const { return opt_.spec_rows; }
   // The prefix cache's snapshots (ModelOptions::snap_gib; snap_capacity() 0 = none). A snapshot holds what a slot's
   // sequence state is beside its MLA pages: each KDA layer's S and conv tail and each MLA layer's ring, on each card,
-  // and the position. It lives in pinned host memory (an id's buffers are allocated at its first use): no VRAM, and
+  // and the position. With the MTP drafter also the drafter's state at the boundary where the next token is not known:
+  // its ring, its cursor and the trunk's normed hidden of the last row (the pass of that row waits for the next token;
+  // snap_save runs the passes of the rows before it). A sequence continued from the snapshot drafts as the first one.
+  // It lives in pinned host memory (an id's buffers are allocated at its first use): no VRAM, and
   // nothing shared with the verify step's KDA copy on the cards (spec_save). The copies are launched on the cards'
   // in-order queues and not waited for: the next step runs after them.
   //   snap_save(slot)           the slot's state at its position: an id, or -1 when the store is full
   //   snap_restore(slot, id)    the slot back at the snapshot's position; its pages below that position must be the
   //                             ones the snapshot was taken over (the same slot, no write below it since)
-  //   snap_fork(dst, src, id)   slot dst gets src's MLA pages below the snapshot's position and the snapshot's state
-  //                             (src may be decoding: it writes only at or past its own position)
-  //   snap_live(slot)           the slot holds a sequence that a step can continue at its position
+  //   snap_fork(dst, src, id)   slot dst gets src's MLA pages below the snapshot's position (the drafter's too) and the
+  //                             snapshot's state (src may be decoding: it writes only at or past its own position)
+  //   snap_live(slot)           the slot holds a sequence that a step can continue at its position with any token
+  //                             (with the drafter: the pass of its last row has not run)
   int snap_capacity() const { return static_cast<int>(psnap_.size()); }
-  size_t snap_bytes(int card) const;  // one snapshot's bytes of the card's state
+  size_t snap_bytes(int card) const;  // one snapshot's bytes of the card's state (the drafter's part included)
+  // The most pinned host bytes the snapshot store takes (every id of ModelOptions::snap_gib in use, the drafter's part
+  // included). It needs the layer sets and the drafter only: the constructor has it before it loads the expert store.
+  size_t snap_host_max() const;
   int snap_save(int slot);
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
-  bool snap_live(int slot) const { return !psnap_.empty() && slot >= 0 && slot < slots_ && pos_[slot] > 0; }
+  bool snap_live(int slot) const;
 
   // Up to `depth` draft tokens after `next`, the token that follows row `row`, the last row of the slot's last step
   // (fewer where the verify step would pass the context). The MTP drafter's passes of that step's rows, then its chain.
@@ -201,7 +225,13 @@ class Model {
   // sequence the drafter does not follow. With ModelOptions::test_draft: `next` repeated (a wrong draft most times, a
   // right one where the text repeats a token: both paths of the verify run on the cards).
   std::vector<int32_t> draft(int slot, int row, int32_t next, int depth);
+  // draft() for n sequences after a step_segs verify, in one drafter call: out[g] = depth[g] drafts for slot[g] (0:
+  // none), next[g] after row[g], the last kept row of its segment. The sequences that draft get one depth: the smallest
+  // of theirs, and of what their contexts leave.
+  std::vector<std::vector<int32_t>> draft_slots(const int *slot, const int *row, const int32_t *next, const int *depth, int n);
   bool mtp_on() const { return mtp_ != nullptr; }
+  bool mtp_batched() const { return batch_on_; }
+  int64_t mtp_slot_bytes(int card) const;  // VRAM of one slot's batched drafting state on the card (0: not batched)
 
   // The greedy token of each row of the last step (both cards agree; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -328,7 +358,7 @@ class Model {
   struct Graphs;
   struct PartRun;
   struct StepProf;
-  void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1: one sequence per row (step_slots)
+  void submit_step(int rows, int64_t bound, int seg_rows = 0);  // seg_rows 1..: that many rows per sequence (step_slots, step_segs)
   void run_step(const int32_t *tokens, int rows, const int *slot, int seg_rows);  // from the token ids to the waits and checks
   void count_hits(int rows, uint64_t pool_picks, bool decode);  // pool_picks: card 0's pool's row_picks before the step
   // A step whose reads train the exchange and count as decode: one row, one row of each of several sequences, or a
@@ -354,21 +384,28 @@ class Model {
   void cpu_timeout_check() const;
   std::string wire_capture_text(int c, const uint32_t *w, const uint32_t *hw) const;
   struct PrefixSnap {
-    void *host[kMaxCards] = {};  // per card: [KDA layer](S | conv tail), then [MLA layer] ring; null = not allocated yet
+    // per card: [KDA layer](S | conv tail), then [MLA layer] ring, then the drafter's ring and kept row; null = not allocated yet
+    void *host[kMaxCards] = {};
     int64_t pos = 0;
     bool used = false;
+    MtpTrack<GlmMtpDrafter>::Snap mtp;  // the drafter's cursor (on false: none)
+    MtpCursor mtp_ring;
   };
   std::vector<PrefixSnap> psnap_;  // the prefix cache's snapshots, by id
   void snap_copy(int slot, int id, bool save);  // the slot's KDA states and MLA rings to the snapshot's buffers, or back
   void slot_replaced(int slot);  // the slot's sequence is another one now: nothing saved of the old one applies
   void spec_copy(int slot, int kept);  // kept 0: the slot's KDA states to each card's snapshot; else back, + the kept rows' cores
+  size_t snap_trunk_bytes(int card) const;  // snap_bytes without the drafter's part
+  bool kda_keep(int rows, int seg_rows) const;
   void mtp_profile_print();
   void mtp_profile_routes(int rows);
   // The MTP drafter's bookkeeping (model.cpp). mtp_before: before rows of the slot's sequence run, the passes of the
   // head's rows, `next` = the first of the new rows. mtp_after: the head now holds `rows` rows of the slot from `pos`.
   void mtp_before(int slot, int32_t next);
   void mtp_after(int slot, int64_t pos, const int32_t *tokens, int rows);
-  std::vector<int32_t> mtp_passes(int32_t next, int depth);  // depth 0: no pick; else the `depth` drafts (pick + chain)
+  void mtp_feed(int slot, int32_t next);  // the passes of the slot's rows the head holds, `next` after the last one
+  void mtp_count(uint64_t calls0, double ms);
+  bool mtp_follows(int slot) const;       // the drafter follows the slot's sequence
   // debug dumps (dump_dir): card 0's values as fp32, appended to <dump_dir>/<name>-<layer>.f32 (layer < 0: <name>.f32)
   void dump_dev(const std::string &name, int layer, const void *dev, size_t n, bool is_bf16);
   void dump_host(const std::string &name, int layer, const float *v, size_t n);
@@ -385,9 +422,13 @@ class Model {
   int slots_ = 1;
   int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
   int step_cap_ = 32;
-  int spec_slot_ = -1;    // the slot of the last spec_save; -1 = none to restore
-  int64_t spec_pos_ = 0;  // its position then
-  int spec_run_ = -1;     // the rows of the verify step (the one step of the slot since spec_save); 0 = not run yet, -1 = none
+  // per slot: its position at its spec_save; the rows of its verify step (the one step since the spec_save; 0 = not
+  // run yet, -1 = no copy to recover from); its segment in that step
+  int64_t spec_pos_[kMaxSlots] = {};
+  int spec_run_[kMaxSlots];
+  int spec_seg_[kMaxSlots] = {};
+  bool batch_on_ = false;  // batched drafting: a KDA copy and a drafter state per slot
+  int keep_rows_ = 4;      // rows per KDA layer of Card::kproj / klr (a verify step's projections)
   bool spec_eager_ = false;  // a spec copy graph's finalize failed: the copies run as single launches
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<Head> head_;
@@ -427,11 +468,7 @@ class Model {
   GroupStats gst_;
   // the MTP drafter (declared last: it goes before the head and the dense store it reads)
   std::unique_ptr<GlmMtpDrafter> mtp_;
-  int mtp_slot_ = -1;     // the sequence it follows; -1 = none
-  int64_t mtp_fed_ = 0;   // its passes of that sequence's positions [0, mtp_fed_) ran on the trunk's hiddens and tokens
-  int head_slot_ = -1;    // the sequence whose rows the head's `out` holds; -1 = none (several sequences' rows, or a drafter pass wrote them)
-  int64_t head_pos_ = 0;  // the position of its row 0
-  std::vector<int32_t> head_tok_;  // those rows' tokens
+  std::unique_ptr<MtpTrack<GlmMtpDrafter>> track_;  // which rows of each slot the drafter ran (mtp_slots.hpp)
   // XEN_MTP_PROFILE=1 (unset: no clock read, no wait and no card read for it): one sequence's speculative step parts,
   // printed to stderr when the next sequence starts and when the model goes. The recovery and the drafter calls are
   // waited for to time them.

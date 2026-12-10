@@ -922,14 +922,20 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
 // of a request at depth d: 1 + p1 + p1 p2 + ... (its own averages, the engine's for positions it has not seen, 0.6 before
 // any); ms per step: this engine's measured time of the shape, else a measured neighbour scaled by the model's relative
 // cost (StepModel::spec_cost), else no change. Held unless another depth wins by depth_margin; every depth_explore-th step
-// drafts depth_max.
+// drafts depth_max (StepModel::depth_probe: each depth in turn). StepModel::depth_fixed: always depth_max.
 int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   const int N = static_cast<int>(going.size());
-  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax) return depth_max;
+  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax || m_.depth_fixed(N)) return depth_max;
   depth_max = std::min(depth_max, kDepthMax);
   int &cur = cur_depth_[N];
   if (cur < 0 || cur > depth_max) cur = depth_max;
-  if (cfg_.depth_explore > 0 && spec_steps_ % static_cast<uint64_t>(cfg_.depth_explore) == 0) return depth_max;
+  if (const uint64_t ex = static_cast<uint64_t>(std::max(0, cfg_.depth_explore)); ex > 0) {
+    if (m_.depth_probe(N)) {  // StepModel::depth_probe: each depth in turn, two steps in a row
+      if (ex > 2 && spec_steps_ % ex < 2) return static_cast<int>(spec_steps_ / ex % static_cast<uint64_t>(depth_max + 1));
+    } else if (spec_steps_ % ex == 0) {
+      return depth_max;
+    }
+  }
   auto ms_of = [&](int d) -> double {
     const int rows = 1 + d;
     if (step_n_[N][rows] >= 3) return spec_ms_[N][rows];

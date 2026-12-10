@@ -706,7 +706,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   // this sequence, takes every chunk's normed hidden: the earlier chunks then run the norm (no lm_head unless all_heads)
   // and the drafter's passes, the last chunk's passes run late as a step's do (model.hpp).
   const auto th = std::chrono::steady_clock::now();
-  const bool mtp = mtp_ && (pos_[slot] == 0 || slot == mtp_slot_);
+  const bool mtp = mtp_follows(slot);
   for (int ch = all_heads || mtp ? 0 : NC - 1; ch < NC; ++ch) {
     const int rows = rows_of(ch);
     const bool pick = all_heads || ch == NC - 1;
@@ -727,7 +727,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     if (pick && each) each(ch * cap, rows);
     mtp_after(slot, pos_[slot] + static_cast<int64_t>(ch) * cap, tokens + static_cast<size_t>(ch) * cap, rows);
-    if (mtp && ch < NC - 1) mtp_passes(tokens[static_cast<size_t>(ch + 1) * cap], 0);
+    if (mtp && ch < NC - 1) mtp_feed(slot, tokens[static_cast<size_t>(ch + 1) * cap]);
   }
   pos_[slot] += n;
   if (prun_) {

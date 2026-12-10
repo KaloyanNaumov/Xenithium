@@ -33,7 +33,9 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 constexpr int kRows = k::kStepRows32;  // rows of every step buffer (the kernels' row shapes read up to that many)
 constexpr int kMaxRows = kMtpStepRows;  // rows of one drafter step
 constexpr int kQueueMax = 16;  // passes queued before one wait: each has its own pinned position word and (a 1-row pick) its own entry of the head's tokens
-static_assert(kQueueMax <= k::kPickMaxRows && kQueueMax * 4 <= 4096, "the head's tokens and pin_pos hold a queue's passes");
+constexpr int kPinInts = 2048;  // pin_pos: a segment record (k::kSegRec ints) per queued pass, or per segment of a draft_segs call's passes
+constexpr size_t kRingElems = static_cast<size_t>(k::kMlaRing) * 256;  // a state's ring (mla.hpp)
+static_assert(kQueueMax <= k::kPickMaxRows && kQueueMax * k::kSegRec <= kPinInts, "the head's tokens and pin_pos hold a queue's passes");
 
 // s = x (+ y, rounded to bf16 as the stored stream); sum (may be null) = s; out = bf16(rmsnorm(s) x w), row r at
 // out + r x out_ld. One work-group per row.
@@ -134,7 +136,8 @@ struct GlmMtpDrafter::Impl {
     float *f = nullptr;                   // [kRows][hidden]: eh_proj's output
     bf16 *x0 = nullptr, *x1 = nullptr, *x2 = nullptr;  // [kRows][hidden]: the stream after eh_proj, the attention, the MoE
     bf16 *xn = nullptr, *y = nullptr;     // [kRows][hidden]: a block's normed input, its output
-    int32_t *posw = nullptr;              // the position of row 0
+    int32_t *posw = nullptr;              // the pass's segment records (rows.hpp): [kSegPos] the position of row 0, [kSegSlot] the state
+    bf16 *keep = nullptr;                 // [states][hidden]: each state's kept row (GlmMtpDrafter::keep)
     uint32_t *err = nullptr;              // the wires' error words: [0] pw, [16] mw
     const float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     k::DenseWeights ehw;
@@ -160,15 +163,21 @@ struct GlmMtpDrafter::Impl {
   MoeSet moe;
   const uint16_t *embed = nullptr;  // the trunk's host table [vocab][hidden] bf16
   std::vector<Card> cards;
-  uint16_t *pin_e = nullptr, *pin_h = nullptr;  // pinned host [kMaxRows][hidden]
-  int32_t *pin_pos = nullptr;  // pinned host [kQueueMax]: the position of row 0 of each queued pass
+  uint16_t *pin_e = nullptr, *pin_h = nullptr;  // pinned host [kRows][hidden], [kMaxRows][hidden]
+  int32_t *pin_pos = nullptr;  // pinned host [kPinInts]: the segment record of each queued pass
   int queued = 0;    // passes queued since the last drain
   int npick = 0;     // of them, the passes with a 1-row pick: the i-th one's pick is in the head's tokens[i] on every card
   int tok_at = 0;    // the entry of the head's tokens that holds the last pick (queued or drained)
-  int64_t pos = 0;   // the next pass's position
-  int64_t ring_pos[k::kMlaRing];  // the position whose index row each ring row holds (position % kMlaRing); -1 = none
+  struct State {
+    int64_t pos = 0;   // the next pass's position
+    int64_t ring_pos[k::kMlaRing];  // the position whose index row each ring row holds (position % kMlaRing); -1 = none
+    int32_t last_draft = -1;  // the last pass's last pick; -1 before the first pass and after reset / rollback
+    State() { std::fill(std::begin(ring_pos), std::end(ring_pos), int64_t{-1}); }
+  };
+  std::vector<State> states;
+  int cur = 0;       // the state of the one-sequence calls (GlmMtpDrafter::use)
+  size_t pages = 0;  // cache pages per state
   int pair_parity = 0, moe_parity = 0, last_rows = 1;
-  int32_t last_draft = -1;  // the last pass's last pick; -1 before the first pass and after reset / rollback
 
   Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt);
   ~Impl();
@@ -184,6 +193,20 @@ struct GlmMtpDrafter::Impl {
   std::vector<int32_t> drain();
   std::vector<int32_t> pass(int rows, int head_row, bool pick = true);
   std::vector<int32_t> chain(int k_);
+  // The next pass of state s may run at `to`: the ring still holds the index rows of the pool's earlier positions.
+  void check_restart(int s, int64_t to) const {
+    const State &st = states[static_cast<size_t>(s)];
+    if (to < 0 || to > st.pos) throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(to) + " outside [0, " + std::to_string(st.pos) + "]");
+    // mla.hpp: the ring holds the raw index rows of a slot's last 16 positions. A restart inside a pool reads the pool's
+    // earlier rows from it: each must still be the row of its position.
+    for (int64_t t = to / k::kMlaPool * k::kMlaPool; t < to; ++t)
+      if (st.ring_pos[t % k::kMlaRing] != t)
+        throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(to) + ": the index row of position " + std::to_string(t) +
+                                    " is no longer in the ring; go back to position " + std::to_string(to / k::kMlaPool * k::kMlaPool) + " and run its passes again");
+  }
+  // one block-45 step of `rows` rows from K.e and h (a card's rows: K.h, or null = the head's `out` in place), the
+  // segment records at pin: up to the MoE (x1 = the stream after the attention, y = the MoE's output)
+  void queue_block(int rows, bool head_h, const int32_t *pin, int recs, int seg_rows, int64_t bound);
 };
 
 GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &head_, const Config &trunk_cfg, const std::string &dir, const MtpDrafterOptions &opt)
@@ -194,13 +217,17 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
       if (p) p->release_all();
     }
   } guard{this};
-  std::fill(std::begin(ring_pos), std::end(ring_pos), int64_t{-1});
+  if (opt.states < 1 || opt.states > kRows) throw std::invalid_argument("glm53 mtp: states 1.." + std::to_string(kRows));
+  states.resize(static_cast<size_t>(opt.states));
   if (trunk_cfg.layers != kMtpLayer) throw std::runtime_error("glm53 mtp: the MTP block is block " + std::to_string(kMtpLayer) + ", the trunk has " + std::to_string(trunk_cfg.layers) + " layers");
   nc = static_cast<int>(fab.size());
   H = cfg.hidden;
   vocab = cfg.vocab;
   eps = static_cast<float>(cfg.rms_eps);
   cap = std::max<int64_t>(k::kMlaPage, (static_cast<int64_t>(opt.context) + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage);
+  // several states: one page more, so that a draft_segs call's padding rows (up to kMtpSegRows - 1 positions past a
+  // sequence's last row) stay inside the cache at the end of the context
+  if (opt.states > 1) cap += k::kMlaPage;
   const auto &emb = trunk.at(0, "token_embd.weight");
   if (emb.bytes != static_cast<size_t>(vocab) * H * 2) throw std::runtime_error("glm53 mtp: the trunk's token_embd must be bf16 [vocab][hidden] on the host");
   embed = reinterpret_cast<const uint16_t *>(emb.ptr);
@@ -221,10 +248,11 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     throw std::runtime_error("glm53 mtp: " + std::to_string(experts->hot_count(0)) + " of " + std::to_string(E) + " routed experts fit in VRAM; the drafter needs all");
   if (experts->layout(0).inter_c() != moe.shape.inter_local()) throw std::runtime_error("glm53 mtp: the XIQ card blobs do not split the inner size as the MoE shape does");
 
-  pin_e = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(kMaxRows) * H * 2));
+  pin_e = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(kRows) * H * 2));
   pin_h = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(kMaxRows) * H * 2));
-  pin_pos = static_cast<int32_t *>(fab.alloc_host(4096));
-  const size_t R = static_cast<size_t>(kRows), Hs = static_cast<size_t>(H), P = static_cast<size_t>(cap / k::kMlaPage);
+  pin_pos = static_cast<int32_t *>(fab.alloc_host(static_cast<size_t>(kPinInts) * 4));
+  const size_t R = static_cast<size_t>(kRows), Hs = static_cast<size_t>(H), P = static_cast<size_t>(cap / k::kMlaPage), NS = states.size();
+  pages = P;
   cards.resize(static_cast<size_t>(nc));
   for (int c = 0; c < nc; ++c) {
     Card &K = cards[static_cast<size_t>(c)];
@@ -250,25 +278,27 @@ GlmMtpDrafter::Impl::Impl(Fabric &fab_, const load::DenseStore &trunk, Head &hea
     K.f = static_cast<float *>(dev(R * Hs * 4));
     K.x0 = static_cast<bf16 *>(dev(R * Hs * 2)), K.x1 = static_cast<bf16 *>(dev(R * Hs * 2)), K.x2 = static_cast<bf16 *>(dev(R * Hs * 2));
     K.xn = static_cast<bf16 *>(dev(R * Hs * 2)), K.y = static_cast<bf16 *>(dev(R * Hs * 2));
-    K.posw = static_cast<int32_t *>(dev(64));
+    K.posw = static_cast<int32_t *>(dev(R * k::kSegRec * 4));
+    K.keep = static_cast<bf16 *>(dev(NS * Hs * 2));
     K.err = static_cast<uint32_t *>(dev(256));
     K.pw.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_wire_words(H, nc) * 4));
     K.mem.push_back(K.pw.inbox);
     K.pw.error = K.err;
-    // the MLA cache of one sequence (the identity page table) and the scratch, as the trunk's (model.cpp)
+    // the MLA caches and the scratch, as the trunk's (model.cpp): state s owns the pages [s P, s P + P) (with one state:
+    // the identity page table)
     const auto lsh = mla.shape_of(c);
     {
-      std::vector<int32_t> ident(P);
-      for (size_t i = 0; i < P; ++i) ident[i] = static_cast<int32_t>(i);
-      auto *pages = static_cast<int32_t *>(dev(P * 4));
-      q.memcpy(pages, ident.data(), P * 4).wait();
-      K.lc.pages = pages;
+      std::vector<int32_t> ident(NS * P);
+      for (size_t i = 0; i < NS * P; ++i) ident[i] = static_cast<int32_t>(i);
+      auto *table = static_cast<int32_t *>(dev(NS * P * 4));
+      q.memcpy(table, ident.data(), NS * P * 4).wait();
+      K.lc.pages = table;
     }
-    K.lc.lat = static_cast<bf16 *>(dev(P * k::mla_page_lat_elems() * 2));
-    K.lc.kc = static_cast<bf16 *>(dev(P * k::mla_page_kc_elems() * 2));
-    K.lc.ring = static_cast<bf16 *>(dev(16 * 256 * 2));
+    K.lc.lat = static_cast<bf16 *>(dev(NS * P * k::mla_page_lat_elems() * 2));
+    K.lc.kc = static_cast<bf16 *>(dev(NS * P * k::mla_page_kc_elems() * 2));
+    K.lc.ring = static_cast<bf16 *>(dev(NS * kRingElems * 2));
     K.lc.max_tokens = static_cast<int>(cap);
-    K.lc.slot_pages = 0;
+    K.lc.slot_pages = NS > 1 ? static_cast<int>(P) : 0;
     auto &ls = K.lsc;
     ls.ya = static_cast<float *>(dev(R * lsh.a_n() * 4));
     ls.yi = static_cast<float *>(dev(R * lsh.ia_n() * 4));
@@ -354,13 +384,18 @@ GlmMtpDrafter::Impl::~Impl() { release_all(); }
 // hidden, or the last pass's), read in place. Every card's launches of a block are queued before the next block's (the
 // wires' mailbox waits find the partner's launch queued). The step's last launch writes rows 0 .. rows - 1 of `out`.
 void GlmMtpDrafter::Impl::queue_pass(int rows, int head_row, Pick pick, bool chain) {
+  State &S = states[static_cast<size_t>(cur)];
+  int64_t &pos = S.pos;
   if (pos + rows > cap) throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + rows) + " is past the drafter's context " + std::to_string(cap));
   const size_t row_bytes = static_cast<size_t>(H) * 2, cs_rows = static_cast<size_t>(rows);
-  int32_t *pin = pin_pos + queued;
-  pin[0] = static_cast<int32_t>(pos);
+  int32_t *pin = pin_pos + queued * k::kSegRec;
+  std::fill(pin, pin + k::kSegRec, 0);
+  pin[k::kSegPos] = static_cast<int32_t>(pos);
+  pin[k::kSegSlot] = cur;
   if (!chain && pos == 0) std::memset(pin_e, 0, row_bytes);  // position 0 has no token input (the reference masks its embedding)
   k::MlaStep st;
   st.pos_bound = static_cast<int>(std::min<int64_t>(cap, (pos + rows + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage));
+  st.stride = states.size() > 1 ? k::kSegRec : 0;  // one state: the bare position word (slot 0)
   for (int c = 0; c < nc; ++c) {
     auto &q = fab.compute(static_cast<size_t>(c));
     Card &K = cards[static_cast<size_t>(c)];
@@ -368,7 +403,7 @@ void GlmMtpDrafter::Impl::queue_pass(int rows, int head_row, Pick pick, bool cha
     else q.memcpy(K.e, pin_e, cs_rows * row_bytes);
     if (head_row < 0) q.memcpy(K.h, pin_h, cs_rows * row_bytes);
     const bf16 *h = head_row < 0 ? K.h : head.card(c).out + static_cast<size_t>(head_row) * H;
-    q.memcpy(K.posw, pin, 4);
+    q.memcpy(K.posw, pin, static_cast<size_t>(k::kSegRec) * 4);
     add_norm(q, rows, H, K.e, nullptr, nullptr, K.enorm, eps, K.eh, 2 * H);
     add_norm(q, rows, H, h, nullptr, nullptr, K.hnorm, eps, K.eh + H, 2 * H);
     k::dense_gemm(q, rows, K.eh, K.ehw, K.f);
@@ -396,11 +431,38 @@ void GlmMtpDrafter::Impl::queue_pass(int rows, int head_row, Pick pick, bool cha
     head.lm_pick_row(rows - 1, npick);
     tok_at = npick++;
   }
-  for (int r = 0; r < rows; ++r) ring_pos[(pos + r) % k::kMlaRing] = pos + r;
+  for (int r = 0; r < rows; ++r) S.ring_pos[(pos + r) % k::kMlaRing] = pos + r;
   pos += rows;
   last_rows = rows;
-  last_draft = -1;
+  S.last_draft = -1;
   ++queued;
+}
+
+void GlmMtpDrafter::Impl::queue_block(int rows, bool head_h, const int32_t *pin, int recs, int seg_rows, int64_t bound) {
+  k::MlaStep st;
+  st.pos_bound = static_cast<int>(bound);
+  st.stride = k::kSegRec;
+  st.seg_rows = seg_rows;
+  for (int c = 0; c < nc; ++c) {
+    auto &q = fab.compute(static_cast<size_t>(c));
+    Card &K = cards[static_cast<size_t>(c)];
+    q.memcpy(K.posw, pin, static_cast<size_t>(recs) * k::kSegRec * 4);
+    add_norm(q, rows, H, K.e, nullptr, nullptr, K.enorm, eps, K.eh, 2 * H);
+    add_norm(q, rows, H, head_h ? head.card(c).out : K.h, nullptr, nullptr, K.hnorm, eps, K.eh + H, 2 * H);
+    k::dense_gemm(q, rows, K.eh, K.ehw, K.f);
+    to_bf16(q, static_cast<size_t>(rows) * H, K.f, K.x0);
+    add_norm(q, rows, H, K.x0, nullptr, nullptr, K.attn_norm, eps, K.xn, H);
+    st.pos = K.posw;
+    k::mla_decode(q, mla.shape_of(c), rows, K.xn, mla.w[static_cast<size_t>(c)][static_cast<size_t>(kMtpLayer)], K.lc, st, K.lsc, &K.pw, pair_parity, K.y);
+  }
+  pair_parity ^= 1;
+  for (int c = 0; c < nc; ++c) {
+    auto &q = fab.compute(static_cast<size_t>(c));
+    Card &K = cards[static_cast<size_t>(c)];
+    add_norm(q, rows, H, K.x0, K.y, K.x1, K.ffn_norm, eps, K.xn, H);
+    k::moe_decode(q, moe.shape_of(c), rows, K.xn, moe.w[static_cast<size_t>(c)][0], K.msc, &K.mw, moe_parity, K.y);
+  }
+  moe_parity ^= 1;
 }
 
 // One wait for everything queued. Queued behind it, so read in that wait: the 1-row picks of the queued passes (card
@@ -437,7 +499,7 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row, bool pick
   drain();
   if (!pick) return {};
   std::vector<int32_t> picks = head.tokens(0, rows);
-  last_draft = picks.back();
+  states[static_cast<size_t>(cur)].last_draft = picks.back();
   return picks;
 }
 
@@ -446,6 +508,7 @@ std::vector<int32_t> GlmMtpDrafter::Impl::pass(int rows, int head_row, bool pick
 // what was queued before (more than kQueueMax passes: a drain per kQueueMax). Returns the 1-row picks of every drained
 // pass, in order.
 std::vector<int32_t> GlmMtpDrafter::Impl::chain(int k_) {
+  const int64_t pos = states[static_cast<size_t>(cur)].pos;
   if (pos + k_ > cap) throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + k_) + " is past the drafter's context " + std::to_string(cap));
   std::vector<int32_t> out;
   auto take = [&] {
@@ -457,7 +520,7 @@ std::vector<int32_t> GlmMtpDrafter::Impl::chain(int k_) {
     queue_pass(1, last_rows - 1, Pick::last, true);
   }
   take();
-  if (!out.empty()) last_draft = out.back();
+  if (!out.empty()) states[static_cast<size_t>(cur)].last_draft = out.back();
   return out;
 }
 
@@ -466,27 +529,26 @@ GlmMtpDrafter::GlmMtpDrafter(Fabric &fab, const load::DenseStore &trunk, Head &h
 
 GlmMtpDrafter::~GlmMtpDrafter() = default;
 
-void GlmMtpDrafter::reset() {
-  p_->pos = 0, p_->last_draft = -1;
-  std::fill(std::begin(p_->ring_pos), std::end(p_->ring_pos), int64_t{-1});
+int GlmMtpDrafter::states() const { return static_cast<int>(p_->states.size()); }
+
+void GlmMtpDrafter::use(int state) {
+  if (state < 0 || state >= states()) throw std::invalid_argument("glm53 mtp: state " + std::to_string(state) + " of " + std::to_string(states()));
+  p_->cur = state;
 }
 
-int64_t GlmMtpDrafter::position() const { return p_->pos; }
+void GlmMtpDrafter::reset() { p_->states[static_cast<size_t>(p_->cur)] = Impl::State{}; }
+
+int64_t GlmMtpDrafter::position() const { return p_->states[static_cast<size_t>(p_->cur)].pos; }
 
 void GlmMtpDrafter::rollback(int64_t pos) {
-  if (pos < 0 || pos > p_->pos) throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(pos) + " outside [0, " + std::to_string(p_->pos) + "]");
-  // mla.hpp: the ring holds the raw index rows of a slot's last 16 positions. A restart inside a pool reads the pool's
-  // earlier rows from it: each must still be the row of its position.
-  for (int64_t t = pos / k::kMlaPool * k::kMlaPool; t < pos; ++t)
-    if (p_->ring_pos[t % k::kMlaRing] != t)
-      throw std::invalid_argument("glm53 mtp: rollback to " + std::to_string(pos) + ": the index row of position " + std::to_string(t) +
-                                  " is no longer in the ring; go back to position " + std::to_string(pos / k::kMlaPool * k::kMlaPool) + " and run its passes again");
-  p_->pos = pos, p_->last_draft = -1;
+  p_->check_restart(p_->cur, pos);
+  Impl::State &st = p_->states[static_cast<size_t>(p_->cur)];
+  st.pos = pos, st.last_draft = -1;
 }
 
 std::vector<int32_t> GlmMtpDrafter::draft_rows(const uint16_t *hidden, const int32_t *token_ids, int64_t pos, int rows) {
   if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("glm53 mtp: rows 1.." + std::to_string(kMaxRows));
-  if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
+  if (pos != position()) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(position()) + " (rollback first)");
   for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
   std::memcpy(p_->pin_h, hidden, static_cast<size_t>(rows) * p_->H * 2);
   return p_->pass(rows, -1);
@@ -495,7 +557,7 @@ std::vector<int32_t> GlmMtpDrafter::draft_rows(const uint16_t *hidden, const int
 std::vector<int32_t> GlmMtpDrafter::draft_rows_head(int first_row, const int32_t *token_ids, int64_t pos, int rows, bool pick) {
   if (rows < 1 || rows > kMaxRows || first_row < 0 || first_row + rows > kRows)
     throw std::invalid_argument("glm53 mtp: 1.." + std::to_string(kMaxRows) + " head rows inside 0.." + std::to_string(kRows - 1));
-  if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
+  if (pos != position()) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(position()) + " (rollback first)");
   for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
   return p_->pass(rows, first_row, pick);
 }
@@ -503,7 +565,7 @@ std::vector<int32_t> GlmMtpDrafter::draft_rows_head(int first_row, const int32_t
 std::vector<int32_t> GlmMtpDrafter::draft_head_chain(int first_row, const int32_t *token_ids, int64_t pos, int rows, int depth) {
   if (rows < 1 || rows > kMaxRows || first_row < 0 || first_row + rows > kRows || depth < 1)
     throw std::invalid_argument("glm53 mtp: 1.." + std::to_string(kMaxRows) + " head rows inside 0.." + std::to_string(kRows - 1) + ", a depth of 1 or more");
-  if (pos != p_->pos) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(p_->pos) + " (rollback first)");
+  if (pos != position()) throw std::invalid_argument("glm53 mtp: a pass at position " + std::to_string(pos) + ", the cache is at " + std::to_string(position()) + " (rollback first)");
   if (pos + rows + depth - 1 > p_->cap)  // before anything is queued
     throw std::runtime_error("glm53 mtp: position " + std::to_string(pos + rows + depth - 1) + " is past the drafter's context " + std::to_string(p_->cap));
   for (int r = 0; r < rows; ++r) p_->set_token(r, token_ids[r]);
@@ -513,7 +575,7 @@ std::vector<int32_t> GlmMtpDrafter::draft_head_chain(int first_row, const int32_
 
 std::vector<int32_t> GlmMtpDrafter::draft_chain(int k_) {
   if (k_ < 1) return {};
-  if (p_->last_draft < 0) throw std::invalid_argument("glm53 mtp: draft_chain needs a pass before it");
+  if (p_->states[static_cast<size_t>(p_->cur)].last_draft < 0) throw std::invalid_argument("glm53 mtp: draft_chain needs a pass before it");
   return p_->chain(k_);
 }
 
@@ -531,9 +593,170 @@ void GlmMtpDrafter::last_hidden(uint16_t *dst) const {
   p_->fab.compute(0).memcpy(dst, p_->head.card(0).out + static_cast<size_t>(p_->last_rows - 1) * p_->H, static_cast<size_t>(p_->H) * 2).wait();
 }
 
+std::vector<std::vector<int32_t>> GlmMtpDrafter::draft_segs(const std::vector<MtpSeg> &segs, int depth) {
+  Impl &p = *p_;
+  const int N = static_cast<int>(segs.size()), H = p.H;
+  std::vector<std::vector<int32_t>> out(segs.size());
+  if (N == 0) return out;
+  depth = std::max(depth, 0);
+  int S = 0, nd = 0;
+  std::vector<bool> seen(p.states.size(), false);
+  const int64_t text_cap = p.cap - (states() > 1 ? k::kMlaPage : 0);  // (the page past it holds padding rows only)
+  for (const MtpSeg &g : segs) {
+    if (g.state < 0 || g.state >= states() || seen[static_cast<size_t>(g.state)]) throw std::invalid_argument("glm53 mtp: a draft_segs call takes each state once");
+    seen[static_cast<size_t>(g.state)] = true;
+    if (g.rows < 1 || g.rows > kMtpSegRows || !g.tok || (g.head_row < 0 ? g.rows != 1 : g.head_row + g.rows > kRows))
+      throw std::invalid_argument("glm53 mtp: a segment has 1.." + std::to_string(kMtpSegRows) + " rows of the head, or the kept row");
+    p.check_restart(g.state, g.pos);
+    const bool drafts = g.draft && depth > 0;
+    if (g.pos + g.rows + (drafts ? depth - 1 : 0) > text_cap)
+      throw std::runtime_error("glm53 mtp: position " + std::to_string(g.pos + g.rows + (drafts ? depth - 1 : 0)) + " is past the drafter's context " + std::to_string(text_cap));
+    S = std::max(S, g.rows);
+    nd += drafts;
+  }
+  const int rows = N * S, chains = nd > 0 ? depth - 1 : 0;
+  if (rows > kRows || (N + chains * nd) * k::kSegRec > kPinInts || p.queued != 0 || (N > 1 && states() == 1))
+    throw std::invalid_argument("glm53 mtp: a draft_segs call of " + std::to_string(N) + " segments, " + std::to_string(rows) + " rows");
+  const auto bound_of = [&](int64_t need) { return std::min<int64_t>(p.cap, (need + k::kMlaPage - 1) / k::kMlaPage * k::kMlaPage); };
+  // pass 1: the records, the tokens' embeddings (a padding row repeats the segment's last row), the hiddens
+  std::fill(p.pin_pos, p.pin_pos + (N + chains * nd) * k::kSegRec, 0);
+  int64_t need = 0;
+  for (int g = 0; g < N; ++g) {
+    const MtpSeg &sg = segs[static_cast<size_t>(g)];
+    p.pin_pos[g * k::kSegRec + k::kSegPos] = static_cast<int32_t>(sg.pos);
+    p.pin_pos[g * k::kSegRec + k::kSegSlot] = sg.state;
+    need = std::max(need, sg.pos + S);
+    for (int r = 0; r < S; ++r) {
+      p.set_token(g * S + r, sg.tok[std::min(r, sg.rows - 1)]);
+      if (sg.pos + r == 0) std::memset(p.pin_e + static_cast<size_t>(g * S + r) * H, 0, static_cast<size_t>(H) * 2);  // position 0 has no token input
+    }
+  }
+  const size_t row_bytes = static_cast<size_t>(H) * 2;
+  for (int c = 0; c < p.nc; ++c) {
+    auto &q = p.fab.compute(static_cast<size_t>(c));
+    Impl::Card &K = p.cards[static_cast<size_t>(c)];
+    q.memcpy(K.e, p.pin_e, static_cast<size_t>(rows) * row_bytes);
+    for (int g = 0; g < N; ++g) {
+      const MtpSeg &sg = segs[static_cast<size_t>(g)];
+      const bf16 *src = sg.head_row < 0 ? K.keep + static_cast<size_t>(sg.state) * H : p.head.card(c).out + static_cast<size_t>(sg.head_row) * H;
+      q.memcpy(K.h + static_cast<size_t>(g * S) * H, src, static_cast<size_t>(sg.rows) * row_bytes);
+      for (int r = sg.rows; r < S; ++r) q.memcpy(K.h + static_cast<size_t>(g * S + r) * H, src + static_cast<size_t>(sg.rows - 1) * H, row_bytes);
+    }
+  }
+  p.queue_block(rows, false, p.pin_pos, N, N > 1 ? S : 0, bound_of(need));
+  for (const MtpSeg &sg : segs) {
+    Impl::State &st = p.states[static_cast<size_t>(sg.state)];
+    for (int r = 0; r < S; ++r) st.ring_pos[(sg.pos + r) % k::kMlaRing] = r < sg.rows ? sg.pos + r : -1;
+    st.pos = sg.pos + sg.rows;
+    st.last_draft = -1;
+  }
+  p.last_rows = 1;
+  std::vector<int32_t> picks(static_cast<size_t>(depth) * static_cast<size_t>(nd));
+  std::vector<int> ds;  // the drafting segments
+  for (int g = 0; g < N && nd > 0; ++g)
+    if (segs[static_cast<size_t>(g)].draft) ds.push_back(g);
+  if (nd > 0) {
+    // the drafting segments' last rows, packed: row j of the head's `out` = the j-th drafting segment's
+    for (int c = 0; c < p.nc; ++c) {
+      Impl::Card &K = p.cards[static_cast<size_t>(c)];
+      for (int j = 0; j < nd; ++j) {
+        const size_t at = static_cast<size_t>(ds[static_cast<size_t>(j)] * S + segs[static_cast<size_t>(ds[static_cast<size_t>(j)])].rows - 1) * H;
+        add_norm(p.fab.compute(static_cast<size_t>(c)), 1, H, K.x1 + at, K.y + at, nullptr, K.head_norm, p.eps, p.head.card(c).out + static_cast<size_t>(j) * H, H);
+      }
+    }
+    p.head.lm_pick(nd);
+    p.fab.compute(0).memcpy(picks.data(), p.head.card(0).tokens, static_cast<size_t>(nd) * 4);
+  }
+  // the chain: one row per drafting sequence, from the pass before it (its normed hidden in `out`, its pick in the
+  // head's tokens, both read on the cards)
+  for (int i = 0; i < chains; ++i) {
+    int32_t *rec = p.pin_pos + (N + i * nd) * k::kSegRec;
+    need = 0;
+    for (int j = 0; j < nd; ++j) {
+      const MtpSeg &sg = segs[static_cast<size_t>(ds[static_cast<size_t>(j)])];
+      const int64_t at = sg.pos + sg.rows + i;
+      rec[j * k::kSegRec + k::kSegPos] = static_cast<int32_t>(at);
+      rec[j * k::kSegRec + k::kSegSlot] = sg.state;
+      need = std::max(need, at + 1);
+      p.states[static_cast<size_t>(sg.state)].ring_pos[at % k::kMlaRing] = -1;  // a draft's index row, not the text's
+    }
+    for (int c = 0; c < p.nc; ++c)
+      k::embed_gather(p.fab.compute(static_cast<size_t>(c)), p.head.embed_table(c), p.head.card(c).tokens, nd, H, 1, p.cards[static_cast<size_t>(c)].e);
+    p.queue_block(nd, true, rec, nd, nd > 1 ? 1 : 0, bound_of(need));
+    for (int c = 0; c < p.nc; ++c) {
+      Impl::Card &K = p.cards[static_cast<size_t>(c)];
+      add_norm(p.fab.compute(static_cast<size_t>(c)), nd, H, K.x1, K.y, nullptr, K.head_norm, p.eps, p.head.card(c).out, H);
+    }
+    p.head.lm_pick(nd);
+    p.fab.compute(0).memcpy(picks.data() + static_cast<size_t>(i + 1) * nd, p.head.card(0).tokens, static_cast<size_t>(nd) * 4);
+  }
+  p.queued = 1;
+  p.drain();  // one wait: the picks' copies above are queued before it
+  for (int j = 0; j < nd; ++j) {
+    std::vector<int32_t> &o = out[static_cast<size_t>(ds[static_cast<size_t>(j)])];
+    for (int i = 0; i < depth; ++i) o.push_back(picks[static_cast<size_t>(i * nd + j)]);
+  }
+  return out;
+}
+
+void GlmMtpDrafter::keep(int state, int head_row) {
+  if (state < 0 || state >= states() || head_row < 0 || head_row >= kRows) throw std::invalid_argument("glm53 mtp: keep: a state and a row of the head");
+  for (int c = 0; c < p_->nc; ++c)
+    p_->fab.compute(static_cast<size_t>(c)).memcpy(p_->cards[static_cast<size_t>(c)].keep + static_cast<size_t>(state) * p_->H,
+                                                 p_->head.card(c).out + static_cast<size_t>(head_row) * p_->H, static_cast<size_t>(p_->H) * 2);
+}
+
+size_t GlmMtpDrafter::snap_bytes() const { return kRingElems * 2 + static_cast<size_t>(p_->H) * 2; }
+
+void GlmMtpDrafter::snap_copy(int state, int card, void *host, bool save) {
+  if (state < 0 || state >= states()) throw std::invalid_argument("glm53 mtp: state " + std::to_string(state) + " of " + std::to_string(states()));
+  auto &q = p_->fab.compute(static_cast<size_t>(card));
+  const Impl::Card &K = p_->cards[static_cast<size_t>(card)];
+  char *h = static_cast<char *>(host);
+  const auto copy = [&](void *dev, size_t bytes) {
+    if (save) q.memcpy(h, dev, bytes);
+    else q.memcpy(dev, h, bytes);
+    h += bytes;
+  };
+  copy(K.lc.ring + static_cast<size_t>(state) * kRingElems, kRingElems * 2);
+  copy(K.keep + static_cast<size_t>(state) * p_->H, static_cast<size_t>(p_->H) * 2);
+}
+
+MtpCursor GlmMtpDrafter::cursor(int state) const {
+  const Impl::State &st = p_->states.at(static_cast<size_t>(state));
+  MtpCursor c;
+  c.pos = st.pos;
+  std::copy(std::begin(st.ring_pos), std::end(st.ring_pos), std::begin(c.ring_pos));
+  return c;
+}
+
+void GlmMtpDrafter::set_cursor(int state, const MtpCursor &c) {
+  Impl::State &st = p_->states.at(static_cast<size_t>(state));
+  st.pos = c.pos, st.last_draft = -1;
+  std::copy(std::begin(c.ring_pos), std::end(c.ring_pos), std::begin(st.ring_pos));
+}
+
+void GlmMtpDrafter::fork(int dst, int src, int64_t pos) {
+  if (dst < 0 || dst >= states() || src < 0 || src >= states() || pos < 0 || pos > p_->cap) throw std::invalid_argument("glm53 mtp: fork: two states and a position of the context");
+  if (dst == src) return;
+  const size_t P = p_->pages, n = static_cast<size_t>((pos + k::kMlaPage - 1) / k::kMlaPage), lat = k::mla_page_lat_elems(), kc = k::mla_page_kc_elems();
+  const size_t d = static_cast<size_t>(dst) * P, s = static_cast<size_t>(src) * P;
+  for (int c = 0; c < p_->nc; ++c) {
+    auto &q = p_->fab.compute(static_cast<size_t>(c));
+    const k::MlaCache &mc = p_->cards[static_cast<size_t>(c)].lc;
+    q.memcpy(mc.lat + d * lat, mc.lat + s * lat, n * lat * 2);
+    q.memcpy(mc.kc + d * kc, mc.kc + s * kc, n * kc * 2);
+  }
+}
+
 int64_t GlmMtpDrafter::vram_bytes(int card) const {
   const size_t c = static_cast<size_t>(card);
   return static_cast<int64_t>(p_->dense.stats().card_alloc.at(c)) + p_->experts->hot_bytes(card) + static_cast<int64_t>(p_->cards.at(c).bytes);
+}
+
+int64_t GlmMtpDrafter::state_bytes(int card) const {
+  (void)card;
+  return static_cast<int64_t>(p_->pages * (k::mla_page_lat_elems() + k::mla_page_kc_elems()) * 2 + p_->pages * 4 + kRingElems * 2 + static_cast<size_t>(p_->H) * 2);
 }
 
 }  // namespace xenithium::arch::glm53

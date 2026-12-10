@@ -8,15 +8,19 @@
 //   decode   one row per step
 // No KV pool (the slot owns the whole context). Greedy requests read the device picks. Sampling, penalties, logprobs and
 // prompt logprobs read the logits on the host (core::Sampler).
-// The prefix cache (a model with snap_capacity() > 0: glm53::Model with ModelOptions::snap_gib and no MTP drafter; else
-// off): the engine's snapshot calls go to the model's (model.hpp: the KDA states, the MLA rings and the position; a fork
-// copies the source's MLA pages). Snapshots sit at multiples of 64 positions (snap_align: an MLA page, and two steps of
-// 32 rows, so a continued prompt runs the steps a cold prefill runs).
+// The prefix cache (a model with snap_capacity() > 0: glm53::Model with ModelOptions::snap_gib; else off): the engine's
+// snapshot calls go to the model's (model.hpp: the KDA states, the MLA rings, the position and the drafter's state; a
+// fork copies the source's MLA pages). Snapshots sit at multiples of 64 positions (snap_align: an MLA page, and two
+// steps of 32 rows, so a continued prompt runs the steps a cold prefill runs). A state continues with any next token
+// (prefix_strict false): the drafter's pass of a sequence's last row waits for that token.
 // Speculative decoding (a model with spec_rows() > 1; else off): while one sequence decodes, a step verifies its token
 // and up to spec_rows() - 1 drafts as consecutive rows (verify), after the model saved the sequence's state. When the
 // engine keeps fewer rows than the step ran (accept), the model's spec_recover makes the state what one-row steps of
 // the kept tokens leave: a reply is the same with and without drafts. The drafts come from the model's draft(). While
-// more sequences decode, every one runs one row per step and none drafts.
+// more sequences decode, every one runs one row per step and none drafts, unless the model drafts in batches
+// (batch_depth(n) > 0): then a verify step carries a segment of each sequence (its token + up to batch_depth(n) drafts,
+// step_segs), each sequence recovers its own kept rows, and one draft_slots call drafts for all. The engine picks the
+// depth per number of sequences from its step times (depth_probe), or the model fixes it (batch_depth_fixed).
 //
 // StepAdapter is a template so that a host test can drive it with a fake model (tests/test_glm53_serve.cpp). M has
 // these members, as glm53::Model has them:
@@ -26,6 +30,10 @@
 // Optional, for speculative decoding (with step_slots and the slot arguments, as glm53::Model has them):
 //   int spec_rows() const;  void spec_save(int slot);  void spec_recover(int slot, int kept);
 //   std::vector<int32_t> draft(int slot, int row, int32_t next, int depth);   // model.hpp
+// Optional, for batched drafting (with the speculative members):
+//   int batch_depth(int sequences) const;  bool batch_depth_fixed() const;
+//   void step_segs(const int *slot, const int32_t *tokens, int n, int seg_rows);
+//   std::vector<std::vector<int32_t>> draft_slots(const int *slot, const int *row, const int32_t *next, const int *depth, int n);
 // Optional, for the prefix cache (with step_slots):
 //   int snap_capacity() const;  int snap_save(int slot);  void snap_restore(int slot, int id);
 //   void snap_fork(int dst, int src, int id);  void snap_free(int id);  bool snap_live(int slot) const;
@@ -69,7 +77,11 @@ class StepAdapter final : public core::StepModel {
   }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
-  int max_rows() const override { return std::max(slots(), spec_rows()); }
+  int max_rows() const override {
+    int rows = std::max(slots(), spec_rows());
+    for (int n = 2; n <= slots(); ++n) rows = std::max(rows, n * (1 + draft_depth(n)));
+    return rows;
+  }
   int prefill_chunk() const override { return chunk_; }
   // Called at the start of each sequence, before the model's begin_sequence (the server's per-request counts).
   void on_begin(std::function<void()> f) { on_begin_ = std::move(f); }
@@ -145,48 +157,73 @@ class StepAdapter final : public core::StepModel {
     if (on_begin_) on_begin_();
   }
   int snap_align() const override { return snap_capacity() > 0 ? 64 : 1; }
-  int draft_depth(int sequences) const override { return sequences == 1 ? std::max(0, spec_rows() - 1) : 0; }
+  int draft_depth(int sequences) const override {
+    if (sequences == 1) return std::max(0, spec_rows() - 1);
+    if constexpr (kBatch) return m_.batch_depth(sequences);
+    return 0;
+  }
+  bool depth_fixed(int sequences) const override {
+    if constexpr (kBatch) return sequences > 1 && m_.batch_depth_fixed();
+    (void)sequences;
+    return false;
+  }
+  bool depth_probe(int sequences) const override { return sequences > 1 && draft_depth(sequences) > 0; }
+  bool prefix_strict() const override { return false; }
   int64_t kv_ahead(int depth) const override { return 1 + depth; }  // the verify step's rows; draft() writes no position
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override {
     if constexpr (kSpec) {
-      if (depth > 0 && sequences == 1) return m_.draft(slot, last_, first, depth);
+      if (depth > 0) return m_.draft(slot, last_, first, depth);  // (several sequences: batch_depth's drafts)
     }
     (void)slot, (void)first, (void)depth, (void)sequences;
     return {};
   }
   void verify(const std::vector<SpecSeg> &segs) override {
     if constexpr (kSpec) {
-      vtok_.clear();
-      if (segs.size() == 1) {
-        const SpecSeg &s = segs[0];
-        check_slot(s.slot);
-        if (s.rows < 1 || s.rows > std::max(1, spec_rows())) throw std::invalid_argument("glm53 adapter: a verify segment of " + std::to_string(s.rows) + " rows");
-        vslot_ = s.slot;
-        vtok_.assign(s.tokens, s.tokens + s.rows);
-        if (s.rows > 1) m_.spec_save(s.slot);  // accept recovers from it when the engine keeps fewer rows
-        m_.step(s.tokens, s.rows, s.slot);
-        return;
-      }
-      std::vector<int> sl;
+      vslots_.clear();
+      const int n = static_cast<int>(segs.size());
+      vrows_ = n > 0 ? segs[0].rows : 0;
+      if (vrows_ < 1 || vrows_ > 1 + draft_depth(n)) throw std::invalid_argument("glm53 adapter: a verify of " + std::to_string(n) + " segments of " + std::to_string(vrows_) + " rows");
       std::vector<int32_t> tk;
       for (const SpecSeg &s : segs) {
-        if (s.rows != 1) throw std::invalid_argument("glm53 adapter: a verify of several sequences carries one row of each");
-        sl.push_back(s.slot);
-        tk.push_back(s.tokens[0]);
+        if (s.rows != vrows_) throw std::invalid_argument("glm53 adapter: a verify's segments carry the same rows");
+        check_slot(s.slot);
+        vslots_.push_back(s.slot);
+        tk.insert(tk.end(), s.tokens, s.tokens + s.rows);
       }
-      step(sl, tk.data());
+      if (vrows_ > 1)
+        for (const int sl : vslots_) m_.spec_save(sl);  // accept recovers from it when the engine keeps fewer rows
+      if (n == 1) {
+        m_.step(tk.data(), vrows_, vslots_[0]);
+      } else if (vrows_ == 1) {
+        m_.step_slots(vslots_.data(), tk.data(), n);
+      } else {
+        if constexpr (kBatch) m_.step_segs(vslots_.data(), tk.data(), n, vrows_);
+      }
     }
     (void)segs;
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     std::vector<std::vector<int32_t>> out(a.size());
     if constexpr (kSpec) {
-      if (a.size() != 1 || vtok_.empty()) return out;  // several sequences: one row each, all kept, no drafts
-      const int rows = static_cast<int>(vtok_.size()), n = a[0].n;
-      if (n < 1 || n > rows) throw std::invalid_argument("glm53 adapter: accept keeps " + std::to_string(n) + " of " + std::to_string(rows) + " rows");
-      if (n < rows) m_.spec_recover(vslot_, n);  // rejected drafts: the state after the kept rows
-      if (a[0].depth > 0) out[0] = m_.draft(vslot_, n - 1, a[0].next[n - 1], a[0].depth);
-      vtok_.clear();
+      if (a.size() != vslots_.size()) return out;  // no verify before it
+      const int N = static_cast<int>(a.size());
+      std::vector<int> row(a.size()), depth(a.size());
+      std::vector<int32_t> next(a.size());
+      bool drafts = false;
+      for (int k = 0; k < N; ++k) {
+        const size_t i = static_cast<size_t>(k);
+        const int n = a[i].n;
+        if (n < 1 || n > vrows_) throw std::invalid_argument("glm53 adapter: accept keeps " + std::to_string(n) + " of " + std::to_string(vrows_) + " rows");
+        if (n < vrows_) m_.spec_recover(vslots_[i], n);  // rejected drafts: the state after the kept rows
+        row[i] = k * vrows_ + n - 1, next[i] = a[i].next[n - 1], depth[i] = a[i].depth;
+        drafts |= depth[i] > 0;
+      }
+      if (N == 1 && drafts) {
+        out[0] = m_.draft(vslots_[0], row[0], next[0], depth[0]);
+      } else if (drafts) {  // (a model that does not draft in batches: one row each, all kept, no drafts)
+        if constexpr (kBatch) out = m_.draft_slots(vslots_.data(), row.data(), next.data(), depth.data(), N);
+      }
+      vslots_.clear();
     }
     return out;
   }
@@ -214,6 +251,12 @@ class StepAdapter final : public core::StepModel {
     m.spec_save(0);
     m.spec_recover(0, 1);
     m.draft(0, 0, int32_t{0}, 1);
+  };
+  static constexpr bool kBatch = kSpec && requires(M &m, const int *sl, const int32_t *t) {
+    m.batch_depth(2);
+    m.batch_depth_fixed();
+    m.step_segs(sl, t, 1, 1);
+    m.draft_slots(sl, sl, t, sl, 1);
   };
   static constexpr bool kSnap = kMulti && requires(M &m) {
     m.snap_capacity();
@@ -270,8 +313,8 @@ class StepAdapter final : public core::StepModel {
   int chunk_ = 0;
   int last_ = 0;            // row of the last prompt token in the last step of the last prefill call
   std::vector<float> all_;  // logits of one step [rows][vocab]
-  std::vector<int32_t> vtok_;  // the last verify's rows of one sequence (empty: one row of each of several, or none)
-  int vslot_ = 0;              // their slot
+  std::vector<int> vslots_;  // the last verify's slots, segment after segment (empty: none since the last accept)
+  int vrows_ = 0;            // its rows per segment
   std::function<void()> on_begin_;
 };
 
