@@ -1015,6 +1015,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    step_hold.pass();
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
@@ -1170,6 +1171,7 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    step_hold.pass();
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
@@ -1289,6 +1291,7 @@ class FakeModel final : public core::StepModel {
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
+  LoopHold step_hold;  // passed at the start of a decode step or verify
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
   struct PfCall {
     int slot, n, steps_before;
@@ -2029,11 +2032,11 @@ void test_prefill_merge() {
       e.submit(1, prompt_of(0, 6), p);
       for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       p.max_tokens = 10;
-      // One lock: all three are waiting when the engine opens its merge window. submit() one by one lets the
-      // loop drain between two of them and merge a pair instead, which is the flake this reported 1 run in 30.
-      std::vector<std::pair<uint64_t, std::vector<int32_t>>> trio;
-      for (int i = 0; i < 3; ++i) trio.emplace_back(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i));
-      e.submit_many(trio, p);
+      // the three prompts are queued while a decode step is held, so the loop takes all three in one iteration
+      fm.step_hold.arm();
+      const bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
+      for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+      fm.step_hold.release();
       for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
       e.cancel(3);
@@ -2044,7 +2047,7 @@ void test_prefill_merge() {
       e.cancel(1);
       e.stop();
       const bool same = c.toks[2] == solo_of(30, 60, 10, depth) && c.toks[4] == solo_of(32, 100, 10, depth);
-      expect(fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
+      expect(held && fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
              tag + ": three prompts beside a decoding request share one call in parts (" + std::to_string(fm.steps_between_parts) + " decode steps between its parts, " +
                  std::to_string(fm.errors) + " errors)");
       expect(fm.merge_rushed == 1 && fm.split_aborts == 0 && same,
