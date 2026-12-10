@@ -2,6 +2,7 @@
 #include "xenithium/arch/qwen38/settings.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/fp8_experts.hpp"   // kFp8Block (host-only)
+#include "xenithium/kernels/moe/i8_experts.hpp"    // kI8Block (host-only)
 
 #include <algorithm>
 #include <cmath>
@@ -116,6 +117,13 @@ Config Config::parse(const ModelConfig &mc) {
     if (ModelConfig::str_or(*q, "fmt", "e4m3") != "e4m3") invariant("quantization_config.fmt (only e4m3)");
     c.experts_format = Config::ExpertFormat::fp8;
     c.w_bits = 8, c.w_group = block, c.w_sym = true, c.w_packing = "fp8_e4m3_block";
+  } else if (q && ModelConfig::str_or(*q, "quant_method", "") == "xenithium-int8-row") {
+    // Signed int8 experts with one fp32 scale per output row (xenithium-bake rtn --bits 8, assemble --expert-bits 8).
+    c.w_packing = ModelConfig::str_or(*q, "packing_format", "");
+    if (ModelConfig::need_int(*q, "bits") != 8 || !ModelConfig::need_bool(*q, "sym") || c.w_packing != "xenithium:w8r1")
+      invariant("quantization_config of xenithium-int8-row (want bits 8, sym true, packing_format xenithium:w8r1)");
+    c.experts_format = Config::ExpertFormat::int8;
+    c.w_bits = 8, c.w_group = kernels::kI8Block, c.w_sym = true;
   } else if (q) {
     c.w_bits = as_int(ModelConfig::need_int(*q, "bits"), "quantization_config.bits");
     c.w_group = as_int(ModelConfig::need_int(*q, "group_size"), "quantization_config.group_size");
@@ -145,8 +153,9 @@ Config Config::parse(const ModelConfig &mc) {
   if (c.q_heads % c.kv_heads) invariant("num_attention_heads not a multiple of num_key_value_heads");
   if (c.lin_v_heads % c.lin_k_heads) invariant("linear value heads not a multiple of key heads");
   if (c.output_gate != "sigmoid") invariant("output_gate_type '" + c.output_gate + "' (only sigmoid is implemented)");
-  if (!c.fp8_experts() && (c.w_bits != 4 || c.w_group != 128 || !c.w_sym)) invariant("experts must be symmetric int4, group 128 (or FP8 128 x 128 blocks)");
-  if (!c.fp8_experts() && c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
+  if (!c.w8_experts() && (c.w_bits != 4 || c.w_group != 128 || !c.w_sym))
+    invariant("experts must be symmetric int4, group 128 (or FP8 128 x 128 blocks, or int8 rows)");
+  if (!c.w8_experts() && c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
   if (const json::Value *n = t.get("norm_topk_prob"); n && n->is_bool() && !n->b) invariant("norm_topk_prob false (the router renormalises its top-k)");
   if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
   if (c.ngram < 2 || c.ple_heads() * c.ple_head_dim() != c.ple_dim) invariant("ple_embed_dim is not heads x head_dim");
@@ -212,8 +221,9 @@ class Qwen38 final : public model::Arch {
       << "  GDN: " << c_.lin_k_heads << " k / " << c_.lin_v_heads << " v heads x " << c_.lin_k_dim << "/" << c_.lin_v_dim
       << ", conv " << c_.conv_kernel << "\n"
       << "  MoE: " << c_.experts << " experts top-" << c_.topk << ", inter " << c_.moe_inter << ", shared " << c_.shared_inter
-      << (c_.fp8_experts() ? "; FP8 e4m3, " + std::to_string(c_.w_group) + " x " + std::to_string(c_.w_group) + " block scales\n"
-                           : "; int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" +
+      << (c_.fp8_experts()    ? "; FP8 e4m3, " + std::to_string(c_.w_group) + " x " + std::to_string(c_.w_group) + " block scales\n"
+          : c_.int8_experts() ? std::string("; int8 sym, one scale per output row (") + c_.w_packing + ")\n"
+                              : "; int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" +
                                  c_.w_packing + ")" + (c_.experts_format == Config::ExpertFormat::bf16 ? " [BF16 source]" : "") + "\n")
       << "  hyper-connections: " << c_.hc << " streams, low rank " << c_.hc_lowrank << "\n"
       << "  PLE: config ple_layer_ids [" << c_.ple_layer_ids[0] << "] -> decoder layer " << c_.ple_layer << "; " << c_.ngram
@@ -407,6 +417,17 @@ class Qwen38 final : public model::Arch {
           }
           want(p + "down_proj.weight", DType::f8_e4m3, {H, I});
           want(p + "down_proj.weight_scale_inv", DType::f32, {(H + B - 1) / B, (I + B - 1) / B});
+        }
+        return;
+      case Config::ExpertFormat::int8:  // weight [out][in] + weight_scale [out]
+        for (int e = 0; e < c_.experts; ++e) {
+          const std::string p = prefix + std::to_string(e) + ".";
+          for (const char *proj : {"gate_proj.", "up_proj."}) {
+            want(p + proj + "weight", DType::i8, {I, H});
+            want(p + proj + "weight_scale", DType::f32, {I});
+          }
+          want(p + "down_proj.weight", DType::i8, {H, I});
+          want(p + "down_proj.weight_scale", DType::f32, {H});
         }
         return;
       case Config::ExpertFormat::int4:  // GPTQ: qweight / qzeros / scales, k-major
@@ -680,10 +701,12 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   }
 
   // Routed experts as the card stores them: int4 codes + fp16 group scales (the checkpoint's qzeros are not stored:
-  // symmetric, zero fixed by the format - the loader checks them), or FP8 codes + fp32 block scales.
+  // symmetric, zero fixed by the format - the loader checks them), FP8 codes + fp32 block scales, or int8 codes + fp32
+  // row scales.
   {
     const std::string e0 = L(0, "mlp.experts.0.");
-    const char *codes = c_.fp8_experts() ? "weight" : "qweight", *scales = c_.fp8_experts() ? "weight_scale_inv" : "scales";
+    const char *codes = c_.w8_experts() ? "weight" : "qweight";
+    const char *scales = c_.fp8_experts() ? "weight_scale_inv" : c_.int8_experts() ? "weight_scale" : "scales";
     double eb = 0;
     for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
       eb += static_cast<double>(ck.at(e0 + proj + codes).bytes + ck.at(e0 + proj + scales).bytes);
@@ -720,7 +743,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
 model::ArchEntry entry() {
   return {
       "qwen38",
-      "Qwen4-Exp (Qwen3.8-Flash-Next qwen4_exp, Qwen4 qwen4_moe): hybrid GDN + sparse-indexed GQA, int4 / FP8 MoE, hyper-connections, PLE",
+      "Qwen4-Exp (Qwen3.8-Flash-Next qwen4_exp, Qwen4 qwen4_moe): hybrid GDN + sparse-indexed GQA, int4 / FP8 / int8 MoE, hyper-connections, PLE",
       "Flash-Next MoE",
       "qwen4_exp",
       [](const ModelConfig &mc) {

@@ -98,13 +98,14 @@ struct Model::Graphs {
 };
 
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
-  if (!cfg.fp8_experts()) return std::nullopt;
-  const std::string fp8 = "FP8 experts run the W8A16 kernels only";
+  if (!cfg.w8_experts()) return std::nullopt;
+  const bool i8 = cfg.int8_experts();  // its prompt reads also run W8A8 (prefill_moe_a8; the server's XEN_W8_EXPERT_ACT=int8)
+  const std::string fp8 = i8 ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)" : "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
-  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % kernels::kFp8Block)
-    return fp8 + ": each card's moe_intermediate_size slice must be whole " + std::to_string(kernels::kFp8Block) + "-column scale blocks (" +
+  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % kernels::kFp8Block || cfg.hidden % kernels::kFp8Block)
+    return fp8 + ": hidden_size and each card's moe_intermediate_size slice must be whole " + std::to_string(kernels::kFp8Block) + "-column blocks (" +
            std::to_string(cfg.moe_inter) + " over " + std::to_string(cards) + " cards)";
-  if (opt.prefill_moe_a8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
+  if (opt.prefill_moe_a8 && !i8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
   if (opt.decode_moe_a8 > 0) return fp8 + ", not the W4A8 decode experts (--decode-moe w4a8; take auto or w4a16)";
   if (opt.moe_rotate) return fp8 + ": they have no rotated basis (moe_rotate)";
@@ -269,7 +270,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // memory. The dense reads run ahead of their packing (kDenseReadAhead groups) so the drive stays busy from the
   // first read to the last.
   // (the baked native blobs are TP2's halves: TP1 / TP4 pack from the checkpoint)
-  const bool early_reads = !opt.calib && reads_experts_ahead(dir, opt.moe_tp, static_cast<int>(fab.size()));
+  const bool early_reads = !opt.calib && reads_experts_ahead(dir, opt.moe_tp, static_cast<int>(fab.size()), cfg_.int8_experts());
   std::promise<void> dense_read;  // set by the dense reader after its last read
   dense_ = std::make_unique<load::DenseStore>(fab);
   if (early_reads) {
@@ -835,7 +836,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   so.hash = opt.verify_experts;
   // A baked model's prepacked TP blobs (native_blob_dir), when they match
   // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
-  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir).value_or("");  // TP2's halves only
+  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir, cfg_.int8_experts()).value_or("");  // TP2's halves only
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
@@ -2615,7 +2616,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
   if (!opt.moe_tp) return refuse("needs the expert TP layout");
   if (ms_.shape.rot || ms_.shape.a8) return refuse("needs the W4A16 decode experts without rotation");
-  if (ms_.shape.fp8()) return refuse("its kernels read int4 experts, not FP8");
+  if (ms_.shape.w8()) return refuse("its kernels read int4 experts, not FP8 or int8");
   // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
   // experts then stream over PCIe as at moe_cpu off)
   if (k::moe_tp_piece(cfg_.moe_inter / nc_) != 64) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");

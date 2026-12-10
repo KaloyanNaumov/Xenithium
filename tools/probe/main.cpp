@@ -1684,7 +1684,7 @@ int cmd_store(const Options &o) {
   so.hot_per_card = hot;
   so.pack_threads = o.threads;
   so.hash = o.verify != 0;
-  if (o.moe_tp) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model).value_or("");
+  if (o.moe_tp) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model, cfg.int8_experts()).value_or("");
   std::printf("experts: %s, %s\n", o.moe_tp ? "TP (1/2 of every expert per card)" : "EP", so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
   std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld experts hot per card%s\n",
               p.vram_gib, p.reserve_gib, static_cast<long long>(p.context), p.seqs, p.kv_bytes == 1 ? "8-bit" : "bf16", p.drafter ? " + drafter" : "",

@@ -18,9 +18,9 @@ xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
   XL      gdn_scan.cpp gdn_core16.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_i8.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp
-  REF     moe_cpu.cpp fp8_experts.cpp)
+  REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp)
 xenithium_kernel_family(residual
   SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp)
 xenithium_kernel_family(embed
@@ -38,6 +38,10 @@ xenithium_kernel_family(encoder
   REF     vit_ref.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# the 8-bit experts' kernels keep their written order (the scaled k sums, silu) in every row tier's instance: the fast
+# floating point groups products per instance, and a row's bits must not depend on the tier or the launch that carries it
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_fp8.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_i8.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 # Weight packers and the exact CPU references: host code shared by kernels, loaders and tests.
 add_library(xenithium_pack STATIC pack.cpp ${XENITHIUM_KERNELS_REF})

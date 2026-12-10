@@ -66,10 +66,14 @@ struct Config {
   //         layer's too, as F8_E4M3 [out][in] + F32 weight_scale_inv [out / 128][in / 128] (value = code x scale, one
   //         scale per kernels::kFp8Block square), the trunk BF16; the W8A16 kernels (kernels/moe/moe_fp8.hpp) serve
   //         it as the quality reference: tensor-parallel experts, no W4A8, no rotation, steps of at most 32 rows.
+  //   int8  quantization_config.quant_method "xenithium-int8-row" (xenithium-bake rtn --bits 8): every routed expert,
+  //         the MTP layer's too, as I8 [out][in] + F32 weight_scale [out] (value = code x scale, one scale per output
+  //         row, scale = max|row| / 127; kernels/moe/i8_experts.hpp), the trunk BF16; the int8 kernels
+  //         (kernels/moe/moe_i8.hpp) serve it under FP8's limits, on W8A16 or (prompt reads, opt-in) W8A8.
   //   bf16  no quantization_config: fused BF16 experts, the bake's input (validate() checks the fused tensors).
-  enum class ExpertFormat : uint8_t { int4, fp8, bf16 };
+  enum class ExpertFormat : uint8_t { int4, fp8, bf16, int8 };
   ExpertFormat experts_format = ExpertFormat::int4;
-  int w_bits = 0, w_group = 0;  // int4: 4 / 128; fp8: 8 / kernels::kFp8Block (the group checks hold for both)
+  int w_bits = 0, w_group = 0;  // int4: 4 / 128; fp8 and int8: 8 / 128 (the kernels' block; the group checks hold for all)
   bool w_sym = false;
   std::string w_packing;
   // quantization_config.act_bits: 8 = the experts were tuned for int8 activations (the AutoRound W4A8
@@ -77,6 +81,8 @@ struct Config {
   int act_bits = 16;
   bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64"
   bool fp8_experts() const { return experts_format == ExpertFormat::fp8; }
+  bool int8_experts() const { return experts_format == ExpertFormat::int8; }
+  bool w8_experts() const { return fp8_experts() || int8_experts(); }  // an 8-bit format: per-card TP blobs, its own kernels
 
   int64_t bos = -1;
   std::vector<int64_t> eos;

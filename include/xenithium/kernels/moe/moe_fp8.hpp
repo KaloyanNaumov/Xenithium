@@ -4,9 +4,10 @@
 // (decode, bf16 under MoeShape::down_bf16) or bf16 (moe_rows). The blob is fp8_experts.hpp's per-card TP layout.
 //
 // moe_decode and moe_rows call these for the routed slots when MoeShape::fp8; routing, the shared expert, the combine
-// and the wires are the int4 path's launches. One kernel shape per launch: 8-row DPAS blocks (a slot's / segment's rows
-// packed in ascending order, the tail repeating the last row, never stored), no row tiers, no W4A8, no rotation. This
-// build is the quality reference, not the fast path. Host reference: fp8_gate_up_ref / fp8_down_ref (fp8_experts.hpp).
+// and the wires are the int4 path's launches. A slot's / segment's rows are packed in ascending order into blocks of 8;
+// a block of 1, 2, 3-4 or 5-8 rows computes on a DPAS repeat count of 1, 2, 4 or 8 (the row tiers of w8_rows.hpp; a
+// short tier's tail repeats the last row and is never stored). A row's sums do not depend on its tier: the same bits
+// as the 8-row body. No W4A8, no rotation. Host reference: fp8_gate_up_ref / fp8_down_ref (fp8_experts.hpp).
 #pragma once
 
 #include <cstddef>

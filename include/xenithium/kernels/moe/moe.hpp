@@ -58,7 +58,7 @@ inline constexpr int kMoeMaskBits = 32;                      // rows per word of
 inline constexpr int kMoeMaskWords = kMoeRows / kMoeMaskBits;  // words of a slot's row mask at the capacity
 
 // The routed experts' weight format (MoeShape::format).
-enum class MoeWeightFormat : uint8_t { w4, fp8 };
+enum class MoeWeightFormat : uint8_t { w4, fp8, i8 };
 
 struct MoeShape {
   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
@@ -100,10 +100,14 @@ struct MoeShape {
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
   // How the routed experts' blobs hold their weights: w4 = the int4 blobs above (moe_tp_layout / the EP blob); fp8 = E4M3
-  // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16), which needs tp and none of rot, a8,
-  // w4_bias, the CPU path or steps past 32 rows (moe_decode and moe_rows refuse them).
+  // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16); i8 = signed int8 with one scale per
+  // output row (moe_i8.hpp: i8_experts.hpp's TP blobs, W8A16, and W8A8 in moe_rows when its a8 is set). Both 8-bit
+  // formats need tp and none of rot, w4_bias, the CPU path, decode a8 or steps past 32 rows (moe_decode and moe_rows
+  // refuse them).
   MoeWeightFormat format = MoeWeightFormat::w4;
   bool fp8() const { return format == MoeWeightFormat::fp8; }
+  bool i8() const { return format == MoeWeightFormat::i8; }
+  bool w8() const { return format != MoeWeightFormat::w4; }  // an 8-bit format: its own routed kernels
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)

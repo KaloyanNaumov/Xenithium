@@ -242,7 +242,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
     }
     R.moe_lanes = static_cast<int>(m < kPfMoeTwoCallRows ? R.lanes.size() : (R.lanes.size() + 1) / 2);
     const Card &K0 = *cards_[0];
-    R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
+    R.moe_routed = opt_.prefill_moe_a8 && !ms_.shape.w8() && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
     R.gdn_owner = K0.pf.gx_q != nullptr;
   }
   const int32_t *tk = R.tokens.data();

@@ -7,6 +7,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "w8_rows.hpp"
 #include "xenithium/kernels/tile/fp8_tile.hpp"
 
 namespace xenithium::kernels {
@@ -15,9 +16,16 @@ namespace {
 namespace esimd = sycl::ext::intel::esimd;
 using bf16 = moe_bf16;
 
-constexpr int kW = 16;      // columns per tile
-constexpr int kGroup = 128;  // k per block (= the scale block)
-constexpr int kR = 8;       // rows per DPAS chain
+using w8::a_rows;
+using w8::by_row_tier;
+using w8::Geo;
+using w8::geo_of;
+using w8::kGroup;
+using w8::kR;
+using w8::kW;
+using w8::mask_rows;
+using w8::seg_rows;
+using w8::sigmoid_v;
 constexpr int kAcc = kR * kW;
 constexpr int kSeg = kMoeSegRows;
 constexpr float kWiden = fp8t::kWidenScale;  // widen gives w x 2^-8
@@ -28,43 +36,6 @@ class Fp8DownK;
 class Fp8RowsGateUpK;
 class Fp8RowsDownK;
 
-template <int N>
-inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
-  return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
-}
-
-// The kR rows of a slot's mask after its first `skip` rows, ascending; the tail repeats the last row. Returns the rows
-// stored (<= 0: none).
-inline int mask_rows(uint32_t mask, int skip, int (&rows)[kR]) SYCL_ESIMD_FUNCTION {
-  const int total = __builtin_popcount(mask);
-  for (int i = 0; i < skip && mask != 0u; ++i) mask &= mask - 1u;
-  int last = 0;
-#pragma unroll
-  for (int i = 0; i < kR; ++i) {
-    last = mask != 0u ? __builtin_ctz(mask) : last;
-    rows[i] = last;
-    mask &= mask - 1u;  // 0 stays 0
-  }
-  return total - skip;
-}
-
-// kR rows of a bf16 matrix (row r at p + rows[r] * ld) -> one 128-k A operand.
-inline esimd::simd<bf16, kR * kGroup> a_rows(const bf16 *p, size_t ld, const int (&rows)[kR]) SYCL_ESIMD_FUNCTION {
-  esimd::simd<bf16, kR * kGroup> a;
-#pragma unroll
-  for (int r = 0; r < kR; ++r) a.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(p + static_cast<size_t>(rows[r]) * ld);
-  return a;
-}
-
-struct Geo {
-  int H, I, TI, G, CB, HB, T, HW;
-};
-Geo geo_of(const MoeShape &s) {
-  Geo g;
-  g.H = s.hidden, g.I = s.inter_local(), g.TI = g.I / kW, g.G = g.H / kGroup, g.CB = g.I / kGroup, g.HB = g.H / kGroup, g.T = g.H / kW;
-  g.HW = std::max(s.inter, s.shared_inter);
-  return g;
-}
 void check(const MoeShape &s, const char *who) {
   if (!s.tp || s.hidden % kGroup || s.inter_local() % kGroup || s.rot || s.a8)
     throw std::invalid_argument(std::string(who) + ": FP8 experts need the TP layout, 128-multiple hidden and per-card inter, no rot / a8");
@@ -87,42 +58,48 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int live, 
         if (u >= rt->count) return;  // every exit is uniform per work-group
         const uint8_t *blob = rt->blob[u];
         if (!blob) return;
-        int rows[kR];
-        const int n = mask_rows(rt->mask[u], b * kR, rows);
+        const uint32_t mask = rt->mask[u];
+        const int n = __builtin_popcount(mask) - b * kR;  // this block's rows and those after it
         if (n <= 0) return;
         const uint8_t *codes = blob + lay.gu_codes;
         const float *scl = reinterpret_cast<const float *>(blob + lay.gu_scales);
         const int cb = j * kW / kGroup;
-        esimd::simd<float, kAcc> ag(0.f), au(0.f);
-        for (int g = part * gm.G / KS; g < (part + 1) * gm.G / KS; ++g) {
-          const esimd::simd<bf16, kR * kGroup> a = a_rows(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
-          const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
-          const float sg = scl[g * 2 * gm.CB + cb] * kWiden, su = scl[g * 2 * gm.CB + gm.CB + cb] * kWiden;
-          ag += fp8t::dot<kR>(bg, a) * sg;
-          au += fp8t::dot<kR>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * su;
-        }
-        if constexpr (KS > 1) {
-          esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(2 * part * kAcc * sizeof(float)), ag);
-          esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>((2 * part + 1) * kAcc * sizeof(float)), au);
-          esimd::barrier();
-          if (part != 0) return;
-          ag = esimd::simd<float, kAcc>(0.f), au = esimd::simd<float, kAcc>(0.f);
-#pragma unroll
-          for (int p = 0; p < KS; ++p) {
-            ag += esimd::slm_block_load<float, kAcc>(static_cast<uint32_t>(2 * p * kAcc * sizeof(float)));
-            au += esimd::slm_block_load<float, kAcc>(static_cast<uint32_t>((2 * p + 1) * kAcc * sizeof(float)));
+        // The block on its row tier (uniform per work-group): M rows per DPAS call, the same sums per row.
+        by_row_tier(n, [&]<int M>() SYCL_ESIMD_FUNCTION {
+          constexpr int kA = M * kW;
+          int rows[M];
+          mask_rows<M>(mask, b * kR, rows);
+          esimd::simd<float, kA> ag(0.f), au(0.f);
+          for (int g = part * gm.G / KS; g < (part + 1) * gm.G / KS; ++g) {
+            const esimd::simd<bf16, M * kGroup> a = a_rows<M>(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
+            const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
+            const float sg = scl[g * 2 * gm.CB + cb] * kWiden, su = scl[g * 2 * gm.CB + gm.CB + cb] * kWiden;
+            ag += fp8t::dot<M>(bg, a) * sg;
+            au += fp8t::dot<M>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * su;
           }
-        }
-        const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(ag);
-        const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(au);
-        esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
-        bf16 *hp = hbuf + static_cast<size_t>(u) * shape * gm.HW + j * kW;
+          if constexpr (KS > 1) {
+            esimd::slm_block_store<float, kA>(static_cast<uint32_t>(2 * part * kAcc * sizeof(float)), ag);
+            esimd::slm_block_store<float, kA>(static_cast<uint32_t>((2 * part + 1) * kAcc * sizeof(float)), au);
+            esimd::barrier();
+            if (part != 0) return;
+            ag = esimd::simd<float, kA>(0.f), au = esimd::simd<float, kA>(0.f);
 #pragma unroll
-        for (int r = 0; r < kR; ++r) {
-          if (r >= n) break;
-          const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-          v.copy_to(hp + static_cast<size_t>(rows[r]) * gm.HW);
-        }
+            for (int p = 0; p < KS; ++p) {
+              ag += esimd::slm_block_load<float, kA>(static_cast<uint32_t>(2 * p * kAcc * sizeof(float)));
+              au += esimd::slm_block_load<float, kA>(static_cast<uint32_t>((2 * p + 1) * kAcc * sizeof(float)));
+            }
+          }
+          const esimd::simd<float, kA> gb = esimd::simd<bf16, kA>(ag);
+          const esimd::simd<float, kA> ub = esimd::simd<bf16, kA>(au);
+          esimd::simd<bf16, kA> hv = gb * sigmoid_v<kA>(gb) * ub;
+          bf16 *hp = hbuf + static_cast<size_t>(u) * shape * gm.HW + j * kW;
+#pragma unroll
+          for (int r = 0; r < M; ++r) {
+            if (r >= n) break;
+            const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
+            v.copy_to(hp + static_cast<size_t>(rows[r]) * gm.HW);
+          }
+        });
       });
 }
 
@@ -143,35 +120,32 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int live, con
     if (t >= gm.T || u >= rt->count) return;
     const uint8_t *blob = rt->blob[u];
     if (!blob) return;
-    int rows[kR];
-    const int n = mask_rows(rt->mask[u], b * kR, rows);
+    const uint32_t mask = rt->mask[u];
+    const int n = __builtin_popcount(mask) - b * kR;
     if (n <= 0) return;
     const uint8_t *codes = blob + lay.dn_codes;
     const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
     const bf16 *hp = hbuf + static_cast<size_t>(u) * shape * gm.HW;
     const int cb = t * kW / kGroup;
-    esimd::simd<float, kAcc> acc(0.f);
-    for (int g = 0; g < gm.CB; ++g) {
-      const esimd::simd<bf16, kR * kGroup> a = a_rows(hp + static_cast<size_t>(g) * kGroup, gm.HW, rows);
-      acc += fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
-    }
-    if (round_y) acc = esimd::simd<bf16, kAcc>(acc);
-    float *pp = part + static_cast<size_t>(u) * shape * gm.H + t * kW;
+    by_row_tier(n, [&]<int M>() SYCL_ESIMD_FUNCTION {
+      constexpr int kA = M * kW;
+      int rows[M];
+      mask_rows<M>(mask, b * kR, rows);
+      esimd::simd<float, kA> acc(0.f);
+      for (int g = 0; g < gm.CB; ++g) {
+        const esimd::simd<bf16, M * kGroup> a = a_rows<M>(hp + static_cast<size_t>(g) * kGroup, gm.HW, rows);
+        acc += fp8t::dot<M>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
+      }
+      if (round_y) acc = esimd::simd<bf16, kA>(acc);
+      float *pp = part + static_cast<size_t>(u) * shape * gm.H + t * kW;
 #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-      if (r >= n) break;
-      const esimd::simd<float, kW> v = acc.template select<kW, 1>(r * kW);
-      v.copy_to(pp + static_cast<size_t>(rows[r]) * gm.H);
-    }
+      for (int r = 0; r < M; ++r) {
+        if (r >= n) break;
+        const esimd::simd<float, kW> v = acc.template select<kW, 1>(r * kW);
+        v.copy_to(pp + static_cast<size_t>(rows[r]) * gm.H);
+      }
+    });
   });
-}
-
-// The rows of half hb (8 list rows) of a segment [p0, p0 + n): list positions, the tail repeating the last.
-inline int seg_rows(int p0, int n, int hb, int (&pos)[kR]) SYCL_ESIMD_FUNCTION {
-  const int m = n - hb * kR;
-#pragma unroll
-  for (int r = 0; r < kR; ++r) pos[r] = p0 + hb * kR + (r < m ? r : m - 1);
-  return m;
 }
 
 }  // namespace
@@ -218,31 +192,35 @@ sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs
     if (sid >= seg_n[0]) return;
     const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
     const int e = sp[0], p0 = sp[1], n = sp[2];
-    int pos[kR], rows[kR];
-    const int m = seg_rows(p0, n, hb, pos);
+    const int m = n - hb * kR;  // this half's rows and those after it
     if (m <= 0) return;
-#pragma unroll
-    for (int r = 0; r < kR; ++r) rows[r] = row[pos[r]];
     const uint8_t *blob = blobs[e];
     const uint8_t *codes = blob + lay.gu_codes;
     const float *scl = reinterpret_cast<const float *>(blob + lay.gu_scales);
     const int cb = j * kW / kGroup;
-    esimd::simd<float, kAcc> ag(0.f), au(0.f);
-    for (int g = 0; g < gm.G; ++g) {
-      const esimd::simd<bf16, kR * kGroup> a = a_rows(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
-      const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
-      ag += fp8t::dot<kR>(bg, a) * (scl[g * 2 * gm.CB + cb] * kWiden);
-      au += fp8t::dot<kR>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * (scl[g * 2 * gm.CB + gm.CB + cb] * kWiden);
-    }
-    const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(ag);
-    const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(au);
-    esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
+    by_row_tier(m, [&]<int M>() SYCL_ESIMD_FUNCTION {
+      constexpr int kA = M * kW;
+      int pos[M], rows[M];
+      seg_rows<M>(p0, n, hb, pos);
 #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-      if (r >= m) break;
-      const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-      v.copy_to(hbuf + static_cast<size_t>(pos[r]) * gm.I + j * kW);
-    }
+      for (int r = 0; r < M; ++r) rows[r] = row[pos[r]];
+      esimd::simd<float, kA> ag(0.f), au(0.f);
+      for (int g = 0; g < gm.G; ++g) {
+        const esimd::simd<bf16, M * kGroup> a = a_rows<M>(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
+        const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
+        ag += fp8t::dot<M>(bg, a) * (scl[g * 2 * gm.CB + cb] * kWiden);
+        au += fp8t::dot<M>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * (scl[g * 2 * gm.CB + gm.CB + cb] * kWiden);
+      }
+      const esimd::simd<float, kA> gb = esimd::simd<bf16, kA>(ag);
+      const esimd::simd<float, kA> ub = esimd::simd<bf16, kA>(au);
+      esimd::simd<bf16, kA> hv = gb * sigmoid_v<kA>(gb) * ub;
+#pragma unroll
+      for (int r = 0; r < M; ++r) {
+        if (r >= m) break;
+        const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
+        v.copy_to(hbuf + static_cast<size_t>(pos[r]) * gm.I + j * kW);
+      }
+    });
   });
 }
 
@@ -262,25 +240,29 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
     if (sid >= seg_n[0]) return;
     const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
     const int e = sp[0], p0 = sp[1], n = sp[2];
-    int pos[kR];
-    const int m = seg_rows(p0, n, hb, pos);
+    const int m = n - hb * kR;
     if (m <= 0) return;
     const uint8_t *blob = blobs[e];
     const uint8_t *codes = blob + lay.dn_codes;
     const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
     const int cb = t * kW / kGroup;
-    esimd::simd<float, kAcc> acc(0.f);
-    for (int g = 0; g < gm.CB; ++g) {
-      const esimd::simd<bf16, kR * kGroup> a = a_rows(hbuf + static_cast<size_t>(g) * kGroup, gm.I, pos);
-      acc += fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
-    }
-    esimd::simd<bf16, kAcc> yb = acc;  // y in bf16, as the int4 rows path
+    by_row_tier(m, [&]<int M>() SYCL_ESIMD_FUNCTION {
+      constexpr int kA = M * kW;
+      int pos[M];
+      seg_rows<M>(p0, n, hb, pos);
+      esimd::simd<float, kA> acc(0.f);
+      for (int g = 0; g < gm.CB; ++g) {
+        const esimd::simd<bf16, M * kGroup> a = a_rows<M>(hbuf + static_cast<size_t>(g) * kGroup, gm.I, pos);
+        acc += fp8t::dot<M>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
+      }
+      esimd::simd<bf16, kA> yb = acc;  // y in bf16, as the int4 rows path
 #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-      if (r >= m) break;
-      const esimd::simd<bf16, kW> v = yb.template select<kW, 1>(r * kW);
-      v.copy_to(y + static_cast<size_t>(pos[r]) * gm.H + t * kW);
-    }
+      for (int r = 0; r < M; ++r) {
+        if (r >= m) break;
+        const esimd::simd<bf16, kW> v = yb.template select<kW, 1>(r * kW);
+        v.copy_to(y + static_cast<size_t>(pos[r]) * gm.H + t * kW);
+      }
+    });
   });
 }
 

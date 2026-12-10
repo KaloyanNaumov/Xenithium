@@ -275,7 +275,8 @@ struct ModelOptions {
   int qsa_prefill_rows = kernels::kQsaRowsBatch;
   // Prefill MoE numerics: true = W4A8 (x and h quantised to int8 per row and group, s8 x s4 DPAS); false = W4A16 (bf16
   // activations, the numerics the bit-exact gates check). The served model runs W4A16 only: the default is false (W4A8
-  // stays as an A/B switch for the probes and the calibration tool).
+  // stays as an A/B switch for the probes and the calibration tool). With int8 experts (Config::int8_experts) true =
+  // W8A8: s8 x s8 DPAS on the same activation quantiser (kernels/moe/moe_i8.hpp; the server's XEN_W8_EXPERT_ACT=int8).
   bool prefill_moe_a8 = false;
   // W4A16 prefill experts with the int4 widen's offset outside the DPAS operand (MoeShape:w4_bias): fewer instructions
   // in gate_up, not the same bits (a numerics change, opt-in). No effect with prefill_moe_a8.
@@ -376,7 +377,8 @@ struct ModelOptions {
 
 // Why `opt` on `cards` cards cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
-// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. The serving backend refuses such options
+// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. int8 experts (ExpertFormat::int8,
+// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
 

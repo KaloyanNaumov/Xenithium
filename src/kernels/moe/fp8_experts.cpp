@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "exact_sum.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace xenithium::kernels {
@@ -26,35 +27,6 @@ inline size_t in_block(int kk, int lane) {
 // The kernels widen a code to e4m3 x 2^-8 (fp8_tile.hpp) and fold the 2^8 into the block scale.
 constexpr float kWidenScale = 256.f;
 constexpr double kWidenUnit = 1.0 / 256.0;
-constexpr int kFp32Significand = 24;
-constexpr int kDoubleSignificand = 53;
-
-// The exponent of a nonzero finite v's lowest set bit.
-int lowest_bit_exponent(double v) {
-  int e = 0;
-  const double m = std::frexp(std::fabs(v), &e);  // |v| = m 2^e, m in [0.5, 1)
-  const auto bits = static_cast<uint64_t>(std::ldexp(m, kDoubleSignificand));
-  return e - kDoubleSignificand + std::countr_zero(bits);
-}
-
-// A sum formed exactly in double, and whether every order of it in fp32 gives the same bits: true with at most one
-// nonzero term, or with every term a multiple of a common 2^L and the magnitudes adding to at most 2^24 of those, so
-// every partial sum is an integer multiple of 2^L inside fp32's significand.
-struct ExactSum {
-  double sum = 0, magnitude = 0;
-  int lowest = INT_MAX, nonzero = 0;
-  void add(double term, int lowest_bit) {
-    if (term == 0) return;
-    sum += term;
-    magnitude += std::fabs(term);
-    lowest = std::min(lowest, lowest_bit);
-    ++nonzero;
-  }
-  void add(double term) {
-    if (term != 0) add(term, lowest_bit_exponent(term));
-  }
-  [[nodiscard]] bool order_free() const { return nonzero <= 1 || magnitude <= std::ldexp(1.0, kFp32Significand + lowest); }
-};
 
 // One code's widened value and its lowest set bit, by code.
 struct WidenedCodes {

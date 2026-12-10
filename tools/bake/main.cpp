@@ -4,8 +4,8 @@
 // Builds the calibration mix (calib.hpp) and writes it as an XCB1 token file.
 // xenithium-bake synth --src BF16_DIR [...] (synth.cpp)
 // AutoRound on one real layer's experts with synthetic inputs: RTN vs tuned.
-// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] (experts.cpp)
-// The RTN baseline bake of the routed experts, in the export layout.
+// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] (experts.cpp)
+// The RTN baseline bake of the routed experts, in the export layout (--bits 8: int8 rows, format w8r1).
 // xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
 // Our export vs a reference int4 checkpoint, both against BF16.
 // xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
