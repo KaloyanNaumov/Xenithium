@@ -860,7 +860,7 @@ void Model::step_slots(const int *slot, const int32_t *tokens, int n) { step_seg
 
 void Model::step_segs(const int *slot, const int32_t *tokens, int n, int seg_rows) {
   if (n < 1 || n > slots_) throw std::invalid_argument("glm53 model: a step carries 1.." + std::to_string(slots_) + " sequences");
-  if (seg_rows < 1 || n * seg_rows > step_cap_ || (seg_rows > 1 && n > 1 && (!batch_on_ || seg_rows > opt_.spec_rows)))
+  if (seg_rows < 1 || n * seg_rows > step_cap_ || (seg_rows > 1 && n > 1 && (!batch_on_ || seg_rows > 1 + batch_depth(n))))  // the KDA projection rows: keep_rows_
     throw std::invalid_argument("glm53 model: a step of " + std::to_string(n) + " sequences x " + std::to_string(seg_rows) + " rows");
   if (n == 1) return step(tokens, seg_rows, slot[0]);  // the one-sequence step (its graph, the exchange's read counts)
   uint32_t seen = 0;

@@ -1229,6 +1229,10 @@ const char *brief_of(std::string_view key) {
        "Diagnostic for the adaptive draft depth (XEN_ADAPTIVE_DEPTH): a log line each time it changes the depth or the drafter layers used at a stream count, with the tokens per millisecond before and after.\n"
        "\n"
        "Takes: nothing measurable."},
+      {"XEN_MTP_BATCH_DEPTH",
+       "GLM-5.3 with the MTP drafter and 2 or more slots: how many tokens the drafter guesses for each stream while several streams generate. Empty: the engine picks 0, 1 or 2 for each stream count from its measured step times. 1 or 2: always that many. 0: no guesses while several streams generate, and one drafter state for all slots (the server before batched drafting).\n"
+       "\n"
+       "Takes: - VRAM: with a value other than 0, each slot keeps its own drafter cache and KDA copy (about 70 MiB per slot per card at 32K context on 4 cards), so fewer experts fit in VRAM."},
       {"XEN_QSA_TRIAL_ROUTE_LOG",
        "Trained page selection diagnostic: one log line per stream per verifier step with the route its attention took and why: `covered` or `covered-tree` (selected), `short` (under the threshold), `incomplete` (history missing, e.g. resumed from the cache), `tree` (tree steps without XEN_TRAINED_QSA_TREE), `mixed`.\n"
        "\n"
@@ -2174,6 +2178,12 @@ std::vector<Spec> schema() {
   {
     auto &s = add("XEN_DEPTH_TRACE", "Adaptive depth log", dg, Kind::Bool);
     s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_MTP_BATCH_DEPTH", "Batched MTP depth (GLM-5.3)", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 0, s.hi = 2;
     s.allow_empty = true;
   }
   {

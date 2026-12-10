@@ -1129,6 +1129,13 @@ void engine_prefix_cache_drafts() {
            tag + "a continued sequence drafts from a drafter state that holds its rows, and rejects some drafts (" + std::to_string(on.drafted) +
                " draft calls, " + std::to_string(on.recovers) + " rejections after a restore or a fork)");
   }
+  {  // one state for two slots: a fork to the other slot writes the state's pages, so the source's snapshot is refused then
+    FakeDrafter d;
+    d.st.resize(1);
+    g::MtpTrack<FakeDrafter> t(d, 2, true);
+    const g::MtpTrack<FakeDrafter>::Snap sn{true, 256, 0};
+    expect(t.load(1, 0, sn) && !t.load(0, 0, sn), "prefix cache with one drafter state: after a fork to another slot, the older snapshot does not load");
+  }
 }
 
 }  // namespace

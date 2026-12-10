@@ -157,7 +157,9 @@ class MtpTrack {
     s.fed = sn.fed;
     s.kept = true;
     s.tok.assign(1, 0);  // the kept row's own token: no pass reads it
-    if (state(dst) != state(src)) gen_[static_cast<size_t>(state(dst))] = ++gens_;  // a copy: a sequence of its own
+    // a copy: a sequence of its own (one state for all slots: it writes the state's pages from the cursor up, so the
+    // later snapshots of src's sequence are not valid any more)
+    if (shared_ ? dst != src : state(dst) != state(src)) gen_[static_cast<size_t>(state(dst))] = ++gens_;
     return true;
   }
 
