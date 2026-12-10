@@ -6,6 +6,7 @@
 #include <format>
 
 #include "xenithium/memory/largest_fitting.hpp"
+#include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/settings/rule.hpp"
 #include "xenithium/util/cards.hpp"
 
@@ -103,18 +104,23 @@ bool fit_pool(const Demand &d, double card_gib, Plan &p) {
   return true;
 }
 
-// The pool of a MoE load that sizes it before its hot experts: at least the least, grown into the VRAM every routed
-// expert leaves (so while experts stay cold the pool keeps its least), at most every slot at the max context.
+// The pool of a MoE load that sizes it before its hot experts (memory::pool_after_experts): its least while experts
+// stay cold, else what every routed expert and the step graphs leave, at most every slot at the max context.
 bool fit_pool_after_experts(const Demand &d, double card_gib, Plan &p) {
   const KvDemand &kv = d.kv;
   const double page = kv.bytes_per_token * static_cast<double>(kv.page_tokens);
-  const int64_t all_pages = static_cast<int64_t>(d.slots) * pages_of(d.context, kv.page_tokens);
-  const int64_t least = std::min(pages_of(kv.least_tokens, kv.page_tokens), all_pages);
+  const int64_t one_context = pages_of(d.context, kv.page_tokens), all_pages = static_cast<int64_t>(d.slots) * one_context;
   const double experts = d.experts ? static_cast<double>(d.experts->total) * d.experts->card_bytes_each : 0.0;
   const double fixed_gib = d.card.weights_gib + d.card.state_gib + p.runtime_gib;
-  const double left = (card_gib - fixed_gib - kv.grown_keep_gib) * kGiB - experts;
-  const int64_t pages = std::clamp<int64_t>(left > 0 ? static_cast<int64_t>(left / page) : 0, least, all_pages);
-  if (pages > least) p.runtime_gib += kv.grown_keep_gib;  // the bound-bucket graphs then take it (it shows in the VRAM total)
+  const double beside_experts = (card_gib - fixed_gib) * kGiB - experts, beside_graphs = beside_experts - kv.grown_keep_gib * kGiB;
+  const auto pages_in = [&](double bytes) { return bytes > 0 ? static_cast<int64_t>(bytes / page) : int64_t{0}; };
+  const PoolAfterExpertsPages pool = pool_after_experts({.least_pages = std::min(pages_of(kv.least_tokens, kv.page_tokens), all_pages),
+                                                         .one_context_pages = one_context,
+                                                         .all_pages = all_pages,
+                                                         .beside_experts_pages = pages_in(beside_experts),
+                                                         .beside_graphs_pages = pages_in(beside_graphs)});
+  const int64_t pages = pool.pages;
+  if (pool.keeps_graph_room) p.runtime_gib += kv.grown_keep_gib;  // the bound-bucket graphs then take it (it shows in the VRAM total)
   if (fixed_gib >= card_gib) {
     p.findings.push_back(model_exceeds_card(d, card_gib, 0, d.card.reserve_gib));
     return false;

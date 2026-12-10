@@ -23,6 +23,7 @@
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
@@ -1531,19 +1532,28 @@ size_t Model::kv_page_bytes(int c) const {
          (mtp_ ? qsa_page_bytes(mtp_shape(qs_, opt_.mtp_kv, c), opt_.qsa_index_keys) : 0);
 }
 
-// The auto pool's rule: at least the pool asked for (kv_pool_tokens); with kv_pool_fill, the pages the tighter card holds
-// in its free VRAM once every routed expert blob, the reserve, the oneDNN repack slots and pool_fill_keep_gib are set
-// aside; at most slots x context.
+// The auto pool's rule (memory::pool_after_experts, the plan's too): the pool asked for (kv_pool_tokens); with
+// kv_pool_fill, from the tightest card's free VRAM once every routed expert blob, the reserve and the oneDNN repack slots
+// are set aside: the least while experts stay cold, else what pool_fill_keep_gib (the step graphs) leaves too, at most
+// slots x context, at least one context.
 int Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const {
   const int asked = kvp_.pool_pages();
   if (!opt_.kv_pool_fill || !kvp_.shared() || vram_free.empty()) return asked;
-  const int64_t all = static_cast<int64_t>(opt_.slots) * (cap_ / k::kQsaPage);
-  int64_t fit = all;
+  const int64_t one_context = cap_ / k::kQsaPage, all = static_cast<int64_t>(opt_.slots) * one_context;
+  const double graphs_bytes = pool_fill_keep_gib(cap_) * kGiB;
+  int64_t beside_experts = all, beside_graphs = all;
   for (int c = 0; c < nc_; ++c) {
-    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib + pool_fill_keep_gib(cap_)) * kGiB - expert_bytes;
-    fit = std::min<int64_t>(fit, left > 0 ? static_cast<int64_t>(left / static_cast<double>(kv_page_bytes(c))) : 0);
+    const double page = static_cast<double>(kv_page_bytes(c));
+    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib) * kGiB - expert_bytes;
+    beside_experts = std::min<int64_t>(beside_experts, left > 0 ? static_cast<int64_t>(left / page) : 0);
+    beside_graphs = std::min<int64_t>(beside_graphs, left > graphs_bytes ? static_cast<int64_t>((left - graphs_bytes) / page) : 0);
   }
-  return static_cast<int>(std::clamp<int64_t>(fit, asked, all));
+  const memory::PoolAfterExpertsPages pool = memory::pool_after_experts(
+      {.least_pages = asked, .one_context_pages = one_context, .all_pages = all, .beside_experts_pages = beside_experts, .beside_graphs_pages = beside_graphs});
+  if (pool.pages < asked)
+    std::fprintf(stderr, "qwen38: KV pool %lld tokens, under the auto pool's least of %lld: every expert is hot, the step graphs keep %.2f GiB\n",
+                 static_cast<long long>(pool.pages * k::kQsaPage), static_cast<long long>(asked) * k::kQsaPage, pool_fill_keep_gib(cap_));
+  return static_cast<int>(pool.pages);
 }
 
 // The pool's K / V / scales / compressed keys for every QSA layer and the MTP drafter's layer (zeroed), and the page

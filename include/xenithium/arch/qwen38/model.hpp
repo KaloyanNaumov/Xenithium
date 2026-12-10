@@ -375,9 +375,10 @@ struct ModelOptions {
   // VRAM not reserved for idle contexts goes to hot experts.
   int64_t kv_pool_tokens = 0;
   bool kv_pool_scramble = false;  // pages handed out in a fixed shuffled order (a gate: results must not depend on it)
-  // The server's `--kv-pool-tokens auto`: kv_pool_tokens is the least the pool holds, and the VRAM still left once every
-  // routed expert has its place (minus reserve_gib) goes to the pool too, up to slots x context. Experts come first: a
-  // pool GiB is ~800 experts read over PCIe, so a model whose experts do not all fit gets exactly kv_pool_tokens.
+  // The server's `--kv-pool-tokens auto`: kv_pool_tokens is the pool's least, and once every routed expert has its
+  // place beside it the pool takes the VRAM they and the step graphs leave (minus reserve_gib and pool_fill_keep_gib),
+  // up to slots x context, down to one context (memory::pool_after_experts). Experts come first: a pool GiB is ~800
+  // experts read over PCIe, so a model whose experts do not all fit gets exactly kv_pool_tokens.
   bool kv_pool_fill = false;
   // With kv_pool_fill the pool's address range is reserved for slots x context and kv_pool_tokens' pages are committed at
   // the load; Model::kv_commit_after_capture then commits the rest from the memory measured free once the warm-up and the

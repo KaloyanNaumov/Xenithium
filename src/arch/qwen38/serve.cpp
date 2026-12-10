@@ -191,8 +191,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
     mo.dflash_feature = o.drafter_feature == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
   }
-  // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
-  // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
+  // a KV pool shared by the slots; auto = min(slots, 4) contexts, each counted at most at the trained positions, and at
+  // least one whole context (past the trained positions the max context runs on YaRN), as its least: grown into the
+  // VRAM every expert leaves, or under it for the step graphs' room (memory::pool_after_experts)
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.gpu_memory_utilization = o.gpu_memory_utilization;  // the ceiling of that fill, measured after the graph capture
@@ -242,8 +243,9 @@ int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards,
 // --plan: what a launch takes, before it (memory::Demand; the memory calculator fits it to the cards). An ESTIMATE of the
 // load's own arithmetic, per card:
 //   room    = the card - the weights - the runtime (scratch, states, graphs, staging) - the reserve
-//   KV pool = a number: that many tokens; auto: the room every routed expert leaves (room - all experts), at least
-//             min(slots, 4) contexts of at most the trained length (serve::shared_pool_auto), at most slots x max context
+//   KV pool = a number: that many tokens; auto: memory::pool_after_experts: min(slots, 4) contexts of at most the
+//             trained length (serve::shared_pool_auto) while experts stay cold, else the room every routed expert and
+//             the step graphs leave, at least one context, at most slots x max context
 //   hot     = what the room holds after the pool, at most every expert (a pinned --hot is cut to it)
 // Experts come before the pool: while some stay cold, every pool GiB is ~800 experts read over PCIe, so the auto pool
 // grows past its least only once every expert has its place (TP4 here). Every size the code fixes is the load's own:

@@ -1,15 +1,17 @@
 // Xenithium · gate memory: the memory calculator (memory/plan.hpp) on demands and machines written out here.
 // Written for this engine. Host only: the dense pool sized to the VRAM left and capped at every slot's context; a pool
 // of a set size refused with the most it can hold; a model whose fixed part exceeds the card; the MoE pool kept at its
-// least while experts stay cold, the hot experts after it, a pinned hot count cut; the host RAM: the prefix cache pinned
-// at start and cut to the RAM left, the pinned set past the free RAM refused; a card other processes hold memory on; the
-// largest values a refusal names; the JSON a front end reads back, the split by card; the words every front end prints.
+// least while experts stay cold, the hot experts after it, a pinned hot count cut, the step graphs' room kept under the
+// least once every expert is hot; the host RAM: the prefix cache pinned at start and cut to the RAM left, the pinned set
+// past the free RAM refused; a card other processes hold memory on; the largest values a refusal names; the JSON a
+// front end reads back, the split by card; the words every front end prints.
 #include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "xenithium/memory/plan.hpp"
+#include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/settings/rule.hpp"
 
 namespace {
@@ -131,6 +133,23 @@ void test_moe() {
   CHECK(grown_state.hot_experts == 24576 && std::fabs(grown.kv_gib - grown_state.kv_gib - 1.5) < 0.5 / 1024,
         "MoE on a large card: the grown pool leaves the state's VRAM (%.4f -> %.4f GiB, %lld hot)", grown.kv_gib, grown_state.kv_gib,
         static_cast<long long>(grown_state.hot_experts));
+  // every expert hot beside the least (4 contexts of 131,072 = 4 GiB) but not with the graphs' 0.5 GiB too: the pool
+  // gives up the graphs' room under its least (4.25 - 0.5 GiB = 7,680 pages), every expert stays hot
+  mem::Demand short_ctx = moe();
+  short_ctx.context = 131072;
+  mem::Available tight = idle_cards(2);
+  for (mem::CardMemory &c : tight.cards) c.free_gib = c.idle_free_gib = 3 + 4.25 + 24 + 4.25;
+  const mem::Plan yielded = mem::fit(short_ctx, tight);
+  CHECK(!yielded.first_error() && yielded.kv_tokens == 7680 * 64 && yielded.hot_experts == 24576 && std::fabs(yielded.runtime_gib - 4.75) < 1e-12,
+        "MoE, every expert hot beside the least: the pool keeps the graphs' room under its least (%lld tokens, %lld hot)",
+        static_cast<long long>(yielded.kv_tokens), static_cast<long long>(yielded.hot_experts));
+  // the rule itself: cold experts keep the least; never under one context, and then no graph room is counted
+  constexpr mem::PoolAfterExpertsRoom kRoom{.least_pages = 100, .one_context_pages = 25, .all_pages = 400, .beside_experts_pages = 90, .beside_graphs_pages = 80};
+  CHECK(mem::pool_after_experts(kRoom).pages == 100 && !mem::pool_after_experts(kRoom).keeps_graph_room, "experts cold beside the least: the least");
+  constexpr mem::PoolAfterExpertsRoom kHot{.least_pages = 100, .one_context_pages = 25, .all_pages = 400, .beside_experts_pages = 105, .beside_graphs_pages = 95};
+  CHECK(mem::pool_after_experts(kHot).pages == 95 && mem::pool_after_experts(kHot).keeps_graph_room, "every expert hot: the graphs' room under the least");
+  constexpr mem::PoolAfterExpertsRoom kTiny{.least_pages = 30, .one_context_pages = 25, .all_pages = 400, .beside_experts_pages = 30, .beside_graphs_pages = 20};
+  CHECK(mem::pool_after_experts(kTiny).pages == 25 && !mem::pool_after_experts(kTiny).keeps_graph_room, "never under one context");
 }
 
 void test_host() {
