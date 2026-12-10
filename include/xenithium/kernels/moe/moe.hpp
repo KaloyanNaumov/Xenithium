@@ -26,7 +26,8 @@
 // and stores those rows (h and the partial keep the [slot][row] layout)
 // 4 down per (slot, 16-column output tile): y = h. Wd^T (fp32) -> partial
 // 5 combine per (row, 64 columns): p_c in fixed order; with two cards the words go into the
-// peer's mailbox and the peer's are awaited (time-bounded); out = bf16(p_0 + p_1)
+// peer's mailbox and the peer's are awaited (time-bounded); out = bf16(p_0 + p_1). With
+// MoeScratch::pending the caller's next mixer runs it in its combine + norm launch (moe_combine_norm)
 // Expert blobs are read through a per-card pointer table: a hot expert points into VRAM, a
 // cold one into pinned host memory (read in place over PCIe).
 #pragma once
@@ -180,6 +181,7 @@ struct MoeCpuLink {
   uint64_t wait_cycles = rt::wait_bound_cycles(500);  // the wait launch's bound (GPU timestamp cycles: 500 ms)
 };
 
+struct MoeCombine;
 struct MoeScratch {
   float *logits = nullptr;  // [8][router.n]
   MoeRoute *route = nullptr;  // one record
@@ -199,6 +201,10 @@ struct MoeScratch {
   // XEN_DEC_PROFILE, decode only: cycle stamps (comm/wire.hpp stamp), a word after each part of moe_stamp_parts in
   // launch order, so a profile splits the layer into those parts and combine + all-reduce.
   uint64_t *stamps = nullptr;
+  // moe_decode only: set = the combine is left to the caller: moe_decode fills *pending instead of launching it, and
+  // MoeEvents::combine stays empty. The partials then stay in `partial` (and the route record as it is) until the launch
+  // that runs the combine (moe_combine_norm). Only where moe_combine_norm_supported.
+  MoeCombine *pending = nullptr;
 };
 // The parts moe_decode stamps (MoeScratch::stamps). The shared parts exist only where the shared slot has its own
 // launches (the 8-bit formats with MoeShape::w8_fused off): gate_up and down are then the routed slots' launches.
@@ -264,6 +270,26 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const moe_bf16
                      const MoeWire *wire, int parity, moe_bf16 *out, int gu_ksplit = 0, int dn_ksplit = 0, const MoeCpuLink *cpu = nullptr);
 // The device state words a MoeCpuLink needs, initialised (counter 0, on).
 sycl::event moe_cpu_state_init(sycl::queue &q, uint32_t *state);
+
+// A decode step's combine that moe_decode left pending (MoeScratch::pending): the combine's arguments.
+struct MoeCombine {
+  int rows = 0, hidden = 0, topk = 0;
+  const MoeRoute *route = nullptr;
+  const float *partial = nullptr;
+  const MoeWire *wire = nullptr;  // as moe_decode's; it must live until the launch below
+  int parity = 0;
+  moe_bf16 *out = nullptr;
+};
+inline SumWire sum_wire(const MoeWire *w) { return !w ? SumWire::none : w->owner.on() ? SumWire::owner : w->quad.on() ? SumWire::quad : SumWire::pair; }
+// The combine inside the next hyper-connection mixer's combine + norm (residual/hc.hpp, HcPending::moe): one launch
+// runs the pending combine with its exchange - the combine's slots and words, so the peer cards may run the combine -
+// writes its rows to mc.out, and combines + normalises the residual streams from them: the bits of the combine followed
+// by hc_combine_norm_fast with block = mc.out. Shapes: the two-card and four-card mailbox sums (not by owner, not one
+// card), steps of <= 32 rows, the mixer's 4 streams at hidden 2048 or 2560 (comm/row_sum.hpp moe_sum_in_mixer).
+struct HcShape;
+bool moe_combine_norm_supported(const HcShape &hs, int rows, const MoeWire *wire);
+sycl::event moe_combine_norm(sycl::queue &q, const MoeCombine &mc, const HcShape &hs, moe_bf16 *res, const float *inj, int inj_ld, int inj_col,
+                             const moe_bf16 *norm_w, moe_bf16 *xn);
 
 // Per-card blob of an expert under MoeShape:tp: card c's 1/cards of the intermediate columns.
 // gate|up codes W4 [hidden/128][2 inter_c/16][1024] (this card's gate tiles, then its up tiles)

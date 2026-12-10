@@ -619,6 +619,32 @@ RowsRun run_path(xenithium::Fabric &f, Card *d, int C, int M, bool slices, k::Gd
   return o;
 }
 
+// gdn_rows with the gated norm inside the row core (GdnRowsScratch::fused_norm, the default) against the two launches
+// it replaced, on the same inputs and history (3 replayed rows): every card's y, out, the state the call leaves (S, the
+// window, a snapshot's) and the next step, bit for bit. y is poisoned before each call (bf16 NaN, unequal to itself):
+// the two forms write the same buffer, and a row one of them skips must not show the other's. yq_f32: the qkvz made
+// before the call as fp32 (qkvz_ready, the qwen35 calls and a W4 qkvz), which the norm reads as z and rounds itself.
+bool fused_norm_same(xenithium::Fabric &f, Card *d, int C, int M, const k::GdnRowsScratch *rs, k::PairRowsWire *rw, bf16 *const *xd, bf16 *const *xa,
+                     bf16 *const *xn, int pos, int snap_pos = -1, bool yq_f32 = false) {
+  RowsRun r[2];
+  for (int fused = 0; fused < 2; ++fused) {
+    k::GdnRowsScratch sc[4];
+    for (int c = 0; c < C; ++c) {
+      sc[c] = rs[c];
+      sc[c].fused_norm = fused != 0;
+      f.compute(c).memset(sc[c].y, 0xff, static_cast<size_t>(M) * d[c].s.val_w() * 2).wait();
+      if (yq_f32) {
+        sc[c].qkvz_ready = true;
+        k::pf_dense(f.compute(c), M, d[c].w.qkvz, xd[c], d[c].s.hidden, k::PfOut{sc[c].yq, nullptr, d[c].w.qkvz.n}).wait();
+      }
+    }
+    r[fused] = run_path(f, d, C, M, false, sc, rw, xd, xa, xn, nullptr, 0, nullptr, pos, snap_pos);
+  }
+  const RowsRun &two = r[0], &one = r[1];
+  return one.y == two.y && one.ycards == two.ycards && (C == 1 || !one.ycards.empty()) && one.out == two.out && one.S_call == two.S_call &&
+         one.win_call == two.win_call && one.snap_S == two.snap_S && one.snap_win == two.snap_win && one.out_after == two.out_after && one.S == two.S;
+}
+
 BoundCmp bound(const std::vector<float> &dev, const std::vector<float> &ref, int len) {
   BoundCmp b;
   std::vector<double> r(len);
@@ -812,6 +838,21 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
         }
       }
     }
+    {  // The fused norm (every call above) == the norm launch. On the scan the row core has the lead and the trail rows:
+       // from position 0 no lead, from 37 a lead of 27 rows, from 63 a lead of one replayed row (it stages no output).
+       // The snapshot at 64 from position 37 is the state right after the lead rows.
+      const bool scan = M + 3 >= k::kGdnChunk;
+      bool same = fused_norm_same(f, d, 1, M, rs, rw, xd, xap, xnp, -1) && fused_norm_same(f, d, 1, M, rs, rw, xd, xap, xnp, -1, -1, true);
+      if (scan) {
+        for (int pos : {3, 40, 66}) same &= fused_norm_same(f, d, 1, M, rs, rw, xd, xap, xnp, pos);
+        same &= fused_norm_same(f, d, 1, M, rs, rw, xd, xap, xnp, 40, 64);
+      }
+      std::snprintf(what, sizeof what,
+                    "%s gdn_rows %d rows: the gated norm inside the row core == the norm launch, bit for bit (y, out, S, window, next step): every row on the "
+                    "row core, with the call's bf16 qkvz and with an fp32 qkvz made before it%s",
+                    tag, M, scan ? "; the scan's lead / trail rows from positions 0, 37 and 63; a snapshot at 64" : "");
+      expect(same, what);
+    }
     teardown(1, d, mem);
   }
   if (C == 4) {  // TP4: 4 key / 12 value heads per card, the four-card rows wire
@@ -848,6 +889,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     std::snprintf(what, sizeof what, "%s gdn_rows %d rows, four cards: out vs the four-card decode path %s, next step %s; run-to-run bit-identical; no mailbox error",
                   tag, M, oc.text().c_str(), oa.text().c_str());
     expect(oc.scaled <= 1.0 / 64 && oc.off * 20 <= oc.n && oa.scaled <= 1.0 / 64 && t2.out == t.out && t2.out_after == t.out_after && err == 0, what);
+    std::snprintf(what, sizeof what, "%s gdn_rows %d rows, four cards: the gated norm inside the row core == the norm launch, bit for bit, on every card", tag, M);
+    expect(fused_norm_same(f, d, 4, M, rs, rw, xd, xap, xnp, -1) && (M + 3 < k::kGdnChunk || fused_norm_same(f, d, 4, M, rs, rw, xd, xap, xnp, 40)), what);
     teardown(4, d, mem);
   }
   if (C == 2) {
@@ -882,6 +925,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     std::snprintf(what, sizeof what, "%s gdn_rows %d rows, two cards: out vs the two-card decode path %s, next step %s; no mailbox error", tag, M,
                   oc.text().c_str(), oa.text().c_str());
     expect(oc.scaled <= 1.0 / 64 && oc.off * 20 <= oc.n && oa.scaled <= 1.0 / 64 && !err[0] && !err[1], what);
+    std::snprintf(what, sizeof what, "%s gdn_rows %d rows, two cards: the gated norm inside the row core == the norm launch, bit for bit, on both cards", tag, M);
+    expect(fused_norm_same(f, d, 2, M, rs, rw, xd, xap, xnp, -1) && (M + 3 < k::kGdnChunk || fused_norm_same(f, d, 2, M, rs, rw, xd, xap, xnp, 40)), what);
     // The split two-card sum (pair_split_rows) == the mailbox, bit for bit, twice on the same
     // buffers (fresh sequence numbers; a stale line would show)
     k::PairSplit sp[2];

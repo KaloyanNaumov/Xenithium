@@ -23,46 +23,8 @@ static_assert(kCols == split::kCols, "the split sum's operand width");
 template <bool WIRE, bool B16, int COLS, bool QUAD>
 class PairReduceK;
 
-// An item's slot words go to the peer in messages of at most 128 words (the LSC
-// block limit) and come back the same way. The words are their own flags (mail_send / mail_take), so a wider item is
-// the same protocol on a longer contiguous run of the slot.
-template <bool B16, int COLS>
-inline esimd::simd<float, COLS> exchange(esimd::simd<float, COLS> acc, uint32_t *peer_slot, uint32_t *slot, uint64_t wait_cycles, uint32_t *error) SYCL_ESIMD_FUNCTION {
-  constexpr int W = B16 ? COLS / 2 : COLS, P = W < 128 ? W : 128;
-  const uint32_t nan_word = B16 ? mail::kNanPairWord : mail::kNanWord;
-  esimd::simd<float, COLS> mine_f = acc;
-  esimd::simd<uint32_t, W> mine;
-  if constexpr (B16) {
-    const esimd::simd<bf16, COLS> mb = acc;
-    mine_f = mb;
-    mine = mail::pack_bf16<COLS>(mb);
-  } else {
-    mine = acc.template bit_cast_view<uint32_t>();
-  }
-#pragma unroll
-  for (int p = 0; p < W / P; ++p) mail::mail_send<P>(peer_slot + p * P, esimd::simd<uint32_t, P>(mine.template select<P, 1>(p * P)), kPairMailEmpty, nan_word);
-  esimd::simd<uint32_t, W> got;
-#pragma unroll
-  for (int p = 0; p < W / P; ++p) got.template select<P, 1>(p * P) = mail::mail_take<P>(slot + p * P, kPairMailEmpty, wait_cycles, error, nan_word);
-  if constexpr (B16) return mine_f + esimd::simd<float, COLS>(mail::unpack_bf16<COLS>(got));
-  else return acc + got.template bit_cast_view<float>();
-}
-
-// The four-card exchange (TP4, WireQuad). Hop 1 at `at` with the partner, hop 2 at at + hop_words
-// with the other pair. B16: hop 1 sends bf16(own) (the bf16 wire's operand), hop 2 the pair's fp32 sum.
-template <bool B16, int COLS>
-inline esimd::simd<float, COLS> exchange_quad(esimd::simd<float, COLS> acc, mail::QuadPeers p, size_t at, size_t hop_words, uint64_t wait_cycles,
-                                              uint32_t *error) SYCL_ESIMD_FUNCTION {
-  if constexpr (B16) {
-    const esimd::simd<bf16, COLS> mb = acc;
-    mail::mail_send_words<COLS / 2>(p.partner + at, mail::pack_bf16<COLS>(mb), kPairMailEmpty, mail::kNanPairWord);
-    const esimd::simd<uint32_t, COLS / 2> got = mail::mail_take_words<COLS / 2>(p.own + at, kPairMailEmpty, wait_cycles, error, mail::kNanPairWord);
-    const esimd::simd<float, COLS> pair = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(mail::unpack_bf16<COLS>(got));
-    return mail::quad_hop2<COLS>(pair, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
-  } else {
-    return mail::quad_sum<COLS>(acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
-  }
-}
+using mail::exchange;
+using mail::exchange_quad;
 
 // One item per work-group (the peer stores want every core); B16 = the bf16
 // wire: each card sends bf16(own) and both sum bf16(own) + bf16(peer) in fp32 (an all-reduce of bf16
@@ -73,17 +35,16 @@ template <bool WIRE, bool B16, int COLS, bool QUAD = false>
 sycl::event reduce(sycl::queue &q, int rows, int n, const float *part, PairWire wire, int parity, bf16 *out) {
   const int chunks = n / COLS;
   const mail::QuadPeers qp = QUAD ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
-  const size_t hop_words = 2ull * kM * static_cast<size_t>(n);  // (quad) hop 2's slot region after hop 1's
+  const size_t hop_words = pair_hop_words(n);  // (quad) hop 2's slot region after hop 1's
   return q.parallel_for<PairReduceK<WIRE, B16, COLS, QUAD>>(
       sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         // a (row, chunk) grid: the ids come from the launch, not from a division by the run-time chunk count in every item
         const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
         esimd::simd<float, COLS> acc = esimd::block_load<float, COLS>(part + static_cast<size_t>(r) * n + c0);
         if constexpr (QUAD) {
-          const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;
-          acc = exchange_quad<B16, COLS>(acc, qp, at, hop_words, wire.wait_cycles, wire.error);
+          acc = exchange_quad<B16, COLS>(acc, qp, pair_slot_at(parity, r, n, c0), hop_words, wire.wait_cycles, wire.error);
         } else if constexpr (WIRE) {
-          const size_t at = (static_cast<size_t>(parity) * kM + r) * n + c0;  // bf16: the fp32 layout's slot, its first half used
+          const size_t at = pair_slot_at(parity, r, n, c0);
           acc = exchange<B16, COLS>(acc, wire.peer_inbox + at, wire.inbox + at, wire.wait_cycles, wire.error);
         }
         const esimd::simd<bf16, COLS> o = acc;
@@ -693,13 +654,6 @@ sycl::event pair_reduce_rows(sycl::queue &q, int m, int n, const float *part, co
 
 size_t pair_wire_words(int n_max, int cards) { return 2ull * kM * static_cast<size_t>(n_max) * wire_hops(cards); }
 sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards) { return q.fill(inbox, kPairMailEmpty, pair_wire_words(n_max, cards)); }
-
-int pair_cols(int rows, int n, bool bf16) {
-  if (rows <= 2) return kCols;  // 64 columns (128 B bf16, 256 B fp32)
-  int cols = (rows <= 5 ? 512 : 1024) / (bf16 ? 2 : 4);  // slot bytes per item
-  while (cols > kCols && n % cols) cols /= 2;
-  return cols;
-}
 
 int pair_cols_i8(int rows, int n) {
   int cols = rows <= 3 ? kCols : rows <= 5 ? 256 : rows < 20 ? 512 : 1024;

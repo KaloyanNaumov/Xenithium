@@ -11,6 +11,7 @@
 
 #include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/linear_attention/gdn_stage.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/card.hpp"
 
@@ -37,7 +38,7 @@ class GrAb;
 class GrWin;
 class GrWinAt;
 class GrCp;
-template <int MODE>
+template <int MODE, bool NORM>
 class GrState;
 class GrNorm;
 class GrNormRc;
@@ -123,17 +124,29 @@ sycl::event launch_ab(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, c
 constexpr int kRcAll = 0, kRcLead = 1, kRcTrail = 2;
 
 // 5 state on the row core over rows [t_lo, t_hi) of the call's T = accept + m: one work-group per
-// value head, item i owns value rows [4 i, 4 i + 4) of S; rows in order, no barrier (each item owns its
-// S rows). S is read and written only when the range is not empty.
-template <int MODE>
-sycl::event launch_row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const GdnRowsState &st, const GdnRowsScratch &sc) {
-  constexpr int kItems = kD / kVR;
+// value head, item i owns value rows [4 i, 4 i + 4) of S; rows in order, no barrier in the recurrence (each item owns
+// its S rows). S is read and written only when the range is not empty.
+// NORM: step 6 too, in place of the o store (nm, the norm's expression as gdn_scan folds it). The norm's sum over a
+// row's 128 o values needs them in one item, so the work-group stages its rows' o in SLM (256 bytes a row) and, after
+// one barrier per kItems rows, item i norms the i-th of them into y. Every item reaches every barrier: the row range
+// and the accept count are the work-group's. The slots, the runs and each item's row: gdn_stage.hpp.
+template <int MODE, bool NORM>
+sycl::event row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const GdnRowsState &st, const GdnRowsScratch &sc, const GdnScanNorm &nm) {
+  constexpr int kItems = kD / kVR, kStaged = kGdnStaged;
+  static_assert(kItems == kGdnStageItems, "gdn_stage.hpp's plan is for this work-group");
+  constexpr uint32_t kRowB = kD * 2;  // SLM bytes of a staged o row
   const int vh = s.vh(), rep = s.rep(), KW = s.key_w(), VW = s.val_w(), CC = s.conv_ch();
   const StateAt sa(st);
   const int32_t *accept = st.accept;
   const float *cv = sc.cv, *qn = sc.qn, *kn = sc.kn, *gate = sc.gate;
   bf16 *o = sc.o;
-  return q.parallel_for<GrState<MODE>>(sycl::nd_range<1>(static_cast<size_t>(vh) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  const float *nz = nm.z, eps = nm.eps;
+  const bf16 *nz16 = nm.z16, *nw = nm.w;
+  const int ldz = nm.ldz;
+  const bool nswish = nm.swish;
+  bf16 *ny = nm.y;
+  return q.parallel_for<GrState<MODE, NORM>>(sycl::nd_range<1>(static_cast<size_t>(vh) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    if constexpr (NORM) esimd::slm_init<kStaged * kRowB>();
     const int hv = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0)), khh = hv / rep;
     const int a0 = accept[0], A = a0 < 0 ? 0 : (a0 > kLog ? kLog : a0), T = A + m;
     int t_lo = 0, t_hi = T;
@@ -177,7 +190,32 @@ sycl::event launch_row_core(sycl::queue &q, const GdnShape &s, int m, int pos, c
           esimd::simd<float, kD> rw = Sb.template select<kD, 1>(j * kD);
           ov[j] = esimd::reduce<float>(rw * qr, std::plus<>());
         }
-        esimd::block_store<bf16, kVR>(o + static_cast<size_t>(t - A) * VW + hv * kD + i * kVR, esimd::simd<bf16, kVR>(ov));
+        if constexpr (NORM) {
+          esimd::slm_block_store<bf16, kVR>(static_cast<uint32_t>(gdn_stage_slot(t, t_lo)) * kRowB + static_cast<uint32_t>(i * kVR * 2), esimd::simd<bf16, kVR>(ov),
+                                            esimd::simd_mask<1>(1));
+        } else {
+          esimd::block_store<bf16, kVR>(o + static_cast<size_t>(t - A) * VW + hv * kD + i * kVR, esimd::simd<bf16, kVR>(ov));
+        }
+      }
+      if constexpr (NORM) {
+        if (gdn_stage_ends(t, t_lo, t_hi)) {
+          esimd::barrier();
+          const int row = gdn_stage_row(t, t_lo, i);  // this item's row of the staged ones
+          if (row <= t && row >= A) {
+            // gdn_rows' norm expression, verbatim (step 6; zg is its gate). w and z load here, per row, as there and
+            // as in gdn_scan's fold: hoisted or loaded before the barrier they would change y's bits (fast math).
+            const esimd::simd<bf16, kD> orow = esimd::slm_block_load<bf16, kD>(static_cast<uint32_t>(gdn_stage_slot(row, t_lo)) * kRowB);
+            const esimd::simd<float, kD> ov = orow;
+            const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
+            const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
+            const size_t zat = static_cast<size_t>(row - A) * ldz + hv * kD;
+            const esimd::simd<float, kD> z = nz16 ? esimd::simd<float, kD>(esimd::block_load<bf16, kD>(nz16 + zat)) : round_bf16<kD>(esimd::block_load<float, kD>(nz + zat));
+            esimd::simd<float, kD> zg = sigmoid_v<kD>(z);
+            if (nswish) zg = z * zg;  // qwen35
+            const esimd::simd<float, kD> yv = ov * rr * wn * zg;
+            esimd::block_store<bf16, kD>(ny + static_cast<size_t>(row - A) * VW + hv * kD, esimd::simd<bf16, kD>(yv));
+          }
+        }
       }
       kr = kr2;
       qr = qr2;
@@ -188,6 +226,12 @@ sycl::event launch_row_core(sycl::queue &q, const GdnShape &s, int m, int pos, c
 #pragma unroll
     for (int j = 0; j < kVR; ++j) esimd::block_store<float, kD>(Sp + j * kD, Sb.template select<kD, 1>(j * kD));
   });
+}
+
+// GdnRowsScratch::fused_norm picks the kernel. Two kernels: the row core that stores o has no SLM and no barrier.
+template <int MODE>
+sycl::event launch_row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const GdnRowsState &st, const GdnRowsScratch &sc, const GdnScanNorm &nm) {
+  return sc.fused_norm ? row_core<MODE, true>(q, s, m, pos, st, sc, nm) : row_core<MODE, false>(q, s, m, pos, st, sc, nm);
 }
 }  // namespace
 
@@ -439,17 +483,17 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   // chunk (trail) stay on the row core, so small calls keep the row core's numerics and cost, and a
   // prompt cut at multiples of 64 gives the same bits as one call. The split is computed on the device
   // (it depends on the accept word).
-  // On the scan the gated norm (step 6) of the scan's rows runs inside the scan (GdnScanNorm,
-  // the same expression), so their o rows never reach memory; step 6 then norms only the row core's lead /
-  // trail rows (< 64 each, found on the device).
+  // The gated norm (step 6) runs inside these launches (GdnScanNorm, the same expression): the scan norms its rows
+  // and, with sc.fused_norm, the row core its own, so no o row reaches memory. Without sc.fused_norm the row core
+  // stores its rows' o and step 6 norms them.
   const bool fold = st.pos >= 0 && gdn_scan_max_chunks(m) > 0;
   if (st.snap_pos >= 0 && (!fold || st.snap_pos % kGdnChunk || st.snap_pos <= st.pos || st.snap_pos >= st.pos + m || !st.snap_S || !st.snap_win))
     throw std::invalid_argument("gdn_rows: a snapshot at a multiple of 64 inside a call on the chunked scan");
   if (st.snap_pos >= 0 && st.rec) throw std::invalid_argument("gdn_rows: a snapshot takes the host's position and state (no rec)");
+  GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, sc.y, s.swish};
+  if (y16) nm.z16 = yh + CC;
   if (fold) {
-    traced(GdnStage::state, launch_row_core<kRcLead>(q, s, m, st.pos, st, sc));
-    GdnScanNorm nm{sc.yq + CC, ldy, w.norm, eps, sc.y, s.swish};
-    if (y16) nm.z16 = yh + CC;
+    traced(GdnStage::state, launch_row_core<kRcLead>(q, s, m, st.pos, st, sc, nm));
     sycl::event pre;  // the scan's precompute, its own stage
     if (st.snap_pos >= 0) {  // the scan in two parts around snap_pos, S copied out between them
       traced(GdnStage::state, gdn_scan(q, s, m, st.pos, accept, sc.qn, sc.kn, sc.cv, sc.gate, sc.lgate, st.S, sc.o, sc.scan, nm, 1, st.snap_pos, &pre));
@@ -462,13 +506,13 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
                                                       st.bufs.slot_S));
       traced(GdnStage::scan_pre, pre);
     }
-    traced(GdnStage::state, launch_row_core<kRcTrail>(q, s, m, st.pos, st, sc));
+    traced(GdnStage::state, launch_row_core<kRcTrail>(q, s, m, st.pos, st, sc, nm));
   } else {
-    traced(GdnStage::state, launch_row_core<kRcAll>(q, s, m, 0, st, sc));
+    traced(GdnStage::state, launch_row_core<kRcAll>(q, s, m, 0, st, sc, nm));
   }
 
-  // 6 gated norm per (row, value head)
-  {
+  // 6 gated norm per (row, value head) of the row core's rows, as a launch of its own
+  if (!sc.fused_norm) {
     const bf16 *o = sc.o, *nw = w.norm;
     const float *yq = sc.yq;
     bf16 *y = sc.y;

@@ -51,7 +51,7 @@ GdnScanSizes gdn_scan_sizes(const GdnShape &s, int rows_max);
 // The gated RMSNorm folded into the scan's output (gdn_rows step 6 on the scan's rows): with y
 // set, the scan stores y = bf16(o * rsqrt(mean(o^2) + eps) * w * sigmoid(bf16(z))) of each output row
 // (o = the bf16 output row) instead of o. z row r at z + r * ldz (+ head * 128). The same expression as
-// gdn_rows' norm, so the same bits; gdn_rows then norms only the row core's lead / trail rows.
+// gdn_rows' norm, so the same bits. gdn_rows' row core takes this struct too, for the lead / trail rows it norms.
 struct GdnScanNorm {
   const float *z = nullptr;
   int ldz = 0;

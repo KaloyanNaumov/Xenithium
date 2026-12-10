@@ -1092,8 +1092,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   unsetenv("XEN_QSA_PF_TILES");
   const Got b8 = path(true);
   // The prefill attention by batches of kRowsWide rows (QsaRowsScratch::part_rows): the same bits as by 64. The
-  // integer-XMX form where it is built (QsaPrefillAttn::xmx): its own rounding, held to the 8-tile bound, run to run
-  // and at any batch bit-identical.
+  // integer-XMX form where it is built (QsaPrefillAttn::xmx: int8-v4 KV at 8 or 6 q heads per kv head): its own
+  // rounding, held to the 8-tile bound, run to run and at any batch bit-identical.
   constexpr int kRowsWide = 3 * k::kQsaRowsBatch;
   const bool xmx = k::qsa_pf_xmx_fits(s);
   rs.part_rows = kRowsWide;
@@ -1115,6 +1115,7 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
     digest(dkey(s, kv_name(kv), (at + "decode-path kv").c_str()), Fnv().add(a.k).add(a.v).add(a.ks).add(a.vs).add(a.kc).add(a.ring));
     digest(dkey(s, kv_name(kv), (at + "tiles1 attn").c_str()), Fnv().add(b.attn).add(b.out).add(b.next));
     digest(dkey(s, kv_name(kv), (at + "tiles8 attn").c_str()), Fnv().add(b8.attn).add(b8.out).add(b8.next));
+    if (xmx) digest(dkey(s, kv_name(kv), (at + "xmx attn").c_str()), Fnv().add(bx.attn).add(bx.out).add(bx.next));
   }
   BoundCmp oc, ac8, oc8;
   for (int r = 0; r < M; ++r) oc8.add_rowf(&b8.out[static_cast<size_t>(r) * H], &a.out[static_cast<size_t>(r) * H], H);
@@ -2056,9 +2057,13 @@ int main() {
     }
     // The six-q-head attention instance (four cards' 6 of a kv head's 12) on one card: a 12 q / 2 kv head model, every
     // head of a kv head in one work-group as at TP4 (the same instance and bits per head), against the references.
+    // int8-v4 rows also run the integer-XMX prefill's 6-head instance (test_rows: qsa_pf_xmx_fits): at 6, rows of 7 to
+    // 43 tokens (one ragged step, items without a token, a last slice of one row); at 2,000, ragged last steps before
+    // the 512-block budget and 1 to 3 tokens in a fifth tile group past it; each followed by a decode step.
     if (section("g6")) {
       const Model m6 = make_model(2560, 21, 12), im6 = make_int_model(2560, 23, 12);
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
+      test_rows(f, im6, k::QsaKv::i8v4, 6, 37, "group 6, integer data,");
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
     }
     // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
@@ -2078,7 +2083,7 @@ int main() {
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, m8, kv, {1500, 9000}, "group 8 trees");
       if (section("g8-rows")) {
         const Model im8 = make_int_model(2048, 33, 16);
-        test_rows(f, im8, k::QsaKv::i8, 6, 37, "group 8, integer data,");
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_rows(f, im8, kv, 6, 37, "group 8, integer data,");  // (int8-v4: g6's short xmx rows at 8 heads)
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
       }
     }

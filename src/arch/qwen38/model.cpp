@@ -17,6 +17,7 @@
 #include <tuple>
 
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/fused.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
@@ -557,6 +558,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         g.scan.gc = static_cast<float *>(dev(pz.scan_gc));
         g.o = static_cast<bf16 *>(dev(pz.gdn_o));
         g.y = static_cast<bf16 *>(dev(pz.gdn_o));
+        g.fused_norm = util::fused(util::Fused::gdn_norm);
         g.partial = static_cast<float *>(dev(pz.gdn_partial));
         K.pf.pw.rows_max = R;
         K.pf.pw.n_max = H;
@@ -618,8 +620,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.part_rows = pz.qsa_part_rows;
         if (opt.qsa_prefill == k::QsaPrefillAttn::xmx) {
           if (!k::qsa_pf_xmx_fits(qsh))
-            throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8-v4 KV at " + std::to_string(k::kQsaPfXmxGroup) +
-                                        " q heads per kv head on a card without the split by tokens (" + std::to_string(qsh.lgrp()) + " here)");
+            throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8-v4 KV at 8 or 6 q heads per kv head on a card without the "
+                                        "split by tokens (" + std::to_string(qsh.lgrp()) + " here)");
           r.prefill_attn = k::QsaPrefillAttn::xmx;
           r.xmx_qcodes = static_cast<uint8_t *>(dev(pz.qsa_xmx_qcodes));
         }
@@ -1786,6 +1788,7 @@ struct Model::DecMixer {
   bf16 *out = nullptr;                      // [buf_rows][hidden]: the next module's input
   const k::OwnerShare *share = nullptr;     // by owner: the mailbox `out` is shared through
   int parity = 0;                           // and its parity (the layer's wire parity)
+  k::HcPending pending{};                   // not by owner: the block's sum, left to the mixer's first launch
 };
 
 void Model::dec_owner_init() {
@@ -1884,7 +1887,8 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
-  if (!dec_by_owner(rows)) return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
+  if (!dec_by_owner(rows))
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pending);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
@@ -1953,6 +1957,19 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   // tree rows (QSA / PLE / GDN tree instances); a replay of an accepted path (the GDN tree core)
   const bool tree = seg_key_tree(seg_key), gdn_tree = tree || seg_key_replay(seg_key);
   const bool by_owner = dec_by_owner(rows);  // the owner sums' wires (the mixers: dec_mixer)
+  // The attention's cards' sum runs inside the MLP mixer's combine + norm (kernels::HcPending): a launch less per layer
+  // and card. Every card's wire is alike. XEN_UNFUSED (util/fused.hpp) keeps pair_reduce.
+  const bool attn_hc = util::fused(util::Fused::attn_hc) && !by_owner && k::hc_pair_sum_supported(hs_.shape, wire_of(cards_[0]->pw));
+  k::PairSum attn_sum[kMaxCards];
+  // The MoE's combine, with its cards' sum, runs inside the next layer's attention mixer's combine + norm
+  // (kernels::moe_combine_norm). The launch sits where that mixer's first launch is, not where the combine was: on a
+  // card's queue only the profile's stamp lies between the two, so no other launch changes its place, the mixer's state
+  // (its residual buffer, the injection logits) is the one its own submission sees, and the CPU path's wait stays ahead
+  // of it inside moe_decode. The PLE block's layer keeps the combine (dec_ple_combine reads its sum first), and so does
+  // the last layer (dec_final_mix).
+  const bool moe_hc = util::fused(util::Fused::moe_hc) && !by_owner && k::moe_combine_norm_supported(hs_.shape, rows, wire_of(cards_[0]->mw));
+  auto moe_in_mixer = [&](int l) { return moe_hc && l + 1 < L && l + 1 != ps_.layer; };  // layer l's combine, in layer l + 1's mixer
+  k::MoeCombine moe_sum[kMaxCards];
   marks_.clear();
   for (auto &m : dec_marks_) m.clear();
   for (auto &m : dec_nodes_) m.clear();
@@ -1989,7 +2006,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         mark(c, StepProfile::ple, e.up, e.conv);
         dec_stamp(c, StepProfile::ple);
       }
-      const auto he = dec_mixer(c, rows, {blk, &hs_.attn[c][l], K.xa, &K.own.xa, pair_parity_});
+      const bool moe_blk = l > 0 && moe_in_mixer(l - 1);
+      const auto he = dec_mixer(c, rows, {blk, &hs_.attn[c][l], K.xa, &K.own.xa, pair_parity_, {nullptr, moe_blk ? &moe_sum[c] : nullptr}});
+      if (moe_blk && profiling_) moe_ev_[c][static_cast<size_t>(l) - 1].combine = he.norm;  // the launch that ran it (with this mixer's norm)
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
       if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature (the mixer combined the block)
@@ -2009,8 +2028,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           qsc.sel_share = &K.own.sel;
           qsc.sel_parity = pair_parity_;
         }
+        if (attn_hc) qsc.pending = &attn_sum[c];
         const auto e = k::qsa_decode(q, qs_.shape_of(c), rows, K.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, qst, qsc, pair_wire, pair_parity_, K.ya);
-        mark(c, StepProfile::qsa, e.qkv, e.reduce);
+        mark(c, StepProfile::qsa, e.qkv, attn_hc ? e.o : e.reduce);
         dec_stamp(c, StepProfile::qsa);
       } else {
         k::GdnState g = K.gst[static_cast<size_t>(l)];
@@ -2018,8 +2038,10 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya);
-        mark(c, StepProfile::gdn, e.qkvz, e.reduce);
+        k::GdnScratch gsc = K.gsc;
+        if (attn_hc) gsc.pending = &attn_sum[c];
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya);
+        mark(c, StepProfile::gdn, e.qkvz, attn_hc ? e.out : e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }
     }
@@ -2037,7 +2059,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
       Card &K = *cards_[static_cast<size_t>(c)];
-      const auto he = dec_mixer(c, rows, {K.ya, &hs_.mlp[c][l], K.xm, &K.own.xm, moe_parity_});
+      const auto he = dec_mixer(c, rows, {K.ya, &hs_.mlp[c][l], K.xm, &K.own.xm, moe_parity_, {attn_hc ? &attn_sum[c] : nullptr}});
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
       k::MoeWeights w = ms_.w[c][l];
@@ -2047,9 +2069,14 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       if (c == 0 && hits_) sc.hits = hits_ + static_cast<size_t>(l) * cfg_.experts;  // the ranking's reads
       if (cpu_on_) w.cold = K.cold + static_cast<size_t>(l) * per;  // the CPU path picks among the cold
       sc.stamps = dec_moe_stamps(c);  // the layer's split
+      const bool in_mixer = moe_in_mixer(l);
+      if (in_mixer) sc.pending = &moe_sum[c];
       const auto me = k::moe_decode(q, ms_.shape_of(c), rows, K.xm, w, sc, by_owner ? &K.own.mw : wire_of(K.mw), moe_parity_, K.ym, opt_.moe_gu_ksplit, opt_.moe_dn_ksplit,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
-      mark(c, StepProfile::moe, me.router, me.combine);
+      // its last launch: the combine, or with the combine in the next mixer the experts' last (the routed slots' own down
+      // launch where the 8-bit experts' shared slot is apart)
+      const bool w8_split = ms_.shape.w8() && !ms_.shape.w8_fused;
+      mark(c, StepProfile::moe, me.router, !in_mixer ? me.combine : cpu_on_ ? me.cpu_wait : w8_split ? me.w8_down : me.down);
       dec_stamp(c, StepProfile::moe);
       if (profiling_) moe_ev_[c][static_cast<size_t>(l)] = me;
     }

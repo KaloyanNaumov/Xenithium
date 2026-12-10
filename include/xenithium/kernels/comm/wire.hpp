@@ -15,13 +15,13 @@
 #include <span>
 #include <sycl/sycl.hpp>
 
-#include "xenithium/kernels/rows.hpp"  // kMaxRows (kPairRows)
+#include "xenithium/kernels/comm/row_sum.hpp"  // kPairRows, pair_cols, the slot layout
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
 
 namespace xenithium::kernels {
 
 inline constexpr uint32_t kPairMailEmpty = 0xFFFFFFFFu;
-inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (rows.hpp): the inbox layout
 
 // The four-card form of the mailbox sums (qwen38 TP4). A wire whose quad is on sums over four cards by
 // recursive doubling: hop 1 with the partner (card ^ 1), hop 2 the pair's sum with the other pair (card ^ 2). Every card
@@ -139,6 +139,23 @@ sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards
 // part fp32 [rows][n] (rows < `rows` read); out bf16 [rows][n]; rows 1..8. n % 64 == 0, n <= the inbox's n_max.
 sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire *wire, int parity,
                         sycl::ext::oneapi::bfloat16 *out);
+// The exchange pair_reduce runs on a wire (row_sum.hpp).
+inline SumWire sum_wire(const PairWire *w) {
+  if (!w) return SumWire::none;
+  if (w->owner.on()) return SumWire::owner;
+  if (w->quad.on()) return w->bf16 ? SumWire::quad_bf16 : SumWire::quad;
+  return w->i8 ? SumWire::pair_i8 : w->bf16 ? SumWire::pair_bf16 : SumWire::pair;
+}
+// pair_reduce's arguments, for a sum its producer leaves pending: qsa_decode / gdn_decode with `pending` set fill this
+// and skip their pair_reduce. The launch that reads `out` then runs the sum itself and writes `out` as pair_reduce does
+// (the mixer's combine + norm: residual/hc.hpp, HcPending), or the caller calls pair_reduce with these arguments.
+struct PairSum {
+  int rows = 0, n = 0;
+  const float *part = nullptr;
+  const PairWire *wire = nullptr;
+  int parity = 0;
+  sycl::ext::oneapi::bfloat16 *out = nullptr;
+};
 
 // Rows by owner (above). The fewest rows an owner launch takes: every card owns at least one.
 inline constexpr int kOwnerMinRows = kWireCardsMax;
@@ -158,10 +175,6 @@ struct OwnerShare {
 // rows kOwnerMinRows..kPairRows, n % 128 == 0. parity: alternate per call on the same mailbox (or leave a sum between two
 // calls: a card's next owner sum completes only after every other card took the rows).
 sycl::event owner_share(sycl::queue &q, int rows, int n, sycl::ext::oneapi::bfloat16 *buf, const OwnerShare &share, int parity);
-// The columns one work-item of pair_reduce / pair_reduce_rows exchanges: its slot bytes
-// grow with the rows (64 columns at 1-2 rows, 512 B at 3-5, 1 KiB from 6; halved while n is not a multiple). Both cards
-// compute it from the same (rows, n, wire): their items line up.
-int pair_cols(int rows, int n, bool bf16);
 int pair_cols_i8(int rows, int n);  // the int8 wire's (PairWire::i8): 64 columns to 3 rows, 256 to 5, 512 to 19, 1,024 from 20; halved while n is not a multiple
 
 // ---- many rows (prefill) ---------------------------------------------------------------

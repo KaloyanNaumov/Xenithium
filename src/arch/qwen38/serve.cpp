@@ -104,9 +104,9 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
   if (!kernels::qsa_pf_xmx_fits(s))
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
-                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
-                             " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
-                             " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
+                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at 8 or 6 q heads per kv head on a card "
+                             "without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) + " q heads per kv head at --tp " +
+                             std::to_string(o.tp) + ": take simd");
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
 

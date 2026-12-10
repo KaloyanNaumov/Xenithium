@@ -1268,9 +1268,9 @@ template <QsaKv KV, int G, bool TREE, bool SPLIT>
 sycl::event attn_tpw(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw) {
   if constexpr (!TREE) {
     constexpr int kPf = SPLIT ? kQsaSplitPfTiles : kQsaPfTiles;
-    if constexpr (KV == QsaKv::i8v4 && G == kQsaPfXmxGroup && !SPLIT)  // the prefill on integer XMX (qsa_pf_xmx.cpp)
+    if constexpr (KV == QsaKv::i8v4 && qsa_pf_xmx_heads(G) && !SPLIT)  // the prefill on integer XMX (qsa_pf_xmx.cpp)
       if (tpw == kPf && sc.prefill_attn == QsaPrefillAttn::xmx)
-        return qsa_attn_pf_xmx(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.xmx_qcodes, sc.part);
+        return qsa_attn_pf_xmx(q, rows, s.hkv(), G, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.xmx_qcodes, sc.part);
     if (tpw == kPf) return attn<KV, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
   }
   if (tpw != 1) throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(tpw) + " tiles per work-group here");
@@ -1389,8 +1389,6 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
-bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && s.lgrp() == kQsaPfXmxGroup && s.kv_ways() == 1; }
-size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kQsaPfXmxQcodeBytes; }
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
@@ -1424,7 +1422,8 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
   if (step.tree) decode_middle<true>(q, s, rows, w, c, rope, sw, sc, blk_bound, stride, step.every, e);
   else decode_middle<false>(q, s, rows, w, c, rope, sw, sc, blk_bound, stride, step.every, e);
   e.o = dense_gemm(q, rows, sc.attn, w.o, sc.partial, o_ks);
-  e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  if (sc.pending) *sc.pending = PairSum{rows, s.hidden, sc.partial, wire, wire_parity, out};
+  else e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
 
@@ -1631,7 +1630,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int tpw = pf_tiles();
   const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
-    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 8 q heads per kv head without the split by tokens (this card: " +
+    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 8 or 6 q heads per kv head without the split by tokens (this card: " +
                                 std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
   const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;

@@ -16,6 +16,7 @@
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "moe_dev.hpp"
+#include "residual/hc_norm_esimd.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
@@ -1461,15 +1462,88 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
 }
 
 // ---- launch 5: combine (+ all-reduce) -----------------------------------------------------------
+// A combine item's sum: columns [c0, c0 + COLS) of row r's weighted partials, the shared slot's last.
+// The row's own slots (the route's list: ascending slot), its partials 8 at a time: the 8 loads go
+// out before the accumulation, a short tail re-reads the last slot with a zero weight, so the sum is still in
+// ascending slot order over the slots weighing the row (every slot of the step read, the others weighed 0 and
+// skipped): the same terms in the same order, so the same bits).
+template <int kM, int COLS>
+inline esimd::simd<float, COLS> combine_terms(const MoeRoute *rt, const float *part, int r, int c0, int H, int topk) SYCL_ESIMD_FUNCTION {
+  const int slots = kM * topk;
+  const int n = rt->row_n[r];
+  const int16_t *rs = &rt->row_slot[r][0];
+  const float *wrow = &rt->weight[r][0];
+  esimd::simd<float, COLS> acc(0.f);
+  // the row's j-th listed term (slot u): [slot][row] at the launch's shape, or the ranked entry j (no list load)
+  const float *pr = part + (kRankedScratch<kM> ? 0 : static_cast<size_t>(r) * H) + c0;
+  auto term = [&](int j, int u) SYCL_ESIMD_FUNCTION {
+    if constexpr (kRankedScratch<kM>) return pr + static_cast<size_t>(ranked_entry(r, j, topk)) * H;
+    else return pr + static_cast<size_t>(u) * kM * H;
+  };
+  for (int k0 = 0; k0 < n; k0 += 8) {
+    esimd::simd<float, COLS> pv[8];
+    float wv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int jj = k0 + j < n ? k0 + j : n - 1;
+      const int u = rs[jj];
+      pv[j] = esimd::block_load<float, COLS>(term(jj, u));
+      wv[j] = k0 + j < n ? wrow[u] : 0.f;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      if (wv[j] != 0.f) acc = pv[j] * wv[j] + acc;
+  }
+  {
+    const float g = rt->shared_gate[r];
+    const esimd::simd<float, COLS> p = esimd::block_load<float, COLS>(term(topk, slots));
+    acc = p * g + acc;
+  }
+  return acc;
+}
+
+// The two-card end of a combine item: its fp32 sum to the peer's slot, the peer's from this card's, and their sum.
+template <int COLS>
+inline esimd::simd<float, COLS> combine_pair(esimd::simd<float, COLS> acc, uint32_t *peer_slot, uint32_t *slot, uint64_t wait_cycles,
+                                             uint32_t *error) SYCL_ESIMD_FUNCTION {
+  constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                        esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<256>};
+  esimd::simd<uint32_t, COLS> mine = acc.template bit_cast_view<uint32_t>();
+  mine.merge(esimd::simd<uint32_t, COLS>(0x7fc00000u), mine == kMoeMailEmpty);
+  esimd::block_store<uint32_t, COLS>(peer_slot, mine, uc);
+  // No fence here: the words are their own flags, so nothing orders this store against
+  // the load below (a system-scope fence at this point waited for the PCIe write).
+  esimd::simd<uint32_t, COLS> got = esimd::block_load<uint32_t, COLS>(slot, uc);
+  bool ok = !(got == kMoeMailEmpty).any();
+  if (!ok) {
+    const uint64_t t0 = esimd::rdtsc();
+    while (!ok) {
+      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+      got = esimd::block_load<uint32_t, COLS>(slot, uc);
+      ok = !(got == kMoeMailEmpty).any();
+      if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;
+    }
+  }
+  if (!ok) {
+    error[0] = 1u;
+    got = 0x7fc00000u;
+  }
+  esimd::block_store<uint32_t, COLS>(slot, esimd::simd<uint32_t, COLS>(kMoeMailEmpty), uc);
+  const esimd::simd<float, COLS> other = got.template bit_cast_view<float>();
+  return acc + other;
+}
+
+static_assert(kMoeRows == kPairRows, "the combine's inbox is laid out as pair_reduce's (pair_slot_at, by capacity: shapes may alternate)");
+
 template <int kM, CombineSum SUM>
 sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, MoeWire wire, int parity, bf16 *out) {
   constexpr int COLS = SUM == CombineSum::owner || SUM == CombineSum::fp32 ? kOwnerCombineCols : kCombineCols;  // the item's columns
   static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
-  const int H = s.hidden, slots = kM * s.topk, topk = s.topk, chunks = H / COLS;
+  const int H = s.hidden, topk = s.topk, chunks = H / COLS;
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
   const mail::QuadPeers qp = SUM == CombineSum::quad ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
-  const size_t hop_words = 2ull * kMoeRows * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
+  const size_t hop_words = pair_hop_words(H);  // (quad) hop 2's slot region after hop 1's
   const mail::OwnerBoxes boxes = SUM == CombineSum::owner ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
   const uint32_t opaque0 = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument the compiler cannot know
   float *accbuf = sc.acc;
@@ -1477,39 +1551,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
       sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, static_cast<size_t>(chunks % 8 == 0 ? 8 : 1)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;  // a (row, chunk) grid
-        // The row's own slots (the route's list: ascending slot), its partials 8 at a time: the 8 loads go
-        // out before the accumulation, a short tail re-reads the last slot with a zero weight, so the sum is still in
-        // ascending slot order over the slots weighing the row (every slot of the step read, the others weighed 0 and
-        // skipped): the same terms in the same order, so the same bits).
-        const int n = rt->row_n[r];
-        const int16_t *rs = &rt->row_slot[r][0];
-        const float *wrow = &rt->weight[r][0];
-        esimd::simd<float, COLS> acc(0.f);
-        // the row's j-th listed term (slot u): [slot][row] at the launch's shape, or the ranked entry j (no list load)
-        const float *pr = part + (kRankedScratch<kM> ? 0 : static_cast<size_t>(r) * H) + c0;
-        auto term = [&](int j, int u) SYCL_ESIMD_FUNCTION {
-          if constexpr (kRankedScratch<kM>) return pr + static_cast<size_t>(ranked_entry(r, j, topk)) * H;
-          else return pr + static_cast<size_t>(u) * kM * H;
-        };
-        for (int k0 = 0; k0 < n; k0 += 8) {
-          esimd::simd<float, COLS> pv[8];
-          float wv[8];
-#pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            const int jj = k0 + j < n ? k0 + j : n - 1;
-            const int u = rs[jj];
-            pv[j] = esimd::block_load<float, COLS>(term(jj, u));
-            wv[j] = k0 + j < n ? wrow[u] : 0.f;
-          }
-#pragma unroll
-          for (int j = 0; j < 8; ++j)
-            if (wv[j] != 0.f) acc = pv[j] * wv[j] + acc;
-        }
-        {
-          const float g = rt->shared_gate[r];
-          const esimd::simd<float, COLS> p = esimd::block_load<float, COLS>(term(topk, slots));
-          acc = p * g + acc;
-        }
+        esimd::simd<float, COLS> acc = combine_terms<kM, COLS>(rt, part, r, c0, H, topk);
         if constexpr (SUM == CombineSum::fp32) {  // the row's fp32 sum as the mailbox would carry it
           acc.copy_to(accbuf + static_cast<size_t>(r) * H + c0);
           return;
@@ -1517,38 +1559,54 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
         if constexpr (SUM == CombineSum::owner) {  // The row's owner sums, the other cards send
           if (!mail::owner_sum<COLS>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wire.wait_cycles, wire.error, opaque0)) return;
         } else if constexpr (SUM == CombineSum::quad) {  // Four cards, ((p0 + p1) + (p2 + p3)) on every card
-          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
-          acc = mail::quad_sum<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wire.wait_cycles, wire.error);
+          acc = mail::quad_sum<COLS>(acc, qp, pair_slot_at(parity, r, H, c0), hop_words, kMoeMailEmpty, wire.wait_cycles, wire.error);
         } else if constexpr (SUM == CombineSum::pair) {
-          constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                                esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<256>};
-          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;  // by capacity: shapes may alternate
-          esimd::simd<uint32_t, COLS> mine = acc.template bit_cast_view<uint32_t>();
-          mine.merge(esimd::simd<uint32_t, COLS>(0x7fc00000u), mine == kMoeMailEmpty);
-          esimd::block_store<uint32_t, COLS>(wire.peer_inbox + at, mine, uc);
-          // No fence here: the words are their own flags, so nothing orders this store against
-          // the load below (a system-scope fence at this point waited for the PCIe write).
-          esimd::simd<uint32_t, COLS> got = esimd::block_load<uint32_t, COLS>(wire.inbox + at, uc);
-          bool ok = !(got == kMoeMailEmpty).any();
-          if (!ok) {
-            const uint64_t t0 = esimd::rdtsc();
-            while (!ok) {
-              esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-              got = esimd::block_load<uint32_t, COLS>(wire.inbox + at, uc);
-              ok = !(got == kMoeMailEmpty).any();
-              if (!ok && esimd::rdtsc() - t0 > wire.wait_cycles) break;
-            }
-          }
-          if (!ok) {
-            wire.error[0] = 1u;
-            got = 0x7fc00000u;
-          }
-          esimd::block_store<uint32_t, COLS>(wire.inbox + at, esimd::simd<uint32_t, COLS>(kMoeMailEmpty), uc);
-          const esimd::simd<float, COLS> other = got.template bit_cast_view<float>();
-          acc = acc + other;
+          const size_t at = pair_slot_at(parity, r, H, c0);
+          acc = combine_pair<COLS>(acc, wire.peer_inbox + at, wire.inbox + at, wire.wait_cycles, wire.error);
         }
         const esimd::simd<bf16, COLS> o = acc;
         o.copy_to(out + static_cast<size_t>(r) * H + c0);
+      });
+}
+
+// ---- the combine inside the next mixer's combine + norm (moe_combine_norm) ----------------------
+// One work-group per row: the mixer's 4 streams x 8 norm parts (comm/row_sum.hpp). Each item first runs the combine's
+// item for its chunks of the row - combine_terms, then the same exchange on the same slots, so a peer card may run the
+// combine - writes the rounded block to `out` and to SLM, and after a barrier runs the mixer's norm body with its block
+// values from SLM (residual/hc_norm_esimd.hpp): the bits of the combine followed by hc_combine_norm_fast. A wait that
+// times out sets the error word and carries NaN as the combine's, so its item still meets the barriers.
+template <int kM, CombineSum SUM, int PER>
+class MoeCombineNormK;
+
+template <int kM, CombineSum SUM, int PER>
+sycl::event combine_norm(sycl::queue &q, const MoeCombine &mc, float eps, bf16 *res, const float *inj, int inj_ld, int inj_col, const bf16 *norm_w,
+                         bf16 *xn) {
+  static_assert(!kRankedScratch<kM> && (SUM == CombineSum::pair || SUM == CombineSum::quad), "the [slot][row] partials, the mailbox sums");
+  constexpr int COLS = kCombineCols, H = PER * hc_norm::kNormParts, kChunks = H / COLS;
+  static_assert(H % COLS == 0 && COLS == hc_norm::kNormChunk, "whole chunks, a chunk an SLM store");
+  const int topk = mc.topk, parity = mc.parity & 1;
+  const MoeRoute *rt = mc.route;
+  const float *part = mc.partial;
+  bf16 *out = mc.out;
+  uint32_t *inbox = mc.wire->inbox, *peer_inbox = mc.wire->peer_inbox, *error = mc.wire->error;
+  const uint64_t wait_cycles = mc.wire->wait_cycles;
+  const mail::QuadPeers qp = SUM == CombineSum::quad ? mail::quad_peers(mc.wire->quad) : mail::QuadPeers{};
+  return q.parallel_for<MoeCombineNormK<kM, SUM, PER>>(
+      sycl::nd_range<1>(static_cast<size_t>(mc.rows) * kRowSumItems, kRowSumItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<hc_norm::kSlmRowBytes<PER>>();
+        const int r = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+        for (int i = 0; i < row_sum_chunks(lid, kChunks); ++i) {
+          const int c0 = row_sum_chunk(lid, i) * COLS;
+          esimd::simd<float, COLS> acc = combine_terms<kM, COLS>(rt, part, r, c0, H, topk);
+          const size_t at = pair_slot_at(parity, r, H, c0);
+          if constexpr (SUM == CombineSum::quad) acc = mail::quad_sum<COLS>(acc, qp, at, pair_hop_words(H), kMoeMailEmpty, wait_cycles, error);
+          else acc = combine_pair<COLS>(acc, peer_inbox + at, inbox + at, wait_cycles, error);
+          const esimd::simd<bf16, COLS> o = acc;
+          o.copy_to(out + static_cast<size_t>(r) * H + c0);
+          esimd::slm_block_store<bf16, COLS>(static_cast<uint32_t>(c0 * sizeof(bf16)), o);
+        }
+        esimd::barrier();
+        hc_norm::norm_from_slm<PER>(r, lid, res, inj, inj_ld, inj_col, norm_w, eps, xn);
       });
 }
 
@@ -1783,9 +1841,14 @@ sycl::event down_slots(sycl::queue &q, const MoeShape &s, const MoeWeights &w, c
 }  // namespace
 
 namespace {
-// The combine with the step's sum: local (one card), the owner sum, the four-card or the two-card wire.
+// The combine with the step's sum: local (one card), the owner sum, the four-card or the two-card wire. Or no launch:
+// the caller's next mixer runs it (MoeScratch::pending, moe_combine_norm).
 template <int kM>
 sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire *wire, int parity, bf16 *out) {
+  if (sc.pending) {
+    *sc.pending = MoeCombine{rows, s.hidden, s.topk, sc.route, sc.partial, wire, parity, out};
+    return {};
+  }
   if (!wire) return combine<kM, CombineSum::local>(q, s, rows, sc, MoeWire{}, 0, out);
   if (wire->owner.on() && wire->copy.on() && sc.acc && rows >= kOwnerCopyMinRows) {  // the owner sum by copies
     combine<kM, CombineSum::fp32>(q, s, rows, sc, MoeWire{}, 0, out);
@@ -2009,6 +2072,41 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (sh == 32) return decode_shape<32>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == kStepRows64) return decode_wide<kStepRows64>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);
   return decode_wide<kMaxShape>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit);  // 128 rows
+}
+
+namespace {
+template <int kM, int PER>
+sycl::event combine_norm_wire(sycl::queue &q, const MoeCombine &mc, float eps, bf16 *res, const float *inj, int inj_ld, int inj_col, const bf16 *norm_w,
+                              bf16 *xn) {
+  return mc.wire->quad.on() ? combine_norm<kM, CombineSum::quad, PER>(q, mc, eps, res, inj, inj_ld, inj_col, norm_w, xn)
+                            : combine_norm<kM, CombineSum::pair, PER>(q, mc, eps, res, inj, inj_ld, inj_col, norm_w, xn);
+}
+// By the row shape of moe_decode's launches (the partials' [slot][row] layout).
+template <int PER>
+sycl::event combine_norm_shape(sycl::queue &q, const MoeCombine &mc, float eps, bf16 *res, const float *inj, int inj_ld, int inj_col, const bf16 *norm_w,
+                               bf16 *xn) {
+  const int sh = row_shape(mc.rows);
+  if (sh == 4) return combine_norm_wire<4, PER>(q, mc, eps, res, inj, inj_ld, inj_col, norm_w, xn);
+  if (sh == 8) return combine_norm_wire<8, PER>(q, mc, eps, res, inj, inj_ld, inj_col, norm_w, xn);
+  if (sh == 16) return combine_norm_wire<16, PER>(q, mc, eps, res, inj, inj_ld, inj_col, norm_w, xn);
+  return combine_norm_wire<32, PER>(q, mc, eps, res, inj, inj_ld, inj_col, norm_w, xn);
+}
+}  // namespace
+
+bool moe_combine_norm_supported(const HcShape &hs, int rows, const MoeWire *wire) {
+  return moe_sum_in_mixer(hs.streams, hs.hidden, rows, sum_wire(wire));
+}
+
+sycl::event moe_combine_norm(sycl::queue &q, const MoeCombine &mc, const HcShape &hs, bf16 *res, const float *inj, int inj_ld, int inj_col,
+                             const bf16 *norm_w, bf16 *xn) {
+  if (!moe_combine_norm_supported(hs, mc.rows, mc.wire) || mc.hidden != hs.hidden)
+    throw std::invalid_argument("moe_combine_norm: 4 streams of 2048 or 2560, a step of <= 32 rows, the mailbox sum of two or four cards over hidden");
+  if (!mc.route || !mc.partial || !mc.out || !mc.wire->error || mc.topk < 1 || mc.topk > kMoeMaxTopk || !inj || !res || !norm_w || !xn)
+    throw std::invalid_argument("moe_combine_norm: the combine's route, partials, out and error word, the injection logits, res, the norm weights and xn");
+  if (mc.wire->quad.on() ? !mc.wire->quad.complete() : !mc.wire->inbox || !mc.wire->peer_inbox)
+    throw std::invalid_argument("moe_combine_norm: every card's inbox");
+  return hs.hidden == 2560 ? combine_norm_shape<320>(q, mc, hs.eps, res, inj, inj_ld, inj_col, norm_w, xn)
+                           : combine_norm_shape<256>(q, mc, hs.eps, res, inj, inj_ld, inj_col, norm_w, xn);
 }
 
 // ---- host reference -------------------------------------------------------------------------------

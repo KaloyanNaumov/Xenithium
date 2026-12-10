@@ -115,6 +115,50 @@ inline esimd::simd<float, N> quad_sum(esimd::simd<float, N> v, QuadPeers p, size
   return quad_hop2<N>(pair, p, at, hop_words, empty, wait_cycles, error);
 }
 
+// ---- the decode sums' work-item (pair_reduce, and the consumer kernels that run the sum themselves) -------------------
+// An item's slot words go to the peer in messages of at most 128 words (the LSC
+// block limit) and come back the same way. The words are their own flags (mail_send / mail_take), so a wider item is
+// the same protocol on a longer contiguous run of the slot.
+template <bool B16, int COLS>
+inline esimd::simd<float, COLS> exchange(esimd::simd<float, COLS> acc, uint32_t *peer_slot, uint32_t *slot, uint64_t wait_cycles, uint32_t *error) SYCL_ESIMD_FUNCTION {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  constexpr int W = B16 ? COLS / 2 : COLS, P = W < 128 ? W : 128;
+  const uint32_t nan_word = B16 ? kNanPairWord : kNanWord;
+  esimd::simd<float, COLS> mine_f = acc;
+  esimd::simd<uint32_t, W> mine;
+  if constexpr (B16) {
+    const esimd::simd<bf16, COLS> mb = acc;
+    mine_f = mb;
+    mine = pack_bf16<COLS>(mb);
+  } else {
+    mine = acc.template bit_cast_view<uint32_t>();
+  }
+#pragma unroll
+  for (int p = 0; p < W / P; ++p) mail_send<P>(peer_slot + p * P, esimd::simd<uint32_t, P>(mine.template select<P, 1>(p * P)), kPairMailEmpty, nan_word);
+  esimd::simd<uint32_t, W> got;
+#pragma unroll
+  for (int p = 0; p < W / P; ++p) got.template select<P, 1>(p * P) = mail_take<P>(slot + p * P, kPairMailEmpty, wait_cycles, error, nan_word);
+  if constexpr (B16) return mine_f + esimd::simd<float, COLS>(unpack_bf16<COLS>(got));
+  else return acc + got.template bit_cast_view<float>();
+}
+
+// The four-card exchange (TP4, WireQuad). Hop 1 at `at` with the partner, hop 2 at at + hop_words
+// with the other pair. B16: hop 1 sends bf16(own) (the bf16 wire's operand), hop 2 the pair's fp32 sum.
+template <bool B16, int COLS>
+inline esimd::simd<float, COLS> exchange_quad(esimd::simd<float, COLS> acc, QuadPeers p, size_t at, size_t hop_words, uint64_t wait_cycles,
+                                              uint32_t *error) SYCL_ESIMD_FUNCTION {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  if constexpr (B16) {
+    const esimd::simd<bf16, COLS> mb = acc;
+    mail_send_words<COLS / 2>(p.partner + at, pack_bf16<COLS>(mb), kPairMailEmpty, kNanPairWord);
+    const esimd::simd<uint32_t, COLS / 2> got = mail_take_words<COLS / 2>(p.own + at, kPairMailEmpty, wait_cycles, error, kNanPairWord);
+    const esimd::simd<float, COLS> pair = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(unpack_bf16<COLS>(got));
+    return quad_hop2<COLS>(pair, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
+  } else {
+    return quad_sum<COLS>(acc, p, at, hop_words, kPairMailEmpty, wait_cycles, error);
+  }
+}
+
 // v unchanged, but opaque to the compiler's floating-point rewrites: an XOR of its bits with zero,
 // a runtime zero the caller passes in as a kernel argument. The build's fast floating point may reassociate a
 // four-operand sum and fold a later add into it; with this the four-card sums keep the mailbox's

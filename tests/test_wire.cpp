@@ -4,11 +4,13 @@
 // pair_reduce (1-8 rows) and pair_reduce_rows (9-63 rows) on the fp32 and bf16 wires, n 2,560 / 5,120 / 1,152 (the
 // widths pair_cols picks, including a halved one), several calls back to back alternating the parity with new data each
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
+// test_pair_sum_norm (two cards, and four when visible): a decode sum taken into the HC mixer's combine + norm.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -427,6 +429,146 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
   }
 }
 
+// A decode mailbox sum taken into the HC mixer's first launch (hc_pair_sum_combine_norm) against the two launches it
+// replaces (pair_reduce, then hc_combine_norm_fast) on `nc` cards (2: the pair wire, 4: the quad wire; fp32 words), 4
+// streams of 2,048 and of 2,560, every row count of a step (the three message widths pair_cols picks): on every card
+// the sum's rows, the combined residual and the normalised streams byte-equal, no timeout. Each row count runs calls
+// back to back with new data; a call is three runs on alternating parities: the two launches, the fused launch on every
+// card, and one card fused with its peers on pair_reduce (the two forms share the wire).
+static void test_pair_sum_norm(const xenithium::l0::Loader &loader, int nc) {
+  constexpr int kCMax = 4, kNMax = 2560, kS = 4, kLora = 352, kInjCol = 320, kCalls = 2;
+  constexpr uint16_t kPoison = 0x7fc1;
+  std::vector<size_t> ranks(static_cast<size_t>(nc));
+  std::iota(ranks.begin(), ranks.end(), size_t(0));
+  xenithium::Fabric f(loader, ranks, false);
+  float *part[kCMax], *inj[kCMax];
+  bf16 *out[kCMax], *res[kCMax], *xn[kCMax], *normw[kCMax];
+  uint32_t *err[kCMax], *inbox[kCMax];
+  for (int c = 0; c < nc; ++c) {
+    auto &q = f.compute(c);
+    part[c] = static_cast<float *>(f.alloc(c, size_t(k::kPairRows) * kNMax * 4));
+    inj[c] = static_cast<float *>(f.alloc(c, size_t(k::kPairRows) * kLora * 4));
+    out[c] = static_cast<bf16 *>(f.alloc(c, size_t(k::kPairRows) * kNMax * 2));
+    res[c] = static_cast<bf16 *>(f.alloc(c, size_t(k::kPairRows) * kS * kNMax * 2));
+    xn[c] = static_cast<bf16 *>(f.alloc(c, size_t(k::kPairRows) * kS * kNMax * 2));
+    normw[c] = static_cast<bf16 *>(f.alloc(c, size_t(kS) * kNMax * 2));
+    err[c] = static_cast<uint32_t *>(f.alloc(c, 4096));
+    q.memset(err[c], 0, 64).wait();
+    inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::pair_wire_words(kNMax, nc) * 4));
+    k::pair_wire_init(q, kNMax, inbox[c], nc).wait();
+  }
+  auto wire_of = [&](int c) {
+    k::PairWire w;
+    w.error = err[c];
+    if (nc == 2) {
+      w.inbox = inbox[c], w.peer_inbox = inbox[1 - c];
+    } else {
+      for (int d = 0; d < nc; ++d) w.quad.inbox[d] = inbox[d];
+      w.quad.card = c;
+    }
+    return w;
+  };
+  std::mt19937 rng(31);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  int parity = 0;
+  for (const int H : {2048, 2560}) {
+    const k::HcShape hs{kS, H, kInjCol, 1e-6f};
+    const size_t W = size_t(kS) * H;
+    {
+      std::vector<bf16> w(W);
+      for (auto &x : w) x = bf16(nd(rng) * 0.3f);
+      for (int c = 0; c < nc; ++c) f.compute(c).memcpy(normw[c], w.data(), w.size() * 2).wait();
+    }
+    size_t differ[2] = {}, runs = 0;  // words that differ from the two launches': all cards fused, one card fused
+    int first_bad = 0;
+    auto report = [&](int rows_lo, int rows_hi) {
+      uint32_t e = 0;
+      for (int c = 0; c < nc; ++c) {
+        uint32_t x = 0;
+        f.compute(c).memcpy(&x, err[c], 4).wait();
+        e |= x;
+      }
+      expect(differ[0] == 0 && differ[1] == 0 && e == 0,
+             "hc_pair_sum_combine_norm " + std::to_string(nc) + " cards, hidden " + std::to_string(H) + ", " + std::to_string(rows_lo) + "-" + std::to_string(rows_hi) +
+                 " rows (" + std::to_string(k::pair_cols(rows_lo, H, false)) + " columns per message), " + std::to_string(runs) +
+                 " runs: the sum, res and xn == pair_reduce + hc_combine_norm_fast" +
+                 (differ[0] ? " (every card fused: " + std::to_string(differ[0]) + " words differ, first at " + std::to_string(first_bad) + " rows)" : "") +
+                 (differ[1] ? " (one card fused: " + std::to_string(differ[1]) + " words differ, first at " + std::to_string(first_bad) + " rows)" : "") +
+                 (e ? " TIMEOUT" : ""));
+      differ[0] = differ[1] = runs = 0, first_bad = 0;
+    };
+    for (int rows = 1; rows <= k::kPairRows; ++rows) {
+      for (int call = 0; call < kCalls; ++call) {
+        std::vector<float> h[kCMax], lg(size_t(rows) * kLora);
+        for (int c = 0; c < nc; ++c) {
+          h[c].resize(size_t(rows) * H);
+          for (auto &v : h[c]) v = nd(rng) * (call + 1);
+        }
+        for (auto &v : lg) v = nd(rng) * 2.f;
+        std::vector<bf16> r0(size_t(rows) * W);
+        for (auto &x : r0) x = bf16(nd(rng));
+        const std::vector<uint16_t> poison(size_t(rows) * H, kPoison);
+        const int mixed = (rows + call) % nc;  // the third run's fused card
+        std::vector<uint16_t> got[3][kCMax][3];  // per run and card: the sum's rows, res, xn
+        for (int form = 0; form < 3; ++form) {
+          for (int c = 0; c < nc; ++c) {
+            auto &q = f.compute(c);
+            q.memcpy(part[c], h[c].data(), h[c].size() * 4).wait();
+            q.memcpy(inj[c], lg.data(), lg.size() * 4).wait();
+            q.memcpy(res[c], r0.data(), r0.size() * 2).wait();
+            q.memcpy(out[c], poison.data(), poison.size() * 2).wait();
+          }
+          for (int c = 0; c < nc; ++c) {
+            auto &q = f.compute(c);
+            const k::PairWire w = wire_of(c);
+            if (form == 0 || (form == 2 && c != mixed)) {
+              k::pair_reduce(q, rows, H, part[c], &w, parity, out[c]);
+              k::hc_combine_norm_fast(q, hs, rows, res[c], out[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+            } else {
+              k::hc_pair_sum_combine_norm(q, hs, k::PairSum{rows, H, part[c], &w, parity, out[c]}, res[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+            }
+          }
+          parity ^= 1;
+          for (int c = 0; c < nc; ++c) {
+            auto &q = f.compute(c);
+            q.wait_and_throw();
+            std::vector<uint16_t> o(size_t(rows) * H), r(size_t(rows) * W), x(size_t(rows) * W);
+            q.memcpy(o.data(), out[c], o.size() * 2).wait();
+            q.memcpy(r.data(), res[c], r.size() * 2).wait();
+            q.memcpy(x.data(), xn[c], x.size() * 2).wait();
+            got[form][c][0] = std::move(o), got[form][c][1] = std::move(r), got[form][c][2] = std::move(x);
+          }
+        }
+        for (int form = 1; form < 3; ++form) {
+          size_t d = 0;
+          for (int c = 0; c < nc; ++c)
+            for (int t = 0; t < 3; ++t)
+              for (size_t e = 0; e < got[0][c][t].size(); ++e) d += got[0][c][t][e] != got[form][c][t][e];
+          if (d && !first_bad) first_bad = rows;
+          differ[form - 1] += d;
+        }
+        runs += 3;
+      }
+      if (rows == k::kPairRows || k::pair_cols(rows + 1, H, false) != k::pair_cols(rows, H, false)) {
+        int lo = rows;
+        while (lo > 1 && k::pair_cols(lo - 1, H, false) == k::pair_cols(rows, H, false)) --lo;
+        report(lo, rows);
+      }
+    }
+  }
+  bool refused = false;
+  try {  // the bf16 wire keeps pair_reduce
+    k::PairWire w = wire_of(0);
+    w.bf16 = true;
+    const k::HcShape hs{kS, 2560, kInjCol, 1e-6f};
+    k::hc_pair_sum_combine_norm(f.compute(0), hs, k::PairSum{1, 2560, part[0], &w, 0, out[0]}, res[0], inj[0], kLora, kInjCol, normw[0], xn[0]);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  expect(refused, "hc_pair_sum_combine_norm " + std::to_string(nc) + " cards: the bf16 wire is refused");
+  for (int c = 0; c < nc; ++c) f.compute(c).wait();
+}
+
 // A decode step's rows by owner. pair_reduce on an owner wire: card c's own rows (owner_rows) of out ==
 // the four-card mailbox's bits, bf16((p0 + p1) + (p2 + p3)); its other rows stay as they were (a sentinel). owner_share
 // of out: every card then holds every owner's rows. Calls back to back with new data, the parity alternating, then all
@@ -753,7 +895,8 @@ int main() {
                                                                     (differ ? " (" + std::to_string(differ) + " words differ between the cards)" : "") +
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
-  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_owner(loader);
+  test_pair_sum_norm(loader, 2);
+  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_pair_sum_norm(loader, 4), test_owner(loader);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;

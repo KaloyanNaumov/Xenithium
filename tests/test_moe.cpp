@@ -6,7 +6,8 @@
 // device sums fp32 in its own order where the reference sums in double, and device exp differs
 // by an ulp, so outputs get the bound of the other step gates (2 bf16 ulps of max(|ref|, row
 // rms), <= 1 % of elements off). Routing must equal the reference exactly; two cards must agree
-// bit for bit; repeated steps must be bit-identical.
+// bit for bit; repeated steps must be bit-identical. test_combine_norm: the combine inside the next mixer's combine +
+// norm launch (moe_combine_norm) == the combine followed by hc_combine_norm_fast, bit for bit.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -26,6 +27,7 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
@@ -1070,6 +1072,133 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
   }
 }
 
+// The combine taken into the next mixer's first launch (MoeScratch::pending, moe_combine_norm) against the two launches
+// it replaces (moe_decode's combine, then hc_combine_norm_fast), on every card of the fabric (2: the pair wire, 4: the
+// quad wire), 4 residual streams of the model's hidden: on every card the combine's rows, the combined residual and the
+// normalised streams byte-equal, no timeout, the inboxes empty after. Every row count of the four shapes up to 32 rows,
+// calls back to back with new data; a call is three runs on alternating parities: the two launches, the fused launch on
+// every card, and one card fused with its peers on the combine (the two forms share the wire).
+void test_combine_norm(xenithium::Fabric &f, const Model &m, const char *tag) {
+  const int C = static_cast<int>(f.size()), H = m.s.hidden;
+  constexpr int kS = 4, kLora = 352, kInjCol = 320, kCalls = 2, kRows = k::kStepRows32;
+  const k::HcShape hs{kS, H, kInjCol, 1e-6f};
+  const size_t W = static_cast<size_t>(kS) * H;
+  const std::string who = std::string(tag) + (C == 2 ? " two cards" : " four cards");
+  std::vector<Card> d;
+  std::vector<k::MoeShape> s(C, m.s);
+  std::vector<float *> inj(C);
+  std::vector<bf16 *> res(C), xn(C), normw(C);
+  for (int c = 0; c < C; ++c) {
+    d.push_back(make_card(f, c, m, C));
+    s[c].cards = C;
+    s[c].card = c;
+    d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
+    d[c].wire.error = static_cast<uint32_t *>(f.alloc(c, 4096));
+    auto dev = [&](size_t bytes) {
+      void *p = f.alloc(c, bytes);
+      d[c].mem.push_back(p);
+      return p;
+    };
+    inj[c] = static_cast<float *>(dev(static_cast<size_t>(kRows) * kLora * 4));
+    res[c] = static_cast<bf16 *>(dev(kRows * W * 2));
+    xn[c] = static_cast<bf16 *>(dev(kRows * W * 2));
+    normw[c] = static_cast<bf16 *>(dev(W * 2));
+  }
+  for (int c = 0; c < C; ++c) {
+    if (C == k::kWireCardsMax) {
+      d[c].wire.quad.card = c;
+      for (int o = 0; o < C; ++o) d[c].wire.quad.inbox[o] = d[o].wire.inbox;
+    } else {
+      d[c].wire.peer_inbox = d[1 - c].wire.inbox;
+    }
+    k::moe_wire_init(f.compute(c), s[c], d[c].wire.inbox).wait();
+    f.compute(c).memset(d[c].wire.error, 0, 4).wait();
+  }
+  std::mt19937 rng(41);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  auto bf16_bits = [&](size_t n, float scale) {
+    std::vector<uint16_t> v(n);
+    for (auto &b : v) b = k::bf16_bits(nd(rng) * scale);
+    return v;
+  };
+  {
+    const auto w = bf16_bits(W, 0.3f);
+    for (int c = 0; c < C; ++c) f.compute(c).memcpy(normw[c], w.data(), w.size() * 2).wait();
+  }
+  const bool supported = k::moe_combine_norm_supported(hs, kRows, &d[0].wire) && !k::moe_combine_norm_supported(hs, kRows + 1, &d[0].wire);
+  size_t differ[2] = {};  // words that differ from the two launches': every card fused, one card fused
+  int parity = 0, first_bad = 0, runs = 0;
+  for (int rows = 1; rows <= kRows && supported; ++rows)
+    for (int call = 0; call < kCalls; ++call) {
+      const auto x = bits_of(make_x(H, 3000u + static_cast<uint32_t>(rows * kCalls + call)));
+      std::vector<float> lg(static_cast<size_t>(rows) * kLora);
+      for (auto &v : lg) v = nd(rng) * 2.f;
+      const auto r0 = bf16_bits(rows * W, 1.f);
+      const std::vector<uint16_t> poison(static_cast<size_t>(rows) * H, 0x7fc1);
+      const int mixed = (rows + call) % C;  // the third run's fused card
+      std::vector<std::vector<uint16_t>> got[3];  // per run: every card's combine rows, res, xn
+      for (int form = 0; form < 3; ++form) {
+        for (int c = 0; c < C; ++c) {
+          auto &q = f.compute(c);
+          q.memcpy(d[c].x, x.data(), x.size() * 2).wait();
+          q.memcpy(inj[c], lg.data(), lg.size() * 4).wait();
+          q.memcpy(res[c], r0.data(), r0.size() * 2).wait();
+          q.memcpy(d[c].out, poison.data(), poison.size() * 2).wait();
+        }
+        for (int c = 0; c < C; ++c) {
+          auto &q = f.compute(c);
+          if (form == 0 || (form == 2 && c != mixed)) {
+            k::moe_decode(q, s[c], rows, d[c].x, d[c].w, d[c].sc, &d[c].wire, parity, d[c].out);
+            k::hc_combine_norm_fast(q, hs, rows, res[c], d[c].out, inj[c], kLora, kInjCol, normw[c], xn[c]);
+          } else {
+            k::MoeCombine mc;
+            k::MoeScratch sc = d[c].sc;
+            sc.pending = &mc;
+            k::moe_decode(q, s[c], rows, d[c].x, d[c].w, sc, &d[c].wire, parity, d[c].out);
+            k::moe_combine_norm(q, mc, hs, res[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+          }
+        }
+        parity ^= 1;
+        for (int c = 0; c < C; ++c) {
+          f.compute(c).wait_and_throw();
+          got[form].push_back(read16(f.compute(c), d[c].out, static_cast<size_t>(rows) * H));
+          got[form].push_back(read16(f.compute(c), res[c], rows * W));
+          got[form].push_back(read16(f.compute(c), xn[c], rows * W));
+        }
+      }
+      for (int form = 1; form < 3; ++form) {
+        size_t n = 0;
+        for (size_t t = 0; t < got[0].size(); ++t)
+          for (size_t e = 0; e < got[0][t].size(); ++e) n += got[0][t][e] != got[form][t][e];
+        if (n && !first_bad) first_bad = rows;
+        differ[form - 1] += n;
+      }
+      runs += 3;
+    }
+  bool clean = true;
+  for (int c = 0; c < C; ++c) {
+    uint32_t e = 0;
+    f.compute(c).memcpy(&e, d[c].wire.error, 4).wait();
+    std::vector<uint32_t> box(k::moe_wire_words(s[c]));
+    f.compute(c).memcpy(box.data(), d[c].wire.inbox, box.size() * 4).wait();
+    clean &= e == 0 && std::all_of(box.begin(), box.end(), [](uint32_t v) { return v == k::kMoeMailEmpty; });
+  }
+  char what[320];
+  std::snprintf(what, sizeof what,
+                "%s: moe_combine_norm, 1-%d rows, %d runs: the combine's rows, res and xn == moe_decode + hc_combine_norm_fast, every card fused (%zu words "
+                "differ) and one card fused (%zu differ)%s%s",
+                who.c_str(), kRows, runs, differ[0], differ[1], first_bad ? (", first at " + std::to_string(first_bad) + " rows").c_str() : "",
+                supported ? "" : " NOT SUPPORTED");
+  expect(supported && differ[0] == 0 && differ[1] == 0, what);
+  std::snprintf(what, sizeof what, "%s: moe_combine_norm: no mailbox timeout, inboxes empty after the run", who.c_str());
+  expect(clean, what);
+  for (int c = 0; c < C; ++c) {
+    f.release(d[c].wire.inbox);
+    f.release(d[c].wire.error);
+    free_card(f, d[c]);
+  }
+}
+
 // The CPU path for cold experts (MoeCpuLink + MoeCpuPool), two cards, expert TP. Every third expert is cold
 // (its table entry points at a pinned host copy of the card's blob). Gates: with the path on, both cards bit-identical,
 // within 2e-3 (rel L2 per row) of the cards alone (the pool sums in another order), the pool served requests and no wait
@@ -1969,6 +2098,7 @@ int main() {
         Model tp = real;
         tp.s.tp = true;
         test_cards(f, tp, "model dims, TP");
+        test_combine_norm(f, tp, "model dims, TP");
         test_cpu(f, real, "model dims, TP");
       }
       test_rows(f, real, "model dims, moe_rows", 64);
@@ -1995,6 +2125,7 @@ int main() {
       tp.s.tp = true;
       if (two) {
         test_cards(f, tp, "qwen4 dims, TP");
+        test_combine_norm(f, tp, "qwen4 dims, TP");
         test_cpu(f, q4, "qwen4 dims, TP");
       }
       for (int M : {1, 37, 64}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
@@ -2007,6 +2138,7 @@ int main() {
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);
       tp4.s.tp = true;
       test_cards(f4, tp4, "model dims, TP4");
+      test_combine_norm(f4, tp4, "model dims, TP4");
       Model tp4_wide = tp4;  // the widest scratch
       tp4_wide.s.rows_cap = k::kMoeRows;
       test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");

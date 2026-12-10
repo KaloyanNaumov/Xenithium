@@ -68,7 +68,7 @@
 // Launches: qkv GEMM (int8), idx GEMM (bf16, replicated), prep (norms, rope, cache writes, block
 // compression), score (DPAS, every complete block), select (radix top-k on a floor's candidates; a work-group per row up
 // to kQsaSelWholeMax blocks, deeper rows in kQsaChunk-block chunks + one merge), attn (64-token tiles), merge (LSE over tiles, gate), o GEMM (int8, fp32
-// partial), pair_reduce.
+// partial), pair_reduce (unless the caller's next launch runs the sum: QsaScratch::pending).
 #pragma once
 
 #include <cstddef>
@@ -81,6 +81,7 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/attention/qsa_parts.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
+#include "xenithium/kernels/attention/qsa_shape.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/stage_trace.hpp"
@@ -88,51 +89,6 @@
 namespace xenithium::kernels {
 
 using qsa_bf16 = sycl::ext::oneapi::bfloat16;
-
-enum class QsaKv : uint8_t { bf16, i8, i8v4 };  // i8v4: K int8, V int4
-// How the cards that hold the same kv head store its KV (above): `heads` = each holds all of its tokens, `tokens` = they
-// split the tokens (two cards per kv head only).
-enum class QsaKvSplit : uint8_t { heads, tokens };
-inline bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
-inline bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4; }
-
-struct QsaShape {
-  int hidden = 0, q_heads = 0, kv_heads = 0;  // the whole model
-  int cards = 1, card = 0;
-  float eps = 1e-6f;
-  QsaKv kv = QsaKv::i8;
-  QsaKvSplit split = QsaKvSplit::heads;
-  int hq() const { return q_heads / cards; }   // this card's q heads (the ones whose output it gates and projects)
-  // this card's kv heads: kv_heads / cards, or (TP4: 2 kv heads over 4 cards) one kv head that
-  // cards / kv_heads cards hold alike (cards 2k and 2k + 1 hold kv head k, each with half its q heads)
-  int hkv() const { return kv_heads >= cards ? kv_heads / cards : 1; }
-  int kv0() const { return kv_heads >= cards ? card * hkv() : card * kv_heads / cards; }  // this card's first kv head
-  int grp() const { return q_heads / kv_heads; }  // the model's q heads per kv head
-  int lgrp() const { return hq() / hkv(); }       // this card's q heads per kv head (grp, or grp x kv_heads / cards)
-  // The KV split by tokens: the cards that share a kv head (1 = none: the heads split, or whole kv heads per card),
-  // this card's place among them (it stores the positions p with p % kv_ways() == kv_side()) and the tokens of a 64-token
-  // page it stores.
-  int kv_ways() const { return split == QsaKvSplit::tokens && kv_heads < cards ? cards / kv_heads : 1; }
-  int kv_side() const { return card % kv_ways(); }
-  int page_tokens() const { return kQsaPage / kv_ways(); }
-  // The attention's q heads per kv head and in all: lgrp(), or with the split every q head of the kv head (grp()).
-  int attn_grp() const { return kv_ways() > 1 ? grp() : lgrp(); }
-  int attn_hq() const { return hkv() * attn_grp(); }
-  // the heads split over the cards: whole kv heads per card, or whole cards per kv head with its q heads split evenly
-  // (the split by tokens: two cards per kv head)
-  bool split_ok() const {
-    return cards >= 1 && card >= 0 && card < cards && kv_heads > 0 && q_heads % kv_heads == 0 && q_heads % cards == 0 &&
-           (kv_heads % cards == 0 || (cards % kv_heads == 0 && grp() % (cards / kv_heads) == 0)) && kv_ways() <= 2;
-  }
-  int q_n() const { return hq() * 2 * kQsaDim; }               // q | gate per head
-  int peer_q_n() const { return (attn_hq() - hq()) * kQsaDim; }  // the split: the partner's q heads (no gates)
-  int qkv_n() const { return q_n() + peer_q_n() + 2 * hkv() * kQsaDim; }    // ... | the partner's q (split) | k | v
-  int idx_n() const { return (kQsaIdxHeads + 1) * kQsaIdxDim; }
-  int o_k() const { return hq() * kQsaDim; }
-  int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }                  // K bytes per element
-  int v_row_bytes() const { return qsa_kv_v4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's V of one head
-  int v_scale_bytes() const { return qsa_kv_v4(kv) ? kQsaV4Scales * 2 : 4; }  // V scale bytes per (token, kv head)
-};
 
 struct QsaWeights {
   DenseWeights qkv;  // int8 [q|gate of each head | the partner's q heads (the split) | k | v] of this card's heads x hidden
@@ -195,17 +151,9 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 // --qsa-prefill).
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
-//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 q heads per kv head without the split by tokens
-//         (qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
+//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 or 6 q heads per kv head without the split by
+//         tokens (qsa_shape.hpp qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
-inline constexpr int kQsaPfXmxGroup = 8;  // the q heads per kv head the xmx kernel is built for
-// q's codes per (row, kv head) the xmx kernel reads (QsaScratch::xmx_qcodes): three int8 digits of 256 dims x 8 heads,
-// then 8 fp32 scales in a 64-byte slot
-inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxGroup + 64;  // 6,208
-// The xmx kernel serves this card's shape: int8-v4 KV, 8 q heads per kv head, no split by tokens.
-bool qsa_pf_xmx_fits(const QsaShape &s);
-// Bytes of xmx_qcodes for `rows` rows on this card.
-size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
 
 struct QsaScratch {
   float *y = nullptr;        // [R][qkv_n] projections
@@ -226,6 +174,10 @@ struct QsaScratch {
   // QsaStage::out, word s for stage s (kQsaStamped words), so a profile splits the module into its stages; out (o_proj +
   // the cross-card sum) runs from the last stamp to the caller's next one. Null = no stamps.
   uint64_t *stamps = nullptr;
+  // qsa_decode only: set = the cards' sum is left to the caller (comm/wire.hpp PairSum): qsa_decode fills *pending
+  // instead of launching pair_reduce, and QsaEvents::reduce stays empty. The partial then stays in `partial` until the
+  // launch that runs the sum (the next mixer's: residual/hc.hpp, HcPending).
+  PairSum *pending = nullptr;
   // Four cards: with sel_share set and sel_hi > sel_lo (this card's owner_rows of
   // the step, comm/wire.hpp), score + select run for those rows only, then owner_share sends their sel rows to the other
   // cards (sel as bf16 rows of 2 x 512: its stride; the mailbox owner_share_words(1024), parity sel_parity) and every
