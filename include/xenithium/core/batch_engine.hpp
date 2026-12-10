@@ -525,6 +525,7 @@ class BatchEngine final : public Engine {
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
+    bool no_cache = false;  // its slot's state was out of step with the engine's (KvCapacityError): placed again without the prefix cache
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};

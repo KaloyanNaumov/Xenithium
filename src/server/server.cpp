@@ -468,6 +468,8 @@ struct Server::Impl final : core::EventSink {
     bool tool_parse_log = false;  // XEN_TOOL_PARSE_LOG=1 and the request has tools the parser returns
     size_t remaining = 0;
     bool expired = false;  // a choice waited past the queue deadline: the answer is a 503
+    int err_status = 0;    // a choice the engine failed as the request's own fault (Event::error_status, 400): its status and message
+    std::string err_msg;
     // prompt_logprobs (an extension parameter): top alternatives per prompt
     // token (-1 = not asked), and its JSON list once the engine sent it (first choice's first event)
     int prompt_lp = -1;
@@ -1531,6 +1533,10 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lend_park_drops));
     metric("xenithium:kv_lend_pressure_drops_total", "counter", "Parked sequences dropped so a reservation keeps the lent experts.",
            static_cast<double>(st.lend_pressure_drops));
+    metric("xenithium:kv_state_retries_total", "counter", "Requests whose slot state was out of step (a prefill call past the slot's KV for a prompt that fits): run again from token 0.",
+           static_cast<double>(st.kv_state_retries));
+    metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
+           static_cast<double>(st.kv_capacity_errors));
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
     metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",
@@ -2839,7 +2845,10 @@ struct Server::Impl final : core::EventSink {
           case core::Finish::length: ch.finish = "length"; break;
           case core::Finish::cancelled: ch.finish = "abort"; break;
           case core::Finish::expired: ch.finish = "error"; g.expired = true; break;
-          default: ch.finish = "error"; break;
+          default:
+            ch.finish = "error";
+            if (ev.error_status != 0 && g.err_status == 0) g.err_status = ev.error_status, g.err_msg = ev.error;
+            break;
         }
       }
       if (ch.parser && ch.parser->tool_calls() > 0 && std::strcmp(ch.finish, "stop") == 0) ch.finish = "tool_calls";
@@ -2922,6 +2931,7 @@ struct Server::Impl final : core::EventSink {
             sse += ev.finish == core::Finish::expired
                        ? error_body({503, "The request waited longer than the queue deadline; retry later.",
                                      "ServiceUnavailableError"})
+                       : ev.error_status == 400 ? error_body({400, ev.error, "BadRequestError"})
                        : error_body({500, ev.error.empty() ? "engine error" : ev.error, "InternalServerError"});
             sse += "\n\n";
           } else if (g.chat) {
@@ -2961,11 +2971,11 @@ struct Server::Impl final : core::EventSink {
     if (c && g.responses) {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
-                                         : ev.error.empty() ? std::string("engine error") : ev.error;
+                                         : g.err_status != 0 ? g.err_msg : ev.error.empty() ? std::string("engine error") : ev.error;
       if (g.stream) {
         std::string sse;
         if (err) {
-          g.rstream.error(g.expired ? 503 : 500, emsg, sse);
+          g.rstream.error(g.expired ? 503 : g.err_status != 0 ? g.err_status : 500, emsg, sse);
         } else {
           json::Value output, use;
           const char* status = responses_result(g, output, use);
@@ -2975,7 +2985,9 @@ struct Server::Impl final : core::EventSink {
         http::write_last_chunk(c->out);
         mark_dirty(c);
       } else if (err) {
-        send_error(c, {g.expired ? 503 : 500, emsg, g.expired ? "ServiceUnavailableError" : "InternalServerError"}, g.keep_alive);
+        send_error(c, {g.expired ? 503 : g.err_status != 0 ? g.err_status : 500, emsg,
+                       g.expired ? "ServiceUnavailableError" : g.err_status != 0 ? "BadRequestError" : "InternalServerError"},
+                   g.keep_alive);
       } else {
         json::Value output, use;
         const char* status = responses_result(g, output, use);
@@ -3004,7 +3016,8 @@ struct Server::Impl final : core::EventSink {
           http::write_head(c->out, 503, "application/json", body.size(), g.keep_alive, cors() + "Retry-After: 1\r\n");
           c->out += body;
           mark_dirty(c);
-        } else if (any_error) send_error(c, {500, "engine error", "InternalServerError"}, g.keep_alive);
+        } else if (any_error && g.err_status != 0) send_error(c, {g.err_status, g.err_msg, "BadRequestError"}, g.keep_alive);
+        else if (any_error) send_error(c, {500, "engine error", "InternalServerError"}, g.keep_alive);
         else send_json(c, 200, final_body(g), g.keep_alive);
       }
       c->gen = nullptr;
