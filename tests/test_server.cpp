@@ -3289,7 +3289,9 @@ void test_prepare(const std::string &tokdir) {
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > 10,
+  // relative, so a slow or loaded host does not fail it: the loop-thread probe waits out the rest of the
+  // tokenization (a tenth of its time is the floor that shows it stalled at all); the prepare-thread one does not
+  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > tok_ms / 10,
          "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
              " ms on the loop thread)");
 }
