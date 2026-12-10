@@ -88,7 +88,7 @@ struct ExchangeOptions {
   int sync_wait_ms = 2000;     // host wait bound for the copies (sync mode, destructor) and for the page reads (sync mode)
   int read_ms = 25;            // worker: wait bound for the page reads of one batch (no sync mode). Keep it under one
                                // decode step, or the copy stage waits for the worker
-  int worker_cpu = -1;         // CPU of the worker thread and of the scorer thread; -1 = not pinned
+  int worker_cpu = -1;         // CPU of the worker thread; the scorer thread takes the next one; -1 = not pinned
 };
 
 // What the exchange changes and reads on the cards.

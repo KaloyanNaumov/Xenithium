@@ -571,6 +571,11 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   }
   loaded_ = true;
   if (opt.direct_lru) direct_setup(opt);
+  if (opt.direct_full && !direct_ && !opt.populate) {  // no direct cache came up: the page cache holds the cold experts
+    const auto t_p = clk::now();
+    populate_cold(opt);
+    stats_.populate_s = secs(t_p);
+  }
   stats_.load_s = secs(t_all);
   advise_ = std::make_unique<IqAdviseWorker>([this](const uint64_t *handles, int n) { advise_cold_now(handles, n); });
   if (dfull_) return;  // every cold expert is in the slab

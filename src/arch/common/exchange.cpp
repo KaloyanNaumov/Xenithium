@@ -68,7 +68,9 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   ExchangeScoreOptions so;
   so.limit = o.limit, so.half_life = o.half_life, so.prior_reads = o.prior_tokens * t.topk;
   so.test_random = o.test_random, so.seed = o.seed;
-  so.async = !o.sync, so.cpu = o.worker_cpu;
+  // the scorer on the CPU after the worker's when there is one: a gather or back_fill batch then does not delay a score
+  const int hw = static_cast<int>(std::thread::hardware_concurrency());
+  so.async = !o.sync, so.cpu = o.worker_cpu >= 0 && o.worker_cpu + 1 < hw ? o.worker_cpu + 1 : o.worker_cpu;
   score_ = std::make_unique<ExchangeScorer>(M_, E_, std::move(hot), t.rank, so, seen.data());
   if (o.limit > 0) {
     for (Batch &b : batch_)

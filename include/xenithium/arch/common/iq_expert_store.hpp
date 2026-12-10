@@ -119,7 +119,8 @@ struct IqStoreOptions {
                                               // Use with populate = false
   int warm_threads = 8;                       // threads of that read; each reads whole experts (8: 4.0 GB/s measured)
   bool direct_lru = false;                    // the direct cache may be used (the header comment; XEN_DIRECT_LRU decides)
-  bool direct_full = false;                   // with direct_lru: the full slab when it fits (the header comment)
+  bool direct_full = false;                   // with direct_lru: the full slab when it fits (the header comment). With
+                                              // populate = false: when no direct cache is made, load() populates
   uint64_t host_reserve_bytes = 0;            // host memory that the caller takes later (prefix-cache snapshots): the
                                               // direct cache's size is smaller by this
 };
