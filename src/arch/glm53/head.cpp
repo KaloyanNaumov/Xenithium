@@ -1,11 +1,13 @@
 #include "head.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 
 #include "xenithium/kernels/comm/wire.hpp"  // kWireCapAt
+#include "xenithium/kernels/residual/mhc.hpp"
 
 namespace xenithium::arch::glm53 {
 
@@ -13,34 +15,17 @@ namespace k = xenithium::kernels;
 
 namespace {
 
-// out[r] = bf16(rmsnorm(m) x w), m = (((s0 + s1) + s2) + s3) x 0.25 (llama.cpp's hc mean), all in fp32. One work-group
-// per row; the mean is computed again in the second pass instead of being kept.
-sycl::event mean_norm(sycl::queue &q, int rows, int hidden, int streams, const Head::bf16 *res, const float *w, float eps, Head::bf16 *out) {
-  constexpr int kWg = 256;
-  const float inv_s = 1.0f / static_cast<float>(streams);
-  return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * kWg, kWg), [=](sycl::nd_item<1> it) {
-    const int r = static_cast<int>(it.get_group(0)), t = static_cast<int>(it.get_local_id(0));
-    const Head::bf16 *row = res + static_cast<size_t>(r) * streams * hidden;
-    auto mean = [&](int i) {
-      float s = static_cast<float>(row[i]);
-      for (int j = 1; j < streams; ++j) s += static_cast<float>(row[static_cast<size_t>(j) * hidden + i]);
-      return s * inv_s;
-    };
-    float ss = 0.f;
-    for (int i = t; i < hidden; i += kWg) {
-      const float m = mean(i);
-      ss += m * m;
-    }
-    ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
-    const float scale = sycl::rsqrt(ss / static_cast<float>(hidden) + eps);
-    for (int i = t; i < hidden; i += kWg) out[static_cast<size_t>(r) * hidden + i] = Head::bf16(mean(i) * scale * w[i]);
-  });
+// XEN_HEAD_FUSE (default 1): the decode step's terminal mhc_post and the head's mean / norm run as one launch
+// (post_norm; the same bits in the streams and in `out`). 0 = the two launches. 4 streams only.
+bool head_fuse() {
+  const char *v = std::getenv("XEN_HEAD_FUSE");
+  return !(v && std::strcmp(v, "0") == 0);
 }
 
 }  // namespace
 
 Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg)
-    : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc), eps_(static_cast<float>(cfg.rms_eps)) {
+    : fab_(fab), hidden_(cfg.hidden), streams_(cfg.hc), eps_(static_cast<float>(cfg.rms_eps)), fuse_(cfg.hc == k::kMhcStreams && head_fuse()) {
   const int C = static_cast<int>(fab.size());
   if (C != 2 && C != 4) throw std::runtime_error("glm53 head: runs on two cards or four");  // 4 cards: the pick's two hops
   if (cfg.vocab % (16 * C)) throw std::runtime_error("glm53 head: vocab does not split into 16-row tiles per card");
@@ -110,7 +95,12 @@ void Head::embed(int rows) {
 
 void Head::final_norm(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].norm = mean_norm(fab_.compute(c), rows, hidden_, streams_, cards_[c].res, norm_[c], eps_, cards_[c].out);
+    ev_[c].norm = k::mhc_mean_norm(fab_.compute(c), rows, hidden_, streams_, cards_[c].res, norm_[c], eps_, cards_[c].out);
+}
+
+void Head::post_norm(int c, int rows, const bf16 *block, const k::MhcMix *mix) {
+  const size_t i = static_cast<size_t>(c);
+  ev_[i].norm = k::mhc_post_mean_norm(fab_.compute(i), rows, hidden_, streams_, cards_[i].res, block, mix, norm_[i], eps_, cards_[i].out);
 }
 
 void Head::lm_pick(int rows) {

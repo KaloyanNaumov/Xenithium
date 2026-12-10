@@ -6,6 +6,8 @@
 //   values off the reference's bf16)
 //   a second call with the same inputs: the same bits (the slice counter is left at zero)
 //   mhc_post_pre == mhc_post then mhc_pre, bit for bit (streams, x, mix)
+//   hidden 4096: the block-input norm with XEN_MHC_CACHE's kept first pass == with the second read, bit for bit; and
+//   mhc_post_mean_norm (XEN_HEAD_FUSE) == mhc_post then mhc_mean_norm, bit for bit (streams, out)
 // DeepSeek-V4.1 (MhcShape::lag_pre, hidden 5120, eps 1e-6, norm_eps 1e-20): the same, and
 //   pre within 1e-5; first call prev = null (x = stream 0), second call prev = the mix buffer itself (x from the first
 //   call's pre); mhc_collapse (the head) against mhc_collapse_ref on the device's mix
@@ -180,6 +182,31 @@ void run(xenithium::Fabric &f, int rows, bool norm, unsigned seed, bool ds) {
   const auto mb = down(f, mixd, rows);
   expect(ra == rb && xa == xb && std::memcmp(ma.data(), mb.data(), rows * sizeof(k::MhcMix)) == 0,
          std::string(tag) + ": post_pre == post then pre, bit for bit");
+  if (norm && !ds) {  // XEN_MHC_CACHE: the launches above kept the norm's first pass (unless the environment set 0)
+    auto *res3 = reinterpret_cast<k::mhc_bf16 *>(up(f, r1, mem));
+    k::mhc_cache_set(false);
+    k::mhc_pre(q, s, rows, res3, w, sc, nwd, xd, mixd, nullptr);
+    k::mhc_post_pre(q, s, rows, res3, blockd, w, sc, nwd, xd, mixd, mixd).done.wait();
+    k::mhc_cache_set(true);
+    expect(rb == down(f, reinterpret_cast<const uint16_t *>(res3), res.size()) &&
+               xb == down(f, reinterpret_cast<const uint16_t *>(xd), static_cast<size_t>(rows) * H) &&
+               std::memcmp(mb.data(), down(f, mixd, rows).data(), rows * sizeof(k::MhcMix)) == 0,
+           std::string(tag) + ": the norm's second read (XEN_MHC_CACHE=0) == the kept first pass, bit for bit");
+  }
+  if (!ds) {  // XEN_HEAD_FUSE: the last post and the head's norm of the streams' mean, as two launches and as one
+    auto *res4 = reinterpret_cast<k::mhc_bf16 *>(up(f, r1, mem)), *res5 = reinterpret_cast<k::mhc_bf16 *>(up(f, r1, mem));
+    auto *o4 = static_cast<k::mhc_bf16 *>(f.alloc(0, static_cast<size_t>(rows) * H * 2)), *o5 = static_cast<k::mhc_bf16 *>(f.alloc(0, static_cast<size_t>(rows) * H * 2));
+    mem.push_back(o4);
+    mem.push_back(o5);
+    const float *hw = up(f, nw, mem);
+    k::mhc_post(q, s, rows, res4, blockd, mixd);
+    k::mhc_mean_norm(q, rows, H, 4, res4, hw, s.norm_eps, o4);
+    k::mhc_post_mean_norm(q, rows, H, 4, res5, blockd, mixd, hw, s.norm_eps, o5).wait();
+    expect(down(f, reinterpret_cast<const uint16_t *>(res4), res.size()) == down(f, reinterpret_cast<const uint16_t *>(res5), res.size()) &&
+               down(f, reinterpret_cast<const uint16_t *>(o4), static_cast<size_t>(rows) * H) ==
+                   down(f, reinterpret_cast<const uint16_t *>(o5), static_cast<size_t>(rows) * H),
+           std::string(tag) + ": post_mean_norm == post then mean_norm, bit for bit");
+  }
   for (auto *p : mem) f.release(p);
 }
 

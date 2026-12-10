@@ -1,9 +1,19 @@
 #include "xenithium/kernels/residual/mhc.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace xenithium::kernels {
 namespace {
+
+// XEN_MHC_CACHE (default 1): the block-input norm keeps the mixed fp32 values of its first pass (the sum of squares)
+// in registers for its second pass (the scaled store): one read of the 4 streams, not two. The same operations in the
+// same order on the same values. hidden 4096 only (kCachePairs pairs per item). 0 = the second read.
+bool g_cache = [] {
+  const char *v = std::getenv("XEN_MHC_CACHE");
+  return !(v && std::strcmp(v, "0") == 0);
+}();
 
 constexpr int S = kMhcStreams;
 constexpr int NP = kMhcMixes + 1;          // a slice's partials: the 24 dots, then the sum of squares
@@ -11,10 +21,13 @@ constexpr int kPreItems = kMhcKChunk / 2;  // an item takes 2 adjacent k values
 constexpr int kSg = 16;
 constexpr int kSgs = kPreItems / kSg;
 constexpr int kSlicePairs = kPreItems / S;  // h pairs of one slice
+constexpr int kCachePairs = 8;              // XEN_MHC_CACHE: an item's pairs of the block input at hidden 4096
 
-template <bool NORM, bool POST>
+template <bool NORM, bool POST, int CACHE>
 class MhcPre;
 class MhcPost;
+template <bool POST>
+class MhcMeanNorm;
 template <bool NORM>
 class MhcCollapse;
 
@@ -25,7 +38,8 @@ inline uint32_t pack_bf16(float lo, float hi) {
   return static_cast<uint32_t>(sycl::bit_cast<uint16_t>(mhc_bf16(lo))) | static_cast<uint32_t>(sycl::bit_cast<uint16_t>(mhc_bf16(hi))) << 16;
 }
 
-template <bool NORM, bool POST>
+// CACHE: 0, or the pairs an item keeps between the two passes of the block-input norm (hidden / 2 == CACHE * kPreItems).
+template <bool NORM, bool POST, int CACHE = 0>
 sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
                        const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   const int H = s.hidden, K = s.width(), KC = mhc_kchunks(s), iters = s.sinkhorn;
@@ -41,7 +55,7 @@ sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *re
     sycl::local_accessor<float, 1> red(sycl::range<1>(kSgs * NP), h);
     sycl::local_accessor<float, 1> co(sycl::range<1>(NP + S), h);  // the row's sums, then pre
     sycl::local_accessor<int, 1> last(sycl::range<1>(1), h);
-    h.parallel_for<MhcPre<NORM, POST>>(
+    h.parallel_for<MhcPre<NORM, POST, CACHE>>(
         sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(KC) * kPreItems}, {1, kPreItems}),
         [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSg)]] {
           const auto g = it.get_group();
@@ -165,7 +179,21 @@ sycl::event pre_launch(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *re
             a = sycl::fma(p3, lo_bf16(v3), sycl::fma(p2, lo_bf16(v2), sycl::fma(p1, lo_bf16(v1), p0 * lo_bf16(v0))));
             b = sycl::fma(p3, hi_bf16(v3), sycl::fma(p2, hi_bf16(v2), sycl::fma(p1, hi_bf16(v1), p0 * hi_bf16(v0))));
           };
-          if constexpr (NORM) {
+          if constexpr (NORM && CACHE > 0) {
+            float ss = 0.f, ca[CACHE], cb[CACHE];
+#pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+              mixed(lid + i * kPreItems, ca[i], cb[i]);
+              ss = sycl::fma(ca[i], ca[i], sycl::fma(cb[i], cb[i], ss));
+            }
+            ss = sycl::reduce_over_group(g, ss, sycl::plus<float>());
+            const float xr = sycl::rsqrt(ss / static_cast<float>(H) + neps);
+#pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+              const int hp = lid + i * kPreItems;
+              xo[hp] = pack_bf16(ca[i] * xr * norm_w[2 * hp], cb[i] * xr * norm_w[2 * hp + 1]);
+            }
+          } else if constexpr (NORM) {
             float ss = 0.f;
             for (int hp = lid; hp < HP; hp += kPreItems) {
               float a, b;
@@ -194,6 +222,54 @@ void check(const MhcShape &s, int rows, const MhcWeights &w, const MhcScratch &s
   if (s.streams != S || s.hidden % (2 * kSlicePairs) != 0) throw std::invalid_argument("mhc: shape");
   if (rows < 1 || rows > s.rows_cap) throw std::invalid_argument("mhc: rows");
   if (!w.fn || !w.base || !w.scale || !sc.part || !sc.count) throw std::invalid_argument("mhc: weights or scratch");
+}
+bool cached(const MhcShape &s) { return g_cache && s.hidden / 2 == kCachePairs * kPreItems; }
+
+// out[r] = bf16(rmsnorm(m) x w), m = (((s0 + s1) + s2) + s3) x 0.25 (llama.cpp's hc mean), all in fp32. One work-group
+// per row; the mean is computed again in the second pass instead of being kept.
+// POST: mhc_post's arithmetic first, each item on its own elements of the 4 streams. The barrier keeps the norm's reads
+// as loads of the stored streams, so the norm is the code of the launch without POST.
+template <bool POST>
+sycl::event mean_norm(sycl::queue &q, int rows, int hidden, int streams, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix, const float *w,
+                      float eps, mhc_bf16 *out) {
+  constexpr int kWg = 256;
+  const float inv_s = 1.0f / static_cast<float>(streams);
+  return q.parallel_for<MhcMeanNorm<POST>>(sycl::nd_range<1>(static_cast<size_t>(rows) * kWg, kWg), [=](sycl::nd_item<1> it) {
+    const int r = static_cast<int>(it.get_group(0)), t = static_cast<int>(it.get_local_id(0));
+    if constexpr (POST) {
+      mhc_bf16 *st = res + static_cast<size_t>(r) * S * hidden;
+      const mhc_bf16 *bl = block + static_cast<size_t>(r) * hidden;
+      const MhcMix &m = mix[r];
+      for (int i = t; i < hidden; i += kWg) {
+        const float b0 = static_cast<float>(bl[i]);
+        float a[S];
+#pragma unroll
+        for (int j = 0; j < S; ++j) a[j] = static_cast<float>(st[static_cast<size_t>(j) * hidden + i]);
+#pragma unroll
+        for (int d = 0; d < S; ++d) {
+          float va = b0 * m.post[d];
+#pragma unroll
+          for (int j = 0; j < S; ++j) va = sycl::fma(m.comb[d * S + j], a[j], va);
+          st[static_cast<size_t>(d) * hidden + i] = mhc_bf16(va);
+        }
+      }
+      sycl::group_barrier(it.get_group());
+    }
+    const mhc_bf16 *row = res + static_cast<size_t>(r) * streams * hidden;
+    auto mean = [&](int i) {
+      float s = static_cast<float>(row[i]);
+      for (int j = 1; j < streams; ++j) s += static_cast<float>(row[static_cast<size_t>(j) * hidden + i]);
+      return s * inv_s;
+    };
+    float ss = 0.f;
+    for (int i = t; i < hidden; i += kWg) {
+      const float m = mean(i);
+      ss += m * m;
+    }
+    ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+    const float scale = sycl::rsqrt(ss / static_cast<float>(hidden) + eps);
+    for (int i = t; i < hidden; i += kWg) out[static_cast<size_t>(r) * hidden + i] = mhc_bf16(mean(i) * scale * w[i]);
+  });
 }
 
 template <bool NORM>
@@ -239,10 +315,13 @@ sycl::event collapse_launch(sycl::queue &q, const MhcShape &s, int rows, const m
 
 }  // namespace
 
+void mhc_cache_set(bool on) { g_cache = on; }
+
 MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcWeights &w, const MhcScratch &sc,
                   const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   check(s, rows, w, sc);
   auto *r = const_cast<mhc_bf16 *>(res);  // only POST writes it
+  if (norm_w && cached(s)) return {pre_launch<true, false, kCachePairs>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)};
   return {norm_w ? pre_launch<true, false>(q, s, rows, r, nullptr, w, sc, norm_w, x, mix, prev)
                  : pre_launch<false, false>(q, s, rows, r, nullptr, w, sc, nullptr, x, mix, prev)};
 }
@@ -250,6 +329,7 @@ MhcEvents mhc_pre(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *r
 MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcWeights &w, const MhcScratch &sc,
                        const float *norm_w, mhc_bf16 *x, MhcMix *mix, const MhcMix *prev) {
   check(s, rows, w, sc);
+  if (norm_w && cached(s)) return {pre_launch<true, true, kCachePairs>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)};
   return {norm_w ? pre_launch<true, true>(q, s, rows, res, block, w, sc, norm_w, x, mix, prev)
                  : pre_launch<false, true>(q, s, rows, res, block, w, sc, nullptr, x, mix, prev)};
 }
@@ -288,6 +368,16 @@ sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res,
       st[static_cast<size_t>(d) * HP] = pack_bf16(va, vb);
     }
   });
+}
+
+sycl::event mhc_mean_norm(sycl::queue &q, int rows, int hidden, int streams, const mhc_bf16 *res, const float *norm_w, float eps, mhc_bf16 *out) {
+  return mean_norm<false>(q, rows, hidden, streams, const_cast<mhc_bf16 *>(res), nullptr, nullptr, norm_w, eps, out);  // only POST writes res
+}
+
+sycl::event mhc_post_mean_norm(sycl::queue &q, int rows, int hidden, int streams, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix,
+                               const float *norm_w, float eps, mhc_bf16 *out) {
+  if (streams != S) throw std::invalid_argument("mhc_post_mean_norm: streams");
+  return mean_norm<true>(q, rows, hidden, streams, res, block, mix, norm_w, eps, out);
 }
 
 }  // namespace xenithium::kernels

@@ -1035,12 +1035,16 @@ void Model::submit_step(int rows, int64_t bound, int seg_rows) {
     else moe_parity_ ^= 1;
     if (!opt_.dump_dir.empty()) dump_ffn(l, rows);
   }
-  for (int c = 0; c < nc_; ++c)
-    k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), cards_[static_cast<size_t>(c)]->y, cards_[static_cast<size_t>(c)]->mix);
+  // XEN_HEAD_FUSE: one launch for the last mhc_post and the head's norm. The profile's mHC part and the l_out dump keep two.
+  const bool head_fuse = head_->fuse() && !prun_ && opt_.dump_dir.empty();
+  for (int c = 0; c < nc_; ++c) {
+    if (head_fuse) head_->post_norm(c, rows, cards_[static_cast<size_t>(c)]->y, cards_[static_cast<size_t>(c)]->mix);
+    else k::mhc_post(fab_.compute(static_cast<size_t>(c)), hs, rows, head_->res(c), cards_[static_cast<size_t>(c)]->y, cards_[static_cast<size_t>(c)]->mix);
+  }
   if (prun_) part_mark(kPartMhc);
   if (!opt_.dump_dir.empty())
     dump_dev("l_out", L - 1, head_->res(0), static_cast<size_t>(rows) * hs.width(), true);
-  head_->final_norm(rows);
+  if (!head_fuse) head_->final_norm(rows);
   head_->lm_pick(rows);
   if (prun_) part_mark(kPartRest);
 }

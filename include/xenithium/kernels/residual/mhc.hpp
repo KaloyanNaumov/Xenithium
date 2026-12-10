@@ -58,5 +58,12 @@ MhcEvents mhc_post_pre(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *re
 sycl::event mhc_collapse(sycl::queue &q, const MhcShape &s, int rows, const mhc_bf16 *res, const MhcMix *prev, const float *norm_w, mhc_bf16 *x);
 // res bf16 [rows][4][hidden] in place; block bf16 [rows][hidden]; mix [rows] from mhc_pre.
 sycl::event mhc_post(sycl::queue &q, const MhcShape &s, int rows, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix);
+// The GLM head's norm: out[r] = bf16(rmsnorm(mean of the streams) x norm_w), fp32. res [rows][streams][hidden]; out [rows][hidden].
+sycl::event mhc_mean_norm(sycl::queue &q, int rows, int hidden, int streams, const mhc_bf16 *res, const float *norm_w, float eps, mhc_bf16 *out);
+// mhc_post(res, block, mix) then mhc_mean_norm as one launch, the same bits as the two calls (res and out). streams == 4.
+sycl::event mhc_post_mean_norm(sycl::queue &q, int rows, int hidden, int streams, mhc_bf16 *res, const mhc_bf16 *block, const MhcMix *mix,
+                               const float *norm_w, float eps, mhc_bf16 *out);
+// XEN_MHC_CACHE (mhc.cpp) is read once at start-up. Tests set it here to compare the two forms in one process.
+void mhc_cache_set(bool on);
 
 }  // namespace xenithium::kernels
