@@ -102,12 +102,17 @@ struct MoeShape {
   // How the routed experts' blobs hold their weights: w4 = the int4 blobs above (moe_tp_layout / the EP blob); fp8 = E4M3
   // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16); i8 = signed int8 with one scale per
   // output row (moe_i8.hpp: i8_experts.hpp's TP blobs, W8A16, and W8A8 in moe_rows when its a8 is set). Both 8-bit
-  // formats need tp and none of rot, w4_bias, the CPU path, decode a8 or steps past 32 rows (moe_decode and moe_rows
+  // formats need tp and none of rot, w4_bias, the CPU path, decode a8 or steps past 64 rows (moe_decode and moe_rows
   // refuse them).
   MoeWeightFormat format = MoeWeightFormat::w4;
   bool fp8() const { return format == MoeWeightFormat::fp8; }
   bool i8() const { return format == MoeWeightFormat::i8; }
   bool w8() const { return format != MoeWeightFormat::w4; }  // an 8-bit format: its own routed kernels
+  // 8-bit formats, decode: the shared slot's work-groups lead the routed experts' gate_up and down launches (two graph
+  // nodes fewer per layer and card). Off = the shared slot by its own two launches (moe.cpp's, as before).
+  bool w8_fused = true;
+  // int8 experts, moe_rows on W8A8: gate_up quantises its h (moe_i8.hpp). Off = the quantiser's own launch.
+  bool w8a8_fused = true;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
@@ -191,10 +196,24 @@ struct MoeScratch {
   float *xs = nullptr;
   int8_t *hq = nullptr;
   float *hs = nullptr;
-  // XEN_DEC_PROFILE, decode only: cycle stamps (comm/wire.hpp stamp) after the router (word 0), the
-  // route (1) and the experts (2), so a profile splits the layer into router | route | experts | combine + all-reduce
+  // XEN_DEC_PROFILE, decode only: cycle stamps (comm/wire.hpp stamp), a word after each part of moe_stamp_parts in
+  // launch order, so a profile splits the layer into those parts and combine + all-reduce.
   uint64_t *stamps = nullptr;
 };
+// The parts moe_decode stamps (MoeScratch::stamps). The shared parts exist only where the shared slot has its own
+// launches (the 8-bit formats with MoeShape::w8_fused off): gate_up and down are then the routed slots' launches.
+enum class MoeStamp : int { router, route, gate_up_shared, gate_up, down_shared, down, kCount };
+inline constexpr int kMoeStampsMax = static_cast<int>(MoeStamp::kCount);
+inline int moe_stamp_parts(const MoeShape &s, MoeStamp (&parts)[kMoeStampsMax]) {
+  const bool split = s.w8() && !s.w8_fused;
+  int n = 0;
+  parts[n++] = MoeStamp::router, parts[n++] = MoeStamp::route;
+  if (split) parts[n++] = MoeStamp::gate_up_shared;
+  parts[n++] = MoeStamp::gate_up;
+  if (split) parts[n++] = MoeStamp::down_shared;
+  parts[n++] = MoeStamp::down;
+  return n;
+}
 // dst[r][c] = bf16(H_n src[r][c..]) per n-block of each row (normalised Walsh-Hadamard, n 64 or 128);
 // rows of `cols` values at stride ld (src == dst allowed).
 sycl::event moe_hadamard_rows(sycl::queue &q, int rows, int cols, int ld, const moe_bf16 *src, moe_bf16 *dst, int n);
@@ -229,6 +248,7 @@ sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox);
 
 struct MoeEvents {
   sycl::event router, route, gate_up, down, combine;
+  sycl::event w8_gate_up, w8_down;  // decode, 8-bit formats with MoeShape::w8_fused off: the routed slots' launches (gate_up / down: the shared slot's)
   sycl::event cpu_wait;  // the CPU path's wait + copy (MoeCpuLink)
   sycl::event topk, shared_gu, shared_down;  // moe_rows only (profile)
   sycl::event send;  // moe_rows split with a send: the peer copy

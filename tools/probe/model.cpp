@@ -58,6 +58,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -702,13 +703,21 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     std::vector<double> wall, span, ple, submit, wait;
     using P = q38::StepProfile;
     std::vector<std::vector<double>> prof1(P::kParts), prof4(P::kParts);
-    std::vector<std::vector<double>> moe1(2 * P::kMoeLaunches), moe4(2 * P::kMoeLaunches);
+    const int nc = m.cards();
+    std::vector<std::vector<double>> moe1(static_cast<size_t>(nc * P::kMoeLaunches)), moe4(static_cast<size_t>(nc * P::kMoeLaunches));
     std::vector<Cold> cold1, cold4;
     std::vector<double> cmin1, cskew1, cmin4, cskew4;
     std::vector<double> lx1, ly1, lx4, ly4;  // per layer: experts card 0 - card 1, combine ms card 1 - card 0
     auto keep_moe = [&](const P &pr, std::vector<std::vector<double>> &v) {
-      for (int c = 0; c < 2; ++c)
+      for (int c = 0; c < nc; ++c)
         for (int j = 0; j < P::kMoeLaunches; ++j) v[static_cast<size_t>(c * P::kMoeLaunches + j)].push_back(pr.moe_launch[c][j]);
+    };
+    // A column per pass (1 row, 4 rows) and card in the tables below
+    auto card_columns = [&](const char *title) {
+      std::printf("  %-26s", title);
+      for (const char *pass : {"1r", "4r"})
+        for (int c = 0; c < nc; ++c) std::printf(" %3s card%d", pass, c);
+      std::printf("\n");
     };
     m.set_profiling(true);
     for (int i = 0; i < generate && m.position() < m.capacity(); ++i) {
@@ -726,7 +735,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       cmin1.push_back(pr.combine_min);
       cskew1.push_back(pr.combine_skew);
       cold1.push_back(read_routes(1));
-      for (size_t l = 0; l < cold1.back().diff.size() && l < pr.combine_ms[0].size(); ++l) {
+      for (size_t l = 0; l < cold1.back().diff.size() && l < pr.combine_ms[1].size(); ++l) {
         lx1.push_back(cold1.back().diff[l]);
         ly1.push_back(pr.combine_ms[1][l] - pr.combine_ms[0][l]);
       }
@@ -759,7 +768,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       cmin4.push_back(pr.combine_min);
       cskew4.push_back(pr.combine_skew);
       cold4.push_back(read_routes(4));
-      for (size_t l = 0; l < cold4.back().diff.size() && l < pr.combine_ms[0].size(); ++l) {
+      for (size_t l = 0; l < cold4.back().diff.size() && l < pr.combine_ms[1].size(); ++l) {
         lx4.push_back(cold4.back().diff[l]);
         ly4.push_back(pr.combine_ms[1][l] - pr.combine_ms[0][l]);
       }
@@ -802,31 +811,34 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       if (m.dec_profiling()) dps[pass] = m.dec_profile();
     }
     m.set_graphs(graphs);
-    if (m.dec_profiling() && dps[0].steps > 0) {  // Module times under graph replay, both cards
+    if (m.dec_profiling() && dps[0].steps > 0) {  // Module times under graph replay, every card
       std::printf("decode stamps (XEN_DEC_PROFILE, replayed steps; GPU clock %.3f GHz; ms per step, mean; stamps include their own launches)\n", dps[0].ghz);
-      std::printf("  %-26s %9s %9s %9s %9s\n", "module", "1r card0", "1r card1", "4r card0", "4r card1");
-      auto per = [](const q38::Model::DecProfile &d, double v) { return d.steps ? v / d.steps : 0.0; };
-      double s[4] = {};
-      for (int k = 0; k < P::kParts; ++k) {
-        const double v[4] = {per(dps[0], dps[0].ms[0][k]), per(dps[0], dps[0].ms[1][k]), per(dps[1], dps[1].ms[0][k]), per(dps[1], dps[1].ms[1][k])};
-        for (int j = 0; j < 4; ++j) s[j] += v[j];
-        std::printf("  %-26s %9.3f %9.3f %9.3f %9.3f\n", P::name(k), v[0], v[1], v[2], v[3]);
+      card_columns("module");
+      // A row: of(d, c) = a pass's total on card c
+      auto ms_row = [&](const std::string &name, auto &&of) {
+        std::printf("  %-26s", name.c_str());
+        for (const auto &d : dps)
+          for (int c = 0; c < nc; ++c) std::printf(" %9.3f", d.steps ? of(d, c) / d.steps : 0.0);
+        std::printf("\n");
+      };
+      for (int k = 0; k < P::kParts; ++k) ms_row(P::name(k), [k](const q38::Model::DecProfile &d, int c) { return d.ms[c][k]; });
+      ms_row("span (first -> last stamp)", [](const q38::Model::DecProfile &d, int c) { return d.span[c]; });
+      for (int k = 0; k < P::kMoeLaunches; ++k) {  // A part that some card ran
+        bool ran = false;
+        for (const auto &d : dps)
+          for (int c = 0; c < nc; ++c) ran |= d.moe[c][k] > 0;
+        if (ran) ms_row(std::string("  MoE: ") + P::moe_name(k), [k](const q38::Model::DecProfile &d, int c) { return d.moe[c][k]; });
       }
-      std::printf("  %-26s %9.3f %9.3f %9.3f %9.3f\n", "span (first -> last stamp)", per(dps[0], dps[0].span[0]), per(dps[0], dps[0].span[1]), per(dps[1], dps[1].span[0]),
-                  per(dps[1], dps[1].span[1]));
-      const char *mn[4] = {"  MoE: router", "  MoE: route", "  MoE: experts", "  MoE: combine + all-reduce"};
-      for (int k = 0; k < 4; ++k)
-        std::printf("  %-26s %9.3f %9.3f %9.3f %9.3f\n", mn[k], per(dps[0], dps[0].moe[0][k]), per(dps[0], dps[0].moe[1][k]), per(dps[1], dps[1].moe[0][k]),
-                    per(dps[1], dps[1].moe[1][k]));
-      std::printf("  %-26s %9d %9s %9d\n", "steps", dps[0].steps, "", dps[1].steps);
+      std::printf("  %-26s %9d%*d\n", "steps", dps[0].steps, 10 * nc, dps[1].steps);  // Under each pass's first card
       std::printf("  launches per step (graph nodes, stamps excluded)\n");
-      int tot[4] = {};
-      for (int k = 0; k < P::kParts; ++k) {
-        const int v[4] = {dps[0].launches[0][k], dps[0].launches[1][k], dps[1].launches[0][k], dps[1].launches[1][k]};
-        for (int j = 0; j < 4; ++j) tot[j] += v[j];
-        std::printf("  %-26s %9d %9d %9d %9d\n", P::name(k), v[0], v[1], v[2], v[3]);
-      }
-      std::printf("  %-26s %9d %9d %9d %9d\n", "total", tot[0], tot[1], tot[2], tot[3]);
+      auto count_row = [&](const char *name, auto &&of) {
+        std::printf("  %-26s", name);
+        for (const auto &d : dps)
+          for (int c = 0; c < nc; ++c) std::printf(" %9d", of(d, c));
+        std::printf("\n");
+      };
+      for (int k = 0; k < P::kParts; ++k) count_row(P::name(k), [k](const q38::Model::DecProfile &d, int c) { return d.launches[c][k]; });
+      count_row("total", [](const q38::Model::DecProfile &d, int c) { return std::accumulate(d.launches[c], d.launches[c] + P::kParts, 0); });
     }
     std::printf("replay pass (no profiling, %s): %d graphs recorded on the way (%.1f ms, those steps excluded), to position %lld\n",
                 graphs ? "graph and eager steps alternating" : "eager only",
@@ -863,16 +875,22 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     std::printf("  %-26s %9.3f %9.3f\n", "sum of modules", s1, s4);
     std::printf("  %-26s %9.3f %9.3f\n", "gaps (span - sum)", pct(span, 0.5) - s1, span4.empty() ? 0 : pct(span4, 0.5) - s4);
     std::printf("  MoE launches (ms per step, median; each launch start -> end, summed over %d layers)\n", L);
-    std::printf("  %-26s %9s %9s %9s %9s\n", "launch", "1r card0", "1r card1", "4r card0", "4r card1");
+    card_columns("launch");
     for (int j = 0; j < P::kMoeLaunches; ++j) {
-      auto med = [&](std::vector<std::vector<double>> &v, int c) {
-        auto &x = v[static_cast<size_t>(c * P::kMoeLaunches + j)];
-        return x.empty() ? 0.0 : pct(x, 0.5);
-      };
-      std::printf("  %-26s %9.3f %9.3f %9.3f %9.3f\n", P::moe_name(j), med(moe1, 0), med(moe1, 1), med(moe4, 0), med(moe4, 1));
+      std::vector<double> med;  // Per pass and card
+      for (const auto *pass : {&moe1, &moe4})
+        for (int c = 0; c < nc; ++c) {
+          const auto &x = (*pass)[static_cast<size_t>(c * P::kMoeLaunches + j)];
+          med.push_back(x.empty() ? 0.0 : pct(x, 0.5));
+        }
+      if (std::all_of(med.begin(), med.end(), [](double v) { return v == 0; })) continue;  // A part this model does not launch
+      std::printf("  %-26s", P::moe_name(j));
+      for (const double v : med) std::printf(" %9.3f", v);
+      std::printf("\n");
     }
-    std::printf("  %-26s %9.3f %9s %9.3f\n", "combine, faster card", pct(cmin1, 0.5), "", cmin4.empty() ? 0 : pct(cmin4, 0.5));
-    std::printf("  %-26s %9.3f %9s %9.3f\n", "combine, |card0 - card1|", pct(cskew1, 0.5), "", cskew4.empty() ? 0 : pct(cskew4, 0.5));
+    // Under each pass's first card
+    std::printf("  %-26s %9.3f%*.3f\n", "combine, fastest card", pct(cmin1, 0.5), 10 * nc, cmin4.empty() ? 0 : pct(cmin4, 0.5));
+    std::printf("  %-26s %9.3f%*.3f\n", "combine, slowest - fastest", pct(cskew1, 0.5), 10 * nc, cskew4.empty() ? 0 : pct(cskew4, 0.5));
     auto fit = [](const std::vector<double> &x, const std::vector<double> &y, double &a, double &b) {
       double sx = 0, sy = 0, sxx = 0, sxy = 0;
       const double n = static_cast<double>(x.size());

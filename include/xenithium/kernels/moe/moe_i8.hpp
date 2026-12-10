@@ -29,20 +29,22 @@ namespace xenithium::kernels {
 // i8_expert_layout's sections as the MoeWeights::blob offsets (stride: its blob stride, optional).
 MoeBlobLayout moe_i8_blob(int hidden, int inter, int cards, size_t *stride = nullptr);
 
-// Decode: gate_up of routed slots [0, live) of the route record -> sc.h ([slot x shape + row][max(inter, shared_inter)]).
-// ksplit work-items per tile share the kI8Parts k parts (1, 2, 4 or 8): the same bits at every ksplit.
+// Decode: gate_up of routed slots [0, live) of the route record -> sc.h, and down -> sc.partial: moe_fp8.hpp's
+// arguments (shape, step_rows, shared, shared_parts) and scratch entries. ksplit work-items per tile share the
+// kI8Parts k parts (1, 2, 4 or 8): the same bits at every ksplit.
 sycl::event moe_i8_gate_up(sycl::queue &q, const MoeShape &s, int shape, int live, const moe_bf16 *x, const MoeWeights &w, const MoeScratch &sc,
-                           int ksplit = 8);
-// Decode: down of routed slots [0, live) -> sc.partial ([slot x shape + row][hidden] fp32: this card's k part of y_e).
-sycl::event moe_i8_down(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc);
+                           int ksplit = 8, int step_rows = 0, bool shared = false);
+sycl::event moe_i8_down(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc, int step_rows = 0,
+                        int shared_parts = 0);
 
 // moe_rows, W8A16: gate_up of the segments -> sc.h ([list row][inter_local]); down -> sc.y ([list row][hidden], bf16).
 sycl::event moe_rows_i8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_i8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 
 // moe_rows, W8A8: gate_up reads sc.xq / sc.xs and writes sc.h (bf16); down reads sc.hq / sc.hs (sc.h quantised by the
-// caller per 64 k) and writes sc.y.
-sycl::event moe_rows_i8_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
+// caller per 64 k) and writes sc.y. quant: gate_up writes sc.hq / sc.hs itself and leaves sc.h (the bits of
+// quant_rows<64> on its bf16 h: one launch fewer per call, and no bf16 h through memory).
+sycl::event moe_rows_i8_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc, bool quant = false);
 sycl::event moe_rows_i8_down_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 
 }  // namespace xenithium::kernels

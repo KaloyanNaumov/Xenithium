@@ -24,8 +24,9 @@ What the engine adds for it:
 - **FP8 routed experts** (`kernels/moe/moe_fp8.hpp`): the e4m3 codes widened in the DPAS tile with their block scales
   (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). The trunk
   and the MTP layer's experts load from the same FP8 checkpoint. FP8 experts run without W4A8, without the rotated
-  basis, without the CPU expert path and in steps of at most 32 rows: the server refuses `--prefill-moe w4a8` /
-  `w4a16-fast`, `--decode-moe w4a8` and wider steps with them, naming the setting.
+  basis, without the CPU expert path and in steps of at most 64 rows (33-64 rows: on two cards, with `--step-rows 64`):
+  the server refuses `--prefill-moe w4a8` / `w4a16-fast`, `--decode-moe w4a8` and wider steps with them, naming the
+  setting.
 - **Signed int8 routed experts** (`kernels/moe/moe_i8.hpp`, format `w8r1`): int8 codes with one fp32 scale per
   output row (`scale = max|row| / 127`), in the FP8 blob's sections and code order, for `moe_decode` and `moe_rows` on
   one card or expert TP. W8A16 widens the codes in the DPAS tile. The k range of gate / up is cut into 8 fixed parts
@@ -157,7 +158,7 @@ and pass that folder as `--ple-dir`.
 | `xenithium-test-ple` | the PLE block at Qwen4's dims |
 | `xenithium-test-gdn` | 16 / 32 heads, the TP2 card dims, segments, 8-row trees and rows |
 | `xenithium-test-moe` | 256 experts, top-8, inter 512: one card, TP, rows, W4A8, rotated |
-| `xenithium-test-moe-fp8` | the FP8 and the int8 expert kernels bit-exact against their host references with their rounding points (decode and rows, one card and each TP2 half, every finite FP8 code), the MoE block end to end on synthetic banks and, with `XEN_FP8_CKPT=DIR`, a real layer's and the MTP layer's experts, W8A8 against its reference, and a token's expert outputs bit-identical over steps of 1-32 rows and prompt calls of 1-37 rows |
+| `xenithium-test-moe-fp8` | the FP8 and the int8 expert kernels bit-exact against their host references with their rounding points (decode and rows, one card and each TP2 half, every finite FP8 code), the MoE block end to end on synthetic banks and, with `XEN_FP8_CKPT=DIR`, a real layer's and the MTP layer's experts, W8A8 against its reference, and a token's expert outputs bit-identical over steps of 1-64 rows and prompt calls of 1-37 rows |
 | `xenithium-test-moe-i8-host` | host: the int8 quantiser, the two-card blob (bytes, 1,583,104 per card and expert, 15.10 GiB per card), the W8A16 reference against the fp32 weights, the W8A8 reference against W8A16 |
 | `xenithium-test-qsa` | group 8 against the host references (decode, trees, prefill tilings) over int8, bf16 and int8-v4, Flash-Next's 12 / 6 digests unchanged |
 | `xenithium-test-chat`, `xenithium-test-tokenizer` | the renderer, tokenizer and parser against the checkpoint's own encoder and detector (`tests/data/*_qwen4.json`) |

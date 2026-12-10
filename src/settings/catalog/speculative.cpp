@@ -18,7 +18,7 @@ constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}};
 constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
 constexpr Choice kStepRowsChoices[] = {{"0", "the model's (qwen35 32; qwen38 16, 64 on four cards)"}, {"32", "32 (8 for llama / flint)"},
-    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38, four cards)"}, {"128", "128 (qwen38, four cards, many agents)"}};
+    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38: four cards, or two with 8-bit experts)"}, {"128", "128 (qwen38, four cards, many agents)"}};
 constexpr Choice kSegRowsChoices[] = {{"16", "16 (16-block drafter; the default)"}, {"8", "8 (8-block drafter)"}};
 constexpr Choice kDraftDepthsChoices[] = {{"", "built-in table (7,7,4,3,1,1,1,1)"}, {"15,7,4,3"}, {"15,7"}, {"7,3"}};
 constexpr Choice kDrafterWideChoices[] = {{"0", "off"}, {"5"}, {"7"}};
@@ -192,7 +192,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`0`  the default: the model's. 32 on qwen35. qwen38: 64 on four cards, 16 on one or two\n"
          "`128`  qwen38 on four cards only: 48 and more streams guess in one 128-row step\n"
-         "`64`  qwen38 on four cards only: 9 and more streams guess deeper in one 64-row step\n"
+         "`64`  qwen38 on four cards: 9 and more streams guess deeper in one 64-row step. On two cards: FP8 / int8 experts only\n"
          "`32`  6-16 streams guess deeper in one wider step\n"
          "`16`  narrow steps\n"
          "`8`  every step on the 8-row kernels; needs `XEN_SLOTS` 8 or fewer\n"

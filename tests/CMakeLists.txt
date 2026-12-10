@@ -44,11 +44,12 @@ xenithium_test(quant-host LIBS xenithium_quant)
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
-xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references
+xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
+xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
@@ -64,7 +65,7 @@ xenithium_test(kernels GPU LIBS xenithium_kernels)
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
 xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
-xenithium_test(moe-fp8 GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # FP8 E4M3 expert kernels bit-exact vs fp8_gate_up_ref / fp8_down_ref; the block on synthetic and (XEN_FP8_CKPT) real experts
+xenithium_test(moe-fp8 GPU TIMEOUT 1800 LIBS xenithium_kernels xenithium_model)  # FP8 E4M3 expert kernels bit-exact vs fp8_gate_up_ref / fp8_down_ref; the block on synthetic and (XEN_FP8_CKPT) real experts
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
 # Real trained weights and both reserved B60s are required; not a default ctest.

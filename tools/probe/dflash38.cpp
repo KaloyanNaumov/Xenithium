@@ -179,7 +179,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   double rec_ms = 0;
   struct DecSum {
     int steps = 0;
-    double ms[q38::StepProfile::kParts] = {}, span = 0, moe[4] = {};
+    double ms[q38::StepProfile::kParts] = {}, span = 0, moe[q38::StepProfile::kMoeLaunches] = {};
   } dsum[2];
   double plain_all = 0, spec_all = 0, verify_all = 0, draft_all = 0, first_all = 0;
   bool same_all = true;
@@ -240,7 +240,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
           ++ds.steps;
           for (int k = 0; k < q38::StepProfile::kParts; ++k) ds.ms[k] += dp.ms[0][k];
           ds.span += dp.span[0];
-          for (int k = 0; k < 4; ++k) ds.moe[k] += dp.moe[0][k];
+          for (int k = 0; k < q38::StepProfile::kMoeLaunches; ++k) ds.moe[k] += dp.moe[0][k];
         }
       }
       int a = 0;
@@ -304,6 +304,10 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
     for (int k = 0; k < q38::StepProfile::kParts; ++k)
       std::printf("  %-26s %9.3f %9.3f\n", q38::StepProfile::name(k), dsum[0].ms[k] / std::max(1, dsum[0].steps), dsum[1].ms[k] / std::max(1, dsum[1].steps));
     std::printf("  %-26s %9.3f %9.3f\n", "span", dsum[0].span / std::max(1, dsum[0].steps), dsum[1].span / std::max(1, dsum[1].steps));
+    for (int k = 0; k < q38::StepProfile::kMoeLaunches; ++k)
+      if (dsum[0].moe[k] > 0 || dsum[1].moe[k] > 0)  // A part the card ran
+        std::printf("  %-26s %9.3f %9.3f\n", (std::string("  MoE: ") + q38::StepProfile::moe_name(k)).c_str(), dsum[0].moe[k] / std::max(1, dsum[0].steps),
+                    dsum[1].moe[k] / std::max(1, dsum[1].steps));
     std::printf("  %-26s %9d %9d\n", "steps", dsum[0].steps, dsum[1].steps);
   }
   // The step graphs recorded on first use (a shape / bound / parity the run had not seen) inside the

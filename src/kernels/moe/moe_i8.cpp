@@ -19,27 +19,35 @@ using bf16 = moe_bf16;
 
 using w8::a_rows;
 using w8::by_row_tier;
+using w8::by_tier_to;
 using w8::Geo;
 using w8::geo_of;
+using w8::gu_slm_bytes;
 using w8::kGroup;
 using w8::kR;
 using w8::kW;
 using w8::mask_rows;
 using w8::per_row;
 using w8::seg_rows;
+using w8::Shared;
 using w8::sigmoid_v;
+using w8::silu_mul;
+using w8::slot_entry;
+using w8::StepGrid;
 constexpr int kAcc = kR * kW;
 constexpr int kSeg = kMoeSegRows;
 constexpr int kHalfK = kI8HGroup;  // k per h scale under W8A8
 constexpr int kTile = kFp8TileBytes;
 static_assert(kI8XGroup == kGroup && 2 * kI8HGroup == kGroup, "W8A8: one x scale and two h scales per 128-k block");
 static_assert(kSeg == 2 * kR, "a segment is two 8-row halves");
+static_assert(gu_slm_bytes(kI8Parts, 1) == 1024 && gu_slm_bytes(kI8Parts, kR) == 8192, "gate_up: 1 KiB of SLM for a 1-row step, 8 KiB else");
 
-template <int KS>
+template <int KS, int RC>
 class I8GateUpK;
 class I8DownK;
 class I8RowsGateUpK;
 class I8RowsDownK;
+template <bool QUANT>
 class I8RowsGateUpA8K;
 class I8RowsDownA8K;
 
@@ -52,16 +60,6 @@ void check(const MoeShape &s, const char *who) {
 template <int N>
 inline esimd::simd<float, N> fma_acc(esimd::simd<float, N> acc, esimd::simd<float, N> a, esimd::simd<float, N> b) SYCL_ESIMD_FUNCTION {
   return esimd::simd<float, N>(__builtin_elementwise_fma(a.data(), b.data(), acc.data()));
-}
-
-// h = bf16(bf16 g * sigmoid(bf16 g) * bf16 u), left to right: one expression for every launch and tier.
-template <int N>
-inline esimd::simd<bf16, N> silu_mul(esimd::simd<float, N> g, esimd::simd<float, N> u) SYCL_ESIMD_FUNCTION {
-  const esimd::simd<float, N> gb = esimd::simd<bf16, N>(g);
-  const esimd::simd<float, N> ub = esimd::simd<bf16, N>(u);
-  const esimd::simd<float, N> gs = gb * sigmoid_v<N>(gb);
-  const esimd::simd<float, N> h = gs * ub;
-  return h;
 }
 
 // Gate and up of fixed k part p for M rows of tile j: one DPAS chain each, from zero.
@@ -78,70 +76,88 @@ inline void part_chains(const Geo &gm, const bf16 *x, const int (&rows)[M], cons
 }
 
 // ---- decode gate_up: a work-group per (slot, 8-row block, tile), KS items over the fixed k parts -----------------
-template <int KS>
-sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int live, const bf16 *x, const MoeWeights &w, const MoeScratch &sc) {
+// The grid: w8_step.hpp's StepGrid (the shared slot's work-groups first, w8_rows.hpp). RC: the most rows of a block (8;
+// 1 for a 1-row step: 1 / 8 of the shared local memory). SLM slot 2 p holds fixed part p's gate, 2 p + 1 its up.
+template <int KS, int RC>
+sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows, const StepGrid &grid, const bf16 *x, const MoeWeights &w,
+                        const MoeScratch &sc) {
   static_assert(kI8Parts % KS == 0, "the k split divides the fixed parts");
   const Geo gm = geo_of(s);
-  const int nb = (shape + kR - 1) / kR;
+  const Shared sh = w8::shared_of(s, w, shape);
+  const int tiles = grid.shared_rows ? std::max(gm.TI, sh.tiles) : gm.TI, topk = s.topk;
   const MoeRoute *rt = sc.route;
   bf16 *hbuf = sc.h;
   const MoeBlobLayout lay = w.blob;
-  return q.parallel_for<I8GateUpK<KS>>(
-      sycl::nd_range<2>({static_cast<size_t>(live) * nb, static_cast<size_t>(gm.TI) * KS}, {1, static_cast<size_t>(KS)}),
+  return q.parallel_for<I8GateUpK<KS, RC>>(
+      sycl::nd_range<2>({static_cast<size_t>(grid.rows0()), static_cast<size_t>(tiles) * KS}, {1, static_cast<size_t>(KS)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<2 * kI8Parts * kAcc * sizeof(float)>();  // a slot per (fixed part, gate | up)
-        const int g0 = static_cast<int>(it.get_group(0)), u = g0 / nb, b = g0 % nb;
+        esimd::slm_init<gu_slm_bytes(kI8Parts, RC)>();
+        [[maybe_unused]] constexpr uint32_t kSlot = RC * kW * sizeof(float);
+        const int g0 = static_cast<int>(it.get_group(0));
         const int j = static_cast<int>(it.get_group(1)), item = static_cast<int>(it.get_local_id(1));
-        if (u >= rt->count) return;  // every exit is uniform per work-group
+        if (g0 < grid.shared_rows) {
+          w8::shared_gate_up<KS, RC>(sh, gm, rt, step_rows, x, hbuf, g0, j, item);
+          return;
+        }
+        const int v = g0 - grid.shared_rows, u = v / grid.slot_rows;
+        if (u >= rt->count || j >= gm.TI) return;  // every exit is uniform per work-group
         const uint8_t *blob = rt->blob[u];
         if (!blob) return;
-        const uint32_t mask = rt->mask[u];
-        const int n = __builtin_popcount(mask) - b * kR;  // this block's rows and those after it
-        if (n <= 0) return;
+        const uint32_t lo = rt->mask[u], hi = grid.wide ? rt->mask_hi[0][u] : 0u;
+        const int c = __builtin_popcount(lo) + __builtin_popcount(hi);
         const uint8_t *codes = blob + lay.gu_codes;
         const float *scl = reinterpret_cast<const float *>(blob + lay.gu_scales);
-        // The block on its row tier (uniform per work-group): M rows per DPAS call, the same sums per row.
-        by_row_tier(n, [&]<int M>() SYCL_ESIMD_FUNCTION {
-          constexpr int kA = M * kW;
-          int rows[M];
-          mask_rows<M>(mask, b * kR, rows);
-          esimd::simd<float, kA> tg(0.f), tu(0.f);
-          for (int p = item * (kI8Parts / KS); p < (item + 1) * (kI8Parts / KS); ++p) {
-            esimd::simd<float, kA> cg, cu;
-            part_chains<M>(gm, x, rows, codes, j, p, cg, cu);
-            if constexpr (KS > 1) {
-              esimd::slm_block_store<float, kA>(static_cast<uint32_t>(2 * p * kAcc * sizeof(float)), cg);
-              esimd::slm_block_store<float, kA>(static_cast<uint32_t>((2 * p + 1) * kAcc * sizeof(float)), cu);
-            } else {
-              tg = tg + cg, tu = tu + cu;
-            }
-          }
+        // The slot's 8-row blocks: this grid row's one, or (the 64-row shape) each in turn.
+        for (int b = v % grid.slot_rows; b * kR < c; b += grid.slot_rows) {
           if constexpr (KS > 1) {
-            esimd::barrier();
-            if (item != 0) return;
-            for (int p = 0; p < kI8Parts; ++p) {  // the same order as the one-item sum above
-              tg = tg + esimd::slm_block_load<float, kA>(static_cast<uint32_t>(2 * p * kAcc * sizeof(float)));
-              tu = tu + esimd::slm_block_load<float, kA>(static_cast<uint32_t>((2 * p + 1) * kAcc * sizeof(float)));
+            if (b >= grid.slot_rows) esimd::barrier();  // item 0 has read the last block's sums: SLM is free again
+          }
+          const int n = c - b * kR;  // this block's rows and those after it
+          // The block on its row tier (uniform per work-group): M rows per DPAS call, the same sums per row.
+          by_tier_to<RC>(n, [&]<int M>() SYCL_ESIMD_FUNCTION {
+            constexpr int kA = M * kW;
+            int rows[M];
+            mask_rows<M>(lo, hi, b * kR, rows);
+            esimd::simd<float, kA> tg(0.f), tu(0.f);
+            for (int p = item * (kI8Parts / KS); p < (item + 1) * (kI8Parts / KS); ++p) {
+              esimd::simd<float, kA> cg, cu;
+              part_chains<M>(gm, x, rows, codes, j, p, cg, cu);
+              if constexpr (KS > 1) {
+                esimd::slm_block_store<float, kA>(2 * p * kSlot, cg);
+                esimd::slm_block_store<float, kA>((2 * p + 1) * kSlot, cu);
+              } else {
+                tg = tg + cg, tu = tu + cu;
+              }
             }
-          }
-          const esimd::simd<float, kW> sg = esimd::block_load<float, kW>(scl + j * kW);
-          const esimd::simd<float, kW> su = esimd::block_load<float, kW>(scl + gm.I + j * kW);
-          esimd::simd<bf16, kA> hv = silu_mul<kA>(tg * per_row<M>(sg), tu * per_row<M>(su));
-          bf16 *hp = hbuf + static_cast<size_t>(u) * shape * gm.HW + j * kW;
+            if constexpr (KS > 1) {
+              esimd::barrier();
+              if (item != 0) return;
+              for (int p = 0; p < kI8Parts; ++p) {  // the same order as the one-item sum above
+                tg = tg + esimd::slm_block_load<float, kA>(2 * p * kSlot);
+                tu = tu + esimd::slm_block_load<float, kA>((2 * p + 1) * kSlot);
+              }
+            }
+            const esimd::simd<float, kW> sg = esimd::block_load<float, kW>(scl + j * kW);
+            const esimd::simd<float, kW> su = esimd::block_load<float, kW>(scl + gm.I + j * kW);
+            esimd::simd<bf16, kA> hv = silu_mul<kA>(tg * per_row<M>(sg), tu * per_row<M>(su));
 #pragma unroll
-          for (int r = 0; r < M; ++r) {
-            if (r >= n) break;
-            const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-            v.copy_to(hp + static_cast<size_t>(rows[r]) * gm.HW);
-          }
-        });
+            for (int r = 0; r < M; ++r) {
+              if (r >= n) break;
+              const esimd::simd<bf16, kW> hr = hv.template select<kW, 1>(r * kW);
+              hr.copy_to(hbuf + static_cast<size_t>(slot_entry(rt, grid.wide, shape, topk, u, rows[r])) * gm.HW + j * kW);
+            }
+          });
+        }
       });
 }
 
 // ---- decode down: an item per (slot, 8-row block, output tile) ----------------------------------------------------
-sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc) {
+// shared_parts > 0: the shared slot's work-groups lead the grid (its k parts, w8_rows.hpp).
+sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int step_rows, const StepGrid &grid, int shared_parts, const MoeWeights &w,
+                     const MoeScratch &sc) {
   const Geo gm = geo_of(s);
-  const int nb = (shape + kR - 1) / kR;
+  const Shared sh = w8::shared_of(s, w, shape);
+  const int topk = s.topk;
   const MoeRoute *rt = sc.route;
   const bf16 *hbuf = sc.h;
   float *part = sc.partial;
@@ -149,36 +165,55 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int live, con
   const bool round_y = s.down_bf16;
   constexpr int kWg = 16;
   const size_t tiles = static_cast<size_t>((gm.T + kWg - 1) / kWg * kWg);
-  return q.parallel_for<I8DownK>(sycl::nd_range<2>({static_cast<size_t>(live) * nb, tiles}, {1, kWg}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-    const int g0 = static_cast<int>(it.get_group(0)), u = g0 / nb, b = g0 % nb;
+  return q.parallel_for<I8DownK>(sycl::nd_range<2>({static_cast<size_t>(grid.rows0()), tiles}, {1, kWg}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int g0 = static_cast<int>(it.get_group(0));
     const int t = static_cast<int>(it.get_global_id(1));
-    if (t >= gm.T || u >= rt->count) return;
+    if (t >= gm.T) return;
+    if (g0 < grid.shared_rows) {
+      w8::shared_down(sh, gm, rt, step_rows, hbuf, part, g0, t, shared_parts);
+      return;
+    }
+    const int v = g0 - grid.shared_rows, u = v / grid.slot_rows;
+    if (u >= rt->count) return;
     const uint8_t *blob = rt->blob[u];
     if (!blob) return;
-    const uint32_t mask = rt->mask[u];
-    const int n = __builtin_popcount(mask) - b * kR;
-    if (n <= 0) return;
+    const uint32_t lo = rt->mask[u], hi = grid.wide ? rt->mask_hi[0][u] : 0u;
+    const int c = __builtin_popcount(lo) + __builtin_popcount(hi);
     const uint8_t *codes = blob + lay.dn_codes;
     const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
-    const bf16 *hp = hbuf + static_cast<size_t>(u) * shape * gm.HW;
-    by_row_tier(n, [&]<int M>() SYCL_ESIMD_FUNCTION {
-      constexpr int kA = M * kW;
-      int rows[M];
-      mask_rows<M>(mask, b * kR, rows);
-      esimd::simd<float, kA> acc(0.f);
-      for (int g = 0; g < gm.CB; ++g)
-        acc = i8t::chain<M>(acc, codes + (static_cast<size_t>(g) * gm.T + t) * kTile, a_rows<M>(hp + static_cast<size_t>(g) * kGroup, gm.HW, rows));
-      acc = acc * per_row<M>(esimd::block_load<float, kW>(scl + t * kW));
-      if (round_y) acc = esimd::simd<bf16, kA>(acc);
-      float *pp = part + static_cast<size_t>(u) * shape * gm.H + t * kW;
+    for (int b = v % grid.slot_rows; b * kR < c; b += grid.slot_rows) {  // as gate_up
+      const int n = c - b * kR;
+      by_row_tier(n, [&]<int M>() SYCL_ESIMD_FUNCTION {
+        constexpr int kA = M * kW;
+        int rows[M], ent[M];
+        mask_rows<M>(lo, hi, b * kR, rows);
 #pragma unroll
-      for (int r = 0; r < M; ++r) {
-        if (r >= n) break;
-        const esimd::simd<float, kW> v = acc.template select<kW, 1>(r * kW);
-        v.copy_to(pp + static_cast<size_t>(rows[r]) * gm.H);
-      }
-    });
+        for (int r = 0; r < M; ++r) ent[r] = slot_entry(rt, grid.wide, shape, topk, u, rows[r]);
+        esimd::simd<float, kA> acc(0.f);
+        for (int g = 0; g < gm.CB; ++g)
+          acc = i8t::chain<M>(acc, codes + (static_cast<size_t>(g) * gm.T + t) * kTile, a_rows<M>(hbuf + static_cast<size_t>(g) * kGroup, gm.HW, ent));
+        acc = acc * per_row<M>(esimd::block_load<float, kW>(scl + t * kW));
+        if (round_y) acc = esimd::simd<bf16, kA>(acc);
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+          if (r >= n) break;
+          const esimd::simd<float, kW> yr = acc.template select<kW, 1>(r * kW);
+          yr.copy_to(part + static_cast<size_t>(ent[r]) * gm.H + t * kW);
+        }
+      });
+    }
   });
+}
+
+// A decode launch's arguments (moe_fp8.cpp's dec_grid).
+StepGrid dec_grid(const char *who, int shape, int &step_rows, int live, bool shared) {
+  if (row_shape(shape) != shape || shape > kStepRows64 || live < 0 || step_rows < 0 || step_rows > shape)
+    throw std::invalid_argument(std::string(who) + ": a shape of 4, 8, 16, 32 or 64 rows and a step of at most that many rows");
+  if (step_rows == 0) {
+    if (shared) throw std::invalid_argument(std::string(who) + ": the shared slot needs the step's rows");
+    step_rows = shape;
+  }
+  return w8::step_grid(shape, step_rows, live, shared);
 }
 
 // 8 rows x 128 k of an int8 matrix (row r at p + rows[r] * ld) and each row's scale of this group, a value per column.
@@ -205,23 +240,28 @@ MoeBlobLayout moe_i8_blob(int hidden, int inter, int cards, size_t *stride) {
   return b;
 }
 
-sycl::event moe_i8_gate_up(sycl::queue &q, const MoeShape &s, int shape, int live, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ksplit) {
+sycl::event moe_i8_gate_up(sycl::queue &q, const MoeShape &s, int shape, int live, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ksplit,
+                           int step_rows, bool shared) {
   check(s, "moe_i8_gate_up");
   if (s.a8) throw std::invalid_argument("moe_i8_gate_up: decode runs W8A16 (no a8)");
-  if (shape < 1 || shape > kStepRows32 || live < 0) throw std::invalid_argument("moe_i8_gate_up: shape 1..32 rows");
-  if (live == 0) return sycl::event{};
-  return ksplit >= 8   ? gate_up_dec<8>(q, s, shape, live, x, w, sc)
-         : ksplit >= 4 ? gate_up_dec<4>(q, s, shape, live, x, w, sc)
-         : ksplit >= 2 ? gate_up_dec<2>(q, s, shape, live, x, w, sc)
-                       : gate_up_dec<1>(q, s, shape, live, x, w, sc);
+  const StepGrid grid = dec_grid("moe_i8_gate_up", shape, step_rows, live, shared);
+  if (grid.rows0() == 0) return sycl::event{};
+  auto by_ks = [&]<int RC>() {
+    return ksplit >= 8   ? gate_up_dec<8, RC>(q, s, shape, step_rows, grid, x, w, sc)
+           : ksplit >= 4 ? gate_up_dec<4, RC>(q, s, shape, step_rows, grid, x, w, sc)
+           : ksplit >= 2 ? gate_up_dec<2, RC>(q, s, shape, step_rows, grid, x, w, sc)
+                         : gate_up_dec<1, RC>(q, s, shape, step_rows, grid, x, w, sc);
+  };
+  return step_rows == 1 ? by_ks.template operator()<1>() : by_ks.template operator()<kR>();
 }
 
-sycl::event moe_i8_down(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc) {
+sycl::event moe_i8_down(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc, int step_rows, int shared_parts) {
   check(s, "moe_i8_down");
   if (s.a8) throw std::invalid_argument("moe_i8_down: decode runs W8A16 (no a8)");
-  if (shape < 1 || shape > kStepRows32 || live < 0) throw std::invalid_argument("moe_i8_down: shape 1..32 rows");
-  if (live == 0) return sycl::event{};
-  return down_dec(q, s, shape, live, w, sc);
+  if (shared_parts != 0 && shared_parts != 1 && shared_parts != 2 && shared_parts != 4) throw std::invalid_argument("moe_i8_down: the shared slot's k parts 1, 2 or 4");
+  const StepGrid grid = dec_grid("moe_i8_down", shape, step_rows, live, shared_parts > 0);
+  if (grid.rows0() == 0) return sycl::event{};
+  return down_dec(q, s, shape, step_rows, grid, shared_parts, w, sc);
 }
 
 // ---- moe_rows, W8A16: an item per (segment, 8-row half, tile) ---------------------------------------------------
@@ -311,9 +351,11 @@ sycl::event moe_rows_i8_down(sycl::queue &q, const MoeShape &s, int max_segs, co
 }
 
 // ---- moe_rows, W8A8: an item per (segment, 8-row half, tile), s8 x s8 DPAS on 8 rows --------------------------
-sycl::event moe_rows_i8_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
-  check(s, "moe_rows_i8_gate_up_a8");
-  if (!sc.xq || !sc.xs) throw std::invalid_argument("moe_rows_i8_gate_up_a8: no xq / xs scratch");
+// QUANT: the h quantiser in the same launch (quant_rows<64>'s codes and scales, row_quant.hpp's rule, from the same
+// bf16 h). A work-group is then the four tiles of one 64-column scale group (w8_step.hpp's a8_item): each item's
+// 16-column maximum of |h| per row meets the other three through SLM, and h goes to hq / hs, not to the bf16 scratch.
+template <bool QUANT>
+sycl::event rows_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
   const Geo gm = geo_of(s);
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
@@ -321,12 +363,16 @@ sycl::event moe_rows_i8_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_se
   const int8_t *xq = sc.xq;
   const float *xs = sc.xs;
   bf16 *hbuf = sc.h;
-  const size_t per_seg = 2 * static_cast<size_t>(gm.TI), items = static_cast<size_t>(max_segs) * per_seg;
-  constexpr int kWg = 8;
-  return q.parallel_for<I8RowsGateUpA8K>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const size_t gid = it.get_global_id(0);
-    const int sid = static_cast<int>(gid / per_seg), hb = static_cast<int>(gid % per_seg) / gm.TI, j = static_cast<int>(gid % gm.TI);
-    if (sid >= seg_n[0]) return;
+  int8_t *hq = sc.hq;
+  float *hs = sc.hs;
+  const int NH = gm.I / kHalfK;  // h scales per list row
+  const size_t items = static_cast<size_t>(max_segs) * w8::a8_seg_items(gm.TI);
+  constexpr int kWg = QUANT ? w8::kA8QuantTiles : 8;
+  return q.parallel_for<I8RowsGateUpA8K<QUANT>>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    if constexpr (QUANT) esimd::slm_init<kWg * kR * sizeof(float)>();
+    const w8::A8Item at = w8::a8_item(it.get_global_id(0), gm.TI);
+    const int sid = at.seg, hb = at.half, j = at.tile;
+    if (sid >= seg_n[0]) return;  // (QUANT: every exit is uniform per work-group)
     const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
     const int e = sp[0], p0 = sp[1], n = sp[2];
     const int m = n - hb * kR;
@@ -351,13 +397,43 @@ sycl::event moe_rows_i8_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_se
     const esimd::simd<float, kW> sg = esimd::block_load<float, kW>(scl + j * kW);
     const esimd::simd<float, kW> su = esimd::block_load<float, kW>(scl + gm.I + j * kW);
     esimd::simd<bf16, kAcc> hv = silu_mul<kAcc>(ag * per_row<kR>(sg), au * per_row<kR>(su));
+    if constexpr (!QUANT) {
 #pragma unroll
-    for (int r = 0; r < kR; ++r) {
-      if (r >= m) break;
-      const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-      v.copy_to(hbuf + static_cast<size_t>(pos[r]) * gm.I + j * kW);
+      for (int r = 0; r < kR; ++r) {
+        if (r >= m) break;
+        const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
+        v.copy_to(hbuf + static_cast<size_t>(pos[r]) * gm.I + j * kW);
+      }
+    } else {
+      esimd::simd<float, kAcc> hf = hv;  // the bf16 h the quantiser launch read
+      esimd::simd<float, kR> am;
+#pragma unroll
+      for (int r = 0; r < kR; ++r) am[r] = esimd::hmax<float>(esimd::abs(hf.template select<kW, 1>(r * kW).read()));
+      const int item = static_cast<int>(it.get_local_id(0));
+      esimd::slm_block_store<float, kR>(static_cast<uint32_t>(item * kR * sizeof(float)), am);
+      esimd::barrier();
+#pragma unroll
+      for (int i = 0; i < kWg; ++i) am = esimd::max(am, esimd::slm_block_load<float, kR>(static_cast<uint32_t>(i * kR * sizeof(float))));
+      esimd::simd<float, kR> inv(0.f), sv(0.f);  // a group of zeros: codes 0, scale 0
+      const esimd::simd_mask<kR> nz = am > 0.f;
+      inv.merge(esimd::div_ieee(esimd::simd<float, kR>(127.f), am), nz);
+      sv.merge(esimd::div_ieee(am, esimd::simd<float, kR>(127.f)), nz);
+#pragma unroll
+      for (int r = 0; r < kR; ++r) {
+        if (r >= m) break;
+        const esimd::simd<float, kW> t = esimd::rnde<float, kW>(hf.template select<kW, 1>(r * kW) * static_cast<float>(inv[r]));
+        const esimd::simd<int8_t, kW> qv = esimd::max(esimd::min(t, 127.f), -127.f);
+        esimd::block_store<int8_t, kW>(hq + static_cast<size_t>(pos[r]) * gm.I + j * kW, qv);
+        if (item == 0) hs[static_cast<size_t>(pos[r]) * NH + j / kWg] = sv[r];
+      }
     }
   });
+}
+
+sycl::event moe_rows_i8_gate_up_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc, bool quant) {
+  check(s, "moe_rows_i8_gate_up_a8");
+  if (!sc.xq || !sc.xs || (quant && (!sc.hq || !sc.hs))) throw std::invalid_argument("moe_rows_i8_gate_up_a8: no xq / xs (quant: hq / hs) scratch");
+  return quant ? rows_gate_up_a8<true>(q, s, max_segs, w, sc) : rows_gate_up_a8<false>(q, s, max_segs, w, sc);
 }
 
 sycl::event moe_rows_i8_down_a8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {

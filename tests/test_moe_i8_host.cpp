@@ -5,7 +5,12 @@
 //                   10,240 experts), every code and scale of both cards' blobs at the byte the layout names;
 //   W8A16           the kernels' reference (i8_gate_up_ref, i8_down_ref) against a double reference on the fp32 weights
 //                   the codes were quantised from;
-//   W8A8            the int8-activation reference (i8_gate_up_a8_ref, i8_down_a8_ref) against W8A16 on a multi-row tile.
+//   W8A8            the int8-activation reference (i8_gate_up_a8_ref, i8_down_a8_ref) against W8A16 on a multi-row tile;
+//   the decode grid the 8-bit decode launches' plain code (w8_step.hpp, also the FP8 experts'): the rows of a slot from
+//                   its two mask words (rows 0-63), the grid at every shape, each 8-row block of a slot computed once;
+//   W8A8 gate_up    the launch's items (a8_item): a work-group of the quantising form is one 64-column scale group of
+//                   one (segment, half); its rule (a 16-column maximum per item, their maximum per group) gives the
+//                   quantiser launch's codes and scales (i8_quantize_act), zero groups and ties included.
 // The device kernels are held to these references by xenithium-test-moe-fp8 (GPU).
 #include <algorithm>
 #include <cmath>
@@ -16,6 +21,7 @@
 #include <vector>
 
 #include "xenithium/kernels/moe/i8_experts.hpp"
+#include "xenithium/kernels/moe/w8_step.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace k = xenithium::kernels;
@@ -197,6 +203,101 @@ void test_references() {
   expect(worst_h8 <= kW8A8HBound && worst_y8 <= kW8A8YBound, what);
   expect(worst_h > 0 && worst_h8 > 0 && worst_y8 > 0, "the references differ from what they are compared with (the comparisons are not of a value with itself)");
 }
+// The decode launches' rows and grid (w8_step.hpp).
+void test_step_grid() {
+  namespace w8 = k::w8;
+  std::mt19937 rng(31u);
+  // mask_rows: the M rows after `skip`, ascending over both words, the tail repeating the last row
+  bool rows_ok = true;
+  auto check_mask = [&](uint32_t lo, uint32_t hi) {
+    std::vector<int> want;
+    for (int r = 0; r < 64; ++r)
+      if (((r < 32 ? lo >> r : hi >> (r - 32)) & 1u) != 0u) want.push_back(r);
+    for (int skip = 0; skip < static_cast<int>(want.size()); skip += w8::kR) {
+      auto same = [&]<int M>() {
+        int got[M];
+        w8::mask_rows<M>(lo, hi, skip, got);
+        for (int i = 0; i < M; ++i) rows_ok &= got[i] == want[std::min<size_t>(static_cast<size_t>(skip + i), want.size() - 1)];
+      };
+      same.template operator()<1>(), same.template operator()<2>(), same.template operator()<4>(), same.template operator()<8>();
+    }
+  };
+  for (int r : {0, 31, 32, 33, 63}) check_mask(r < 32 ? 1u << r : 0u, r < 32 ? 0u : 1u << (r - 32));  // one row, either word
+  check_mask(0x80000000u, 0x1u), check_mask(~0u, ~0u), check_mask(~0u, 0u), check_mask(0u, ~0u), check_mask(0xffu, 0xff000000u);
+  for (int i = 0; i < 2000; ++i) {
+    uint32_t lo = rng(), hi = rng();
+    if (i % 3 == 0) lo &= rng() & rng(), hi &= rng() & rng();  // sparse slots (a slot has 2 rows on average)
+    if ((lo | hi) != 0u) check_mask(lo, hi);
+  }
+  expect(rows_ok, "decode grid: a slot's rows from its two mask words, rows 0-63, at every block and row tier");
+
+  // step_grid: the shared slot's rows lead; a slot's blocks are the grid's rows (<= 32 rows) or its own loop (64 rows)
+  bool grid_ok = true;
+  for (int shape : {4, 8, 16, 32, 64})
+    for (int step_rows = 1; step_rows <= shape; ++step_rows)
+      for (const bool shared : {false, true}) {
+        const int live = step_rows * 8;
+        const w8::StepGrid g = w8::step_grid(shape, step_rows, live, shared);
+        grid_ok &= g.wide == (shape == 64) && g.shared_rows == (shared ? (step_rows + 7) / 8 : 0) && g.rows0() == g.shared_rows + live * g.slot_rows;
+        // every 8-row block of a slot with c rows is computed by one work-group row, as the kernels walk them
+        for (int c = 1; c <= step_rows; ++c) {
+          std::vector<int> seen(static_cast<size_t>((c + 7) / 8), 0);
+          for (int v = 0; v < g.slot_rows; ++v)
+            for (int b = v % g.slot_rows; b * w8::kR < c; b += g.slot_rows) ++seen[static_cast<size_t>(b)];
+          for (int n : seen) grid_ok &= n == 1;
+        }
+      }
+  expect(grid_ok, "decode grid: shapes 4-64, steps of 1-64 rows: the shared rows lead, each block of a slot is computed once");
+  expect(w8::step_grid(64, 64, 256, true).rows0() == 8 + 256 && w8::step_grid(32, 32, 256, true).rows0() == 4 + 256 * 4,
+         "decode grid: the 64-row shape launches one grid row per slot (264 with the shared slot's 8), the 32-row shape four");
+}
+
+// The W8A8 gate_up's items and the quantising form's rule.
+void test_a8_quant() {
+  namespace w8 = k::w8;
+  bool items_ok = true;
+  for (int TI : {8, 16, 32}) {
+    const int segs = 3;
+    std::vector<int> seen(static_cast<size_t>(segs) * 2 * TI, 0);
+    for (size_t gid = 0; gid < seen.size(); ++gid) {
+      const w8::A8Item it = w8::a8_item(gid, TI), first = w8::a8_item(gid / w8::kA8QuantTiles * w8::kA8QuantTiles, TI);
+      items_ok &= it.seg == first.seg && it.half == first.half && it.tile / w8::kA8QuantTiles == first.tile / w8::kA8QuantTiles &&
+                  it.tile == first.tile + static_cast<int>(gid % w8::kA8QuantTiles);
+      ++seen[(static_cast<size_t>(it.seg) * 2 + it.half) * TI + it.tile];
+    }
+    for (int n : seen) items_ok &= n == 1;
+  }
+  expect(items_ok, "W8A8 gate_up: a work-group of four items is one 64-column group of one (segment, half); every tile once");
+
+  // The rule: an item has 16 columns of a row; the group's maximum is the maximum of its four items' maxima.
+  const int rows = 6, cols = 256, G = k::kI8HGroup, T = w8::kW;
+  std::vector<float> h = bf16_rows(rows, cols, 41u);
+  for (int i = 0; i < G; ++i) h[static_cast<size_t>(1) * cols + G + i] = 0.f;  // row 1, group 1: zeros
+  for (int i = 0; i < G; ++i) h[static_cast<size_t>(2) * cols + i] = i == 37 ? -127.f : 0.5f * static_cast<float>(i % 9);  // ties (inv = 1)
+  for (int g = 0; g < 4; ++g) h[static_cast<size_t>(3) * cols + g * G + g * T + 5] = 50.f;  // the maximum in each of the four items
+  std::vector<int8_t> want(h.size()), got(h.size());
+  std::vector<float> want_s(static_cast<size_t>(rows) * (cols / G)), got_s(want_s.size(), -1.f);
+  k::i8_quantize_act(h.data(), rows, cols, G, want.data(), want_s.data());
+  for (int r = 0; r < rows; ++r)
+    for (int g = 0; g < cols / G; ++g) {
+      float am[w8::kA8QuantTiles], amax = 0.f;
+      for (int t = 0; t < w8::kA8QuantTiles; ++t) {
+        am[t] = 0.f;
+        for (int i = 0; i < T; ++i) am[t] = std::max(am[t], std::fabs(h[static_cast<size_t>(r) * cols + g * G + t * T + i]));
+      }
+      for (float a : am) amax = std::max(amax, a);
+      const float inv = amax > 0.f ? 127.f / amax : 0.f;
+      for (int i = 0; i < G; ++i)
+        got[static_cast<size_t>(r) * cols + g * G + i] =
+            static_cast<int8_t>(std::clamp(std::nearbyint(h[static_cast<size_t>(r) * cols + g * G + i] * inv), -127.f, 127.f));
+      got_s[static_cast<size_t>(r) * (cols / G) + g] = amax > 0.f ? amax / 127.f : 0.f;
+    }
+  expect(got == want && got_s == want_s, "W8A8 gate_up: the per-item maxima give the quantiser's codes and scales");
+  const int8_t *t2 = want.data() + static_cast<size_t>(2) * cols;
+  expect(want_s[static_cast<size_t>(1) * (cols / G) + 1] == 0.f && want[static_cast<size_t>(1) * cols + G + 3] == 0 && t2[1] == 0 && t2[3] == 2 && t2[5] == 2 &&
+             t2[7] == 4 && t2[37] == -127,
+         "W8A8 gate_up: a zero group has scale 0 and codes 0; ties round to the even code");
+}
 
 }  // namespace
 
@@ -204,6 +305,8 @@ int main() {
   test_quantiser();
   test_layout_and_pack();
   test_references();
+  test_step_grid();
+  test_a8_quant();
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
   return g_failures ? 1 : 0;
 }

@@ -40,7 +40,7 @@ constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 tru
 // The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards take the 64-row shape: the
 // budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
 // few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
-// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in).
+// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in: 32, and on two cards with 8-bit experts 64).
 constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
 int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
 // The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
@@ -113,7 +113,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
+  mo.step_rows_cap = step_rows_cap_of(o);  // 64-row steps (four cards, or two with 8-bit experts) or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;

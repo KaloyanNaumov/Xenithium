@@ -109,9 +109,11 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
   if (opt.decode_moe_a8 > 0) return fp8 + ", not the W4A8 decode experts (--decode-moe w4a8; take auto or w4a16)";
   if (opt.moe_rotate) return fp8 + ": they have no rotated basis (moe_rotate)";
-  if (opt.step_rows_cap > kernels::kStepRows32)
-    return fp8 + ", in steps of at most " + std::to_string(kernels::kStepRows32) + " rows (--step-rows " + std::to_string(opt.step_rows_cap) +
-           "; take 32 or fewer)";
+  // 64-row steps on two cards only: every card runs every row there. Four cards run a wide step's rows by owner, and
+  // the 8-bit kernels have no gate on that layout.
+  if (opt.step_rows_cap > kernels::kStepRows64 || (opt.step_rows_cap > kernels::kStepRows32 && cards != 2))
+    return fp8 + ", in steps of at most " + std::to_string(kernels::kStepRows32) + " rows, or " + std::to_string(kernels::kStepRows64) +
+           " on two cards (--step-rows " + std::to_string(opt.step_rows_cap) + " on " + std::to_string(cards) + ")";
   return std::nullopt;
 }
 
@@ -240,8 +242,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128, got " + std::to_string(opt.step_rows_cap));
   step_cap_ = step_capacity(opt);
-  if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
-    throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
+  // Four cards run a wide step's rows by owner. Two cards run every row on both (the mixers split a 64-row step once,
+  // hc.cpp), so they stop at 64 rows; one card keeps 32.
+  if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax && (nc_ != 2 || step_cap_ > k::kStepRows64))
+    throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards, or two for 64 rows (" + std::to_string(nc_) + " cards, " +
+                                std::to_string(step_cap_) + " rows)");
+  // On two cards a card's launches see all 64 rows, and the int4 GDN projections' kernel takes 32 (w4a16_gemm_rows).
+  if (step_cap_ > k::kStepRows32 && nc_ == 2 && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
+    throw std::invalid_argument("qwen38 model: 64-row steps on two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4)");
   const size_t NS = static_cast<size_t>(opt.slots);
   seqs_.resize(NS);
   {  // the KV pages, fixed per slot (identity) or one pool shared by the slots
@@ -288,8 +296,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step
-  if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
-    throw std::invalid_argument("qwen38 model: steps above 32 rows run the W4A16 experts tensor-parallel, without rotation and without the CPU path");
+  // (the CPU path reads int4 experts only: setup_moe_cpu turns it off for the 8-bit formats, whatever moe_cpu asks)
+  if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || (opt.moe_cpu.mode != "off" && !ms_.shape.w8())))
+    throw std::invalid_argument("qwen38 model: steps above 32 rows run the experts on bf16 activations (W4A16, W8A16), tensor-parallel, without rotation and "
+                                "without the CPU path");
+  // (the int4 experts' 64-row launches have run on four cards only: their owner sums)
+  if (step_cap_ > k::kStepRows32 && nc_ == 2 && !ms_.shape.w8())
+    throw std::invalid_argument("qwen38 model: 64-row steps on two cards need FP8 or int8 experts (the int4 experts take them on four cards)");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
@@ -989,6 +1002,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   lend_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
+  dsel_ = {.layer = util::env_int_or("XEN_DEC_PROFILE_LAYER", -1), .rows = util::env_int_or("XEN_DEC_PROFILE_ROWS", 0)};
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
       dec_stamps_[c] = static_cast<uint64_t *>(fab.alloc(static_cast<size_t>(c), kDecStampWords * 8));
@@ -1010,6 +1024,7 @@ void Model::drain() {
 
 Model::~Model() {
   drain();
+  dec_profile_flush();  // XEN_DEC_PROFILE: the steps since the last 512
   if (xpl_) {
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
                  static_cast<long long>(x_st_.swaps), static_cast<long long>(x_st_.rounds), static_cast<long long>(x_st_.deferred), x_st_.host_ms);
@@ -1044,6 +1059,8 @@ Model::~Model() {
   if (ple_words_) fab_.release(ple_words_);
   if (seg_pin_) fab_.release(seg_pin_);
   if (lg_host_) fab_.release(lg_host_);
+  if (lp_tgt_) fab_.release(lp_tgt_);
+  if (lp_xt_host_) fab_.release(lp_xt_host_);
   if (pf_ple_) fab_.release(pf_ple_);
   for (auto &r : snaps_)
     for (void *h : r.host)
@@ -1939,6 +1956,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   marks_.clear();
   for (auto &m : dec_marks_) m.clear();
   for (auto &m : dec_nodes_) m.clear();
+  dec_step_ = dsprof_ && dsel_.step(rows), dec_layer_ = -1;  // XEN_DEC_PROFILE_ROWS: the stamps of the other steps are off
   for (auto &v : moe_ev_) v.assign(profiling_ ? static_cast<size_t>(L) : 0, {});
   for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, sizeof(seg_words_));  // recorded in the graph
   auto mark = [&](int c, StepProfile::Part part, const sycl::event &first, const sycl::event &last) {
@@ -1949,6 +1967,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   mark(0, StepProfile::embed, head_->events(0).embed, head_->events(0).embed);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::embed);
   for (int l = 0; l < L; ++l) {
+    dec_layer(l);
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
       auto &st = head_->state(c);
@@ -2027,7 +2046,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       sc.route = K.msc.route + l;
       if (c == 0 && hits_) sc.hits = hits_ + static_cast<size_t>(l) * cfg_.experts;  // the ranking's reads
       if (cpu_on_) w.cold = K.cold + static_cast<size_t>(l) * per;  // the CPU path picks among the cold
-      sc.stamps = dec_inner_stamps(c, kMarkMoe, kMoeStamped);  // the layer's split
+      sc.stamps = dec_moe_stamps(c);  // the layer's split
       const auto me = k::moe_decode(q, ms_.shape_of(c), rows, K.xm, w, sc, by_owner ? &K.own.mw : wire_of(K.mw), moe_parity_, K.ym, opt_.moe_gu_ksplit, opt_.moe_dn_ksplit,
                                     cpu_on_ ? &cpu_link_[c] : nullptr);
       mark(c, StepProfile::moe, me.router, me.combine);
@@ -2036,6 +2055,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
     }
     moe_parity_ ^= 1;
   }
+  dec_layer(-1);
   dec_final_mix(rows);
   mark(0, StepProfile::hc, head_->events(0).norm, head_->events(0).mix);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::hc);
@@ -2237,10 +2257,11 @@ void Model::run_graph(int rows, int seg_rows, int64_t need) {
                              std::to_string(step_parity_) + ")");
   }
   // Both cards' graphs are in flight together: the mailbox waits inside them pair up across cards.
-  if (dsprof_)
+  const bool stamped = !it->second.smarks[0].empty();  // XEN_DEC_PROFILE, and the step's rows selected
+  if (stamped)
     for (int c = 0; c < nc_; ++c) dec_cal_[c] = k::stamp(fab_.compute(c), dec_stamps_[c] + kDecStampWords - 2);
   for (int c = 0; c < nc_; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[static_cast<size_t>(c)]);
-  if (dsprof_) {  // this step's stamps, read by dec_finish once the step has ended
+  if (stamped) {  // this step's stamps, read by dec_finish once the step has ended
     dec_pend_.on = true;
     for (int c = 0; c < nc_; ++c) {
       dec_pend_.cal[c][0] = dec_cal_[c];
@@ -2391,7 +2412,11 @@ bool Model::verify_replays(std::span<const int> seg_slots, std::span<const int> 
 }
 
 void Model::dec_stamp(int c, int part) {
-  if (!dsprof_ || static_cast<int>(dec_marks_[c].size()) >= kDecStampWords - 2) return;  // the last 2: the calibration
+  if (!dec_step_ || static_cast<int>(dec_marks_[c].size()) >= kDecStampWords - 2) return;  // the last 2: the calibration
+  if (!dsel_.module(dec_layer_)) {  // outside a selected layer: only the step's first and last stamps (its span)
+    if (part != DecMarks::kStart && part != StepProfile::head) return;
+    part = DecMarks::kStart;
+  }
   const int at = static_cast<int>(dec_marks_[c].size());
   k::stamp(fab_.compute(static_cast<size_t>(c)), dec_stamps_[c] + at);
   dec_marks_[c].push_back({part, at});
@@ -2402,13 +2427,34 @@ void Model::dec_stamp(int c, int part) {
   }
 }
 
+// submit_step: the modules that follow are layer l's (-1: outside the layers). A selected layer starts at a stamp of its
+// own, so that its first module's interval starts there and not at the step's start.
+void Model::dec_layer(int l) {
+  dec_layer_ = l;
+  if (l >= 0 && l == dsel_.layer)
+    for (int c = 0; c < nc_; ++c) dec_stamp(c, DecMarks::kStart);
+}
+
 // The stamp words a module writes inside itself (n marks mark0, mark0 - 1, ...; their nodes are not counted), or null
-// without XEN_DEC_PROFILE or when the step's words would not hold them and the module's own mark after them.
+// where the step carries no stamps (XEN_DEC_PROFILE and its selection) or when the step's words would not hold them
+// and the module's own mark after them.
 uint64_t *Model::dec_inner_stamps(int c, int mark0, int n) {
   const int at = static_cast<int>(dec_marks_[c].size());
-  if (!dsprof_ || at + n + 1 > kDecStampWords - 2) return nullptr;  // the last 2 words: the calibration
+  if (!dec_step_ || !dsel_.module(dec_layer_) || at + n + 1 > kDecStampWords - 2) return nullptr;  // the last 2 words: the calibration
   for (int j = 0; j < n; ++j) dec_marks_[c].push_back({mark0 - j, at + j});
   return dec_stamps_[c] + at;
+}
+
+// The MoE layer's: a word per part that moe_decode stamps, in launch order, each marked by its part.
+uint64_t *Model::dec_moe_stamps(int c) {
+  k::MoeStamp parts[k::kMoeStampsMax];
+  const int n = k::moe_stamp_parts(ms_.shape, parts);
+  uint64_t *words = dec_inner_stamps(c, kMarkMoe, n);
+  if (words) {
+    auto mark = dec_marks_[c].end() - n;
+    for (int j = 0; j < n; ++j, ++mark) mark->first = kMarkMoe - static_cast<int>(parts[j]);
+  }
+  return words;
 }
 
 void Model::dec_finish() {
@@ -2418,24 +2464,41 @@ void Model::dec_finish() {
   dec_read(dec_pend_.marks, dec_pend_.cal);
   for (int c = 0; c < nc_; ++c)
     for (int p = 0; p < StepProfile::kParts; ++p) dp_.launches[c][p] = dec_pend_.launches[c][p];
-  if (dp_.steps >= 512) {  // a server prints its totals every 512 replayed steps (the probe resets per pass, before this)
-    const DecProfile d = dec_profile();
-    std::string line = "decode stamps (512 replayed steps, ms per step, card 0 / 1):";
-    char b[96];
-    for (int p = 0; p < StepProfile::kParts; ++p) {
-      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", StepProfile::name(p), d.ms[0][p] / d.steps, d.ms[1][p] / d.steps);
-      line += b;
+  if (dp_.steps >= 512) dec_profile_flush();  // a server prints its totals every 512 replayed steps (the probe resets per pass, before this)
+}
+
+void Model::dec_profile_flush() {
+  if (dp_.steps == 0) return;
+  const DecProfile d = dec_profile();
+  std::string cards = "card 0", sel;
+  for (int c = 1; c < nc_; ++c) cards += " / " + std::to_string(c);
+  if (dsel_.layer >= 0) sel += ", layer " + std::to_string(dsel_.layer);
+  if (dsel_.rows > 0) sel += ", " + std::to_string(k::row_shape(dsel_.rows)) + "-row shape";
+  // " name a / b / ..;" with a value per card; nothing for a value no card has (a part this model or selection leaves out)
+  auto per_card = [&](const char *name, auto &&ms_of, bool always) {
+    std::string s = std::string(" ") + name;
+    bool any = always;
+    for (int c = 0; c < nc_; ++c) {
+      char b[32];
+      std::snprintf(b, sizeof b, "%s%.3f", c ? " / " : " ", ms_of(c) / d.steps);
+      s += b;
+      any |= ms_of(c) > 0;
     }
-    std::snprintf(b, sizeof b, " span %.3f / %.3f", d.span[0] / d.steps, d.span[1] / d.steps);
-    std::fprintf(stderr, "%s%s\n", line.c_str(), b);
-    line = "decode stamps, QSA stages (ms per step, card 0 / 1):";
-    for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st) {
-      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", k::qsa_stage_name(static_cast<k::QsaStage>(st)), d.qsa[0][st] / d.steps, d.qsa[1][st] / d.steps);
-      line += b;
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
-    dec_profile_reset();
-  }
+    return any ? s + ";" : std::string();
+  };
+  std::string line;
+  for (int p = 0; p < StepProfile::kParts; ++p) line += per_card(StepProfile::name(p), [&](int c) { return d.ms[c][p]; }, true);
+  line += per_card("span", [&](int c) { return d.span[c]; }, true);
+  line.pop_back();
+  std::fprintf(stderr, "decode stamps (%d replayed steps%s, ms per step, %s):%s\n", d.steps, sel.c_str(), cards.c_str(), line.c_str());
+  line.clear();
+  for (int j = 0; j < StepProfile::kMoeLaunches; ++j) line += per_card(StepProfile::moe_name(j), [&](int c) { return d.moe[c][j]; }, false);
+  if (!line.empty()) std::fprintf(stderr, "decode stamps, MoE parts (ms per step, %s):%s\n", cards.c_str(), line.c_str());
+  line.clear();
+  for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st)
+    line += per_card(k::qsa_stage_name(static_cast<k::QsaStage>(st)), [&](int c) { return d.qsa[c][st]; }, false);
+  if (!line.empty()) std::fprintf(stderr, "decode stamps, QSA stages (ms per step, %s):%s\n", cards.c_str(), line.c_str());
+  dec_profile_reset();
 }
 
 void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards], const sycl::event (&cal)[kMaxCards][2]) {
@@ -2459,15 +2522,15 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
       const int p = marks[c][i].first, prev = marks[c][i - 1].first;
       const double v = ms(i - 1, i);
       if (p >= 0) dp_.ms[c][p] += v;
-      if (p <= kMarkMoe && p >= kMarkMoeLast) {  // the MoE layer's split: router | route | experts
+      if (kDecMarks.is_moe(p)) {  // the MoE layer's split by part
         dp_.ms[c][StepProfile::moe] += v;
         dp_.moe[c][kMarkMoe - p] += v;
-      } else if (p == StepProfile::moe && prev == kMarkMoeLast) {
-        dp_.moe[c][kMoeStamped] += v;  // combine + all-reduce
-      } else if (p <= kMarkQsa && p >= kMarkQsaLast) {  // the QSA layer's stages before o_proj
+      } else if (p == StepProfile::moe && kDecMarks.is_moe(prev)) {
+        dp_.moe[c][StepProfile::kMoeCombine] += v;
+      } else if (kDecMarks.is_qsa(p)) {  // the QSA layer's stages before o_proj
         dp_.ms[c][StepProfile::qsa] += v;
         dp_.qsa[c][kMarkQsa - p] += v;
-      } else if (p == StepProfile::qsa && prev == kMarkQsaLast) {
+      } else if (p == StepProfile::qsa && kDecMarks.is_qsa(prev)) {
         dp_.qsa[c][static_cast<int>(k::QsaStage::out)] += v;
       }
     }
@@ -2478,7 +2541,9 @@ void Model::dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards],
 }
 
 const char *StepProfile::moe_name(int m) {
-  static const char *n[] = {"router", "route", "gate_up", "down", "combine + all-reduce"};
+  static const char *n[kMoeLaunches] = {"router", "route", "gate_up (shared)", "gate_up", "down (shared)", "down", "combine + all-reduce"};
+  static_assert(static_cast<int>(k::MoeStamp::gate_up_shared) == 2 && static_cast<int>(k::MoeStamp::down_shared) == 4 && kMoeCombine == 6,
+                "the names follow kernels::MoeStamp");
   return m >= 0 && m < kMoeLaunches ? n[m] : "?";
 }
 
@@ -2493,21 +2558,32 @@ StepProfile Model::profile() const {
     return end ? e.get_profiling_info<sycl::info::event_profiling::command_end>() : e.get_profiling_info<sycl::info::event_profiling::command_start>();
   };
   for (const Mark &m : marks_) p.ms[m.part] += static_cast<double>(ns(m.last, true) - ns(m.first, false)) / 1e6;
+  // The 8-bit experts' shared slot on its own launches: MoeEvents::gate_up / down are the shared slot's and w8_gate_up /
+  // w8_down the routed slots'. Otherwise the w8 events were never set (they have no profiling info to ask for) and the
+  // shared parts have no launch.
+  const bool w8_split = ms_.shape.w8() && !ms_.shape.w8_fused;
   for (int c = 0; c < nc_; ++c)
     for (const auto &e : moe_ev_[c]) {
-      const sycl::event *ev[] = {&e.router, &e.route, &e.gate_up, &e.down, &e.combine};
-      for (int j = 0; j < StepProfile::kMoeLaunches; ++j) p.moe_launch[c][j] += static_cast<double>(ns(*ev[j], true) - ns(*ev[j], false)) / 1e6;
+      const sycl::event *ev[StepProfile::kMoeLaunches] = {&e.router,
+                                                          &e.route,
+                                                          w8_split ? &e.gate_up : nullptr,
+                                                          w8_split ? &e.w8_gate_up : &e.gate_up,
+                                                          w8_split ? &e.down : nullptr,
+                                                          w8_split ? &e.w8_down : &e.down,
+                                                          &e.combine};
+      for (int j = 0; j < StepProfile::kMoeLaunches; ++j)
+        if (ev[j]) p.moe_launch[c][j] += static_cast<double>(ns(*ev[j], true) - ns(*ev[j], false)) / 1e6;
     }
-  for (size_t l = 0; l < moe_ev_[0].size() && l < moe_ev_[1].size(); ++l) {
-    double d[kMaxCards] = {};
+  for (size_t l = 0; l < moe_ev_[0].size(); ++l) {
+    double lo = std::numeric_limits<double>::infinity(), hi = 0;
     for (int c = 0; c < nc_; ++c) {
       const auto &e = moe_ev_[c][l].combine;
-      d[c] = static_cast<double>(ns(e, true) - ns(e, false)) / 1e6;
+      const double d = static_cast<double>(ns(e, true) - ns(e, false)) / 1e6;
+      p.combine_ms[c].push_back(d);
+      lo = std::min(lo, d), hi = std::max(hi, d);
     }
-    p.combine_ms[0].push_back(d[0]);
-    p.combine_ms[1].push_back(d[1]);
-    p.combine_min += std::min(d[0], d[1]);
-    p.combine_skew += std::fabs(d[0] - d[1]);
+    p.combine_min += lo;
+    p.combine_skew += hi - lo;
   }
   p.span = marks_.empty() ? 0 : gpu_span_ms();
   return p;
@@ -2563,22 +2639,36 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   if (rows < 1 || rows > buf_rows())
     throw std::invalid_argument("qwen38 model: logprob rows 1.." + std::to_string(buf_rows()) + " (the load's step buffers), got " + std::to_string(rows));
   const int V = head_->vocab_per_card();
+  const size_t R = static_cast<size_t>(buf_rows());
   head_->wait();
-  // the targets' logits from their owning cards, rounded to bf16 as the logits are reported
-  std::vector<float> raw(static_cast<size_t>(rows));
-  for (int r = 0; r < rows; ++r) {
-    const int32_t t = targets[r];
-    if (t < 0) continue;
-    if (t >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
-    const int c = t / V;
-    fab_.compute(c).memcpy(&raw[static_cast<size_t>(r)], head_->card(c).logits + static_cast<size_t>(r) * V + (t - c * V), 4);
+  if (!lp_tgt_) {
+    lp_tgt_ = static_cast<int32_t *>(fab_.alloc_host(R * 4));
+    lp_xt_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * R * 4));
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      K.lp_xt = static_cast<float *>(fab_.alloc(static_cast<size_t>(c), R * 4));
+      K.mem.push_back(K.lp_xt);
+    }
   }
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+  for (int r = 0; r < rows; ++r) {
+    if (targets[r] >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+    lp_tgt_[r] = targets[r];
+  }
+  // the targets' logits from their owning cards, rounded to bf16 as the logits are reported: a card gathers its rows'
+  // into one record, and the host waits for that record's copy alone (the queue may hold other work)
+  sycl::event ev[kMaxCards];
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(c);
+    float *own = cards_[static_cast<size_t>(c)]->lp_xt;
+    const sycl::event gathered = k::logprob_targets(q, head_->card(c).logits, V, rows, V, c * V, lp_tgt_, own);
+    // on the gather's event (the in-order queue alone did not order a copy and a kernel on the B60, L0 v2)
+    ev[c] = q.memcpy(lp_xt_host_ + static_cast<size_t>(c) * R, own, static_cast<size_t>(rows) * 4, gathered);
+  }
+  for (int c = 0; c < nc_; ++c) ev[c].wait_and_throw();
   xt.assign(static_cast<size_t>(rows), std::numeric_limits<float>::infinity());
   for (int r = 0; r < rows; ++r)
-    if (targets[r] >= 0) xt[static_cast<size_t>(r)] = k::bf16_value(k::bf16_bits(raw[static_cast<size_t>(r)]));
+    if (targets[r] >= 0) xt[static_cast<size_t>(r)] = k::bf16_value(k::bf16_bits(lp_xt_host_[static_cast<size_t>(targets[r] / V) * R + static_cast<size_t>(r)]));
   rec.resize(static_cast<size_t>(nc_) * rows * k::kLpRec);
-  sycl::event ev[kMaxCards];
   // both cards' stats queued before the copies to pageable memory (such a copy blocks until its queue drains)
   for (int c = 0; c < nc_; ++c) queue_logprob_stats(fab_.compute(c), head_->card(c).logits, V, c * V, top, xt, cards_[static_cast<size_t>(c)]->lp);
   for (int c = 0; c < nc_; ++c)

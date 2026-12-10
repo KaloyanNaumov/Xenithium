@@ -15,6 +15,7 @@
 
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "moe_dev.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
@@ -26,6 +27,9 @@ namespace {
 namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = esimd::xmx;
 using bf16 = moe_bf16;
+using moed::i8_dot;
+using moed::listed_rank;
+using moed::ranked_entry;
 
 // kM: the launch's row shape (rows.hpp: 4, 8 or 16), a template parameter of every row-dependent
 // piece below. The 16-row shape's GEMM launches run two 8-row halves in each item (one load of each
@@ -35,7 +39,6 @@ using bf16 = moe_bf16;
 constexpr int kW = 16;  // columns per tile
 constexpr int kKCall = 16;
 constexpr int kGroup = 128;
-constexpr int kCallElems = kDenseCallElems;  // 256
 constexpr int kCombineCols = 64;  // columns per combine work-item
 // The four-card owner combine's item moves 128 columns (its partial, the peers' mailbox words and the output row). Each
 // column keeps its sum, so no bit moves.
@@ -394,16 +397,7 @@ inline int block_row0(const RowPack<kN> &pk, int hh) SYCL_ESIMD_FUNCTION {
 // same row from its entry, so the sums keep their bits.
 template <int kM>
 inline constexpr bool kRankedScratch = kM > kStepRows32;
-// Row r's ranked entry of its j-th listed slot (j = topk: the shared slot).
-inline int ranked_entry(int r, int j, int topk) SYCL_ESIMD_FUNCTION { return r * (topk + 1) + j; }
-// Slot u's place in row r's list (the route's row_slot: row_n ascending slot ids), with one load of the list.
-inline int listed_rank(const MoeRoute *rt, int u, int r) SYCL_ESIMD_FUNCTION {
-  static_assert(kMoeMaxTopk == 16, "a row's slot list is one 16-lane load");
-  const esimd::simd<int16_t, kMoeMaxTopk> list = esimd::block_load<int16_t, kMoeMaxTopk>(&rt->row_slot[r][0], esimd::properties{esimd::alignment<4>});
-  const esimd::simd<int16_t, kMoeMaxTopk> lane(0, 1);
-  const esimd::simd_mask<kMoeMaxTopk> before = (list < static_cast<int16_t>(u)) & (lane < static_cast<int16_t>(rt->row_n[r]));
-  return static_cast<int>(esimd::cbit(esimd::pack_mask(before)));
-}
+// (ranked_entry and listed_rank: moe_dev.hpp)
 // The entry of (slot u, row r) at the launch's shape kM (u == slots: the shared slot).
 template <int kM>
 inline int scratch_entry(const MoeRoute *rt, int u, int r, int slots, int topk) SYCL_ESIMD_FUNCTION {
@@ -435,43 +429,6 @@ inline RowPack<kN> entries_of(RowPack<kN> pk, const MoeRoute *rt, int u, int slo
     for (int i = 0; i < kN; ++i) pk.row[i] = scratch_entry<kM>(rt, u, pk.row[i], slots, topk);
   }
   return pk;
-}
-
-// int8 dense tile (layout of pack_dense_i8, full groups only), calls [c0, c1) of k:
-// fp32 [kM][16] sum before the row scale.
-// The calls' loads go out NP at a time before their DPAS. The shared
-// expert's items walk 20 (gate_up, k split 8) / 10 (down, k split 2) calls, and as a load -> DPAS -> load chain
-// that was the launch's critical path (the routed W4A8 items walk 2-3 blocks; a synthetic 55 x 64-item launch
-// with a 3-deep chain already runs at the card's bandwidth. The DPAS order is
-// unchanged: the same bits.
-template <int kM, int NP = 2>
-inline esimd::simd<float, kM * kW> i8_dot(const int8_t *w, int tiles, int t, const bf16 *x, int ld, int c0, int c1) SYCL_ESIMD_FUNCTION {
-  esimd::simd<float, kM * kW> acc(0.f);
-  for (int cb = c0; cb < c1; cb += NP) {
-    const int n = c1 - cb < NP ? c1 - cb : NP;
-    esimd::simd<int8_t, NP * kCallElems> wv;
-    esimd::simd<bf16, NP * kM * kKCall> av;
-#pragma unroll
-    for (int i = 0; i < NP; ++i)
-      if (i < n) {
-        const int ci = cb + i, g = ci / kDenseCalls, j = ci % kDenseCalls;
-        const size_t base = (static_cast<size_t>(g) * tiles + t) * (kDenseCalls * kCallElems) + static_cast<size_t>(j) * kCallElems;
-        wv.template select<kCallElems, 1>(i * kCallElems) = esimd::block_load<int8_t, kCallElems>(w + base);
-#pragma unroll
-        for (int r = 0; r < kM; ++r)
-          av.template select<kKCall, 1>((i * kM + r) * kKCall) = esimd::block_load<bf16, kKCall>(x + static_cast<size_t>(r) * ld + ci * kKCall);
-      }
-#pragma unroll
-    for (int i = 0; i < NP; ++i)
-      if (i < n) {
-        const esimd::simd<int8_t, kCallElems> c = wv.template select<kCallElems, 1>(i * kCallElems);
-        const esimd::simd<float, kCallElems> f = c;  // exact
-        const esimd::simd<bf16, kCallElems> b(f);
-        const esimd::simd<bf16, kM * kKCall> at = av.template select<kM * kKCall, 1>(i * kM * kKCall);
-        acc = xmx::dpas<8, kM, float, float, bf16, bf16>(acc, b, at);
-      }
-  }
-  return acc;
 }
 
 // ---- launch 2: route ----------------------------------------------------------------------------
@@ -1841,6 +1798,41 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
 
+// The profile's stamp after part n of moe_stamp_parts (MoeScratch::stamps).
+inline void stamp_part(sycl::queue &q, const MoeScratch &sc, int n) {
+  if (sc.stamps) stamp(q, sc.stamps + n);
+}
+
+// The 8-bit experts' gate_up and down (moe_fp8.hpp, moe_i8.hpp) over `live` routed slots. MoeShape::w8_fused: two
+// launches, the shared slot's work-groups in front of the routed slots' (its k splits: this file's, ks at most 8).
+// Otherwise four: the shared slot by this file's launches (no routed slot), the routed slots by their pair.
+template <int kM>
+void w8_experts(sycl::queue &q, const MoeShape &s, int rows, int live, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ks, int dks,
+                MoeEvents &e) {
+  auto gate_up = [&](bool shared) {
+    return s.i8() ? moe_i8_gate_up(q, s, kM, live, x, w, sc, ks, rows, shared) : moe_fp8_gate_up(q, s, kM, live, x, w, sc, ks, rows, shared);
+  };
+  auto down = [&](int shared_parts) {
+    return s.i8() ? moe_i8_down(q, s, kM, live, w, sc, rows, shared_parts) : moe_fp8_down(q, s, kM, live, w, sc, rows, shared_parts);
+  };
+  int part = 2;  // after the router and the route
+  if (s.w8_fused) {
+    e.gate_up = gate_up(true);
+    stamp_part(q, sc, part++);
+    e.down = down(dks >= 4 ? 4 : dks >= 2 ? 2 : 1);  // down_ks' parts
+    stamp_part(q, sc, part++);
+    return;
+  }
+  e.gate_up = gate_up_ks<kM, false>(q, s, x, x, w, sc, ks, 0);
+  stamp_part(q, sc, part++);
+  e.w8_gate_up = gate_up(false);
+  stamp_part(q, sc, part++);
+  e.down = down_ks<kM, false>(q, s, w, sc, dks, 0, rows);
+  stamp_part(q, sc, part++);
+  e.w8_down = down(0);
+  stamp_part(q, sc, part++);
+}
+
 template <int kM>
 MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeWire *wire,
                        int parity, bf16 *out, int gu_ksplit, int dn_ksplit, const MoeCpuLink *cpu) {
@@ -1853,10 +1845,10 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   } else {
     e.router = dense_gemm(q, rows, x, w.router, sc.logits);
   }
-  if (sc.stamps) stamp(q, sc.stamps);
+  stamp_part(q, sc, 0);
   const MoeCpuLink link = cpu ? *cpu : MoeCpuLink{};
   e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits, x, w.cold, link);
-  if (sc.stamps) stamp(q, sc.stamps + 1);
+  stamp_part(q, sc, 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   // TP4's 160-column quarters read no faster with another split; gate_up ks 4 / 16 are no better than 8.
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
@@ -1870,9 +1862,11 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     h8g = true;
     if (kM == 4 && fuse8 && s.a8_h_in_gate_up && rows <= 2) {
       e.gate_up = gate_up8g_ks<kM, 2>(q, s, x, w, sc, ks);
+      stamp_part(q, sc, 2);
       e.down = down_ks<kM, true, false, 2>(q, s, w, sc, dks);
     } else if (fuse8 && s.a8_h_in_gate_up) {  // x in the router's launch, h in gate_up's epilogue: no extra launch
       e.gate_up = gate_up8g_ks<kM>(q, s, x, w, sc, ks);
+      stamp_part(q, sc, 2);
       e.down = down_ks<kM, true>(q, s, w, sc, dks);
     } else {
       h8g = false;
@@ -1882,24 +1876,21 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   } else if (fuse8) {  // x quantised by the router's launch; h by its own launch or inside down
     e.gate_up = gate_up_ks<kM, true>(q, s, x, x, w, sc, ks);
     if (s.a8_h_in_down && kM <= 16) {
+      stamp_part(q, sc, 2);
       e.down = down_ks<kM, true, true>(q, s, w, sc, dks);
     } else {
       rot_quant<kHalf>(q, s.rot, hrows, s.inter_local(), HW, sc.h, sc.hq, sc.hs);
+      stamp_part(q, sc, 2);
       e.down = down_ks<kM, true>(q, s, w, sc, dks);
     }
   } else if (s.a8) {  // x (rotated under rot) -> int8 per 128-group, all kM rows; h likewise per 64-group
     rot_quant<kGroup>(q, s.rot, kM, s.hidden, s.hidden, x, sc.xq, sc.xs);
     e.gate_up = gate_up_ks<kM, true>(q, s, x, x, w, sc, ks);
     rot_quant<kHalf>(q, s.rot, hrows, s.inter_local(), HW, sc.h, sc.hq, sc.hs);
+    stamp_part(q, sc, 2);
     e.down = down_ks<kM, true>(q, s, w, sc, dks);
-  } else if (s.w8()) {  // 8-bit experts (moe_fp8.hpp, moe_i8.hpp): the shared slot by this path's launches (no routed slot), the routed by their pair
-    const int live = std::min(rows, kM) * s.topk;
-    e.gate_up = gate_up_ks<kM, false>(q, s, x, x, w, sc, ks, 0);
-    if (s.i8()) moe_i8_gate_up(q, s, kM, live, x, w, sc, ks);
-    else moe_fp8_gate_up(q, s, kM, live, x, w, sc, ks);
-    e.down = down_ks<kM, false>(q, s, w, sc, dks, 0, rows);
-    if (s.i8()) moe_i8_down(q, s, kM, live, w, sc);
-    else moe_fp8_down(q, s, kM, live, w, sc);
+  } else if (s.w8()) {  // 8-bit experts: their own stamps
+    w8_experts<kM>(q, s, rows, std::min(rows, kM) * s.topk, x, w, sc, ks, dks, e);
   } else {
     const bf16 *xr = x;
     if (s.rot) {  // the routed experts' input in the rotated basis
@@ -1923,6 +1914,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     if (!done) e.gate_up = gate_up_ks<kM, false>(q, s, x, xr, w, sc, ks, live);
     if (s.rot)  // the routed slots' h, this card's inter_local columns ([slot][row][max(inter, shared_inter)])
       moe_hadamard_rows(q, hrows, s.inter_local(), HW, sc.h, sc.h, kHalf);
+    stamp_part(q, sc, 2);
     done = false;
     if constexpr (kM == 4) {
       if (mc == 1) e.down = down_ks<4, false, false, 1>(q, s, w, sc, dks, live, rows), done = true;
@@ -1935,7 +1927,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
     if (!done) e.down = down_ks<kM, false>(q, s, w, sc, dks, live, rows);
     if (link.mail) e.cpu_wait = cpu_wait<kM>(q, s, x, w, sc, link);  // The pool's experts into the partials
   }
-  if (sc.stamps) stamp(q, sc.stamps + 2);
+  if (!s.w8()) stamp_part(q, sc, 3);
   e.combine = combine_by_wire<kM>(q, s, rows, sc, wire, parity, out);
   return e;
 }
@@ -1944,23 +1936,28 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
 // a8 and the CPU path). The router runs as dense_gemm's launches; route, gate_up, down and the combine are one launch
 // each over the step's unique experts, which is where a wide step saves against two of half its rows (202 against
 // 2 x 148 unique experts per layer at 16 streams x 4 rows, recorded routes). gate_up and down launch the capped slot
-// grid and an overflow launch each (split_slots).
+// grid and an overflow launch each (split_slots); the 8-bit experts (the 64-row shape only) launch every listed slot.
 template <int kM>
 MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeWire *wire, int parity,
                       bf16 *out, int gu_ksplit, int dn_ksplit) {
   static_assert(kM > kStepRows32, "decode_wide: the shapes above 32 rows");
   MoeEvents e;
   e.router = dense_gemm(q, rows, x, w.router, sc.logits);
-  if (sc.stamps) stamp(q, sc.stamps);
+  stamp_part(q, sc, 0);
   e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits);
-  if (sc.stamps) stamp(q, sc.stamps + 1);
+  stamp_part(q, sc, 1);
   const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
   const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
   const int live = std::min(rows * s.topk, s.per_card());  // the route lists no more slots than the card has experts
-  const SlotSplit split = split_slots(live, rows);
-  e.gate_up = gate_up_slots<kM>(q, s, x, x, w, sc, ks, live, split);
-  e.down = down_slots<kM>(q, s, w, sc, dks, live, rows, split);
-  if (sc.stamps) stamp(q, sc.stamps + 2);
+  if (s.w8()) {
+    w8_experts<kM>(q, s, rows, live, x, w, sc, ks, dks, e);
+  } else {
+    const SlotSplit split = split_slots(live, rows);
+    e.gate_up = gate_up_slots<kM>(q, s, x, x, w, sc, ks, live, split);
+    stamp_part(q, sc, 2);
+    e.down = down_slots<kM>(q, s, w, sc, dks, live, rows, split);
+    stamp_part(q, sc, 3);
+  }
   e.combine = combine_by_wire<kM>(q, s, rows, sc, wire, parity, out);
   return e;
 }
@@ -2003,8 +2000,8 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
       (!s.tp || s.rot || s.a8 || !w.cold || !cpu->x || !cpu->y || !cpu->state || s.inter_local() > kWaitHMax || s.inter_local() % kHalf || s.hidden % 64 ||
        kMoeCpuRows * s.topk > kMoeCpuMax))
     throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1024 and 8 x topk <= kMoeCpuMax");
-  if (s.w8() && (!s.tp || s.rot || s.a8 || (cpu && cpu->mail) || rows > kStepRows32))
-    throw std::invalid_argument("moe_decode: FP8 / int8 experts need tp, no rot / a8, no CPU path and steps of <= 32 rows");
+  if (s.w8() && (!s.tp || s.rot || s.a8 || (cpu && cpu->mail) || rows > kStepRows64))
+    throw std::invalid_argument("moe_decode: FP8 / int8 experts need tp, no rot / a8, no CPU path and steps of <= 64 rows");
   const int sh = row_shape(rows);
   if (sh == 4) return decode_shape<4>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
   if (sh == 8) return decode_shape<8>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);

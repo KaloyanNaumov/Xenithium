@@ -64,10 +64,35 @@ constexpr Setting kEntries[] = {
          "Note: a hint. A driver without the extension ignores it. Try it when sums between cards are wrong after a kernel or driver change."},
     {.key = "XEN_DEC_PROFILE", .label = "Decode profile", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
-     .brief = "qwen38 diagnostic: GPU clock stamps around every module of the generation step. The log gets one line of times per module every 512 "
-         "steps.\n"
+     .brief = "qwen38 diagnostic: GPU clock stamps around every module of the generation step and around the launches of its MoE and attention. "
+         "The log gets the times per module, MoE launch and attention stage on every card every 512 steps, and those of the steps left when the "
+         "model is unloaded or the server stops.\n"
          "\n"
          "Takes: - decode speed. Never use it to measure speed."},
+    {.key = "XEN_DEC_PROFILE_LAYER", .label = "Decode profile layer", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = -1, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic (XEN_DEC_PROFILE 1): the one layer whose modules get the clock stamps: its two mixers, its attention and its MoE. "
+         "The rest of the step keeps only its first and its last stamp, for the step's span.\n"
+         "\n"
+         "`-1`  every layer (the default)\n"
+         "\n"
+         "Gives: + times nearer to those of a step without stamps (each stamp is one more launch)."},
+    {.key = "XEN_DEC_PROFILE_ROWS", .label = "Decode profile rows", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 128, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
+     .hidden = true,
+     .brief = "qwen38 diagnostic (XEN_DEC_PROFILE 1): a row count. Only the generation steps that run the kernels of its row shape (1-4 rows, 5-8, "
+         "9-16, ..) get the clock stamps and count.\n"
+         "\n"
+         "`0`  every step (the default)\n"
+         "\n"
+         "Use it where the steps' row counts vary: the times of one row shape stay apart from the others."},
+    {.key = "XEN_UNFUSED", .label = "Unfused launches", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 63, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 diagnostic: runs a fused launch as the launches it replaced. A sum of: 1 the 8-bit experts' shared slot in the routed "
+         "launches, 2 the int8 experts' prompt quantiser, 4 the attention's card sum in the MLP mixer, 8 the MoE's combine in the next mixer, 16 "
+         "the GDN prompt rows' norm, 32 the drafter pass's waits (set: every queue drains, not only the pass's graphs end).\n"
+         "\n"
+         "Use it to time a fused launch against the launches it replaced, and to find the fused launch that a GPU gate fails on."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "

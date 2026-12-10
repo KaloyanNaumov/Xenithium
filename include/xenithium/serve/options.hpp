@@ -130,7 +130,7 @@ struct Options {
   // drafter_wide: with seg_rows 16, one stream drafts 15 (a 16-row tree of drafter_tree_wide nodes, or a chain without
   // trees) after a verify that accepted this many drafts or more, else the table's pick (0 = the table only).
   // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count; qwen38
-  // on four cards also takes 128);
+  // on four cards also takes 128, on two cards with 8-bit experts 64);
   // step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }

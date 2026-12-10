@@ -212,7 +212,8 @@ class DFlash {
   // ctx_rows (0..8 per segment, from step_features: row i x ctx_rows + r = segment i's context row r) go to the context;
   // then (block_rows >= 2) a block per segment and its block_rows - 1 drafts, per segment (block_rows 0: context only).
   // ctx_row0: the first segment's first context row in step_features (a step's segments drafted over several passes).
-  // segs x block_rows <= kRows. Waits; draft_ms() = its wall time. step_seqs: the sequences of the step the pass drafts
+  // segs x block_rows <= kRows. Waits for the pass's own launches (the queues' other work is not waited for);
+  // draft_ms() = its wall time. step_seqs: the sequences of the step the pass drafts
   // for (trees up to DFlashOptions::tree_seqs); kChainsOnly: the step verifies no trees, the pass drafts chains.
   static constexpr int kChainsOnly = std::numeric_limits<int>::max();
   std::vector<std::vector<int32_t>> pass(const std::vector<Seg> &segs, int ctx_rows, int block_rows, int ctx_row0 = 0, int step_seqs = 1);
@@ -381,6 +382,9 @@ class DFlash {
   };
   // at most XEN_DRAFT_GRAPHS (default 96) entries; each holds ~10 MiB of device memory per card
   std::map<GraphKey, Graph> graphs_;
+  // The last pass's graph runs, per card: every launch that reads or writes the pinned words is in one of them. Empty
+  // with DFlashOptions::profile, whose passes end with the queues drained.
+  std::vector<sycl::event> pass_ev_;
   uint64_t graph_tick_ = 0;
   int graphs_n_ = 0, graphs_evicted_ = 0;
   double graphs_ms_ = 0;

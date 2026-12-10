@@ -721,9 +721,9 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);
       else quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
     }
-    if (s.i8()) {  // W8A8 (moe_i8.hpp): s8 x s8 DPAS; h quantised per 64 k between the two launches
-      ev.gate_up = moe_rows_i8_gate_up_a8(q, s, max_segs, ws, sc);
-      quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
+    if (s.i8()) {  // W8A8 (moe_i8.hpp): s8 x s8 DPAS; h quantised per 64 k by gate_up, or between the two launches
+      ev.gate_up = moe_rows_i8_gate_up_a8(q, s, max_segs, ws, sc, s.w8a8_fused);
+      if (!s.w8a8_fused) quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
       ev.down = moe_rows_i8_down_a8(q, s, max_segs, ws, sc);
     } else if (blocks8) {  // h leaves gate_up quantised
       const int max_blks = moe_rows_max_blks(s, m);

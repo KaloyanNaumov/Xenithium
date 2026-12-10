@@ -25,6 +25,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/fused.hpp"
 
 namespace xenithium::arch {
 
@@ -786,8 +787,10 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   const k::DfRope rope{nullptr, nullptr, static_cast<int>(cap_)};
   // gate | up + swiglu: the dense GEMM and the swiglu launch, or (int4 matrices) the W4 GEMM with swiglu in its epilogue
   auto gate_up = [&](sycl::queue &q, int rows, const bf16 *x, const Layer &ly, Card &cd) {
-    if (ly.gate_up.is_w4()) {
-      k::w4a16_gemm_rows_swiglu(q, rows, x, ly.gate_up.w4.w, ly.gate_up.w4.scales, cd.silu, cd.h, ipc_, H);
+    if (ly.gate_up.is_w4()) {  // its kernel takes 32 rows: a wider pass (64-row steps) in calls of 32
+      for (int r0 = 0; r0 < rows; r0 += k::kStepRows32)
+        k::w4a16_gemm_rows_swiglu(q, std::min(rows - r0, k::kStepRows32), x + static_cast<size_t>(r0) * H, ly.gate_up.w4.w, ly.gate_up.w4.scales, cd.silu,
+                                  cd.h + static_cast<size_t>(r0) * ipc_, ipc_, H);
       return;
     }
     k::dense_gemm(q, rows, x, ly.gate_up.d, cd.gu);
@@ -932,7 +935,12 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     // the block reads the ring below its start: the deferred rows first (this pass's own context rows rewrite from ctx_p0)
     for (const auto &g : segs) settle(g.slot, ctx_rows > 0 ? g.ctx_p0 : g.start);
   }
-  for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the pinned words of the last pass are free
+  // The pinned words of the last pass are free: only a pass's launches read or write them, and they are its graphs'.
+  // Waited at the pass's end already, unless an error ended that wait early. XEN_UNFUSED's draft_wait bit drains the
+  // queues here and at the pass's end, as before: no GPU has shown yet that a graph's event ends after its host copies.
+  static const bool drain = !util::fused(util::Fused::draft_wait);
+  for (sycl::event &e : pass_ev_) e.wait();
+  for (size_t c = 0; c < C && drain; ++c) fab_.compute(c).wait();
   const auto t0 = std::chrono::steady_clock::now();
   // A tree for one greedy sequence (DFlash 2's selector or DSpine's), or a tree per segment for steps of up to tree_seqs
   // sequences. Sampled segments draft the same tree (the engine walks it with the sampler's draws); with
@@ -955,9 +963,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     anc[i] = g.anchor;
     for (int r = 0; r < block_rows; ++r) ids[i * block_rows + r] = r == 0 ? g.anchor : static_cast<int32_t>(cfg_.mask_id);
   }
-  if (opt_.profile) {  // stage waits inside: no graph
+  if (opt_.profile) {  // stage waits inside: no graph, the pass ends with the queues drained
     submit(ns, ctx_rows, block_rows, ctx_row0, tree);
     ++stage_passes_;
+    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
   } else {
     // One recorded graph per card per (segments, context rows, block rows, first context row, start parity); every
     // per-pass input is in the pinned words / device records.
@@ -965,8 +974,8 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     auto it = graphs_.find(key);
     if (it == graphs_.end()) {
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
-      // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass ends with
-      // both cards drained (below), so an evicted graph is never in flight.
+      // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass waits for
+      // its graphs on every card (below, and at the next pass's start), so an evicted graph is never in flight.
       static const size_t cap = [] {
         if (const auto n = util::env_int("XEN_DRAFT_GRAPHS")) return static_cast<size_t>(std::max<long long>(4, *n));
         // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
@@ -1004,10 +1013,14 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     }
     it->second.used = ++graph_tick_;
     // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
-    for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
+    pass_ev_.resize(C);
+    for (size_t c = 0; c < C; ++c) pass_ev_[c] = fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
     par_ = it->second.end_par;
+    // The graphs' ends, not the queues': card 0's graph ends with the copies of the drafts and their keys into the
+    // pinned words (read below), and every card's graph holds its readers of the pinned words.
+    for (sycl::event &e : pass_ev_) e.wait_and_throw();
+    for (size_t c = 0; c < C && drain; ++c) fab_.compute(c).wait_and_throw();
   }
-  for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
