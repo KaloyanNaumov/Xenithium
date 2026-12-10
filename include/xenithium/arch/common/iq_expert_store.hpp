@@ -35,9 +35,12 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -104,12 +107,39 @@ struct IqStoreStats {
 // falls below this.
 constexpr uint64_t kIqPrewarmKeep = 20ull << 30;
 
-// The room for new pages under the cgroup v2 limits, in bytes: the smallest min(memory.high, memory.max) -
-// memory.current (0 when over) of the cgroup `path` (as in /proc/self/cgroup, "/a/b") and each ancestor up to the root,
-// read under `root` (/sys/fs/cgroup). A level with no limit or no readable file is skipped. UINT64_MAX when no level has
-// a limit. The ancestors count: a 68 GiB slice above a 72 GiB scope stops the scope at 68 GiB. Page-cache pages are
+// The room for new pages under the cgroup v2 limits, in bytes: the smallest min(memory.high, memory.max) - the memory
+// in use (0 when over) of the cgroup `path` (as in /proc/self/cgroup, "/a/b") and each ancestor up to the root, read
+// under `root` (/sys/fs/cgroup). A level with no limit or no readable file is skipped. UINT64_MAX when no level has a
+// limit. The ancestors count: a 68 GiB slice above a 72 GiB scope stops the scope at 68 GiB. Page-cache pages are
 // charged to the cgroup that reads them first, and the kernel reclaims a cgroup's oldest pages above memory.high.
+// In use = memory.current less the page cache the kernel reclaims first (memory.stat; none when it cannot be read):
+//   in `path`        its inactive_file (pages read once)
+//   in an ancestor   inactive_file + active_file, less the active_file of `path`: an exited sibling scope leaves its
+//                    page cache charged to the slice (core5: 69 of 70.6 GB, 31 GB of it active)
+// So anonymous, shared and kernel memory count at every level, and so do the active file pages of `path`.
 uint64_t iq_cgroup_room(const std::string &root, const std::string &path);
+
+// The CPU pools' batch read-ahead, off their threads: one background thread calls `run` with the newest list given to
+// post(). post() never waits: it copies the list when the mailbox's lock is free and drops it otherwise, and a list the
+// thread did not take yet is replaced. So a `run` that blocks (POSIX_FADV_WILLNEED in the kernel's reclaim) delays only
+// later lists, never the caller. The destructor stops the thread after the call in flight.
+class IqAdviseWorker {
+ public:
+  using Run = std::function<void(const uint64_t *handles, int n)>;
+  explicit IqAdviseWorker(Run run);
+  IqAdviseWorker(const IqAdviseWorker &) = delete;
+  IqAdviseWorker &operator=(const IqAdviseWorker &) = delete;
+  ~IqAdviseWorker();
+  bool post(const uint64_t *handles, int n);  // false: dropped (the lock was taken, or n < 1)
+
+ private:
+  Run run_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::vector<uint64_t> next_;  // the list to run; empty = none
+  bool stop_ = false;
+  std::thread thread_;
+};
 
 // One byte range of an open file.
 struct IqFileRange {
@@ -194,10 +224,11 @@ class IqExpertStore {
   // Reads the expert's 3 GGUF ranges into the page cache (buffered pread; a drive read if they are not there).
   // false: the read failed (the caller drops the exchange). Any thread.
   bool prefetch(int m, int expert) const;
-  // The CPU pool's batch read-ahead of one request's cold experts (handles as for resolve). Each card's pool calls it with
-  // the same list: only the first call within 50 ms advises an expert, and only when mincore finds a page of
-  // its 3 GGUF ranges out of the page cache (POSIX_FADV_WILLNEED; at most XEN_COLD_PREFETCH_MAX experts, default 16).
-  // Returns the experts it advised. Any thread.
+  // The CPU pool's batch read-ahead of one request's cold experts (handles as for resolve). It only hands the list to
+  // the store's advise thread (IqAdviseWorker: no wait, the newest list wins) and returns the experts handed over (0:
+  // dropped). That thread advises an expert when no list named it in the last 50 ms (each card's pool sends the same
+  // list) and mincore finds a page of its 3 GGUF ranges out of the page cache (POSIX_FADV_WILLNEED; at most
+  // XEN_COLD_PREFETCH_MAX experts of a list, default 16). Any thread.
   int advise_cold(const uint64_t *handles, int n) const;
   static int advise_cold_max();  // XEN_COLD_PREFETCH_MAX (default 16), read once
   // Drops the whole pages inside the expert's 3 GGUF ranges from this map and from the page cache (MADV_DONTNEED, then
@@ -301,6 +332,8 @@ class IqExpertStore {
   std::atomic<bool> prewarm_stop_{false}, prewarm_done_{false};
   std::atomic<uint64_t> prewarm_planned_{0}, prewarm_bytes_{0}, prewarm_ns_{0};
   mutable std::atomic<uint64_t> cold_advise_bytes_{0};
+  void advise_cold_now(const uint64_t *handles, int n) const;  // the advise thread's work on one list
+  std::unique_ptr<IqAdviseWorker> advise_;  // made by load(), stopped before the shard fds close
   std::unique_ptr<std::atomic<uint64_t>[]> advised_ms_;  // [m][expert]: advise_cold's last claim (steady-clock ms)
 };
 

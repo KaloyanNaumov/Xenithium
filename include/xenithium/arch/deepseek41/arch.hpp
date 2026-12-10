@@ -103,6 +103,16 @@ struct Config {
 // The dense tensors of `c` (DeepseekArch::dense_plan for the parsed config; the model passes a truncated one).
 std::vector<model::DenseSpec> dense_plan(const Config &c, const model::Checkpoint &ck, const model::DeployParams &p);
 
+// One sequence's attention state on a card. The sizes are the kernels' (csa.hpp kCsaRing, kCsaPage, kCsaOpen: the model
+// asserts them): the window rows of a layer, the compressed rows of a cache page, the open-block entries of a ratio-2
+// compressor.
+inline constexpr int kSlotRing = 160, kSlotPage = 64, kSlotOpen = 32;
+// Its VRAM per card in bytes at `context` tokens: every layer's window ring (bf16 rows of 512) and, at each kv source,
+// the pages of its compressed rows (bf16 rows of 512 + 128, one per `ratio` tokens) and a ratio-2 compressor's open
+// block (fp32, 2 x 512 per entry). The model holds one for each slot (ModelOptions::slots), all taken before the hot
+// experts fill the VRAM that is left.
+int64_t slot_state_bytes(const Config &c, int64_t context);
+
 // GGUF tensor name of block `layer`: "blk.<layer>.<rest>".
 std::string block_name(int layer, const std::string &rest);
 

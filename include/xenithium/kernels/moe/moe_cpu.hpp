@@ -101,7 +101,8 @@ struct MoeCpuShape {
   IqExpertView (*resolve)(void *ctx, uint64_t handle, int card) = nullptr;
   void *resolve_ctx = nullptr;
   // IQ, optional (null = off): called once with each decode request's handles, on the pool's thread just after its
-  // workers start (deepseek41: IqExpertStore::advise_cold, a batch read-ahead before the workers' page faults reach the drive).
+  // workers start. It must not wait: the request's done word follows it (deepseek41: IqExpertStore::advise_cold hands
+  // the list to the store's advise thread, a batch read-ahead before the workers' page faults reach the drive).
   void (*advise)(void *ctx, const uint64_t *handles, int n) = nullptr;
   void *advise_ctx = nullptr;
   float act_clamp = 0.0f;  // h = silu(min(g, c)) clamp(u, -c, c); 0 = no clamp

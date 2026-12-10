@@ -8,7 +8,7 @@
 // defaults and EOS ids). Options, defaults in brackets:
 //
 // --host H [0.0.0.0] --port P [8000] --served-model-name S [xenithium]
-// --slots N [4] sequences decoded at once, one state slot each (qwen38 / qwen35 1..16, llama / flint 1..8)
+// --slots N [4] sequences decoded at once, one state slot each (qwen38 / qwen35 1..16, llama / flint 1..8, deepseek41 1..4)
 // --context N [32768] the max context: one request's most tokens (prompt + output; max_model_len), not a per-slot
 //   reservation (the slots share the KV pool). Past the checkpoint's trained positions (262,144 on qwen35 / qwen38,
 //   524,288 on Nanbeige) the load applies static YaRN at the smallest factor (steps of 0.01) that reaches it, on every
@@ -31,6 +31,8 @@
 //   host memory) and exit: no GPU, no model load. Exit 2 with the reason when the load would refuse the settings.
 // --hot-rank F qwen38: the hot-expert ranking (XRC1), read at boot when it exists and written every 60 s of decoding
 //   and at exit; a file of another model is neither read nor written. Empty = the default placement, nothing recorded.
+//   --rank-file F is the same option. deepseek41 / glm53 only read it; for deepseek41 XEN_HOT_RANK_FILE=F takes its
+//   place (a ranking under test, with the launcher's --hot-rank left as it is).
 // --moe-cpu off|auto|avx512|avx2 [off] qwen38: a host thread pool per card computes part of each decode layer's cold
 //   experts (pinned RAM, AVX-512 BF16 or AVX2 + FMA) while the cards compute the rest; auto = the best ISA the CPU
 //   has, a CPU without either leaves it off. A numerics change (the pool's summation order) and host-CPU dependent.
@@ -286,6 +288,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       // MoE placement
       {"--hot", "N", i64(o.hot)},
       {"--hot-rank", "FILE", str(o.hot_rank)},
+      {"--rank-file", "FILE", str(o.hot_rank)},
       {"--moe-cpu", "off|auto|avx512|avx2", str(o.moe_cpu)},
       {"--moe-cpu-threads", "N", i32(o.moe_cpu_threads)},
       {"--moe-cpu-cores", "A,B", str(o.moe_cpu_cores)},

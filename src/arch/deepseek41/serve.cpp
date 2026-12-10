@@ -1,5 +1,6 @@
-// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 on cards 0 and 1, one sequence at a time.
-// The hot experts fill the VRAM that the dense weights, the states and --reserve leave. The MoE CPU pool computes every
+// Xenithium · DeepSeek-V4.1-Flash's serving backend (arch deepseek41): TP2 or TP4, --slots sequences at once (1..4, each
+// with the whole --context; a decode step carries one row of each sequence that decodes).
+// The hot experts fill the VRAM that the dense weights, the slots' states and --reserve leave. The MoE CPU pool computes every
 // cold expert from the GGUF page cache (the cold tier, spec D8). The live expert exchange is on by default (limit 2;
 // XEN_EXCHANGE_LIMIT=0 or --expert-exchange off turns it off).
 // Prompts run through the decode entries in steps of up to 32 rows. No drafter, no prefix cache, no vision. The warm-up
@@ -32,14 +33,17 @@ namespace xenithium::arch::deepseek41 {
 namespace {
 
 constexpr double kGiB = 1073741824.0;
-// Prompt tokens per prefill call when --prefill-chunk is 0. With one slot no request decodes beside a prompt, so the
-// size only sets how often the engine looks at cancels and new submits between calls (16 steps of 32 rows).
+// Prompt tokens per prefill call when --prefill-chunk is 0 (16 steps of 32 rows). The other sequences' decode steps
+// wait for a prefill call, so a smaller --prefill-chunk lowers their longest wait and a larger one reads the cold
+// experts of a prompt fewer times.
 constexpr int kDefaultPrefillChunk = 512;
+static_assert(kServeMaxSlots == kMaxSlots, "serve.hpp's slot limit is the model's");
 
 ModelOptions model_options(const serve::Options &o) {
   const ServeSettings s = check_options(o);
   ModelOptions mo;
   mo.context = o.context;
+  mo.slots = s.slots;
   mo.step_rows_cap = s.step_rows;
   mo.hot_bytes_per_card = -1;  // the free VRAM after the rest, less reserve_gib
   mo.reserve_gib = o.reserve_gib;
@@ -62,6 +66,9 @@ class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
     (void)cfg;  // the model reads config.json itself
+    const char *rank_env = util::env_value("XEN_HOT_RANK_FILE");
+    o_.hot_rank = rank_file(o_.hot_rank, rank_env);  // before check_options: a file that does not exist is refused
+    const bool rank_from_env = rank_env != nullptr && rank_env[0] != '\0';
     const ModelOptions mo = model_options(o_);
     const int64_t avail = mem_available_kib();
     if (avail >= 0 && avail < 60LL * 1024 * 1024)
@@ -83,12 +90,14 @@ class Backend final : public serve::Backend {
       hot_gib += b;
     }
     std::fprintf(stderr,
-                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); 1 slot x %lld tokens; dense %s GiB; hot experts %lld "
+                 "server: model loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); %d slots x %lld tokens; dense %s GiB; hot experts %lld "
                  "(%s GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB (card B %.2f GiB); graphs %s\n",
-                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, static_cast<long long>(m.capacity()), dense_gib.c_str(),
+                 ls.total_s, m.cards(), ls.dense_s, ls.experts_s, m.slots(), static_cast<long long>(m.capacity()), dense_gib.c_str(),
                  static_cast<long long>(ls.hot_experts), hot_gib.c_str(), static_cast<long long>(ls.cold_experts),
                  static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib,
                  mo.reserve_gib_b < 0 ? mo.reserve_gib : mo.reserve_gib_b, o_.graphs ? "on" : "off");
+    std::fprintf(stderr, "server: attention state of a sequence: %.2f MiB of VRAM per card; %d slots: %.2f MiB per card, taken before the hot experts\n",
+                 static_cast<double>(ls.slot_bytes) / 1048576.0, m.slots(), static_cast<double>(ls.slot_bytes) * m.slots() / 1048576.0);
     if (o_.moe_cpu == "off" && m.moe_cpu_on())
       std::fprintf(stderr, "server: --moe-cpu off taken as auto: arch deepseek41 computes every cold expert on the CPU pool\n");
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());
@@ -98,7 +107,9 @@ class Backend final : public serve::Backend {
                  : (xl == nullptr || xl[0] == '\0') ? "the default limit 2; XEN_EXCHANGE_LIMIT=0 turns it off"
                                                     : "XEN_EXCHANGE_LIMIT");
     std::fprintf(stderr, "server: prompt group pass %s\n", ls.prompt_group.c_str());
-    std::fprintf(stderr, "server: hot-expert ranking %s\n", o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement" : (o_.hot_rank + " (read at load, not recorded)").c_str());
+    std::fprintf(stderr, "server: hot-expert ranking %s\n",
+                 o_.hot_rank.empty() ? "none (--hot-rank empty): the default placement"
+                                     : (o_.hot_rank + (rank_from_env ? " (XEN_HOT_RANK_FILE; read at load, not recorded)" : " (read at load, not recorded)")).c_str());
     std::fprintf(stderr, "server: after the load: anon %.2f GiB, MemAvailable %.1f GiB\n", static_cast<double>(anon_kib()) / 1048576.0,
                  static_cast<double>(mem_available_kib()) / 1048576.0);
     // With the prompt group pass on, one call takes up to the group's rows (max(512, group rows), as glm53): each call
@@ -111,12 +122,14 @@ class Backend final : public serve::Backend {
     meter_ = std::make_unique<StepMeter>([this] { return model_->background_read_bytes(); });
     a->meter(meter_.get());
     adapter_ = std::move(a);
-    if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch deepseek41 holds one sequence, so 1 slot (other requests wait in the queue)\n", o_.slots);
-    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call (%s); one decode row per step\n",
+    if (o_.slots != m.slots())
+      std::fprintf(stderr, "server: --slots %d: arch deepseek41 holds 1..%d sequences, so %d slots (other requests wait in the queue)\n", o_.slots, kMaxSlots, m.slots());
+    std::fprintf(stderr, "server: prompts run on the decode kernels in steps of up to %d rows, %d tokens per prefill call (%s); a decode step carries one row of each decoding sequence (up to %d)\n",
                  m.step_rows_cap(), adapter_->prefill_chunk(),
-                 o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows); --prefill-chunk 512 = the old size" : "the default 512");
-    std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for the slot\n");
-    std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call)\n");
+                 o_.prefill_chunk > 0 ? "--prefill-chunk" : m.prompt_group_rows() > 0 ? "max(512, the group rows); --prefill-chunk 512 = the old size" : "the default 512",
+                 m.slots());
+    std::fprintf(stderr, "server: speculative decoding off (no drafter); prefix cache off (no state snapshots); KV fixed for each slot\n");
+    std::fprintf(stderr, "server: the counts of a request are logged when the next request starts and at exit (the engine has no end-of-request call); with several requests at once they are the counts of all of them between two starts\n");
     // --wait-warm S, else XEN_WAIT_WARM_S: the first request waits for the cold experts' warm read (at most S s)
     const char *ww = util::env_value("XEN_WAIT_WARM_S");
     const int wait_s = o_.wait_warm_s > 0 ? o_.wait_warm_s : ww != nullptr ? std::atoi(ww) : 0;
@@ -151,7 +164,7 @@ class Backend final : public serve::Backend {
 
   core::StepModel &step_model() override { return *adapter_; }
   int64_t vocab() const override { return model_->config().vocab; }
-  double prefill_part_ms() const override { return 0; }  // prompt calls never split (one slot, prefill_layers 0)
+  double prefill_part_ms() const override { return 0; }  // prompt calls never split (prefill_layers 0)
   std::vector<int32_t> stop_ids() const override {
     const auto &c = model_->config();
     std::vector<int32_t> ids;
@@ -191,7 +204,9 @@ class Backend final : public serve::Backend {
     s.params.logprobs = 2;
     const int g1 = m.graphs_recorded();
     warm_ = true;
-    const double ms = warm_up_or_recover(be, m, {{g}, {s}});  // a pool timeout in it: the model recovers, the server goes on
+    std::vector<std::vector<core::WarmRequest>> waves = {{g}, {s}};
+    if (m.slots() > 1) waves.push_back(std::vector<core::WarmRequest>(static_cast<size_t>(m.slots()), g));  // the decode step of every slot
+    const double ms = warm_up_or_recover(be, m, waves);  // a pool timeout in it: the model recovers, the server goes on
     request_end();
     warm_ = false;
     m.reset_hit_stats();  // the totals count the user requests only
@@ -236,7 +251,7 @@ class Backend final : public serve::Backend {
     if (model_->exchange()) {
       const auto &x1 = now.xchg, &x0 = req0_.xchg;
       const int64_t steps = x1.steps - x0.steps;
-      std::fprintf(stderr, "server: %srequest %d: expert exchange: hit rate %.1f %% over %lld 1-row steps, %lld copies (%.2f for each step), %lld dropped (%lld not in "
+      std::fprintf(stderr, "server: %srequest %d: expert exchange: hit rate %.1f %% over %lld decode steps, %lld copies (%.2f for each step), %lld dropped (%lld not in "
                    "the page cache), late boundaries %lld (worker) + %lld (copies), %lld page drops\n", w, req_n_,
                    x1.picks > x0.picks ? 100.0 * static_cast<double>(x1.hot_picks - x0.hot_picks) / static_cast<double>(x1.picks - x0.picks) : 0.0,
                    static_cast<long long>(steps), static_cast<long long>(x1.exchanges - x0.exchanges),

@@ -38,6 +38,18 @@ constexpr int kMaxExperts = 1024, kMaxTopk = 16;  // kernels::kMoeMaxExperts / k
 
 }  // namespace
 
+int64_t slot_state_bytes(const Config &c, int64_t context) {
+  const int64_t lat = kernels::kCsaLat, idx = kernels::kCsaIdxDim;
+  int64_t bytes = static_cast<int64_t>(c.layers) * kSlotRing * lat * 2;
+  for (const int l : c.kv_sources) {
+    const int ratio = c.ratios[static_cast<size_t>(l)];
+    const int64_t pages = (context / ratio + kSlotPage - 1) / kSlotPage;
+    bytes += pages * kSlotPage * (lat + idx) * 2;
+    if (ratio > 1) bytes += static_cast<int64_t>(kSlotOpen) * 2 * lat * 4;
+  }
+  return bytes;
+}
+
 std::string block_name(int layer, const std::string &rest) { return "blk." + std::to_string(layer) + "." + rest; }
 
 int64_t EngramDims::rows_of_layer(int i) const {

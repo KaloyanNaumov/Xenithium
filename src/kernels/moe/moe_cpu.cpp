@@ -789,7 +789,7 @@ void MoeCpuPool::serve(uint32_t r) {
   }
   if (steal_) q.next_gu.store(0), q.next_dn.store(0);  // again, after the states: a late thread's fetch_add sees them
   gen_.store(g);  // the workers go
-  if (s_.advise) s_.advise(s_.advise_ctx, mail_->blob, n);  // after the go: only this thread's start waits for it
+  if (s_.advise) s_.advise(s_.advise_ctx, mail_->blob, n);  // after the go; it must not wait (the request's done word follows)
   compute(q, g);
   while (q.left_dn.load() > 0) cpu_relax();
   count_request(q.mask, n);

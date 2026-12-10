@@ -460,6 +460,15 @@ void synthetic_checkpoint() {
     expect(b.experts_per_card == 15360 && std::abs(b.expert_bytes * 15360 - want) < 1,
            "budget: 15,360 expert card blobs per card, " + std::to_string(static_cast<int64_t>(want)) + " B (D3 sections, XIQ.json types)");
     expect(b.kv_bytes_per_token == 3200, "budget: attention cache 3,200 B per token per card (D5)");
+    // One sequence's attention state per card: 40 window rings of 160 rows x 512 bf16 (6,553,600 B) + 3,200 B per
+    // token + one open block of 32 x 2 x 512 fp32 (131,072 B) for each ratio-2 kv source.
+    const d::Config sc = d::Config::parse(m::ModelConfig::load(kData.string()));
+    int64_t open = 0;
+    for (const int l : sc.kv_sources) open += sc.ratios[static_cast<size_t>(l)] > 1 ? 131072 : 0;
+    const int64_t s4k = d::slot_state_bytes(sc, 4096), s32k = d::slot_state_bytes(sc, 32768);
+    expect(s4k == 6553600 + 3200 * 4096 + open && s32k - s4k == 3200 * (32768 - 4096),
+           "budget: a slot's attention state is " + std::to_string(s4k) + " B per card at 4K and " + std::to_string(s32k) + " B at 32K (4 slots at 4K: " +
+               std::to_string(4 * s4k) + " B)");
     double dense = 0;
     for (const auto &r : b.rows)
       if (r.name.rfind("attention cache", 0) != 0) dense += r.resident_bytes;

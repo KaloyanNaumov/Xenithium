@@ -176,16 +176,81 @@ uint64_t iq_cgroup_room(const std::string &root, const std::string &path) {
     const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
     return end != nullptr && *end == '\0' ? v : none;
   };
-  uint64_t room = none;
+  // The file pages on the cgroup's LRU lists, from memory.stat (hierarchical: the descendants' pages count; shmem is on
+  // neither list); 0 when it cannot be read.
+  struct FilePages {
+    uint64_t inactive = 0, active = 0;
+  };
+  const auto file_pages = [](const std::string &d) {
+    FilePages f;
+    std::ifstream g(d + "memory.stat");
+    std::string k;
+    uint64_t v = 0;
+    while (g >> k >> v) {
+      if (k == "inactive_file") f.inactive = v;
+      if (k == "active_file") f.active = v;
+    }
+    return f;
+  };
+  uint64_t room = none, own_active = 0;
+  bool own = true;  // the first level is the process's cgroup
   for (std::string p = path;;) {
     const std::string d = root + p + (p.empty() || p.back() != '/' ? "/" : "");
     const uint64_t lim = std::min(rd(d, "memory.high"), rd(d, "memory.max")), cur = rd(d, "memory.current");
-    if (lim != none && cur != none) room = std::min(room, lim > cur ? lim - cur : 0);
+    const FilePages f = file_pages(d);
+    if (lim != none && cur != none) {
+      // Page cache the kernel reclaims before the limit takes pages in use. In this cgroup: its inactive file pages (read
+      // once: the load's reads of the hot experts, a warm read not used yet). In an ancestor: every file page outside
+      // this cgroup's active ones (an exited sibling scope leaves its page cache, active pages too, charged to the
+      // slice). This cgroup's active file pages count at every level: they are the cold experts in use.
+      const uint64_t cache = own ? f.inactive : f.inactive + f.active - std::min(f.active, own_active);
+      const uint64_t used = cur - std::min(cur, cache);
+      room = std::min(room, lim > used ? lim - used : 0);
+    }
+    if (own) own_active = f.active, own = false;
     const size_t k = p.find_last_of('/');
     if (p.empty() || p == "/" || k == std::string::npos) break;
     p.resize(k);
   }
   return room;
+}
+
+IqAdviseWorker::IqAdviseWorker(Run run) : run_(std::move(run)) {
+  next_.reserve(512);
+  thread_ = std::thread([this] {
+    std::vector<uint64_t> list;
+    list.reserve(512);
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+      cv_.wait(lk, [this] { return stop_ || !next_.empty(); });
+      if (stop_) return;
+      list.swap(next_);
+      next_.clear();
+      lk.unlock();
+      run_(list.data(), static_cast<int>(list.size()));
+      lk.lock();
+    }
+  });
+}
+
+IqAdviseWorker::~IqAdviseWorker() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    stop_ = true;
+  }
+  cv_.notify_one();
+  thread_.join();
+}
+
+bool IqAdviseWorker::post(const uint64_t *handles, int n) {
+  if (n < 1) return false;
+  {
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk) return false;  // the thread or another poster holds it for a list copy: drop, do not wait
+    next_.assign(handles, handles + n);
+  }
+  cv_.notify_one();
+  return true;
 }
 
 std::vector<uint8_t> iq_hot_set(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
@@ -279,6 +344,7 @@ IqExpertStore::~IqExpertStore() { release_all(); }
 void IqExpertStore::release_all() {
   stop_warm();
   stop_cold_prewarm();  // before the shard fds close
+  advise_.reset();      // also before: its thread advises on those fds
   if (fab_ != nullptr)
     for (int c = 0; c < cards_; ++c) try {
         settle(fab_->copy(static_cast<size_t>(c)), "store teardown");
@@ -488,6 +554,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   }
   loaded_ = true;
   stats_.load_s = secs(t_all);
+  advise_ = std::make_unique<IqAdviseWorker>([this](const uint64_t *handles, int n) { advise_cold_now(handles, n); });
   if (opt.warm_gib > 0) start_warm(opt);
 }
 
@@ -1028,7 +1095,9 @@ int IqExpertStore::advise_cold_max() {
   return cap;
 }
 
-int IqExpertStore::advise_cold(const uint64_t *handles, int n) const {
+int IqExpertStore::advise_cold(const uint64_t *handles, int n) const { return advise_ && advise_->post(handles, n) ? n : 0; }
+
+void IqExpertStore::advise_cold_now(const uint64_t *handles, int n) const {
   const int cap = advise_cold_max();
   // The cards of one step send the same list within a fraction of a ms. A later step that names the expert again
   // finds its pages in the page cache (mincore), so a longer window only loses a re-read of evicted pages.
@@ -1065,7 +1134,6 @@ int IqExpertStore::advise_cold(const uint64_t *handles, int n) const {
     cold_advise_bytes_ += 2 * s.gu_expert + s.dn_expert;
     ++advised;
   }
-  return advised;
 }
 
 // Buffered pread into a scratch buffer: the pages land in the page cache. Measured on the DeepSeek drive (nvme1n1,

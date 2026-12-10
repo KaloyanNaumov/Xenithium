@@ -434,7 +434,7 @@ void Model::stream_layer(int m, int n) {
   }
 }
 
-void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
+void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (n < 1) throw std::invalid_argument("deepseek41 model: prompt of 0 tokens");
   in_prompt_ = true;  // its 1-row steps are not decode steps (XEN_DS_WARM_STOP_DECODE)
   struct InPrompt {
@@ -447,22 +447,24 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
       const bool last = i + g >= n;
       prefill_group(tokens + i, g, all_heads, [&](int r, int rows) {
         if (each && (all_heads || last)) each(i + r, rows);
-      });
+      }, slot);
     }
     return;
   }
   for (int i = 0; i < n; i += step_cap_) {
     const int rows = std::min(step_cap_, n - i);
-    step(tokens + i, rows);
+    step(tokens + i, rows, slot);
     if (each && (all_heads || i + rows >= n)) each(i, rows);
   }
 }
 
-void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each) {
+void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
   if (!group_) throw std::logic_error("deepseek41 model: prefill_group without XEN_DS_PROMPT_GROUP");
   Group &G = *group_;
   if (n < 1 || n > G.rows) throw std::invalid_argument("deepseek41 model: prefill_group takes 1.." + std::to_string(G.rows) + " tokens");
-  if (pos_ + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("deepseek41 model: slot " + std::to_string(slot) + " of " + std::to_string(slots_));
+  const int64_t pos0 = pos_[slot];  // the sequence's position at the call
+  if (pos0 + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
   const auto t_all = std::chrono::steady_clock::now();
@@ -498,8 +500,9 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   // The chunks' position records, n-gram rows and embeddings (set_ids waits for the queues: the ids' pinned buffer is read
   // at run time)
   for (int ch = 0; ch < NC; ++ch) {
-    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos_ + ch * cap);
-    table_rows(tokens + static_cast<size_t>(ch) * cap, rows_of(ch), pos_ + static_cast<int64_t>(ch) * cap, G.eng + static_cast<size_t>(ch) * eng_chunk, cap);
+    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos0 + ch * cap);
+    G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegSlot] = slot;
+    table_rows(tokens + static_cast<size_t>(ch) * cap, rows_of(ch), pos0 + static_cast<int64_t>(ch) * cap, G.eng + static_cast<size_t>(ch) * eng_chunk, cap, slot);
   }
   for (int c = 0; c < nc_; ++c)
     fab_.compute(static_cast<size_t>(c)).memcpy(G.card[c].seg, G.seg_host, static_cast<size_t>(NC) * k::kSegRec * 4);
@@ -560,7 +563,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     auto t0 = std::chrono::steady_clock::now();
     for (int ch = 0; ch < NC; ++ch) {
       const int rows = rows_of(ch);
-      const int64_t bound = pos_ + static_cast<int64_t>(ch) * cap + rows;
+      const int64_t bound = pos0 + static_cast<int64_t>(ch) * cap + rows;
       for (int c = 0; c < nc_; ++c) {  // as submit_step: the previous layer's FFN post (and the n-gram add), this layer's attention pre
         auto &q = fab_.compute(static_cast<size_t>(c));
         Card &K = *cards_[static_cast<size_t>(c)];
@@ -704,7 +707,7 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
     }
     if (each) each(ch * cap, rows);
   }
-  pos_ += n;
+  pos_[slot] += n;
   // hit counts: the group's own (every pick of a pass A list is cold)
   const uint64_t picks = static_cast<uint64_t>(n) * cfg_.topk * cfg_.moe_layers();
   hit_.prompt_steps += static_cast<uint64_t>(NC);
