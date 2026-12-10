@@ -133,7 +133,7 @@ struct IqStoreStats {
   double warm_s = 0;                // its wall time so far (from the end of load)
   bool warm_done = false;           // it ended (budget reached, all cold experts read, or stopped)
   uint64_t warm_errors = 0;         // of its experts: a pread failed or came short (the rest of that expert is not read)
-  uint64_t prefetch_bytes = 0;      // prefetch() calls
+  uint64_t prefetch_bytes = 0;      // prefetch() calls (direct cache: the exchange's reads)
   uint64_t cold_advise_bytes = 0;   // advise_cold(): expert bytes given to POSIX_FADV_WILLNEED
   double prefetch_s = 0;
   uint64_t dropped_bytes = 0;       // drop() calls

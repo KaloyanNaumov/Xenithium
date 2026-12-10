@@ -1183,10 +1183,12 @@ void IqExpertStore::direct_reader() {
       DirectSlot &d = dslots_[j.slot];
       d.ready.store(1, std::memory_order_release);
       if (!j.hold) --d.pins;
+      const Slot &s = slots_[static_cast<size_t>(m)];
       if (j.warm) {
-        const Slot &s = slots_[static_cast<size_t>(m)];
         --dwarm_out_, ++dwarm_experts_;
         warm_bytes_ += 2 * s.gu_expert + s.dn_expert;
+      } else if (!j.hold) {
+        prefetch_bytes_ += 2 * s.gu_expert + s.dn_expert;  // the exchange's read (prefetch): off the step path
       }
       ++dreads_;
       if (--dinflight_ == 0) dbusy_ns_ += ns_since(dbusy_t0_);
@@ -1257,9 +1259,10 @@ kernels::IqPin IqExpertStore::pin(uint64_t h, int card) {
     if (s >= 0) {
       DirectSlot &d = dslots_[s];
       ++d.pins;
-      if (!scan) d.ref = 2;
-      if (d.ready.load(std::memory_order_relaxed) != 0) ++dhits_;
-      else {
+      if (d.ready.load(std::memory_order_relaxed) != 0) {
+        ++dhits_;
+        if (!scan) d.ref = 2;  // not for the other cards' pins of one miss: that expert keeps its 1
+      } else {
         ++dshared_;
         // its read is in the warm queue: to the pins' queue
         const auto it = std::find_if(dq_warm_.begin(), dq_warm_.end(), [s](const DirectJob &j) { return j.slot == s; });
@@ -1328,6 +1331,7 @@ bool IqExpertStore::gather_cards(int m, int e, uint8_t *const *dst) {
     }
     if (!tmp || !direct_read(m, e, tmp.get())) return false;
     b = tmp.get();
+    prefetch_bytes_ += 2 * slots_[static_cast<size_t>(m)].gu_expert + slots_[static_cast<size_t>(m)].dn_expert;  // as prefetch
   }
   const DirectParts dp = direct_parts(m, e);
   const kernels::IqBlobLayout &l = slots_[static_cast<size_t>(m)].lay;
