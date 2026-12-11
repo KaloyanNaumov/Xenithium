@@ -16,6 +16,7 @@ Contents: [many users are slow](#many-users-are-slow) - [slow first token](#slow
 [one user slower than the README](#one-user-is-slower-than-the-readme) - [two cards slow, x1 in lspci, chipset slot](#two-cards-are-slow-or-lspci-shows-x1) -
 [peer mailbox error](#the-server-stops-with-zecontextmakememoryresident-failed) - [clock and ASPM step](#clock-and-aspm-step-does-nothing-or-is-refused) -
 [kernel](#kernel-problems) - [device lost on kernel 7.0](#device_lost-after-tens-of-minutes-on-kernel-70) - [containers](#start-refused-because-of-a-container) - [one-card crash on a long prompt](#one-card-server-crashes-on-a-long-prompt) -
+[answers from another conversation, KV spill on](#answers-from-another-conversation-or-minutes-at-a-quarter-of-the-speed-kv-spill-on-rc8-and-older) -
 [low RAM](#install-stops-on-ram-or-the-machine-swaps) - [setup and installer](#setup-and-installer-problems)
 
 ## Many users are slow
@@ -218,6 +219,26 @@ and vision tower left 0.04 GiB free in our test. The one-card serve script sets 
 
 **Fix.** `XEN_RESERVE=1.6` on one card (we tested up to 192K-token prompts), or `XEN_VISION=0`. Do not copy the two-card value
 (0.9 in `serve-2card.sh`) to a one-card box. Raise `XEN_RESERVE` also if another program needs GPU memory.
+
+## Answers from another conversation, or minutes at a quarter of the speed (KV spill on, rc8 and older)
+
+**Symptom.** With KV spill on (the installer's copies, or `--kv-spill-dir`): now and then an answer ignores the
+conversation or draws on another one; for minutes every user runs at about a quarter of the usual speed while the KV pool
+fills; the log shows `the prompt outgrew the KV capacity` (rc7.1 and older: the server exits), `runs again from token 0`
+(rc8), or the server crashes (SIGSEGV) during a prompt read.
+
+**Cause.** Fixed in rc9: a conversation reloaded from the spill folder could get the saved state of the record next to the
+one chosen for it, once the folder held `--kv-spill-records` conversations (64 by default). Every release from rc2 to
+rc8 has it (CHANGES.md, rc9).
+
+**Check.** `grep -cE 'runs again from token 0|outgrew the KV capacity' ~/.local/share/bline/logs/*.log` (or your server's
+log). On rc9, `curl -s http://127.0.0.1:8000/metrics | grep kv_spill_index_moved` (use your port) counts the reloads that
+older releases would have done on the wrong record.
+
+**Fix.** Update to rc9 (`scripts/bline-ctl.sh update`). Until then, turn the spill off: `spill_gib=off` in
+`~/.local/share/bline/layout`, then `scripts/bline-ctl.sh stop` and `start`; with your own launch, drop `--kv-spill-dir`
+(and `XEN_KV_SPILL_DIR`), or add `--kv-spill-records 0`, which stops the bound that moves the records (the list of saved
+conversations then grows without a bound).
 
 ## Install stops on RAM, or the machine swaps
 

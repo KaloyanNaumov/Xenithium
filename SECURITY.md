@@ -70,6 +70,19 @@ Model downloads use 16 parallel workers and Hugging Face's hf_xet high-performan
   published on `127.0.0.1` behind a key. The older everything-shared setup is `compose.dev.yaml`, development only.
 - Nothing runs as root except the `apt` and clock steps you approve.
 
+## Fixed issues
+
+- **rc9 (11 Dec 2026): a conversation could be continued from another conversation's saved state.** With KV spill on
+  (on by default for the installer's copies; otherwise `--kv-spill-dir` or `XEN_KV_SPILL_DIR`), rc2 to rc8 could reload
+  a parked conversation from the saved record next to the one chosen for it, once the spill folder held
+  `--kv-spill-records` conversations (64 by default). On a server shared by several users or agents, an answer could
+  then be built over another user's context, with no error. Update to rc9. Until then turn the spill off (`spill_gib=off`
+  in `~/.local/share/bline/layout`, or no `--kv-spill-dir`) or add `--kv-spill-records 0`. Details: [CHANGES.md](CHANGES.md)
+  (rc9) and [troubleshooting](docs/troubleshooting.md#answers-from-another-conversation-or-minutes-at-a-quarter-of-the-speed-kv-spill-on-rc8-and-older).
+- The KV spill folder holds what users sent and got back (token IDs in `index.bin`, KV state in the records; files mode
+  600). It stays on disk across restarts (since rc9 the server also uses it again after one); empty it while the server
+  is stopped if you need it gone.
+
 ## Reporting a vulnerability
 
 Please do not post details in a public issue. Use GitHub's private route: the **Security** tab of

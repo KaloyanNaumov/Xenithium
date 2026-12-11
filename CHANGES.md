@@ -60,7 +60,8 @@ always continues the conversation's own saved state.
   - Request body cap: `--max-body-bytes N` / `XEN_MAX_BODY_BYTES` (default 64 MiB, `-1` = no cap, with a warning);
     the router's cap is `XEN_ROUTER_MAX_BODY` (default 256 MiB). The API key is checked before the body is read.
 - Docs: `docs/server-env.md` "Tier-2 KV spill on disk" (the settings, restarts, the folder as user data, the reload by
-  id); `docs/install.md`: the spill folder is safe to clear while the copies are stopped (it said at any time).
+  id); `docs/install.md`: the spill folder is safe to clear while the copies are stopped (it said at any time);
+  `docs/troubleshooting.md`: the symptoms of the reload bug, the check and the stopgap; `SECURITY.md`: "Fixed issues".
 - The prebuilt engine pin stays `PLACEHOLDER` (rc9 changes the engine again): installs and updates compile.
 
 ## rc8 (Dec 2026, Eastern, unreleased): the oversized-prefill crash fix, issue #6 follow-ups, background spill saves by default
