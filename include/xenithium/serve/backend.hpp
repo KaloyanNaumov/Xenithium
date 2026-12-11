@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
@@ -45,8 +46,12 @@ namespace xenithium::serve {
 // so the refusal is listed with the rest (the docs' "What the server refuses", --check).
 class OptionError : public std::runtime_error {
  public:
-  OptionError(const settings::Rule &rule, const std::string &message);
-  OptionError(settings::Finding finding, const std::string &message);  // a finding of settings::check, as printed
+  // Inline: the host-only option checks (deepseek41/serve.hpp, its host test) throw it without the GPU engine library.
+  OptionError(const settings::Rule &rule, const std::string &message)
+      : std::runtime_error(message),
+        finding_{.rule = std::string(rule.id), .keys = {rule.keys.begin(), rule.keys.end()}, .message = message, .stage = rule.stage} {}
+  OptionError(settings::Finding finding, const std::string &message)  // a finding of settings::check, as printed
+      : std::runtime_error(message), finding_(std::move(finding)) {}
   [[nodiscard]] const settings::Finding &finding() const { return finding_; }
 
  private:
@@ -62,6 +67,9 @@ class Backend {
   virtual double prefill_part_ms() const = 0;
   // Everything between the batch engine's creation and listening: the warm-up when `warmup, and what depends on it.
   virtual void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) = 0;
+  // A clean stop, after the engine stopped: waits until every queue on every card is idle, so that nothing the model
+  // frees next is still read by a copy or a kernel.
+  virtual void drain() = 0;
   // Image input (--vision 1 on a checkpoint with a vision tower): the hook the server hands decoded images to;
   // nullptr = text only (image parts answer 400).
   virtual server::MediaHook *media() { return nullptr; }
@@ -69,6 +77,10 @@ class Backend {
   virtual std::vector<server::Device> devices() const { return {}; }
   // The drafter it runs, for GET /v1/models: "none", "mtp", "dflash2", "dspine" (with "+mtp" when both draft)
   virtual std::string drafter() const { return {}; }
+  // Token ids that also end a reply, added to the server's EOS ids (generation_config.json, else <|im_end|> /
+  // <|endoftext|>): for a model folder without generation_config.json, or a model whose turns can end at more than one
+  // token. Default: none.
+  virtual std::vector<int32_t> stop_ids() const { return {}; }
 };
 
 struct BackendEntry {
@@ -151,7 +163,7 @@ void log_warm_up_wire_errors(uint32_t bits);
 double vram_free_gib(const l0::Loader &loader, const Fabric &fab);
 
 // The cards of the deployment checked against the visible devices; throws OptionError. tp1_ok: the arch runs TP1 too
-// (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38).
+// (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38, glm53, deepseek41).
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok = false);
 // The fabric's cards in rank order, as the server reports them (Backend:devices).
 std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &fab);

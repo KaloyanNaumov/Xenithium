@@ -1,4 +1,4 @@
-// Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.hpp) for int8-v4 KV at 8 q heads per kv head.
+// Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.hpp) for int8-v4 KV at 8 or 6 q heads per kv head.
 //
 // The SIMD prefill kernel (qsa.cpp attn) widens every int8 K code and int4 V code to bf16 before its multiplies. This
 // one keeps the codes as stored and puts q and P into integer codes instead.
@@ -21,14 +21,18 @@
 //     s4 operand of u8 x s4 DPAS: (hi . v << 8) + mid . v exact in int32 (< 2^25), lo . v apart, o += (hm 256 + lo) x
 //     S / 2^24.
 // The next step's token slots and K scales are found during this step. The kernels are built in the 256-GRF library:
-// at 128 GRF phase A's K operand spilled. Partials as attn<KV, 8, kQsaPfTiles>'s (o unnormalised, max, sum per q
+// at 128 GRF phase A's K operand spilled. Partials as attn<KV, G, kQsaPfTiles>'s (o unnormalised, max, sum per q
 // head): merge folds them unchanged.
+// G = 6 (Flash-Next on four cards) runs in the same 8 DPAS lanes: q's codes keep their 8-lane record with lanes 6 and 7
+// zero (codes and scales; a lane's sums do not depend on the other lanes), the q rows and the partials are 6 heads
+// wide, every loop over heads stops at G, and item 3 owns no head's softmax state but meets every barrier.
 #include "attention/qsa_pf_xmx.hpp"
 
 #include <cmath>
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -41,7 +45,7 @@ namespace esimd = sycl::ext::intel::esimd;
 namespace xmx = esimd::xmx;
 
 constexpr int kD = kQsaDim;                          // 256
-constexpr int kG = kQsaPfXmxGroup;                   // q heads per kv head
+constexpr int kG = kQsaPfXmxLanes;                   // q head lanes of a DPAS call (G of them hold a q head)
 constexpr int kGrp = 32;                             // dims per DPAS K step / V scale
 constexpr int kNGrp = kD / kGrp;                     // 8
 constexpr int kTPW = kQsaPfTiles;                    // tiles per work-group (the prefill's partial per 8 tiles)
@@ -59,8 +63,8 @@ static_assert(kNGrp == kQsaV4Scales && kGrp == kQsaV4Group, "a bf16 V scale per 
 static_assert((kTPW * kQsaTile) % kStep == 0, "whole steps per tile group");
 
 // q's codes of one (row, kv head) in global memory (QsaScratch::xmx_qcodes), bytes
-constexpr int kQcPart = kNGrp * kG * kGrp;           // 2,048: one digit's codes [dim group 8][head 8][32] int8
-constexpr int kQsOff = 3 * kQcPart;                  // q scales [8] (s / 65536 / 16), after the three digits
+constexpr int kQcPart = kNGrp * kG * kGrp;           // 2,048: one digit's codes [dim group 8][lane 8][32] int8
+constexpr int kQsOff = 3 * kQcPart;                  // the lanes' q scales [8] (s / 65536 / 16), after the three digits
 static_assert(kQsOff + kG * 4 <= kQsaPfXmxQcodeBytes, "a (row, kv head)'s codes and scales");
 // SLM, bytes
 constexpr int kTsOff = 0;                            // token slots [2 parities][64]
@@ -69,13 +73,16 @@ constexpr int kPOff = kScOff + kG * kStep * 4;       // P [8][64]
 constexpr int kAlOff = kPOff + kG * kStep * 4;       // o's rescale [8]
 constexpr int kSlm = kAlOff + 16 * 4;                // 4,672
 
+// G: the q heads per kv head on the card (qsa_pf_xmx_heads)
+template <int G>
 class QsaPfXmxK;
+template <int G>
 class QsaPfXmxQCodeK;
 
-// q of head h of (row r, kv head kvh) as the 24-bit code's three int8 digits and its scale s / 65536 / 16, into that
+// a q head (qh: its 256 values) as the 24-bit code's three int8 digits and its scale s / 65536 / 16, into lane h of its
 // (row, kv head)'s codes
-inline void q_code_head(const qsa_bf16 *qrows, int aq, int r, int kvh, int h, uint8_t *dst) SYCL_ESIMD_FUNCTION {
-  const esimd::simd<float, kD> qf = esimd::block_load<qsa_bf16, kD>(qrows + (static_cast<size_t>(r) * aq + kvh * kG + h) * kD);
+inline void q_code_head(const qsa_bf16 *qh, int h, uint8_t *dst) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<float, kD> qf = esimd::block_load<qsa_bf16, kD>(qh);
   const float am = esimd::hmax<float>(esimd::abs<float>(qf));
   const float s0 = am > 1e-30f ? am / 127.f : 1.f;  // (tinier heads: every code 0)
   const float s = sycl::bit_cast<float>((sycl::bit_cast<uint32_t>(s0) + 0x007FFFFFu) & 0x7F800000u);
@@ -99,13 +106,32 @@ inline void q_code_head(const qsa_bf16 *qrows, int aq, int r, int kvh, int h, ui
   *reinterpret_cast<float *>(dst + kQsOff + h * 4) = s * (1.f / 1048576.f);  // s / 65536 / 16
 }
 
-// q's codes of every (row, kv head) of the batch
-sycl::event qcodes(sycl::queue &q, int rows, int hkv, int aq, const qsa_bf16 *qrows, uint8_t *codes) {
-  return q.parallel_for<QsaPfXmxQCodeK>(
+// lane h of a (row, kv head)'s codes without a q head (G < 8): zero codes and a zero scale
+inline void q_code_pad(int h, uint8_t *dst) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+  for (int pt = 0; pt < 3; ++pt)
+#pragma unroll
+    for (int g = 0; g < kNGrp; ++g)
+      esimd::block_store<uint32_t, kGrp / 4>(reinterpret_cast<uint32_t *>(dst + pt * kQcPart + (g * kG + h) * kGrp), esimd::simd<uint32_t, kGrp / 4>(0u));
+  *reinterpret_cast<float *>(dst + kQsOff + h * 4) = 0.f;
+}
+
+// q's codes of every (row, kv head) of the batch (qrows: [rows][hkv x G][256]): an item per lane, so a lane past G
+// reads no q
+template <int G>
+sycl::event qcodes(sycl::queue &q, int rows, int hkv, const qsa_bf16 *qrows, uint8_t *codes) {
+  return q.parallel_for<QsaPfXmxQCodeK<G>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kG)}, {1, 1, static_cast<size_t>(kG)}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), h = static_cast<int>(it.get_local_id(2));
-        q_code_head(qrows, aq, r, kvh, h, codes + (static_cast<size_t>(r) * hkv + kvh) * kQsaPfXmxQcodeBytes);
+        const size_t rk = static_cast<size_t>(r) * hkv + kvh;
+        uint8_t *dst = codes + rk * kQsaPfXmxQcodeBytes;
+        if constexpr (G < kG)
+          if (h >= G) {
+            q_code_pad(h, dst);
+            return;
+          }
+        q_code_head(qrows + (rk * G + h) * kD, h, dst);
       });
 }
 
@@ -143,20 +169,23 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
   }
 }
 
+template <int G>
 sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows, const int32_t *sel,
                    const int32_t *sel_n, const uint8_t *codes, float *part) {
+  static_assert(qsa_pf_xmx_heads(G), "8 or 6 heads in the 8 DPAS lanes, two per item's softmax");
   const uint32_t *kp = reinterpret_cast<const uint32_t *>(c.k);
   const uint8_t *vp = c.v;
   const float *ksp = c.ks;
   const uint32_t *vsp = reinterpret_cast<const uint32_t *>(c.vs);
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
-  return q.parallel_for<QsaPfXmxK>(
+  return q.parallel_for<QsaPfXmxK<G>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kDQ}, {1, 1, kDQ}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), tg = static_cast<int>(it.get_group(2));
         const int dq = static_cast<int>(it.get_local_id(2)), d0 = dq * kDims;
+        const bool owns = G == kG || dq < G / 2;  // heads 2 dq, 2 dq + 1 are q heads (8: every item's; 6: not item 3's)
         const SegRow srw = seg_row(rec, rstride, seg_rows, r);
         const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
         const int p = srw.pos, nblk = (p + 1) / kQsaCompress;
@@ -200,7 +229,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
         esimd::barrier();
         const esimd::simd<float, kG> qsc = esimd::block_load<float, kG>(reinterpret_cast<const float *>(qsrc) + kQsOff / 4);
 
-        esimd::simd<float, kNT * kG * 16> o(0.f);  // [dim tile][head][16 dims]
+        esimd::simd<float, kNT * G * 16> o(0.f);  // [dim tile][head][16 dims]
         float mrun[2] = {-INFINITY, -INFINITY}, lrun[2] = {0.f, 0.f};  // heads 2 dq, 2 dq + 1
 
 #pragma unroll 1
@@ -217,7 +246,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 
           // ---- A: scores of this item's 16 tokens, every head ----
           const int my0 = t0 + 16 * dq;
-          esimd::simd<float, kG * 16> sc(-INFINITY);  // [head][token]
+          esimd::simd<float, G * 16> sc(-INFINITY);  // [head][token]
           if (my0 < t_hi) {
             esimd::simd<int32_t, 128> ah(0), amd(0), alo(0);
             // per dim group g one gather: lane t = token t's 8 dwords of dims 32 g ..; element-major = [dword row][token]
@@ -240,35 +269,37 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
             esimd::simd<float, 128> f = esimd::simd<float, 128>(hm) * 256.f + esimd::simd<float, 128>(alo);
             const esimd::simd_mask<16> dead = (lane + my0) >= t_hi;
 #pragma unroll
-            for (int h = 0; h < kG; ++h) {
+            for (int h = 0; h < G; ++h) {
               esimd::simd<float, 16> v = f.template select<16, 1>(h * 16) * (kst * static_cast<float>(qsc[h]));
               v.merge(esimd::simd<float, 16>(-INFINITY), dead);
               sc.template select<16, 1>(h * 16) = v;
             }
           }
 #pragma unroll
-          for (int h = 0; h < kG; ++h) esimd::slm_block_store<float, 16>(kScOff + (h * kStep + 16 * dq) * 4, sc.template select<16, 1>(h * 16).read());
+          for (int h = 0; h < G; ++h) esimd::slm_block_store<float, 16>(kScOff + (h * kStep + 16 * dq) * 4, sc.template select<16, 1>(h * 16).read());
           esimd::barrier();
           // The next step's slots into parity b ^ 1 only now: until this barrier another item may still be in the previous
           // step's C, which reads all four items' slots of that parity (a store before it races those reads: wrong V rows)
           if (more) esimd::slm_block_store<int32_t, 16>(kTsOff + ((b ^ 1) * kStep + 16 * dq) * 4, nslot);
 
           // ---- B: the softmax of heads 2 dq, 2 dq + 1 over the step's 64 scores ----
+          if (owns) {
 #pragma unroll
-          for (int hh = 0; hh < 2; ++hh) {
-            const int h = 2 * dq + hh;
-            const esimd::simd<float, kStep> sv = esimd::slm_block_load<float, kStep>(kScOff + h * kStep * 4);
-            const float mx = esimd::hmax<float>(sv), mo = mrun[hh];
-            const float mn = mo > mx ? mo : mx;
-            esimd::simd<float, 2> d2;
-            d2[0] = mo - mn;
-            d2[1] = 0.f;
-            const esimd::simd<float, 2> e2 = esimd::exp(d2);
-            const esimd::simd<float, kStep> pv = esimd::exp(sv - mn);  // (dead tokens: exp(-inf) = 0)
-            lrun[hh] = lrun[hh] * e2[0] + esimd::reduce<float>(pv, std::plus<>());
-            mrun[hh] = mn;
-            esimd::slm_block_store<float, kStep>(kPOff + h * kStep * 4, pv);
-            esimd::slm_scalar_store<float>(kAlOff + h * 4, e2[0]);
+            for (int hh = 0; hh < 2; ++hh) {
+              const int h = 2 * dq + hh;
+              const esimd::simd<float, kStep> sv = esimd::slm_block_load<float, kStep>(kScOff + h * kStep * 4);
+              const float mx = esimd::hmax<float>(sv), mo = mrun[hh];
+              const float mn = mo > mx ? mo : mx;
+              esimd::simd<float, 2> d2;
+              d2[0] = mo - mn;
+              d2[1] = 0.f;
+              const esimd::simd<float, 2> e2 = esimd::exp(d2);
+              const esimd::simd<float, kStep> pv = esimd::exp(sv - mn);  // (dead tokens: exp(-inf) = 0)
+              lrun[hh] = lrun[hh] * e2[0] + esimd::reduce<float>(pv, std::plus<>());
+              mrun[hh] = mn;
+              esimd::slm_block_store<float, kStep>(kPOff + h * kStep * 4, pv);
+              esimd::slm_scalar_store<float>(kAlOff + h * 4, e2[0]);
+            }
           }
           esimd::barrier();
 
@@ -277,7 +308,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 #pragma unroll
           for (int nt = 0; nt < kNT; ++nt)
 #pragma unroll
-            for (int h = 0; h < kG; ++h) o.template select<16, 1>((nt * kG + h) * 16) *= static_cast<float>(al[h]);
+            for (int h = 0; h < G; ++h) o.template select<16, 1>((nt * G + h) * 16) *= static_cast<float>(al[h]);
 #pragma unroll 1
           for (int c2 = 0; c2 < 2; ++c2) {
             if (t0 + 32 * c2 >= t_hi) break;
@@ -294,21 +325,23 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
             for (int gg = 0; gg < 2; ++gg) {
               const int g = 2 * dq + gg;
               const esimd::simd<float, 32> vsg = scale_of<32>(vsd, g);
-              esimd::simd<float, kG * 32> pw;  // [head][token]
+              esimd::simd<float, G * 32> pw;  // [head][token]
 #pragma unroll
-              for (int h = 0; h < kG; ++h) pw.template select<32, 1>(h * 32) = esimd::slm_block_load<float, 32>(kPOff + (h * kStep + 32 * c2) * 4) * vsg;
+              for (int h = 0; h < G; ++h) pw.template select<32, 1>(h * 32) = esimd::slm_block_load<float, 32>(kPOff + (h * kStep + 32 * c2) * 4) * vsg;
               // per head: S = max(the power of two >= max P', 2^-100); 2^24 / S and S / 2^24 from S's exponent (exact)
               esimd::simd<float, kG> mx;
+              if constexpr (G < kG) mx = esimd::simd<float, kG>(0.f);  // (a lane past G: no P)
 #pragma unroll
-              for (int h = 0; h < kG; ++h) mx[h] = esimd::hmax<float>(pw.template select<32, 1>(h * 32).read());
+              for (int h = 0; h < G; ++h) mx[h] = esimd::hmax<float>(pw.template select<32, 1>(h * 32).read());
               esimd::simd<uint32_t, kG> se = (mx.template bit_cast_view<uint32_t>() + 0x007FFFFFu) & 0x7F800000u;
               se.merge(esimd::simd<uint32_t, kG>(27u << 23), se < (27u << 23));
               esimd::simd<uint32_t, kG> ie = (esimd::simd<uint32_t, kG>(278u << 23) - se);  // 2^24 / S
               esimd::simd<uint32_t, kG> oe = se - (24u << 23);                                // S / 2^24
               const esimd::simd<float, kG> inv = ie.template bit_cast_view<float>(), sh = oe.template bit_cast_view<float>();
               esimd::simd<int32_t, kG * 32> Q;
+              if constexpr (G < kG) Q = esimd::simd<int32_t, kG * 32>(0);  // (a lane past G: zero codes)
 #pragma unroll
-              for (int h = 0; h < kG; ++h) {
+              for (int h = 0; h < G; ++h) {
                 const esimd::simd<float, 32> qf = esimd::rnde<float>(pw.template select<32, 1>(h * 32) * static_cast<float>(inv[h]));
                 Q.template select<32, 1>(h * 32) = esimd::simd<int32_t, 32>(qf);
               }
@@ -331,7 +364,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
                 acl = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acl, bb, alo);
                 esimd::simd<float, 128> f = esimd::simd<float, 128>(acc) * 256.f + esimd::simd<float, 128>(acl);
 #pragma unroll
-                for (int h = 0; h < kG; ++h) o.template select<16, 1>((nt * kG + h) * 16) += f.template select<16, 1>(h * 16) * static_cast<float>(sh[h]);
+                for (int h = 0; h < G; ++h) o.template select<16, 1>((nt * G + h) * 16) += f.template select<16, 1>(h * 16) * static_cast<float>(sh[h]);
               }
             }
           }
@@ -343,10 +376,10 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 
         // ---- the partials: this item's dims of every head's o; heads 2 dq, 2 dq + 1's max and sum ----
 #pragma unroll
-        for (int h = 0; h < kG; ++h) {
-          float *ph = part + ((static_cast<size_t>(r * hkv + kvh) * kTG + tg) * kG + h) * kPartStride;
+        for (int h = 0; h < G; ++h) {
+          float *ph = part + ((static_cast<size_t>(r * hkv + kvh) * kTG + tg) * G + h) * kPartStride;
 #pragma unroll
-          for (int nt = 0; nt < kNT; ++nt) esimd::block_store<float, 16>(ph + d0 + nt * 16, o.template select<16, 1>((nt * kG + h) * 16).read());
+          for (int nt = 0; nt < kNT; ++nt) esimd::block_store<float, 16>(ph + d0 + nt * 16, o.template select<16, 1>((nt * G + h) * 16).read());
           if (h / 2 == dq) {
             esimd::simd<float, 2> ml;
             ml[0] = mrun[h % 2];
@@ -359,13 +392,16 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 
 }  // namespace
 
-sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes_buf, float *part) {
-  if (rows < 1 || hkv < 1 || aq != hkv * kG || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !qcodes_buf || !part)
-    throw std::invalid_argument("qsa_attn_pf_xmx: rows, 8 q heads per kv head (aq " + std::to_string(aq) + ", hkv " + std::to_string(hkv) +
+  if (rows < 1 || hkv < 1 || !qsa_pf_xmx_heads(grp) || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !qcodes_buf || !part)
+    throw std::invalid_argument("qsa_attn_pf_xmx: rows, 8 or 6 q heads per kv head (" + std::to_string(grp) + ", hkv " + std::to_string(hkv) +
                                 "), the int8-v4 cache with its scales, q, its codes' buffer and the partials");
-  qcodes(q, rows, hkv, aq, qrows, qcodes_buf);  // (in order on q: the attention reads them; the next batch's waits for this one)
-  return attend(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, part);
+  auto launch = [&]<int G>(std::integral_constant<int, G>) {
+    qcodes<G>(q, rows, hkv, qrows, qcodes_buf);  // (in order on q: the attention reads them; the next batch's waits for this one)
+    return attend<G>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, part);
+  };
+  return grp == kG ? launch(std::integral_constant<int, kG>{}) : launch(std::integral_constant<int, 6>{});
 }
 
 }  // namespace xenithium::kernels

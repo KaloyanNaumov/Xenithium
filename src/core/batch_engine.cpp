@@ -970,14 +970,20 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
 // of a request at depth d: 1 + p1 + p1 p2 + ... (its own averages, the engine's for positions it has not seen, 0.6 before
 // any); ms per step: this engine's measured time of the shape, else a measured neighbour scaled by the model's relative
 // cost (StepModel::spec_cost), else no change. Held unless another depth wins by depth_margin; every depth_explore-th step
-// drafts depth_max.
+// drafts depth_max (StepModel::depth_probe: each depth in turn). StepModel::depth_fixed: always depth_max.
 int BatchEngine::pick_depth(const std::vector<size_t> &going, int depth_max) {
   const int N = static_cast<int>(going.size());
-  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax) return depth_max;
+  if (!cfg_.adaptive_depth || depth_max <= 0 || N > kSeqMax || m_.depth_fixed(N)) return depth_max;
   depth_max = std::min(depth_max, kDepthMax);
   int &cur = cur_depth_[N];
   if (cur < 0 || cur > depth_max) cur = depth_max;
-  if (cfg_.depth_explore > 0 && spec_steps_ % static_cast<uint64_t>(cfg_.depth_explore) == 0) return depth_max;
+  if (const uint64_t ex = static_cast<uint64_t>(std::max(0, cfg_.depth_explore)); ex > 0) {
+    if (m_.depth_probe(N)) {  // StepModel::depth_probe: each depth in turn, two steps in a row
+      if (ex > 2 && spec_steps_ % ex < 2) return static_cast<int>(spec_steps_ / ex % static_cast<uint64_t>(depth_max + 1));
+    } else if (spec_steps_ % ex == 0) {
+      return depth_max;
+    }
+  }
   auto ms_of = [&](int d) -> double {
     const int rows = 1 + d;
     if (step_n_[N][rows] >= 3) return spec_ms_[N][rows];
@@ -1325,6 +1331,35 @@ void BatchEngine::retire(size_t i, Finish f) {
     stats_.running = static_cast<uint32_t>(active_.size() - 1);
   }
   active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+// The model recovered from an error (StepModel::recover): every running request ends with Finish::error (one finish
+// event each, on the last event this loop made for it, so its tokens so far still go out), the slots' states are dropped
+// (a fresh sequence at the next admission) and the queue goes on.
+void BatchEngine::fail_active(const std::string &what) {
+  std::fprintf(stderr, "engine: model error, %zu running request(s) end with an error, the engine goes on: %s\n", active_.size(), what.c_str());
+  pf_pend_ = PfPending{};
+  for (size_t i = active_.size(); i-- > 0;) {
+    Req &r = *active_[i];
+    r.aborted = true;
+    auto ev = std::find_if(events_.rbegin(), events_.rend(), [&](const Event &e) { return e.id == r.id; });
+    if (ev == events_.rend()) {
+      Event e;
+      e.id = r.id;
+      events_.push_back(std::move(e));
+      ev = events_.rbegin();
+    }
+    ev->finish = Finish::error;
+    ev->error = "model error: " + what;
+    retire(i, Finish::error);
+  }
+  const int slots = std::min(m_.slots(), m_.max_rows());
+  if (pc_on_)
+    for (int s = 0; s < slots; ++s) pc_evict(s);
+  free_slots_.clear();  // also a slot that an admission took before the throw
+  for (int s = slots - 1; s >= 0; --s) free_slots_.push_back(s);
+  if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
+  events_.clear();
 }
 
 void BatchEngine::kv_stats() {
@@ -2047,6 +2082,7 @@ void BatchEngine::loop() {
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
     events_.clear();
+    try {  // a model error the model recovers from (StepModel::recover) ends the running requests; body not re-indented
     for (auto &s : submits) waiting_.push_back(std::move(s));
     submits.clear();
 
@@ -2839,6 +2875,10 @@ void BatchEngine::loop() {
         log_prefill_calls_ = 0;
         log_at_ = now;
       }
+    }
+    } catch (const std::exception &e) {
+      if (!m_.recover(e)) throw;
+      fail_active(e.what());
     }
   }
 }

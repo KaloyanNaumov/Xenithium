@@ -82,7 +82,9 @@ class Context {
 
   ze_context_handle_t handle() const { return ctx_; }
   // `device` is required for Device/Shared USM and ignored for Host.
-  void *alloc(size_t bytes, MemKind kind, ze_device_handle_t device = nullptr) const;
+  // plain: device or shared memory with the driver's "not compressible" hint (ZE_extension_memory_compression_hints).
+  // XEN_UNCOMPRESSED=all sets it for every such allocation.
+  void *alloc(size_t bytes, MemKind kind, ze_device_handle_t device = nullptr, bool plain = false) const;
   void free(void *ptr) const;
   // Physical allocation size of a pointer (proves which memory it landed in).
   uint64_t alloc_size(void *ptr, ze_memory_type_t *type = nullptr) const;

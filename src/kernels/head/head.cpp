@@ -11,6 +11,8 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "comm/mailbox_esimd.hpp"  // mail_capture
+
 namespace xenithium::kernels {
 namespace {
 
@@ -85,6 +87,7 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
             best = other > best ? other : best;
             esimd::block_store<uint32_t, 2>(w.inbox + slot, esimd::simd<uint32_t, 2>(kMailEmpty), uc);
           } else {
+            mail::mail_capture(w.error, w.inbox + slot, 2, got[0], got[1]);
             w.error[0] = 1u;  // every writer stores the same value
           }
         };

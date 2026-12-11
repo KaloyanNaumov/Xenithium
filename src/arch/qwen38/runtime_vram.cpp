@@ -20,6 +20,7 @@
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/fused.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -101,6 +102,8 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
   // decode W4A8 (the prefill path's numerics; tp only); by default as the checkpoint was tuned
   s.a8 = (opt.decode_moe_a8 < 0 ? cfg.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
   s.rows_cap = step_capacity(opt);  // the MoE's scratch by the largest step
+  s.w8_fused = util::fused(util::Fused::w8_shared);
+  s.w8a8_fused = util::fused(util::Fused::w8a8_quant);
   return s;
 }
 

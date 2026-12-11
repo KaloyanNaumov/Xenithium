@@ -4,10 +4,14 @@
 // Builds the calibration mix (calib.hpp) and writes it as an XCB1 token file.
 // xenithium-bake synth --src BF16_DIR [...] (synth.cpp)
 // AutoRound on one real layer's experts with synthetic inputs: RTN vs tuned.
-// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] (experts.cpp)
-// The RTN baseline bake of the routed experts, in the export layout.
+// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] (experts.cpp)
+// The RTN baseline bake of the routed experts, in the export layout (--bits 8: int8 rows, format w8r1).
 // xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
 // Our export vs a reference int4 checkpoint, both against BF16.
+// xenithium-bake gguf-pack --gguf DIR --out DIR [--layers A-B,C] (gguf_pack.cpp)
+// A GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
+// xenithium-bake gguf-pack-ds41 --gguf SHARD1.gguf --out DIR [--layers A-B,C] (gguf_pack_ds41.cpp)
+// The same for DeepSeek-V4.1-Flash.
 // xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
 // The PLE n-gram table as int8 rows (fp32 scale per row).
 // Tuning runs on the GPUs: --gpus N (default every GPU). The host cores feed them (weight
@@ -72,7 +76,7 @@ int cmd_calib(const Args &a) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib [--options]\n");
+    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds41 [--options]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -98,6 +102,8 @@ int main(int argc, char **argv) {
     if (cmd == "gdn4-calib") return xenithium::bake::cmd_gdn4_calib(a);
     if (cmd == "dense-tune") return xenithium::bake::cmd_dense_tune(a);
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
+    if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);
+    if (cmd == "gguf-pack-ds41") return xenithium::bake::cmd_gguf_pack_ds41(a);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "bake %s: %s\n", cmd.c_str(), e.what());
     return 1;

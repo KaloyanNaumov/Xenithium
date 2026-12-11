@@ -1,6 +1,9 @@
 // xenithium-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
-// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4]
+// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--expert-bits 4|8]
 // DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
+// --expert-bits 8: DIR holds `rtn --bits 8`'s int8 experts instead (and experts-mtp.safetensors when the source ships
+// the MTP layer); their quantization_config is xenithium-int8-row / xenithium:w8r1, and no native blobs are needed
+// (`pack-native` writes them from the assembled DIR afterwards).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
@@ -20,6 +23,7 @@
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
+#include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/model/config.hpp"
@@ -34,6 +38,9 @@ namespace fs = std::filesystem;
 int cmd_assemble(const Args &a) {
   const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored"), out = a.str("out"), ple = a.str("ple");
   if (out.empty() || ple.empty()) throw std::runtime_error("--out and --ple are required");
+  const long expert_bits = a.num("expert-bits", 4);
+  if (expert_bits != 4 && expert_bits != 8) throw std::runtime_error("--expert-bits 4 (int4 g128, the default) or 8 (int8 rows)");
+  const bool int8 = expert_bits == 8;
   const auto ck = m::Checkpoint::open(src);
   int layers = 0;
   while (ck.find("model.language_model.layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
@@ -41,8 +48,10 @@ int cmd_assemble(const Args &a) {
     char e[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
-    if (!fs::exists(out + e) || !fs::exists(out + n)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+    if (!fs::exists(out + e) || (!int8 && !fs::exists(out + n))) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
+  if (int8 && ck.find(xenithium::arch::qwen38::mtp_experts_prefix() + "gate_up_proj") && !fs::exists(out + "/experts-mtp.safetensors"))
+    throw std::runtime_error("assemble: the MTP layer's experts are not baked (" + out + "/experts-mtp.safetensors; run rtn --bits 8 without --layers)");
   // the PLE files
   std::vector<std::string> ples;
   for (const auto &f : fs::directory_iterator(ple))
@@ -89,7 +98,12 @@ int cmd_assemble(const Args &a) {
   if (cfg.find("\"quantization_config\"") != std::string::npos) throw std::runtime_error("assemble: the source config already has a quantization_config");
   const size_t close = cfg.rfind('}');
   if (close == std::string::npos) throw std::runtime_error("assemble: config.json is not an object");
-  const std::string qc = std::string() +
+  const std::string qc = int8 ? std::string(",\n  \"quantization_config\": {\"quant_method\": \"xenithium-int8-row\", \"bits\": 8, \"sym\": true, "
+                                            "\"data_type\": \"int\", \"packing_format\": \"xenithium:w8r1\", "
+                                            "\"block_name_to_quantize\": \"model.language_model.layers\", "
+                                            "\"xenithium_note\": \"routed experts only (signed int8, one fp32 scale per output row, RTN); "
+                                            "trunk BF16 (int8 at load); PLE int8 rows\"}\n")
+                         : std::string() +
       ",\n  \"quantization_config\": {\"quant_method\": \"auto-round\", \"bits\": 4, \"group_size\": 128, \"sym\": true, \"data_type\": \"int\", "
       "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 8, \"act_group_size\": 128, \"act_dynamic\": true, "
       "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
@@ -126,10 +140,55 @@ int cmd_assemble(const Args &a) {
   return 0;
 }
 
+namespace {
+
+// One layer's [2 cards][experts][stride] bytes to `path` (through path.part, renamed when whole).
+void write_native(const std::string &path, const std::vector<uint8_t> &regions) {
+  const std::string part = path + ".part";
+  std::ofstream f(part, std::ios::binary);
+  f.write(reinterpret_cast<const char *>(regions.data()), static_cast<std::streamsize>(regions.size()));
+  f.close();
+  if (!f) throw std::runtime_error("write failed: " + part);
+  fs::rename(part, path);
+}
+
+// pack-native for int8 experts: DIR/experts-LNN.w8r1.tp2, each card's kernels::i8_pack_expert blobs.
+int pack_native_int8(const m::Checkpoint &ck, const xenithium::arch::qwen38::Config &cfg, const std::string &out, int threads) {
+  namespace q38 = xenithium::arch::qwen38;
+  namespace k = xenithium::kernels;
+  const k::I8ExpertLayout lay = k::i8_expert_layout(cfg.hidden, cfg.moe_inter, 2);
+  const size_t st = lay.stride, E = static_cast<size_t>(cfg.experts);
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint8_t> regions(st * E * 2);
+  for (int l = 0; l < cfg.layers; ++l) {
+    const std::string prefix = q38::layer_experts_prefix(l);
+    std::vector<const m::TensorInfo *> ts;
+    for (int e = 0; e < cfg.experts; ++e)
+      for (const auto *t : q38::expert_tensors_i8(ck, prefix, e)) ts.push_back(t);
+    const auto buf = m::bulk_read(ck, ts);
+    std::atomic<int> next{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t)
+      pool.emplace_back([&] {
+        for (int e; (e = next.fetch_add(1)) < cfg.experts;)
+          for (int c = 0; c < 2; ++c) q38::pack_expert_i8(lay, ck, buf, prefix, e, c, regions.data() + (static_cast<size_t>(c) * E + static_cast<size_t>(e)) * st);
+      });
+    for (auto &t : pool) t.join();
+    const std::string path = out + q38::native_expert_file(l, true);
+    write_native(path, regions);
+    std::printf("layer %2d -> %s (%.0f s)\n", l, path.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::fflush(stdout);
+  }
+  return 0;
+}
+
+}  // namespace
+
 // xenithium-bake pack-native --model GPTQ_DIR --out DIR [--threads N]
 // An int4 GPTQ checkpoint's experts (qwen38-w4a16 layout) -> DIR/experts-LNN.s4.tp2, the engine's
 // per-card TP blobs, packed as the expert store packs them at load (bit for bit: the store's
 // verify hashes). Put DIR at <model>/native and the load reads them as they are.
+// A checkpoint with int8 experts (rtn --bits 8, assemble --expert-bits 8) gives DIR/experts-LNN.w8r1.tp2 the same way.
 int cmd_pack_native(const Args &a) {
   namespace q38 = xenithium::arch::qwen38;
   namespace k = xenithium::kernels;
@@ -139,6 +198,8 @@ int cmd_pack_native(const Args &a) {
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
   const auto ck = m::Checkpoint::open(dir);
   const q38::Config cfg = q38::Config::parse(m::ModelConfig::load(dir));
+  if (cfg.int8_experts()) return pack_native_int8(ck, cfg, out, threads);
+  if (cfg.experts_format != q38::Config::ExpertFormat::int4) throw std::runtime_error("pack-native: " + dir + " has neither int4 nor int8 experts");
   const q38::ExpertLayout lay = q38::ExpertLayout::of(cfg);
   const k::MoeBlobLayout fl = q38::moe_blob_layout(lay);
   size_t st = lay.stride;
@@ -165,12 +226,8 @@ int cmd_pack_native(const Args &a) {
         }
       });
     for (auto &t : pool) t.join();
-    const std::string path = out + q38::native_expert_file(l), part = path + ".part";
-    std::ofstream f(part, std::ios::binary);
-    f.write(reinterpret_cast<const char *>(regions.data()), static_cast<std::streamsize>(regions.size()));
-    f.close();
-    if (!f) throw std::runtime_error("write failed: " + part);
-    fs::rename(part, path);
+    const std::string path = out + q38::native_expert_file(l);
+    write_native(path, regions);
     std::printf("layer %2d -> %s (%.0f s)\n", l, path.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
   }

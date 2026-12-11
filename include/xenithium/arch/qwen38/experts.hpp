@@ -20,6 +20,7 @@
 
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/kernels/moe/fp8_experts.hpp"
+#include "xenithium/kernels/moe/i8_experts.hpp"
 #include "xenithium/model/bulk_read.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -45,11 +46,11 @@ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const mod
 std::string expert_name(int layer, int expert, const char *proj, const char *part);
 
 // The host bytes the load's early expert reader holds for one MoE layer read ahead of its packing (every routed
-// expert's checkpoint bytes: FP8 experts read 3 x hidden x inter code bytes each, W4 ones a packed blob's stride).
+// expert's checkpoint bytes: FP8 and int8 experts read 3 x hidden x inter code bytes each, W4 ones a packed blob's stride).
 [[nodiscard]] double expert_read_bytes_per_layer(const Config &c);
 // Whether a load reads the routed experts ahead of their packing: every load but TP2's from a baked model's prepacked
 // blobs (native_blob_dir), which are read as they are placed.
-[[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards);
+[[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards, bool int8 = false);
 
 // ---- FP8 experts (Config::fp8_experts: the Qwen4 FP8 checkpoint), packed per card into kernels::fp8_expert_layout's TP blob.
 // A tensor-name prefix names the experts of one MoE: layer_experts_prefix(L) for the trunk, "mtp.layers.0.mlp.experts."
@@ -66,12 +67,25 @@ void check_expert_fp8(const kernels::Fp8ExpertLayout &lay, const std::vector<con
 // The packer's source from those six tensors' bytes, in expert_tensors_fp8's order (the F32 scales read in place).
 kernels::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes);
 
-// A bake's prepacked per-card TP2 blobs of one layer, "/experts-LNN.s4.tp2" (relative to <model>/native): pack_expert's
-// bytes split by moe_split_tp. The ".s4" names the gate|up order; files without it (experts-LNN.tp2) were written in
-// the nibble order before it and are refused by native_blob_dir.
-std::string native_expert_file(int layer);
-// <model_dir>/native when it holds prepacked blobs (layer 0's file), nullopt when it holds none. Throws when it holds
-// only the older nibble-order files, naming the command that rewrites them.
-std::optional<std::string> native_blob_dir(const std::string &model_dir);
+// ---- int8 experts (Config::int8_experts: xenithium-bake rtn --bits 8), packed per card into kernels::i8_expert_layout's
+// TP blob. The FP8 helpers' forms: the 6 tensors are {gate, up, down}_proj.{weight, weight_scale}.
+std::vector<const model::TensorInfo *> expert_tensors_i8(const model::Checkpoint &ck, const std::string &prefix, int expert);
+// Throws on a dtype or shape other than I8 [out][in] + F32 [out].
+void check_expert_i8(const kernels::I8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t);
+void pack_expert_i8(const kernels::I8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
+                    int card, uint8_t *out);
+kernels::I8ExpertSrc i8_expert_src(std::span<const uint8_t *const, 6> bytes);
+
+// A bake's prepacked per-card TP2 blobs of one layer, relative to <model>/native. The name carries the blob format, so
+// a file of another format or version is never read as this one:
+//   int4  "/experts-LNN.s4.tp2": pack_expert's bytes split by moe_split_tp. The ".s4" names the gate|up order; files
+//         without it (experts-LNN.tp2) were written in the nibble order before it and are refused by native_blob_dir.
+//   int8  "/experts-LNN.w8r1.tp2": kernels::i8_pack_expert's blobs (format "w8r1").
+// Both hold card 0's [experts][stride] bytes, then card 1's; the load checks the exact file size.
+std::string native_expert_file(int layer, bool int8 = false);
+// <model_dir>/native when it holds prepacked blobs of the model's format (layer 0's file; int8: the model has int8
+// experts), nullopt when it holds none of that format. int4: throws when it holds only the older nibble-order files,
+// naming the command that rewrites them.
+std::optional<std::string> native_blob_dir(const std::string &model_dir, bool int8 = false);
 
 }  // namespace xenithium::arch::qwen38

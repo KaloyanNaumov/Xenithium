@@ -35,6 +35,7 @@
 
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/dec_profile.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
@@ -267,15 +268,16 @@ struct ModelOptions {
   // Prefill: rows per prefill chunk (a multiple of 4; sizes the chunk buffers, allocated
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
-  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 q heads
-  // per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
+  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 or 6 q
+  // heads per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
   // for that many rows are allocated before the KV pool.
   kernels::QsaPrefillAttn qsa_prefill = kernels::QsaPrefillAttn::simd;
   int qsa_prefill_rows = kernels::kQsaRowsBatch;
   // Prefill MoE numerics: true = W4A8 (x and h quantised to int8 per row and group, s8 x s4 DPAS); false = W4A16 (bf16
   // activations, the numerics the bit-exact gates check). The served model runs W4A16 only: the default is false (W4A8
-  // stays as an A/B switch for the probes and the calibration tool).
+  // stays as an A/B switch for the probes and the calibration tool). With int8 experts (Config::int8_experts) true =
+  // W8A8: s8 x s8 DPAS on the same activation quantiser (kernels/moe/moe_i8.hpp; the server's XEN_W8_EXPERT_ACT=int8).
   bool prefill_moe_a8 = false;
   // W4A16 prefill experts with the int4 widen's offset outside the DPAS operand (MoeShape:w4_bias): fewer instructions
   // in gate_up, not the same bits (a numerics change, opt-in). No effect with prefill_moe_a8.
@@ -376,7 +378,8 @@ struct ModelOptions {
 
 // Why `opt` on `cards` cards cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
-// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. The serving backend refuses such options
+// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. int8 experts (ExpertFormat::int8,
+// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
 
@@ -421,14 +424,18 @@ struct StepProfile {
   double ms[kParts] = {};
   double span = 0;
   static const char *name(int p);
-  // The MoE launches on each card, each launch's own start -> end summed over the layers.
-  enum MoeLaunch { router, route, gate_up, down, combine, kMoeLaunches };
+  // The MoE's parts on each card: a kernels::MoeStamp id each (the launches of kernels::moe_stamp_parts), then the
+  // combine with the cards' sum. A part the model does not run stays 0: the 8-bit experts' shared slot has its own
+  // launches (gate_up_shared, down_shared) only with MoeShape::w8_fused off, and is part of gate_up and down otherwise.
+  static constexpr int kMoeLaunches = kernels::kMoeStampsMax + 1;
+  static constexpr int kMoeCombine = kernels::kMoeStampsMax;
+  // Each launch's own start -> end summed over the layers.
   double moe_launch[kMaxCards][kMoeLaunches] = {};
-  // The combine split per layer: the faster card's combine (its own work + the wire, little
-  // waiting) summed, and the difference to the slower one (waiting for the peer) summed.
+  // The combine split per layer: the fastest card's combine (its own work + the wire, little
+  // waiting) summed, and the difference to the slowest one (waiting for the peers) summed.
   double combine_min = 0, combine_skew = 0;
   std::vector<double> combine_ms[kMaxCards];  // [card][layer]
-  static const char *moe_name(int m);
+  static const char *moe_name(int m);  // a part's name, m < kMoeLaunches
 };
 
 // The tokens one slot holds (ModelOptions::context rounded up to whole 64-token pages).
@@ -492,6 +499,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until every queue of every card is idle: compute, side (the split's copies and the layer-ahead fetch) and
+  // copy. No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   // The MTP layer's per-pass buffers and KV ring on one card (load_mtp allocates them; model_vram counts them).
   [[nodiscard]] static MtpPassBytes mtp_pass_bytes(const Config &cfg, const ModelDims &d);
@@ -780,12 +790,15 @@ class Model {
   StepProfile profile() const;
   // The decode step's module times under graph replay. XEN_DEC_PROFILE set (1): every recorded step graph carries a
   // one-item stamp kernel per module per card (GPU timestamps, calibrated against the host clock), read after each
-  // replayed step and summed (the stamps add ~200 launches per card).
+  // replayed step and summed (the stamps add ~200 launches per card). A selection (DecSelect) stamps less: with
+  // XEN_DEC_PROFILE_LAYER only that layer's modules (~10 launches per card; the other modules stay 0, the span is the
+  // whole step's and the launches are that layer's), with XEN_DEC_PROFILE_ROWS only the steps of that row shape (the
+  // other steps carry no stamp and are not counted).
   struct DecProfile {
     int steps = 0;
     double ms[kMaxCards][StepProfile::kParts] = {};  // [card][part] per step
     double span[kMaxCards] = {};             // first -> last stamp per step
-    double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
+    double moe[kMaxCards][StepProfile::kMoeLaunches] = {};  // [card][part] MoE (StepProfile::moe_name)
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
@@ -797,6 +810,9 @@ class Model {
     return d;
   }
   void dec_profile_reset() { dp_ = DecProfile{}; }
+  // The log lines of the steps counted since the last reset (the server's: one per 512 replayed steps), then a reset.
+  // For a measurement's end: no step counted prints nothing. The destructor calls it. No device work.
+  void dec_profile_flush();
 
   // The greedy tokens of the last step (both cards agree by construction; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -1260,12 +1276,15 @@ class Model {
   uint64_t *pf_stamps_[kMaxCards] = {};  // XEN_PF_PROFILE=3 stamp words per card, allocated on first use
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
   static constexpr int kDecStampWords = 1024;
-  // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts
-  // (kMarkMoe - j, j < kMoeStamped) and the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped).
-  static constexpr int kMoeStamped = 3;
-  static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
-  static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
+  // The marks (dec_marks_; dec_profile.hpp): kMarkMoe - the kernels::MoeStamp id, kMarkQsa - the stage.
+  static constexpr DecMarks kDecMarks{kernels::kMoeStampsMax, kernels::kQsaStamped};
+  static constexpr int kMarkMoe = kDecMarks.moe(), kMarkQsa = kDecMarks.qsa();
   bool dsprof_ = false;
+  DecSelect dsel_;  // XEN_DEC_PROFILE_LAYER, XEN_DEC_PROFILE_ROWS
+  // submit_step's place for the selection: whether the step carries stamps (its rows), and the layer whose modules
+  // come next (-1 = outside the layers).
+  bool dec_step_ = false;
+  int dec_layer_ = -1;
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)
@@ -1283,7 +1302,9 @@ class Model {
   };
   DecPending dec_pend_;
   void dec_stamp(int c, int part);
+  void dec_layer(int l);
   [[nodiscard]] uint64_t *dec_inner_stamps(int c, int mark0, int n);
+  [[nodiscard]] uint64_t *dec_moe_stamps(int c);
   void dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards], const sycl::event (&cal)[kMaxCards][2]);
   void dec_finish();  // the pending step's stamps into dp_ (the step has ended)
   bool profiling_ = false;
@@ -1311,6 +1332,10 @@ class Model {
   double graphs_ms_ = 0;
   int32_t seg_words_[kernels::kMaxSegs * kernels::kSegRec] = {};  // this step's segment records (host build)
   float *lg_host_ = nullptr;    // pinned [cards][Head:kRows][vocab / cards], the host copy of a step's logits
+  // logprob_stats, pinned, on first use: the rows' targets the cards' gather reads [buf_rows], and each card's record
+  // of their logits [cards][buf_rows]
+  int32_t *lp_tgt_ = nullptr;
+  float *lp_xt_host_ = nullptr;
   int32_t *seg_pin_ = nullptr;  // their pinned copy, the source of the step's first command
   std::vector<kernels::MoeEvents> moe_ev_[kMaxCards];  // [card][layer], last step (when profiling)
   struct Mark {

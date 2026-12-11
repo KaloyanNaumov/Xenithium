@@ -52,7 +52,11 @@ class Fabric {
   // 64-byte pieces read back as zeros or stale words, no timeout: a two-card exchange of 20,000 rounds x 64 slots
   // got 68-4,000 wrong slots per run, 0 once exported). Mailboxes only: peer residency may mirror the buffer
   // into host RAM (compute-runtime #968), so keep these small.
-  void *alloc_mailbox(size_t r, size_t bytes);
+  // With host_mailbox, use pinned host USM inside the same native context.
+  void *alloc_mailbox(size_t r, size_t bytes, bool host_mailbox = false);
+  // With all users idle, save the initial contents of host mailboxes or restore a saved image.
+  void mail_seal();
+  void mail_restore();
   // Readies device memory of rank r (from alloc, at least kPeerCopyReadyBytes) for copies that the other ranks' queues
   // make into it (the four-card copy path, kernels/comm/wire.hpp). The first copy a card makes into another card's
   // plain allocation has the runtime export it, import and bind it on the copying card, and the host blocks until the
@@ -66,6 +70,9 @@ class Fabric {
   void ready_for_peer_copies(size_t r, std::span<void *const> ps);
   static constexpr size_t kPeerCopyReadyBytes = 64;  // one cache line
   void release(void *ptr);
+  // Waits until each card's compute queue and copy queue are idle. A model's own queues (side, snapshot) are the
+  // model's to wait (Model::drain).
+  void drain();
 
   // Driver's answer, not a promise: a peer copy across VMM blocks can still hang
   // (compute-runtime #995), which is exactly what the probe is for.
@@ -83,6 +90,14 @@ class Fabric {
   std::vector<sycl::queue> compute_;
   std::vector<l0::Queue> copy_;
   std::unordered_map<void *, ze_ipc_mem_handle_t> exported_;  // alloc_mailbox's exports, put back on release
+  struct HostMail {
+    void *ptr;
+    size_t bytes;
+    bool sealed = false;
+    uint32_t fill = 0;
+    std::vector<std::byte> image{};
+  };
+  std::vector<HostMail> mail_;
 };
 
 }  // namespace xenithium

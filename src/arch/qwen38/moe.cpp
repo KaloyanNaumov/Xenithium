@@ -2,6 +2,7 @@
 
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
+#include "xenithium/kernels/moe/moe_i8.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,10 @@ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp,
     if (!tp) throw std::runtime_error("qwen38 moe: FP8 experts run the expert TP layout only (moe_tp)");
     return kernels::moe_fp8_blob(cfg.hidden, cfg.moe_inter, cards, stride);
   }
+  if (cfg.int8_experts()) {
+    if (!tp) throw std::runtime_error("qwen38 moe: int8 experts run the expert TP layout only (moe_tp)");
+    return kernels::moe_i8_blob(cfg.hidden, cfg.moe_inter, cards, stride);
+  }
   const ExpertLayout full = ExpertLayout::of(cfg);
   if (stride) *stride = full.stride;
   return tp ? kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards, stride) : moe_blob_layout(full);
@@ -30,7 +35,8 @@ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp,
 kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp) {
   kernels::MoeShape s{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
   s.tp = tp;
-  s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
+  // FP8: W8A16 (kernels/moe/moe_fp8.hpp); int8: W8A16, and W8A8 for prompt reads on request (kernels/moe/moe_i8.hpp)
+  s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : cfg.int8_experts() ? kernels::MoeWeightFormat::i8 : kernels::MoeWeightFormat::w4;
   return s;
 }
 

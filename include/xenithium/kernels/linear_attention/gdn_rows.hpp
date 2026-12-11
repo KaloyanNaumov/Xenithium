@@ -11,13 +11,14 @@
 // c = bf16(silu(taps)). Then the final window -> win_out
 // 5 state one work-group per value head, item i owns value rows [4 i, 4 i + 4) of S: rows in
 // order, S *= decay; d = (v - S k) beta; S += d k^T; o = bf16(S q) for new rows. No
-// item reads another's S rows, so the loop has no barrier. S written once at the end.
+// item reads another's S rows, so the recurrence has no barrier. S written once at the end.
 // With GdnRowsState:pos >= 0, full chunks of 64 rows at absolute positions
 // that are multiples of 64 run on the chunked DPAS scan (gdn_scan.hpp); the rows before
 // the first boundary and after the last full chunk stay on this row core.
-// 6 norm per (row, value head): gated RMSNorm -> y bf16 [m][val_w]
-// (on the chunked scan the scan's rows are normed inside the scan, gdn_scan.hpp;
-// this step then covers only the row core's lead / trail rows)
+// 6 norm per (row, value head): gated RMSNorm -> y bf16 [m][val_w], inside step 5's launches: the
+// row core stages 32 rows' o in shared local memory and, after one barrier, each item norms
+// one of them; the scan norms its rows (gdn_scan.hpp). No o row reaches memory. Without
+// GdnRowsScratch:fused_norm the row core stores its rows' o and a launch of its own norms them.
 // 7 out pf_dense (int8 [hidden][val_w]) -> fp32 partials, then the two-card sum
 // Afterwards the state is committed through the last row: the next decode step must replay
 // nothing (accept 0) and read the window from win_out.
@@ -38,8 +39,9 @@ namespace xenithium::kernels {
 
 // The stages of a GDN prefill call in launch order (GdnRowsScratch:trace): projections = qkvz + the a | b dots, prep =
 // the conv / prep / gate launch and the windows, scan pre = the chunked scan's per-chunk precompute (gdn_scan.hpp: T^-1,
-// Uv, Wk, Qg, Kt, M), state = the recurrent core (row core and the chunked scan's serial part, with the scan's folded
-// norm), norm = the row core rows' gated norm, out = the out projection, the split's send and the sum.
+// Uv, Wk, Qg, Kt, M), state = the recurrent core (row core and the chunked scan's serial part, with their rows' gated
+// norm), norm = the row core rows' gated norm as a launch of its own (only without GdnRowsScratch::fused_norm), out =
+// the out projection, the split's send and the sum.
 enum class GdnStage : int { projections, prep, scan_pre, state, norm, out, kCount };
 const char *gdn_stage_name(GdnStage s);
 using GdnTrace = StageTrace<static_cast<int>(GdnStage::kCount)>;
@@ -52,13 +54,17 @@ struct GdnRowsScratch {
   float *kn = nullptr;  // [rows_max + 4][key_w]
   float *gate = nullptr;  // [rows_max + 4][2 vh]: decay | beta
   float *lgate = nullptr;  // [rows_max + 4][vh]: ln decay (the chunked scan's g)
-  gdn_bf16 *o = nullptr;  // [rows_max][val_w]
+  gdn_bf16 *o = nullptr;  // [rows_max][val_w]; read and written only without fused_norm
   gdn_bf16 *y = nullptr;  // [rows_max][val_w]
   float *partial = nullptr;  // [rows_max][hidden]
   GdnScanScratch scan;  // gdn_scan_sizes(shape, rows_max)
   PfA8 a8;  // set = the qkvz and out GEMMs run W8A8 (pf_dense.hpp)
   bool qkvz_ready = false;  // yq already holds x's qkvz projection (the caller ran it in row parts)
   bool out_later = false;  // gdn_rows stops with the gated rows in y; the caller runs gdn_rows_out
+  // The row core norms its rows itself (step 6 inside step 5's launch). false = the two launches it replaced, the row
+  // core storing o and the norm reading it: the same bits, one launch more per call (qwen38: XEN_UNFUSED,
+  // util/fused.hpp).
+  bool fused_norm = true;
   // The projections' input prepared by the rows' owners (four cards' rows by owner): x8 = x quantised per row for the
   // W8A8 qkvz (PfA8::ready, row: q / s at this call's rows; pf_a8_quantize), ab_in = the a | b dots of this card's heads
   // (gdn_rows_ab's [a | b] per row, the call's rows at row stride ab_ld). With both set gdn_rows reads x for neither.

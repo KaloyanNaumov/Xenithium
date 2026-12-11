@@ -8,6 +8,7 @@
 
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/moe/moe.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -108,12 +109,12 @@ sycl::event hc_combine_at(sycl::queue &q, const HcShape &s, RowRange own, HcStat
 }
 
 HcEvents hc_mixer(sycl::queue &q, const HcShape &s, int rows, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &sc,
-                  hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit) {
-  return hc_mixer_at(q, s, RowRange{0, rows}, st, block, w, sc, out, path, down_ksplit, up_ksplit);
+                  hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit, HcPending pending) {
+  return hc_mixer_at(q, s, RowRange{0, rows}, st, block, w, sc, out, path, down_ksplit, up_ksplit, pending);
 }
 
 HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &sc,
-                     hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit) {
+                     hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit, HcPending pending) {
   if (w.down.k != s.width() || w.down.n < s.lowrank || w.up.n != s.width() || w.up.k != s.lowrank)
     throw std::invalid_argument("hc_mixer: weight shapes do not match the mixer");
   if (block && st.lora_ld < s.lowrank + s.streams) throw std::invalid_argument("hc_mixer: no injection logits pending for the combine");
@@ -128,8 +129,16 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
   const float *inj = block ? st.lora[st.lcur] + r0 * st.lora_ld : nullptr;
   float *lora = st.lora[st.lcur ^ 1] + r0 * w.down.n;
   hc_bf16 *o = out + r0 * s.hidden;
-  e.norm = path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
-                                 : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
+  if (pending.on()) {
+    const hc_bf16 *sum_out = pending.pair ? pending.pair->out : pending.moe->out;
+    if (path != HcPath::three || !blk || sum_out != blk || (pending.pair ? pending.pair->rows : pending.moe->rows) != rows)
+      throw std::invalid_argument("hc_mixer: a pending sum needs the fast path and writes the block's rows");
+    e.norm = pending.pair ? hc_pair_sum_combine_norm(q, s, *pending.pair, res, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
+                          : moe_combine_norm(q, *pending.moe, s, res, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
+  } else {
+    e.norm = path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
+                                   : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
+  }
   e.down = dense_gemm(q, rows, sc.xn, w.down, lora, down_ksplit);
   st.lcur ^= 1;
   st.lora_ld = w.down.n;

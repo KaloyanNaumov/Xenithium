@@ -47,8 +47,8 @@ bool holds_trained_bank(const std::string &dir) {
 std::optional<st::PathVerdict> check_model_path(st::PathRole role, const std::string &dir) {
   switch (role) {
     case st::PathRole::mtp:
-      if (is_file(dir + "/mtp-dense.safetensors")) return std::nullopt;
-      return st::PathVerdict{.message = "no mtp-dense.safetensors: not an MTP drafter checkpoint?", .warning = true};
+      if (is_file(dir + "/mtp-dense.safetensors") || is_file(dir + "/mtp-00.safetensors")) return std::nullopt;  // qwen38's, glm53's sidecar
+      return st::PathVerdict{.message = "no mtp-dense.safetensors (qwen38) or mtp-00.safetensors (glm53 sidecar): not an MTP drafter?", .warning = true};
     case st::PathRole::block_drafter:
       if (names_block_drafter(dir)) return std::nullopt;
       return st::PathVerdict{.message = "config.json names no block drafter (" + arch::block_drafter_arch_names() + ")", .warning = true};

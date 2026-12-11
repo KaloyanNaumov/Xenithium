@@ -134,9 +134,13 @@ xenithium_tool(xenithium-kl HOST SOURCES kl/main.cpp LIBS xenithium_eval)
 
 xenithium_tool(xenithium-quant HOST SOURCES quant/main.cpp LIBS xenithium_model)
 
+# The GLM-5.3-Flash MTP sidecar: block 45 from the GGUF, its routed experts stored again as IQ4_XS / Q6_K (arch/glm53/mtp_drafter.hpp).
+xenithium_tool(xenithium-glm53-mtp-pack HOST SOURCES glm53_mtp_pack/main.cpp LIBS xenithium_model Threads::Threads)
+target_compile_options(xenithium-glm53-mtp-pack PRIVATE -O3)
+
 # Offline bake (docs: references/offline-bake.md in the engine skill).
 xenithium_tool(xenithium-bake
-  SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp
+  SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp bake/gguf_pack.cpp bake/gguf_pack_ds41.cpp
   LIBS xenithium_quant_gpu xenithium_quant xenithium_arch xenithium_model xenithium_eval)
 
 # Host reference of the MTP drafter, scored on the target's hiddens (probe --hidden-out).
@@ -147,9 +151,12 @@ target_compile_options(xenithium-mtp-ref PRIVATE -O3)
 xenithium_tool(xenithium-lookahead HOST SOURCES lookahead/main.cpp LIBS xenithium_model)
 target_compile_options(xenithium-lookahead PRIVATE -O3)
 
+# Replays recorded decode routes through the live exchange's policy (model::Placement): the hit rate for each copy limit.
+xenithium_tool(xenithium-xchg-replay HOST SOURCES probe/xchg_replay.cpp LIBS xenithium_model)
+
 # Benchmarks and gates on the cards: one subcommand per op / model (tools/probe/main.cpp lists them).
 xenithium_tool(xenithium-probe
-  SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
+  SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/wirelat.cpp probe/launch.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
           probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
-          probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp
+          probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp probe/glm53.cpp probe/deepseek41.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)

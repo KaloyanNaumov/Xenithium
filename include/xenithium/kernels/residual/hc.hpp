@@ -61,6 +61,15 @@ sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *l
 bool hc_sum_norm_supported(const HcShape &s);
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn);
+// hc_combine_norm_fast with a pending block that is still a decode mailbox sum its producer left pending (comm/wire.hpp
+// PairSum; block = sum.out): one launch runs pair_reduce's exchange in a work-group per row (comm/row_sum.hpp: the same
+// slots and words, so a peer card may run pair_reduce), writes the rounded sum to sum.out as pair_reduce does and
+// combines + norms from it: the same bits as pair_reduce + hc_combine_norm_fast, one launch less.
+// hc_pair_sum_supported: 4 streams of hidden 2048 or 2560 and the fp32 mailbox of two or four cards
+// (row_sum.hpp, pair_sum_in_mixer).
+bool hc_pair_sum_supported(const HcShape &s, const PairWire *wire);
+sycl::event hc_pair_sum_combine_norm(sycl::queue &q, const HcShape &s, const PairSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
+                                     const hc_bf16 *norm_w, hc_bf16 *xn);
 // ---- one whole mixer ------------------------------------------------------------------------
 struct HcWeights {
   const hc_bf16 *norm = nullptr;  // [S * hidden]
@@ -97,17 +106,26 @@ struct HcEvents {
   sycl::event down_gemm;
   std::optional<sycl::event> up_gemm;
 };
+struct MoeCombine;
+// A mixer's block that is still a sum its producer left pending (block = the sum's out, its rows the mixer's): the
+// mixer's first launch then runs the sum, writes the rounded block where the producer's own launch would and combines
+// + norms from it. The same bits, one launch less. The fast path, on the shapes and wires the launch takes. One of:
+struct HcPending {
+  const PairSum *pair = nullptr;  // a decode mailbox sum (qsa_decode / gdn_decode): hc_pair_sum_combine_norm
+  const MoeCombine *moe = nullptr;  // a decode step's MoE combine with its sum (moe/moe.hpp): moe_combine_norm
+  bool on() const { return pair || moe; }
+};
 // [combine with the pending block (non-null) and the injection logits in st.lora[st.lcur]
 // +] norm -> down(|inject) -> silu -> up -> gate mix -> out. Falls back to the unfused path
 // when the shape does not support the fast one.
 HcEvents hc_mixer(sycl::queue &q, const HcShape &s, int rows, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &scratch,
-                  hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0);
+                  hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0, HcPending pending = {});
 // The same mixer on rows `own` of the state (res, the injection logits, the down output), of block and of out; the
 // scratch from its start. For a card that runs only the rows of a step it owns (comm/wire.hpp, rows by owner): each row
 // gets hc_mixer's bits. The down GEMM writes its whole row shape, so the state's buffers must hold
 // own.lo + row_shape(own.rows) rows, and the rows past own.hi it overwrites must be this card's to lose.
 HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &scratch,
-                     hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0);
+                     hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0, HcPending pending = {});
 // Standalone combine (no norm): a block that adds to the multi-stream state itself (PLE)
 // needs the pending combine materialised first. Writes res[cur ^ 1] and flips. Any row count
 // (decode: rows past `rows` up to 4 are carried over; prefill: exactly `rows`).

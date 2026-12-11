@@ -18,7 +18,7 @@ constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}};
 constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
 constexpr Choice kStepRowsChoices[] = {{"0", "the model's (qwen35 32; qwen38 16, 64 on four cards)"}, {"32", "32 (8 for llama / flint)"},
-    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38, four cards)"}, {"128", "128 (qwen38, four cards, many agents)"}};
+    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38: four cards, or two with 8-bit experts)"}, {"128", "128 (qwen38, four cards, many agents)"}};
 constexpr Choice kSegRowsChoices[] = {{"16", "16 (16-block drafter; the default)"}, {"8", "8 (8-block drafter)"}};
 constexpr Choice kDraftDepthsChoices[] = {{"", "built-in table (7,7,4,3,1,1,1,1)"}, {"15,7,4,3"}, {"15,7"}, {"7,3"}};
 constexpr Choice kDrafterWideChoices[] = {{"0", "off"}, {"5"}, {"7"}};
@@ -36,7 +36,7 @@ constexpr Setting kEntries[] = {
      .brief = "qwen38: the MTP drafter checkpoint for speculative decoding. It guesses several tokens and the model checks them in one step.\n"
          "\n"
          "`empty`  off\n"
-         "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one)\n"
+         "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one); glm53: its block-45 sidecar in the model folder's `mtp`\n"
          "\n"
          "Gives: + decode speed at 1-2 streams.\n"
          "Takes: - decode speed from about 4 streams (the checks crowd the step), - VRAM: about 0.7 GiB per card, taken from the hot experts.\n"
@@ -192,7 +192,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`0`  the default: the model's. 32 on qwen35. qwen38: 64 on four cards, 16 on one or two\n"
          "`128`  qwen38 on four cards only: 48 and more streams guess in one 128-row step\n"
-         "`64`  qwen38 on four cards only: 9 and more streams guess deeper in one 64-row step\n"
+         "`64`  qwen38 on four cards: 9 and more streams guess deeper in one 64-row step. On two cards: FP8 / int8 experts only\n"
          "`32`  6-16 streams guess deeper in one wider step\n"
          "`16`  narrow steps\n"
          "`8`  every step on the 8-row kernels; needs `XEN_SLOTS` 8 or fewer\n"
@@ -377,6 +377,22 @@ constexpr Setting kEntries[] = {
         "off by default.<br><br>Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low "
         "single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as "
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+    // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_MTP_BATCH_DEPTH", .label = "Batched MTP depth (GLM-5.3)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter and 2 or more slots: how many tokens the drafter guesses for each stream while several streams "
+         "generate. Empty: the engine picks 0, 1 or 2 for each stream count from its step times. 1 or 2: always that many. 0: no guesses while "
+         "several streams generate, and one drafter state for all slots.\n"
+         "\n"
+         "Takes: - VRAM: with a value other than 0, each slot keeps its own drafter cache and KDA copy, so fewer experts fit in VRAM."},
+    {.key = "XEN_MTP_GRAPH", .label = "MTP draft graphs (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: the launches of a draft call run as one recorded graph per card. On by default; `0`: eager "
+         "launches."},
+    {.key = "XEN_MTP_NORM_FUSE", .label = "MTP fused norms (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: in a draft call, the drafting segments' last-row norms run as one launch and a block's two input "
+         "norms as one grid. The same sums in the same order. On by default; `0`: the single launches."},
 };
 
 }  // namespace

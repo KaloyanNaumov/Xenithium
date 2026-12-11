@@ -40,7 +40,7 @@ constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 tru
 // The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards take the 64-row shape: the
 // budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
 // few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
-// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in).
+// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in: 32, and on two cards with 8-bit experts 64).
 constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
 int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
 // The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
@@ -53,10 +53,22 @@ int step_rows_cap_of(const serve::Options &o) {
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
 // cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
 // change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks. FP8 experts have
-// one form, W8A16 (experts_option_conflict refuses the int4 forms).
+// one form, W8A16 (experts_option_conflict refuses the int4 forms); int8 experts take theirs from --w8-expert-act.
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 && !c.fp8_experts() ? "w4a8" : "w4a16";
+  return o.tp == 4 && !c.w8_experts() ? "w4a8" : "w4a16";
+}
+
+// ModelOptions::prefill_moe_a8: the int4 experts' W4A8 (--prefill-moe), or the int8 experts' W8A8 (--w8-expert-act int8).
+bool prefill_moe_a8_of(const serve::Options &o, const Config &c) {
+  const bool w8a8 = o.w8_expert_act == "int8";
+  if (w8a8 && !c.int8_experts())
+    throw serve::OptionError(backend_rule(BackendRule::experts), "--w8-expert-act int8 needs int8 experts (xenithium-bake rtn --bits 8); this checkpoint has none");
+  if (!c.int8_experts()) return prefill_moe_of(o, c) == "w4a8";
+  if (o.prefill_moe == "w4a8")
+    throw serve::OptionError(backend_rule(BackendRule::experts),
+                             "int8 experts have no W4A8 form (--prefill-moe w4a8; take auto, and --w8-expert-act int8 for int8 activations)");
+  return w8a8;
 }
 
 // --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),
@@ -92,16 +104,16 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
   if (!kernels::qsa_pf_xmx_fits(s))
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
-                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at " + std::to_string(kernels::kQsaPfXmxGroup) +
-                             " q heads per kv head on a card without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) +
-                             " q heads per kv head at --tp " + std::to_string(o.tp) + ": take simd");
+                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at 8 or 6 q heads per kv head on a card "
+                             "without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) + " q heads per kv head at --tp " +
+                             std::to_string(o.tp) + ": take simd");
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
+  mo.step_rows_cap = step_rows_cap_of(o);  // 64-row steps (four cards, or two with 8-bit experts) or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
@@ -116,7 +128,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
   mo.ple_read_ahead = o.ple_read_ahead;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg)) == "w4a8";
+  mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg));
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
@@ -295,7 +307,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                    .process_gib = util::kLoadHostOverheadGib,
                    .keep_gib = util::kHostKeepGib,
                    // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)
-                   .load_peak_gib = (reads_experts_ahead(o.model_dir, mo.moe_tp, cards) ? kExpertReadAhead * expert_read_bytes_per_layer(c) / G : 0.0) +
+                   .load_peak_gib = (reads_experts_ahead(o.model_dir, mo.moe_tp, cards, c.int8_experts()) ? kExpertReadAhead * expert_read_bytes_per_layer(c) / G : 0.0) +
                                     kLoadStagingGibPerCard * cards},
           .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }
@@ -345,7 +357,10 @@ class Backend final : public serve::Backend {
     if (m.has_dflash())  // --drafter-feature
       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
-    const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config());
+    const std::string_view pf_moe = m.config().fp8_experts()    ? "w8a16 (FP8 experts)"
+                                    : !m.config().int8_experts() ? prefill_moe_of(o_, m.config())
+                                    : o_.w8_expert_act == "int8" ? "w8a8 (int8 experts, --w8-expert-act int8)"
+                                                                 : "w8a16 (int8 experts)";
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     if (ls.prefill_fetch > 0)  // --prefill-fetch
@@ -383,6 +398,7 @@ class Backend final : public serve::Backend {
   // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards keep
   // 12 ms with the stall budget's calls
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
+  void drain() override { model_->drain(); }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     if (!warmup) return;

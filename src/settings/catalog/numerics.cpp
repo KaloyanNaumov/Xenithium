@@ -8,6 +8,7 @@ namespace xenithium::settings::entries {
 namespace {
 
 constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-fast"}};
+constexpr Choice kW8ExpertActChoices[] = {{"bf16", "bf16 (W8A16, the same numerics as generation)"}, {"int8", "int8 (W8A8, numerics change)"}};
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
@@ -60,6 +61,18 @@ constexpr Setting kEntries[] = {
          "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`.\n"
          "Takes (`w4a8`, `w4a16-fast`): - exactness: the output changes slightly.\n"
          "Note: on two cards `w4a8` reads the prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card slower."},
+    {.key = "XEN_W8_EXPERT_ACT", .flag = "--w8-expert-act", .label = "Prefill int8 expert activations", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kW8ExpertActChoices}, .bind = bind<&serve::Options::w8_expert_act>(), .value_hint = "bf16|int8",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics,
+     .brief = "qwen38, int8 experts (`xenithium-bake rtn --bits 8`): precision of the expert activations while reading the prompt.\n"
+         "\n"
+         "`bf16`  W8A16, the same numerics as generation (the default)\n"
+         "`int8`  W8A8: each row's input and its gated intermediate become int8 codes with one scale per 128 / 64 values, and the experts "
+         "multiply on integer XMX\n"
+         "\n"
+         "Takes (int8): - exactness: the output changes slightly; VRAM for the codes and scales.\n"
+         "Note: the server refuses `int8` on a checkpoint whose experts are not int8. Generation always runs W8A16.\n"
+         "Output: a numerics change with `int8`."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
@@ -451,8 +464,8 @@ constexpr Setting kEntries[] = {
      .brief = "qwen38: the kernel of the prompt's attention.\n"
          "\n"
          "`simd`  widens the stored KV to bf16 and multiplies in bf16\n"
-         "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8-v4 and 8 query heads per KV head on a card, as "
-         "Qwen4 on one or two cards; the server refuses it otherwise)\n"
+         "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8-v4 and 8 or 6 query heads per KV head on a card: "
+         "Qwen4 on one or two cards, Flash-Next on four with `XEN_KV_SPLIT` heads; the server refuses it otherwise)\n"
          "\n"
          "Gives (xmx): + prompt reading speed.\n"
          "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"

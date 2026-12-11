@@ -16,7 +16,7 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint glm53 deepseek41 CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()
@@ -41,7 +41,9 @@ target_link_libraries(xenithium_settings PUBLIC xenithium_util)
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
+  text/chat/template_glm53.cpp
+  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_deepseek41.cpp
+  text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
@@ -58,6 +60,7 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
   model/weights_id.cpp  # GET /v1/models/{id} weights_id
+  model/gguf.cpp model/gguf_dequant.cpp
   load/dense_layout.cpp
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)

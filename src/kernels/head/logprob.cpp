@@ -11,6 +11,7 @@ constexpr int kLpItems = 1024;
 
 template <class T, bool XT_DEV>
 class LogprobStats;
+template <class T>
 class LogprobTargets;
 
 // Order-preserving 16-bit image of a bf16 (bits b), as the pick's: -0 -> +0, NaN -> lowest.
@@ -148,6 +149,16 @@ sycl::event stats(sycl::queue &q, const T *logits, int ld, int rows, int n, int 
   });
 }
 
+// T = float or bf16: the stored value either way.
+template <class T>
+sycl::event targets_of(sycl::queue &q, const T *logits, int ld, int rows, int n, int col_base, const int32_t *targets, float *xt) {
+  if (rows < 1 || n < 1 || ld < n) throw std::invalid_argument("logprob_targets: shape");
+  return q.parallel_for<LogprobTargets<T>>(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> id) {
+    const int r = static_cast<int>(id[0]), t = targets[r];
+    xt[r] = t >= col_base && t < col_base + n ? static_cast<float>(logits[static_cast<size_t>(r) * ld + (t - col_base)]) : 0.f;
+  });
+}
+
 }  // namespace
 
 sycl::event logprob_stats(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, int top, const LpArgs &a, float *rec) {
@@ -162,11 +173,11 @@ sycl::event logprob_stats_rows(sycl::queue &q, const sycl::ext::oneapi::bfloat16
 }
 
 sycl::event logprob_targets(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *logits, int ld, int rows, int n, int col_base, const int32_t *targets, float *xt) {
-  if (rows < 1 || n < 1 || ld < n) throw std::invalid_argument("logprob_targets: shape");
-  return q.parallel_for<LogprobTargets>(sycl::range<1>(static_cast<size_t>(rows)), [=](sycl::id<1> id) {
-    const int r = static_cast<int>(id[0]), t = targets[r];
-    xt[r] = t >= col_base && t < col_base + n ? static_cast<float>(logits[static_cast<size_t>(r) * ld + (t - col_base)]) : 0.f;
-  });
+  return targets_of(q, logits, ld, rows, n, col_base, targets, xt);
+}
+
+sycl::event logprob_targets(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, const int32_t *targets, float *xt) {
+  return targets_of(q, logits, ld, rows, n, col_base, targets, xt);
 }
 
 }  // namespace xenithium:kernels

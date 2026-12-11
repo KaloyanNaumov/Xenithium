@@ -18,11 +18,16 @@ constexpr double kOneDnnMinChunk = 2048;
 // More slots than this need four cards.
 constexpr double kTwoCardMaxSlots = 16;
 
+// 128-row steps need four cards. 64-row steps take four cards, or two with 8-bit experts (the model knows its
+// checkpoint's experts and refuses the int4 ones on two cards at load).
 bool wide_step_rows_two_cards(const st::View &v) {
-  const std::string_view rows = v.get("XEN_STEP_ROWS");
-  return (rows == "64" || rows == "128") && v.get("XEN_Q38_TP") != "4";
+  const std::string_view rows = v.get("XEN_STEP_ROWS"), tp = v.get("XEN_Q38_TP");
+  return (rows == "128" && tp != "4") || (rows == "64" && tp != "4" && tp != "2");
 }
-std::string wide_step_rows_text(const st::View &v) { return std::string(v.get("XEN_STEP_ROWS")) + "-row steps need four cards: XEN_Q38_TP 4"; }
+std::string wide_step_rows_text(const st::View &v) {
+  if (v.get("XEN_STEP_ROWS") == "128") return "128-row steps need four cards: XEN_Q38_TP 4";
+  return "64-row steps need four cards, or two with FP8 / int8 experts: XEN_Q38_TP 4 or 2";
+}
 
 std::vector<st::Rule> option_rules() {
   const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MODEL")});

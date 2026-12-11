@@ -109,6 +109,12 @@ class ChatFormat {
   // A tool message's text parts reach a Jinja template joined with "\n" into one part (the usual rule for chat templates);
   // false keeps them apart (Qwen4's template concatenates them, as its encoder does).
   virtual bool join_tool_parts() const { return true; }
+  // The request's thinking state: the one call the server makes. A template that also reads other chat_template_kwargs
+  // (kwargs: the request's object, or null) overrides it; the default is thinking_with_effort.
+  virtual bool thinking_of(const json::Value *enable_thinking, const json::Value *kwargs, const json::Value *reasoning_effort) const {
+    (void)kwargs;
+    return thinking_with_effort(enable_thinking, reasoning_effort);
+  }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares

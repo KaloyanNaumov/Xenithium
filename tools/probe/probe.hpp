@@ -142,6 +142,8 @@ extern bool g_bucket_pre;
 
 // ---- subcommands ---------------------------------------------------------------------------------------------------
 int cmd_moe_run(const std::string &model, const std::string &layers, int iters, int threads);  // moe.cpp
+int cmd_wirelat(int iters);  // wirelat.cpp
+int cmd_launch(int iters);   // launch.cpp
 int cmd_gdn_run(const std::string &model, const std::string &layers, int iters, int threads);  // gdn.cpp
 int cmd_w4load(const std::string &model, const std::string &layers, int iters, int threads);  // qwen35.cpp
 int cmd_w4load_llama(const std::string &model, const std::string &layers, int iters, int threads, int tp);  // llama.cpp
@@ -180,6 +182,8 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
                   bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int kv_bytes, double stall_ms,
                   const std::string &mtp, int64_t hot = -1);  // serve.cpp
 int cmd_rank(int argc, char **argv);
+int cmd_glm53(int argc, char **argv);  // glm53.cpp
+int cmd_deepseek41(int argc, char **argv);  // deepseek41.cpp
 // The DFlash host-reference gate's view of a target (qwen35_dflash.cpp: qwen35's; dflash38.cpp: qwen38's).
 namespace xenithium::arch {
 class DFlash;

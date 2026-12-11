@@ -11,21 +11,26 @@ xenithium_kernel_family(gemm
   XL      w4a16_rows.cpp onednn_pf.cpp
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention
-  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp
+  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp mla.cpp csa.cpp csa_proj.cpp csa_index.cpp
   XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf_xmx.cpp
-  REF     qsa_ref.cpp)
+  REF     qsa_ref.cpp mla_ref.cpp csa_ref.cpp)
 xenithium_kernel_family(linear_attention
-  SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
-  XL      gdn_scan.cpp gdn_core16.cpp)
+  SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp kda.cpp
+  XL      gdn_scan.cpp gdn_core16.cpp
+  REF     kda_ref.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp
-  XL      moe_rows_gu.cpp moe_aff_rows.cpp
-  REF     moe_cpu.cpp fp8_experts.cpp)
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_i8.cpp moe_iq.cpp moe_pairs.cpp
+  XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_iq_rows.cpp
+  REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp moe_iq_ref.cpp moe_cpu_iq.cpp)
+# the IQ MoE kernels keep the written order of their products and sums (no reassociation; contraction stays): a row has
+# the same bits in every kernel that computes it (moe_iq.cpp, "one row, the same bits")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_iq.cpp PROPERTIES COMPILE_OPTIONS "-fno-associative-math")
 xenithium_kernel_family(residual
-  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp)
+  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp mhc.cpp
+  REF     mhc_ref.cpp)
 xenithium_kernel_family(embed
-  SOURCES embed_aff.cpp ple.cpp
-  REF     ple_ref.cpp)
+  SOURCES embed_aff.cpp ple.cpp engram.cpp
+  REF     ple_ref.cpp engram_ref.cpp)
 xenithium_kernel_family(head
   SOURCES head.cpp logprob.cpp)
 xenithium_kernel_family(drafter
@@ -38,6 +43,20 @@ xenithium_kernel_family(encoder
   REF     vit_ref.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# The 8-bit experts' kernels (moe/moe_fp8.cpp, moe/moe_i8.cpp) are compiled with -fp-model=precise. Every other kernel
+# file except encoder/vit.cpp has the compiler's default, the fast floating point.
+# Why: these kernels keep their written order (the scaled k sums, silu) in every row tier's instance. The fast floating
+# point groups products per instance, and a row's bits must not depend on the tier, the launch or the step's row count
+# that carries it (gate xenithium-test-moe-fp8: the kernel gates against the host references, the row-count gate).
+# The flag covers these two files only, so it costs nothing elsewhere. Their sums are DPAS chains and fmas the code
+# already orders, so the fast floating point may give the same bits there. No GPU gate has shown that yet.
+# XENITHIUM_W8_FP_FAST=ON compiles the two files on the fast floating point, to run that gate on it and to measure the
+# difference. Keep it OFF for a build that serves until the gate passes with it ON.
+option(XENITHIUM_W8_FP_FAST "The 8-bit expert kernels without -fp-model=precise (an experiment: gate xenithium-test-moe-fp8 first)" OFF)
+if(NOT XENITHIUM_W8_FP_FAST)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_fp8.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_i8.cpp
+                              PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+endif()
 
 # Weight packers and the exact CPU references: host code shared by kernels, loaders and tests.
 add_library(xenithium_pack STATIC pack.cpp ${XENITHIUM_KERNELS_REF})

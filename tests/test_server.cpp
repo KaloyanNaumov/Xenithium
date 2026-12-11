@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <future>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -5897,6 +5899,27 @@ void test_events_stream(const std::string &tokdir) {
   expect(kept_ticks >= 2, "console: an events stream asked with Connection: close keeps ticking (" + std::to_string(kept_ticks) + " ticks in 0.9 s)");
 }
 
+// The bounded wait of a clean stop (SIGTERM): a drain that returns lets the server free, one that throws or that
+// outlasts the limit does not, and the late one returns at the limit, not when the drain ends.
+void test_stop_wait() {
+  namespace sv = xenithium::serve;
+  using ms = std::chrono::milliseconds;
+  std::atomic<bool> ran{false};
+  expect(sv::wait_idle([&] { ran = true; }, ms(2000)) == sv::StopWait::idle && ran, "stop wait: a drain that returns is idle");
+  std::string why;
+  expect(sv::wait_idle([] { throw std::runtime_error("queue wait failed"); }, ms(2000), &why) == sv::StopWait::failed && why == "queue wait failed",
+         "stop wait: a drain that throws is failed, with its message");
+  auto release = std::make_shared<std::promise<void>>();
+  auto ended = std::make_shared<std::promise<void>>();
+  std::future<void> ended_f = ended->get_future();
+  const auto t0 = std::chrono::steady_clock::now();
+  const sv::StopWait late = sv::wait_idle([gate = release->get_future().share(), ended] { gate.wait(); ended->set_value(); }, ms(100));
+  const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  expect(late == sv::StopWait::late && took >= 100 && took < 1500, "stop wait: a drain that hangs is late at the limit (" + std::to_string(took) + " ms)");
+  release->set_value();  // the hung drain's thread ends before the test does
+  ended_f.wait();
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -6113,6 +6136,7 @@ int main() {
   test_requests_log(dir);
   test_events_stream(dir);
   test_drain(dir);
+  test_stop_wait();
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

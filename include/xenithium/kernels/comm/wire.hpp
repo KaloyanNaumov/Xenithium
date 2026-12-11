@@ -15,13 +15,14 @@
 #include <span>
 #include <sycl/sycl.hpp>
 
-#include "xenithium/kernels/rows.hpp"  // kMaxRows (kPairRows)
+#include "xenithium/kernels/comm/row_sum.hpp"  // kPairRows, pair_cols, the slot layout
+#include "xenithium/kernels/comm/wait_bound.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
 
 namespace xenithium::kernels {
 
 inline constexpr uint32_t kPairMailEmpty = 0xFFFFFFFFu;
-inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (rows.hpp): the inbox layout
 
 // The four-card form of the mailbox sums (qwen38 TP4). A wire whose quad is on sums over four cards by
 // recursive doubling: hop 1 with the partner (card ^ 1), hop 2 the pair's sum with the other pair (card ^ 2). Every card
@@ -29,6 +30,14 @@ inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (row
 // holds a slot region per hop (its words x kQuadHops, hop 2's region after hop 1's).
 inline constexpr int kWireCardsMax = 4;
 inline constexpr int kQuadHops = 2;
+
+// The first timed-out take's record (diagnostics; no cost on a take that succeeds). A host that keeps 16 words at a
+// wire's `error` arms it: error[kWireCapAt] = kWireCapArmed, the words between 0. The first take that times out on that
+// error word then leaves kWireCapWords words at error + kWireCapAt: kWireCapDone, the slot's address (low, high), the
+// message's words, its first and its last word as last read (the empty pattern = that word never came), 0, 0. An error
+// word that is not armed gets no record (mailbox_esimd.hpp: mail_capture).
+inline constexpr int kWireCapAt = 8, kWireCapWords = 8;
+inline constexpr uint32_t kWireCapArmed = 0xca970a11u, kWireCapDone = 0xca97d0e5u;
 struct WireQuad {
   int card = -1;                                  // this card in [0, 4); -1 = off (the two-card wire: peer_inbox)
   std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox, this card's included
@@ -116,7 +125,7 @@ struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
   uint32_t *peer_inbox = nullptr;  // the other card's
   uint32_t *error = nullptr;       // device word, 1 after a timed-out wait
-  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
+  uint64_t wait_cycles = step_wait_ticks();
   // The bf16 wire: each card sends bf16(p_self) and both write bf16(bf16(p_self) + bf16(p_peer))
   // (fp32 add): an all-reduce of bf16 partials, half the bytes. Both cards must agree.
   // Four cards (quad): hop 1 sends bf16(p), hop 2 the pair's fp32 sum: bf16((bf16 p0 + bf16 p1) + (bf16 p2 + bf16 p3)).
@@ -139,6 +148,23 @@ sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards
 // part fp32 [rows][n] (rows < `rows` read); out bf16 [rows][n]; rows 1..8. n % 64 == 0, n <= the inbox's n_max.
 sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire *wire, int parity,
                         sycl::ext::oneapi::bfloat16 *out);
+// The exchange pair_reduce runs on a wire (row_sum.hpp).
+inline SumWire sum_wire(const PairWire *w) {
+  if (!w) return SumWire::none;
+  if (w->owner.on()) return SumWire::owner;
+  if (w->quad.on()) return w->bf16 ? SumWire::quad_bf16 : SumWire::quad;
+  return w->i8 ? SumWire::pair_i8 : w->bf16 ? SumWire::pair_bf16 : SumWire::pair;
+}
+// pair_reduce's arguments, for a sum its producer leaves pending: qsa_decode / gdn_decode with `pending` set fill this
+// and skip their pair_reduce. The launch that reads `out` then runs the sum itself and writes `out` as pair_reduce does
+// (the mixer's combine + norm: residual/hc.hpp, HcPending), or the caller calls pair_reduce with these arguments.
+struct PairSum {
+  int rows = 0, n = 0;
+  const float *part = nullptr;
+  const PairWire *wire = nullptr;
+  int parity = 0;
+  sycl::ext::oneapi::bfloat16 *out = nullptr;
+};
 
 // Rows by owner (above). The fewest rows an owner launch takes: every card owns at least one.
 inline constexpr int kOwnerMinRows = kWireCardsMax;
@@ -151,17 +177,13 @@ sycl::event owner_mail_init(sycl::queue &q, uint32_t *inbox, size_t words);
 struct OwnerShare {
   OwnerMail mail;             // inboxes of owner_share_words(n_max) each
   uint32_t *error = nullptr;  // device word, 1 after a timed-out wait
-  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
+  uint64_t wait_cycles = step_wait_ticks();
   OwnerCopy copy{};           // on: shares of kOwnerShareCopyMinRows rows and more go by copies (the mailbox is not touched)
 };
 // buf bf16 [rows][n] on every card: this card's own rows (owner_rows) go to the other cards, their rows arrive in buf.
 // rows kOwnerMinRows..kPairRows, n % 128 == 0. parity: alternate per call on the same mailbox (or leave a sum between two
 // calls: a card's next owner sum completes only after every other card took the rows).
 sycl::event owner_share(sycl::queue &q, int rows, int n, sycl::ext::oneapi::bfloat16 *buf, const OwnerShare &share, int parity);
-// The columns one work-item of pair_reduce / pair_reduce_rows exchanges: its slot bytes
-// grow with the rows (64 columns at 1-2 rows, 512 B at 3-5, 1 KiB from 6; halved while n is not a multiple). Both cards
-// compute it from the same (rows, n, wire): their items line up.
-int pair_cols(int rows, int n, bool bf16);
 int pair_cols_i8(int rows, int n);  // the int8 wire's (PairWire::i8): 64 columns to 3 rows, 256 to 5, 512 to 19, 1,024 from 20; halved while n is not a multiple
 
 // ---- many rows (prefill) ---------------------------------------------------------------
@@ -172,7 +194,7 @@ struct PairRowsWire {
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
   int rows_max = 0, n_max = 0;
-  uint64_t wait_cycles = rt::wait_bound_cycles(4000);  // >= 4 s
+  uint64_t wait_cycles = prompt_wait_ticks();
   bool split = false;  // see pair_reduce_rows
   const PairSplitSend *send = nullptr;  // (split only): see PairSplitSend
   // the bf16 wire (bf16(own) sent packed, bf16(own) + bf16(peer) summed in fp32), as
@@ -221,7 +243,7 @@ struct PairSplit {
   // stalls the compute queue behind the copy.
   const uint32_t *seq_tab = nullptr;
   int rows_max = 0, n_max = 0;
-  uint64_t wait_cycles = rt::wait_bound_cycles(4000);  // >= 4 s
+  uint64_t wait_cycles = prompt_wait_ticks();
   // Diagnostic: null, or 4 words per split sum for the waits' own spans, as
   // GT-clock cycles (rdtsc): [0, 1] the wait for the peer's partial (entry, exit), [2, 3] the wait for
   // the peer's rows (pair_split_wait). Written by the wait kernels themselves: no events, no barriers.
@@ -239,6 +261,8 @@ struct PairSplit {
   int cards = 2, card = 0;
   float *recv_of[kWireCardsMax] = {};
   uint32_t *flags_of[kWireCardsMax] = {};
+  // Host-USM flag lines only: one caller-owned host USM word for peer copy readback.
+  uint32_t *flush_scratch = nullptr;
 };
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
 size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage

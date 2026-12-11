@@ -102,6 +102,8 @@ bool render_template_qwen4(const Value &messages, const std::vector<Message> &ms
 // The effective reasoning effort of Qwen4's (enable_thinking, reasoning_effort) table: "xhigh", "high", "low" or "off";
 // empty + err for a value or a pair the encoder rejects.
 std::string qwen4_effort(const text::ChatOptions &opt, std::string &err);
+bool render_template_glm53(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
+                           std::string &err);
 
 // ---- output parser ---------------------------------------------------------------------------------
 
@@ -225,3 +227,11 @@ std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools,
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 
 }  // namespace xenithium:text:chat:detail
+
+namespace xenithium::text {
+// GLM-5.3-Flash's format (template_glm53.cpp): its template rendered by hand + the GLM-4.7 parser, reasoning always on.
+std::unique_ptr<ChatFormat> make_glm53_chat_format();
+// DeepSeek-V4.1-Flash's format (parser_deepseek41.cpp): DSML tool calls + <think> reasoning; the prompt comes from the
+// checkpoint's chat_template.jinja (no built-in renderer).
+std::unique_ptr<ChatFormat> make_deepseek41_chat_format();
+}  // namespace xenithium:text

@@ -43,7 +43,10 @@ sycl::event logprob_stats(sycl::queue &q, const float *logits, int ld, int rows,
 sycl::event logprob_stats_rows(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *logits, int ld, int rows, int n, int col_base, int top, const float *xt,
                                float *rec);
 // xt[r] = the logit of targets[r] (device int32 [rows], global ids) when this card holds that column
-// (col_base <= t < col_base + n), else 0: the caller takes each row's value from the owning card.
+// (col_base <= t < col_base + n), else 0: the caller takes each row's value from the owning card. A row whose target
+// another card holds, or that has none (t < 0), is not read.
 sycl::event logprob_targets(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *logits, int ld, int rows, int n, int col_base, const int32_t *targets, float *xt);
+// The same over a decode step's fp32 logits: the value as stored (the caller rounds it to bf16, as logprob_stats does).
+sycl::event logprob_targets(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, const int32_t *targets, float *xt);
 
 }  // namespace xenithium:kernels

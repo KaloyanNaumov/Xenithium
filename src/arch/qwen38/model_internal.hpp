@@ -50,6 +50,7 @@ struct Model::Card {
   kernels::QsaScratch qsc;
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
+  float *lp_xt = nullptr;                                           // the rows' target logits [buf_rows] (logprob_stats, on first use)
   kernels::PleState ple_st;
   kernels::PleScratch ple_sc;
   // A decode step's rows by owner (four cards only): the owner sums' wires (pw / mw with their owner mailboxes on) and

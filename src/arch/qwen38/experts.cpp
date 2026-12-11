@@ -37,22 +37,24 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
 }
 
 double expert_read_bytes_per_layer(const Config &c) {
-  const double each = c.fp8_experts() ? 3.0 * c.hidden * c.moe_inter : static_cast<double>(ExpertLayout::of(c).stride);
+  const double each = c.w8_experts() ? 3.0 * c.hidden * c.moe_inter : static_cast<double>(ExpertLayout::of(c).stride);
   return static_cast<double>(c.experts) * each;
 }
 
-bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards) { return !(moe_tp && cards == 2 && native_blob_dir(model_dir)); }
+bool reads_experts_ahead(const std::string &model_dir, bool moe_tp, int cards, bool int8) {
+  return !(moe_tp && cards == 2 && native_blob_dir(model_dir, int8));
+}
 
-std::string native_expert_file(int layer) {
+std::string native_expert_file(int layer, bool int8) {
   char name[32];
-  std::snprintf(name, sizeof name, "/experts-L%02d.s4.tp2", layer);
+  std::snprintf(name, sizeof name, int8 ? "/experts-L%02d.w8r1.tp2" : "/experts-L%02d.s4.tp2", layer);
   return name;
 }
 
-std::optional<std::string> native_blob_dir(const std::string &model_dir) {
+std::optional<std::string> native_blob_dir(const std::string &model_dir, bool int8) {
   const std::string dir = model_dir + "/native";
-  if (std::filesystem::exists(dir + native_expert_file(0))) return dir;
-  if (std::filesystem::exists(dir + "/experts-L00.tp2"))
+  if (std::filesystem::exists(dir + native_expert_file(0, int8))) return dir;
+  if (!int8 && std::filesystem::exists(dir + "/experts-L00.tp2"))
     throw std::runtime_error(dir + " holds prepacked expert blobs in the older nibble order (experts-LNN.tp2); the engine reads the gate|up codes in the s4 order now: "
                              "rewrite them with `xenithium-bake pack-native --model <checkpoint> --out " + dir + "` (or remove the files to pack at load)");
   return std::nullopt;
@@ -98,6 +100,40 @@ void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck,
 k::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes) {
   auto f32 = [](const uint8_t *p) { return reinterpret_cast<const float *>(p); };
   return {.gate = bytes[0], .up = bytes[2], .down = bytes[4], .gate_s = f32(bytes[1]), .up_s = f32(bytes[3]), .down_s = f32(bytes[5])};
+}
+
+std::vector<const model::TensorInfo *> expert_tensors_i8(const model::Checkpoint &ck, const std::string &prefix, int expert) {
+  std::vector<const model::TensorInfo *> v;
+  const std::string p = prefix + std::to_string(expert) + ".";
+  for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
+    for (const char *part : {"weight", "weight_scale"}) v.push_back(&ck.at(p + proj + part));
+  return v;
+}
+
+void check_expert_i8(const k::I8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t) {
+  const int64_t H = lay.hidden, I = lay.inter;
+  const std::vector<int64_t> shp[6] = {{I, H}, {I}, {I, H}, {I}, {H, I}, {H}};
+  if (t.size() != 6) throw std::runtime_error("qwen38 int8 expert: want 6 tensors");
+  for (int i = 0; i < 6; ++i) {
+    const model::DType want = i % 2 ? model::DType::f32 : model::DType::i8;
+    if (t[static_cast<size_t>(i)]->dtype != want || t[static_cast<size_t>(i)]->shape != shp[i])
+      throw std::runtime_error(t[static_cast<size_t>(i)]->name + ": want " + (i % 2 ? "F32 [out]" : "I8 [out][in]") + " for the int8 expert layout");
+  }
+}
+
+void pack_expert_i8(const k::I8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, int card,
+                    uint8_t *out) {
+  const auto t = expert_tensors_i8(ck, prefix, expert);
+  check_expert_i8(lay, t);
+  std::array<const uint8_t *, 6> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = buf.data(*t[i]);
+  k::i8_pack_expert(lay, i8_expert_src(bytes), card, out);
+}
+
+k::I8ExpertSrc i8_expert_src(std::span<const uint8_t *const, 6> bytes) {
+  auto i8 = [](const uint8_t *p) { return reinterpret_cast<const int8_t *>(p); };
+  auto f32 = [](const uint8_t *p) { return reinterpret_cast<const float *>(p); };
+  return {.gate = i8(bytes[0]), .up = i8(bytes[2]), .down = i8(bytes[4]), .gate_s = f32(bytes[1]), .up_s = f32(bytes[3]), .down_s = f32(bytes[5])};
 }
 
 void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,

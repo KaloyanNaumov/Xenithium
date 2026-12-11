@@ -2,6 +2,11 @@
 // xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
 // Routed experts of every layer -> int4 g128 RTN (AutoRound's format at iters 0), written as
 // DIR/experts-LNN.safetensors in the qwen38-w4a16 names and layout (the export).
+// xenithium-bake rtn --bits 8 --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
+// Routed experts of every layer -> signed int8 with one fp32 scale per output row (format w8r1,
+// kernels/moe/i8_experts.hpp): DIR/experts-LNN.safetensors holds, per expert and projection, weight I8 [out][in] and
+// weight_scale F32 [out]. The shape comes from the source's config.json. Without --layers the MTP layer's experts
+// follow (DIR/experts-mtp.safetensors) when the source ships that layer.
 // xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR [--layer 0] [--experts 8]
 // Dequantised weights vs BF16 per expert: ours (RTN from BF16, through the export) and the
 // reference checkpoint's. Both must be a few % off BF16; a layout error reads ~100 %.
@@ -16,6 +21,11 @@
 #include <thread>
 
 #include "bake.hpp"
+#include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/experts.hpp"
+#include "xenithium/arch/qwen38/mtp.hpp"
+#include "xenithium/kernels/moe/i8_experts.hpp"
+#include "xenithium/model/config.hpp"
 #include "xenithium/quant/export.hpp"
 
 namespace xenithium::bake {
@@ -45,6 +55,79 @@ std::pair<int, int> layer_range(const Args &a, int layers) {
 }
 
 const std::string kPrefix = "model.language_model.";
+
+// One MoE's fused BF16 experts (gate_up [E][2I][H], down [E][H][I]) -> int8 rows, written to `path` under the tensor
+// names prefix + E.{gate,up,down}_proj.{weight,weight_scale}. Returns the relative error of the dequantised weights.
+double write_int8_experts(const q::ArShape &s, const std::vector<uint16_t> &gu, const std::vector<uint16_t> &dn, const std::string &prefix,
+                          const std::string &path, int threads) {
+  namespace k = xenithium::kernels;
+  const size_t E = static_cast<size_t>(s.experts), I = static_cast<size_t>(s.inter), H = static_cast<size_t>(s.hidden);
+  // per expert: gate codes [I][H], up codes [I][H], down codes [H][I]; gate, up scales [I], down scales [H]
+  const size_t code_bytes = 3 * I * H, scale_n = 2 * I + H;
+  std::vector<int8_t> codes(E * code_bytes);
+  std::vector<float> scales(E * scale_n);
+  std::vector<double> err2(E, 0.0), ref2(E, 0.0);
+  pfor(s.experts, threads, [&](int ei) {
+    const size_t e = static_cast<size_t>(ei);
+    std::vector<float> w(I * H);
+    int8_t *c = codes.data() + e * code_bytes;
+    float *sc = scales.data() + e * scale_n;
+    for (int p = 0; p < 3; ++p) {  // gate rows, up rows (the fused tensor's halves), down
+      const uint16_t *src = p < 2 ? gu.data() + (e * 2 + static_cast<size_t>(p)) * I * H : dn.data() + e * H * I;
+      for (size_t i = 0; i < I * H; ++i) w[i] = q::ar_bf16(src[i]);
+      double r2 = 0;
+      err2[e] += k::i8_quantize_rows(w.data(), static_cast<int>(p < 2 ? I : H), static_cast<int>(p < 2 ? H : I), c + static_cast<size_t>(p) * I * H,
+                                     sc + (p == 0 ? 0 : p == 1 ? I : 2 * I), &r2);
+      ref2[e] += r2;
+    }
+  });
+  std::vector<q::StTensor> ts;
+  ts.reserve(E * 6);
+  const int64_t Ii = s.inter, Hi = s.hidden;
+  for (size_t e = 0; e < E; ++e) {
+    const int8_t *c = codes.data() + e * code_bytes;
+    const float *sc = scales.data() + e * scale_n;
+    const std::string b = prefix + std::to_string(e) + ".";
+    ts.push_back({b + "gate_proj.weight", "I8", {Ii, Hi}, c, I * H});
+    ts.push_back({b + "gate_proj.weight_scale", "F32", {Ii}, sc, I * 4});
+    ts.push_back({b + "up_proj.weight", "I8", {Ii, Hi}, c + I * H, I * H});
+    ts.push_back({b + "up_proj.weight_scale", "F32", {Ii}, sc + I, I * 4});
+    ts.push_back({b + "down_proj.weight", "I8", {Hi, Ii}, c + 2 * I * H, I * H});
+    ts.push_back({b + "down_proj.weight_scale", "F32", {Hi}, sc + 2 * I, H * 4});
+  }
+  q::write_safetensors(path, ts, {{"format", "pt"}, {"xenithium_scheme", "w8r1-sym-rtn"}});
+  double e2 = 0, r2 = 0;
+  for (size_t e = 0; e < E; ++e) e2 += err2[e], r2 += ref2[e];
+  return r2 > 0 ? std::sqrt(e2 / r2) : 0.0;
+}
+
+int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int threads) {
+  namespace q38 = xenithium::arch::qwen38;
+  const q38::Config cfg = q38::Config::parse(m::ModelConfig::load(ck.dir()));
+  if (cfg.experts_format != q38::Config::ExpertFormat::bf16)
+    throw std::runtime_error("rtn --bits 8: " + ck.dir() + " is not a BF16 checkpoint (it has a quantization_config)");
+  xenithium::kernels::i8_expert_layout(cfg.hidden, cfg.moe_inter, 1);  // throws on a shape the int8 kernels do not take
+  q::ArShape s;
+  s.hidden = cfg.hidden, s.inter = cfg.moe_inter, s.experts = cfg.experts, s.topk = cfg.topk;
+  const auto [l0, l1] = layer_range(a, cfg.layers);
+  std::vector<uint16_t> gu, dn;
+  auto bake = [&](const std::string &prefix, const std::string &file, const std::string &what, bool mtp) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (mtp) read_mtp_experts_any(ck, prefix, s, gu, dn);
+    else read_fused_experts(ck, prefix, s, gu, dn);
+    const double rel = write_int8_experts(s, gu, dn, prefix, out + file, threads);
+    std::printf("%s: relative error %.5f, %.1f s\n", what.c_str(), rel, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    std::fflush(stdout);
+  };
+  for (int l = l0; l < l1; ++l) {
+    char name[64];
+    std::snprintf(name, sizeof name, "/experts-L%02d.safetensors", l);
+    bake(q38::layer_experts_prefix(l), name, "layer " + std::to_string(l), false);
+  }
+  const std::string mp = q38::mtp_experts_prefix();
+  if (!a.has("layers") && (ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight"))) bake(mp, "/experts-mtp.safetensors", "MTP layer", true);
+  return 0;
+}
 
 }  // namespace
 
@@ -100,6 +183,9 @@ int cmd_rtn(const Args &a) {
   if (out.empty()) throw std::runtime_error("--out DIR is required");
   std::filesystem::create_directories(out);
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
+  const long bits = a.num("bits", 4);
+  if (bits == 8) return rtn_int8(a, ck, out, threads);
+  if (bits != 4) throw std::runtime_error("--bits 4 (int4 g128, the default) or 8 (int8 rows)");
   q::ArShape s;
   const auto [l0, l1] = layer_range(a, 48);
   std::vector<uint16_t> gu, dn;

@@ -44,6 +44,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -75,6 +76,10 @@ class StepModel {
   virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // A model call threw e. true = the model recovered (its device and host work is idle, every slot is ready for begin()):
+  // the engine ends every running request with Finish::error and goes on with the queue. false (the default) = e leaves
+  // the engine's loop (the server stops), as before.
+  virtual bool recover(const std::exception &e) { (void)e; return false; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
@@ -162,6 +167,12 @@ class StepModel {
   // ratios at one sequence count are used, to scale the engine's measured time of another depth). 0 = unknown: the
   // adaptive depth then only chooses among the shapes it has measured.
   virtual double spec_cost(int sequences, int rows) const { (void)sequences; (void)rows; return 0; }
+  // depth_fixed: the engine drafts draft_depth(sequences) at that count, whatever adaptive_depth says (a forced depth).
+  // depth_probe: at that count the adaptive depth's exploring steps (two in a row, so that one whole step runs at the
+  // probed depth) draft each depth in [0, draft_depth(sequences)] in turn instead of the full depth: for a model with no
+  // spec_cost, whose lower depths the engine would never time.
+  virtual bool depth_fixed(int sequences) const { (void)sequences; return false; }
+  virtual bool depth_probe(int sequences) const { (void)sequences; return false; }
   // True when the last verify recorded a step graph (a first use of its shape / bound); the adaptive depth then
   // leaves that step out of its measured times.
   virtual bool step_recorded() const { return false; }
@@ -557,6 +568,7 @@ class BatchEngine final : public Engine {
   int cands_for(const std::vector<const Req *> &reqs) const;
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
+  void fail_active(const std::string &what);  // after StepModel::recover
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). A request no preemption can
   // serve ends with length (appended to done). Returns the requests that decode this step.

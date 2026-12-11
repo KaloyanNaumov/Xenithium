@@ -94,7 +94,7 @@ struct Rec {
 
 // With XEN_DEC_PROFILE the replayed steps' module stamps since the last reset (ms per step, the
 // slowest card per module), printed under a timing line (the stamps cost ~0.1-0.2 ms per step: take walls from a run
-// without the env). And the QSA layer's stages.
+// without the env). And the MoE layer's parts and the QSA layer's stages.
 void print_step_stamps(q38::Model &m, const char *what) {
   if (!m.dec_profiling()) return;
   const auto d = m.dec_profile();
@@ -110,8 +110,13 @@ void print_step_stamps(q38::Model &m, const char *what) {
   }
   double span = 0;
   for (int c = 0; c < m.cards(); ++c) span = std::max(span, d.span[c] / d.steps);
-  std::printf(" | span %.3f sum %.3f | moe router %.3f route %.3f experts %.3f combine %.3f | qsa", span, sum, d.moe[0][0] / d.steps,
-              d.moe[0][1] / d.steps, d.moe[0][2] / d.steps, d.moe[0][3] / d.steps);
+  std::printf(" | span %.3f sum %.3f | moe", span, sum);
+  for (int j = 0; j < q38::StepProfile::kMoeLaunches; ++j) {  // The slowest card per part; a part no card ran is left out
+    double v = 0;
+    for (int c = 0; c < m.cards(); ++c) v = std::max(v, d.moe[c][j] / d.steps);
+    if (v > 0) std::printf(" %s %.3f", q38::StepProfile::moe_name(j), v);
+  }
+  std::printf(" | qsa");
   for (int st = 0; st < static_cast<int>(xenithium::kernels::QsaStage::kCount); ++st) {  // The slowest card per stage
     double v = 0;
     for (int c = 0; c < m.cards(); ++c) v = std::max(v, d.qsa[c][st] / d.steps);
@@ -967,7 +972,8 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
           std::printf(" %7.3f", v);
         }
         std::printf(" %7.3f %7.3f   MoE launches:", med(span), sum);  // Card 0's MoE per launch
-        for (int j = 0; j < q38::StepProfile::kMoeLaunches; ++j) std::printf(" %s %.3f", q38::StepProfile::moe_name(j), med(ml[static_cast<size_t>(j)]));
+        for (int j = 0; j < q38::StepProfile::kMoeLaunches; ++j)
+          if (const double v = med(ml[static_cast<size_t>(j)]); v > 0) std::printf(" %s %.3f", q38::StepProfile::moe_name(j), v);  // A part the model runs
         std::printf("\n");
       }
     }
