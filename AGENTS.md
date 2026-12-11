@@ -1,6 +1,6 @@
-# AGENTS — LumniXen
+# AGENTS — Xenithium, our line (`lumnus/main`)
 
-LumniXen is a line of the Xenithium engine (native C++20 / SYCL / ESIMD LLM inference for Intel Arc Pro B-series). It is
+Branch `lumnus/main` is our line of the Xenithium engine (native C++20 / SYCL / ESIMD LLM inference for Intel Arc Pro B-series). It is
 Niluthon/Xenithium v0.1.0 (`b0885338`) as the base and source of truth, plus the model line of khr0za/Xenithium
 (GGUF/IQ expert store, GLM-5.3-Flash, DeepSeek-V4.1-Flash), plus later picks from the b-line (nxtlvlyt/b-line) and
 others. Unofficial; Apache-2.0. The original engine's conservatism is kept: when in doubt the base behaviour wins.
@@ -18,10 +18,11 @@ others. Unofficial; Apache-2.0. The original engine's conservatism is kept: when
 
 ## Branches
 
-1. `main`: the line. Changes land here after review.
-2. `wip/*`: work in progress, on the Forgejo primary only; never mirrored to GitHub.
-3. `fix/*`: fixes meant for others; mirrored.
-4. No force-push on `main`. Merge, do not rebase, when taking in a line.
+1. `lumnus/main`: our line. Changes land here after review.
+2. `master`, `dev/rc`, `b-line` and `<source>/<branch>`: fast-forward copies of upstream and contributor branches; never
+   committed to.
+3. `wip/*`: work in progress, cut from `lumnus/main`; not published.
+4. No force-push on `lumnus/main`. Merge, do not rebase, when taking in a line.
 
 ## Commits
 
@@ -37,4 +38,4 @@ others. Unofficial; Apache-2.0. The original engine's conservatism is kept: when
 
 ## Out of scope
 
-Upstream Xenithium changes go to Niluthon/Xenithium; this file governs only the LumniXen line.
+Upstream Xenithium changes go to Niluthon/Xenithium; this file governs only our line.
