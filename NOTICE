@@ -37,10 +37,17 @@ tests reproduce (quantize_row_q8_0 / quantize_row_q8_K, the YaRN rope cache). Ea
   src/model/gguf_dequant.cpp
   src/arch/deepseek41/engram_table.cpp
   src/kernels/attention/csa_ref.cpp
+  include/xenithium/kernels/attention/csa_ref.hpp
   src/kernels/attention/mla_ref.cpp
   tests/test_kda_host.cpp
   tests/test_mla_host.cpp
   tests/test_moe_iq_ds_host.cpp
+
+The following files describe in their headers a behaviour that follows llama.cpp / ggml (the order of operations or the
+semantics of a llama.cpp graph or ggml operator) and are listed here for completeness, under the same MIT License:
+  include/xenithium/kernels/linear_attention/kda.hpp
+  src/kernels/residual/mhc_ref.cpp
+  src/arch/glm53/ffn.hpp
 
 MIT License
 
