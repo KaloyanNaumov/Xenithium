@@ -83,27 +83,33 @@ constexpr double kLog2E = 1.4426950408889634;            // exp(x) = exp2(x log2
 constexpr int kLoadAlignBytes = 64;                      // a 2D block load's surface pitch
 constexpr int kStoreAlignBytes = 16;                     // a block store's address
 
-// Where one head's q / k / v sit in the qkv rows [seq][3][heads][hd] (words = bf16 elements)
+// Where one head's q / k / v sit (words = bf16 elements): q in the call's query rows (row 0 = its first; rows past them
+// read as zero), k and v in the rows of every token
 struct HeadView {
-  const uint16_t *rows;  // qkv
-  int row_words;         // 3 x heads x hd
-  int q_x, k_x, v_x;     // the head's first word of q / k / v in a row
+  const uint16_t *q_rows;
+  int q_row_words;
+  int query_rows;          // rows of q_rows the call owns
+  const uint16_t *kv_rows;
+  int kv_row_words;
+  int q_x, k_x, v_x;       // the head's first word of q in a q row, of k / v in a kv row
   int seq;
-  [[nodiscard]] unsigned pitch() const { return static_cast<unsigned>(row_words) * 2 - 1; }  // a 2D load's pitch - 1, bytes
+  // a 2D load's pitch - 1, bytes
+  [[nodiscard]] unsigned q_pitch() const { return static_cast<unsigned>(q_row_words) * 2 - 1; }
+  [[nodiscard]] unsigned kv_pitch() const { return static_cast<unsigned>(kv_row_words) * 2 - 1; }
 };
 
 // Q^T of 16 query rows from `row` on, as B operands [dim pair][query row]: the whole k-steps, then the half step's 8
 // dims twice (in the low k half, in the high k half; the other half zero). A transposed dword 2D load of [16 rows][dims]
-// is the operand as stored; rows past the image read as zero.
+// is the operand as stored; rows past the call's read as zero.
 inline esimd::simd<bf16, kQkOps * kBOp> load_queries(const HeadView &hv, int row) SYCL_ESIMD_FUNCTION {
   esimd::simd<uint32_t, kQkOps * kBOp / 2> qt(0u);
-  const uint32_t *base = reinterpret_cast<const uint32_t *>(hv.rows + static_cast<size_t>(row) * hv.row_words);
-  const unsigned last_row = static_cast<unsigned>(hv.seq - row - 1);
+  const uint32_t *base = reinterpret_cast<const uint32_t *>(hv.q_rows + static_cast<size_t>(row) * hv.q_row_words);
+  const unsigned last_row = static_cast<unsigned>(hv.query_rows - row - 1);
 #pragma unroll
   for (int c = 0; c < kQkFull; ++c)
-    qt.template select<kBOp / 2, 1>(c * kBOp / 2) = esimd::load_2d<uint32_t, kDpasK / 2, kLanes, 1, true>(base, hv.pitch(), last_row, hv.pitch(), (hv.q_x + c * kDpasK) / 2, 0);
+    qt.template select<kBOp / 2, 1>(c * kBOp / 2) = esimd::load_2d<uint32_t, kDpasK / 2, kLanes, 1, true>(base, hv.q_pitch(), last_row, hv.q_pitch(), (hv.q_x + c * kDpasK) / 2, 0);
   constexpr int kTail = kQkTailDims / 2 * kLanes;  // dwords of the half step
-  const esimd::simd<uint32_t, kTail> tail = esimd::load_2d<uint32_t, kQkTailDims / 2, kLanes, 1, true>(base, hv.pitch(), last_row, hv.pitch(), (hv.q_x + kQkFull * kDpasK) / 2, 0);
+  const esimd::simd<uint32_t, kTail> tail = esimd::load_2d<uint32_t, kQkTailDims / 2, kLanes, 1, true>(base, hv.q_pitch(), last_row, hv.q_pitch(), (hv.q_x + kQkFull * kDpasK) / 2, 0);
   qt.template select<kTail, 1>(kQkFull * kBOp / 2) = tail;
   qt.template select<kTail, 1>((kQkFull + 1) * kBOp / 2 + kTail) = tail;
   return qt.template bit_cast_view<bf16>().read();
@@ -121,22 +127,22 @@ struct StageUnit {
 };
 
 inline esimd::simd<uint16_t, kBOp> load_unit(const HeadView &hv, int t0, StageUnit u) SYCL_ESIMD_FUNCTION {
-  const uint16_t *tile = hv.rows + static_cast<size_t>(t0) * hv.row_words;
+  const uint16_t *tile = hv.kv_rows + static_cast<size_t>(t0) * hv.kv_row_words;
   const unsigned last_row = static_cast<unsigned>(hv.seq - t0 - 1);
   const int y = u.step * kStepTokens;
   esimd::simd<uint16_t, kBOp> raw;
   if (u.is_key()) {
     if (u.part < kQkFull) {
-      raw = esimd::load_2d<uint16_t, kDpasK, kStepTokens>(tile, hv.pitch(), last_row, hv.pitch(), hv.k_x + u.part * kDpasK, y);
+      raw = esimd::load_2d<uint16_t, kDpasK, kStepTokens>(tile, hv.kv_pitch(), last_row, hv.kv_pitch(), hv.k_x + u.part * kDpasK, y);
     } else {
       raw.template select<kQkTailDims * kStepTokens, 1>(0) =
-          esimd::load_2d<uint16_t, kQkTailDims, kStepTokens>(tile, hv.pitch(), last_row, hv.pitch(), hv.k_x + kQkFull * kDpasK, y);
+          esimd::load_2d<uint16_t, kQkTailDims, kStepTokens>(tile, hv.kv_pitch(), last_row, hv.kv_pitch(), hv.k_x + kQkFull * kDpasK, y);
     }
   } else if (u.value_load() < kVLoads - 1) {
-    raw = esimd::load_2d<uint16_t, kDpasK, kStepTokens, 1, false, true>(tile, hv.pitch(), last_row, hv.pitch(), hv.v_x + u.value_load() * kDpasK, y);
+    raw = esimd::load_2d<uint16_t, kDpasK, kStepTokens, 1, false, true>(tile, hv.kv_pitch(), last_row, hv.kv_pitch(), hv.v_x + u.value_load() * kDpasK, y);
   } else {
     raw.template select<kVTailDims * kStepTokens, 1>(0) =
-        esimd::load_2d<uint16_t, kVTailDims, kStepTokens, 1, false, true>(tile, hv.pitch(), last_row, hv.pitch(), hv.v_x + u.value_load() * kDpasK, y);
+        esimd::load_2d<uint16_t, kVTailDims, kStepTokens, 1, false, true>(tile, hv.kv_pitch(), last_row, hv.kv_pitch(), hv.v_x + u.value_load() * kDpasK, y);
   }
   return raw;
 }
@@ -194,7 +200,7 @@ inline void stage_tile(const HeadView &hv, int t0, int tile_tokens, int item) SY
 // at every tile.
 inline void prefetch_tile(const HeadView &hv, int t0, int tile_tokens, int item) SYCL_ESIMD_FUNCTION {
   constexpr auto to_caches = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
-  const uint16_t *tile = hv.rows + static_cast<size_t>(t0) * hv.row_words;
+  const uint16_t *tile = hv.kv_rows + static_cast<size_t>(t0) * hv.kv_row_words;
   const unsigned last_row = static_cast<unsigned>(hv.seq - t0 - 1);
 #pragma unroll 1
   for (int j = 0; j < kItemUnits; ++j) {
@@ -202,8 +208,8 @@ inline void prefetch_tile(const HeadView &hv, int t0, int tile_tokens, int item)
     if (u.in_tile(tile_tokens)) {
       const int x = u.is_key() ? hv.k_x + u.part * kDpasK : hv.v_x + u.value_load() * kDpasK;
       const bool half_width = u.part == kQkFull || u.value_load() == kVLoads - 1;
-      if (half_width) esimd::prefetch_2d<uint16_t, kDpasK / 2, kStepTokens>(tile, hv.pitch(), last_row, hv.pitch(), x, u.step * kStepTokens, to_caches);
-      else esimd::prefetch_2d<uint16_t, kDpasK, kStepTokens>(tile, hv.pitch(), last_row, hv.pitch(), x, u.step * kStepTokens, to_caches);
+      if (half_width) esimd::prefetch_2d<uint16_t, kDpasK / 2, kStepTokens>(tile, hv.kv_pitch(), last_row, hv.kv_pitch(), x, u.step * kStepTokens, to_caches);
+      else esimd::prefetch_2d<uint16_t, kDpasK, kStepTokens>(tile, hv.kv_pitch(), last_row, hv.kv_pitch(), x, u.step * kStepTokens, to_caches);
     }
   }
 }
@@ -349,23 +355,28 @@ inline void store_rows(RowState &st, int live, bf16 *out, int out_row_words) SYC
 
 }  // namespace
 
-bool vit_attention_xmx_takes(int heads, int hd) { return hd == kHd && heads >= 1 && (3 * heads * hd * 2) % kLoadAlignBytes == 0; }
+bool vit_attention_xmx_takes(int heads, int hd) { return hd == kHd && heads >= 1 && (heads * hd * 2) % kLoadAlignBytes == 0; }
 
-sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o, int row0, int rows) {
+sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, vit_bf16 *o, int row0, int rows) {
   if (!vit_attention_xmx_takes(heads, hd))
     throw std::invalid_argument("vit_attention_xmx: " + std::to_string(heads) + " heads of head_dim " + std::to_string(hd) + " (built for head_dim " + std::to_string(kHd) +
-                                " and qkv rows of whole 64-byte lines; vit_attention takes any)");
+                                " and q rows of whole 64-byte lines; vit_attention takes any)");
   if (seq < 1 || row0 < 0 || rows < 1 || row0 + rows > seq)
     throw std::invalid_argument("vit_attention_xmx: query rows [" + std::to_string(row0) + ", " + std::to_string(row0 + rows) + ") of " + std::to_string(seq) + " tokens");
-  if (!aligned_to(qkv, kLoadAlignBytes) || !aligned_to(o, kStoreAlignBytes))
-    throw std::invalid_argument("vit_attention_xmx: qkv must be 64-byte aligned and o 16-byte aligned (device allocations are)");
-  const int row_words = 3 * heads * kHd, out_row_words = heads * kHd;
+  const auto whole_lines = [](int row_words) { return (row_words * 2) % kLoadAlignBytes == 0; };
+  if (qr.row_words < heads * kHd || kvr.row_words < 2 * heads * kHd || !whole_lines(qr.row_words) || !whole_lines(kvr.row_words))
+    throw std::invalid_argument("vit_attention_xmx: q rows of " + std::to_string(qr.row_words) + " and kv rows of " + std::to_string(kvr.row_words) + " words for " +
+                                std::to_string(heads) + " heads (at least " + std::to_string(heads * kHd) + " / " + std::to_string(2 * heads * kHd) + ", whole 64-byte lines)");
+  if (!aligned_to(qr.data, kLoadAlignBytes) || !aligned_to(kvr.data, kLoadAlignBytes) || !aligned_to(o, kStoreAlignBytes))
+    throw std::invalid_argument("vit_attention_xmx: q and kv must be 64-byte aligned and o 16-byte aligned (device allocations are)");
+  const int out_row_words = heads * kHd;
   const int group_rows_max = kGroupItems * kLanes;
   const int blocks = (rows + group_rows_max - 1) / group_rows_max;                       // work-groups per head
   const int block_rows = ((rows + blocks - 1) / blocks + kLanes - 1) / kLanes * kLanes;  // balanced, whole items
   const int tiles = (seq + kTileTokens - 1) / kTileTokens;
   const float exp2_scale = static_cast<float>(kLog2E / std::sqrt(static_cast<double>(kHd)));
-  const uint16_t *words = reinterpret_cast<const uint16_t *>(qkv);
+  const auto *q_words = reinterpret_cast<const uint16_t *>(qr.data), *kv_words = reinterpret_cast<const uint16_t *>(kvr.data);
+  const int q_row_words = qr.row_words, kv_row_words = kvr.row_words;
   return q.parallel_for<VitAttnXmxK>(sycl::nd_range<1>(static_cast<size_t>(heads) * blocks * kGroupItems, kGroupItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<kSlmBytes>();
     const int group = static_cast<int>(it.get_group(0)), item = static_cast<int>(it.get_local_id(0));
@@ -374,9 +385,10 @@ sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, const 
     const int first = block * block_rows + item * kLanes;  // of the call's rows
     const int block_end = (block + 1) * block_rows < rows ? (block + 1) * block_rows : rows;
     const int live = block_end - first;  // <= 0: the item only stages
-    const HeadView hv{words, row_words, head * kHd, (heads + head) * kHd, (2 * heads + head) * kHd, seq};
+    const HeadView hv{.q_rows = q_words, .q_row_words = q_row_words, .query_rows = rows, .kv_rows = kv_words, .kv_row_words = kv_row_words,
+                      .q_x = head * kHd, .k_x = head * kHd, .v_x = (heads + head) * kHd, .seq = seq};
     esimd::simd<bf16, kQkOps * kBOp> qt;
-    if (live > 0) qt = load_queries(hv, row0 + first);
+    if (live > 0) qt = load_queries(hv, first);
     RowState st;
     st.max = -INFINITY;
     st.sum = 0.f;

@@ -5,7 +5,7 @@
 // one image's patches split by rows over the cards (sequence parallel). encode() runs one image: each card uploads its
 // rows' patches + tables and runs the patch embedding (a linear over [C][T][P][P]), the position grid, the blocks
 // (pre-norm attention + MLP) and the merger (LayerNorm per patch, 2 x 2 patches concatenated, fc1 + GELU(erf), fc2) on
-// its own rows; in each block the cards copy their rows' q / k / v into the other cards' qkv buffers, so each card's
+// its own rows; in each block the cards copy their rows' k / v into the other cards' kv buffers, so each card's
 // attention reads every key and value of the image for its own query rows; at the end each card copies its merged
 // tokens into every other card's image rows. A card's rows are whole 2 x 2 merge groups, so the merger never needs
 // another card's patches. The norms, the rope, the position grid and the attention give a row the same bits however
@@ -48,14 +48,14 @@ class Checkpoint;
 
 namespace xenithium::arch {
 
-// The tower's ops by kind, for the profile's split of an encode (exchange: the qkv rows the cards copy to each other in
-// every block; gather: the merged rows each card copies to every other card's image rows).
+// The tower's ops by kind, for the profile's split of an encode (exchange: the k / v rows the cards copy to each other
+// in every block; gather: the merged rows each card copies to every other card's image rows).
 enum class TowerOp : uint8_t { upload, embed, norm, qkv, rope, exchange, attention, proj, mlp, merger, gather };
 inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::gather) + 1;
 [[nodiscard]] std::string_view tower_op_name(TowerOp op);
 
 // Where one encode's wall time went, by the host clock. Always measured, with no wait the encode does not need anyway:
-// exchange_ms sums the waits for the copies of the qkv rows between the cards (each wait starts once every card has
+// exchange_ms sums the waits for the copies of the k / v rows between the cards (each wait starts once every card has
 // written its own rows, so it times the copies alone), gather_ms is the wait for the merged rows' copies to every
 // card. build_ms is the host time oneDNN spent building kernels for a new image size.
 struct EncodeTimes {
@@ -110,16 +110,18 @@ class VisionTower {
   struct RowSlice {  // one card's rows of an image: patches [begin, begin + rows), whole merge groups
     int begin = 0, rows = 0;
   };
+  struct QkvViews;
   void load_weights(const model::Checkpoint &ck);
   void alloc_scratch();
   void *device_alloc(int c, size_t bytes);
   void wait_cards(size_t used);
   void upload_rows(Card &C, const model::VisionInput &in, RowSlice s, OpClock &ops);
   void embed_rows(Card &C, RowSlice s, OpClock &ops);
-  void qkv_rows(Card &C, const Block &B, RowSlice s, OpClock &ops);
-  void exchange_qkv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
-  void attend_rows(Card &C, int N, RowSlice s);  // the qkv of every row -> o of the card's rows
-  void attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s, OpClock &ops);
+  QkvViews qkv_views(const Card &C, bool split) const;
+  void qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &at, OpClock &ops);
+  void exchange_kv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
+  void attend_rows(Card &C, int N, RowSlice s, const QkvViews &at);  // q of the card's rows, k / v of every row -> o of the card's rows
+  void attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s, const QkvViews &at, OpClock &ops);
   void run_blocks(int N, std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
   void merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops);
   void gather_tokens(std::span<const RowSlice> slices, const std::vector<void *> &dst, EncodeTimes &t, OpClock &ops);

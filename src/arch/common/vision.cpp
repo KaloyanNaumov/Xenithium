@@ -55,6 +55,12 @@ int tower_cards(const model::VisionConfig &v, int cards) { return k::vit_attenti
 
 int merge_group(const model::VisionConfig &v) { return v.merge * v.merge; }
 
+// The card that card i sends its rows to at step d (1 .. n - 1) of an all-to-all copy over n cards: at each step every
+// card sends to a different card and receives from a different one, where in card order every card would send to the
+// same card first (measured on four B70s: 40.4 -> 21.2 ms of copies per 1024x1024 encode, 121.9 -> 63.6 ms at
+// 2048x1536).
+size_t rotated_peer(size_t i, size_t d, size_t n) { return (i + d) % n; }
+
 // The cards an image of `patches` patches is split over on a tower of `tower_cards` cards: one per
 // min_patches_per_card patches, at most one per merge group.
 int split_cards(const model::VisionConfig &v, int patches, int tower_cards, int min_patches_per_card) {
@@ -78,24 +84,28 @@ int card_rows_max(const model::VisionConfig &v, int max_patches, int tower_cards
 }
 
 // The scratch one tower card holds, per buffer, for every image of up to max_patches patches: the card's own rows for
-// everything but qkv, which holds every row of the image (the other cards copy their rows in). The allocation and
+// everything but kv, which holds every row of the image (the other cards copy their rows in). q and kv exist only on a
+// tower of several cards (on one card the attention reads the projection's rows in place). The allocation and
 // bytes_on() read the same sizes.
 struct ScratchBytes {
   size_t rows = 0;     // [rows][hidden]: each of the two hidden-state buffers, the norm output and the attention output
-  size_t qkv = 0;      // [patches][3 x hidden]
-  size_t mlp = 0;      // [rows][inter]
+  size_t q = 0;        // [rows][hidden]
+  size_t kv = 0;       // [patches][2 x hidden]: k, then v
+  size_t mlp = 0;      // [rows][max(inter, 3 x hidden)]: the MLP's hidden, before it the block's q / k / v projection
   size_t rope = 0;     // each of cos and sin: [rows][head_dim / 2] fp32
   size_t patches = 0;  // [rows][patch_dim]
   size_t pos_idx = 0;  // [rows][4] int32
   size_t pos_w = 0;    // [rows][4] bf16
   size_t merged = 0;   // [rows / merge^2][merged_dim]
-  [[nodiscard]] size_t total() const { return 4 * rows + qkv + mlp + 2 * rope + patches + pos_idx + pos_w + merged + kScratchSlackBytes; }
+  [[nodiscard]] size_t total() const { return 4 * rows + q + kv + mlp + 2 * rope + patches + pos_idx + pos_w + merged + kScratchSlackBytes; }
 };
 ScratchBytes scratch_bytes(const model::VisionConfig &v, int max_patches, int tower_cards, int min_patches_per_card) {
   const size_t r = static_cast<size_t>(card_rows_max(v, max_patches, tower_cards, min_patches_per_card)), H = static_cast<size_t>(v.hidden);
+  const bool split = tower_cards > 1;
   return {.rows = r * H * 2,
-          .qkv = static_cast<size_t>(max_patches) * 3 * H * 2,
-          .mlp = r * static_cast<size_t>(v.inter) * 2,
+          .q = split ? r * H * 2 : 0,
+          .kv = split ? static_cast<size_t>(max_patches) * 2 * H * 2 : 0,
+          .mlp = r * static_cast<size_t>(std::max(v.inter, 3 * v.hidden)) * 2,
           .rope = r * static_cast<size_t>(v.head_dim() / 2) * 4,
           .patches = r * static_cast<size_t>(v.patch_dim()) * 2,
           .pos_idx = r * 4 * 4,
@@ -154,7 +164,7 @@ void log_encode(const EncodeBatch &b) {
   else if (b.images > 0) what = std::format("{} images", b.images);
   if (b.frames > 0) what += std::format("{}{} video frames", what.empty() ? "" : " + ", b.frames);
   const EncodeTimes &t = b.times;
-  const std::string where = t.cards == 1 ? "on 1 card" : std::format("on {} cards (qkv rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
+  const std::string where = t.cards == 1 ? "on 1 card" : std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
   const util::ImageHostMs &h = b.host;
   std::fprintf(stderr, "%s\n",
                std::format("vision: encoded {} ({} patches -> {} tokens) in {:.1f} ms {}; oneDNN builds {:.1f} of it; on the host before: {:.1f} ms "
@@ -214,15 +224,16 @@ struct VisionTower::Block {
 };
 
 // One card's copy of the tower and its scratch. Buffers of [rows] hold the card's own rows of an image (row 0 = the
-// slice's first patch); qkv holds every row of the image at its own index.
+// slice's first patch); kv holds every row of the image at its own index.
 struct VisionTower::Card {
   int c = 0;
   std::vector<Block> blocks;
   bf16 *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr;
   float *mn_g = nullptr, *mn_b = nullptr;
   bf16 *m1_w = nullptr, *m1_b = nullptr, *m2_w = nullptr, *m2_b = nullptr;
-  bf16 *x[2] = {}, *xn = nullptr, *o = nullptr, *h = nullptr;  // [rows][hidden] (h: [rows][inter])
-  bf16 *qkv = nullptr;                                          // [patches][3 x hidden]
+  bf16 *x[2] = {}, *xn = nullptr, *o = nullptr;  // [rows][hidden]
+  bf16 *h = nullptr;  // [rows][inter]: the MLP's hidden; [rows][3 x hidden] before it: the block's q / k / v projection
+  bf16 *q = nullptr, *kv = nullptr;  // a tower of several cards only: [rows][hidden]; [patches][2 x hidden], k then v
   bf16 *patches = nullptr, *pw = nullptr, *mrg = nullptr;
   int32_t *idx = nullptr;
   float *cs = nullptr, *sn = nullptr;
@@ -325,7 +336,8 @@ void VisionTower::alloc_scratch() {
     for (auto &x : C.x) x = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
     C.xn = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
     C.o = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
-    C.qkv = static_cast<bf16 *>(device_alloc(C.c, sb.qkv));
+    if (sb.q) C.q = static_cast<bf16 *>(device_alloc(C.c, sb.q));
+    if (sb.kv) C.kv = static_cast<bf16 *>(device_alloc(C.c, sb.kv));
     C.h = static_cast<bf16 *>(device_alloc(C.c, sb.mlp));
     C.cs = static_cast<float *>(device_alloc(C.c, sb.rope));
     C.sn = static_cast<float *>(device_alloc(C.c, sb.rope));
@@ -339,9 +351,9 @@ void VisionTower::alloc_scratch() {
       fab_.compute(static_cast<size_t>(C.c)).memcpy(C.attn_scale, &attn_scale, sizeof attn_scale).wait();
     }
   }
-  // the other cards copy their rows' qkv into every card's buffer: mapped for them now, not at the first image
+  // the other cards copy their rows' k / v into every card's buffer: mapped for them now, not at the first image
   if (cards_.size() > 1)
-    for (const auto &C : cards_) fab_.ready_for_peer_copies(static_cast<size_t>(C->c), C->qkv);
+    for (const auto &C : cards_) fab_.ready_for_peer_copies(static_cast<size_t>(C->c), C->kv);
 }
 
 void VisionTower::upload_rows(Card &C, const model::VisionInput &in, RowSlice s, OpClock &ops) {
@@ -364,37 +376,51 @@ void VisionTower::embed_rows(Card &C, RowSlice s, OpClock &ops) {
   ops.mark(q, TowerOp::embed);
 }
 
-// The card's rows of the block's qkv, rotated, into their own rows of the card's qkv buffer.
-void VisionTower::qkv_rows(Card &C, const Block &B, RowSlice s, OpClock &ops) {
+// Where a block's q / k / v sit for the attention: q of the card's rows, k / v of every row of the image.
+struct VisionTower::QkvViews {
+  k::VitRows<bf16> q, kv;
+};
+
+// An image on one card keeps q / k / v in place in its projection rows (h). Split over cards, q goes to the card's q and
+// k / v to the image's rows of kv, contiguous, so one copy per card moves them to the others.
+VisionTower::QkvViews VisionTower::qkv_views(const Card &C, bool split) const {
+  const int H = vc_.hidden;
+  if (!split) return {.q = {.data = C.h, .row_words = 3 * H}, .kv = {.data = C.h + H, .row_words = 3 * H}};
+  return {.q = {.data = C.q, .row_words = H}, .kv = {.data = C.kv, .row_words = 2 * H}};
+}
+
+// The card's rows of the block's q / k / v, rotated, to where `at` puts them. The projection is one call into the
+// MLP's scratch (free until the MLP); cut by output columns oneDNN would sum the rows of small images in another order.
+void VisionTower::qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &at, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden;
-  bf16 *own = C.qkv + static_cast<size_t>(s.begin) * 3 * H;
+  bf16 *qkv = C.h;
+  const k::VitRows<bf16> own_kv{.data = at.kv.data + static_cast<size_t>(s.begin) * static_cast<size_t>(at.kv.row_words), .row_words = at.kv.row_words};
   k::vit_layer_norm(q, s.rows, H, C.x[0], B.n1g, B.n1b, kLnEps, C.xn);
   ops.mark(q, TowerOp::norm);
-  k::vit_linear(q, s.rows, 3 * H, H, C.xn, H, B.qkv_w, B.qkv_b, k::VitAct::none, nullptr, own, 3 * H);
+  k::vit_linear(q, s.rows, 3 * H, H, C.xn, H, B.qkv_w, B.qkv_b, k::VitAct::none, nullptr, qkv, 3 * H);
   ops.mark(q, TowerOp::qkv);
-  k::vit_rope(q, s.rows, vc_.heads, vc_.head_dim(), C.cs, C.sn, own);
+  k::vit_rope(q, s.rows, vc_.heads, vc_.head_dim(), C.cs, C.sn, {.data = qkv, .row_words = 3 * H}, at.q, own_kv);
   ops.mark(q, TowerOp::rope);
 }
 
-// Every card's rows of qkv into every other card's buffer, at the same rows. Two host waits order it: the first holds
-// the copies until every card has written its own rows AND finished the previous block's attention, which read the
-// rows these copies overwrite; the second holds every attention until all rows have arrived. The copies are made by
-// the sending card's queue, card i's d-th copy to card (i + d) % n: at each step every card sends to a different card
-// and receives from a different one, where in card order all cards would send to the same card first (measured on four
-// B70s: 40.4 -> 21.2 ms of copies per 1024x1024 encode, 121.9 -> 63.6 ms at 2048x1536).
-void VisionTower::exchange_qkv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops) {
+// Every card's rows of k / v into every other card's kv, at the same rows (q stays: a card's attention reads only its
+// own query rows). Two host waits order it: the first holds the copies until every card has written its own rows AND
+// finished the previous block's attention, which read the rows these copies overwrite; the second holds every
+// attention until all rows have arrived. The copies are made by the sending card's queue, card i's d-th copy to
+// rotated_peer(i, d, n).
+void VisionTower::exchange_kv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops) {
   const size_t n = slices.size();
   if (n < 2) return;
   wait_cards(n);
   const auto copies_t0 = Clock::now();
-  const size_t row_words = static_cast<size_t>(3) * vc_.hidden;
+  const size_t row_words = static_cast<size_t>(2) * vc_.hidden;
   for (size_t i = 0; i < n; ++i) {
     const size_t at = static_cast<size_t>(slices[i].begin) * row_words, bytes = static_cast<size_t>(slices[i].rows) * row_words * 2;
     sycl::queue &q = fab_.compute(static_cast<size_t>(cards_[i]->c));
     for (size_t d = 1; d < n; ++d) {
-      const size_t to = (i + d) % n;
-      q.memcpy(cards_[to]->qkv + at, cards_[i]->qkv + at, bytes);
+      const size_t to = rotated_peer(i, d, n);
+      q.memcpy(cards_[to]->kv + at, cards_[i]->kv + at, bytes);
     }
   }
   wait_cards(n);
@@ -402,18 +428,18 @@ void VisionTower::exchange_qkv(std::span<const RowSlice> slices, EncodeTimes &t,
   ops.mark(fab_.compute(static_cast<size_t>(cards_[0]->c)), TowerOp::exchange);
 }
 
-void VisionTower::attend_rows(Card &C, int N, RowSlice s) {
+void VisionTower::attend_rows(Card &C, int N, RowSlice s, const QkvViews &at) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
-  if (xmx_attention_) k::vit_attention_xmx(q, N, vc_.heads, vc_.head_dim(), C.qkv, C.o, s.begin, s.rows);
-  else k::vit_attention(q, N, vc_.heads, vc_.head_dim(), C.qkv, C.attn_scale, C.o);  // one card: the slice is the image
+  if (xmx_attention_) k::vit_attention_xmx(q, N, vc_.heads, vc_.head_dim(), at.q, at.kv, C.o, s.begin, s.rows);
+  else k::vit_attention(q, N, vc_.heads, vc_.head_dim(), at.q, at.kv, C.attn_scale, C.o);  // one card: the slice is the image
 }
 
-void VisionTower::attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s, OpClock &ops) {
+void VisionTower::attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s, const QkvViews &at, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden, I = vc_.inter, M = s.rows;
   // the hidden state stays in x[0]: the attention's residual sum goes to x[1], the MLP's back to x[0]
   bf16 *x = C.x[0], *y = C.x[1];
-  attend_rows(C, N, s);
+  attend_rows(C, N, s, at);
   ops.mark(q, TowerOp::attention);
   k::vit_linear(q, M, H, H, C.o, H, B.proj_w, B.proj_b, k::VitAct::none, x, y, H);
   ops.mark(q, TowerOp::proj);
@@ -425,10 +451,12 @@ void VisionTower::attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s,
 }
 
 void VisionTower::run_blocks(int N, std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops) {
+  std::vector<QkvViews> at;
+  for (size_t i = 0; i < slices.size(); ++i) at.push_back(qkv_views(*cards_[i], slices.size() > 1));
   for (int b = 0; b < vc_.depth; ++b) {
-    for (size_t i = 0; i < slices.size(); ++i) qkv_rows(*cards_[i], cards_[i]->blocks[static_cast<size_t>(b)], slices[i], ops);
-    exchange_qkv(slices, t, ops);
-    for (size_t i = 0; i < slices.size(); ++i) attention_mlp_rows(*cards_[i], cards_[i]->blocks[static_cast<size_t>(b)], N, slices[i], ops);
+    for (size_t i = 0; i < slices.size(); ++i) qkv_rows(*cards_[i], cards_[i]->blocks[static_cast<size_t>(b)], slices[i], at[i], ops);
+    exchange_kv(slices, t, ops);
+    for (size_t i = 0; i < slices.size(); ++i) attention_mlp_rows(*cards_[i], cards_[i]->blocks[static_cast<size_t>(b)], N, slices[i], at[i], ops);
   }
 }
 
@@ -443,7 +471,7 @@ void VisionTower::merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops) {
 }
 
 // Each card's merged tokens into every other card's image rows (cards the image did not run on too), by the card's
-// queue once every card's merger is done.
+// queue once every card's merger is done; rotated like the k / v exchange, so no card takes every first copy.
 void VisionTower::gather_tokens(std::span<const RowSlice> slices, const std::vector<void *> &dst, EncodeTimes &t, OpClock &ops) {
   wait_cards(slices.size());
   const auto copies_t0 = Clock::now();
@@ -452,8 +480,10 @@ void VisionTower::gather_tokens(std::span<const RowSlice> slices, const std::vec
     const size_t at = static_cast<size_t>(slices[i].begin / merge_group(vc_)) * token_bytes;
     const size_t bytes = static_cast<size_t>(slices[i].rows / merge_group(vc_)) * token_bytes;
     const size_t from = static_cast<size_t>(cards_[i]->c);
-    for (size_t c = 0; c < dst.size(); ++c)
-      if (c != from) fab_.compute(from).memcpy(static_cast<char *>(dst[c]) + at, static_cast<const char *>(dst[from]) + at, bytes);
+    for (size_t d = 1; d < dst.size(); ++d) {
+      const size_t to = rotated_peer(from, d, dst.size());
+      fab_.compute(from).memcpy(static_cast<char *>(dst[to]) + at, static_cast<const char *>(dst[from]) + at, bytes);
+    }
   }
   wait_cards(slices.size());
   t.gather_ms = ms_between(copies_t0, Clock::now());

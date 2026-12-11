@@ -5,7 +5,9 @@
 //   vit_pos_add:  x[p] = bf16(x[p] + bf16(((e0 + e1) + e2) + e3)),  e_k = bf16(table[idx[p][k]] x w[p][k])
 //                 (the learned position grid sampled bilinearly: 4 rows, bf16 weights, each product rounded to bf16,
 //                 the sum in fp32)
-//   vit_rope:     q and k of qkv [n][3][heads][hd] rotated in place, NeoX halves over the whole head (hd / 2 angles per
+//   vit_rope:     the q and k heads of qkv rows [n][3][heads][hd] rotated into q [n][heads][hd] and the first half of kv
+//                 [n][2][heads][hd], the v heads copied to kv's second half (VitRows views; in place, v left where it
+//                 is, when q and kv are views of the qkv rows), NeoX halves over the whole head (hd / 2 angles per
 //                 patch: hd / 4 row frequencies, then hd / 4 column ones; cos / sin from the host, fp32):
 //                   x'[i]        = bf16(fma(x[i], c[i], -(x[i + hd/2] x s[i])))
 //                   x'[i + hd/2] = bf16(fma(x[i + hd/2], c[i], x[i] x s[i]))
@@ -18,7 +20,7 @@
 //                   (none between the bias and the activation / residual add); w is the
 //                   checkpoint's own [n][k] rows (read as a k x n column-major matrix: no repack, one stored copy)
 //   vit_attention:  one image's bidirectional attention, oneDNN Graph's fused SDPA: s = (q . k^T) x hd^-0.5 in fp32,
-//                   softmax -> bf16 p, o = p . v (bf16); q, k, v strided views of qkv, o [seq][heads][hd]; scale is
+//                   softmax -> bf16 p, o = p . v (bf16); q, k, v strided views (VitRows), o [seq][heads][hd]; scale is
 //                   one fp32 on the device holding hd^-0.5, the caller's (oneDNN 3.9 takes host scalars only as s32,
 //                   and a buffer the per-queue cache owned would be freed by a static destructor after the runtime)
 // The attention on the matrix units (vit_attn_xmx.cpp, the XL library; over twice the fused SDPA's rate on a B70,
@@ -34,11 +36,16 @@
 //                     o   = bf16((sum_t p_t x v_t) x (1 / sum_t p_t)), fp32 sums, the reciprocal IEEE
 //                   Not bit-exact against a host loop (the DPAS sum order and exp2 are the device's): exact on
 //                   exact inputs (one-hot and uniform p), bounded against vit_attention_ref, bit-identical run to
-//                   run. qkv 64-byte aligned, o 16-byte aligned.
+//                   run. q and kv 64-byte aligned with rows of whole 64-byte lines, o 16-byte aligned.
+// The attention's inputs: q rows of the query rows only (q[0] is the first asked-for row's), k / v rows of every token
+// (one kv row: the k heads, then the v heads). A one-buffer qkv [seq][3][heads][hd] is q = {qkv, 3 heads hd} and
+// kv = {qkv + heads hd, 3 heads hd}; a tower card keeps q of its own rows apart from the image's k / v, so the k / v
+// rows the cards copy to each other are contiguous.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include <sycl/sycl.hpp>
 
@@ -48,19 +55,33 @@ namespace xenithium::kernels {
 
 using vit_bf16 = sycl::ext::oneapi::bfloat16;
 
+// Rows of bf16 in device memory: row r starts at data + r x row_words (bf16 elements).
+template <class T>
+struct VitRows {
+  T *data = nullptr;
+  int row_words = 0;
+  // the same rows, read-only
+  operator VitRows<const T>() const
+    requires(!std::is_const_v<T>)
+  {
+    return {.data = data, .row_words = row_words};
+  }
+};
+
 sycl::event vit_pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, vit_bf16 *x);
-sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, vit_bf16 *qkv);
+sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, VitRows<const vit_bf16> qkv, VitRows<vit_bf16> q_out,
+                     VitRows<vit_bf16> kv_out);
 sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, vit_bf16 *y);
 
 enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
 
 sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
                        const vit_bf16 *res, vit_bf16 *out, int ldo);
-sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
+sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o);
 
 // Whether vit_attention_xmx is built for a tower's heads; it refuses the others by name (vit_attention takes any).
 [[nodiscard]] bool vit_attention_xmx_takes(int heads, int hd);
-sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o, int row0, int rows);
+sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, vit_bf16 *o, int row0, int rows);
 
 // Host time vit_linear / vit_attention spent building oneDNN primitives and compiling attention partitions, over the
 // process's life and every queue (a new image size builds its own; a size seen before builds nothing). The tower

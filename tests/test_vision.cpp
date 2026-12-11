@@ -90,27 +90,61 @@ void kernel_cases(sycl::queue &q) {
   size_t bad = 0;
   for (size_t i = 0; i < x.size(); ++i) bad += got[i] != x[i];
   CHECK(bad == 0, "vit_pos_add: %zu of %zu words differ from the host reference", bad, x.size());
-  // vit_rope
-  std::vector<uint16_t> qkv(static_cast<size_t>(n) * 3 * heads * hd);
+  // vit_rope, into the tower's layout: q to its own rows [n][heads][hd], k and v to kv rows [n][2][heads][hd]
+  const size_t qw = static_cast<size_t>(heads) * hd;
+  std::vector<uint16_t> qkv(static_cast<size_t>(n) * 3 * qw);
   std::vector<float> cs(static_cast<size_t>(n) * hd / 2), sn(cs.size());
   for (auto &v : qkv) v = k::bf16_bits(nd(rng) * 2.f);
   for (size_t i = 0; i < cs.size(); ++i) {
     const float a = nd(rng) * 10.f;
     cs[i] = std::cos(a), sn[i] = std::sin(a);
   }
-  auto *dq = sycl::malloc_device<uint16_t>(qkv.size(), q);
+  std::vector<uint16_t> qh(static_cast<size_t>(n) * qw), kvh(static_cast<size_t>(n) * 2 * qw);
+  auto *dqkv = sycl::malloc_device<uint16_t>(qkv.size(), q);
+  auto *dq = sycl::malloc_device<uint16_t>(qh.size(), q);
+  auto *dkv = sycl::malloc_device<uint16_t>(kvh.size(), q);
   auto *dc = sycl::malloc_device<float>(cs.size(), q);
   auto *ds = sycl::malloc_device<float>(sn.size(), q);
-  q.memcpy(dq, qkv.data(), qkv.size() * 2);
+  q.memcpy(dqkv, qkv.data(), qkv.size() * 2);
   q.memcpy(dc, cs.data(), cs.size() * 4);
   q.memcpy(ds, sn.data(), sn.size() * 4).wait();
-  k::vit_rope(q, n, heads, hd, dc, ds, reinterpret_cast<bf16 *>(dq)).wait();
-  std::vector<uint16_t> gq(qkv.size());
-  q.memcpy(gq.data(), dq, gq.size() * 2).wait();
+  k::vit_rope(q, n, heads, hd, dc, ds, {.data = reinterpret_cast<const bf16 *>(dqkv), .row_words = static_cast<int>(3 * qw)},
+              {.data = reinterpret_cast<bf16 *>(dq), .row_words = static_cast<int>(qw)}, {.data = reinterpret_cast<bf16 *>(dkv), .row_words = static_cast<int>(2 * qw)})
+      .wait();
+  q.memcpy(qh.data(), dq, qh.size() * 2);
+  q.memcpy(kvh.data(), dkv, kvh.size() * 2).wait();
   k::vit_rope_ref(n, heads, hd, cs.data(), sn.data(), qkv.data());
   bad = 0;
-  for (size_t i = 0; i < qkv.size(); ++i) bad += gq[i] != qkv[i];
+  for (size_t p = 0; p < static_cast<size_t>(n); ++p)
+    for (size_t j = 0; j < 3 * qw; ++j) bad += qkv[p * 3 * qw + j] != (j < qw ? qh[p * qw + j] : kvh[p * 2 * qw + j - qw]);
   CHECK(bad == 0, "vit_rope: %zu of %zu words differ from the host reference", bad, qkv.size());
+  {  // vit_rope in place on one qkv buffer, at a head_dim whose 35 angles take the one-word items (its own generator:
+     // the cases below keep their inputs)
+    std::mt19937 rng1(1670);
+    std::normal_distribution<float> nd1(0.f, 1.f);
+    const int heads1 = 3, hd1 = 70, qw1 = heads1 * hd1;
+    std::vector<uint16_t> rows(static_cast<size_t>(n) * 3 * qw1), got1(rows.size());
+    std::vector<float> c1(static_cast<size_t>(n) * hd1 / 2), s1(c1.size());
+    for (auto &v : rows) v = k::bf16_bits(nd1(rng1) * 2.f);
+    for (size_t i = 0; i < c1.size(); ++i) {
+      const float a = nd1(rng1) * 10.f;
+      c1[i] = std::cos(a), s1[i] = std::sin(a);
+    }
+    auto *dr = sycl::malloc_device<uint16_t>(rows.size(), q);
+    auto *dc1 = sycl::malloc_device<float>(c1.size(), q);
+    auto *ds1 = sycl::malloc_device<float>(s1.size(), q);
+    q.memcpy(dr, rows.data(), rows.size() * 2);
+    q.memcpy(dc1, c1.data(), c1.size() * 4);
+    q.memcpy(ds1, s1.data(), s1.size() * 4).wait();
+    auto *b1 = reinterpret_cast<bf16 *>(dr);
+    k::vit_rope(q, n, heads1, hd1, dc1, ds1, {.data = b1, .row_words = 3 * qw1}, {.data = b1, .row_words = 3 * qw1}, {.data = b1 + qw1, .row_words = 3 * qw1}).wait();
+    q.memcpy(got1.data(), dr, got1.size() * 2).wait();
+    k::vit_rope_ref(n, heads1, hd1, c1.data(), s1.data(), rows.data());
+    size_t bad1 = 0;
+    for (size_t i = 0; i < rows.size(); ++i) bad1 += got1[i] != rows[i];
+    CHECK(bad1 == 0, "vit_rope in place, %d heads of %d: %zu of %zu words differ from the host reference", heads1, hd1, bad1, rows.size());
+    for (void *p : {static_cast<void *>(dr), static_cast<void *>(dc1), static_cast<void *>(ds1)}) sycl::free(p, q);
+  }
   // vit_layer_norm (rows with a large offset and an outlier column: the two-pass statistics)
   {
     const int rows = 257;
@@ -135,8 +169,8 @@ void kernel_cases(sycl::queue &q) {
     std::printf("  kernels: vit_layer_norm %d x %d: %s\n", rows, H, badl ? "DIFFERS" : "bit-exact");
     for (void *p : {static_cast<void *>(dxl), static_cast<void *>(dyl), static_cast<void *>(dg), static_cast<void *>(db)}) sycl::free(p, q);
   }
-  for (void *p : {static_cast<void *>(dt), static_cast<void *>(dx), static_cast<void *>(dw), static_cast<void *>(di), static_cast<void *>(dq), static_cast<void *>(dc),
-                  static_cast<void *>(ds)})
+  for (void *p : {static_cast<void *>(dt), static_cast<void *>(dx), static_cast<void *>(dw), static_cast<void *>(di), static_cast<void *>(dq), static_cast<void *>(dkv),
+                  static_cast<void *>(dqkv), static_cast<void *>(dc), static_cast<void *>(ds)})
     sycl::free(p, q);
   std::printf("  kernels: vit_pos_add %d x %d, vit_rope %d x %d heads x %d: bit-exact\n", n, H, n, heads, hd);
 }
@@ -150,6 +184,9 @@ constexpr int kLargestImagePatches = 49152; // 4096 x 3072 px: the kernel's 2D l
 
 enum class AttnKernel { sdpa, xmx };
 const char *name_of(AttnKernel kernel) { return kernel == AttnKernel::sdpa ? "vit_attention" : "vit_attention_xmx"; }
+// Where the kernel reads q / k / v: the tower's (q of the query rows in its own buffer, k / v of every token in
+// another) or views of one qkv buffer [seq][3][heads][hd]
+enum class AttnLayout { tower, one_buffer };
 
 // Device memory of `words` bf16 for one case.
 class DeviceWords {
@@ -180,16 +217,36 @@ class AttnRunner {
 
   // o [seq][heads][hd] after the kernel wrote query rows [row0, row0 + rows) over `before` (all poison when null), from
   // the output pointer at row row0; vit_attention always writes every row.
-  std::vector<uint16_t> run(AttnKernel kernel, int seq, const std::vector<uint16_t> &qkv, int row0, int rows, const std::vector<uint16_t> *before = nullptr) {
-    const DeviceWords dq(q_, qkv.size()), dout(q_, static_cast<size_t>(seq) * kOutRowWords);
+  std::vector<uint16_t> run(AttnKernel kernel, int seq, const std::vector<uint16_t> &qkv, int row0, int rows, const std::vector<uint16_t> *before = nullptr,
+                            AttnLayout layout = AttnLayout::tower) {
+    if (kernel == AttnKernel::sdpa) row0 = 0, rows = seq;
     std::vector<uint16_t> o = before ? *before : std::vector<uint16_t>(static_cast<size_t>(seq) * kOutRowWords, kPoison);
-    q_.memcpy(dq.get(), qkv.data(), qkv.size() * 2);
-    q_.memcpy(dout.get(), o.data(), o.size() * 2);
-    q_.wait();
-    const auto *in = reinterpret_cast<const bf16 *>(dq.get());
+    const DeviceWords dout(q_, static_cast<size_t>(seq) * kOutRowWords);
+    q_.memcpy(dout.get(), o.data(), o.size() * 2).wait();
     auto *out = reinterpret_cast<bf16 *>(dout.get());
-    if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, in, scale_, out).wait();
-    else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, in, out + static_cast<size_t>(row0) * kOutRowWords, row0, rows).wait();
+    const auto attend = [&](k::VitRows<const bf16> qr, k::VitRows<const bf16> kvr) {
+      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
+      else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, qr, kvr, out + static_cast<size_t>(row0) * kOutRowWords, row0, rows).wait();
+    };
+    constexpr int kQkvRow = static_cast<int>(kQkvRowWords), kQRow = static_cast<int>(kOutRowWords), kKvRow = 2 * kQRow;
+    if (layout == AttnLayout::one_buffer) {
+      const DeviceWords dqkv(q_, qkv.size());
+      q_.memcpy(dqkv.get(), qkv.data(), qkv.size() * 2).wait();
+      const auto *in = reinterpret_cast<const bf16 *>(dqkv.get());
+      attend({.data = in + static_cast<size_t>(row0) * kQkvRowWords, .row_words = kQkvRow}, {.data = in + kOutRowWords, .row_words = kQkvRow});
+    } else {
+      std::vector<uint16_t> qh(static_cast<size_t>(rows) * kOutRowWords), kvh(static_cast<size_t>(seq) * kKvRow);
+      for (size_t t = 0; t < static_cast<size_t>(seq); ++t) {
+        const auto row = qkv.begin() + static_cast<std::ptrdiff_t>(t * kQkvRowWords);
+        std::copy(row + kQRow, row + kQkvRow, kvh.begin() + static_cast<std::ptrdiff_t>(t * kKvRow));
+        if (t >= static_cast<size_t>(row0) && t < static_cast<size_t>(row0 + rows))
+          std::copy(row, row + kQRow, qh.begin() + static_cast<std::ptrdiff_t>((t - static_cast<size_t>(row0)) * kOutRowWords));
+      }
+      const DeviceWords dq(q_, qh.size()), dkv(q_, kvh.size());
+      q_.memcpy(dq.get(), qh.data(), qh.size() * 2);
+      q_.memcpy(dkv.get(), kvh.data(), kvh.size() * 2).wait();
+      attend({.data = reinterpret_cast<const bf16 *>(dq.get()), .row_words = kQRow}, {.data = reinterpret_cast<const bf16 *>(dkv.get()), .row_words = kKvRow});
+    }
     q_.memcpy(o.data(), dout.get(), o.size() * 2).wait();
     return o;
   }
@@ -242,6 +299,7 @@ void attention_bound_cases(AttnRunner &runner) {
         std::printf("  %-17s seq %4d gain %.1f: rel rms %.5f, worst (row, head) %.5f at row %d\n", name_of(kernel), seq, gain, e.rel_rms, e.worst, e.worst_row);
         CHECK(again == o, "%s seq %d: not deterministic run to run", name_of(kernel), seq);
         CHECK(e.rel_rms < 0.01 && e.worst < 0.03, "%s seq %d gain %.1f off a double attention (rel rms %.5f, worst %.5f)", name_of(kernel), seq, gain, e.rel_rms, e.worst);
+        CHECK(runner.run(kernel, seq, qkv, 0, seq, nullptr, AttnLayout::one_buffer) == o, "%s seq %d: one qkv buffer != the tower's q and kv buffers", name_of(kernel), seq);
         if (kernel == AttnKernel::sdpa) {
           sdpa_error = e;
           continue;
@@ -337,16 +395,19 @@ void attention_uniform_case(AttnRunner &runner, int seq, bool zero_v) {
 void attention_refusal_cases(sycl::queue &q) {
   CHECK(k::vit_attention_xmx_takes(kAttnHeads, kAttnHd), "vit_attention_xmx takes the tower's %d heads of %d", kAttnHeads, kAttnHd);
   CHECK(!k::vit_attention_xmx_takes(kAttnHeads, 64), "vit_attention_xmx takes no head_dim 64");
-  CHECK(!k::vit_attention_xmx_takes(2, kAttnHd), "vit_attention_xmx takes no qkv row of part of a 64-byte line");
+  CHECK(!k::vit_attention_xmx_takes(2, kAttnHd), "vit_attention_xmx takes no q row of part of a 64-byte line");
+  constexpr int kQRow = static_cast<int>(kOutRowWords), kKvRow = 2 * kQRow, kLineWords = 32;
   struct Call {
     const char *what;
     int seq, heads, hd, row0, rows;
+    int q_row_words = kQRow, kv_row_words = kKvRow;
   };
   for (const Call &c : {Call{"head_dim 64", 32, kAttnHeads, 64, 0, 32}, Call{"query rows past the image", 32, kAttnHeads, kAttnHd, 16, 17},
-                        Call{"no query row", 32, kAttnHeads, kAttnHd, 0, 0}}) {
+                        Call{"no query row", 32, kAttnHeads, kAttnHd, 0, 0}, Call{"q rows narrower than the heads", 32, kAttnHeads, kAttnHd, 0, 32, kQRow - kLineWords},
+                        Call{"kv rows of part of a 64-byte line", 32, kAttnHeads, kAttnHd, 0, 32, kQRow, kKvRow + kLineWords / 2}}) {
     bool refused = false;
     try {
-      k::vit_attention_xmx(q, c.seq, c.heads, c.hd, nullptr, nullptr, c.row0, c.rows);
+      k::vit_attention_xmx(q, c.seq, c.heads, c.hd, {.row_words = c.q_row_words}, {.row_words = c.kv_row_words}, nullptr, c.row0, c.rows);
     } catch (const std::invalid_argument &) {
       refused = true;
     }

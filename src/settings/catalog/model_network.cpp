@@ -91,7 +91,7 @@ constexpr Setting kEntries[] = {
          "`1048576`  ~1,024 prompt tokens per image; reads fine print\n"
          "\n"
          "Gives (larger): + detail the model can read in an image.\n"
-         "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.3 GiB "
+         "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.2 GiB "
          "at 4,194,304, less with more cards (on the 27B from the auto KV pool)."},
     {.key = "XEN_VISION_IMAGES", .flag = "--vision-images", .label = "Images kept encoded", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 256, .choices = kVisionImagesChoices}, .bind = bind<&serve::Options::vision_images>(), .value_hint = "N",
