@@ -52,7 +52,7 @@ constexpr Setting kEntries[] = {
      .brief = "Diagnostic: the log line of each image encode also splits the vision encoder's time by kind of step (attention, MLP, norms, "
          "copies between cards, ...).\n"
          "\n"
-         "`off`  the line gives the time per card and the host time before the encode only\n"
+         "`off`  the line gives the cards the image ran on, the time of the copies between them and the host time before the encode only\n"
          "`on`  plus the split\n"
          "\n"
          "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "

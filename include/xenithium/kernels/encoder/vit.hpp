@@ -24,9 +24,10 @@
 // The attention on the matrix units (vit_attn_xmx.cpp, the XL library; over twice the fused SDPA's rate on a B70,
 // any seq without a per-shape build):
 //   vit_attention_xmx: the same attention for the heads vit_attention_xmx_takes (head_dim 72), query rows
-//                   [row0, row0 + rows) of o, the other rows untouched (a caller may cut one image's attention
-//                   into several launches: the rows' bits do not depend on the cut). Flash-style over 16-token
-//                   steps, per query row and head:
+//                   [row0, row0 + rows) only; o holds just those rows (o[0] is row row0's output), so a card that
+//                   owns a slice of the image's rows keeps an output of that slice's size. A caller may cut one
+//                   image's attention into several launches: the rows' bits do not depend on the cut.
+//                   Flash-style over 16-token steps, per query row and head:
 //                     s_t = q . k_t in fp32 (the DPAS sum over hd),
 //                     p_t = bf16(exp2((s_t - m) x log2(e) x hd^-0.5)), m the running max over the steps so far
 //                           (the earlier sums rescaled by exp2 of the max's move),

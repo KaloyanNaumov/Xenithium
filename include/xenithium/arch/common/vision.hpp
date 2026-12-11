@@ -1,15 +1,20 @@
 // Xenithium · image input on the cards, for any arch whose checkpoint carries a Qwen3-VL-family vision tower
 // (model::VisionConfig, kernels/encoder/vit.hpp).
 //
-// VisionTower: the tower's weights (model.visual.*, bf16, the checkpoint's own layouts) spread over the fabric's cards:
-// the patch embedding and the first blocks on card 0, the rest of the blocks and the merger on the last card (split so
-// both cards hold about the same bytes). encode() runs one image: patches + tables up, the patch embedding (a linear
-// over [C][T][P][P]), the position grid, the blocks (pre-norm attention + MLP), the merger (LayerNorm per patch, 2 x 2
-// patches concatenated, fc1 + GELU(erf), fc2); the hidden state crosses cards once through pinned host memory (no
-// peer copy), and the merged tokens land in every card's rows.
+// VisionTower: the whole tower (model.visual.*, bf16, the checkpoint's own layouts) on every card of the fabric, and
+// one image's patches split by rows over the cards (sequence parallel). encode() runs one image: each card uploads its
+// rows' patches + tables and runs the patch embedding (a linear over [C][T][P][P]), the position grid, the blocks
+// (pre-norm attention + MLP) and the merger (LayerNorm per patch, 2 x 2 patches concatenated, fc1 + GELU(erf), fc2) on
+// its own rows; in each block the cards copy their rows' q / k / v into the other cards' qkv buffers, so each card's
+// attention reads every key and value of the image for its own query rows; at the end each card copies its merged
+// tokens into every other card's image rows. A card's rows are whole 2 x 2 merge groups, so the merger never needs
+// another card's patches. The norms, the rope, the position grid and the attention give a row the same bits however
+// the rows are cut, but oneDNN's linear layers sum in an order that depends on the rows per call: an image's rows differ
+// by bf16 rounding between card counts (bounded against the one-card rows in tests/test_vision.cpp), and are the same
+// run to run for one count.
 //
-// The tower spans at most kMaxCards cards whatever the fabric's size; the image rows (VisionStore's pool) live on EVERY
-// card of the fabric, because every card's embedding gather reads them (a four-card model gathers on all four).
+// The image rows (VisionStore's pool) live on EVERY card of the fabric too, because every card's embedding gather
+// reads them (a four-card model gathers on all four).
 //
 // VisionStore: the image embeddings a running request's prompt names. An image registered by the server (any thread)
 // gets `tokens` consecutive rows of a pool on every card and a range of virtual token ids [base, base + tokens): base >=
@@ -27,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -42,50 +48,57 @@ class Checkpoint;
 
 namespace xenithium::arch {
 
-// The tower's ops by kind, for the profile's split of an encode (hop: the hidden state between tower cards; fan_out:
-// the merged rows copied to the cards past the tower).
-enum class TowerOp : uint8_t { upload, embed, norm, qkv, rope, attention, proj, mlp, merger, hop, fan_out };
-inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::fan_out) + 1;
+// The tower's ops by kind, for the profile's split of an encode (exchange: the qkv rows the cards copy to each other in
+// every block; gather: the merged rows each card copies to every other card's image rows).
+enum class TowerOp : uint8_t { upload, embed, norm, qkv, rope, exchange, attention, proj, mlp, merger, gather };
+inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::gather) + 1;
 [[nodiscard]] std::string_view tower_op_name(TowerOp op);
 
-// Where one encode's wall time went, by the host clock. Always measured, with no wait the encode did not have
-// already: each tower card's part up to the host wait that ends it (card 0: its inputs up, the patch embedding, its
-// blocks, the hidden state down to host memory; the last card: the hidden state up, its blocks, the merger, the
-// merged rows down when other cards take them), then the merged rows' copies to the other cards. build_ms is the
-// host time oneDNN spent building kernels for a new image size, inside the parts.
+// Where one encode's wall time went, by the host clock. Always measured, with no wait the encode does not need anyway:
+// exchange_ms sums the waits for the copies of the qkv rows between the cards (each wait starts once every card has
+// written its own rows, so it times the copies alone), gather_ms is the wait for the merged rows' copies to every
+// card. build_ms is the host time oneDNN spent building kernels for a new image size.
 struct EncodeTimes {
   double total_ms = 0;
-  std::vector<double> card_ms{};  // per tower card
-  double fan_out_ms = 0;
+  int cards = 0;  // the cards the image's rows were split over (the most over a sum of encodes)
+  double exchange_ms = 0;
+  double gather_ms = 0;
   double build_ms = 0;
   // Profiling only (VisionTowerOptions::profile): the wall time per op kind, from a host wait after every op. The
-  // waits keep the host from queueing ahead, so a profiled encode is slower than an unprofiled one.
+  // waits keep the host from queueing ahead and run the cards one after another, so a profiled encode is slower than
+  // an unprofiled one.
   std::optional<std::array<double, kTowerOps>> op_ms{};
   EncodeTimes &operator+=(const EncodeTimes &o);
 };
 
 struct VisionTowerOptions {
   bool profile = false;  // EncodeTimes::op_ms: a host wait after every op (slows the encode)
+  // The fewest patches a card takes when an image is split over the cards (VisionTower::cards_for): below it a card's
+  // share of a block is shorter than the block's copies and waits between the cards (measured on B70s: 1,024 patches
+  // take 14.6 ms on one card, 17.9 ms on two; 4,096 patches 67.0 ms on one, 42.5 ms on four). Tests lower it to split
+  // small images.
+  int min_patches_per_card = 1024;
 };
 
 class VisionTower {
  public:
-  // The cards the tower's weights and scratch spread over (the fabric's first ones); the tower is ~0.9 GiB, so more
-  // cards would add hidden-state crossings without freeing VRAM that matters.
-  static constexpr int kMaxCards = 2;
-
   // max_patches: the largest image's patches (scratch sizing; preprocess() never exceeds it at the server's cap).
   VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches, VisionTowerOptions opts = {});
   VisionTower(const VisionTower &) = delete;
   VisionTower &operator=(const VisionTower &) = delete;
   ~VisionTower();
 
-  // Bytes the tower would hold on card c of a `cards`-card fabric (weights + scratch; 0 on cards past kMaxCards),
-  // without loading: the serving backend reserves them before the hot experts fill the VRAM.
-  static size_t bytes_on(const model::VisionConfig &vc, int max_patches, int cards, int c);
+  // Bytes the tower would hold on card c of a `cards`-card fabric (weights + scratch), without loading: the serving
+  // backend reserves them before the hot experts fill the VRAM. The same on every card the tower runs on; 0 past them.
+  static size_t bytes_on(const model::VisionConfig &vc, int max_patches, int cards, int c, const VisionTowerOptions &opts = {});
   size_t bytes(int c) const;
 
-  // One image -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card). Blocks until written.
+  // The cards an image of `patches` patches is split over: fewer than the tower's for a small image, where a card's
+  // share of the work would be shorter than the copies between the cards.
+  [[nodiscard]] int cards_for(int patches) const;
+
+  // One image -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card of the fabric). Blocks until
+  // written.
   void encode(const model::VisionInput &in, const std::vector<void *> &dst);
   double last_ms() const { return last_.total_ms; }
   const EncodeTimes &last_times() const { return last_; }
@@ -94,25 +107,33 @@ class VisionTower {
   struct Block;
   struct Card;
   class OpClock;
-  void upload_inputs(Card &C, const model::VisionInput &in, OpClock &ops);
-  void embed_patches(Card &C, int N, OpClock &ops);
-  void hidden_down(Card &from, int N, OpClock &ops);  // to the pinned host buffer (waits)
-  void hidden_up(Card &to, int N, OpClock &ops);
-  void attend(Card &C, int N);  // qkv -> o, one image's attention
-  void run_blocks(Card &C, int N, OpClock &ops);
-  void merge_patches(Card &C, int N, void *rows, OpClock &ops);
+  struct RowSlice {  // one card's rows of an image: patches [begin, begin + rows), whole merge groups
+    int begin = 0, rows = 0;
+  };
+  void load_weights(const model::Checkpoint &ck);
+  void alloc_scratch();
+  void *device_alloc(int c, size_t bytes);
+  void wait_cards(size_t used);
+  void upload_rows(Card &C, const model::VisionInput &in, RowSlice s, OpClock &ops);
+  void embed_rows(Card &C, RowSlice s, OpClock &ops);
+  void qkv_rows(Card &C, const Block &B, RowSlice s, OpClock &ops);
+  void exchange_qkv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
+  void attend_rows(Card &C, int N, RowSlice s);  // the qkv of every row -> o of the card's rows
+  void attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s, OpClock &ops);
+  void run_blocks(int N, std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
+  void merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops);
+  void gather_tokens(std::span<const RowSlice> slices, const std::vector<void *> &dst, EncodeTimes &t, OpClock &ops);
 
   Fabric &fab_;
   model::VisionConfig vc_;
   int max_patches_ = 0;
   VisionTowerOptions opts_{};
   // The attention kernel, chosen once from the tower's heads: the matrix-unit kernel where it is built for them,
-  // else oneDNN's fused SDPA (any heads, at under half the rate, with a build per image size).
+  // else oneDNN's fused SDPA (any heads, at under half the rate, with a build per image size, and every query row in
+  // one launch: such a tower runs on one card).
   bool xmx_attention_ = false;
-  int split_ = 0;  // blocks [0, split_) on card 0, the rest on the last card
-  std::vector<std::unique_ptr<Card>> cards_;
+  std::vector<std::unique_ptr<Card>> cards_;  // the cards the tower runs on: the fabric's first ones
   std::vector<void *> owned_;  // device allocations (released in the destructor)
-  void *host_ = nullptr;       // pinned staging (the hidden state crossing cards, the merged rows)
   EncodeTimes last_{};
 };
 

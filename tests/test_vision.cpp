@@ -3,9 +3,9 @@
 // double attention; the matrix-unit one exact on one-hot and uniform p, its query-row ranges, its refusals), then the
 // whole tower on a checkpoint's real
 // weights against the reference's output (HF Qwen3VLVisionModel in bf16 on the CPU: per
-// image the cosine of every token's row and the relative rms error, the tower split over two cards == on one card bit
-// for bit, and the encode time; then the image store on every card of a fabric of up to four cards (each card's embedding
-// gather reads the same image rows).
+// image the cosine of every token's row and the relative rms error, the tower split by rows over two and four cards
+// within bf16 rounding of the one-card rows, and the encode time; then the image store on every card of a fabric of up to
+// four cards (each card's embedding gather reads the same image rows).
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -14,7 +14,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -176,8 +178,8 @@ class AttnRunner {
   AttnRunner(const AttnRunner &) = delete;
   AttnRunner &operator=(const AttnRunner &) = delete;
 
-  // o [seq][heads][hd] after the kernel wrote query rows [row0, row0 + rows) over `before` (all poison when null);
-  // vit_attention always writes every row.
+  // o [seq][heads][hd] after the kernel wrote query rows [row0, row0 + rows) over `before` (all poison when null), from
+  // the output pointer at row row0; vit_attention always writes every row.
   std::vector<uint16_t> run(AttnKernel kernel, int seq, const std::vector<uint16_t> &qkv, int row0, int rows, const std::vector<uint16_t> *before = nullptr) {
     const DeviceWords dq(q_, qkv.size()), dout(q_, static_cast<size_t>(seq) * kOutRowWords);
     std::vector<uint16_t> o = before ? *before : std::vector<uint16_t>(static_cast<size_t>(seq) * kOutRowWords, kPoison);
@@ -187,7 +189,7 @@ class AttnRunner {
     const auto *in = reinterpret_cast<const bf16 *>(dq.get());
     auto *out = reinterpret_cast<bf16 *>(dout.get());
     if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, in, scale_, out).wait();
-    else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, in, out, row0, rows).wait();
+    else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, in, out + static_cast<size_t>(row0) * kOutRowWords, row0, rows).wait();
     q_.memcpy(o.data(), dout.get(), o.size() * 2).wait();
     return o;
   }
@@ -431,17 +433,28 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
   const auto ck = m::Checkpoint::open(model_dir);
   const xenithium::l0::Loader loader = xenithium::l0::Loader::open();
   const int max_patches = 4096;
-  struct Out {
+  // Every image split over every card of the fabric (the served split keeps small images on fewer cards): one, two and
+  // four cards, as many as the host has; each against the one-card rows.
+  constexpr xenithium::arch::VisionTowerOptions kSplitAll{.min_patches_per_card = 4};
+  std::vector<size_t> card_counts = {1};
+  for (const size_t n : {size_t{2}, size_t{4}})
+    if (loader.size() >= n) card_counts.push_back(n);
+  struct OneCard {
     std::vector<uint16_t> rows;
-    double ms = 0;
+    double fp32_rel_rms = 0;  // its distance from the fp32 tower
   };
-  for (const int ncards : {2, 1}) {
-    xenithium::Fabric fab(loader, ncards == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0}, false);
+  // Two bf16 towers whose errors from the fp32 tower are e apart by about sqrt(2) e when the errors are independent.
+  constexpr double kSplitMovesAtMost = 1.5;
+  std::map<std::string, OneCard> one_card;  // image key -> its rows on one card
+  for (const size_t ncards : card_counts) {
+    std::vector<size_t> ids(ncards);
+    std::iota(ids.begin(), ids.end(), size_t{0});
+    xenithium::Fabric fab(loader, ids, false);
     const auto tl = std::chrono::steady_clock::now();
-    xenithium::arch::VisionTower tower(fab, ck, vc, max_patches);
-    std::printf("  %s tower on %d card(s): loaded in %.2f s; %.3f / %.3f GiB on card 0 / last\n", tag.c_str(), ncards,
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count(), tower.bytes(0) / 1073741824.0, tower.bytes(ncards - 1) / 1073741824.0);
-    xenithium::arch::VisionTower profiled(fab, ck, vc, max_patches, {.profile = true});
+    xenithium::arch::VisionTower tower(fab, ck, vc, max_patches, kSplitAll);
+    std::printf("  %s tower on %zu card(s): loaded in %.2f s; %.3f GiB per card\n", tag.c_str(), ncards,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count(), tower.bytes(0) / 1073741824.0);
+    xenithium::arch::VisionTower profiled(fab, ck, vc, max_patches, {.profile = true, .min_patches_per_card = kSplitAll.min_patches_per_card});
     for (const auto &kv : T.obj) {
       if (kv.first.rfind(tag + ".", 0) != 0) continue;
       const std::string key = kv.first.substr(tag.size() + 1);  // <image>.<cap>
@@ -470,13 +483,11 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
       std::vector<std::vector<uint16_t>> got(fab.size(), std::vector<uint16_t>(static_cast<size_t>(toks) * vc.out_hidden));
       for (size_t c = 0; c < fab.size(); ++c) fab.compute(c).memcpy(got[c].data(), dst[c], got[c].size() * 2).wait();
       CHECK(first == got[0], "%s: the encode is not deterministic run to run", key.c_str());
-      if (fab.size() > 1) CHECK(got[0] == got[1], "%s: the cards' rows differ", key.c_str());
-      {  // the encode's times: one part per card, the parts and the fan-out add up to the total; no op split unprofiled
+      for (size_t c = 1; c < fab.size(); ++c) CHECK(got[c] == got[0], "%s: card %zu's rows differ from card 0's", key.c_str(), c);
+      {  // the encode's times: split over every card, the copies inside the total; no op split unprofiled
         const auto &t = tower.last_times();
-        double parts = t.fan_out_ms;
-        for (const double ms : t.card_ms) parts += ms;
-        CHECK(t.card_ms.size() == fab.size() && !t.op_ms && std::abs(parts - t.total_ms) <= 0.01 * t.total_ms + 0.1,
-              "%s: encode times: %zu parts, %.2f ms of %.2f ms", key.c_str(), t.card_ms.size(), parts, t.total_ms);
+        CHECK(t.cards == static_cast<int>(ncards) && !t.op_ms && t.exchange_ms + t.gather_ms <= t.total_ms,
+              "%s: encode times: %d cards of %zu, copies %.2f + %.2f ms of %.2f ms", key.c_str(), t.cards, ncards, t.exchange_ms, t.gather_ms, t.total_ms);
         // profiled: the same bits, every op kind timed, the kinds add up to the total
         profiled.encode(in, dst);
         std::vector<uint16_t> prof(got[0].size());
@@ -489,11 +500,6 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
               "%s: a profiled encode gives the same rows (%s) and its op kinds add up (%.2f of %.2f ms)", key.c_str(), prof == got[0] ? "same" : "differ",
               ops, p.total_ms);
       }
-      static std::vector<std::pair<std::string, std::vector<uint16_t>>> two_card;
-      if (ncards == 2) two_card.push_back({key, got[0]});
-      else
-        for (const auto &tc : two_card)
-          if (tc.first == key) CHECK(tc.second == got[0], "%s: one card != two cards", key.c_str());
       // against the fp32 tower (the truth both bf16 implementations approximate), next to the reference's own bf16 run
       const std::string want32 = read_all(gold + "/tower/" + kv.first + ".fp32");
       const float *ref = reinterpret_cast<const float *>(want.data());
@@ -522,6 +528,23 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
                   "(the reference's bf16: %.4f, %.5f, %.4f)\n",
                   key.c_str(), in.gh, in.gw, in.patches_n(), toks, best, ro, om, oc, rh, hm, hc);
       CHECK(ro <= 1.25 * rh + 0.005 && om >= hm - 0.002, "%s: further from the fp32 tower than the reference's bf16 run", key.c_str());
+      // Split by rows, the linear layers run fewer rows per call and oneDNN sums them in another order: the rows move
+      // by bf16 rounding, no further from the one-card rows than two bf16 towers' errors apart (each is ro from fp32).
+      if (ncards == 1) one_card[key] = {got[0], ro};
+      else if (const auto it = one_card.find(key); it != one_card.end()) {
+        const std::vector<uint16_t> &one = it->second.rows;
+        double num = 0, den = 0;
+        size_t differ = 0;
+        for (size_t i = 0; i < one.size(); ++i) {
+          const double a = k::bf16_value(got[0][i]), b = k::bf16_value(one[i]);
+          num += (a - b) * (a - b), den += b * b, differ += got[0][i] != one[i];
+        }
+        const double moved = std::sqrt(num / den);
+        std::printf("      %zu cards against one card: %zu of %zu values differ, rel rms %.4f (one card from fp32: %.4f)\n", ncards, differ, one.size(), moved,
+                    it->second.fp32_rel_rms);
+        CHECK(moved <= kSplitMovesAtMost * it->second.fp32_rel_rms, "%s: %zu cards moved the rows by rel rms %.4f, over %.1f x one card's %.4f from fp32", key.c_str(),
+              ncards, moved, kSplitMovesAtMost, it->second.fp32_rel_rms);
+      }
       for (size_t c = 0; c < fab.size(); ++c) fab.release(dst[c]);
     }
   }

@@ -391,7 +391,7 @@ sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, const 
       if (w + 1 < tiles) prefetch_tile(hv, t0 + kTileTokens, seq - t0 - kTileTokens < kTileTokens ? seq - t0 - kTileTokens : kTileTokens, item);
       if (live > 0) attend_tile(qt, tile_tokens, exp2_scale, st);
     }
-    if (live > 0) store_rows(st, live, o + (static_cast<size_t>(row0 + first) * heads + head) * kHd, out_row_words);
+    if (live > 0) store_rows(st, live, o + (static_cast<size_t>(first) * heads + head) * kHd, out_row_words);
   });
 }
 
