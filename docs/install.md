@@ -308,8 +308,9 @@ on the machine is one of them. Behind the router they listen on `127.0.0.1` only
 **KV spill** (`--kv-spill-dir`, the prefix cache's disk tier) is not part of the measured runs. It is capped per copy:
 by default half the free disk at `BLINE_HOME`, shared by the copies, at most 64 GiB each, and off when that is under
 4 GiB. `BLINE_SPILL_GIB=N` sets the cap, `BLINE_SPILL_GIB=off` turns it off. The directory stores `index.bin` (which
-holds token IDs of user prompts so sessions survive restarts) alongside the spilled KV records, and the directory is
-safe to clear at any time.
+holds token IDs of user prompts so sessions survive restarts) alongside the spilled KV records, so treat it as user
+data. It is safe to clear while the copies are stopped (`scripts/bline-ctl.sh stop`); do not delete files under a
+running copy. More in [server-env](server-env.md#tier-2-kv-spill-on-disk).
 
 | Cards | Default: copies of 2 | Total, 16 users per copy | With `--copies-of 1` | Total, 16 users per copy |
 |---:|---|---:|---|---:|

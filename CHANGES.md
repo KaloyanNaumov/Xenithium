@@ -18,6 +18,51 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
+
+With KV spill off and no image or video input, rc9 gives the same answers as rc8. With spill on, a reload from disk now
+always continues the conversation's own saved state.
+
+- Engine, fix: a Tier-2 (disk) reload restores the record it chose, never the next one in the index. `place()` chose a
+  saved record by its place in the spill index and reloaded it only after evicting the parked sequences it needed room
+  from. Each eviction saves a record first, and once the index holds `--kv-spill-records` records (default 64) every
+  save drops the least recently used one, which moves the records behind it down one place: the reload then took the
+  record after the chosen one, another conversation's state. When that state's position was inside the new prompt, the
+  request was answered over the other conversation's context, silently (another user's context on a shared server).
+  When it was past the end of the prompt, the request never finished its prefill: every loop it read past its prompt,
+  everyone else ran at about a quarter of their speed while its KV grew towards 1M positions, and it ended in `the
+  prompt outgrew the KV capacity` (the server exited on rc7.1 and older; rc8 reran it from token 0, counted as a
+  preemption) or a SIGSEGV in `Model::pf_start`. Present since the Tier-2 tier came in (the first B-Line commit, 4 Dec
+  2026: every tag from rc2 to rc8 and the Qwen3.8 preview) whenever spill is on (`--kv-spill-dir`, `XEN_KV_SPILL_DIR`,
+  or the installer's copies, which turn it on by default) and the record bound is above 0. Now every index record has a
+  stable id; the reload finds the chosen record by id (it is kept from being the one dropped meanwhile), checks that it
+  continues the prompt, and otherwise takes another record that does, or the cold prefill. New counter
+  `xenithium:kv_spill_index_moved_total` and one log line (`moved in the index`) per reload whose record had moved.
+  Host gate `spill-reload-host` (the shift with the wrong record inside and past the prompt, and a soak with
+  preemptions; unfixed it gives a wrong answer and, under AddressSanitizer, the read past the prompt in the production
+  stack).
+- The Tier-2 spill index survives a restart (PR #17, bodogfoo; issue #15): it is kept in `<spill dir>/index.bin`
+  (CRC-checked, written to a temporary file with mode 0600, `fsync`ed and renamed after every save) and read at start;
+  records whose files are gone are dropped; a different model, bake, KV format, card count, drafter or spill layout
+  drops the index and deletes the old records. On a clean stop the conversations parked on the cards are written first,
+  for at most 20 s. The `xenithium:kv_spill_bytes` gauge is right from the start (deriknel). Developers: bump
+  `KvSpill::kLayoutVersion` on any change of the KV or snapshot layout on disk, so an older `index.bin` is dropped.
+- Media input (PR #8, Archmonger; field testing by deriknel):
+  - Images in formats other than PNG and JPEG (WebP, GIF, BMP, TIFF, ...) are decoded through ffmpeg when it is
+    installed (`--vision-ffmpeg`): a probe reads the size first (an image over the pixel cap is refused before
+    decoding), the demuxer is chosen from the file's bytes and only the `file` protocol is allowed, with a 120 s and
+    512 MiB bound. The 400 for an unreadable image says what the server takes and why the fallback refused it.
+  - `input_text` and `output_text` content parts are accepted like `text`.
+  - `GET /v1/models` lists `architecture.input_modalities` from the real media gate (`video` only when ffmpeg and
+    ffprobe were found).
+  - A request whose images or video need image rows held by running requests waits up to 10 s for them instead of
+    getting 503 at once; a request never waits on rows it holds itself.
+  - Request body cap: `--max-body-bytes N` / `XEN_MAX_BODY_BYTES` (default 64 MiB, `-1` = no cap, with a warning);
+    the router's cap is `XEN_ROUTER_MAX_BODY` (default 256 MiB). The API key is checked before the body is read.
+- Docs: `docs/server-env.md` "Tier-2 KV spill on disk" (the settings, restarts, the folder as user data, the reload by
+  id); `docs/install.md`: the spill folder is safe to clear while the copies are stopped (it said at any time).
+- The prebuilt engine pin stays `PLACEHOLDER` (rc9 changes the engine again): installs and updates compile.
+
 ## rc8 (Dec 2026, Eastern, unreleased): the oversized-prefill crash fix, issue #6 follow-ups, background spill saves by default
 
 With KV spill off (the default of the serve scripts) and no request hitting the new error path, rc8 gives the same

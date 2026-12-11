@@ -345,6 +345,27 @@ the server also falls back to `XEN_DRAFTER_CUT`, `XEN_SAMPLE_THREADS`, `XEN_KV_S
 | `XEN_SPILL_STAGE_MIB` | With `XEN_SPILL_ASYNC=1`: the pinned host staging of the background writer, in MiB (`128..65536`). When it is full the next save waits for the writer; it never grows. If the pinned allocation stops short, a quarter of what it got is given back as headroom.<br><br>`empty`  6144 (the engine's default)<br>`2048`  what the Qwen4 launchers (`serve-1card.sh`, `serve-2card.sh`, `serve-smallcard.sh`) and `bline-ctl.sh` set when KV spill is on; `serve-qwen38.sh` keeps the engine's default<br><br>Gives (bigger): + room for more saves in flight.<br>Takes (bigger): - pinned host RAM. 6144 measured no better than 2048 on 2 x B70 (the disk, not the staging, limits the writer). |
 | `XEN_SPILL_BOUNCE_MIB` | Tier-2 KV spill with `XEN_SPILL_BATCH` on: the bounce buffer of one batched copy, in MiB (`1..1024`, default `64`); with the writer it is also the size of one staging chunk. |
 
+### Tier-2 KV spill on disk
+
+`--kv-spill-dir DIR` (or `XEN_KV_SPILL_DIR`) writes parked conversations to DIR, so a later turn continues from disk
+instead of reading its whole prompt again. Off by default in the serve scripts; on by default for the installer's
+copies ([install](install.md#how-the-cards-are-used), `BLINE_SPILL_GIB=off` turns it off). `--kv-spill-gib` caps the
+folder's bytes, `--kv-spill-records N` (default 64, `0` = no bound) how many conversations it holds (the least recently
+used go first), `--kv-spill-min-tokens` (default 1024) skips short ones.
+
+- Restarts (rc9, PR #17): the list of saved conversations is kept in `DIR/index.bin`, rewritten after every save
+  (temporary file, `fsync`, rename; mode 0600) and read at start (`engine: Tier-2 KV spill restored N persistent
+  sequence(s)`); records whose files are gone are dropped. On a clean stop (SIGTERM) the conversations parked on the
+  cards are written first, for at most 20 s (`shutdown flush wrote N slot(s)`). `index.bin` carries a tag of the model
+  folder and files, KV format, card count, drafter and the spill layout version: a server started with another one
+  drops it and deletes the old records (`belongs to another model or configuration`).
+- The folder is user data: `index.bin` holds the token IDs of the saved prompts and replies, the records their KV
+  state. It is safe to empty while the server is stopped; do not delete files under a running server.
+- Reload by record id (rc9): a reload restores the record that was chosen for the prompt and checks that it continues
+  the prompt. Before rc9 it could restore the record next to it in the list, another conversation's state (CHANGES,
+  rc9). `/metrics` `xenithium:kv_spill_index_moved_total` counts the reloads whose record had moved in the list (one log
+  line each, `moved in the index`): each is a reload that rc8 and earlier would have done on the wrong record.
+
 ## Trained page selection (Qwen3.8-27B)
 
 Trained page selection makes long-context decoding read only part of the past. A small trained scorer per
