@@ -1807,10 +1807,35 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
 }
 
-bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
+bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start) {
   start = 0;
+  // The record by its id, not by the place pc_find saw it at: place() evicted parked sequences for this request since then
+  // (pc_evict -> pc_tier2_write), and once the index holds kv_spill_records records every write drops the least recently
+  // used one, which moves every record behind it down by one. The place then named the NEXT record: another conversation's
+  // state came onto the slot, and when that record's position was past the end of T the request's prefill read past its
+  // prompt every loop (r.prompt.data() + r.prefilled) until the slot reached its KV capacity or the read left mapped memory.
+  int entry = spill_idx_.find(c.rec);
+  if (entry != c.snap) {
+    const model::KvSpillIndex::Entry *o = spill_idx_.get(c.snap);  // what the place alone names now
+    const char *was = !o ? "no record"
+                      : model::KvSpillIndex::continues(*o, T, tier, cfg_.prefix_min_tokens) ? "a record that also continues this prompt"
+                      : o->pos >= static_cast<int64_t>(T.size())                              ? "another sequence's record that ends past this prompt"
+                                                                                               : "another sequence's record";
+    std::fprintf(stderr, "engine: Tier-2 record %llu (%lld tokens) for a %zu-token prompt moved in the index from place %d to %d before its reload "
+                         "(the place alone now names %s)\n",
+                 static_cast<unsigned long long>(c.rec), static_cast<long long>(c.R), T.size(), c.snap, entry, was);
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.spill_index_moved++;
+  }
+  if (entry < 0) entry = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);  // it left the index: another record may still continue T
   model::KvSpillIndex::Entry *e = spill_idx_.get(entry);
   if (!e) return false;
+  // what the request relies on from here: a state at a position inside T (one token left) over T's own first tokens
+  if (!model::KvSpillIndex::continues(*e, T, tier, cfg_.prefix_min_tokens)) {
+    std::fprintf(stderr, "engine: Tier-2 record %llu at position %lld does not continue a %zu-token prompt: not reloaded (a cold prefill)\n",
+                 static_cast<unsigned long long>(e->id), static_cast<long long>(e->pos), T.size());
+    return false;
+  }
   const int64_t r = e->pos;
   const uint64_t kv_key = e->kv_key, snap_key = e->snap_key;
   const int64_t kv_tokens = e->kv_tokens;
@@ -2104,7 +2129,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);
     if (i >= 0) {
       const model::KvSpillIndex::Entry *e = spill_idx_.get(i);
-      if (e && (best.src < 0 || e->pos > best.R)) best = {-2, e->pos, i, -1};
+      if (e && (best.src < 0 || e->pos > best.R)) best = {-2, e->pos, i, -1, e->id};
     }
   }
   return best;
@@ -2208,6 +2233,9 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     else if (fork) dst = pick_free(best.src);
   } else if (best.src == -2) {  // a Tier-2 record: no source slot, it comes onto a free one
     dst = pick_free(-1);
+    // chosen is used: the parked sequences evicted below go to Tier-2 first, and the record bound then drops the least
+    // recently used record, which must not be the one about to come back
+    spill_idx_.touch(best.rec);
   }
   if (dst < 0) {  // no usable prefix: a fresh sequence on an empty slot, else on the least recently used parked one
     best = PcCand{};
@@ -2280,7 +2308,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
-  } else if (best.src == -2 && !pc_tier2_in(best.snap, dst, start)) {
+  } else if (best.src == -2 && !pc_tier2_in(best, dst, T, tier, start)) {
     best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   {

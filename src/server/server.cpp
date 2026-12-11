@@ -1205,6 +1205,8 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_spill_skipped_tokens_total", "counter", "Prompt tokens not prefilled because an NVMe record held their state.", static_cast<double>(st.spill_skipped_tokens));
     metric("xenithium:kv_spill_bytes", "gauge", "Bytes the Tier-2 store holds on disk.", static_cast<double>(st.spill_bytes));
     metric("xenithium:kv_spill_evictions_total", "counter", "Tier-2 spill records evicted by the byte cap.", static_cast<double>(st.spill_evictions));
+    metric("xenithium:kv_spill_index_moved_total", "counter", "NVMe reloads whose record moved in the index between its choice and its reload (reloaded by its id).",
+           static_cast<double>(st.spill_index_moved));
     metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
     metric("xenithium:prefix_cache_snapshots", "gauge", "Sequence-state snapshots the prefix cache holds.", static_cast<double>(st.prefix_snapshots));
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));

@@ -815,8 +815,9 @@ class BatchEngine final : public Engine {
   struct PcCand {  // a cached state a prompt can continue from
     int src = -1;   // its slot (-1: none)
     int64_t R = 0;  // the position
-    int snap = -1;  // index in the source's snapshots; -1 = its live state
+    int snap = -1;  // index in the source's snapshots; -1 = its live state (src -2: the record's place in spill_idx_ when chosen)
     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
+    uint64_t rec = 0;  // src -2: the Tier-2 record's id (KvSpillIndex::Entry::id), what pc_tier2_in reloads by
   };
   PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
   Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
@@ -864,9 +865,12 @@ class BatchEngine final : public Engine {
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and every token it emitted: what its next request will ask for).
   void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
-  // The record at spill_idx_[entry] comes back onto dst (its pages reserved by the caller): the position it resumes
-  // from. false = the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path is taken.
-  bool pc_tier2_in(int entry, int dst, int64_t &start);
+  // The record pc_find chose (c.rec, found again by its id: place() may have written other records since, which moves
+  // the index's positions) comes back onto dst (its pages reserved by the caller): the position it resumes from, always
+  // inside T. A record that left the index meanwhile is replaced by another one that continues T (spill_idx_.match), if
+  // any. false = none, or the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path
+  // is taken.
+  bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start);
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before
   // its drafter pass, a prompt's first token before its first drafts and the other requests' step. Only events that do

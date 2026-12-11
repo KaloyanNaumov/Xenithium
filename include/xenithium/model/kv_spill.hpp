@@ -490,6 +490,11 @@ class KvSpillIndex {
     uint64_t snap_key = 0;      // the snapshot's bytes on disk (0: a live-state record with no snapshot)
     uint64_t bytes = 0;         // what it costs on disk
     uint64_t tick = 0;          // last use: the index's own bound drops the least recently used first
+    // The index's own name for the record, set by add() (and at load): unique while the index lives. A position in the
+    // index is not a name: add() appends and its trim (the record bound) erases from the middle, so every record behind
+    // the trimmed one moves down by one. Code that picks a record and uses it after something may have been added
+    // (pc_find -> place's evictions -> pc_tier2_in) holds the id and asks find() again.
+    uint64_t id = 0;
   };
 
   void set_max(size_t n) {
@@ -500,21 +505,50 @@ class KvSpillIndex {
   uint64_t bytes() const { return bytes_; }
 
   // A record the RAM tier gave up. Replaces a record of the same KV key (the same slot spilled again).
-  void add(Entry e) {
+  // Returns the record's id (Entry::id).
+  uint64_t add(Entry e) {
     for (auto &x : ent_)
       if (x.kv_key == e.kv_key && x.kv_key != 0) {
         bytes_ -= x.bytes;
         if (x.snap_key != 0 && x.snap_key != e.snap_key) trimmed_.emplace_back(0, x.snap_key);  // the replaced snapshot record
         x = std::move(e);
         x.tick = ++tick_;
+        x.id = ++id_;  // another record now (other tokens, other bytes): a holder of the old id finds it gone
         bytes_ += x.bytes;
+        const uint64_t id = x.id;
         trim();
-        return;
+        return id;
       }
     e.tick = ++tick_;
+    e.id = ++id_;
+    const uint64_t id = e.id;
     bytes_ += e.bytes;
     ent_.push_back(std::move(e));
     trim();
+    return id;
+  }
+
+  // A use of the record named id (a request is about to continue from it): the bound's least-recently-used order.
+  void touch(uint64_t id) {
+    const int i = find(id);
+    if (i >= 0) ent_[static_cast<size_t>(i)].tick = ++tick_;
+  }
+
+  // Where the record named id is now (-1: it left the index: used, erased, or trimmed by the record bound).
+  int find(uint64_t id) const {
+    if (id == 0) return -1;
+    for (size_t i = 0; i < ent_.size(); ++i)
+      if (ent_[i].id == id) return static_cast<int>(i);
+    return -1;
+  }
+
+  // Whether a request with prompt T may continue from record e (match()'s rule for one record): its tier, e.pos >=
+  // min_tokens, e.pos < |T| (one token is left, whose row gives the first output) and T's first e.pos tokens are the
+  // tokens behind the state.
+  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens) {
+    if (tier >= 0 && e.tier != tier) return false;
+    if (e.pos < min_tokens || e.pos >= static_cast<int64_t>(T.size()) || e.pos > static_cast<int64_t>(e.hist.size())) return false;
+    return std::equal(T.begin(), T.begin() + static_cast<std::ptrdiff_t>(e.pos), e.hist.begin());
   }
 
   // The record to continue T from: one whose state stands at a position the prompt agrees with (its first e.pos tokens
@@ -528,12 +562,7 @@ class KvSpillIndex {
     uint64_t best_tick = 0;
     for (size_t i = 0; i < ent_.size(); ++i) {
       const Entry &e = ent_[i];
-      if (tier >= 0 && e.tier != tier) continue;
-      if (e.pos < min_tokens || e.pos >= static_cast<int64_t>(T.size()) || e.pos > static_cast<int64_t>(e.hist.size())) continue;
-      size_t k = 0;
-      for (; k < static_cast<size_t>(e.pos); ++k)
-        if (T[k] != e.hist[k]) break;
-      if (k < static_cast<size_t>(e.pos)) continue;  // the prompt diverges before the state's position
+      if (!continues(e, T, tier, min_tokens)) continue;  // another tier, too short, or the prompt diverges before e.pos
       if (best < 0 || e.pos > best_r || (e.pos == best_r && e.tick > best_tick)) best = static_cast<int>(i), best_r = e.pos, best_tick = e.tick;
     }
     return best;
@@ -693,6 +722,7 @@ class KvSpillIndex {
       if (hlen > 0 && !pull(e.hist.data(), static_cast<size_t>(hlen) * sizeof(int32_t))) return LoadResult::kCorrupt;
       total_bytes += e.bytes;
       if (e.tick > max_tick) max_tick = e.tick;
+      e.id = ++id_;  // ids are this index's own, not part of the file
       loaded.push_back(std::move(e));
     }
     if (off != buf.size() - 4) return LoadResult::kCorrupt;
@@ -730,6 +760,7 @@ class KvSpillIndex {
   std::vector<Entry> ent_;
   size_t max_ = 0;  // 0 = no bound of its own (the store's byte cap is the limit)
   uint64_t tick_ = 0;
+  uint64_t id_ = 0;  // the last Entry::id given (never reused, clear() included)
   uint64_t bytes_ = 0;
 };
 
