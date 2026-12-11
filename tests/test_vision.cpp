@@ -1,10 +1,13 @@
 // Gate for the vision tower on the cards: the encoder's own kernels bit-exact against their host
-// references (kernels/encoder/vit.hpp: position-grid sampling, 2-D rope), then the whole tower on a checkpoint's real
+// references (kernels/encoder/vit.hpp: position-grid sampling, 2-D rope), the attention kernels (bounded against a
+// double attention; the matrix-unit one exact on one-hot and uniform p, its query-row ranges, its refusals), then the
+// whole tower on a checkpoint's real
 // weights against the reference's output (HF Qwen3VLVisionModel in bf16 on the CPU: per
 // image the cosine of every token's row and the relative rms error, the tower split over two cards == on one card bit
 // for bit, and the encode time; then the image store on every card of a fabric of up to four cards (each card's embedding
 // gather reads the same image rows).
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -136,60 +139,233 @@ void kernel_cases(sycl::queue &q) {
   std::printf("  kernels: vit_pos_add %d x %d, vit_rope %d x %d heads x %d: bit-exact\n", n, H, n, heads, hd);
 }
 
-// vit_attention (oneDNN SDPA) against a double-precision host attention on the same bf16 q, k, v: a sample of query
-// rows, every head; the bound is bf16's (P and o rounded).
-void attention_cases(sycl::queue &q) {
+// ---- the attention kernels: vit_attention (oneDNN's fused SDPA) and vit_attention_xmx (the matrix units) -------------
+
+constexpr int kAttnHeads = 16, kAttnHd = 72;  // the tower's
+constexpr size_t kQkvRowWords = static_cast<size_t>(3) * kAttnHeads * kAttnHd, kOutRowWords = static_cast<size_t>(kAttnHeads) * kAttnHd;
+constexpr uint16_t kPoison = 0xA5A5;        // an output word no case produces: a row the kernel did not write shows
+constexpr int kLargestImagePatches = 49152; // 4096 x 3072 px: the kernel's 2D loads at their farthest rows
+
+enum class AttnKernel { sdpa, xmx };
+const char *name_of(AttnKernel kernel) { return kernel == AttnKernel::sdpa ? "vit_attention" : "vit_attention_xmx"; }
+
+// Device memory of `words` bf16 for one case.
+class DeviceWords {
+ public:
+  DeviceWords(sycl::queue &q, size_t words) : q_(q), p_(sycl::aligned_alloc_device<uint16_t>(4096, words, q)) {
+    if (!p_) throw std::runtime_error("test-vision: out of device memory");
+  }
+  ~DeviceWords() { sycl::free(p_, q_); }
+  DeviceWords(const DeviceWords &) = delete;
+  DeviceWords &operator=(const DeviceWords &) = delete;
+  [[nodiscard]] uint16_t *get() const { return p_; }
+
+ private:
+  sycl::queue &q_;
+  uint16_t *p_;
+};
+
+// Runs an attention kernel on host q, k, v.
+class AttnRunner {
+ public:
+  explicit AttnRunner(sycl::queue &q) : q_(q), scale_(sycl::aligned_alloc_device<float>(4096, 1, q)) {
+    const float scale = 1.f / std::sqrt(static_cast<float>(kAttnHd));
+    q_.memcpy(scale_, &scale, sizeof scale).wait();
+  }
+  ~AttnRunner() { sycl::free(scale_, q_); }
+  AttnRunner(const AttnRunner &) = delete;
+  AttnRunner &operator=(const AttnRunner &) = delete;
+
+  // o [seq][heads][hd] after the kernel wrote query rows [row0, row0 + rows) over `before` (all poison when null);
+  // vit_attention always writes every row.
+  std::vector<uint16_t> run(AttnKernel kernel, int seq, const std::vector<uint16_t> &qkv, int row0, int rows, const std::vector<uint16_t> *before = nullptr) {
+    const DeviceWords dq(q_, qkv.size()), dout(q_, static_cast<size_t>(seq) * kOutRowWords);
+    std::vector<uint16_t> o = before ? *before : std::vector<uint16_t>(static_cast<size_t>(seq) * kOutRowWords, kPoison);
+    q_.memcpy(dq.get(), qkv.data(), qkv.size() * 2);
+    q_.memcpy(dout.get(), o.data(), o.size() * 2);
+    q_.wait();
+    const auto *in = reinterpret_cast<const bf16 *>(dq.get());
+    auto *out = reinterpret_cast<bf16 *>(dout.get());
+    if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, in, scale_, out).wait();
+    else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, in, out, row0, rows).wait();
+    q_.memcpy(o.data(), dout.get(), o.size() * 2).wait();
+    return o;
+  }
+  std::vector<uint16_t> run(AttnKernel kernel, int seq, const std::vector<uint16_t> &qkv) { return run(kernel, seq, qkv, 0, seq); }
+
+ private:
+  sycl::queue &q_;
+  float *scale_;  // hd^-0.5 on the device, vit_attention's
+};
+
+struct AttnError {
+  double rel_rms = 0, worst = 0;  // over the sampled rows; the worst (row, head)
+  int worst_row = -1;
+};
+// o against the double attention (vit_attention_ref) on a sample of ~97 query rows, every head
+AttnError attention_error(int seq, const std::vector<uint16_t> &qkv, const std::vector<uint16_t> &o) {
+  AttnError e;
+  double num = 0, den = 0;
+  std::vector<double> want(kOutRowWords);
+  for (int r = 0; r < seq; r += std::max(1, seq / 97)) {
+    k::vit_attention_ref(seq, kAttnHeads, kAttnHd, qkv.data(), r, want.data());
+    for (int h = 0; h < kAttnHeads; ++h) {
+      double rn = 0, rd = 0;
+      for (int i = 0; i < kAttnHd; ++i) {
+        const double a = want[static_cast<size_t>(h) * kAttnHd + i], g = k::bf16_value(o[static_cast<size_t>(r) * kOutRowWords + static_cast<size_t>(h) * kAttnHd + i]);
+        rn += (g - a) * (g - a), rd += a * a;
+      }
+      num += rn, den += rd;
+      if (std::sqrt(rn / rd) > e.worst) e.worst = std::sqrt(rn / rd), e.worst_row = r;
+    }
+  }
+  e.rel_rms = std::sqrt(num / den);
+  return e;
+}
+
+// Real-valued q, k, v (peaked at gain 1.5, flat at 0.5): each kernel within bf16's bound of the double attention (p and
+// o rounded) and bit-identical run to run; the matrix-unit kernel no further from it than oneDNN's; its query-row
+// range writes those rows only, and two launches that cut an image give the bits of one.
+void attention_bound_cases(AttnRunner &runner) {
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.f, 1.f);
-  const int heads = 16, hd = 72;
-  auto *scale = sycl::malloc_device<float>(1, q);
-  const float scale_v = 1.f / std::sqrt(static_cast<float>(hd));
-  q.memcpy(scale, &scale_v, sizeof scale_v).wait();
-  for (const int seq : {308, 936, 1012, 4048}) {
-    std::vector<uint16_t> qkv(static_cast<size_t>(seq) * 3 * heads * hd);
-    for (auto &v : qkv) v = k::bf16_bits(nd(rng) * 1.5f);
-    auto *dq = sycl::malloc_device<uint16_t>(qkv.size(), q);
-    auto *dout = sycl::malloc_device<uint16_t>(static_cast<size_t>(seq) * heads * hd, q);
-    q.memcpy(dq, qkv.data(), qkv.size() * 2).wait();
-    k::vit_attention(q, seq, heads, hd, reinterpret_cast<bf16 *>(dq), scale, reinterpret_cast<bf16 *>(dout)).wait();
-    std::vector<uint16_t> o(static_cast<size_t>(seq) * heads * hd);
-    q.memcpy(o.data(), dout, o.size() * 2).wait();
-    double worst = 0, num = 0, den = 0;
-    int worst_row = -1;
-    const size_t row = static_cast<size_t>(3) * heads * hd;
-    for (int r = 0; r < seq; r += std::max(1, seq / 97)) {
-      for (int h = 0; h < heads; ++h) {
-        std::vector<double> s(static_cast<size_t>(seq));
-        double mx = -1e300;
-        for (int j = 0; j < seq; ++j) {
-          double d = 0;
-          for (int i = 0; i < hd; ++i) d += static_cast<double>(k::bf16_value(qkv[r * row + h * hd + i])) * k::bf16_value(qkv[j * row + heads * hd + h * hd + i]);
-          s[static_cast<size_t>(j)] = d / std::sqrt(static_cast<double>(hd));
-          mx = std::max(mx, s[static_cast<size_t>(j)]);
+  for (const int seq : {4, 20, 308, 936, 1012, 4048}) {
+    for (const float gain : {1.5f, 0.5f}) {
+      std::vector<uint16_t> qkv(static_cast<size_t>(seq) * kQkvRowWords);
+      for (auto &v : qkv) v = k::bf16_bits(nd(rng) * gain);
+      AttnError sdpa_error;
+      for (const AttnKernel kernel : {AttnKernel::sdpa, AttnKernel::xmx}) {
+        const auto o = runner.run(kernel, seq, qkv), again = runner.run(kernel, seq, qkv);
+        const AttnError e = attention_error(seq, qkv, o);
+        std::printf("  %-17s seq %4d gain %.1f: rel rms %.5f, worst (row, head) %.5f at row %d\n", name_of(kernel), seq, gain, e.rel_rms, e.worst, e.worst_row);
+        CHECK(again == o, "%s seq %d: not deterministic run to run", name_of(kernel), seq);
+        CHECK(e.rel_rms < 0.01 && e.worst < 0.03, "%s seq %d gain %.1f off a double attention (rel rms %.5f, worst %.5f)", name_of(kernel), seq, gain, e.rel_rms, e.worst);
+        if (kernel == AttnKernel::sdpa) {
+          sdpa_error = e;
+          continue;
         }
-        double z = 0;
-        for (auto &v : s) z += (v = std::exp(v - mx));
-        double rn = 0, rd = 0;
-        for (int i = 0; i < hd; ++i) {
-          double a = 0;
-          for (int j = 0; j < seq; ++j) a += s[static_cast<size_t>(j)] / z * k::bf16_value(qkv[j * row + 2 * heads * hd + h * hd + i]);
-          const double g = k::bf16_value(o[(static_cast<size_t>(r) * heads + h) * hd + i]);
-          rn += (g - a) * (g - a), rd += a * a;
-        }
-        num += rn, den += rd;
-        if (std::sqrt(rn / rd) > worst) worst = std::sqrt(rn / rd), worst_row = r;
+        CHECK(e.rel_rms <= 1.1 * sdpa_error.rel_rms + 1e-4, "vit_attention_xmx seq %d gain %.1f: rel rms %.5f vs the double attention, vit_attention %.5f", seq, gain, e.rel_rms,
+              sdpa_error.rel_rms);
+        const int cut = seq > 100 ? 100 : seq / 2;  // no multiple of the kernel's 16 rows per item
+        auto parts = runner.run(kernel, seq, qkv, 0, cut);
+        const bool rest_untouched = std::all_of(parts.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(cut) * kOutRowWords), parts.end(), [](uint16_t w) { return w == kPoison; });
+        CHECK(rest_untouched, "vit_attention_xmx seq %d: query rows [0, %d) wrote past row %d", seq, cut, cut);
+        parts = runner.run(kernel, seq, qkv, cut, seq - cut, &parts);
+        CHECK(parts == o, "vit_attention_xmx seq %d: query rows [0, %d) + [%d, %d) != one launch", seq, cut, cut, seq);
       }
     }
-    k::vit_attention(q, seq, heads, hd, reinterpret_cast<bf16 *>(dq), scale, reinterpret_cast<bf16 *>(dout)).wait();
-    std::vector<uint16_t> o2(o.size());
-    q.memcpy(o2.data(), dout, o2.size() * 2).wait();
-    CHECK(o2 == o, "vit_attention seq %d: not deterministic run to run", seq);
-    std::printf("  vit_attention seq %4d: rel rms %.5f, worst (row, all heads) %.5f at row %d%s\n", seq, std::sqrt(num / den), worst, worst_row,
-                o2 == o ? "" : "; NOT deterministic");
-    CHECK(std::sqrt(num / den) < 0.01 && worst < 0.03, "vit_attention seq %d off a double attention (rel rms %.5f, worst %.5f)", seq, std::sqrt(num / den), worst);
-    sycl::free(dq, q), sycl::free(dout, q);
   }
-  sycl::free(scale, q);
+}
+
+// One-hot: q and k are +-A codes of hd bits, so a query row's target token scores hd A^2 and every other token
+// 2 A^2 less per differing bit: the target's p is exactly 1, every other exactly 0 (exp2 underflows), and o must be the
+// target's v bit for bit. The premise (the smallest gap) and the output are checked on every row_step-th query row.
+void attention_one_hot_case(AttnRunner &runner, int seq, int row_step) {
+  constexpr int kA = 16;
+  constexpr double kUnderflowLog2 = 160.0;  // exp2 of less is 0 in fp32 on the device (no subnormals)
+  constexpr uint64_t kHighBits = (1ull << (kAttnHd - 64)) - 1;
+  std::mt19937_64 rng(static_cast<uint64_t>(seq) * 977 + 5);
+  struct Code {
+    uint64_t lo = 0, hi = 0;  // hd bits
+    [[nodiscard]] bool bit(int i) const { return ((i < 64 ? lo : hi) >> (i % 64)) & 1u; }
+    [[nodiscard]] int differing(const Code &o) const { return std::popcount(lo ^ o.lo) + std::popcount(hi ^ o.hi); }
+  };
+  std::vector<Code> code(static_cast<size_t>(seq) * kAttnHeads);  // [token][head]
+  for (auto &c : code) c = {rng(), rng() & kHighBits};
+  std::vector<int> target(static_cast<size_t>(seq) * kAttnHeads);  // [query row][head]
+  for (auto &t : target) t = static_cast<int>(rng() % static_cast<uint64_t>(seq));
+  std::vector<uint16_t> qkv(static_cast<size_t>(seq) * kQkvRowWords);
+  for (int t = 0; t < seq; ++t)
+    for (int h = 0; h < kAttnHeads; ++h) {
+      const size_t at = static_cast<size_t>(t) * kAttnHeads + h;
+      uint16_t *row = qkv.data() + static_cast<size_t>(t) * kQkvRowWords;
+      const Code &q_code = code[static_cast<size_t>(target[at]) * kAttnHeads + h], &k_code = code[at];
+      for (int i = 0; i < kAttnHd; ++i) {
+        row[h * kAttnHd + i] = k::bf16_bits(q_code.bit(i) ? kA : -kA);
+        row[(kAttnHeads + h) * kAttnHd + i] = k::bf16_bits(k_code.bit(i) ? kA : -kA);
+        row[(2 * kAttnHeads + h) * kAttnHd + i] = k::bf16_bits(static_cast<float>(static_cast<int16_t>(rng())) / 64.f);
+      }
+    }
+  const auto o = runner.run(AttnKernel::xmx, seq, qkv);
+  int fewest_differing = kAttnHd;
+  size_t bad = 0, words = 0;
+  for (int r = 0; r < seq; r += row_step)
+    for (int h = 0; h < kAttnHeads; ++h) {
+      const int tg = target[static_cast<size_t>(r) * kAttnHeads + h];
+      const Code &want_code = code[static_cast<size_t>(tg) * kAttnHeads + h];
+      for (int t = 0; t < seq; ++t)
+        if (t != tg) fewest_differing = std::min(fewest_differing, want_code.differing(code[static_cast<size_t>(t) * kAttnHeads + h]));
+      const uint16_t *want = qkv.data() + static_cast<size_t>(tg) * kQkvRowWords + static_cast<size_t>(2 * kAttnHeads + h) * kAttnHd;
+      const uint16_t *got = o.data() + static_cast<size_t>(r) * kOutRowWords + static_cast<size_t>(h) * kAttnHd;
+      for (int i = 0; i < kAttnHd; ++i) bad += got[i] != want[i];
+      words += kAttnHd;
+    }
+  const double gap_log2 = 2.0 * fewest_differing * kA * kA * 1.4426950408889634 / std::sqrt(static_cast<double>(kAttnHd));
+  CHECK(gap_log2 > kUnderflowLog2, "one-hot seq %d: the case's premise fails (another token's p is 2^-%.0f, not 0)", seq, gap_log2);
+  CHECK(bad == 0, "vit_attention_xmx one-hot seq %d: %zu of %zu words differ from the target token's v", seq, bad, words);
+}
+
+// Uniform: q = 0, so every p is exactly 1 and o = bf16(sum(v) x (1 / seq)) with small integer v (the sum exact in any
+// order); v = 0 gives zeros of either sign.
+void attention_uniform_case(AttnRunner &runner, int seq, bool zero_v) {
+  std::mt19937 rng(static_cast<uint32_t>(seq) * 31 + 7);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<uint16_t> qkv(static_cast<size_t>(seq) * kQkvRowWords);
+  std::vector<int> sum(kOutRowWords, 0);
+  for (int t = 0; t < seq; ++t) {
+    uint16_t *row = qkv.data() + static_cast<size_t>(t) * kQkvRowWords;
+    for (size_t j = 0; j < kOutRowWords; ++j) {
+      const int v = zero_v ? 0 : static_cast<int>(rng() % 9) - 4;
+      row[j] = k::bf16_bits(0.f);
+      row[kOutRowWords + j] = k::bf16_bits(nd(rng));
+      row[2 * kOutRowWords + j] = k::bf16_bits(static_cast<float>(v));
+      sum[j] += v;
+    }
+  }
+  const float inv = 1.f / static_cast<float>(seq);
+  std::vector<uint16_t> want(kOutRowWords);  // every query row's
+  for (size_t j = 0; j < kOutRowWords; ++j) want[j] = k::bf16_bits(static_cast<float>(static_cast<double>(sum[j]) * static_cast<double>(inv)));
+  const auto o = runner.run(AttnKernel::xmx, seq, qkv);
+  size_t bad = 0;
+  for (size_t i = 0; i < o.size(); ++i) bad += o[i] != want[i % kOutRowWords] && !(zero_v && (o[i] & 0x7FFF) == 0);
+  CHECK(bad == 0, "vit_attention_xmx %s seq %d: %zu of %zu words differ from the exact mean of v", zero_v ? "zero-v" : "uniform", seq, bad, o.size());
+}
+
+// What vit_attention_xmx is not built for is refused by name, never run.
+void attention_refusal_cases(sycl::queue &q) {
+  CHECK(k::vit_attention_xmx_takes(kAttnHeads, kAttnHd), "vit_attention_xmx takes the tower's %d heads of %d", kAttnHeads, kAttnHd);
+  CHECK(!k::vit_attention_xmx_takes(kAttnHeads, 64), "vit_attention_xmx takes no head_dim 64");
+  CHECK(!k::vit_attention_xmx_takes(2, kAttnHd), "vit_attention_xmx takes no qkv row of part of a 64-byte line");
+  struct Call {
+    const char *what;
+    int seq, heads, hd, row0, rows;
+  };
+  for (const Call &c : {Call{"head_dim 64", 32, kAttnHeads, 64, 0, 32}, Call{"query rows past the image", 32, kAttnHeads, kAttnHd, 16, 17},
+                        Call{"no query row", 32, kAttnHeads, kAttnHd, 0, 0}}) {
+    bool refused = false;
+    try {
+      k::vit_attention_xmx(q, c.seq, c.heads, c.hd, nullptr, nullptr, c.row0, c.rows);
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    CHECK(refused, "vit_attention_xmx refuses %s", c.what);
+  }
+}
+
+void attention_cases(sycl::queue &q) {
+  AttnRunner runner(q);
+  attention_bound_cases(runner);
+  const int checks_before = g_checks, failures_before = g_failures;
+  for (const int seq : {4, 20, 308, 936, 1012, 4048}) {
+    attention_one_hot_case(runner, seq, 1);
+    attention_uniform_case(runner, seq, false);
+    attention_uniform_case(runner, seq, true);
+  }
+  attention_one_hot_case(runner, kLargestImagePatches, 97);
+  attention_uniform_case(runner, kLargestImagePatches, false);
+  attention_refusal_cases(q);
+  std::printf("  vit_attention_xmx: one-hot and uniform p exact at 4 .. %d tokens, refusals: %d checks, %d failed\n", kLargestImagePatches, g_checks - checks_before,
+              g_failures - failures_before);
 }
 
 // vit_linear run to run on the tower's shapes at a few patch counts

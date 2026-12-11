@@ -21,6 +21,19 @@
 //                   softmax -> bf16 p, o = p . v (bf16); q, k, v strided views of qkv, o [seq][heads][hd]; scale is
 //                   one fp32 on the device holding hd^-0.5, the caller's (oneDNN 3.9 takes host scalars only as s32,
 //                   and a buffer the per-queue cache owned would be freed by a static destructor after the runtime)
+// The attention on the matrix units (vit_attn_xmx.cpp, the XL library; over twice the fused SDPA's rate on a B70,
+// any seq without a per-shape build):
+//   vit_attention_xmx: the same attention for the heads vit_attention_xmx_takes (head_dim 72), query rows
+//                   [row0, row0 + rows) of o, the other rows untouched (a caller may cut one image's attention
+//                   into several launches: the rows' bits do not depend on the cut). Flash-style over 16-token
+//                   steps, per query row and head:
+//                     s_t = q . k_t in fp32 (the DPAS sum over hd),
+//                     p_t = bf16(exp2((s_t - m) x log2(e) x hd^-0.5)), m the running max over the steps so far
+//                           (the earlier sums rescaled by exp2 of the max's move),
+//                     o   = bf16((sum_t p_t x v_t) x (1 / sum_t p_t)), fp32 sums, the reciprocal IEEE
+//                   Not bit-exact against a host loop (the DPAS sum order and exp2 are the device's): exact on
+//                   exact inputs (one-hot and uniform p), bounded against vit_attention_ref, bit-identical run to
+//                   run. qkv 64-byte aligned, o 16-byte aligned.
 #pragma once
 
 #include <cstddef>
@@ -43,6 +56,10 @@ enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
 sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
                        const vit_bf16 *res, vit_bf16 *out, int ldo);
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
+
+// Whether vit_attention_xmx is built for a tower's heads; it refuses the others by name (vit_attention takes any).
+[[nodiscard]] bool vit_attention_xmx_takes(int heads, int hd);
+sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o, int row0, int rows);
 
 // Host time vit_linear / vit_attention spent building oneDNN primitives and compiling attention partitions, over the
 // process's life and every queue (a new image size builds its own; a size seen before builds nothing). The tower

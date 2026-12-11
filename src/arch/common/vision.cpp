@@ -180,7 +180,7 @@ struct VisionTower::Card {
   bf16 *patches = nullptr, *pw = nullptr, *mrg = nullptr;
   int32_t *idx = nullptr;
   float *cs = nullptr, *sn = nullptr;
-  float *attn_scale = nullptr;  // hd^-0.5, the attention's scale (vit_attention reads it on the device)
+  float *attn_scale = nullptr;  // hd^-0.5 for vit_attention (it reads it on the device); only where that kernel runs
 };
 
 size_t VisionTower::bytes_on(const model::VisionConfig &v, int max_patches, int cards, int c) {
@@ -199,7 +199,7 @@ size_t VisionTower::bytes_on(const model::VisionConfig &v, int max_patches, int 
 size_t VisionTower::bytes(int c) const { return bytes_on(vc_, max_patches_, static_cast<int>(cards_.size()), c); }
 
 VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches, VisionTowerOptions opts)
-    : fab_(fab), vc_(vc), max_patches_(max_patches), opts_(opts) {
+    : fab_(fab), vc_(vc), max_patches_(max_patches), opts_(opts), xmx_attention_(k::vit_attention_xmx_takes(vc.heads, vc.head_dim())) {
   if (!vc.present) throw std::invalid_argument("vision tower: the checkpoint has no vision_config");
   const int ncards = std::min(static_cast<int>(fab.size()), kMaxCards);
   split_ = split_of(vc, ncards);
@@ -265,9 +265,11 @@ VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::
       C->idx = static_cast<int32_t *>(dev(c, n * 4 * 4));
       C->pw = static_cast<bf16 *>(dev(c, n * 4 * 2));
     }
-    C->attn_scale = static_cast<float *>(dev(c, sizeof(float)));
-    const float attn_scale = 1.f / std::sqrt(static_cast<float>(vc.head_dim()));
-    fab_.compute(static_cast<size_t>(c)).memcpy(C->attn_scale, &attn_scale, sizeof attn_scale).wait();
+    if (!xmx_attention_) {
+      C->attn_scale = static_cast<float *>(dev(c, sizeof(float)));
+      const float attn_scale = 1.f / std::sqrt(static_cast<float>(vc.head_dim()));
+      fab_.compute(static_cast<size_t>(c)).memcpy(C->attn_scale, &attn_scale, sizeof attn_scale).wait();
+    }
     cards_.push_back(std::move(C));
   }
   host_ = fab_.alloc_host(std::max(static_cast<size_t>(N) * H * 2, static_cast<size_t>(N / 4) * vc.out_hidden * 2) + 4096);
@@ -313,6 +315,12 @@ void VisionTower::hidden_up(Card &to, int N, OpClock &ops) {
   ops.mark(q, TowerOp::hop);
 }
 
+void VisionTower::attend(Card &C, int N) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
+  if (xmx_attention_) k::vit_attention_xmx(q, N, vc_.heads, vc_.head_dim(), C.qkv, C.o, 0, N);
+  else k::vit_attention(q, N, vc_.heads, vc_.head_dim(), C.qkv, C.attn_scale, C.o);
+}
+
 void VisionTower::run_blocks(Card &C, int N, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden, I = vc_.inter, hd = vc_.head_dim(), heads = vc_.heads;
@@ -325,7 +333,7 @@ void VisionTower::run_blocks(Card &C, int N, OpClock &ops) {
     ops.mark(q, TowerOp::qkv);
     k::vit_rope(q, N, heads, hd, C.cs, C.sn, C.qkv);
     ops.mark(q, TowerOp::rope);
-    k::vit_attention(q, N, heads, hd, C.qkv, C.attn_scale, C.o);
+    attend(C, N);
     ops.mark(q, TowerOp::attention);
     k::vit_linear(q, N, H, H, C.o, H, B.proj_w, B.proj_b, k::VitAct::none, x, y, H);
     ops.mark(q, TowerOp::proj);

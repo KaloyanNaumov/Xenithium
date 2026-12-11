@@ -98,6 +98,7 @@ class VisionTower {
   void embed_patches(Card &C, int N, OpClock &ops);
   void hidden_down(Card &from, int N, OpClock &ops);  // to the pinned host buffer (waits)
   void hidden_up(Card &to, int N, OpClock &ops);
+  void attend(Card &C, int N);  // qkv -> o, one image's attention
   void run_blocks(Card &C, int N, OpClock &ops);
   void merge_patches(Card &C, int N, void *rows, OpClock &ops);
 
@@ -105,6 +106,9 @@ class VisionTower {
   model::VisionConfig vc_;
   int max_patches_ = 0;
   VisionTowerOptions opts_{};
+  // The attention kernel, chosen once from the tower's heads: the matrix-unit kernel where it is built for them,
+  // else oneDNN's fused SDPA (any heads, at under half the rate, with a build per image size).
+  bool xmx_attention_ = false;
   int split_ = 0;  // blocks [0, split_) on card 0, the rest on the last card
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<void *> owned_;  // device allocations (released in the destructor)
