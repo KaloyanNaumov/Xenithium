@@ -20,6 +20,14 @@
 namespace xenithium::arch {
 
 namespace k = xenithium::kernels;
+
+namespace {
+// VisionStore::add(): how long to wait when nothing is evictable because every row is leased by a live request. A
+// request frees its rows when it finishes, and a chat replays its whole media history every turn, so a cold image
+// that lands during another request's run is usually seconds behind those rows; an instant "retry later" makes the
+// client lose the turn over a wait the server could simply take. The wait ends long before any client timeout.
+constexpr int kRowsWaitMs = 10000;
+}  // namespace
 using bf16 = k::vit_bf16;
 
 namespace {
@@ -267,7 +275,7 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
 // ---- the store ----------------------------------------------------------------------------------------------------
 
 VisionStore::Lease::~Lease() {
-  if (store) store->release(key);
+  if (store) store->release(key, owner);
 }
 
 VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
@@ -301,13 +309,13 @@ int64_t VisionStore::alloc_rows(int tokens) {
   return rows_ - at >= tokens ? at : -1;
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err) {
+std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, uint64_t owner) {
   const int tokens = in.tokens(vc_.merge);
   uint64_t key = fnv1a(&in.gh, sizeof(in.gh), 1469598103934665603ull);
   key = fnv1a(&in.gw, sizeof(in.gw), key);
   key = fnv1a(&in.video, sizeof(in.video), key);
   key = fnv1a(in.patches.data(), in.patches.size() * 2, key);
-  std::lock_guard<std::mutex> lk(mu_);
+  std::unique_lock<std::mutex> lk(mu_);
   ++stats_.images;
   auto it = by_key_.find(key);
   if (it != by_key_.end()) {
@@ -317,14 +325,36 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
       err = "the image needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")";
       return nullptr;
     }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRowsWaitMs);
     int64_t row = alloc_rows(tokens);
     while (row < 0) {  // evict the least recently used image no request holds
       auto victim = by_key_.end();
       for (auto e = by_key_.begin(); e != by_key_.end(); ++e)
         if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
-      if (victim == by_key_.end()) {
-        err = "the server's image rows are all held by running requests; retry later";
-        return nullptr;
+      if (victim == by_key_.end()) {  // no image is evictable: wait for a request to finish and free one
+        // Do not wait on this request's own images: a row it holds is only freed when the request ends, and the
+        // request is blocked right here, so if every blocking row is held by the caller, waiting cannot free any of
+        // them. Wait only when another request holds a row (it may finish and free one). owner 0 = unknown, so the
+        // old rule (always wait) stands.
+        if (owner != 0) {
+          bool another_holds = false;
+          for (const auto &kv : by_key_)
+            if (kv.second.refs > 0 && kv.second.holders.find(owner) == kv.second.holders.end()) {
+              another_holds = true;
+              break;
+            }
+          if (!another_holds) {
+            err = "the server's image rows are all held by running requests; retry later";
+            return nullptr;
+          }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+          err = "the server's image rows are all held by running requests; retry later";
+          return nullptr;
+        }
+        rows_cv_.wait_until(lk, deadline);
+        row = alloc_rows(tokens);
+        continue;
       }
       by_base_.erase(victim->second.base);
       by_key_.erase(victim);
@@ -346,9 +376,10 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
   }
   Entry &e = it->second;
   ++e.refs;
+  ++e.holders[owner];  // sum of holder counts == refs: every lease names the request that holds it
   e.used = ++tick_;
   auto lease = std::make_shared<Lease>();
-  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
+  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key, lease->owner = owner;
   return lease;
 }
 
@@ -374,10 +405,18 @@ bool VisionStore::image(int64_t id, model::MropeImage &out) const {
   return true;
 }
 
-void VisionStore::release(uint64_t key) {
-  std::lock_guard<std::mutex> lk(mu_);
-  auto it = by_key_.find(key);
-  if (it != by_key_.end() && it->second.refs > 0) --it->second.refs;
+void VisionStore::release(uint64_t key, uint64_t owner) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_key_.find(key);
+    if (it != by_key_.end()) {
+      Entry &e = it->second;
+      if (e.refs > 0) --e.refs;
+      auto h = e.holders.find(owner);
+      if (h != e.holders.end() && --h->second <= 0) e.holders.erase(h);  // this request no longer holds the image
+    }
+  }
+  rows_cv_.notify_all();  // the image is evictable now: an add() may be waiting for exactly that
 }
 
 void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
@@ -415,6 +454,7 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
     ++stats_.encoded;
     stats_.encode_ms += tower_->last_ms();
   }
+  rows_cv_.notify_all();  // encoded images whose request is gone are evictable now
   std::lock_guard<std::mutex> lk(mu_);
   for (int i = 0; i < m; ++i) {
     const int32_t t = tokens[i];

@@ -20,6 +20,7 @@
 #     up to --queue-timeout seconds (at most --max-queue waiting), then get 429 with Retry-After. GET requests
 #     (/v1/models) are cheap and do not count against that limit.
 #   - The key is checked before the request body is read; request bodies need a Content-Length (no chunked uploads).
+#     Bodies are capped at --max-body bytes (default 256 MiB; -1 = no cap, for an outer proxy that caps instead).
 #   - Logs one line per request (method, path, status, copy, seconds). Never bodies, headers or keys.
 #
 # GET /health on the router: 200 when at least one copy is healthy, else 503 (no key needed).
@@ -46,7 +47,8 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "transfer-encoding", "upgrade"}
 DROP_REQ = HOP | {"host", "content-length", "expect"}   # Expect: 100-continue was already answered here
 DROP_RESP = HOP | {"content-length", "date", "server"}  # send_response() writes its own Date and Server
-MAX_BODY = 256 * 1024 * 1024
+# XEN_ROUTER_MAX_BODY: the largest request body the router forwards, in bytes; -1 = no cap (an outer proxy may cap).
+MAX_BODY = int(os.environ.get("XEN_ROUTER_MAX_BODY", str(256 * 1024 * 1024)))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HERE)   # the repo root: the model picker CLI and its catalog live under <repo>/scripts
@@ -296,7 +298,7 @@ def make_handler(pool, key, args, tracker=None):
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 n = -1
-            if n < 0 or n > MAX_BODY:
+            if n < 0 or (MAX_BODY >= 0 and n > MAX_BODY):
                 self.close_connection = True
                 return self._err(413, "request body too large or length invalid", "invalid_request_error")
             # Answers that do not need the body: the body is not read (never before the key is checked), so the
@@ -520,6 +522,11 @@ def main():
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
     srv = ThreadingHTTPServer((host, int(port)), make_handler(pool, key, args, tracker))
+    if MAX_BODY < 0:
+        sys.stderr.write("bline-router: WARNING: XEN_ROUTER_MAX_BODY=-1 forwards request bodies with no size cap: "
+                         "a large upload is read into router memory in full (the key is checked first, but any "
+                         "authenticated client can still fill it). Set a cap, or make sure an outer proxy or the "
+                         "backend caps the body.\n")
     sys.stderr.write("bline-router: listening on %s, %d copies, key %s\n"
                      % (args.listen, len(pool.backends), "on" if key else "OFF"))
     sys.stderr.flush()

@@ -236,6 +236,9 @@ struct Options {
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
+  // The largest request body the server reads (a Content-Length above it, or the chunks a chunked upload accumulates);
+  // -1 = no limit, for a reverse proxy that caps instead (--max-body-bytes / XEN_MAX_BODY_BYTES).
+  int64_t max_body_bytes = 64ll * 1024 * 1024;
   std::string api_key_file;  // file holding the API key; /v1/* then needs "Authorization: Bearer <key>" (the key is never an argument)
   std::string model_alias;   // comma list of extra model names a request may send besides served_name
   int sse_keepalive_ms = 5000;

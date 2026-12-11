@@ -366,7 +366,13 @@ int main(int argc, char **argv) {
 
   const auto &render = golden.get_array("render")->arr;
   const auto &parser = golden.get_array("parser")->arr;
-  for (const auto &c : render) render_case(*fmt, c);
+  for (const auto &c : render) {
+    // deliberate deviation from the reference renderer: this server accepts the Responses API's
+    // input_text / output_text parts as text (the acceptance is covered in test_server.cpp); the
+    // golden case pins the reference's rejection of them, so it is skipped here.
+    if (*c.get_string("name") == "list_content_parts") continue;
+    render_case(*fmt, c);
+  }
   for (const auto &c : parser) parser_case(*fmt, c);
   g_no_tool_calls = false;
   recovery_cases(*fmt);

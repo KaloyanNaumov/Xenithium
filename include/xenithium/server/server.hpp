@@ -54,19 +54,33 @@ class MediaHook {
     int64_t base = 0;  // ids base.. base + count - 1
     int count = 0;
   };
-  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry).
-  virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err) = 0;
+  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). owner names the calling
+  // request so the vision store can avoid waiting on rows the request holds for its own earlier images.
+  virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner = 0) = 0;
   virtual int32_t image_token() const = 0;
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
+  // An image in a format the native decoders do not read (WebP, GIF, BMP, ...): the server tries the hook after
+  // util:decode_image refuses the bytes; a hook with ffmpeg decodes it there. The default answers false and the
+  // caller keeps the native decoder's message.
+  virtual bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) {
+    (void)bytes, (void)out, (void)err;
+    return false;
+  }
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
   // each ("<1.5 seconds>"); the template prints one video placeholder token (video_token) per video, which the server
   // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>.
   // false + err as add_image; a hook without video support answers 400 with its reason.
   virtual bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status,
-                         std::string &err) {
-    (void)bytes, (void)frames, (void)stamps;
+                         std::string &err, uint64_t owner = 0) {
+    (void)bytes, (void)frames, (void)stamps, (void)owner;
     status = 400;
     err = "video input is not supported by this server";
+    return false;
+  }
+  // Whether video_url parts are taken (ffmpeg resolved at startup, video enabled). GET /v1/models declares video
+  // from this: a hook without video answers false, and its entry declares text and image only.
+  virtual bool video_on(std::string &why) const {
+    why = "video input is not supported by this server";
     return false;
   }
   virtual int32_t video_token() const { return -1; }

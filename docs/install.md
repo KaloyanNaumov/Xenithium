@@ -339,6 +339,8 @@ port and sends requests to the copies:
 - OpenAI API passthrough for everything under `/v1/`, streaming (SSE) included, and `/v1/models`.
 - The API key is checked once, at the router, before the request body is read; the file is read at start and the key
   never appears on a command line or in a log. Request bodies need a `Content-Length` (chunked uploads get `411`).
+- Bodies are capped at 256 MiB by default (`XEN_ROUTER_MAX_BODY`, bytes; `-1` = no cap). The server has its own cap
+  (`XEN_MAX_BODY_BYTES`); set both to `-1` to let an outer proxy be the only limit.
 - Least-busy copy (fewest requests in flight), with stickiness: the same system prompt + first user message goes to the
   same copy again, so that copy's prefix cache is reused. A full or dead copy is skipped for that request.
 - Health checks (`/health` on each copy, every 5 s). A dead copy is skipped; the supervisor restarts it; the router takes

@@ -150,7 +150,7 @@ bool decode_image(const uint8_t *data, size_t n, Image &out, std::string &err) {
   } else if (n >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
     if (!decode_jpeg(data, n, raw, err)) return false;
   } else {
-    err = "unsupported image format (PNG and JPEG are accepted)";
+    err = kFormatRejectMsg;
     return false;
   }
   out.w = raw.w, out.h = raw.h;

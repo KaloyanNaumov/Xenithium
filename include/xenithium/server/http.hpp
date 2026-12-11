@@ -32,7 +32,9 @@ struct Request {
 
 struct Limits {
   size_t max_header_bytes = 64 * 1024;
+  // static_cast<size_t>(-1) = no limit (--max-body-bytes -1): a reverse proxy caps instead.
   size_t max_body_bytes = 64ull * 1024 * 1024;
+  bool body_limited() const { return max_body_bytes != static_cast<size_t>(-1); }
 };
 
 class RequestParser {
@@ -44,6 +46,9 @@ class RequestParser {
   Status feed(std::string_view buf);
   // Headers are complete, the client sent Expect: 100-continue and the body is not.
   bool wants_continue() const { return expect_continue_ && phase_ == Phase::body; }
+  // The request head (request line + headers) is parsed; the body may still be arriving. The server checks auth
+  // here so an unauthenticated request is refused before its body is read (see process_input).
+  bool head_complete() const { return phase_ != Phase::headers; }
   size_t consumed() const { return consumed_; }  // valid after done
   int error_status() const { return err_status_; }
   const std::string& error_message() const { return err_msg_; }

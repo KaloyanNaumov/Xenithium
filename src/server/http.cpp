@@ -139,7 +139,7 @@ RequestParser::Status RequestParser::parse_head(std::string_view head) {
   if (chunked) {
     phase_ = Phase::chunk_size;
   } else {
-    if (cl > lim_.max_body_bytes) return fail(413, "request body too large");
+    if (lim_.body_limited() && cl > lim_.max_body_bytes) return fail(413, "request body too large");
     content_length_ = cl;
     phase_ = Phase::body;
   }
@@ -188,7 +188,7 @@ RequestParser::Status RequestParser::feed(std::string_view buf) {
       if (n == 0) {
         phase_ = Phase::trailers;
       } else {
-        if (req_.body.size() + n > lim_.max_body_bytes) return fail(413, "request body too large");
+        if (lim_.body_limited() && req_.body.size() + n > lim_.max_body_bytes) return fail(413, "request body too large");
         chunk_left_ = n;
         phase_ = Phase::chunk_data;
       }

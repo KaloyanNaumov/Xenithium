@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -312,6 +313,49 @@ void security_cases() {
   CHECK(ok && got == want.size() && dims_bad == 0, "security: %zu of %zu frames decoded through the memfd path (%s)", got, want.size(), err.c_str());
 }
 
+// decode_image_ffmpeg's probe gate: ffprobe must size the image before ffmpeg allocates for it, so a probe that
+// cannot run, refuses the bytes, finds no video stream, or times out refuses the image with its own message. The
+// fake ffprobe scripts below stand in for the real one, so these checks run on a host without ffmpeg installed.
+void probe_failure_cases() {
+  const std::string gif = std::string("GIF89a") + std::string(8, '\0');  // the demuxer sniffer reads "GIF8" -> gif
+  u::Image im;
+  std::string err;
+  // a ffprobe that cannot run at all: the spawn failure is the reason the image is refused
+  u::VideoTools missing;
+  missing.ffmpeg = missing.ffprobe = "/nonexistent/xen-fake-ffmpeg";
+  CHECK(!u::decode_image_ffmpeg(gif, missing, 5, im, err), "probe gate: a missing ffprobe refuses the image");
+  CHECK(err.rfind("the image could not be probed: cannot run", 0) == 0, "probe gate: missing ffprobe names the spawn failure (%s)", err.c_str());
+  // fake ffprobe scripts in a temp dir (removed at the end)
+  const std::string dir = (std::filesystem::temp_directory_path() / ("xen-probe-" + std::to_string(::getpid()))).string();
+  std::filesystem::create_directories(dir);
+  const auto script = [&](const char *name, const std::string &body) {
+    const std::string p = dir + "/" + name;
+    std::ofstream f(p);
+    f << "#!/bin/sh\n" << body;
+    f.close();
+    std::filesystem::permissions(p, std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec,
+                                 std::filesystem::perm_options::add);
+    return p;
+  };
+  u::VideoTools tools;
+  // the probe refuses: ffprobe exits non-zero -> the stream is unreadable
+  tools.ffmpeg = tools.ffprobe = script("ffprobe-refused", "echo \"fake: invalid data found\" 1>&2\nexit 1\n");
+  CHECK(!u::decode_image_ffmpeg(gif, tools, 5, im, err), "probe gate: a refusing ffprobe refuses the image");
+  CHECK(err == "the image could not be probed: the stream is unreadable", "probe gate: refusing ffprobe message (%s)", err.c_str());
+  // the probe runs but finds no video stream
+  tools.ffprobe = script("ffprobe-empty", "echo '{\"streams\":[]}'\nexit 0\n");
+  CHECK(!u::decode_image_ffmpeg(gif, tools, 5, im, err), "probe gate: an ffprobe without a video stream refuses the image");
+  CHECK(err == "the image could not be probed: no video stream", "probe gate: no-video-stream message (%s)", err.c_str());
+  // the probe times out: the deadline kills it and the image is refused with the timeout message
+  tools.ffprobe = script("ffprobe-slow", "exec sleep 30\n");
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(!u::decode_image_ffmpeg(gif, tools, 1.2, im, err), "probe gate: a timing-out ffprobe refuses the image");
+  CHECK(err == "probing the image took longer than 1 s", "probe gate: timeout message (%s)", err.c_str());
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(secs < 10, "probe gate: the deadline cut the probe, not the sleep (%.1f s)", secs);
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -326,6 +370,7 @@ int main(int argc, char **argv) {
   mrope_cases(dir + "/mrope");
   long_video_cases();
   security_cases();
+  probe_failure_cases();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

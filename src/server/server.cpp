@@ -831,7 +831,7 @@ struct Server::Impl final : core::EventSink {
       break;
     }
     // Input queued behind a running request is bounded too.
-    if (c->in.size() > cfg.limits.max_body_bytes + cfg.limits.max_header_bytes) {
+    if (cfg.limits.body_limited() && c->in.size() > cfg.limits.max_body_bytes + cfg.limits.max_header_bytes) {
       close_conn(c);
       return;
     }
@@ -848,6 +848,22 @@ struct Server::Impl final : core::EventSink {
     while (!c->closed && !c->gen && !c->preparing && !c->close_after_flush && !c->in.empty()) {
       const auto st = c->parser.feed(c->in);
       if (st == http::RequestParser::Status::need_more) {
+        // Refuse an unauthenticated /v1/ request once its head is parsed but the body is still arriving, before
+        // any more of the body is read (and before any 100-continue would tell the client to send it): with
+        // --max-body-bytes -1 the body would otherwise be buffered in full before handle()'s key check, so anyone
+        // who can reach the port could fill memory with it. The connection closes so the rest is never read;
+        // handle()'s 401 stays as the backstop for bodyless /v1/ requests (GET), which never reach this branch.
+        if (!cfg.api_key.empty() && c->parser.head_complete()) {
+          const http::Request& head = c->parser.request();
+          if (head.path.rfind("/v1/", 0) == 0 && !authorized(head)) {
+            static const std::string body401 = "{\"error\":\"Unauthorized\"}";
+            http::write_head(c->out, 401, "application/json", body401.size(), false, cors());
+            c->out += body401;
+            mark_dirty(c);
+            c->close_after_flush = true;
+            return;
+          }
+        }
         if (c->parser.wants_continue() && !c->continue_sent) {
           c->out += "HTTP/1.1 100 Continue\r\n\r\n";
           c->continue_sent = true;
@@ -1054,6 +1070,16 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
+    // What the wire takes per part, for the clients that route media here (litellm normalizes it into its model info,
+    // the DSH video adapter reads architecture.input_modalities to decide what may be sent): the media hook is the
+    // gate the request path enforces for image and video parts — without it both are refused with a 400, so the
+    // server is text only. video joins only when the hook takes video_url parts (ffmpeg resolved at startup, video
+    // enabled — the gate add_video itself enforces), so a server whose ffmpeg was not found declares text and image.
+    s += ",\"architecture\":{\"input_modalities\":[";
+    s += cfg.media ? "\"text\",\"image\"" : "\"text\"";
+    std::string vwhy;
+    if (cfg.media && cfg.media->video_on(vwhy)) s += ",\"video\"";
+    s += "]}";
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.
@@ -1588,16 +1614,32 @@ struct Server::Impl final : core::EventSink {
       if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
       prompt = guard_on ? tok.encode_guarded(rendered, spans) : tok.encode_spans(rendered, spans);
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
+        // Per-request owner token for the vision store: a request that fills the image rows with its own media must
+        // not wait on itself for its later images (that would only wait for itself to finish). One token for this
+        // whole request, images and videos alike; the store waits only when another request holds a row.
+        static std::atomic<uint64_t> media_owner_seq{0};
+        const uint64_t media_owner = ++media_owner_seq;
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           util::Image im;
-          if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr))
-            return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr)) {
+            // a format the native decoders do not read (WebP, GIF, BMP, ...): the media hook's ffmpeg gets it
+            std::string aerr;
+            if (!cfg.media->decode_image_aux(bytes, im, aerr)) {
+              // both refused. When the fallback ran and refused the bytes (a corrupt WebP, an image past the cap),
+              // the native decoder's "PNG and JPEG are accepted" understates what this server takes: the opening is
+              // the boot line's wording and the parenthetical names the fallback's real reason. A hook without
+              // ffmpeg answers false with no reason — there the native message stands, it is accurate.
+              std::string opening = ierr;
+              if (ierr == util::kFormatRejectMsg && !aerr.empty()) opening = "unsupported image format (PNG / JPEG natively, any format ffmpeg reads elsewhere)";
+              return send_error({400, "image " + std::to_string(k + 1) + ": " + opening + (aerr.empty() ? std::string() : " (" + aerr + ")"), "BadRequestError", "messages"});
+            }
+          }
           server::MediaHook::Tokens t;
           int status = 400;
-          if (!cfg.media->add_image(im, t, status, ierr))
+          if (!cfg.media->add_image(im, t, status, ierr, media_owner))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           imgs.push_back(std::move(t));
         }
@@ -1609,7 +1651,7 @@ struct Server::Impl final : core::EventSink {
           std::vector<server::MediaHook::Tokens> frames;
           std::vector<std::string> stamps;
           int status = 400;
-          if (!cfg.media->add_video(bytes, frames, stamps, status, verr))
+          if (!cfg.media->add_video(bytes, frames, stamps, status, verr, media_owner))
             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           std::vector<int32_t> ids;
           for (size_t f = 0; f < frames.size(); ++f) {

@@ -122,6 +122,8 @@
 //   MLP and the two-card sums run once and the GDN core and the attention per prompt. A prompt's rows are its own
 //   call's bit for bit. 1 = a call per prompt.
 // --max-queue N [0 = unlimited] --queue-policy fifo|sjf [fifo] --queue-aging S [10]
+// --max-body-bytes N [67108864] the largest request body read (a Content-Length above it, or the chunks a chunked
+//   upload accumulates): -1 = no limit, for a reverse proxy that caps instead; 0 is refused
 // --queue-timeout S [0] --idle-timeout S [300] --sse-keepalive-ms MS [5000]
 // --cors-origin O [*] --log-interval S [10]
 // --stub-step-ms MS [2] --stub-tokens-per-step N [1] (stub only)
@@ -442,6 +444,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--warmup", "0|1", on(o.warmup)},
       {"--sample-threads", "N", i32(o.sample_threads)},
       {"--max-queue", "N", i32(o.max_queue)},
+      {"--max-body-bytes", "N", i64(o.max_body_bytes)},
       {"--queue-policy", "fifo|sjf", str(o.queue_policy)},
       {"--queue-aging", "S", f64(o.queue_aging_s)},
       {"--queue-timeout", "S", f64(o.queue_timeout_s)},
@@ -615,6 +618,8 @@ int validate(const serve::Options &o) {
     if (!xenithium::server::parse_repetition_spec(o.repetition_detection, rs, rerr)) return bad(("--repetition-detection: " + rerr).c_str());
   }
   if (o.markup_guard != 0 && o.markup_guard != 1) return bad("--markup-guard takes 0 or 1 (XEN_MARKUP_GUARD the same)");  // q38-sec
+  if (o.max_body_bytes == 0 || o.max_body_bytes < -1)
+    return bad("--max-body-bytes takes -1 (no limit) or a positive byte count (XEN_MAX_BODY_BYTES the same)");
   if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
     return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))
@@ -630,6 +635,7 @@ int validate(const serve::Options &o) {
 
 int parse(int argc, char **argv, serve::Options &o) {
   std::string kv_pool = "auto";
+  bool body_given = false;  // --max-body-bytes on the command line wins over XEN_MAX_BODY_BYTES
   bool host_given = false, allow_insecure = false;
   const auto table = flags(o, kv_pool, host_given, allow_insecure);
   std::set<std::string_view> seen;
@@ -657,6 +663,7 @@ int parse(int argc, char **argv, serve::Options &o) {
       return 2;
     }
     hit->set(argv[++i]);
+    if (hit->name == "--max-body-bytes") body_given = true;
   }
   // The engine's own default bind is loopback (issue #9): with no --host the server listens on 127.0.0.1 only, so a
   // bare start-server.sh run is not open to the network. --host on the command line wins; an empty --host is refused
@@ -778,6 +785,11 @@ int parse(int argc, char **argv, serve::Options &o) {
     const char *v = util::env_value("XEN_EFFORT_RAISE");
     o.effort_raise = v ? std::atoi(v) : 0;
   }
+  // The request body cap the same way (a unit file or container env names it for every launch); --max-body-bytes wins.
+  // std::getenv, not util::env_value: the latter reads "0" as unset, but a cap of 0 is a mistake to refuse loudly here,
+  // the same as --max-body-bytes 0 (no cap is -1).
+  if (!body_given)
+    if (const char *v = std::getenv("XEN_MAX_BODY_BYTES"); v != nullptr && v[0] != '\0') o.max_body_bytes = std::atoll(v);
   // XEN_ALLOW_INSECURE_BIND names the same switch as --allow-insecure-bind (a unit file or a container env that
   // accepts a network bind for every launch); the flag on the command line sets it too. As every XEN_ switch, "0"
   // and the empty value leave it off (util::env_value).

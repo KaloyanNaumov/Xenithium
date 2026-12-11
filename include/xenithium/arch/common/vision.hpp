@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <condition_variable>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -87,10 +88,14 @@ class VisionStore {
     int tokens = 0;
     VisionStore *store = nullptr;
     uint64_t key = 0;
+    uint64_t owner = 0;  // the request holding this lease (add()'s owner); 0 = unknown/legacy
     ~Lease();
   };
-  // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
-  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err);
+  // Any thread. The image (preprocessed) under its content hash. When every row is held by live requests it waits
+  // for one to finish (kRowsWaitMs in vision.cpp) before giving up; nullptr + err when it still cannot hold it.
+  // owner identifies the requesting call: a request that holds rows for its own earlier images does not wait on
+  // itself (it only waits when another request holds a row). 0 = no owner known, so it always waits (the old rule).
+  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err, uint64_t owner = 0);
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
   // first. out may equal tokens. An id of no held image maps to the image token (logged once).
@@ -124,12 +129,14 @@ class VisionStore {
     int gh = 0, gw = 0;  // merged grid
     bool video = false;  // a video's temporal patch
     int refs = 0;
+    std::unordered_map<uint64_t, int> holders;  // owner -> live leases on this image; add() will not wait on a row
+                                                 // only the calling request holds (it waits for another request)
     bool encoded = false;
     uint64_t used = 0;  // LRU tick
     std::unique_ptr<model::VisionInput> input;  // until encoded
   };
   int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
-  void release(uint64_t key);
+  void release(uint64_t key, uint64_t owner);
 
   Fabric &fab_;
   std::unique_ptr<VisionTower> tower_;
@@ -141,6 +148,7 @@ class VisionStore {
   std::map<int64_t, uint64_t> by_base_;         // first virtual id -> content hash
   int64_t next_base_ = 0;
   uint64_t tick_ = 0;
+  std::condition_variable rows_cv_;  // add() waits here for a refs drop; every drop notifies
   Stats stats_;
   bool warned_ = false;
 };

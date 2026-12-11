@@ -231,7 +231,7 @@ class VisionHook final : public server::MediaHook {
     if (o.vision_ffmpeg.empty()) why_ = "video input is off on this server (--vision-ffmpeg is empty)";
     else if (util::find_video_tools(o.vision_ffmpeg, tools_, why_)) video_ = true;
   }
-  bool video_on(std::string &why) const {
+  bool video_on(std::string &why) const override {
     why = why_;
     return video_;
   }
@@ -241,7 +241,8 @@ class VisionHook final : public server::MediaHook {
   // at the server's image size (frames larger than XEN_VISION_MAX_PIXELS would not fit the tower's scratch): the budget
   // is min(XEN_VIDEO_MAX_PIXELS, frames x the image cap), the video processor's own sizing whenever a frame stays under
   // the image cap.
-  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err) override {
+  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err,
+                 uint64_t owner) override {
     status = 400;
     if (!video_) return err = why_, false;
     const model::VisionConfig &vc = st_.config();
@@ -290,7 +291,7 @@ class VisionHook final : public server::MediaHook {
     for (int t = 0; t < patches; ++t) {
       model::VisionInput in;
       model::preprocess_frames(vc, rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))], in);
-      auto lease = st_.add(std::move(in), err);
+      auto lease = st_.add(std::move(in), err, owner);
       if (!lease) {
         status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
         return false;
@@ -306,11 +307,11 @@ class VisionHook final : public server::MediaHook {
   int32_t vision_start() const override { return st_.config().vision_start; }
   int32_t vision_end() const override { return st_.config().vision_end; }
   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
-  bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err) override {
+  bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
     model::VisionInput in;
     status = 400;
     if (!model::preprocess(st_.config(), img, st_.max_pixels, in, err)) return false;
-    auto lease = st_.add(std::move(in), err);
+    auto lease = st_.add(std::move(in), err, owner);
     if (!lease) {
       status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
       return false;
@@ -322,8 +323,15 @@ class VisionHook final : public server::MediaHook {
   int32_t image_token() const override { return st_.image_token(); }
   int64_t max_pixels() const override { return st_.max_pixels; }
 
+  // An image in a format the native decoders do not read: through the same ffmpeg the video path uses.
+  bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
+    if (tools_.ffmpeg.empty()) return false;  // no ffmpeg resolved: the caller keeps the native decoder's message
+    return util::decode_image_ffmpeg(bytes, tools_, kImageAuxTimeoutS, out, err);
+  }
+
  private:
   static constexpr double kVideoTimeoutS = 300;  // probe or decode of one video
+  static constexpr double kImageAuxTimeoutS = 120;  // one image through ffmpeg
   arch::VisionStore &st_;
   int64_t video_max_pixels_ = 0;
   double video_fps_ = 2;
@@ -382,7 +390,7 @@ void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_p
   }
   std::fprintf(stderr,
                "server: vision on: tower %d blocks (hidden %d, %d heads) loaded in %.1f s; images up to %lld pixels (~%lld tokens each), "
-               "%lld image rows on each of %d cards (%s GiB per card); image_url / input_image parts take PNG / JPEG\n",
+               "%lld image rows on each of %d cards (%s GiB per card); image_url / input_image parts take PNG / JPEG natively, any format ffmpeg reads elsewhere\n",
                vc.depth, vc.hidden, vc.heads, load_s, static_cast<long long>(px), static_cast<long long>(max_tokens), static_cast<long long>(store.rows()),
                store.cards(), gib.c_str());
 }

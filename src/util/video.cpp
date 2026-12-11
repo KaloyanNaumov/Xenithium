@@ -98,6 +98,26 @@ std::string forced_demuxer(std::string_view b) {
   return {};
 }
 
+// The demuxer to force for the ffmpeg image fallback (decode_image_ffmpeg), picked from the file's first bytes:
+// the same rule as forced_demuxer above (ISSUE-9 item 3) — untrusted bytes never reach ffmpeg's autodetect, so an
+// upload that is really a playlist (HLS, concat) cannot make ffmpeg fetch URLs or open nested files. Only
+// single-image containers, each mapped to its one demuxer; empty when the bytes are none of them, and the caller
+// refuses the input before spawning ffmpeg.
+std::string forced_image_demuxer(std::string_view b) {
+  if (b.size() < 4) return {};
+  // RIFF....WEBP: a WebP container.
+  if (b.compare(0, 4, "RIFF") == 0 && b.size() >= 12 && b.compare(8, 4, "WEBP") == 0) return "webp_pipe";
+  // GIF8: a GIF.
+  if (b.compare(0, 4, "GIF8") == 0) return "gif";
+  // BM: a BMP.
+  if (b.compare(0, 2, "BM") == 0) return "bmp_pipe";
+  // II*\0 / MM\0*: a TIFF, in either byte order. The magic carries a NUL byte, so it is compared as an explicit
+  // string_view of length 4 — the const char* overload of compare stops at the embedded NUL ("II*") and never matches.
+  if (b.compare(0, 4, std::string_view("II*\0", 4)) == 0 || b.compare(0, 4, std::string_view("MM\0*", 4)) == 0)
+    return "tiff_pipe";
+  return {};
+}
+
 // The video's bytes in a memory file, at a descriptor >= 10 (so dup2 onto 3 in the child is a real copy).
 bool memfile(const std::string &bytes, Fd &out, std::string &err) {
   const int m = ::memfd_create("xenithium-video", MFD_CLOEXEC);
@@ -370,6 +390,69 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
   if (bad) return err = "the video decoder wrote an unexpected frame format", false;
   if (!ok && delivered < indices.size()) return err = "the video cannot be decoded" + (tail.empty() ? std::string() : ": " + last_line(tail)), false;
   return true;
+}
+
+bool decode_image_ffmpeg(const std::string &bytes, const VideoTools &tools, double timeout_s, Image &out, std::string &err) {
+  // the same hardening as the video path (ISSUE-9 item 3): a file-only protocol whitelist on both argvs and a
+  // demuxer forced from the file's first bytes, so the uploaded bytes cannot make ffmpeg open network or nested
+  // protocols or autodetect a playlist format (HLS, concat)
+  const std::string demuxer = forced_image_demuxer(bytes);
+  if (demuxer.empty()) return err = "not a readable image: unsupported format", false;
+  // One budget and one memfile for probe then decode. The pixel cap is only as strong as the probe behind it, so the
+  // probe is no longer best-effort: an image ffprobe cannot size — or that times out — is refused here, before ffmpeg
+  // allocates for it, instead of being handed to the decoder with no cap applied. Probe and decode share the one
+  // deadline, so the pair cannot run for twice timeout_s.
+  Fd mf;
+  if (!memfile(bytes, mf, err)) return false;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
+  // the probe: width and height are mandatory
+  {
+    std::string text, ptail, perr;
+    bool pok = false;
+    const std::vector<std::string> pargv = {tools.ffprobe, "-v", "error", "-protocol_whitelist", kProtocolWhitelist,
+                                            "-f", demuxer, "-select_streams", "v:0",
+                                            "-show_entries", "stream=width,height", "-of", "json", "/proc/self/fd/3"};
+    if (!run(pargv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, ptail, pok, perr)) {
+      if (perr.find("deadline") != std::string::npos)
+        return err = "probing the image took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s", false;
+      // the reason: the child's stderr tail, or — when no child ever ran — the spawn failure itself, as the decode
+      // phase carries run()'s error through
+      const std::string reason = ptail.empty() ? perr : last_line(ptail);
+      return err = "the image could not be probed" + (reason.empty() ? std::string() : ": " + reason), false;
+    }
+    json::Value v;
+    if (!pok || !json::parse(text, v)) return err = "the image could not be probed: the stream is unreadable", false;
+    const json::Value *streams = v.get_array("streams");
+    if (!streams || streams->arr.empty()) return err = "the image could not be probed: no video stream", false;
+    const int w = static_cast<int>(number_of(streams->arr[0].get("width")));
+    const int h = static_cast<int>(number_of(streams->arr[0].get("height")));
+    if (w <= 0 || h <= 0) return err = "the image could not be probed: its dimensions are unknown", false;
+    if (static_cast<int64_t>(w) * h > kImageMaxPixels)
+      return err = "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels)", false;
+  }
+  // the decode, inside the same budget. -max_alloc is a backstop: the cap above bounds the dimensions, and this bounds
+  // any single block ffmpeg allocates for them — set far past the largest image the cap allows, so it never refuses one
+  std::string png, tail;
+  bool ok = false, stop = false;
+  const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                                         "-protocol_whitelist", kProtocolWhitelist, "-max_alloc", "8589934592",
+                                         "-f", demuxer,
+                                         "-i", "/proc/self/fd/3", "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"};
+  if (!run(argv, mf.fd, deadline,
+           [&](const char *p, size_t n) {
+             png.append(p, n);
+             if (png.size() >= (512u << 20)) { stop = true; return false; }  // 512 MiB of PNG is far past any real image
+             return true;
+           },
+           tail, ok, err)) {
+    if (err.find("deadline") != std::string::npos)
+      err = "decoding the image took longer than " + std::to_string(static_cast<int>(timeout_s)) + " s";
+    return false;
+  }
+  if (stop) return err = "the image is too large to decode", false;
+  if (!ok || png.empty()) return err = "the image cannot be decoded" + (tail.empty() ? std::string() : ": " + last_line(tail)), false;
+  // the PNG ffmpeg wrote goes back through the native decoder: the same pixels rules as a PNG upload
+  return decode_image(reinterpret_cast<const uint8_t *>(png.data()), png.size(), out, err);
 }
 
 std::string data_url_type(const std::string &url) {

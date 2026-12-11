@@ -3981,7 +3981,24 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t pad = -1;
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
-  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err) override {
+  // The two gates the /v1/models declaration and the merged 400 message read: video_on() (what the entry declares)
+  // and decode_image_aux (the ffmpeg fallback: aux_fails refuses with aux_err; off = no ffmpeg on this server,
+  // false with no reason, and the native decoder's message stands).
+  bool video = true;
+  bool aux_fails = false;
+  std::string aux_err;
+  bool video_on(std::string &why) const override {
+    why = video ? std::string() : "video input is off on this server";
+    return video;
+  }
+  bool decode_image_aux(const std::string &bytes, xenithium::util::Image &out, std::string &err) override {
+    (void)bytes, (void)out;
+    if (!aux_fails) return false;
+    err = aux_err;
+    return false;
+  }
+  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
+    (void)owner;
     if (img.w > 4000) {
       status = 400, err = "too big";
       return false;
@@ -3997,7 +4014,9 @@ struct FakeMedia final : xenithium::server::MediaHook {
   // a video = 2 frames of 3 ids each, with their timestamps
   int32_t vpad = -1, vs = -1, ve = -1;
   size_t video_bytes = 0;
-  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err) override {
+  bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status, std::string &err,
+                 uint64_t owner) override {
+    (void)owner;
     if (bytes.size() < 4) {
       status = 400, err = "not a video";
       return false;
@@ -4169,6 +4188,11 @@ void test_images(const std::string &tokdir) {
     bool has = false;
     for (size_t i = 0; i + 1 < g.size(); ++i) has |= g[i] == vs && g[i + 1] >= 300000;
     expect(rs == 200 && media.sizes.size() == n0 + 1 && has, "server: /v1/responses takes input_image parts (" + std::to_string(rs) + ")");
+  }
+  {  // the chat route takes the Responses API's part names too (a bridge that passes them through)
+    int st = 0;
+    post(r.base + "/v1/chat/completions", body("{\"type\":\"input_text\",\"text\":\"What is it?\"},{\"type\":\"text\",\"text\":\"?\"}"), &st);
+    expect(st == 200, "server: /v1/chat/completions takes input_text parts (" + std::to_string(st) + ")");
   }
   {  // a video_url part -> per frame: timestamp tokens, <|vision_start|>, its ids, <|vision_end|>, inside the template's markers
     media.vpad = tok.token_id("<|video_pad|>"), media.vs = vs, media.ve = ve;
@@ -5112,6 +5136,10 @@ void test_server(const std::string &tokdir) {
       expect(len && len->num == 4096 && sl && sl->num == 2 && pool && pool->num == 2 * 4096 && e.get_string("kv_layout") &&
                  *e.get_string("kv_layout") == "per_slot",
              "server: /v1/models reports max_model_len per request plus slots, kv_layout and kv_pool_tokens");
+      const json::Value *arch = e.get_object("architecture");
+      const json::Value *ims = arch ? arch->get_array("input_modalities") : nullptr;
+      expect(ims && ims->arr.size() == 1 && ims->arr[0].str == "text",
+             "server: /v1/models declares text-only input without the media hook (image and video parts are refused there)");
       const json::Value *tp = e.get("tensor_parallel"), *devs = e.get_array("devices");
       expect(tp && tp->num == 2 && devs && devs->arr.size() == 2 && devs->arr[0].get_string("name") && *devs->arr[0].get_string("name") == "Card A" &&
                  devs->arr[0].get("memory_bytes") && devs->arr[0].get("memory_bytes")->num == 1073741824.0 && devs->arr[0].get_string("pci") &&
@@ -5134,6 +5162,71 @@ void test_server(const std::string &tokdir) {
                  one.get_array("devices") && one.get_array("devices")->arr.size() == 2 && one.get_object("machine") && one_launch &&
                  one_launch->get_array("args") && one_launch->get_array("args")->arr.size() == 5,
              "server: /v1/models/<id> carries the same build, drafter, cards, machine and launch as the list");
+    }
+    {
+      // The declaration follows the media gate: the hook is what image_url parts pass, so a server started with one
+      // reports image too — what litellm and the DSH video adapter read to decide whether media may be routed here.
+      FakeMedia media;
+      core::StubEngine stub2(sc);
+      Running rv;
+      start_server(rv, stub2, tok, chat.get(), 0, {}, 2, &media, 0, nullptr);
+      json::Value mm;
+      json::parse(xenithium::http::request("GET", rv.base + "/v1/models", "", 10).body, mm);
+      const json::Value *md = mm.get_array("data");
+      const json::Value *march = (md && md->arr.size() == 1) ? md->arr[0].get_object("architecture") : nullptr;
+      const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
+      expect(mims && mims->arr.size() == 3 && mims->arr[0].str == "text" && mims->arr[1].str == "image" && mims->arr[2].str == "video",
+             "server: /v1/models declares text, image and video input with the media hook (video on: its ffmpeg was found)");
+    }
+    {
+      // video joins the declaration only when the hook takes video_url parts: a server whose ffmpeg was not found
+      // at startup refuses video with a 400, so its entry declares text and image only.
+      FakeMedia media;
+      media.video = false;
+      core::StubEngine stub2(sc);
+      Running rv;
+      start_server(rv, stub2, tok, chat.get(), 0, {}, 2, &media, 0, nullptr);
+      json::Value mm;
+      json::parse(xenithium::http::request("GET", rv.base + "/v1/models", "", 10).body, mm);
+      const json::Value *md = mm.get_array("data");
+      const json::Value *march = (md && md->arr.size() == 1) ? md->arr[0].get_object("architecture") : nullptr;
+      const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
+      expect(mims && mims->arr.size() == 2 && mims->arr[0].str == "text" && mims->arr[1].str == "image",
+             "server: /v1/models declares text and image, not video, when the hook has no ffmpeg (video parts are refused there)");
+    }
+    {
+      // The merged 400 when both decoders refuse: the native decoder's "PNG and JPEG are accepted" would understate
+      // what the server takes once the ffmpeg fallback ran and refused too — the opening names what it really takes
+      // and the parenthetical the fallback's reason. Without a fallback (no ffmpeg: the hook answers false with no
+      // reason) the native message stands.
+      const std::string gif = "data:image/gif;base64," + xenithium::util::base64_encode(std::string("GIF89a\x01\x02\x03\x04"));
+      const std::string req =
+          "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + gif + "\"}}]}],\"max_tokens\":4}";
+      FakeMedia media;
+      media.aux_fails = true;
+      media.aux_err = "the image cannot be decoded: fake ffprobe said no";
+      core::StubEngine stub2(sc);
+      Running rv;
+      start_server(rv, stub2, tok, chat.get(), 0, {}, 2, &media, 0, nullptr);
+      int st = 0;
+      const auto v = post(rv.base + "/v1/chat/completions", req, &st);
+      const json::Value *e = v.get("error");
+      const std::string *msg = e ? e->get_string("message") : nullptr;
+      expect(st == 400 && msg &&
+                 *msg == "image 1: unsupported image format (PNG / JPEG natively, any format ffmpeg reads elsewhere) (the image cannot be decoded: fake ffprobe said no)",
+             "server: both decoders refuse -> the 400 says what the server takes and names the fallback's reason (" + std::to_string(st) +
+                 (msg ? ": " + *msg : std::string()) + ")");
+      FakeMedia media2;  // no ffmpeg on this server: the hook has no reason to give
+      core::StubEngine stub3(sc);
+      Running rv2;
+      start_server(rv2, stub3, tok, chat.get(), 0, {}, 2, &media2, 0, nullptr);
+      int st2 = 0;
+      const auto v2 = post(rv2.base + "/v1/chat/completions", req, &st2);
+      const json::Value *e2 = v2.get("error");
+      const std::string *msg2 = e2 ? e2->get_string("message") : nullptr;
+      expect(st2 == 400 && msg2 && *msg2 == "image 1: unsupported image format (PNG and JPEG are accepted)",
+             "server: without the ffmpeg fallback the 400 keeps the native decoder's message (" + std::to_string(st2) +
+                 (msg2 ? ": " + *msg2 : std::string()) + ")");
     }
     {
       std::istringstream good("MemFree: 1 kB\nMemTotal:       48234496 kB\n"), bad("MemTotal: lots\n"), huge("MemTotal: 99999999999999999999999 kB\n"),
@@ -5382,6 +5475,65 @@ void test_server(const std::string &tokdir) {
     r3.srv->stop();
     r3.th.join();
     be.stop();
+  }
+  {  // --max-body-bytes: a cap below the request's Content-Length is 413 before the body is read; -1 (SIZE_MAX) reads it
+    const std::string big = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + std::string(256, 'x') + "\"}],\"max_tokens\":4}";
+    core::StubConfig sc2 = sc;
+    core::StubEngine stub2(sc2);
+    Running capped;
+    start_server(capped, stub2, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.limits.max_body_bytes = 64;
+    });
+    int st = 0;
+    post(capped.base + "/v1/chat/completions", big, &st);
+    expect(st == 413, "server: a body over --max-body-bytes is 413 before it is read (" + std::to_string(st) + ")");
+    core::StubEngine stub3(sc2);
+    Running open;
+    start_server(open, stub3, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.limits.max_body_bytes = static_cast<size_t>(-1);
+    });
+    const auto v2 = post(open.base + "/v1/chat/completions", big, &st);
+    expect(st == 200 && v2.get_array("choices"), "server: no body limit reads the same request (" + std::to_string(st) + ")");
+  }
+  {  // The key is checked before the body is read, even with --max-body-bytes -1: an unauthenticated /v1/ POST is
+     // refused 401 as soon as its head is parsed - the server stops reading and closes, so the rest of the body is
+     // never buffered. A keyed request passes the same gate and is answered.
+    core::StubConfig scg = sc;
+    core::StubEngine stubg(scg);
+    Running gated;
+    start_server(gated, stubg, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.limits.max_body_bytes = static_cast<size_t>(-1);
+      cfg.api_key = "gatekey";
+    });
+    // head plus a sliver of body: Content-Length far above what was sent, so the parser sits in need_more with the
+    // head complete - exactly the state the gate watches
+    const int fd = raw_connect(gated.srv->port());
+    expect(fd >= 0, "server: the gate test connected");
+    if (fd >= 0) {
+      raw_send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                   "Content-Length: 4000000\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"partial");
+      const std::string resp = raw_read_all(fd);  // the server closes after the 401, so this reads to EOF
+      const auto rst = statuses(resp);
+      expect(!rst.empty() && rst[0] == 401 && resp.find("Unauthorized") != std::string::npos,
+             "server: with no body limit an unauthenticated /v1/ body is 401 before it is read (" +
+                 std::to_string(rst.empty() ? -1 : rst[0]) + ")");
+      ::close(fd);
+    }
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"max_tokens\":4}";
+    const int fd2 = raw_connect(gated.srv->port());
+    expect(fd2 >= 0, "server: the keyed gate test connected");
+    if (fd2 >= 0) {
+      raw_send(fd2, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                    "Authorization: Bearer gatekey\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+      const std::string resp2 = raw_read_all(fd2);
+      const auto rst2 = statuses(resp2);
+      expect(!rst2.empty() && rst2[0] == 200,
+             "server: a keyed request passes the gate and is answered (" + std::to_string(rst2.empty() ? -1 : rst2[0]) + ")");
+      ::close(fd2);
+    }
+    gated.srv->stop();
+    gated.th.join();
   }
 }
 

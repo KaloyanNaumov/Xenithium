@@ -37,6 +37,12 @@ bool parse_data_url(std::string_view url, std::string &bytes, std::string &err);
 // PNG or JPEG (by signature) -> RGB. false + err (a message a 400 can carry) on anything else or a broken file.
 bool decode_image(const uint8_t *data, size_t n, Image &out, std::string &err);
 
+// The message decode_image gives when the bytes are neither PNG nor JPEG. The server builds the 400 around it: when
+// the ffmpeg fallback ran and refused the bytes too, the opening is replaced with what the server really takes (the
+// boot line's wording) and the fallback's reason goes in the parenthetical; a server without ffmpeg keeps this
+// message as it is — there the fallback never ran.
+inline constexpr std::string_view kFormatRejectMsg = "unsupported image format (PNG and JPEG are accepted)";
+
 // The format decoders behind decode_image (exposed for the gates). orientation: the EXIF orientation tag (1 = none).
 struct RawImage {
   int w = 0, h = 0;
