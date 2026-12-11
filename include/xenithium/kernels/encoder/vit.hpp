@@ -44,4 +44,13 @@ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, i
                        const vit_bf16 *res, vit_bf16 *out, int ldo);
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
 
+// Host time vit_linear / vit_attention spent building oneDNN primitives and compiling attention partitions, over the
+// process's life and every queue (a new image size builds its own; a size seen before builds nothing). The tower
+// reads it before and after an encode to say how much of that encode was building.
+struct VitBuildTotals {
+  double ms = 0;
+  uint64_t builds = 0;
+};
+[[nodiscard]] VitBuildTotals vit_build_totals();
+
 }  // namespace xenithium::kernels

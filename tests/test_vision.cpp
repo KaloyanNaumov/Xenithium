@@ -265,6 +265,7 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
     xenithium::arch::VisionTower tower(fab, ck, vc, max_patches);
     std::printf("  %s tower on %d card(s): loaded in %.2f s; %.3f / %.3f GiB on card 0 / last\n", tag.c_str(), ncards,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count(), tower.bytes(0) / 1073741824.0, tower.bytes(ncards - 1) / 1073741824.0);
+    xenithium::arch::VisionTower profiled(fab, ck, vc, max_patches, {.profile = true});
     for (const auto &kv : T.obj) {
       if (kv.first.rfind(tag + ".", 0) != 0) continue;
       const std::string key = kv.first.substr(tag.size() + 1);  // <image>.<cap>
@@ -294,6 +295,24 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
       for (size_t c = 0; c < fab.size(); ++c) fab.compute(c).memcpy(got[c].data(), dst[c], got[c].size() * 2).wait();
       CHECK(first == got[0], "%s: the encode is not deterministic run to run", key.c_str());
       if (fab.size() > 1) CHECK(got[0] == got[1], "%s: the cards' rows differ", key.c_str());
+      {  // the encode's times: one part per card, the parts and the fan-out add up to the total; no op split unprofiled
+        const auto &t = tower.last_times();
+        double parts = t.fan_out_ms;
+        for (const double ms : t.card_ms) parts += ms;
+        CHECK(t.card_ms.size() == fab.size() && !t.op_ms && std::abs(parts - t.total_ms) <= 0.01 * t.total_ms + 0.1,
+              "%s: encode times: %zu parts, %.2f ms of %.2f ms", key.c_str(), t.card_ms.size(), parts, t.total_ms);
+        // profiled: the same bits, every op kind timed, the kinds add up to the total
+        profiled.encode(in, dst);
+        std::vector<uint16_t> prof(got[0].size());
+        fab.compute(0).memcpy(prof.data(), dst[0], prof.size() * 2).wait();
+        const auto &p = profiled.last_times();
+        double ops = 0;
+        if (p.op_ms)
+          for (const double ms : *p.op_ms) ops += ms;
+        CHECK(prof == got[0] && p.op_ms && std::abs(ops - p.total_ms) <= 0.05 * p.total_ms + 0.5,
+              "%s: a profiled encode gives the same rows (%s) and its op kinds add up (%.2f of %.2f ms)", key.c_str(), prof == got[0] ? "same" : "differ",
+              ops, p.total_ms);
+      }
       static std::vector<std::pair<std::string, std::vector<uint16_t>>> two_card;
       if (ncards == 2) two_card.push_back({key, got[0]});
       else
@@ -449,6 +468,16 @@ void store_cases(const std::string &model_dir) {
   std::vector<int32_t> toks(static_cast<size_t>(n)), mapped(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) toks[static_cast<size_t>(i)] = static_cast<int32_t>(lease->base + i);
   store.prepare(toks.data(), n, mapped.data());
+  {  // the store's counters: one image added and encoded, its hash timed; the same content again is a hit
+    m::VisionInput again;
+    CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, again, err), "%s", err.c_str());
+    const auto lease2 = store.add(std::move(again), err, {.decode_ms = 2.5});
+    const auto s = store.stats();
+    CHECK(lease2 && lease2->base == lease->base, "the same image again gets the same ids");
+    CHECK(s.images == 2 && s.hits == 1 && s.encoded == 1 && s.encode_ms > 0 && s.host.hash_ms > 0 && s.host.decode_ms == 2.5,
+          "store stats: %llu images, %llu hits, %llu encoded, %.1f ms encode, %.3f ms hash, %.1f ms decode", static_cast<unsigned long long>(s.images),
+          static_cast<unsigned long long>(s.hits), static_cast<unsigned long long>(s.encoded), s.encode_ms, s.host.hash_ms, s.host.decode_ms);
+  }
 
   using hb = xenithium::kernels::head_bf16;
   const int H = vc.out_hidden;

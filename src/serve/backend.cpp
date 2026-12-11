@@ -246,9 +246,11 @@ class VisionHook final : public server::MediaHook {
                    std::to_string(st_.rows()) + "): raise XEN_VISION_IMAGES or lower XEN_VIDEO_MAX_PIXELS / XEN_VIDEO_FPS", false;
     for (const double t : model::video_timestamps(idx, vi.fps, vc.temporal)) stamps.push_back(model::video_timestamp_text(t));
     for (int t = 0; t < patches; ++t) {
+      const auto patchify_t0 = std::chrono::steady_clock::now();
       model::VisionInput in;
       model::preprocess_frames(vc, rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))], in);
-      auto lease = st_.add(std::move(in), err);
+      const util::ImageHostMs spent{.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count()};
+      auto lease = st_.add(std::move(in), err, spent);
       if (!lease) {
         status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
         return false;
@@ -264,11 +266,18 @@ class VisionHook final : public server::MediaHook {
   int32_t vision_start() const override { return st_.config().vision_start; }
   int32_t vision_end() const override { return st_.config().vision_end; }
   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
-  bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err) override {
-    model::VisionInput in;
+  bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) override {
     status = 400;
-    if (!model::preprocess(st_.config(), img, st_.max_pixels, in, err)) return false;
-    auto lease = st_.add(std::move(in), err);
+    util::ImageHostMs spent = host;
+    const auto resize_t0 = std::chrono::steady_clock::now();
+    util::Image resized;
+    if (!model::resize_image(st_.config(), img, st_.max_pixels, resized, err)) return false;
+    const auto patchify_t0 = std::chrono::steady_clock::now();
+    model::VisionInput in;
+    model::patchify_image(st_.config(), resized, in);
+    spent.resize_ms = std::chrono::duration<double, std::milli>(patchify_t0 - resize_t0).count();
+    spent.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count();
+    auto lease = st_.add(std::move(in), err, spent);
     if (!lease) {
       status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
       return false;
@@ -279,6 +288,10 @@ class VisionHook final : public server::MediaHook {
   }
   int32_t image_token() const override { return st_.image_token(); }
   int64_t max_pixels() const override { return st_.max_pixels; }
+  std::optional<Stats> stats() const override {
+    const arch::VisionStore::Stats s = st_.stats();
+    return Stats{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host};
+  }
 
  private:
   static constexpr double kVideoTimeoutS = 300;  // probe or decode of one video
@@ -312,7 +325,7 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab) {
   const auto t0 = std::chrono::steady_clock::now();
   const auto ck = model::Checkpoint::open(o.model_dir);
-  auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches);
+  auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
   auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
   store->max_pixels = o.vision_max_pixels;
   log_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());

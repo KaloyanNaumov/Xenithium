@@ -21,22 +21,52 @@
 // request lives; rows of images without a lease are evicted least recently used first when a new image needs room.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "xenithium/model/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/util/image.hpp"
 
 namespace xenithium::model {
 class Checkpoint;
 }
 
 namespace xenithium::arch {
+
+// The tower's ops by kind, for the profile's split of an encode (hop: the hidden state between tower cards; fan_out:
+// the merged rows copied to the cards past the tower).
+enum class TowerOp : uint8_t { upload, embed, norm, qkv, rope, attention, proj, mlp, merger, hop, fan_out };
+inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::fan_out) + 1;
+[[nodiscard]] std::string_view tower_op_name(TowerOp op);
+
+// Where one encode's wall time went, by the host clock. Always measured, with no wait the encode did not have
+// already: each tower card's part up to the host wait that ends it (card 0: its inputs up, the patch embedding, its
+// blocks, the hidden state down to host memory; the last card: the hidden state up, its blocks, the merger, the
+// merged rows down when other cards take them), then the merged rows' copies to the other cards. build_ms is the
+// host time oneDNN spent building kernels for a new image size, inside the parts.
+struct EncodeTimes {
+  double total_ms = 0;
+  std::vector<double> card_ms{};  // per tower card
+  double fan_out_ms = 0;
+  double build_ms = 0;
+  // Profiling only (VisionTowerOptions::profile): the wall time per op kind, from a host wait after every op. The
+  // waits keep the host from queueing ahead, so a profiled encode is slower than an unprofiled one.
+  std::optional<std::array<double, kTowerOps>> op_ms{};
+  EncodeTimes &operator+=(const EncodeTimes &o);
+};
+
+struct VisionTowerOptions {
+  bool profile = false;  // EncodeTimes::op_ms: a host wait after every op (slows the encode)
+};
 
 class VisionTower {
  public:
@@ -45,7 +75,7 @@ class VisionTower {
   static constexpr int kMaxCards = 2;
 
   // max_patches: the largest image's patches (scratch sizing; preprocess() never exceeds it at the server's cap).
-  VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches);
+  VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches, VisionTowerOptions opts = {});
   VisionTower(const VisionTower &) = delete;
   VisionTower &operator=(const VisionTower &) = delete;
   ~VisionTower();
@@ -57,19 +87,29 @@ class VisionTower {
 
   // One image -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card). Blocks until written.
   void encode(const model::VisionInput &in, const std::vector<void *> &dst);
-  double last_ms() const { return last_ms_; }
+  double last_ms() const { return last_.total_ms; }
+  const EncodeTimes &last_times() const { return last_; }
 
  private:
   struct Block;
   struct Card;
+  class OpClock;
+  void upload_inputs(Card &C, const model::VisionInput &in, OpClock &ops);
+  void embed_patches(Card &C, int N, OpClock &ops);
+  void hidden_down(Card &from, int N, OpClock &ops);  // to the pinned host buffer (waits)
+  void hidden_up(Card &to, int N, OpClock &ops);
+  void run_blocks(Card &C, int N, OpClock &ops);
+  void merge_patches(Card &C, int N, void *rows, OpClock &ops);
+
   Fabric &fab_;
   model::VisionConfig vc_;
   int max_patches_ = 0;
+  VisionTowerOptions opts_{};
   int split_ = 0;  // blocks [0, split_) on card 0, the rest on the last card
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<void *> owned_;  // device allocations (released in the destructor)
   void *host_ = nullptr;       // pinned staging (the hidden state crossing cards, the merged rows)
-  double last_ms_ = 0;
+  EncodeTimes last_{};
 };
 
 class VisionStore {
@@ -90,10 +130,13 @@ class VisionStore {
     ~Lease();
   };
   // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
-  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err);
+  // host: the time it took so far (fetch, decode, resize, patchify); add() times the hash and keeps the sum for the
+  // encode's log line and stats().
+  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host = {});
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
-  // first. out may equal tokens. An id of no held image maps to the image token (logged once).
+  // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
+  // out may equal tokens. An id of no held image maps to the image token (logged once).
   void prepare(const int32_t *tokens, int m, int32_t *out);
   // Any thread: the image a virtual id names (its first id, tokens and merged grid: the M-RoPE geometry); false = none.
   bool image(int64_t id, model::MropeImage &out) const;
@@ -111,8 +154,10 @@ class VisionStore {
   int64_t max_pixels = 0;  // the server's cap (preprocess)
 
   struct Stats {
-    uint64_t images = 0, encoded = 0, hits = 0, evicted = 0;
-    double encode_ms = 0;
+    uint64_t images = 0, encoded = 0, hits = 0, evicted = 0;  // images: every add() (video frames and hits too)
+    double encode_ms = 0;  // the tower's wall time over every encode
+    double build_ms = 0;   // of which oneDNN building kernels for new image sizes
+    util::ImageHostMs host{};  // the host time of every add() before the tower (hits too: the hash finds them last)
   };
   Stats stats() const;
 
@@ -127,6 +172,7 @@ class VisionStore {
     bool encoded = false;
     uint64_t used = 0;  // LRU tick
     std::unique_ptr<model::VisionInput> input;  // until encoded
+    util::ImageHostMs host{};  // its host time before the tower (the encode's log line)
   };
   int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
   void release(uint64_t key);

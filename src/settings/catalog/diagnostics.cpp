@@ -47,6 +47,17 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
+    {.key = "XEN_VISION_PROFILE", .flag = "--vision-profile", .label = "Image encode profile", .group = Group::diagnostics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::vision_profile>(), .value_hint = "0|1", .needs = {Capability::vision}, .hidden = true,
+     .brief = "Diagnostic: the log line of each image encode also splits the vision encoder's time by kind of step (attention, MLP, norms, "
+         "copies between cards, ...).\n"
+         "\n"
+         "`off`  the line gives the time per card and the host time before the encode only\n"
+         "`on`  plus the split\n"
+         "\n"
+         "Takes (on): - time to first token of image requests: the server waits for every step of the encoder to finish before it queues the next. "
+         "Never use it to measure speed.\n"
+         "Output: identical."},
     {.key = "XEN_PF_PROFILE", .label = "Prefill profile", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kPfProfileChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline},
      .hidden = true,

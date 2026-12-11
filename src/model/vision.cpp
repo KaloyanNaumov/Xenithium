@@ -318,14 +318,23 @@ void fill_input(const VisionConfig &vc, const util::Image *const *frames, Vision
 }  // namespace
 
 bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err) {
+  util::Image rs;
+  if (!resize_image(vc, img, max_pixels, rs, err)) return false;
+  patchify_image(vc, rs, out);
+  return true;
+}
+
+bool resize_image(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, util::Image &out, std::string &err) {
   int H, W;
   if (!smart_resize(img.h, img.w, vc.patch * vc.merge, vc.min_pixels, max_pixels > 0 ? max_pixels : vc.max_pixels, H, W, err)) return false;
-  util::Image rs;
-  resize_bicubic_u8(img, W, H, rs);
-  std::vector<const util::Image *> frames(static_cast<size_t>(vc.temporal), &rs);  // the image repeated in time
+  resize_bicubic_u8(img, W, H, out);
+  return true;
+}
+
+void patchify_image(const VisionConfig &vc, const util::Image &resized, VisionInput &out) {
+  std::vector<const util::Image *> frames(static_cast<size_t>(vc.temporal), &resized);  // the image repeated in time
   fill_input(vc, frames.data(), out);
   out.video = false;
-  return true;
 }
 
 void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out) {

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 
 #include "xenithium/kernels/encoder/vit.hpp"
@@ -79,7 +80,88 @@ uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
   return h;
 }
 
+using Clock = std::chrono::steady_clock;
+double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+
+// What one prepare() call encoded, summed for its log line.
+struct EncodeBatch {
+  int images = 0, frames = 0;  // frames: a video's temporal patches
+  int64_t patches = 0, tokens = 0;
+  int width = 0, height = 0;  // the image's size at the tower, named when the call encoded one image
+  EncodeTimes times{};
+  util::ImageHostMs host{};
+
+  void add(const model::VisionInput &in, int merge, const util::ImageHostMs &h, const EncodeTimes &t) {
+    ++(in.video ? frames : images);
+    patches += in.patches_n(), tokens += in.tokens(merge);
+    width = in.width, height = in.height;
+    times += t;
+    host += h;
+  }
+};
+
+void log_encode(const EncodeBatch &b) {
+  std::string what;  // "1 image of 4096x3072 px", "6 images", "2 images + 64 video frames"
+  if (b.images == 1 && b.frames == 0) what = std::format("1 image of {}x{} px", b.width, b.height);
+  else if (b.images > 0) what = std::format("{} images", b.images);
+  if (b.frames > 0) what += std::format("{}{} video frames", what.empty() ? "" : " + ", b.frames);
+  std::string parts;  // "card 0 4700.1 + card 1 4790.2 + fan-out 20.1"
+  for (size_t c = 0; c < b.times.card_ms.size(); ++c) parts += std::format("card {} {:.1f} + ", c, b.times.card_ms[c]);
+  parts += std::format("fan-out {:.1f}", b.times.fan_out_ms);
+  const util::ImageHostMs &h = b.host;
+  std::fprintf(stderr, "%s\n",
+               std::format("vision: encoded {} ({} patches -> {} tokens) in {:.1f} ms ({}; oneDNN builds {:.1f} of it); on the host before: {:.1f} ms "
+                           "(fetch {:.1f}, decode {:.1f}, resize {:.1f}, patchify {:.1f}, hash {:.1f})",
+                           what, b.patches, b.tokens, b.times.total_ms, parts, b.times.build_ms, h.total_ms(), h.fetch_ms, h.decode_ms, h.resize_ms,
+                           h.patchify_ms, h.hash_ms)
+                   .c_str());
+  if (!b.times.op_ms) return;
+  std::string ops;  // "upload 1.2, embed 3.4, ..."
+  for (size_t i = 0; i < kTowerOps; ++i) ops += std::format("{}{} {:.1f}", i ? ", " : "", tower_op_name(static_cast<TowerOp>(i)), (*b.times.op_ms)[i]);
+  std::fprintf(stderr, "vision: encode profile, ms per op kind (a wait after every op): %s\n", ops.c_str());
+}
+
 }  // namespace
+
+std::string_view tower_op_name(TowerOp op) {
+  static constexpr std::array<std::string_view, kTowerOps> kNames = {"upload", "embed", "norm", "qkv", "rope", "attention",
+                                                                     "proj",   "mlp",   "merger", "hop", "fan-out"};
+  return kNames[static_cast<size_t>(op)];
+}
+
+EncodeTimes &EncodeTimes::operator+=(const EncodeTimes &o) {
+  total_ms += o.total_ms, fan_out_ms += o.fan_out_ms, build_ms += o.build_ms;
+  if (card_ms.size() < o.card_ms.size()) card_ms.resize(o.card_ms.size());
+  for (size_t c = 0; c < o.card_ms.size(); ++c) card_ms[c] += o.card_ms[c];
+  if (o.op_ms) {
+    if (!op_ms) op_ms.emplace();  // value-initialised: zeros
+    for (size_t i = 0; i < kTowerOps; ++i) (*op_ms)[i] += (*o.op_ms)[i];
+  }
+  return *this;
+}
+
+// The profile's clock. On: after each op a host wait on its queue, and the wall time since the previous mark charged
+// to the op's kind (consecutive marks split the encode's wall time between them). Off: nothing, no wait.
+class VisionTower::OpClock {
+ public:
+  explicit OpClock(bool on) : on_(on), last_(Clock::now()) {}
+  void mark(sycl::queue &q, TowerOp op) {
+    if (!on_) return;
+    q.wait();
+    const auto now = Clock::now();
+    ms_[static_cast<size_t>(op)] += ms_between(last_, now);
+    last_ = now;
+  }
+  [[nodiscard]] std::optional<std::array<double, kTowerOps>> result() const {
+    if (!on_) return std::nullopt;
+    return ms_;
+  }
+
+ private:
+  bool on_ = false;
+  Clock::time_point last_{};
+  std::array<double, kTowerOps> ms_{};
+};
 
 struct VisionTower::Block {
   bf16 *qkv_w = nullptr, *qkv_b = nullptr, *proj_w = nullptr, *proj_b = nullptr, *fc1_w = nullptr, *fc1_b = nullptr, *fc2_w = nullptr, *fc2_b = nullptr;
@@ -116,7 +198,8 @@ size_t VisionTower::bytes_on(const model::VisionConfig &v, int max_patches, int 
 
 size_t VisionTower::bytes(int c) const { return bytes_on(vc_, max_patches_, static_cast<int>(cards_.size()), c); }
 
-VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches) : fab_(fab), vc_(vc), max_patches_(max_patches) {
+VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches, VisionTowerOptions opts)
+    : fab_(fab), vc_(vc), max_patches_(max_patches), opts_(opts) {
   if (!vc.present) throw std::invalid_argument("vision tower: the checkpoint has no vision_config");
   const int ncards = std::min(static_cast<int>(fab.size()), kMaxCards);
   split_ = split_of(vc, ncards);
@@ -197,71 +280,116 @@ VisionTower::~VisionTower() {
   if (host_) fab_.release(host_);
 }
 
-void VisionTower::encode(const model::VisionInput &in, const std::vector<void *> &dst) {
-  const auto t0 = std::chrono::steady_clock::now();
-  const int N = in.patches_n(), H = vc_.hidden, I = vc_.inter, M = vc_.merged_dim(), hd = vc_.head_dim(), heads = vc_.heads;
-  if (N > max_patches_ || N % (vc_.merge * vc_.merge)) throw std::invalid_argument("vision tower: " + std::to_string(N) + " patches (at most " + std::to_string(max_patches_) + ")");
-  const size_t half = static_cast<size_t>(hd / 2);
-  // an exception below must not unwind (freeing the caller's VisionInput) while a queued copy still reads it
-  bool drained = false;
-  struct DrainGuard {
-    Fabric &fab;
-    size_t nc;
-    bool &done;
-    ~DrainGuard() {
-      if (done) return;
-      for (size_t c = 0; c < nc; ++c) {
-        try {
-          fab.compute(c).wait();
-        } catch (...) {
-        }
-      }
-    }
-  } guard{fab_, std::min(fab_.size(), std::max(cards_.size(), dst.size())), drained};
-  int cur = 0;
-  for (auto &Cp : cards_) {
-    Card &C = *Cp;
-    sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
-    q.memcpy(C.cs, in.rope_cos.data(), static_cast<size_t>(N) * half * 4);
-    q.memcpy(C.sn, in.rope_sin.data(), static_cast<size_t>(N) * half * 4);
-    if (C.first) {
-      q.memcpy(C.patches, in.patches.data(), in.patches.size() * 2);
-      q.memcpy(C.idx, in.pos_idx.data(), in.pos_idx.size() * 4);
-      q.memcpy(C.pw, in.pos_w.data(), in.pos_w.size() * 2);
-      k::vit_linear(q, N, H, vc_.patch_dim(), C.patches, vc_.patch_dim(), C.patch_w, C.patch_b, k::VitAct::none, nullptr, C.x[0], H);
-      k::vit_pos_add(q, N, H, C.pos, C.idx, C.pw, C.x[0]);
-      cur = 0;
-    } else {  // the hidden state from the previous card, through pinned host memory
-      sycl::queue &qp = fab_.compute(static_cast<size_t>(C.c - 1));
-      qp.memcpy(host_, cards_[static_cast<size_t>(C.c - 1)]->x[cur], static_cast<size_t>(N) * H * 2).wait();
-      q.memcpy(C.x[0], host_, static_cast<size_t>(N) * H * 2);
-      cur = 0;
-    }
-    for (const Block &B : C.blocks) {
-      bf16 *x = C.x[cur], *y = C.x[cur ^ 1];
-      k::vit_layer_norm(q, N, H, x, B.n1g, B.n1b, kLnEps, C.xn);
-      k::vit_linear(q, N, 3 * H, H, C.xn, H, B.qkv_w, B.qkv_b, k::VitAct::none, nullptr, C.qkv, 3 * H);
-      k::vit_rope(q, N, heads, hd, C.cs, C.sn, C.qkv);
-      k::vit_attention(q, N, heads, hd, C.qkv, C.attn_scale, C.o);
-      k::vit_linear(q, N, H, H, C.o, H, B.proj_w, B.proj_b, k::VitAct::none, x, y, H);
-      k::vit_layer_norm(q, N, H, y, B.n2g, B.n2b, kLnEps, C.xn);
-      k::vit_linear(q, N, I, H, C.xn, H, B.fc1_w, B.fc1_b, k::VitAct::gelu_tanh, nullptr, C.h, I);
-      k::vit_linear(q, N, H, I, C.h, I, B.fc2_w, B.fc2_b, k::VitAct::none, y, x, H);
-    }
-    if (C.last) {
-      const int T = N / (vc_.merge * vc_.merge);
-      k::vit_layer_norm(q, N, H, C.x[cur], C.mn_g, C.mn_b, kLnEps, C.xn);  // per patch, then [T][merge^2 x hidden]
-      k::vit_linear(q, T, M, M, C.xn, M, C.m1_w, C.m1_b, k::VitAct::gelu_erf, nullptr, C.mrg, M);
-      k::vit_linear(q, T, vc_.out_hidden, M, C.mrg, M, C.m2_w, C.m2_b, k::VitAct::none, nullptr, static_cast<bf16 *>(dst[static_cast<size_t>(C.c)]), vc_.out_hidden);
-      const size_t bytes = static_cast<size_t>(T) * vc_.out_hidden * 2;
-      if (cards_.size() > 1 || dst.size() > 1) q.memcpy(host_, dst[static_cast<size_t>(C.c)], bytes).wait();
-      for (size_t c = 0; c < dst.size(); ++c)
-        if (static_cast<int>(c) != C.c) fab_.compute(c).memcpy(dst[c], host_, bytes);
-    }
+void VisionTower::upload_inputs(Card &C, const model::VisionInput &in, OpClock &ops) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
+  const size_t table_bytes = static_cast<size_t>(in.patches_n()) * static_cast<size_t>(vc_.head_dim() / 2) * sizeof(float);
+  q.memcpy(C.cs, in.rope_cos.data(), table_bytes);
+  q.memcpy(C.sn, in.rope_sin.data(), table_bytes);
+  if (C.first) {
+    q.memcpy(C.patches, in.patches.data(), in.patches.size() * 2);
+    q.memcpy(C.idx, in.pos_idx.data(), in.pos_idx.size() * 4);
+    q.memcpy(C.pw, in.pos_w.data(), in.pos_w.size() * 2);
   }
+  ops.mark(q, TowerOp::upload);
+}
+
+void VisionTower::embed_patches(Card &C, int N, OpClock &ops) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
+  const int H = vc_.hidden;
+  k::vit_linear(q, N, H, vc_.patch_dim(), C.patches, vc_.patch_dim(), C.patch_w, C.patch_b, k::VitAct::none, nullptr, C.x[0], H);
+  k::vit_pos_add(q, N, H, C.pos, C.idx, C.pw, C.x[0]);
+  ops.mark(q, TowerOp::embed);
+}
+
+void VisionTower::hidden_down(Card &from, int N, OpClock &ops) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(from.c));
+  q.memcpy(host_, from.x[0], static_cast<size_t>(N) * vc_.hidden * 2).wait();
+  ops.mark(q, TowerOp::hop);
+}
+
+void VisionTower::hidden_up(Card &to, int N, OpClock &ops) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(to.c));
+  q.memcpy(to.x[0], host_, static_cast<size_t>(N) * vc_.hidden * 2);
+  ops.mark(q, TowerOp::hop);
+}
+
+void VisionTower::run_blocks(Card &C, int N, OpClock &ops) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
+  const int H = vc_.hidden, I = vc_.inter, hd = vc_.head_dim(), heads = vc_.heads;
+  // the hidden state stays in x[0]: the attention's residual sum goes to x[1], the MLP's back to x[0]
+  bf16 *x = C.x[0], *y = C.x[1];
+  for (const Block &B : C.blocks) {
+    k::vit_layer_norm(q, N, H, x, B.n1g, B.n1b, kLnEps, C.xn);
+    ops.mark(q, TowerOp::norm);
+    k::vit_linear(q, N, 3 * H, H, C.xn, H, B.qkv_w, B.qkv_b, k::VitAct::none, nullptr, C.qkv, 3 * H);
+    ops.mark(q, TowerOp::qkv);
+    k::vit_rope(q, N, heads, hd, C.cs, C.sn, C.qkv);
+    ops.mark(q, TowerOp::rope);
+    k::vit_attention(q, N, heads, hd, C.qkv, C.attn_scale, C.o);
+    ops.mark(q, TowerOp::attention);
+    k::vit_linear(q, N, H, H, C.o, H, B.proj_w, B.proj_b, k::VitAct::none, x, y, H);
+    ops.mark(q, TowerOp::proj);
+    k::vit_layer_norm(q, N, H, y, B.n2g, B.n2b, kLnEps, C.xn);
+    ops.mark(q, TowerOp::norm);
+    k::vit_linear(q, N, I, H, C.xn, H, B.fc1_w, B.fc1_b, k::VitAct::gelu_tanh, nullptr, C.h, I);
+    k::vit_linear(q, N, H, I, C.h, I, B.fc2_w, B.fc2_b, k::VitAct::none, y, x, H);
+    ops.mark(q, TowerOp::mlp);
+  }
+}
+
+void VisionTower::merge_patches(Card &C, int N, void *rows, OpClock &ops) {
+  sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
+  const int T = N / (vc_.merge * vc_.merge), M = vc_.merged_dim();
+  k::vit_layer_norm(q, N, vc_.hidden, C.x[0], C.mn_g, C.mn_b, kLnEps, C.xn);  // per patch, then [T][merge^2 x hidden]
+  k::vit_linear(q, T, M, M, C.xn, M, C.m1_w, C.m1_b, k::VitAct::gelu_erf, nullptr, C.mrg, M);
+  k::vit_linear(q, T, vc_.out_hidden, M, C.mrg, M, C.m2_w, C.m2_b, k::VitAct::none, nullptr, static_cast<bf16 *>(rows), vc_.out_hidden);
+  ops.mark(q, TowerOp::merger);
+}
+
+void VisionTower::encode(const model::VisionInput &in, const std::vector<void *> &dst) {
+  const auto t0 = Clock::now();
+  const double built0_ms = k::vit_build_totals().ms;
+  const int N = in.patches_n();
+  if (N > max_patches_ || N % (vc_.merge * vc_.merge)) throw std::invalid_argument("vision tower: " + std::to_string(N) + " patches (at most " + std::to_string(max_patches_) + ")");
+  OpClock ops(opts_.profile);
+  EncodeTimes t;
+  auto part_t0 = t0;
+  auto end_part = [&] {  // a tower card's part ends at the host wait that hands its result on
+    const auto now = Clock::now();
+    t.card_ms.push_back(ms_between(part_t0, now));
+    part_t0 = now;
+  };
+  for (size_t i = 0; i < cards_.size(); ++i) {
+    Card &C = *cards_[i];
+    upload_inputs(C, in, ops);
+    if (C.first) {
+      embed_patches(C, N, ops);
+    } else {  // the hidden state from the previous card, through pinned host memory
+      hidden_down(*cards_[i - 1], N, ops);
+      end_part();
+      hidden_up(C, N, ops);
+    }
+    run_blocks(C, N, ops);
+    if (C.last) merge_patches(C, N, dst[static_cast<size_t>(C.c)], ops);
+  }
+  // the merged rows from the last card to every other card's rows, through pinned host memory
+  const Card &L = *cards_.back();
+  sycl::queue &ql = fab_.compute(static_cast<size_t>(L.c));
+  const size_t row_bytes = static_cast<size_t>(N / (vc_.merge * vc_.merge)) * vc_.out_hidden * 2;
+  if (dst.size() > 1) ql.memcpy(host_, dst[static_cast<size_t>(L.c)], row_bytes).wait();
+  else ql.wait();
+  ops.mark(ql, TowerOp::fan_out);
+  end_part();
+  for (size_t c = 0; c < dst.size(); ++c)
+    if (static_cast<int>(c) != L.c) fab_.compute(c).memcpy(dst[c], host_, row_bytes);
   for (size_t c = 0; c < dst.size(); ++c) fab_.compute(c).wait();
-  drained = true;
-  last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  ops.mark(ql, TowerOp::fan_out);
+  const auto t1 = Clock::now();
+  t.fan_out_ms = ms_between(part_t0, t1);
+  t.total_ms = ms_between(t0, t1);
+  t.build_ms = k::vit_build_totals().ms - built0_ms;
+  t.op_ms = ops.result();
+  last_ = std::move(t);
 }
 
 // ---- the store ----------------------------------------------------------------------------------------------------
@@ -301,14 +429,18 @@ int64_t VisionStore::alloc_rows(int tokens) {
   return rows_ - at >= tokens ? at : -1;
 }
 
-std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err) {
+std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host) {
   const int tokens = in.tokens(vc_.merge);
+  const auto hash_t0 = Clock::now();
   uint64_t key = fnv1a(&in.gh, sizeof(in.gh), 1469598103934665603ull);
   key = fnv1a(&in.gw, sizeof(in.gw), key);
   key = fnv1a(&in.video, sizeof(in.video), key);
   key = fnv1a(in.patches.data(), in.patches.size() * 2, key);
+  util::ImageHostMs spent = host;
+  spent.hash_ms = ms_between(hash_t0, Clock::now());
   std::lock_guard<std::mutex> lk(mu_);
   ++stats_.images;
+  stats_.host += spent;
   auto it = by_key_.find(key);
   if (it != by_key_.end()) {
     ++stats_.hits;
@@ -340,6 +472,7 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
     e.gh = in.gh / vc_.merge, e.gw = in.gw / vc_.merge;
     e.video = in.video;
     e.input = std::make_unique<model::VisionInput>(std::move(in));
+    e.host = spent;
     next_base_ += tokens;
     by_base_[e.base] = key;
     it = by_key_.emplace(key, std::move(e)).first;
@@ -396,25 +529,31 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
       }
     }
   }
+  EncodeBatch batch;
   for (const uint64_t key : todo) {
     model::VisionInput *in;
     int64_t row;
+    util::ImageHostMs host;
     {
       std::lock_guard<std::mutex> lk(mu_);
       Entry &e = by_key_.at(key);
-      in = e.input.get(), row = e.row;
+      in = e.input.get(), row = e.row, host = e.host;
     }
     std::vector<void *> dst;
     for (size_t c = 0; c < pool_.size(); ++c) dst.push_back(static_cast<char *>(pool_[c]) + static_cast<size_t>(row) * vc_.out_hidden * 2);
     tower_->encode(*in, dst);
+    const EncodeTimes &times = tower_->last_times();
+    batch.add(*in, vc_.merge, host, times);
     std::lock_guard<std::mutex> lk(mu_);
     Entry &e = by_key_.at(key);
     e.encoded = true;
     e.input.reset();
     --e.refs;
     ++stats_.encoded;
-    stats_.encode_ms += tower_->last_ms();
+    stats_.encode_ms += times.total_ms;
+    stats_.build_ms += times.build_ms;
   }
+  if (!todo.empty()) log_encode(batch);
   std::lock_guard<std::mutex> lk(mu_);
   for (int i = 0; i < m; ++i) {
     const int32_t t = tokens[i];

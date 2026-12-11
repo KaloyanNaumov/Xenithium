@@ -3474,16 +3474,24 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t pad = -1;
   int64_t next = 300000;
   std::vector<std::pair<int, int>> sizes;  // (w, h) of the decoded images, in order
-  bool add_image(const xenithium::util::Image &img, Tokens &out, int &status, std::string &err) override {
+  std::vector<xenithium::util::ImageHostMs> host;  // the server's fetch / decode times, in order
+  bool add_image(const xenithium::util::Image &img, const xenithium::util::ImageHostMs &h, Tokens &out, int &status, std::string &err) override {
     if (img.w > 4000) {
       status = 400, err = "too big";
       return false;
     }
     sizes.push_back({img.w, img.h});
+    host.push_back(h);
     out.base = next, out.count = 5 + static_cast<int>(sizes.size());  // 6, 7...
     out.lease = std::make_shared<int>(0);
     next += 1000;
     return true;
+  }
+  // the counters /metrics shows: every image counted, its host parts summed
+  std::optional<Stats> stats() const override {
+    Stats s{.images = sizes.size(), .hits = 1, .encoded = sizes.size() - 1, .evicted = 0, .encode_ms = 1500, .build_ms = 250};
+    for (const auto &h : host) s.host += h;
+    return s;
   }
   int32_t image_token() const override { return pad; }
   int64_t max_pixels() const override { return 1 << 20; }
@@ -3621,6 +3629,21 @@ void test_images(const std::string &tokdir) {
   }
   expect(ok && found == 2, "server: two image parts (image_url object, input_image string) -> each image's ids between its vision markers, in order (" +
                                std::to_string(st) + ", " + std::to_string(found) + " found, " + std::to_string(media.sizes.size()) + " decoded)");
+  {  // the server times each image's fetch and decode for the hook; /metrics shows the hook's image counters
+    const bool timed = media.host.size() == 2 && media.host[0].fetch_ms > 0 && media.host[0].decode_ms > 0 && media.host[0].resize_ms == 0;
+    const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 10);
+    auto line = [&](const std::string &series) {  // the series' value, -1 when absent
+      const size_t at = m.body.find("\n" + series);
+      if (at == std::string::npos) return -1.0;
+      const size_t sp = m.body.find("} ", at);
+      return sp == std::string::npos ? -1.0 : std::strtod(m.body.c_str() + sp + 2, nullptr);
+    };
+    const double images = line("xenithium:vision_images_total"), enc_s = line("xenithium:vision_encode_seconds_total"),
+                 build_s = line("xenithium:vision_build_seconds_total"), decode_s = line("xenithium:vision_host_seconds_total{model_name=\"test-model\",part=\"decode\"");
+    expect(timed && images == 2 && enc_s == 1.5 && build_s == 0.25 && decode_s > 0 && line("xenithium:vision_cache_hits_total") == 1,
+           "server: images get their fetch / decode ms; /metrics has the xenithium:vision_* counters (" + std::to_string(images) + " images, " +
+               std::to_string(enc_s) + " s encode, decode " + std::to_string(decode_s) + " s)");
+  }
   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}"), &s2);
@@ -4724,6 +4747,7 @@ void test_server(const std::string &tokdir) {
     expect(res.status == 200 && res.body.find("vllm:generation_tokens_total") != std::string::npos &&
                res.body.find("vllm:time_to_first_token_seconds_bucket") != std::string::npos,
            "server: /metrics carries the vllm:* counters and histograms");
+    expect(res.body.find("xenithium:vision_") == std::string::npos, "server: /metrics without image input has no xenithium:vision_* series");
   }
   r.srv->stop();
   r.th.join();

@@ -181,7 +181,7 @@ std::vector<Rule> make_generic_rules() {
        .why = "needs the prefix cache on"},
       {.id = "vision.needs-image-input",
        .keys = {"XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_VISION_FFMPEG", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT",
-                "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS"},
+                "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE"},
        .when = is("XEN_VISION", "1"),
        .why = "needs image input on"},
       {.id = "vision.video-needs-decoder", .keys = {"XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS"}, .when = set("XEN_VISION_FFMPEG"),

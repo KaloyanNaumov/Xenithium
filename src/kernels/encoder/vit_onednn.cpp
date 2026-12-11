@@ -8,6 +8,7 @@
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 #include <sycl/sycl.hpp>
 
+#include <chrono>
 #include <list>
 #include <map>
 #include <memory>
@@ -57,6 +58,17 @@ struct Dev {
 };
 std::mutex g_mu;
 std::vector<std::unique_ptr<Dev>> g_devs;
+VitBuildTotals g_built;  // under g_mu
+
+// Runs build() and charges its host time to g_built (the caller holds g_mu).
+template <class Build>
+auto timed_build(Build &&build) {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto built = build();
+  g_built.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  ++g_built.builds;
+  return built;
+}
 
 Dev &dev_of(sycl::queue &q) {
   for (auto &d : g_devs)
@@ -134,8 +146,11 @@ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, i
     if (act == VitAct::gelu_erf) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
     if (res) po.append_binary(dnnl::algorithm::binary_add, omd);
     attr.set_post_ops(po);
-    const dnnl::matmul::primitive_desc pd = bias ? dnnl::matmul::primitive_desc(d.eng, amd, wmd, bmd, omd, attr) : dnnl::matmul::primitive_desc(d.eng, amd, wmd, omd, attr);
-    it = d.mm.emplace(key, dnnl::matmul(pd)).first;
+    it = d.mm.emplace(key, timed_build([&] {
+                 const dnnl::matmul::primitive_desc pd = bias ? dnnl::matmul::primitive_desc(d.eng, amd, wmd, bmd, omd, attr)
+                                                              : dnnl::matmul::primitive_desc(d.eng, amd, wmd, omd, attr);
+                 return dnnl::matmul(pd);
+               })).first;
   }
   std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_SRC, mem(d, amd, a)}, {DNNL_ARG_WEIGHTS, mem(d, wmd, w)}, {DNNL_ARG_DST, mem(d, omd, out)}};
   if (bias) args[DNNL_ARG_BIAS] = mem(d, bmd, bias);
@@ -154,7 +169,7 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
       break;
     }
   if (!a) {
-    d.attn.push_front(build_attn(d, seq, heads, hd));
+    d.attn.push_front(timed_build([&] { return build_attn(d, seq, heads, hd); }));
     if (d.attn.size() > 16) d.attn.pop_back();
     a = &d.attn.front();
   }
@@ -163,6 +178,11 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
                                g::tensor(a->scale, d.geng, const_cast<float *>(scale)), g::tensor(a->v, d.geng, base + static_cast<size_t>(2) * heads * hd)};
   std::vector<g::tensor> out = {g::tensor(a->out, d.geng, o)};
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
+}
+
+VitBuildTotals vit_build_totals() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_built;
 }
 
 }  // namespace xenithium::kernels

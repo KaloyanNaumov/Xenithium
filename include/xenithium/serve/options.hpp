@@ -208,6 +208,7 @@ struct Options {
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
+  int vision_profile = 0;  // 1 = the encode's log line splits the tower's time by op kind (a host wait after every op)
   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always
   int media_urls = 1;  // 0 = data: URLs only
   std::string media_domains;  // comma-separated host names a URL may name (empty = any)

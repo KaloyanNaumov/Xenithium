@@ -57,8 +57,9 @@ class MediaHook {
     int64_t base = 0;  // ids base.. base + count - 1
     int count = 0;
   };
-  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry).
-  virtual bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err) = 0;
+  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
+  // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).
+  virtual bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) = 0;
   virtual int32_t image_token() const = 0;
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
@@ -77,6 +78,13 @@ class MediaHook {
   virtual int32_t vision_end() const { return -1; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
+  // The image counters /metrics shows (xenithium:vision_*); nullopt = the hook keeps none (no series).
+  struct Stats {
+    uint64_t images = 0, hits = 0, encoded = 0, evicted = 0;  // images: every image and video frame added, hits too
+    double encode_ms = 0, build_ms = 0;  // the encoder's wall time; of it, building kernels for new image sizes
+    util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
+  };
+  virtual std::optional<Stats> stats() const { return std::nullopt; }
 };
 
 // A card the model runs on, as GET /v1/models reports it (benchmarks record what they measured on).
