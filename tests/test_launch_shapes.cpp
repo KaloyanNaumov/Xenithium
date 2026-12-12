@@ -13,6 +13,7 @@
 
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/linear_attention/gdn_ab_block.hpp"
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/launch_profile.hpp"
@@ -204,6 +205,26 @@ void check_gdn_ab() {
         "a block fits the heads it divides");
 }
 
+// The GDN scan's staging form (gdn_scan_stage.hpp): the 64 KB form only where it saves a wave.
+void check_gdn_scan_stage() {
+  using S = k::GdnScanStage;
+  const rt::LaunchProfile b70 = profile("b70"), b65 = profile("b65"), b50 = profile("b50");
+  CHECK(k::gdn_scan_slm_bytes(S::slm80) == 80 * 1024 && k::gdn_scan_slm_bytes(S::slm64) == 64 * 1024 && k::gdn_scan_groups_per_core(S::slm80) == 1 &&
+            k::gdn_scan_groups_per_core(S::slm64) == 2,
+        "80 KB: one work-group a core; 64 KB: two");
+  // Qwen4-35B-A3B: 32 value heads. 20 cores: 2 waves at 80 KB, 1 at 64 KB. 32 cores: one wave either way (a tie keeps 80 KB).
+  CHECK(k::gdn_scan_waves(S::slm80, 20, 32) == 2 && k::gdn_scan_waves(S::slm64, 20, 32) == 1 && k::gdn_scan_waves(S::slm80, 32, 32) == 1 &&
+            k::gdn_scan_waves(S::slm64, 32, 32) == 1,
+        "waves of 32 value heads");
+  CHECK(k::gdn_scan_stage(b65, 32) == S::slm64, "B65 (20 cores), 32 value heads: 64 KB saves a wave");
+  CHECK(k::gdn_scan_stage(b70, 32) == S::slm80, "B70 (32 cores), 32 value heads: tie, 80 KB");
+  CHECK(k::gdn_scan_stage(b70, 48) == S::slm64 && k::gdn_scan_stage(b70, 64) == S::slm64 && k::gdn_scan_stage(b70, 65) == S::slm64,
+        "B70, 48 / 64 / 65 value heads: 64 KB saves a wave (2 -> 1, 2 -> 1, 3 -> 2)");
+  CHECK(k::gdn_scan_stage(b70, 24) == S::slm80 && k::gdn_scan_stage(b65, 20) == S::slm80 && k::gdn_scan_stage(b65, 21) == S::slm64,
+        "no saving below the core count; from cores + 1 heads 64 KB saves one");
+  CHECK(k::gdn_scan_stage(b50, 16) == S::slm80 && k::gdn_scan_stage(b50, 17) == S::slm64, "16 cores: the edge is 17 value heads");
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +233,7 @@ int main() {
   check_hc_up_mix();
   check_hc_scratch_rows();
   check_gdn_ab();
+  check_gdn_scan_stage();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -8,7 +8,9 @@
 #include <type_traits>
 #include <stdexcept>
 
+#include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/rt/card.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
@@ -382,7 +384,10 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
   // staged blocks and U rows during this chunk. Prefetches only: the same bits.
   static const bool spf_env = util::env_int_or("XEN_GDN_SCAN_PF", 1) != 0;
   const bool spf = spf_env;
-  static const bool slm80 = util::env_int_or("XEN_GDN_SCAN_SLM80", 0) == 1;
+  // The staging form: 64 KB only where it saves a wave (gdn_scan_stage.hpp: 32 value heads on 20 cores, not on 32);
+  // XEN_GDN_SCAN_SLM80=1 forces the 80 KB form on any card.
+  static const bool slm80_env = util::env_int_or("XEN_GDN_SCAN_SLM80", 0) == 1;
+  const bool slm80 = slm80_env || gdn_scan_stage(rt::launch_profile(q.get_device()), vh) == GdnScanStage::slm80;
   auto launch = [&](auto klo_t) {
   constexpr bool KLO = decltype(klo_t)::value;
   return q.parallel_for<GsScan<KLO>>(sycl::nd_range<1>(static_cast<size_t>(vh) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
