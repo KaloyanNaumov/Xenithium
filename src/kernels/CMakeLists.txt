@@ -34,7 +34,7 @@ xenithium_kernel_family(embed
 xenithium_kernel_family(head
   SOURCES head.cpp logprob.cpp inkling2.cpp)
 xenithium_kernel_family(drafter
-  SOURCES mtp.cpp dflash.cpp dspine.cpp)
+  SOURCES mtp.cpp dflash.cpp dspine.cpp dspark.cpp)
 xenithium_kernel_family(comm
   SOURCES wire.cpp copy.cpp)
 xenithium_kernel_family(encoder
@@ -57,7 +57,8 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTI
 # (xenithium-inkling2-quality --parity).
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gemm/block_scaled.cpp ${CMAKE_CURRENT_SOURCE_DIR}/head/inkling2.cpp
                             ${CMAKE_CURRENT_SOURCE_DIR}/moe/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/attention/inkling2.cpp
-                            ${CMAKE_CURRENT_SOURCE_DIR}/residual/inkling2.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+                            ${CMAKE_CURRENT_SOURCE_DIR}/residual/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/drafter/dspark.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 option(XENITHIUM_W8_FP_FAST "The 8-bit expert kernels without -fp-model=precise (an experiment: gate xenithium-test-moe-fp8 first)" OFF)
 if(NOT XENITHIUM_W8_FP_FAST)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_fp8.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_i8.cpp

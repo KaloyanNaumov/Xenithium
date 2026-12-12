@@ -118,11 +118,12 @@ class DeviceModel final : public Model {
       upload_weights();
       kernels::i2_trace_queue(dev_.compute(), "alloc_state");
       alloc_state();
+      if (opt_.dspark) head_rows_ = upload(w_->head_q8.data(), w_->head_q8.size());
     } catch (...) {
       release();
       throw;
     }
-    std::vector<uint8_t>().swap(w_->head_q8);  // the card has the packed head
+    if (!opt_.dspark) std::vector<uint8_t>().swap(w_->head_q8);  // the card has the packed head
     reset();
   }
   ~DeviceModel() override {
@@ -146,6 +147,10 @@ class DeviceModel final : public Model {
 
   bool step_recorded() const override { return recorded_; }
   void drain() override { dev_.compute().wait_and_throw(); }
+  DraftShare draft_share() override {
+    if (!head_rows_) throw std::runtime_error("inkling2: open the model with ModelOptions::dspark for the DSpark drafter");
+    return {&dev_.compute(), head_rows_, w_->head_q8.data(), reinterpret_cast<const uint16_t *>(embd_), embd_norm_};
+  }
 
   void forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) override;
 
@@ -347,6 +352,7 @@ class DeviceModel final : public Model {
   const kernels::I2Bf16 *embd_ = nullptr;
   const float *embd_norm_ = nullptr, *out_norm_ = nullptr, *out_query_ = nullptr;
   const uint8_t *head_ = nullptr;
+  const uint8_t *head_rows_ = nullptr;  // ModelOptions::dspark: the head's Q8_0 rows [vocab][E] as the drafter reads them
   std::vector<LayerDev> layers_;
   std::vector<SlotDev> slots_;
 

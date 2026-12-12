@@ -17,6 +17,7 @@
 //       Writes the folder that xenithium-server takes with --model DIR.
 // Common: --backend gpu|host (default gpu), --card N, --context N, --max-rows N, --threads N (host backend).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,10 +30,12 @@
 #include <string>
 #include <vector>
 
+#include "arch/inkling2/dspark_hook.hpp"
 #include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/arch/inkling2/model.hpp"
 #include "xenithium/eval/kld_file.hpp"
+#include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/sha256.hpp"
 
 namespace {
@@ -47,7 +50,9 @@ struct Args {
   std::string model, kld_base, rows_log, energy_file, make_model_dir;
   double max_kld = INFINITY;
   int chunks = 2, verify_width = 1, compare_host = 0, threads = 0;
-  bool parity = false, bench = false, profile = false;
+  bool parity = false, bench = false, profile = false, verify_dspark = false, bench_draft = false;
+  xenithium::arch::inkling2::DsparkBlockQuant dspark_quant = xenithium::arch::inkling2::DsparkBlockQuant::Q8_0;
+  xenithium::arch::inkling2::DsparkHeadMode dspark_head = xenithium::arch::inkling2::DsparkHeadMode::Screen;
   ModelOptions opt;
 };
 
@@ -57,6 +62,8 @@ struct Args {
                "  --model PACK.basalt --kld-base FILE.kld [--chunks N] [--max-kld X] [--verify-width 1..8] [--parity] [--rows-log FILE]\n"
                "  --model PACK.basalt --kld-base FILE.kld --compare-host N\n"
                "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE] [--profile (GPU ms of each stage and kernel; pp2048 only)]\n"
+               "  --model PACK.basalt --kld-base FILE.kld --verify-dspark (the card's drafter vs the host reference, BF16 and Q8_0 blocks, both heads)\n"
+               "  --model PACK.basalt --kld-base FILE.kld --bench-draft [--dspark-quant bf16|q8] [--dspark-head exhaustive|screen] [--energy-file FILE]\n"
                "  --model PACK.basalt --make-model-dir DIR\n"
                "  common: --backend gpu|host  --card N  --no-graph  --trace-kernels (synchronized eager GPU execution)  --context N  --max-rows N  --threads N\n",
                why);
@@ -92,6 +99,17 @@ Args parse(int argc, char **argv) {
     else if (k == "--no-graph") a.opt.graph = false;
     else if (k == "--bench") a.bench = true;
     else if (k == "--profile") a.profile = true;
+    else if (k == "--verify-dspark") a.verify_dspark = true;
+    else if (k == "--bench-draft") a.bench_draft = true;
+    else if (k == "--dspark-quant") {
+      const std::string v = val();
+      if (v != "bf16" && v != "q8") usage("--dspark-quant takes bf16 or q8");
+      a.dspark_quant = v == "bf16" ? xenithium::arch::inkling2::DsparkBlockQuant::Bf16 : xenithium::arch::inkling2::DsparkBlockQuant::Q8_0;
+    } else if (k == "--dspark-head") {
+      const std::string v = val();
+      if (v != "exhaustive" && v != "screen") usage("--dspark-head takes exhaustive or screen");
+      a.dspark_head = v == "screen" ? xenithium::arch::inkling2::DsparkHeadMode::Screen : xenithium::arch::inkling2::DsparkHeadMode::Exhaustive;
+    }
     else if (k == "--backend") {
       const std::string b = val();
       if (b != "gpu" && b != "host") usage("--backend takes gpu or host");
@@ -103,6 +121,7 @@ Args parse(int argc, char **argv) {
   if (a.verify_width < 1 || a.verify_width > 8) usage("--verify-width takes 1..8");
   if (a.make_model_dir.empty() && a.kld_base.empty()) usage("--kld-base is required");
   if (a.profile && !a.bench) usage("--profile needs --bench");
+  if (a.verify_dspark || a.bench_draft) a.opt.dspark = true;
   if (a.bench) a.opt.context = std::max(a.opt.context, a.profile ? 2048 + 256 : 16384 + 256);
   return a;
 }
@@ -370,6 +389,167 @@ int run_bench(const Args &a, Model &m, const KldFile &kld) {
   return result;
 }
 
+namespace ik = xenithium::arch::inkling2;
+
+const char *quant_name(ik::DsparkBlockQuant q) { return q == ik::DsparkBlockQuant::Bf16 ? "BF16" : "Q8_0"; }
+const char *head_name(ik::DsparkHeadMode h) { return h == ik::DsparkHeadMode::Screen ? "screen" : "exhaustive"; }
+
+// The card's drafter against the host reference on the same taps: the first max_rows tokens of 3 corpus chunks, 7 drafts.
+int run_verify_dspark(Model &m, const KldFile &kld) {
+  const Model::DraftShare share = m.draft_share();
+  sycl::queue &q = *static_cast<sycl::queue *>(share.queue);
+  const ik::DsparkWeightsDesc w = ik::bind_dspark(m.pack(), share.host_head_q8, m.vocab());
+  const int rows = m.max_rows(), prefixes = std::min(3, kld.chunks());
+  const size_t E = static_cast<size_t>(m.pack().hidden());
+  std::vector<std::array<std::vector<float>, 4>> taps(static_cast<size_t>(prefixes));
+  std::vector<int32_t> anchors(static_cast<size_t>(prefixes));
+  for (int c = 0; c < prefixes; ++c) {
+    const std::span<const int32_t> toks = kld.tokens(c);
+    m.reset();
+    Taps t;
+    m.forward(toks.data(), rows, 0, nullptr, 0, &t);
+    const float *src[4] = {t.visit5, t.visit23, t.visit41, t.final_norm};
+    for (int i = 0; i < 4; ++i) taps[static_cast<size_t>(c)][static_cast<size_t>(i)].assign(src[i], src[i] + static_cast<size_t>(rows) * E);
+    anchors[static_cast<size_t>(c)] = toks[static_cast<size_t>(rows)];
+  }
+  int bad = 0;
+  for (const ik::DsparkBlockQuant quant : {ik::DsparkBlockQuant::Bf16, ik::DsparkBlockQuant::Q8_0})
+    for (const ik::DsparkHeadMode head : {ik::DsparkHeadMode::Exhaustive, ik::DsparkHeadMode::Screen}) {
+      const ik::DsparkConfig cfg = ik::dspark_config(m, quant, head);
+      ik::DsparkHostDrafter host;
+      ik::DsparkDeviceDrafter dev;
+      std::string err;
+      const double t0 = now_s();
+      if (!host.init(w, cfg, err) || !dev.init(q, w, ik::dspark_shared(share), cfg, err)) throw std::runtime_error(err);
+      std::printf("dspark blocks %s head %s: init %.1f s, %.1f MiB on the card\n", quant_name(quant), head_name(head), now_s() - t0,
+                  static_cast<double>(dev.device_bytes()) / (1 << 20));
+      for (int c = 0; c < prefixes; ++c) {
+        host.rollback(0);
+        dev.rollback(0);
+        const auto &tc = taps[static_cast<size_t>(c)];
+        const float *const tp[4] = {tc[0].data(), tc[1].data(), tc[2].data(), tc[3].data()};
+        const auto r = dev.verify_against_host(host, tp, rows, 0, anchors[static_cast<size_t>(c)], ik::ds::kMaxDrafts);
+        const bool ok = r.err.empty() && r.n == ik::ds::kMaxDrafts && r.ids_equal == r.n;
+        bad += !ok;
+        std::printf("  chunk %d (%d rows, anchor %d): ids equal %d/%d, max |conf diff| %.3g, max h rel %.3g %s%s\n", c, rows,
+                    anchors[static_cast<size_t>(c)], r.ids_equal, r.n, r.max_conf_diff, r.max_h_rel, ok ? "OK" : "MISMATCH ", r.err.c_str());
+        std::fflush(stdout);
+      }
+    }
+  std::printf("dspark verify: %d mismatches\n", bad);
+  return bad ? 1 : 0;
+}
+
+// Prefill `p`, the taps of each chunk to `hook` (if any); the greedy pick of the last row.
+int32_t prefill_pick(Model &m, const std::vector<int32_t> &p, ik::DraftHook *hook) {
+  const int64_t n = static_cast<int64_t>(p.size());
+  for (int64_t i = 0; i < n;) {
+    const int t = static_cast<int>(std::min<int64_t>(m.max_rows(), n - i));
+    Taps taps;
+    m.forward_retained(p.data() + i, t, i, i + t == n ? 1 : 0, hook ? &taps : nullptr);
+    if (hook) hook->commit(i, taps, t);
+    i += t;
+  }
+  int32_t id;
+  m.read_picks(1, &id);
+  return id;
+}
+
+// Greedy speculative decoding with DSpark (7 drafts, the anchor + drafts verified in one window) against plain T = 1
+// greedy decoding of the same prompt: the outputs must be equal token for token.
+int run_bench_draft(const Args &a, Model &m, const KldFile &kld) {
+  const std::string dir = (std::filesystem::temp_directory_path() / "inkling2-dspark-tokenizer").string();
+  std::filesystem::create_directories(dir);
+  ik::export_tokenizer_files(m.pack(), dir, false);
+  xenithium::text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(dir, err)) throw std::runtime_error(dir + ": " + err);
+  auto chat = [&](const std::string &user) {
+    return tok.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>" + user +
+                      "<|end_message|><|message_model|>");
+  };
+  const std::span<const int32_t> corpus = kld.tokens(0);
+  const std::vector<std::pair<const char *, std::vector<int32_t>>> prompts = {
+      {"chat", chat("What are three practical tips for staying focused while working from home? Answer briefly.")},
+      {"structured", chat("Return only JSON: a list of 5 objects with fields \"id\" (int), \"name\" (string), \"email\" (string) and "
+                          "\"active\" (bool) for example users, then a Python function that validates one such object.")},
+      {"prose", std::vector<int32_t>(corpus.begin(), corpus.begin() + 256)},
+  };
+  constexpr int kTokens = 128;
+  ik::DsparkHook hook(m, a.dspark_quant, a.dspark_head);
+  std::printf("bench-draft: blocks %s, head %s, %d committed tokens per prompt, greedy\n", quant_name(a.dspark_quant), head_name(a.dspark_head), kTokens);
+  auto energy = [&] { return a.energy_file.empty() ? 0.0 : read_microjoules(a.energy_file) * 1e-6; };
+  int result = 0;
+  for (const auto &[name, p] : prompts) {
+    const int64_t n = static_cast<int64_t>(p.size());
+    // plain T = 1
+    m.reset();
+    std::vector<int32_t> plain{prefill_pick(m, p, nullptr)};
+    double e0 = energy(), t0 = now_s();
+    for (int i = 0; static_cast<int>(plain.size()) < kTokens; ++i) {
+      int32_t id = plain.back();
+      m.forward_retained(&id, 1, n + i, 1);
+      m.read_picks(1, &id);
+      plain.push_back(id);
+    }
+    const double plain_s = now_s() - t0, plain_j = energy() - e0;
+
+    // drafted
+    m.reset();
+    hook.reset();
+    std::vector<int32_t> out{prefill_pick(m, p, &hook)};
+    int64_t pos = n;
+    int steps = 0, drafted = 0, accepted = 0;
+    double draft_s = 0, verify_s = 0, peak_w = 0, win_t = now_s(), win_e = energy();
+    e0 = energy(), t0 = now_s();
+    while (static_cast<int>(out.size()) < kTokens) {
+      const int32_t anchor = out.back();
+      double t = now_s();
+      const std::vector<int32_t> d = hook.draft(anchor, pos, ik::ds::kMaxDrafts);
+      draft_s += now_s() - t;
+      std::array<int32_t, 8> window{}, y{};
+      window[0] = anchor;
+      std::copy(d.begin(), d.end(), window.begin() + 1);
+      const int T = 1 + static_cast<int>(d.size());
+      t = now_s();
+      Taps taps;
+      m.forward_retained(window.data(), T, pos, T, &taps);
+      m.read_picks(T, y.data());
+      verify_s += now_s() - t;
+      int acc = 0;
+      while (acc < static_cast<int>(d.size()) && d[static_cast<size_t>(acc)] == y[static_cast<size_t>(acc)]) ++acc;
+      hook.commit(pos, taps, acc + 1);
+      pos += acc + 1;
+      for (int i = 0; i <= acc; ++i) out.push_back(y[static_cast<size_t>(i)]);
+      ++steps, drafted += static_cast<int>(d.size()), accepted += acc;
+      if (!a.energy_file.empty() && now_s() - win_t >= 0.05) {
+        const double tn = now_s(), en = energy();
+        peak_w = std::max(peak_w, (en - win_e) / (tn - win_t));
+        win_t = tn, win_e = en;
+      }
+    }
+    const double draft_wall = now_s() - t0, draft_j = energy() - e0;
+    out.resize(kTokens);
+    int first_diff = -1;
+    for (int i = 0; i < kTokens && first_diff < 0; ++i)
+      if (out[static_cast<size_t>(i)] != plain[static_cast<size_t>(i)]) first_diff = i;
+    std::printf("%s: prompt %lld tokens. plain T=1: %.2f tok/s", name, static_cast<long long>(n), (kTokens - 1) / plain_s);
+    if (!a.energy_file.empty()) std::printf(", %.1f W, %.3f J/tok", plain_j / plain_s, plain_j / (kTokens - 1));
+    std::printf("\n  drafted: %d steps, draft %.3f ms/step, verify %.3f ms/step, acceptance %.1f%% (%d of %d drafts), %.2f committed tok/s (x%.2f)",
+                steps, 1e3 * draft_s / steps, 1e3 * verify_s / steps, 100.0 * accepted / std::max(1, drafted), accepted, drafted,
+                (kTokens - 1) / draft_wall, plain_s / draft_wall);
+    if (!a.energy_file.empty()) std::printf(", mean %.1f W, peak %.1f W (50 ms windows), %.3f J/tok", draft_j / draft_wall, peak_w, draft_j / (kTokens - 1));
+    if (first_diff < 0) std::printf("\n  lossless: drafted output == plain T=1 output, %d tokens\n", kTokens);
+    else {
+      std::printf("\n  LOSSY: first difference at output token %d: drafted %d, plain %d\n", first_diff, out[static_cast<size_t>(first_diff)],
+                  plain[static_cast<size_t>(first_diff)]);
+      result = 2;
+    }
+    std::fflush(stdout);
+  }
+  return result;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -385,6 +565,8 @@ int main(int argc, char **argv) {
     if (kld.vocab() != m->vocab())
       throw std::runtime_error(a.kld_base + ": vocabulary " + std::to_string(kld.vocab()) + ", the model serves " + std::to_string(m->vocab()));
     if (a.compare_host > 0) return run_compare_host(a, *m, kld);
+    if (a.verify_dspark) return run_verify_dspark(*m, kld);
+    if (a.bench_draft) return run_bench_draft(a, *m, kld);
     if (a.bench) return run_bench(a, *m, kld);
     return run_kld(a, *m, kld);
   } catch (const std::exception &e) {

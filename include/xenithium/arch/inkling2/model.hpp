@@ -37,6 +37,7 @@ struct ModelOptions {
   int host_threads = 0;  // host_reference only: 0 = all cores
   bool graph = true;     // record and replay device steps of 1..8 rows
   bool trace_kernels = false;  // synchronize and name each eager device submission
+  bool dspark = false;         // keep the head's Q8_0 rows (host and card) for the DSpark drafter: Model::draft_share
 };
 
 // The DSpark taps of one forward call: host FP32 [rows][2304] each, valid until the next forward call.
@@ -88,6 +89,16 @@ class Model {
 
   // Waits for all device work. The stop path calls it before memory release.
   virtual void drain() = 0;
+
+  // What the DSpark drafter shares with the target on the card (ModelOptions::dspark): the compute queue (a sycl::queue *),
+  // the head's Q8_0 rows [vocab][2304] on the card and on the host, the BF16 embedding and its norm on the card.
+  struct DraftShare {
+    void *queue = nullptr;
+    const void *head_q8 = nullptr, *host_head_q8 = nullptr;
+    const uint16_t *token_embd = nullptr;
+    const float *token_embd_norm = nullptr;
+  };
+  virtual DraftShare draft_share() { throw std::runtime_error("inkling2: DSpark runs on the device backend only"); }
 
  protected:
   void mask_pad(float *logits, int rows) const {
