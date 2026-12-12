@@ -106,6 +106,11 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
   s.rows_cap = step_capacity(opt);  // the MoE's scratch by the largest step
   s.w8_fused = util::fused(util::Fused::w8_shared);
   s.w8a8_fused = util::fused(util::Fused::w8a8_quant);
+  s.a8_fuse = util::fused(util::Fused::a8_x_router);
+  s.a8_h_in_gate_up = util::fused(util::Fused::a8_h_gate_up);
+  s.a8_h_in_down = !s.a8_h_in_gate_up;  // (the 17-32-row steps quantise h by its own launch: kernels/moe)
+  s.a8_slm_kib = util::fused(util::Fused::a8_slm_small) ? 0 : 40;
+  s.a8_tiers = util::fused(util::Fused::a8_tiers);
   return s;
 }
 

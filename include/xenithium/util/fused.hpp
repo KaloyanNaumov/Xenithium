@@ -15,6 +15,10 @@ enum class Fused : int {
   moe_hc = 8,      // the MoE's combine and card sum inside the next layer's mixer's combine + norm (decode)
   gdn_norm = 16,   // the GDN prompt rows' gated norm inside the row core (gdn_rows)
   draft_wait = 32, // the drafter pass waits for its graphs' events, not for every queue to drain (arch/common/dflash.cpp)
+  a8_h_gate_up = 64,   // the W4A8 decode experts' h quantiser in gate_up's epilogue (kernels/moe; set: in down, or its own launch above 16 rows)
+  a8_slm_small = 256,  // the W4A8 decode gate_up work-group takes up to 40 KiB of shared local memory, not up to 128 (kernels/moe; set: 40)
+  a8_tiers = 512,      // the W4A8 decode gate_up and down row tiers: a slot of 1-4 rows on the 2- / 4-row s8 x s4 chain (kernels/moe; set: always the 8-row chain)
+  a8_x_router = 128,   // the W4A8 decode experts' x quantiser in the router's launch (kernels/moe; set: its own launch)
 };
 
 [[nodiscard]] inline bool fused(Fused f) {

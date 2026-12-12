@@ -139,6 +139,11 @@ int main() {
     const s::Plan p32 = s::plan(4, 8);
     expect(p32.per_pass == 2 && p32.passes == 2 && p32.total_bytes() == 73728u, "the 32-row shape at ks 8: two passes of two blocks, 72 KiB");
     expect(s::plan(4, 4).passes == 1, "the 32-row shape at ks 4 fits in one pass");
+    {  // the 40 KiB limit (XEN_UNFUSED bit 256): one block through SLM at a time on the 16- and 32-row shapes, 4 / 2 / 1 passes
+      const s::Plan q1 = s::plan(1, 8, 8, 40u * 1024u), q2 = s::plan(2, 8, 8, 40u * 1024u), q4 = s::plan(4, 8, 8, 40u * 1024u);
+      expect(q1.passes == 1 && q2.per_pass == 1 && q2.passes == 2 && q4.per_pass == 1 && q4.passes == 4, "the 40 KiB limit at ks 8: 8 rows one pass, 16 rows two passes of one block, 32 rows four");
+      expect(q1.total_bytes() <= 40u * 1024u && q2.total_bytes() == 36864u && q4.total_bytes() == 40960u, "the 40 KiB plans take 34 / 36 / 40 KiB (3 work-groups per 128 KiB at 8 and 16 rows)");
+    }
     expect(p32.sum_at(5, 1) == s::plan(4, 8).sum_at(5, 1) && p32.sum_at(63, 1) + 128u * 4u == p32.sums_bytes() && p32.h_at(0, 0) == p32.sums_bytes(),
            "a pass's sums reuse the same words in every pass; h starts behind them");
   }
@@ -149,9 +154,10 @@ int main() {
     std::uniform_int_distribution<int> ex(-12, 12);
     bool bits = true, untouched = true, clean = true, overlap = true;
     int cases = 0;
+    for (const uint32_t limit : {s::kSlmMax, 40u * 1024u})
     for (int blocks : {1, 2, 4})
       for (int ks : {1, 2, 4, 8}) {
-        const s::Plan p = s::plan(blocks, ks);
+        const s::Plan p = s::plan(blocks, ks, 8, limit);
         const int acc = static_cast<int>(p.acc);
         for (uint32_t hm = 1; hm < (1u << blocks); ++hm)
           for (int rep = 0; rep < 6; ++rep) {
@@ -170,7 +176,7 @@ int main() {
         for (int lid = 0; lid < p.items(); ++lid)
           for (int b = 0; b < p.per_pass; ++b) overlap &= p.sum_at(lid, b) + p.acc * 4u <= p.sums_bytes();
       }
-    expect(bits, "split passes == the one-pass sum, every h word bit for bit (" + std::to_string(cases) + " cases: blocks 1/2/4 x k split 1-8 x every packed-block mask)");
+    expect(bits, "split passes == the one-pass sum, every h word bit for bit (" + std::to_string(cases) + " cases: SLM limit 128 / 40 KiB x blocks 1/2/4 x k split 1-8 x every packed-block mask)");
     expect(untouched, "a block without packed rows is never computed or stored");
     expect(clean, "no item reads a word that no item wrote");
     expect(overlap, "every sum offset lies in the sums' region");

@@ -95,6 +95,13 @@ struct MoeShape {
   // h's rotate + quantise in gate_up's epilogue (a work-group per 64-column group: 4 tiles x gate|up x the k split),
   // no h launch and no routed bf16 h. Takes precedence over a8_h_in_down.
   bool a8_h_in_gate_up = true;
+  // The most shared local memory (KiB) a gate_up work-group of the h-in-gate_up form takes at k split 8: below 128 the blocks
+  // go through it in more passes (a8_gate_up_split.hpp), the same bits, and more work-groups share a core. 0 / 128: as many
+  // blocks at a time as fit 128 KiB. A diagnostic, XEN_UNFUSED bit 256 (arch layer).
+  int a8_slm_kib = 0;
+  // A routed slot of at most 2 (4) rows runs the s8 x s4 DPAS chain of 2 (4) rows, not 8, in gate_up (both forms) and down: the same
+  // bits (test-moe). false = always the 8-row chain. A diagnostic, XEN_UNFUSED bit 512 (arch layer).
+  bool a8_tiers = true;
   // moe_rows' W4A16 work-group-per-block gate_up (prefill) widens the int4 codes as 128 + q in two bitwise ops and starts
   // each group's chain from -136 x the row's sum of x over the group, instead of widening q - 8 exactly. Fewer
   // instructions; not the same bits as the segment kernels (fp32 sums of larger terms): a numerics choice.
