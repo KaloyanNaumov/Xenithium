@@ -6,6 +6,10 @@
 //     deletes, and a truncated or bit-rotted .bin reads as a miss (never as half-trusted state);
 //   a restart: a store opened on a directory that already holds records finds them, and their payloads match;
 //   the tier is a filesystem tier: a directory under /dev/shm is refused, and every record is a regular file.
+//   the directory holds users' conversations (cases 7 and 8, ours): a directory with group/other access, one owned by
+//     another uid, a symlink anywhere in the path (leaf, ancestor, a record, index.bin) and '..' are refused; the
+//     directories and files the store creates are 0700 / 0600; every create is O_EXCL, so a planted file or link at a
+//     temp name is neither written through nor replaced.
 // No GPU, no checkpoint, no network: a directory under the build tree, created and removed by the gate itself.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <dirent.h>
@@ -19,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -457,10 +462,193 @@ void remove_tree(const std::string &d) {
   for (const auto &n : list_dir(d)) {
     const std::string p = d + "/" + n;
     struct stat sb;
-    if (::stat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) remove_tree(p);
+    if (::lstat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) remove_tree(p);
     else ::unlink(p.c_str());
   }
   ::rmdir(d.c_str());
+}
+
+std::string slurp(const std::string &p) {
+  std::ifstream f(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+void put_file(const std::string &p, const std::string &content) {
+  std::ofstream f(p, std::ios::binary | std::ios::trunc);
+  f << content;
+}
+unsigned mode_of(const std::string &p) {
+  struct stat sb;
+  return ::lstat(p.c_str(), &sb) == 0 ? static_cast<unsigned>(sb.st_mode & 07777) : 0xffffu;
+}
+
+// ---- 7. the directory holds users' conversations: who may open it ----
+void test_dir_trust(const std::string &base) {
+  std::string err;
+  ::mkdir(base.c_str(), 0700);
+  // 7a. an existing directory with group or other access is refused; at 0700 it opens
+  const std::string loose = base + "/loose";
+  ::mkdir(loose.c_str(), 0700);
+  for (const mode_t bad : {static_cast<mode_t>(0755), static_cast<mode_t>(0770), static_cast<mode_t>(0707), static_cast<mode_t>(0710)}) {
+    ::chmod(loose.c_str(), bad);
+    sp::KvSpill s;
+    err.clear();
+    char m[16];
+    std::snprintf(m, sizeof m, "%04o", static_cast<unsigned>(bad));
+    expect(!s.open(loose, 0, &err) && !s.is_open() && err.find("group/other") != std::string::npos,
+           std::string("dir mode: an existing directory at ") + m + " is refused (" + err + ")");
+  }
+  ::chmod(loose.c_str(), 0700);
+  {
+    sp::KvSpill s;
+    expect(s.open(loose, 0, &err) && s.is_open(), "dir mode: the same directory at 0700 opens (" + err + ")");
+  }
+  // 7b. a directory the store creates is 0700
+  {
+    sp::KvSpill s;
+    const std::string made = base + "/made/deeper";
+    expect(s.open(made, 0, &err), "dir mode: a missing directory (and its parent) is created (" + err + ")");
+    expect(mode_of(made) == 0700 && mode_of(base + "/made") == 0700, "dir mode: the created directories are 0700");
+  }
+  // 7c. another owner is refused (needs root to hand a directory away; otherwise not exercised)
+  if (::geteuid() == 0) {
+    const std::string foreign = base + "/foreign";
+    ::mkdir(foreign.c_str(), 0700);
+    if (::chown(foreign.c_str(), 12345, 12345) == 0) {
+      sp::KvSpill s;
+      expect(!s.open(foreign, 0, &err) && err.find("owned by uid 12345") != std::string::npos,
+             "dir owner: a directory owned by another uid is refused (" + err + ")");
+    } else {
+      std::printf("[SKIP] chown is not permitted here: the foreign-owner refusal is not exercised\n");
+    }
+  } else {
+    std::printf("[SKIP] not root: a directory owned by another uid cannot be made, the owner refusal is not exercised\n");
+  }
+  // 7d. a symlink anywhere in the path is refused, at the leaf and in an ancestor
+  const std::string real = base + "/real";
+  ::mkdir(real.c_str(), 0700);
+  const std::string leaf = base + "/link-leaf";
+  const std::string anc = base + "/link-anc";
+  expect(::symlink(real.c_str(), leaf.c_str()) == 0 && ::symlink(real.c_str(), anc.c_str()) == 0, "symlink: the gate's links are made");
+  {
+    sp::KvSpill s;
+    err.clear();
+    expect(!s.open(leaf, 0, &err) && !s.is_open() && err.find("symlink") != std::string::npos, "symlink: a directory that is a symlink is refused (" + err + ")");
+  }
+  {
+    sp::KvSpill s;
+    err.clear();
+    expect(!s.open(anc + "/inner", 0, &err) && !s.is_open() && err.find("symlink") != std::string::npos,
+           "symlink: a path through a symlinked ancestor is refused (" + err + ")");
+    expect(!file_exists(real + "/inner"), "symlink: nothing was created behind the link");
+  }
+  {
+    sp::KvSpill s;
+    expect(s.open(real, 0, &err), "symlink: the real directory behind the links still opens (" + err + ")");
+    sp::KvSpill d;
+    err.clear();
+    expect(!d.open(base + "/real/../real", 0, &err), "symlink: a path with '..' is refused (" + err + ")");
+  }
+  // 7e. a record file or an index.bin that is a symlink is never read
+  {
+    sp::KvSpill s;
+    const std::string dir = base + "/linkrec";
+    expect(s.open(dir, 0, &err), "symlink: store for the record-link case opens");
+    const std::vector<uint8_t> b = make_payload(9, 4096);
+    expect(s.save(meta_of(5, sp::KvSpill::kSnapshot, 0, 64), b.data(), b.size(), &err), "symlink: a record is written");
+    const std::string rec = dir + "/1-5.bin";
+    const std::string moved = dir + "/moved";
+    ::rename(rec.c_str(), moved.c_str());
+    expect(::symlink(moved.c_str(), rec.c_str()) == 0, "symlink: the record is replaced by a link to the same bytes");
+    sp::KvSpill::In in;
+    sp::KvSpill::Meta back;
+    expect(!in.open(s, 5, &back, &err), "symlink: a record that is a symlink does not open (" + err + ")");
+    sp::KvSpill r;
+    expect(r.open(dir, 0, &err) && !r.has(5), "symlink: a restart does not adopt a symlinked record");
+    expect(file_exists(moved), "symlink: the link's target was left alone");
+  }
+  {
+    const std::string target = base + "/index-target";
+    const std::string link = base + "/index-link.bin";
+    sp::KvSpillIndex idx;
+    sp::KvSpillIndex::Entry e;
+    e.hist = {1, 2, 3};
+    e.pos = 3;
+    e.kv_key = 2;
+    e.snap_key = 1;
+    e.bytes = 10;
+    idx.add(e);
+    expect(idx.save_index(target, 1), "symlink: an index is written to a plain path");
+    expect(::symlink(target.c_str(), link.c_str()) == 0, "symlink: a link to it is made");
+    sp::KvSpillIndex back;
+    expect(!back.load_index(link, 1) && back.size() == 0, "symlink: an index.bin that is a symlink is not loaded");
+    // a planted link at the index's temp name is not written through
+    const std::string victim = base + "/index-victim";
+    put_file(victim, "keep");
+    const std::string tmp = target + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    expect(::symlink(victim.c_str(), tmp.c_str()) == 0, "symlink: a link is planted at the index's temp name");
+    expect(idx.save_index(target, 2), "symlink: save_index still succeeds (the planted link is replaced, not followed)");
+    expect(slurp(victim) == "keep", "symlink: the planted link's target is untouched");
+    sp::KvSpillIndex again;
+    expect(again.load_index(target, 2) && again.size() == 1, "symlink: the index written next to the planted link loads");
+    expect(mode_of(target) == 0600, "mode: index.bin is 0600");
+  }
+}
+
+// ---- 8. O_EXCL: a create never lands on a file that is already there ----
+void test_excl(const std::string &base) {
+  std::string err;
+  ::mkdir(base.c_str(), 0700);
+  const std::string dir = base + "/excl";
+  sp::KvSpill s;
+  expect(s.open(dir, 0, &err), "O_EXCL: the store opens (" + err + ")");
+  const std::vector<uint8_t> b = make_payload(3, 8192);
+  // Every temp name the writer could take for key 7, from the first sequence number up: regular files, and one link
+  // every 1000th to a victim outside the directory. Neither may be written through or replaced.
+  const std::string rec = dir + "/1-7.bin";
+  const std::string victim = base + "/excl-victim";
+  put_file(victim, "victim");
+  const int kPlant = 20000;
+  for (int n = 1; n <= kPlant; ++n) {
+    const std::string name = rec + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(n);
+    if (n % 1000 == 0) {
+      if (::symlink(victim.c_str(), name.c_str()) != 0) {
+        expect(false, "O_EXCL: plant a link " + name);
+        return;
+      }
+    } else {
+      put_file(name, "planted-" + std::to_string(n));
+    }
+  }
+  expect(!s.save(meta_of(7, sp::KvSpill::kSnapshot, 0, 64), b.data(), b.size(), &err) && err.find("File exists") != std::string::npos,
+         "O_EXCL: a save whose every temp name is taken fails with EEXIST (" + err + ")");
+  expect(!s.has(7) && !file_exists(rec), "O_EXCL: no record appears");
+  expect(slurp(victim) == "victim", "O_EXCL: a planted link is not written through");
+  bool intact = true;
+  for (int n = 1; n <= 16; ++n) {  // the first sequence numbers the writer may have tried (the process-wide counter starts low)
+    const std::string name = rec + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(n);
+    struct stat sb;
+    if (::lstat(name.c_str(), &sb) != 0) intact = false;
+    else if (S_ISREG(sb.st_mode) && slurp(name) != "planted-" + std::to_string(n)) intact = false;
+  }
+  expect(intact, "O_EXCL: the planted files are all still there, unchanged");
+  // the planted leftovers are what the next open() sweeps; then the same save works and is 0600
+  sp::KvSpill s2;
+  expect(s2.open(dir, 0, &err), "O_EXCL: reopen sweeps the planted temp names (" + err + ")");
+  expect(slurp(victim) == "victim", "O_EXCL: the sweep removed the planted links, not their targets");
+  expect(list_dir(dir).empty(), "O_EXCL: the directory is clean after the sweep");
+  expect(s2.save(meta_of(7, sp::KvSpill::kSnapshot, 0, 64), b.data(), b.size(), &err), "O_EXCL: the save then succeeds (" + err + ")");
+  expect(mode_of(rec) == 0600, "mode: a record file is 0600");
+  // Some names taken, not all: every sequence number but the multiples of 16 is planted, so whatever number the counter
+  // is at, one of the writer's next 16 tries is free and the save lands after skipping the taken ones.
+  {
+    const std::string rec8 = dir + "/1-8.bin";
+    sp::KvSpill s3;
+    expect(s3.open(dir, 0, &err), "O_EXCL: the skip case opens (" + err + ")");
+    for (int n = 1; n <= kPlant; ++n)
+      if (n % 16 != 0) put_file(rec8 + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(n), "planted");
+    expect(s3.save(meta_of(8, sp::KvSpill::kSnapshot, 0, 64), b.data(), b.size(), &err), "O_EXCL: a save with some names taken skips them and lands (" + err + ")");
+    expect(regular(rec8) && mode_of(rec8) == 0600, "O_EXCL: and its record is a regular 0600 file");
+  }
 }
 
 }  // namespace
@@ -476,6 +664,8 @@ int main() {
     test_atomic(base + "/d");
     test_restart(base + "/e");
     test_no_shared_memory(base + "/f");
+    test_dir_trust(base + "/g");
+    test_excl(base + "/h");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;
