@@ -108,6 +108,7 @@ struct Options {
 
   // ---- drafters ----
   std::string mtp;  // qwen38: the MTP drafter checkpoint
+  std::string ple_resident = "off";  // qwen38: off | map | lock: the n-gram table held in memory by mapping its shard files (--ple-resident)
   std::string ple_dir;  // qwen38: the n-gram table's shard files from another directory (e.g. a copy on an SSD); empty = the model's
   int mtp_depth = 3;  // qwen38
   int drafter = 1;  // qwen35: the checkpoint's own MTP layer

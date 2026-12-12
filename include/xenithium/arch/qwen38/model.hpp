@@ -331,6 +331,8 @@ struct ModelOptions {
   // The PLE n-gram table from another checkpoint directory (the bake's int8 rows, or a BF16
   // source's table); empty = the model directory.
   std::string ple_dir;
+  // The n-gram table held in memory by mapping its files: "off" | "map" | "lock" (model::Residency; --ple-resident).
+  std::string ple_resident = "off";
   // Calibration mode (xenithium-bake): no expert store and no placement. Each card holds one
   // layer's routed experts (TP half blobs) in a region the caller fills (calib_set_blobs); every
   // layer's table points there, so only calib_layer() on the layer just loaded is meaningful. Needs

@@ -17,7 +17,11 @@ namespace xenithium::util {
 struct HostMem {
   uint64_t total = 0;  // MemTotal, bytes
   uint64_t available = 0;  // MemAvailable, bytes
-  bool ok = false;  // both lines read
+  // MemTotal less MemFree, Buffers, Cached and SReclaimable: what the kernel cannot hand back by dropping cache (anonymous
+  // and pinned memory, the kernel's own); 0 unless all four lines were read. A file that is mapped and resident counts as
+  // Cached.
+  uint64_t used = 0;
+  bool ok = false;  // MemTotal and MemAvailable read
 };
 
 inline HostMem host_mem() {
@@ -26,13 +30,19 @@ inline HostMem host_mem() {
   if (!f) return m;
   char line[256];
   bool t = false, a = false;
+  uint64_t reclaim = 0;
+  int reclaim_lines = 0;
   while (std::fgets(line, sizeof line, f)) {
     unsigned long long kb = 0;
     if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) m.total = kb * 1024ull, t = true;
     else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) m.available = kb * 1024ull, a = true;
+    else if (std::sscanf(line, "MemFree: %llu kB", &kb) == 1 || std::sscanf(line, "Buffers: %llu kB", &kb) == 1 ||
+             std::sscanf(line, "Cached: %llu kB", &kb) == 1 || std::sscanf(line, "SReclaimable: %llu kB", &kb) == 1)
+      reclaim += kb * 1024ull, ++reclaim_lines;
   }
   std::fclose(f);
   m.ok = t && a;
+  if (t && reclaim_lines == 4) m.used = m.total > reclaim ? m.total - reclaim : 0;
   return m;
 }
 

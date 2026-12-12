@@ -3,10 +3,13 @@
 #include <fcntl.h>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cerrno>
@@ -15,9 +18,24 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
+#include "xenithium/util/host_mem.hpp"
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22  // Linux 5.14
+#endif
+
 namespace xenithium::model {
+
+bool residency_of(const std::string &word, Residency &out) {
+  if (word == "off") out = Residency::off;
+  else if (word == "map") out = Residency::map;
+  else if (word == "lock") out = Residency::lock;
+  else return false;
+  return true;
+}
 
 namespace {
 // RowReader::claim_ packs the job number above the row index (a gather's rows fit 32 bits)
@@ -68,6 +86,7 @@ RowReader::~RowReader() {
   }
   cv_job_.notify_all();
   for (auto &t : workers_) t.join();
+  unmap_resident();
   ring_close();
   std::free(bounce_);
   std::vector<int> closed;
@@ -310,6 +329,7 @@ bool RowReader::claim(uint64_t job, size_t n, size_t *row) {
 
 void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
   if (n == 0) return;
+  if (resident_) return gather_resident(ids, n, out);
   if (uring()) {
     start(ids, n, out);
     return finish();
@@ -427,6 +447,136 @@ void RowReader::drop_cache() const {
   for (const auto &s : segs_) {
     (void)::posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
   }
+}
+
+// Rows copied out of the mapping: memory reads, no pool.
+void RowReader::gather_resident(const int64_t *ids, size_t n, uint8_t *out) {
+  failed_ = false;
+  for (size_t i = 0; i < n; ++i) {
+    const Seg *s = seg_of(ids[i]);
+    if (!s) break;
+    std::memcpy(out + i * row_bytes_, s->base + static_cast<size_t>(ids[i] - s->first) * row_bytes_, row_bytes_);
+  }
+  if (failed_) throw std::runtime_error(error_);
+}
+
+void RowReader::unmap_resident() {
+  for (const Mapping &m : maps_)
+    if (m.addr) ::munmap(m.addr, m.bytes);
+  maps_.clear();
+  for (Seg &s : segs_) s.base = nullptr;
+  resident_ = locked_ = false;
+  resident_bytes_ = 0;
+}
+
+bool RowReader::make_resident(Residency mode, double keep_gib, std::string *why, const util::HostMem *host) {
+  if (mode == Residency::off) return false;
+  const char *name = mode == Residency::lock ? "lock" : "map";
+  constexpr double kGib = 1073741824.0;
+  auto refuse = [&](const std::string &reason) {
+    unmap_resident();
+    std::fprintf(stderr, "row reader: resident %s refused: %s; the rows are read from the drive\n", name, reason.c_str());
+    std::fflush(stderr);
+    if (why) *why = reason;
+    return false;
+  };
+  if (resident_) return true;
+  if (direct_) return refuse("the reader uses O_DIRECT, which bypasses the page cache the mapping lives in");
+  const long page = ::sysconf(_SC_PAGESIZE);
+  // the byte range of each file the segments cover (page-aligned at the front)
+  struct Span {
+    int fd;
+    uint64_t lo, hi;
+  };
+  std::vector<Span> spans;
+  for (const Seg &s : segs_) {
+    const uint64_t end = s.offset + static_cast<uint64_t>(s.rows) * row_bytes_;
+    auto it = std::find_if(spans.begin(), spans.end(), [&](const Span &p) { return p.fd == s.fd; });
+    if (it == spans.end()) spans.push_back({s.fd, s.offset, end});
+    else it->lo = std::min(it->lo, s.offset), it->hi = std::max(it->hi, end);
+  }
+  uint64_t total = 0;
+  for (Span &p : spans) {
+    struct stat st{};
+    if (::fstat(p.fd, &st) != 0) return refuse(std::string("fstat: ") + std::strerror(errno));
+    if (p.hi > static_cast<uint64_t>(st.st_size))
+      return refuse("a table file is shorter than its rows (" + std::to_string(st.st_size) + " bytes, rows end at " + std::to_string(p.hi) + ")");
+    p.lo = p.lo / static_cast<uint64_t>(page) * static_cast<uint64_t>(page);
+    total += p.hi - p.lo;
+  }
+  const util::HostMem hm = host ? *host : util::host_mem();
+  if (!hm.ok || hm.used == 0) return refuse("/proc/meminfo is not readable, so the table's fit in host RAM cannot be checked");
+  const double keep = keep_gib + util::kLoadHostOverheadGib;
+  const double budget = std::max(0.0, static_cast<double>(hm.total) - static_cast<double>(hm.used) - keep * kGib);
+  std::fprintf(stderr,
+               "row reader: resident %s: the table is %.1f GiB in %zu files; host RAM %.1f GiB, %.1f GiB of it in use and not cache, "
+               "%.1f GiB kept free: room for %.1f GiB\n",
+               name, static_cast<double>(total) / kGib, spans.size(), static_cast<double>(hm.total) / kGib, static_cast<double>(hm.used) / kGib, keep,
+               budget / kGib);
+  std::fflush(stderr);
+  if (static_cast<double>(total) > budget)
+    return refuse("the table (" + std::to_string(static_cast<double>(total) / kGib) + " GiB) does not fit in the host RAM left (" +
+                  std::to_string(budget / kGib) + " GiB); mapping it would push other memory out or end the process");
+  if (mode == Residency::lock) {
+    rlimit rl{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < total)
+      return refuse("RLIMIT_MEMLOCK is " + std::to_string(rl.rlim_cur) + " bytes, below the table's " + std::to_string(total) +
+                    "; raise it (ulimit -l, LimitMEMLOCK=infinity) or use map");
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint64_t> map_lo(spans.size());
+  for (size_t k = 0; k < spans.size(); ++k) {
+    void *a = ::mmap(nullptr, spans[k].hi - spans[k].lo, PROT_READ, MAP_SHARED, spans[k].fd, static_cast<off_t>(spans[k].lo));
+    if (a == MAP_FAILED) return refuse(std::string("mmap: ") + std::strerror(errno));
+    maps_.push_back({a, static_cast<size_t>(spans[k].hi - spans[k].lo)});
+    map_lo[k] = spans[k].lo;
+  }
+  // fault the pages in, in slices on a few threads (the kernel's read-ahead then runs per slice)
+  constexpr size_t kSlice = size_t{1} << 30;
+  std::vector<std::pair<uint8_t *, size_t>> slices;
+  for (const Mapping &m : maps_)
+    for (size_t o = 0; o < m.bytes; o += kSlice) slices.emplace_back(static_cast<uint8_t *>(m.addr) + o, std::min(kSlice, m.bytes - o));
+  std::atomic<size_t> next{0};
+  std::atomic<int> err{0};
+  const int nt = static_cast<int>(std::min<size_t>(std::max(1, threads()), 16));
+  auto fault = [&] {
+    for (size_t k; (k = next.fetch_add(1)) < slices.size() && !err;) {
+      if (::madvise(slices[k].first, slices[k].second, MADV_POPULATE_READ) == 0) continue;
+      if (errno != EINVAL && errno != ENOSYS) {
+        err = errno;
+        return;
+      }
+      volatile uint8_t sink = 0;  // a kernel without MADV_POPULATE_READ: touch every page
+      for (size_t o = 0; o < slices[k].second; o += static_cast<size_t>(page)) sink = sink + slices[k].first[o];
+    }
+  };
+  std::vector<std::thread> th;
+  for (int t = 1; t < nt; ++t) th.emplace_back(fault);
+  fault();
+  for (auto &t : th) t.join();
+  if (err) return refuse(std::string("faulting the table in: ") + std::strerror(err));
+  // the segments' rows in the mappings
+  for (Seg &s : segs_) {
+    size_t k = 0;
+    while (spans[k].fd != s.fd) ++k;
+    s.base = static_cast<const uint8_t *>(maps_[k].addr) + (s.offset - map_lo[k]);
+  }
+  resident_ = true;
+  resident_bytes_ = total;
+  if (mode == Residency::lock) {
+    bool all = true;
+    int e = 0;
+    for (const Mapping &m : maps_)
+      if (::mlock(m.addr, m.bytes) != 0) all = false, e = errno;
+    if (all) locked_ = true;
+    else
+      std::fprintf(stderr, "row reader: resident lock: mlock failed (%s); the table stays mapped in the page cache, not locked: the kernel may evict it\n",
+                   std::strerror(e));
+  }
+  std::fprintf(stderr, "row reader: resident %s: %.1f GiB in memory in %.1f s%s\n", name, static_cast<double>(total) / kGib,
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), locked_ ? ", locked" : "");
+  std::fflush(stderr);
+  return true;
 }
 
 }  // namespace xenithium:model
