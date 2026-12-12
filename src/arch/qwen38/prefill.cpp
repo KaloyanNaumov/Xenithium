@@ -142,9 +142,12 @@ std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int se
     // pass 1 ran with the pick; the emitted token differs (sampled): its last row again, with the token (the drafter KV
     // must hold it whichever drafter drafts; KV only when DFlash drafts)
     if (M.ids_host[last] != first) {
-      for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // the pinned source: the prefill's pending copy reads it
+      M.wait_ids(nc_);  // the pinned source: wait only on the prefill's pending copy that reads it
       M.ids_host[last] = first;
-      for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(M.last_rows) * 4);
+      for (int c = 0; c < nc_; ++c) {
+        M.ids_ev[c] = fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(M.last_rows) * 4);
+        M.ids_ev_valid[c] = true;
+      }
       mtp_pass(0, M.last_rows, per_card([&](int c) -> const bf16 * { return head_->residual(c); }),
                per_card([&](int c) -> const int32_t * { return M.cards[static_cast<size_t>(c)].ids; }), M.p1_segs, M.p1_seg_rows, !mtp_drafting);
     }
@@ -1468,6 +1471,7 @@ void Model::pf_finish() {
     if (s == slices - 1 && next_after < 0) last_picks = head_->tokens(0, rows);
     if (draft_slices) {
       Mtp &M = *mtp_;
+      M.wait_ids(nc_);  // wait only on a prior copy reading M.ids_host before overwriting
       std::vector<int32_t> picks;
       for (int r = 0; r < rows; ++r) {
         const int i = 4 * s + r;
@@ -1484,7 +1488,10 @@ void Model::pf_finish() {
       }
       sq.run_pos = pos0 + 4 * s;
       sq.run_rows = rows;
-      for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
+      for (int c = 0; c < nc_; ++c) {
+        M.ids_ev[c] = fab_.compute(c).memcpy(M.cards[static_cast<size_t>(c)].ids, M.ids_host, static_cast<size_t>(rows) * 4);
+        M.ids_ev_valid[c] = true;
+      }
       M.p1_segs = {{R.slot, sq.run_pos}};
       M.p1_seg_rows = rows;
       mtp_pass(0, rows, per_card([&](int c) -> const bf16 * { return head_->residual(c); }), per_card([&](int c) -> const int32_t * { return M.cards[static_cast<size_t>(c)].ids; }), M.p1_segs, rows);

@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -175,15 +176,43 @@ struct Model::Mtp {
   std::vector<void *> mem;                             // device allocations (released by ~Model)
   // The passes' copy sources are pinned and outlive their copies: the runtime maps a pageable source and the copy reads
   // it when the queue reaches it, after the call returned, so a source freed or reused before then hands the cards
-  // other bytes. seg_host [kPasses][kMaxSegs * kSegRec], ids_host [kMaxRows], noise_pin [slots]: each is rewritten
-  // only after the step that read it has finished (the token read between steps). next_host [prefill_chunk + 4]: the
-  // prompt rows' next tokens for mtp_prefill_rows, rewritten only by the next chunk's call, which comes after its
-  // head's wait on every card.
+  // other bytes. seg_host [kPasses][kMaxSegs * kSegRec], ids_host [kMaxRows], noise_pin [slots] and next_host
+  // [prefill_chunk + 4] (the prompt rows' next tokens for mtp_prefill_rows) are each rewritten only after the copy event
+  // of the last copy that read them (the *_ev below), so the reuse waits on that copy alone, not on the compute queue.
   int32_t *seg_host = nullptr;
   int32_t *ids_host = nullptr;
   int32_t *next_host = nullptr;
   int next_rows = 0;  // next_host's capacity in rows
   kernels::DraftNoiseRec *noise_pin = nullptr;
+  // Per-buffer copy events: one per card (seg_host: per pass and card). *_valid marks an event not yet waited.
+  sycl::event seg_ev[kPasses][kMaxCards];
+  bool seg_ev_valid[kPasses][kMaxCards] = {};
+  sycl::event ids_ev[kMaxCards];
+  bool ids_ev_valid[kMaxCards] = {};
+  sycl::event next_ev[kMaxCards];
+  bool next_ev_valid[kMaxCards] = {};
+  sycl::event noise_ev[kMaxCards];
+  bool noise_ev_valid[kMaxCards] = {};
+  // Waits every card's pending event of one buffer (all of them, even when one faults; the first error is rethrown).
+  static void wait_events(sycl::event *ev, bool *valid, int nc) {
+    std::exception_ptr first_err;
+    for (int c = 0; c < nc; ++c) {
+      if (!valid[c]) continue;
+      valid[c] = false;
+      sycl::event e = std::move(ev[c]);
+      ev[c] = sycl::event{};
+      try {
+        e.wait_and_throw();
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
+    }
+    if (first_err) std::rethrow_exception(first_err);
+  }
+  void wait_seg(int pass, int nc) { wait_events(seg_ev[pass], seg_ev_valid[pass], nc); }
+  void wait_ids(int nc) { wait_events(ids_ev, ids_ev_valid, nc); }
+  void wait_next(int nc) { wait_events(next_ev, next_ev_valid, nc); }
+  void wait_noise(int nc) { wait_events(noise_ev, noise_ev_valid, nc); }
   std::vector<kernels::DraftNoiseRec> noise_host;  // [slots] the host values of cards[].noise
   bool noise_dirty = true;                             // noise_host changed since the last upload
   int last_rows = 0;                                   // rows of the last pass 1
