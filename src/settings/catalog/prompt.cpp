@@ -99,6 +99,9 @@ constexpr Setting kEntries[] = {
          "`-1`  the model's default (12-90 ms)\n"
          "`0`  no parts\n"
          "\n"
+         "The images' encoding takes at least the time of the call `--max-num-batched-tokens` gives its prompt (an image takes the share of the "
+         "loop a text call takes), where that budget sizes the calls.\n"
+         "\n"
          "Gives (shorter parts): + smoothness and speed of the running streams.\n"
          "Takes (shorter parts): - time to first token of the new request, growing with the number of running streams.\n"
          "Output: identical."},
