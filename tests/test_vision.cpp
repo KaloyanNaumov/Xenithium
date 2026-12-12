@@ -146,41 +146,65 @@ void kernel_cases(sycl::queue &q) {
     CHECK(bad1 == 0, "vit_rope in place, %d heads of %d: %zu of %zu words differ from the host reference", heads1, hd1, bad1, rows.size());
     for (void *p : {static_cast<void *>(dr), static_cast<void *>(dc1), static_cast<void *>(ds1)}) sycl::free(p, q);
   }
-  // vit_layer_norm (rows with a large offset and an outlier column: the two-pass statistics)
-  {
-    const int rows = 257;
-    std::vector<uint16_t> xl(static_cast<size_t>(rows) * H), yl(xl.size()), yg(xl.size());
-    std::vector<float> g(H), b(H);
-    for (int r = 0; r < rows; ++r)
-      for (int c = 0; c < H; ++c) xl[static_cast<size_t>(r) * H + c] = k::bf16_bits(nd(rng) + (r % 3 == 0 ? 300.f : 0.f) + (c == 5 && r % 2 ? 4000.f : 0.f));
-    for (int c = 0; c < H; ++c) g[c] = nd(rng), b[c] = nd(rng) * 0.1f;
-    auto *dxl = sycl::malloc_device<uint16_t>(xl.size(), q);
-    auto *dyl = sycl::malloc_device<uint16_t>(xl.size(), q);
-    auto *dg = sycl::malloc_device<float>(H, q);
-    auto *db = sycl::malloc_device<float>(H, q);
-    q.memcpy(dxl, xl.data(), xl.size() * 2);
-    q.memcpy(dg, g.data(), H * 4);
-    q.memcpy(db, b.data(), H * 4).wait();
-    k::vit_layer_norm(q, rows, H, reinterpret_cast<bf16 *>(dxl), dg, db, 1e-6f, reinterpret_cast<bf16 *>(dyl)).wait();
-    q.memcpy(yg.data(), dyl, yg.size() * 2).wait();
-    k::vit_layer_norm_ref(rows, H, xl.data(), g.data(), b.data(), 1e-6f, yl.data());
-    size_t badl = 0;
-    for (size_t i = 0; i < yl.size(); ++i) badl += yl[i] != yg[i];
-    CHECK(badl == 0, "vit_layer_norm: %zu of %zu words differ from the host reference", badl, yl.size());
-    std::printf("  kernels: vit_layer_norm %d x %d: %s\n", rows, H, badl ? "DIFFERS" : "bit-exact");
-    for (void *p : {static_cast<void *>(dxl), static_cast<void *>(dyl), static_cast<void *>(dg), static_cast<void *>(db)}) sycl::free(p, q);
-  }
   for (void *p : {static_cast<void *>(dt), static_cast<void *>(dx), static_cast<void *>(dw), static_cast<void *>(di), static_cast<void *>(dq), static_cast<void *>(dkv),
                   static_cast<void *>(dqkv), static_cast<void *>(dc), static_cast<void *>(ds)})
     sycl::free(p, q);
   std::printf("  kernels: vit_pos_add %d x %d, vit_rope %d x %d heads x %d: bit-exact\n", n, H, n, heads, hd);
 }
 
+// ---- vit_layer_norm: both forms against the host reference ---------------------------------------------------------
+
+constexpr uint16_t kPoison = 0xA5A5;  // an output word no case produces: a row the kernel did not write shows
+
+struct LayerNormCase {
+  int rows = 0, width = 0;
+  int offset_words = 0;  // x and y start this many words into their buffers: 1 = not 16-byte aligned
+  const char *form = "";
+};
+constexpr LayerNormCase kLayerNormCases[] = {
+    {.rows = 257, .width = 1152, .offset_words = 0, .form = "block messages"},
+    {.rows = 2, .width = 1152, .offset_words = 0, .form = "block messages"},
+    {.rows = 65, .width = 1152, .offset_words = 1, .form = "per-lane loads (unaligned rows)"},
+    {.rows = 33, .width = 1024, .offset_words = 0, .form = "per-lane loads (no block instance)"},
+    {.rows = 17, .width = 1000, .offset_words = 0, .form = "per-lane loads (no block instance)"},
+};
+
+// Rows with a large offset and an outlier column (the two-pass statistics), outputs poisoned first.
+void layer_norm_cases(sycl::queue &q) {
+  std::mt19937 rng(171);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  for (const LayerNormCase &lc : kLayerNormCases) {
+    const int H = lc.width;
+    const size_t words = static_cast<size_t>(lc.rows) * H, off = static_cast<size_t>(lc.offset_words);
+    std::vector<uint16_t> x(words), want(words), got(words);
+    std::vector<float> g(static_cast<size_t>(H)), b(g.size());
+    for (int r = 0; r < lc.rows; ++r)
+      for (int c = 0; c < H; ++c) x[static_cast<size_t>(r) * H + c] = k::bf16_bits(nd(rng) + (r % 3 == 0 ? 300.f : 0.f) + (c == 5 && r % 2 ? 4000.f : 0.f));
+    for (size_t c = 0; c < g.size(); ++c) g[c] = nd(rng), b[c] = nd(rng) * 0.1f;
+    auto *dx = sycl::malloc_device<uint16_t>(words + off, q);
+    auto *dy = sycl::malloc_device<uint16_t>(words + off, q);
+    auto *dg = sycl::malloc_device<float>(g.size(), q);
+    auto *db = sycl::malloc_device<float>(b.size(), q);
+    q.memcpy(dx + off, x.data(), words * 2);
+    q.fill(dy, kPoison, words + off);
+    q.memcpy(dg, g.data(), g.size() * 4);
+    q.memcpy(db, b.data(), b.size() * 4);
+    q.wait();  // the queue is out of order: every copy and the poison before the kernel
+    k::vit_layer_norm(q, lc.rows, H, reinterpret_cast<bf16 *>(dx + off), dg, db, 1e-6f, reinterpret_cast<bf16 *>(dy + off)).wait();
+    q.memcpy(got.data(), dy + off, words * 2).wait();
+    k::vit_layer_norm_ref(lc.rows, H, x.data(), g.data(), b.data(), 1e-6f, want.data());
+    size_t bad = 0;
+    for (size_t i = 0; i < words; ++i) bad += want[i] != got[i];
+    CHECK(bad == 0, "vit_layer_norm %d x %d, %s: %zu of %zu words differ from the host reference", lc.rows, H, lc.form, bad, words);
+    std::printf("  kernels: vit_layer_norm %d x %d, %s: %s\n", lc.rows, H, lc.form, bad ? "DIFFERS" : "bit-exact");
+    for (void *p : {static_cast<void *>(dx), static_cast<void *>(dy), static_cast<void *>(dg), static_cast<void *>(db)}) sycl::free(p, q);
+  }
+}
+
 // ---- the attention kernels: vit_attention (oneDNN's fused SDPA) and vit_attention_xmx (the matrix units) -------------
 
 constexpr int kAttnHeads = 16, kAttnHd = 72;  // the tower's
 constexpr size_t kQkvRowWords = static_cast<size_t>(3) * kAttnHeads * kAttnHd, kOutRowWords = static_cast<size_t>(kAttnHeads) * kAttnHd;
-constexpr uint16_t kPoison = 0xA5A5;        // an output word no case produces: a row the kernel did not write shows
 constexpr int kLargestImagePatches = 49152; // 4096 x 3072 px: the kernel's 2D loads at their farthest rows
 
 enum class AttnKernel { sdpa, xmx };
@@ -898,6 +922,7 @@ int main(int argc, char **argv) {
   {
     sycl::queue q(sycl::gpu_selector_v);
     kernel_cases(q);
+    layer_norm_cases(q);
     attention_cases(q);
     linear_cases(q);
     linear_prepare_cases(q);

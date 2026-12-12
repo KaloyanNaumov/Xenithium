@@ -14,6 +14,8 @@
 //   vit_layer_norm: y = bf16(fma((x - mean) x rstd, gamma, beta)), two passes in fp32 (mean, then the mean of
 //                 (x - mean)^2: no cancellation on the tower's large-activation tokens), rstd = 1 / sqrt(var + eps)
 //                 IEEE; each row's 16 lanes sum the columns c = lane + 16 j in order, then lane 0 the 16 partials in order
+//                 (width 1,152, the tower's, with 16-byte aligned x, y, gamma, beta moves by sub-group block
+//                 messages; any other the same sums by per-lane loads)
 // oneDNN (vit_onednn.cpp, the XL library beside the dnnl link; not bit-exact against a host loop: the gate is the
 // whole tower against golden outputs, tests/test_vision.cpp):
 //   vit_linear:     out = bf16(act(a . w^T + bias) [+ res]): bf16 inputs, fp32 accumulation and post-ops, one rounding
