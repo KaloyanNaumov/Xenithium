@@ -1284,6 +1284,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
     if (c == 0) pb = bytes;
     else if (bytes != pb) return refuse("the cards' pools differ");
   }
+  lend_pb_ = pb;
   // the candidates: cold experts, most routed first (no ranking: layer-interleaved by id)
   std::vector<std::pair<int, int>> cand;
   for (int l = 0; l < L; ++l)
@@ -1364,16 +1365,10 @@ void Model::lend_upload() {
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // the mirrors are pageable and change again
 }
 
-bool Model::lend_raise(int short_pages) {
-  if (short_pages <= 0) return true;
-  const auto t0 = std::chrono::steady_clock::now();
-  const int PP = kvp_.pool_pages();
-  if (kvp_.limit() >= PP) return false;
-  // pages [limit, want) are all free (no KV past the limit): they cover the shortfall
-  const int want = std::min(PP, kvp_.limit() + (short_pages - kvp_.free_below_limit()) + lend_keep_pages_);
-  const int keep = std::min(lend_n_, lend_.usable(want));
-  // every kernel and copy-engine transfer that may touch a blob or table entry finishes first: drain ccs, side, and bcs,
-  // and finish any in-flight exchange Stage 2 so experts_->blob() and lend_cand_ are consistent before eviction.
+// every kernel and copy-engine transfer that may touch the pool, a lent blob or a table entry finishes first: drain ccs, side
+// and bcs, and finish any in-flight exchange Stage 2 so experts_->blob() and lend_cand_ are consistent before an eviction
+// or a change of the pool.
+void Model::quiesce_for_kv() {
   if (xpn_) {
     exchange_quiesce(pf_run_slot() < 0);
   } else {
@@ -1383,6 +1378,12 @@ bool Model::lend_raise(int short_pages) {
       fab_.copy(static_cast<size_t>(c)).wait();
     }
   }
+}
+
+// Lent slots [keep, lend_n_) go back to their pinned host copies (no copy: the host copy was never dropped); the KV limit is
+// the caller's.
+void Model::lend_evict_from(int keep) {
+  quiesce_for_kv();
   const int per = experts_->per_card();
   for (int k = keep; k < lend_n_; ++k) {
     const auto [l, i] = lend_cand_[static_cast<size_t>(k)];
@@ -1397,9 +1398,37 @@ bool Model::lend_raise(int short_pages) {
       }
     }
   }
-  lend_st_.evicted += static_cast<uint64_t>(lend_n_ - keep);
-  lend_n_ = keep;
+  lend_st_.evicted += static_cast<uint64_t>(std::max(0, lend_n_ - keep));
+  lend_n_ = std::min(lend_n_, keep);
   lend_upload();
+}
+
+// The lend layout cut again for a pool of pool_pages (the pool changed size, every lent expert is back at its host copy and
+// the KV limit is at the pool's end): slots from the new top, filled as the load fills them, with the pages the requests hold
+// kept below the limit.
+void Model::lend_relayout(int pool_pages) {
+  if (!lend_st_.on) return;
+  lend_ = model::KvLend(lend_pb_, pool_pages, experts_->stride(), 4096, lend_cand_.size());
+  lend_st_.slots = static_cast<int64_t>(lend_.size());
+  const int keep = std::max(lend_keep_pages_, kvp_.high_water() + lend_keep_pages_);
+  const model::KvLendFill f = model::kv_lend_fill(lend_, pool_pages, keep, lend_cand_.size());
+  if (!kvp_.set_limit(f.limit)) throw std::logic_error("qwen38 model: the lend limit after a resize");
+  lend_copy(0, f.n);
+  lend_upload();
+  lend_n_ = f.n;
+  std::fprintf(stderr, "qwen38: KV lending: layout for %lld tokens: %d cold experts lent, KV limit %lld tokens\n",
+               static_cast<long long>(pool_pages) * model::KvPages::kPageTokens, lend_n_, static_cast<long long>(kvp_.limit()) * model::KvPages::kPageTokens);
+}
+
+bool Model::lend_raise(int short_pages) {
+  if (short_pages <= 0) return true;
+  const auto t0 = std::chrono::steady_clock::now();
+  const int PP = kvp_.pool_pages();
+  if (kvp_.limit() >= PP) return false;
+  // pages [limit, want) are all free (no KV past the limit): they cover the shortfall
+  const int want = std::min(PP, kvp_.limit() + (short_pages - kvp_.free_below_limit()) + lend_keep_pages_);
+  const int keep = std::min(lend_n_, lend_.usable(want));
+  lend_evict_from(keep);
   kvp_.set_limit(std::max(want, lend_.limit_for(keep, PP)));
   lend_st_.raises++;
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1508,6 +1537,10 @@ int Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert
 
 // The pool's K / V / scales / compressed keys for every QSA layer and the MTP drafter's layer (zeroed), and the page
 // table, for pool_pages pages per card (the fixed layout: its identity pages, unchanged).
+// The physical objects an extensible array is committed in: a resize gives back whole ones (rt::VmmRegion), so this is the
+// least a shrink can return and the most it keeps mapped past the pool's end, per array.
+constexpr size_t kKvChunkBytes = size_t{64} << 20;
+
 void Model::kv_pool_alloc(int pool_pages) {
   const int slot_pages = static_cast<int>(cap_ / k::kQsaPage);
   if (kvp_.shared() && pool_pages != kvp_.pool_pages()) kvp_ = model::KvPages(opt_.slots, slot_pages, pool_pages, true, opt_.kv_pool_scramble);
@@ -1531,7 +1564,7 @@ void Model::kv_pool_alloc(int pool_pages) {
       v.per_page = std::max<size_t>(per_page, 1);
       v.area_off = MP * v.per_page;
       v.area_bytes = area_bytes;
-      v.region = std::make_unique<rt::VmmRegion>(kv_vmm_be_[static_cast<size_t>(c)], v.area_off + area_bytes);
+      v.region = std::make_unique<rt::VmmRegion>(kv_vmm_be_[static_cast<size_t>(c)], v.area_off + area_bytes, kKvChunkBytes);
       if (area_bytes) {
         v.region->commit(v.area_off, v.area_off + area_bytes);
         const size_t lo = v.region->round_down(v.area_off), hi = v.region->round_up(v.area_off + area_bytes);
@@ -1608,10 +1641,6 @@ bool Model::kv_pool_commit(int pages) {
 // the utilization ceiling, less the reserve. Everything resident except the KV already committed is the server's own.
 int64_t Model::kv_commit_after_capture(double extra_gib) {
   if (!kv_extensible() || !loader_) return kvp_.pool_tokens();
-  if (lend_st_.on) {
-    std::fprintf(stderr, "qwen38: KV pool kept at %lld tokens: KV lending holds the pages above its limit\n", static_cast<long long>(kvp_.pool_tokens()));
-    return kvp_.pool_tokens();
-  }
   for (int s = 0; s < slots(); ++s)
     if (kvp_.held_pages(s) > 0) throw std::logic_error("qwen38 model: kv_commit_after_capture with sequences holding pages");
   const int slot_pages = static_cast<int>(cap_ / k::kQsaPage);
@@ -1636,16 +1665,127 @@ int64_t Model::kv_commit_after_capture(double extra_gib) {
   const memory::KvSizing sz = memory::size_kv_pool(cards, rq);
   const int pages = static_cast<int>(sz.pages);
   kv_commit_free_gib_ = free_min;
+  if (sz.below_least)  // not a cap of KV lending: the routed experts that fit took the VRAM first (experts-first), so there is nothing to commit
+    std::fprintf(stderr,
+                 "qwen38: KV pool at its least, %lld tokens: the experts placed in VRAM took what the cards hold (tightest card %.2f GiB free after the "
+                 "graph capture); --hot N places fewer and leaves the rest to the pool%s\n",
+                 static_cast<long long>(kvp_.pool_tokens()), free_min, lend_st_.on ? " (KV lending lends the pool's idle pages to the cold experts)" : "");
   const double committed_gib = static_cast<double>(kv_committed_pages_) * static_cast<double>(kv_page_bytes(0)) / kGiB;
-  if (pages > kv_committed_pages_ && kv_pool_commit(pages) && kvp_.grow(pages)) {
-    kv_committed_pages_ = pages;
-    for (int c = 0; c < nc_; ++c) kv_bytes_[c] = static_cast<size_t>(pages) * kv_page_bytes(c);
+  if (pages > kv_committed_pages_) {  // with KV lending on too: the lent experts go back, the pool grows, the lend layout is cut for the new top
+    const KvResizeOutcome o = kv_resize_to(pages);
+    if (!o.ok) std::fprintf(stderr, "qwen38: KV pool kept at %lld tokens: %s\n", static_cast<long long>(kvp_.pool_tokens()), o.reason.c_str());
   }
   std::fprintf(stderr, "qwen38: %s\n",
                memory::kv_measure_line(free_min, committed_gib, opt_.reserve_gib + extra_gib, kv_committed_pages_,
                                        static_cast<double>(kv_committed_pages_) * static_cast<double>(kv_page_bytes(0)) / kGiB,
                                        opt_.gpu_memory_utilization * total_min).c_str());
   return kvp_.pool_tokens();
+}
+
+int64_t Model::kv_phys_bytes(int c) const {
+  int64_t n = 0;
+  for (const auto &v : kv_vmm_[static_cast<size_t>(c)]) n += static_cast<int64_t>(v.region->committed_in(0, v.area_bytes ? v.region->round_down(v.area_off) : v.area_off));
+  return n;
+}
+
+int64_t Model::kv_committed_bytes() const {
+  if (!kv_extensible()) return 0;
+  int64_t lo = INT64_MAX;
+  for (int c = 0; c < nc_; ++c) lo = std::min(lo, kv_phys_bytes(c));
+  return lo;
+}
+
+// The numbers a resize is planned from (memory/kv_resize.hpp). `fit` is the pool the cards could hold now: the sizing function
+// of the load, run on the memory measured free now with the physical KV memory as the committed part.
+memory::KvResizeState Model::kv_resize_state() {
+  memory::KvResizeState st;
+  st.pool = kvp_.pool_pages();
+  st.high_water = kvp_.high_water();
+  st.least = kvp_.slot_pages();
+  st.most = static_cast<int64_t>(opt_.slots) * kvp_.slot_pages();
+  st.fit = st.pool;
+  if (!kv_extensible() || !loader_) return st;
+  std::vector<memory::KvCard> cards(static_cast<size_t>(nc_));
+  for (int c = 0; c < nc_; ++c) {
+    const auto v = l0::vram_state(loader_->info(fab_.rank_index(static_cast<size_t>(c))));
+    if (!v.ok) return st;  // no sysman: a grow cannot be measured
+    cards[static_cast<size_t>(c)] = {static_cast<int64_t>(v.size), static_cast<int64_t>(v.free), kv_phys_bytes(c), static_cast<int64_t>(kv_page_bytes(c))};
+  }
+  memory::KvSizingRequest rq;
+  rq.utilization = opt_.gpu_memory_utilization;
+  rq.reserve_bytes = static_cast<int64_t>(opt_.reserve_gib * kGiB);
+  rq.min_pages = 1;
+  rq.max_pages = st.most;
+  st.fit = memory::size_kv_pool(cards, rq).pages;
+  return st;
+}
+
+// The physical memory above the pool's `pages` goes back, whole chunks of every array on every card (the device work on it is
+// done); returns the bytes given back on the tightest card. What a later grow maps there is zeroed again (v.zeroed).
+int64_t Model::kv_pool_release(int pages) {
+  int64_t lo = INT64_MAX;
+  for (int c = 0; c < nc_; ++c) {
+    int64_t freed = 0;
+    for (auto &v : kv_vmm_[static_cast<size_t>(c)]) {
+      const size_t from = static_cast<size_t>(pages) * v.per_page, to = v.area_bytes ? v.region->round_down(v.area_off) : v.area_off;
+      if (from < to) freed += static_cast<int64_t>(v.region->release(from, to));
+      v.zeroed = std::min(v.zeroed, v.region->mapped_end(from));
+    }
+    lo = std::min(lo, freed);
+  }
+  return lo == INT64_MAX ? 0 : lo;
+}
+
+// Grow or shrink the extensible pool to `pages` while serving (between steps; the engine has no step in flight). With KV
+// lending on, every lent expert goes back to its host copy first (the lent blobs sit in the pool's top, which moves) and the
+// lend layout is cut again for the new top after. A refusal leaves the pool as it was.
+Model::KvResizeOutcome Model::kv_resize_to(int pages) {
+  KvResizeOutcome o;
+  if (!kv_extensible() || !kvp_.shared()) {
+    o.reason = "the KV pool is not extensible";
+    return o;
+  }
+  const int cur = kvp_.pool_pages();
+  const int most = opt_.slots * kvp_.slot_pages();
+  if (pages < kvp_.slot_pages() || pages > most) {
+    o.reason = "a pool of " + std::to_string(pages) + " blocks is outside [" + std::to_string(kvp_.slot_pages()) + ", " + std::to_string(most) + "]";
+    return o;
+  }
+  o.committed_bytes = kv_committed_bytes();
+  if (pages == cur) {
+    o.ok = true;
+    return o;
+  }
+  const bool lend = lend_st_.on;
+  auto fail = [&](std::string why) {
+    if (lend) lend_relayout(kvp_.pool_pages());  // the experts back where they were
+    o.reason = std::move(why);
+    o.committed_bytes = kv_committed_bytes();
+    return o;
+  };
+  try {
+    quiesce_for_kv();
+    if (lend) {
+      lend_evict_from(0);
+      if (!kvp_.set_limit(cur)) throw std::logic_error("qwen38 model: the lend limit at a resize");
+    }
+    if (pages > cur) {
+      if (!kv_pool_commit(pages)) return fail("a card could not map the pages (out of device memory); the pool stays at " + std::to_string(cur) + " blocks");
+      if (!kvp_.grow(pages)) return fail("the page pool refused to grow");
+    } else {
+      if (!kvp_.shrink(pages)) return fail("pages above block " + std::to_string(pages) + " are held; the pool stays at " + std::to_string(cur) + " blocks");
+      o.released_bytes = kv_pool_release(pages);
+    }
+    kv_committed_pages_ = pages;
+    for (int c = 0; c < nc_; ++c) kv_bytes_[c] = static_cast<size_t>(pages) * kv_page_bytes(c);
+    if (lend) lend_relayout(pages);
+  } catch (const std::exception &e) {
+    o.reason = std::string("the resize failed: ") + e.what();
+    return o;
+  }
+  o.ok = true;
+  o.committed_bytes = kv_committed_bytes();
+  return o;
 }
 
 k::QsaScratch Model::qsa_pair_region(const k::QsaScratch &sc, int region) const {

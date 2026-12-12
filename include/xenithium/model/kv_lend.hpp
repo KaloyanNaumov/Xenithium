@@ -60,6 +60,22 @@ class KvLend {
   std::vector<Slot> slots_;
 };
 
+// What a lend layout puts to use at a pool of `pool_pages` right now: n of `candidates` lent (the first n slots, as many as
+// the slots usable with `keep_pages` of KV kept free allow) and the KV limit that leaves them untouched (never below the
+// keep). The load computes it for its first pool, and a pool that grows or shrinks at runtime computes it again for the
+// new top: every lent expert goes back to its host copy first, so the new layout starts empty and is filled to this.
+struct KvLendFill {
+  int n = 0;
+  int limit = 1;
+};
+inline KvLendFill kv_lend_fill(const KvLend &lend, int pool_pages, int keep_pages, size_t candidates) {
+  KvLendFill f;
+  f.n = std::min(lend.usable(keep_pages), static_cast<int>(std::min<size_t>(candidates, static_cast<size_t>(INT32_MAX))));
+  f.limit = std::max(keep_pages, lend.limit_for(f.n, pool_pages));
+  f.limit = std::min(f.limit, pool_pages);
+  return f;
+}
+
 // Regions of the caller's sizes (one per item, in the caller's order) instead of equal slots. Item
 // i's region is cut from the top of the buffer where it leaves the most pages to the KV (the highest min page; the
 // lowest buffer index among equals); an item no buffer holds above page 0 gets none (buf -1). A region is untouched by

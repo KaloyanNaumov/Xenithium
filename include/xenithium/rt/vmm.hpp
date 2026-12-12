@@ -62,9 +62,14 @@ class HostVmm : public VmmBackend {
 
 // One reservation of `max_bytes` (rounded up to granules) with physical memory committed over byte ranges of it. The
 // base never moves. commit() is all or nothing; a granule already committed is skipped, so ranges may abut or overlap.
+//
+// A physical object is released whole (the driver unmaps what was mapped), so `max_chunk_bytes` (> 0, rounded up to
+// granules) cuts every committed run into objects at multiples of it counted from byte 0: release(start, end) then gives
+// back every object wholly inside the range, and a pool that shrinks by a few pages keeps at most one chunk mapped past
+// its end. 0 maps each run as one object (nothing but the whole run can be given back).
 class VmmRegion {
  public:
-  VmmRegion(std::shared_ptr<VmmBackend> backend, size_t max_bytes);
+  VmmRegion(std::shared_ptr<VmmBackend> backend, size_t max_bytes, size_t max_chunk_bytes = 0);
   ~VmmRegion();
   VmmRegion(const VmmRegion &) = delete;
   VmmRegion &operator=(const VmmRegion &) = delete;
@@ -77,6 +82,16 @@ class VmmRegion {
   // range passes the reservation.
   void commit(size_t start, size_t end);
   bool committed(size_t start, size_t end) const;
+  // Unmap and give back every physical object wholly inside [start, end) (the range's ends round inward to objects, never
+  // outward; bytes outside keep their contents). Returns the bytes released. The caller guarantees that nothing reads or
+  // writes the range any more and that the device work on it is done. A driver failure leaves the books matching the
+  // device: objects already released stay released.
+  size_t release(size_t start, size_t end);
+  // Physical bytes mapped inside [start, end) (granules), and the end of the run of mapped granules that starts at `from`
+  // (from itself when it is not mapped).
+  size_t committed_in(size_t start, size_t end) const;
+  size_t mapped_end(size_t from) const;
+  size_t chunk_bytes() const { return chunk_; }
   // The first byte of the granule `start` falls in, and the end of the one `end - 1` falls in: what commit(start, end)
   // makes resident.
   size_t round_down(size_t v) const { return v / granule_ * granule_; }
@@ -88,7 +103,7 @@ class VmmRegion {
     size_t offset, bytes;
   };
   std::shared_ptr<VmmBackend> be_;
-  size_t granule_ = 0, reserved_ = 0, mapped_granules_ = 0;
+  size_t granule_ = 0, reserved_ = 0, mapped_granules_ = 0, chunk_ = 0;
   uint8_t *base_ = nullptr;
   std::vector<bool> mapped_;  // per granule
   std::vector<Chunk> chunks_;

@@ -243,6 +243,7 @@ struct Options {
   double log_interval_s = 10;
   // ---- the console's access (GET /xenithium/v1/*, API keys) ----
   std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback peers only
+  bool enable_runtime_control = false;  // --enable-runtime-control: GET /runtime_control, POST /runtime_control/kv.resize | kv.fit (admins)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
   // Request tracing (server/otel.hpp): the OTLP/HTTP URL the per-request spans go to (vLLM's --otlp-traces-endpoint); empty = off.
