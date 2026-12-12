@@ -64,6 +64,12 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  // The prompt ends inside the request's reasoning block (a thinking chat: the template opened it): a reasoning-token
+  // budget acts on it, the engine then closes the block for the request (Stats::thinking_cuts; BatchConfig::thinking_budget).
+  bool reasoning_open = false;
+  // This request's reasoning-token budget (the request's `thinking_token_budget`): >= 0 = that many tokens, -1 = no
+  // budget for it, -2 = the engine-wide BatchConfig::thinking_budget (none when that is 0).
+  int32_t thinking_budget = -2;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -235,6 +241,9 @@ struct Stats {
   std::optional<uint64_t> prefix_host_bytes;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
+  // Thinking budget: reasoning blocks the engine closed early (a request's budget ran out, or its max_tokens left no room
+  // for the close and an answer); each forced its closing string into the request's output.
+  uint64_t thinking_cuts = 0;
   // Request timing, from submit(): time in the queue, admission to the first token
   // (prefill), submit to the first token (TTFT), submit to the last event.
   Histogram queue_time, prefill_time, ttft, e2e;

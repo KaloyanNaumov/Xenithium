@@ -184,6 +184,17 @@ struct Options {
   // auto | on | off: whether a chat request that sends neither enable_thinking nor reasoning_effort thinks (auto = the
   // chat format's default: on for every shipped model)
   std::string thinking = "auto";
+  // Thinking budget (core::BatchConfig::thinking_budget, SamplingParams::reasoning_open): reasoning tokens a thinking chat
+  // request may spend before the engine closes the block with thinking_end_str. thinking_budget is the budget of a request
+  // that names none (a request's own `thinking_token_budget`, vLLM's field, wins); 0 = none: such a request is not touched
+  // and the engine decodes exactly as before. thinking_budget_table = "minimal=512,low=1024,...,default=8192" budgets per
+  // reasoning effort (empty = off; a `default` entry covers a request with no or an unlisted effort; -1 or an empty value =
+  // no budget for that effort; it replaces thinking_budget for chat requests). thinking_end_str is what the engine writes
+  // to end the block (the block's own </think> follows when the string lacks it); empty = the built-in sentence
+  // (server::kDefaultThinkingEnd): a settings file holds one line, so the default is not spelled here.
+  int thinking_budget = 0;
+  std::string thinking_budget_table;
+  std::string thinking_end_str;
 
   // ---- serving loop ----
   bool warmup = true;
