@@ -3004,7 +3004,7 @@ void Model::set_vision(VisionStore *store) {
     cd.mem.push_back(p);
     cd.pf_rope = static_cast<bf16 *>(p);
   }
-  head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
+  head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab), static_cast<int32_t>(store->rows()));
   attn_.shape.mrope = true;
   if (mtp_) mtp_->set_mrope(true);
 }

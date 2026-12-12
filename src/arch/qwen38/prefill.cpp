@@ -2076,10 +2076,11 @@ const int32_t *Model::vis_map(const int32_t *tokens, int m, std::vector<int32_t>
 
 void Model::embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, bf16 *out) {
   if (!vis_) {
-    k::embed_gather(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out);
+    k::embed_gather(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<int32_t>(cfg_.vocab));
     return;
   }
-  k::embed_gather_ext(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<const bf16 *>(vis_->pool(c)), static_cast<int32_t>(vis_->vocab()));
+  k::embed_gather_ext(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<const bf16 *>(vis_->pool(c)), static_cast<int32_t>(vis_->vocab()),
+                      static_cast<int32_t>(cfg_.vocab), static_cast<int32_t>(vis_->rows()));
 }
 
 }  // namespace xenithium::arch::qwen38

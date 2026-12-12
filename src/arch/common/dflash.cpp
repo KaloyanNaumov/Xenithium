@@ -780,7 +780,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     }
     if (rb > 0) {
       if (tgt_.gather) tgt_.gather(q, static_cast<int>(c), ids, rb, cd.res);  // the target's own gather (arch flint)
-      else k::embed_gather(q, tgt_.embed[c], ids, rb, H, 1, cd.res);
+      else k::embed_gather(q, tgt_.embed[c], ids, rb, H, 1, cd.res, static_cast<int32_t>(tgt_.vocab));
     }
   }
   mark(0);

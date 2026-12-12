@@ -128,8 +128,9 @@ sycl::event Head::gather(int c, const int32_t *ids, int rows, bf16 *out) { retur
 sycl::event Head::gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const {
   const size_t k = static_cast<size_t>(c);
   if (embed8_) return kernels::embed_aff8(q, rows, ids, e8_[k], e8s_[k], e8b_[k], vocab_, hidden_, out, hidden_);
-  if (!ext_.empty()) return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_);  // the image rows (set_ext)
-  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out);
+  const int32_t vocab = static_cast<int32_t>(vocab_);  // ids outside the table clamp to row 0
+  if (!ext_.empty()) return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_, vocab, ext_rows_);  // the image rows (set_ext)
+  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out, vocab);
 }
 
 void Head::final_norm(int rows) {

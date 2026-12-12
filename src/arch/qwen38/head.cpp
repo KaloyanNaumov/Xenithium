@@ -134,7 +134,8 @@ void Head::set_ids(const int32_t *ids, int rows) {
 
 void Head::embed(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].embed = kernels::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hc_.hidden, hc_.streams, cards_[c].st.residual());
+    ev_[c].embed = kernels::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hc_.hidden, hc_.streams, cards_[c].st.residual(),
+                                           static_cast<int32_t>(vpc_ * cards_.size()));  // ids outside the table clamp to row 0
 }
 
 void Head::final_mix(int rows, const std::vector<bf16 *> &block, kernels::HcPath path) {
