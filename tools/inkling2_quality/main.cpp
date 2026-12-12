@@ -479,6 +479,13 @@ int run_bench_draft(const Args &a, Model &m, const KldFile &kld) {
   ik::DsparkHook hook(m, a.dspark_quant, a.dspark_head);
   std::printf("bench-draft: blocks %s, head %s, %d committed tokens per prompt, greedy\n", quant_name(a.dspark_quant), head_name(a.dspark_head), kTokens);
   auto energy = [&] { return a.energy_file.empty() ? 0.0 : read_microjoules(a.energy_file) * 1e-6; };
+  {
+    // Record the T = 1 decode graph and the T = 2..8 verify graphs before the timed loops.
+    const std::array<int32_t, 8> warm{};
+    Taps taps;
+    m.forward_retained(warm.data(), 1, 0, 1);
+    for (int T = 2; T <= 8; ++T) m.forward_retained(warm.data(), T, 0, T, &taps);
+  }
   int result = 0;
   for (const auto &[name, p] : prompts) {
     const int64_t n = static_cast<int64_t>(p.size());
