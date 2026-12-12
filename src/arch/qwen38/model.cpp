@@ -26,6 +26,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/arch/qwen38/kv_split.hpp"
 #include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
@@ -229,11 +230,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (nc_ == 1 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP1 needs the expert TP layout (every expert whole on the card)");
   if (nc_ == 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 needs the expert TP layout (every expert in quarters; there is no EP4)");
   if (nc_ != 2 && opt.calib) throw std::invalid_argument("qwen38 model: calibration runs at TP2");
-  if (opt.kv_split == k::QsaKvSplit::tokens && nc_ != kMaxCards)
-    throw std::invalid_argument("qwen38 model: the KV split by tokens needs four cards (TP4: the two cards of a kv head split its tokens)");
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  opt_.kv_split = effective_kv_split(cfg_, nc_, opt.kv_split);  // `tokens` where each card holds whole kv heads is a split of one: `heads`
   if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
   cap_ = slot_capacity(opt);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
@@ -273,7 +273,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   // ---- non-expert weights ----
-  DensePlan dense_plan = dense_plan_of(ck_, *arch, opt, nc_);
+  DensePlan dense_plan = dense_plan_of(ck_, *arch, opt_, nc_);
   ls_.bf16_overrides = dense_plan.bf16_overrides;
   ls_.w4_overrides = dense_plan.w4_overrides;
   auto &plan = dense_plan.specs;
@@ -316,7 +316,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
                                   clash + ". Take --step-rows 32 or drop that switch");
   }
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
-  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
+  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt_.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);

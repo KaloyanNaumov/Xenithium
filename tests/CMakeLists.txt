@@ -82,6 +82,7 @@ xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile:
 xenithium_test(step-rows-fit-host LIBS xenithium_memory)  # qwen38's default step rows after the plan's fit: the climb over the shapes' scratch against the free memory and the KV floor, which leg decided, the plan agreeing with the rows chosen
 xenithium_test(step-budget-host LIBS xenithium_util)  # qwen38's step budget: the gates by name, the memory leg, the refusal words, the TP4-measured ladder
 xenithium_test(owner-rows-host LIBS xenithium_util)  # a decode step's rows by owner over two or four cards: the partition, the inverse, the owner sums' slots, the two-card sum order
+xenithium_test(qsa-shape-host LIBS xenithium_util)  # QsaShape's KV split arithmetic: `tokens` where each card holds whole kv heads is a split of one; qwen38's effective split
 xenithium_test(fused-host LIBS xenithium_util)  # a mixer launch that runs a decode sum itself: every message of a row once at the sum's slots, the rule that picks the form
 xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference on real GLM layers vs numpy and llama.cpp golden data (skips without the files)
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
