@@ -16,6 +16,7 @@
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
+#include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -40,16 +41,28 @@ namespace {
 
 constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 trunk runs on oneDNN
 
-// The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards take the 64-row shape: the
-// budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
-// few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
-// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in: 32, and on two cards with 8-bit experts 64).
-constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
-int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
+// The rows a decode step may carry when --step-rows is 0 (the model's default): step_budget (step_budget.hpp), the
+// largest compiled shape the gates allow. Where rows run by owner (four cards) that is the 64-row shape, whose budget
+// follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so few
+// streams keep their narrow steps; elsewhere the default is 16 and wider steps are asked for (--step-rows 32, or 64 with
+// 8-bit experts on two cards). Its cost is the shape's scratch (plan(): 0.42 GiB per card at 64 rows, 3-4 % of the KV
+// pool's tokens); the room the scratch is weighed against is not read here (this runs before the cards are opened, and
+// the plan prints the same figures), so the memory leg of the budget is not fed and the gates decide.
+Budget step_budget_of(const serve::Options &o, const Config &c) {
+  return step_budget({.layout = wide_layout_of(o.tp), .form = c.w8_experts() ? ExpertForm::w8 : ExpertForm::int4});
+}
+int step_rows_of(const serve::Options &o, const Config &c) { return o.step_rows_or(step_budget_of(o, c).rows); }
 // The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
-int step_rows_cap_of(const serve::Options &o) {
-  const int rows = step_rows_of(o);
+int step_rows_cap_of(const serve::Options &o, const Config &c) {
+  const int rows = step_rows_of(o, c);
   return rows > kernels::kStepRows32 ? kernels::row_shape(rows) : 0;
+}
+// The banner's words after the step rows: the budget, and the gate that set it.
+std::string budget_note(const serve::Options &o, const Config &c) {
+  const Budget b = step_budget_of(o, c);
+  std::string s = " (" + std::string(o.step_rows > 0 ? "--step-rows; " : "") + "budget " + std::to_string(b.rows);
+  if (b.gate) s += ", gate " + std::string(b.gate->name);
+  return s + ")";
 }
 
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
@@ -116,7 +129,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_cap_of(o);  // 64-row steps (four cards, or two with 8-bit experts) or 128-row steps (four cards)
+  mo.step_rows_cap = step_rows_cap_of(o, Config::parse(cfg));  // wide steps: the budget's, or the shape asked for (the model refuses past its budget)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
@@ -401,8 +414,8 @@ class Backend final : public serve::Backend {
                    kPfGraphRecordAt, kPfGraphsMax);
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
-    adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
-    std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
+    adapter_->set_step_rows(step_rows_of(o_, Config::parse(cfg)));  // --step-rows / XEN_STEP_ROWS, 0 = the step budget
+    std::fprintf(stderr, "server: steps of up to %d rows%s\n", adapter_->max_rows(), budget_note(o_, Config::parse(cfg)).c_str());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,

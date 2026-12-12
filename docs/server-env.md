@@ -751,8 +751,8 @@ environment, it is ignored with one warning line per setting, since one file may
 | `cards.visible` | `XEN_TP`, `XEN_Q38_TP`, `XEN_CARD` | every model | load | checked by the server | the deployment's cards are not visible |
 | `memory.does-not-fit` | `XEN_SLOTS`, `XEN_CONTEXT`, `XEN_KV_POOL_TOKENS` | every model | plan | checked by the server | the memory plan does not fit the card |
 | `memory.host-ram` | `XEN_HOT`, `XEN_PREFIX_CACHE_GIB` | every model | plan | checked by the server | the host RAM the load pins does not fit the free RAM |
-| `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint | settings | checked from the values | (with the values) |
-| `slots.past-16-on-four-cards` | `XEN_SLOTS` | qwen38 | settings | `(XEN_SLOTS at least 17 and XEN_Q38_TP not 4)` | more than 16 slots need four cards: XEN_Q38_TP 4 |
+| `step-rows.exceeds-budget` | `XEN_STEP_ROWS` | qwen38 | settings | checked from the values | (with the values) |
+| `slots.exceeds-budget` | `XEN_SLOTS` | qwen38 | settings | checked from the values | (with the values) |
 | `prefill-owner-rows.no-fetch` | `XEN_PREFILL_OWNER_ROWS`, `XEN_PREFILL_FETCH` | qwen38 | settings | `(XEN_PREFILL_OWNER_ROWS 1 and XEN_PREFILL_FETCH at least 1)` | the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0 |
 | `mtp.self-layer` | `XEN_MTP` | qwen38 | model | checked by the server | the checkpoint ships no MTP layer (self) |
 | `qsa-prefill-rows.batch` | `XEN_QSA_PREFILL_ROWS` | qwen38 | value | checked by the server | a multiple of the prompt attention's batch |
@@ -768,6 +768,7 @@ environment, it is ignored with one warning line per setting, since one file may
 | `trained-select.prefill-one-slot` | `XEN_TRAINED_QSA_PREFILL_XMX` | qwen35 | settings | checked from the values | the selected prompt reading needs one slot (four with XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG) |
 | `prefill-attention.onednn-int8-v4` | `XEN_PREFILL_ATTN`, `XEN_KV` | qwen35 | settings | `(XEN_PREFILL_ATTN onednn and XEN_KV int8-v4)` | oneDNN's attention takes the int8 or bf16 KV, not int8-v4 |
 | `page-select.prefill-numerics` | `XEN_PREFILL_SELECT`, `XEN_PREFILL_ATTN` | qwen35 | settings | checked from the values | (with the values) |
+| `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen35, llama, flint | settings | checked from the values | (with the values) |
 | `segments.fit-a-step` | `XEN_SEG_ROWS`, `XEN_STEP_ROWS` | qwen35 | settings | `(XEN_SEG_ROWS not 8 and XEN_STEP_ROWS 8)` | 16 rows per sequence need XEN_STEP_ROWS 16 or 32 |
 | `draft-depths.fit-the-rows` | `XEN_DRAFT_DEPTHS` | qwen35, flint | settings | checked from the values | (with the values) |
 | `drafter-model.block-drafter` | `XEN_DRAFTER_MODEL` | qwen35, llama, flint | model | checked by the server | config.json names no block drafter |

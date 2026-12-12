@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -18,29 +19,8 @@ class StepModelAdapter final : public core::StepModel {
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
   int max_rows() const override { return step_rows_; }
-  // With 32-row steps (XEN_STEP_ROWS 32) a step of fewer than kRows32From sequences keeps the 16-row budget: its drafts
-  // per sequence and layouts are the 16-row step's, so it runs the 16-row shape. With 64-row steps (XEN_STEP_ROWS 64,
-  // the four-card default) a step of fewer than kRows64From sequences keeps the 32-row budget and its rule; with
-  // 128-row steps (XEN_STEP_ROWS 128) a step of fewer than kRows128From sequences keeps the 64-row budget and its rule.
-  int step_rows_at(int sequences) const override {
-    if (step_rows_ <= kernels::kStepRows16) return step_rows_;
-    if (sequences < kRows32From) return kernels::kStepRows16;
-    if (step_rows_ <= kernels::kStepRows32 || sequences < kRows64From) return kernels::kStepRows32;
-    return step_rows_ > kernels::kStepRows64 && sequences < kRows128From ? kernels::kStepRows64 : step_rows_;
-  }
-  // Sequences from which a step takes the 32-row budget (step_rows_at).
-  static constexpr int kRows32From = 6;
-  // Sequences from which a step takes the 64-row budget (step_rows_at): served, 9 / 10 / 12 streams decode +3 / +3 /
-  // +19 % per stream on it, 7 and 8 streams lose (their steps grow by more than their tokens).
-  static constexpr int kRows64From = 9;
-  // Sequences from which a step takes the 128-row budget (step_rows_at): two rows each, where the 64-row budget
-  // leaves most of them without a draft. Served at 64 slots, decode per stream on it against the 64-row budget: 52 /
-  // 56 / 64 streams +10 / +14 / +15 %, 48 streams a tie (-3..+5 % over five pairs of runs, +1 % in all streams
-  // together); 44 streams lose 5 % (88 rows: the 128-row shape costs 4.4 ms over the 64-row step before its rows
-  // pay). 36-42 streams gain 2-8 % at three rows each, but a budget that returns to 64 rows for 43-47 loses at every
-  // edge (36 / 44 streams -2 / -4 %): as requests come and go the step crosses it, and the drafts made for the other
-  // budget are dropped.
-  static constexpr int kRows128From = 48;
+  // The step's budget by its sequences: step_budget.hpp's ladder (ladder_rows_at; its rungs are TP4-measured).
+  int step_rows_at(int sequences) const override { return ladder_rows_at(step_rows_, sequences); }
   // Rows a decode step may carry: 128 or 64 (the wide shapes, where the model was loaded with that
   // ModelOptions::step_rows_cap), 32 (the 32-row shape, `XEN_STEP_ROWS`), 16 (the 16-row shape), 8 or 4. Sets the
   // drafters' depth per request count below.

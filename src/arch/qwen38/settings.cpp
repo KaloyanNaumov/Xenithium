@@ -1,10 +1,13 @@
 // Xenithium · the qwen38 arch's settings profile (src/arch/qwen38/serve.cpp reads the options).
 #include "xenithium/arch/qwen38/settings.hpp"
 
+#include <charconv>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -15,18 +18,27 @@ namespace {
 
 // A prefill chunk the int8 trunk's oneDNN route runs in (its calls of >= 1,024 rows, in chunks of twice that).
 constexpr double kOneDnnMinChunk = 2048;
-// More slots than this need four cards.
-constexpr double kTwoCardMaxSlots = 16;
 
-// 128-row steps need four cards. 64-row steps take four cards, or two with 8-bit experts (the model knows its
-// checkpoint's experts and refuses the int4 ones on two cards at load).
-bool wide_step_rows_two_cards(const st::View &v) {
-  const std::string_view rows = v.get("XEN_STEP_ROWS"), tp = v.get("XEN_Q38_TP");
-  return (rows == "128" && tp != "4") || (rows == "64" && tp != "4" && tp != "2");
+// The setting's whole number (0: unset or not one); the cards default to two as the setup's own default does.
+int whole(std::string_view s, int fallback = 0) {
+  int n = 0;
+  const auto r = std::from_chars(s.data(), s.data() + s.size(), n);
+  return r.ec == std::errc() && r.ptr == s.data() + s.size() ? n : fallback;
 }
-std::string wide_step_rows_text(const st::View &v) {
-  if (v.get("XEN_STEP_ROWS") == "128") return "128-row steps need four cards: XEN_Q38_TP 4";
-  return "64-row steps need four cards, or two with FP8 / int8 experts: XEN_Q38_TP 4 or 2";
+WideLayout layout_of(const st::View &v) { return wide_layout_of(whole(v.get("XEN_Q38_TP"), 2)); }
+
+// The step budget (step_budget.hpp): the rows asked past what the layout of the setup's cards allows. The experts' form
+// is the checkpoint's, read at load (the model refuses the 8-bit / int4 combinations its gates name); here it is unknown.
+Budget asked_rows_budget(const st::View &v) { return explicit_budget(layout_of(v), ExpertForm::unknown); }
+bool step_rows_exceed_budget(const st::View &v) { return whole(v.get("XEN_STEP_ROWS")) > asked_rows_budget(v).rows; }
+std::string step_rows_exceed_text(const st::View &v) {
+  return exceeds_budget_text(whole(v.get("XEN_STEP_ROWS")), asked_rows_budget(v), "rows");
+}
+// The slots a table holds (slot_budget).
+bool slots_exceed_budget(const st::View &v) { return whole(v.get("XEN_SLOTS")) > slot_budget(layout_of(v)); }
+std::string slots_exceed_text(const st::View &v) {
+  return std::to_string(whole(v.get("XEN_SLOTS"))) + " slots exceeds the budget: " + std::to_string(slot_budget(layout_of(v))) + " (XEN_SLOTS 1.." +
+         std::to_string(slot_budget(layout_of(v))) + " at this XEN_Q38_TP)";
 }
 
 std::vector<st::Rule> option_rules() {
@@ -76,11 +88,9 @@ std::vector<st::Rule> option_rules() {
       {.id = "prefill-wire.two-cards", .keys = {"XEN_PREFILL_WIRE"}, .when = st::is_not("XEN_Q38_TP", "1"), .why = "TP1 has no two-card sums"},
 
       // ---- refuses ----
-      {.id = "step-rows.wide-on-four-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_STEP_ROWS"}, .custom = wide_step_rows_two_cards,
-       .message = wide_step_rows_text},
-      {.id = "slots.past-16-on-four-cards", .kind = st::RuleKind::refuses, .keys = {"XEN_SLOTS"},
-       .when = st::all_of({st::at_least("XEN_SLOTS", kTwoCardMaxSlots + 1), st::is_not("XEN_Q38_TP", "4")}),
-       .why = "more than 16 slots need four cards: XEN_Q38_TP 4"},
+      {.id = "step-rows.exceeds-budget", .kind = st::RuleKind::refuses, .keys = {"XEN_STEP_ROWS"}, .custom = step_rows_exceed_budget,
+       .message = step_rows_exceed_text},
+      {.id = "slots.exceeds-budget", .kind = st::RuleKind::refuses, .keys = {"XEN_SLOTS"}, .custom = slots_exceed_budget, .message = slots_exceed_text},
       {.id = "prefill-owner-rows.no-fetch", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_OWNER_ROWS", "XEN_PREFILL_FETCH"},
        .when = st::all_of({st::is("XEN_PREFILL_OWNER_ROWS", "1"), st::at_least("XEN_PREFILL_FETCH", 1)}),
        .why = "the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0"},

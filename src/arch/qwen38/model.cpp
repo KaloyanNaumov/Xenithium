@@ -26,6 +26,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "xenithium/memory/kv_sizing.hpp"  // the extensible pool's measured size
@@ -99,6 +100,8 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
 
+static_assert(kOwnerRowsCards == kMaxCards && kOwnerRowsCards == kernels::kWireCardsMax, "the layout that runs rows by owner is the wire's card count");
+
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
   if (!cfg.w8_experts()) return std::nullopt;
   const bool i8 = cfg.int8_experts();  // its prompt reads also run W8A8 (prefill_moe_a8; the server's XEN_W8_EXPERT_ACT=int8)
@@ -111,11 +114,9 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
   if (opt.decode_moe_a8 > 0) return fp8 + ", not the W4A8 decode experts (--decode-moe w4a8; take auto or w4a16)";
   if (opt.moe_rotate) return fp8 + ": they have no rotated basis (moe_rotate)";
-  // 64-row steps on two cards only: every card runs every row there. Four cards run a wide step's rows by owner, and
-  // the 8-bit kernels have no gate on that layout.
-  if (opt.step_rows_cap > kernels::kStepRows64 || (opt.step_rows_cap > kernels::kStepRows32 && cards != 2))
-    return fp8 + ", in steps of at most " + std::to_string(kernels::kStepRows32) + " rows, or " + std::to_string(kernels::kStepRows64) +
-           " on two cards (--step-rows " + std::to_string(opt.step_rows_cap) + " on " + std::to_string(cards) + ")";
+  // the rows of a wide step: the step budget's gates for the 8-bit form (step_budget.hpp)
+  if (const Budget b = explicit_budget(wide_layout_of(cards), ExpertForm::w8); opt.step_rows_cap > b.rows)
+    return fp8 + ": " + exceeds_budget_text(opt.step_rows_cap, b) + " (" + std::to_string(cards) + " cards)";
   return std::nullopt;
 }
 
@@ -239,19 +240,20 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
   seg_rows_max_ = seg_rows_max_of(opt);
   if (cap_ > k::kQsaMaxTokens) throw std::runtime_error("qwen38 model: context above the select limit (1,048,576)");
-  // 17-64 slots on four cards (opt-in: more streams in one step)
-  if (opt.slots < 1 || opt.slots > (nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16))
-    throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16) + " (" + std::to_string(nc_) + " cards)");
+  // 17-64 slots where rows run by owner (opt-in: more streams in one step): slot_budget
+  if (opt.slots < 1 || opt.slots > slot_budget(wide_layout_of(nc_)))
+    throw std::invalid_argument("qwen38 model: " + std::to_string(opt.slots) + " slots exceeds the budget: " + std::to_string(slot_budget(wide_layout_of(nc_))) + " (" +
+                                std::to_string(nc_) + " cards)");
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128, got " + std::to_string(opt.step_rows_cap));
   step_cap_ = step_capacity(opt);
-  // Four cards run a wide step's rows by owner. Two cards run every row on both (the mixers split a 64-row step once,
-  // hc.cpp), so they stop at 64 rows; one card keeps 32.
-  if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax && (nc_ != 2 || step_cap_ > k::kStepRows64))
-    throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards, or two for 64 rows (" + std::to_string(nc_) + " cards, " +
-                                std::to_string(step_cap_) + " rows)");
-  // On two cards a card's launches see all 64 rows, and the int4 GDN projections' kernel takes 32 (w4a16_gemm_rows).
-  if (step_cap_ > k::kStepRows32 && nc_ == 2 && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
+  // The rows of a wide step by the layout the cards run them in and the experts' form: the step budget's gates
+  // (step_budget.hpp), which name what each one stands on.
+  if (const Budget b = explicit_budget(wide_layout_of(nc_), cfg_.w8_experts() ? ExpertForm::w8 : ExpertForm::int4); step_cap_ > b.rows)
+    throw std::invalid_argument("qwen38 model: " + exceeds_budget_text(step_cap_, b) + " (" + std::to_string(nc_) + " cards)");
+  // Where every card runs every row a card's launches see all 64 rows, and the int4 GDN projections' kernel takes 32
+  // (w4a16_gemm_rows): a kernel's limit, not a gate.
+  if (step_cap_ > k::kStepRows32 && wide_layout_of(nc_) == WideLayout::every_card && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
     throw std::invalid_argument("qwen38 model: 64-row steps on two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4)");
   const size_t NS = static_cast<size_t>(opt.slots);
   seqs_.resize(NS);
@@ -303,9 +305,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || (opt.moe_cpu.mode != "off" && !ms_.shape.w8())))
     throw std::invalid_argument("qwen38 model: steps above 32 rows run the experts on bf16 activations (W4A16, W8A16), tensor-parallel, without rotation and "
                                 "without the CPU path");
-  // (the int4 experts' 64-row launches have run on four cards only: their owner sums)
-  if (step_cap_ > k::kStepRows32 && nc_ == 2 && !ms_.shape.w8())
-    throw std::invalid_argument("qwen38 model: 64-row steps on two cards need FP8 or int8 experts (the int4 experts take them on four cards)");
+  // (the int4 experts' 64-row launches on two cards are the budget's gate every-card-int4-64-untested, checked above)
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
