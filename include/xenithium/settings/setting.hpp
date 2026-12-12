@@ -240,10 +240,33 @@ struct Setting {
   std::string_view brief{};  // the description: help panel and docs row
   std::string_view docs{};  // the docs cell when it is not the brief; empty = the brief
   std::span<const std::string_view> former_keys{};  // older names, accepted with a notice
+  // Other spellings with the SAME meaning (decision D4: where this engine has a native name, the native name stays canonical and
+  // vLLM's is an alias; where the meaning differs there is no alias). Accepted without a notice; the docs and --help show them
+  // beside the native name; both spellings in one command line, file layer or environment are refused.
+  std::span<const std::string_view> flag_aliases{};  // "--max-num-seqs" for "--slots"
+  std::span<const std::string_view> key_aliases{};  // a key in a settings file or the environment
 
   // The name a value of this setting is stored under: the key, or the flag for a flag-only entry.
   [[nodiscard]] constexpr std::string_view id() const { return key.empty() ? flag : key; }
   [[nodiscard]] constexpr bool bound() const { return bind.get != nullptr; }
+  // `f` is this setting's flag or one of its aliases.
+  [[nodiscard]] constexpr bool has_flag(std::string_view f) const {
+    if (!flag.empty() && flag == f) return true;
+    for (const std::string_view a : flag_aliases)
+      if (a == f) return true;
+    return false;
+  }
+  // `k` is one of the names a file or the environment may use for it besides the id: an alias (no notice) or a former key.
+  [[nodiscard]] constexpr bool has_alias_key(std::string_view k) const {
+    for (const std::string_view a : key_aliases)
+      if (a == k) return true;
+    return false;
+  }
+  [[nodiscard]] constexpr bool has_former_key(std::string_view k) const {
+    for (const std::string_view a : former_keys)
+      if (a == k) return true;
+    return false;
+  }
 };
 
 [[nodiscard]] std::string_view kind_name(Kind k);

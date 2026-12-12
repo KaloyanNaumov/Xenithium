@@ -3,6 +3,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,8 +21,11 @@ class Catalog {
  public:
   Catalog();
   [[nodiscard]] std::span<const Setting> all() const { return entries_; }  // group order, then declaration order
-  [[nodiscard]] const Setting *find(std::string_view id) const;  // a key (or a former key) or a flag-only entry's flag
-  [[nodiscard]] const Setting *find_flag(std::string_view flag) const;  // the first entry with this flag
+  [[nodiscard]] const Setting *find(std::string_view id) const;  // a key (or an alias or a former key) or a flag-only entry's flag
+  [[nodiscard]] const Setting *find_flag(std::string_view flag) const;  // the first entry with this flag or one of its aliases
+  // Two spellings of one setting among the command line's words (a flag and its alias, `--slots 4 --max-num-seqs 8`), the values
+  // skipped: the refusal text naming both, else nothing. The same spelling twice is not one (the last wins).
+  [[nodiscard]] std::optional<std::string> spelling_conflict(std::span<const std::string> args) const;
   [[nodiscard]] std::string default_of(const Setting &s) const;
   [[nodiscard]] Values defaults() const;  // every entry's id -> its default
 

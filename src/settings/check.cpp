@@ -244,7 +244,7 @@ std::optional<Finding> check_value(const Setting &s, std::string_view value) {
 std::optional<Finding> check_flag_value(std::string_view flag, std::string_view value) {
   std::optional<Finding> first;
   for (const Setting &s : catalog().all()) {
-    if (s.flag != flag) continue;
+    if (!s.has_flag(flag)) continue;  // the flag or one of its aliases
     auto f = check_value(s, value);
     if (!f) return std::nullopt;
     if (!first) first = std::move(f);

@@ -58,7 +58,10 @@ constexpr std::string_view kFrontEndFlag = "(launcher)";
 
 std::string flag_cell(const Setting &s) {
   if (s.delivery == Delivery::front_end) return std::string(kFrontEndFlag);
-  return s.flag.empty() ? std::string() : code(s.flag);
+  if (s.flag.empty()) return std::string();
+  std::string out = code(s.flag);
+  for (const std::string_view alias : s.flag_aliases) out += ", alias " + code(alias);  // vLLM's name for the same setting
+  return out;
 }
 
 std::string settings_rows(DocsTable t) {
@@ -68,7 +71,9 @@ std::string settings_rows(DocsTable t) {
   for (const Setting &s : catalog().all()) {
     if (s.key.empty() || table_of(s) != t) continue;
     if (s.hidden) hidden.push_back(s.key);
-    out += "| " + code(s.key) + " | ";
+    out += "| " + code(s.key);
+    for (const std::string_view alias : s.key_aliases) out += ", alias " + code(alias);
+    out += " | ";
     if (four_columns) out += default_cell(s) + " | " + flag_cell(s) + " | ";
     out += escape_pipes(docs_cell(s)) + " |\n";
   }

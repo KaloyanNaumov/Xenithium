@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -542,6 +543,78 @@ void test_resolve_files() {
          "resolve: XEN_THINKING_DEFAULT in the environment is XEN_THINKING");
 }
 
+// vLLM's names for settings that mean the same (decision D4): the native flag stays canonical, the alias is accepted, both
+// spellings in one line are refused, --help and the docs show the alias beside the native name.
+void test_vllm_aliases() {
+  const st::Catalog &cat = st::catalog();
+  expect(cat.find_flag("--max-num-seqs") == cat.find("XEN_SLOTS") && cat.find_flag("--max-model-len") == cat.find("XEN_CONTEXT") &&
+             cat.find_flag("--tensor-parallel-size") == cat.find_flag("--tp") && cat.find_flag("-tp") == cat.find_flag("--tp") &&
+             cat.find_flag("--tp") != nullptr,
+         "aliases: vLLM's flags find the native entries (--max-num-seqs, --max-model-len, --tensor-parallel-size, -tp)");
+  expect(cat.find("XEN_SLOTS")->flag == "--slots" && cat.find("XEN_SLOTS")->id() == "XEN_SLOTS", "aliases: the native name stays canonical");
+  // an alias is a flag no other setting has, and starts with a dash
+  std::set<std::string_view> seen;
+  std::string bad;
+  for (const st::Setting &s : cat.all()) {
+    if (!s.flag.empty()) seen.insert(s.flag);
+  }
+  for (const st::Setting &s : cat.all())
+    for (const std::string_view a : s.flag_aliases)
+      if (!a.starts_with("-") || seen.contains(a) || a == s.flag) bad += std::string(a) + " ";
+  expect(bad.empty(), "aliases: no flag alias is another setting's flag (" + bad + ")");
+  std::map<std::string_view, int> per_alias;
+  for (const st::Setting &s : cat.all())
+    for (const std::string_view a : s.flag_aliases) ++per_alias[a];
+  expect(per_alias["--tensor-parallel-size"] == 2 && per_alias["-tp"] == 2 && per_alias["--max-num-seqs"] == 1,
+         "aliases: the two runtimes' card entries (XEN_TP, XEN_Q38_TP) carry the same aliases, the others once");
+
+  // the mechanism, on an entry of its own (the catalog has no environment alias: vLLM has none for these settings)
+  static constexpr std::string_view kFlags[] = {"--other"}, kKeys[] = {"OTHER_SLOTS"}, kFormer[] = {"XEN_OLD"};
+  const st::Setting probe{.key = "XEN_X", .flag = "--x", .former_keys = kFormer, .flag_aliases = kFlags, .key_aliases = kKeys};
+  expect(probe.has_flag("--x") && probe.has_flag("--other") && !probe.has_flag("--y") && probe.has_alias_key("OTHER_SLOTS") &&
+             !probe.has_alias_key("XEN_OLD") && probe.has_former_key("XEN_OLD") && !probe.has_alias_key("XEN_X"),
+         "aliases: flag and key spellings, an alias apart from a former key");
+
+  // both spellings in one command line
+  const auto both = [&](std::vector<std::string> a) { return cat.spelling_conflict(a); };
+  const auto text = both({"--slots", "4", "--max-num-seqs", "8"});
+  expect(text && text->find("--slots") != std::string::npos && text->find("--max-num-seqs") != std::string::npos,
+         "aliases: a flag and its alias in one line are refused, the refusal names both");
+  expect(both({"--tp", "2", "--tensor-parallel-size", "2"}) && both({"-tp", "2", "--tp", "2"}), "aliases: --tp and its two aliases conflict pairwise");
+  expect(!both({"--slots", "4", "--slots", "8"}) && !both({"--max-num-seqs", "4", "--max-model-len", "8192"}) && !both({"--max-num-seqs", "4"}),
+         "aliases: the same spelling twice, or two settings' aliases, are not a conflict");
+  expect(!both({"--stub", "--slots", "4"}), "aliases: a presence flag's next word is not skipped as its value");
+
+  // the value check and the resolver
+  const auto f = st::check_flag_value("--max-num-seqs", "99999");
+  expect(f && f->keys.front() == "XEN_SLOTS", "aliases: a bad value of the alias is judged by the native setting");
+  expect(!st::check_flag_value("--max-num-seqs", "8"), "aliases: a good value passes");
+  const Scratch s;
+  const st::Resolved a = s.resolve({}, {"--max-num-seqs", "3", "--max-model-len", "8192", "--tensor-parallel-size", "2"});
+  expect(a.report.ok() && a.values.at("XEN_SLOTS") == "3" && a.options.slots == 3 && a.options.context == 8192 && a.options.tp == 2 &&
+             a.origins.at("XEN_SLOTS").layer == st::LayerKind::flags,
+         "aliases: the resolver sets the native setting from the alias, as a flag");
+  const st::Resolved dup = s.resolve({}, {"--slots", "3", "--max-num-seqs", "4"});
+  expect(!dup.report.ok() && dup.report.first_error()->rule == "flag.alias-both" &&
+             dup.report.first_error()->message.find("--slots") != std::string::npos &&
+             dup.report.first_error()->message.find("--max-num-seqs") != std::string::npos,
+         "aliases: the resolver refuses both spellings, naming both");
+  expect(st::command_line(a, "x").find(" --slots 3 ") != std::string::npos && st::command_line(a, "x").find("--max-num-seqs") == std::string::npos,
+         "aliases: the explicit command line prints the native flag");
+
+  // --help and the docs show the alias beside the native name
+  const std::string help = st::help_text(false);
+  expect(help.find("  --slots, --max-num-seqs ") != std::string::npos && help.find("  --context, --max-model-len ") != std::string::npos &&
+             help.find("  --tp, --tensor-parallel-size, -tp ") != std::string::npos,
+         "aliases: --help shows the alias beside the native flag");
+  std::ifstream doc("docs/server-env.md", std::ios::binary);
+  std::stringstream ds;
+  ds << doc.rdbuf();
+  expect(ds.str().find("`--slots`, alias `--max-num-seqs`") != std::string::npos &&
+             ds.str().find("`--tp`, alias `--tensor-parallel-size`, alias `-tp`") != std::string::npos,
+         "aliases: docs/server-env.md shows the alias beside the native flag");
+}
+
 }  // namespace
 
 int main() {
@@ -563,6 +636,7 @@ int main() {
   test_env_file();
   test_resolve_layers();
   test_resolve_files();
+  test_vllm_aliases();
   std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
 }

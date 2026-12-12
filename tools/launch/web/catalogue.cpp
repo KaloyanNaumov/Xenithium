@@ -305,6 +305,8 @@ json::Value catalogue_json(const Catalog &cat, const ModelInfo *model, const Val
   json::Value aliases = json::Value::object();
   for (const settings::Setting &e : settings::catalog().all())
     for (const std::string_view former : e.former_keys) aliases.set(former, jstr(e.key));
+  for (const settings::Setting &e : settings::catalog().all())
+    for (const std::string_view alias : e.key_aliases) aliases.set(alias, jstr(e.key));
   // The catalog keeps no record of removed keys: an unknown key reads as one from a newer engine or a typo.
   return jobj({{"groups", groups}, {"settings", list}, {"aliases", aliases}, {"removed", json::Value::object()}});
 }
