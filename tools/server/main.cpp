@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "options.hpp"
+#include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/memory/plan.hpp"
@@ -324,6 +325,12 @@ int server_main(int argc, char **argv) {
 
   text::Tokenizer tok;
   std::string err;
+  // An inkling2 folder names a .basalt pack: its tokenizer and chat template are sections of the pack, written into the
+  // folder when they are not there. Any other folder: nothing happens.
+  if (!xenithium::arch::inkling2::ensure_tokenizer_files(o.model_dir, err)) {
+    std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
+    return 1;
+  }
   if (!tok.load(o.model_dir, err)) {
     std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
     return 1;

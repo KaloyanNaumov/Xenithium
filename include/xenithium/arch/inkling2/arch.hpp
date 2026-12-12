@@ -44,6 +44,9 @@ int export_tokenizer_files(const model::BasaltFile &pack, const std::string &mod
 // The same for a model folder whose config.json names the pack. Does nothing when the folder is not an inkling2
 // folder or already holds the files. false + err when the pack does not open or a file cannot be written.
 bool ensure_tokenizer_files(const std::string &model_dir, std::string &err);
+// Makes a model folder for the pack: config.json (basalt_file = the pack's absolute path) and the tokenizer files.
+// Replaces the files of an older folder. Throws std::runtime_error.
+void write_model_dir(const std::string &basalt_path, const std::string &model_dir);
 
 model::ArchEntry entry();
 

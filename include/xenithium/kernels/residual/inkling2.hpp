@@ -13,7 +13,7 @@
 
 namespace xenithium::kernels {
 
-using i2_bf16 = sycl::ext::oneapi::bfloat16;
+using I2Bf16 = sycl::ext::oneapi::bfloat16;
 
 inline constexpr int kI2ConvSlots = 16;      // raw rows that a convolution ring keeps: slot = position % 16
 inline constexpr int kI2MixMaxStates = 8;    // most states of one mix (the model has 5 at most)
@@ -21,7 +21,7 @@ inline constexpr int kI2MixMaxQueries = 4;   // most queries of one mix call
 inline constexpr float kI2RmsEps = 1e-6f;
 
 // h[r] = norm_w * RMS(embd[ids[r]]). ids int32 [T] (device), embd bf16 [vocab][E], norm_w float [E], h float [T][E].
-sycl::event i2_embed(sycl::queue &q, int T, const int32_t *ids, const i2_bf16 *embd, const float *norm_w, int E, float *h);
+sycl::event i2_embed(sycl::queue &q, int T, const int32_t *ids, const I2Bf16 *embd, const float *norm_w, int E, float *h);
 
 // y[r] = RMS(x[r]). x, y float [T][E]. y may be x.
 sycl::event i2_rms(sycl::queue &q, int T, const float *x, int E, float *y);

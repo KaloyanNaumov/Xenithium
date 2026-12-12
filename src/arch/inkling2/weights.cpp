@@ -17,12 +17,13 @@ using model::BasaltTensor;
   throw std::runtime_error(pack.path() + ": tensor " + name + " " + why);
 }
 
-// The tensor `name` of `type` with `rows` x `cols` elements (cols = the innermost dimension).
+// The tensor `name` of `type` with `rows` x `cols` elements (cols = the innermost dimension). An F32 tensor passes on
+// its element count, as in Basalt: the pack stores some of them flat.
 const BasaltTensor &tensor(const BasaltFile &pack, const std::string &name, int type, int64_t rows, int64_t cols) {
   const BasaltTensor *t = pack.tensor(name);
   if (!t) bad(pack, name, "is missing");
   if (t->type != type) bad(pack, name, "has type " + std::to_string(t->type) + ", expected " + std::to_string(type));
-  if (t->elems() != rows * cols || (rows > 1 && t->row_elems() != cols))
+  if (t->elems() != rows * cols || (rows > 1 && type != model::kBasaltTypeF32 && t->row_elems() != cols))
     bad(pack, name, "does not hold " + std::to_string(rows) + " rows of " + std::to_string(cols));
   return *t;
 }

@@ -192,6 +192,33 @@ bool ensure_tokenizer_files(const std::string &model_dir, std::string &err) {
   }
 }
 
+void write_model_dir(const std::string &basalt_path, const std::string &model_dir) {
+  const model::BasaltFile pack = model::BasaltFile::open(basalt_path);
+  std::filesystem::create_directories(model_dir);
+  std::string path;
+  for (const char c : std::filesystem::absolute(basalt_path).string()) {
+    if (c == '"' || c == '\\') path += '\\';
+    path += c;
+  }
+  const std::filesystem::path cfg = std::filesystem::path(model_dir) / "config.json";
+  std::ofstream o(cfg, std::ios::binary | std::ios::trunc);
+  o << "{\n  \"model_type\": \"inkling2_loop\",\n  \"basalt_file\": \"" << path << "\"\n}\n";
+  o.close();
+  if (!o) throw std::runtime_error("cannot write " + cfg.string());
+  export_tokenizer_files(pack, model_dir, true);
+}
+
+// The settings the inkling2 runtime reads: the general ones and the MoE cards (XEN_Q38_TP, XEN_Q38_CARD: --tp 1 and
+// --card N; serve.cpp refuses more cards until the two-card path). Every expert is on the card, no drafter, no step
+// graphs yet: serve.cpp refuses the flags of the rest.
+settings::Profile settings_profile(const ModelConfig *) {
+  settings::Profile p;
+  p.arch = "inkling2";
+  p.has = {settings::Capability::moe_runtime_cards};
+  p.setup_key = "XEN_Q38_TP";
+  return p;
+}
+
 model::ArchEntry entry() {
   return {
       "inkling2",
@@ -200,7 +227,7 @@ model::ArchEntry entry() {
       "inkling2_loop",
       [](const ModelConfig &mc) { return is_inkling2(mc); },
       [](const ModelConfig &mc) -> std::unique_ptr<model::Arch> { return std::make_unique<Inkling2>(Config::parse(mc)); },
-      nullptr,  // no settings profile yet: every setting applies, serve.cpp refuses what the runtime does not take
+      settings_profile,
       "Inkling 2 Mini MoE",
   };
 }
