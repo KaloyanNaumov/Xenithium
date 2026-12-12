@@ -18,6 +18,8 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
 xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(kv-spill-host LIBS xenithium_model)  # the KV offload store: save -> give up RAM -> byte-identical reload, the byte cap, the atomic .tmp + fsync + rename write, a restart over the directory
+xenithium_test(kv-spill-async-host LIBS xenithium_model Threads::Threads)  # the batched KV-image copy plan, the slice-by-8 CRC, the background record writer, the persisted index
 xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: ids, IQ4_NL rows vs gguf-py, direct reads (skips without the model)
 target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)

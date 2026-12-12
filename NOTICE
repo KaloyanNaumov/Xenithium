@@ -21,6 +21,12 @@ implementation https://github.com/liranringel/ddtree (MIT licensed). No code fro
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
 
+b-line (nxtlvltech) — the KV offload store and its index.
+include/xenithium/model/kv_spill.hpp, src/model/kv_spill.cpp and their host tests are b-line's, copyright 2026
+nxtlvltech, Apache-2.0 like this repository (https://github.com/nxtlvlyt/b-line, a7e48854; the file headers keep the
+credit): the record store, the background writer, the page-run planner and the token-history index. The directory
+checks (owner, mode, no symlinks, exclusive creates) are ours.
+
 ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
 Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
 Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,
