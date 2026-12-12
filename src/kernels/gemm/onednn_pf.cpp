@@ -97,7 +97,11 @@ template <typename T>
 T *grow(sycl::queue &q, T *&p, size_t &cap, size_t need) {
   if (need > cap) {
     q.wait();
-    if (p) sycl::free(p, q);
+    if (p) {
+      sycl::free(p, q);
+      p = nullptr;
+      cap = 0;
+    }
     p = static_cast<T *>(sycl::malloc_device(need * sizeof(T), q));
     if (!p) throw std::runtime_error("onednn_pf: no VRAM for a scratch of " + std::to_string(need * sizeof(T)) + " bytes");
     cap = need;
@@ -388,7 +392,9 @@ sycl::event onednn_w4a8_pf(sycl::queue &q, int m, int n, int k, const int8_t *aq
   // multiply post-ops on the fp32 sums would not give the ESIMD path's values)
   const int nh = n / 2;
   if (!d.silu) {
+    q.wait();  // a device allocation (VM_BIND) never lands under queued work
     d.silu = sycl::malloc_device<float>(65536, q);
+    if (!d.silu) throw std::runtime_error("onednn_pf: no VRAM for silu table");
     float *tab = d.silu;
     q.parallel_for<OneDnnSiluTab>(sycl::range<1>(65536), [=](sycl::id<1> id) {
       const float g = static_cast<float>(sycl::bit_cast<bf16>(static_cast<uint16_t>(id[0])));
@@ -451,7 +457,11 @@ size_t onednn_words_differ(sycl::queue &q, const void *x, const void *y, int par
   {
     std::lock_guard<std::mutex> lk(g_mu);
     Dev &d = dev_of(q);
-    if (!d.diff) d.diff = sycl::malloc_device<uint32_t>(1, q);
+    if (!d.diff) {
+      q.wait();
+      d.diff = sycl::malloc_device<uint32_t>(1, q);
+      if (!d.diff) throw std::runtime_error("onednn_pf: no VRAM for diff counter");
+    }
     cnt = d.diff;
   }
   const size_t wpr = row_bytes / 4, ldw = ld_bytes / 4, pw = part_bytes / 4;
