@@ -2632,7 +2632,15 @@ void Model::logits(int rows, std::vector<float> &out) {
   const int V = head_->vocab_per_card();
   if (rows < 0 || rows > buf_rows()) throw std::invalid_argument("model logits: rows 0.." + std::to_string(buf_rows()) + ", got " + std::to_string(rows));
   const size_t n = static_cast<size_t>(rows) * V, per = head_->logits_floats();
-  if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
+  if (!lg_host_) {
+    // a pinned host allocation (VM_BIND) while work is queued on a card is a suspect of a lost device: drain first
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(c).wait_and_throw();
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait_and_throw();
+      fab_.copy(static_cast<size_t>(c)).wait();
+    }
+    lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
+  }
   sycl::event ev[kMaxCards];
   for (int c = 0; c < nc_; ++c) ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(c).logits, n * 4);
   out.resize(static_cast<size_t>(rows) * nc_ * V);
@@ -2671,6 +2679,10 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   const size_t R = static_cast<size_t>(buf_rows());
   head_->wait();
   if (!lp_tgt_) {
+    for (int c = 0; c < nc_; ++c) {  // drain the side and copy queues too before the pinned and device allocations (see logits)
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait_and_throw();
+      fab_.copy(static_cast<size_t>(c)).wait();
+    }
     lp_tgt_ = static_cast<int32_t *>(fab_.alloc_host(R * 4));
     lp_xt_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * R * 4));
     for (int c = 0; c < nc_; ++c) {
