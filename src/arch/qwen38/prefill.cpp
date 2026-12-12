@@ -33,6 +33,7 @@
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "model_internal.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/kv_capacity_error.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -49,7 +50,7 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
   if (!sq.pf_committed && sq.last_rows > 0 && sq.path != 0)  // the many-row GDN replays a chain
     throw std::logic_error("qwen38 model: a prefill after a tree step that kept a branch (step one row first)");
   if (n < 1) throw std::invalid_argument("qwen38 model: prefill of no tokens");
-  if (sq.pos + n > cap_) throw std::runtime_error("qwen38 model: the prompt outgrew the KV capacity");
+  if (sq.pos + n > cap_) throw util::KvCapacityError(sq.pos, n, cap_);
   for (int r0 = 0; r0 < n; r0 += opt_.prefill_chunk) {
     const int m = std::min(opt_.prefill_chunk, n - r0);
     pf_start(tokens + r0, m, r0, on_rows, r0 + m < n ? tokens[r0 + m] : next_after);
@@ -93,7 +94,7 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
   if (!sq.pf_committed && sq.last_rows > 0 && sq.path != 0)  // the many-row GDN replays a chain
     throw std::logic_error("qwen38 model: a prefill after a tree step that kept a branch (step one row first)");
   if (n < 1 || n > opt_.prefill_chunk) throw std::invalid_argument("qwen38 model: prefill_begin takes 1..prefill_chunk tokens");
-  if (sq.pos + n > cap_) throw std::runtime_error("qwen38 model: the prompt outgrew the KV capacity");
+  if (sq.pos + n > cap_) throw util::KvCapacityError(sq.pos, n, cap_);
   pf_start(tokens, n, 0, {}, next_after);
 }
 

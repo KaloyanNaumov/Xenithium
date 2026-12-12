@@ -401,6 +401,7 @@ class Backend final : public serve::Backend {
   void drain() override { model_->drain(); }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    be.prepin();  // every snapshot's host buffers pinned before the listener opens or a request runs
     if (!warmup) return;
     Model &m = *model_;
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();

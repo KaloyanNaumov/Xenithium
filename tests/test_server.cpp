@@ -749,6 +749,22 @@ class FakeModel final : public core::StepModel {
     ++idle_calls;
     return 0;
   }
+  // Prefix-cache startup pinning hook (prepin_total == 0 disables it for existing tests).
+  int prepin_total = 0;
+  std::atomic<int> prepin_done{0};
+  std::atomic<int> prepin_gate{1};
+  std::atomic<int> prefills_before_pin{0};
+  int snap_prepin(int n) override {
+    if (prepin_total <= 0) return 0;
+    int done = 0;
+    while (done < n && prepin_done.load() < prepin_total) {
+      while (!prepin_gate.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      prepin_done.fetch_add(1);
+      ++done;
+    }
+    return done;
+  }
+  bool snap_prepin_done() const override { return prepin_done.load() >= prepin_total; }
   void kv_check(int s, size_t positions) {
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
@@ -756,6 +772,7 @@ class FakeModel final : public core::StepModel {
   }
   std::vector<int> held_pages_;
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
+    if (prepin_total > 0 && prepin_done.load() < prepin_total) prefills_before_pin.fetch_add(1);
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s)) ++errors;
     auto &h = hist_[static_cast<size_t>(s)];
     check_resume(s, t[0]);
@@ -3283,6 +3300,7 @@ struct RecEngine final : core::Engine {
   void cancel(uint64_t id) override { stub.cancel(id); }
   core::Stats stats() const override { return stub.stats(); }
   const core::ModelInfo &model() const override { return stub.model(); }
+  bool ready() const override { return stub.ready(); }
 };
 
 // A local http server for media URL cases: GET path -> body (404 otherwise), one connection at a time.
@@ -4162,6 +4180,110 @@ void test_prefix_mark(const std::string &tokdir) {
   expect(ok, "server: a chat request's prefix mark is its last <|im_start|> (" + std::to_string(got.empty() ? -2 : got[0].second) + " of " + std::to_string(want) +
                  "; status " + std::to_string(st1) + " / " + std::to_string(st2) + ", " + std::to_string(got.size()) + " submits, token " + std::to_string(ims) +
                  "), a completion has none");
+}
+
+// /health and /ping must return 503 until startup prefix-cache host-buffer pinning finishes, and any early
+// generation request must wait until all snapshot host buffers are pinned before running prefill.
+void test_health_readiness(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  {
+    FakeModel fm(2, 4096, 16, kVocab);
+    fm.snap_cap = 4;
+    fm.prepin_total = 4;
+    fm.prepin_gate = 0;  // hold inside snap_prepin until released
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {tok.token_id("<|im_end|>")};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    core::BatchEngine be(fm, bc);
+    expect(!be.ready(), "readiness: BatchEngine is not ready while prefix-cache snapshots are unpinned");
+    Running r;
+    start_server(r, be, tok, chat.get());
+    const auto h1 = xenithium::http::request("GET", r.base + "/health", "", 10);
+    const auto p1 = xenithium::http::request("GET", r.base + "/ping", "", 10);
+    expect(h1.status == 503 && h1.body.find("loading") != std::string::npos,
+           "readiness: /health returns 503 while pinning runs (status " + std::to_string(h1.status) + ")");
+    expect(p1.status == 503, "readiness: /ping returns 503 while pinning runs (status " + std::to_string(p1.status) + ")");
+
+    // Send a request before pinning completes: it must wait for pinning rather than racing into prefill.
+    int req_status = 0;
+    std::thread req_th([&] {
+      (void)post(r.base + "/v1/chat/completions",
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", &req_status);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    expect(fm.prefills == 0 && fm.prefills_before_pin.load() == 0,
+           "readiness: early request waits for prefix-cache pinning before prefill runs");
+
+    fm.prepin_gate = 1;
+    req_th.join();
+    const auto h2 = xenithium::http::request("GET", r.base + "/health", "", 10);
+    const auto p2 = xenithium::http::request("GET", r.base + "/ping", "", 10);
+    expect(req_status == 200 && fm.prepin_done.load() == 4 && fm.prefills > 0 && fm.prefills_before_pin.load() == 0,
+           "readiness: early request succeeds after all 4 snapshots finish pinning (status " + std::to_string(req_status) +
+               ", pinned " + std::to_string(fm.prepin_done.load()) + ", before_pin " + std::to_string(fm.prefills_before_pin.load()) + ")");
+    expect(h2.status == 200 && p2.status == 200 && be.ready(),
+           "readiness: /health and /ping return 200 once pinning completes");
+    r.srv->stop();
+    r.th.join();
+    be.stop();
+  }
+  {
+    // With warm_up(), pinning completes during warm-up so /health is 200 immediately when the server listens.
+    FakeModel fm(2, 4096, 16, kVocab);
+    fm.snap_cap = 3;
+    fm.prepin_total = 3;
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {tok.token_id("<|im_end|>")};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    core::BatchEngine be(fm, bc);
+    core::SamplingParams sp;
+    sp.temperature = 0;
+    sp.max_tokens = 2;
+    be.warm_up({{{tok.encode("hi"), sp}}});
+    expect(be.ready() && fm.prepin_done.load() == 3 && fm.prefills_before_pin.load() == 0,
+           "readiness: warm_up pins all snapshots before any warm-up prefill and marks engine ready");
+    Running r;
+    start_server(r, be, tok, chat.get());
+    const auto h = xenithium::http::request("GET", r.base + "/health", "", 10);
+    expect(h.status == 200, "readiness: /health is 200 immediately after warm_up");
+    r.srv->stop();
+    r.th.join();
+    be.stop();
+  }
+  {
+    // The backend's start pins synchronously (BatchEngine::prepin) before the listener opens: no request ever sees a
+    // snapshot buffer pinned on demand, and /health is 200 from the first probe.
+    FakeModel fm(2, 4096, 16, kVocab);
+    fm.snap_cap = 5;
+    fm.prepin_total = 5;
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {tok.token_id("<|im_end|>")};
+    bc.log_interval_s = 0;
+    bc.prefix_cache = true;
+    core::BatchEngine be(fm, bc);
+    expect(!be.ready(), "readiness: not ready before the start's prepin");
+    const int pinned = be.prepin();
+    expect(pinned == 5 && fm.prepin_done.load() == 5 && be.ready() && be.prepin() == 0,
+           "readiness: prepin() pins all 5 snapshots on the calling thread, ready() follows, a second call pins none (" + std::to_string(pinned) + ")");
+    Running r;
+    start_server(r, be, tok, chat.get());
+    const auto h = xenithium::http::request("GET", r.base + "/health", "", 10);
+    int st = 0;
+    (void)post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", &st);
+    expect(h.status == 200 && st == 200 && fm.prefills_before_pin.load() == 0,
+           "readiness: /health 200 and a first request served with every snapshot already pinned (" + std::to_string(h.status) + " / " + std::to_string(st) + ")");
+    r.srv->stop();
+    r.th.join();
+    be.stop();
+  }
 }
 
 void test_server(const std::string &tokdir) {
@@ -6121,6 +6243,7 @@ int main() {
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
+  test_health_readiness(dir);
   test_prefix_mark(dir);
   test_context_error(dir);
   test_images(dir);
