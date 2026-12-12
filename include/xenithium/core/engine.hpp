@@ -26,6 +26,7 @@
 #include "xenithium/core/kv_offload.hpp"
 #include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/core/ple_cache.hpp"
+#include "xenithium/core/request_facts.hpp"
 
 namespace xenithium::core {
 
@@ -138,6 +139,9 @@ struct Event {
   uint8_t drafted = 0;
   uint8_t accepted = 0;
   DraftSource draft_source = DraftSource::drafter;
+  // Once, on the request's last event, when it ran on a slot (null on every other event, and on a request that never ran): what the
+  // engine counted for this request alone (core/request_facts.hpp). A pointer, so an event of a step carries 16 bytes for it.
+  std::shared_ptr<const RequestFacts> facts;
 };
 
 class EventSink {

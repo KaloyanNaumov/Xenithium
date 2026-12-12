@@ -634,6 +634,7 @@ class Model {
     i.bytes_in = static_cast<uint64_t>(x_st_.bytes_in), i.bytes_out = static_cast<uint64_t>(x_st_.bytes_out);
     i.hot_experts = static_cast<uint64_t>(x_st_.hot_experts), i.experts = static_cast<uint64_t>(x_st_.experts);
     i.plan = plan_info_;
+    i.host_s = x_st_.host_ms * 1e-3;
     return i;
   }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only

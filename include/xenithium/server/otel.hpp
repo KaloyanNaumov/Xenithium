@@ -30,6 +30,8 @@
 #include <variant>
 #include <vector>
 
+#include "xenithium/core/request_facts.hpp"
+
 namespace xenithium::server::otel {
 
 // ---- the parent: W3C Trace Context -------------------------------------------------------------------------------------
@@ -88,6 +90,11 @@ struct RequestTrace {
   int64_t steps = 0;                   // engine steps that gave it tokens
   int64_t spec_steps = 0;              // of them, speculative steps
   int64_t drafted_tokens = 0, accepted_tokens = 0;  // drafts proposed / accepted over those steps
+  int64_t spec_depth_max = 0;          // the most drafts one step of it carried
+  // What the engine counted for the request alone (core/request_facts.hpp), summed over its choices; null when the engine sent none
+  // (a request cancelled before its last event reached the server, an engine without them): the xenithium.* attributes that come
+  // from them are then left out, not written as zeros.
+  std::optional<core::RequestFacts> facts;
   std::string finish;                  // "stop", "length", "abort" or "error"
   std::optional<TraceContext> parent;  // the request's traceparent, when it sent a valid one
 };

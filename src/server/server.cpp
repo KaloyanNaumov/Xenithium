@@ -442,6 +442,9 @@ struct Server::Impl final : core::EventSink {
     // For the request's span (OTLP): the speculative steps that gave it tokens, and their drafts proposed / accepted.
     int32_t spec_steps = 0;
     int64_t drafted = 0, accepted = 0;
+    int32_t draft_depth_max = 0;                      // the most drafts one of its steps carried
+    std::shared_ptr<const core::RequestFacts> facts;  // what the engine counted for it alone (its last event; null until then)
+    bool engine_cancelled = false;                    // the server ended it (a stop string) and cancelled the engine request: its last event comes later
     const char* finish = "stop";
     text::Detokenizer detok;
     text::StopMatcher stop;
@@ -568,6 +571,16 @@ struct Server::Impl final : core::EventSink {
   // Request spans (Config::otlp_traces_endpoint; null = off): the exporter owns a thread and a bounded queue.
   std::unique_ptr<otel::Exporter> exporter;
   std::atomic<uint64_t> otel_unsampled{0};  // spans of requests whose traceparent said "not sampled"
+  // A choice the server ended on a stop string is cancelled in the engine, whose last event for it (with its facts) comes a loop
+  // later, when the request is finished here: its span waits for that event (late_spans, by group id; late_by_engine, engine id ->
+  // group id). Bounded: a full table exports the span without the facts.
+  struct LateSpan {
+    otel::RequestTrace t;
+    int waiting = 0;  // choices whose last event has not come
+  };
+  static constexpr size_t kLateSpansMax = 1024;
+  std::unordered_map<uint64_t, LateSpan> late_spans;
+  std::unordered_map<uint64_t, uint64_t> late_by_engine;
 
   // The Han mask's decisions (Config::cjk_mask): requests masked, and unmasked by the rule that said so.
   static constexpr const char* kCjkRules[] = {"explicit", "default-off", "auto-latest-user-han", "auto-asked-chinese", "auto-prompt-han"};
@@ -651,7 +664,10 @@ struct Server::Impl final : core::EventSink {
 
   ~Impl() override {
     stop_prepare();
-    if (exporter) exporter->stop();  // sends what is queued (one pass), then the thread ends
+    if (exporter) {
+      for (auto& [key, late] : late_spans) exporter->submit(otel::build_span(late.t));  // the engine's last events will not come
+      exporter->stop();                                                                  // sends what is queued (one pass), then the thread ends
+    }
     for (Conn* c : conns) {
       if (c->fd >= 0) ::close(c->fd);
       delete c;
@@ -1466,10 +1482,44 @@ struct Server::Impl final : core::EventSink {
       t.spec_steps += ch->spec_steps;
       t.drafted_tokens += ch->drafted;
       t.accepted_tokens += ch->accepted;
+      t.spec_depth_max = std::max<int64_t>(t.spec_depth_max, ch->draft_depth_max);
+      if (ch->facts) {  // the choices' facts add up
+        if (!t.facts) t.facts.emplace();
+        t.facts->merge(*ch->facts);
+      }
     }
     t.finish = r.finish;
     t.parent = g.parent;
+    int waiting = 0;
+    for (const auto& ch : g.choices) waiting += ch->engine_cancelled && !ch->facts;
+    if (waiting > 0 && late_spans.size() < kLateSpansMax) {  // its engine facts are still on their way
+      LateSpan& late = late_spans[g.id];
+      late.t = std::move(t);
+      late.waiting = waiting;
+      for (const auto& ch : g.choices)
+        if (ch->engine_cancelled && !ch->facts) late_by_engine[ch->engine_id] = g.id;
+      return;
+    }
     exporter->submit(otel::build_span(t));
+  }
+
+  // The last event of an engine request the server had cancelled (see late_spans): its facts complete the request's span.
+  void late_facts(const core::Event& ev) {
+    if (ev.finish == core::Finish::none) return;
+    const auto it = late_by_engine.find(ev.id);
+    if (it == late_by_engine.end()) return;
+    const uint64_t key = it->second;
+    late_by_engine.erase(it);
+    const auto sp = late_spans.find(key);
+    if (sp == late_spans.end()) return;
+    LateSpan& late = sp->second;
+    if (ev.facts) {
+      if (!late.t.facts) late.t.facts.emplace();
+      late.t.facts->merge(*ev.facts);
+    }
+    if (--late.waiting > 0) return;
+    if (exporter) exporter->submit(otel::build_span(late.t));
+    late_spans.erase(sp);
   }
 
   // GET /version: the build's `git describe` (a release build: its tag, "v0.2.0"; between releases
@@ -2914,7 +2964,10 @@ struct Server::Impl final : core::EventSink {
   // stream writes the step's accepted drafts and the model's own tokens as chunks of their own.
   void on_engine_event(const core::Event& ev) {
     const auto sit = slots.find(ev.id);
-    if (sit == slots.end()) return;
+    if (sit == slots.end()) {
+      if (!late_by_engine.empty()) late_facts(ev);
+      return;
+    }
     Gen& g = *sit->second.first;
     Choice& ch = *g.choices[sit->second.second];
     if (!ch.done) note_progress(ch, ev);
@@ -2925,10 +2978,12 @@ struct Server::Impl final : core::EventSink {
   void note_progress(Choice& ch, const core::Event& ev) {
     ch.completion_tokens += ev.n;
     if (ev.queue_s >= 0) ch.queue_s = ev.queue_s;
+    if (ev.facts) ch.facts = ev.facts;
     if (ev.n == 0) return;
     ++ch.steps;
     if (ev.drafted > 0) {
       ++ch.spec_steps;
+      ch.draft_depth_max = std::max<int32_t>(ch.draft_depth_max, ev.drafted);
       ch.drafted += ev.drafted;
       ch.accepted += ev.accepted;
     }
@@ -3189,7 +3244,10 @@ struct Server::Impl final : core::EventSink {
     // This choice is over.
     ch.done = true;
     slots.erase(sit);
-    if (!final_event && c) engine.cancel(ch.engine_id);  // a stop string ended it: free the slot now
+    if (!final_event && c) {  // a stop string ended it: free the slot now
+      engine.cancel(ch.engine_id);
+      ch.engine_cancelled = true;
+    }
     if (--g.remaining > 0) return;
 
     // Last choice: finish the response.

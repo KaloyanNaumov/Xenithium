@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +36,8 @@ struct StubConfig {
   // (up to its last token), reported on its first event and counted in the prefix-cache stats
   bool prefix_cache = false;
   AdmissionConfig admission;
+  // Sent on every request's last event as the engine's facts of the request (null: none), for tests of what the server does with them.
+  std::shared_ptr<const RequestFacts> request_facts;
 };
 
 class StubEngine final : public Engine {
