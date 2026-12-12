@@ -273,12 +273,11 @@ request are refused, naming both. Only the names this engine's clients and servi
 
 The flag aliases show beside the native flag in `--help` and in `server-env.md`; the explicit command line prints the
 native one. A request with both spellings gets 400, `"cjk_mask and vllm_xargs.cjk_mask are the same request field: send
-one"`. The names that are already vLLM's (`--served-model-name`, `--chat-template`, `--host`, `--port`, `--model`,
-`top_k`, `min_p`, `repetition_penalty`, `logprobs`, `prompt_logprobs`, `return_tokens_as_token_ids`,
+one"`. The names that are already vLLM's (`--served-model-name`, `--chat-template`, `--host`, `--port`, `--model`, `--max-num-batched-tokens`, `--max-num-partial-prefills`,
+`--long-prefill-token-threshold`, `top_k`, `min_p`, `repetition_penalty`, `logprobs`, `prompt_logprobs`, `return_tokens_as_token_ids`,
 `chat_template_kwargs`, `reasoning_effort`, `thinking_token_budget`) need no alias.
 
-Not aliased, the meaning differs: `--kv-cache-dtype` (vLLM's dtypes, not `--kv`'s layouts), `--max-num-batched-tokens` (a
-step's token budget; `--prefill-chunk` is the prompt chunk), `--enable-prefix-caching` (a block cache; `--prefix-cache`
+Not aliased, the meaning differs: `--kv-cache-dtype` (vLLM's dtypes, not `--kv`'s layouts), `--enable-prefix-caching` (a block cache; `--prefix-cache`
 keeps sequence-state snapshots), `--scheduling-policy` (`--queue-policy fifo|sjf`), `--api-key` (`--api-keys-file`,
 `--admin-token`), `--allowed-origins` (a list; `--cors-origin` is one origin), `--language-model-only` (`--vision 0`),
 `--speculative-config` (the drafter flags).

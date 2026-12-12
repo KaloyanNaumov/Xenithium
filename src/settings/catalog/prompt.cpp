@@ -9,6 +9,9 @@ namespace {
 
 constexpr Choice kPrefillChunkChoices[] = {{"0", "arch default"}, {"512"}, {"1024"}, {"2048"}, {"4096"}};
 constexpr Choice kPrefillStallMsChoices[] = {{"0", "whole chunks"}, {"100"}, {"150"}};
+constexpr Choice kMaxNumBatchedTokensChoices[] = {{"0", "off (the stall budget)"}, {"512"}, {"1024"}, {"2048"}, {"4096"}};
+constexpr Choice kMaxNumPartialPrefillsChoices[] = {{"1", "one prompt at a time"}, {"2"}, {"4"}, {"8"}};
+constexpr Choice kLongPrefillThresholdChoices[] = {{"0", "off"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kPrefillPartMsChoices[] = {{"-1", "arch default"}, {"0", "whole calls"}, {"6"}, {"12"}, {"25"}, {"90"}};
 constexpr Choice kPrefillMergeChoices[] = {{"1", "off (a call per prompt)"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"64"}, {"128"}};
@@ -51,6 +54,43 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (lower, above 0): + smoothness of the running streams.\n"
          "Takes (lower, above 0): - time to first token of the new request."},
+    {.key = "XEN_MAX_NUM_BATCHED_TOKENS", .flag = "--max-num-batched-tokens", .label = "Prefill tokens per loop", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .choices = kMaxNumBatchedTokensChoices}, .bind = bind<&serve::Options::max_num_batched_tokens>(), .unit = "tokens", .value_hint = "N",
+     .brief = "While other streams are generating, a prompt is read in calls of this many tokens less the rows the streams' own step carries (a token "
+         "and its drafts per stream). vLLM's chunked-prefill budget. A call has a fixed cost (the weights and the cold experts are read once per call), "
+         "so a small call reads few prompt tokens per second: the time budget `--prefill-stall-ms` can land on the smallest call and starve the prompt.\n"
+         "\n"
+         "`0`  off: `--prefill-stall-ms` sizes the call\n"
+         "`1024`  one call is a few hundred ms at most; the streams step between calls\n"
+         "`4096`  the whole chunk: the fastest prompt, the longest pauses\n"
+         "\n"
+         "Gives (bigger): + prompt reading speed beside running streams.\n"
+         "Takes (bigger): - smoothness of the running streams (they step once between calls).\n"
+         "Note: replaces `--prefill-stall-ms` while above 0. Calls of a prompt read with nothing decoding stay whole chunks. The call stays a multiple of "
+         "64 tokens and within `--prefill-chunk`."},
+    {.key = "XEN_MAX_NUM_PARTIAL_PREFILLS", .flag = "--max-num-partial-prefills", .label = "Prompts in flight", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 64, .choices = kMaxNumPartialPrefillsChoices}, .bind = bind<&serve::Options::max_num_partial_prefills>(), .unit = "prompts",
+     .value_hint = "N",
+     .brief = "How many waiting prompts are read at once: this many (the ones with the fewest tokens left) take the prefill calls in turn, the one "
+         "served longest ago first, so their first tokens come close together. vLLM's `max_num_partial_prefills`.\n"
+         "\n"
+         "`1`  the prompt with the fewest tokens left is read to its end, then the next: first tokens one after another\n"
+         "`4`  four prompts in turn\n"
+         "\n"
+         "Gives (more): + a short prompt is not held up by a long one; + first tokens of equal prompts arrive together.\n"
+         "Takes (more): - the mean time to first token of equal prompts (all wait for the last call); the read-ahead of the next call's cold experts "
+         "is skipped while prompts take turns."},
+    {.key = "XEN_LONG_PREFILL_TOKEN_THRESHOLD", .flag = "--long-prefill-token-threshold", .label = "Long prompt call size", .group = Group::prompt,
+     .kind = Kind::integer, .bounds = {.lo = 0, .choices = kLongPrefillThresholdChoices}, .bind = bind<&serve::Options::long_prefill_token_threshold>(),
+     .unit = "tokens", .value_hint = "N",
+     .brief = "A prompt longer than this many tokens is read at most this many tokens per call beside running streams, so shorter prompts and the "
+         "streams get their turn sooner. vLLM's `long_prefill_token_threshold`.\n"
+         "\n"
+         "`0`  off\n"
+         "\n"
+         "Gives (lower): + shorter prompts and the streams are not held behind a long call.\n"
+         "Takes (lower): - reading speed of the long prompt (more calls, each with its fixed cost).\n"
+         "Note: applies beside running streams only, and never below 64 tokens."},
     {.key = "XEN_PREFILL_PART_MS", .flag = "--prefill-part-ms", .label = "Prefill part length", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = -1, .choices = kPrefillPartMsChoices}, .bind = bind<&serve::Options::prefill_part_ms>(), .unit = "ms", .value_hint = "MS",
      .brief = "Splits a long prompt's processing into parts of about this many ms, with a generation step for the other streams in between, so running "

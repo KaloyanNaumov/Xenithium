@@ -1718,6 +1718,112 @@ void test_join_step() {
   }
 }
 
+// Prefill beside a decoding stream under vLLM's chunked-prefill knobs (BatchConfig: max_num_batched_tokens,
+// max_num_partial_prefills, long_prefill_token_threshold) against the time budget (prefill_stall_ms).
+void test_prefill_interleave() {
+  const int V = kVocab;
+  struct Out {
+    std::vector<FakeModel::PfCall> log;
+    std::vector<int32_t> t2, t3;
+    int errors = 0;
+  };
+  // a stream decodes all along; two 500-token prompts arrive together; each call costs 15 ms + 0.02 ms per row, so a
+  // stall budget of 10 ms is under the fixed cost (the engine falls to its 64-row floor)
+  auto run = [&](int tokens, int partial, int longth) {
+    FakeModel fm(3, 8192, 256, V);
+    fm.pf_us_fixed = 15000;
+    fm.pf_us_row = 20;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_stall_ms = 10;
+    bc.max_num_batched_tokens = tokens;
+    bc.max_num_partial_prefills = partial;
+    bc.long_prefill_token_threshold = longth;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 10;
+    e.submit(2, prompt_of(9, 500), p);
+    e.submit(3, prompt_of(10, 500), p);
+    c.wait(2);
+    c.wait(3);
+    e.cancel(1);
+    e.stop();
+    Out o;
+    o.log = fm.pf_log;
+    o.t2 = c.toks[2];
+    o.t3 = c.toks[3];
+    o.errors = fm.errors;
+    return o;
+  };
+  auto calls_of = [](const Out &o, int slot) {
+    std::vector<int> n;
+    for (const auto &pc : o.log)
+      if (pc.slot == slot) n.push_back(pc.n);
+    return n;
+  };
+  auto changes = [](const Out &o) {  // how often consecutive calls (the stream's own slot 0 left out) change slot
+    int ch = 0, last = -1;
+    for (const auto &pc : o.log) {
+      if (pc.slot == 0) continue;
+      if (last >= 0 && pc.slot != last) ++ch;
+      last = pc.slot;
+    }
+    return ch;
+  };
+  auto max_n = [](const Out &o) {
+    int m = 0;
+    for (const auto &pc : o.log)
+      if (pc.slot != 0) m = std::max(m, pc.n);
+    return m;
+  };
+  auto count = [](const Out &o) {
+    int n = 0;
+    for (const auto &pc : o.log) n += pc.slot != 0;
+    return n;
+  };
+  const Out old = run(0, 1, 0);
+  const Out tok = run(192, 1, 0);
+  const Out turn = run(192, 2, 0);
+  const Out lng = run(192, 1, 64);
+  expect(max_n(old) <= 64, "interleave: the time budget under a call's fixed cost reads 64 rows per call (the defect), " + std::to_string(count(old)) + " calls");
+  expect(max_n(tok) == 128 && count(tok) * 3 <= count(old) * 2, "interleave: max_num_batched_tokens 192 reads 128 rows per call (192 less the stream's row, whole 64s): " +
+                                                                        std::to_string(count(tok)) + " calls against " + std::to_string(count(old)));
+  int rows_tok = 0;
+  for (int n : calls_of(tok, 1)) rows_tok += n;
+  for (int n : calls_of(tok, 2)) rows_tok += n;
+  expect(rows_tok == 1000, "interleave: every prompt row is read once (1,000 rows)");
+  // the decode step runs between prefill calls: the model's step counter rises from one prefill call to the next
+  bool stepped = true;
+  int prev_steps = -1;
+  for (const auto &pc : tok.log) {
+    if (pc.slot == 0) continue;
+    if (prev_steps >= 0) stepped &= pc.steps_before > prev_steps;
+    prev_steps = pc.steps_before;
+  }
+  expect(stepped, "interleave: a decode step between every two prefill calls (the stream is not held)");
+  expect(changes(tok) <= 2, "interleave: one prompt in flight (K=1): the prompts are read one after the other, " + std::to_string(changes(tok)) + " slot changes");
+  expect(changes(turn) >= 5, "interleave: max_num_partial_prefills 2: the two prompts take the calls in turn, " + std::to_string(changes(turn)) + " slot changes");
+  expect(max_n(lng) == 64 && count(lng) > count(tok), "interleave: long_prefill_token_threshold 64: a 500-token prompt reads 64 rows per call");
+  expect(tok.t2 == old.t2 && tok.t3 == old.t3 && turn.t2 == old.t2 && turn.t3 == old.t3 && lng.t2 == old.t2 && lng.t3 == old.t3,
+         "interleave: the tokens of each prompt are the same under every policy");
+  expect(old.errors == 0 && tok.errors == 0 && turn.errors == 0 && lng.errors == 0, "interleave: no slot misuse");
+  expect(old.t2.size() == 10 && old.t3.size() == 10, "interleave: both prompts finished");
+}
+
 // One prefill call for several waiting prompts (BatchConfig:prefill_merge).
 void test_prefill_merge() {
   const int V = kVocab;
@@ -6476,6 +6582,7 @@ int main() {
   test_early_events();
   test_join_step();
   test_prefill_merge();
+  test_prefill_interleave();
   test_kv_pool();
   test_kv_lend_park();
   test_kv_cached_free();
