@@ -6368,6 +6368,8 @@ void test_stop_wait() {
   expect(late == sv::StopWait::late && took >= 100 && took < 1500, "stop wait: a drain that hangs is late at the limit (" + std::to_string(took) + " ms)");
   release->set_value();  // the hung drain's thread ends before the test does
   ended_f.wait();
+}
+
 // Who is an admin on a loopback connection: a program of this machine, not whatever a loopback peer relays. A proxy's
 // forwarding header, a web page's Origin or a Host that is a DNS name takes the loopback right away; the admin token
 // still works; XEN_LOOPBACK_ADMIN=0 leaves the token as the only way.
