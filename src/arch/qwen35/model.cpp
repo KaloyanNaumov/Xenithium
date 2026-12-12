@@ -1789,12 +1789,29 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {  // every paged KV 
 void Model::kv_copy_pairs(const std::vector<int32_t> &pairs) {  // [n src pages][n dst pages], every card, waits
   const int n = static_cast<int>(pairs.size() / 2);
   if (n < 1) return;
+  // an exception below must not unwind (freeing the caller's `pairs`) while a queue's copy still reads them
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    size_t nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (size_t c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, cards_.size(), drained};
   for (size_t c = 0; c < cards_.size(); ++c) {
     auto &q = fab_.compute(c);
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4);
     k::kv_copy_pages(q, kv_page_bufs(static_cast<int>(c)), fork_pages_[c], fork_pages_[c] + n, n);
   }
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();  // the pairs live in host memory here
+  drained = true;
 }
 
 // Before a slot writes at position pos (its row pos - 1 too: the drafter KV of the row before a call), its shared
@@ -3253,16 +3270,37 @@ bool Model::pf_step(int layers) {
         fab_.compute(c).memcpy(cards_[c]->pf_res + s * sl, head_->card(static_cast<int>(c)).res, static_cast<size_t>(rows[s]) * H * 2);
     }
   }
-  for (size_t c = 0; c < C; ++c) {
-    auto &q = fab_.compute(c);
-    q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
-    q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
-    if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);  // (host rows kept to the chunk's end)
-    if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
-                          // takes no image row): position + delta, as their attention rope rows
-      const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
-      trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
+  {
+    // The small pageable host-to-device copies (pos, acc, the rope rows) are waited before the layers run, so an
+    // exception while the layers are submitted never destroys the stack-local pos / acc under a queued copy.
+    bool drained = false;
+    struct DrainGuard {
+      Fabric &fab;
+      size_t nc;
+      bool &done;
+      ~DrainGuard() {
+        if (done) return;
+        for (size_t c = 0; c < nc; ++c) {
+          try {
+            fab.compute(c).wait();
+          } catch (...) {
+          }
+        }
+      }
+    } guard{fab_, C, drained};
+    for (size_t c = 0; c < C; ++c) {
+      auto &q = fab_.compute(c);
+      q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
+      q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
+      if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);  // (host rows kept to the chunk's end)
+      if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
+                            // takes no image row): position + delta, as their attention rope rows
+        const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
+        trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
+      }
     }
+    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
+    drained = true;
   }
   mark(pf_prof_.embed);
   if (lh_.level > 0)  // the embedded rows, and the slices' position / accept words as the kernels will read them (host copies above)
