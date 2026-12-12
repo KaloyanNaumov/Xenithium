@@ -2,6 +2,7 @@
 //
 // Decode/verify uses one work-group per (row, query head) for the short convolution, cache update and relative attention.
 // Prefill uses the same cache epilogue, then 8-query x 16-key XMX tiles and a sink/gate merge over the key ranges.
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/kernels/attention/inkling2.hpp"
 
 #include <cmath>
@@ -134,7 +135,7 @@ void prefill_parts(sycl::queue &q, const I2AttnShape &shape, int T, int p0, int 
   const int *device_pos = shape.device_pos;
   const bool global = shape.global;
   const size_t groups = static_cast<size_t>((T + rows - 1) / rows) * hq * splits;
-  q.parallel_for<I2AttnPrefillK>(sycl::nd_range<1>(groups * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  i2_trace_queue(q, "I2AttnPrefillK").parallel_for<I2AttnPrefillK>(sycl::nd_range<1>(groups * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<(correction_at + rows) * sizeof(float)>();
     const int group = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
     const int split = group % splits, h = (group / splits) % hq, kvh = h / kG;
@@ -240,7 +241,7 @@ sycl::event i2_attn_prep(sycl::queue &q, const I2AttnShape &shape, int T, int64_
   // The items read ring slots of positions pos0 - 3 .. pos0 - 1 and the rows write slots of pos0 .. pos0 + T - 1: with
   // at most 13 rows the two sets are disjoint and the items store their own raw rows.
   const bool store_here = T <= kI2ConvSlots - (kTaps - 1);
-  sycl::event ev = q.parallel_for<I2AttnPrepK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hkv * 2, 2), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  sycl::event ev = i2_trace_queue(q, "I2AttnPrepK").parallel_for<I2AttnPrepK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hkv * 2, 2), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const int grp = static_cast<int>(it.get_group(0)), sub = static_cast<int>(it.get_local_id(0));
     const int r = grp / Hkv, g = grp % Hkv;
     const int p = (device_pos ? *device_pos : p0) + r;
@@ -288,7 +289,7 @@ sycl::event i2_attn_decode(sycl::queue &q, const I2AttnShape &shape, int T, int6
   const int ldkv = shape.kv_cols(), ldq = shape.q_cols(), p0 = static_cast<int>(pos0);
   const bool global = shape.global;
   const int *device_pos = shape.device_pos;
-  return q.parallel_for<I2AttnDecodeK>(sycl::nd_range<1>(static_cast<size_t>(T) * hq * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2AttnDecodeK").parallel_for<I2AttnDecodeK>(sycl::nd_range<1>(static_cast<size_t>(T) * hq * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<denom_at + WG * sizeof(float)>();
     const int group = static_cast<int>(it.get_group(0)), lane = static_cast<int>(it.get_local_id(0));
     const int r = group / hq, h = group % hq, g = h / kG, first = device_pos ? *device_pos : p0, p = first + r;
@@ -379,7 +380,7 @@ sycl::event i2_attn(sycl::queue &q, const I2AttnShape &shape, int T, int64_t pos
 
   // The pieces. A row with fewer pieces than the launch's largest row leaves its last pieces empty.
   if (T >= 16) prefill_parts(q, shape, T, p0, S, qout, rout, rel_table, kcache, vcache, part);
-  else q.parallel_for<I2AttnPartK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hkv * S, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  else i2_trace_queue(q, "I2AttnPartK").parallel_for<I2AttnPartK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hkv * S, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const int s = static_cast<int>(gid % S);
     const int g = static_cast<int>((gid / S) % Hkv);
@@ -443,7 +444,7 @@ sycl::event i2_attn(sycl::queue &q, const I2AttnShape &shape, int T, int64_t pos
   });
 
   // The merge with the sink, then the gate.
-  return q.parallel_for<I2AttnMergeK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hq, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2AttnMergeK").parallel_for<I2AttnMergeK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hq, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const size_t r = gid / Hq, h = gid % Hq;
     const float *yq = qproj + r * ldq;

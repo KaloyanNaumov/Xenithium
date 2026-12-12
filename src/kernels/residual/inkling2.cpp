@@ -1,5 +1,6 @@
 // Xenithium · Inkling 2 residual-path kernels (residual/inkling2.hpp): ESIMD, 128 GRF, 16 columns per instruction.
 // Each kernel keeps the written order of its sums. A row's sum of squares is 16 lane sums that meet in one reduce.
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/kernels/residual/inkling2.hpp"
 
 #include <algorithm>
@@ -52,7 +53,7 @@ sycl::event i2_embed(sycl::queue &q, int T, const int32_t *ids, const I2Bf16 *em
   need(T > 0 && E > 0 && E % kW == 0, "embed: E must be a multiple of 16");
   const int n = E / kW;
   const float inv_e = 1.f / static_cast<float>(E);
-  return q.parallel_for<I2EmbedK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2EmbedK").parallel_for<I2EmbedK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t r = it.get_global_id(0);
     const I2Bf16 *row = embd + static_cast<size_t>(ids[r]) * E;
     const float s = rms_scale(row_ss(row, n), inv_e);
@@ -69,7 +70,7 @@ sycl::event i2_rms(sycl::queue &q, int T, const float *x, int E, float *y) {
   need(T > 0 && E > 0 && E % kW == 0, "rms: E must be a multiple of 16");
   const int n = E / kW;
   const float inv_e = 1.f / static_cast<float>(E);
-  return q.parallel_for<I2RmsK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2RmsK").parallel_for<I2RmsK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t r = it.get_global_id(0);
     const float *xr = x + r * E;
     float *o = y + r * E;
@@ -85,7 +86,7 @@ sycl::event i2_norm(sycl::queue &q, int T, int E, const float *x, const float *w
   need(T > 0 && E > 0 && E % kW == 0, "norm: E must be a multiple of 16");
   const int n = E / kW;
   const float inv_e = 1.f / static_cast<float>(E);
-  return q.parallel_for<I2NormK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2NormK").parallel_for<I2NormK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t r = it.get_global_id(0);
     const float *xr = x + r * E;
     float *o = y + r * E;
@@ -113,7 +114,7 @@ sycl::event i2_mix(sycl::queue &q, int T, int E, int nq, const float *queries, c
   const int n = E / kW;
   const float inv_sqrt_e = 1.f / std::sqrt(static_cast<float>(E));
   const float inv_e = 1.f / static_cast<float>(E);
-  return q.parallel_for<I2MixK>(sycl::nd_range<1>(static_cast<size_t>(T) * nq, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2MixK").parallel_for<I2MixK>(sycl::nd_range<1>(static_cast<size_t>(T) * nq, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const size_t r = gid / nq;
     const int k = static_cast<int>(gid % nq);
@@ -169,7 +170,7 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
   const float inv_e = 1.f / static_cast<float>(E);
   // a[k] = rd * (Wdown[k][0:E] . d) + rm * (Wdown[k][E:2E] . m): one item per (row, k) writes the two dots; item k = 0
   // also writes the row's two RMS factors.
-  q.parallel_for<I2CtrlDownK>(sycl::nd_range<1>(static_cast<size_t>(T) * kCtrlRank, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  i2_trace_queue(q, "I2CtrlDownK").parallel_for<I2CtrlDownK>(sycl::nd_range<1>(static_cast<size_t>(T) * kCtrlRank, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const size_t r = gid / kCtrlRank;
     const int k = static_cast<int>(gid % kCtrlRank);
@@ -189,7 +190,7 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
     }
   });
   // One item per (row, 16 columns): g, f and the blend in place. An item reads only its own columns of d.
-  return q.parallel_for<I2CtrlBlendK>(sycl::nd_range<1>(static_cast<size_t>(T) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2CtrlBlendK").parallel_for<I2CtrlBlendK>(sycl::nd_range<1>(static_cast<size_t>(T) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const size_t r = gid / n;
     const size_t c0 = (gid % n) * kW;
@@ -216,7 +217,7 @@ sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next
   need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates, "invalid next attention mix");
   using i2res::wg;
   const int streams = next.global || next.streams[0].message ? 3 : 1;
-  return q.parallel_for<I2AttnMixCtrlK>(sycl::nd_range<1>(static_cast<size_t>(T) * streams * wg, wg),
+  return i2_trace_queue(q, "I2AttnMixCtrlK").parallel_for<I2AttnMixCtrlK>(sycl::nd_range<1>(static_cast<size_t>(T) * streams * wg, wg),
                                        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<i2res::ctrl_bytes>();
     const int group = it.get_group(0), item = it.get_local_id(0);
@@ -227,7 +228,7 @@ sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next
 sycl::event i2_ffn_route(sycl::queue &q, int T, I2FfnRoute ffn) {
   constexpr int items = i2res::wg;
   need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates, "unsupported FFN mix shape");
-  return q.parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2FfnRouteK").parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<i2res::ctrl_bytes>();
     i2res::ffn_row(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
   });
@@ -240,7 +241,7 @@ sycl::event conv_fixed(sycl::queue &q, int T, int pos0, int C, const float *x_ra
                        float *y, const int *device_pos = nullptr, float *write_hist = nullptr) {
   const int n = C / kW;
   const float inv_s = 0.44721359549995794f;  // 1 / sqrt(5)
-  return q.parallel_for<I2ConvFixedK<Add>>(sycl::nd_range<1>(static_cast<size_t>(T) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2ConvFixedK").parallel_for<I2ConvFixedK<Add>>(sycl::nd_range<1>(static_cast<size_t>(T) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const int r = static_cast<int>(gid / n);
     const size_t c0 = (gid % n) * kW;
@@ -300,7 +301,7 @@ sycl::event i2_conv_store(sycl::queue &q, int T, int64_t pos0, int C, const floa
   const int n = C / kW;
   const int rows = T < kI2ConvSlots ? T : kI2ConvSlots, first = T - rows;
   const int p0 = static_cast<int>(pos0);
-  return q.parallel_for<I2ConvStoreK>(sycl::nd_range<1>(static_cast<size_t>(rows) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2ConvStoreK").parallel_for<I2ConvStoreK>(sycl::nd_range<1>(static_cast<size_t>(rows) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const int r = first + static_cast<int>(gid / n);
     const size_t c0 = (gid % n) * kW;

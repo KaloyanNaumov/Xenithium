@@ -36,6 +36,7 @@ struct ModelOptions {
   bool host_reference = false;
   int host_threads = 0;  // host_reference only: 0 = all cores
   bool graph = true;     // record and replay device steps of 1..8 rows
+  bool trace_kernels = false;  // synchronize and name each eager device submission
 };
 
 // The DSpark taps of one forward call: host FP32 [rows][2304] each, valid until the next forward call.

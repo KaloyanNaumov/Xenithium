@@ -1,3 +1,4 @@
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/kernels/head/inkling2.hpp"
 
 #include <cmath>
@@ -28,7 +29,7 @@ static sycl::event project_tiles(sycl::queue &q, int T, const float *x, const ui
   constexpr int R = kI2HeadTile;
   const int tiles = (rows + R - 1) / R;
   const int blocks = cols / 32;
-  return q.parallel_for<I2HeadTileK<TT>>(sycl::nd_range<1>(static_cast<size_t>((T + TT - 1) / TT) * tiles, 1),
+  return i2_trace_queue(q, "I2HeadTileK").parallel_for<I2HeadTileK<TT>>(sycl::nd_range<1>(static_cast<size_t>((T + TT - 1) / TT) * tiles, 1),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         const int tile = static_cast<int>(it.get_global_id(0) % tiles);
         const int t0 = static_cast<int>(it.get_global_id(0) / tiles) * TT;
@@ -90,7 +91,7 @@ sycl::event i2_head_tiled(sycl::queue &q, int T, const float *x, const uint8_t *
 
 sycl::event i2_head_merge(sycl::queue &q, int T, int tiles, const uint64_t *tile_winners, int32_t *ids) {
   constexpr int lanes = 256;
-  return q.parallel_for<I2HeadMergeK>(sycl::nd_range<1>(static_cast<size_t>(T) * lanes, lanes), [=](sycl::nd_item<1> it) {
+  return i2_trace_queue(q, "I2HeadMergeK").parallel_for<I2HeadMergeK>(sycl::nd_range<1>(static_cast<size_t>(T) * lanes, lanes), [=](sycl::nd_item<1> it) {
     const size_t row = it.get_group(0);
     const int lane = static_cast<int>(it.get_local_id(0));
     uint64_t best = 0;
@@ -103,7 +104,7 @@ sycl::event i2_head_merge(sycl::queue &q, int T, int tiles, const uint64_t *tile
 sycl::event i2_head_argmax(sycl::queue &q, int T, const float *logits, size_t stride, int n, int32_t *ids, int32_t id0) {
   namespace esimd = sycl::ext::intel::esimd;
   if (T < 1 || n < 32) throw std::invalid_argument("i2_head_argmax: T or n (n >= 32)");
-  return q.parallel_for<I2HeadArgmaxK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2HeadArgmaxK").parallel_for<I2HeadArgmaxK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const int t = static_cast<int>(it.get_global_id(0));
     const float *p = logits + static_cast<size_t>(t) * stride;
     float best = -INFINITY;

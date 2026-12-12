@@ -38,6 +38,18 @@ inline constexpr int kI2PackQ8 = 8, kI2PackNvfp4 = 40;  // the pack's tensor typ
 inline constexpr size_t kI2ExpertHead = 64;
 inline constexpr int8_t kI2Fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};  // doubled E2M1
 
+// Binary16 encoding of the doubled E2M1 value. T is an unsigned scalar or an ESIMD vector.
+// Magnitudes 2..7 have consecutive half-exponent/mantissa fields from 0x4000 to 0x4a00.
+// Magnitude 1 encodes 1.0 (0x3c00). Both zero codes produce positive zero.
+template <class T>
+inline T i2_fp4_half_bits(T code) {
+  const T mag = code & 7;
+  const T nonzero = (mag + 7) >> 3;
+  const T normal = (mag + 6) >> 3;
+  return (((mag + 29 + normal) << 9) | ((code & 8) << 12)) * nonzero;
+}
+
+
 // NVFP4's UE4M3 sub-block scale as ggml decodes it: half the value (the codes are doubled); 0 and 0x7F are 0, bit 7 is
 // ignored.
 inline float i2_e4m3_scale(uint8_t x) {

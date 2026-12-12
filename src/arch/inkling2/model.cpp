@@ -21,6 +21,7 @@
 #include <sycl/sycl.hpp>
 
 #include "weights.hpp"
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/arch/inkling2/walk.hpp"
 #include "xenithium/kernels/attention/inkling2.hpp"
 #include "xenithium/kernels/gemm/block_scaled.hpp"
@@ -111,7 +112,10 @@ class DeviceModel final : public Model {
     check_kernel_constants();
     visits_ = walk(d_.layers, d_.core_begin, d_.core_end, d_.passes, d_.block);
     try {
+      kernels::I2KernelTrace trace(opt_.trace_kernels, 0, 0);
+      kernels::i2_trace_queue(dev_.compute(), "upload_weights");
       upload_weights();
+      kernels::i2_trace_queue(dev_.compute(), "alloc_state");
       alloc_state();
     } catch (...) {
       release();
@@ -121,7 +125,10 @@ class DeviceModel final : public Model {
     reset();
   }
   ~DeviceModel() override {
-    drain();
+    // forward and reset surface execution errors. Preserve them if destruction follows a device loss.
+    try { drain(); } catch (const sycl::exception &e) {
+      std::fprintf(stderr, "inkling2: final queue drain: %s\n", e.what());
+    }
     graphs_.clear();
     release();
   }
@@ -173,13 +180,19 @@ class DeviceModel final : public Model {
   template <typename T>
   const T *upload(const T *host, size_t count) {
     T *p = alloc<T>(count);
-    dev_.compute().memcpy(p, host, count * sizeof(T)).wait();
+    dev_.compute().memcpy(p, host, count * sizeof(T)).wait_and_throw();
     return p;
   }
   const float *up(const float *host, int64_t count) { return host ? upload(host, static_cast<size_t>(count)) : nullptr; }
   float *rows(int64_t cols) { return alloc<float>(static_cast<size_t>(opt_.max_rows) * static_cast<size_t>(cols)); }
   void release() {
-    for (void *p : allocs_) dev_.release(p);
+    for (void *p : allocs_) {
+      try {
+        dev_.release(p);
+      } catch (const std::exception &e) {
+        std::fprintf(stderr, "inkling2: freeing device allocation: %s\n", e.what());
+      }
+    }
     allocs_.clear();
   }
 
@@ -252,7 +265,7 @@ class DeviceModel final : public Model {
       L.router = up(s.router, int64_t{d_.experts} * E);
       L.router_bias = up(s.router_bias, d_.experts);
       if (s.msg_query)
-        dev_.compute().memcpy(msg_queries_ + static_cast<size_t>(l - d_.core_begin) * stream_weights, s.msg_query, stream_weights * sizeof(float)).wait();
+        dev_.compute().memcpy(msg_queries_ + static_cast<size_t>(l - d_.core_begin) * stream_weights, s.msg_query, stream_weights * sizeof(float)).wait_and_throw();
       for (int k = 0; k < kernels::kI2Streams; ++k) {
         L.ctrl_down[k] = up(s.ctrl_down[k], int64_t{d_.rank} * 2 * E);
         L.ctrl_gain[k] = up(s.ctrl_gain[k], E * d_.rank);
@@ -465,6 +478,7 @@ void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_o
   int cur = 0, nb = 0, pre_nb = 0, mid_block = 0;
   kernels::i2_embed(q, T, ids_, embd_, embd_norm_, E, h_[cur]);
   for (const Visit &v : visits_) {
+    if (auto *trace = kernels::I2KernelTrace::current) trace->visit = v.visit;
     if (v.layer == d_.core_begin) {
       if (v.pass == 0) {  // every pass starts from the prelude's output and its blocks
         q.memcpy(prelude_, h_[cur], row_bytes);
@@ -486,6 +500,7 @@ void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_o
     cur ^= 1;
   }
 
+  if (auto *trace = kernels::I2KernelTrace::current) trace->visit = -1;
   if (n_out == 0 && !taps) return;
   // the head
   const float *states[kernels::kI2MixMaxStates];
@@ -529,19 +544,21 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
   for (int r = 0; r < T; ++r)
     if (ids[r] < 0 || ids[r] >= d_.vocab) throw std::runtime_error("inkling2: token id " + std::to_string(ids[r]) + " is outside the vocabulary");
   sycl::queue &q = dev_.compute();
+  kernels::I2KernelTrace trace(opt_.trace_kernels, T, pos);
   recorded_ = false;
   constexpr int max_graph_rows = 8;
   std::array<int32_t, 1 + max_graph_rows> input;
-  if (opt_.graph && T <= max_graph_rows) {
+  if (opt_.graph && !opt_.trace_kernels && T <= max_graph_rows) {
     auto &graph = step_graph(T, n_out, taps != nullptr);
     input[0] = static_cast<int32_t>(pos);
     std::copy_n(ids, T, input.data() + 1);
     q.memcpy(step_input_, input.data(), (1 + static_cast<size_t>(T)) * sizeof(int32_t));
     q.ext_oneapi_graph(graph);
   } else {
-    q.memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
+    kernels::i2_trace_queue(q, "copy token IDs").memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
     submit_step(T, pos, nullptr, n_out, taps != nullptr);
   }
+  kernels::i2_trace_queue(q, "copy outputs");
   if (taps) {
     const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(d_.E) * sizeof(float);
     for (int k = 0; k < 3; ++k) q.memcpy(taps_[k].data(), visit_taps_[k], bytes);

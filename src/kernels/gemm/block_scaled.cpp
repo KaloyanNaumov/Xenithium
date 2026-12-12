@@ -1,3 +1,4 @@
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/kernels/gemm/block_scaled.hpp"
 
 #include <stdexcept>
@@ -30,7 +31,7 @@ template <int M>
 sycl::event q8_tiles(sycl::queue &q, int T, const float *x, int cols, const uint8_t *W, int rows, float *y, int stride) {
   const size_t tile_bytes = static_cast<size_t>(cols / 64) * i2_dpas_block_bytes(kI2PackQ8);
   const int tiles = (rows + 15) / 16;
-  return q.parallel_for<I2Q8TiledK<M>>(sycl::nd_range<1>(static_cast<size_t>((T + M - 1) / M) * tiles, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2Q8TiledK").parallel_for<I2Q8TiledK<M>>(sycl::nd_range<1>(static_cast<size_t>((T + M - 1) / M) * tiles, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const int group = static_cast<int>(it.get_global_id(0));
     const int t0 = group / tiles * M, n0 = group % tiles * 16;
     const int live = rows - n0 < 16 ? rows - n0 : 16;
@@ -57,7 +58,7 @@ sycl::event i2_norm_qkv(sycl::queue &q, int T, I2Projection query, I2Projection 
   const int ngq = (query.rows + block - 1) / block, ngk = (key.rows + block - 1) / block;
   const int groups = ngq + ngk + (value.rows + block - 1) / block;
   const size_t tile_bytes = E / 64 * i2_dpas_block_bytes(kI2PackQ8);
-  return q.parallel_for<I2NormQkvK>(sycl::nd_range<1>(static_cast<size_t>(T) * groups * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2NormQkvK").parallel_for<I2NormQkvK>(sycl::nd_range<1>(static_cast<size_t>(T) * groups * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<(E + WG * R) * sizeof(float)>();
     const int grp = static_cast<int>(it.get_group(0)), t = grp / groups, g = grp % groups;
     const int lid = static_cast<int>(it.get_local_id(0));
@@ -106,7 +107,7 @@ static sycl::event q8_output(sycl::queue &q, int T, const float *x, int cols, co
   constexpr int partials_slm = 8 * R * (splits + 1) * sizeof(float);
   const size_t wg = FinishFfn ? i2res::wg : static_cast<size_t>(T) * splits;
   const int groups = conv.width / (tiles_per_group * R);
-  return q.parallel_for<I2OutputK<FinishFfn>>(sycl::nd_range<1>(groups * wg, wg),
+  return i2_trace_queue(q, "I2OutputK").parallel_for<I2OutputK<FinishFfn>>(sycl::nd_range<1>(groups * wg, wg),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<FinishFfn ? i2res::ctrl_bytes : partials_slm>();
         const int lid = static_cast<int>(it.get_local_id(0)), piece = lid % splits;

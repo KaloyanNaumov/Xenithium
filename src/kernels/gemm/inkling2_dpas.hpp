@@ -21,9 +21,11 @@ inline simd<float, M * 16> packed_dpas_rows(const float *const (&xp)[M], const u
         const int c = g * group_k + j;
         simd<sycl::half, 256> b;
         if constexpr (TYPE == kI2PackNvfp4) {
-          const simd<uint32_t, 128> code = esimd::block_load<uint8_t, 128>(tile + 64 + c * 8);
-          b.template select<128, 2>(0) = simd<sycl::half, 128>(fp4<128>(code & 15u));
-          b.template select<128, 2>(1) = simd<sycl::half, 128>(fp4<128>(code >> 4));
+          const simd<uint16_t, 128> code = esimd::block_load<uint8_t, 128>(tile + 64 + c * 8);
+          simd<uint16_t, 128> lo = i2_fp4_half_bits(code);
+          simd<uint16_t, 128> hi = i2_fp4_half_bits(simd<uint16_t, 128>(code >> 4));
+          b.template select<128, 2>(0) = lo.template bit_cast_view<sycl::half>();
+          b.template select<128, 2>(1) = hi.template bit_cast_view<sycl::half>();
         } else {
           const simd<int8_t, 256> code = esimd::block_load<int8_t, 256>(reinterpret_cast<const int8_t *>(tile + 64 + c * 16));
           b = simd<sycl::half, 256>(code);

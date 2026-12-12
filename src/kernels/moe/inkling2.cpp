@@ -1,3 +1,4 @@
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/kernels/moe/inkling2.hpp"
 
 #include <cmath>
@@ -40,7 +41,7 @@ template <int TYPE>
 sycl::event gate_up(sycl::queue &q, int T, const float *x, const int32_t *ids, const uint8_t *layer, size_t stride, int E, int F, int topk,
                     float *h) {
   const size_t rbE = i2_packed_row_bytes(TYPE, E), up_off = i2_expert_up_off(TYPE, F, E);
-  return q.parallel_for<I2GateUpK<TYPE>>(
+  return i2_trace_queue(q, "I2GateUpK").parallel_for<I2GateUpK<TYPE>>(
       sycl::nd_range<2>({static_cast<size_t>(T) * topk, static_cast<size_t>(F / kGuRows)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int pair = static_cast<int>(it.get_global_id(0)), r0 = static_cast<int>(it.get_global_id(1)) * kGuRows;
         const int t = pair / topk;
@@ -80,7 +81,7 @@ template <int TYPE>
 sycl::event down_sum(sycl::queue &q, int T, const int32_t *ids, const float *w, const uint8_t *layer, size_t stride, int E, int F, int topk,
                      const float *h, float *sum) {
   const size_t rbF = i2_packed_row_bytes(TYPE, F), down_off = i2_expert_down_off(TYPE, F, E);
-  return q.parallel_for<I2DownSumK<TYPE>>(
+  return i2_trace_queue(q, "I2DownSumK").parallel_for<I2DownSumK<TYPE>>(
       sycl::nd_range<2>({static_cast<size_t>(T), static_cast<size_t>(E / kDnRows)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int t = static_cast<int>(it.get_global_id(0)), e0 = static_cast<int>(it.get_global_id(1)) * kDnRows;
         simd<float, kDnRows> total(0.f);
@@ -142,7 +143,7 @@ sycl::event down_next(sycl::queue &q, const float *h, const int32_t *ids, const 
                       int F, size_t down_off, size_t tile_bytes, I2ConvEpilogue ep, float *sum, I2NextAttention next) {
   constexpr int width = i2res::width, wg = i2res::wg, group_tiles = 4, topk = 8, groups = width / (16 * group_tiles);
   static_assert(wg == group_tiles * topk);
-  return q.parallel_for<I2DownNextK<TYPE>>(sycl::nd_range<1>(groups * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2DownNextK").parallel_for<I2DownNextK<TYPE>>(sycl::nd_range<1>(groups * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     // Counter election uses its own SLM word. Down rank values and subsequent mix temporaries can share SLM.
     esimd::slm_init<i2res::ctrl_bytes + sizeof(uint32_t)>();
     const int item = it.get_local_id(0), tile = it.get_group(0) * group_tiles + item / topk, rank = item % topk;
@@ -169,7 +170,7 @@ sycl::event tiled_decode(sycl::queue &q, int T, const float *x, const int32_t *i
                          size_t stride, int E, int F, int topk, float *sum, float *h, I2ConvEpilogue ep, const I2NextAttention *next) {
   const size_t gu_tile = 16 * i2_packed_row_bytes(TYPE, E), dn_tile = 16 * i2_packed_row_bytes(TYPE, F);
   const size_t down_off = i2_expert_down_off(TYPE, F, E);
-  q.parallel_for<I2TiledGateUpK<TYPE>>(sycl::nd_range<2>({static_cast<size_t>(T) * topk, static_cast<size_t>(F / 8)}, {1, 1}),
+  i2_trace_queue(q, "I2TiledGateUpK").parallel_for<I2TiledGateUpK<TYPE>>(sycl::nd_range<2>({static_cast<size_t>(T) * topk, static_cast<size_t>(F / 8)}, {1, 1}),
                                       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int pair = it.get_global_id(0), tile = it.get_global_id(1);
     const uint8_t *blob = layer + static_cast<size_t>(ids[pair]) * stride;
@@ -179,7 +180,7 @@ sycl::event tiled_decode(sycl::queue &q, int T, const float *x, const int32_t *i
   });
   if (next) return down_next<TYPE>(q, h, ids, w, layer, stride, F, down_off, dn_tile, ep, sum, *next);
   const int group_rows = ep.taps ? T : 1;
-  return q.parallel_for<I2TiledDownK<TYPE>>(
+  return i2_trace_queue(q, "I2TiledDownK").parallel_for<I2TiledDownK<TYPE>>(
       sycl::nd_range<2>({static_cast<size_t>(T / group_rows) * topk, static_cast<size_t>(E / 16)}, {static_cast<size_t>(topk), 1}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         constexpr uint32_t raw_base = 8 * 8 * 64;
@@ -218,7 +219,7 @@ void grouped_gemm(sycl::queue &q, int max_blocks, const int32_t *blocks, const i
   const int outputs = DOWN ? E : F, cols = DOWN ? F : E;
   const size_t row_bytes = i2_packed_row_bytes(TYPE, cols);
   const size_t first = DOWN ? i2_expert_down_off(TYPE, F, E) : i2_expert_gate_off();
-  q.parallel_for<I2ExpertRowsK<TYPE, DOWN>>(
+  i2_trace_queue(q, DOWN ? "I2ExpertRowsK down" : "I2ExpertRowsK gate/up").parallel_for<I2ExpertRowsK<TYPE, DOWN>>(
       sycl::nd_range<2>({static_cast<size_t>(max_blocks), static_cast<size_t>(outputs / width)}, {1, 1}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int block = it.get_global_id(0);
@@ -252,7 +253,7 @@ void grouped_gemm(sycl::queue &q, int max_blocks, const int32_t *blocks, const i
 }
 
 sycl::event combine_rows(sycl::queue &q, int T, int E, int topk, const int32_t *slots, const float *down, const float *w, float *sum) {
-  return q.parallel_for<I2ExpertCombineK>(sycl::nd_range<2>({static_cast<size_t>(T), static_cast<size_t>(E / 32)}, {1, 1}),
+  return i2_trace_queue(q, "I2ExpertCombineK").parallel_for<I2ExpertCombineK>(sycl::nd_range<2>({static_cast<size_t>(T), static_cast<size_t>(E / 32)}, {1, 1}),
                                          [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int t = it.get_global_id(0), col = 32 * it.get_global_id(1);
     simd<float, 32> total(0.f);
@@ -271,7 +272,7 @@ sycl::event grouped_experts(sycl::queue &q, int T, const float *x, const int32_t
   float *h = scratch, *down = h + static_cast<size_t>(pairs) * F;
   int32_t *rows = reinterpret_cast<int32_t *>(down + static_cast<size_t>(pairs) * E);
   int32_t *slots = rows + pairs, *blocks = slots + pairs, *count = blocks + 4 * max_blocks;
-  moe_group_blocks(q, T, expert_count, topk, ids, 8, rows, slots, blocks, count);
+  moe_group_blocks(i2_trace_queue(q, "moe_group_blocks"), T, expert_count, topk, ids, 8, rows, slots, blocks, count);
   grouped_gemm<TYPE, false>(q, max_blocks, blocks, count, rows, x, layer, stride, E, F, h);
   grouped_gemm<TYPE, true>(q, max_blocks, blocks, count, rows, h, layer, stride, E, F, down);
   return combine_rows(q, T, E, topk, slots, down, w, sum);
@@ -285,7 +286,7 @@ sycl::event i2_route(sycl::queue &q, int T, const float *x, const float *router,
     throw std::invalid_argument("i2_route: T, experts (a multiple of 32 up to 256), E (a multiple of 32) or topk (1..8)");
   constexpr int wg = i2dev::kRouteItems;
   // A thread computes at most eight expert scores. Compare scores inside this group before any leave the card's SLM.
-  return q.parallel_for<I2RouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  return i2_trace_queue(q, "I2RouteK").parallel_for<I2RouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<i2dev::kRouteBytes>();
     const int t = it.get_group(0), lane = it.get_local_id(0);
     const float *xr = x + static_cast<size_t>(t) * E;

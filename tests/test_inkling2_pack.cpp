@@ -57,6 +57,11 @@ void set_nvfp4(uint8_t *row, int c, uint8_t code) {
 }
 
 void test_scales() {
+  for (uint16_t byte = 0; byte < 256; ++byte) {
+    check(half_native(i2_fp4_half_bits(byte)) == kI2Fp4[byte & 15] &&
+          half_native(i2_fp4_half_bits(static_cast<uint16_t>(byte >> 4))) == kI2Fp4[byte >> 4],
+          "DPAS low and high half operands match the signed NVFP4 codebook");
+  }
   bool ok = true;
   for (int x = 0; x < 256; ++x) ok = ok && i2_e4m3_scale(static_cast<uint8_t>(x)) * 2.f == ue4m3(static_cast<uint8_t>(x));
   check(ok, "UE4M3: the decoder's scale is half the UE4M3 value for every byte");

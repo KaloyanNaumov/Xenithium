@@ -101,12 +101,17 @@ inline void controller_row(int item, size_t base, I2CtrlStream s) SYCL_ESIMD_FUN
   }
 }
 
+inline const float *state_row(const I2MixInputs &s, int i) SYCL_ESIMD_FUNCTION {
+  return i == 0 ? s.rows[0] : i == 1 ? s.rows[1] : i == 2 ? s.rows[2] : i == 3 ? s.rows[3] :
+         i == 4 ? s.rows[4] : i == 5 ? s.rows[5] : i == 6 ? s.rows[6] : s.rows[7];
+}
+
 inline void mix_to_slm(int item, size_t base, const float *query, I2MixInputs state, int n_states,
                        float inv_sqrt_e, float *save_last) SYCL_ESIMD_FUNCTION {
   if (item == 0) {
     vf ss(0.f);
     for (int c = 0; c < width; c += kW) {
-      const vf v = i2dev::read_row<kW>(state.rows[n_states - 1] + base + c);
+      const vf v = i2dev::read_row<kW>(state_row(state, n_states - 1) + base + c);
       ss += v * v;
     }
     esimd::slm_scalar_store<float>(scale_off, rms_scale(esimd::reduce<float>(ss, std::plus<>()), 1.f / width));
@@ -114,7 +119,7 @@ inline void mix_to_slm(int item, size_t base, const float *query, I2MixInputs st
   esimd::barrier();
   const float scale = esimd::slm_scalar_load<float>(scale_off);
   auto read = [=](int i, int c) SYCL_ESIMD_FUNCTION {
-    const float *src = state.rows[i] + base + c;
+    const float *src = state_row(state, i) + base + c;
     return i == n_states - 1 ? vf(i2dev::read_row<kW>(src) * scale) : esimd::block_load<float, kW>(src);
   };
   if (item < kI2MixMaxStates) {
@@ -160,7 +165,7 @@ inline void next_attention_stream(int item, int row, int k, const I2NextAttentio
 #pragma unroll
   for (int i = 0; i < kI2MixMaxStates; ++i) state.rows[i] = next.states[i];
   const float *query = next.global ? next.queries + k * width : next.queries;
-  const I2CtrlStream stream = next.streams[k];
+  const I2CtrlStream stream = k == 0 ? next.streams[0] : k == 1 ? next.streams[1] : next.streams[2];
   mix_to_slm(item, base, query, state, next.n_states, inv_sqrt_e, k == 0 ? next.save_last : nullptr);
   if (stream.message) {
     esimd::barrier();

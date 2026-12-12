@@ -56,7 +56,7 @@ struct Args {
                "  --model PACK.basalt --kld-base FILE.kld --compare-host N\n"
                "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE]\n"
                "  --model PACK.basalt --make-model-dir DIR\n"
-               "  common: --backend gpu|host  --card N  --no-graph  --context N  --max-rows N  --threads N\n",
+               "  common: --backend gpu|host  --card N  --no-graph  --trace-kernels (synchronized eager GPU execution)  --context N  --max-rows N  --threads N\n",
                why);
   std::exit(2);
 }
@@ -86,6 +86,7 @@ Args parse(int argc, char **argv) {
     else if (k == "--max-rows") a.opt.max_rows = std::stoi(val());
     else if (k == "--threads") a.opt.host_threads = std::stoi(val());
     else if (k == "--parity") a.parity = true;
+    else if (k == "--trace-kernels") a.opt.trace_kernels = true;
     else if (k == "--no-graph") a.opt.graph = false;
     else if (k == "--bench") a.bench = true;
     else if (k == "--backend") {
@@ -225,7 +226,10 @@ int run_kld(const Args &a, Model &m, const KldFile &kld) {
 
 double max_diff(const float *x, const float *y, size_t n) {
   double d = 0;
-  for (size_t i = 0; i < n; ++i) d = std::max(d, static_cast<double>(std::fabs(x[i] - y[i])));
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(x[i]) || !std::isfinite(y[i])) return std::numeric_limits<double>::infinity();
+    d = std::max(d, std::fabs(static_cast<double>(x[i]) - y[i]));
+  }
   return d;
 }
 
@@ -245,13 +249,14 @@ int run_compare_host(const Args &a, Model &gpu, const KldFile &kld) {
     gpu.forward(&toks[static_cast<size_t>(p)], 1, p, lg.data(), 1, &tg);
     host->forward(&toks[static_cast<size_t>(p)], 1, p, lh.data(), 1, &th);
     const int ag = first_argmax(lg.data(), vocab), ah = first_argmax(lh.data(), vocab);
-    bad += ag != ah;
-    std::printf("%d\t%d\t%.3g\t%.3g\t%.3g\t%.3g\t%.3g\t%d\t%d\n", p, toks[static_cast<size_t>(p)], max_diff(tg.visit5, th.visit5, e),
-                max_diff(tg.visit23, th.visit23, e), max_diff(tg.visit41, th.visit41, e), max_diff(tg.final_norm, th.final_norm, e),
-                max_diff(lg.data(), lh.data(), static_cast<size_t>(vocab)), ag, ah);
+    const double d5 = max_diff(tg.visit5, th.visit5, e), d23 = max_diff(tg.visit23, th.visit23, e);
+    const double d41 = max_diff(tg.visit41, th.visit41, e), df = max_diff(tg.final_norm, th.final_norm, e);
+    const double dl = max_diff(lg.data(), lh.data(), static_cast<size_t>(vocab));
+    bad += ag != ah || !std::isfinite(std::max({d5, d23, d41, df, dl}));
+    std::printf("%d\t%d\t%.3g\t%.3g\t%.3g\t%.3g\t%.3g\t%d\t%d\n", p, toks[static_cast<size_t>(p)], d5, d23, d41, df, dl, ag, ah);
     std::fflush(stdout);
   }
-  std::printf("top-1 differences: %d of %d rows\n", bad, n);
+  std::printf("rows with a top-1 difference or nonfinite output: %d of %d\n", bad, n);
   return bad ? 1 : 0;
 }
 
