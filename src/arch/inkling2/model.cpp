@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <stdexcept>
@@ -31,6 +33,7 @@
 #include "xenithium/kernels/residual/inkling2.hpp"
 #include "xenithium/kernels/tile/inkling2.hpp"
 #include "xenithium/rt/device.hpp"
+#include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::inkling2 {
 namespace {
@@ -79,6 +82,67 @@ class HostModel final : public Model {
   kernels::RefTaps taps_;
 };
 
+// ---- TP2: the all-reduce over host-USM mailboxes ---------------------------------------------------------------------
+// Each rank has one inbox in pinned host USM (Fabric::alloc_mailbox(r, bytes, true): no device export, no dma-buf).
+// An inbox holds 2 parities x max_rows x E words of 64 bits: (tag << 32) | FP32 bits. A rank pushes its partial into
+// the PEER's inbox, then polls its OWN inbox until each word holds this exchange's tag, and writes own + peer. FP32
+// addition commutes, so both ranks get the same bits (rank0 + rank1). tag = step x 256 + k: `step` is a device word
+// that one launch increments at the start of each forward call, k = 2 x visit (+1 after the MoE). A replayed graph
+// keeps k and reads the step word, so the tags stay correct. Parity = k & 1: a rank writes parity p of exchange k + 2
+// only after it read the peer's exchange k + 1, which the peer sent after it had read exchange k.
+// A poll that does not see its tag after kTp2SpinLimit loads sets the error word and continues: no GPU hang.
+struct Tp2Mail {
+  int rank = 0;
+  uint64_t *own = nullptr, *peer = nullptr;  // host USM inboxes
+  uint32_t *step = nullptr, *error = nullptr;  // device words of this rank
+  size_t parity_words = 0;                     // max_rows x E
+};
+constexpr uint32_t kTp2SpinLimit = 1u << 26;
+constexpr int kTp2Items = 1024, kTp2Group = 64;  // one launch's items: few enough to be resident on both cards
+
+class I2Tp2TickK;
+class I2Tp2SumK;
+class I2Tp2KeysK;
+
+void tp2_tick(sycl::queue &q, const Tp2Mail &m) {
+  uint32_t *step = m.step;
+  q.single_task<I2Tp2TickK>([=] { *step += 1u; });
+}
+
+// part FP32 [n]: this rank's partial on entry, the rank sum on exit.
+void tp2_sum(sycl::queue &q, const Tp2Mail &m, size_t n, float *part, uint32_t k) {
+  using sys_ref = sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>;
+  uint64_t *const own = m.own + (k & 1u) * m.parity_words, *const peer = m.peer + (k & 1u) * m.parity_words;
+  const uint32_t *step = m.step;
+  uint32_t *error = m.error;
+  q.parallel_for<I2Tp2SumK>(sycl::nd_range<1>(kTp2Items, kTp2Group), [=](sycl::nd_item<1> it) {
+    const uint64_t tag = static_cast<uint64_t>(*step * 256u + k) << 32;
+    const size_t i0 = it.get_global_id(0);
+    for (size_t i = i0; i < n; i += kTp2Items) sys_ref(peer[i]).store(tag | sycl::bit_cast<uint32_t>(part[i]));
+    for (size_t i = i0; i < n; i += kTp2Items) {
+      sys_ref box(own[i]);
+      uint64_t w = box.load();
+      for (uint32_t spin = 0; (w & 0xffffffff00000000ull) != tag; ++spin) {
+        if (spin == kTp2SpinLimit) {
+          *error = 1u;
+          break;
+        }
+        w = box.load();
+      }
+      part[i] = part[i] + sycl::bit_cast<float>(static_cast<uint32_t>(w));
+    }
+  });
+}
+
+// keys[t] = the best pick key of row t over the head's tiles (i2_head_pick_key: the larger logit, then the lower id).
+void tp2_best_keys(sycl::queue &q, int T, int tiles, const uint64_t *tile_winners, uint64_t *keys) {
+  q.parallel_for<I2Tp2KeysK>(sycl::range<1>(static_cast<size_t>(T)), [=](sycl::id<1> t) {
+    uint64_t best = 0;
+    for (int i = 0; i < tiles; ++i) best = sycl::max(best, tile_winners[t[0] * static_cast<size_t>(tiles) + i]);
+    keys[t[0]] = best;
+  });
+}
+
 // ---- the device backend ----------------------------------------------------------------------------------------------
 // One physical layer's weights on the card.
 struct LayerDev {
@@ -103,28 +167,56 @@ struct SlotDev {
   float *hist_k = nullptr, *hist_v = nullptr, *hist_a = nullptr, *hist_m = nullptr;  // raw rings [16][C]
 };
 
+// A TP2 rank: the fabric over both cards, this rank's index and its mailboxes.
+struct RankOf {
+  Fabric *fab = nullptr;
+  Tp2Mail mail{};
+  int tp = 1;
+};
+
 class DeviceModel final : public Model {
  public:
+  // One card (tp = 1): the model opens the pack and its card.
   DeviceModel(const std::string &path, const ModelOptions &opt)
-      : opt_(opt), pack_(model::BasaltFile::open(path)), loader_(l0::Loader::open()), dev_(Device::open(loader_, static_cast<size_t>(opt.card))) {
+      : DeviceModel(std::make_shared<model::BasaltFile>(model::BasaltFile::open(path)), nullptr, opt, RankOf{}) {}
+  // A TP2 rank: shares the pack and the bound weights with the other rank. The caller frees the host copies
+  // (release_host_weights) after both ranks loaded.
+  DeviceModel(std::shared_ptr<model::BasaltFile> pack, std::shared_ptr<BoundWeights> w, const ModelOptions &opt, RankOf rank)
+      : opt_(opt), pack_(std::move(pack)), rank_(rank) {
     if (opt.max_rows < 8 || opt.max_rows > 512) throw std::runtime_error("inkling2: max_rows takes 8 .. 512");
-    w_ = bind_weights(pack_);
+    if (!rank_.fab) {
+      loader_.emplace(l0::Loader::open());
+      dev_.emplace(Device::open(*loader_, static_cast<size_t>(opt.card)));
+    }
+    w_ = w ? std::move(w) : std::shared_ptr<BoundWeights>(bind_weights(*pack_));
     d_ = w_->dims;
     check_kernel_constants();
+    const int r = rank_.mail.rank, tp = rank_.tp;
+    if (d_.Hq % tp || d_.Hkv % tp || d_.F % (64 * tp) || d_.vocab % tp) throw std::runtime_error("inkling2: the model does not split in " + std::to_string(tp));
+    hq_ = d_.Hq / tp, hkv_ = d_.Hkv / tp, f_ = d_.F / tp, v_ = d_.vocab / tp;
+    h0_ = r * hq_, g0_ = r * hkv_, f0_ = r * f_, v0_ = r * v_;
     visits_ = walk(d_.layers, d_.core_begin, d_.core_end, d_.passes, d_.block);
     try {
       kernels::I2KernelTrace trace(opt_.trace_kernels, 0, 0);
-      kernels::i2_trace_queue(dev_.compute(), "upload_weights");
+      kernels::i2_trace_queue(queue(), "upload_weights");
       upload_weights();
-      kernels::i2_trace_queue(dev_.compute(), "alloc_state");
+      kernels::i2_trace_queue(queue(), "alloc_state");
       alloc_state();
-      if (opt_.dspark) head_rows_ = upload(w_->head_q8.data(), w_->head_q8.size());
+      if (opt_.dspark && rank_.mail.rank == 0) head_rows_ = upload(w_->head_q8.data(), w_->head_q8.size());
     } catch (...) {
       release();
       throw;
     }
-    if (!opt_.dspark) std::vector<uint8_t>().swap(w_->head_q8);  // the card has the packed head
+    if (rank_.tp == 1) release_host_weights(*w_, opt_.dspark);
+    if (rank_.fab)
+      std::fprintf(stderr, "inkling2: TP2 rank %d: %.2f GiB of device memory (q heads %d.., kv heads %d.., expert rows %d.., vocab %d..)\n",
+                   rank_.mail.rank, static_cast<double>(device_bytes_) / (1ull << 30), h0_, g0_, f0_, v0_);
     reset();
+  }
+  // The host copies that only the upload needs: the widened controllers, and the head's Q8_0 rows unless DSpark reads them.
+  static void release_host_weights(BoundWeights &w, bool dspark) {
+    std::vector<std::vector<float>>().swap(w.widened);
+    if (!dspark) std::vector<uint8_t>().swap(w.head_q8);
   }
   ~DeviceModel() override {
     // forward and reset surface execution errors. Preserve them if destruction follows a device loss.
@@ -136,24 +228,41 @@ class DeviceModel final : public Model {
   }
 
   int vocab() const override { return d_.vocab; }
-  int32_t eos() const override { return static_cast<int32_t>(pack_.eos()); }
-  int32_t pad() const override { return static_cast<int32_t>(pack_.pad()); }
+  int32_t eos() const override { return static_cast<int32_t>(pack_->eos()); }
+  int32_t pad() const override { return static_cast<int32_t>(pack_->pad()); }
   int context() const override { return opt_.context; }
   int max_rows() const override { return opt_.max_rows; }
-  const model::BasaltFile &pack() const override { return pack_; }
+  const model::BasaltFile &pack() const override { return *pack_; }
 
   // Positions index all state and a row before position 0 reads as zero, so an empty sequence needs no cleared cache.
   void reset() override { drain(); }
 
   bool step_recorded() const override { return recorded_; }
-  void drain() override { dev_.compute().wait_and_throw(); }
+  void drain() override { queue().wait_and_throw(); }
+  sycl::queue &queue() { return rank_.fab ? rank_.fab->compute(static_cast<size_t>(rank_.mail.rank)) : dev_->compute(); }
+
+  // TP2: one rank's share of a forward call (Tp2Model runs both ranks at once). Leaves this rank's vocabulary rows:
+  // logits [n_out][vocab / 2] (want_logits) or the best pick key of each row (keys), on the host after the call.
+  void forward_rank(const int32_t *ids, int T, int64_t pos, int n_out, bool want_logits, Taps *taps);
+  const float *rank_logits() const { return logits_; }  // on the card
+  const float *rank_host_logits() const { return host_logits_.data(); }
+  const uint64_t *rank_keys() const { return host_keys_.data(); }
+  int vocab0() const { return v0_; }
+  int vocab_rows() const { return v_; }
+  uint32_t mail_error() {
+    uint32_t e = 0;
+    queue().memcpy(&e, rank_.mail.error, sizeof e).wait_and_throw();
+    return e;
+  }
   DraftShare draft_share() override {
     if (!head_rows_) throw std::runtime_error("inkling2: open the model with ModelOptions::dspark for the DSpark drafter");
-    return {&dev_.compute(), head_rows_, w_->head_q8.data(), reinterpret_cast<const uint16_t *>(embd_), embd_norm_, visit_taps_[0],
+    return {&queue(), head_rows_, w_->head_q8.data(), reinterpret_cast<const uint16_t *>(embd_), embd_norm_, visit_taps_[0],
             static_cast<int64_t>(opt_.max_rows) * d_.E};
   }
 
   void forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) override;
+  void submit_forward(const int32_t *ids, int T, int64_t pos, int n_out, bool taps);
+  void finish_forward(int T, Taps *taps);
 
  private:
   void forward_retained(const int32_t *ids, int T, int64_t pos, int n_out, Taps *taps) override {
@@ -163,7 +272,7 @@ class DeviceModel final : public Model {
     std::copy_n(host_picks_.data(), rows, ids);
   }
   void read_logits(int rows, float *out) override {
-    dev_.compute().memcpy(out, logits_, static_cast<size_t>(rows) * d_.vocab * sizeof(float)).wait_and_throw();
+    queue().memcpy(out, logits_, static_cast<size_t>(rows) * d_.vocab * sizeof(float)).wait_and_throw();
     mask_pad(out, rows);
   }
 
@@ -173,21 +282,22 @@ class DeviceModel final : public Model {
                     d_.qk_clip == kernels::kI2QkClip && d_.rel_clip == kernels::kI2RelClip && d_.log_floor == 8192.f && d_.log_alpha == 0.1f &&
                     d_.eps == kernels::kI2RmsEps && d_.rank == 64 && d_.layers / d_.block + 1 <= kernels::kI2MixMaxStates;
     if (!ok)
-      throw std::runtime_error(pack_.path() + ": the pack's softcaps, clips, expert weight scale or epsilon differ from the constants of the "
+      throw std::runtime_error(pack_->path() + ": the pack's softcaps, clips, expert weight scale or epsilon differ from the constants of the "
                                               "device kernels (4, 25, 30, 22.62741661, 8, scale = expert_used_count, 1e-6)");
   }
 
   template <typename T>
   T *alloc(size_t count) {
-    T *p = dev_.alloc<T>(count, l0::MemKind::Device);
+    T *p = rank_.fab ? static_cast<T *>(rank_.fab->alloc(static_cast<size_t>(rank_.mail.rank), count * sizeof(T))) : dev_->alloc<T>(count, l0::MemKind::Device);
     if (!p) throw std::runtime_error("inkling2: out of device memory (" + std::to_string(count * sizeof(T) >> 20) + " MiB more)");
     allocs_.push_back(p);
+    device_bytes_ += count * sizeof(T);
     return p;
   }
   template <typename T>
   const T *upload(const T *host, size_t count) {
     T *p = alloc<T>(count);
-    dev_.compute().memcpy(p, host, count * sizeof(T)).wait_and_throw();
+    queue().memcpy(p, host, count * sizeof(T)).wait_and_throw();
     return p;
   }
   const float *up(const float *host, int64_t count) { return host ? upload(host, static_cast<size_t>(count)) : nullptr; }
@@ -195,7 +305,8 @@ class DeviceModel final : public Model {
   void release() {
     for (void *p : allocs_) {
       try {
-        dev_.release(p);
+        if (rank_.fab) rank_.fab->release(p);
+        else dev_->release(p);
       } catch (const std::exception &e) {
         std::fprintf(stderr, "inkling2: freeing device allocation: %s\n", e.what());
       }
@@ -204,18 +315,20 @@ class DeviceModel final : public Model {
   }
 
   // Native Q8_0 tensors of `cols` columns, one after the other, as one packed matrix.
-  const uint8_t *upload_q8(std::initializer_list<std::pair<const uint8_t *, int64_t>> parts, int cols) {
+  // c0, n_cols: the column range packed (a TP2 rank's O columns); n_cols = 0: all `cols`.
+  const uint8_t *upload_q8(std::initializer_list<std::pair<const uint8_t *, int64_t>> parts, int cols, int c0 = 0, int n_cols = 0) {
+    if (!n_cols) n_cols = cols;
     const size_t rb = kernels::i2_q8_packed_row_bytes(cols);
     std::vector<const uint8_t *> all_rows;
     for (const auto &[data, count] : parts) {
       if (data) for (int64_t r = 0; r < count; ++r) all_rows.push_back(data + static_cast<size_t>(r) * rb);
     }
-    const size_t tiles = (all_rows.size() + 15) / 16, tile_bytes = static_cast<size_t>(cols / 64) * kernels::i2_dpas_block_bytes(kernels::kI2PackQ8);
+    const size_t tiles = (all_rows.size() + 15) / 16, tile_bytes = static_cast<size_t>(n_cols / 64) * kernels::i2_dpas_block_bytes(kernels::kI2PackQ8);
     std::vector<uint8_t> host(tiles * tile_bytes);
     for (size_t t = 0; t < tiles; ++t) {
       const uint8_t *rows[16];
       for (size_t j = 0; j < 16; ++j) rows[j] = all_rows[std::min(t * 16 + j, all_rows.size() - 1)];
-      kernels::i2_pack_dpas_tile(kernels::kI2PackQ8, rows, 0, cols, host.data() + t * tile_bytes);
+      kernels::i2_pack_dpas_tile(kernels::kI2PackQ8, rows, c0, n_cols, host.data() + t * tile_bytes);
     }
     return upload(host.data(), host.size());
   }
@@ -227,22 +340,27 @@ class DeviceModel final : public Model {
     for (int t = 0; t < n; ++t)
       pool.emplace_back([&, t] {
         for (int e = t; e < d_.experts; e += n)
-          kernels::i2_expert_dpas_pack(lw.gu_type, lw.experts + static_cast<size_t>(e) * lw.blob_bytes, d_.F, d_.E, host.data() + static_cast<size_t>(e) * stride, 0, d_.F);
+          kernels::i2_expert_dpas_pack(lw.gu_type, lw.experts + static_cast<size_t>(e) * lw.blob_bytes, d_.F, d_.E, host.data() + static_cast<size_t>(e) * stride, f0_, f0_ + f_);
       });
     for (std::thread &t : pool) t.join();
     return upload(host.data(), host.size());
   }
 
+  // A rank loads its query heads [h0_, h0_ + hq_) and KV heads [g0_, g0_ + hkv_) (rows of Q / R / gate / sink / K / V and
+  // the taps, columns of O), expert rows [f0_, f0_ + f_) and vocabulary rows [v0_, v0_ + v_). The rest is replicated.
   void upload_weights() {
-    const int64_t E = d_.E, QD = int64_t{d_.Hq} * d_.D, QR = int64_t{d_.Hq} * d_.R, KV = int64_t{d_.Hkv} * d_.D, TAPS = int64_t{d_.Hkv} * kernels::kI2Conv;
+    const int64_t E = d_.E, QD = int64_t{hq_} * d_.D, QR = int64_t{hq_} * d_.R, KV = int64_t{hkv_} * d_.D, TAPS = int64_t{hkv_} * kernels::kI2Conv;
+    const size_t rbE = kernels::i2_q8_packed_row_bytes(d_.E);
+    const auto at = [rbE](const uint8_t *m, int64_t row) { return m ? m + static_cast<size_t>(row) * rbE : nullptr; };
+    const auto from = [](const float *a, int64_t i) { return a ? a + i : nullptr; };
     const kernels::RefWeights &r = w_->ref;
     embd_ = reinterpret_cast<const kernels::I2Bf16 *>(upload(r.token_embd, static_cast<size_t>(d_.vocab) * static_cast<size_t>(E)));
     embd_norm_ = up(r.token_embd_norm, E);
     out_norm_ = up(r.output_norm, E);
     out_query_ = up(r.output_query, E);
     {
-      std::vector<uint8_t> tiled(kernels::i2_head_tile_bytes(d_.vocab, d_.E));
-      kernels::i2_head_pack(r.head, d_.vocab, d_.E, tiled.data());
+      std::vector<uint8_t> tiled(kernels::i2_head_tile_bytes(v_, d_.E));
+      kernels::i2_head_pack(r.head + static_cast<size_t>(v0_) * rbE, v_, d_.E, tiled.data());
       head_ = upload(tiled.data(), tiled.size());
     }
     const size_t stream_weights = static_cast<size_t>(kernels::kI2Streams) * E;
@@ -251,20 +369,20 @@ class DeviceModel final : public Model {
     for (int l = 0; l < d_.layers; ++l) {
       const RefLayerWeights &s = r.layers[static_cast<size_t>(l)];
       LayerDev &L = layers_[static_cast<size_t>(l)];
-      if (s.gu_type != s.d_type) throw std::runtime_error(pack_.path() + ": layer " + std::to_string(l) + " mixes two expert types");
+      if (s.gu_type != s.d_type) throw std::runtime_error(pack_->path() + ": layer " + std::to_string(l) + " mixes two expert types");
       L.global = s.global;
       L.type = s.gu_type;
-      L.wq = upload_q8({{s.wq, QD}, {s.wrel, QR}, {s.wgate, QD}, {s.wsink, d_.Hq}}, d_.E);
-      L.wk = upload_q8({{s.wk, KV}, {s.wk_taps, TAPS}}, d_.E);
-      L.wv = upload_q8({{s.wv, KV}, {s.wv_taps, TAPS}}, d_.E);
-      L.wo = upload_q8({{s.wo, E}}, static_cast<int>(QD));
+      L.wq = upload_q8({{at(s.wq, h0_ * d_.D), QD}, {at(s.wrel, h0_ * d_.R), QR}, {at(s.wgate, h0_ * d_.D), QD}, {at(s.wsink, h0_), hq_}}, d_.E);
+      L.wk = upload_q8({{at(s.wk, g0_ * d_.D), KV}, {at(s.wk_taps, g0_ * kernels::kI2Conv), TAPS}}, d_.E);
+      L.wv = upload_q8({{at(s.wv, g0_ * d_.D), KV}, {at(s.wv_taps, g0_ * kernels::kI2Conv), TAPS}}, d_.E);
+      L.wo = upload_q8({{s.wo, E}}, d_.Hq * d_.D, h0_ * d_.D, static_cast<int>(QD));
       L.attn_query = up(s.attn_query, (s.global ? 3 : 1) * E);
       for (int j = 0; j < 3; ++j) L.attn_norm[j] = !s.global && j > 0 ? L.attn_norm[0] : up(s.attn_norm[j], E);
-      L.q_clip = up(s.q_clip, QD);
-      L.rel_clip = up(s.rel_clip, QR);
+      L.q_clip = up(from(s.q_clip, h0_ * d_.D), QD);
+      L.rel_clip = up(from(s.rel_clip, h0_ * d_.R), QR);
       L.rel_table = up(s.rel_table, int64_t{d_.R} * d_.rel);
-      L.k_conv = up(s.k_conv, KV * kernels::kI2Conv);
-      L.v_conv = up(s.v_conv, KV * kernels::kI2Conv);
+      L.k_conv = up(from(s.k_conv, g0_ * d_.D * kernels::kI2Conv), KV * kernels::kI2Conv);
+      L.v_conv = up(from(s.v_conv, g0_ * d_.D * kernels::kI2Conv), KV * kernels::kI2Conv);
       L.attn_post_conv = up(s.attn_post_conv, E * kernels::kI2Conv);
       L.ffn_post_conv = up(s.ffn_post_conv, E * kernels::kI2Conv);
       L.ffn_query = up(s.ffn_query, E);
@@ -272,20 +390,19 @@ class DeviceModel final : public Model {
       L.router = up(s.router, int64_t{d_.experts} * E);
       L.router_bias = up(s.router_bias, d_.experts);
       if (s.msg_query)
-        dev_.compute().memcpy(msg_queries_ + static_cast<size_t>(l - d_.core_begin) * stream_weights, s.msg_query, stream_weights * sizeof(float)).wait_and_throw();
+        queue().memcpy(msg_queries_ + static_cast<size_t>(l - d_.core_begin) * stream_weights, s.msg_query, stream_weights * sizeof(float)).wait_and_throw();
       for (int k = 0; k < kernels::kI2Streams; ++k) {
         L.ctrl_down[k] = up(s.ctrl_down[k], int64_t{d_.rank} * 2 * E);
         L.ctrl_gain[k] = up(s.ctrl_gain[k], E * d_.rank);
         L.ctrl_forget[k] = up(s.ctrl_forget[k], E * d_.rank);
       }
-      L.expert_stride = kernels::i2_expert_packed_bytes(L.type, d_.F, d_.E);
+      L.expert_stride = kernels::i2_expert_packed_bytes(L.type, f_, d_.E);
       L.experts = upload_experts(s, L.expert_stride);
     }
-    std::vector<std::vector<float>>().swap(w_->widened);  // the card has the controllers
   }
 
   void alloc_state() {
-    const int64_t E = d_.E, QD = int64_t{d_.Hq} * d_.D, KV = int64_t{d_.Hkv} * d_.D;
+    const int64_t E = d_.E, QD = int64_t{d_.Hq} * d_.D, KV = int64_t{hkv_} * d_.D;
     slots_.resize(static_cast<size_t>(walk_slots(d_.layers, d_.core_begin, d_.core_end, d_.passes)));
     for (const Visit &v : visits_) {
       SlotDev &s = slots_[static_cast<size_t>(v.slot)];
@@ -321,6 +438,10 @@ class DeviceModel final : public Model {
     host_picks_.resize(static_cast<size_t>(R));
     tile_winners_ = alloc<uint64_t>(static_cast<size_t>(R) * ((d_.vocab + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile));
     device_pick_ = alloc<int32_t>(static_cast<size_t>(R));
+    if (rank_.fab) {
+      device_keys_ = alloc<uint64_t>(static_cast<size_t>(R));
+      host_keys_.resize(static_cast<size_t>(R));
+    }
     logits_ = alloc<float>(static_cast<size_t>(R) * static_cast<size_t>(d_.vocab));
     // the taps of visits 5, 23, 41 and the head input, one after the other: DSpark commits them from the card
     float *const taps = alloc<float>(4 * static_cast<size_t>(R) * static_cast<size_t>(E));
@@ -341,11 +462,18 @@ class DeviceModel final : public Model {
   Graph &step_graph(int T, int n_out, bool taps);
 
   ModelOptions opt_;
-  model::BasaltFile pack_;
-  l0::Loader loader_;
-  Device dev_;
-  std::unique_ptr<BoundWeights> w_;
+  std::shared_ptr<model::BasaltFile> pack_;
+  RankOf rank_;
+  std::optional<l0::Loader> loader_;  // tp = 1 only: TP2 ranks use the fabric's context
+  std::optional<Device> dev_;
+  std::shared_ptr<BoundWeights> w_;
   RefDims d_;
+  int hq_ = 0, hkv_ = 0, f_ = 0, v_ = 0;  // this rank's query heads, KV heads, expert rows and vocabulary rows
+  int h0_ = 0, g0_ = 0, f0_ = 0, v0_ = 0;  // and the first of each
+  size_t device_bytes_ = 0;
+  uint64_t *device_keys_ = nullptr;  // TP2: the best pick key of each output row
+  std::vector<uint64_t> host_keys_;
+  std::vector<float> host_logits_;  // TP2 forward_rank with logits: [n_out][v_]
   std::vector<Visit> visits_;
   std::vector<void *> allocs_;
 
@@ -399,11 +527,13 @@ kernels::I2NextAttention DeviceModel::attention_inputs(const Visit &v, const flo
 }
 
 void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *device_pos, const float *h, float *out, int &nb) {
-  sycl::queue &q = dev_.compute();
+  sycl::queue &q = queue();
   const LayerDev &L = layers_[static_cast<size_t>(v.layer)];
   SlotDev &S = slots_[static_cast<size_t>(v.slot)];
-  const int E = d_.E, QD = d_.Hq * d_.D;
+  const int E = d_.E, QD = hq_ * d_.D;
   const int n_in = L.global ? 3 : 1;
+  const bool tp2 = rank_.tp > 1;
+  const uint32_t xk = 2u * static_cast<uint32_t>(v.visit);  // this visit's two TP2 exchanges: xk, xk + 1
 
   // The attention's inputs. The current state's RMS joins the finished blocks after the attention of a boundary visit.
   const auto inputs = attention_inputs(v, h, nb, T);
@@ -421,10 +551,10 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   }
   // the projections, the convolutions and clips, the cache, the attention
   kernels::I2AttnShape sh;
-  sh.Hq = d_.Hq, sh.Hkv = d_.Hkv, sh.D = d_.D, sh.R = d_.R, sh.rel = d_.rel, sh.window = d_.window;
+  sh.Hq = hq_, sh.Hkv = hkv_, sh.D = d_.D, sh.R = d_.R, sh.rel = d_.rel, sh.window = d_.window;
   sh.global = L.global, sh.ring = S.cells;
   sh.device_pos = device_pos;
-  const int kv_rows = d_.Hkv * d_.D + (L.global ? d_.Hkv * kernels::kI2Conv : 0);
+  const int kv_rows = hkv_ * d_.D + (L.global ? hkv_ * kernels::kI2Conv : 0);
   kernels::i2_profile_stage("norm+QKV+gate+sink proj");
   if (T < 16) {
     kernels::i2_norm_qkv(q, T, {x_in[0], L.attn_norm[0], L.wq, qproj_, sh.q_cols(), sh.q_cols()},
@@ -460,11 +590,12 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   ffn.router = L.router, ffn.bias = L.router_bias, ffn.ids = route_ids_, ffn.weights = route_w_;
   ffn.scratch = mix_scratch_;
   kernels::i2_profile_stage("O+postconv+resmix");
-  if (T <= 8) {
+  if (T <= 8 && !tp2) {
     kernels::I2ConvEpilogue conv{static_cast<int>(pos), device_pos, E, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h};
     kernels::i2_q8_output(q, T, att_, QD, L.wo, conv, res_);
   } else {
     kernels::i2_q8_projection(q, T, att_, QD, L.wo, E, oraw_, E);
+    if (tp2) tp2_sum(q, rank_.mail, static_cast<size_t>(T) * E, oraw_, xk);  // O partials: rank0 + rank1
     kernels::i2_conv_update(q, T, pos, device_pos, E, oraw_, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h, res_);
   }
 
@@ -473,17 +604,20 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   kernels::i2_profile_stage(L.type == kernels::kI2PackNvfp4 ? "NVFP4 MoE (L0-19)" : "Q8_0 MoE (L20-23)");
 
   kernels::I2ConvEpilogue ffn_post{static_cast<int>(pos), device_pos, E, L.ffn_post_conv, S.hist_m, res_};
-  kernels::i2_experts_tiled(q, T, x_, route_ids_, route_w_, L.experts, L.expert_stride, L.type, E, d_.F, d_.topk,
-                            T <= 8 ? out : msum_, expert_scratch_, d_.experts, T <= 8 ? ffn_post : kernels::I2ConvEpilogue{});
-  if (T > 8) kernels::i2_conv_update(q, T, pos, device_pos, E, msum_, L.ffn_post_conv, S.hist_m, res_, out);
+  const bool fused = T <= 8 && !tp2;
+  kernels::i2_experts_tiled(q, T, x_, route_ids_, route_w_, L.experts, L.expert_stride, L.type, E, f_, d_.topk,
+                            fused ? out : msum_, expert_scratch_, d_.experts, fused ? ffn_post : kernels::I2ConvEpilogue{});
+  if (tp2) tp2_sum(q, rank_.mail, static_cast<size_t>(T) * E, msum_, xk + 1);  // expert partials: rank0 + rank1
+  if (!fused) kernels::i2_conv_update(q, T, pos, device_pos, E, msum_, L.ffn_post_conv, S.hist_m, res_, out);
 }
 
 void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_out, bool taps) {
-  sycl::queue &q = dev_.compute();
+  sycl::queue &q = queue();
   const int E = d_.E, mid_layer = d_.core_begin + d_.block, core = d_.core_end - d_.core_begin;
   const size_t row_bytes = static_cast<size_t>(T) * static_cast<size_t>(E) * sizeof(float);
 
   int cur = 0, nb = 0, pre_nb = 0, mid_block = 0;
+  if (rank_.tp > 1) tp2_tick(q, rank_.mail);
   kernels::i2_profile_stage("embed");
   kernels::i2_embed(q, T, ids_, embd_, embd_norm_, E, h_[cur]);
   for (const Visit &v : visits_) {
@@ -521,9 +655,11 @@ void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_o
   kernels::i2_mix(q, T, E, 1, out_query_, states, nb + 1, head_out, true, nullptr, out_norm_);
   if (n_out > 0) {
     kernels::i2_profile_stage("Q8_0 LM head");
-    kernels::i2_head_tiled(q, n_out, xfin_ + static_cast<size_t>(T - n_out) * static_cast<size_t>(E), head_, d_.vocab, E, logits_,
-                           0, pad(), tile_winners_);
-    kernels::i2_head_merge(q, n_out, (d_.vocab + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile, tile_winners_, device_pick_);
+    const int tiles = (v_ + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile;
+    kernels::i2_head_tiled(q, n_out, xfin_ + static_cast<size_t>(T - n_out) * static_cast<size_t>(E), head_, v_, E, logits_,
+                           v0_, pad(), tile_winners_);
+    if (rank_.tp > 1) tp2_best_keys(q, n_out, tiles, tile_winners_, device_keys_);
+    else kernels::i2_head_merge(q, n_out, tiles, tile_winners_, device_pick_);
   }
 }
 
@@ -532,7 +668,7 @@ DeviceModel::Graph &DeviceModel::step_graph(int T, int n_out, bool taps) {
   const auto cached = graphs_.find(key);
   if (cached != graphs_.end()) return cached->second;
 
-  sycl::queue &q = dev_.compute();
+  sycl::queue &q = queue();
   sx::command_graph<sx::graph_state::modifiable> recording(q.get_context(), q.get_device());
   kernels::I2Profile *const profile = std::exchange(kernels::I2Profile::current, nullptr);  // no barriers in a graph
   recording.begin_recording(q);
@@ -554,17 +690,17 @@ DeviceModel::Graph &DeviceModel::step_graph(int T, int n_out, bool taps) {
   return result.first->second;
 }
 
-void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) {
+// The step's launches for T rows (a recorded graph for T <= 8), no output copies.
+void DeviceModel::submit_forward(const int32_t *ids, int T, int64_t pos, int n_out, bool taps) {
   check_call(*this, T, pos, n_out);
   for (int r = 0; r < T; ++r)
     if (ids[r] < 0 || ids[r] >= d_.vocab) throw std::runtime_error("inkling2: token id " + std::to_string(ids[r]) + " is outside the vocabulary");
-  sycl::queue &q = dev_.compute();
-  kernels::I2KernelTrace trace(opt_.trace_kernels, T, pos);
+  sycl::queue &q = queue();
   recorded_ = false;
   constexpr int max_graph_rows = 8;
   std::array<int32_t, 1 + max_graph_rows> input;
   if (opt_.graph && !opt_.trace_kernels && T <= max_graph_rows) {
-    auto &graph = step_graph(T, n_out, taps != nullptr);
+    auto &graph = step_graph(T, n_out, taps);
     kernels::i2_profile_stage("graph");
     kernels::i2_trace_queue(q, "replay (whole step)");
     input[0] = static_cast<int32_t>(pos);
@@ -574,7 +710,7 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
   } else {
     kernels::i2_profile_stage("io");
     kernels::i2_trace_queue(q, "copy token IDs").memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
-    submit_step(T, pos, nullptr, n_out, taps != nullptr);
+    submit_step(T, pos, nullptr, n_out, taps);
   }
   kernels::i2_profile_stage("io");
   kernels::i2_trace_queue(q, "copy outputs");
@@ -583,10 +719,10 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
     for (int k = 0; k < 3; ++k) q.memcpy(taps_[k].data(), visit_taps_[k], bytes);
     q.memcpy(taps_[3].data(), xfin_, bytes);
   }
-  if (n_out > 0) {
-    if (logits) q.memcpy(logits, logits_, static_cast<size_t>(n_out) * static_cast<size_t>(d_.vocab) * sizeof(float));
-    else q.memcpy(host_picks_.data(), device_pick_, static_cast<size_t>(n_out) * sizeof(int32_t));
-  }
+}
+
+void DeviceModel::finish_forward(int T, Taps *taps) {
+  sycl::queue &q = queue();
   auto *const profile = kernels::I2Profile::current;
   if (profile) profile->mark(q, nullptr);
   q.wait_and_throw();
@@ -594,11 +730,154 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
   if (taps) *taps = {taps_[0].data(), taps_[1].data(), taps_[2].data(), taps_[3].data(), T};
 }
 
+void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) {
+  kernels::I2KernelTrace trace(opt_.trace_kernels, T, pos);
+  submit_forward(ids, T, pos, n_out, taps != nullptr);
+  sycl::queue &q = queue();
+  if (n_out > 0) {
+    if (logits) q.memcpy(logits, logits_, static_cast<size_t>(n_out) * static_cast<size_t>(d_.vocab) * sizeof(float));
+    else q.memcpy(host_picks_.data(), device_pick_, static_cast<size_t>(n_out) * sizeof(int32_t));
+  }
+  finish_forward(T, taps);
+}
+
+void DeviceModel::forward_rank(const int32_t *ids, int T, int64_t pos, int n_out, bool want_logits, Taps *taps) {
+  submit_forward(ids, T, pos, n_out, taps != nullptr);
+  sycl::queue &q = queue();
+  if (n_out > 0) {
+    if (want_logits) {
+      host_logits_.resize(static_cast<size_t>(n_out) * static_cast<size_t>(v_));
+      q.memcpy(host_logits_.data(), logits_, host_logits_.size() * sizeof(float));
+    } else {
+      q.memcpy(host_keys_.data(), device_keys_, static_cast<size_t>(n_out) * sizeof(uint64_t));
+    }
+  }
+  finish_forward(T, taps);
+}
+
+// ---- TP2: both ranks in one process -----------------------------------------------------------------------------------
+// Rank 0 runs on the calling thread, rank 1 on a worker thread: their exchanges wait for each other on the cards, so the
+// two queues must run at the same time. Both ranks replay their own graphs (the mailbox launches are graph nodes).
+// Greedy picks: each rank gives the best pick key of each row of its vocabulary half (8 bytes); the host takes the
+// larger, which is the TP1 pick (larger logit, then the lower id). Logits: each rank's half goes to its columns.
+// DSpark: the drafter shares rank 0's queue and taps (the hidden state is the same on both ranks after each sum), and
+// its draft IDs reach rank 1 with the next forward call's token IDs.
+class Tp2Model final : public Model {
+ public:
+  Tp2Model(const std::string &path, const ModelOptions &opt) : opt_(opt), loader_(l0::Loader::open()) {
+    std::vector<int> cards = opt.cards.empty() ? std::vector<int>{0, 1} : opt.cards;
+    if (cards.size() != 2 || cards[0] == cards[1]) throw std::runtime_error("inkling2: --tp 2 takes two different cards");
+    fab_ = std::make_unique<Fabric>(loader_, std::vector<size_t>{static_cast<size_t>(cards[0]), static_cast<size_t>(cards[1])}, false);
+    auto pack = std::make_shared<model::BasaltFile>(model::BasaltFile::open(path));
+    std::shared_ptr<BoundWeights> w(bind_weights(*pack));
+    const size_t parity_words = static_cast<size_t>(opt.max_rows) * static_cast<size_t>(w->dims.E);
+    uint64_t *inbox[2];
+    for (size_t r = 0; r < 2; ++r) {
+      inbox[r] = static_cast<uint64_t *>(fab_->alloc_mailbox(r, 2 * parity_words * sizeof(uint64_t), true));
+      std::memset(inbox[r], 0, 2 * parity_words * sizeof(uint64_t));
+      words_[r] = static_cast<uint32_t *>(fab_->alloc(r, 2 * sizeof(uint32_t)));
+      fab_->compute(r).memset(words_[r], 0, 2 * sizeof(uint32_t)).wait_and_throw();
+    }
+    for (int r = 0; r < 2; ++r) {
+      RankOf of{fab_.get(), {r, inbox[r], inbox[r ^ 1], words_[r], words_[r] + 1, parity_words}, 2};
+      ranks_[r] = std::make_unique<DeviceModel>(pack, w, opt, of);
+    }
+    DeviceModel::release_host_weights(*w, opt.dspark);
+  }
+  ~Tp2Model() override {
+    try { drain(); } catch (const std::exception &e) {
+      std::fprintf(stderr, "inkling2: final TP2 drain: %s\n", e.what());
+    }
+    ranks_[0].reset(), ranks_[1].reset();
+    for (uint32_t *p : words_) if (p) fab_->release(p);
+  }
+
+  int vocab() const override { return ranks_[0]->vocab(); }
+  int32_t eos() const override { return ranks_[0]->eos(); }
+  int32_t pad() const override { return ranks_[0]->pad(); }
+  int context() const override { return opt_.context; }
+  int max_rows() const override { return opt_.max_rows; }
+  const model::BasaltFile &pack() const override { return ranks_[0]->pack(); }
+  void reset() override { drain(); }
+  bool step_recorded() const override { return ranks_[0]->step_recorded(); }
+  void drain() override {
+    for (auto &r : ranks_) if (r) r->drain();
+  }
+  DraftShare draft_share() override { return ranks_[0]->draft_share(); }
+
+  void forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) override {
+    run(ids, T, pos, n_out, logits != nullptr, taps);
+    if (n_out > 0 && logits) gather_logits(n_out, logits);
+    else if (n_out > 0) pick(n_out);
+  }
+  void forward_retained(const int32_t *ids, int T, int64_t pos, int n_out, Taps *taps) override {
+    run(ids, T, pos, n_out, false, taps);
+    if (n_out > 0) pick(n_out);
+    retained_rows_ = n_out;
+  }
+  void read_picks(int rows, int32_t *ids) override { std::copy_n(picks_.data(), rows, ids); }
+  // Sampling after a retained step: the full rows. The ranks still hold their halves of the last step's logits on the card.
+  void read_logits(int rows, float *out) override {
+    for (int r = 0; r < 2; ++r) {
+      DeviceModel &m = *ranks_[r];
+      for (int t = 0; t < rows; ++t)
+        m.queue().memcpy(out + static_cast<size_t>(t) * vocab() + m.vocab0(), m.rank_logits() + static_cast<size_t>(t) * m.vocab_rows(),
+                         static_cast<size_t>(m.vocab_rows()) * sizeof(float));
+      m.queue().wait_and_throw();
+    }
+    mask_pad(out, rows);
+  }
+
+ private:
+  void run(const int32_t *ids, int T, int64_t pos, int n_out, bool want_logits, Taps *taps) {
+    std::exception_ptr failed1;
+    std::thread rank1([&] {
+      try {
+        ranks_[1]->forward_rank(ids, T, pos, n_out, want_logits, nullptr);
+      } catch (...) {
+        failed1 = std::current_exception();
+      }
+    });
+    std::exception_ptr failed0;
+    try {
+      ranks_[0]->forward_rank(ids, T, pos, n_out, want_logits, taps);
+    } catch (...) {
+      failed0 = std::current_exception();
+    }
+    rank1.join();
+    if (failed0) std::rethrow_exception(failed0);
+    if (failed1) std::rethrow_exception(failed1);
+    for (auto &r : ranks_)
+      if (r->mail_error()) throw std::runtime_error("inkling2: a TP2 mailbox wait timed out (the ranks lost step)");
+  }
+  void pick(int n_out) {
+    picks_.resize(static_cast<size_t>(n_out));
+    for (int t = 0; t < n_out; ++t)
+      picks_[t] = static_cast<int32_t>(~static_cast<uint32_t>(std::max(ranks_[0]->rank_keys()[t], ranks_[1]->rank_keys()[t])));
+  }
+  void gather_logits(int n_out, float *logits) {
+    for (const auto &r : ranks_)
+      for (int t = 0; t < n_out; ++t)
+        std::copy_n(r->rank_host_logits() + static_cast<size_t>(t) * r->vocab_rows(), r->vocab_rows(),
+                    logits + static_cast<size_t>(t) * vocab() + r->vocab0());
+  }
+
+  ModelOptions opt_;
+  l0::Loader loader_;
+  std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<DeviceModel> ranks_[2];
+  uint32_t *words_[2] = {};
+  std::vector<int32_t> picks_;
+  int retained_rows_ = 0;
+};
+
 }  // namespace
 
 std::unique_ptr<Model> Model::open(const std::string &basalt_path, const ModelOptions &opt) {
   if (opt.context < 1024) throw std::runtime_error("inkling2: the context takes 1,024 positions or more");
   if (opt.host_reference) return std::make_unique<HostModel>(basalt_path, opt);
+  if (opt.tp == 2) return std::make_unique<Tp2Model>(basalt_path, opt);
+  if (opt.tp != 1) throw std::runtime_error("inkling2: --tp takes 1 or 2");
   return std::make_unique<DeviceModel>(basalt_path, opt);
 }
 

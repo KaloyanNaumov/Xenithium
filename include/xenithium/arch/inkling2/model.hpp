@@ -30,7 +30,9 @@
 namespace xenithium::arch::inkling2 {
 
 struct ModelOptions {
-  int card = 0;          // Level Zero card index
+  int card = 0;          // Level Zero card index (tp = 1)
+  int tp = 1;            // 1 or 2. tp = 2: tensor parallel over cards[0] (rank 0) and cards[1] (rank 1), host-USM mailboxes
+  std::vector<int> cards;  // tp = 2: the two Level Zero card indices. Empty: {0, 1}
   int context = 16384;   // positions of the global KV caches (8 visits x 32,768 B per position)
   int max_rows = 512;    // most rows per forward call (prefill chunk). The window KV rings have 1024 + max_rows cells.
   bool host_reference = false;
