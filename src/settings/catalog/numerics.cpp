@@ -48,6 +48,7 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
 constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
 constexpr Choice kQsaPrefillRowsChoices[] = {{"64"}, {"128"}, {"256"}};
+constexpr Choice kQsaIndexKeysChoices[] = {{"bf16", "bf16 keys, bf16 scores"}, {"int8", "int8 keys with a scale per block, integer XMX scores"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MOE", .flag = "--prefill-moe", .label = "Prefill experts", .group = Group::numerics, .kind = Kind::choice,
@@ -517,6 +518,20 @@ constexpr Setting kEntries[] = {
          "Gives (xmx): + prompt reading speed.\n"
          "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"
          "Output: a numerics change with `xmx`."},
+    {.key = "XEN_QSA_INDEX_KEYS", .flag = "--qsa-index-keys", .label = "Indexer key format", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kQsaIndexKeysChoices}, .bind = bind<&serve::Options::qsa_index_keys>(), .value_hint = "bf16|int8", .needs = {Capability::qsa_prompt},
+     .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
+     .brief = "qwen38: how the block indexer's compressed keys are stored and scored. The indexer picks the 512 blocks (2,048 tokens) each "
+         "full-attention layer reads by scoring every compressed key (one per four tokens) against the row's four indexer queries.\n"
+         "\n"
+         "`bf16`  the keys as bf16 (256 bytes a block), scored in bf16\n"
+         "`int8`  the keys as int8 codes with one scale per block (132 bytes a block), scored on integer XMX against the queries' 8-bit codes\n"
+         "\n"
+         "Gives (int8): + indexer speed at long depth (half the key bytes read and half the matrix calls per block); + the KV pool, the "
+         "prefix snapshots and the RAM / drive tiers carry 48% fewer index-key bytes.\n"
+         "Takes (int8): - the selection is a ranking, so a block whose score is within the rounding of the 512th can swap in or out "
+         "(on random keys shaped like the real ones the host model swaps 1 to 5 of every 100 selected blocks); the drive store of one form does not load in the other.\n"
+         "Output: a numerics change with `int8`."},
     {.key = "XEN_QSA_PREFILL_ROWS", .flag = "--qsa-prefill-rows", .label = "Prompt attention rows per launch", .group = Group::numerics,
      .kind = Kind::integer, .bounds = {.lo = 64, .multiple_of = 64, .choices = kQsaPrefillRowsChoices}, .bind = bind<&serve::Options::qsa_prefill_rows>(),
      .unit = "rows", .value_hint = "N", .needs = {Capability::qsa_prompt}, .unsupported = Unsupported::refused, .moves_memory = true,

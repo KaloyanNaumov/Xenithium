@@ -117,6 +117,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
                              "--qsa-prefill-rows " + std::to_string(o.qsa_prefill_rows) + ": a multiple of " + std::to_string(kernels::kQsaRowsBatch) +
                              " rows (the default, " + std::to_string(kernels::kQsaRowsBatch) + ", launches the prompt attention per batch of that many)");
   mo.qsa_prefill_rows = o.qsa_prefill_rows;
+  mo.qsa_index_keys = o.qsa_index_keys == "int8" ? kernels::QsaIndexKeys::int8 : kernels::QsaIndexKeys::bf16;
   if (o.qsa_prefill != "xmx") return;
   const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
   if (!kernels::qsa_pf_xmx_fits(s))

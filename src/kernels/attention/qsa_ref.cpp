@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 
@@ -155,6 +157,34 @@ double qsa_ref_score(const float *iq, const float *kc) {
     s += std::max(d, 0.0);
   }
   return s / std::sqrt(static_cast<double>(kQsaIdxDim));
+}
+
+float qsa_ref_score_i8(const float *iq, const int8_t *kc8, float ks) {
+  float s = 0.f;
+  for (int h = 0; h < kQsaIdxHeads; ++h) {
+    int8_t qc[kQsaIdxDim];
+    float qs = 0.f;
+    qsa_ref_i8(iq + h * kQsaIdxDim, kQsaIdxDim, qc, &qs);
+    int32_t acc = 0;
+    for (int i = 0; i < kQsaIdxDim; ++i) acc += static_cast<int32_t>(qc[i]) * kc8[i];
+    s += std::max(static_cast<float>(acc) * qs, 0.f);
+  }
+  return s * (1.f / std::sqrt(static_cast<float>(kQsaIdxDim))) * ks;
+}
+
+uint32_t qsa_ref_score_key(float score) {
+  uint32_t u;
+  std::memcpy(&u, &score, 4);
+  return u & 0x7FFFFFFFu;
+}
+
+double qsa_ref_set_jaccard(const std::vector<int> &a, const std::vector<int> &b) {
+  std::vector<int> x = a, y = b, in;
+  std::sort(x.begin(), x.end());
+  std::sort(y.begin(), y.end());
+  std::set_intersection(x.begin(), x.end(), y.begin(), y.end(), std::back_inserter(in));
+  const size_t un = x.size() + y.size() - in.size();
+  return un ? static_cast<double>(in.size()) / static_cast<double>(un) : 1.0;
 }
 
 std::vector<int> qsa_ref_select(const uint32_t *keys, int n, int k) {

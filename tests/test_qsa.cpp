@@ -279,6 +279,8 @@ k::DenseWeights i8_matrix(xenithium::Fabric &f, int c, const std::vector<float> 
 }
 
 constexpr int kCap = 4096;  // tokens of the test cache
+// --qsa-index-keys int8 for the caches make_card builds from here on: kc8 / kcs (and the tree rig's tkc8 / tkcs) instead of kc / tkc
+bool g_idx_i8 = false;
 
 // pool_mul: physical pages = pool_mul x logical; perm: random page table (else identity); cap: tokens per slot.
 // split: the KV split by tokens (four cards; qsa.hpp): the partner's q rows, half pages, the tree step area, the pair's
@@ -334,7 +336,12 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.c.ks = static_cast<float *>(d.dev(f, c, (P * k::qsa_page_scale_floats(s) + area) * 4));
   d.c.vs = static_cast<float *>(d.dev(f, c, (P * k::qsa_page_vscale_floats(s) + area * s.v_scale_bytes() / 4) * 4));
   if (area) d.c.tree_row0 = static_cast<int>(P * prow);
-  d.c.kc = static_cast<bf16 *>(d.dev(f, c, P * k::qsa_page_kc_elems() * 2));
+  if (g_idx_i8) {
+    d.c.kc8 = static_cast<int8_t *>(d.dev(f, c, P * k::kQsaPageKc8Bytes));
+    d.c.kcs = static_cast<float *>(d.dev(f, c, P * k::kQsaPageKcsBytes));
+  } else {
+    d.c.kc = static_cast<bf16 *>(d.dev(f, c, P * k::qsa_page_kc_elems() * 2));
+  }
   d.c.ring = static_cast<bf16 *>(d.dev(f, c, k::kQsaRing * 128 * 2));
   d.c.pages = up(f, c, d.pages, d.mem);
   d.c.max_tokens = cap;
@@ -342,7 +349,12 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
   d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
   d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
-  d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+  if (g_idx_i8) {
+    d.q->memset(d.c.kc8, 0xA5, P * k::kQsaPageKc8Bytes);
+    d.q->memset(d.c.kcs, 0xA5, P * k::kQsaPageKcsBytes);
+  } else {
+    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+  }
   d.q->memset(d.c.ring, 0xA5, k::kQsaRing * 128 * 2).wait();
   auto &sc = d.sc;
   constexpr size_t kR = k::kStepRows32;  // the 32-row shape's rows
@@ -592,6 +604,60 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
     }
   }
   return t;
+}
+
+// --qsa-index-keys int8 against bf16 on the same decode plan (one card, identity page table; also a permuted one in a pool
+// twice the size): the stored keys are qsa_ref_i8 of the bf16 run's keys, bit for bit (same norm / rope arithmetic, IEEE
+// divisions), the int8 run is deterministic and page-table independent, and the top-512 block sets overlap those of the bf16
+// run (the gate before any KL): reported per step past the 512-block budget, held at a floor.
+void test_index_i8(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *tag) {
+  const auto plan = make_plan(3900, 77);
+  char what[400];
+  Card a = make_card(f, 0, m, 1, kv, 1, false, 0);
+  g_idx_i8 = true;
+  Card b = make_card(f, 0, m, 1, kv, 1, false, 0);
+  Card bp = make_card(f, 0, m, 1, kv, 2, true, 4242);
+  g_idx_i8 = false;
+  const Trace ta = run_plan(a, m, plan, 1000, 0, {}, nullptr, nullptr, nullptr, nullptr);
+  const Trace tb = run_plan(b, m, plan, 1000, 0, {}, nullptr, nullptr, nullptr, nullptr);
+  const Trace tbp = run_plan(bp, m, plan, 1000, 0, {}, nullptr, nullptr, nullptr, nullptr);
+  const int nblk = (plan.back().pos + plan.back().rows) / 4;
+  const size_t P = a.pool_pages;
+  const auto kc = rd16(*a.q, a.c.kc, P * k::qsa_page_kc_elems());
+  const auto codes = rd(*b.q, reinterpret_cast<const uint8_t *>(b.c.kc8), P * k::kQsaPageKc8Bytes);
+  const auto scales = rd(*b.q, b.c.kcs, P * k::kQsaPageBlocks);
+  size_t blocks_ok = 0;
+  for (int blk = 0; blk < nblk; ++blk) {  // the identity page table: block b is row b of the pool
+    int8_t want[128];
+    float ws = 0.f;
+    k::qsa_ref_i8(&kc[static_cast<size_t>(blk) * 128], 128, want, &ws);
+    blocks_ok += std::memcmp(want, &codes[static_cast<size_t>(blk) * 128], 128) == 0 && ws == scales[static_cast<size_t>(blk)];
+  }
+  std::snprintf(what, sizeof what, "%s index keys: kc8 / kcs == qsa_ref_i8 of the bf16 run's kc, %zu of %d blocks bit for bit", tag, blocks_ok, nblk);
+  expect(blocks_ok == static_cast<size_t>(nblk), what);
+  double jsum = 0, jmin = 1;
+  size_t rows_n = 0;
+  size_t at = 0;
+  for (size_t i = 0; i < plan.size(); ++i) {
+    for (int r = 0; r < plan[i].rows; ++r) {
+      const int n = ta.sel[i][at], nb = tb.sel[i][at];
+      std::vector<int> sa(ta.sel[i].begin() + at + 1, ta.sel[i].begin() + at + 1 + n), sb(tb.sel[i].begin() + at + 1, tb.sel[i].begin() + at + 1 + nb);
+      at += static_cast<size_t>(n) + 1;
+      if (n < 512) continue;  // every block is selected under the budget
+      const double j = k::qsa_ref_set_jaccard(sa, sb);
+      jsum += j, jmin = std::min(jmin, j), ++rows_n;
+    }
+    at = 0;
+  }
+  std::snprintf(what, sizeof what, "%s top-512 block-set overlap int8 vs bf16 index over %zu rows past the budget (to position %d): mean %.4f, worst %.4f", tag, rows_n,
+                plan.back().pos + plan.back().rows, rows_n ? jsum / static_cast<double>(rows_n) : 0.0, jmin);
+  expect(rows_n > 0 && jsum / static_cast<double>(rows_n) >= 0.95 && jmin >= 0.88, what);
+  const Trace tb2 = run_plan(b, m, plan, 1000, 0, {}, nullptr, nullptr, nullptr, nullptr);
+  std::snprintf(what, sizeof what, "%s int8 index: run-to-run bit-identical, and a permuted page table in a pool twice the size == identity (out, attn, selection)", tag);
+  expect(tb2.out == tb.out && tb2.attn == tb.attn && tb2.sel == tb.sel && tbp.out == tb.out && tbp.attn == tb.attn && tbp.sel == tb.sel, what);
+  free_card(f, a);
+  free_card(f, b);
+  free_card(f, bp);
 }
 
 void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *tag) {
@@ -1643,7 +1709,19 @@ void fill_random(Card &d, const k::QsaCache &c, size_t pages, uint32_t seed) {
   std::vector<uint16_t> kc(pages * k::qsa_page_kc_elems()), ring(static_cast<size_t>(kTreeSlots) * k::kQsaRing * 128);
   for (auto &v : kc) v = k::bf16_bits(uv(rng));
   for (auto &v : ring) v = k::bf16_bits(uv(rng));
-  put(c.kc, kc.data(), kc.size() * 2);
+  if (c.kc8) {  // int8 index keys: the same random keys through qsa_ref_i8, a scale per block
+    std::vector<int8_t> codes(pages * k::kQsaPageKc8Bytes);
+    std::vector<float> scales(pages * k::kQsaPageBlocks);
+    for (size_t b = 0; b < scales.size(); ++b) {
+      float key[128];
+      for (int j = 0; j < 128; ++j) key[j] = k::bf16_value(kc[b * 128 + j]);
+      k::qsa_ref_i8(key, 128, &codes[b * 128], &scales[b]);
+    }
+    put(c.kc8, codes.data(), codes.size());
+    put(c.kcs, scales.data(), scales.size() * 4);
+  } else {
+    put(c.kc, kc.data(), kc.size() * 2);
+  }
   put(c.ring, ring.data(), ring.size() * 2);
 }
 
@@ -1664,7 +1742,12 @@ TreeRig make_tree_rig(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, 
     cc.pages = up(f, c, g.table, d.mem);
     cc.slot_pages = g.lp;
     cc.ring = static_cast<bf16 *>(d.dev(f, c, static_cast<size_t>(kTreeSlots) * k::kQsaRing * 128 * 2));
-    cc.tkc = static_cast<bf16 *>(d.dev(f, c, k::kQsaTreeKcElems * 2));
+    if (cc.kc8) {
+      cc.tkc8 = static_cast<int8_t *>(d.dev(f, c, k::kQsaTreeKc8Bytes));
+      cc.tkcs = static_cast<float *>(d.dev(f, c, k::kQsaTreeKcsBytes));
+    } else {
+      cc.tkc = static_cast<bf16 *>(d.dev(f, c, k::kQsaTreeKcElems * 2));
+    }
     g.c.push_back(cc);
     g.rec.push_back(static_cast<int32_t *>(d.dev(f, c, k::kMaxSegs * k::kSegRec * 4)));
     // (a kv head's two cards: the same history; with the split each stores its own half of it)
@@ -1676,7 +1759,12 @@ TreeRig make_tree_rig(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, 
     };
     keep(cc.k, P * k::qsa_page_kv_bytes(d.s));
     keep(cc.v, P * k::qsa_page_v_bytes(d.s));
-    keep(cc.kc, P * k::qsa_page_kc_elems() * 2);
+    if (cc.kc8) {
+      keep(cc.kc8, P * k::kQsaPageKc8Bytes);
+      keep(cc.kcs, P * k::kQsaPageKcsBytes);
+    } else {
+      keep(cc.kc, P * k::qsa_page_kc_elems() * 2);
+    }
     keep(cc.ring, static_cast<size_t>(kTreeSlots) * k::kQsaRing * 128 * 2);
     if (k::qsa_kv_scaled(kv)) {
       keep(cc.ks, P * k::qsa_page_scale_floats(d.s) * 4);
@@ -1766,7 +1854,15 @@ std::vector<uint8_t> path_state(TreeRig &g, int card, int slot, int p0, int n) {
     }
   const size_t ring0 = static_cast<size_t>(slot) * k::kQsaRing * 128 * 2;
   for (int t = t0; t < t1; ++t) take(c.ring, ring0 + static_cast<size_t>(t % k::kQsaRing) * 256, 256);
-  for (int b = std::max(0, p0 / 4 - 1); b < t1 / 4; ++b) take(c.kc, (page_of(b * 4) * 16 + b % 16) * 256, 256);
+  for (int b = std::max(0, p0 / 4 - 1); b < t1 / 4; ++b) {
+    const size_t kr = page_of(b * 4) * 16 + b % 16;
+    if (c.kc8) {
+      take(c.kc8, kr * 128, 128);
+      take(c.kcs, kr * 4, 4);
+    } else {
+      take(c.kc, kr * 256, 256);
+    }
+  }
   return st;
 }
 
@@ -2015,6 +2111,15 @@ int main() {
       test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
       test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
       test_decode(f, model, k::QsaKv::i8v4, "model dims (h 2560, 24 q / 2 kv heads)");  // K int8, V int4
+    }
+    // --qsa-index-keys int8: the stored keys and the selection against bf16, and every tree / move path on int8 keys
+    if (section("index-i8")) {
+      test_index_i8(f, model, k::QsaKv::i8v4, "int8 index keys, int8-v4 KV:");
+      test_index_i8(f, model, k::QsaKv::bf16, "int8 index keys, bf16 KV:");
+      g_idx_i8 = true;
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 9000, 16400}, "trees, int8 index keys");
+      if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees, int8 index keys");
+      g_idx_i8 = false;
     }
     if (section("segments")) {
       test_segments(f, model, k::QsaKv::i8, "model dims, int8 KV:");

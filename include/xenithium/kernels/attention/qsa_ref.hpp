@@ -84,6 +84,15 @@ void qsa_ref_v4(const float *x, int8_t *codes, uint16_t *scales);
 void qsa_ref_compress(const float *raw4, const float *w, const uint16_t *rope_row, float eps, float *kc);
 // Block score: sum_h relu(iq_h . kc) / sqrt(128); iq [4][128].
 double qsa_ref_score(const float *iq, const float *kc);
+// The int8 block score (--qsa-index-keys int8), the kernel's arithmetic: q's four indexer heads as 8-bit codes
+// (qsa_ref_i8 per head: scale amax / 127), the block's key as stored (kc8 [128] codes, scale ks = its amax / 127), per
+// head the int32 dot x the head's q scale, relu, summed over the heads in order, x (1 / sqrt(128)) x ks, all fp32 (ks >= 0
+// comes out of the relu). iq [4][128].
+float qsa_ref_score_i8(const float *iq, const int8_t *kc8, float ks);
+// The score as the select's key: its bits with the sign cleared (the kernel's sort key).
+uint32_t qsa_ref_score_key(float score);
+// |A n B| / |A u B| of two id lists (1 when both are empty).
+double qsa_ref_set_jaccard(const std::vector<int> &a, const std::vector<int> &b);
 // Top-k keys (ties: lowest index), ascending ids; all of them when n <= k.
 std::vector<int> qsa_ref_select(const uint32_t *keys, int n, int k);
 // Token list of a row at position p from its selected blocks (nblk = (p + 1) / 4).

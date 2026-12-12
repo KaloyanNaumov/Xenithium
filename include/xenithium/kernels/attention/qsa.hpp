@@ -14,6 +14,9 @@
 //             every 4th token (p % 4 == 3) closes block b = p / 4:
 //             kc[b] = bf16(rope(bf16(gemma_rmsnorm(bf16(mean ik[4b .. 4b+3])))))  at position 4b
 //   score(b)  = sum_h relu(iq_h . kc[b]) / sqrt(128) over the complete blocks b < (p + 1) / 4
+//             --qsa-index-keys int8 stores kc[b] as int8 codes + one fp32 scale (QsaCache::kc8 / kcs, qsa_ref_i8) and scores
+//             it s8 x s8 against q's 8-bit codes (qsa_ref_score_i8): the same formula in integer arithmetic, a rank that can
+//             differ from the bf16 one at its 512th place
 //   select    the top 512 blocks (ties: lowest block; all of them when there are <= 512),
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
 //   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / G, G = q heads per kv head:
@@ -76,6 +79,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 #include <sycl/sycl.hpp>
 
@@ -108,7 +112,12 @@ struct QsaCache {
   uint8_t *k = nullptr, *v = nullptr;   // [pages][hkv][64][256] x kv_elem bytes; v: [pages][hkv][64][v_row_bytes]
   float *ks = nullptr, *vs = nullptr;   // [pages][hkv][64] fp32 (8-bit KV scales; unused for bf16); int8-v4's vs holds
                                         // bf16 [pages][hkv][64][kQsaV4Scales] (one per 32 dims)
-  qsa_bf16 *kc = nullptr;               // [pages][16][128] compressed index keys
+  qsa_bf16 *kc = nullptr;               // [pages][16][128] compressed index keys (QsaIndexKeys::bf16)
+  // QsaIndexKeys::int8 (--qsa-index-keys int8), INSTEAD of kc: the keys as int8 codes with one fp32 scale per block
+  // (qsa_ref_i8: scale = amax / 127), [pages][16][128] and [pages][16]. The block score runs s8 x s8 on DPAS against q's
+  // 8-bit codes and applies the key scale after the head sum (qsa_ref_score_i8). A cache sets kc or kc8 + kcs.
+  int8_t *kc8 = nullptr;
+  float *kcs = nullptr;
   qsa_bf16 *ring = nullptr;             // [slots][16][128] raw index keys, slot position % 16
   const int32_t *pages = nullptr;       // [slots][slot_pages]: logical page -> physical page (device)
   int max_tokens = 0;                   // capacity per slot: logical pages x 64
@@ -116,12 +125,18 @@ struct QsaCache {
   // this layer's per-row compressed keys of a tree step, [kMaxRows][128] (kQsaTreeKcElems; a step
   // row's key of the block it closes, read by its descendants' scores and by qsa_kv_move); needed by tree steps only
   qsa_bf16 *tkc = nullptr;
+  int8_t *tkc8 = nullptr;  // the int8 form of tkc: [kMaxRows][128] codes and [kMaxRows] scales (with kc8 / kcs)
+  float *tkcs = nullptr;
+  bool index_i8() const { return kc8 != nullptr; }
+  bool tree_keys() const { return tkc != nullptr || tkc8 != nullptr; }  // the step's per-row keys exist (tree steps)
   // The split by tokens, tree steps: the first token row (in k / v / ks / vs, past the pool's rows) of the step area,
   // kQsaTreeAreaRows rows per kv head: a tree row r's K / V / scales sit at row tree_row0 + r hkv + kv head on every card
   // (its path is read from there; qsa_kv_move writes the accepted path into the owner's slots). -1 = none.
   int tree_row0 = -1;
 };
 inline constexpr size_t kQsaTreeKcElems = static_cast<size_t>(kMaxRows) * kQsaIdxDim;
+inline constexpr size_t kQsaTreeKc8Bytes = kQsaTreeKcElems;                       // tkc8 (int8 codes)
+inline constexpr size_t kQsaTreeKcsBytes = static_cast<size_t>(kMaxRows) * 4;     // tkcs (fp32 scales)
 inline constexpr int kQsaTreeAreaRows = kMaxRows;  // step rows of QsaCache::tree_row0's area (per kv head)
 // Rows a tree segment holds at most: its row slots p0 .. p0 + 12 keep the ring entries of p0 - 3 .. p0 - 1 (the
 // committed raw keys a block straddling p0 reads) out of the 16-entry ring.
@@ -132,6 +147,11 @@ size_t qsa_page_v_bytes(const QsaShape &s);   // V bytes of one page (== K's but
 size_t qsa_page_scale_floats(const QsaShape &s);   // K's scales of one page (and V's but with int8-v4)
 size_t qsa_page_vscale_floats(const QsaShape &s);  // V's scales of one page, in floats (int8-v4: bf16 pairs)
 size_t qsa_page_kc_elems();
+// One page's K, V and scale buffers in bytes (the page movers' sizes; qsa_page_buffers in qsa_shape.hpp lists them).
+QsaPageSizes qsa_page_sizes(const QsaShape &s);
+// One cache's page buffers in the page movers' order (qsa_page_buffers over the cache's pointers): the fork copy, the RAM /
+// NVMe spill record and the KV lending all take this list, so a pool one of them misses is a pool none of them has.
+std::vector<std::pair<void *, size_t>> qsa_cache_buffers(const QsaCache &c, const QsaShape &s);
 
 // Decode scratch for R rows (a step's rows, every segment together; the GEMM
 // buffers y / yi / attn / partial hold the row shape's rows).

@@ -76,6 +76,8 @@ struct Options {
   // kv head on a card), and its rows per launch (a multiple of 64)
   std::string qsa_prefill = "simd";
   int qsa_prefill_rows = 64;
+  // qwen38: bf16 | int8, how the indexer's compressed keys are stored and scored (ModelOptions::qsa_index_keys)
+  std::string qsa_index_keys = "bf16";
   int prefill_cold_stage = 128;  // qwen38
   int prefill_fetch = 0;        // qwen38 (two cards)
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)

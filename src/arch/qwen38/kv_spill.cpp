@@ -182,6 +182,10 @@ uint64_t Model::spill_model_tag() const {
   const int32_t page = kernels::kQsaPage;
   mix(&kv, sizeof(kv));
   mix(&kvs, sizeof(kvs));
+  if (opt_.qsa_index_keys != kernels::QsaIndexKeys::bf16) {  // the pages carry kc8 + kcs, not kc: a record of the other form must not load
+    const uint32_t ik = static_cast<uint32_t>(opt_.qsa_index_keys);
+    mix(&ik, sizeof(ik));
+  }
   mix(&page, sizeof(page));
   mix(&nc_, sizeof(nc_));
   mix_str(opt_.mtp_dir);
@@ -502,13 +506,7 @@ std::vector<std::pair<void *, size_t>> Model::spill_page_bufs(int c) const {
   const Card &K = *cards_[static_cast<size_t>(c)];
   std::vector<std::pair<void *, size_t>> v;
   auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
-    if (cc.k) v.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
-    if (cc.v) v.push_back({cc.v, k::qsa_page_v_bytes(sh)});
-    if (cc.ks && cc.vs) {
-      v.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
-      v.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
-    }
-    if (cc.kc) v.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
+    for (const auto &pb : k::qsa_cache_buffers(cc, sh)) v.push_back(pb);
   };
   for (int l : qs_.layers) add(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
   if (mtp_) {  // the drafter's layer: the target's shape with its own KV dtype (drafter.cpp)

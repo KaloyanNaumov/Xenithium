@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <string>
@@ -402,11 +403,226 @@ void test_pf_xmx_lane_groups() {
   }
 }
 
+// ---- --qsa-index-keys int8: the compressed keys as int8 codes with a scale per block (qsa_shape.hpp, qsa.hpp) ----
+float idx_gauss(std::mt19937 &r) {  // Box-Muller on the engine's integers: the same values in every build
+  const double u1 = (static_cast<double>(r()) + 1.0) / 4294967297.0, u2 = static_cast<double>(r()) / 4294967296.0;
+  return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+}
+// gemma RMSNorm (x rsqrt(mean x^2 + eps) (1 + w)) of a 128-dim vector, bf16 values (no rope: it rotates pairs, norm-preserving)
+void idx_gnorm(const float *v, const float *w, float *o) {
+  double ss = 0;
+  for (int i = 0; i < 128; ++i) ss += static_cast<double>(v[i]) * v[i];
+  const float r = static_cast<float>(1.0 / std::sqrt(ss / 128.0 + 1e-6));
+  for (int i = 0; i < 128; ++i) o[i] = bfr(v[i] * r * (1.f + w[i]));
+}
+// Real-shaped random indexer data for n blocks: each key the gemma-normed mean of four raw keys (the compression), the
+// raw keys either iid noise ("iid": the hard case for a rank, all blocks alike), or a topic vector of a run of 16 blocks plus
+// noise ("topic": queries aligned to a couple of topics, as a prompt's), "outlier" adds four channels the norm weight
+// scales up to 7x (an amax set by a few dims, the worst case of one scale per block). iq: 4 indexer heads, normed.
+struct IdxData {
+  std::vector<float> kc, iq;  // [n][128] bf16 values, [4][128]
+};
+IdxData idx_data(int n, const std::string &mode, uint32_t seed) {
+  std::mt19937 rng(seed);
+  IdxData d;
+  d.kc.resize(static_cast<size_t>(n) * 128);
+  d.iq.resize(4 * 128);
+  std::vector<float> wk(128), wq(128), T(64 * 128), raw(128), mean(128), v(128);
+  for (auto &w : wk) w = std::fabs(0.5f * idx_gauss(rng));
+  for (auto &w : wq) w = std::fabs(0.5f * idx_gauss(rng));
+  if (mode == "outlier")
+    for (int j = 0; j < 4; ++j) wk[rng() % 128] += 6.f, wq[rng() % 128] += 6.f;
+  for (auto &t : T) t = idx_gauss(rng);
+  const bool iid = mode == "iid";
+  int topic = 0;
+  for (int b = 0; b < n; ++b) {
+    if (b % 16 == 0) topic = static_cast<int>(rng() % 64);
+    for (int i = 0; i < 128; ++i) mean[i] = 0.f;
+    for (int j = 0; j < 4; ++j) {
+      const float amp = 0.5f + static_cast<float>(rng() % 1000) / 1000.f;
+      for (int i = 0; i < 128; ++i) mean[i] += (iid ? 0.f : amp * T[topic * 128 + i]) + idx_gauss(rng);
+    }
+    for (int i = 0; i < 128; ++i) mean[i] = bfr(mean[i] / 4.f);
+    idx_gnorm(mean.data(), wk.data(), &d.kc[static_cast<size_t>(b) * 128]);
+  }
+  for (int h = 0; h < 4; ++h) {
+    const int t0 = static_cast<int>(rng() % 64), t1 = static_cast<int>(rng() % 64);
+    for (int i = 0; i < 128; ++i) v[i] = iid ? idx_gauss(rng) : T[t0 * 128 + i] + T[t1 * 128 + i] + idx_gauss(rng);
+    idx_gnorm(v.data(), wq.data(), &d.iq[static_cast<size_t>(h) * 128]);
+  }
+  return d;
+}
+
+double qsa_ref_score_ref(const IdxData &d, int b) { return k::qsa_ref_score(d.iq.data(), &d.kc[static_cast<size_t>(b) * 128]); }
+
+void test_index_i8_codes() {
+  std::mt19937 rng(7);
+  bool ok = true, exact = true, bound = true, zero = false;
+  for (int t = 0; t < 400; ++t) {
+    float key[128];
+    const float mag = std::ldexp(1.f, static_cast<int>(rng() % 20) - 10);
+    for (auto &x : key) x = bfr(mag * idx_gauss(rng));
+    int8_t code[128];
+    float s = 0.f;
+    k::qsa_ref_i8(key, 128, code, &s);
+    float am = 0.f;
+    int cmax = 0;
+    for (int i = 0; i < 128; ++i) {
+      am = std::max(am, std::fabs(key[i]));
+      cmax = std::max(cmax, std::abs(static_cast<int>(code[i])));
+      bound &= std::fabs(key[i] - static_cast<float>(code[i]) * s) <= 0.5001f * s;  // rne: half a step
+    }
+    ok &= cmax == 127;                                                   // the amax element takes the end code
+    exact &= s == am / 127.f;                                            // the stored scale is amax / 127
+  }
+  float zk[128] = {};
+  int8_t zc[128];
+  float zs = -1.f;
+  k::qsa_ref_i8(zk, 128, zc, &zs);
+  zero = zs == 0.f && std::all_of(zc, zc + 128, [](int8_t c) { return c == 0; });
+  expect(ok && exact && bound, "int8 index keys: 400 random blocks over 2^20 of magnitude: the amax element has code 127, scale = amax / 127, every element within half a step");
+  expect(zero, "int8 index keys: an all-zero block stores scale 0 and codes 0 (its score is 0 whatever the query)");
+  // the score model: one block against 4 heads; key quantisation alone and with q's 8-bit codes, against the bf16 score
+  const IdxData d = idx_data(64, "topic", 11);
+  double worst_k = 0, worst_q = 0, top = 0;
+  for (int b = 0; b < 64; ++b) top = std::max(top, qsa_ref_score_ref(d, b));
+  for (int b = 0; b < 64; ++b) {
+    int8_t code[128];
+    float s = 0.f;
+    k::qsa_ref_i8(&d.kc[static_cast<size_t>(b) * 128], 128, code, &s);
+    const double ref = qsa_ref_score_ref(d, b);
+    std::vector<float> kd(128);
+    for (int i = 0; i < 128; ++i) kd[i] = static_cast<float>(code[i]) * s;
+    worst_k = std::max(worst_k, std::fabs(k::qsa_ref_score(d.iq.data(), kd.data()) - ref));
+    worst_q = std::max(worst_q, std::fabs(static_cast<double>(k::qsa_ref_score_i8(d.iq.data(), code, s)) - ref));
+  }
+  char what[240];
+  std::snprintf(what, sizeof what, "int8 index score vs bf16 score over 64 blocks: key codes alone off by %.3f%%, with q's 8-bit codes %.3f%% of the largest score",
+                100 * worst_k / top, 100 * worst_q / top);
+  expect(worst_k <= 0.02 * top && worst_q <= 0.04 * top, what);
+  expect(k::qsa_ref_score_key(-0.0f) == 0u && k::qsa_ref_score_key(1.5f) == 0x3FC00000u, "the select's key is the score's bits with the sign cleared");
+}
+
+void test_index_i8_overlap() {
+  expect(k::qsa_ref_set_jaccard({}, {}) == 1.0 && k::qsa_ref_set_jaccard({1, 2, 3}, {1, 2, 3}) == 1.0 && k::qsa_ref_set_jaccard({1, 2}, {3, 4}) == 0.0 &&
+             std::fabs(k::qsa_ref_set_jaccard({1, 2, 3, 4}, {3, 4, 5, 6}) - 1.0 / 3.0) < 1e-12,
+         "overlap metric: |A n B| / |A u B| (equal 1, disjoint 0, 2 of 6 is 1/3)");
+  // The gate before any KL: the top-512 block set of the int8 index against the bf16 one, on random keys shaped like the
+  // real ones, at 32K / 128K / 250K tokens of keys (8,192 / 32,768 / 62,500 blocks), 3 trials each. Reported, and held at a
+  // floor under the measured values (a selection is a rank: blocks within the rounding of the 512th swap).
+  struct Row {
+    const char *mode;
+    int n, trials;
+    double floor_q8, floor_key;
+  };
+  const Row rows[] = {{"iid", 8192, 3, 0.95, 0.96},     {"iid", 32768, 3, 0.95, 0.96},     {"iid", 62500, 2, 0.95, 0.96},
+                      {"topic", 8192, 3, 0.96, 0.97},   {"topic", 32768, 3, 0.95, 0.96},   {"topic", 62500, 2, 0.95, 0.96},
+                      {"outlier", 8192, 3, 0.94, 0.95}, {"outlier", 32768, 3, 0.92, 0.93}, {"outlier", 62500, 2, 0.93, 0.94}};
+  for (const Row &rw : rows) {
+    double j8 = 0, jk = 0, j8min = 1;
+    for (int t = 0; t < rw.trials; ++t) {
+      const IdxData d = idx_data(rw.n, rw.mode, 1000u + static_cast<uint32_t>(t) * 17u);
+      std::vector<uint32_t> kref(rw.n), kkey(rw.n), kq8(rw.n);
+      for (int b = 0; b < rw.n; ++b) {
+        const float *kc = &d.kc[static_cast<size_t>(b) * 128];
+        int8_t code[128];
+        float s = 0.f;
+        k::qsa_ref_i8(kc, 128, code, &s);
+        float kd[128];
+        for (int i = 0; i < 128; ++i) kd[i] = static_cast<float>(code[i]) * s;
+        kref[b] = k::qsa_ref_score_key(static_cast<float>(k::qsa_ref_score(d.iq.data(), kc)));
+        kkey[b] = k::qsa_ref_score_key(static_cast<float>(k::qsa_ref_score(d.iq.data(), kd)));
+        kq8[b] = k::qsa_ref_score_key(k::qsa_ref_score_i8(d.iq.data(), code, s));
+      }
+      const auto sref = k::qsa_ref_select(kref.data(), rw.n, 512);
+      jk += k::qsa_ref_set_jaccard(sref, k::qsa_ref_select(kkey.data(), rw.n, 512)) / rw.trials;
+      const double j = k::qsa_ref_set_jaccard(sref, k::qsa_ref_select(kq8.data(), rw.n, 512));
+      j8 += j / rw.trials;
+      j8min = std::min(j8min, j);
+    }
+    char what[300];
+    std::snprintf(what, sizeof what, "top-512 block-set overlap vs bf16, %s keys, %d blocks (%d trials): key codes alone %.4f, int8 keys + 8-bit q %.4f (worst %.4f)",
+                  rw.mode, rw.n, rw.trials, jk, j8, j8min);
+    expect(jk >= rw.floor_key && j8 >= rw.floor_q8, what);
+  }
+}
+
+// The page movers (the fork copy, the RAM / NVMe spill record, the KV lending) walk qsa_page_buffers and nothing else:
+// a record of pages written from one pool and read into another reproduces every buffer's bytes, int8 index keys included.
+void test_index_i8_page_buffers() {
+  const size_t kb = 2 * 64 * 256, vb = 2 * 64 * 128, ksb = 2 * 64 * 4, vsb = 2 * 64 * k::kQsaV4Scales * 2;  // QFN int8-v4, one card: 2 kv heads
+  const k::QsaPageSizes z{kb, vb, ksb, vsb};
+  constexpr int P = 8;
+  for (const k::QsaIndexKeys mode : {k::QsaIndexKeys::bf16, k::QsaIndexKeys::int8}) {
+    const bool i8 = mode == k::QsaIndexKeys::int8;
+    // a pool of P pages: one array per buffer
+    struct Pool {
+      std::vector<uint8_t> k, v, ks, vs, kc, kc8, kcs;
+    };
+    auto make = [&](uint8_t fill) {
+      Pool p;
+      p.k.assign(P * kb, fill), p.v.assign(P * vb, fill), p.ks.assign(P * ksb, fill), p.vs.assign(P * vsb, fill);
+      if (i8) p.kc8.assign(P * k::kQsaPageKc8Bytes, fill), p.kcs.assign(P * k::kQsaPageKcsBytes, fill);
+      else p.kc.assign(P * k::kQsaPageKcBytes, fill);
+      return p;
+    };
+    auto ptrs = [&](Pool &p) {
+      k::QsaPagePtrs q;
+      q.k = p.k.data(), q.v = p.v.data(), q.ks = p.ks.data(), q.vs = p.vs.data();
+      q.kc = p.kc.empty() ? nullptr : p.kc.data();
+      q.kc8 = p.kc8.empty() ? nullptr : p.kc8.data();
+      q.kcs = p.kcs.empty() ? nullptr : p.kcs.data();
+      return q;
+    };
+    Pool src = make(0), dst = make(0xA5);
+    std::mt19937 rng(99);
+    for (auto *a : {&src.k, &src.v, &src.ks, &src.vs, &src.kc, &src.kc8, &src.kcs})
+      for (auto &x : *a) x = static_cast<uint8_t>(rng());
+    const auto bs = k::qsa_page_buffers(ptrs(src), z), bd = k::qsa_page_buffers(ptrs(dst), z);
+    size_t per_page = 0;
+    for (const auto &b : bs) per_page += b.second;
+    expect(bs.size() == (i8 ? 6u : 5u) && per_page == kb + vb + ksb + vsb + k::qsa_page_index_bytes(mode) &&
+               (i8 ? (bs[4].second == 2048 && bs[5].second == 64) : bs[4].second == 4096),
+           std::string(i8 ? "int8" : "bf16") + " index keys: the page buffer list is K, V, K scales, V scales, then " + (i8 ? "kc8 (2,048 B) and kcs (64 B)" : "kc (4,096 B)") +
+               "; no other buffer");
+    // save logical pages (physical 3, 1, 6, 4) as one record, restore them to physical (0, 2, 5, 7) of the other pool
+    const int from[4] = {3, 1, 6, 4}, to[4] = {0, 2, 5, 7};
+    std::vector<uint8_t> rec;
+    for (int i = 0; i < 4; ++i)
+      for (const auto &b : bs) {
+        const auto *p = static_cast<const uint8_t *>(b.first) + static_cast<size_t>(from[i]) * b.second;
+        rec.insert(rec.end(), p, p + b.second);
+      }
+    size_t off = 0;
+    for (int i = 0; i < 4; ++i)
+      for (const auto &b : bd) {
+        std::memcpy(static_cast<uint8_t *>(b.first) + static_cast<size_t>(to[i]) * b.second, rec.data() + off, b.second);
+        off += b.second;
+      }
+    bool same = off == rec.size() && rec.size() == 4 * per_page, untouched = true;
+    for (size_t j = 0; j < bs.size(); ++j) {
+      const size_t n = bs[j].second;
+      for (int i = 0; i < 4; ++i)
+        same &= std::memcmp(static_cast<uint8_t *>(bs[j].first) + static_cast<size_t>(from[i]) * n, static_cast<uint8_t *>(bd[j].first) + static_cast<size_t>(to[i]) * n, n) == 0;
+      for (int pg : {1, 3, 4, 6})  // pages the record did not name keep the destination's fill
+        for (size_t x = 0; x < n; ++x) untouched &= static_cast<uint8_t *>(bd[j].first)[static_cast<size_t>(pg) * n + x] == 0xA5;
+    }
+    expect(same && untouched, std::string(i8 ? "int8" : "bf16") + " index keys: a 4-page record written from one pool and read into another reproduces every buffer's bytes (index keys included) and touches no other page");
+  }
+  // a pool without index keys (a cache that has neither form) contributes none; the form is the pointer that is set
+  k::QsaPagePtrs none;
+  expect(k::qsa_page_buffers(none, z).empty() && k::qsa_page_index_bytes(k::QsaIndexKeys::int8) == 2112 && k::qsa_page_index_bytes(k::QsaIndexKeys::bf16) == 4096,
+         "index key bytes a page: bf16 4,096, int8 2,112 (2,048 codes + 64 scales: 52%)");
+}
+
 int main() {
   test_host();
   test_pf_xmx_shapes();
   test_pf_xmx_lane_groups();
   test_rows_call_order();
+  test_index_i8_codes();
+  test_index_i8_overlap();
+  test_index_i8_page_buffers();
   test_trained_pages();
   test_trained_plan_regressions();
   if (g_failures) {
