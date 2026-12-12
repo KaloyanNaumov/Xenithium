@@ -178,6 +178,9 @@ struct Config {
   // no keys: every request is served as before).
   std::string admin_token;
   std::string api_keys_file;
+  // vLLM's runtime control (--enable-runtime-control): GET /runtime_control and POST /runtime_control/kv.resize | kv.fit, for admins.
+  // Off: the routes are 404 (nothing about the pool can be changed from outside).
+  bool enable_runtime_control = false;
   // What the start planned (/xenithium/v1/config): the memory plan by card (memory::by_card_json of the plan computed
   // before the load, as --plan prints it); null = none (the stub engine, a runtime without a plan).
   json::Value plan;

@@ -27,6 +27,7 @@
 #include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/core/ple_cache.hpp"
 #include "xenithium/core/request_facts.hpp"
+#include "xenithium/memory/kv_resize.hpp"
 
 namespace xenithium::core {
 
@@ -251,6 +252,10 @@ struct Stats {
   // counts it as free (vllm:kv_cache_usage_perc = (used - cached free) / pool).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0, kv_cached_free_tokens = 0;
   uint64_t preemptions = 0;
+  // The pool's runtime resizes (runtime control, kv.resize / kv.fit): grown, shrunk, refused; the physical KV memory it holds
+  // per card now (the tightest card), bytes (0: the model does not report it).
+  uint64_t kv_resize_grows = 0, kv_resize_shrinks = 0, kv_resize_refusals = 0;
+  int64_t kv_committed_bytes = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
   // continued from a cached state instead of prefilling (hits); requests continued by kind (in place from the slot's live
@@ -326,6 +331,14 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // Resize the shared KV pool while serving (vLLM's runtime control: kv.resize, kv.fit; memory/kv_resize.hpp for the rules).
+  // Done by the step thread between steps; the caller waits for the answer. The default: this engine's pool is fixed.
+  virtual memory::KvResizeResult kv_resize(const memory::KvResizeAsk &ask) {
+    memory::KvResizeResult r;
+    r.blocks_asked = ask.blocks;
+    r.reason = "this engine's KV pool cannot be resized";
+    return r;
+  }
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
   virtual bool ready() const { return true; }
 };

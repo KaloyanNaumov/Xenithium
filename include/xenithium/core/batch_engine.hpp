@@ -49,6 +49,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -280,6 +281,24 @@ class StepModel {
   virtual int64_t kv_free_tokens() const { return 0; }
   virtual bool kv_reserve(int slot, int64_t tokens) { (void)slot, (void)tokens; return true; }
   virtual void kv_release(int slot) { (void)slot; }
+  // Runtime resize of the pool (qwen38's extensible pool; memory/kv_resize.hpp has the rules). The engine calls these
+  // between steps, on its own thread:
+  //   kv_resizable(): the pool can change size while serving;
+  //   kv_resize_state(): the numbers the plan takes: pool, high water, least, most, and what the cards hold now (fit);
+  //   kv_resize_to(pages): grow or shrink the pool to `pages` (a size the plan allowed: at or above the high water, within
+  //     what fits), moving the physical memory; false with a reason leaves the pool as it was;
+  //   kv_slot_high_pages(slot): 1 + the highest page the slot holds (the engine drops parked sequences above a target).
+  struct KvResizeDone {
+    bool ok = false;
+    std::string reason;
+    int64_t released_bytes = 0;   // physical bytes given back, per card (the tightest)
+    int64_t committed_bytes = 0;  // physical bytes the pool holds now, per card (the tightest)
+  };
+  virtual bool kv_resizable() const { return false; }
+  virtual memory::KvResizeState kv_resize_state() { return {}; }
+  virtual KvResizeDone kv_resize_to(int64_t pages) { (void)pages; return {false, "the pool is fixed", 0, 0}; }
+  virtual int kv_slot_high_pages(int slot) const { (void)slot; return 0; }
+  virtual int64_t kv_committed_bytes() const { return 0; }
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what
   // is not in its KV pages: the recurrent states, a drafter's rings) and a request may continue another's sequence:
   //   snap_save(slot): the slot's state at its position, right after a prefill call, into the store: an id, or -1 when
@@ -600,6 +619,10 @@ class BatchEngine final : public Engine {
   void stop() override;
   void submit(uint64_t id, std::vector<int32_t> prompt, const SamplingParams &params) override;
   void cancel(uint64_t id) override;
+  // The step thread resizes the pool between steps and answers (without a running thread: the caller's, at once). Waits at
+  // most kResizeWaitS for the thread; a late answer is dropped, the resize still happens.
+  memory::KvResizeResult kv_resize(const memory::KvResizeAsk &ask) override;
+  static constexpr int kResizeWaitS = 120;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
@@ -870,6 +893,7 @@ class BatchEngine final : public Engine {
   void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
   void pc_clear();                  // every cache (the warm-up's end)
+  memory::KvResizeResult kv_resize_now(const memory::KvResizeAsk &ask);  // engine thread, between steps
   void pc_stats();
 
   StepModel &m_;
@@ -881,6 +905,11 @@ class BatchEngine final : public Engine {
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  struct KvResizeJob {
+    memory::KvResizeAsk ask;
+    std::promise<memory::KvResizeResult> done;
+  };
+  std::vector<std::shared_ptr<KvResizeJob>> resizes_;  // asked of the pool, drained between steps
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;

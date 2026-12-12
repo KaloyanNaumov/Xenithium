@@ -156,10 +156,10 @@ constexpr Setting kEntries[] = {
          "\n"
          "What auto gives:\n"
          "- llama / flint: all the VRAM left after loading, at most slots x max context\n"
-         "- qwen35, and qwen38 with every expert in VRAM (TP4): measured after the load, the warm-up and the graph capture: the memory under "
+         "- qwen35 and qwen38 (every TP): measured after the load, the warm-up and the graph capture: the memory under "
          "`--gpu-memory-utilization` that the server does not use, less `--reserve`, at most slots x max context\n"
-         "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
-         "least one max context\n"
+         "- qwen38 with some experts cold (TP1 / TP2): the same, after the routed experts that fit have taken their place; KV lending "
+         "(`--kv-lend`) lends the pool's idle pages to cold experts and gives them back when the KV needs them, so it never holds the pool smaller\n"
          "\n"
          "Gives (a larger number): + room for long conversations running side by side.\n"
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
@@ -378,6 +378,19 @@ constexpr Setting kEntries[] = {
          "keeps that load in a decayed window, saves it to the ranking file (`--hot-rank`) and, with cold experts, moves the most-read ones into "
          "VRAM while serving (`--expert-exchange on`, the default). So the flag changes nothing by itself: it is accepted so a vLLM command line "
          "runs, and refused beside `--expert-exchange off`. Tune it with `--eplb-config`."},
+    {.key = "XEN_ENABLE_RUNTIME_CONTROL", .flag = "--enable-runtime-control", .label = "Runtime control of the KV pool", .group = Group::capacity,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::enable_runtime_control>(), .presence_flag = true, .value_hint = "0|1", .moves_memory = true,
+     .brief = "Switches on vLLM's runtime control routes, for admins (a loopback peer, or the admin token): `GET /runtime_control` reads the KV pool "
+         "(blocks, held, parked, free, the physical memory it holds), `POST /runtime_control/kv.resize` with `{\"blocks\": N}` grows or shrinks it "
+         "while serving, `POST /runtime_control/kv.fit` grows it to everything the cards hold now.\n"
+         "\n"
+         "A shrink gives back only blocks that are free: a block a running request, a parked prefix-cache sequence or a save in flight holds keeps "
+         "the pool above it. `\"evict_parked\": true` first drops the parked sequences that hold blocks above the target; `\"partial\": true` goes "
+         "as far as the held blocks allow instead of refusing. A running request is never preempted. A grow is limited by the cards' memory under "
+         "`--gpu-memory-utilization` and `--reserve`.\n"
+         "\n"
+         "Needs: qwen38 with `--kv-pool-tokens auto` (an extensible pool); a pool given as a number is fixed.\n"
+         "Note: off by default: without it the routes answer 404."},
     {.key = "XEN_EPLB_CONFIG", .flag = "--eplb-config", .label = "Expert planner settings (JSON)", .group = Group::capacity, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::eplb_config>(), .value_hint = "JSON", .needs = {Capability::expert_tiering},
      .unsupported = Unsupported::refused, .output = Output::same,

@@ -102,8 +102,9 @@ void HostVmm::destroy(uint64_t phys) {
   live_.erase(it);
 }
 
-VmmRegion::VmmRegion(std::shared_ptr<VmmBackend> backend, size_t max_bytes) : be_(std::move(backend)) {
+VmmRegion::VmmRegion(std::shared_ptr<VmmBackend> backend, size_t max_bytes, size_t max_chunk_bytes) : be_(std::move(backend)) {
   granule_ = be_->granularity();
+  chunk_ = max_chunk_bytes ? round_to(max_chunk_bytes, granule_) : 0;
   reserved_ = round_to(std::max<size_t>(max_bytes, 1), granule_);
   base_ = static_cast<uint8_t *>(be_->reserve(reserved_));
   mapped_.assign(reserved_ / granule_, false);
@@ -144,6 +145,7 @@ void VmmRegion::commit(size_t start, size_t end) {
       }
       size_t run_end = g;
       while (run_end < last && !mapped_[run_end]) ++run_end;
+      if (chunk_) run_end = std::min(run_end, (g * granule_ / chunk_ + 1) * (chunk_ / granule_));  // one object ends at the next chunk edge
       const size_t bytes = (run_end - g) * granule_;
       const uint64_t h = be_->create(bytes);
       try {
@@ -170,6 +172,46 @@ void VmmRegion::commit(size_t start, size_t end) {
     throw;
   }
   mapped_granules_ += newly.size();
+}
+
+size_t VmmRegion::release(size_t start, size_t end) {
+  if (start >= end) return 0;
+  size_t released = 0;
+  std::vector<Chunk> kept;
+  kept.reserve(chunks_.size());
+  for (size_t i = 0; i < chunks_.size(); ++i) {
+    const Chunk c = chunks_[i];
+    if (c.offset < start || c.offset + c.bytes > end) {
+      kept.push_back(c);
+      continue;
+    }
+    try {
+      be_->unmap(base_ + c.offset, c.bytes);
+      be_->destroy(c.phys);
+    } catch (...) {  // the books keep this object and the rest: what was released stays released
+      for (size_t j = i; j < chunks_.size(); ++j) kept.push_back(chunks_[j]);
+      chunks_.swap(kept);
+      throw;
+    }
+    for (size_t g = c.offset / granule_; g < (c.offset + c.bytes) / granule_; ++g) mapped_[g] = false;
+    mapped_granules_ -= c.bytes / granule_;
+    released += c.bytes;
+  }
+  chunks_.swap(kept);
+  return released;
+}
+
+size_t VmmRegion::committed_in(size_t start, size_t end) const {
+  size_t n = 0;
+  end = std::min(end, reserved_);
+  for (size_t g = start / granule_; g * granule_ < end; ++g) n += mapped_[g] ? 1 : 0;
+  return n * granule_;
+}
+
+size_t VmmRegion::mapped_end(size_t from) const {
+  size_t g = from / granule_;
+  while (g < mapped_.size() && mapped_[g]) ++g;
+  return std::max(from, g * granule_);
 }
 
 }  // namespace xenithium::rt

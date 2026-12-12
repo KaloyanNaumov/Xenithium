@@ -178,6 +178,15 @@ class StepModelAdapter final : public core::StepModel {
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
   bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
   void kv_release(int slot) override { m_.kv_release(slot); }
+  // Runtime resize of an extensible pool (Model::kv_resize_to; core/batch_engine.hpp)
+  bool kv_resizable() const override { return m_.kv_shared() && m_.kv_extensible(); }
+  memory::KvResizeState kv_resize_state() override { return m_.kv_resize_state(); }
+  KvResizeDone kv_resize_to(int64_t pages) override {
+    const Model::KvResizeOutcome o = m_.kv_resize_to(static_cast<int>(pages));
+    return {o.ok, o.reason, o.released_bytes, o.committed_bytes};
+  }
+  int kv_slot_high_pages(int slot) const override { return m_.kv_slot_high_pages(slot); }
+  int64_t kv_committed_bytes() const override { return m_.kv_committed_bytes(); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     m_.spill_poll();  // pages of finished KV saves go back to the pool (lending moves the limit over them)
     const int p = m_.snap_prepin(1);

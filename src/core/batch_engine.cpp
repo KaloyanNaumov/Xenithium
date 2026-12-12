@@ -261,6 +261,97 @@ void BatchEngine::cancel(uint64_t id) {
   cv_.notify_one();
 }
 
+memory::KvResizeResult BatchEngine::kv_resize(const memory::KvResizeAsk &ask) {
+  if (!thread_.joinable()) return kv_resize_now(ask);  // before start() / after stop(): nothing runs, the caller is the engine thread
+  auto job = std::make_shared<KvResizeJob>();
+  job->ask = ask;
+  std::future<memory::KvResizeResult> answer = job->done.get_future();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    resizes_.push_back(job);
+  }
+  cv_.notify_one();
+  if (answer.wait_for(std::chrono::seconds(kResizeWaitS)) != std::future_status::ready) {
+    memory::KvResizeResult r;
+    r.blocks_asked = ask.blocks;
+    r.reason = "the engine did not answer in " + std::to_string(kResizeWaitS) + " s; the resize is still queued";
+    return r;
+  }
+  try {
+    return answer.get();
+  } catch (const std::future_error &) {  // the engine stopped with the resize still queued
+    memory::KvResizeResult r;
+    r.blocks_asked = ask.blocks;
+    r.reason = "the engine stopped before the resize ran";
+    return r;
+  }
+}
+
+// Between steps, on the step thread: the planned resize of the shared KV pool (memory/kv_resize.hpp). With evict_parked a
+// shrink first drops the parked prefix-cache sequences that hold pages above the target (their pages are a cache; with the
+// CPU tier on the sequences go to it first, as under any pressure); running requests are never touched. Then the plan
+// decides on the pool's numbers, and the model moves the memory.
+memory::KvResizeResult BatchEngine::kv_resize_now(const memory::KvResizeAsk &ask) {
+  using memory::KvResizeVerdict;
+  memory::KvResizeResult r;
+  r.block_tokens = m_.kv_page_tokens();
+  r.blocks_asked = ask.blocks;
+  const auto t0 = clock::now();
+  auto done = [&](bool ok) {
+    r.ok = ok;
+    r.ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    {
+      std::lock_guard<std::mutex> lk(stats_mu_);
+      if (!ok) stats_.kv_resize_refusals++;
+      else if (r.verdict == "grow") stats_.kv_resize_grows++;
+      else if (r.verdict == "shrink") stats_.kv_resize_shrinks++;
+    }
+    kv_stats();
+    return r;
+  };
+  if (!kv_shared_ || !m_.kv_resizable()) {
+    r.reason = "the KV pool is not extensible on this model (a fixed pool, or --kv-pool-tokens N)";
+    return done(false);
+  }
+  const int64_t page = std::max<int64_t>(m_.kv_page_tokens(), 1);
+  r.blocks_before = m_.kv_pool_tokens() / page;
+  r.blocks_after = r.blocks_before;
+  try {
+    if (ask.evict_parked && pc_on_ && ask.kind == memory::KvResizeAsk::Kind::blocks && ask.blocks > 0 && ask.blocks < r.blocks_before) {
+      for (int s = 0, n = std::min(m_.slots(), m_.max_rows()); s < n; ++s)
+        if (is_free(s) && m_.kv_slot_high_pages(s) > ask.blocks) {
+          pc_evict(s);
+          r.evicted_parked++;
+        }
+    }
+    const memory::KvResizePlan plan = memory::plan_kv_resize(m_.kv_resize_state(), ask);
+    r.verdict = memory::kv_resize_verdict_name(plan.verdict);
+    r.reason = plan.reason;
+    r.clamped = plan.clamped;
+    r.partial = plan.partial;
+    if (plan.verdict == KvResizeVerdict::refused) return done(false);
+    if (plan.verdict == KvResizeVerdict::unchanged) return done(true);
+    const StepModel::KvResizeDone d = m_.kv_resize_to(plan.pages);
+    r.released_bytes = d.released_bytes;
+    r.committed_bytes = d.committed_bytes;
+    if (!d.ok) {
+      r.verdict = "refused";
+      r.reason = d.reason;
+      return done(false);
+    }
+    r.blocks_after = m_.kv_pool_tokens() / page;
+    std::fprintf(stderr, "engine: KV pool %s %lld -> %lld blocks (%lld tokens)%s%s, %d parked sequences dropped, %.1f ms\n", r.verdict.c_str(),
+                 static_cast<long long>(r.blocks_before), static_cast<long long>(r.blocks_after), static_cast<long long>(r.blocks_after * page),
+                 plan.partial ? ", partial: " : "", plan.partial ? plan.reason.c_str() : "", r.evicted_parked,
+                 std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+    return done(true);
+  } catch (const std::exception &e) {
+    r.verdict = "refused";
+    r.reason = std::string("the model refused: ") + e.what();
+    return done(false);
+  }
+}
+
 Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   Stats s = stats_;
@@ -1544,6 +1635,7 @@ void BatchEngine::kv_stats() {
     for (int s = 0, n = std::min(m_.slots(), m_.max_rows()); s < n; ++s)
       if (is_free(s)) parked += m_.kv_held_tokens(s);
   stats_.kv_cached_free_tokens = std::min(parked, stats_.kv_used_tokens);
+  stats_.kv_committed_bytes = m_.kv_committed_bytes();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -2497,6 +2589,7 @@ void BatchEngine::loop() {
   }
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
+  std::vector<std::shared_ptr<KvResizeJob>> resizes;
   log_at_ = clock::now();
   xchg_seen_ = m_.expert_exchange();  // what ran before the first request is nobody's
   while (true) {
@@ -2515,11 +2608,11 @@ void BatchEngine::loop() {
           do {
             n = m_.idle_work(kIdleBudget);
             std::lock_guard<std::mutex> l2(mu_);
-            if (stop_ || !submits_.empty() || !cancels_.empty()) break;
+            if (stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty()) break;
           } while (n > 0);
           const double w = lend_park_wait_s();
           lk.lock();
-          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
+          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty(); };
           if (w < 0) {
             cv_.wait(lk, wake);
             more = false;
@@ -2531,9 +2624,12 @@ void BatchEngine::loop() {
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
+      resizes.swap(resizes_);
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
     poll_saves();
+    for (auto &job : resizes) job->done.set_value(kv_resize_now(job->ask));  // the pool's resizes, between steps
+    resizes.clear();
     events_.clear();
     try {  // a model error the model recovers from (StepModel::recover) ends the running requests; body not re-indented
     for (auto &s : submits) waiting_.push_back(std::move(s));

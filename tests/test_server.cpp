@@ -6360,6 +6360,87 @@ void test_drain(const std::string &tokdir) {
   expect(str_at(st, {"state"}) == "draining", "console: status says draining");
 }
 
+// vLLM's runtime control (--enable-runtime-control): off, the routes are 404; on, GET /runtime_control reads the pool, POST
+// /runtime_control/kv.resize and kv.fit hand the ask to the engine and answer what it did (409 with the reason on a refusal),
+// a bad body is 400, and /metrics carries vllm:num_gpu_blocks of the live pool.
+struct ResizeEngine final : core::Engine {
+  explicit ResizeEngine(core::StubEngine &s) : stub(s) {}
+  core::StubEngine &stub;
+  std::mutex mu;
+  std::vector<xenithium::memory::KvResizeAsk> asks;
+  xenithium::memory::KvResizeResult next;
+  void start(core::EventSink *sink) override { stub.start(sink); }
+  void stop() override { stub.stop(); }
+  void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override { stub.submit(id, std::move(prompt), p); }
+  void cancel(uint64_t id) override { stub.cancel(id); }
+  core::Stats stats() const override {
+    core::Stats st = stub.stats();
+    st.kv_pool_tokens = 1024 * 64, st.kv_used_tokens = 100 * 64, st.kv_cached_free_tokens = 20 * 64, st.kv_committed_bytes = 12345;
+    st.kv_resize_grows = 2, st.kv_resize_shrinks = 1, st.kv_resize_refusals = 3;
+    return st;
+  }
+  const core::ModelInfo &model() const override { return stub.model(); }
+  bool ready() const override { return stub.ready(); }
+  xenithium::memory::KvResizeResult kv_resize(const xenithium::memory::KvResizeAsk &a) override {
+    std::lock_guard<std::mutex> lk(mu);
+    asks.push_back(a);
+    return next;
+  }
+};
+
+void test_runtime_control(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get());
+    const int port = r.srv->port();
+    expect(raw_call(port, "GET", "/runtime_control").status == 404 && raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":64}").status == 404 && eng.asks.empty(),
+           "runtime control: without --enable-runtime-control the routes are 404 and the engine is never asked");
+  }
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  ResizeEngine eng(stub);
+  Running r;
+  start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+  const int port = r.srv->port();
+  const json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+  expect(str_at(g, {"schema"}) == "xenithium.runtime_control/1" && num_at(g, {"kv", "blocks"}) == 1024 && num_at(g, {"kv", "blocks_used"}) == 80 && num_at(g, {"kv", "blocks_cached_free"}) == 20 &&
+             num_at(g, {"kv", "blocks_free"}) == 924 && num_at(g, {"kv", "committed_bytes_per_card"}) == 12345 && num_at(g, {"kv", "resizes_refused"}) == 3,
+         "runtime control: GET reads the pool (blocks 1024, 80 held by requests, 20 parked, 924 free)");
+  expect(raw_call(port, "POST", "/runtime_control").status == 405 && raw_call(port, "GET", "/runtime_control/kv.resize").status == 405 && raw_call(port, "GET", "/runtime_control/nope").status == 404,
+         "runtime control: wrong methods are 405, an unknown verb 404");
+  expect(raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{}").status == 400 && raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":0}").status == 400 &&
+             raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":1.5}").status == 400 && raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":8,\"partial\":\"yes\"}").status == 400 &&
+             raw_call(port, "POST", "/runtime_control/kv.resize", {}, "[1]").status == 400 && eng.asks.empty(),
+         "runtime control: kv.resize needs blocks >= 1 as an integer, booleans as booleans, an object body: else 400, the engine not asked");
+  eng.next.ok = true, eng.next.verdict = "shrink", eng.next.blocks_before = 1024, eng.next.blocks_after = 768, eng.next.released_bytes = 1 << 30, eng.next.evicted_parked = 2;
+  RawReply ok = raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":768,\"partial\":true,\"evict_parked\":true}");
+  json::Value v = json_of(ok);
+  expect(ok.status == 200 && eng.asks.size() == 1 && eng.asks[0].kind == xenithium::memory::KvResizeAsk::Kind::blocks && eng.asks[0].blocks == 768 && eng.asks[0].partial && eng.asks[0].evict_parked &&
+             str_at(v, {"verdict"}) == "shrink" && num_at(v, {"blocks_after"}) == 768 && num_at(v, {"released_bytes_per_card"}) == (1 << 30) && num_at(v, {"parked_dropped"}) == 2,
+         "runtime control: kv.resize hands blocks, partial and evict_parked to the engine and answers what it did (200)");
+  eng.next = {};
+  eng.next.reason = "pages up to block 900 are held";
+  eng.next.blocks_before = eng.next.blocks_after = 1024;
+  RawReply no = raw_call(port, "POST", "/runtime_control/kv.resize", {}, "{\"blocks\":256}");
+  v = json_of(no);
+  expect(no.status == 409 && str_at(v, {"verdict"}) == "refused" && str_at(v, {"reason"}).find("held") != std::string::npos && !v.get("ok")->b, "runtime control: a refusal is 409 with the reason");
+  eng.next = {};
+  eng.next.ok = true, eng.next.verdict = "grow", eng.next.blocks_before = 768, eng.next.blocks_after = 1500;
+  RawReply fit = raw_call(port, "POST", "/runtime_control/kv.fit");
+  expect(fit.status == 200 && eng.asks.size() == 3 && eng.asks[2].kind == xenithium::memory::KvResizeAsk::Kind::fit && num_at(json_of(fit), {"blocks_after"}) == 1500,
+         "runtime control: kv.fit with no body asks the engine for a fit");
+  const auto m = xenithium::http::request("GET", "http://127.0.0.1:" + std::to_string(port) + "/metrics", "", 10);
+  expect(m.body.find("vllm:num_gpu_blocks{model_name=") != std::string::npos && m.body.find("} 1024\n") != std::string::npos &&
+             m.body.find("xenithium:kv_pool_committed_bytes") != std::string::npos && m.body.find("xenithium:kv_pool_grows_total") != std::string::npos &&
+             m.body.find("xenithium:kv_pool_shrinks_total") != std::string::npos && m.body.find("xenithium:kv_resize_refusals_total") != std::string::npos,
+         "runtime control: /metrics has vllm:num_gpu_blocks (the live pool, 1024) and the pool's resize counters");
+}
+
 // XEN_API_KEYS_FILE: a key names its client; with require, no key (or a disabled one) gets 401 and the admin token
 // passes; the file is re-read when it changes; a broken rewrite keeps the keys; a broken file stops the start.
 void test_api_keys(const std::string &tokdir) {
@@ -6610,6 +6691,7 @@ int main() {
   test_requests_log(dir);
   test_events_stream(dir);
   test_drain(dir);
+  test_runtime_control(dir);
   test_stop_wait();
   test_api_keys(dir);
   test_model_alias(dir);
