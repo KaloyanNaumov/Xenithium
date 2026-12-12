@@ -69,6 +69,7 @@ xenithium_test(kv-offload-config-host LIBS xenithium_model)  # --kv-offloading-s
 xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
+xenithium_test(moe-a8-split-host)  # the W4A8 decode gate_up epilogue's blocks through shared local memory in passes (the 32-row shape: two passes of two): plan, layout, and a work-group's phases == the one-pass sum bit for bit
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words

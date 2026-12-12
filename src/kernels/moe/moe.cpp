@@ -18,6 +18,7 @@
 #include "moe/moe_iq_launch.hpp"
 #include "moe_dev.hpp"
 #include "residual/hc_norm_esimd.hpp"
+#include "xenithium/kernels/moe/a8_gate_up_split.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
@@ -1059,6 +1060,8 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
 // in SLM and kM items rotate (under rot) + quantise its rows straight into sc.hq / sc.hs (rot_quant.hpp:
 // the bits of the separate launch). The routed slots write no bf16 h; the shared slot's tiles run exactly
 // as in gate_up (bf16 h, its own scales). Per tile the sums are formed as in gate_up: the same bits.
+// The 32-row shape's four 8-row blocks of part sums (128 KiB) and h do not fit a work-group's shared local memory: the
+// blocks go through it two at a time (a8_gate_up_split.hpp), each block's parts still added in part order.
 template <int M, int KS, int MC>
 class MoeGateUp8GK;
 // MC: rows computed (1 for a 1-row step; the buffers keep the kM layout, rows >= MC untouched)
@@ -1084,8 +1087,11 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
   const float *xs = sc.xs;
   return q.parallel_for<MoeGateUp8GK<kM, KS, MC>>(
       sycl::nd_range<1>(static_cast<size_t>(slots + 1) * groups * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        constexpr uint32_t kHvAt = kItems * kHS * kAcc * sizeof(float);  // the group's h: [kT][kHS][kR][16] floats
-        esimd::slm_init<kHvAt + kT * kHS * kAcc * sizeof(float)>();
+        constexpr a8split::Plan kPlan = a8split::plan(kHS, KS, kR);
+        static_assert(kPlan.items() == kItems && kPlan.total_bytes() <= a8split::kSlmMax, "gate_up8g: the part sums and h fit one work-group's SLM");
+        constexpr int kPer = kPlan.per_pass;
+        constexpr uint32_t kPassMask = kPlan.pass_mask();
+        esimd::slm_init<kPlan.total_bytes()>();
         const int grp = static_cast<int>(it.get_group(0)), u = slot_of_group(grp / groups, slots), jg = grp % groups;
         const bf16 *x = x_in;
         const int lid = static_cast<int>(it.get_local_id(0)), tt = lid / (2 * KS), rem = lid % (2 * KS), proj = rem / KS, part = rem % KS;
@@ -1135,45 +1141,53 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
             }
           }
         }
+        bool sums_used = false;
 #pragma unroll
-        for (int hh = 0; hh < kHS; ++hh) {
-          if (!((hm >> hh) & 1u)) continue;
-          esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>((lid * kHS + hh) * kAcc * sizeof(float)), acc.template select<kAcc, 1>(hh * kAcc));
-        }
-        esimd::barrier();
-        if (rem == 0 && active) {  // one item per tile: gate_up's epilogue
+        for (int p0 = 0; p0 < kHS; p0 += kPer) {  // the blocks through SLM kPer at a time (one pass up to the 16-row shape)
+          if (((hm >> p0) & kPassMask) == 0u) continue;  // no packed block in this pass (uniform per work-group)
+          if (sums_used) esimd::barrier();               // item 0 of each tile has read the last pass's sums: their SLM is free again
+          sums_used = true;
 #pragma unroll
-          for (int hh = 0; hh < kHS; ++hh) {
-            if (!((hm >> hh) & 1u)) continue;
-            esimd::simd<float, kAcc> gs(0.f), us(0.f);
+          for (int b = 0; b < kPer; ++b) {
+            if (!((hm >> (p0 + b)) & 1u)) continue;
+            esimd::slm_block_store<float, kAcc>(kPlan.sum_at(lid, b), acc.template select<kAcc, 1>((p0 + b) * kAcc));
+          }
+          esimd::barrier();
+          if (rem == 0 && active) {  // one item per tile: gate_up's epilogue
 #pragma unroll
-            for (int p = 0; p < KS; ++p) {
-              gs += esimd::slm_block_load<float, kAcc>(static_cast<uint32_t>(((tt * 2 * KS + p) * kHS + hh) * kAcc * sizeof(float)));
-              us += esimd::slm_block_load<float, kAcc>(static_cast<uint32_t>(((tt * 2 * KS + KS + p) * kHS + hh) * kAcc * sizeof(float)));
-            }
-            if (shared && KS > 1) {
-              const int jt = s_lo + j - w0;
-              const esimd::simd<float, kW> sg16 = esimd::block_load<float, kW>(sgu_scale + jt * kW);
-              const esimd::simd<float, kW> su16 = esimd::block_load<float, kW>(sgu_scale + (SW / kW + jt) * kW);
+            for (int b = 0; b < kPer; ++b) {
+              const int hh = p0 + b;
+              if (!((hm >> hh) & 1u)) continue;
+              esimd::simd<float, kAcc> gs(0.f), us(0.f);
 #pragma unroll
-              for (int r = 0; r < kR; ++r) {
-                gs.template select<kW, 1>(r * kW) *= sg16;
-                us.template select<kW, 1>(r * kW) *= su16;
+              for (int p = 0; p < KS; ++p) {
+                gs += esimd::slm_block_load<float, kAcc>(kPlan.sum_at(tt * 2 * KS + p, b));
+                us += esimd::slm_block_load<float, kAcc>(kPlan.sum_at(tt * 2 * KS + KS + p, b));
               }
-            }
-            esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
-            esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
-            act_clamp<kAcc>(gb, ub, clamp);
-            esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
-            if (shared) {
-              bf16 *hp = hbuf + (static_cast<size_t>(u) * kM + hh * kR) * HW + (s_lo + j) * kW;
+              if (shared && KS > 1) {
+                const int jt = s_lo + j - w0;
+                const esimd::simd<float, kW> sg16 = esimd::block_load<float, kW>(sgu_scale + jt * kW);
+                const esimd::simd<float, kW> su16 = esimd::block_load<float, kW>(sgu_scale + (SW / kW + jt) * kW);
 #pragma unroll
-              for (int r = 0; r < kR; ++r) {
-                const esimd::simd<bf16, kW> row = hv.template select<kW, 1>(r * kW);
-                row.copy_to(hp + static_cast<size_t>(r) * HW);
+                for (int r = 0; r < kR; ++r) {
+                  gs.template select<kW, 1>(r * kW) *= sg16;
+                  us.template select<kW, 1>(r * kW) *= su16;
+                }
               }
-            } else {
-              esimd::slm_block_store<float, kAcc>(kHvAt + static_cast<uint32_t>((tt * kHS + hh) * kAcc * sizeof(float)), esimd::simd<float, kAcc>(hv));
+              esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(gs);
+              esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(us);
+              act_clamp<kAcc>(gb, ub, clamp);
+              esimd::simd<bf16, kAcc> hv = gb * sigmoid_v<kAcc>(gb) * ub;
+              if (shared) {
+                bf16 *hp = hbuf + (static_cast<size_t>(u) * kM + hh * kR) * HW + (s_lo + j) * kW;
+#pragma unroll
+                for (int r = 0; r < kR; ++r) {
+                  const esimd::simd<bf16, kW> row = hv.template select<kW, 1>(r * kW);
+                  row.copy_to(hp + static_cast<size_t>(r) * HW);
+                }
+              } else {
+                esimd::slm_block_store<float, kAcc>(kPlan.h_at(tt, hh), esimd::simd<float, kAcc>(hv));
+              }
             }
           }
         }
@@ -1186,7 +1200,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
           esimd::simd<float, kHalf> v;
 #pragma unroll
           for (int t4 = 0; t4 < kT; ++t4)
-            v.template select<kW, 1>(t4 * kW) = esimd::slm_block_load<float, kW>(kHvAt + static_cast<uint32_t>(((t4 * kHS + hh) * kAcc + rr * kW) * sizeof(float)));
+            v.template select<kW, 1>(t4 * kW) = esimd::slm_block_load<float, kW>(kPlan.h_at(t4, hh) + static_cast<uint32_t>(rr * kW * sizeof(float)));
           if (rot) rot_block<kHalf>(v);
           float sv;
           const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv);
@@ -2218,24 +2232,25 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
   const int HW = std::max(s.inter, s.shared_inter), hrows = kM * s.topk * kM;  // the routed slots x kM rows
   // A 1-2-row step runs the W4A8 gate_up / down at compute shape 2 (the h / partial layout keeps kM rows; rows >= 2
   // are not written), bit-identical to shape 8. Shape 1 (s8 x s4 DPAS repeat count 1, 2 and 3) changed row 0's bits,
-  // unexplained, so it is not used. The 32-row shape's h epilogue would need 128 KiB of SLM at k split 8: h by its
-  // own launch (rot_quant: the epilogue's bits).
-  bool h8g = false;
-  if constexpr (kM <= 16) {
-    h8g = true;
-    if (kM == 4 && fuse8 && s.a8_h_in_gate_up && rows <= 2) {
-      e.gate_up = gate_up8g_ks<kM, 2>(q, s, x, w, sc, ks);
-      stamp_part(q, sc, 2);
-      e.down = down_ks<kM, true, false, 2>(q, s, w, sc, dks);
-    } else if (fuse8 && s.a8_h_in_gate_up) {  // x in the router's launch, h in gate_up's epilogue: no extra launch
+  // unexplained, so it is not used. The 32-row shape's h epilogue passes its four 8-row blocks through SLM two at a
+  // time (a8_gate_up_split.hpp: 128 KiB of sums at k split 8 did not fit): the epilogue's bits, so h and the output are the
+  // separate launch's, and no shape launches h's quantiser by itself.
+  const bool h8g = fuse8 && s.a8_h_in_gate_up;
+  if (h8g) {  // x in the router's launch, h in gate_up's epilogue: no extra launch
+    bool two_rows = false;
+    if constexpr (kM == 4) {
+      if (rows <= 2) {
+        e.gate_up = gate_up8g_ks<kM, 2>(q, s, x, w, sc, ks);
+        stamp_part(q, sc, 2);
+        e.down = down_ks<kM, true, false, 2>(q, s, w, sc, dks);
+        two_rows = true;
+      }
+    }
+    if (!two_rows) {
       e.gate_up = gate_up8g_ks<kM>(q, s, x, w, sc, ks);
       stamp_part(q, sc, 2);
       e.down = down_ks<kM, true>(q, s, w, sc, dks);
-    } else {
-      h8g = false;
     }
-  }
-  if (h8g) {
   } else if (fuse8) {  // x quantised by the router's launch; h by its own launch or inside down
     e.gate_up = gate_up_ks<kM, true>(q, s, x, x, w, sc, ks);
     if (s.a8_h_in_down && kM <= 16) {
