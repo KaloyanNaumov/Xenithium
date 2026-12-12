@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
+#include <string>
 
 #include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/memory/plan.hpp"
@@ -40,14 +42,40 @@ namespace xenithium::arch::qwen38 {
 
 struct StepRowsChoice {
   Budget budget{};
-  double free_gib = 0;  // the tightest card's free memory the choice was fitted to
+  double free_gib = 0;         // the tightest card's free memory the choice was fitted to
+  bool memory_unread = false;  // the free memory cannot hold the load even at the smallest shape: the memory leg was not applied
 };
 
 // The default step rows of a load whose gates are (layout, form): `demand_at(rows)` is the load's demand with steps of up
 // to `rows` rows (its scratch included), `a` the memory it is fitted to.
+//
+// The climb asks whether one more shape's scratch still leaves the KV floor whole, which is a question about the room
+// beside a load that fits at all. When the reading cannot hold the load at the smallest shape (the cards read as nearly
+// full: held by another process, or a run before this one still releasing them), every wider shape fails for a reason that
+// is not its scratch, and the default drops to 16 rows (-31 % at c16 against 32 at two cards, measured) on a load that
+// then runs fine, because the KV pool is committed after the experts and the capture, from what is really left. The
+// memory leg is then not applied and the gates decide; the choice says so (memory_unread, choice_text), and a load that
+// does not fit fails in its own words.
 template <class DemandAt>
 [[nodiscard]] StepRowsChoice resolve_step_rows(WideLayout layout, ExpertForm form, const memory::Available &a, DemandAt &&demand_at) {
-  return {step_budget_by(layout, form, [&](int rows) { return fits_with_floor(demand_at(rows), a); }), a.tightest_free_gib()};
+  std::optional<bool> readable;  // asked once, when the climb first asks about memory
+  bool unread = false;
+  const Budget b = step_budget_by(layout, form, [&](int rows) {
+    if (!readable) readable = fits_with_floor(demand_at(kShapes.front()), a);
+    unread = !*readable;
+    return unread || fits_with_floor(demand_at(rows), a);
+  });
+  return {b, a.tightest_free_gib(), unread};
+}
+
+// The banner's words after the rows: the budget and its leg, the free memory, and when the reading could not hold the load
+// at the smallest shape, that the memory leg was not applied.
+[[nodiscard]] inline std::string choice_text(const StepRowsChoice &c) {
+  std::string s = budget_text(c.budget, c.free_gib);
+  if (c.memory_unread)
+    s += "; the memory leg was NOT applied: the free memory read before the load cannot hold it even at the smallest step shape (the cards are held "
+         "by another process or a previous run is still releasing them), so the gates decided";
+  return s;
 }
 
 }  // namespace xenithium::arch::qwen38
