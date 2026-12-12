@@ -24,6 +24,19 @@ struct Image {
   std::vector<uint8_t> rgb;  // h x w x 3, row-major
 };
 
+// Host time one image took before the vision tower, each part filled by the layer that does it: the server fetches
+// the file (an http download or a data: URL's base64) and decodes it, the image processor resizes and patchifies,
+// the image store hashes the patches. A video frame has no fetch / decode / resize of its own (the video's ffmpeg
+// pass decodes and resizes all its frames at once): those stay 0.
+struct ImageHostMs {
+  double fetch_ms = 0, decode_ms = 0, resize_ms = 0, patchify_ms = 0, hash_ms = 0;
+  [[nodiscard]] double total_ms() const { return fetch_ms + decode_ms + resize_ms + patchify_ms + hash_ms; }
+  ImageHostMs &operator+=(const ImageHostMs &o) {
+    fetch_ms += o.fetch_ms, decode_ms += o.decode_ms, resize_ms += o.resize_ms, patchify_ms += o.patchify_ms, hash_ms += o.hash_ms;
+    return *this;
+  }
+};
+
 // The most pixels a decoded image may have (a decompression-bomb limit).
 inline constexpr int64_t kImageMaxPixels = 178956970;
 

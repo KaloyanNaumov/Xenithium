@@ -13,7 +13,10 @@
 //      the loop's token budget less the decode rows, and with max_num_partial_prefills above 1 the prompts in flight
 //      take the calls in turn (core/prefill_plan.hpp). A request whose prompt completes
 //      gets its first token from that call and joins this loop's step (4). A short prompt's single call
-//      predicted longer than prefill_part_ms while others decode runs in parts of whole layers, one part per loop;
+//      predicted longer than prefill_part_ms while others decode runs in parts of whole layers, one part per loop.
+//      A prompt whose inputs need work first (StepModel::prefill_inputs_begin: images to encode) has it done before
+//      its call: while others decode in parts, one per loop, no other prefill call between; a part is about prefill_part_ms,
+//      or, with max_num_batched_tokens, the time of the call that budget gives that prompt, if longer;
 //   4. one shared decode step over every request that has a token to feed (one row each); with a
 //      drafter (StepModel::draft_depth(1) > 0) a speculative step instead: each request's token and
 //      its drafts verified in one step, the accepted prefix plus one more token emitted (several
@@ -240,6 +243,24 @@ class StepModel {
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
+  // Work a prompt's inputs need before its prefill calls can use them (the images its tokens name, encoded). The
+  // engine asks once per request, over the rest of its prompt, before its next call:
+  //   prefill_inputs_begin: whether such work is left (true: the model holds it pending, nothing ran yet);
+  //   prefill_inputs_advance(budget_ms): the next part, about budget_ms of it (at least one unit of the work; <= 0: all
+  //     of it); true = none left;
+  //   prefill_inputs_abort: the pending work dropped (a later call does it again).
+  // While work is pending the engine starts no prefill call and runs decode steps of other slots only between its parts.
+  // The work holds no slot state and changes no bits: a call computes the same rows whether its inputs were made ahead
+  // or inside it (the default: nothing to do ahead, a call does its inputs' work itself).
+  virtual bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) {
+    (void)slot, (void)tokens, (void)n;
+    return false;
+  }
+  virtual bool prefill_inputs_advance(double budget_ms) {
+    (void)budget_ms;
+    return true;
+  }
+  virtual void prefill_inputs_abort() {}
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -700,6 +721,7 @@ class BatchEngine final : public Engine {
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool no_cache = false;  // its slot's state was out of step with the engine's (KvCapacityError): placed again without the prefix cache
+    bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
@@ -1011,6 +1033,19 @@ class BatchEngine final : public Engine {
     bool finished = false;      // the model's call ended; the members complete in the loop's prefill stage
   };
   PfPending pf_pend_;
+  // A prompt's input work in parts (StepModel::prefill_inputs_begin): its request, the parts run and their time.
+  struct InputsPending {
+    uint64_t id = 0;
+    int parts = 0;
+    double ms = 0;
+  };
+  std::optional<InputsPending> in_pend_;
+  // Whether r's next prefill call waits for its prompt's input work. The first ask begins the work: with a budget (others
+  // decode) one part runs now and the rest in later loops; without (budget_ms <= 0) all of it runs now and the call
+  // need not wait.
+  bool inputs_wait(Req &r, double budget_ms);
+  void inputs_part(double budget_ms);  // the next part of the pending work (budget_ms <= 0: the rest)
+  void inputs_drop(uint64_t id);       // id leaves (cancel, preemption): the work pending for it is dropped
   void pf_group_read();
   bool pf_group_leave(uint64_t id);
   // sampling workers

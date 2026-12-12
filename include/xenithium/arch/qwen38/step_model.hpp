@@ -49,6 +49,10 @@ class StepModelAdapter final : public core::StepModel {
   bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override { return m_.prefill_mergeable(slot, tokens, n); }
   void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
   void prefill_result(int slot) override;
+  // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
+  bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
+  bool prefill_inputs_advance(double budget_ms) override;
+  void prefill_inputs_abort() override;
   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;

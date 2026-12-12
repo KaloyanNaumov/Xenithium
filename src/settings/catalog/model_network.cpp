@@ -82,7 +82,7 @@ constexpr Setting kEntries[] = {
          "`off`  text only: image parts are refused\n"
          "\n"
          "Gives: + image (and video) input.\n"
-         "Takes: - VRAM: 0.7 GiB per card at the default image size. qwen38 takes it from the hot experts, the 27B from the auto KV pool."},
+         "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool."},
     {.key = "XEN_VISION_MAX_PIXELS", .flag = "--vision-max-pixels", .label = "Image size cap", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 16777216, .choices = kVisionMaxPixelsChoices}, .bind = bind<&serve::Options::vision_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,
@@ -91,8 +91,8 @@ constexpr Setting kEntries[] = {
          "`1048576`  ~1,024 prompt tokens per image; reads fine print\n"
          "\n"
          "Gives (larger): + detail the model can read in an image.\n"
-         "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.7 GiB per card at 1,048,576, 1.5 GiB "
-         "at 4,194,304 (on the 27B from the auto KV pool)."},
+         "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.2 GiB "
+         "at 4,194,304, less with more cards (on the 27B from the auto KV pool)."},
     {.key = "XEN_VISION_IMAGES", .flag = "--vision-images", .label = "Images kept encoded", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 256, .choices = kVisionImagesChoices}, .bind = bind<&serve::Options::vision_images>(), .value_hint = "N",
      .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,

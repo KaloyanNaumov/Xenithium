@@ -283,3 +283,12 @@ Not aliased, the meaning differs: `--kv-cache-dtype` (vLLM's dtypes, not `--kv`'
 keeps sequence-state snapshots), `--scheduling-policy` (`--queue-policy fifo|sjf`), `--api-key` (`--api-keys-file`,
 `--admin-token`), `--allowed-origins` (a list; `--cors-origin` is one origin), `--language-model-only` (`--vision 0`),
 `--speculative-config` (the drafter flags).
+- With image input on (`XEN_VISION=1`), `/metrics` also has the image counters (absent with it off, and not in the
+  stats' `counters`): `xenithium:vision_images_total` (images and video frames sent, repeats included),
+  `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,
+  `xenithium:vision_evicted_total`, `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; beside
+  decoding streams it runs in parts of about `--prefill-part-ms` with a decode step between them, else whole), `xenithium:vision_build_seconds_total` (of it, the
+  encoder's kernels built for an image size not seen before) and
+  `xenithium:vision_host_seconds_total{part="fetch|decode|resize|patchify|hash"}` (host time before the encoder; it
+  lengthens only its own request's time to first token). The server log has one line per prompt-processing call
+  that encodes images: their size, patches and tokens, the encoder's time per card, and the host time by part.

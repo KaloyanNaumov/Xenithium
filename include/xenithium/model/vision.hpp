@@ -66,9 +66,13 @@ struct VisionInput {
 bool smart_resize(int height, int width, int factor, int64_t min_pixels, int64_t max_pixels, int &out_h, int &out_w, std::string &err);
 // Antialiased bicubic resize of 8-bit RGB.
 void resize_bicubic_u8(const util::Image &in, int out_w, int out_h, util::Image &out);
-// Steps 1-4 plus the tables. max_pixels > 0 overrides the config's (the server's cap). false + err when the image cannot
-// be processed (aspect ratio).
+// Steps 1-4 plus the tables: resize_image then patchify_image. max_pixels > 0 overrides the config's (the server's
+// cap). false + err when the image cannot be processed (aspect ratio).
 bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err);
+// Steps 1-2: the image at the tower's size (smart_resize, then the bicubic resize). false + err as preprocess.
+bool resize_image(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, util::Image &out, std::string &err);
+// Steps 3-4 plus the tables, for an image resize_image returned.
+void patchify_image(const VisionConfig &vc, const util::Image &resized, VisionInput &out);
 // One temporal patch of a video: two frames already resized to the same H x W (multiples of patch x merge),
 // patchified with the frames as the two temporal slices; the tables as an image of that size. video = true.
 void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out);

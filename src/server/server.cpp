@@ -1734,6 +1734,25 @@ struct Server::Impl final : core::EventSink {
     return s;
   }
 
+  // The xenithium:vision_* series (image input on): images added, cache hits, encodes, evictions, the encoder's time
+  // and the host time before it by part. metric / labelled: metrics_body's writers.
+  template <class Metric, class Labelled>
+  static void vision_metrics(const MediaHook::Stats& v, Metric& metric, Labelled& labelled) {
+    metric("xenithium:vision_images_total", "counter", "Images and video frames requests sent (repeats of one held already included).",
+           static_cast<double>(v.images));
+    metric("xenithium:vision_cache_hits_total", "counter", "Images found held already (same content): not encoded again.", static_cast<double>(v.hits));
+    metric("xenithium:vision_encoded_total", "counter", "Images and video frames run through the vision encoder.", static_cast<double>(v.encoded));
+    metric("xenithium:vision_evicted_total", "counter", "Encoded images dropped to make room for new ones.", static_cast<double>(v.evicted));
+    metric("xenithium:vision_encode_seconds_total", "counter",
+           "Vision encoder wall time. It runs inside prompt processing: no other request steps meanwhile.", v.encode_ms * 1e-3);
+    metric("xenithium:vision_build_seconds_total", "counter", "Of the encoder's time: building its kernels for image sizes not seen before.",
+           v.build_ms * 1e-3);
+    const util::ImageHostMs& h = v.host;
+    labelled("xenithium:vision_host_seconds_total", "Host time of the images before the encoder, by part (it lengthens their own request's time to first token).", "part",
+             {{"fetch", h.fetch_ms * 1e-3}, {"decode", h.decode_ms * 1e-3}, {"resize", h.resize_ms * 1e-3}, {"patchify", h.patchify_ms * 1e-3},
+              {"hash", h.hash_ms * 1e-3}});
+  }
+
   std::string metrics_body() const {
     const core::Stats st = engine.stats();
     std::string label = "{model_name=";
@@ -1924,24 +1943,34 @@ struct Server::Impl final : core::EventSink {
     histogram("vllm:time_to_first_token_seconds", "Time from submission to the first token.", st.ttft);
     histogram("vllm:e2e_request_latency_seconds", "Time from submission to the last event.", st.e2e);
     histogram("xenithium:request_prepare_seconds", "Time per request to prepare it: JSON parse, checks, chat template, tokenizer, grammar (on a prepare thread since round 25).", prepare_hist);
-    {  // the step thread's wall time by phase (they add up to its running time)
-      const char* name = "xenithium:loop_seconds_total";
+    // a counter split by one label: one line per (label value, value) pair
+    auto labelled = [&](const char* name, const char* help, const char* key, std::initializer_list<std::pair<const char*, double>> values) {
       s += "# HELP ";
       s += name;
-      s += " Step-thread wall time by phase: prefill calls, prefix-cache snapshots copied back (restore), decode steps and the loop's own work, waiting for requests (idle).\n# TYPE ";
+      s += " ";
+      s += help;
+      s += "\n# TYPE ";
       s += name;
       s += " counter\n";
-      const core::LoopSeconds& l = st.loop_s;
-      for (const auto& [phase, seconds] : {std::pair{"prefill", l.prefill_s}, {"restore", l.restore_s}, {"decode", l.decode_s}, {"idle", l.idle_s}}) {
+      for (const auto& [value_name, v] : values) {
         s += name;
         s += label.substr(0, label.size() - 1);
-        s += ",phase=\"";
-        s += phase;
+        s += ",";
+        s += key;
+        s += "=\"";
+        s += value_name;
         s += "\"}";
         char b[48];
-        std::snprintf(b, sizeof(b), " %.17g\n", seconds);
+        std::snprintf(b, sizeof(b), " %.17g\n", v);
         s += b;
       }
+    };
+    {  // the step thread's wall time by phase (they add up to its running time)
+      const core::LoopSeconds& l = st.loop_s;
+      labelled("xenithium:loop_seconds_total",
+               "Step-thread wall time by phase: prefill calls, prefix-cache snapshots copied back (restore), decode steps and the loop's own work, "
+               "waiting for requests (idle).",
+               "phase", {{"prefill", l.prefill_s}, {"restore", l.restore_s}, {"decode", l.decode_s}, {"idle", l.idle_s}});
     }
     histogram("xenithium:step_seconds", "Wall time of each decode step (a speculative verify with its accept, or a plain step).", st.decode_step);
     if (cfg.cjk_mask) {  // the Han mask: requests masked, requests it was off for by the rule that said so, the ids it denies
@@ -1966,6 +1995,7 @@ struct Server::Impl final : core::EventSink {
     }
     metric("xenithium:prompt_tokens_computed_total", "counter", "Prompt tokens the model prefilled (prefix-cache hits not; a recompute after a preemption again).",
            static_cast<double>(st.prompt_tokens_computed));
+    if (const auto vs = cfg.media ? cfg.media->stats() : std::nullopt) vision_metrics(*vs, metric, labelled);
     if (cfg.decode_floor)  // a gauge only when known: a scraper reads an absent series as no floor, never as 0 s
       metric("xenithium:decode_floor_seconds", "gauge", "The lightest decode step's reads on one card over the card's read bandwidth: no decode step is faster.",
              std::chrono::duration<double>(std::chrono::duration<double, std::milli>(cfg.decode_floor->ms)).count());
@@ -2313,13 +2343,18 @@ struct Server::Impl final : core::EventSink {
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
           std::string bytes, ierr;
+          util::ImageHostMs host;
+          const auto fetch_t0 = std::chrono::steady_clock::now();
           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          const auto decode_t0 = std::chrono::steady_clock::now();
           util::Image im;
           if (!util::decode_image(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), im, ierr))
             return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+          host.fetch_ms = std::chrono::duration<double, std::milli>(decode_t0 - fetch_t0).count();
+          host.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_t0).count();
           server::MediaHook::Tokens t;
           int status = 400;
-          if (!cfg.media->add_image(im, t, status, ierr))
+          if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
           imgs.push_back(std::move(t));
         }

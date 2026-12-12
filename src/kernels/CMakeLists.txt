@@ -39,7 +39,7 @@ xenithium_kernel_family(comm
   SOURCES wire.cpp copy.cpp)
 xenithium_kernel_family(encoder
   SOURCES vit.cpp
-  XL      vit_onednn.cpp
+  XL      vit_onednn.cpp vit_attn_xmx.cpp
   REF     vit_ref.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
