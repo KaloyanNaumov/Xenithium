@@ -2,7 +2,8 @@
 // (model::VisionConfig, kernels/encoder/vit.hpp).
 //
 // VisionTower: the whole tower (model.visual.*, bf16, the checkpoint's own layouts) on every card of the fabric, and
-// one image's patches split by rows over the cards (sequence parallel). encode() runs one image: each card uploads its
+// one image's patches split by rows over the cards (sequence parallel); images too small to split run one per card,
+// several at once. encode() runs one image: each card uploads its
 // rows' patches + tables and runs the patch embedding (a linear over [C][T][P][P]), the position grid, the blocks
 // (pre-norm attention + MLP) and the merger (LayerNorm per patch, 2 x 2 patches concatenated, fc1 + GELU(erf), fc2) on
 // its own rows; in each block the cards copy their rows' k / v into the other cards' kv buffers, so each card's
@@ -60,7 +61,8 @@ inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::gather) + 1;
 // exchange_ms sums the waits for the copies of the k / v rows between the cards (each wait starts once every card has
 // written its own rows, so it times the copies alone), gather_ms is the wait for the merged rows' copies to every
 // card. build_ms is the host time oneDNN spent building kernels for a new image size. An encode in parts
-// (VisionTower::encode_advance) sums its parts' times: what other work ran between them is not in total_ms.
+// (VisionTower::encode_advance) sums its parts' times: what other work ran between them is not in total_ms. Images
+// encoded at once (on other cards) each count the wall time of the parts they ran in, so their totals overlap.
 struct EncodeTimes {
   double total_ms = 0;
   int cards = 0;  // the cards the image's rows were split over (the most over a sum of encodes)
@@ -104,20 +106,33 @@ class VisionTower {
   [[nodiscard]] int cards_for(int patches) const;
 
   // One image -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card of the fabric). Blocks until
-  // written.
+  // written. The tower must be idle.
   void encode(const model::VisionInput &in, const std::vector<void *> &dst);
-  // The same encode in parts, so other work can run on the cards between them: encode_begin starts it (nothing runs
-  // yet; `in` must live until the encode ends), encode_advance runs about budget_ms of it in whole units (the upload
-  // and patch embedding; per block the q / k / v with their copies, the attention by query rows, the projection and
-  // MLP; the merger with its copies), at least one unit (<= 0: all of it), and returns true once dst holds the rows;
-  // encode_drop discards a started encode. The parts run the kernels of one encode on the same rows (only the
-  // attention is launched per range of query rows, which keeps each row's bits), so the rows do not depend on the cut.
-  void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst);
+  // Encodes in parts, so other work can run on the cards between them, and several at once on the tower's cards: an
+  // image takes the lowest cards_for() free cards, so small images run one per card side by side (a card gives an
+  // image the same rows as any other card: the same kernels on the same shapes).
+  //   can_begin: whether the free cards can take an image of `patches` patches now.
+  //   encode_begin starts one (nothing runs yet; `in` must live until it ends; tag names it in take_finished()).
+  //   encode_advance runs about budget_ms of every encode under way in whole units (the upload and patch embedding; per
+  //   block the q / k / v with their copies, the attention by query rows, the projection and MLP; the merger with its
+  //   copies), at least one unit each (<= 0: all of them), the cards' units queued in turn; true once none is under way.
+  //   take_finished: the encodes that ended since the last call (their rows are in dst).
+  //   encode_drop discards every started encode.
+  // The parts run the kernels of one encode on the same rows (only the attention is launched per range of query rows,
+  // which keeps each row's bits), so the rows do not depend on the cut nor on what ran beside them.
+  [[nodiscard]] bool can_begin(int patches) const;
+  void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag = 0);
   [[nodiscard]] bool encode_advance(double budget_ms);
+  struct Finished {
+    uint64_t tag = 0;
+    EncodeTimes times{};
+  };
+  [[nodiscard]] std::vector<Finished> take_finished();
   void encode_drop();
-  [[nodiscard]] bool encoding() const { return job_ != nullptr; }
+  [[nodiscard]] bool encoding() const { return !jobs_.empty(); }
+  [[nodiscard]] int encodes_under_way() const { return static_cast<int>(jobs_.size()); }
   double last_ms() const { return last_.total_ms; }
-  const EncodeTimes &last_times() const { return last_; }
+  const EncodeTimes &last_times() const { return last_; }  // the encode that ended last
 
  private:
   struct Block;
@@ -133,18 +148,25 @@ class VisionTower {
   void prepare_linears();
   void *device_alloc(int c, size_t bytes);
   void wait_cards(size_t used);
+  void wait_job(const Job &j);
+  [[nodiscard]] std::vector<size_t> free_cards() const;  // tower card indices no encode under way runs on, lowest first
+  Card &card_of(const Job &j, size_t slice);
   void upload_rows(Card &C, const model::VisionInput &in, RowSlice s, OpClock &ops);
   void embed_rows(Card &C, RowSlice s, OpClock &ops);
   QkvViews qkv_views(const Card &C, bool split) const;
   void qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &at, OpClock &ops);
-  void exchange_kv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
+  void exchange_kv(Job &j);
   // q of the card's rows [first, first + rows) (counted from its slice's start), k / v of every row -> o of those rows
   void attend_rows(Card &C, int N, RowSlice s, int first, int rows, const QkvViews &at, OpClock &ops);
   void proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops);
   void merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops);
-  void gather_tokens(std::span<const RowSlice> slices, const std::vector<void *> &dst, EncodeTimes &t, OpClock &ops);
+  void gather_tokens(Job &j);
   // the job's next unit (an attention unit: query rows [attn_row, attn_row + attn_rows) of every card's slice)
   void run_unit(Job &j, int attn_rows);
+  // One part of the job (budget_ms <= 0: the rest of it): its next units, whichever fit; false once it cannot take
+  // another this part. Called for every job in turn, so units of jobs on other cards are queued between its own.
+  bool step_job(Job &j, double budget_ms);
+  void finish_job(std::unique_ptr<Job> j);
 
   Fabric &fab_;
   model::VisionConfig vc_;
@@ -156,7 +178,8 @@ class VisionTower {
   bool xmx_attention_ = false;
   std::vector<std::unique_ptr<Card>> cards_;  // the cards the tower runs on: the fabric's first ones
   std::vector<void *> owned_;  // device allocations (released in the destructor)
-  std::unique_ptr<Job> job_;   // the encode in parts under way (null: none)
+  std::vector<std::unique_ptr<Job>> jobs_;  // the encodes under way, in the order they began
+  std::vector<Finished> finished_;          // ended since the last take_finished()
   EncodeTimes last_{};
 };
 
@@ -233,14 +256,19 @@ class VisionStore {
   int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
   void release(uint64_t key);
   struct EncodeLog;
-  // The images tokens[0, m) name that are not encoded and not in `held` yet, appended to it; each gets a reference
-  // (held while it encodes outside the lock).
+  // The images tokens[0, m) name that are not encoded, not in `held` and not in the tower yet, appended to `held`; each
+  // gets a reference (held while it encodes outside the lock).
   void collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held);
   std::vector<void *> rows_of(int64_t row) const;  // every card's pool at a pool row
   // Starts the tower on the held image `key`
   void begin_encode(uint64_t key);
-  // The tower's encode of `key` ended: the entry is encoded, its reference dropped, the times into the stats and log
-  void encoded(uint64_t key, EncodeLog &log);
+  // The tower's encode of `key` ended: the entry is encoded, its reference dropped, its times into the log
+  void encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log);
+  // Starts the queue's images on the tower, in order, while its free cards can take the next one.
+  void start_queued(std::vector<uint64_t> &queue, EncodeLog &log);
+  // About budget_ms of the queue's encodes (<= 0: all of them), the ended ones logged; the time into the log and the
+  // stats. True once the queue is empty and the tower idle.
+  bool run_queue(std::vector<uint64_t> &queue, double budget_ms, EncodeLog &log);
 
   Fabric &fab_;
   std::unique_ptr<VisionTower> tower_;
@@ -254,7 +282,8 @@ class VisionStore {
   uint64_t tick_ = 0;
   Stats stats_;
   bool warned_ = false;
-  std::vector<uint64_t> ahead_;          // the images of the encode ahead still to encode; the first may be in the tower
+  std::vector<uint64_t> in_tower_;        // the images the tower is encoding
+  std::vector<uint64_t> ahead_;           // the images of the encode ahead not started yet
   std::unique_ptr<EncodeLog> ahead_log_;  // what it encoded so far
 };
 

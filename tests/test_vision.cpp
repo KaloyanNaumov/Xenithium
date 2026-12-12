@@ -912,6 +912,135 @@ void store_cases(const std::string &model_dir) {
   std::printf("  store on %zu cards: %d image tokens gathered on every card\n", fab.size(), n);
 }
 
+// A gradient whose phase moves with `seed`, so images of one size differ.
+xenithium::util::Image gradient_image(int w, int h, int seed) {
+  xenithium::util::Image im;
+  im.w = w, im.h = h;
+  im.rgb.resize(static_cast<size_t>(w) * h * 3);
+  for (size_t i = 0; i < im.rgb.size(); ++i) im.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(seed) * 37) % 251);
+  return im;
+}
+
+// Several images at once over the cards: small images (one card each, the default split) run side by side, a split
+// image takes the cards it needs while small ones run on the others. Every image's rows on every card equal its encode
+// alone (card 0), bit for bit: through the tower whole and in parts, through the store's prepare() and encode ahead.
+// The rows are poisoned first, so each was written by its own encode.
+void concurrent_cases(const std::string &model_dir) {
+  const auto cfg = m::ModelConfig::load(model_dir);
+  const m::VisionConfig vc = m::VisionConfig::parse(cfg);
+  if (!vc.present) return;
+  const auto ck = m::Checkpoint::open(model_dir);
+  const xenithium::l0::Loader loader = xenithium::l0::Loader::open();
+  constexpr size_t kMostCards = 4;
+  std::vector<size_t> ids;
+  for (size_t c = 0; c < std::min(loader.size(), kMostCards); ++c) ids.push_back(c);
+  if (ids.size() < 2) {
+    std::printf("[SKIP] images at once: one card\n");
+    return;
+  }
+  xenithium::Fabric fab(loader, ids, false);
+  const int cards = static_cast<int>(fab.size());
+  constexpr int kSplitW = 1024, kSplitH = 512;  // 2,048 patches of 16 px: two cards at the default 1,024 patches per card
+  const int max_patches = kSplitW * kSplitH / (vc.patch * vc.patch);
+  constexpr int kSplitAt = 2;  // the split image's place in the queue: small ones before and after it
+  const int small_images = 2 * cards + 1;
+  std::vector<m::VisionInput> ins;
+  std::string err;
+  for (int i = 0; i <= small_images; ++i) {
+    const bool split = i == kSplitAt;
+    m::VisionInput in;
+    CHECK(m::preprocess(vc, split ? gradient_image(kSplitW, kSplitH, i) : gradient_image(256 + 64 * (i % 3), 192, i), int64_t{1} << 24, in, err), "%s", err.c_str());
+    ins.push_back(std::move(in));
+  }
+  const auto K = ins.size();
+  auto rows_bytes = [&](size_t i) { return static_cast<size_t>(ins[i].tokens(vc.merge)) * vc.out_hidden * 2; };
+  std::vector<std::vector<void *>> dst(K);
+  for (size_t i = 0; i < K; ++i)
+    for (size_t c = 0; c < fab.size(); ++c) dst[i].push_back(fab.alloc(c, rows_bytes(i) + 4096));
+  auto read_rows = [&](const void *p, size_t c, size_t bytes) {
+    std::vector<uint16_t> r(bytes / 2);
+    fab.compute(c).memcpy(r.data(), p, bytes).wait();
+    return r;
+  };
+  xenithium::arch::VisionTower tower(fab, ck, vc, max_patches);
+  CHECK(tower.cards_for(ins[kSplitAt].patches_n()) == 2 && tower.cards_for(ins[0].patches_n()) == 1, "the split image takes 2 cards (%d), a small one 1 (%d)",
+        tower.cards_for(ins[kSplitAt].patches_n()), tower.cards_for(ins[0].patches_n()));
+  std::vector<std::vector<uint16_t>> alone(K);
+  double alone_ms = 0;
+  for (size_t i = 0; i < K; ++i) {
+    tower.encode(ins[i], dst[i]);
+    alone_ms += tower.last_ms();
+    alone[i] = read_rows(dst[i][0], 0, rows_bytes(i));
+  }
+  // image i's rows on every card (row_at(c): where card c holds them) == its encode alone
+  auto same_as_alone = [&](size_t i, auto &&row_at) {
+    for (size_t c = 0; c < fab.size(); ++c)
+      if (read_rows(row_at(c), c, rows_bytes(i)) != alone[i]) return false;
+    return true;
+  };
+  auto poison = [&] {
+    for (size_t i = 0; i < K; ++i)
+      for (size_t c = 0; c < fab.size(); ++c) fab.compute(c).memset(dst[i][c], 0xff, rows_bytes(i)).wait();
+  };
+
+  constexpr double kOneUnitMs = 1e-3, kFewUnitsMs = 4;
+  for (const double budget_ms : {0.0, kOneUnitMs, kFewUnitsMs}) {
+    poison();
+    size_t next = 0, ended = 0;
+    int at_once = 0, parts = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (next < K || tower.encoding()) {
+      for (; next < K && tower.can_begin(ins[next].patches_n()); ++next) tower.encode_begin(ins[next], dst[next], next);
+      at_once = std::max(at_once, tower.encodes_under_way());
+      (void)tower.encode_advance(budget_ms);
+      ++parts;
+      ended += tower.take_finished().size();
+    }
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    size_t same = 0;
+    for (size_t i = 0; i < K; ++i) same += same_as_alone(i, [&](size_t c) { return dst[i][c]; });
+    CHECK(same == K && ended == K && at_once == cards, "tower, parts of %.3f ms: %zu of %zu images equal their encode alone on every card; %zu ended; %d at once (%d cards)",
+          budget_ms, same, K, ended, at_once, cards);
+    std::printf("    %zu images at once, parts of %.3f ms: %d parts, %.1f ms (alone, one after another: %.1f ms of work)\n", K, budget_ms, parts, wall_ms, alone_ms);
+  }
+
+  const int32_t vocab = static_cast<int32_t>(m::ModelConfig::need_int(cfg.text(), "vocab_size"));
+  int64_t pool_rows = 0;
+  for (const auto &in : ins) pool_rows += in.tokens(vc.merge);
+  for (const bool ahead : {false, true}) {
+    xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches), vc, vocab, pool_rows);
+    std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> leases;
+    std::vector<int32_t> prompt;
+    for (const auto &in : ins) {
+      m::VisionInput copy = in;
+      leases.push_back(store.add(std::move(copy), err));
+      CHECK(leases.back() != nullptr, "store add: %s", err.c_str());
+      if (!leases.back()) return;
+      for (int t = 0; t < leases.back()->tokens; ++t) prompt.push_back(static_cast<int32_t>(leases.back()->base + t));
+    }
+    int parts = 0;
+    if (ahead) {
+      CHECK(store.encode_ahead(prompt.data(), static_cast<int>(prompt.size())), "store: the images are taken for the encode ahead");
+      do ++parts;
+      while (!store.encode_advance(kOneUnitMs));
+    }
+    std::vector<int32_t> mapped(prompt.size());
+    store.prepare(prompt.data(), static_cast<int>(prompt.size()), mapped.data());
+    size_t same = 0, at = 0;
+    for (size_t i = 0; i < K; ++i) {
+      const size_t row_offset = static_cast<size_t>(mapped[at] - vocab) * vc.out_hidden * 2;
+      same += same_as_alone(i, [&](size_t c) { return static_cast<const char *>(store.pool(static_cast<int>(c))) + row_offset; });
+      at += static_cast<size_t>(leases[i]->tokens);
+    }
+    const auto s = store.stats();
+    CHECK(same == K && s.encoded == K && s.encode_ms > 0, "store, %s: %zu of %zu images equal their encode alone on every card; %llu encoded in %.1f ms",
+          ahead ? "encoded ahead in parts" : "prepare()", same, K, static_cast<unsigned long long>(s.encoded), s.encode_ms);
+    if (ahead) std::printf("    store: encoded ahead in %d parts\n", parts);
+  }
+  for (auto &d : dst)
+    for (size_t c = 0; c < fab.size(); ++c) fab.release(d[c]);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -930,6 +1059,7 @@ int main(int argc, char **argv) {
   if (std::filesystem::exists(model_dir + "/config.json")) {
     tower_cases(gold, model_dir, tag);
     store_cases(model_dir);
+    concurrent_cases(model_dir);
     video_cases(argc > 4 ? argv[4] : XENITHIUM_SOURCE_DIR "/.spike/r168/golden/out", model_dir, tag);
   } else {
     std::printf("[SKIP] tower, store and video cases: no checkpoint at %s (pass its directory as the second argument)\n", model_dir.c_str());

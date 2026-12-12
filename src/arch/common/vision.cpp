@@ -15,6 +15,7 @@
 #include <format>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "xenithium/kernels/encoder/vit.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -176,7 +177,11 @@ struct VisionStore::EncodeLog {
   int images = 0, frames = 0;  // frames: a video's temporal patches
   int64_t patches = 0, tokens = 0;
   int width = 0, height = 0;  // the image's size at the tower, named when the job encoded one image
-  EncodeTimes times{};
+  EncodeTimes times{};  // the images' own times summed: the copies, the most cards one ran on, the op split
+  double wall_ms = 0;   // the tower's wall time over the job's calls (images that ran at once overlap in times)
+  double build_ms = 0;  // of it, oneDNN building kernels
+  int parts = 0;        // the calls it ran in
+  int at_once = 1;      // the most images the tower encoded at once
   util::ImageHostMs host{};
 
   void add(const model::VisionInput &in, int merge, const util::ImageHostMs &h, const EncodeTimes &t) {
@@ -195,13 +200,14 @@ void VisionStore::EncodeLog::print() const {
   else if (images > 0) what = std::format("{} images", images);
   if (frames > 0) what += std::format("{}{} video frames", what.empty() ? "" : " + ", frames);
   const EncodeTimes &t = times;
-  const std::string where = t.cards == 1 ? "on 1 card" : std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
-  const std::string parts = t.parts > 1 ? std::format(" in {} parts", t.parts) : "";
+  std::string where = t.cards == 1 ? "on 1 card" : std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
+  if (at_once > 1) where += std::format(", {} images at once", at_once);
+  const std::string in_parts = parts > 1 ? std::format(" in {} parts", parts) : "";
   const util::ImageHostMs &h = host;
   std::fprintf(stderr, "%s\n",
                std::format("vision: encoded {} ({} patches -> {} tokens) in {:.1f} ms{} {}; oneDNN builds {:.1f} of it; on the host before: {:.1f} ms "
                            "(fetch {:.1f}, decode {:.1f}, resize {:.1f}, patchify {:.1f}, hash {:.1f})",
-                           what, patches, tokens, t.total_ms, parts, where, t.build_ms, h.total_ms(), h.fetch_ms, h.decode_ms, h.resize_ms, h.patchify_ms, h.hash_ms)
+                           what, patches, tokens, wall_ms, in_parts, where, build_ms, h.total_ms(), h.fetch_ms, h.decode_ms, h.resize_ms, h.patchify_ms, h.hash_ms)
                    .c_str());
   if (!t.op_ms) return;
   std::string ops;  // "upload 1.2, embed 3.4, ..."
@@ -454,6 +460,84 @@ VisionTower::QkvViews VisionTower::qkv_views(const Card &C, bool split) const {
   return {.q = {.data = C.q, .row_words = H}, .kv = {.data = C.kv, .row_words = 2 * H}};
 }
 
+// One image's encode under way: the cards it runs on, where it is, and what its units took so far (every block runs
+// the same shapes, so a unit timed in one block predicts it in the next).
+struct VisionTower::Job {
+  explicit Job(bool profile) : ops(profile) {}
+  uint64_t tag = 0;
+  const model::VisionInput *in = nullptr;
+  std::vector<void *> dst;
+  int N = 0;
+  std::vector<size_t> cards;  // the tower cards its slices run on: slice i on cards_[cards[i]]
+  std::vector<RowSlice> slices;
+  std::vector<QkvViews> at;
+  OpClock ops;
+  EncodeTimes t{};
+  double built0_ms = 0;  // vit_build_totals at its start
+  Unit next = Unit::embed;
+  int block = 0;
+  int attn_row = 0;         // the block's attention: the query rows below it (from each slice's start) are done
+  bool attn_cut = false;    // the attention kernel takes ranges of query rows (else one unit per block)
+  std::array<std::optional<double>, kUnits> unit_ms{};  // the last time of each kind
+  std::optional<double> attn_row_ms;                    // a cut attention's time per query row of a card
+  // The part under way (VisionTower::encode_advance): the predicted time of the units it queued, whether it queued
+  // one yet, whether it takes more.
+  double part_ms = 0;
+  bool part_empty = true, part_open = false;
+
+  void begin_part() { part_ms = 0, part_empty = true, part_open = true; }
+  [[nodiscard]] int slice_rows_max() const {
+    int most = 0;
+    for (const RowSlice &s : slices) most = std::max(most, s.rows);
+    return most;
+  }
+  [[nodiscard]] bool cut_attention_next() const { return next == Unit::attention && attn_cut; }
+  [[nodiscard]] bool next_seen() const { return cut_attention_next() ? attn_row_ms.has_value() : unit_ms[static_cast<size_t>(next)].has_value(); }
+  // Whether the next unit runs in this part (nullopt: it waits for the next part), with the query rows it takes when
+  // it is an attention (0 otherwise). left_ms: the part's time left; nullopt: the encode runs whole. A unit not timed
+  // yet runs only as a part's first; a cut attention takes the whole work-groups its time per row fits in left_ms (as
+  // a part's first at least one group; the image's first attention a kFirstAttentionShare of its rows).
+  [[nodiscard]] std::optional<int> admit(std::optional<double> left_ms) const {
+    const int rows_left = next == Unit::attention ? slice_rows_max() - attn_row : 0;
+    if (!left_ms) return rows_left;
+    if (!cut_attention_next()) {
+      const std::optional<double> ms = unit_ms[static_cast<size_t>(next)];
+      if (part_empty || (ms && *ms <= *left_ms)) return rows_left;
+      return std::nullopt;
+    }
+    if (!attn_row_ms) {
+      if (!part_empty) return std::nullopt;
+      const int share = (slice_rows_max() + kFirstAttentionShare - 1) / kFirstAttentionShare;
+      return std::min(rows_left, (share + kAttentionRowsQuantum - 1) / kAttentionRowsQuantum * kAttentionRowsQuantum);
+    }
+    const int fit = static_cast<int>(*left_ms / *attn_row_ms) / kAttentionRowsQuantum * kAttentionRowsQuantum;
+    if (fit <= 0 && !part_empty) return std::nullopt;
+    return std::min(rows_left, std::max(fit, kAttentionRowsQuantum));
+  }
+  void learn(Unit u, double ms, int attn_rows) {
+    if (u == Unit::attention && attn_cut) attn_row_ms = ms / attn_rows;
+    else unit_ms[static_cast<size_t>(u)] = ms;
+  }
+  // the next unit's time from its earlier blocks (next_seen())
+  [[nodiscard]] double predicted_ms(int attn_rows) const { return cut_attention_next() ? *attn_row_ms * attn_rows : *unit_ms[static_cast<size_t>(next)]; }
+};
+
+VisionTower::Card &VisionTower::card_of(const Job &j, size_t slice) { return *cards_[j.cards[slice]]; }
+
+void VisionTower::wait_job(const Job &j) {
+  for (const size_t i : j.cards) fab_.compute(static_cast<size_t>(cards_[i]->c)).wait();
+}
+
+std::vector<size_t> VisionTower::free_cards() const {
+  std::vector<bool> busy(cards_.size());
+  for (const auto &j : jobs_)
+    for (const size_t i : j->cards) busy[i] = true;
+  std::vector<size_t> free;
+  for (size_t i = 0; i < cards_.size(); ++i)
+    if (!busy[i]) free.push_back(i);
+  return free;
+}
+
 // The card's rows of the block's q / k / v, rotated, to where `at` puts them. The projection is one call into the
 // MLP's scratch (free until the MLP); cut by output columns oneDNN would sum the rows of small images in another order.
 void VisionTower::qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &at, OpClock &ops) {
@@ -472,25 +556,23 @@ void VisionTower::qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &
 // Every card's rows of k / v into every other card's kv, at the same rows (q stays: a card's attention reads only its
 // own query rows). Two host waits order it: the first holds the copies until every card has written its own rows AND
 // finished the previous block's attention, which read the rows these copies overwrite; the second holds every
-// attention until all rows have arrived. The copies are made by the sending card's queue, card i's d-th copy to
-// rotated_peer(i, d, n).
-void VisionTower::exchange_kv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops) {
-  const size_t n = slices.size();
+// attention until all rows have arrived. The copies are made by the sending card's queue, the job's card i's d-th copy
+// to its card rotated_peer(i, d, n). Only the job's cards wait: another image on other cards runs on.
+void VisionTower::exchange_kv(Job &j) {
+  const size_t n = j.slices.size();
   if (n < 2) return;
-  wait_cards(n);
+  wait_job(j);
   const auto copies_t0 = Clock::now();
   const size_t row_words = static_cast<size_t>(2) * vc_.hidden;
   for (size_t i = 0; i < n; ++i) {
-    const size_t at = static_cast<size_t>(slices[i].begin) * row_words, bytes = static_cast<size_t>(slices[i].rows) * row_words * 2;
-    sycl::queue &q = fab_.compute(static_cast<size_t>(cards_[i]->c));
-    for (size_t d = 1; d < n; ++d) {
-      const size_t to = rotated_peer(i, d, n);
-      q.memcpy(cards_[to]->kv + at, cards_[i]->kv + at, bytes);
-    }
+    const size_t at = static_cast<size_t>(j.slices[i].begin) * row_words, bytes = static_cast<size_t>(j.slices[i].rows) * row_words * 2;
+    const Card &from = card_of(j, i);
+    sycl::queue &q = fab_.compute(static_cast<size_t>(from.c));
+    for (size_t d = 1; d < n; ++d) q.memcpy(card_of(j, rotated_peer(i, d, n)).kv + at, from.kv + at, bytes);
   }
-  wait_cards(n);
-  t.exchange_ms += ms_between(copies_t0, Clock::now());
-  ops.mark(fab_.compute(static_cast<size_t>(cards_[0]->c)), TowerOp::exchange);
+  wait_job(j);
+  j.t.exchange_ms += ms_between(copies_t0, Clock::now());
+  j.ops.mark(fab_.compute(static_cast<size_t>(card_of(j, 0).c)), TowerOp::exchange);
 }
 
 void VisionTower::attend_rows(Card &C, int N, RowSlice s, int first, int rows, const QkvViews &at, OpClock &ops) {
@@ -533,113 +615,59 @@ void VisionTower::merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops) {
 }
 
 // Each card's merged tokens into every other card's image rows (cards the image did not run on too), by the card's
-// queue once every card's merger is done; rotated like the k / v exchange, so no card takes every first copy.
-void VisionTower::gather_tokens(std::span<const RowSlice> slices, const std::vector<void *> &dst, EncodeTimes &t, OpClock &ops) {
-  wait_cards(slices.size());
+// queue once every card of the job has its merger done; rotated like the k / v exchange, so no card takes every first
+// copy.
+void VisionTower::gather_tokens(Job &j) {
+  wait_job(j);
   const auto copies_t0 = Clock::now();
   const size_t token_bytes = static_cast<size_t>(vc_.out_hidden) * 2;
-  for (size_t i = 0; i < slices.size(); ++i) {
-    const size_t at = static_cast<size_t>(slices[i].begin / merge_group(vc_)) * token_bytes;
-    const size_t bytes = static_cast<size_t>(slices[i].rows / merge_group(vc_)) * token_bytes;
-    const size_t from = static_cast<size_t>(cards_[i]->c);
-    for (size_t d = 1; d < dst.size(); ++d) {
-      const size_t to = rotated_peer(from, d, dst.size());
-      fab_.compute(from).memcpy(static_cast<char *>(dst[to]) + at, static_cast<const char *>(dst[from]) + at, bytes);
+  for (size_t i = 0; i < j.slices.size(); ++i) {
+    const size_t at = static_cast<size_t>(j.slices[i].begin / merge_group(vc_)) * token_bytes;
+    const size_t bytes = static_cast<size_t>(j.slices[i].rows / merge_group(vc_)) * token_bytes;
+    const size_t from = static_cast<size_t>(card_of(j, i).c);
+    for (size_t d = 1; d < j.dst.size(); ++d) {
+      const size_t to = rotated_peer(from, d, j.dst.size());
+      fab_.compute(from).memcpy(static_cast<char *>(j.dst[to]) + at, static_cast<const char *>(j.dst[from]) + at, bytes);
     }
   }
-  wait_cards(slices.size());
-  t.gather_ms = ms_between(copies_t0, Clock::now());
-  ops.mark(fab_.compute(static_cast<size_t>(cards_[0]->c)), TowerOp::gather);
+  wait_job(j);
+  j.t.gather_ms = ms_between(copies_t0, Clock::now());
+  j.ops.mark(fab_.compute(static_cast<size_t>(card_of(j, 0).c)), TowerOp::gather);
 }
-
-// One image's encode under way: where it is, and what its units took so far (every block runs the same shapes, so a
-// unit timed in one block predicts it in the next).
-struct VisionTower::Job {
-  explicit Job(bool profile) : ops(profile) {}
-  const model::VisionInput *in = nullptr;
-  std::vector<void *> dst;
-  int N = 0;
-  std::vector<RowSlice> slices;
-  std::vector<QkvViews> at;
-  OpClock ops;
-  EncodeTimes t{};
-  double built0_ms = 0;  // vit_build_totals at its start
-  Unit next = Unit::embed;
-  int block = 0;
-  int attn_row = 0;         // the block's attention: the query rows below it (from each slice's start) are done
-  bool attn_cut = false;    // the attention kernel takes ranges of query rows (else one unit per block)
-  std::array<std::optional<double>, kUnits> unit_ms{};  // the last time of each kind
-  std::optional<double> attn_row_ms;                    // a cut attention's time per query row of a card
-
-  [[nodiscard]] int slice_rows_max() const {
-    int most = 0;
-    for (const RowSlice &s : slices) most = std::max(most, s.rows);
-    return most;
-  }
-  [[nodiscard]] bool cut_attention_next() const { return next == Unit::attention && attn_cut; }
-  [[nodiscard]] bool next_seen() const { return cut_attention_next() ? attn_row_ms.has_value() : unit_ms[static_cast<size_t>(next)].has_value(); }
-  // Whether the next unit runs in this part (nullopt: it waits for the next part), with the query rows it takes when
-  // it is an attention (0 otherwise). left_ms: the part's time left; nullopt: the encode runs whole. A unit not timed
-  // yet runs only as a part's first; a cut attention takes the whole work-groups its time per row fits in left_ms (as
-  // a part's first at least one group; the image's first attention a kFirstAttentionShare of its rows).
-  [[nodiscard]] std::optional<int> admit(std::optional<double> left_ms, bool part_empty) const {
-    const int rows_left = next == Unit::attention ? slice_rows_max() - attn_row : 0;
-    if (!left_ms) return rows_left;
-    if (!cut_attention_next()) {
-      const std::optional<double> ms = unit_ms[static_cast<size_t>(next)];
-      if (part_empty || (ms && *ms <= *left_ms)) return rows_left;
-      return std::nullopt;
-    }
-    if (!attn_row_ms) {
-      if (!part_empty) return std::nullopt;
-      const int share = (slice_rows_max() + kFirstAttentionShare - 1) / kFirstAttentionShare;
-      return std::min(rows_left, (share + kAttentionRowsQuantum - 1) / kAttentionRowsQuantum * kAttentionRowsQuantum);
-    }
-    const int fit = static_cast<int>(*left_ms / *attn_row_ms) / kAttentionRowsQuantum * kAttentionRowsQuantum;
-    if (fit <= 0 && !part_empty) return std::nullopt;
-    return std::min(rows_left, std::max(fit, kAttentionRowsQuantum));
-  }
-  void learn(Unit u, double ms, int attn_rows) {
-    if (u == Unit::attention && attn_cut) attn_row_ms = ms / attn_rows;
-    else unit_ms[static_cast<size_t>(u)] = ms;
-  }
-  // the next unit's time from its earlier blocks (next_seen())
-  [[nodiscard]] double predicted_ms(int attn_rows) const { return cut_attention_next() ? *attn_row_ms * attn_rows : *unit_ms[static_cast<size_t>(next)]; }
-};
 
 void VisionTower::run_unit(Job &j, int attn_rows) {
   const auto block = static_cast<size_t>(j.block);
   switch (j.next) {
     case Unit::embed:
       for (size_t i = 0; i < j.slices.size(); ++i) {
-        upload_rows(*cards_[i], *j.in, j.slices[i], j.ops);
-        embed_rows(*cards_[i], j.slices[i], j.ops);
+        upload_rows(card_of(j, i), *j.in, j.slices[i], j.ops);
+        embed_rows(card_of(j, i), j.slices[i], j.ops);
       }
       j.next = Unit::qkv;
       break;
     case Unit::qkv:
-      for (size_t i = 0; i < j.slices.size(); ++i) qkv_rows(*cards_[i], cards_[i]->blocks[block], j.slices[i], j.at[i], j.ops);
-      exchange_kv(j.slices, j.t, j.ops);
+      for (size_t i = 0; i < j.slices.size(); ++i) qkv_rows(card_of(j, i), card_of(j, i).blocks[block], j.slices[i], j.at[i], j.ops);
+      exchange_kv(j);
       j.attn_row = 0;
       j.next = Unit::attention;
       break;
     case Unit::attention:
       for (size_t i = 0; i < j.slices.size(); ++i)
-        if (const int rows = std::min(attn_rows, j.slices[i].rows - j.attn_row); rows > 0) attend_rows(*cards_[i], j.N, j.slices[i], j.attn_row, rows, j.at[i], j.ops);
+        if (const int rows = std::min(attn_rows, j.slices[i].rows - j.attn_row); rows > 0) attend_rows(card_of(j, i), j.N, j.slices[i], j.attn_row, rows, j.at[i], j.ops);
       j.attn_row += attn_rows;
       if (j.attn_row >= j.slice_rows_max()) j.next = Unit::mlp;
       break;
     case Unit::mlp:
-      for (size_t i = 0; i < j.slices.size(); ++i) proj_mlp_rows(*cards_[i], cards_[i]->blocks[block], j.slices[i], j.ops);
+      for (size_t i = 0; i < j.slices.size(); ++i) proj_mlp_rows(card_of(j, i), card_of(j, i).blocks[block], j.slices[i], j.ops);
       j.next = ++j.block < vc_.depth ? Unit::qkv : Unit::merge;
       break;
     case Unit::merge: {
       const size_t token_bytes = static_cast<size_t>(vc_.out_hidden) * 2;
       for (size_t i = 0; i < j.slices.size(); ++i) {
-        Card &C = *cards_[i];
+        Card &C = card_of(j, i);
         merge_rows(C, j.slices[i], static_cast<char *>(j.dst[static_cast<size_t>(C.c)]) + static_cast<size_t>(j.slices[i].begin / merge_group(vc_)) * token_bytes, j.ops);
       }
-      gather_tokens(j.slices, j.dst, j.t, j.ops);
+      gather_tokens(j);
       j.next = Unit::done;
       break;
     }
@@ -648,76 +676,112 @@ void VisionTower::run_unit(Job &j, int attn_rows) {
   }
 }
 
-void VisionTower::encode_begin(const model::VisionInput &in, const std::vector<void *> &dst) {
-  if (job_) throw std::logic_error("vision tower: an encode began while another is under way");
+bool VisionTower::can_begin(int patches) const { return static_cast<int>(free_cards().size()) >= cards_for(patches); }
+
+void VisionTower::encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) {
   const int N = in.patches_n(), group = merge_group(vc_);
   if (N > max_patches_ || N % group) throw std::invalid_argument("vision tower: " + std::to_string(N) + " patches (at most " + std::to_string(max_patches_) + ")");
   if (dst.size() != fab_.size())
     throw std::invalid_argument("vision tower: rows on " + std::to_string(dst.size()) + " cards, the fabric has " + std::to_string(fab_.size()));
+  const int used = cards_for(N), groups = N / group;
+  const std::vector<size_t> free = free_cards();
+  if (static_cast<int>(free.size()) < used)
+    throw std::logic_error("vision tower: an image of " + std::to_string(N) + " patches needs " + std::to_string(used) + " free cards, " + std::to_string(free.size()) +
+                           " are free (check can_begin first)");
   auto j = std::make_unique<Job>(opts_.profile);
+  j->tag = tag;
   j->in = &in;
   j->dst = dst;
   j->N = N;
   j->built0_ms = k::vit_build_totals().ms;
   j->attn_cut = xmx_attention_;
-  const int used = cards_for(N), groups = N / group;
+  j->cards.assign(free.begin(), free.begin() + used);
   for (int i = 0; i < used; ++i) {
     const int g0 = groups * i / used, g1 = groups * (i + 1) / used;
     j->slices.push_back({.begin = g0 * group, .rows = (g1 - g0) * group});
-    j->at.push_back(qkv_views(*cards_[static_cast<size_t>(i)], used > 1));
+    j->at.push_back(qkv_views(card_of(*j, static_cast<size_t>(i)), used > 1));
   }
   j->t.cards = used;
-  job_ = std::move(j);
+  jobs_.push_back(std::move(j));
+}
+
+// The part's time so far is the predicted time of the units queued in it: a unit timed in an earlier block is queued
+// without a wait; one not timed yet is waited for and ends the job's part (its time sizes the next parts).
+bool VisionTower::step_job(Job &j, double budget_ms) {
+  const bool whole = budget_ms <= 0;
+  if (j.next == Unit::done) return false;
+  const std::optional<int> attn_rows = j.admit(whole ? std::nullopt : std::optional(budget_ms - j.part_ms));
+  if (!attn_rows) return false;
+  const Unit u = j.next;
+  const bool seen = j.next_seen();
+  const double predicted_ms = seen && !whole ? j.predicted_ms(*attn_rows) : 0;
+  const double built0_ms = k::vit_build_totals().ms;
+  const auto u0 = Clock::now();
+  run_unit(j, *attn_rows);
+  j.part_empty = false;
+  if (whole) return true;
+  if (seen) {
+    j.part_ms += predicted_ms;
+    return true;
+  }
+  wait_job(j);  // the job's cards were idle when its part began: the wait times this unit alone
+  // what it learns leaves out oneDNN's builds for a new image size: the image's later blocks do not build again
+  j.learn(u, ms_between(u0, Clock::now()) - (k::vit_build_totals().ms - built0_ms), *attn_rows);
+  return false;
+}
+
+void VisionTower::finish_job(std::unique_ptr<Job> j) {
+  j->t.build_ms = k::vit_build_totals().ms - j->built0_ms;
+  j->t.op_ms = j->ops.result();
+  last_ = j->t;
+  finished_.push_back({.tag = j->tag, .times = std::move(j->t)});
 }
 
 bool VisionTower::encode_advance(double budget_ms) {
-  if (!job_) throw std::logic_error("vision tower: encode_advance without an encode under way");
-  Job &j = *job_;
-  const bool whole = budget_ms <= 0;
+  if (jobs_.empty()) throw std::logic_error("vision tower: encode_advance without an encode under way");
   const auto t0 = Clock::now();
-  j.ops.resume();
-  // The part's time so far: measured at its last wait, plus the predicted time of the units queued after it. A unit
-  // timed in an earlier block is queued without a wait; one not timed yet is waited for and ends the part.
-  double spent_ms = 0;
-  for (bool part_empty = true; j.next != Unit::done; part_empty = false) {
-    const std::optional<int> attn_rows = j.admit(whole ? std::nullopt : std::optional(budget_ms - spent_ms), part_empty);
-    if (!attn_rows) break;
-    const Unit u = j.next;
-    const bool seen = j.next_seen();
-    const double predicted_ms = seen && !whole ? j.predicted_ms(*attn_rows) : 0;
-    const double built0_ms = k::vit_build_totals().ms;
-    const auto u0 = Clock::now();
-    run_unit(j, *attn_rows);
-    if (whole) continue;
-    if (seen) {
-      spent_ms += predicted_ms;
+  for (const auto &j : jobs_) {
+    j->ops.resume();
+    j->begin_part();
+  }
+  // one unit of each job in turn: the host queues a job's unit while the cards of the others run theirs
+  for (bool queued = true; queued;) {
+    queued = false;
+    for (const auto &j : jobs_) {
+      if (!j->part_open) continue;
+      j->part_open = step_job(*j, budget_ms);
+      queued = queued || j->part_open;
+    }
+  }
+  if (budget_ms > 0)
+    for (const auto &j : jobs_) wait_job(*j);  // a part ends with the cards idle, so the work between parts starts at once
+  const double part_ms = ms_between(t0, Clock::now());
+  for (auto it = jobs_.begin(); it != jobs_.end();) {
+    (*it)->t.total_ms += part_ms;
+    ++(*it)->t.parts;
+    if ((*it)->next != Unit::done) {
+      ++it;
       continue;
     }
-    wait_cards(j.slices.size());
-    // what it learns leaves out oneDNN's builds for a new image size: the image's later blocks do not build again
-    j.learn(u, ms_between(u0, Clock::now()) - (k::vit_build_totals().ms - built0_ms), *attn_rows);
-    break;  // its time is known now: the next part is sized by it
+    finish_job(std::move(*it));
+    it = jobs_.erase(it);
   }
-  if (!whole) wait_cards(j.slices.size());  // a part ends with the cards idle, so the work between parts starts at once
-  j.t.total_ms += ms_between(t0, Clock::now());
-  ++j.t.parts;
-  if (j.next != Unit::done) return false;
-  j.t.build_ms = k::vit_build_totals().ms - j.built0_ms;
-  j.t.op_ms = j.ops.result();
-  last_ = std::move(j.t);
-  job_.reset();
-  return true;
+  return jobs_.empty();
 }
 
+std::vector<VisionTower::Finished> VisionTower::take_finished() { return std::exchange(finished_, {}); }
+
 void VisionTower::encode_drop() {
-  if (!job_) return;
+  if (jobs_.empty()) return;
   wait_cards(cards_.size());  // the units already queued finish before the scratch is free
-  job_.reset();
+  jobs_.clear();
 }
 
 void VisionTower::encode(const model::VisionInput &in, const std::vector<void *> &dst) {
+  if (!jobs_.empty()) throw std::logic_error("vision tower: encode() while encodes are under way");
   encode_begin(in, dst);
   if (!encode_advance(0)) throw std::logic_error("vision tower: an encode run whole stopped early");
+  finished_.pop_back();  // its own: the caller reads last_times()
 }
 
 // ---- the store ----------------------------------------------------------------------------------------------------
@@ -846,13 +910,14 @@ void VisionStore::release(uint64_t key) {
 
 void VisionStore::collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held) {
   std::lock_guard<std::mutex> lk(mu_);
+  const auto held_or_started = [&](uint64_t key) { return std::ranges::find(held, key) != held.end() || std::ranges::find(in_tower_, key) != in_tower_.end(); };
   for (int i = 0; i < m; ++i) {
     if (tokens[i] < vocab_) continue;
     auto b = by_base_.upper_bound(tokens[i]);
     if (b == by_base_.begin()) continue;
     --b;
     Entry &e = by_key_.at(b->second);
-    if (tokens[i] < e.base + e.tokens && !e.encoded && std::find(held.begin(), held.end(), b->second) == held.end()) {
+    if (tokens[i] < e.base + e.tokens && !e.encoded && !held_or_started(b->second)) {
       held.push_back(b->second);
       ++e.refs;
     }
@@ -873,11 +938,12 @@ void VisionStore::begin_encode(uint64_t key) {
     const Entry &e = by_key_.at(key);
     in = e.input.get(), row = e.row;
   }
-  tower_->encode_begin(*in, rows_of(row));  // the entry's input stays until encoded (the reference keeps the entry)
+  tower_->encode_begin(*in, rows_of(row), key);  // the entry's input stays until encoded (the reference keeps the entry)
+  in_tower_.push_back(key);
 }
 
-void VisionStore::encoded(uint64_t key, EncodeLog &log) {
-  const EncodeTimes &times = tower_->last_times();
+void VisionStore::encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log) {
+  std::erase(in_tower_, key);
   std::lock_guard<std::mutex> lk(mu_);
   Entry &e = by_key_.at(key);
   log.add(*e.input, vc_.merge, e.host, times);
@@ -885,29 +951,57 @@ void VisionStore::encoded(uint64_t key, EncodeLog &log) {
   e.input.reset();
   --e.refs;
   ++stats_.encoded;
-  stats_.encode_ms += times.total_ms;
-  stats_.build_ms += times.build_ms;
+}
+
+void VisionStore::start_queued(std::vector<uint64_t> &queue, EncodeLog &log) {
+  while (!queue.empty()) {
+    int patches = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      patches = by_key_.at(queue.front()).input->patches_n();
+    }
+    if (!tower_->can_begin(patches)) break;  // in order: a large image waits for the cards it needs
+    begin_encode(queue.front());
+    queue.erase(queue.begin());
+  }
+  log.at_once = std::max(log.at_once, tower_->encodes_under_way());
+}
+
+bool VisionStore::run_queue(std::vector<uint64_t> &queue, double budget_ms, EncodeLog &log) {
+  const auto t0 = Clock::now();
+  const double built0_ms = k::vit_build_totals().ms;
+  bool ran = false;
+  for (;;) {
+    start_queued(queue, log);
+    if (!tower_->encoding()) break;
+    const double left_ms = budget_ms <= 0 ? 0 : budget_ms - ms_between(t0, Clock::now());
+    if (budget_ms > 0 && left_ms <= 0) break;  // the images not started wait for the next part
+    const bool idle = tower_->encode_advance(left_ms);
+    ran = true;
+    for (const VisionTower::Finished &f : tower_->take_finished()) encoded(f.tag, f.times, log);
+    if (!idle) break;  // an encode under way used the part
+  }
+  if (ran) {  // the wall time, not the images' own: images that ran at once overlap
+    const double wall_ms = ms_between(t0, Clock::now()), built_ms = k::vit_build_totals().ms - built0_ms;
+    log.wall_ms += wall_ms, log.build_ms += built_ms, ++log.parts;
+    std::lock_guard<std::mutex> lk(mu_);
+    stats_.encode_ms += wall_ms;
+    stats_.build_ms += built_ms;
+  }
+  return queue.empty() && !tower_->encoding();
 }
 
 bool VisionStore::encode_ahead(const int32_t *tokens, int m) {
   collect_unencoded(tokens, m, ahead_);
-  if (ahead_.empty()) return false;
+  if (ahead_.empty() && in_tower_.empty()) return false;
   if (!ahead_log_) ahead_log_ = std::make_unique<EncodeLog>();
   return true;
 }
 
 bool VisionStore::encode_advance(double budget_ms) {
-  const auto t0 = Clock::now();
-  while (!ahead_.empty()) {
-    const double left_ms = budget_ms <= 0 ? 0 : budget_ms - ms_between(t0, Clock::now());
-    if (budget_ms > 0 && left_ms <= 0) break;  // the next image waits for the next part
-    if (!tower_->encoding()) begin_encode(ahead_.front());
-    if (!tower_->encode_advance(left_ms)) break;
-    encoded(ahead_.front(), *ahead_log_);
-    ahead_.erase(ahead_.begin());
-  }
-  if (!ahead_.empty()) return false;
-  if (ahead_log_) ahead_log_->print();
+  if (!ahead_log_) return ahead_.empty() && in_tower_.empty();  // no encode ahead was taken
+  if (!run_queue(ahead_, budget_ms, *ahead_log_)) return false;
+  ahead_log_->print();
   ahead_log_.reset();
   return true;
 }
@@ -916,22 +1010,20 @@ void VisionStore::encode_drop() {
   tower_->encode_drop();
   std::lock_guard<std::mutex> lk(mu_);
   for (const uint64_t key : ahead_) --by_key_.at(key).refs;
+  for (const uint64_t key : in_tower_) --by_key_.at(key).refs;
   ahead_.clear();
+  in_tower_.clear();
   ahead_log_.reset();
 }
 
 void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
   // the tower's scratch holds an encode ahead under way: it ends first
-  if (!ahead_.empty() && !encode_advance(0)) throw std::logic_error("vision store: an encode ahead run whole stopped early");
+  if ((!ahead_.empty() || !in_tower_.empty()) && !encode_advance(0)) throw std::logic_error("vision store: an encode ahead run whole stopped early");
   std::vector<uint64_t> todo;
   collect_unencoded(tokens, m, todo);
   EncodeLog log;
-  for (const uint64_t key : todo) {
-    begin_encode(key);
-    if (!tower_->encode_advance(0)) throw std::logic_error("vision store: an encode run whole stopped early");
-    encoded(key, log);
-  }
-  if (!todo.empty()) log.print();
+  if (!run_queue(todo, 0, log)) throw std::logic_error("vision store: an encode run whole stopped early");
+  if (log.images + log.frames > 0) log.print();
   std::lock_guard<std::mutex> lk(mu_);
   for (int i = 0; i < m; ++i) {
     const int32_t t = tokens[i];
