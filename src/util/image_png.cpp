@@ -105,7 +105,12 @@ const uint8_t kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3
 const uint16_t kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
 const uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
-bool inflate_raw(Bits &b, std::vector<uint8_t> &out, size_t limit, std::string &err) {
+constexpr const char *kInflateOverHeaderSize = "PNG: image data larger than its header says";
+
+// Inflates into `out`, refusing a write past `max_out_bytes`. The cap is tested before every write, not per block:
+// one block may be the whole stream, and deflate expands about 1,000 : 1. Invariant: out.size() <= max_out_bytes, so
+// `max_out_bytes - out.size()` never wraps.
+bool inflate_raw(Bits &b, std::vector<uint8_t> &out, size_t max_out_bytes, std::string &err) {
   Huff lit, dist;
   for (;;) {
     const uint32_t final = b.get(1), type = b.get(2);
@@ -113,6 +118,7 @@ bool inflate_raw(Bits &b, std::vector<uint8_t> &out, size_t limit, std::string &
       b.align();
       const uint32_t len = b.get(16), nlen = b.get(16);
       if ((len ^ 0xFFFF) != nlen) return err = "PNG: corrupt stored block", false;
+      if (len > max_out_bytes - out.size()) return err = kInflateOverHeaderSize, false;
       for (uint32_t i = 0; i < len; ++i) out.push_back(static_cast<uint8_t>(b.get(8)));
     } else if (type == 1 || type == 2) {
       uint8_t lens[320];
@@ -163,6 +169,7 @@ bool inflate_raw(Bits &b, std::vector<uint8_t> &out, size_t limit, std::string &
         const int s = lit.decode(b);
         if (s < 0 || b.over()) return err = "PNG: corrupt compressed data", false;
         if (s < 256) {
+          if (out.size() == max_out_bytes) return err = kInflateOverHeaderSize, false;
           out.push_back(static_cast<uint8_t>(s));
           continue;
         }
@@ -173,13 +180,13 @@ bool inflate_raw(Bits &b, std::vector<uint8_t> &out, size_t limit, std::string &
         if (ds < 0 || ds > 29) return err = "PNG: corrupt compressed data", false;
         const size_t d = kDistBase[ds] + b.get(kDistExtra[ds]);
         if (d > out.size()) return err = "PNG: corrupt compressed data (distance)", false;
+        if (len > max_out_bytes - out.size()) return err = kInflateOverHeaderSize, false;
         const size_t from = out.size() - d;
         for (size_t k = 0; k < len; ++k) out.push_back(out[from + k]);
       }
     } else {
       return err = "PNG: corrupt compressed data (block type)", false;
     }
-    if (out.size() > limit) return err = "PNG: image data larger than its header says", false;
     if (b.over()) return err = "PNG: truncated compressed data", false;
     if (final) return true;
   }
@@ -227,6 +234,7 @@ bool zlib_inflate(const uint8_t *data, size_t n, std::vector<uint8_t> &out, size
   Bits b{data + 2, data + n};
   out.clear();
   if (expect) out.reserve(expect);
+  // expect + 1: one byte past the header's size is tolerated (decode_png reads `expect` bytes), a second is refused.
   return inflate_raw(b, out, expect ? expect + 1 : SIZE_MAX, err);
 }
 

@@ -11,8 +11,10 @@ Common rules:
 - Every `GET` also answers `HEAD` (the head alone). A wrong method gets 405, an unknown path under `/xenithium/v1/` 404.
 - Errors have the OpenAI API's error body: `{"error": {"message", "type", "param", "code"}}`.
 - Who may call what: `status`, `config`, `stats` and `events` answer anyone who reaches the port, like `/metrics`.
-  `requests` and `drain` answer admins only: a client on this machine (a loopback address), or one that sends
-  `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any other gets 401 (`AuthenticationError`). In
+  `requests` and `drain` answer admins only: a program on this machine (a loopback connection whose request carries
+  no proxy forwarding header and no `Origin`, with an address or `localhost` as its `Host`; off with
+  `XEN_LOOPBACK_ADMIN=0`), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any
+  other gets 401 (`AuthenticationError`). In
   `events`, request ids, client names and `request` events also go to admins only. See `docs/server-env.md` for the
   admin token and the API keys file.
 

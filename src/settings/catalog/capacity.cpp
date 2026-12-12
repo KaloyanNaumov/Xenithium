@@ -380,7 +380,7 @@ constexpr Setting kEntries[] = {
          "runs, and refused beside `--expert-exchange off`. Tune it with `--eplb-config`."},
     {.key = "XEN_ENABLE_RUNTIME_CONTROL", .flag = "--enable-runtime-control", .label = "Runtime control of the KV pool", .group = Group::capacity,
      .kind = Kind::toggle, .bind = bind<&serve::Options::enable_runtime_control>(), .presence_flag = true, .value_hint = "0|1", .moves_memory = true,
-     .brief = "Switches on vLLM's runtime control routes, for admins (a loopback peer, or the admin token): `GET /runtime_control` reads the KV pool "
+     .brief = "Switches on vLLM's runtime control routes, for admins (a program on this machine calling directly, or the admin token): `GET /runtime_control` reads the KV pool "
          "(blocks, held, parked, free, the physical memory it holds), `POST /runtime_control/kv.resize` with `{\"blocks\": N}` grows or shrinks it "
          "while serving, `POST /runtime_control/kv.fit` grows it to everything the cards hold now.\n"
          "\n"

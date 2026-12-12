@@ -136,6 +136,9 @@ RequestParser::Status RequestParser::parse_head(std::string_view head) {
   }
   req_.keep_alive = req_.minor >= 1 ? !conn_close : (conn_keep && !conn_close);
 
+  // RFC 9112 6.1: a proxy in front may frame such a message by its length while this parser frames it by the chunks
+  // (request smuggling), so both framings together are refused.
+  if (chunked && have_cl) return fail(400, "both Content-Length and Transfer-Encoding");
   if (chunked) {
     phase_ = Phase::chunk_size;
   } else {
@@ -188,7 +191,8 @@ RequestParser::Status RequestParser::feed(std::string_view buf) {
       if (n == 0) {
         phase_ = Phase::trailers;
       } else {
-        if (req_.body.size() + n > lim_.max_body_bytes) return fail(413, "request body too large");
+        // n comes from the client: compare it against the room left, so a size near 2^64 cannot wrap the sum.
+        if (n > lim_.max_body_bytes - req_.body.size()) return fail(413, "request body too large");
         chunk_left_ = n;
         phase_ = Phase::chunk_data;
       }

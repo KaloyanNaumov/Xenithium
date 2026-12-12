@@ -96,8 +96,9 @@ xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack xenithium_model)  # the sa
 xenithium_test(moe-shared-split-host LIBS xenithium_pack)  # glm53's shared expert split over the cards: the kernels' calls and scales == the replicated matrices'
 xenithium_test(lm-head-i8-host LIBS xenithium_pack)  # the int8 lm_head (qwen38's output layer): per-row int8 + scales, the round trip, the logits' error bound, argmax agreement with the bf16 head
 xenithium_test(drafter-w8a8-host LIBS xenithium_model)  # a compressed-tensors W8A8 drafter on the drafter loader: the quantization_config refusals, the plan, the slices byte for byte over two cards (codes + widened scales, -128 included), the engine's own rounding moving codes, the s8 x s8 reference vs bf16 within the activation bound
-xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
+xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source

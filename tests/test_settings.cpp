@@ -252,6 +252,16 @@ void test_refuses_and_warns() {
   const st::Finding *port = finding(low_port, "port.privileged");
   expect(port && port->severity == st::Severity::warning, "warns: a warning, not an error");
   expect(!finding(check_on("qwen38", {{"XEN_PORT", "1.5"}}), "port.privileged"), "a number condition reads an integer setting as a whole number");
+  const st::Finding *no_admin = finding(check_on("qwen38", {{"XEN_LOOPBACK_ADMIN", "0"}}), "loopback-admin.no-token");
+  expect(no_admin && no_admin->severity == st::Severity::warning, "warns: loopback admins off with no admin token leaves no admin");
+  expect(!finding(check_on("qwen38", {{"XEN_LOOPBACK_ADMIN", "0"}, {"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "loopback-admin.no-token") &&
+             !finding(check_on("qwen38", {}), "loopback-admin.no-token"),
+         "warns: quiet with the token, and at the defaults");
+  const st::Finding *weak = finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "admin"}}), "admin-token.weak");
+  expect(weak && weak->severity == st::Severity::error && weak->value.empty() && weak->message.find("16") != std::string::npos,
+         "refuses: a weak admin token (5 characters), saying why without repeating the token");
+  expect(!finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "admin-token.weak") && !finding(check_on("qwen38", {}), "admin-token.weak"),
+         "refuses: quiet for a token the console would take, and for none");
 }
 
 // qwen38's step rows and slots against the step budget (arch/qwen38/step_budget.hpp): the refusals that were a card count

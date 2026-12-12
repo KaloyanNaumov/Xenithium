@@ -43,6 +43,7 @@
 #include "xenithium/server/expert_plan_view.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
 #include "xenithium/server/spec_metrics.hpp"
+#include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/otel.hpp"
 #include "xenithium/server/request_log.hpp"
@@ -1186,11 +1187,18 @@ struct Server::Impl final : core::EventSink {
   bool admin_token_ok(const http::Request& req) const {
     return !cfg.admin_token.empty() && util::equal_constant_time(bearer_of(req), cfg.admin_token);
   }
-  // Admins (the requests log, drain, request ids in the events stream): a loopback peer or the admin token.
-  bool is_admin(const Conn& c, const http::Request& req) const { return c.peer.loopback || admin_token_ok(req); }
-  static ApiError not_admin() {
-    return {401, "This endpoint is for admins: call it from this machine, or send Authorization: Bearer with the server's admin token (XEN_ADMIN_TOKEN).",
-            "AuthenticationError"};
+  // Admins (the requests log, drain, request ids in the events stream): the admin token, or a program of this machine
+  // calling directly while loopback trust is on (local_caller.hpp: no proxy relayed it, no web page sent it).
+  bool is_admin(const Conn& c, const http::Request& req) const {
+    return admin_token_ok(req) || (cfg.loopback_admin && c.peer.loopback && !loopback_doubt(req));
+  }
+  // The 401 of an admin endpoint, saying why this caller is not an admin and how to become one.
+  ApiError not_admin(const Conn& c, const http::Request& req) const {
+    std::string text = "This endpoint is for admins: send Authorization: Bearer <the server's admin token (XEN_ADMIN_TOKEN)>";
+    if (!cfg.loopback_admin) text += ". Programs on this machine need it too (XEN_LOOPBACK_ADMIN=0).";
+    else if (!c.peer.loopback) text += ", or call it from a program on this machine.";
+    else if (const std::optional<std::string> doubt = loopback_doubt(req)) text += ". This request came over loopback, but " + *doubt + ".";
+    return {401, text, "AuthenticationError"};
   }
 
   // The OpenAI endpoints with keys required (XEN_API_KEYS_FILE, "require": true): an enabled key or the admin token.
@@ -1257,7 +1265,7 @@ struct Server::Impl final : core::EventSink {
   void handle_runtime_control(Conn* c, const http::Request& req, const std::string& p) {
     const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET", post = req.method == "POST";
     const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
-    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     if (p == "/runtime_control") {
       if (!get) return send_error(c, wrong_method, ka);
       return send_json(c, 200, json::dump(runtime_control_body(engine.stats())), ka, head);
@@ -1311,7 +1319,7 @@ struct Server::Impl final : core::EventSink {
   // GET /xenithium/v1/requests?since_ms=&limit= (admin): the finished requests after since_ms, oldest first.
   void requests(Conn* c, const http::Request& req, bool head) {
     const bool ka = req.keep_alive;
-    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     bool bad = false;
     const std::optional<long long> since = query_int(req.query, "since_ms", bad);
     const std::optional<long long> limit = query_int(req.query, "limit", bad);
@@ -1331,7 +1339,7 @@ struct Server::Impl final : core::EventSink {
   // the same and keeps the first deadline. The server keeps answering everything else (the launcher restarts it).
   void drain(Conn* c, const http::Request& req) {
     const bool ka = req.keep_alive;
-    if (!is_admin(*c, req)) return send_error(c, not_admin(), ka);
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     long long timeout_s = kDrainDefaultS;
     if (!req.body.empty()) {
       Value body;

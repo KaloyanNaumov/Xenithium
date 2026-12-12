@@ -515,6 +515,45 @@ void test_sampler_fast() {
 
 // ---------------------------------------------------------------- a fake model for BatchEngine
 
+// A one-shot rendezvous with the engine's loop thread. The model call that meets an armed hold blocks until the
+// test releases it; the loop takes its queued submits and cancels in one swap per iteration, so everything the
+// test queues while the loop is held arrives in the same iteration. A test orders "these prompts arrive together"
+// or "this cancel lands mid-call" by construction instead of by sleeps.
+class LoopHold {
+ public:
+  void arm() {
+    std::lock_guard<std::mutex> lk(mu_);
+    armed_ = true;
+    held_ = released_ = false;
+  }
+  // the loop thread, from inside a model call: blocks once while armed
+  void pass() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!armed_) return;
+    armed_ = false;
+    held_ = true;
+    cv_.notify_all();
+    cv_.wait(lk, [&] { return released_; });
+  }
+  // the test thread: true once the loop is held; false after the timeout, with the hold disarmed so no later call
+  // blocks on a release that never comes
+  [[nodiscard]] bool wait_held(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout, [&] { return held_; })) armed_ = false;
+    return held_;
+  }
+  void release() {
+    std::lock_guard<std::mutex> lk(mu_);
+    released_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool armed_ = false, held_ = false, released_ = false;
+};
+
 // Every slot holds the tokens it was fed; the pick of a row is a hash of the slot's whole history,
 // so any mix-up of slots, positions or fed tokens changes the output. Logits put 8 on the pick.
 class FakeModel final : public core::StepModel {
@@ -814,6 +853,7 @@ class FakeModel final : public core::StepModel {
   // Split prefill calls: split_layers > 0 enables them; the call commits (as prefill) when
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
+  LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0) ++errors;
@@ -826,6 +866,7 @@ class FakeModel final : public core::StepModel {
     ++split_begins;
   }
   bool prefill_advance(int layers) override {
+    if (pend_done_ + layers < split_layers) part_hold.pass();
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
     if (split_parts > 1) steps_between_parts += steps - pend_steps_;
@@ -974,6 +1015,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    step_hold.pass();
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
@@ -1129,6 +1171,7 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    step_hold.pass();
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
@@ -1248,6 +1291,7 @@ class FakeModel final : public core::StepModel {
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
+  LoopHold step_hold;  // passed at the start of a decode step or verify
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
   struct PfCall {
     int slot, n, steps_before;
@@ -1988,7 +2032,11 @@ void test_prefill_merge() {
       e.submit(1, prompt_of(0, 6), p);
       for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       p.max_tokens = 10;
+      // the three prompts are queued while a decode step is held, so the loop takes all three in one iteration
+      fm.step_hold.arm();
+      const bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
       for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
+      fm.step_hold.release();
       for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
       std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
       e.cancel(3);
@@ -1999,7 +2047,7 @@ void test_prefill_merge() {
       e.cancel(1);
       e.stop();
       const bool same = c.toks[2] == solo_of(30, 60, 10, depth) && c.toks[4] == solo_of(32, 100, 10, depth);
-      expect(fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
+      expect(held && fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
              tag + ": three prompts beside a decoding request share one call in parts (" + std::to_string(fm.steps_between_parts) + " decode steps between its parts, " +
                  std::to_string(fm.errors) + " errors)");
       expect(fm.merge_rushed == 1 && fm.split_aborts == 0 && same,
@@ -3210,7 +3258,7 @@ void test_prepare(const std::string &tokdir) {
       big_status[k] = xenithium::http::request("POST", r.base + "/v1/completions", big_body, 60).status;
       big_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4) + 30));  // the body is in, preparation under way
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(tok_ms / 4)));  // the body is in, preparation under way
     const auto a = std::chrono::steady_clock::now();
     const int hs = xenithium::http::request("GET", r.base + "/health", "", 60).status;
     health_ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -3241,7 +3289,9 @@ void test_prepare(const std::string &tokdir) {
   std::printf("server: a %zu-token prompt (%.1f MB) tokenizes in %.0f ms; /health during its preparation %.1f ms with prepare threads, %.1f ms on the loop thread\n",
               ntok, big.size() / 1048576.0, tok_ms, health_ms[1], health_ms[0]);
   expect(big_status[0] == 400 && big_status[1] == 400, "server: the multi-MB prompt is prepared and refused (over max_model_len) in both modes");
-  expect(health_ms[1] < 50 && health_ms[1] < tok_ms / 4 && health_ms[0] > tok_ms / 3,
+  // relative, so a slow or loaded host does not fail it: the loop-thread probe waits out the rest of the
+  // tokenization (a tenth of its time is the floor that shows it stalled at all); the prepare-thread one does not
+  expect(health_ms[1] < 50 && health_ms[1] * 4 < health_ms[0] && health_ms[0] > tok_ms / 10,
          "server: /health is not stalled by a slow preparation with prepare threads (" + std::to_string(health_ms[1]) + " ms vs " + std::to_string(health_ms[0]) +
              " ms on the loop thread)");
 }
@@ -5511,10 +5561,12 @@ void test_prefix_cache() {
     lp.max_tokens = 100000;
     fm.step_us = 300;
     e.submit(9, prompt_of(9, 30), lp);  // decodes beside: the next prompt runs in parts
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    for (int k = 0; k < 2000 && fm.steps < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    fm.part_hold.arm();  // the cancel is queued while a part of request 1's call runs: it lands mid-call
     e.submit(1, pr, p);
-    for (int k = 0; k < 400 && fm.split_parts < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool held = fm.part_hold.wait_held(std::chrono::seconds(10));
     e.cancel(1);
+    fm.part_hold.release();
     c.wait(1);
     e.submit(2, pr, p);
     for (int k = 0; k < 2000; ++k) {
@@ -5527,7 +5579,7 @@ void test_prefix_cache() {
     e.cancel(9);
     c.wait(3);
     e.stop();
-    expect(fm.split_aborts >= 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
+    expect(held && fm.split_aborts == 1 && c.fin[1] == core::Finish::cancelled && c.toks[2] == ref && fm.errors == 0 && fm.resumes == 0,
            "prefix cache: a request cancelled inside a split call (" + std::to_string(fm.split_aborts) +
                " aborts) leaves no live state to resume; the same prompt again gives the uncancelled output");
   }
@@ -5929,8 +5981,10 @@ RawReply raw_call(int port, const std::string &method, const std::string &target
   RawReply r;
   const int fd = raw_connect_to(addr, port);
   if (fd < 0) return r;
-  raw_send(fd, method + " " + target + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + headers + "Content-Length: " + std::to_string(body.size()) +
-                   "\r\n\r\n" + body);
+  // A test that names its own Host sends that one instead of this machine's address.
+  const bool own_host = headers.starts_with("Host:") || headers.find("\r\nHost:") != std::string::npos;
+  raw_send(fd, method + " " + target + " HTTP/1.1\r\n" + (own_host ? "" : "Host: 127.0.0.1\r\n") + "Connection: close\r\n" + headers +
+                   "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
   const std::string all = raw_read_all(fd);
   ::close(fd);
   const size_t sep = all.find("\r\n\r\n");
@@ -5995,7 +6049,7 @@ SseRead read_sse(int fd, int ms) {
 
 int open_events(int port, const std::string &query, const std::string &headers = {}, uint32_t addr = INADDR_LOOPBACK) {
   const int fd = raw_connect_to(addr, port);
-  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: x\r\n" + headers + "\r\n");
+  if (fd >= 0) raw_send(fd, "GET /xenithium/v1/events" + query + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + "\r\n");
   return fd;
 }
 
@@ -6316,6 +6370,49 @@ void test_stop_wait() {
   ended_f.wait();
 }
 
+// Who is an admin on a loopback connection: a program of this machine, not whatever a loopback peer relays. A proxy's
+// forwarding header, a web page's Origin or a Host that is a DNS name takes the loopback right away; the admin token
+// still works; XEN_LOOPBACK_ADMIN=0 leaves the token as the only way.
+void test_loopback_admin(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string token = "Authorization: Bearer admin-secret\r\n";
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));  // one engine per server: a stopped server stops its engine
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.admin_token = "admin-secret"; });
+    const int port = r.srv->port();
+    const auto log_status = [&](const std::string &headers) { return raw_call(port, "GET", "/xenithium/v1/requests", headers).status; };
+    expect(log_status({}) == 200 && log_status("Host: localhost:8000\r\n") == 200 && log_status("Host: [::1]:8000\r\n") == 200,
+           "loopback admin: a local program by address or localhost is an admin");
+    const RawReply proxied = raw_call(port, "GET", "/xenithium/v1/requests", "X-Forwarded-For: 192.168.0.7\r\n");
+    expect(proxied.status == 401 && proxied.body.find("x-forwarded-for") != std::string::npos,
+           "loopback admin: a request a proxy relayed is not (401 naming the header: " + std::to_string(proxied.status) + ")");
+    expect(log_status("Forwarded: for=192.168.0.7\r\n") == 401 && log_status("Via: 1.1 proxy\r\n") == 401 && log_status("X-Real-IP: 192.168.0.7\r\n") == 401,
+           "loopback admin: Forwarded, Via and X-Real-IP mark a proxy too");
+    const RawReply page = raw_call(port, "POST", "/xenithium/v1/drain", "Origin: https://example.com\r\n", "{}");
+    expect(page.status == 401 && page.body.find("Origin") != std::string::npos, "loopback admin: a web page (Origin) cannot drain (" + std::to_string(page.status) + ")");
+    expect(log_status("Host: rebound.example:8000\r\n") == 401, "loopback admin: a Host that is a DNS name (a rebinding page) is not an admin");
+    expect(log_status("Origin: https://example.com\r\n" + token) == 200 && log_status("X-Forwarded-For: 192.168.0.7\r\n" + token) == 200,
+           "loopback admin: the admin token works through a proxy and from a page");
+  }
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    Running r;
+    start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+      cfg.admin_token = "admin-secret";
+      cfg.loopback_admin = false;
+    });
+    const int port = r.srv->port();
+    const RawReply plain = raw_call(port, "GET", "/xenithium/v1/requests");
+    expect(plain.status == 401 && plain.body.find("XEN_LOOPBACK_ADMIN") != std::string::npos &&
+               raw_call(port, "GET", "/xenithium/v1/requests", token).status == 200 && raw_call(port, "POST", "/xenithium/v1/drain", {}, "{}").status == 401,
+           "loopback admin: off, a local program needs the token too (" + std::to_string(plain.status) + ")");
+  }
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -6439,6 +6536,36 @@ void test_runtime_control(const std::string &tokdir) {
              m.body.find("xenithium:kv_pool_committed_bytes") != std::string::npos && m.body.find("xenithium:kv_pool_grows_total") != std::string::npos &&
              m.body.find("xenithium:kv_pool_shrinks_total") != std::string::npos && m.body.find("xenithium:kv_resize_refusals_total") != std::string::npos,
          "runtime control: /metrics has vllm:num_gpu_blocks (the live pool, 1024) and the pool's resize counters");
+}
+
+// The runtime control routes are admin routes: a loopback peer whose request a proxy relayed, a web page sent or a DNS name
+// addressed is not an admin, and the engine is never asked; the admin token and a program of this machine are.
+void test_runtime_control_admin(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  ResizeEngine eng(stub);
+  Running r;
+  start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
+    cfg.enable_runtime_control = true;
+    cfg.admin_token = "admin-secret";
+  });
+  const int port = r.srv->port();
+  const std::string token = "Authorization: Bearer admin-secret\r\n";
+  const std::string body = "{\"blocks\":768}";
+  expect(raw_call(port, "GET", "/runtime_control").status == 200, "runtime control admin: a program of this machine reads the pool");
+  const RawReply proxied = raw_call(port, "GET", "/runtime_control", "X-Forwarded-For: 192.168.0.7\r\n");
+  expect(proxied.status == 401 && proxied.body.find("x-forwarded-for") != std::string::npos,
+         "runtime control admin: a request a proxy relayed over loopback is not an admin (401 naming the header: " + std::to_string(proxied.status) + ")");
+  expect(raw_call(port, "POST", "/runtime_control/kv.resize", "Origin: https://example.com\r\n", body).status == 401 &&
+             raw_call(port, "POST", "/runtime_control/kv.fit", "Host: rebound.example:8000\r\n", "{}").status == 401 &&
+             raw_call(port, "POST", "/runtime_control/kv.resize", "X-Real-IP: 192.168.0.7\r\n", body).status == 401 && eng.asks.empty(),
+         "runtime control admin: a web page (Origin), a rebinding page (Host) or a proxy cannot resize the pool, the engine is never asked");
+  eng.next.ok = true, eng.next.verdict = "shrink", eng.next.blocks_before = 1024, eng.next.blocks_after = 768;
+  expect(raw_call(port, "POST", "/runtime_control/kv.resize", "X-Forwarded-For: 192.168.0.7\r\n" + token, body).status == 200 && eng.asks.size() == 1,
+         "runtime control admin: the admin token still resizes through a proxy");
 }
 
 // XEN_API_KEYS_FILE: a key names its client; with require, no key (or a disabled one) gets 401 and the admin token
@@ -6693,6 +6820,8 @@ int main() {
   test_drain(dir);
   test_runtime_control(dir);
   test_stop_wait();
+  test_loopback_admin(dir);
+  test_runtime_control_admin(dir);
   test_api_keys(dir);
   test_model_alias(dir);
   test_vllm_compat(dir);
