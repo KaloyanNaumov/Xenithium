@@ -148,6 +148,7 @@ void StubEngine::loop() {
         Event e;
         e.id = id;
         e.finish = Finish::cancelled;
+        e.facts = cfg_.request_facts;  // it ran: the engine's last word on it carries its facts
         events.push_back(std::move(e));
       }
     }
@@ -286,6 +287,7 @@ void StubEngine::loop() {
       if (e.finish == Finish::none && r.generated >= r.params.max_tokens) e.finish = Finish::length;
       const bool done = e.finish != Finish::none;
       const Finish fin = e.finish;
+      if (done) e.facts = cfg_.request_facts;
       events.push_back(std::move(e));
       if (done) {
         ++fin_by[static_cast<int>(fin)];

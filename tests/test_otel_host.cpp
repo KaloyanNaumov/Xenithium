@@ -5,6 +5,9 @@
 //   span assembly from a fake request record: vLLM's names and values (gen_ai.latency.* seconds, the usage tokens, the
 //     request id, the sampling only when sent), the engine's own xenithium.* attributes, the parent's ids or a new trace, a
 //     generator that gives zeros, an error status; no text in a span;
+//   what the engine counted for the request alone (core::RequestFacts): every xenithium.* attribute of the table with its value,
+//     left out when the event did not happen to the request or the engine sent no facts; gen_ai.usage.input_tokens / output_tokens
+//     beside the prompt / completion pair;
 //   the wire: one OTLP request with two spans against a golden of each form. The protobuf golden's bytes were written by
 //     the official opentelemetry-proto classes; the JSON golden parses (ids hex to bytes, as OTLP/JSON writes them) to the
 //     same official message;
@@ -205,6 +208,12 @@ void test_span() {
              near(dbl(s, "xenithium.spec.depth_mean"), 3.0),
          "span: xenithium.* carry the finish, the steps, the prefix-cache hit tokens and the draft counts (depth mean = proposed / steps)");
 
+  expect(i64(s, "gen_ai.usage.input_tokens") == 120 && i64(s, "gen_ai.usage.output_tokens") == 48 && i64(s, "gen_ai.usage.input_tokens") == i64(s, "gen_ai.usage.prompt_tokens") &&
+             i64(s, "gen_ai.usage.output_tokens") == i64(s, "gen_ai.usage.completion_tokens"),
+         "span: gen_ai.usage.input_tokens / output_tokens carry the same counts as prompt_tokens / completion_tokens (vLLM's pair stays)");
+  expect(!find(s, "xenithium.prefill.calls") && !find(s, "xenithium.decode.steps") && !find(s, "xenithium.queue.prefill_stall_s") && !find(s, "xenithium.spec.depth_max"),
+         "span: without the engine's facts the per-request attributes are left out, not written as zeros");
+
   bool texty = false;
   for (const otel::Attr &a : s.attrs)
     if (const auto *v = std::get_if<std::string>(&a.value); v && v->size() > 40) texty = true;
@@ -229,6 +238,74 @@ void test_span() {
   expect(nonzero(z.trace_id) && nonzero(z.span_id), "span: a generator that only gives zeros still yields valid (non-zero) ids");
   otel::Span r1 = otel::build_span(fake_request()), r2 = otel::build_span(fake_request());
   expect(r1.trace_id != r2.trace_id && r1.span_id != r2.span_id && nonzero(r1.trace_id), "span: the default generator gives distinct ids");
+}
+
+// ---------------------------------------------------------------- what the engine counted for the request
+
+core::RequestFacts fake_facts() {
+  core::RequestFacts f;
+  f.kv_reloads_ram = 2, f.kv_reload_ram_bytes = 3'000'000'000ull, f.kv_reload_ram_s = 0.125;
+  f.kv_reloads_nvme = 1, f.kv_reload_nvme_bytes = 5'800'000'000ull, f.kv_reload_nvme_s = 1.5;
+  f.save_waits = 3, f.save_wait_s = 0.0625, f.save_defers = 4;
+  f.exchange_rounds = 5, f.exchange_swaps = 40, f.exchange_stall_s = 0.03125;
+  f.prefill_calls = 3, f.prefill_rows = 4096, f.prefill_s = 0.5;
+  f.decode_steps = 10, f.decode_rows_own = 35, f.decode_rows_batch = 90;
+  f.preemptions = 1;
+  return f;
+}
+
+void test_facts() {
+  otel::RequestTrace r = fake_request();  // queue 0.25 s, first token 0.75 s, e2e 2.5 s
+  r.spec_depth_max = 5;
+  r.facts = fake_facts();
+  const otel::Span s = otel::build_span(r, counting_fill());
+  expect(i64(s, "xenithium.kv.reload.ram.count") == 2 && i64(s, "xenithium.kv.reload.ram.bytes") == 3'000'000'000ll && near(dbl(s, "xenithium.kv.reload.ram.wait_s"), 0.125),
+         "facts: KV reloads from the RAM tier: count, bytes, wait");
+  expect(i64(s, "xenithium.kv.reload.nvme.count") == 1 && i64(s, "xenithium.kv.reload.nvme.bytes") == 5'800'000'000ll && near(dbl(s, "xenithium.kv.reload.nvme.wait_s"), 1.5),
+         "facts: KV reloads from the NVMe tier: count, bytes, wait (bytes past 32 bits survive)");
+  expect(i64(s, "xenithium.kv.save_wait.count") == 3 && near(dbl(s, "xenithium.kv.save_wait.wait_s"), 0.0625) && i64(s, "xenithium.kv.save_wait.admission_defers") == 4,
+         "facts: the waits for pages a slot save held (count, seconds) and the admissions put off for them");
+  expect(i64(s, "xenithium.expert_exchange.rounds") == 5 && i64(s, "xenithium.expert_exchange.swaps") == 40 && near(dbl(s, "xenithium.expert_exchange.stall_s"), 0.03125),
+         "facts: the expert exchange the request ran through: rounds, swaps, host stall");
+  expect(i64(s, "xenithium.prefill.calls") == 3 && i64(s, "xenithium.prefill.rows") == 4096 && near(dbl(s, "xenithium.prefill.compute_s"), 0.5),
+         "facts: the prefill calls, their rows and the model's time in them");
+  expect(i64(s, "xenithium.decode.steps") == 10 && near(dbl(s, "xenithium.decode.rows_mean"), 3.5) && near(dbl(s, "xenithium.decode.batch_rows_mean"), 9.0),
+         "facts: the decode steps, the request's own rows per step (3.5) and the batch's rows per step (9)");
+  expect(near(dbl(s, "xenithium.queue.waiting_s"), 0.25) && near(dbl(s, "xenithium.queue.prefill_stall_s"), 0.0),
+         "facts: the queue split: waiting for a slot 0.25 s; the stall in the prefill is (first token - admission) - its own calls = 0.5 - 0.5 = 0");
+  expect(i64(s, "xenithium.preemptions") == 1 && i64(s, "xenithium.spec.depth_max") == 5, "facts: preemptions and the deepest draft one step carried");
+
+  otel::RequestTrace q = fake_request();  // queue 0.25 s, first token 0.75 s
+  core::RequestFacts f;
+  f.prefill_calls = 4, f.prefill_rows = 8000, f.prefill_s = 0.125;
+  q.facts = f;
+  const otel::Span t = otel::build_span(q, counting_fill());
+  expect(near(dbl(t, "xenithium.queue.prefill_stall_s"), 0.375), "facts: prefill stall = (0.75 - 0.25) - 0.125 = 0.375 s: the time other requests' work took between its own calls");
+  expect(!find(t, "xenithium.kv.reload.ram.count") && !find(t, "xenithium.kv.reload.nvme.count") && !find(t, "xenithium.kv.save_wait.count") &&
+             !find(t, "xenithium.kv.save_wait.admission_defers") && !find(t, "xenithium.expert_exchange.rounds") && !find(t, "xenithium.preemptions") && !find(t, "xenithium.decode.rows_mean") &&
+             i64(t, "xenithium.decode.steps") == 0 && find(t, "xenithium.prefill.calls"),
+         "facts: what did not happen to the request is left out (no reload, no save wait, no exchange round, no preemption); the prefill and decode shape is always there");
+  otel::RequestTrace u = fake_request();
+  u.ttft_s.reset();
+  u.facts = f;
+  expect(!find(otel::build_span(u, counting_fill()), "xenithium.queue.prefill_stall_s"), "facts: no first token, no prefill stall to state");
+  otel::RequestTrace over = fake_request();
+  core::RequestFacts big;
+  big.prefill_s = 9.0;  // a recompute after a preemption can exceed first token - admission
+  over.facts = big;
+  expect(near(dbl(otel::build_span(over, counting_fill()), "xenithium.queue.prefill_stall_s"), 0.0), "facts: the stall never goes negative");
+
+  core::RequestFacts a = fake_facts(), b = fake_facts();
+  a.merge(b);
+  expect(a.kv_reloads_ram == 4 && a.kv_reload_nvme_bytes == 11'600'000'000ull && near(a.exchange_stall_s, 0.0625) && a.decode_rows_batch == 180 && a.preemptions == 2,
+         "facts: the choices of one request (n > 1) add up");
+
+  otel::RequestTrace text = fake_request();
+  text.facts = fake_facts();
+  bool texty = false;
+  for (const otel::Attr &x : otel::build_span(text, counting_fill()).attrs)
+    if (const auto *v = std::get_if<std::string>(&x.value); v && v->size() > 40) texty = true;
+  expect(!texty, "facts: no text rides with them");
 }
 
 // ---------------------------------------------------------------- the wire
@@ -791,6 +868,66 @@ void test_server_end_to_end() {
                m.body.find("xenithium:otel_spans_unsampled_total{model_name=\"test-model\"} 1") != std::string::npos,
            "server: /metrics counts the exporter: 3 exported, 0 dropped, 0 failed, 1 unsampled");
   }
+  {  // the engine's facts reach the span: on the last event, and on the cancelled event of a choice the server ended on a stop string
+    core::StubConfig fc = sc;
+    auto facts = std::make_shared<core::RequestFacts>(fake_facts());
+    fc.request_facts = facts;
+    fc.tokens_per_step = 2;
+    Sink sink;
+    core::StubEngine stub(fc);
+    Running r;
+    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
+      cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
+      cfg.otlp_protocol = otel::Protocol::json;
+      cfg.otel_flush_ms = 30;
+      cfg.otel_sender = sink.sender();
+    });
+    const int port = r.srv->port();
+    call(port, "POST", "/v1/chat/completions", chat_headers, body);
+    expect(wait_spans(sink, 1), "server facts: the span of a request that ended on its last engine event is sent");
+    {
+      const std::vector<json::Value> spans = sent_spans(sink);
+      if (!spans.empty()) {
+        const json::Value &s = spans[0];
+        expect(attr_num(s, "xenithium.kv.reload.nvme.count") == 1 && attr_num(s, "xenithium.kv.reload.ram.bytes") == 3e9 && attr_num(s, "xenithium.prefill.rows") == 4096 &&
+                   attr_num(s, "xenithium.decode.steps") == 10 && attr_num(s, "xenithium.expert_exchange.rounds") == 5 && attr_num(s, "xenithium.kv.save_wait.count") == 3 &&
+                   attr_num(s, "gen_ai.usage.input_tokens") == attr_num(s, "gen_ai.usage.prompt_tokens") && attr_num(s, "gen_ai.usage.output_tokens") == 6,
+               "server facts: the engine's counters are on the span (reloads, prefill rows, decode steps, exchange, save waits) with the usage pair");
+        expect(attr_num(s, "xenithium.spec.depth_max") == 1, "server facts: the deepest draft a step carried (the stub drafts 1 of its 2 rows)");
+        expect(attr_num(s, "xenithium.queue.waiting_s") >= 0 && attr_num(s, "xenithium.queue.prefill_stall_s") >= 0, "server facts: the queue split is on the span, never negative");
+      }
+    }
+    // a stop string ends the choice at the server, which cancels the engine request; the span waits for the engine's last event
+    const std::string stop_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me.\"}],\"max_tokens\":400,\"stop\":[\"answer\"]}";
+    call(port, "POST", "/v1/chat/completions", chat_headers, stop_body);
+    expect(wait_spans(sink, 2), "server facts: a request ended on a stop string still sends its span");
+    const std::vector<json::Value> spans = sent_spans(sink);
+    if (spans.size() >= 2) {
+      const json::Value &s = spans[1];
+      expect(attr_str(s, "xenithium.finish_reason") == "stop" && attr_num(s, "xenithium.prefill.calls") == 3 && attr_num(s, "xenithium.kv.reload.nvme.bytes") == 5.8e9,
+             "server facts: the span of a stop-string request carries the facts of the engine's cancelled event");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const Reply m = call(port, "GET", "/metrics");
+    expect(m.body.find("xenithium:otel_spans_exported_total{model_name=\"test-model\"} 2") != std::string::npos, "server facts: two spans exported, none held back");
+  }
+  {  // an engine that sends no facts: the span is as before
+    Sink sink;
+    core::StubEngine stub(sc);
+    Running r;
+    start(r, stub, tok, chat.get(), [&](xenithium::server::Config &cfg) {
+      cfg.otlp_traces_endpoint = "http://collector.invalid:4318/v1/traces";
+      cfg.otlp_protocol = otel::Protocol::json;
+      cfg.otel_flush_ms = 30;
+      cfg.otel_sender = sink.sender();
+    });
+    call(r.srv->port(), "POST", "/v1/chat/completions", chat_headers, body);
+    expect(wait_spans(sink, 1), "server facts: without facts the span is sent");
+    const std::vector<json::Value> spans = sent_spans(sink);
+    if (!spans.empty())
+      expect(attr_num(spans[0], "xenithium.prefill.calls") < 0 && attr_num(spans[0], "xenithium.decode.steps") < 0 && attr_num(spans[0], "gen_ai.usage.output_tokens") == 6,
+             "server facts: an engine without facts leaves the per-request attributes out and keeps the usage pair");
+  }
   {  // the default body is protobuf: the parent's ids are in its bytes
     Sink sink;
     core::StubEngine stub(sc);
@@ -830,6 +967,7 @@ void test_server_end_to_end() {
 int main() {
   test_traceparent();
   test_span();
+  test_facts();
   test_wire();
   test_endpoint();
   test_exporter();

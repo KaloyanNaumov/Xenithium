@@ -613,6 +613,7 @@ class Model {
     i.rounds = static_cast<uint64_t>(x_st_.rounds), i.swaps = static_cast<uint64_t>(x_st_.swaps), i.deferred = static_cast<uint64_t>(x_st_.deferred);
     i.bytes_in = static_cast<uint64_t>(x_st_.bytes_in), i.bytes_out = static_cast<uint64_t>(x_st_.bytes_out);
     i.hot_experts = static_cast<uint64_t>(x_st_.hot_experts), i.experts = static_cast<uint64_t>(x_st_.experts);
+    i.host_s = x_st_.host_ms * 1e-3;
     return i;
   }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only

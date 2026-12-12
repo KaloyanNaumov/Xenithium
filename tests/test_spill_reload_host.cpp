@@ -23,17 +23,23 @@
 //   2. a soak with a shared pool small enough to preempt: multi-turn conversations over a common system prefix on 4 slots,
 //      3 Tier-2 records; every answer equals the reference, no request is cached past its prompt, the model never
 //      refuses a call (Stats::kv_state_retries 0), and preemptions + Tier-2 reloads both happen.
+//   3. what the engine counts for each request alone (core::RequestFacts, on its last event): a reload from the file-system tier or
+//      from memory is told by the tier's read counter, with its bytes and wait; the prefill rows are the rows the prefix cache did not
+//      serve; the decode steps and their rows; and, over the soak, the requests' preemptions, reloads and save waits add up to the
+//      engine's totals.
 // No GPU, no checkpoint, no network.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -233,6 +239,25 @@ class SpillModel final : public core::StepModel {
     std::lock_guard<std::mutex> lk(mu_);
     poll_locked();
   }
+  // the live expert exchange: every read finds a round more (3 swaps, 2 ms of host time), as the real model's counters move over steps
+  core::ExpertExchangeInfo expert_exchange() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (xchg_) {
+      ++xr_.rounds;
+      xr_.swaps += 3;
+      xr_.host_s += 0.002;
+    }
+    return xr_;
+  }
+  void set_exchange(bool on) {
+    std::lock_guard<std::mutex> lk(mu_);
+    xchg_ = on;
+    xr_.on = on;
+  }
+  void set_ram(bool on) {  // the records live in the CPU tier: a reload reads no file
+    std::lock_guard<std::mutex> lk(mu_);
+    ram_ = on;
+  }
   void set_async(bool on, int delay_polls) {
     std::lock_guard<std::mutex> lk(mu_);
     async_ = on;
@@ -272,7 +297,7 @@ class SpillModel final : public core::StepModel {
     if (it == disk_kv_.end() || it->second != tokens) return false;
     if (pool_ > 0 && held_.at(static_cast<size_t>(s)) < up(tokens)) ++unreserved_writes_;  // the caller reserves them first
     io_.load_bytes += static_cast<uint64_t>(tokens) * 512;
-    io_.tier_read_bytes += static_cast<uint64_t>(tokens) * 512;
+    if (!ram_) io_.tier_read_bytes += static_cast<uint64_t>(tokens) * 512;  // the CPU tier's reload is a copy out of memory: no file read
     return true;
   }
   bool snap_restore_disk(int s, uint64_t key) override {
@@ -280,7 +305,7 @@ class SpillModel final : public core::StepModel {
     const auto it = disk_snap_.find(key);
     if (it == disk_snap_.end()) return false;
     hist_.at(static_cast<size_t>(s)) = it->second;
-    io_.tier_read_bytes += it->second.size() * 512;  // ... and its read as a tier read plus a host-to-device load
+    if (!ram_) io_.tier_read_bytes += it->second.size() * 512;  // ... and its read as a tier read plus a host-to-device load
     io_.load_bytes += it->second.size() * 512;
     ++disk_reloads_;
     return true;
@@ -408,7 +433,8 @@ class SpillModel final : public core::StepModel {
   int prefetches_ = 0;
   uint64_t last_pf_kv_ = 0, last_pf_snap_ = 0;
   mutable int not_ready_ = 0, ready_asks_ = 0;
-  bool async_ = false;
+  bool async_ = false, ram_ = false, xchg_ = false;
+  mutable core::ExpertExchangeInfo xr_;
   int delay_polls_ = 0, async_saves_ = 0, bad_reads_ = 0;
   int64_t pinned_total_ = 0;
   std::map<uint64_t, Save> saves_;
@@ -418,19 +444,22 @@ struct Got {
   std::vector<int32_t> toks;
   core::Finish fin = core::Finish::none;
   int32_t cached = -1;
+  std::shared_ptr<const core::RequestFacts> facts;  // the last event's
 };
 
 struct Collect final : core::EventSink {
   std::mutex mu;
   std::condition_variable cv;
   std::map<uint64_t, Got> by;
+  int stray_facts = 0;  // events other than a request's last that carried facts
   void on_events(const core::Event *e, size_t n) override {
     std::lock_guard<std::mutex> lk(mu);
     for (size_t i = 0; i < n; ++i) {
       Got &g = by[e[i].id];
       g.toks.insert(g.toks.end(), e[i].tokens, e[i].tokens + e[i].n);
       if (e[i].cached_tokens >= 0) g.cached = e[i].cached_tokens;
-      if (e[i].finish != core::Finish::none) g.fin = e[i].finish;
+      if (e[i].finish != core::Finish::none) g.fin = e[i].finish, g.facts = e[i].facts;
+      else if (e[i].facts) ++stray_facts;
     }
     cv.notify_all();
   }
@@ -494,6 +523,25 @@ Got run_one(core::BatchEngine &e, Collect &sink, uint64_t id, const std::vector<
   return sink.by[id];
 }
 
+// What the engine counted for the request that continued from a record: one reload from the tier the model's read counter says, with
+// the bytes the load counter moved over the request, the prefill rows past the cached tokens, and plain decode steps alone in the batch.
+void check_reload_facts(const char *what, const Got &g, uint64_t load_delta, size_t prompt, bool ram, const Collect &sink) {
+  const std::string w = std::string("facts (") + what + (ram ? ", CPU tier" : ", file-system tier") + "): ";
+  const auto &fx = g.facts;
+  expect(fx && sink.stray_facts == 0, w + "the request's last event carries its facts, no other event does");
+  if (!fx) return;
+  const uint32_t here = ram ? fx->kv_reloads_ram : fx->kv_reloads_nvme, other = ram ? fx->kv_reloads_nvme : fx->kv_reloads_ram;
+  const uint64_t bytes = ram ? fx->kv_reload_ram_bytes : fx->kv_reload_nvme_bytes, bytes_other = ram ? fx->kv_reload_nvme_bytes : fx->kv_reload_ram_bytes;
+  expect(here == 1 && other == 0 && bytes > 0 && bytes_other == 0 && bytes == load_delta,
+         w + "one reload, from that tier, with the bytes the load counter moved (" + std::to_string(bytes) + " of " + std::to_string(load_delta) + ")");
+  expect((ram ? fx->kv_reload_ram_s : fx->kv_reload_nvme_s) >= 0.0 && (ram ? fx->kv_reload_nvme_s : fx->kv_reload_ram_s) == 0.0, w + "its wait is on that tier alone");
+  expect(fx->prefill_calls >= 1 && fx->prefill_rows == prompt - static_cast<size_t>(g.cached) && fx->prefill_s >= 0.0,
+         w + "the prefill rows are the prompt past the cached " + std::to_string(g.cached) + " tokens (" + std::to_string(fx->prefill_rows) + ")");
+  expect(fx->decode_steps >= 1 && fx->decode_rows_own == fx->decode_steps && fx->decode_rows_batch == fx->decode_steps && fx->preemptions == 0 && (ram || fx->exchange_rounds == 0) &&
+             fx->save_waits == 0 && fx->save_defers == 0,
+         w + "plain decode steps of one row, alone in the batch (" + std::to_string(fx->decode_steps) + " steps), no preemption, exchange or save wait");
+}
+
 // 1. The shift, deterministically: two slots, a record bound of 2. A, B, C, D run one after the other (each later one
 // evicts the least recently parked slot to Tier-2: records A, B), then A's next turn E: the record pc_find picks is A's, and
 // the eviction that frees a slot for E writes C, which pushes the oldest record out of the bound.
@@ -543,6 +591,42 @@ void test_shift(bool b_past_end) {
   expect(s1.kv_offload_io.tier_write_bytes > 0 && s1.kv_offload_io.tier_read_bytes > 0 && s1.kv_offload_io.load_bytes > 0 && s1.kv_offload_load_size.count > 0 &&
              s1.kv_offload_store_size.count == 0,
          std::string("shift (") + what + "): snapshot-only records move the tier counters and the load histogram, not the store histogram");
+  check_reload_facts(what, g, s1.kv_offload_io.load_bytes - s0.kv_offload_io.load_bytes, PE.size(), false, sink);
+}
+
+// 1a. The same scenario with the records in the CPU tier (the model's reloads read no file): the facts count the reload as RAM.
+void test_shift_ram() {
+  TmpDir dir;
+  SpillModel fm(2, 4096, 0);
+  fm.set_ram(true);
+  fm.set_exchange(true);
+  core::BatchEngine e(fm, cfg(dir.path, 8));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto PA = prompt_of(100, 1, 41), PB = prompt_of(100, 2, 42), PC = prompt_of(100, 3, 43);
+  const Got a = run_one(e, sink, 1, PA, out_n);
+  run_one(e, sink, 2, PB, out_n);
+  run_one(e, sink, 3, PC, out_n);  // 2 slots: A's slot is evicted to the tier for C
+  std::vector<int32_t> PE = PA;
+  PE.insert(PE.end(), a.toks.begin(), a.toks.end());
+  for (int k = 0; k < 5; ++k) PE.push_back(static_cast<int32_t>(20 + k));
+  const auto s0 = e.stats();
+  const Got g = run_one(e, sink, 5, PE, out_n);
+  const auto s1 = e.stats();
+  e.stop();
+  expect(g.toks == reference(PE, out_n) && g.cached == static_cast<int32_t>(PA.size()), "facts (CPU tier): the request continued from A's record and answers as a cold prefill would");
+  check_reload_facts("records in memory", g, s1.kv_offload_io.load_bytes - s0.kv_offload_io.load_bytes, PE.size(), true, sink);
+  // the exchange's rounds in the loops the request ran: each is a round of 3 swaps and 2 ms of host time in the model's counters
+  if (g.facts)
+    expect(g.facts->exchange_rounds >= g.facts->decode_steps && g.facts->exchange_swaps == 3 * g.facts->exchange_rounds &&
+               std::abs(g.facts->exchange_stall_s - 0.002 * g.facts->exchange_rounds) < 1e-9,
+           "facts (CPU tier): the exchange's rounds, swaps and host time while the request ran (" + std::to_string(g.facts->exchange_rounds) + " rounds over " +
+               std::to_string(g.facts->decode_steps) + " decode steps)");
+  expect(s1.kv_offload_io.tier_read_bytes == 0, "facts (CPU tier): the model read no file");
+  std::lock_guard<std::mutex> lk(sink.mu);
+  expect(sink.by[1].facts && sink.by[1].facts->kv_reloads_ram + sink.by[1].facts->kv_reloads_nvme == 0 && sink.by[1].facts->prefill_rows == PA.size(),
+         "facts (CPU tier): a request that reloaded nothing says so, and its prefill rows are its whole prompt");
 }
 
 // 1b. A record still being read ahead (or written back): the request that continues it is read-ahead started at admission, waits for
@@ -733,6 +817,28 @@ bool test_soak(int attempt, bool async = false) {
   expect(unfinished == 0, "soak: no request left unfinished (" + std::to_string(unfinished) + ")");
   expect(wrong == 0, "soak: every answer is the reference answer (" + std::to_string(wrong) + " of " + std::to_string(all.size()) + " differ)" + first_wrong);
   expect(past == 0, "soak: no request was continued from past its prompt's end (" + std::to_string(past) + ")");
+  {  // what the requests saw adds up to what the engine did
+    uint64_t pre = 0, reloads = 0, saves = 0, missing = 0;
+    double wait = 0;
+    std::lock_guard<std::mutex> lk(sink.mu);
+    for (uint64_t id : all) {
+      const Got &g = sink.by[id];
+      if (!g.facts) {
+        ++missing;
+        continue;
+      }
+      pre += g.facts->preemptions;
+      reloads += g.facts->kv_reloads_ram + g.facts->kv_reloads_nvme;
+      saves += g.facts->save_waits;
+      wait += g.facts->save_wait_s;
+    }
+    expect(missing == 0 && sink.stray_facts == 0, "soak facts: every request's last event carries facts (" + std::to_string(missing) + " without)");
+    expect(pre == st.preemptions, "soak facts: the requests' preemptions add up to the engine's (" + std::to_string(pre) + " of " + std::to_string(st.preemptions) + ")");
+    expect(reloads == st.spill_restores, "soak facts: the requests' tier reloads add up to the engine's (" + std::to_string(reloads) + " of " + std::to_string(st.spill_restores) + ")");
+    expect((saves > 0 || st.kv_offload_io.save_wait_s == 0) && wait + 1e-9 >= st.kv_offload_io.save_wait_s,
+           "soak facts: the requests' waits for pages a save held (" + std::to_string(saves) + " waits, " + std::to_string(wait) + " s) cover the model's own count (" +
+               std::to_string(st.kv_offload_io.save_wait_s) + " s)");
+  }
   expect(st.kv_state_retries == 0 && st.kv_capacity_errors == 0, "soak: the model never refused a call (" + std::to_string(st.kv_state_retries) + " reruns, " +
                                                                     std::to_string(st.kv_capacity_errors) + " failures)");
   expect(fm.bad_tokens() == 0, "soak: every prefilled row was a prompt token (" + std::to_string(fm.bad_tokens()) + " were not)");
@@ -759,6 +865,7 @@ int main() {
   try {
     test_shift(false);
     test_shift(true);
+    test_shift_ram();
     test_deferred();
     bool covered = false;
     for (int attempt = 0; attempt < 3 && !covered; ++attempt) covered = test_soak(attempt);

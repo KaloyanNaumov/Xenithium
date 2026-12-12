@@ -58,6 +58,48 @@ void draw_nonzero(std::array<uint8_t, N> &a, const RandomFill &fill) {
 
 void add(std::vector<Attr> &v, const char *key, AttrValue x) { v.push_back({key, std::move(x)}); }
 
+void add_count(std::vector<Attr> &v, const char *key, uint64_t n) { add(v, key, static_cast<int64_t>(n)); }
+
+// What the engine counted for the request alone, as xenithium.* attributes. An event that did not happen to the request is left
+// out (absent = none), except the prefill and decode shape, which every request that ran has. Seconds are float seconds, as vLLM's.
+void add_facts(std::vector<Attr> &a, const RequestTrace &r) {
+  const core::RequestFacts &f = *r.facts;
+  // the queue, split: the wait for a slot (submit to admission: gen_ai.latency.time_in_queue) and the stall in the prefill (admitted,
+  // first token not yet: time other requests' calls and steps took between this request's own prefill calls)
+  if (r.queue_s) add(a, "xenithium.queue.waiting_s", *r.queue_s);
+  if (r.ttft_s && r.queue_s) add(a, "xenithium.queue.prefill_stall_s", std::max(0.0, *r.ttft_s - *r.queue_s - f.prefill_s));
+  add_count(a, "xenithium.prefill.calls", f.prefill_calls);
+  add_count(a, "xenithium.prefill.rows", f.prefill_rows);
+  add(a, "xenithium.prefill.compute_s", f.prefill_s);
+  add_count(a, "xenithium.decode.steps", f.decode_steps);
+  if (f.decode_steps > 0) {
+    const double n = static_cast<double>(f.decode_steps);
+    add(a, "xenithium.decode.rows_mean", static_cast<double>(f.decode_rows_own) / n);
+    add(a, "xenithium.decode.batch_rows_mean", static_cast<double>(f.decode_rows_batch) / n);
+  }
+  if (f.preemptions > 0) add_count(a, "xenithium.preemptions", f.preemptions);
+  if (f.kv_reloads_ram > 0) {
+    add_count(a, "xenithium.kv.reload.ram.count", f.kv_reloads_ram);
+    add_count(a, "xenithium.kv.reload.ram.bytes", f.kv_reload_ram_bytes);
+    add(a, "xenithium.kv.reload.ram.wait_s", f.kv_reload_ram_s);
+  }
+  if (f.kv_reloads_nvme > 0) {
+    add_count(a, "xenithium.kv.reload.nvme.count", f.kv_reloads_nvme);
+    add_count(a, "xenithium.kv.reload.nvme.bytes", f.kv_reload_nvme_bytes);
+    add(a, "xenithium.kv.reload.nvme.wait_s", f.kv_reload_nvme_s);
+  }
+  if (f.save_waits > 0) {
+    add_count(a, "xenithium.kv.save_wait.count", f.save_waits);
+    add(a, "xenithium.kv.save_wait.wait_s", f.save_wait_s);
+  }
+  if (f.save_defers > 0) add_count(a, "xenithium.kv.save_wait.admission_defers", f.save_defers);
+  if (f.exchange_rounds > 0) {
+    add_count(a, "xenithium.expert_exchange.rounds", f.exchange_rounds);
+    add_count(a, "xenithium.expert_exchange.swaps", f.exchange_swaps);
+    add(a, "xenithium.expert_exchange.stall_s", f.exchange_stall_s);
+  }
+}
+
 // ---- JSON ------------------------------------------------------------------------------------------------------------
 
 void json_number(double d, std::string &out) {
@@ -242,6 +284,9 @@ Span build_span(const RequestTrace &r, const RandomFill &fill) {
   if (r.queue_s) add(a, "gen_ai.latency.time_in_queue", *r.queue_s);
   add(a, "gen_ai.usage.prompt_tokens", r.prompt_tokens);
   add(a, "gen_ai.usage.completion_tokens", r.completion_tokens);
+  // The same two counts under the names newer conventions and backends (Langfuse v4) read as usage; the pair above is vLLM's.
+  add(a, "gen_ai.usage.input_tokens", r.prompt_tokens);
+  add(a, "gen_ai.usage.output_tokens", r.completion_tokens);
   if (r.ttft_s && r.queue_s) add(a, "gen_ai.latency.time_in_model_prefill", std::max(0.0, *r.ttft_s - *r.queue_s));
   if (r.ttft_s) add(a, "gen_ai.latency.time_in_model_decode", std::max(0.0, r.e2e_s - *r.ttft_s));
   if (r.ttft_s && r.queue_s) add(a, "gen_ai.latency.time_in_model_inference", std::max(0.0, r.e2e_s - *r.queue_s));
@@ -264,7 +309,9 @@ Span build_span(const RequestTrace &r, const RandomFill &fill) {
     add(a, "xenithium.spec.proposed_tokens", r.drafted_tokens);
     add(a, "xenithium.spec.accepted_tokens", r.accepted_tokens);
     add(a, "xenithium.spec.depth_mean", static_cast<double>(r.drafted_tokens) / static_cast<double>(r.spec_steps));
+    if (r.spec_depth_max > 0) add(a, "xenithium.spec.depth_max", r.spec_depth_max);
   }
+  if (r.facts) add_facts(a, r);
   if (r.finish == "error") {
     s.error = true;
     s.status_message = "the request ended in an error";

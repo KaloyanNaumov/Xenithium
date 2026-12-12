@@ -646,6 +646,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   }
   int rows = 0;
   for (int k = 0; k < N; ++k) off[static_cast<size_t>(k)] = rows, rows += rr[static_cast<size_t>(k)];
+  for (int k = 0; k < N; ++k) {  // the step the requests share: its rows, and each one's own
+    RequestFacts &fx = active_[dec[static_cast<size_t>(k)]]->fx;
+    ++fx.decode_steps;
+    fx.decode_rows_own += static_cast<uint64_t>(rr[static_cast<size_t>(k)]);
+    fx.decode_rows_batch += static_cast<uint64_t>(rows);
+  }
   // a segment's rows that carry its request's drafts (a padded segment of the second class has fewer than its rows)
   std::vector<int> rv(static_cast<size_t>(N));
   for (int k = 0; k < N; ++k) rv[static_cast<size_t>(k)] = std::min(rr[static_cast<size_t>(k)], 1 + static_cast<int>(active_[dec[static_cast<size_t>(k)]]->drafts.size()));
@@ -1474,6 +1480,12 @@ void BatchEngine::retire(size_t i, Finish f) {
                  r.dec_steps ? static_cast<double>(r.generated) / r.dec_steps : 0.0,
                  r.dec_steps ? static_cast<double>(r.dec_peers) / r.dec_steps : 0.0, static_cast<int>(f));
   }
+  // the request's counters ride its last event (this loop's, still in events_: they go to the sink after the retirements)
+  for (auto ev = events_.rbegin(); ev != events_.rend(); ++ev)
+    if (ev->id == r.id) {
+      if (ev->finish != Finish::none) ev->facts = facts_of(r);
+      break;
+    }
   if (r.slot >= 0) {
     if (pc_on_) pc_park(r, f);           // the slot keeps its sequence (pages, live state, snapshots)
     else if (kv_shared_) m_.kv_release(r.slot);  // the pages back to the pool
@@ -1648,7 +1660,14 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
     while (!m_.kv_reserve(r.slot, need)) {
       // pages that saves in flight hold are on their way back (the copy hands them over block by block): wait for those, not for another
       // parked sequence to be evicted for pages the pool is about to have. The model counts the time (KvOffloadIo::save_wait_s).
-      if (m_.kv_save_wait()) continue;
+      {
+        const auto t_sw = clock::now();
+        if (m_.kv_save_wait()) {
+          ++r.fx.save_waits;
+          r.fx.save_wait_s += dsec(clock::now() - t_sw).count();
+          continue;
+        }
+      }
       if (free_cached()) continue;  // 
       // the youngest request still holding pages, this one included (an older request never yields to a younger)
       size_t victim = active_.size();
@@ -1801,7 +1820,7 @@ void BatchEngine::pc_evict(int slot) {
 //
 // Nothing here runs unless spill_on_: a directory in the config and the model's store open.
 
-void BatchEngine::tier2_publish_io(const KvOffloadIo &before, bool store) {
+KvOffloadIo BatchEngine::tier2_publish_io(const KvOffloadIo &before, bool store) {
   const KvOffloadIo now = m_.spill_io();
   std::lock_guard<std::mutex> lk(stats_mu_);
   const uint64_t moved = store ? now.store_bytes - before.store_bytes : now.load_bytes - before.load_bytes;
@@ -1813,6 +1832,7 @@ void BatchEngine::tier2_publish_io(const KvOffloadIo &before, bool store) {
     stats_.kv_cpu = m_.cpu_tier_stats();
     stats_.cpu_bytes = m_.spill_ram_bytes();
   }
+  return now;
 }
 
 // The pool gives records up on its own (a save that needs room evicts the oldest): the index entries whose bytes are gone
@@ -1941,14 +1961,26 @@ bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_
     ++pc_count_;
   }
   spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
-  tier2_publish_io(io0, false);
+  const KvOffloadIo io1 = tier2_publish_io(io0, false);
+  // What the request waited for: the scheduler's time in the reload, by the tier the bytes came from (the file-system tier's read
+  // counter moved during it: NVMe; else the copy was out of memory: the CPU tier, or a record the read-ahead had staged already).
+  const double reload_s = dsec(clock::now() - t_in).count();
+  if (io1.tier_read_bytes > io0.tier_read_bytes) {
+    ++place_fx_.kv_reloads_nvme;
+    place_fx_.kv_reload_nvme_bytes += io1.load_bytes - io0.load_bytes;
+    place_fx_.kv_reload_nvme_s += reload_s;
+  } else {
+    ++place_fx_.kv_reloads_ram;
+    place_fx_.kv_reload_ram_bytes += io1.load_bytes - io0.load_bytes;
+    place_fx_.kv_reload_ram_s += reload_s;
+  }
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
   stats_.spill_restores++;
   stats_.spill_hits++;
   stats_.external_prefix_hits += static_cast<uint64_t>(r);
   static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
-  const double ms = dsec(clock::now() - t_in).count() * 1e3;
+  const double ms = reload_s * 1e3;
   if (sp_log || ms > 1000.0)
     std::fprintf(stderr, "engine: KV offload: %lld prompt tokens from the file-system tier onto slot %d (the scheduler held %.0f ms)\n", static_cast<long long>(r), dst, ms);
   return true;
@@ -2251,6 +2283,8 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
 
 int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier) {
   start = 0;
+  place_fx_ = RequestFacts{};
+  place_save_defer_ = false;
   if (free_slots_.empty()) return -1;
   if (!pc_on_) {  // the last free slot, a fresh sequence
     const int slot = free_slots_.back();
@@ -2392,8 +2426,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   while (kv_shared_ && !m_.kv_reserve(dst, need)) {
     // pages held for a save in flight are not free yet: this request waits for them (the other slots keep stepping) instead of evicting
     // another parked sequence for pages that are on their way back, or the scheduler waiting for the copy
-    if (m_.kv_save_pending() || !pc_evict_lru(dst, keep_src)) {  // else counted free above, so not expected: the slot goes back empty, the request waits
-      if (m_.kv_save_pending() && active_.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // the copy's next block: not a busy spin
+    const bool save_pending = m_.kv_save_pending();
+    if (save_pending || !pc_evict_lru(dst, keep_src)) {  // else counted free above, so not expected: the slot goes back empty, the request waits
+      place_save_defer_ = save_pending;
+      if (save_pending && active_.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // the copy's next block: not a busy spin
       pc_evict(dst);
       if (late) m_.begin(dst);  // the forked state is dropped with its pages
       free_slots_.push_back(dst);
@@ -2461,6 +2497,7 @@ void BatchEngine::loop() {
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
   log_at_ = clock::now();
+  xchg_seen_ = m_.expert_exchange();  // what ran before the first request is nobody's
   while (true) {
     const bool idle = active_.empty() && waiting_.empty() && resume_.empty();
     if (idle) switch_phase(LoopClock::Phase::idle);
@@ -2503,6 +2540,7 @@ void BatchEngine::loop() {
 
     // 1. cancels: waiting ones never run; running ones free their slot now.
     for (uint64_t id : cancels) {
+      std::shared_ptr<const RequestFacts> cancel_facts;  // a running request's: its cancelled event carries them
       const auto w = std::find_if(waiting_.begin(), waiting_.end(), [&](const Submit &s) { return s.id == id; });
       bool found = false;
       if (w != waiting_.end()) {
@@ -2520,6 +2558,7 @@ void BatchEngine::loop() {
               pf_pend_.active = false;
               active_[i]->aborted = true;  // its live state is undefined (its snapshots stay valid)
             }
+            cancel_facts = facts_of(*active_[i]);
             retire(i, Finish::cancelled);
             found = true;
             break;
@@ -2540,6 +2579,7 @@ void BatchEngine::loop() {
         Event e;
         e.id = id;
         e.finish = Finish::cancelled;
+        e.facts = std::move(cancel_facts);
         events_.push_back(std::move(e));
       }
     }
@@ -2573,10 +2613,12 @@ void BatchEngine::loop() {
       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
       const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
       if (slot < 0) {
+        if (place_save_defer_) ++r.fx.save_defers;
         kv_blocked = true;
         break;
       }
       r.slot = slot;
+      r.fx.merge(place_fx_);
       m_.han_slot(slot, r.params.cjk_mask);
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
@@ -2645,7 +2687,10 @@ void BatchEngine::loop() {
             continue;
           }
           slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
-          if (slot < 0) break;  // waits for pages (the pick stays first)
+          if (slot < 0) {  // waits for pages (the pick stays first)
+            if (place_save_defer_) ++w.save_defers;
+            break;
+          }
         }
       }
       Submit s = std::move(waiting_[k]);
@@ -2705,6 +2750,8 @@ void BatchEngine::loop() {
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
       r->slot = slot;
+      r->fx.merge(place_fx_);
+      r->fx.save_defers = s.save_defers;
       m_.han_slot(slot, r->params.cjk_mask);
       r->tier = tier;
       r->prefilled = static_cast<size_t>(start);
@@ -2758,6 +2805,9 @@ void BatchEngine::loop() {
                           PfPending::Member *pre = nullptr) {
         const auto t_tail = clock::now();
         Req &r = *active_[i];
+        ++r.fx.prefill_calls;
+        r.fx.prefill_rows += static_cast<uint64_t>(n);
+        r.fx.prefill_s += (pre ? pf_pend_.ms : ms) * 1e-3;  // a member of a merged call waited for the whole call (only its first member carries the time in `ms`)
         r.prefilled += static_cast<size_t>(n);
         r.pos += n;
         computed_add += static_cast<uint64_t>(n);
@@ -3166,6 +3216,12 @@ void BatchEngine::loop() {
         const auto t0 = clock::now();
         m_.step(slots, toks.data());
         const int rows = static_cast<int>(dec.size());
+        for (size_t i : dec) {
+          RequestFacts &fx = active_[i]->fx;
+          ++fx.decode_steps;
+          ++fx.decode_rows_own;
+          fx.decode_rows_batch += static_cast<uint64_t>(rows);
+        }
         std::vector<int32_t> dev(static_cast<size_t>(rows));
         m_.picks(rows, dev.data());
         static const bool step_log = util::env_flag("XEN_PF_LOG");  // the steps beside the calls
@@ -3261,6 +3317,23 @@ void BatchEngine::loop() {
       }
     }
 
+    // The expert exchange's rounds in this loop's step tail: every request running through it went through them, and their host
+    // time is the stall it saw (RequestFacts). Read before the retirements below, so a request that ends in this loop has them.
+    {
+      const ExpertExchangeInfo xi = m_.expert_exchange();
+      if (xi.on && (xi.rounds > xchg_seen_.rounds || xi.host_s > xchg_seen_.host_s)) {
+        const uint32_t dr = static_cast<uint32_t>(xi.rounds - std::min(xi.rounds, xchg_seen_.rounds));
+        const uint32_t dw = static_cast<uint32_t>(xi.swaps - std::min(xi.swaps, xchg_seen_.swaps));
+        const double dh = std::max(0.0, xi.host_s - xchg_seen_.host_s);
+        for (auto &a : active_) {
+          a->fx.exchange_rounds += dr;
+          a->fx.exchange_swaps += dw;
+          a->fx.exchange_stall_s += dh;
+        }
+      }
+      xchg_seen_ = xi;
+    }
+
     // 5. retire (highest index first so the others stay valid), stats, hand off; the preempted requests leave
     //    their slots for resume_ (the same pass, so every index stays valid)
     {
@@ -3278,6 +3351,7 @@ void BatchEngine::loop() {
         }
         auto r = std::move(active_[i]);
         active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
+        ++r->fx.preemptions;
         free_slots_.push_back(r->slot);  // its pages went back in kv_ensure
         r->slot = -1;
         r->preempt = false;

@@ -625,6 +625,7 @@ class BatchEngine final : public Engine {
     bool held = false;
     uint64_t hold_id = 0;
     int64_t hold_len = -1;
+    uint32_t save_defers = 0;  // loops its placement was put off for pages a slot save still held (RequestFacts::save_defers)
   };
   struct Req {
     uint64_t id = 0;
@@ -644,6 +645,7 @@ class BatchEngine final : public Engine {
     std::vector<int32_t> drafts;           // speculative: the drafts for the next step
     std::vector<int> tree;  // their parent rows when they are a tree (StepModel::draft_parents)
     clock::time_point t_submit, t_admit;
+    RequestFacts fx;                   // what it alone saw (core/request_facts.hpp): plain counters, the engine thread's, sent on its last event
     clock::time_point t_first{};       // XEN_REQ_LOG: its first emitted token
     size_t cached = 0;                 // prompt tokens continued from the prefix cache (first event, XEN_REQ_LOG)
     uint32_t dec_steps = 0;            // XEN_REQ_LOG: decode steps it took part in
@@ -732,6 +734,8 @@ class BatchEngine final : public Engine {
   int cands_for(const std::vector<const Req *> &reqs) const;
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
+  // The request's counters as an event's `facts` (shared, read-only).
+  static std::shared_ptr<const RequestFacts> facts_of(const Req &r) { return std::make_shared<const RequestFacts>(r.fx); }
   void fail_active(const std::string &what);  // after StepModel::recover
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). A request no preemption can
@@ -909,6 +913,11 @@ class BatchEngine final : public Engine {
   // release_after: the caller gives the slot's pages back right after (pc_evict, preempt_now): the image may be copied off the
   // engine thread (StepModel::kv_spill_async). Every other caller keeps the pages and its copy is synchronous.
   void poll_saves();
+  // place() leaves here what it did for the request it placed (the engine thread, read by the admission right after): a KV record
+  // reloaded onto the slot, or the reason it answered -1. Reset at each call.
+  RequestFacts place_fx_;
+  bool place_save_defer_ = false;  // -1 because pages a slot save holds are not back yet
+  ExpertExchangeInfo xchg_seen_;   // the exchange's counters at the last loop: the difference is what the running requests went through
   bool save_busy_ = false;  // a KV image is being copied off this thread (the model's worker): the loop watches it until it is done
   void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true, bool release_after = false);
   // The record c names comes back onto dst: its KV image into the pages place() reserved, its snapshot as snap_restore
@@ -916,7 +925,7 @@ class BatchEngine final : public Engine {
   // continue the prompt T. false = the cold prefill runs; start = the position the prompt continues from.
   bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start);
   // the model's transfer counters into the stats after a save or a reload, and the bytes the op moved into the size histogram
-  void tier2_publish_io(const KvOffloadIo &before, bool store);
+  KvOffloadIo tier2_publish_io(const KvOffloadIo &before, bool store);  // returns the counters it read
   // The persisted index of the file-system tier ("" without one: the CPU tier alone keeps its index in memory only), and the
   // CPU tier's housekeeping after a write: records the pool gave up leave the index, and their other half leaves the store.
   std::string spill_idx_path() const { return cfg_.kv_spill_dir.empty() ? std::string() : cfg_.kv_spill_dir + "/index.bin"; }
