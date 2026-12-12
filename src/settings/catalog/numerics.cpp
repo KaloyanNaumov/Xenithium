@@ -13,6 +13,7 @@ constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
 constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
+constexpr Choice kPleResidentChoices[] = {{"off"}, {"map"}, {"lock"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
@@ -457,6 +458,21 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
          "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
+         "Output: the same."},
+    {.key = "XEN_PLE_RESIDENT", .flag = "--ple-resident", .label = "N-gram table in memory", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kPleResidentChoices}, .bind = bind<&serve::Options::ple_resident>(), .value_hint = "off|map|lock",
+     .needs = {Capability::layer_pipeline},
+     .brief = "qwen38: holds the n-gram (PLE) table in host memory by mapping its safetensors files and reading them in at start, so no row "
+         "is read from the drive afterwards. The page cache is the only copy: nothing is read into a second buffer.\n"
+         "\n"
+         "`off`  rows are read from the drive as they are needed\n"
+         "`map`  mapped and read in; the kernel may still evict pages under memory pressure\n"
+         "`lock`  mapped, read in and locked in memory (needs `ulimit -l` / `LimitMEMLOCK` at least the table's size)\n"
+         "\n"
+         "Gives: + prompt reading and decode speed on a host with the RAM for the table (Qwen4-35B-A3B BF16: 95 GiB).\n"
+         "Takes: - host RAM for the whole table, and a longer start while it is read in.\n"
+         "Note: the start prints its decision before it touches memory. When the table does not fit in the RAM the kernel cannot give back "
+         "(or the lock limit is too low) the server says why and reads from the drive as with `off`.\n"
          "Output: the same."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},

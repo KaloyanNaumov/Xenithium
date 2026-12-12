@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -88,6 +89,10 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, const PleTabl
     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
   if (opt.read_ahead) ahead_ = std::make_unique<PleReadAhead>(segs, row_bytes_, opt.threads);
   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, opt.threads);
+  if (opt.resident != model::Residency::off && reader_->make_resident(opt.resident) && ahead_) {
+    ahead_.reset();
+    std::fprintf(stderr, "ple: the table is in memory: no read-ahead\n");
+  }
 }
 
 void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {

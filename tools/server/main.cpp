@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -436,6 +437,15 @@ int server_main(int argc, char **argv) {
   if (scfg.thinking)
     std::fprintf(stderr, "server: thinking %s for chat requests without enable_thinking / reasoning_effort (--thinking)\n",
                  *scfg.thinking ? "on" : "off");
+  for (size_t b = 0; b <= o.model_alias.size();) {  // --model-alias A,B: names, trimmed, empty ones dropped
+    size_t e = o.model_alias.find(',', b);
+    if (e == std::string::npos) e = o.model_alias.size();
+    size_t x = b, y = e;
+    while (x < y && std::isspace(static_cast<unsigned char>(o.model_alias[x]))) ++x;
+    while (y > x && std::isspace(static_cast<unsigned char>(o.model_alias[y - 1]))) --y;
+    if (y > x) scfg.model_aliases.emplace_back(o.model_alias.substr(x, y - x));
+    b = e + 1;
+  }
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)

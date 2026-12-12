@@ -25,6 +25,9 @@ namespace xenithium::arch::qwen38 {
 struct PleTableOptions {
   int threads = 64;         // row readers (the read-ahead's reader has as many)
   bool read_ahead = false;  // read_ahead queues reads (PleReadAhead); false: it is a no-op and take_ahead misses
+  // The table held in memory by mapping its shard files (RowReader::make_resident). A refusal is printed with its reason
+  // and the table is read from the drive as without it. A table that is resident needs no read-ahead: it is not queued.
+  model::Residency resident = model::Residency::off;
 };
 
 class PleTable {
