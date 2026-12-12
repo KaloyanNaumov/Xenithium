@@ -301,7 +301,10 @@ void test_hc(xenithium::Device &dev, const k::HcShape &s, int rows, bool combine
 void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned seed) {
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
-  const int W = s.width(), R = s.lowrank, S = s.streams, H = s.hidden, RI = R + S, RP = (RI + 15) / 16 * 16, M4 = (m + 7) / 8 * 8;  // rows rounded up to the 8-row shape
+  const int W = s.width(), R = s.lowrank, S = s.streams, H = s.hidden, RI = R + S, RP = (RI + 15) / 16 * 16,
+            // every per-row buffer holds the call's row SHAPE, not its 8-row rounding: the down GEMM and the combine write the whole shape past the
+            // last live row (33..64 rows: 64; 65..128: 128). At 100 rows buffers of 104 were 24 rows short: DEVICE_LOST on card 0 in the window
+            M4 = std::max((m + 7) / 8 * 8, k::row_shape(m));
   auto rnd_bits = [&](size_t n, float sd) {
     std::vector<uint16_t> v(n);
     for (auto &x : v) x = k::bf16_bits(nd(rng) * sd);
@@ -342,8 +345,11 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   bf16 *res[2] = {static_cast<bf16 *>(alloc(res0.size() * 2)), static_cast<bf16 *>(alloc(res0.size() * 2))};
   float *lora[2] = {static_cast<float *>(alloc(ext.size() * 4)), static_cast<float *>(alloc(ext.size() * 4))};
   bf16 *blk = upb(block), *out1 = static_cast<bf16 *>(alloc(block.size() * 2)), *out2 = static_cast<bf16 *>(alloc(block.size() * 2));
-  constexpr size_t kR16 = k::kStepRows32;  // slices of up to 32 rows (the 16- and 32-row shapes)
-  const k::HcScratch sc{static_cast<bf16 *>(alloc(kR16 * W * 2)), static_cast<bf16 *>(alloc(kR16 * R * 2)), static_cast<float *>(alloc(kR16 * W * 4))};
+  // the scratch of the widest call this test makes: slices of up to 32 rows, and mode 9's one call over all m rows (33..128:
+  // it held 32 rows' worth, and 100 rows wrote 2 MB into 655 KB: the window's DEVICE_LOST)
+  const size_t kR16 = static_cast<size_t>(std::max<int>(k::kStepRows32, M4));
+  const k::HcScratch sc{static_cast<bf16 *>(alloc(kR16 * W * 2)), static_cast<bf16 *>(alloc(kR16 * R * 2)), static_cast<float *>(alloc(kR16 * W * 4)),
+                        static_cast<int>(kR16)};
   k::HcRowsScratch rsc;
   rsc.xn = static_cast<bf16 *>(alloc(static_cast<size_t>(M4) * W * 2));
   rsc.s = static_cast<bf16 *>(alloc(static_cast<size_t>(M4) * R * 2));

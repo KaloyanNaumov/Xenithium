@@ -14,6 +14,7 @@
 #include "xenithium/kernels/gemm/w4_decode_body.hpp"
 #include "xenithium/kernels/linear_attention/gdn_ab_block.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/util/cards.hpp"
 
@@ -157,6 +158,19 @@ void check_hc_up_mix() {
         "the shared A operand from 9 rows, at the default split and lowrank <= 256 only");
 }
 
+// The HC mixer's scratch against a call's row shape (the window's DEVICE_LOST at 100 rows: scratch of 32 rows' worth under a
+// one-call mixer over 33..128 rows, whose down GEMM and combine write the whole 64 / 128-row shape).
+void check_hc_scratch_rows() {
+  CHECK(k::buffers_hold_shape(0, 128), "not stated: not checked");
+  CHECK(k::buffers_hold_shape(32, 32) && k::buffers_hold_shape(32, 17) && k::buffers_hold_shape(32, 1), "32 rows' worth serves calls up to 32 rows");
+  CHECK(!k::buffers_hold_shape(32, 33) && !k::buffers_hold_shape(32, 37) && !k::buffers_hold_shape(32, 64) && !k::buffers_hold_shape(32, 100) && !k::buffers_hold_shape(32, 128),
+        "32 rows' worth does not serve 33..128 rows (their shapes are 64 and 128)");
+  CHECK(k::buffers_hold_shape(64, 64) && k::buffers_hold_shape(64, 33) && !k::buffers_hold_shape(64, 65) && !k::buffers_hold_shape(64, 100), "64 serves 33..64 only");
+  CHECK(!k::buffers_hold_shape(104, 100) && !k::buffers_hold_shape(127, 100) && k::buffers_hold_shape(128, 100) && k::buffers_hold_shape(128, 128),
+        "100 rows rounded to 104 (the old test's buffers) is short: the shape is 128");
+  CHECK(k::buffers_hold_shape(k::kStepRows64, 64) && k::buffers_hold_shape(k::kMaxRows, k::kMaxRows), "the model's 64 / 128-row buffers serve their own steps");
+}
+
 void check_gdn_ab() {
   const rt::LaunchProfile b70 = profile("b70"), b65 = profile("b65"), b50 = profile("b50");
   using B = k::GdnAbBlock;
@@ -196,6 +210,7 @@ int main() {
   check_shipped_on_b70();
   check_27b_at_fewer_cores();
   check_hc_up_mix();
+  check_hc_scratch_rows();
   check_gdn_ab();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

@@ -112,7 +112,7 @@ class Head {
   int lora_ld() const { return lora_ld_; }
   kernels::HcScratch scratch(int c) const {
     const Card &k = cards_[static_cast<size_t>(c)];
-    return {k.xn, k.s, k.gate};
+    return {k.xn, k.s, k.gate, buf_rows_};
   }
   uint32_t wire_error(int c);
 
