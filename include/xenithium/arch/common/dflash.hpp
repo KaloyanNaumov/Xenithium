@@ -68,6 +68,11 @@ struct DFlashConfig {
   int64_t vocab = 0, mask_id = -1, max_positions = 0;
   double eps = 0, theta = 0;
   bool causal = false;
+  // config.json's quantization_config (dflash_quant_config): GPTQ int4, or compressed-tensors int8 weights per channel;
+  // act_int8 = the checkpoint was calibrated for dynamic per-token int8 activations (a W8A8 export; DFlashOptions::int8_act
+  // runs the matrices that way)
+  DFlashQuant::Kind quant = DFlashQuant::Kind::none;
+  bool act_int8 = false;
   std::vector<int> target_layers;
   // Throws naming the key or the broken invariant (the kernels' constants: head dim 128, two taps, top-16, ...).
   // max_block: the rows a pass may draft here (8: the 27B's verify per sequence; 16 with DFlashOptions::wide)
@@ -110,6 +115,12 @@ struct DFlashOptions {
   // g128 on the W4A16 decode GEMM, the rest int8 per row: fc and k | v also run the many-row context passes, the
   // convolution projections, the selector and DSpine's bridge are small). Drafts only: the verify stays exact.
   int dense_bytes = 1;
+  // The int8 matrices' activations: false = bf16 (W8A16: the codes widen to bf16 on the card), true = W8A8 (the --drafter-int8
+  // w8a8 form): each call's rows quantised to int8 with one dynamic scale per row (symmetric, amax / 127: compressed-tensors'
+  // `input_activations` strategy token), the matrix run on s8 x s8 DPAS (pf_dense's per-row body). Matrices of int4, bf16,
+  // k % 32 != 0 or k > 10,240 (fc at one card) and the selector / the draft head keep bf16 activations. A numerics change
+  // of the drafts only (the verify stays exact); works on the RTN-int8 matrices of a bf16 checkpoint as well.
+  bool int8_act = false;
   int threads = 16;
   int vocab = 0;        // the draft vocabulary (MtpOptions::vocab): 0 = the target's lm_head
   bool head_w4 = false; // the draft vocabulary's rows from the target's int4 lm_head.qweight
@@ -309,6 +320,7 @@ class DFlash {
   };
   struct Card {
     kernels::DenseWeights fc, sel;
+    kernels::PfA8 a8;  // DFlashOptions::int8_act: the W8A8 calls' activation scratch (per-row scales), one per card
     const bf16 *hnorm = nullptr, *fnorm = nullptr;
     std::vector<Layer> layers;
     bf16 *feat_step = nullptr, *feat_pf = nullptr;

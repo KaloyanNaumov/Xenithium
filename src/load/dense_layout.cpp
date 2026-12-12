@@ -63,6 +63,23 @@ void w4_check(const model::Checkpoint &ck, const std::string &name, const model:
   }
 }
 
+// A compressed-tensors int8 Linear's scale tensor: `<module>.weight` -> `<module>.weight_scale`.
+std::string ct_i8_scale_name(const std::string &weight_name) {
+  const std::string suffix = ".weight";
+  if (weight_name.size() <= suffix.size() || weight_name.compare(weight_name.size() - suffix.size(), suffix.size(), suffix) != 0)
+    throw std::runtime_error("dense store: compressed-tensors int8 tensor " + weight_name + " is not a *.weight");
+  return weight_name + "_scale";
+}
+// The codes I8 [n][k] and the scale [n] / [n][1] (bf16, f16 or f32), one per output row.
+void ct_i8_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t) {
+  if (t.dtype != model::DType::i8 || t.shape.size() != 2) throw std::runtime_error("dense store: " + name + " must be I8 2-D (compressed-tensors int8)");
+  const std::string sn = ct_i8_scale_name(name);
+  const model::TensorInfo *s = ck.find(sn);
+  if (!s || (s->dtype != model::DType::bf16 && s->dtype != model::DType::f16 && s->dtype != model::DType::f32) ||
+      (s->shape != std::vector<int64_t>{t.dim(0), 1} && s->shape != std::vector<int64_t>{t.dim(0)}))
+    throw std::runtime_error("dense store: " + sn + " missing or not BF16 / F16 / F32 [n, 1] (one scale per output row)");
+}
+
 // The source rows card `c` of `C` holds of spec `sp` (its first tensor, then its appended ones) and its columns.
 void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, int64_t cols_all, int c, int C, DenseSlice &it) {
   const model::TensorInfo &t = *it.t;
@@ -99,6 +116,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
   }
   it.src_t.assign(it.src_rows.size(), &t);
   if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
+  if (sp.ct_i8) it.src_s.assign(it.src_rows.size(), &ck.at(ct_i8_scale_name(sp.name)));
   if ((w4 || w4d) && layout == W4L::gptq) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
   if (layout == W4L::ct_zp) {
     if (!w4 || sp.w4_group != kernels::kW4ZpGroup) throw std::runtime_error("dense store: " + sp.name + ": ct_zp needs Store::w4 with group 32");
@@ -118,6 +136,10 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
     if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
       throw std::runtime_error("dense store: " + an + " does not match " + sp.name + "'s columns and dtype");
+    if (sp.ct_i8) {
+      ct_i8_check(ck, an, a);
+      it.src_s.push_back(&ck.at(ct_i8_scale_name(an)));
+    }
     if (w4 || w4d) {
       w4_check(ck, an, a, a_n, cols_all, layout);
       it.src_s.push_back(&ck.at(w4_scale_name(an, layout)));
@@ -205,7 +227,11 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
     const int64_t cols_all = w4 || w4d ? w4_k(t, layout) : t.shape.empty() ? 1 : t.numel() / std::max<int64_t>(1, d0);
     if (w4 || w4d) w4_check(ck, sp.name, t, d0, cols_all, layout);
     // A matrix source is bf16, or f16 (converted to bf16 at load); raw tensors keep their bytes.
-    if (!w4 && !w4d && sp.store != DenseSpec::Store::raw && t.dtype != model::DType::bf16 && t.dtype != model::DType::f16)
+    if (sp.ct_i8) {
+      if (sp.store != DenseSpec::Store::i8) throw std::runtime_error("dense store: " + sp.name + ": a compressed-tensors int8 source is stored as Store::i8 only");
+      if (sp.split == DenseSpec::Split::host) throw std::runtime_error("dense store: " + sp.name + ": a compressed-tensors int8 source takes no host split");
+      ct_i8_check(ck, sp.name, t);
+    } else if (!w4 && !w4d && sp.store != DenseSpec::Store::raw && t.dtype != model::DType::bf16 && t.dtype != model::DType::f16)
       throw std::runtime_error("dense store: " + sp.name + " must be bf16 (or f16, converted at load) to be stored as a matrix");
     const int ncards = sp.split == DenseSpec::Split::host ? 1 : cards;
     for (int c = 0; c < ncards; ++c) {

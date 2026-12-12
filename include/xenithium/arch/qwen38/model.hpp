@@ -258,6 +258,7 @@ struct ModelOptions {
   // scratch come out of the hot experts' VRAM). Its draft vocabulary: mtp_vocab.
   std::string dflash_dir;
   int dflash_dense_bytes = 1;     // its matrices: 1 = int8 per row, 2 = bf16
+  bool dflash_a8 = false;         // DFlashOptions::int8_act: its int8 matrices on W8A8 (server `--drafter-int8 w8a8`)
   int dflash_ctx_defer = 64;      // DFlashOptions::ctx_defer: a context-only pass's rows wait in a per-slot backlog
   double dflash_conf_cut = 0.02;  // DFlashOptions::conf_cut: one sequence keeps drafts while their confidence product holds
   bool dflash_profile = false;    // DFlashOptions::profile (diagnostic: stage waits, no pass graphs)

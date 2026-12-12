@@ -160,6 +160,7 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
     mo.seg_rows = o.seg_rows, mo.dflash_tree_wide = o.drafter_tree_wide;  // 16 needs DSpine b16 (the model checks the block)
     mo.mtp_from = o.drafter_mtp_from;  // both drafters
     mo.dflash_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;  // q, o, gate | up, down as int4 (RTN at load)
+    mo.dflash_a8 = o.drafter_int8 == "w8a8";  // --drafter-int8: the matrices left int8 (fc, k | v, the convolution projections) with int8 activations
   }
   mo.lora_dir = o.lora;  // (an arch outside serve_entry's lora_archs never gets here with one)
   // Depth 4..6 needs a 5- to 7-row verify: raise the GDN pending logs to 8 rows. DFlash / DSpine already do.
@@ -451,7 +452,7 @@ class Backend final : public serve::Backend {
     std::string drafter = "no drafter";
     if (m.dflash())
       drafter = "DFlash 2 drafter " + m.dflash()->dir() + " (block " + std::to_string(m.dflash()->config().block) + ", draft vocabulary " +
-                std::to_string(m.dflash()->draft_vocab()) + (o_.drafter_int4 != 0 ? ", int4 matrices" : "") + ")" +
+                std::to_string(m.dflash()->draft_vocab()) + (o_.drafter_int4 != 0 ? ", int4 matrices" : "") + (o_.drafter_int8 == "w8a8" ? ", W8A8" : "") + ")" +
                 (m.seg_rows_max() > kernels::kStepRows8 && o_.drafter_wide > 0
                      ? ", one stream drafts 16 rows (" + (o_.drafter_tree > 0 ? "trees of " + std::to_string(o_.drafter_tree_wide) + " nodes" : std::string("chains")) +
                            ") after " + std::to_string(o_.drafter_wide) + "+ accepted drafts"

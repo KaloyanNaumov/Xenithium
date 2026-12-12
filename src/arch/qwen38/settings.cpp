@@ -49,7 +49,7 @@ std::vector<st::Rule> option_rules() {
       {.id = "drafter-mtp-from.needs-both", .keys = {"XEN_DRAFTER_MTP_FROM"}, .when = st::all_of({dflash, st::set("XEN_MTP")}),
        .why = "needs both drafters (XEN_DRAFTER_MODEL and XEN_MTP)"},
       {.id = "mtp-depth.needs-mtp", .keys = {"XEN_MTP_DEPTH"}, .when = st::set("XEN_MTP"), .why = "needs an MTP drafter (XEN_MTP)"},
-      {.id = "block-drafter.switches", .keys = {"XEN_DRAFTER_DEFER", "XEN_DRAFTER_CUT"}, .when = dflash, .why = "needs the DFlash drafter"},
+      {.id = "block-drafter.switches", .keys = {"XEN_DRAFTER_DEFER", "XEN_DRAFTER_CUT", "XEN_DRAFTER_INT8"}, .when = dflash, .why = "needs the DFlash drafter"},
       {.id = "unequal-segments.needs-drafter", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = any_drafter, .why = "needs a drafter (XEN_MTP or XEN_DRAFTER_MODEL)"},
       {.id = "unequal-segments.needs-adaptive", .keys = {"XEN_UNEQUAL_SEGMENTS"}, .when = st::is_not("XEN_ADAPTIVE_DEPTH", "0"),
        .why = "needs XEN_ADAPTIVE_DEPTH on"},
@@ -126,7 +126,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::kv_offload, C::yarn, C::step_graphs, C::han_mask,
            C::lm_head_formats};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_PREFILL_MERGE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_DRAFTER_INT8", "XEN_CONF_ROWS", "XEN_PREFILL_MERGE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {

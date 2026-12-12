@@ -11,6 +11,7 @@ constexpr std::string_view kMtpWords[] = {"self"};
 constexpr Choice kMtpNames[] = {{"", "off"}, {"self", "the model's own MTP layer"}};
 constexpr Choice kDrafterModelNames[] = {{"", "MTP layer"}};
 constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"}};
+constexpr Choice kDrafterInt8Choices[] = {{"w8a16", "w8a16 (bf16 activations)"}, {"w8a8", "w8a8 (int8 activations per row)"}};
 constexpr Choice kDrafterMtpFromChoices[] = {{"0", "DFlash alone"}, {"5"}, {"9"}, {"13"}};
 constexpr Choice kDrafterDeferChoices[] = {{"0", "off"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}};
@@ -257,6 +258,20 @@ constexpr Setting kEntries[] = {
          "Gives: + decode speed (a cheaper guessing pass), + VRAM: about 0.35 GiB per card more for the auto KV pool.\n"
          "Takes: - nothing noticeable: it guesses as well as with 8 bits.\n"
          "Output: the same."},
+    {.key = "XEN_DRAFTER_INT8", .flag = "--drafter-int8", .label = "Drafter int8 matrices' activations", .group = Group::speculative, .kind = Kind::choice,
+     .bounds = {.choices = kDrafterInt8Choices}, .bind = bind<&serve::Options::drafter_int8>(), .value_hint = "w8a16|w8a8", .needs = {Capability::arch_listed},
+     .moves_memory = true,
+     .brief = "How the block drafter's 8-bit matrices read their input. A compressed-tensors W8A8 export (`int-quantized`, int8 per channel) loads with "
+         "its own codes and scales; a bf16 export is rounded to int8 per row when the server loads. Either way the matrices are 8-bit numbers.\n"
+         "\n"
+         "`w8a16`  bf16 activations (the default)\n"
+         "`w8a8`  each call's rows become int8 codes with one scale per row, and the matrix multiplies on integer XMX: the scheme a compressed-tensors W8A8 "
+         "export was calibrated for (dynamic, per token)\n"
+         "\n"
+         "Gives (w8a8): + on our vLLM line the W8A8 drafter accepted as many guesses as the bf16 one (+3.8 % code throughput); not yet measured here.\n"
+         "Takes (w8a8): - a different draft sequence from `w8a16`; about 30 MiB of VRAM per card for the activation codes. A matrix of more than 10,240 columns "
+         "(the context projection on one card), the selector and the draft head keep bf16 activations.\n"
+         "Output: the same (the drafts differ; the model checks every one)."},
     {.key = "XEN_DRAFTER_TREE_WIDE", .flag = "--drafter-tree-wide", .label = "16-row tree nodes", .group = Group::speculative, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 15, .choices = kDrafterTreeWideChoices}, .bind = bind<&serve::Options::drafter_tree_wide>(), .unit = "nodes",
      .value_hint = "N", .needs = {Capability::segment_rows},

@@ -179,6 +179,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
                                "--drafter-model " + o.drafter_model + ": a drafter for another target (hidden " + std::to_string(dc.hidden) + ", " +
                                dc.target_layers_text() + "; this model: " + std::to_string(tc.hidden) + ", " + std::to_string(tc.layers) + ")");
     mo.dflash_dir = o.drafter_model;
+    mo.dflash_a8 = o.drafter_int8 == "w8a8";  // --drafter-int8: its int8 matrices with int8 activations (W8A8)
     if (o.drafter_mtp_from > 0 && !o.mtp.empty()) mo.mtp_from = o.drafter_mtp_from;
     else mo.mtp_dir.clear();
     mo.dflash_ctx_defer = o.drafter_defer;
@@ -414,7 +415,7 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s; hot experts %lld of %lld (%s); graphs %s%s%s\n",
                  ls.total_s, m.cards() == 1 ? ("TP1 on card " + std::to_string(o_.card)).c_str() : m.cards() == 4 ? "TP4" : "TP2", m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
                  static_cast<long long>(ls.hot[0] + ls.cold[0]), m.cards() == 1 ? "whole on the card" : m.cards() == 4 ? "each split over the four cards" : "each split over both cards", o_.graphs ? "on" : "off",
-                 m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) + ")" +
+                 m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) + (o_.drafter_int8 == "w8a8" ? ", W8A8" : "") + ")" +
                                      (m.dual_drafters() ? " + the MTP layer for steps of " + std::to_string(m.mtp_from()) + "+ sequences" : std::string())).c_str()
                  : m.has_drafter() ? ("; MTP drafter (depth " + std::to_string(o_.mtp_depth) + ")").c_str()
                                    : "",

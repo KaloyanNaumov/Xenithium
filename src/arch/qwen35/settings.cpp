@@ -88,7 +88,7 @@ std::vector<st::Rule> shared_rules(const RuntimeShape &shape) {
   r.push_back({.id = "drafter-model.needs-drafter", .keys = {"XEN_DRAFTER_MODEL", "XEN_DRAFTER_DEFER"}, .when = drafter_on(), .why = "needs the drafter on"});
   r.push_back({.id = "block-drafter.needs-block-drafter",
                .keys = {"XEN_DRAFTER_CUT", "XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS", "XEN_DRAFTER_MTP_FROM", "XEN_DRAFTER_WIDE", "XEN_DRAFTER_TREE_WIDE",
-                        "XEN_DRAFTER_TREE_NOISE", "XEN_DRAFTER_INT4"},
+                        "XEN_DRAFTER_TREE_NOISE", "XEN_DRAFTER_INT4", "XEN_DRAFTER_INT8"},
                .when = block_drafter_on(),
                .why = "needs the DFlash drafter"});
   r.push_back({.id = "segments.need-drafter", .keys = {"XEN_SEG_ROWS", "XEN_DRAFT_DEPTHS"}, .when = drafter_on(), .why = "needs the drafter on"});
@@ -229,7 +229,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
   p.has = {C::dense_runtime_cards, C::page_select, C::trained_select, C::decode_numerics, C::segment_rows, C::int4_prefill_gemm, C::int4_prefill_numerics,
            C::two_stage_head, C::lm_head_formats, C::block_drafter, C::drafter_switch, C::two_drafters, C::draft_trees, C::draft_scheduling,
            C::onednn_prefill, C::vision, C::kv_lend, C::dense_step, C::gqa_prefill, C::adapters, C::yarn, C::han_mask};
-  p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE"};
+  p.reads = {"XEN_DRAFTER_INT4", "XEN_DRAFTER_INT8", "XEN_PREFILL_MERGE"};
   p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = 16}, {.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16}};
   std::vector<st::Rule> rules = dense27_rules();
   rules.insert(rules.end(), p.rules.begin(), p.rules.end());

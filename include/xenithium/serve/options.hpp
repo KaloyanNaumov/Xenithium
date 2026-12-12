@@ -154,6 +154,10 @@ struct Options {
   // The block drafter's q, o, gate | up and down matrices as int4 (round-to-nearest per 128-k group
   // at load) on the W4A16 decode GEMMs, 0 = int8 per row. Drafts only (the output is the same); arch flint keeps int8.
   int drafter_int4 = 1;
+  // The block drafter's int8 matrices (a compressed-tensors W8A8 export, or the bf16 file's rows rounded to int8 at load) on
+  // bf16 activations (w8a16) or int8 ones, one dynamic scale per row, on s8 x s8 DPAS (w8a8; vLLM's quantization name). Drafts
+  // only (the output is the same).
+  std::string drafter_int8 = "w8a16";
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)

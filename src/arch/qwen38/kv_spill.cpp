@@ -187,6 +187,7 @@ uint64_t Model::spill_model_tag() const {
   mix_str(opt_.mtp_dir);
   mix_str(opt_.dflash_dir);
   mix(&opt_.dflash_dense_bytes, sizeof(opt_.dflash_dense_bytes));
+  mix(&opt_.dflash_a8, sizeof(opt_.dflash_a8));  // the drafter's ring K / V are part of a record: W8A8 writes other values
   return h;
 }
 

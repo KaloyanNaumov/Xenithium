@@ -151,6 +151,11 @@ struct DenseSpec {
   // before the split). Off: each card's own scale from its columns.
   bool row_scale_all = false;
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
+  // Store::i8 from a compressed-tensors int8 Linear (`format int-quantized`, weights `strategy channel`): `name` is the
+  // `weight` (I8 codes [n][k], symmetric, the codes the checkpoint was calibrated to: -128..127) and `weight_scale`
+  // ([n][1] or [n], bf16 / f16 / f32) sits beside it. The codes are stored as they are and each scale widened to fp32,
+  // nothing is rounded again (the store's own int8 rule, scale = amax / 127, would land on another grid).
+  bool ct_i8 = false;
 };
 
 // DenseSpec:row_ranges under a rows split: the source row ranges card `card` of `cards` holds (its contiguous 1/cards
