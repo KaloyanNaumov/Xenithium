@@ -315,6 +315,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead};
   if (!model::residency_of(opt.ple_resident, ple_opt.resident))
     throw std::invalid_argument("qwen38 model: ple_resident \"" + opt.ple_resident + "\" is not off, map or lock");
+  ple_opt.cache_bytes = opt.ple_cache_gib > 0 ? static_cast<uint64_t>(opt.ple_cache_gib * 1073741824.0) : 0;
   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, ple_opt);
   else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, ple_opt);
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));

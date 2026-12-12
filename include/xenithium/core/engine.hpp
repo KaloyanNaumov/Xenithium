@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "xenithium/core/kv_offload.hpp"
+#include "xenithium/core/ple_cache.hpp"
 
 namespace xenithium::core {
 
@@ -252,6 +253,8 @@ struct Stats {
   std::optional<uint64_t> prefix_host_bytes;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
+  // The n-gram table's row cache (qwen38 --ple-cache-gib): rows asked for that it held / did not, rows it pushed out, bytes held.
+  PleCacheInfo ple_cache;
   uint64_t kv_state_retries = 0;    // prefill calls the model refused for a prompt that fits (its slot's state was ahead): the request ran again from token 0
   uint64_t kv_capacity_errors = 0;  // requests a prefill call refused (position + rows past the slot's KV): failed alone with a 400
   // KV offloading to the file-system tier (BatchConfig::kv_spill_dir; names after vLLM's offloading metrics, which

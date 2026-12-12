@@ -93,6 +93,16 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, const PleTabl
     ahead_.reset();
     std::fprintf(stderr, "ple: the table is in memory: no read-ahead\n");
   }
+  if (opt.cache_bytes > 0) {
+    if (reader_->resident()) {
+      std::fprintf(stderr, "ple: the table is in memory: no row cache\n");
+    } else {
+      cache_ = std::make_unique<model::RowCache>(L_.padded_rows, row_bytes_, opt.cache_bytes, opt.keep_gib, opt.host);
+      std::fprintf(stderr, "ple: row cache %.2f GiB (%llu rows of %zu bytes, up to %.2f GiB of host RAM with its bookkeeping), CLOCK, plain memory\n",
+                   static_cast<double>(cache_->capacity_rows() * row_bytes_) / 1073741824.0, static_cast<unsigned long long>(cache_->capacity_rows()),
+                   row_bytes_, static_cast<double>(cache_->footprint_bytes()) / 1073741824.0);
+    }
+  }
 }
 
 void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {
@@ -102,7 +112,18 @@ void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64
   }
 }
 
-size_t PleTable::read(const int64_t *ids, int n, uint8_t *codes) { return reader_->gather_distinct(ids, static_cast<size_t>(n) * L_.heads, codes); }
+size_t PleTable::read(const int64_t *ids, int n, uint8_t *codes) {
+  const size_t rows = static_cast<size_t>(n) * L_.heads;
+  return cache_ ? cache_->gather(*reader_, ids, rows, codes) : reader_->gather_distinct(ids, rows, codes);
+}
+
+core::PleCacheInfo PleTable::cache_info() const {
+  core::PleCacheInfo ci;
+  if (!cache_) return ci;
+  const model::RowCache::Stats st = cache_->stats();
+  ci.on = true, ci.hits = st.hits, ci.misses = st.misses, ci.evictions = st.evictions, ci.bytes = st.bytes, ci.capacity_bytes = st.capacity_bytes;
+  return ci;
+}
 
 void PleTable::read_ahead(const int64_t *ids, int n, bool first) {
   if (ahead_ && n > 0) ahead_->queue(rows_of(ids, n), first);

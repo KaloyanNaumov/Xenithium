@@ -24,6 +24,7 @@ xenithium_test(kv-spill-async-host LIBS xenithium_model Threads::Threads)  # the
 xenithium_test(kv-nvme-async-host LIBS xenithium_model Threads::Threads)  # the NVMe tier's I/O off the engine thread: staged demotion with a reload of a record in flight, backpressure drops, read-ahead on reader threads, a crash mid-write, chunk tasks on several writer threads, striped directories, the four combinations
 xenithium_test(kv-cpu-tier-host LIBS xenithium_model)  # the CPU primary tier's store (a pool of pinned host memory): a record across slot edges reloads byte-identical, oldest-written eviction with a record and its companion together, a record being read is not a victim, vLLM's occupancy and eviction numbers, the fs tier behind it (demotion, reload from the file, the cap on files only)
 xenithium_test(row-reader-host LIBS xenithium_model)  # RowReader's residency: the table mapped from its files, the refusals that say why (temp shards)
+xenithium_test(row-cache-host LIBS xenithium_model)  # RowCache: the byte-capped CLOCK row cache over temp shards: bytes, hit / miss / eviction counts, the cap, the refusals that say why
 xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: ids, IQ4_NL rows vs gguf-py, direct reads (skips without the model)
 target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)

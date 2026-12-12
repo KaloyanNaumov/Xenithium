@@ -336,6 +336,9 @@ struct ModelOptions {
   std::string ple_dir;
   // The n-gram table held in memory by mapping its files: "off" | "map" | "lock" (model::Residency; --ple-resident).
   std::string ple_resident = "off";
+  // The n-gram table's row cache when its rows are read from the drive: GiB of rows held in host RAM (model::RowCache;
+  // --ple-cache-gib). 0 = none. Refused at start, with the numbers, when it does not fit the RAM available.
+  double ple_cache_gib = 0;
   // Calibration mode (xenithium-bake): no expert store and no placement. Each card holds one
   // layer's routed experts (TP half blobs) in a region the caller fills (calib_set_blobs); every
   // layer's table points there, so only calib_layer() on the layer just loaded is meaningful. Needs
@@ -650,6 +653,7 @@ class Model {
   const std::string &spill_dir() const { return spill_.dir(); }
   uint64_t spill_disk_bytes() const { return spill_.stats().bytes; }  // what the directory holds now
   uint64_t spill_evictions() const { return spill_.stats().evictions; }  // records the cap or the record bound removed
+  core::PleCacheInfo ple_cache_info() const { return ple_tab_ ? ple_tab_->cache_info() : core::PleCacheInfo{}; }  // the n-gram table's row cache
   core::KvOffloadIo spill_io() const;  // the transfer counters (vLLM's offloading metrics), cumulative since the store opened
   // The snapshot's bytes (its PLE n-gram context, then every card's pieces in snap_pieces order) to the store: the
   // record's key, 0 = nothing written. The live snapshot is left alone: releasing the RAM it holds is the prefix
