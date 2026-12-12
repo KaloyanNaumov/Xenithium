@@ -1,10 +1,12 @@
 // Gate for the HTTP/1.1 request parser (xenithium/server/http.hpp) that the server and the web console share: body
-// framing, the body limit against sizes near 2^64, and the framings a proxy in front could read differently.
+// framing, the body limit against sizes near 2^64, and the framings a proxy in front could read differently; and the
+// Host rule of a local caller (xenithium/server/local_caller.hpp).
 #include <cstdio>
 #include <string>
 #include <string_view>
 
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/local_caller.hpp"
 
 namespace {
 namespace http = xenithium::http;
@@ -75,12 +77,26 @@ void length_with_chunked_cases() {
   expect(refused_with(reversed, 400), "Transfer-Encoding then Content-Length: 400");
 }
 
+// Which Host headers name this machine without a DNS lookup someone else controls (local_caller.hpp): what a local
+// program sends passes; a name a web page could point at 127.0.0.1 does not.
+void host_without_dns_cases() {
+  const auto local = [](const char *h) {
+    const std::string host(h);
+    return xenithium::server::host_without_dns(&host);
+  };
+  expect(local("127.0.0.1:8000") && local("[::1]:8000") && local("localhost") && local("LocalHost:8000") && local("ui.localhost:8000") &&
+             local("192.168.0.20:8000") && xenithium::server::host_without_dns(nullptr),
+         "Host: addresses, localhost and *.localhost name this machine; so does no Host at all");
+  expect(!local("rebound.example:8000") && !local("localhost.example") && !local("") && !local("[::1"), "Host: other names, an empty one, a broken bracket do not");
+}
+
 }  // namespace
 
 int main() {
   body_framing_cases();
   chunk_size_limit_cases();
   length_with_chunked_cases();
+  host_without_dns_cases();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -13,6 +13,7 @@
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/settings/rule.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/secrets.hpp"
 #include "xenithium/util/video.hpp"
 
 namespace xenithium::settings {
@@ -397,7 +398,7 @@ class Judge {
           {.rule = std::string(r.id),
            .severity = r.kind == RuleKind::refuses ? Severity::error : Severity::warning,
            .keys = {r.keys.begin(), r.keys.end()},
-           .value = std::string(view_.get(key)),
+           .value = util::secret_name(key) ? std::string() : std::string(view_.get(key)),  // a secret stays out of messages, refused or not
            .message = r.text(view_),
            .fix = std::string(r.fix),
            .stage = stage},

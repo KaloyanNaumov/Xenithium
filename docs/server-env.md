@@ -73,14 +73,24 @@ endpoints ignore `Authorization`. The endpoints under `/xenithium/v1/` (`docs/en
 | endpoints | who may call them |
 |---|---|
 | `status`, `config`, `stats`, `events` | anyone who reaches the port, like `/metrics`; in `events`, request ids, client names and the `request` events go to admins only |
-| `requests`, `drain` | admins: a client on this machine (a loopback address), or one that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; others get HTTP 401 |
+| `requests`, `drain` | admins: a program on this machine (see below), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; others get HTTP 401 |
 
-`XEN_ADMIN_TOKEN` empty means only clients on this machine are admins. A request with the admin token may name its
-client with `X-Xenithium-Client: NAME` (letters, digits and `. _ @ : -`, at most 64 characters); without the token the
-header is ignored, so a local program cannot take another one's name. The token is a secret: pass it in the
-environment of a `--settings` start (the environment layer reads it), not on the command line. The web console makes
-its own token and passes it this way to every server it launches (docs/console.md, "How the console reaches the
-server").
+`XEN_ADMIN_TOKEN` empty means only programs on this machine are admins. A program on this machine is a request on a
+loopback connection that nothing marks as relayed: it carries no proxy forwarding header (`Forwarded`,
+`X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Via`), no `Origin` (a web page open in a
+browser on this machine sends one), and its `Host` is an address or `localhost`, not another DNS name (a page that
+points its own name at 127.0.0.1). The 401 names the header that refused it.
+
+Behind a reverse proxy on the same machine, every client the proxy lets in arrives over loopback, and a proxy that
+adds no forwarding header (nginx's `proxy_pass` without `proxy_set_header`) looks like a local program. Set
+`XEN_LOOPBACK_ADMIN=0` there, with `XEN_ADMIN_TOKEN`: then only the token makes an admin. The console sends the token
+with every call, so it keeps working. Do the same for the console: give it a sign-in token (docs/console.md).
+
+A request with the admin token may name its client with `X-Xenithium-Client: NAME` (letters, digits and `. _ @ : -`,
+at most 64 characters); without the token the header is ignored, so a local program cannot take another one's name.
+The token is a secret: pass it in the environment of a `--settings` start (the environment layer reads it), not on the
+command line. The web console makes its own token and passes it this way to every server it launches
+(docs/console.md, "How the console reaches the server").
 
 `XEN_API_KEYS_FILE` names a JSON file the console keeps (its `keys.json`):
 
@@ -328,7 +338,8 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_IDLE_TIMEOUT` | `300` | `--idle-timeout` | Seconds before an idle keep-alive connection is closed.<br><br>`0`  never |
 | `XEN_SSE_KEEPALIVE_MS` | `5000` | `--sse-keepalive-ms` | Milliseconds a streaming response (chat, completions, responses) may stay silent before the server sends an SSE comment line, `: keep-alive`. A long prompt takes tens of seconds to read before the first token; a client with a read timeout would cancel and resend without it. Clients ignore comment lines; the answer is unchanged.<br><br>`0`  off<br><br>Note: only streaming requests get it, and only between whole events. |
 | `XEN_CORS_ORIGIN` | `*` | `--cors-origin` | The `Access-Control-Allow-Origin` the API answers with, for web pages on other origins that call it.<br><br>`*`  any origin<br><br>Note: a browser front end on another host or port needs it; API clients do not read it. |
-| `XEN_ADMIN_TOKEN` | empty | `--admin-token` | The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends `Authorization: Bearer TOKEN` is an admin from any address; it may also name its client (`X-Xenithium-Client`), and it counts as an API key when keys are required.<br><br>`empty`  only clients on this machine (loopback) are admins<br><br>Note: a secret: the launch report (`--report-launch`) and the config endpoint hide it; the launcher passes it in the environment, not on the command line. |
+| `XEN_ADMIN_TOKEN` | empty | `--admin-token` | The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends `Authorization: Bearer TOKEN` is an admin from any address; it may also name its client (`X-Xenithium-Client`), and it counts as an API key when keys are required.<br><br>`empty`  only programs on this machine (loopback) are admins<br><br>Note: a secret: the launch report (`--report-launch`) and the config endpoint hide it; the launcher passes it in the environment, not on the command line.<br>Note: 16 to 256 characters, 6 or more different ones, no spaces (the console's token rule); a weaker one is refused.<br>Note: behind a reverse proxy, set it together with `XEN_LOOPBACK_ADMIN=0`. |
+| `XEN_LOOPBACK_ADMIN` | `1` | `--loopback-admin` | Whether a program on this machine is an admin without the admin token. A request on a loopback connection counts only when nothing in it says it was relayed: it is refused when it carries a proxy's forwarding header (`Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `Via`), a web page's `Origin`, or a `Host` that is a DNS name other than localhost.<br><br>`1`  programs on this machine are admins<br>`0`  only `XEN_ADMIN_TOKEN` makes an admin<br><br>Note: set `0` behind a reverse proxy on this machine: every client it lets in arrives over loopback, and a proxy that adds no forwarding header (a bare nginx `proxy_pass`) looks like a local program. The console sends the token, so it keeps working. |
 | `XEN_API_KEYS_FILE` | empty | `--api-keys-file` | The API keys the OpenAI endpoints accept (format `xenithium.keys/1`, the console's keys.json: each key's name, the SHA-256 of the key and whether it is on). The server re-reads it when it changes, at most once a second, and never writes it. A request's key names its client in the requests log.<br><br>`empty`  no keys: every request is served, `Authorization` is ignored<br><br>Note: with `"require": true` in the file, a request without a key that is on gets HTTP 401. |
 | `XEN_PRESET_NAME` | empty | `--preset-name` | The name of the preset the server was started from, shown by its status endpoint. The launcher sets it; it changes nothing else.<br><br>`empty`  none |
 | `XEN_SAMPLE_THREADS` | `4` | `--sample-threads` | CPU threads that pick the next tokens (temperature, penalties, JSON output rules) for the streams of a step.<br><br>`1`  one stream at a time |
@@ -757,6 +768,7 @@ environment, it is ignored with one warning line per setting, since one file may
 | `prefill-attention.int8-needs-int8-kv` | `XEN_PREFILL_ATTN`, `XEN_KV` | every model | settings | `(XEN_PREFILL_ATTN starting int8 and XEN_KV bf16)` | int8 attention reads the int8 K codes: set XEN_KV int8 or int8-v4 |
 | `decode-attention.int8-needs-int8-kv` | `XEN_DECODE_ATTN`, `XEN_KV` | every model | settings | `(XEN_DECODE_ATTN starting int8 and XEN_KV bf16)` | int8 attention reads the int8 K codes: set XEN_KV int8 or int8-v4 |
 | `attn-select.dense-decode-numerics` | `XEN_ATTN_SELECT`, `XEN_DECODE_ATTN` | every model | settings | `(XEN_ATTN_SELECT set and XEN_ATTN_SELECT not 0 and not XEN_DECODE_ATTN auto / exact / int8-fast)` | page-selected attention runs with XEN_DECODE_ATTN auto, exact or int8-fast (fast and int8 run on dense attention only) |
+| `admin-token.weak` | `XEN_ADMIN_TOKEN` | every model | settings | checked from the values | (with the values)<br>fix: use 16 to 256 characters, 6 or more different ones, no spaces; or leave it empty |
 | `model.unknown-arch` | `XEN_MODEL` | every model | model | checked from the values | not an architecture this engine serves |
 | `runtime.none` | `XEN_MODEL` | every model | model | checked by the server | no serving runtime for this arch |
 | `plan.none` | `XEN_MODEL` | every model | plan | checked by the server | this runtime has no memory plan |

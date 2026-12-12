@@ -284,6 +284,7 @@ void console_report(xenithium::server::Config &cfg, const serve::Options &o, con
   cfg.inexact_settings = xenithium::server_cli::inexact_settings(o);
   cfg.admin_token = o.admin_token;
   cfg.enable_runtime_control = o.enable_runtime_control;
+  cfg.loopback_admin = o.loopback_admin;
   cfg.api_keys_file = o.api_keys_file;
 }
 

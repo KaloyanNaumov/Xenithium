@@ -6,6 +6,7 @@
 
 #include "paths.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/util/token_rules.hpp"
 
 namespace xenithium::settings {
 
@@ -152,6 +153,10 @@ bool unknown_checkpoint(const View &v) {
 bool unknown_checkpoint_refused(const View &v) { return unknown_checkpoint(v) && v.get("XEN_STUB") != "1"; }
 bool unknown_checkpoint_stub(const View &v) { return unknown_checkpoint(v) && v.get("XEN_STUB") == "1"; }
 
+// An admin token someone typed is the server's one secret: the console's token rule (util/token_rules.hpp) holds.
+bool weak_admin_token(const View &v) { return !v.get("XEN_ADMIN_TOKEN").empty() && util::token_problem(v.get("XEN_ADMIN_TOKEN")).has_value(); }
+std::string weak_admin_token_text(const View &v) { return "the admin token is weak: " + util::token_problem(v.get("XEN_ADMIN_TOKEN")).value_or(""); }
+
 std::vector<Rule> make_generic_rules() {
   return {
       // ---- needs (in the order a setting's first unmet one is reported) ----
@@ -213,6 +218,11 @@ std::vector<Rule> make_generic_rules() {
        .why = "page-selected attention runs with XEN_DECODE_ATTN auto, exact or int8-fast (fast and int8 run on dense attention only)"},
       {.id = "port.privileged", .kind = RuleKind::warns, .keys = {"XEN_PORT"}, .when = all_of({at_least("XEN_PORT", 1), below("XEN_PORT", kPrivilegedPorts)}),
        .why = "below 1024: needs root"},
+      {.id = "loopback-admin.no-token", .kind = RuleKind::warns, .keys = {"XEN_LOOPBACK_ADMIN", "XEN_ADMIN_TOKEN"},
+       .when = all_of({is("XEN_LOOPBACK_ADMIN", "0"), empty("XEN_ADMIN_TOKEN")}),
+       .why = "nobody is an admin: the requests log and drain answer 401 to every client", .fix = "set XEN_ADMIN_TOKEN"},
+      {.id = "admin-token.weak", .kind = RuleKind::refuses, .keys = {"XEN_ADMIN_TOKEN"}, .custom = weak_admin_token, .message = weak_admin_token_text,
+       .why = "a weak admin token", .fix = "use 16 to 256 characters, 6 or more different ones, no spaces; or leave it empty"},
       {.id = "hot.past-experts", .kind = RuleKind::warns, .keys = {"XEN_HOT"}, .custom = hot_past_experts, .message = hot_text, .stage = Stage::model},
       {.id = "model.unknown-arch", .kind = RuleKind::refuses, .keys = {"XEN_MODEL"}, .custom = unknown_checkpoint_refused,
        .why = "not an architecture this engine serves", .stage = Stage::model},
