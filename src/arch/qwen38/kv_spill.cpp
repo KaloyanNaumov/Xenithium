@@ -1,5 +1,8 @@
-// Xenithium · qwen38 KV offloading to the file-system tier (model/kv_spill.hpp; the server's --kv-offloading-size and the
-// `fs` secondary tier of --kv-transfer-config).
+// Xenithium · qwen38 KV offloading: the CPU primary tier (a pinned host pool, ram_tier_init) and the file-system tier
+// (model/kv_spill.hpp; the server's --kv-offloading-size and the `fs` secondary tier of --kv-transfer-config). The two
+// share one store and one record format: with the pool a record is written to arena slots through the same Out / In as a
+// file, on the engine thread (a host memcpy per bounce, no fsync); a record the pool gives up goes to the directory when
+// one is configured. What follows speaks of "the tier" and a record's bytes; where it says file, the pool is the same code.
 //
 // The prefix cache's RAM tier (prefix.cpp) holds a sequence's state outside its KV pages in pinned host memory. When
 // the batch engine gives that state up - a parked sequence whose KV pages were handed to another request, a preempted
@@ -68,6 +71,8 @@
 #include <vector>
 
 #include "model_internal.hpp"
+#include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_offload_plan.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/util/env.hpp"
@@ -177,10 +182,25 @@ uint64_t Model::spill_model_tag() const {
 
 core::KvOffloadIo Model::spill_io() const {
   core::KvOffloadIo io = spill_io_;
-  if (spill_writer_.running()) {  // the background writer's file time (its data thread's writes, the commits' fsync and rename)
+  const auto st = spill_.stats();
+  if (spill_.ram() && spill_.has_fs()) {  // the pool's demotions to the directory (written by the store's writer threads)
+    io.tier_write_bytes += st.demote_bytes;
+    io.tier_write_s += st.demote_s;
+  }
+  io.backpressure_dropped += st.backpressure_drops;  // demotions dropped for want of staging or queue
+  io.tier_read_bytes += st.pre_bytes;                // the read-ahead's file reads (the reload itself then copies out of memory)
+  io.tier_read_s += st.pre_s;
+  if (spill_writer_.running()) {  // the background writer's file time (its chunk tasks' writes, the commits' fsync and rename)
     const auto w = spill_writer_.stats();
     io.tier_write_s += (w.write_ms + w.commit_ms) / 1000.0;
+    io.write_queue_records += spill_writer_.pending_records();
+    io.write_staged_bytes += static_cast<uint64_t>(spill_writer_.chunks() - spill_writer_.free_chunks()) * spill_writer_.chunk_bytes();
   }
+  const auto g = spill_.io_gauges();
+  io.write_queue_records += g.write_records;
+  io.write_staged_bytes += g.write_staged_bytes;
+  io.read_queue_records = g.read_records;
+  io.read_staged_bytes = g.read_staged_bytes;
   return io;
 }
 
@@ -196,28 +216,39 @@ void Model::spill_clear() {
 }
 
 bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stage_bytes, std::string *err) {
+  model::KvIoConfig io;
+  io.n_read = io.n_write = 16;  // vLLM's defaults
+  io.write_stage_bytes = io.read_stage_bytes = stage_bytes > 0 ? stage_bytes : (uint64_t{4096} << 20);
+  return spill_init(std::vector<std::string>{dir}, cap_bytes, io, err);
+}
+
+bool Model::spill_init(const std::vector<std::string> &dirs, uint64_t cap_bytes, const model::KvIoConfig &io, std::string *err) {
   // a second call starts from nothing. An earlier version reopened the store under a running writer, released the staging
   // chunks that writer was still writing from, and kept a 4 MiB bounce that a later 64 MiB batched copy overran.
   spill_close();  // the writer drained and stopped, its staging and the bounce released
   spill_.close();
   spill_io_ = {};
-  if (dir.empty()) {
+  if (dirs.empty() || dirs[0].empty()) {
     if (err) *err = "no spill directory given";
     return false;
   }
   std::string e;
-  if (!spill_.open(dir, cap_bytes, &e)) {
+  spill_.set_io(io);  // the reader threads (read-ahead) and the writer pool the background writer's chunk tasks run on
+  if (!spill_.open(dirs, cap_bytes, &e)) {
     if (err) *err = e;
     return false;
   }
   model::KvSpillConfig cfg = model::kv_spill_config_from_env();
-  if (stage_bytes > 0 && cfg.batch) {
-    // --kv-offloading-size: the pinned offload buffer in front of the tier (vLLM's CPU primary tier, here a pass-through
-    // stage): the background writer's staging chunks, `stage_bytes` of them. It wins over XEN_SPILL_STAGE_MIB.
+  if (cfg.batch && io.n_write > 0 && util::env_unless_zero("XEN_SPILL_ASYNC")) {
+    // The NVMe tier writes through the background writer unless XEN_SPILL_ASYNC=0: the engine thread copies a record into
+    // pinned staging and goes on, the writer threads do the file I/O. The staging is `io.write_stage_bytes`
+    // (XEN_SPILL_STAGE_MIB, the b-line name, wins when set); a save that finds no room in it is dropped and counted.
     cfg.async = true;
     cfg.async_refused = false;
     cfg.chunk_bytes = std::max<size_t>(cfg.bounce_bytes, 1u << 20);
-    cfg.stage_chunks = std::max<size_t>(2, static_cast<size_t>(stage_bytes) / cfg.chunk_bytes);
+    const size_t asked = util::env_int("XEN_SPILL_STAGE_MIB") ? model::kv_spill_env_mib("XEN_SPILL_STAGE_MIB", 6144, 128, 65536) << 20
+                                                              : static_cast<size_t>(io.write_stage_bytes);
+    cfg.stage_chunks = std::max<size_t>(2, asked / cfg.chunk_bytes);
   }
   spill_batch_ = cfg.batch;
   spill_bounce_bytes_ = cfg.bounce_bytes;
@@ -239,9 +270,11 @@ bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stag
       spill_stage_.pop_back();
     }
     if (keep >= 2 && spill_writer_.start(spill_, spill_stage_, cfg.chunk_bytes)) {
-      char buf[256];
-      std::snprintf(buf, sizeof buf, "; async writer: %zu x %zu MiB pinned staging chunks (%.2f GiB)", spill_stage_.size(), cfg.chunk_bytes >> 20,
-                    static_cast<double>(spill_stage_.size() * cfg.chunk_bytes) / 1073741824.0);
+      spill_writer_.set_queue_depth(static_cast<size_t>(std::max(1, io.queue_depth)));
+      char buf[320];
+      std::snprintf(buf, sizeof buf, "; async writer: %zu x %zu MiB pinned staging chunks (%.2f GiB), %d writer threads, queue depth %d; %d reader threads",
+                    spill_stage_.size(), cfg.chunk_bytes >> 20, static_cast<double>(spill_stage_.size() * cfg.chunk_bytes) / 1073741824.0, io.n_write,
+                    io.queue_depth, io.n_read);
       note += buf;
       if (got < cfg.stage_chunks) {
         std::snprintf(buf, sizeof buf, " (%zu asked; pinning stopped at %zu, %zu given back as headroom)", cfg.stage_chunks, got, got - keep);
@@ -257,8 +290,103 @@ bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stag
   return true;
 }
 
+// The n-gram (PLE) table's bytes in the checkpoint it is read from: what the host's page cache holds for the engine's row
+// reads, and what the pool's pinned memory must not push out (model/kv_offload_plan.hpp, check_kv_ram_tier).
+uint64_t Model::ple_table_bytes() const {
+  const auto sum = [](const model::Checkpoint &ck) {
+    uint64_t n = 0;
+    for (const auto &t : ck.tensors())
+      if (t.name.find("ple_embedding.ngram_embedding") != std::string::npos) n += t.bytes;
+    return n;
+  };
+  try {
+    if (opt_.ple_dir.empty()) return sum(ck_);
+    return sum(model::Checkpoint::open(opt_.ple_dir, false));
+  } catch (...) {
+    return 0;
+  }
+}
+
+// The KV bytes one token takes over every card (the pools of the cards over the pool's tokens).
+uint64_t Model::kv_token_bytes() const {
+  const int64_t t = kvp_.pool_tokens();
+  if (t <= 0) return 0;
+  uint64_t b = 0;
+  for (int c = 0; c < nc_; ++c) b += kv_bytes_[c];
+  return b / static_cast<uint64_t>(t);
+}
+
+bool Model::ram_tier_init(uint64_t ram_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err) {
+  model::KvIoConfig io;
+  io.n_read = io.n_write = 16;  // vLLM's defaults
+  io.write_stage_bytes = io.read_stage_bytes = uint64_t{4096} << 20;
+  return ram_tier_init(ram_bytes, fs_dir.empty() ? std::vector<std::string>{} : std::vector<std::string>{fs_dir}, fs_cap, io, err);
+}
+
+bool Model::ram_tier_init(uint64_t ram_bytes, const std::vector<std::string> &fs_dirs, uint64_t fs_cap, const model::KvIoConfig &io, std::string *err) {
+  spill_close();
+  spill_.close();
+  spill_io_ = {};
+  const auto fail = [&](const std::string &why) {
+    for (void *p : ram_arena_) fab_.release(p);
+    ram_arena_.clear();
+    if (err) *err = why;
+    return false;
+  };
+  constexpr double kGiB = 1073741824.0;
+  constexpr size_t kSlot = static_cast<size_t>(model::kCpuSlotBytes), kBlock = 1u << 30;  // a 2 MiB slot; the arena pinned in 1 GiB blocks
+  // the host's room, judged before one byte is pinned and after the model loaded: MemAvailable then holds the page cache of
+  // the n-gram table the loader read, and the pool may not push it out
+  model::KvRamBudget b;
+  if (!model::read_host_memory(b.mem_total, b.mem_available)) return fail("--kv-offloading-size: /proc/meminfo cannot be read, so the host's room for a pinned pool cannot be checked");
+  b.ple_cache_bytes = ple_table_bytes();
+  std::string why;
+  if (!model::check_kv_ram_tier(ram_bytes, b, why)) return fail(why);
+  const size_t want = static_cast<size_t>(ram_bytes / kSlot) * kSlot;
+  std::vector<sp::RamRegion> regions;
+  size_t got = 0;
+  while (got < want) {
+    const size_t n = std::min(kBlock, want - got);
+    void *p = try_alloc_host(fab_, n);
+    if (!p) break;
+    ram_arena_.push_back(p);
+    regions.push_back({p, n});
+    got += n;
+  }
+  if (got < want) {
+    char buf[320];
+    std::snprintf(buf, sizeof buf,
+                  "--kv-offloading-size: the driver pinned %.2f GiB of the %.2f GiB asked and refused the next block (MemAvailable %.2f GiB of %.2f GiB); "
+                  "nothing is kept pinned. Lower the size",
+                  static_cast<double>(got) / kGiB, static_cast<double>(want) / kGiB, static_cast<double>(b.mem_available) / kGiB,
+                  static_cast<double>(b.mem_total) / kGiB);
+    return fail(buf);
+  }
+  // the device copies go through one pinned bounce, as for the directory tier; the pool itself takes the bytes on this thread
+  model::KvSpillConfig cfg = model::kv_spill_config_from_env();
+  spill_batch_ = cfg.batch;
+  spill_bounce_bytes_ = cfg.bounce_bytes;
+  spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_);  // (none yet: the first save tries again)
+  std::string e;
+  spill_.set_io(fs_dirs.empty() ? model::KvIoConfig{} : io);  // writer threads: what the pool gives up is staged and written to the directory in the background (none without one)
+  if (!spill_.open_ram(regions, kSlot, fs_dirs, fs_cap, &e)) return fail(e);
+  if (err) {
+    char buf[320];
+    std::snprintf(buf, sizeof buf, "%.2f GiB pinned host pool in %zu x 2 MiB slots (MemAvailable was %.2f GiB; the n-gram table's cache %.2f GiB); %s",
+                  static_cast<double>(got) / kGiB, got / kSlot, static_cast<double>(b.mem_available) / kGiB, static_cast<double>(b.ple_cache_bytes) / kGiB,
+                  spill_batch_ ? "batched device copies through the bounce" : "page-by-page device copies (XEN_SPILL_BATCH=0)");
+    *err = buf;
+  }
+  return true;
+}
+
 void Model::spill_close() {
   spill_writer_.stop();  // every queued record committed (or dropped) before its chunks go
+  if (!ram_arena_.empty()) {  // the pool's pinned memory: the store lets go of it first
+    spill_.close();
+    for (void *p : ram_arena_) fab_.release(p);
+    ram_arena_.clear();
+  }
   for (void *c : spill_stage_) fab_.release(c);
   spill_stage_.clear();
   if (spill_bounce_) {  // spill_init sizes it afresh
@@ -292,6 +420,31 @@ bool Model::spill_has(uint64_t key) const {
   if (key == 0 || !spill_.is_open()) return false;
   spill_wait(key);  // a record still being written: its outcome first
   return spill_.has(key);
+}
+
+void Model::spill_drain() {
+  if (spill_writer_.running()) spill_writer_.drain();
+  spill_.drain();
+}
+
+void Model::spill_prefetch(uint64_t kv_key, uint64_t snap_key) {
+  if (!spill_.is_open()) return;
+  // the snapshot first: it is small, and the image is useless without it. A record still being written by the background writer
+  // is not a file yet: nothing to read ahead until it commits (the engine asks again while the request waits).
+  for (const uint64_t k : {snap_key, kv_key}) {
+    if (k == 0 || (spill_writer_.running() && spill_writer_.pending(k))) continue;
+    spill_.prefetch(k);
+  }
+}
+
+bool Model::spill_ready(uint64_t kv_key, uint64_t snap_key) const {
+  if (!spill_.is_open()) return true;
+  for (const uint64_t k : {snap_key, kv_key}) {
+    if (k == 0) continue;
+    if (spill_writer_.running() && spill_writer_.pending(k)) return false;  // still being written
+    if (spill_.ready(k) == sp::Ready::kLoading) return false;               // being read ahead
+  }
+  return true;
 }
 
 // The page buffers of one card in the fork's order (prefix.cpp's snap_fork): every QSA layer's K, V, scales and
@@ -344,8 +497,12 @@ uint64_t Model::spill_snapshot(int id) {
       if (!r.host[c]) return 0;
     const auto t0 = clk::now();
     double back = 0;
-    if (!spill_writer_.begin(m)) {
+    // admission: the record is taken only when staging has room for all of it now, so the engine thread never waits for the
+    // writers; otherwise it is not stored (counted as vLLM's backpressure_stores_dropped) and the sequence's next turn prefills cold
+    const size_t cb = spill_writer_.chunk_bytes();
+    if (!spill_writer_.begin(m, static_cast<size_t>((rec_bytes + cb - 1) / cb))) {
       ++spill_io_.stores_dropped;
+      ++spill_io_.backpressure_dropped;
       return 0;
     }
     bool staged = true;
@@ -371,6 +528,7 @@ uint64_t Model::spill_snapshot(int id) {
     return 0;
   };
   if (!out.open(spill_, m, nullptr)) return dropped();
+  if (!out.reserve(rec_bytes)) return dropped();  // the pool cannot hold it (nothing was evicted for it)
   if (!out.write(&r.ple, sizeof r.ple)) {
     out.close();
     return dropped();
@@ -387,8 +545,12 @@ uint64_t Model::spill_snapshot(int id) {
     std::fprintf(stderr, "qwen38 spill: the snapshot record did not commit: %s\n", e.c_str());
     return dropped();
   }
-  spill_io_.tier_write_bytes += rec_bytes;
-  spill_io_.tier_write_s += ms_since(t_snap) / 1000.0;
+  if (spill_.ram()) {
+    spill_io_.store_bytes += rec_bytes;  // the pool: the snapshot's host bytes into it (its device copies were the prefix cache's)
+  } else {
+    spill_io_.tier_write_bytes += rec_bytes;
+    spill_io_.tier_write_s += ms_since(t_snap) / 1000.0;
+  }
   return m.key;
 }
 
@@ -400,6 +562,9 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
   sp::In in;
   std::string e;
   if (!in.open(spill_, key, &m, &e)) return false;  // gone (the cap took it, or it was never written): the cold path
+  // the tier's file I/O is counted only when this read is it: a record in the pool, or in staging (read ahead, or a demotion not
+  // yet on its file), is a copy out of memory (the read-ahead's own file time is the store's: spill_io())
+  const bool from_file = in.source() == sp::In::Source::kFile;
   if (m.kind != sp::kSnapshot || m.aux[kAuxCards] != nc_) {  // not a snapshot record of this card count: nothing to apply
     in.close();
     return false;
@@ -438,9 +603,11 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
   const auto t_dev = clk::now();
   snap_apply(slot, r);  // the same application snap_restore does, from this record's buffers
   snap_wait(r);         // the copies out of the record's buffers are done before they are freed
-  spill_io_.tier_read_bytes += rec_bytes;
+  if (from_file) {
+    spill_io_.tier_read_bytes += rec_bytes;
+    spill_io_.tier_read_s += read_s;
+  }
   spill_io_.load_bytes += rec_bytes;  // (the snapshot's host buffers go back onto the slot's state: a host-to-device load)
-  spill_io_.tier_read_s += read_s;
   spill_io_.load_s += ms_since(t_dev) / 1000.0;
   return true;
 }
@@ -479,6 +646,16 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
   if (!async && !out.open(spill_, m, nullptr)) {
     ++spill_io_.stores_dropped;
     return 0;
+  }
+  if (!async && spill_.ram()) {  // the pool: the image's whole size is known (pages x the buffers' bytes per page), so the room is made once
+    uint64_t total = 0;                   // before a byte leaves the cards; an image the pool cannot hold costs no device copy and evicts nothing
+    for (int c = 0; c < nc_; ++c)
+      for (const auto &[base, per] : spill_page_bufs(c))
+        if (base && per != 0) total += static_cast<uint64_t>(per) * static_cast<uint64_t>(n);
+    if (!out.reserve(total)) {
+      ++spill_io_.stores_dropped;
+      return 0;
+    }
   }
   if (!spill_batch_ && !async) {  // one page at a time (XEN_SPILL_BATCH=0)
     for (int c = 0; c < nc_; ++c) {
@@ -532,8 +709,18 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
       return snap_key != 0 && !spill_writer_.pending(snap_key) && !spill_.has(snap_key);
     };
     if (async) {
-      if (!spill_writer_.begin(m)) {
+      // admission (as for the snapshot): every card's pieces go through its own chunks, the last one part-filled
+      const size_t cb = spill_writer_.chunk_bytes();
+      size_t need_chunks = 0;
+      for (int c = 0; c < nc_; ++c) {
+        uint64_t card_bytes = 0;
+        for (const auto &[base, per_page] : spill_page_bufs(c))
+          if (base && per_page != 0) card_bytes += static_cast<uint64_t>(per_page) * static_cast<uint64_t>(n);
+        need_chunks += static_cast<size_t>((card_bytes + cb - 1) / cb);
+      }
+      if (!spill_writer_.begin(m, need_chunks)) {
         ++spill_io_.stores_dropped;
+        ++spill_io_.backpressure_dropped;
         return 0;
       }
       staged = true;
@@ -605,11 +792,11 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
       return 0;
     }
     commit_ms = ms_since(tc);
-    spill_io_.tier_write_s += (file_ms + commit_ms) / 1000.0;  // (the async writer's own time is read from it in spill_io())
+    if (!spill_.ram()) spill_io_.tier_write_s += (file_ms + commit_ms) / 1000.0;  // (the async writer's own time is read from it in spill_io())
   }
   spill_io_.store_bytes += bytes;       // GPU -> the offload buffer: the device copies
   spill_io_.store_s += dev_ms / 1000.0;
-  spill_io_.tier_write_bytes += bytes;  // -> the tier: the file (committed in the background with the writer)
+  if (!spill_.ram()) spill_io_.tier_write_bytes += bytes;  // -> the tier: the file (committed in the background with the writer)
   const double ms = ms_since(t0);
   if (spill_log() || ms > 1000.0)
     std::fprintf(stderr,
@@ -629,6 +816,7 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
   sp::In in;
   std::string e;
   if (!in.open(spill_, key, &m, &e)) return false;
+  const bool from_file = in.source() == sp::In::Source::kFile;  // (see spill_load_snapshot)
   if (m.kind != sp::kSlotKv || m.aux[kAuxCards] != nc_) {
     in.close();
     return false;
@@ -716,8 +904,10 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
   if (!in.finish(&e)) return false;  // the bytes are not the ones that were written: the cold prefill runs instead
   spill_io_.load_bytes += got;       // the offload buffer -> the GPU
   spill_io_.load_s += dev_ms / 1000.0;
-  spill_io_.tier_read_bytes += got;  // the tier -> the offload buffer
-  spill_io_.tier_read_s += read_ms / 1000.0;
+  if (from_file) {
+    spill_io_.tier_read_bytes += got;  // the tier -> the offload buffer
+    spill_io_.tier_read_s += read_ms / 1000.0;
+  }
   const double ms = ms_since(t0);
   if (spill_log() || ms > 1000.0)
     std::fprintf(stderr, "qwen38 spill: KV image of %lld tokens back onto slot %d in %.0f ms on the engine thread%s\n",

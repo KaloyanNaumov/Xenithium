@@ -33,6 +33,7 @@
 #include "xenithium/memory/plan.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_cpu_tier_stats.hpp"
 #include "xenithium/model/kv_offload_plan.hpp"
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -209,20 +210,34 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
   bc.prefix_fork_unshared = xenithium::util::env_flag("XEN_PC_FORK_UNSHARED");  // a switch the server reads (unset = off)
-  {  // KV offloading to the file-system tier (the backend opens the store from the same plan; options.cpp refused a bad one)
+  {  // KV offloading: the CPU primary tier, and the file-system tier behind it when named (the backend opens the store from the
+     // same plan; options.cpp refused a bad one)
     xenithium::model::KvOffloadPlan kp;
     std::string kerr;
-    if (xenithium::model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir, kp, kerr) && kp.on) {
-      bc.kv_spill_dir = kp.root_dir;
-      bc.kv_spill_gib = static_cast<double>(kp.max_bytes) / 1073741824.0;
-      bc.kv_spill_records = kp.max_records;
+    if (xenithium::model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir,
+                                         xenithium::model::KvFsNative{o.kv_fs_dir, o.kv_fs_gib, o.kv_fs_records, o.kv_fs_min_tokens, o.kv_fs_read_threads,
+                                                                      o.kv_fs_write_threads, o.kv_fs_stage_mib, o.kv_fs_queue_depth},
+                                         kp, kerr) && kp.on) {
+      const uint64_t slots = kp.ram ? kp.ram_bytes / xenithium::model::kCpuSlotBytes : 0;
+      bc.kv_cpu_tier = kp.ram;
+      bc.kv_cpu_bytes = slots * xenithium::model::kCpuSlotBytes;
+      bc.kv_spill_dir = kp.fs ? kp.root_dir : std::string();
+      bc.kv_spill_gib = kp.fs ? static_cast<double>(kp.max_bytes) / 1073741824.0 : 0.0;
+      // the directory store alone keeps T1b's default bound (64 sequences); with the pool the pool bounds the index unless the config says otherwise
+      bc.kv_spill_records = kp.max_records_given ? kp.max_records : (kp.ram ? 0 : kp.max_records);
       bc.kv_spill_min_tokens = kp.min_tokens;
       bc.kv_offload_info = {.on = true,
-                            .cpu_kv_cache_size_bytes = kp.stage_bytes,
+                            .ram_on = kp.ram,
+                            .fs_on = kp.fs,
+                            .cpu_kv_cache_size_bytes = bc.kv_cpu_bytes,
+                            .cpu_num_chunks = slots,
                             .tier_type = "fs",
                             .access_mode = kp.access_mode,
                             .n_read_threads = kp.n_read_threads,
                             .n_write_threads = kp.n_write_threads,
+                            .queue_depth = kp.queue_depth,
+                            .stage_bytes = kp.stage_bytes,
+                            .n_dirs = static_cast<int>(kp.root_dirs.size()),
                             .max_bytes = kp.max_bytes,
                             .max_records = kp.max_records,
                             .min_tokens = kp.min_tokens};

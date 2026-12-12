@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdint>
@@ -56,18 +57,105 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "xenithium/model/kv_cpu_tier_stats.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::model {
+
+// ---- the NVMe tier's I/O machinery: worker threads, bounded staging, ordered CRCs -------------------------------------
+//
+// The tier's file I/O never runs on the engine thread. A record's bytes are copied into bounded staging by the engine
+// thread (the one cost it pays), and worker threads write them out (pwrite at the record's offsets, one task per staging
+// chunk, the CRC of each chunk computed on the worker) or read them ahead (pread into staging, CRC checked there). Staging
+// is bounded and never waited for: a write that finds no room (bytes or queue depth) is dropped and counted
+// (vllm:kv_offload_tiering_backpressure_stores_dropped), so a slow disk costs recompute, never a stalled engine.
+
+// The CRC of the concatenation A||B from crc(A), crc(B) and |B| (raw accumulation as KvSpill::crc32: init 0, no inversion),
+// so the chunks of one record can be summed on different threads and folded in order.
+uint32_t kv_crc32_combine(uint32_t crc_a, uint32_t crc_b, uint64_t len_b);
+
+// A fixed set of threads running queued tasks. The destructor finishes everything queued and joins.
+class KvIoPool {
+ public:
+  explicit KvIoPool(int threads);
+  ~KvIoPool();
+  KvIoPool(const KvIoPool &) = delete;
+  KvIoPool &operator=(const KvIoPool &) = delete;
+  void submit(std::function<void()> task);
+  int threads() const { return static_cast<int>(th_.size()); }
+
+ private:
+  void run();
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> q_;
+  std::vector<std::thread> th_;
+  bool stop_ = false;
+};
+
+// Chunks of host memory handed out and taken back without waiting: the staging between the engine thread and the workers.
+// Allocated on first use up to `max_chunks` and then reused, so the memory it holds is what the traffic needed, bounded.
+class KvStagePool {
+ public:
+  KvStagePool() = default;
+  ~KvStagePool();
+  KvStagePool(const KvStagePool &) = delete;
+  KvStagePool &operator=(const KvStagePool &) = delete;
+  void configure(size_t chunk_bytes, size_t max_chunks);  // nothing may be out; frees what it held
+  // `n` chunks or none (never waits): false when the pool is at its bound.
+  bool acquire(size_t n, std::vector<unsigned char *> *out);
+  void release(std::vector<unsigned char *> &chunks);
+  size_t chunk_bytes() const { return chunk_; }
+  size_t max_chunks() const { return max_; }
+  size_t in_use() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return out_;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  size_t chunk_ = 0, max_ = 0, out_ = 0, made_ = 0;
+  std::vector<unsigned char *> free_;
+};
+
+// A record's bytes held in staging: a demotion's copy while its file is written (readable meanwhile), or a file read ahead.
+struct KvStaged {
+  KvStagePool *pool = nullptr;
+  std::vector<unsigned char *> chunks;
+  size_t chunk = 0;
+  uint64_t bytes = 0;
+  std::atomic<bool> cancelled{false};  // the engine dropped the record: its write is abandoned, nothing commits
+  // read-ahead: 0 = being read, 1 = whole and CRC-checked, 2 = failed
+  std::atomic<int> state{1};
+  double read_s = 0;        // the file time the read-ahead took (summed over its tasks)
+  double ready_s = 0;       // steady-clock seconds when it became ready (LRU of the unclaimed)
+  std::mutex mu;
+  std::condition_variable cv;
+  ~KvStaged() {
+    if (pool) pool->release(chunks);
+  }
+};
+
+// What the NVMe tier's I/O is configured with (KvSpill::set_io).
+struct KvIoConfig {
+  int n_read = 0;                     // read-ahead threads (0 = no read-ahead: a reload reads the file itself)
+  int n_write = 0;                    // writer threads (0 = a demotion is written synchronously on the saving thread)
+  uint64_t write_stage_bytes = 0;     // staging for demotions (the engine thread copies into it; at its bound a demotion is dropped)
+  uint64_t read_stage_bytes = 0;      // staging for read-ahead
+  int queue_depth = 16;               // records in flight to the writers at most
+  size_t chunk_bytes = 8u << 20;      // one staging chunk, and the size of one write or read task
+};
 
 class KvSpill {
  public:
@@ -106,15 +194,86 @@ class KvSpill {
     // The rename is the commit point, and it is only durable if the directory's entry for the new name is synced too.
     uint64_t dir_syncs = 0;         // the directory fsynced after a rename
     uint64_t dir_sync_failures = 0;  // of them, the open or fsync failed: the record is live, its rename is not crash-durable
-    uint64_t bytes = 0;        // payload bytes held now
+    uint64_t bytes = 0;        // payload bytes the directory holds now (the file-system tier)
+    // the host-RAM backend (open_ram): payload bytes its committed records hold, records it dropped for room, and
+    // records it moved on to the file-system tier instead
+    uint64_t ram_bytes = 0;
+    uint64_t ram_evictions = 0;
+    uint64_t demotions = 0;
+    uint64_t demote_bytes = 0;  // payload bytes those demotions wrote to the directory
+    double demote_s = 0;        // and the seconds they took (the records' file writes and commits, summed over the writer threads)
+    // the I/O workers (set_io)
+    uint64_t backpressure_drops = 0;  // demotions dropped because staging or the queue was full (the record is gone: the cold path)
+    uint64_t demote_failed = 0;       // demotions whose file write did not commit
+    uint64_t pre_reads = 0, pre_bytes = 0, pre_failed = 0;  // records read ahead, their payload bytes, reads that failed
+    uint64_t pre_hits = 0;            // reloads served from a record read ahead (or one still being written)
+    double pre_s = 0;                 // the file seconds the read-ahead took (summed over the reader threads)
+  };
+
+  // The I/O workers' queues now (engine-only gauges: xenithium:kv_offload_fs_*).
+  struct IoGauges {
+    uint64_t write_records = 0;       // demotions staged or being written
+    uint64_t write_staged_bytes = 0;  // staging held by them
+    uint64_t read_records = 0;        // records being read ahead, or read ahead and not yet used
+    uint64_t read_staged_bytes = 0;
   };
 
   KvSpill() = default;
+  ~KvSpill() { shutdown_io(); }
+  KvSpill(const KvSpill &) = delete;
+  KvSpill &operator=(const KvSpill &) = delete;
+
+  // Starts the I/O workers (before open / open_ram, or between a close() and the next open): `n_write` writer threads
+  // that write the records the RAM tier gives up, `n_read` reader threads that read records ahead (prefetch()), each with
+  // its bounded staging. 0 threads = that side stays synchronous on the calling thread. Stops the previous workers first.
+  void set_io(const KvIoConfig &c);
+  // A test seam, empty in the server: called on the I/O worker before it writes (write = true) or reads a chunk of record `key` at
+  // payload offset `off`. The host gate injects delay, blocks a write on a latch, or ends the process there (a crash mid-write).
+  // Set before the first record, not while workers run.
+  std::function<void(bool write, uint64_t key, uint64_t off)> io_probe;
+  void shutdown_io();                  // finishes what is queued, joins the workers, frees the staging
+  void drain();                        // returns when no demotion write and no read-ahead is in flight
+  IoGauges io_gauges() const;
+  bool async_demote() const { return wpool_ != nullptr; }
+  KvIoPool *write_pool() const { return wpool_.get(); }  // the writer threads (null: none configured)
+  const KvIoConfig &io_config() const { return io_; }
+  // Starts reading record `key` ahead (a file record not already in staging): reader threads read it into staging and check
+  // its CRC, so the reload that follows is a copy out of memory. false: nothing started (no reader threads, the record is
+  // not a file, it is already read or being read, or the read-ahead staging is full of records in use).
+  bool prefetch(uint64_t key);
+  enum class Ready { kMissing, kReady, kLoading };
+  // `key` is readable now (Ready::kReady), is being read ahead or written (kLoading: wait, or ask again), or is not held.
+  Ready ready(uint64_t key) const;
   // The store at `dir`, capped at cap_bytes (0 = uncapped). Creates the directory when missing; refuses one under
   // /dev/shm (this tier is a filesystem tier, not a shared-memory mapping) and a cap of 0 bytes. false + reason otherwise.
   // Opening an open store reopens it (the catalog is rebuilt from the new directory); no KvSpillWriter may be running
   // over it then (Model::spill_init stops its writer first).
   bool open(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  // Several directories (several NVMes): records are striped by key (`key % dirs`), the cap applies to all of them together,
+  // each directory is judged by the same rules, and `dirs[0]` is the store's own (index.bin). One directory = open(dir).
+  bool open(const std::vector<std::string> &dirs, uint64_t cap_bytes, std::string *err);
+
+  // ---- the host-RAM backend: vLLM's CPU primary tier -------------------------------------------------------------
+  // The store over pinned host memory the caller allocated once (`regions`, each pinned and kept alive by the caller until
+  // close()), cut into `chunk_bytes` slots: a record is a list of slots, written and read through the same Out / In as a
+  // file record, so the engine's index, keys and companion rule are the file store's. The slots are the tier's whole
+  // capacity (the byte cap does not apply to them). A save that finds no free slot evicts the oldest-written records (a
+  // record and its companion go together; a record being read is not touched) until it fits, and fails (the record is
+  // dropped: the cold path) when the tier cannot hold it at all.
+  // `fs_dir` non-empty opens the file-system tier behind it, capped at `fs_cap` bytes: a record the RAM tier would drop is
+  // first written to a file (synchronously, on the evicting thread) and stays in the catalog under its key; reads find it
+  // wherever it is. Empty: nothing is written to disk. false + reason: the arena is below two slots, or the directory is
+  // refused (the file store's own rules).
+  struct RamRegion {
+    void *p = nullptr;
+    size_t bytes = 0;
+  };
+  bool open_ram(const std::vector<RamRegion> &regions, size_t chunk_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err);
+  bool open_ram(const std::vector<RamRegion> &regions, size_t chunk_bytes, const std::vector<std::string> &fs_dirs, uint64_t fs_cap, std::string *err);
+  bool ram() const { return ram_; }
+  bool has_fs() const { return !dir_.empty(); }  // a directory is open (the file store, or the secondary tier of the RAM one)
+  const std::vector<std::string> &dirs() const { return dirs_; }
+  KvCpuTierStats cpu_stats() const;              // the RAM tier's gauges and counters (vllm:kv_offload_cpu_*); on = false without one
   // closed again (the files stay; a later open sweeps them). The same rule: no writer running over it.
   void close();
   bool is_open() const { return open_.load(std::memory_order_acquire); }
@@ -144,24 +303,44 @@ class KvSpill {
     ~Out() { close(); }  // an exception between open() and finish() leaves no fd and no .tmp behind
     Out(const Out &) = delete;
     Out &operator=(const Out &) = delete;
-    bool open(class KvSpill &s, const Meta &m, std::string *err);
+    // On a RAM store the record goes to arena slots (`to_file` writes it as a file instead: the demotion of a record the
+    // arena gave up, on a store that has the file-system tier behind it).
+    bool open(class KvSpill &s, const Meta &m, std::string *err, bool to_file = false);
     bool write(const void *data, size_t bytes);
+    // A file record written out of order from several threads: `bytes` of payload at payload offset `off` (pwrite; safe to
+    // call concurrently for disjoint ranges). The caller sums the CRCs (kv_crc32_combine) and gives the whole's size and CRC to
+    // set_payload() before finish(). Not for arena records.
+    bool write_at(uint64_t off, const void *data, size_t bytes);
+    void set_payload(uint64_t total_bytes, uint32_t crc) {
+      off_ = total_bytes;
+      crc_ = crc;
+    }
+    // The record's whole size, when the caller knows it before it writes (a KV image: pages x bytes per page; a snapshot): on a RAM
+    // store takes every slot it needs now, evicting for them once, and false = it cannot fit and NOTHING was evicted for it, so
+    // a record bigger than the pool does not wear the pool away piece by piece. A file store: true, nothing to do. A record that
+    // grows past what was reserved takes its further slots as it writes.
+    bool reserve(uint64_t total_bytes);
     // fsync, rename into place, enforce the cap. a record whose Meta::companion the store no longer holds is
     // not committed (false, the .tmp removed): its partner is gone and it would resume nothing. Nor is one whose
     // `abandon` flag is set by the time it would enter the catalog (KvSpillWriter: the engine dropped it during its
     // fsync), so it evicts nothing under the cap.
     bool finish(std::string *err, const std::atomic<bool> *abandon = nullptr);
     void close();                   // the file descriptor, and the .tmp when finish() never ran
-    bool active() const { return fd_ >= 0; }
+    bool active() const { return fd_ >= 0 || ram_open_; }
     uint64_t written() const { return off_; }
 
    private:
+    bool write_ram(const void *data, size_t bytes);
+    bool finish_ram(std::string *err, const std::atomic<bool> *abandon);
+    friend class KvSpill;
     class KvSpill *sp_ = nullptr;
     Meta m_;
     int fd_ = -1;
     uint64_t off_ = 0;
     uint32_t crc_ = 0;
     std::string tmp_, final_;
+    bool ram_open_ = false;         // a record being written to arena slots
+    std::vector<uint32_t> chunks_;  // its slots, in order
   };
 
   // Chunked read of one record. open() reads and checks the header; read() fills the caller's buffer with payload bytes
@@ -176,17 +355,27 @@ class KvSpill {
     size_t read(void *data, size_t bytes);
     bool finish(std::string *err);
     void close();
-    bool active() const { return fd_ >= 0; }
+    bool active() const { return fd_ >= 0 || ram_pinned_ || staged_; }
+    bool in_ram() const { return ram_pinned_; }  // the open record is in arena slots (else a file)
+    // where the open record's bytes come from: the arena, staging (a demotion being written, or a file read ahead), or the
+    // file itself (this read is then the tier's file I/O)
+    enum class Source { kNone, kArena, kStaged, kFile };
+    Source source() const { return ram_pinned_ ? Source::kArena : staged_ ? Source::kStaged : fd_ >= 0 ? Source::kFile : Source::kNone; }
 
    private:
+    friend class KvSpill;
     class KvSpill *sp_ = nullptr;
     Meta m_;
     int fd_ = -1;
+    std::shared_ptr<KvStaged> staged_;  // a record held in staging: read from there, the file (if any) untouched
+    bool ram_pinned_ = false;       // a record in arena slots, pinned against eviction while it is read
+    std::vector<uint32_t> chunks_;  // its slots (a copy: the catalog's list does not change while the record is pinned)
     uint64_t off_ = 0;
     uint32_t want_ = 0;  // the payload CRC the header carries
     uint32_t fold_ = 0;  // the CRC of the bytes read so far
     bool short_read_ = false;  // the file ended before the payload it claims
     std::string path_;
+    bool open_file(class KvSpill &s, uint64_t key, Meta *m, std::string *err);  // open()'s file branch (the read-ahead's too)
   };
 
   bool has(uint64_t key) const;                        // the store holds a record with this key
@@ -210,11 +399,39 @@ class KvSpill {
   static uint32_t crc32_bytewise(uint32_t crc, const void *data, size_t bytes);
 
  private:
+  using Clock = std::chrono::steady_clock;
+  static double now_s() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
   struct Entry {
     Meta m;
     uint64_t seq = 0;  // save order (the cap evicts the lowest first)
+    // the RAM backend: the record lives in these arena slots (`ram`), not in a file. `readers` pin it against eviction
+    // (a reload in flight); `demoting` marks one whose file is being written (the eviction that chose it is its owner).
+    bool ram = false;
+    std::vector<uint32_t> chunks;
+    int readers = 0;
+    bool demoting = false;
+    bool used = false;           // a reload asked for it at least once (vllm's ever_used)
+    double ready_s = 0, demand_s = 0;  // when it became readable / its last demand (steady clock, seconds)
+    // The NVMe tier's staging. `staged`: a demotion's copy, the record's only home until its file commits (readable meanwhile;
+    // the entry is not a file yet, and no file name for it is visible). `pre`: a file record's bytes read ahead (the file stays).
+    std::shared_ptr<KvStaged> staged, pre;
   };
+  // ---- the RAM backend's arena (all under mu_ unless noted) ----
+  // Takes `n` free slots into *out, evicting (or demoting) records until there are enough; keep_a / keep_b are records that
+  // may not be touched (the companion of the record being written). Called WITHOUT mu_ held (demotion writes files).
+  bool ram_reserve(size_t n, uint64_t keep_a, uint64_t keep_b, std::vector<uint32_t> *out);
+  void ram_give_back(std::vector<uint32_t> &slots);          // takes mu_
+  void ram_free_locked(std::vector<uint32_t> &slots);        // the caller holds mu_
+  void ram_note_evict_locked(const Entry &e, bool demoted);  // the eviction counters and age histograms
+  bool demote(uint64_t key);                                 // writes the record's slots to a file; no lock held on entry
+  // The asynchronous demotion (set_io with writer threads): the record's slots are copied into staging (the one cost the
+  // saving thread pays), the slots go back to the pool at once, and the writer threads write the file and commit it; until
+  // then the record is readable from staging. false = nothing was staged (the queue or the staging is full): the caller drops
+  // the record and counts it. No lock held on entry.
+  bool demote_async(uint64_t key);
+  unsigned char *slot(uint32_t i) const { return chunk_ptr_[i]; }
   std::string path_of(const Meta &m) const;
+  const std::string &dir_of(uint64_t key) const { return dirs_[static_cast<size_t>(key % dirs_.size())]; }
   bool path_of_key(uint64_t key, std::string *p) const;
   void note_bytes(int64_t delta) { st_.bytes = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(st_.bytes) + delta)); }
   // enforce_cap's body; the caller holds mu_. The victims leave the catalog here; their paths go to *gone, for the
@@ -226,8 +443,25 @@ class KvSpill {
     ++(st_.*field);
   }
 
+  bool open_dir(const std::vector<std::string> &dirs, uint64_t cap_bytes, std::string *err);  // open()'s body after the close
+
   std::atomic<bool> open_{false};
-  std::string dir_;
+  std::string dir_;                 // the first directory (the store's own: index.bin lives there)
+  std::vector<std::string> dirs_;   // every directory, records striped by key; empty without the file tier
+  // the I/O workers (set_io): the pools are created by set_io and live until shutdown_io; the counters are under mu_
+  KvIoConfig io_;
+  std::unique_ptr<KvIoPool> wpool_, rpool_;
+  KvStagePool wstage_, rstage_;
+  uint64_t wq_records_ = 0, wq_bytes_ = 0;  // demotions in flight, the staging they hold (under mu_)
+  uint64_t rq_inflight_ = 0;                 // read-aheads being read (under mu_)
+  std::condition_variable idle_cv_;          // signalled when a demotion or a read-ahead settles (drain())
+  // the RAM backend (open_ram): the arena's slots, the free ones, the slots pinned by a write / a read in flight, the counters
+  bool ram_ = false;
+  size_t chunk_ = 0;
+  std::vector<unsigned char *> chunk_ptr_;
+  std::vector<uint32_t> free_;
+  uint64_t write_pinned_ = 0, read_pinned_ = 0;
+  KvCpuTierStats cs_;
   uint64_t cap_ = 0;
   uint64_t seq_ = 0;
   uint64_t max_key_ = 0;  // the highest key written or found (next_key() hands out the next one)
@@ -379,6 +613,22 @@ class KvSpillWriter {
 
   // The engine side of one record.
   bool begin(const KvSpill::Meta &m);                  // m.key becomes pending; false (nothing begun): key 0 or not running
+  // begin() with admission, for an engine thread that must never wait: the record is taken only when `need_chunks` staging
+  // chunks are free now (so every take() of it is answered at once) and fewer than the queue depth's records are pending;
+  // otherwise nothing is begun, the drop is counted (Stats::dropped) and false returned: the record is not stored.
+  bool begin(const KvSpill::Meta &m, size_t need_chunks);
+  void set_queue_depth(size_t n) {  // records pending at most (0 = no bound)
+    std::lock_guard<std::mutex> lk(mu_);
+    depth_ = n;
+  }
+  size_t pending_records() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_.size();
+  }
+  size_t free_chunks() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return free_.size();
+  }
   // abort() of a record that did not fail cancels it, so its chunks still queued are not written.
   unsigned char *take(double *wait_ms = nullptr);      // a free chunk (blocks while every chunk is queued)
   void put(unsigned char *chunk, size_t bytes);        // the next `bytes` of the open record's payload, in order
@@ -410,8 +660,10 @@ class KvSpillWriter {
   struct Stats {
     uint64_t records = 0, failed = 0, cancelled = 0, unlinks = 0, bytes = 0;
     uint64_t chunks = 0;  // staging chunks the data thread wrote
+    uint64_t dropped = 0;  // records refused at begin(m, need) for want of staging or queue depth (backpressure)
 
-    double write_ms = 0, commit_ms = 0, max_commit_ms = 0;  // write() + CRC; fsync + rename + dir fsync + cap
+    // write() + CRC summed over the writer threads (the file time, not the wall time); fsync + rename + dir fsync + cap
+    double write_ms = 0, commit_ms = 0, max_commit_ms = 0;
   };
   Stats stats() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -436,8 +688,26 @@ class KvSpillWriter {
     uint64_t bytes = 0;
     std::string unlink;
   };
+  // One record on its way to the file: the data thread hands each staging chunk to the writer pool as a task (pwrite at the
+  // chunk's payload offset, its CRC on the worker); when the record has ended and every task is back, its CRC is the
+  // combination of the chunks' and it goes to the commit thread, in begin() order (a KV image never commits before its snapshot).
+  struct Rec {
+    std::unique_ptr<KvSpill::Out> out;
+    uint64_t key = 0, seq = 0, companion = 0;
+    bool open_ok = false;           // the file opened (data thread)
+    uint64_t off = 0;               // the next payload offset (data thread)
+    std::mutex mu;                  // everything below
+    std::vector<std::tuple<uint64_t, uint64_t, uint32_t>> parts;  // (offset, length, crc) of each written chunk
+    int outstanding = 0;
+    bool ended = false, whole = false, bad = false, queued = false, done = false;
+    double write_ms = 0;
+  };
   void push(Op op);
   void push_commit(Commit c);
+  void chunk_task(const std::shared_ptr<Rec> &r, unsigned char *p, size_t n, uint64_t off);
+  void rec_ended(const std::shared_ptr<Rec> &r, bool whole);  // data thread: the record's last op arrived
+  void rec_done(const std::shared_ptr<Rec> &r);                // the last task of an ended record is back: it may commit
+  void flush_commits();                                        // hands finished records to the commit thread, in begin() order
   void flush_part();  // engine side: put_bytes' rolling chunk goes out
   void run_data();
   void run_commit();
@@ -470,6 +740,10 @@ class KvSpillWriter {
   bool stop_data_ = false, stop_commit_ = false, hold_ = false;
   std::atomic<bool> running_{false};
   size_t chunk_bytes_ = 0, nchunks_ = 0;
+  size_t depth_ = 0;                       // records pending at most (0 = no bound)
+  KvIoPool *pool_ = nullptr;               // the store's writer pool, or own_pool_ (one thread) when the store has none
+  std::unique_ptr<KvIoPool> own_pool_;
+  std::deque<std::shared_ptr<Rec>> order_;  // records in begin() order until handed to the commit thread (under mu_)
   Stats st_;
 };
 

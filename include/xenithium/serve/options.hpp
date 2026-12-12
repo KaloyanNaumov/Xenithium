@@ -171,13 +171,25 @@ struct Options {
   int pc_slot_reserve = 1;
 
   // ---- KV offloading (vLLM's flags; core::BatchConfig::kv_spill_*, model/kv_offload_plan.hpp, model/kv_spill.hpp) ----
-  // What the prefix cache's RAM tier gives up goes to a directory and comes back when the conversation returns. 0 / empty =
-  // off. kv_offloading_size is the pinned offload buffer in GiB (vLLM's CPU primary tier size), kv_transfer_config the
-  // connector JSON whose secondary_tiers entry of type "fs" names the directory (model/kv_offload_plan.hpp spells it out).
+  // What the cards give up (a parked conversation evicted for pages, a preempted request) is kept in a pinned host pool and
+  // comes back when the conversation returns. 0 / empty = off. kv_offloading_size is the pool in GiB (vLLM's CPU primary tier
+  // size), kv_transfer_config the connector JSON whose secondary_tiers entry of type "fs" names the directory behind it
+  // (model/kv_offload_plan.hpp spells it out).
   double kv_offloading_size = 0;
   std::string kv_offloading_backend = "native";
   std::string kv_transfer_config;
   int kv_offload_purge = 0;  // 1: empty the tier's directory (records and index) at start
+  // the file-system tier's own switch (the native spelling; the secondary_tiers entry of kv_transfer_config is its alias): a directory
+  // turns it on, independent of kv_offloading_size
+  std::string kv_fs_dir;
+  double kv_fs_gib = 64;           // its byte cap (0 = uncapped)
+  long long kv_fs_records = 0;     // sequences held (0 = no bound)
+  long long kv_fs_min_tokens = 1024;  // shorter sequences are not written
+  // the tier's own I/O: writer and reader threads (vLLM's n_write_threads / n_read_threads), the bound of each side's staging, the queue depth
+  long long kv_fs_write_threads = 16;
+  long long kv_fs_read_threads = 16;
+  long long kv_fs_stage_mib = 4096;
+  long long kv_fs_queue_depth = 16;
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

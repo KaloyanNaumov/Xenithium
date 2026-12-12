@@ -350,10 +350,27 @@ class StepModel {
     (void)key;
     return true;
   }
+  // Read-ahead of the file-tier records of a sequence the engine is about to continue (admission): the model starts the reads on
+  // its reader threads, so the reload at placement is a copy out of memory. Idempotent; a model without the tier ignores it.
+  virtual void spill_prefetch(uint64_t kv_key, uint64_t snap_key) { (void)kv_key, (void)snap_key; }
+  // false while one of the two records is still being written or read ahead: the engine leaves the request waiting rather than
+  // wait for it on the engine thread (the other slots keep stepping). A model without the tier says true.
+  virtual bool spill_ready(uint64_t kv_key, uint64_t snap_key) const {
+    (void)kv_key, (void)snap_key;
+    return true;
+  }
+  // Until the background writers have nothing queued (shutdown's flush: its saves must not be dropped for a full queue).
+  virtual void spill_drain() {}
   // The store's bytes on disk now (its cap's accounting), for the engine's stats.
   virtual uint64_t spill_disk_bytes() const { return 0; }
   // Records the store's cap or record bound removed, for the engine's Stats::spill_evictions.
   virtual uint64_t spill_evictions() const { return 0; }
+  // The CPU primary tier (the store's host-RAM backend): its occupancy gauges and eviction counters, the payload bytes its
+  // records hold, and the KV bytes one token takes over every card (what turns the pool's bytes into tokens). Zero / empty
+  // for a model whose store is the directory alone.
+  virtual model::KvCpuTierStats cpu_tier_stats() const { return {}; }
+  virtual uint64_t spill_ram_bytes() const { return 0; }
+  virtual uint64_t kv_token_bytes() const { return 0; }
   // The store's transfer counters (cumulative): the engine reads them around each save and reload for the offloading
   // metrics (core/kv_offload.hpp).
   virtual KvOffloadIo spill_io() const { return {}; }
@@ -436,6 +453,11 @@ struct BatchConfig {
   // tokens reads the bytes back onto a slot and prefills only its new tail. Off ("") by default: then no part of it runs.
   // The names inside the engine and the store are b-line's (kv_spill_*) so its fixes still diff; the surfaces (flags,
   // settings, log lines, metrics) take vLLM's.
+  // The CPU primary tier (--kv-offloading-size, native backend): the model's store is a pinned host pool of kv_cpu_bytes;
+  // kv_spill_dir, when also named, is the file-system tier behind it. With a pool and no directory nothing is written to disk
+  // and nothing outlives the process (no index file, no shutdown flush).
+  bool kv_cpu_tier = false;
+  uint64_t kv_cpu_bytes = 0;
   std::string kv_spill_dir;
   double kv_spill_gib = 0;    // the cap over the directory (the tier entry's xen_max_bytes); 0 = uncapped
   int kv_spill_records = 64;  // at most this many sequences held on disk (xen_max_records; least recently used first; 0 = no bound)
@@ -871,6 +893,10 @@ class BatchEngine final : public Engine {
   bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start);
   // the model's transfer counters into the stats after a save or a reload, and the bytes the op moved into the size histogram
   void tier2_publish_io(const KvOffloadIo &before, bool store);
+  // The persisted index of the file-system tier ("" without one: the CPU tier alone keeps its index in memory only), and the
+  // CPU tier's housekeeping after a write: records the pool gave up leave the index, and their other half leaves the store.
+  std::string spill_idx_path() const { return cfg_.kv_spill_dir.empty() ? std::string() : cfg_.kv_spill_dir + "/index.bin"; }
+  void tier2_prune_gone();
   bool pc_reserved(int slot, size_t k, int current) const;  // prefix_slot_reserve: slot's snapshot k kept for it
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before

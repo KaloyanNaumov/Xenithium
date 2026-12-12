@@ -3,11 +3,13 @@
 // Decision D1 (runs/2026-W50/2026-12-08-xenithium/decisions.md): the tiers take vLLM's offloading vocabulary. This test
 // holds the list: every series the engine emits for the tier, its type, its labels and its units, against the names in
 // vLLM's own sources (vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py, vllm/v1/kv_offload/tiering/base.py,
-// vllm/v1/metrics/loggers.py: Loom code-vllm-upstream). It also holds what must NOT appear: b-line's old xenithium:kv_spill_*
-// names (this line never emitted them) and vLLM's CPU-tier series (vllm:kv_offload_cpu_*, cell T2: absent until the tier exists).
+// vllm/v1/kv_offload/cpu/{common,spec,manager}.py, vllm/v1/metrics/loggers.py: Loom code-vllm-upstream). It also holds what
+// must NOT appear: b-line's old xenithium:kv_spill_* names (this line never emitted them).
 //   1. tier off: only the external prefix cache counters (vLLM registers them always), no offloading series.
-//   2. tier on: exactly the list below; the tiering series carry tier="1:fs"; counters end in _total, the sizes are
-//      histograms with vLLM's TRANSFER_SIZE_BUCKETS; the config info is one series with value 1 and the tier's keys as labels.
+//   2. CPU tier alone: the transfer series, the vllm:kv_offload_cpu_* gauges / counters / histograms (names, types, labels,
+//      vLLM's buckets), the config info as one tier="0:primary" series; no tiering series, no fs series.
+//   2b. CPU tier with the fs tier behind it: exactly the list below; the tiering series carry tier="1:fs"; counters end in
+//      _total, the sizes are histograms with vLLM's TRANSFER_SIZE_BUCKETS; the config info is two series (0:primary, 1:fs).
 //   3. the values are the Stats fields (bytes, seconds, queries, hits).
 //   4. the exposition parses: every sample line belongs to a # TYPE of its base name, counters never decrease name types.
 // No GPU, no server, no network.
@@ -82,7 +84,29 @@ const Sample *find(const Parsed &p, const std::string &name, const std::string &
 core::Stats sample_stats() {
   core::Stats st;
   st.kv_offload.on = true;
+  st.kv_offload.ram_on = true;
+  st.kv_offload.fs_on = true;
   st.kv_offload.cpu_kv_cache_size_bytes = 8ull << 30;
+  st.kv_offload.cpu_num_chunks = (8ull << 30) / (2ull << 20);
+  st.kv_offload.cpu_blocks_per_chunk = 0;
+  st.kv_offload.cpu_kv_cache_size_tokens = 123456;
+  st.cpu_bytes = 777;
+  {  // the pool: 4096 slots, 1024 resident, 64 being written, 32 being read; 100 slots evicted after a reload asked, 300 unasked
+    auto &c = st.kv_cpu;
+    c.on = true;
+    c.chunk_bytes = 2ull << 20;
+    c.num_chunks = 4096;
+    c.resident_chunks = 1024;
+    c.write_pinned_chunks = 64;
+    c.read_pinned_chunks = 32;
+    c.evicted_used_chunks = 100;
+    c.evicted_unused_chunks = 300;
+    c.allocation_size.observe(3);
+    c.allocation_size.observe(3000);
+    c.lifetime_eviction.observe(10);
+    c.idle_before_evict.observe(7);
+    c.time_to_first_demand.observe(0.2);
+  }
   st.kv_offload.n_read_threads = 16;
   st.kv_offload.n_write_threads = 16;
   st.kv_offload.max_bytes = 64ull << 30;
@@ -96,7 +120,12 @@ core::Stats sample_stats() {
                       .tier_read_bytes = 1000000,
                       .tier_write_s = 2.25,
                       .tier_read_s = 0.75,
-                      .stores_dropped = 2};
+                      .stores_dropped = 5,  // (every drop reason; the backpressure series counts only the staging / queue ones)
+                      .backpressure_dropped = 2,
+                      .write_queue_records = 3,
+                      .write_staged_bytes = 3000000,
+                      .read_queue_records = 2,
+                      .read_staged_bytes = 2000000};
   st.kv_offload_store_size.observe(3e6);
   st.kv_offload_store_size.observe(150e6);
   st.kv_offload_store_size.observe(900e6);  // past the last bound: +Inf
@@ -153,18 +182,33 @@ int main() {
       {"vllm:external_prefix_cache_hits_total", "counter"},
       // static configuration
       {"vllm:kv_offload_config_info", "gauge"},
+      // vllm/v1/kv_offload/cpu/common.py CPUOffloadingMetrics (cpu/spec.py declares their kinds)
+      {"vllm:kv_offload_cpu_cache_usage_perc", "gauge"},
+      {"vllm:kv_offload_cpu_cache_write_usage_perc", "gauge"},
+      {"vllm:kv_offload_cpu_cache_read_usage_perc", "gauge"},
+      {"vllm:kv_offload_cpu_cache_retained_perc", "gauge"},
+      {"vllm:kv_offload_cpu_cache_resident_perc", "gauge"},
+      {"vllm:kv_offload_cpu_allocation_size", "histogram"},
+      {"vllm:kv_offload_cpu_chunk_evictions_total", "counter"},
+      {"vllm:kv_offload_cpu_chunk_lifetime_seconds", "histogram"},
+      {"vllm:kv_offload_cpu_chunk_idle_before_evict_seconds", "histogram"},
+      {"vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds", "histogram"},
       // no vLLM counterpart: the engine's own (decision D1)
+      {"xenithium:kv_offload_cpu_bytes", "gauge"},
       {"xenithium:kv_offload_fs_bytes", "gauge"},
       {"xenithium:kv_offload_fs_evictions_total", "counter"},
+      {"xenithium:kv_offload_fs_write_queue_records", "gauge"},
+      {"xenithium:kv_offload_fs_write_staged_bytes", "gauge"},
+      {"xenithium:kv_offload_fs_read_queue_records", "gauge"},
+      {"xenithium:kv_offload_fs_read_staged_bytes", "gauge"},
       {"xenithium:kv_offload_index_moved_total", "counter"},
   };
-  expect(p.type == want, "tier on: exactly the vLLM series and the three xenithium: ones, with their types (" + std::to_string(p.type.size()) + " of " +
+  expect(p.type == want, "both tiers on: exactly the vLLM series and the xenithium: ones, with their types (" + std::to_string(p.type.size()) + " of " +
                              std::to_string(want.size()) + ")");
   for (const auto &[n, t] : want)
     expect(p.type.count(n) == 1 && p.type.at(n) == t, "series " + n + " is a " + t);
   for (const auto &[n, t] : p.type) {
     expect(n.find("kv_spill") == std::string::npos, "no b-line name: " + n);
-    expect(n.find("kv_offload_cpu_") == std::string::npos, "no CPU primary tier series before the tier exists: " + n);
     if (t == "counter") expect(n.size() > 6 && n.compare(n.size() - 6, 6, "_total") == 0, "counter " + n + " ends in _total (the Prometheus client's suffix)");
   }
 
@@ -173,6 +217,8 @@ int main() {
     const bool tiering = x.name.rfind("vllm:kv_offload_tiering_", 0) == 0;
     expect(tiering == (x.labels.find("tier=\"1:fs\"") != std::string::npos) || x.name == "vllm:kv_offload_config_info",
            "sample " + x.name + ": tier=\"1:fs\" exactly on the tiering series");
+    expect(x.labels.find("tier=\"0:primary\"") == std::string::npos || x.name == "vllm:kv_offload_config_info",
+           "sample " + x.name + ": tier=\"0:primary\" only on the config info");
     expect(x.labels.find("model_name=\"m\"") != std::string::npos, "sample " + x.name + " carries the model label");
   }
 
@@ -186,10 +232,32 @@ int main() {
   expect(val("vllm:kv_offload_tiering_write_bytes_total") == 4000000 && val("vllm:kv_offload_tiering_read_bytes_total") == 1000000, "tier write / read bytes");
   expect(val("vllm:kv_offload_tiering_write_time_total") == 2.25 && val("vllm:kv_offload_tiering_read_time_total") == 0.75, "tier write / read time in seconds");
   expect(val("vllm:kv_offload_tiering_chunk_queries_total") == 7 && val("vllm:kv_offload_tiering_chunk_hits_total") == 3, "chunk queries and hits");
-  expect(val("vllm:kv_offload_tiering_backpressure_stores_dropped_total") == 2, "stores dropped");
+  expect(val("vllm:kv_offload_tiering_backpressure_stores_dropped_total") == 2, "stores dropped for back-pressure (staging or queue full), not every failed save");
+  expect(val("xenithium:kv_offload_fs_write_queue_records") == 3 && val("xenithium:kv_offload_fs_write_staged_bytes") == 3000000 &&
+             val("xenithium:kv_offload_fs_read_queue_records") == 2 && val("xenithium:kv_offload_fs_read_staged_bytes") == 2000000,
+         "the writers' and readers' queue gauges");
   expect(val("vllm:external_prefix_cache_queries_total") == 9000 && val("vllm:external_prefix_cache_hits_total") == 4096, "external prefix cache tokens");
   expect(val("xenithium:kv_offload_fs_bytes") == 123456 && val("xenithium:kv_offload_fs_evictions_total") == 5 && val("xenithium:kv_offload_index_moved_total") == 1,
          "the engine's own series");
+
+  // the CPU tier's gauges divide by the pool's slots (4096): usage = (64 + 32) / 4096, resident = 1024 / 4096
+  expect(val("vllm:kv_offload_cpu_cache_usage_perc") == 96.0 / 4096 && val("vllm:kv_offload_cpu_cache_write_usage_perc") == 64.0 / 4096 &&
+             val("vllm:kv_offload_cpu_cache_read_usage_perc") == 32.0 / 4096,
+         "cpu cache usage / write / read: pinned slots over the pool's slots (vLLM: usage = write + read)");
+  expect(val("vllm:kv_offload_cpu_cache_resident_perc") == 0.25 && val("vllm:kv_offload_cpu_cache_retained_perc") == 0, "cpu cache resident 0.25, retained 0 (no leases)");
+  expect(val("vllm:kv_offload_cpu_chunk_evictions_total", "ever_used=\"true\"") == 100 && val("vllm:kv_offload_cpu_chunk_evictions_total", "ever_used=\"false\"") == 300,
+         "cpu chunk evictions split by ever_used (vLLM's label)");
+  expect(val("vllm:kv_offload_cpu_chunk_lifetime_seconds_count", "reason=\"eviction\"") == 1, "chunk lifetime carries reason=\"eviction\" (vLLM's label)");
+  expect(val("vllm:kv_offload_cpu_chunk_idle_before_evict_seconds_count") == 1 && val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_count") == 1 &&
+             val("vllm:kv_offload_cpu_allocation_size_count") == 2,
+         "the other CPU histograms hold their observations");
+  expect(val("vllm:kv_offload_cpu_allocation_size_bucket", "le=\"4.0\"") == 1 && val("vllm:kv_offload_cpu_allocation_size_bucket", "le=\"4096.0\"") == 2,
+         "allocation size uses vLLM's buckets (1, 4, 16, ... 262144): 3 lands in 4, 3000 in 4096");
+  expect(val("vllm:kv_offload_cpu_chunk_lifetime_seconds_bucket", "le=\"15.0\"") == 1 && val("vllm:kv_offload_cpu_chunk_lifetime_seconds_bucket", "le=\"5.0\"") == 0,
+         "chunk age uses vLLM's buckets (1, 5, 15, 30, ... 86400): 10 s lands in 15");
+  expect(val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_bucket", "le=\"0.5\"") == 1 && val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_bucket", "le=\"0.1\"") == 0,
+         "time to first demand uses vLLM's buckets (0.1, 0.5, 1, 5, ...): 0.2 s lands in 0.5");
+  expect(val("xenithium:kv_offload_cpu_bytes") == 777, "the pool's payload bytes");
 
   // the histograms: vLLM's TRANSFER_SIZE_BUCKETS (bytes), cumulative, count and sum
   {
@@ -226,16 +294,65 @@ int main() {
            "prom_le follows floatToGoString on the shapes Python prints");
   }
 
-  // the config info: one series, value 1, the tier's keys as labels
+  // the config info: one series per tier (TieringOffloadingSpec): the primary tier's cpu_ labels, the fs tier's own, value 1; a
+  // label another series owns reads empty
   {
-    size_t n = 0;
-    std::string labels;
+    std::vector<std::string> series;
     for (const Sample &x : p.samples)
-      if (x.name == "vllm:kv_offload_config_info") ++n, labels = x.labels;
-    expect(n == 1 && val("vllm:kv_offload_config_info") == 1, "config info: one series, value 1");
-    for (const char *k : {"cpu_kv_cache_size_bytes=\"8589934592\"", "tier=\"1:fs\"", "tier_type=\"fs\"", "access_mode=\"readwrite\"", "n_read_threads=\"16\"",
+      if (x.name == "vllm:kv_offload_config_info") {
+        series.push_back(x.labels);
+        expect(x.value == 1, "config info series has value 1");
+      }
+    expect(series.size() == 2, "config info: two series with the fs tier on");
+    const std::string prim = series.size() > 0 ? series[0] : "", fsl = series.size() > 1 ? series[1] : "";
+    for (const char *k : {"tier=\"0:primary\"", "cpu_num_chunks=\"4096\"", "cpu_blocks_per_chunk=\"0\"", "cpu_kv_cache_size_bytes=\"8589934592\"",
+                          "cpu_kv_cache_size_tokens=\"123456\"", "tier_type=\"\"", "xen_max_bytes=\"\""})
+      expect(prim.find(k) != std::string::npos, std::string("primary config info label ") + k);
+    for (const char *k : {"tier=\"1:fs\"", "cpu_num_chunks=\"\"", "cpu_kv_cache_size_bytes=\"\"", "tier_type=\"fs\"", "access_mode=\"readwrite\"", "n_read_threads=\"16\"",
                           "n_write_threads=\"16\"", "xen_max_bytes=\"68719476736\"", "xen_max_records=\"64\"", "xen_min_tokens=\"1024\""})
-      expect(labels.find(k) != std::string::npos, std::string("config info label ") + k);
+      expect(fsl.find(k) != std::string::npos, std::string("fs config info label ") + k);
+  }
+
+  // 2. the CPU tier alone: no tiering series, no fs series, one config info series
+  {
+    core::Stats a = sample_stats();
+    a.kv_offload.fs_on = false;  // (the CPU tier's own switch is ram_on)
+    std::string t;
+    server::append_kv_offload_metrics(t, a, label);
+    const Parsed q = parse(t);
+    for (const auto &[n, ty] : q.type) {
+      expect(n.find("kv_offload_tiering_") == std::string::npos, "CPU tier alone: no tiering series: " + n);
+      expect(n.find("kv_offload_fs_") == std::string::npos, "CPU tier alone: no fs series: " + n);
+    }
+    size_t cfg = 0;
+    for (const Sample &x : q.samples)
+      if (x.name == "vllm:kv_offload_config_info") ++cfg;
+    expect(cfg == 1 && q.type.count("vllm:kv_offload_cpu_cache_usage_perc") == 1 && q.type.count("vllm:kv_offload_store_bytes_total") == 1,
+           "CPU tier alone: one config info series, the cpu and transfer series present");
+  }
+
+  // 2c. the file-system tier alone (the T1b store): the tiering and fs series, no cpu series, one config info series (tier="1:fs")
+  {
+    core::Stats a = sample_stats();
+    a.kv_offload.ram_on = false;
+    a.kv_cpu = {};
+    a.cpu_bytes = 0;
+    std::string t;
+    server::append_kv_offload_metrics(t, a, label);
+    const Parsed q = parse(t);
+    for (const auto &[n, ty] : q.type) {
+      expect(n.find("kv_offload_cpu_") == std::string::npos, "fs tier alone: no CPU tier series: " + n);
+    }
+    size_t cfg = 0;
+    std::string lab;
+    for (const Sample &x : q.samples)
+      if (x.name == "vllm:kv_offload_config_info") ++cfg, lab = x.labels;
+    expect(cfg == 1 && lab.find("tier=\"1:fs\"") != std::string::npos && lab.find("tier_type=\"fs\"") != std::string::npos &&
+               lab.find("cpu_num_chunks=\"\"") != std::string::npos,
+           "fs tier alone: one config info series, tier=\"1:fs\", the cpu labels empty");
+    expect(q.type.count("vllm:kv_offload_tiering_write_bytes_total") == 1 && q.type.count("xenithium:kv_offload_fs_bytes") == 1 &&
+               q.type.count("vllm:kv_offload_store_bytes_total") == 1,
+           "fs tier alone: the tiering, fs and transfer series present");
   }
 
   // 4. every sample belongs to a typed base name
