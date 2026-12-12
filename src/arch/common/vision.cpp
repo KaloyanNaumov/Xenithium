@@ -737,7 +737,24 @@ void VisionTower::finish_job(std::unique_ptr<Job> j) {
   finished_.push_back({.tag = j->tag, .times = std::move(j->t)});
 }
 
+// An exception while a part is submitted must not unwind (the caller then frees the VisionInput the copies read, and the
+// store's entry may go) while a queued copy still reads it: every compute queue is waited for first, per-queue errors
+// swallowed (the drain the whole-image encode had).
 bool VisionTower::encode_advance(double budget_ms) {
+  try {
+    return advance_parts(budget_ms);
+  } catch (...) {
+    for (size_t c = 0; c < fab_.size(); ++c) {
+      try {
+        fab_.compute(c).wait();
+      } catch (...) {
+      }
+    }
+    throw;
+  }
+}
+
+bool VisionTower::advance_parts(double budget_ms) {
   if (jobs_.empty()) throw std::logic_error("vision tower: encode_advance without an encode under way");
   const auto t0 = Clock::now();
   for (const auto &j : jobs_) {

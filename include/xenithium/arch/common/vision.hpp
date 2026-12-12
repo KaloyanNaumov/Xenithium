@@ -166,6 +166,7 @@ class VisionTower {
   // One part of the job (budget_ms <= 0: the rest of it): its next units, whichever fit; false once it cannot take
   // another this part. Called for every job in turn, so units of jobs on other cards are queued between its own.
   bool step_job(Job &j, double budget_ms);
+  bool advance_parts(double budget_ms);  // encode_advance's work; encode_advance waits every queue when it throws
   void finish_job(std::unique_ptr<Job> j);
 
   Fabric &fab_;
