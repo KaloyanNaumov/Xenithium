@@ -334,6 +334,12 @@ class StepModel {
   // snap_fork maps dst's pages below the snapshot onto the source's (refcounted) and accepts a dst holding fewer pages
   // than that (BatchConfig::prefix_fork_unshared then reserves the rest after the fork)
   virtual bool kv_fork_shares() const { return false; }
+  // The Han mask (SamplingParams::cjk_mask). han_mask(bits): the denied ids of the vocabulary (bit t of word t / 64: the
+  // logits row's length) go to the model, before the first step; false = this model has no mask (the default). Then
+  // han_slot(slot, on) at every admission of a request on the slot (a fresh one and a resumed one): the rows of that
+  // slot's sequence have their denied ids taken out of every pick (the target's; a drafter proposing one is rejected).
+  virtual bool han_mask(const std::vector<uint64_t> &bits) { (void)bits; return false; }
+  virtual void han_slot(int slot, bool on) { (void)slot, (void)on; }
 };
 
 struct BatchConfig {

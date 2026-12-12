@@ -119,9 +119,10 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.st.res[0], (void *)k.st.res[1], (void *)k.st.lora[0], (void *)k.st.lora[1], (void *)k.xn, (void *)k.s, (void *)k.gate, (void *)k.out, (void *)k.logits,
-                    (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step, (void *)k.wire.error})
+                    (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step, (void *)k.wire.error, (void *)k.han_bits})
       if (p) fab_.release(p);
   if (ids_host_) fab_.release(ids_host_);
+  if (han_host_) fab_.release(han_host_);
 }
 
 void Head::set_ids(const int32_t *ids, int rows) {
@@ -161,9 +162,38 @@ void Head::final_mix_own(int rows, const std::vector<bf16 *> &block) {
   }
 }
 
+void Head::set_han_mask(const std::vector<uint64_t> &bits) {
+  if (bits.empty()) return;
+  const size_t bytes = bits.size() * sizeof(uint64_t);
+  if (static_cast<int64_t>(bits.size()) * 64 < static_cast<int64_t>(vpc_) * static_cast<int64_t>(cards_.size()))
+    throw std::invalid_argument("qwen38 head: the Han mask does not cover the vocabulary");
+  if (!han_host_) {
+    han_host_ = static_cast<uint8_t *>(fab_.alloc_host(4096));
+    std::memset(han_host_, 0, 4096);
+    han_shadow_.assign(kRows, 0);
+  }
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    Card &k = cards_[c];
+    if (!k.han_bits) k.han_bits = static_cast<uint64_t *>(fab_.alloc(c, floored(bytes, kPageFloorBytes)));
+    fab_.compute(c).memcpy(k.han_bits, bits.data(), bytes).wait();
+  }
+}
+
+void Head::set_han_rows(const uint8_t *flags, int rows) {
+  if (!han_host_) return;
+  if (rows < 1 || rows > buf_rows_) throw std::invalid_argument("qwen38 head: rows");
+  if (std::memcmp(han_shadow_.data(), flags, static_cast<size_t>(rows)) == 0) return;
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // an earlier pick may still read the flags
+  std::memcpy(han_host_, flags, static_cast<size_t>(rows));
+  std::memcpy(han_shadow_.data(), flags, static_cast<size_t>(rows));
+}
+
 void Head::lm_pick(int rows) {
   const size_t C = cards_.size();
   for (size_t c = 0; c < C; ++c) ev_[c].lm = kernels::dense_gemm(fab_.compute(c), rows, cards_[c].out, lm_[c], cards_[c].logits);
+  if (han_host_)
+    for (size_t c = 0; c < C; ++c)
+      kernels::han_mask(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].han_bits, han_host_);
   for (size_t c = 0; c < C; ++c)
     ev_[c].pick = kernels::greedy_pick(fab_.compute(c), cards_[c].logits, vpc_, rows, vpc_, static_cast<int>(c) * vpc_, cards_[c].scratch,
                                        C > 1 ? &cards_[c].wire : nullptr, cards_[c].tokens, &ev_[c].chunks);

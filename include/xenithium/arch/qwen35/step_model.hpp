@@ -155,6 +155,8 @@ class StepModelAdapter final : public core::StepModel {
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   // coupled drafts for sampled requests (MTP and DFlash)
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
+  bool han_mask(const std::vector<uint64_t> &bits) override { return m_.set_han_mask(bits), true; }
+  void han_slot(int slot, bool on) override { m_.set_han_slot(slot, on); }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }  // DDTree
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;

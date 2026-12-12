@@ -1445,6 +1445,11 @@ void Model::pf_finish() {
       k::copy_by_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
+    if (head_->han_mask_on()) {  // the prompt's rows (the last one's pick is the first token) carry the slot's Han flag
+      uint8_t han_rows[4];
+      std::fill_n(han_rows, rows, han_of(R.slot));
+      head_->set_han_rows(han_rows, rows);
+    }
     head_->lm_pick(rows);
     head_->wait();
     if (on_rows) on_rows(row_base + 4 * s, rows);

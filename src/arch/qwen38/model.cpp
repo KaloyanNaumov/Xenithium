@@ -1686,6 +1686,12 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
   head_->set_ids(tokens, rows);
+  if (head_->han_mask_on()) {  // each row carries its slot's Han flag (the pick's rows are the segments' rows in order)
+    uint8_t han_rows[Head::kRows];
+    for (int i = 0, r0 = 0; i < ns; r0 += segs[static_cast<size_t>(i)].rows, ++i)
+      std::fill_n(han_rows + r0, segs[static_cast<size_t>(i)].rows, han_of(segs[static_cast<size_t>(i)].slot));
+    head_->set_han_rows(han_rows, rows);
+  }
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept

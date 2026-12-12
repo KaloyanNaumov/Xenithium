@@ -331,6 +331,8 @@ struct ModelOptions {
   // The PLE n-gram table from another checkpoint directory (the bake's int8 rows, or a BF16
   // source's table); empty = the model directory.
   std::string ple_dir;
+  // The n-gram table held in memory by mapping its files: "off" | "map" | "lock" (model::Residency; --ple-resident).
+  std::string ple_resident = "off";
   // Calibration mode (xenithium-bake): no expert store and no placement. Each card holds one
   // layer's routed experts (TP half blobs) in a region the caller fills (calib_set_blobs); every
   // layer's table points there, so only calib_layer() on the layer just loaded is meaningful. Needs
@@ -742,6 +744,18 @@ class Model {
   // T + util::gumbel(key, pos + pass, token)) with inv_t = 1 / T; inv_t 0 = argmax (greedy). Only with the draft
   // vocabulary head (ModelOptions::mtp_vocab); the target's-lm_head path keeps argmax drafts.
   void set_draft_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
+  // The Han mask (text/han_mask; kernels::han_mask in the head's pick): set_han_mask uploads the denied ids to every card
+  // (call it once, before the first step: the step graphs record the launch); set_han_slot(slot, on) = the slot's request
+  // gets the mask (set when the request is admitted; a slot of no request is off). Rows of a slot that is off keep their
+  // logits bit for bit. The drafter is not masked: a drafted denied id is rejected by the target (acceptance only).
+  void set_han_mask(const std::vector<uint64_t> &bits) {
+    head_->set_han_mask(bits);
+    han_slot_.assign(seqs_.size(), 0);
+  }
+  bool han_mask_on() const { return head_->han_mask_on(); }
+  void set_han_slot(int slot, bool on) {
+    if (slot >= 0 && static_cast<size_t>(slot) < han_slot_.size()) han_slot_[static_cast<size_t>(slot)] = on ? 1 : 0;
+  }
   const StepTimes &times() const { return t_; }
   // Step graphs recorded so far and the host time spent recording + finalizing them (ms).
   int graphs_recorded() const { return graphs_n_; }
@@ -1219,6 +1233,8 @@ class Model {
     bool broken = false;              // a prefill call of the slot was aborted (no live resume)
   };
   std::vector<Seq> seqs_;
+  std::vector<uint8_t> han_slot_;  // per slot: its request gets the Han mask (empty while the mask is off)
+  uint8_t han_of(int slot) const { return static_cast<size_t>(slot) < han_slot_.size() ? han_slot_[static_cast<size_t>(slot)] : 0; }
   int slot_ = 0;
   std::vector<int> batch_slots_;    // the last verify's segments (slots, in row order)
   // calibration

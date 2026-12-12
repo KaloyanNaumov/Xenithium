@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -165,6 +166,29 @@ void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int co
     float &x = logits[static_cast<size_t>(r) * ld + c];
     x = x * rec.inv_t + util::gumbel(rec.key, rec.pos + static_cast<uint64_t>(pass), tok);
   });
+}
+
+sycl::event han_mask(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, const uint64_t *denied, const uint8_t *row_flags) {
+  if (rows < 1 || n < 1 || ld < n || col_base < 0 || !denied || !row_flags) throw std::invalid_argument("han_mask: shape");
+  const int chunks = pick_chunks(n);
+  return q.parallel_for<class HanMaskK>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks) * kPickItems}, {1, kPickItems}),
+                                        [=](sycl::nd_item<2> it) {
+    const int r = static_cast<int>(it.get_group(0)), ch = static_cast<int>(it.get_group(1)), lid = static_cast<int>(it.get_local_id(1));
+    if (row_flags[r] == 0) return;  // the whole group: its row keeps its logits
+    const int c0 = ch * kPickChunk, c1 = sycl::min(n, c0 + kPickChunk);
+    float *row = logits + static_cast<size_t>(r) * ld;
+    for (int c = c0 + lid; c < c1; c += kPickItems) {
+      const uint32_t id = static_cast<uint32_t>(col_base + c);
+      if ((denied[id >> 6] >> (id & 63)) & 1u) row[c] = -std::numeric_limits<float>::infinity();
+    }
+  });
+}
+
+void han_mask_ref(float *row, int n, int col_base, const uint64_t *denied) {
+  for (int c = 0; c < n; ++c) {
+    const uint32_t id = static_cast<uint32_t>(col_base + c);
+    if ((denied[id >> 6] >> (id & 63)) & 1u) row[c] = -std::numeric_limits<float>::infinity();
+  }
 }
 
 // ---- the two-stage lm_head's shortlist ----

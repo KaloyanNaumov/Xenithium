@@ -64,6 +64,10 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  // The Han mask (text/han_mask): the target's picks of this request never take a Han token. The server resolves it per
+  // request (the flag, the default, the auto rule) and the model applies it on the device (StepModel::han_slot): the
+  // device pick stays the device pick (greedy() is unchanged). A model without the mask ignores it.
+  bool cjk_mask = false;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
