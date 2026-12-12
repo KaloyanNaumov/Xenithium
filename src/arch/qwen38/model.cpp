@@ -1199,7 +1199,10 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
 void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank) {
   ls_.kv_lend = "off";
   if (!opt.kv_lend) return;
-  auto refuse = [&](const std::string &why) { ls_.kv_lend = "off (" + why + ")"; };
+  auto refuse = [&](const std::string &why) {
+    for (auto &v : lend_buf_) v.clear();
+    ls_.kv_lend = "off (" + why + ")";
+  };
   if (!kvp_.shared()) return refuse("needs the shared KV pool");
   if (opt.kv_pool_scramble) return refuse("the pool is scrambled");
   if (!opt.moe_tp || !experts_) return refuse("needs the expert TP layout");
@@ -1208,9 +1211,13 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   std::vector<size_t> pb;
   for (int c = 0; c < nc_; ++c) {
     std::vector<size_t> bytes;
+    bool misaligned = false;
     auto add = [&](void *p, size_t b) {
       if (!p || b == 0) return;
-      if (reinterpret_cast<uintptr_t>(p) % 4096) throw std::logic_error("qwen38 model: a KV pool buffer is not 4 KiB aligned");
+      if (reinterpret_cast<uintptr_t>(p) % 4096) {
+        misaligned = true;
+        return;
+      }
       lend_buf_[c].push_back(static_cast<uint8_t *>(p));
       bytes.push_back(b);
     };
@@ -1228,6 +1235,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
       sh.kv = opt_.mtp_kv;
       add_cache(mtp_->cards[static_cast<size_t>(c)].qc, sh);
     }
+    if (misaligned) return refuse("a KV pool buffer is not 4 KiB aligned");
     if (c == 0) pb = bytes;
     else if (bytes != pb) return refuse("the cards' pools differ");
   }
@@ -1327,6 +1335,7 @@ bool Model::lend_raise(int short_pages) {
     for (int c = 0; c < nc_; ++c) {
       fab_.compute(c).wait();
       if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+      fab_.copy(static_cast<size_t>(c)).wait();
     }
   }
   const int per = experts_->per_card();
@@ -1365,8 +1374,17 @@ int Model::lend_pending() const {
 int Model::lend_idle(int max_blobs) {
   const int n = std::min(lend_pending(), std::max(0, max_blobs));
   if (n <= 0) return 0;
-  // Quiesce any in-flight expert-exchange round (and wait bcs) so lend_n_ / lend_cand_ / x.vram never race.
-  if (xpl_) exchange_quiesce(true);
+  // Quiesce any in-flight expert-exchange round (and drain compute/side/bcs queues) before lowering kvp_.limit_
+  // and reusing top KV pages for lend_copy().
+  if (xpl_) {
+    exchange_quiesce(true);
+  } else {
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(c).wait();
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait();
+      fab_.copy(static_cast<size_t>(c)).wait();
+    }
+  }
   const auto t0 = std::chrono::steady_clock::now();
   // the limit first (above the held pages: no KV there now; kernels still in flight on freed pages run before the copies
   // on the same in-order queues), then the copies, then the table
@@ -2885,6 +2903,8 @@ void Model::exchange_apply(int c, const XUpd *u, int n) {
 void Model::exchange_step_stage1() {
   const int per = experts_->per_card();
   const size_t S = experts_->stride();
+  const size_t spares = x_spare_mem_[0].size();
+  if (xr_.size() > spares) throw std::logic_error("qwen38 exchange: batch exceeds spare capacity");
   auto lent_at = [&](int k, int c) -> uint8_t * {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
@@ -2898,7 +2918,13 @@ void Model::exchange_step_stage1() {
       u[m++] = {x.spare[c], static_cast<uint32_t>(e), 0u};
       experts_->relocate(c, x.layer, x.cold, x.spare[c], true);
       if (!tab_host_[c].empty()) tab_host_[c][e] = x.spare[c];
-      if (!cold_host_[c].empty()) cold_host_[c][e] = 0, cold_orig_[c][e] = 0;
+      if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
+      if (!cold_orig_[c].empty()) cold_orig_[c][e] = 0;
+      if (pf_run_ && pf_run_->fetch) {
+        Card &K = *cards_[static_cast<size_t>(c)];
+        if (K.pf.htab) K.pf.htab[e] = x.spare[c];
+        if (K.pf.hflag) K.pf.hflag[e] = 0;
+      }
     }
     exchange_apply(c, u, m);
   }
@@ -2925,16 +2951,18 @@ void Model::exchange_step_stage1() {
   xr_stage_ = 2;
 }
 
+// Precondition: caller (exchange_tick / exchange_quiesce) verified fab_.copy(c) finished Stage 1's copy_batch.
 void Model::exchange_step_stage2() {
   const int per = experts_->per_card();
   const size_t spares = x_spare_mem_[0].size();
+  if (xr_.size() > spares) throw std::logic_error("qwen38 exchange: batch exceeds spare capacity");
   auto lent_at = [&](int k, int c) -> uint8_t * {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
   };
   // the hot experts' entries to their host slots (or their lent slot), their VRAM slots to the spares
   for (int c = 0; c < nc_; ++c) {
-    XUpd *u = x_upd_[c] + spares;
+    XUpd *u = x_upd_[c] + spares;  // x_upd_[c] holds [2][spares]: stage 1 [0..spares), stage 2 [spares..2*spares)
     int m = 0;
     for (const XSwap &x : xr_) {
       const size_t e = static_cast<size_t>(x.layer) * per + x.hot;
@@ -2942,9 +2970,16 @@ void Model::exchange_step_stage2() {
       const bool lent = k >= 0 && k < lend_n_;
       uint8_t *at = lent ? lent_at(k, c) : x.host[c];
       u[m++] = {at, static_cast<uint32_t>(e), lent ? 0u : 1u};
+      // Record the expert's home pinned host slot (not lent_at) so a later lend_raise() restores x.host[c].
       experts_->relocate(c, x.layer, x.hot, x.host[c], false);
       if (!tab_host_[c].empty()) tab_host_[c][e] = at;
-      if (!cold_host_[c].empty()) cold_host_[c][e] = lent ? 0 : 1, cold_orig_[c][e] = 1;
+      if (!cold_host_[c].empty()) cold_host_[c][e] = lent ? 0 : 1;
+      if (!cold_orig_[c].empty()) cold_orig_[c][e] = 1;
+      if (pf_run_ && pf_run_->fetch) {
+        Card &K = *cards_[static_cast<size_t>(c)];
+        if (K.pf.htab) K.pf.htab[e] = at;
+        if (K.pf.hflag) K.pf.hflag[e] = lent ? 0 : 1;
+      }
     }
     exchange_apply(c, u, m);
   }
