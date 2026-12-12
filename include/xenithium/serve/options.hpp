@@ -19,6 +19,7 @@ struct Options {
   std::string host = "0.0.0.0";
   int port = 8000;
   std::string served_name = "xenithium";
+  std::string model_alias;  // comma-separated extra names a request's "model" may carry besides served_name; empty = none
   bool stub = false;  // GPU-less scripted engine behind the real server
   // --plan [idle]: print the load's memory plan as JSON (no model load) and exit, on the cards' free VRAM now (measured)
   // or on idle cards (the card table's figure: a launch that first stops the server holding them, the gates)

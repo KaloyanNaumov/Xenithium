@@ -44,6 +44,14 @@ constexpr Setting kEntries[] = {
          "`empty`  the checkpoint's folder name\n"
          "\n"
          "Note: a request that names another model gets HTTP 404."},
+    {.key = "XEN_MODEL_ALIAS", .flag = "--model-alias", .label = "Model aliases", .group = Group::model_network, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::model_alias>(), .value_hint = "A,B", .stub_reads = true, .file = FileScope::model,
+     .brief = "Extra model names the server answers to, besides the served name: a comma-separated list.\n"
+         "\n"
+         "`empty`  none: only the served name is accepted\n"
+         "`a list`  each name is listed in `/v1/models` and accepted as the \"model\" of a request and in `/v1/models/{id}`\n"
+         "\n"
+         "Note: use it when a gateway routes by a model name other than the served one."},
     {.key = "XEN_CHAT_TEMPLATE", .flag = "--chat-template", .label = "Chat template", .group = Group::model_network, .kind = Kind::text,
      .bounds = {.choices = kChatTemplateChoices, .empty_ok = true}, .bind = bind<&serve::Options::chat_template>(),
      .value_hint = "auto|builtin|jinja|FILE", .stub_reads = true, .file = FileScope::model,

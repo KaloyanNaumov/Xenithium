@@ -1094,9 +1094,9 @@ struct Server::Impl final : core::EventSink {
     if (p == "/v1/models") return send_json(c, 200, models_body(), ka, head);
     if (p.rfind("/v1/models/", 0) == 0) {  // retrieve one model
       const std::string id = p.substr(std::strlen("/v1/models/"));
-      if (id != engine.model().name)
+      if (!model_ok(id))
         return send_error(c, {404, "The model `" + id + "` does not exist.", "NotFoundError", "model"}, ka);
-      return send_json(c, 200, model_body(), ka, head);
+      return send_json(c, 200, model_body(id), ka, head);
     }
     if (p == "/metrics") {
       const std::string body = metrics_body();
@@ -1385,10 +1385,16 @@ struct Server::Impl final : core::EventSink {
     return s + "}";
   }
 
-  std::string model_body() const {
+  // Whether a name is the served model's: its own or one of the aliases.
+  bool model_ok(const std::string& name) const {
+    return name == engine.model().name || std::find(cfg.model_aliases.begin(), cfg.model_aliases.end(), name) != cfg.model_aliases.end();
+  }
+
+  // The model's entry under `id`: its name or an alias (the root stays the served name).
+  std::string model_body(const std::string& id) const {
     const auto& m = engine.model();
     std::string s = "{\"id\":";
-    json::write_string(m.name, s);
+    json::write_string(id, s);
     s += ",\"object\":\"model\",\"created\":";
     append_int(s, static_cast<long long>(std::time(nullptr)));
     s += ",\"owned_by\":\"xenithium\",\"root\":";
@@ -1484,7 +1490,12 @@ struct Server::Impl final : core::EventSink {
 
   std::string models_body() const {
     std::string s = "{\"object\":\"list\",\"data\":[";
-    s += model_body();
+    s += model_body(engine.model().name);
+    for (const std::string& a : cfg.model_aliases) {
+      if (a == engine.model().name) continue;
+      s += ",";
+      s += model_body(a);
+    }
     s += "]}";
     return s;
   }
@@ -1838,7 +1849,7 @@ struct Server::Impl final : core::EventSink {
     }
 
     const auto& model = engine.model();
-    if (const std::string* m = r.get_string("model"); m && !m->empty() && *m != model.name)
+    if (const std::string* m = r.get_string("model"); m && !m->empty() && !model_ok(*m))
       return send_error({404, "The model `" + *m + "` does not exist.", "NotFoundError", "model"});
 
     ApiError err;

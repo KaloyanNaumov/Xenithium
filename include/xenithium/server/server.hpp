@@ -110,6 +110,9 @@ struct DecodeFloor {
 [[nodiscard]] std::optional<DecodeFloor> decode_floor_of(double step_bytes, double bandwidth_gbs, BandwidthSource source);
 
 struct Config {
+  // Extra names a request's "model" may carry and GET /v1/models/{id} answers to, besides the engine's model name; each
+  // is listed in GET /v1/models. Empty = only the engine's name.
+  std::vector<std::string> model_aliases;
   std::string host = "0.0.0.0";  // every interface: reachable from the LAN
   int port = 8000;  // 0 = pick a free port (tests)
   int backlog = 1024;

@@ -6028,6 +6028,40 @@ void test_api_keys(const std::string &tokdir) {
          "keys: a rewrite that does not parse keeps the keys read before");
 }
 
+// --model-alias: extra names the server answers to. The served name and every alias are listed in /v1/models, retrievable
+// at /v1/models/{id} and accepted as a request's "model"; any other name gets 404; without aliases nothing changes.
+void test_model_alias(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr,
+               [](xenithium::server::Config &cfg) { cfg.model_aliases = {"alias-a", "alias-b"}; });
+  const int port = r.srv->port();
+  auto chat_with = [&](const std::string &model) {
+    return raw_call(port, "POST", "/v1/chat/completions", {}, "{\"model\":\"" + model + "\"," + kChatBody.substr(1) + ",\"max_tokens\":3}");
+  };
+  const json::Value list = json_of(raw_call(port, "GET", "/v1/models"));
+  const json::Value *d = list.get_array("data");
+  expect(d && d->arr.size() == 3 && str_at(d->arr[0], {"id"}) == "test-model" && str_at(d->arr[1], {"id"}) == "alias-a" &&
+             str_at(d->arr[2], {"id"}) == "alias-b" && str_at(d->arr[2], {"root"}) == "test-model",
+         "alias: /v1/models lists the served name, then each alias with the served name as its root");
+  expect(raw_call(port, "GET", "/v1/models/alias-b").status == 200 && raw_call(port, "GET", "/v1/models/test-model").status == 200 &&
+             raw_call(port, "GET", "/v1/models/nope").status == 404,
+         "alias: /v1/models/{id} answers to the served name and each alias, 404 otherwise");
+  expect(chat_with("alias-a").status == 200 && chat_with("test-model").status == 200 && chat_with("nope").status == 404,
+         "alias: a request's model may be the served name or an alias, any other name gets 404");
+  core::StubEngine stub2(console_stub(tok, 1, 2));
+  Running r2;
+  start_server(r2, stub2, tok, chat.get());
+  const json::Value plain = json_of(raw_call(r2.srv->port(), "GET", "/v1/models"));
+  expect(plain.get_array("data") && plain.get_array("data")->arr.size() == 1 &&
+             raw_call(r2.srv->port(), "GET", "/v1/models/alias-a").status == 404,
+         "alias: without aliases only the served name is listed and accepted");
+}
+
 // The generation trace: "xenithium": {"trace": true} on a chat stream: the drafts and the model's own token of each
 // step in chunks of their own, each with {step, drafted, accepted, source, logprob, t_ms}; the text and usage are the
 // same as without it; a level string or a non-object gets 400; off by default adds nothing.
@@ -6138,6 +6172,7 @@ int main() {
   test_drain(dir);
   test_stop_wait();
   test_api_keys(dir);
+  test_model_alias(dir);
   test_trace(dir);
   test_sse_keepalive(dir);
   std::filesystem::remove_all(dir);
