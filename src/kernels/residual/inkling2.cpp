@@ -278,7 +278,9 @@ sycl::event wide_mix(sycl::queue &q, int T, const WideMix w) {
     const int r = j / w.streams, k = j % w.streams, n = w.n_states;
     float *sl = slot(w.scratch, r, k);
     esimd::simd<float, 16> sv = esimd::block_load<float, 16>(sl + kSlotScores);
-    const esimd::simd<float, kI2MixMaxStates> scores = sv.template select<kI2MixMaxStates, 1>(0);
+    // I2WScoreK writes the first n scores only. The other lanes hold old scratch: they must not reach the softmax's max.
+    esimd::simd<float, kI2MixMaxStates> scores = sv.template select<kI2MixMaxStates, 1>(0);
+    scores.merge(esimd::simd<float, kI2MixMaxStates>(-1e30f), esimd::simd<int32_t, kI2MixMaxStates>(0, 1) >= n);
     const float scale = sv[kI2MixMaxStates];
     const auto mix = mix_weights(scores, n);
     const size_t base = static_cast<size_t>(r) * kWideE;

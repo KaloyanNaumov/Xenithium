@@ -275,30 +275,39 @@ double max_diff(const float *x, const float *y, size_t n) {
   return d;
 }
 
+// --compare-host N: N positions on the card and on the host reference. With --verify-width W > 1 the card runs them as
+// windows of W rows (one forward call each) and the host one row at a time: a row of a window must match its T = 1 row.
 int run_compare_host(const Args &a, Model &gpu, const KldFile &kld) {
   ModelOptions ho = a.opt;
   ho.host_reference = true;
   const std::unique_ptr<Model> host = Model::open(a.model, ho);
   const std::span<const int32_t> toks = kld.tokens(0);
   const int n = std::min<int>(a.compare_host, static_cast<int>(toks.size())), vocab = gpu.vocab();
+  const int W = std::max(1, a.verify_width);
   const size_t e = static_cast<size_t>(gpu.pack().hidden());
-  std::vector<float> lg(static_cast<size_t>(vocab)), lh(static_cast<size_t>(vocab));
+  std::vector<float> lg(static_cast<size_t>(W) * vocab), lh(static_cast<size_t>(vocab));
   gpu.reset(), host->reset();
   std::printf("pos\tid\ttap5\ttap23\ttap41\tfinal\tlogits\ttop_gpu\ttop_host\n");
   int bad = 0;
-  for (int p = 0; p < n; ++p) {
+  for (int p0 = 0; p0 < n; p0 += W) {
+    const int rows = std::min(W, n - p0);
     Taps tg, th;
-    gpu.forward(&toks[static_cast<size_t>(p)], 1, p, lg.data(), 1, &tg);
-    host->forward(&toks[static_cast<size_t>(p)], 1, p, lh.data(), 1, &th);
-    const int ag = first_argmax(lg.data(), vocab), ah = first_argmax(lh.data(), vocab);
-    const double d5 = max_diff(tg.visit5, th.visit5, e), d23 = max_diff(tg.visit23, th.visit23, e);
-    const double d41 = max_diff(tg.visit41, th.visit41, e), df = max_diff(tg.final_norm, th.final_norm, e);
-    const double dl = max_diff(lg.data(), lh.data(), static_cast<size_t>(vocab));
-    bad += ag != ah || !std::isfinite(std::max({d5, d23, d41, df, dl}));
-    std::printf("%d\t%d\t%.3g\t%.3g\t%.3g\t%.3g\t%.3g\t%d\t%d\n", p, toks[static_cast<size_t>(p)], d5, d23, d41, df, dl, ag, ah);
+    gpu.forward(&toks[static_cast<size_t>(p0)], rows, p0, lg.data(), rows, &tg);
+    for (int r = 0; r < rows; ++r) {
+      const int p = p0 + r;
+      host->forward(&toks[static_cast<size_t>(p)], 1, p, lh.data(), 1, &th);
+      const float *row = lg.data() + static_cast<size_t>(r) * vocab;
+      const size_t at = static_cast<size_t>(r) * e;
+      const int ag = first_argmax(row, vocab), ah = first_argmax(lh.data(), vocab);
+      const double d5 = max_diff(tg.visit5 + at, th.visit5, e), d23 = max_diff(tg.visit23 + at, th.visit23, e);
+      const double d41 = max_diff(tg.visit41 + at, th.visit41, e), df = max_diff(tg.final_norm + at, th.final_norm, e);
+      const double dl = max_diff(row, lh.data(), static_cast<size_t>(vocab));
+      bad += ag != ah || !std::isfinite(std::max({d5, d23, d41, df, dl}));
+      std::printf("%d\t%d\t%.3g\t%.3g\t%.3g\t%.3g\t%.3g\t%d\t%d\n", p, toks[static_cast<size_t>(p)], d5, d23, d41, df, dl, ag, ah);
+    }
     std::fflush(stdout);
   }
-  std::printf("rows with a top-1 difference or nonfinite output: %d of %d\n", bad, n);
+  std::printf("rows with a top-1 difference or nonfinite output: %d of %d (windows of %d rows)\n", bad, n, W);
   return bad ? 1 : 0;
 }
 

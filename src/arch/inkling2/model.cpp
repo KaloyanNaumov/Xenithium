@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -783,8 +786,15 @@ class Tp2Model final : public Model {
       ranks_[r] = std::make_unique<DeviceModel>(pack, w, opt, of);
     }
     DeviceModel::release_host_weights(*w, opt.dspark);
+    worker_ = std::thread([this] { work(); });
   }
   ~Tp2Model() override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    worker_.join();
     try { drain(); } catch (const std::exception &e) {
       std::fprintf(stderr, "inkling2: final TP2 drain: %s\n", e.what());
     }
@@ -813,7 +823,6 @@ class Tp2Model final : public Model {
   void forward_retained(const int32_t *ids, int T, int64_t pos, int n_out, Taps *taps) override {
     run(ids, T, pos, n_out, false, taps);
     if (n_out > 0) pick(n_out);
-    retained_rows_ = n_out;
   }
   void read_picks(int rows, int32_t *ids) override { std::copy_n(picks_.data(), rows, ids); }
   // Sampling after a retained step: the full rows. The ranks still hold their halves of the last step's logits on the card.
@@ -829,22 +838,46 @@ class Tp2Model final : public Model {
   }
 
  private:
-  void run(const int32_t *ids, int T, int64_t pos, int n_out, bool want_logits, Taps *taps) {
-    std::exception_ptr failed1;
-    std::thread rank1([&] {
+  // Rank 1's thread: one job at a time, from run().
+  void work() {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+      cv_.wait(lock, [this] { return stop_ || job_; });
+      if (stop_) return;
+      std::function<void()> job = std::move(job_);
+      job_ = nullptr;
+      lock.unlock();
+      std::exception_ptr failed;
       try {
-        ranks_[1]->forward_rank(ids, T, pos, n_out, want_logits, nullptr);
+        job();
       } catch (...) {
-        failed1 = std::current_exception();
+        failed = std::current_exception();
       }
-    });
+      lock.lock();
+      failed1_ = failed;
+      done_ = true;
+      cv_.notify_all();
+    }
+  }
+  void run(const int32_t *ids, int T, int64_t pos, int n_out, bool want_logits, Taps *taps) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      job_ = [=, this] { ranks_[1]->forward_rank(ids, T, pos, n_out, want_logits, nullptr); };
+      done_ = false;
+    }
+    cv_.notify_all();
     std::exception_ptr failed0;
     try {
       ranks_[0]->forward_rank(ids, T, pos, n_out, want_logits, taps);
     } catch (...) {
       failed0 = std::current_exception();
     }
-    rank1.join();
+    std::exception_ptr failed1;
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait(lock, [this] { return done_; });
+      failed1 = failed1_;
+    }
     if (failed0) std::rethrow_exception(failed0);
     if (failed1) std::rethrow_exception(failed1);
     for (auto &r : ranks_)
@@ -868,7 +901,12 @@ class Tp2Model final : public Model {
   std::unique_ptr<DeviceModel> ranks_[2];
   uint32_t *words_[2] = {};
   std::vector<int32_t> picks_;
-  int retained_rows_ = 0;
+  std::thread worker_;  // rank 1
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::function<void()> job_;
+  bool done_ = false, stop_ = false;
+  std::exception_ptr failed1_;
 };
 
 }  // namespace
