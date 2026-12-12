@@ -125,6 +125,11 @@ void Fabric::release(void *ptr) {
   ctx_.free(ptr);
 }
 
+l0::Queue Fabric::make_copy_queue(size_t r, const char *label) {
+  const l0::QueueFamily fam = l0::query_queue_families(devs_.at(r));
+  return l0::Queue(ctx_.handle(), devs_.at(r), static_cast<uint32_t>(fam.copy), label);
+}
+
 void Fabric::drain() {
   for (size_t r = 0; r < compute_.size(); ++r) {
     compute_[r].wait();

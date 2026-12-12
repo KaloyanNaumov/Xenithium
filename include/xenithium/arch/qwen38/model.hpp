@@ -692,7 +692,7 @@ class Model {
   // covers them (spill_poll, kv_reserve, kv_save_wait on the engine thread). The record is in the catalog only when it
   // commits: spill_has(key) is true meanwhile (it is on its way), spill_ready false, spill_drop cancels it. Anything the
   // async path cannot do (no CPU tier, the directory tier's writer, a fixed KV layout, XEN_SPILL_SAVE_ASYNC=0, no side
-  // bounce) is the synchronous spill_kv. 0 = nothing written.
+  // bounce or copy queue) is the synchronous spill_kv. 0 = nothing written.
   uint64_t spill_kv_async(int slot, int64_t tokens, uint64_t snap_key = 0);
   bool kv_save_pending() const;  // pages are still held back for a save in flight
   bool kv_save_wait();           // waits (a few ms) for such a save's next block; false = none in flight. Counts the wait.
@@ -1392,6 +1392,10 @@ class Model {
   };
   std::map<uint64_t, SaveRec> saves_;
   std::unique_ptr<model::KvIoPool> save_pool_;
+  // the worker's copies run on a Level Zero copy queue of its own per card (Fabric::make_copy_queue), never on a SYCL compute queue:
+  // the engine thread records command graphs on those, and a copy or a wait from the worker lands in (or throws against) the graph.
+  // Used by the worker thread only; created with the bounce, destroyed after the worker joined.
+  std::vector<l0::Queue> save_q_;
   void *spill_save_bounce_ = nullptr;
   size_t spill_save_bounce_bytes_ = 0;
   bool spill_save_async_ = false;

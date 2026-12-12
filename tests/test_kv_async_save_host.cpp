@@ -12,6 +12,10 @@
 //   5. pages go back as they are copied: with the slot released (its pages held by KvPages::hold) the pool does not hand a page to
 //      another slot before the copy covered it, and does hand it over as blocks complete (a request that needs pages waits for the
 //      next block, not the whole image)
+//   6. the device side (KvCopyBatch): the copies of a block are collected per card and submitted as one batch on a queue the save owns, from
+//      the worker thread only (KvAsyncSave has no hook to a compute queue: the worker's wait on it threw while the engine thread recorded a
+//      command graph, and large images were lost); the save through the batch is byte-identical; a long copy is split at 64 MiB; a failed
+//      or throwing batch leaves nothing behind
 // No GPU, no checkpoint, no network.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <atomic>
@@ -199,7 +203,7 @@ std::unique_ptr<Job> make_job(sp::KvSpill &store, const Device &dev, int n, uint
     }
     return true;
   };
-  j->save = std::make_shared<sp::KvAsyncSave>(store, m, std::move(plan), bounce->data(), bounce->size(), copy, sync, [](int) { return true; });
+  j->save = std::make_shared<sp::KvAsyncSave>(store, m, std::move(plan), bounce->data(), bounce->size(), copy, sync);
   return j;
 }
 
@@ -408,6 +412,93 @@ int main() {
     // the fixed layout holds nothing
     sp::KvPages fixed(2, 4, 8, /*shared=*/false);
     expect(fixed.hold(0, 4).empty(), "the fixed layout has no pages to hold");
+  }
+
+
+  // 6. the device side: one batch per card on the save's own queue, the worker thread only, the compute queue (recording) untouched
+  {
+    // KvCopyBatch alone
+    int submits = 0;
+    std::vector<std::vector<sp::KvCopyBatch::Op>> seen;
+    bool fail = false, boom = false;
+    sp::KvCopyBatch b(2, [&](int c, const std::vector<sp::KvCopyBatch::Op> &ops) {
+      ++submits;
+      seen.resize(static_cast<size_t>(c) + 1);
+      seen[static_cast<size_t>(c)] = ops;
+      if (boom) throw std::runtime_error("queue lost");
+      return !fail;
+    });
+    unsigned char a[16], d[16];
+    expect(b.flush(0) && submits == 0, "an empty card submits nothing");
+    b.add(0, d, a, 4);
+    b.add(0, d + 4, a + 4, 4);
+    b.add(1, d + 8, a + 8, 8);
+    expect(b.pending(0) == 2 && b.pending(1) == 1 && submits == 0, "copies are only collected until the flush");
+    expect(b.flush(1) && submits == 1 && seen[1].size() == 1 && seen[1][0].bytes == 8 && seen[1][0].dst == d + 8 && seen[1][0].src == a + 8, "a flush submits that card's ops, and only that card's");
+    expect(b.pending(1) == 0 && b.pending(0) == 2, "the flushed card is empty, the other keeps its ops");
+    expect(b.flush(0) && seen[0].size() == 2 && seen[0][1].dst == d + 4, "the ops go in the order they were added");
+    b.add(0, d, a, 4);
+    fail = true;
+    expect(!b.flush(0) && b.pending(0) == 0, "a batch the queue reports failed is false and leaves nothing for the next block");
+    b.add(0, d, a, 4);
+    boom = true;
+    bool threw = false;
+    try {
+      b.flush(0);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    expect(threw && b.pending(0) == 0, "a throwing queue propagates and leaves nothing behind");
+    boom = fail = false;
+    const size_t big = 2 * sp::KvCopyBatch::kChunk + 5;  // addresses only, nothing is touched
+    auto *fd = reinterpret_cast<unsigned char *>(0x10000000000ull);
+    const auto *fs = reinterpret_cast<const unsigned char *>(0x20000000000ull);
+    b.add(0, fd, fs, big);
+    expect(b.pending(0) == 3, "a copy over 64 MiB is split in 64 MiB pieces");
+    b.flush(0);
+    expect(seen[0].size() == 3 && seen[0][0].bytes == sp::KvCopyBatch::kChunk && seen[0][2].bytes == 5 && seen[0][2].dst == fd + 2 * sp::KvCopyBatch::kChunk &&
+               seen[0][2].src == fs + 2 * sp::KvCopyBatch::kChunk,
+           "the pieces cover the copy exactly, at the right offsets");
+  }
+  {
+    // a whole save through the batch: the device side is the batch's submit alone, called from the worker thread only (the model's submit
+    // is a Level Zero copy queue of its own; KvAsyncSave has no hook to a compute queue)
+    Arena ar(16);
+    sp::KvSpill s;
+    std::string e;
+    s.open_ram(ar.regions, kSlot, std::string(), 0, &e);
+    const std::thread::id main_id = std::this_thread::get_id();
+    std::atomic<int> off_thread_submits{0}, on_main{0}, batches{0};
+    auto j = std::make_unique<Job>();
+    j->phys = scrambled(n, 31);
+    sp::KvSavePlan plan;
+    plan.per = kPer;
+    plan.phys = j->phys;
+    sp::KvSpill::Meta m;
+    m.key = s.next_key();
+    m.kind = sp::KvSpill::kSlotKv;
+    m.pos = n * 64;
+    m.aux[0] = 7;
+    auto batch = std::make_shared<sp::KvCopyBatch>(2, [&](int c, const std::vector<sp::KvCopyBatch::Op> &ops) {
+      ++batches;
+      if (std::this_thread::get_id() == main_id) ++on_main;
+      else ++off_thread_submits;
+      for (const auto &o : ops) std::memcpy(o.dst, o.src, o.bytes);  // "the copy engine"
+      (void)c;
+      return true;
+    });
+    auto copy = [&dev, batch](int c, size_t b, uint64_t off, size_t bytes, unsigned char *dst) {
+      batch->add(c, dst, dev.mem[static_cast<size_t>(c)][b].data() + off, bytes);
+    };
+    auto sync = [batch](int c) { return batch->flush(c); };
+    j->save = std::make_shared<sp::KvAsyncSave>(s, m, std::move(plan), bounce.data(), bounce.size(), copy, sync);
+    expect(j->save->start(), "start() on the engine thread");
+    j->worker = std::thread([&] { j->save->run(); });
+    j->worker.join();
+    std::vector<uint8_t> got;
+    expect(j->save->ok() && read_record(s, j->save->key(), &got) && got == reference(dev, j->phys),
+           "the save through the batch commits byte-identical (" + j->save->error() + ")");
+    expect(on_main == 0 && off_thread_submits == batches && batches == 2 * 5, "every batch was submitted from the worker thread: 5 blocks x 2 cards (" + std::to_string(batches.load()) + ")");
   }
 
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
