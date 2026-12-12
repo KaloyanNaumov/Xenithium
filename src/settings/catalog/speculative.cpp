@@ -19,7 +19,7 @@ constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
 constexpr std::string_view kStepRowsWords[] = {"auto"};
 constexpr Choice kStepRowsChoices[] = {{"0", "the model's (qwen35 32; qwen38 16 on one card, 32 on two, 64 on four)"}, {"32", "32 (8 for llama / flint)"},
-    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38: two or four cards)"}, {"128", "128 (qwen38, four cards, many agents)"}};
+    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38)"}, {"128", "128 (qwen38, many agents)"}};
 constexpr Choice kSegRowsChoices[] = {{"16", "16 (16-block drafter; the default)"}, {"8", "8 (8-block drafter)"}};
 constexpr Choice kDraftDepthsChoices[] = {{"", "built-in table (7,7,4,3,1,1,1,1)"}, {"15,7,4,3"}, {"15,7"}, {"7,3"}};
 constexpr Choice kDrafterWideChoices[] = {{"0", "off"}, {"5"}, {"7"}};
@@ -192,8 +192,8 @@ constexpr Setting kEntries[] = {
      .brief = "The most rows one decode step runs over all streams. A row is one token being checked.\n"
          "\n"
          "`0` or `auto`  the default: the model's. 32 on qwen35. qwen38: 64 on four cards, 32 on two, 16 on one\n"
-         "`128`  qwen38 on four cards only: 48 and more streams guess in one 128-row step\n"
-         "`64`  qwen38 on four cards: 9 and more streams guess deeper in one 64-row step. On two cards: asked for (its device run is owed)\n"
+         "`128`  qwen38: 48 and more streams guess in one 128-row step (8-bit experts: up to 64)\n"
+         "`64`  qwen38: 9 and more streams guess deeper in one 64-row step. Below four cards: asked for (its device run is owed)\n"
          "`32`  6-16 streams guess deeper in one wider step\n"
          "`16`  narrow steps\n"
          "`8`  every step on the 8-row kernels; needs `XEN_SLOTS` 8 or fewer\n"

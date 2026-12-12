@@ -61,7 +61,7 @@ constexpr Setting kEntries[] = {
          "KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool "
          "grows with the slots, up to 4 contexts.\n"
          "\n"
-         "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 "
+         "Limits: qwen35 up to 16, llama and flint up to 8. qwen38 takes up to 64 on one, two or four cards; each slot above 16 takes about 0.05 "
          "GiB of VRAM per card.\n"
          "\n"
          "vLLM: `--max-num-seqs` means the same and is accepted.",

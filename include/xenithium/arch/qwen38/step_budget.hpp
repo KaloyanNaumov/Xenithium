@@ -38,7 +38,8 @@ enum class ExpertForm : uint8_t { unknown, int4, w8 };
 
 // A limit on the rows of a step. `explicit_max`: the most an explicit --step-rows may ask (0 = no limit from this gate).
 // `auto_max`: the most the default takes (0 = none): a default stays narrow where wide steps are opt-in until they are
-// measured there. A gate holds where its layout matches and its form is the experts' (any_form: every form).
+// measured there. A gate holds where its layout matches (any_layout: every layout) and its form is the experts' (any_form:
+// every form). kernel_limit: the row is a kernel's guard, not an untested path: no device test lifts it, a kernel does.
 struct Gate {
   std::string_view name;
   WideLayout layout;
@@ -47,22 +48,28 @@ struct Gate {
   int explicit_max;
   int auto_max;
   std::string_view why;
+  bool any_layout = false;
+  bool kernel_limit = false;
 };
 
 // The gates. Edit a row to lift it (the device test that justifies the edit comes first):
 //   every-card-64-unmeasured: where every card runs every row the default stops at 32 rows (SR measured 16 and 32 rows at
 //     two cards: +13..+29 % from 16 streams); the 64-row shape's device test (TF-3a: moe_decode at 64 rows, int4, two cards, against the
 //     32-row run and the four-card owner run) and its measured c16 / c32 move auto_max.
-//   single-card-wide-rows: one card has no wire to sum a wide step's rows; steps stop at 32.
+//   single-card-default-unmeasured: one card's default stays 16 rows: no c16 / c32 run is on record there (an explicit ask
+//     takes up to 128: every launch of a step is local).
 //   owner-rows-8bit-untested: the 8-bit kernels have no device test on the owner layout above 32 rows.
 //   owner-rows-128-opt-in: the default stops at 64 where rows run by owner; 128 is asked for (--step-rows 128).
-// Kernel limits are not gates: they are named constants below, each with the guard that throws.
-inline constexpr std::array<Gate, 4> kGates = {{
-    {"single-card-wide-rows", WideLayout::single_card, true, ExpertForm::unknown, kernels::kStepRows32, kernels::kStepRows16,
-     "one card has no wire to sum a wide step's rows"},
+//   w8-experts-64-rows-kernel: a KERNEL LIMIT, not an untested path: moe_decode refuses 8-bit experts' steps above 64 rows.
+// The other kernel limit, the int4 GDN projections' 32 rows, depends on options and is checked by the model (kW4GemmRows).
+inline constexpr std::array<Gate, 5> kGates = {{
+    {"w8-experts-64-rows-kernel", WideLayout::single_card, false, ExpertForm::w8, kernels::kStepRows64, 0,
+     "moe_decode takes FP8 / int8 experts' steps of 64 rows at most (the w8 guard in kernels/moe/moe.cpp)", true, true},
+    {"single-card-default-unmeasured", WideLayout::single_card, true, ExpertForm::unknown, 0, kernels::kStepRows16,
+     "one card's default stays at the 16-row shape: 32 and 64 rows were measured at two and four cards only"},
     {"owner-rows-128-opt-in", WideLayout::by_owner, true, ExpertForm::unknown, 0, kernels::kStepRows64,
      "the 128-row shape's gain was measured from 48 streams (step_model.hpp), at twice the 64-row shape's scratch: it is asked for"},
-    {"every-card-64-unmeasured", WideLayout::every_card, true, ExpertForm::unknown, kernels::kStepRows64, kernels::kStepRows32,
+    {"every-card-64-unmeasured", WideLayout::every_card, true, ExpertForm::unknown, 0, kernels::kStepRows32,
      "every card runs every row of a wide step: 32 rows are measured at two cards (+13..+29 % from 16 streams), 64 have no device run on record"},
     {"owner-rows-8bit-untested", WideLayout::by_owner, false, ExpertForm::w8, kernels::kStepRows32, 0,
      "four cards run a wide step's rows by owner and the 8-bit kernels have no device test on that layout"},
@@ -106,7 +113,7 @@ struct Budget {
 };
 
 [[nodiscard]] constexpr bool gate_holds(const Gate &g, WideLayout layout, ExpertForm form) {
-  return g.layout == layout && (g.any_form || g.form == form);
+  return (g.any_layout || g.layout == layout) && (g.any_form || g.form == form);
 }
 
 // The most an explicit --step-rows may ask: the tightest explicit_max of the gates that hold (the widest shape when
@@ -211,8 +218,9 @@ inline constexpr std::array<LadderRung, 4> kLadder = {{{kernels::kStepRows16, 0}
 }
 
 // ---- slots ----
-// The streams a slot table holds: the segment records of the kernels' launches are sized by kMaxSegs where rows run by
-// owner (the owner sums carry every stream's rows) and by kSegs16 elsewhere.
-[[nodiscard]] constexpr int slot_budget(WideLayout layout) { return layout == WideLayout::by_owner ? kernels::kMaxSegs : kernels::kSegs16; }
+// The streams a slot table holds: the segment records of the kernels' launches are sized by kMaxSegs on every layout (every
+// qwen38 table is: model_internal.hpp, drafter.cpp, the step's seg_words_). The 16 the two-card and one-card setups stopped at
+// was qwen35's table size (kSegs16), never qwen38's.
+[[nodiscard]] constexpr int slot_budget() { return kernels::kMaxSegs; }
 
 }  // namespace xenithium::arch::qwen38

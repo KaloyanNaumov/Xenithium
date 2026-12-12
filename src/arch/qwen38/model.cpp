@@ -240,10 +240,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
   seg_rows_max_ = seg_rows_max_of(opt);
   if (cap_ > k::kQsaMaxTokens) throw std::runtime_error("qwen38 model: context above the select limit (1,048,576)");
-  // 17-64 slots where rows run by owner (opt-in: more streams in one step): slot_budget
-  if (opt.slots < 1 || opt.slots > slot_budget(wide_layout_of(nc_)))
-    throw std::invalid_argument("qwen38 model: " + std::to_string(opt.slots) + " slots exceeds the budget: " + std::to_string(slot_budget(wide_layout_of(nc_))) + " (" +
-                                std::to_string(nc_) + " cards)");
+  // 17-64 slots on any card count (opt-in: more streams in one step): slot_budget
+  if (opt.slots < 1 || opt.slots > slot_budget())
+    throw std::invalid_argument("qwen38 model: " + std::to_string(opt.slots) + " slots exceeds the budget: " + std::to_string(slot_budget()) + " (" + std::to_string(nc_) + " cards)");
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128, got " + std::to_string(opt.step_rows_cap));
   step_cap_ = step_capacity(opt);
@@ -251,10 +250,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // (step_budget.hpp), which name what each one stands on.
   if (const Budget b = explicit_budget(wide_layout_of(nc_), cfg_.w8_experts() ? ExpertForm::w8 : ExpertForm::int4); step_cap_ > b.rows)
     throw std::invalid_argument("qwen38 model: " + exceeds_budget_text(step_cap_, b) + " (" + std::to_string(nc_) + " cards)");
-  // Where every card runs every row a card's launches see the whole step, and the int4 GDN projections' kernel takes 32
+  // Where a card runs every row (one or two cards) a card's launches see the whole step, and the int4 GDN projections' kernel takes 32
   // (w4a16_gemm_rows: "rows 1..32", step_budget.hpp kW4GemmRows): a kernel's limit, not a gate.
-  if (step_cap_ > kW4GemmRows && wide_layout_of(nc_) == WideLayout::every_card && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
-    throw std::invalid_argument("qwen38 model: steps above " + std::to_string(kW4GemmRows) + " rows on two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4: the int4 kernel takes " +
+  if (step_cap_ > kW4GemmRows && wide_layout_of(nc_) != WideLayout::by_owner && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
+    throw std::invalid_argument("qwen38 model: steps above " + std::to_string(kW4GemmRows) + " rows on one or two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4: the int4 kernel takes " +
                                 std::to_string(kW4GemmRows) + " rows)");
   const size_t NS = static_cast<size_t>(opt.slots);
   seqs_.resize(NS);

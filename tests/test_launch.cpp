@@ -660,7 +660,7 @@ void test_validate(const std::string &root) {
   const Catalog cat = library_catalog();
   auto chk = [&](const char *k, const std::string &v, const char *arch) { return check_value(*cat.find(k), v, arch, root); };
   expect(chk("XEN_SLOTS", "64", "qwen38").empty() && chk("XEN_SLOTS", "65", "qwen38").empty() == false && chk("XEN_SLOTS", "16", "qwen35").empty() && !chk("XEN_SLOTS", "17", "qwen35").empty() && !chk("XEN_SLOTS", "9", "llama").empty() && chk("XEN_SLOTS", "8", "flint").empty(),
-         "slots: qwen38 1..64 (engine round 276; 17+ needs four cards: a cross-setting check), qwen35 1..16 (qwen38-27b round 71), llama/flint 1..8");
+         "slots: qwen38 1..64 (engine round 276; any card count since TF-3d), qwen35 1..16 (qwen38-27b round 71), llama/flint 1..8");
   expect(chk("XEN_STEP_ROWS", "auto", "qwen38").empty() && chk("XEN_STEP_ROWS", "0", "qwen38").empty() && !chk("XEN_STEP_ROWS", "7", "qwen38").empty(),
          "step rows: auto is the spelling of 0 (the model's default)");
   expect(!chk("XEN_PREFILL_CHUNK", "6", "").empty() && chk("XEN_PREFILL_CHUNK", "512", "").empty(), "prefill chunk: a multiple of 4");

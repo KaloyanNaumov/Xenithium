@@ -68,7 +68,7 @@ struct RowRange {
 // position word (stride 0, or any stride below kSegRec) is one segment on slot 0: the
 // single-sequence callers keep working unchanged.
 inline constexpr int kSegRec = 12;  // ints per record (the 16-row trees' second words included)
-// a step's sequences (segments) at most: 64 (qwen38 on four cards, more than 16 slots: opt-in); the archs whose tables
+// a step's sequences (segments) at most: 64 (qwen38 on any card count, more than 16 slots: opt-in); the archs whose tables
 // stop at 16 sequences (qwen35 and its probes) size and check by kSegs16 (a 32-row step is then 16 x 2, 8 x 4, 4 x 8
 // or 2 x 16).
 inline constexpr int kMaxSegs = 64;
