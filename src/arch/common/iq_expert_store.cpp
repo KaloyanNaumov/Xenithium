@@ -1,9 +1,11 @@
 // Xenithium · the GGUF IQ expert store: see include/xenithium/arch/common/iq_expert_store.hpp.
 #include "xenithium/arch/common/iq_expert_store.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -11,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,9 +22,11 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/json.hpp"
@@ -369,6 +374,33 @@ IqAdviseEnd iq_advise_ranges(const std::vector<IqFileRange> &ranges, uint64_t ma
   return IqAdviseEnd::all;
 }
 
+// One drive: what its reads cost, and the threads that run the direct cache's reads of its experts.
+struct IqExpertStore::Dev {
+  std::string path;
+  double weight = 1;
+  uint64_t placed_bytes = 0, experts = 0;
+  int readers = 0;
+  std::atomic<uint64_t> read_bytes{0}, reads{0}, read_ns{0}, max_ns{0}, buffered{0};
+  std::atomic<uint64_t> bucket[kIqReadBuckets + 1];
+  std::atomic<int> inflight{0};
+  std::unique_ptr<model::KvIoPool> pool;
+  Dev() {
+    for (auto &b : bucket) b.store(0);
+  }
+  // One expert's read from this drive: `bytes` returned in `ns`.
+  void observe(uint64_t bytes, uint64_t ns) {
+    read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    reads.fetch_add(1, std::memory_order_relaxed);
+    read_ns.fetch_add(ns, std::memory_order_relaxed);
+    for (uint64_t was = max_ns.load(std::memory_order_relaxed); ns > was && !max_ns.compare_exchange_weak(was, ns, std::memory_order_relaxed);) {
+    }
+    const double sec = static_cast<double>(ns) * 1e-9;
+    int i = 0;
+    while (i < kIqReadBuckets && sec > kIqReadBounds[i]) ++i;
+    bucket[i].fetch_add(1, std::memory_order_relaxed);
+  }
+};
+
 IqExpertStore::IqExpertStore(Fabric &fab, const IqStoreConfig &cfg) : fab_(&fab), cfg_(cfg), cards_(static_cast<int>(fab.size())) {
   if (cards_ != cfg.cards) fail("the fabric has " + std::to_string(cards_) + " cards, the config " + std::to_string(cfg.cards));
 }
@@ -483,8 +515,9 @@ void IqExpertStore::read_manifest(const std::string &path) {
   }
 }
 
-void IqExpertStore::open_shards() {
+void IqExpertStore::open_shards(bool direct_io) {
   for (auto &s : shards_) {
+    if (!s.used) continue;  // the stripes replace this GGUF shard
     struct stat st {};
     if (::stat(s.path.c_str(), &st) != 0) fail("cannot stat " + s.path);
     if (static_cast<uint64_t>(st.st_size) != s.size || static_cast<int64_t>(st.st_mtime) != s.mtime)
@@ -492,7 +525,7 @@ void IqExpertStore::open_shards() {
            std::to_string(s.size) + " mtime " + std::to_string(s.mtime) + " (pack the model again)");
     s.fd = ::open(s.path.c_str(), O_RDONLY | O_CLOEXEC);
     if (s.fd < 0) fail("cannot open " + s.path);
-    s.fd_direct = ::open(s.path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);  // -1: buffered reads (then the pages are dropped)
+    s.fd_direct = direct_io ? ::open(s.path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC) : -1;  // -1: buffered reads (then the pages are dropped)
     void *p = ::mmap(nullptr, s.size, PROT_READ, MAP_SHARED, s.fd, 0);
     if (p == MAP_FAILED) fail("cannot map " + s.path);
     s.map = static_cast<uint8_t *>(p);
@@ -507,7 +540,17 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   stats_ = {};
   const int L = cfg_.layers, E = cfg_.experts;
   read_manifest(opt.model_dir + "/native/XIQ.json");
-  open_shards();
+  gguf_shards_ = static_cast<int>(shards_.size());
+  read_hook_ = opt.read_hook;
+  direct_io_ = opt.stripe.direct;
+  if (opt.stripe.on()) stripe_open(opt);
+  open_shards(direct_io_);
+  if (devs_.empty()) {  // the GGUF in place: one drive's counters (the directory of its first shard)
+    auto d = std::make_unique<Dev>();
+    const std::string &f = shards_.front().path;
+    d->path = f.find('/') == std::string::npos ? std::string(".") : f.substr(0, f.rfind('/'));
+    devs_.push_back(std::move(d));
+  }
   advised_ms_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(L) * E);
 
   // ---- placement ----
@@ -732,9 +775,13 @@ uint64_t IqExpertStore::start_cold_prewarm(uint64_t max_bytes, bool whole_only, 
   for (const size_t i : cold) {
     const Slot &s = slots_[i / E];
     const uint64_t e = i % E;
-    const IqFileRange r[3] = {{shards_[static_cast<size_t>(s.gate.shard)].fd, s.gate.offset + e * s.gu_expert, s.gu_expert},
-                              {shards_[static_cast<size_t>(s.up.shard)].fd, s.up.offset + e * s.gu_expert, s.gu_expert},
-                              {shards_[static_cast<size_t>(s.down.shard)].fd, s.down.offset + e * s.dn_expert, s.dn_expert}};
+    (void)s;
+    const int pm = static_cast<int>(i / E), pe = static_cast<int>(e);
+    IqFileRange r[3];
+    for (int k = 0; k < 3; ++k) {
+      const Loc lc = loc(pm, pe, k);
+      r[k] = {shards_[static_cast<size_t>(lc.shard)].fd, lc.off, part_bytes(pm, k)};
+    }
     const uint64_t n = pages(r[0]) + pages(r[1]) + pages(r[2]);
     if (planned + n > max_bytes) {
       all = false;
@@ -853,7 +900,7 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
   std::atomic<size_t> next{0};
 
   // Reads [off, off + len) of shard sh into bounce (4 KiB aligned range); returns the pointer to off.
-  auto read_range = [&](const Shard &sh, uint64_t off, uint64_t len, uint8_t *bounce) {
+  auto read_range = [&](const Shard &sh, uint64_t off, uint64_t len, uint8_t *bounce, uint64_t &got) {
     const uint64_t a0 = off & ~(kPage - 1), a1 = std::min<uint64_t>((off + len + kPage - 1) & ~(kPage - 1), (sh.size + kPage - 1) & ~(kPage - 1));
     const uint64_t need = off + len - a0;
     int fd = sh.fd_direct >= 0 ? sh.fd_direct : sh.fd;
@@ -864,6 +911,7 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
       if (r < 0 && fd == sh.fd_direct) {  // O_DIRECT refused here: buffered
         fd = sh.fd;
         buffered.fetch_add(1);
+        devs_[static_cast<size_t>(sh.dev)]->buffered.fetch_add(1);
         continue;
       }
       if (r <= 0) fail("short read of " + sh.path + " at " + std::to_string(a0 + done));
@@ -872,16 +920,27 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
     // Hot pages must not stay in the page cache: drop them (also when they were there before the load).
     ::posix_fadvise(sh.fd, static_cast<off_t>(a0), static_cast<off_t>(a1 - a0), POSIX_FADV_DONTNEED);
     read_bytes.fetch_add(done);
+    got += done;
     return bounce + (off - a0);
   };
   auto do_job = [&](const Job &j, uint8_t *bounce) {
     const Slot &s = slots_[static_cast<size_t>(j.m)];
     const kernels::IqBlobLayout &l = s.lay;
-    const uint8_t *g = read_range(shards_[static_cast<size_t>(s.gate.shard)], s.gate.offset + j.e * s.gu_expert, s.gu_expert, bounce);
+    // the reads of the three parts are one read of the expert from its drive (the cuts between them are not the drive's time)
+    uint64_t got = 0, drive_ns = 0;
+    auto timed = [&](int k) {
+      const Loc lc = loc(j.m, j.e, k);
+      const auto t0 = clk::now();
+      const uint8_t *p = read_range(shards_[static_cast<size_t>(lc.shard)], lc.off, part_bytes(j.m, k), bounce, got);
+      drive_ns += ns_since(t0);
+      return p;
+    };
+    const uint8_t *g = timed(0);
     for (int c = 0; c < cards_; ++c) cut_gu(l, c, g, dst_of(j, c) + l.gate);
-    const uint8_t *u = read_range(shards_[static_cast<size_t>(s.up.shard)], s.up.offset + j.e * s.gu_expert, s.gu_expert, bounce);
+    const uint8_t *u = timed(1);
     for (int c = 0; c < cards_; ++c) cut_gu(l, c, u, dst_of(j, c) + l.up);
-    const uint8_t *d = read_range(shards_[static_cast<size_t>(s.down.shard)], s.down.offset + j.e * s.dn_expert, s.dn_expert, bounce);
+    const uint8_t *d = timed(2);
+    devs_[static_cast<size_t>(dev_of(j.m, j.e))]->observe(got, drive_ns);
     for (int c = 0; c < cards_; ++c) {
       uint8_t *dst = dst_of(j, c);
       cut_dn(l, c, d, dst + l.down);
@@ -1011,9 +1070,9 @@ void IqExpertStore::populate_cold(const IqStoreOptions &opt) {
     const uint64_t n = 2 * s.gu_expert + s.dn_expert;
     if (total + n > budget) break;
     total += n;
-    ranges.push_back({shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert, s.gu_expert});
-    ranges.push_back({shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert, s.gu_expert});
-    ranges.push_back({shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert, s.dn_expert});
+    ranges.push_back({map_at(m, e, 0), s.gu_expert});
+    ranges.push_back({map_at(m, e, 1), s.gu_expert});
+    ranges.push_back({map_at(m, e, 2), s.dn_expert});
   }
   std::atomic<int> errors{0};
   parallel_for(static_cast<int64_t>(ranges.size()), std::max(1, opt.threads), [&](int64_t k) {
@@ -1089,26 +1148,30 @@ kernels::IqExpertView IqExpertStore::view_of(int m, int card, const uint8_t *gat
 kernels::IqExpertView IqExpertStore::cold_view(int m, int e, int card) const {
   check(m, e, card);
   const Slot &s = slots_[static_cast<size_t>(m)];
-  return view_of(m, card, shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert,
-                 shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert,
-                 shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert);
+  (void)s;
+  return view_of(m, card, map_at(m, e, 0), map_at(m, e, 1), map_at(m, e, 2));
 }
 
 // ---- the direct cache (the header comment) ------------------------------------------------------------------------
 
 IqExpertStore::DirectParts IqExpertStore::direct_parts(int m, int e) const {
-  const Slot &s = slots_[static_cast<size_t>(m)];
-  const Part *parts[3] = {&s.gate, &s.up, &s.down};
-  const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
   DirectParts p;
   uint64_t at = 0;
   for (int k = 0; k < 3; ++k) {
-    const uint64_t a = parts[k]->offset + static_cast<uint64_t>(e) * per[k];
-    p.shard[k] = parts[k]->shard;
-    p.lo[k] = a & ~(kPage - 1);
-    p.len[k] = ((a + per[k] + kPage - 1) & ~(kPage - 1)) - p.lo[k];
-    p.lead[k] = a - p.lo[k];
-    p.need[k] = p.lead[k] + per[k];
+    const Loc l = loc(m, e, k);
+    const uint64_t per = part_bytes(m, k), a = l.off;
+    p.shard[k] = l.shard;
+    if (stripe_) {  // a record: each part starts on a border and is padded to the next one; the file holds the padding
+      p.lo[k] = a;
+      p.len[k] = iq_stripe_pad(per);
+      p.lead[k] = 0;
+      p.need[k] = p.len[k];
+    } else {
+      p.lo[k] = a & ~(kPage - 1);
+      p.len[k] = ((a + per + kPage - 1) & ~(kPage - 1)) - p.lo[k];
+      p.lead[k] = a - p.lo[k];
+      p.need[k] = p.lead[k] + per;
+    }
     p.at[k] = at;
     at += p.len[k];
   }
@@ -1151,10 +1214,8 @@ void IqExpertStore::direct_setup(const IqStoreOptions &opt) {
   dslots_ = std::make_unique<DirectSlot[]>(n);
   dslot_of_.assign(is_hot_.size(), -1);
   for (int s = dslots_n_ - 1; s >= 0; --s) dfree_.push_back(s);
-  const std::optional<long long> rd = util::env_int("XEN_DIRECT_READERS");
-  dreaders_n_ = rd ? static_cast<int>(std::clamp(*rd, 1LL, 64LL)) : 4;  // 4: 5,532 MB/s, longest read 17 ms (core5)
   direct_ = true;
-  for (int r = 0; r < dreaders_n_; ++r) dreaders_.emplace_back([this] { direct_reader(); });
+  start_readers(opt);  // XEN_DIRECT_READERS (default 4: 5,532 MB/s, longest read 17 ms, core5), for each drive when striped
   std::fprintf(stderr, "iq store: direct cache on: %d slots x %llu B = %.2f GiB (%s; cgroup room %.2f GiB - 10, MemAvailable %.2f GiB - 22), "
                        "%d O_DIRECT readers, %llu cold experts of %.2f GiB\n",
                dslots_n_, static_cast<unsigned long long>(slot), static_cast<double>(slab_bytes_) / g, fixed ? "XEN_DIRECT_CACHE_GIB" : "auto",
@@ -1219,8 +1280,6 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   if (!order_key_.empty())
     std::stable_sort(order.begin(), order.end(),
                      [&](int a, int b) { return order_key_[static_cast<size_t>(dslots_[a].key)] > order_key_[static_cast<size_t>(dslots_[b].key)]; });
-  const std::optional<long long> rd = util::env_int("XEN_DIRECT_READERS");
-  dreaders_n_ = rd ? static_cast<int>(std::clamp(*rd, 1LL, 64LL)) : 4;
   dfull_ = direct_ = true;
   // XEN_IQ_DN_PACK (default on; 0 = off): an extent holds its expert's down data as [card][output row][the card's bytes
   // of the row] in place of the GGUF order [output row][card], in the slots where the cards' parts tile a row (h_pad 0:
@@ -1229,12 +1288,16 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   // its `ready`. 0: every extent keeps the GGUF order, and a pin's view has the map's stride.
   dpack_ = util::env_unless_zero("XEN_IQ_DN_PACK");
   const auto t0 = clk::now();
-  for (const int x : order) dq_warm_.push_back({x, false, true});
-  dwarm_out_ = cold;
-  for (int r = 0; r < dreaders_n_; ++r) dreaders_.emplace_back([this] { direct_reader(); });
+  start_readers(opt);
   {
     std::unique_lock<std::mutex> lk(dmu_);
-    ddone_cv_.wait(lk, [&] { return dwarm_out_ == 0; });  // a failed read ends the process (direct_reader)
+    dwarm_out_ = cold;
+    for (const int x : order) {
+      DirectSlot &d = dslots_[x];
+      d.gen = 1, d.claimed = false, d.warm_queued = true;
+      direct_submit({x, false, true, d.gen}, static_cast<size_t>(d.key), false);
+    }
+    ddone_cv_.wait(lk, [&] { return dwarm_out_ == 0; });  // a failed read ends the process (direct_run)
   }
   warm_ns_ = ns_since(t0);
   dready_calls_ = dread_calls_, dready_bytes_ = dread_bytes_;
@@ -1255,87 +1318,131 @@ void IqExpertStore::direct_stop() {
     std::lock_guard<std::mutex> lk(dmu_);
     dstop_ = true;
   }
-  dcv_.notify_all();
   ddone_cv_.notify_all();
-  for (auto &t : dreaders_) t.join();
-  dreaders_.clear();
+  for (auto &d : devs_) d->pool.reset();  // queued reads find dstop_ and do nothing; a read in flight ends first
+}
+
+// The direct cache's reader pools. One drive (the GGUF in place): XEN_DIRECT_READERS threads (default 4). Stripes: io_threads
+// over all drives in proportion to their weights (at least 1 each), else XEN_DIRECT_READERS (default 4) for each drive.
+void IqExpertStore::start_readers(const IqStoreOptions &opt) {
+  const std::optional<long long> rd = util::env_int("XEN_DIRECT_READERS");
+  const int each = rd ? static_cast<int>(std::clamp(*rd, 1LL, 64LL)) : 4;
+  const size_t D = devs_.size();
+  std::vector<int> n(D, each);
+  if (D > 1 && opt.stripe.io_threads > 0) {
+    double w = 0;
+    for (const auto &d : devs_) w += d->weight;
+    for (size_t i = 0; i < D; ++i) n[i] = std::max(1, static_cast<int>(std::lround(opt.stripe.io_threads * devs_[i]->weight / w)));
+  } else if (D == 1 && opt.stripe.io_threads > 0) {
+    n[0] = opt.stripe.io_threads;
+  }
+  dreaders_n_ = 0;
+  for (size_t i = 0; i < D; ++i) {
+    devs_[i]->pool = std::make_unique<model::KvIoPool>(n[i]);
+    if (devs_[i]->pool->threads() < 1) fail("cannot start the direct cache's reader threads");
+    devs_[i]->readers = devs_[i]->pool->threads();
+    dreaders_n_ += devs_[i]->readers;
+  }
 }
 
 // One expert into a slot (or a buffer of a slot's size): its three ranges, each one O_DIRECT pread from the 4 KiB border
-// below its first byte to the border above its last. The read of a shard's last range ends at the file's end (short).
+// below its first byte to the border above its last (the ranges of a stripe record follow each other: one pread). The read
+// of a shard's last range ends at the file's end (short).
 bool IqExpertStore::direct_read(int m, int e, uint8_t *buf) const {
   const DirectParts p = direct_parts(m, e);
   ++dread_calls_;
-  for (int k = 0; k < 3; ++k) {
+  const int di = dev_of(m, e);
+  Dev &dv = *devs_[static_cast<size_t>(di)];
+  dv.inflight.fetch_add(1);
+  if (read_hook_) read_hook_(di);
+  const auto t_all = clk::now();
+  uint64_t bytes = 0;
+  for (int k = 0; k < 3;) {
+    int j = k;  // ranges k..j are one read: the same file, one after the other in the file and in the slot, whole
+    uint64_t len = p.len[k];
+    while (j < 2 && p.shard[j + 1] == p.shard[k] && p.lo[j + 1] == p.lo[j] + p.len[j] && p.at[j + 1] == p.at[j] + p.len[j] && p.need[j] == p.len[j]) len += p.len[++j];
+    const uint64_t need = len - p.len[j] + p.need[j];
     const Shard &sh = shards_[static_cast<size_t>(p.shard[k])];
     const auto t0 = clk::now();
     uint64_t got = 0;
     bool ok = sh.fd_direct >= 0;
-    while (ok && got < p.need[k]) {
-      const ssize_t r = ::pread(sh.fd_direct, buf + p.at[k] + got, p.len[k] - got, static_cast<off_t>(p.lo[k] + got));
+    while (ok && got < need) {
+      const ssize_t r = ::pread(sh.fd_direct, buf + p.at[k] + got, len - got, static_cast<off_t>(p.lo[k] + got));
       if (r < 0 && errno == EINTR) continue;
       if (r <= 0) ok = false;
       else got += static_cast<uint64_t>(r);
     }
     if (ok) dread_bytes_ += got;
-    else {  // O_DIRECT refused here (tmpfs): a buffered read of the same range
-      ++dbuffered_;
-      for (got = 0; got < p.need[k];) {
-        const ssize_t r = ::pread(sh.fd, buf + p.at[k] + got, p.need[k] - got, static_cast<off_t>(p.lo[k] + got));
+    else {  // O_DIRECT refused here (tmpfs), or not asked for: a buffered read of the same range
+      if (direct_io_) ++dbuffered_, dv.buffered.fetch_add(1);
+      for (got = 0; got < need;) {
+        const ssize_t r = ::pread(sh.fd, buf + p.at[k] + got, need - got, static_cast<off_t>(p.lo[k] + got));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
+        if (r <= 0) {
+          dv.inflight.fetch_sub(1);
+          return false;
+        }
         got += static_cast<uint64_t>(r);
       }
     }
+    bytes += got;
     const uint64_t ns = ns_since(t0);
     for (uint64_t was = dmax_ns_.load(std::memory_order_relaxed); ns > was && !dmax_ns_.compare_exchange_weak(was, ns, std::memory_order_relaxed);) {
     }
+    k = j + 1;
   }
+  dv.inflight.fetch_sub(1);
+  dv.observe(bytes, ns_since(t_all));
   return true;
 }
 
-void IqExpertStore::direct_reader() {
+// The job of one read, on a thread of its drive's pool. A job that was promoted (pin: a request waits for a read-ahead)
+// has a second task in the first lane; whichever runs first takes the job (`claimed`), the other finds it taken, or the
+// slot given to another expert (`gen`), and does nothing.
+void IqExpertStore::direct_run(const DirectJob &j) {
   const size_t E = static_cast<size_t>(cfg_.experts);
-  for (;;) {
-    DirectJob j;
-    size_t k = 0;
-    {
-      std::unique_lock<std::mutex> lk(dmu_);
-      dcv_.wait(lk, [&] { return dstop_ || !dq_.empty() || !dq_warm_.empty(); });
-      if (dstop_) return;
-      std::deque<DirectJob> &q = dq_.empty() ? dq_warm_ : dq_;
-      j = q.front();
-      q.pop_front();
-      k = static_cast<size_t>(dslots_[j.slot].key);
-      if (dinflight_++ == 0) dbusy_t0_ = clk::now();
-    }
-    const int m = static_cast<int>(k / E), e = static_cast<int>(k % E);
-    if (!direct_read(m, e, dslot_ptr(j.slot))) {
-      // The CPU pool's workers wait for this expert and have no other source: as a failed read under the map (SIGBUS)
-      std::fprintf(stderr, "iq store: direct cache: the read of slot %d expert %d failed (%s)\n", m, e, std::strerror(errno));
-      std::abort();
-    }
-    if (dn_packed(m)) {
-      const DirectParts dp = direct_parts(m, e);
-      pack_dn(slots_[static_cast<size_t>(m)].lay, dslot_ptr(j.slot) + dp.at[2] + dp.lead[2]);
-    }
-    {
-      std::lock_guard<std::mutex> lk(dmu_);
-      DirectSlot &d = dslots_[j.slot];
-      d.ready.store(1, std::memory_order_release);
-      if (!j.hold) --d.pins;
-      const Slot &s = slots_[static_cast<size_t>(m)];
-      if (j.warm) {
-        --dwarm_out_, ++dwarm_experts_;
-        warm_bytes_ += 2 * s.gu_expert + s.dn_expert;
-      } else if (!j.hold) {
-        prefetch_bytes_ += 2 * s.gu_expert + s.dn_expert;  // the exchange's read (prefetch): off the step path
-      }
-      ++dreads_;
-      if (--dinflight_ == 0) dbusy_ns_ += ns_since(dbusy_t0_);
-    }
-    ddone_cv_.notify_all();
+  size_t k = 0;
+  {
+    std::lock_guard<std::mutex> lk(dmu_);
+    DirectSlot &d = dslots_[j.slot];
+    if (dstop_ || d.gen != j.gen || d.claimed || d.ready.load(std::memory_order_relaxed) != 0) return;
+    d.claimed = true, d.warm_queued = false;
+    k = static_cast<size_t>(d.key);
+    if (dinflight_++ == 0) dbusy_t0_ = clk::now();
   }
+  const int m = static_cast<int>(k / E), e = static_cast<int>(k % E);
+  if (!direct_read(m, e, dslot_ptr(j.slot))) {
+    // The CPU pool's workers wait for this expert and have no other source: as a failed read under the map (SIGBUS)
+    std::fprintf(stderr, "iq store: direct cache: the read of slot %d expert %d failed (%s)\n", m, e, std::strerror(errno));
+    std::abort();
+  }
+  if (dn_packed(m)) {
+    const DirectParts dp = direct_parts(m, e);
+    pack_dn(slots_[static_cast<size_t>(m)].lay, dslot_ptr(j.slot) + dp.at[2] + dp.lead[2]);
+  }
+  {
+    std::lock_guard<std::mutex> lk(dmu_);
+    DirectSlot &d = dslots_[j.slot];
+    d.ready.store(1, std::memory_order_release);
+    if (!j.hold) --d.pins;
+    const Slot &s = slots_[static_cast<size_t>(m)];
+    if (j.warm) {
+      --dwarm_out_, ++dwarm_experts_;
+      warm_bytes_ += 2 * s.gu_expert + s.dn_expert;
+    } else if (!j.hold) {
+      prefetch_bytes_ += 2 * s.gu_expert + s.dn_expert;  // the exchange's read (prefetch): off the step path
+    }
+    ++dreads_;
+    if (--dinflight_ == 0) dbusy_ns_ += ns_since(dbusy_t0_);
+  }
+  ddone_cv_.notify_all();
+}
+
+// dmu_ held. The job on the pool of the drive that holds expert `key`. A first-lane job (a pin's or the exchange's read)
+// runs before the read-ahead's.
+void IqExpertStore::direct_submit(const DirectJob &j, size_t key, bool first) {
+  const size_t E = static_cast<size_t>(cfg_.experts);
+  devs_[static_cast<size_t>(dev_of(static_cast<int>(key / E), static_cast<int>(key % E)))]->pool->submit([this, j] { direct_run(j); }, first);
 }
 
 // dmu_ held. The clock: a slot that nobody holds and whose counter is 0 goes; the hand lowers the other counters on its
@@ -1378,10 +1485,10 @@ int IqExpertStore::direct_insert(size_t k, DirectUse use, bool hold) {
   DirectSlot &d = dslots_[s];
   d.key = static_cast<int64_t>(k), d.pins = 1, d.ref = use == DirectUse::scan ? 0 : use == DirectUse::warm ? 2 : 1;
   d.ready.store(0, std::memory_order_relaxed);
+  ++d.gen, d.claimed = false, d.warm_queued = use == DirectUse::warm;
   dslot_of_[k] = s;
-  (use == DirectUse::warm ? dq_warm_ : dq_).push_back({s, hold, use == DirectUse::warm});
   if (use == DirectUse::warm) ++dwarm_out_;
-  dcv_.notify_one();
+  direct_submit({s, hold, use == DirectUse::warm, d.gen}, k, use != DirectUse::warm);
   return s;
 }
 
@@ -1405,9 +1512,11 @@ kernels::IqPin IqExpertStore::pin(uint64_t h, int card) {
         if (!scan) d.ref = 2;  // not for the other cards' pins of one miss: that expert keeps its 1
       } else {
         ++dshared_;
-        // its read is in the warm queue: to the pins' queue
-        const auto it = std::find_if(dq_warm_.begin(), dq_warm_.end(), [s](const DirectJob &j) { return j.slot == s; });
-        if (it != dq_warm_.end()) dq_.push_back(*it), dq_warm_.erase(it);
+        // its read waits in the read-ahead lane: a second task for it in the first lane (the first to run takes the job)
+        if (d.warm_queued && !d.claimed) {
+          d.warm_queued = false;
+          direct_submit({s, false, true, d.gen}, k, true);
+        }
       }
     } else if (!dfull_ && (s = direct_insert(k, scan ? DirectUse::scan : DirectUse::decode, true)) >= 0) ++dmisses_;
     else ++doverflow_;  // full slab: a hot expert has no extent
@@ -1571,9 +1680,9 @@ void IqExpertStore::gather(int m, int e, int card, uint8_t *dst) const {
   check(m, e, card);
   const Slot &s = slots_[static_cast<size_t>(m)];
   const kernels::IqBlobLayout &l = s.lay;
-  cut_gu(l, card, shards_[static_cast<size_t>(s.gate.shard)].map + s.gate.offset + e * s.gu_expert, dst + l.gate);
-  cut_gu(l, card, shards_[static_cast<size_t>(s.up.shard)].map + s.up.offset + e * s.gu_expert, dst + l.up);
-  cut_dn(l, card, shards_[static_cast<size_t>(s.down.shard)].map + s.down.offset + e * s.dn_expert, dst + l.down);
+  cut_gu(l, card, map_at(m, e, 0), dst + l.gate);
+  cut_gu(l, card, map_at(m, e, 1), dst + l.up);
+  cut_dn(l, card, map_at(m, e, 2), dst + l.down);
   zero_pad(l, dst);
 }
 
@@ -1674,16 +1783,16 @@ void IqExpertStore::advise_cold_now(const uint64_t *handles, int n) const {
     uint64_t was = last.load(std::memory_order_relaxed);
     if (was + kWindowMs > now || !last.compare_exchange_strong(was, now, std::memory_order_relaxed)) continue;  // another card has it
     const Slot &s = slots_[static_cast<size_t>(m)];
-    const Part *parts[3] = {&s.gate, &s.up, &s.down};
-    const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
+    Loc lc[3];
     uint64_t lo[3], hi[3];
     for (int k = 0; k < 3; ++k) {
-      const uint64_t a = parts[k]->offset + e * per[k];
-      lo[k] = a & ~(kPage - 1), hi[k] = (a + per[k] + kPage - 1) & ~(kPage - 1);
+      lc[k] = loc(m, e, k);
+      const uint64_t a = lc[k].off;
+      lo[k] = a & ~(kPage - 1), hi[k] = (a + part_bytes(m, k) + kPage - 1) & ~(kPage - 1);
     }
     bool cached = true;
     for (int k = 0; k < 3 && cached; ++k) {
-      const Shard &sh = shards_[static_cast<size_t>(parts[k]->shard)];
+      const Shard &sh = shards_[static_cast<size_t>(lc[k].shard)];
       vec.resize((hi[k] - lo[k]) / kPage);
       cached = sh.mincore_ok && ::mincore(sh.map + lo[k], hi[k] - lo[k], vec.data()) == 0 &&
                std::all_of(vec.begin(), vec.end(), [](unsigned char b) { return (b & 1) != 0; });
@@ -1691,7 +1800,7 @@ void IqExpertStore::advise_cold_now(const uint64_t *handles, int n) const {
     if (cached) continue;
     for (int k = 0; k < 3; ++k)  // 128 KiB calls: one call reads at most read_ahead_kb of its range (iq_advise_ranges)
       for (uint64_t a = lo[k]; a < hi[k]; a += 128ull << 10)
-        (void)::posix_fadvise(shards_[static_cast<size_t>(parts[k]->shard)].fd, static_cast<off_t>(a),
+        (void)::posix_fadvise(shards_[static_cast<size_t>(lc[k].shard)].fd, static_cast<off_t>(a),
                               static_cast<off_t>(std::min<uint64_t>(128ull << 10, hi[k] - a)), POSIX_FADV_WILLNEED);
     cold_advise_bytes_ += 2 * s.gu_expert + s.dn_expert;
     ++advised;
@@ -1704,19 +1813,21 @@ void IqExpertStore::advise_cold_now(const uint64_t *handles, int n) const {
 bool IqExpertStore::read_ahead(int m, int e) const {
   constexpr size_t kBuf = 4u << 20;
   thread_local std::vector<uint8_t> buf(kBuf);
-  const Slot &s = slots_[static_cast<size_t>(m)];
-  const Part *parts[3] = {&s.gate, &s.up, &s.down};
-  const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
+  const auto t0 = clk::now();
+  uint64_t bytes = 0;
   for (int k = 0; k < 3; ++k) {
-    const int fd = shards_[static_cast<size_t>(parts[k]->shard)].fd;
-    const uint64_t a = parts[k]->offset + e * per[k];
-    for (uint64_t d = 0; d < per[k];) {
-      const ssize_t r = ::pread(fd, buf.data(), std::min<uint64_t>(kBuf, per[k] - d), static_cast<off_t>(a + d));
+    const Loc l = loc(m, e, k);
+    const int fd = shards_[static_cast<size_t>(l.shard)].fd;
+    const uint64_t per = part_bytes(m, k), a = l.off;
+    for (uint64_t d = 0; d < per;) {
+      const ssize_t r = ::pread(fd, buf.data(), std::min<uint64_t>(kBuf, per - d), static_cast<off_t>(a + d));
       if (r < 0 && errno == EINTR) continue;
       if (r <= 0) return false;
       d += static_cast<uint64_t>(r);
     }
+    bytes += per;
   }
+  devs_[static_cast<size_t>(dev_of(m, e))]->observe(bytes, ns_since(t0));
   return true;
 }
 
@@ -1725,12 +1836,11 @@ void IqExpertStore::drop(int m, int e) const {
   if (direct_) return;
   const auto t0 = clk::now();
   const Slot &s = slots_[static_cast<size_t>(m)];
-  const Part *parts[3] = {&s.gate, &s.up, &s.down};
-  const uint64_t per[3] = {s.gu_expert, s.gu_expert, s.dn_expert};
   for (int k = 0; k < 3; ++k) {
-    const Shard &sh = shards_[static_cast<size_t>(parts[k]->shard)];
-    const uint64_t a = parts[k]->offset + e * per[k];
-    const uint64_t lo = (a + kPage - 1) & ~(kPage - 1), hi = (a + per[k]) & ~(kPage - 1);  // whole pages inside
+    const Loc l = loc(m, e, k);
+    const Shard &sh = shards_[static_cast<size_t>(l.shard)];
+    const uint64_t a = l.off;
+    const uint64_t lo = (a + kPage - 1) & ~(kPage - 1), hi = (a + part_bytes(m, k)) & ~(kPage - 1);  // whole pages inside
     if (hi <= lo) continue;
     ::madvise(sh.map + lo, hi - lo, MADV_DONTNEED);
     ::posix_fadvise(sh.fd, static_cast<off_t>(lo), static_cast<off_t>(hi - lo), POSIX_FADV_DONTNEED);
@@ -1768,10 +1878,398 @@ int64_t IqExpertStore::verify(int threads) const {
       });
     }
   for (const auto &s : shards_) {
+    if (!s.used) continue;
     struct stat st {};
     if (::stat(s.path.c_str(), &st) != 0 || static_cast<uint64_t>(st.st_size) != s.size || static_cast<int64_t>(st.st_mtime) != s.mtime) bad.fetch_add(1);
   }
   return bad.load();
+}
+
+// ---- stripes ---------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char *kStripePrefix = "xiqs-";
+
+// The names in a directory that look like a stripe manifest.
+std::vector<std::string> manifest_names(const std::string &dir) {
+  std::vector<std::string> out;
+  DIR *d = ::opendir(dir.c_str());
+  if (d == nullptr) return out;
+  while (const dirent *e = ::readdir(d)) {
+    const std::string n = e->d_name;
+    if (n.size() > 11 && n.compare(0, 5, kStripePrefix) == 0 && n.compare(n.size() - 5, 5, ".json") == 0) out.push_back(n);
+  }
+  ::closedir(d);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+bool read_text(const std::string &path, std::string &out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  out.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  return true;
+}
+
+// Writes the whole buffer at `off`; false on an error.
+bool pwrite_all(int fd, const uint8_t *p, size_t n, uint64_t off) {
+  for (size_t done = 0; done < n;) {
+    const ssize_t r = ::pwrite(fd, p + done, n - done, static_cast<off_t>(off + done));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    done += static_cast<size_t>(r);
+  }
+  return true;
+}
+bool pread_all(int fd, uint8_t *p, size_t n, uint64_t off) {
+  for (size_t done = 0; done < n;) {
+    const ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return false;
+    done += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+}  // namespace
+
+// The manifest that fits this pack among the directories: built from this XIQ.json's shards (file, size, mtime), for this
+// shape, with every stripe file in one of the directories at its size. The newest one wins. why: the reason the last
+// candidate was refused (or "no stripe manifest in the dirs").
+bool IqExpertStore::stripe_find(const std::vector<std::string> &dirs, IqStripeManifest &man, std::vector<int> &where, std::string &why) const {
+  why = "no stripe manifest in the dirs";
+  bool found = false;
+  for (const std::string &dir : dirs)
+    for (const std::string &name : manifest_names(dir)) {
+      std::string text, err;
+      IqStripeManifest m;
+      if (!read_text(dir + "/" + name, text) || !iq_stripe_manifest_parse(text, m, err)) {
+        why = dir + "/" + name + ": " + (err.empty() ? "cannot read" : err);
+        continue;
+      }
+      if (m.hidden != cfg_.hidden || m.inter != cfg_.inter || m.experts != cfg_.experts || m.first_layer != cfg_.first_layer || m.layers != cfg_.layers) {
+        why = name + " is for another shape (hidden " + std::to_string(m.hidden) + ", inter " + std::to_string(m.inter) + ", " + std::to_string(m.experts) +
+              " experts, " + std::to_string(m.layers) + " layers)";
+        continue;
+      }
+      bool same = m.source.size() == static_cast<size_t>(gguf_shards_);
+      for (int i = 0; same && i < gguf_shards_; ++i) {
+        const Shard &s = shards_[static_cast<size_t>(i)];
+        same = m.source[static_cast<size_t>(i)].file == s.path && m.source[static_cast<size_t>(i)].size == s.size && m.source[static_cast<size_t>(i)].mtime == s.mtime;
+      }
+      if (!same) {
+        why = name + " was built from other GGUF files than this pack's XIQ.json names (pack or stripe again)";
+        continue;
+      }
+      std::vector<int> at(m.files.size(), -1);
+      for (size_t k = 0; k < m.files.size(); ++k)
+        for (size_t d = 0; d < dirs.size() && at[k] < 0; ++d) {
+          struct stat st {};
+          if (::stat((dirs[d] + "/" + m.files[k].name).c_str(), &st) == 0 && static_cast<uint64_t>(st.st_size) == m.files[k].size) at[k] = static_cast<int>(d);
+        }
+      const auto lost = std::find(at.begin(), at.end(), -1);
+      if (lost != at.end()) {
+        why = name + ": the stripe file " + m.files[static_cast<size_t>(lost - at.begin())].name + " is not in the dirs (or has another size)";
+        continue;
+      }
+      if (!found || m.created > man.created || (m.created == man.created && m.build_id > man.build_id)) man = std::move(m), where = std::move(at), found = true;
+    }
+  return found;
+}
+
+void IqExpertStore::stripe_open(const IqStoreOptions &opt) {
+  const IqStripeSpec &sp = opt.stripe;
+  for (const std::string &d : sp.dirs) {
+    struct stat st {};
+    if (::stat(d.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) fail("--expert-store-config: " + d + " is not a directory");
+  }
+  IqStripeManifest man;
+  std::vector<int> where;
+  std::string why;
+  bool found = sp.build != IqStripeSpec::Build::rebuild && stripe_find(sp.dirs, man, where, why);
+  if (!found) {
+    if (sp.build == IqStripeSpec::Build::never)
+      fail("--expert-store-config build \"never\": " + why + ". Build them: xenithium-bake expert-stripe --model " + opt.model_dir + " --dirs " + sp.dirs.front() + ",...");
+    std::fprintf(stderr, "iq store: stripes: %s; building them from the GGUF (--expert-store-config build \"%s\")\n",
+                 sp.build == IqStripeSpec::Build::rebuild ? "rebuild asked" : why.c_str(), sp.build == IqStripeSpec::Build::rebuild ? "rebuild" : "auto");
+    build_stripe(opt.model_dir, sp, opt.rank, false, [](const std::string &l) { std::fprintf(stderr, "iq store: stripes: %s\n", l.c_str()); });
+    if (!stripe_find(sp.dirs, man, where, why)) fail("the stripes just built are not found: " + why);
+  }
+  const int E = cfg_.experts;
+  const size_t n = static_cast<size_t>(cfg_.layers) * static_cast<size_t>(E);
+  for (size_t k = 0; k < n; ++k) {  // every record lies inside its file
+    const Slot &s = slots_[k / static_cast<size_t>(E)];
+    if (man.off[k] % kPage != 0 || man.off[k] + iq_stripe_record_bytes(s.gu_expert, s.dn_expert) > man.files[static_cast<size_t>(man.dir[k])].size)
+      fail("stripe manifest " + man.build_id + ": the expert (m " + std::to_string(k / static_cast<size_t>(E)) + ", " + std::to_string(k % static_cast<size_t>(E)) +
+           ") has no whole record in its file");
+  }
+  for (int i = 0; i < gguf_shards_; ++i) shards_[static_cast<size_t>(i)].used = false;
+  uint64_t total = 0;
+  for (size_t d = 0; d < man.files.size(); ++d) {
+    Shard sh;
+    sh.path = sp.dirs[static_cast<size_t>(where[d])] + "/" + man.files[d].name;
+    sh.size = man.files[d].size;
+    sh.mtime = man.files[d].mtime;
+    sh.dev = static_cast<int>(d);
+    sshard_.push_back(static_cast<int>(shards_.size()));
+    shards_.push_back(std::move(sh));
+    auto dv = std::make_unique<Dev>();
+    dv->path = sp.dirs[static_cast<size_t>(where[d])];
+    dv->weight = man.files[d].weight;
+    dv->placed_bytes = man.files[d].size;
+    dv->experts = man.files[d].experts;
+    total += man.files[d].size;
+    devs_.push_back(std::move(dv));
+  }
+  sdev_ = std::move(man.dir);
+  soff_ = std::move(man.off);
+  stripe_ = true;
+  std::string list;
+  for (const auto &d : devs_) list += (list.empty() ? "" : ", ") + d->path + " (" + std::to_string(d->experts) + " experts, " + std::to_string(d->placed_bytes >> 20) + " MiB)";
+  std::fprintf(stderr, "iq store: stripes: build %s, %.2f GiB of experts on %zu drives: %s; the GGUF is not read\n", man.build_id.c_str(),
+               static_cast<double>(total) / static_cast<double>(1ull << 30), devs_.size(), list.c_str());
+}
+
+std::vector<IqDirStats> IqExpertStore::dir_stats() const {
+  std::vector<IqDirStats> out;
+  for (const auto &dp : devs_) {
+    const Dev &d = *dp;
+    IqDirStats s;
+    s.path = d.path, s.weight = d.weight, s.placed_bytes = d.placed_bytes, s.experts = d.experts, s.readers = d.readers;
+    s.read_bytes = d.read_bytes, s.reads = d.reads, s.read_s = static_cast<double>(d.read_ns.load()) * 1e-9, s.max_read_ms = static_cast<double>(d.max_ns.load()) * 1e-6;
+    for (int i = 0; i <= kIqReadBuckets; ++i) s.buckets[i] = d.bucket[i].load();
+    s.buffered = d.buffered, s.inflight = d.inflight.load(), s.queued = d.pool ? d.pool->queued() : 0;
+    out.push_back(std::move(s));
+  }
+  return out;
+}
+
+// The build (see the header). The source is read through the page cache and dropped from it; the stripe files are written
+// with pwrite on the pool of their drive and synced before they get their names.
+std::string IqExpertStore::build_stripe(const std::string &model_dir, const IqStripeSpec &spec, const std::vector<double> *rank, bool verify,
+                                        const std::function<void(const std::string &)> &log) {
+  const auto say = [&](const std::string &l) {
+    if (log) log(l);
+  };
+  if (!spec.on()) fail("build_stripe: no dirs");
+  const std::string xiq = model_dir + "/native/XIQ.json";
+  std::string text;
+  if (!read_text(xiq, text)) fail("cannot read " + xiq);
+  json::Value v;
+  std::string perr;
+  if (!json::parse(text, v, &perr) || !v.is_object()) fail(xiq + ": " + (perr.empty() ? "not a JSON object" : perr));
+  IqStoreConfig cfg;
+  cfg.cards = 1;  // the sizes of an expert's parts do not depend on the cards
+  cfg.hidden = static_cast<int>(json_int(v.get("hidden"), "hidden"));
+  cfg.inter = static_cast<int>(json_int(v.get("inter"), "inter"));
+  cfg.experts = static_cast<int>(json_int(v.get("experts"), "experts"));
+  cfg.first_layer = static_cast<int>(json_int(v.get("first_layer"), "first_layer"));
+  const json::Value *ls = v.get_array("layers");
+  if (ls == nullptr || ls->arr.empty()) fail(xiq + ": no layers");
+  cfg.layers = static_cast<int>(ls->arr.size());
+  IqExpertStore st(cfg);
+  st.read_manifest(xiq);
+  st.gguf_shards_ = static_cast<int>(st.shards_.size());
+  st.open_shards(false);
+  const int L = cfg.layers, E = cfg.experts, D = static_cast<int>(spec.dirs.size());
+  const size_t n = static_cast<size_t>(L) * static_cast<size_t>(E);
+
+  std::vector<uint64_t> rb(n), cap(static_cast<size_t>(D));
+  for (size_t k = 0; k < n; ++k) {
+    const Slot &s = st.slots_[k / static_cast<size_t>(E)];
+    rb[k] = iq_stripe_record_bytes(s.gu_expert, s.dn_expert);
+  }
+  std::vector<double> weights(static_cast<size_t>(D), 1.0);
+  if (!spec.weights.empty()) weights = spec.weights;
+  for (int d = 0; d < D; ++d) {
+    struct statvfs fs {};
+    if (::statvfs(spec.dirs[static_cast<size_t>(d)].c_str(), &fs) != 0) fail("cannot stat the file system of " + spec.dirs[static_cast<size_t>(d)]);
+    const uint64_t avail = static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize, total = static_cast<uint64_t>(fs.f_blocks) * fs.f_frsize;
+    const uint64_t reserve = std::max<uint64_t>(1ull << 30, total / 50);
+    uint64_t c = avail > reserve ? avail - reserve : 0;
+    if (!spec.max_gib.empty() && spec.max_gib[static_cast<size_t>(d)] > 0) c = std::min<uint64_t>(c, static_cast<uint64_t>(spec.max_gib[static_cast<size_t>(d)] * static_cast<double>(1ull << 30)));
+    cap[static_cast<size_t>(d)] = c;
+  }
+  IqStripePlan plan;
+  std::string err;
+  if (!iq_stripe_plan(rb, rank != nullptr && rank->size() == n ? rank : nullptr, weights, cap, plan, err)) fail(err);
+
+  std::random_device rd;
+  char idb[24];
+  std::snprintf(idb, sizeof idb, "%08x%08x", rd(), rd());
+  const std::string id = idb;
+  for (int d = 0; d < D; ++d) {
+    char b[240];
+    std::snprintf(b, sizeof b, "drive %d %s: %llu experts, %.2f GiB of %.2f GiB room (weight %.3g)", d, spec.dirs[static_cast<size_t>(d)].c_str(),
+                  static_cast<unsigned long long>(plan.dir_experts[static_cast<size_t>(d)]), static_cast<double>(plan.dir_bytes[static_cast<size_t>(d)]) / static_cast<double>(1ull << 30),
+                  static_cast<double>(cap[static_cast<size_t>(d)]) / static_cast<double>(1ull << 30), weights[static_cast<size_t>(d)]);
+    say(b);
+  }
+
+  std::vector<std::string> part(static_cast<size_t>(D)), final_name(static_cast<size_t>(D)), man_tmp(static_cast<size_t>(D));
+  std::vector<int> fds(static_cast<size_t>(D), -1);
+  std::vector<bool> renamed(static_cast<size_t>(D), false);
+  const auto cleanup = [&] {
+    for (int d = 0; d < D; ++d) {
+      const size_t i = static_cast<size_t>(d);
+      if (fds[i] >= 0) ::close(fds[i]), fds[i] = -1;
+      if (!part[i].empty()) ::unlink(part[i].c_str());
+      if (renamed[i]) ::unlink(final_name[i].c_str());
+      if (!man_tmp[i].empty()) ::unlink(man_tmp[i].c_str());
+    }
+  };
+  try {
+    for (int d = 0; d < D; ++d) {
+      const size_t i = static_cast<size_t>(d);
+      final_name[i] = spec.dirs[i] + "/" + iq_stripe_file_name(id, d);
+      part[i] = final_name[i] + ".part";
+      fds[i] = ::open(part[i].c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+      if (fds[i] < 0) fail("cannot create " + part[i] + ": " + std::strerror(errno));
+      if (plan.dir_bytes[i] > 0 && ::posix_fallocate(fds[i], 0, static_cast<off_t>(plan.dir_bytes[i])) != 0 && ::ftruncate(fds[i], static_cast<off_t>(plan.dir_bytes[i])) != 0)
+        fail("cannot size " + part[i] + " to " + std::to_string(plan.dir_bytes[i]) + " bytes: " + std::strerror(errno));
+    }
+    // the writes: one pool for each drive, an expert of the drive's list for each task, in key order
+    const int threads = spec.build_threads > 0 ? spec.build_threads : 8;
+    std::atomic<uint64_t> done_bytes{0}, done_n{0};
+    std::atomic<bool> failed{false};
+    std::mutex emu;
+    std::string first_err;
+    uint64_t total_bytes = 0;
+    for (const uint64_t b : plan.dir_bytes) total_bytes += b;
+    uint64_t max_rec = 0;
+    for (const uint64_t b : rb) max_rec = std::max(max_rec, b);
+    {
+      std::vector<std::unique_ptr<model::KvIoPool>> pools;
+      for (int d = 0; d < D; ++d) pools.push_back(std::make_unique<model::KvIoPool>(threads));
+      for (size_t k = 0; k < n; ++k) {
+        const size_t d = static_cast<size_t>(plan.dir[k]);
+        pools[d]->submit([&, k, d] {
+          if (failed.load()) return;
+          try {
+            thread_local std::vector<uint8_t> buf;
+            if (buf.size() < max_rec) buf.assign(max_rec, 0);
+            const int m = static_cast<int>(k / static_cast<size_t>(E)), e = static_cast<int>(k % static_cast<size_t>(E));
+            const uint64_t gu = iq_stripe_pad(st.slots_[static_cast<size_t>(m)].gu_expert);
+            uint64_t at = 0;
+            for (int p = 0; p < 3; ++p) {
+              const Loc l = st.loc(m, e, p);
+              const uint64_t per = st.part_bytes(m, p), padded = iq_stripe_pad(per);
+              if (!pread_all(st.shards_[static_cast<size_t>(l.shard)].fd, buf.data() + at, per, l.off)) fail("short read of " + st.shards_[static_cast<size_t>(l.shard)].path);
+              std::memset(buf.data() + at + per, 0, padded - per);
+              ::posix_fadvise(st.shards_[static_cast<size_t>(l.shard)].fd, static_cast<off_t>(l.off & ~(kPage - 1)), static_cast<off_t>(per + kPage), POSIX_FADV_DONTNEED);
+              at += padded;
+            }
+            (void)gu;
+            if (!pwrite_all(fds[d], buf.data(), rb[k], plan.off[k])) fail("cannot write " + part[d] + ": " + std::strerror(errno));
+            done_bytes += rb[k];
+            ++done_n;
+          } catch (const std::exception &x) {
+            std::lock_guard<std::mutex> lk(emu);
+            if (first_err.empty()) first_err = x.what();
+            failed = true;
+          }
+        });
+      }
+      const auto t0 = clk::now();
+      double last = 0;
+      while (done_n.load() < n && !failed.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (secs(t0) - last >= 30) {
+          last = secs(t0);
+          char b[160];
+          std::snprintf(b, sizeof b, "written %.1f of %.1f GiB (%.0f MB/s)", static_cast<double>(done_bytes.load()) / static_cast<double>(1ull << 30),
+                        static_cast<double>(total_bytes) / static_cast<double>(1ull << 30), static_cast<double>(done_bytes.load()) * 1e-6 / std::max(last, 1e-9));
+          say(b);
+        }
+      }
+      pools.clear();  // joins: every queued task has run (a failed build skips the rest)
+      if (failed) fail(first_err);
+      char b[160];
+      std::snprintf(b, sizeof b, "written %.2f GiB in %.1f s; syncing", static_cast<double>(done_bytes.load()) / static_cast<double>(1ull << 30), secs(t0));
+      say(b);
+    }
+    // sync every file and give it its name
+    IqStripeManifest man;
+    man.build_id = id;
+    man.created = static_cast<int64_t>(::time(nullptr));
+    man.hidden = cfg.hidden, man.inter = cfg.inter, man.experts = cfg.experts, man.first_layer = cfg.first_layer, man.layers = cfg.layers;
+    for (int i = 0; i < st.gguf_shards_; ++i) man.source.push_back({st.shards_[static_cast<size_t>(i)].path, st.shards_[static_cast<size_t>(i)].size, st.shards_[static_cast<size_t>(i)].mtime});
+    std::vector<std::thread> sync;
+    std::vector<int> sync_ok(static_cast<size_t>(D), 1);
+    for (int d = 0; d < D; ++d)
+      sync.emplace_back([&, d] {
+        const size_t i = static_cast<size_t>(d);
+        if (::fdatasync(fds[i]) != 0) sync_ok[i] = 0;
+        ::posix_fadvise(fds[i], 0, 0, POSIX_FADV_DONTNEED);
+      });
+    for (auto &t : sync) t.join();
+    for (int d = 0; d < D; ++d) {
+      const size_t i = static_cast<size_t>(d);
+      if (!sync_ok[i]) fail("cannot sync " + part[i] + ": " + std::strerror(errno));
+      ::close(fds[i]);
+      fds[i] = -1;
+      if (::rename(part[i].c_str(), final_name[i].c_str()) != 0) fail("cannot rename " + part[i] + ": " + std::strerror(errno));
+      part[i].clear();
+      renamed[i] = true;
+      struct stat fst {};
+      if (::stat(final_name[i].c_str(), &fst) != 0) fail("cannot stat " + final_name[i]);
+      man.files.push_back({iq_stripe_file_name(id, d), static_cast<uint64_t>(fst.st_size), static_cast<int64_t>(fst.st_mtime), weights[i], plan.dir_experts[i]});
+    }
+    man.dir = plan.dir;
+    man.off = plan.off;
+    if (verify) {  // every record back from its drive against the GGUF
+      std::atomic<uint64_t> bad{0};
+      std::atomic<size_t> next{0};
+      std::vector<std::thread> th;
+      for (int t = 0; t < std::max(1, threads * D); ++t)
+        th.emplace_back([&] {
+          std::vector<uint8_t> a(max_rec), b(max_rec);
+          int fd_cache = -1;
+          std::vector<int> rfd(static_cast<size_t>(D), -1);
+          for (int d = 0; d < D; ++d) rfd[static_cast<size_t>(d)] = ::open(final_name[static_cast<size_t>(d)].c_str(), O_RDONLY | O_CLOEXEC);
+          (void)fd_cache;
+          for (size_t k; (k = next.fetch_add(1)) < n;) {
+            const int m = static_cast<int>(k / static_cast<size_t>(E)), e = static_cast<int>(k % static_cast<size_t>(E));
+            uint64_t at = 0;
+            bool ok = pread_all(rfd[static_cast<size_t>(plan.dir[k])], b.data(), rb[k], plan.off[k]);
+            for (int p = 0; ok && p < 3; ++p) {
+              const Loc l = st.loc(m, e, p);
+              const uint64_t per = st.part_bytes(m, p), padded = iq_stripe_pad(per);
+              ok = pread_all(st.shards_[static_cast<size_t>(l.shard)].fd, a.data() + at, per, l.off);
+              if (ok) std::memset(a.data() + at + per, 0, padded - per);
+              at += padded;
+            }
+            if (!ok || std::memcmp(a.data(), b.data(), rb[k]) != 0) ++bad;
+          }
+          for (const int fd : rfd)
+            if (fd >= 0) ::close(fd);
+        });
+      for (auto &t : th) t.join();
+      if (bad.load() > 0) fail("verify: " + std::to_string(bad.load()) + " of " + std::to_string(n) + " records differ from the GGUF");
+      say("verified: every record equals its GGUF bytes");
+    }
+    const std::string json = iq_stripe_manifest_json(man);
+    for (int d = 0; d < D; ++d) {
+      const size_t i = static_cast<size_t>(d);
+      man_tmp[i] = spec.dirs[i] + "/" + iq_stripe_manifest_name(id) + ".tmp";
+      std::ofstream f(man_tmp[i], std::ios::binary);
+      f << json;
+      f.close();
+      if (!f) fail("cannot write " + man_tmp[i]);
+    }
+    for (int d = 0; d < D; ++d) {
+      const size_t i = static_cast<size_t>(d);
+      const std::string to = spec.dirs[i] + "/" + iq_stripe_manifest_name(id);
+      if (::rename(man_tmp[i].c_str(), to.c_str()) != 0) fail("cannot rename " + man_tmp[i]);
+      man_tmp[i].clear();
+    }
+    say("build " + id + " done");
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  return id;
 }
 
 }  // namespace xenithium::arch::common

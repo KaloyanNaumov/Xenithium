@@ -39,6 +39,26 @@ struct ExpertPlanInfo {
   std::vector<uint8_t> hot;               // [layer][experts] flags
 };
 
+// One drive of the expert store (arch/common/iq_expert_store.hpp IqDirStats): where the GLM / DeepSeek cold experts are read
+// from, and what the reads cost. The server turns it into xenithium:expert_store_*{dir}.
+struct ExpertStoreDir {
+  std::string path;
+  double weight = 1;
+  uint64_t placed_bytes = 0, experts = 0;  // stripes: what the drive holds
+  int readers = 0;                         // threads of its direct-cache pool
+  uint64_t read_bytes = 0, reads = 0;      // cumulative: bytes returned, experts read
+  double read_s = 0, max_read_ms = 0;      // the reads' wall times summed, the longest
+  std::vector<uint64_t> buckets;           // per bound of ExpertStoreInfo::bounds (not cumulative), then +Inf
+  uint64_t buffered = 0;                   // reads that O_DIRECT refused
+  int inflight = 0;                        // reads running now
+  uint64_t queued = 0;                     // reads waiting for a thread of its pool
+};
+struct ExpertStoreInfo {
+  bool striped = false;                    // the experts are read from stripe files on several drives (--expert-store-config dirs)
+  std::vector<double> bounds;              // the histogram's upper bounds, seconds
+  std::vector<ExpertStoreDir> dirs;        // [drive]; one entry for the GGUF read in place
+};
+
 struct ExpertExchangeInfo {
   bool on = false;                                // the exchange is running (ModelOptions::exchange and its plan held)
   uint64_t rounds = 0;                            // rounds that moved experts, cumulative

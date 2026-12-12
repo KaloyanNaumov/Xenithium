@@ -82,6 +82,7 @@ std::string_view capability_name(Capability c) {
     case Capability::yarn: return "yarn";
     case Capability::step_graphs: return "step_graphs";
     case Capability::han_mask: return "han_mask";
+    case Capability::expert_store: return "expert_store";
   }
   return "?";
 }

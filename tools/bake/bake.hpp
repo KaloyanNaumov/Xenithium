@@ -67,5 +67,6 @@ int cmd_gdn4_calib(const Args &a);
 int cmd_kld(const Args &a);
 int cmd_gguf_pack(const Args &a);  // gguf_pack.cpp
 int cmd_gguf_pack_ds41(const Args &a);  // gguf_pack_ds41.cpp
+int cmd_expert_stripe(const Args &a);  // expert_stripe.cpp
 
 }  // namespace xenithium:bake

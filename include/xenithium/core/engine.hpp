@@ -273,6 +273,8 @@ struct Stats {
   PleCacheInfo ple_cache;
   // The live expert exchange (qwen38 --expert-exchange): rounds, experts and bytes moved, experts in VRAM; on = false: none.
   ExpertExchangeInfo expert_exchange;
+  // The expert store's drives (glm53, deepseek41: the cold experts' reads); null = no such store.
+  std::shared_ptr<const ExpertStoreInfo> expert_store;
   uint64_t kv_state_retries = 0;    // prefill calls the model refused for a prompt that fits (its slot's state was ahead): the request ran again from token 0
   uint64_t kv_capacity_errors = 0;  // requests a prefill call refused (position + rows past the slot's KV): failed alone with a 400
   // KV offloading to the file-system tier (BatchConfig::kv_spill_dir; names after vLLM's offloading metrics, which

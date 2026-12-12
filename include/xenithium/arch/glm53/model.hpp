@@ -38,6 +38,8 @@
 #include <vector>
 
 #include "xenithium/arch/common/exchange.hpp"
+#include "xenithium/arch/common/iq_stripe.hpp"
+#include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/arch/glm53/arch.hpp"
 #include "xenithium/arch/glm53/mtp_slots.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
@@ -95,6 +97,7 @@ struct ModelOptions {
                                      // any other user of the card
   std::string rank_file;             // XRC1 route counts [layers][experts] (dense layers: zero rows): the hot set's order
   MoeCpuOptions moe_cpu;
+  common::IqStripeSpec expert_store;  // --expert-store-config: the experts on several drives (off without dirs)
   bool graphs = true;                // record each step shape once, replay it after
   std::string dump_dir;              // per-layer f32 dumps of every step (llama.cpp tensor names); turns graphs off
   int threads = 16;                  // dense load threads and the expert store's readers
@@ -263,6 +266,8 @@ class Model {
   };
   MoeCpuStats moe_cpu_stats() const;
   bool moe_cpu_on() const { return cpu_on_; }
+  // The expert store's drives (reads, bytes, latencies); null without a store.
+  std::shared_ptr<const core::ExpertStoreInfo> expert_store_info() const;
   // The live expert exchange; null when ModelOptions::exchange.on is false.
   common::ExpertExchange *exchange() { return exchange_.get(); }
 

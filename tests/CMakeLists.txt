@@ -197,6 +197,13 @@ set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)
 # sizes, the read of every cold expert, the exchange's way back from the card blobs) on a pack that the test writes. No card.
 xenithium_test(iq-store-direct-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-direct-host PROPERTIES LABELS host)
+# The expert store's stripes: the placement rule, the config, the build and the manifest, every view of every expert equal to the
+# GGUF-in-place store's, one reader pool and queue for each drive (a slow drive delays only its own experts), the per-drive
+# counters. A pack that the test writes; no card.
+xenithium_test(iq-store-stripe-host GPU TIMEOUT 600 LIBS xenithium_arch)
+set_tests_properties(iq-store-stripe-host PROPERTIES LABELS host)
+# /metrics carries the expert store's drives (server/expert_store_metrics.hpp): the exact series list, types, the dir label, buckets.
+xenithium_test(expert-store-metrics-host LIBS xenithium_serve)
 # The store on the cards: load report, verify(), VRAM read-back. Skips without --model.
 xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
 # The live expert exchange on the cards with recorded routes: blob bytes at each table change, check_tables, hit rate

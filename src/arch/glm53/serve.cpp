@@ -80,6 +80,7 @@ ModelOptions model_options(const serve::Options &o) {
   // Unset, the model's default applies.
   if (o.reserve_gib != serve::Options{}.reserve_gib) mo.reserve_gib = o.reserve_gib;
   mo.rank_file = o.hot_rank;
+  if (std::string err; !common::parse_expert_store_config(o.expert_store_config, mo.expert_store, err)) throw serve::OptionError(option_rule(), err);
   // the cold experts need the pool: off (the server's default) is taken as auto
   mo.moe_cpu.mode = o.moe_cpu == "off" ? "auto" : o.moe_cpu;
   mo.moe_cpu.threads = o.moe_cpu_threads;

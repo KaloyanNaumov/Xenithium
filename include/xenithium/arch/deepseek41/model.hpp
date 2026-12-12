@@ -32,6 +32,7 @@
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/common/exchange.hpp"
+#include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -76,6 +77,7 @@ struct ModelOptions {
   double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card)
   std::string rank_file;             // XRC1 route counts [layers][experts]: the hot set's order
   MoeCpuOptions moe_cpu;
+  common::IqStripeSpec expert_store;  // --expert-store-config: the experts on several drives (off without dirs)
   // The live expert exchange (arch/common/exchange.hpp): off unless exchange.on. On: card 0 counts the experts each
   // 1-row step reads, and the store keeps ExpertExchange::spares_for(limit) spare blobs out of hot_bytes_per_card.
   common::ExchangeOptions exchange;
@@ -252,6 +254,8 @@ class Model {
   uint64_t background_read_bytes() const;
   // The expert store's direct cache (IqExpertStore::direct_stats); on = false without one.
   common::IqDirectStats direct_stats(bool take_max = false) const;
+  // The expert store's drives (reads, bytes, latencies); null without a store.
+  std::shared_ptr<const core::ExpertStoreInfo> expert_store_info() const;
 
  private:
   struct Card;
