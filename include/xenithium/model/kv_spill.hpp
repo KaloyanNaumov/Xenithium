@@ -36,10 +36,15 @@
 // file; a KV image and its snapshot (Meta::companion) are kept or evicted by the cap together; the writer cancels a
 // dropped record instead of waiting for it, commits on a second thread (fsync no longer holds the staging chunks back),
 // packs small pieces into one chunk and unlinks on its own threads.
+// Directory trust (ours, on top of b-line's): KvSpill::open() refuses a directory path with a symlink component, a
+// directory not owned by the server's uid or with any group/other permission, and one under /dev/shm; every file the
+// store or the index creates is created O_EXCL | O_NOFOLLOW at mode 0600; reads use O_NOFOLLOW.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #pragma once
 
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -640,8 +645,12 @@ class KvSpillIndex {
     const uint32_t crc = crc32_ieee(buf.data(), buf.size());
     push_u32(crc);
 
+    // O_EXCL | O_NOFOLLOW: never written through a planted file or symlink. A leftover at the name (an earlier run with
+    // this pid) is unlinked (the link itself, never its target) and the create retried once.
     const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    constexpr int kFlags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+    int fd = ::open(tmp.c_str(), kFlags, 0600);
+    if (fd < 0 && errno == EEXIST && ::unlink(tmp.c_str()) == 0) fd = ::open(tmp.c_str(), kFlags, 0600);
     if (fd < 0) return false;
     size_t done = 0;
     bool ok = true;
@@ -668,8 +677,13 @@ class KvSpillIndex {
   LoadResult load_index_status(const std::string &path, uint64_t model_tag) {
     clear();
     if (path.empty()) return LoadResult::kMissing;
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return LoadResult::kMissing;
+    struct stat fsb;
+    if (::fstat(fd, &fsb) != 0 || !S_ISREG(fsb.st_mode) || fsb.st_uid != ::geteuid()) {  // not an index this server wrote
+      ::close(fd);
+      return LoadResult::kCorrupt;
+    }
     std::vector<uint8_t> buf;
     uint8_t chunk[65536];
     for (;;) {

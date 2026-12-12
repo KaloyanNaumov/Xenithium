@@ -9,6 +9,9 @@
 // whole record or none of it, and an interrupted write leaves a .tmp file that no lookup can reach and sweep() deletes.
 // The read path checks the header's own CRC and the payload's CRC before finish() says the bytes are good; a truncated
 // or corrupted record is dropped and reads as a miss, which is the engine's cold path (prefill from token 0).
+// Directory trust (ours, on top of b-line's): open() refuses a directory path with a symlink component, a directory not
+// owned by the server's uid or with any group/other permission, and a directory under /dev/shm; every file the store
+// creates is created with O_EXCL | O_NOFOLLOW at mode 0600; reads use O_NOFOLLOW and sweep() leaves foreign files alone.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include "xenithium/model/kv_spill.hpp"
 
@@ -63,6 +66,95 @@ std::string abspath(const std::string &p) {
   const std::string head = p.substr(0, slash), tail = p.substr(slash + 1);
   if (::realpath(head.c_str(), buf)) return tail.empty() ? std::string(buf) : std::string(buf) + "/" + tail;
   return p;
+}
+
+// The directory holds users' prompts and replies (every record's KV image and state, and the index's token histories), so
+// it is checked before the store trusts it. `p` is made absolute without resolving anything; false (with `err`) when a
+// component is a symlink or the path climbs with "..". A component that does not exist yet is fine (mkdirs creates it;
+// the caller checks again afterwards).
+bool no_symlinks(const std::string &p, std::string *abs_out, std::string *err) {
+  std::string abs = p;
+  if (abs.empty() || abs[0] != '/') {
+    char cwd[4096];
+    if (!::getcwd(cwd, sizeof cwd)) {
+      if (err) *err = "getcwd: " + std::string(std::strerror(errno));
+      return false;
+    }
+    abs = std::string(cwd) + "/" + p;
+  }
+  std::string built, out;
+  size_t i = 0;
+  while (i < abs.size()) {
+    while (i < abs.size() && abs[i] == '/') ++i;
+    const size_t j = abs.find('/', i);
+    const std::string comp = abs.substr(i, j == std::string::npos ? std::string::npos : j - i);
+    if (comp.empty()) break;
+    i = j == std::string::npos ? abs.size() : j;
+    if (comp == ".") continue;
+    if (comp == "..") {
+      if (err) *err = "the spill directory " + p + " contains a '..' component";
+      return false;
+    }
+    built += "/" + comp;
+    struct stat sb;
+    if (::lstat(built.c_str(), &sb) != 0) {
+      if (errno == ENOENT) {  // the rest does not exist yet
+        out = built;
+        while (i < abs.size()) {
+          while (i < abs.size() && abs[i] == '/') ++i;
+          const size_t k = abs.find('/', i);
+          const std::string rest = abs.substr(i, k == std::string::npos ? std::string::npos : k - i);
+          i = k == std::string::npos ? abs.size() : k;
+          if (rest.empty() || rest == ".") continue;
+          if (rest == "..") {
+            if (err) *err = "the spill directory " + p + " contains a '..' component";
+            return false;
+          }
+          out += "/" + rest;
+        }
+        *abs_out = out;
+        return true;
+      }
+      if (err) *err = "lstat " + built + ": " + std::strerror(errno);
+      return false;
+    }
+    if (S_ISLNK(sb.st_mode)) {
+      if (err) *err = "the spill directory path " + built + " is a symlink: refused (the directory holds users' conversations)";
+      return false;
+    }
+  }
+  *abs_out = built.empty() ? "/" : built;
+  return true;
+}
+
+// The directory itself: opened without following a symlink, then judged by its fd (no window between check and use of
+// the thing checked): a directory, owned by this process's effective uid, with no group or other access at all (its
+// records are users' prompts and replies; mode 0700, which mkdirs creates).
+bool check_dir(const std::string &p, std::string *err) {
+  const int fd = ::open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    if (err) *err = "open " + p + ": " + std::strerror(errno);
+    return false;
+  }
+  struct stat sb;
+  const int rc = ::fstat(fd, &sb);
+  ::close(fd);
+  if (rc != 0) {
+    if (err) *err = "fstat " + p + ": " + std::strerror(errno);
+    return false;
+  }
+  if (sb.st_uid != ::geteuid()) {
+    if (err) *err = "the spill directory " + p + " is owned by uid " + std::to_string(sb.st_uid) + ", not by this server (uid " +
+                    std::to_string(static_cast<unsigned>(::geteuid())) + "): refused";
+    return false;
+  }
+  if ((sb.st_mode & 077) != 0) {
+    char mode[16];
+    std::snprintf(mode, sizeof mode, "%04o", static_cast<unsigned>(sb.st_mode & 07777));
+    if (err) *err = "the spill directory " + p + " has mode " + mode + ": group/other access refused (chmod 700 it)";
+    return false;
+  }
+  return true;
 }
 
 int mkdirs(const std::string &p, std::string *err) {
@@ -176,12 +268,21 @@ bool KvSpill::open(const std::string &dir, uint64_t cap_bytes, std::string *err)
     if (err) *err = "the spill directory is empty";
     return false;
   }
-  const std::string abs = abspath(dir);
+  std::string lex;
+  if (!no_symlinks(dir, &lex, err)) return false;
+  const std::string abs = abspath(lex);  // no symlink in the path, so this is `lex` made canonical
   if (is_under(abs, "/dev/shm")) {  // this tier is a filesystem tier, not a shared-memory mapping the driver pins
     if (err) *err = "the spill directory " + abs + " is under /dev/shm: Tier-2 spill is a plain file store";
     return false;
   }
   if (mkdirs(abs, err) != 0) return false;
+  // mkdirs may have created components, and a path can change between the two looks: check again, then judge the
+  // directory (owner, mode) by an fd opened without following a symlink.
+  std::string again;
+  if (!no_symlinks(abs, &again, err) || again != abs || !check_dir(abs, err)) {
+    if (err && err->empty()) *err = "the spill directory " + abs + " changed while it was being opened";
+    return false;
+  }
   close();  // a reopen starts from the new directory's records (max_key_ stays: keys are never handed out twice)
   dir_ = abs;
   cap_ = cap_bytes;  // 0 = uncapped
@@ -241,9 +342,14 @@ bool KvSpill::Out::open(class KvSpill &s, const Meta &m, std::string *err) {
   // (the second being written while the first waits for its fsync), and a shared `.tmp.<pid>` was truncated under the
   // first by the second's open. sweep() removes any name with ".tmp." in it, so old and new names are swept alike.
   static std::atomic<uint64_t> tmp_seq{0};
-  tmp_ = final_ + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(tmp_seq.fetch_add(1) + 1);
-  fd_ = ::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd_ < 0) {
+  // O_EXCL | O_NOFOLLOW: the name must be new (a planted file or symlink at it is never written through), mode 0600. A
+  // name already taken (a leftover of an earlier run with this pid) is skipped to the next sequence number.
+  constexpr int kTmpTries = 16;
+  for (int attempt = 0;; ++attempt) {
+    tmp_ = final_ + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(tmp_seq.fetch_add(1) + 1);
+    fd_ = ::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd_ >= 0) break;
+    if (errno == EEXIST && attempt + 1 < kTmpTries) continue;
     if (err) *err = "open " + tmp_ + ": " + std::strerror(errno);
     sp_ = nullptr;
     return false;
@@ -314,7 +420,7 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
   // filesystem may come back with the bytes and no name (or the old .tmp name), which reads as a miss forever. Opened
   // here instead of held open for the store's life: one open per record is nothing beside the GiB-scale write it
   // follows, and a cached fd would need a destructor to close it (KvSpill has none, and open() is its only setup).
-  const int dfd = ::open(sp_->dir().c_str(), O_RDONLY | O_DIRECTORY);
+  const int dfd = ::open(sp_->dir().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   const bool synced = dfd >= 0 && ::fsync(dfd) == 0;
   if (dfd >= 0) ::close(dfd);
   m_.bytes = off_;
@@ -376,10 +482,19 @@ bool KvSpill::In::open(class KvSpill &s, uint64_t key, Meta *m, std::string *err
     return false;
   }
   const std::string path = s.path_of(known);
-  fd_ = ::open(path.c_str(), O_RDONLY);
+  fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd_ < 0) {
     s.count(&Stats::misses);
     if (err) *err = "open " + path + ": " + std::strerror(errno);
+    s.erase(key);
+    return false;
+  }
+  struct stat fsb;
+  if (::fstat(fd_, &fsb) != 0 || !S_ISREG(fsb.st_mode) || fsb.st_uid != ::geteuid()) {  // not a record this server wrote
+    s.count(&Stats::misses);
+    if (err) *err = path + " is not a regular file of this server's uid";
+    ::close(fd_);
+    fd_ = -1;
     s.erase(key);
     return false;
   }
@@ -574,7 +689,12 @@ void KvSpill::sweep(std::string *err) {
     const std::string name = de->d_name;
     const std::string path = dir_ + "/" + name;
     struct stat sb;
-    if (::stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) continue;
+    if (::lstat(path.c_str(), &sb) != 0) continue;
+    if (S_ISLNK(sb.st_mode) && name.find(".tmp.") != std::string::npos) {  // a planted link at a temp name: the link goes, never its target
+      if (::unlink(path.c_str()) == 0) count(&Stats::tmp_swept);
+      continue;
+    }
+    if (!S_ISREG(sb.st_mode) || sb.st_uid != ::geteuid()) continue;  // a symlink, a directory, or another user's file: not ours, left alone
     if (name.find(".tmp.") != std::string::npos) {  // an interrupted write: no reader can reach it, and it is garbage
       if (::unlink(path.c_str()) == 0) count(&Stats::tmp_swept);
       continue;
@@ -582,7 +702,7 @@ void KvSpill::sweep(std::string *err) {
     unsigned short kind = 0;
     unsigned long long key = 0;
     if (!parse_name(name, kind, key)) continue;  // not a record's file name
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) continue;
     unsigned char head[KvSpill::kHeaderBytes];
     const bool ok = read_all(fd, head, sizeof head) && get<uint32_t>(head, kOffMagic) == kMagic &&
