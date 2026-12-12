@@ -33,6 +33,10 @@ struct Options {
   int slots = 4;
   int64_t context = 262144;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
+  // --gpu-memory-utilization: the fraction (0, 1] of each card the server may occupy (vLLM's flag; one single-model server
+  // takes the whole card, the engine managing the headroom with --reserve). The auto KV pool is what that ceiling leaves
+  // after the weights, experts, warm-up and graph capture; a pool size given as a number ignores it.
+  double gpu_memory_utilization = 1.0;
   std::string kv = "int8";  // int8 | bf16 | int8-v4
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;

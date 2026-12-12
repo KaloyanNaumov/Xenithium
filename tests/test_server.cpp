@@ -31,6 +31,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -4979,6 +4980,36 @@ void test_kv_lend_park() {
          "kv lend pressure idle: only a sequence parked past the grace is dropped");
 }
 
+// A finished request parks its pages on its slot (the prefix cache): they stay in use, but are cached-free (a request that
+// needs pages takes them first), so vLLM's usage counts the pool as free while a request still running holds its own.
+void test_kv_cached_free() {
+  const int V = kVocab;
+  FakeModel fm(2, 1024, 16, V);
+  fm.pool_pages = 128;  // 1,024 tokens
+  fm.snap_cap = 8;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_min_tokens = 16;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  core::SamplingParams p;
+  p.temperature = 0;
+  p.ignore_eos = true;
+  p.max_tokens = 20;
+  e.submit(1, prompt_of(1, 300), p);
+  const bool done = c.wait(1, 30);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const core::Stats st = e.stats();
+  e.stop();
+  expect(done && st.kv_pool_tokens == 1024 && st.kv_used_tokens > 0, "kv cached free: a finished request's pages stay in use on its parked slot");
+  expect(st.kv_cached_free_tokens == st.kv_used_tokens, "kv cached free: with nothing running, every page in use is cached-free (" + std::to_string(st.kv_cached_free_tokens) +
+                                                           " of " + std::to_string(st.kv_used_tokens) + ")");
+  expect(xenithium::memory::kv_usage_fraction(st.kv_pool_tokens, st.kv_used_tokens, st.kv_cached_free_tokens) == 0.0,
+         "kv cached free: vllm:kv_cache_usage_perc counts parked prefix pages as free");
+}
+
 void test_kv_pool() {
   const int V = kVocab;
   const int N = 8;
@@ -6407,6 +6438,7 @@ int main() {
   test_prefill_merge();
   test_kv_pool();
   test_kv_lend_park();
+  test_kv_cached_free();
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();

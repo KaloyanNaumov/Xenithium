@@ -234,7 +234,10 @@ struct Stats {
   uint32_t slots = 0;  // requests that run at once; 0 = unlimited (nothing ever waits)
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
-  int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  // kv_used_tokens counts every physical page in use, a parked prefix-cache sequence's too; kv_cached_free_tokens is the part
+  // of it that parked sequences hold: free for a request that needs pages (they are dropped first), so vLLM's usage
+  // counts it as free (vllm:kv_cache_usage_perc = (used - cached free) / pool).
+  int64_t kv_pool_tokens = 0, kv_used_tokens = 0, kv_cached_free_tokens = 0;
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
@@ -284,6 +287,12 @@ struct ModelInfo {
   int32_t max_model_len = 0;
   SamplingParams default_sampling;  // generation_config.json defaults
   bool prompt_logprobs = true;      // the engine can return the prompt's logprobs (echo + logprobs)
+  // What vllm:cache_config_info reports of the cache configuration (CacheConfig's names): the ceiling the KV pool was
+  // sized under, the pool size when it was given as a number (-1 = measured), the dtype, whether the prefix cache is on.
+  double gpu_memory_utilization = 1.0;
+  int64_t num_gpu_blocks_override = -1;
+  std::string cache_dtype = "auto";
+  bool enable_prefix_caching = true;
 };
 
 class Engine {

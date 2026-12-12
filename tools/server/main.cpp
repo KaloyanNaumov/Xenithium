@@ -192,6 +192,10 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
                                double arch_part_ms, const text::Tokenizer &tok) {
   core::BatchConfig bc;
   bc.model = info;
+  bc.model.gpu_memory_utilization = o.gpu_memory_utilization;  // vllm:cache_config_info
+  bc.model.num_gpu_blocks_override = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : -1;
+  bc.model.cache_dtype = o.kv;
+  bc.model.enable_prefix_caching = o.prefix_cache;
   bc.eos_ids = eos;
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;

@@ -1508,6 +1508,14 @@ void BatchEngine::kv_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.kv_pool_tokens = pool;
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
+  // The pages parked prefix-cache sequences hold (their slot has no request): a request that needs pages takes them first
+  // (free_cached), so they are free the way vLLM's cached-free blocks are. A page a parked slot shares with a running one
+  // is counted in both; the sum stays within the pages in use.
+  int64_t parked = 0;
+  if (pool > 0 && pc_on_)
+    for (int s = 0, n = std::min(m_.slots(), m_.max_rows()); s < n; ++s)
+      if (is_free(s)) parked += m_.kv_held_tokens(s);
+  stats_.kv_cached_free_tokens = std::min(parked, stats_.kv_used_tokens);
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
