@@ -129,6 +129,7 @@ int step_capacity(const ModelOptions &opt) { return opt.step_rows_cap > 0 ? opt.
 arch::DFlashOptions dflash_options_of(const ModelOptions &opt) {
   arch::DFlashOptions dop;
   dop.dense_bytes = opt.dflash_dense_bytes;
+  dop.int8_act = opt.dflash_a8;
   dop.threads = opt.threads;
   dop.vocab = opt.mtp_vocab;
   dop.slots = opt.slots;

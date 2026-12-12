@@ -12,6 +12,7 @@
 
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/load/ct_i8.hpp"
 
 namespace xenithium::load {
 
@@ -446,6 +447,9 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
                   for (int64_t c2 = 0; c2 < it2.cols; ++c2) o[c2] = f16_to_bf16(s[c2]);
                 } else
                   std::memcpy(&wide[ii][static_cast<size_t>(r * it2.cols)], row, static_cast<size_t>(it2.cols) * 2);
+              } else if (sp2.ct_i8) {  // compressed-tensors int8: the codes as written, the row's scale widened (DenseSpec::ct_i8)
+                const float sc = ct_i8_slice_row(it2, r, [&buf](const model::TensorInfo &t) { return buf.data(t); }, &codes[ii][static_cast<size_t>(r * it2.cols)]);
+                std::memcpy(dst(it2) + it2.scale_off + static_cast<size_t>(r) * 4, &sc, 4);
               } else {  // i8
                 uint16_t const *w = reinterpret_cast<const uint16_t *>(row);
                 if (f16src) {

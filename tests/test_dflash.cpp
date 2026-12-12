@@ -12,6 +12,7 @@
 
 #include "xenithium/kernels/drafter/dflash.hpp"
 #include "xenithium/kernels/drafter/dspine.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/residual/rmsnorm.hpp"
@@ -108,6 +109,74 @@ void test_norm_plain(xenithium::Device &dev, int rows) {
     expect(ok2(c) && gr == rr, "rms_norm_plain rows " + std::to_string(rows) + (mode ? " + bf16 add" : "") + ": residual " + (gr == rr ? "exact" : "DIFFERS") + ", xn " + text(c));
   }
   for (void *p : {(void *)d_res, (void *)d_add, (void *)d_w, (void *)d_xn}) dev.release(p);
+}
+
+// ---- W8A8 (--drafter-int8 w8a8): pf_dense's per-row s8 x s8 body on a compressed-tensors export's codes (-128 included) ----
+// The drafter quantises a call's rows (pf_a8_quantize, or pf_dense itself) and runs the matrix on integer XMX: scale amax / 127 per row, rne,
+// +-127; the int32 sum is exact; out = (float(sum) x row scale) x column scale, both IEEE multiplies. The reference is that rule on the host
+// (bit for bit); the W8A16 path (bf16 activations) of the same call must sit within half an activation step x sum |w| of it.
+void test_dense_a8(xenithium::Device &dev, int rows, int n, int kk, unsigned seed) {
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> cd(-128, 127);
+  std::vector<int8_t> codes(static_cast<size_t>(n) * kk);
+  for (auto &c : codes) c = static_cast<int8_t>(cd(rng));
+  for (int r = 0; r < n; ++r) codes[static_cast<size_t>(r) * kk] = -128;
+  std::vector<float> ws(static_cast<size_t>(n));
+  std::uniform_real_distribution<float> sd(0.002f, 0.01f);
+  for (auto &v : ws) v = sd(rng);
+  auto x = rnd_bf16(static_cast<size_t>(rows) * kk, seed + 1, 1.f);
+  if (rows > 1) std::fill_n(x.begin() + kk, kk, uint16_t{0});  // row 1 all zero
+  std::vector<double> ref(static_cast<size_t>(rows) * n), ref16(ref.size()), bound(ref.size());
+  std::vector<float> xf(x.size());
+  for (size_t i = 0; i < x.size(); ++i) xf[i] = k::bf16_value(x[i]);
+  k::dense_ref_i8(xf.data(), codes.data(), ws.data(), rows, n, kk, ref16.data());
+  std::vector<int8_t> q(static_cast<size_t>(kk));
+  for (int r = 0; r < rows; ++r) {
+    float amax = 0.f;
+    for (int i = 0; i < kk; ++i) amax = std::fmax(amax, std::fabs(xf[static_cast<size_t>(r) * kk + i]));
+    const float s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
+    for (int i = 0; i < kk; ++i) q[static_cast<size_t>(i)] = inv == 0.f ? 0 : static_cast<int8_t>(std::clamp(std::nearbyint(xf[static_cast<size_t>(r) * kk + i] * inv), -127.f, 127.f));
+    for (int c = 0; c < n; ++c) {
+      int32_t sum = 0;
+      double sabs = 0;
+      for (int i = 0; i < kk; ++i) {
+        sum += static_cast<int32_t>(q[static_cast<size_t>(i)]) * static_cast<int32_t>(codes[static_cast<size_t>(c) * kk + i]);
+        sabs += std::abs(static_cast<int>(codes[static_cast<size_t>(c) * kk + i]));
+      }
+      ref[static_cast<size_t>(r) * n + c] = static_cast<double>((static_cast<float>(sum) * s) * ws[static_cast<size_t>(c)]);
+      bound[static_cast<size_t>(r) * n + c] = (0.5 * static_cast<double>(amax) / 127.0 + 4e-6 * static_cast<double>(amax)) * sabs * static_cast<double>(ws[static_cast<size_t>(c)]);
+    }
+  }
+  std::vector<int8_t> pk(k::dense_packed_elems(n, kk));
+  k::pack_dense_i8(codes.data(), n, kk, pk.data());
+  auto *d_w = up(dev, pk);
+  auto *d_s = up(dev, ws);
+  auto *d_x = up(dev, x);
+  auto *d_y = dev.alloc<float>(static_cast<size_t>(rows) * n, MK::Device);
+  auto *d_q = dev.alloc<int8_t>(static_cast<size_t>(rows) * kk, MK::Device);
+  auto *d_sc = dev.alloc<float>(k::pf_a8_scales(rows, kk), MK::Device);
+  k::DenseWeights w;
+  w.w = d_w, w.scale = d_s, w.kind = k::DenseKind::i8, w.n = n, w.k = kk;
+  const std::string tag = "pf_dense W8A8 per row, " + std::to_string(rows) + " rows x n " + std::to_string(n) + " x k " + std::to_string(kk) + ": ";
+  for (int shared = 0; shared < 2; ++shared) {  // pf_dense quantises itself / the rows were quantised before (a8.ready: two matrices on one x)
+    k::PfA8 a8;
+    a8.q = d_q, a8.s = d_sc, a8.row = true;
+    if (shared) {
+      k::pf_a8_quantize(dev.compute(), rows, reinterpret_cast<const bf16 *>(d_x), kk, kk, a8).wait_and_throw();
+      a8.ready = true;
+    }
+    k::pf_dense(dev.compute(), rows, w, reinterpret_cast<const bf16 *>(d_x), kk, k::PfOut{d_y, nullptr, n}, &a8).wait_and_throw();
+    const auto y = down(dev, d_y, ref.size());
+    size_t off = 0;
+    for (size_t i = 0; i < y.size(); ++i) off += static_cast<double>(y[i]) != ref[i];
+    expect(off == 0, tag + (shared ? "quantised first (ready)" : "quantised in the call") + ": the host rule bit for bit (" + std::to_string(off) + " of " + std::to_string(y.size()) + " off)");
+  }
+  k::pf_dense(dev.compute(), rows, w, reinterpret_cast<const bf16 *>(d_x), kk, k::PfOut{d_y, nullptr, n}).wait_and_throw();
+  const auto y16 = down(dev, d_y, ref.size());
+  size_t outside = 0;
+  for (size_t i = 0; i < y16.size(); ++i) outside += std::fabs(static_cast<double>(y16[i]) - ref[i]) > bound[i] + 1e-4 * std::fabs(ref16[i]);
+  expect(outside == 0, tag + "the W8A16 path of the same call within half an activation step x sum |w| of it (" + std::to_string(outside) + " outside)");
+  for (void *p : {(void *)d_w, (void *)d_s, (void *)d_x, (void *)d_y, (void *)d_q, (void *)d_sc}) dev.release(p);
 }
 
 // ---- conv ----
@@ -692,6 +761,9 @@ int main() {
     expect(k::df_key(1.f, 5) > k::df_key(1.f, 6) && k::df_key_value(k::df_key(-2.5f, 3)) == -2.5f && k::df_key_index(k::df_key(7.f, 123456)) == 123456,
            "df_key: value order, ties to the lower index, value and index round-trip");
     for (int rows : {1, 4, 8}) test_norm_plain(dev, rows);
+    for (int rows : {1, 4, 16, 33}) test_dense_a8(dev, rows, 128, 2560, 40u + rows);
+    test_dense_a8(dev, 8, 64, 6400, 61u);  // fc at TP2
+    test_dense_a8(dev, 64, 64, 3840, 62u);  // the widest step, down at TP2
     test_conv(dev, 8, 8);
     test_conv(dev, 8, 4);
     test_conv(dev, 3, 0);

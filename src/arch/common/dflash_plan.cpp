@@ -8,8 +8,18 @@
 
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "xenithium/model/config.hpp"
+#include "xenithium/model/dtype.hpp"
 
 namespace xenithium::arch {
+
+namespace {
+// `name` is an I8 tensor with its `<name>_scale` beside it (compressed-tensors int8 channel weights)
+bool is_ct_i8(const model::Checkpoint &ck, const std::string &name) {
+  const model::TensorInfo *t = ck.find(name);
+  return t && t->dtype == model::DType::i8 && ck.find(name + "_scale");
+}
+}  // namespace
 
 std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int layers, int dense_bytes, bool dspine) {
   using S = model::DenseSpec;
@@ -33,6 +43,19 @@ std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int
   // A Linear: `.weight` (bf16 / f16) keeps `intended`; `.qweight` is the GPTQ int4 path the 27B body
   // and MTP already use. The store is keyed as `<module>.weight` so the drafter's lookups stay the same.
   auto add_mat = [&](const std::string &module, S::Split split, S::Store intended, int layer, std::vector<std::string> append_mods = {}) {
+    if (is_ct_i8(ck, module + ".weight")) {  // compressed-tensors int8: stored as the codes and scales the file holds
+      if (dense_bytes != 1)
+        throw std::runtime_error("dflash plan: " + module + " is a compressed-tensors int8 Linear (I8 codes + weight_scale): it loads at dense_bytes 1 (int8 per row) only, not " +
+                                 std::to_string(dense_bytes) + " (bf16 or int4 would round its codes again)");
+      std::vector<std::string> ap;
+      for (const auto &m : append_mods) {
+        if (!is_ct_i8(ck, m + ".weight")) throw std::runtime_error("dflash plan: " + m + ".weight is not a compressed-tensors int8 Linear beside " + module + ".weight");
+        ap.push_back(m + ".weight");
+      }
+      add(module + ".weight", split, S::Store::i8, layer, std::move(ap));
+      out.back().ct_i8 = true;
+      return;
+    }
     const bool gptq = ck.find(module + ".qweight") && !ck.find(module + ".weight");
     if (!gptq && !ck.find(module + ".weight")) throw std::runtime_error("dflash plan: missing " + module + ".weight or .qweight");
     std::vector<std::string> ap;
@@ -76,6 +99,64 @@ std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int
     add_mat(L + "mlp_conv.kernel_projection", S::Split::replicate, mat, l);
     add(L + "mlp_conv.base_kernel", S::Split::replicate, S::Store::raw, l);
   }
+  return out;
+}
+
+namespace {
+void quant_need(bool ok, const std::string &what) {
+  if (!ok) throw std::runtime_error("dflash config.json: quantization_config: " + what);
+}
+const json::Value &quant_obj(const json::Value &parent, const char *key, const std::string &where) {
+  const json::Value *v = parent.get(key);
+  quant_need(v && v->is_object(), where + " is missing or not an object");
+  return *v;
+}
+}  // namespace
+
+DFlashQuant dflash_quant_config(const json::Value &root) {
+  using model::ModelConfig;
+  DFlashQuant out;
+  const json::Value *qp = root.get("quantization_config");
+  if (!qp || qp->is_null()) return out;
+  const json::Value &q = *qp;
+  const std::string method = ModelConfig::str_or(q, "quant_method", "");
+  if (method == "gptq") {
+    quant_need(ModelConfig::need_int(q, "bits") == 4 && ModelConfig::need_int(q, "group_size") == kernels::kW4Group, "bits 4, group_size 128");
+    const json::Value *sym = q.get("sym"), *act = q.get("desc_act");
+    quant_need(sym && sym->is_bool() && sym->b, "sym true");
+    quant_need(!act || !act->is_bool() || !act->b, "desc_act true (act order) is not implemented");
+    out.kind = DFlashQuant::Kind::gptq;
+    return out;
+  }
+  quant_need(method == "compressed-tensors", "quant_method gptq or compressed-tensors (got '" + method + "')");
+  quant_need(ModelConfig::str_or(q, "format", "") == "int-quantized", "compressed-tensors format int-quantized (got '" + ModelConfig::str_or(q, "format", "") + "')");
+  const json::Value &groups = quant_obj(q, "config_groups", "config_groups");
+  quant_need(groups.obj.size() == 1, "one config group (group_0) expected, got " + std::to_string(groups.obj.size()));
+  const json::Value &g = groups.obj.front().second;
+  quant_need(g.is_object(), "config_groups.group_0 is not an object");
+  quant_need(ModelConfig::str_or(g, "format", "int-quantized") == "int-quantized", "config_groups.group_0.format int-quantized");
+  const json::Value *targets = g.get("targets");
+  bool linear = false;
+  if (targets && targets->is_array())
+    for (const auto &t : targets->arr) linear |= t.is_string() && t.str == "Linear";
+  quant_need(linear, "config_groups.group_0.targets names Linear");
+  const json::Value &w = quant_obj(g, "weights", "config_groups.group_0.weights");
+  quant_need(ModelConfig::str_or(w, "type", "") == "int" && ModelConfig::need_int(w, "num_bits") == 8, "weights: int, 8 bits (FP8 or other widths are not implemented)");
+  quant_need(ModelConfig::str_or(w, "strategy", "") == "channel", "weights: strategy channel (group / tensor strategies are not implemented)");
+  const json::Value *wsym = w.get("symmetric"), *wdyn = w.get("dynamic");
+  quant_need(wsym && wsym->is_bool() && wsym->b, "weights: symmetric true");
+  quant_need(!wdyn || !wdyn->is_bool() || !wdyn->b, "weights: dynamic true is not implemented");
+  if (const json::Value *a = g.get("input_activations"); a && !a->is_null()) {
+    quant_need(a->is_object(), "input_activations is not an object");
+    quant_need(ModelConfig::str_or(*a, "type", "") == "int" && ModelConfig::need_int(*a, "num_bits") == 8, "input_activations: int, 8 bits");
+    quant_need(ModelConfig::str_or(*a, "strategy", "") == "token", "input_activations: strategy token (one scale per row)");
+    const json::Value *asym = a->get("symmetric"), *adyn = a->get("dynamic");
+    quant_need(asym && asym->is_bool() && asym->b, "input_activations: symmetric true");
+    quant_need(adyn && adyn->is_bool() && adyn->b, "input_activations: dynamic true (static activation scales are not implemented)");
+    out.act_int8 = true;
+  }
+  if (const json::Value *og = g.get("output_activations"); og && !og->is_null()) quant_need(false, "output_activations are not implemented");
+  out.kind = DFlashQuant::Kind::ct_int8;
   return out;
 }
 

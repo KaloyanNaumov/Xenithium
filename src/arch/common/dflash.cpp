@@ -142,18 +142,24 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   need(c.block >= 2 && c.block <= k::kStepRows16, "block_size 2..16 (a verify segment's rows)");
   need(!c.target_layers.empty() && c.mask_id >= 0 && c.mask_id < c.vocab, "target_layer_ids / mask_token_id");
   need(c.window >= 2, "sliding_window");
-  // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order
-  if (const json::Value *q = t.get("quantization_config"); q && !q->is_null()) {
-    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq");
-    need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4Group, "quantization_config: bits 4, group_size 128");
-    const json::Value *sym = q->get("sym"), *act = q->get("desc_act");
-    need(sym && sym->is_bool() && sym->b, "quantization_config: sym true");
-    need(!act || !act->is_bool() || !act->b, "quantization_config: desc_act true (act order) is not implemented");
-  }
+  // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order; compressed-tensors
+  // int8 Linears: the codes and per-row scales as written
+  const DFlashQuant qc = dflash_quant_config(t);
+  c.quant = qc.kind;
+  c.act_int8 = qc.act_int8;
   return c;
 }
 
 namespace {
+
+// W8A8 (DFlashOptions::int8_act): the matrices pf_dense's per-row s8 x s8 body takes. Its quantiser reads k % 32 == 0, up to
+// 10,240 columns; bf16 matrices (and int4 ones, which are not DenseWeights) keep bf16 activations.
+constexpr int kA8MaxK = 10240;
+bool a8_takes(const k::DenseWeights &w) { return w.kind == k::DenseKind::i8 && w.k >= 32 && w.k % 32 == 0 && w.k <= kA8MaxK; }
+// The scratch to hand pf_dense for a W8A8 call of w (null: bf16 activations)
+const k::PfA8 *a8_for(const k::DenseWeights &w, const k::PfA8 &a8, bool on) { return on && a8.q && a8_takes(w) ? &a8 : nullptr; }
+// A card's activation scratch for `rows` rows of up to `kmax` columns: the codes, and the per-row scales (pf_a8_scales).
+size_t a8_scratch_bytes(int rows, int kmax) { return kmax > 0 ? static_cast<size_t>(rows) * static_cast<size_t>(kmax) + k::pf_a8_scales(rows, kmax) * 4 : 0; }
 
 // The rows a pass may draft per sequence (DFlashConfig::load's max_block): 16 with the 16-row trees, else 8.
 int max_block_of(const DFlashOptions &opt) { return opt.wide > 0 ? k::kStepRows16 : 8; }
@@ -196,6 +202,16 @@ DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, c
     v.weights_bytes += static_cast<double>(dspine_table_rows(opt.vocab, cfg.vocab)) * (Rk + 2 * Rk) * 2;
   }
   const int step_rows = opt.rows > 0 ? opt.rows : kRows;
+  if (opt.int8_act) {  // the W8A8 calls' per-row activation scratch on every card (a8_scratch_bytes)
+    const auto plan = dflash_dense_plan(ck, cfg, opt.dense_bytes);
+    int kmax = 0;
+    for (const load::DenseSlice &sl : load::dense_slices(ck, plan, cards)) {
+      const model::DenseSpec &sp = plan[sl.spec];
+      const bool i8 = sp.store == model::DenseSpec::Store::i8 || (sp.store == model::DenseSpec::Store::w4d && sp.dense_bytes == 1);
+      if (sl.card == 0 && i8 && sl.cols >= 32 && sl.cols % 32 == 0 && sl.cols <= kA8MaxK) kmax = std::max(kmax, static_cast<int>(sl.cols));
+    }
+    v.weights_bytes += static_cast<double>(a8_scratch_bytes(std::max({step_rows, opt.prefill_rows, opt.ctx_defer}), kmax));
+  }
   const double fcols = static_cast<double>(cfg.target_layers.size()) * cfg.hidden / cards;
   v.snap_ring_bytes = ring_slot_bytes_of(cfg.layers, dflash_ring_rows(cfg.window, step_rows), cfg.kv_heads / cards);
   v.slot_bytes = static_cast<double>(v.snap_ring_bytes) + (opt.ctx_defer > 0 ? opt.ctx_defer * fcols * 2 : 0.0);
@@ -314,6 +330,24 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     if (sub_k_ > 0) {
       head_w_.push_back(lm_mat(head_store_->at(c, "lm_head.weight")));
       if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("dflash: draft head slice shape");
+    }
+    if (opt.int8_act) {  // W8A8: the activation codes and per-row scales every int8 call quantises into (a8_scratch_bytes)
+      int kmax = 0;
+      auto note = [&](const k::DenseWeights &w) {
+        if (a8_takes(w)) kmax = std::max(kmax, w.k);
+      };
+      note(cd.fc);
+      for (const Layer &ly : cd.layers) {
+        for (const k::DenseWeights *w : {&ly.kv, &ly.aproj, &ly.mproj}) note(*w);
+        for (const LmMat *m : {&ly.q, &ly.o, &ly.gate_up, &ly.down})
+          if (!m->is_w4()) note(m->d);
+      }
+      const int a8_rows = std::max({static_cast<int>(R), opt.prefill_rows, opt.ctx_defer, 1});
+      if (kmax > 0) {
+        cd.a8.q = static_cast<int8_t *>(dev(static_cast<size_t>(a8_rows) * static_cast<size_t>(kmax)));
+        cd.a8.s = static_cast<float *>(dev(k::pf_a8_scales(a8_rows, kmax) * 4));
+        cd.a8.row = true;  // one scale per activation row (the checkpoint's `strategy token`), one exact int32 sum per (row, column)
+      }
     }
     const int vpc = sub_k_ > 0 ? head_n_ : tcfg.lm[static_cast<size_t>(c)].n;
     cd.feat_step = static_cast<bf16 *>(dev(R * fcols_ * 2));
@@ -751,6 +785,27 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     for (size_t i = 0; i < C; ++i) share.copy.buf[i] = cards_[i].*out;
     k::owner_share(q, rows, H, cd.*out, share, parity);
   };
+  // The pass's dense GEMMs: rows of x (row stride = the matrix's k) against w into y fp32 [rows][n]. With int8_act an int8
+  // matrix runs W8A8 (the rows quantised per row into the card's scratch, pf_dense's s8 x s8 body); `shared`: x is already
+  // quantised there (a8_share, two matrices reading one x), else the call quantises it itself. Others: the decode GEMM.
+  const bool a8 = opt_.int8_act;
+  auto gemm = [&](sycl::queue &q, const Card &cd, int rows, const bf16 *x, const k::DenseWeights &w, float *y, bool shared = false) {
+    if (a8 && cd.a8.q && a8_takes(w)) {
+      k::PfA8 s8 = cd.a8;
+      s8.ready = shared;
+      return k::pf_dense(q, rows, w, x, w.k, k::PfOut{y, nullptr, w.n}, &s8);
+    }
+    return k::dense_gemm(q, rows, x, w, y);
+  };
+  auto mgemm = [&](sycl::queue &q, const Card &cd, int rows, const bf16 *x, const LmMat &w, float *y, bool shared = false) {
+    return w.is_w4() ? lm_gemm(q, rows, x, w, y) : gemm(q, cd, rows, x, w.d, y, shared);
+  };
+  // Two matrices of one k reading the same x: quantise it once (true: both calls then take shared = true)
+  auto a8_share = [&](sycl::queue &q, const Card &cd, int rows, const bf16 *x, const k::DenseWeights &w0, const k::DenseWeights &w1) {
+    if (!a8 || !cd.a8.q || !a8_takes(w0) || !a8_takes(w1) || w0.k != w1.k) return false;
+    k::pf_a8_quantize(q, rows, x, w0.k, w0.k, cd.a8);
+    return true;
+  };
   int32_t *ids = host_ + kIdsOff, *rec = host_ + kRecOff, *anc = host_ + kAnchorOff;
   // every pair_reduce on the wire alternates its parity: draw one only for a sum that runs
   const int pc = rc > 0 ? wire_parity() : 0;  // the fc sum (context rows)
@@ -774,7 +829,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     // the submitting thread until the peer's 1 s wait gives up, eager / profile passes)
     if (rb > 0 && cfg_.kind == DFlashConfig::Kind::dspine) q.memcpy(cd.anchors, anc, static_cast<size_t>(ns) * 4);
     if (rc > 0) {
-      k::dense_gemm(q, rc, cd.feat_step + static_cast<size_t>(ctx_row0) * fcols_, cd.fc, cd.part);
+      gemm(q, cd, rc, cd.feat_step + static_cast<size_t>(ctx_row0) * fcols_, cd.fc, cd.part);
       reduce(cd, q, rc, pc, &Card::t);
       k::rms_norm_plain(q, rc, H, cd.t, nullptr, cd.hnorm, eps, cd.tn);
     }
@@ -793,7 +848,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
                                   cd.h + static_cast<size_t>(r0) * ipc_, ipc_, H);
       return;
     }
-    k::dense_gemm(q, rows, x, ly.gate_up.d, cd.gu);
+    gemm(q, cd, rows, x, ly.gate_up.d, cd.gu);
     k::swiglu(q, rows, ipc_, cd.gu, cd.h);
   };
   // Stage-major: each stage is submitted for both cards before the next (a card's sum never waits on the peer's host
@@ -807,7 +862,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     const int pn = cards_[0].layers[static_cast<size_t>(l)].aproj.n;
     if (rc > 0)  // the verified rows' context K / V
       each(1, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        k::dense_gemm(q, rc, cd.tn, ly.kv, cd.ykv_c);
+        gemm(q, cd, rc, cd.tn, ly.kv, cd.ykv_c);
         k::df_prep(q, rc, ctx_rows, cd.rec, hq_, hkv_, nullptr, cd.ykv_c, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, nullptr, nullptr, nullptr, ly.ring);
       });
     if (rb == 0) continue;
@@ -815,15 +870,16 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       const float beps = static_cast<float>(cfg_.bridge_eps);
       each(2, [&](Card &cd, const Layer &ly, sycl::queue &q) { k::rms_norm_plain(q, rb, H, cd.res, nullptr, ly.in_ln, eps, cd.xn); });
       each(3, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        lm_gemm(q, rb, cd.xn, ly.q, cd.yq);
-        k::dense_gemm(q, rb, cd.xn, ly.kv, cd.ykv_b);
+        const bool sh = ly.q.is_w4() ? false : a8_share(q, cd, rb, cd.xn, ly.q.d, ly.kv);
+        mgemm(q, cd, rb, cd.xn, ly.q, cd.yq, sh);
+        gemm(q, cd, rb, cd.xn, ly.kv, cd.ykv_b, sh);
       });
       each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
         k::df_prep(q, rb, block_rows, cd.rec, hq_, hkv_, cd.yq, cd.ykv_b, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, cd.qb, cd.kb, cd.vb, ly.ring);
         k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, true);
       });
       each(5, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        lm_gemm(q, rb, cd.attn, ly.o, cd.part);
+        mgemm(q, cd, rb, cd.attn, ly.o, cd.part);
         reduce(cd, q, rb, pa, &Card::mix);
       });
       each(6, [&](Card &cd, const Layer &ly, sycl::queue &q) { k::rms_norm_plain(q, rb, H, cd.res, cd.mix, ly.post_ln, eps, cd.xn); });
@@ -831,7 +887,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
         gate_up(q, rb, cd.xn, ly, cd);
       });
       each(8, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-        lm_gemm(q, rb, cd.h, ly.down, cd.part);
+        mgemm(q, cd, rb, cd.h, ly.down, cd.part);
         reduce(cd, q, rb, pm, &Card::mlp);
         // the bridge: raw = res + mlp -> codes -> the predecessor message -> res = raw + rms delta (rows past the anchor)
         k::ds_bridge_in(q, rb, H, cd.res, cd.mlp, beps, cd.brms, cd.xc);
@@ -847,33 +903,34 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     // attention sublayer: norm, prepare conv, q | k | v, prep, attention, o + sum, finish conv
     each(2, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       k::rms_norm_plain(q, rb, H, cd.res, l > 0 ? cd.mlp : nullptr, ly.in_ln, eps, cd.xn);
-      k::dense_gemm(q, rb, cd.xn, ly.aproj, cd.dyn);
+      gemm(q, cd, rb, cd.xn, ly.aproj, cd.dyn);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.xn, cd.dyn, pn, 0, ly.abase, cd.xc);
     });
     each(3, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-      lm_gemm(q, rb, cd.xc, ly.q, cd.yq);
-      k::dense_gemm(q, rb, cd.xc, ly.kv, cd.ykv_b);
+      const bool sh = ly.q.is_w4() ? false : a8_share(q, cd, rb, cd.xc, ly.q.d, ly.kv);
+      mgemm(q, cd, rb, cd.xc, ly.q, cd.yq, sh);
+      gemm(q, cd, rb, cd.xc, ly.kv, cd.ykv_b, sh);
     });
     each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       k::df_prep(q, rb, block_rows, cd.rec, hq_, hkv_, cd.yq, cd.ykv_b, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, cd.qb, cd.kb, cd.vb, ly.ring);
       k::df_attn(q, rb, block_rows, cd.rec, hq_, hkv_, cd.qb, cd.kb, cd.vb, ly.ring, cfg_.window, cd.apart, cd.attn, cfg_.causal);
     });
     each(5, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-      lm_gemm(q, rb, cd.attn, ly.o, cd.part);
+      mgemm(q, cd, rb, cd.attn, ly.o, cd.part);
       reduce(cd, q, rb, pa, &Card::mix);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.mix, cd.dyn, pn, 1, ly.abase + 2 * H, cd.xc);
     });
     // MLP sublayer
     each(6, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       k::rms_norm_plain(q, rb, H, cd.res, cd.xc, ly.post_ln, eps, cd.xn);
-      k::dense_gemm(q, rb, cd.xn, ly.mproj, cd.dyn);
+      gemm(q, cd, rb, cd.xn, ly.mproj, cd.dyn);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.xn, cd.dyn, pn, 0, ly.mbase, cd.xc);
     });
     each(7, [&](Card &cd, const Layer &ly, sycl::queue &q) {
       gate_up(q, rb, cd.xc, ly, cd);
     });
     each(8, [&](Card &cd, const Layer &ly, sycl::queue &q) {
-      lm_gemm(q, rb, cd.h, ly.down, cd.part);
+      mgemm(q, cd, rb, cd.h, ly.down, cd.part);
       reduce(cd, q, rb, pm, &Card::mix);
       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.mix, cd.dyn, pn, 1, ly.mbase + 2 * H, cd.mlp);
     });
@@ -1066,7 +1123,7 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     // the record from kernel arguments: no pinned words a later chunk could rewrite before the copy runs (the 27B waits
     // after every chunk; qwen38's next chunk may be submitted before this one ran)
     k::df_rec_set(q, cd.pf_rec, pos0, slot);
-    k::pf_dense(q, m, cd.fc, cd.feat_pf + static_cast<size_t>(row0) * fcols_, fcols_, k::PfOut{lend[c].part, nullptr, H});
+    k::pf_dense(q, m, cd.fc, cd.feat_pf + static_cast<size_t>(row0) * fcols_, fcols_, k::PfOut{lend[c].part, nullptr, H}, a8_for(cd.fc, cd.a8, opt_.int8_act));
   }
   for (size_t c = 0; c < cards_.size(); ++c) k::pair_reduce_rows(fab_.compute(c), m, H, lend[c].part, lend[c].wire, parity, lend[c].t);
   for (size_t c = 0; c < cards_.size(); ++c) {
@@ -1075,8 +1132,15 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     auto &q = fab_.compute(c);
     k::rms_norm_plain(q, m, H, b.t, nullptr, cd.hnorm, eps, b.tn);
     const k::DfRope rp{cd.cos, cd.sin, static_cast<int>(cap_)};
+    // W8A8: the norm's rows quantised once, every layer's k | v reads them
+    k::PfA8 kv8 = cd.a8;
+    const bool share = opt_.int8_act && a8_for(cd.layers[0].kv, cd.a8, true) != nullptr;
+    if (share) {
+      k::pf_a8_quantize(q, m, b.tn, H, H, kv8);
+      kv8.ready = true;
+    }
     for (const Layer &ly : cd.layers) {
-      k::pf_dense(q, m, ly.kv, b.tn, H, k::PfOut{b.ykv, nullptr, ly.kv.n});
+      k::pf_dense(q, m, ly.kv, b.tn, H, k::PfOut{b.ykv, nullptr, ly.kv.n}, share && a8_takes(ly.kv) ? &kv8 : nullptr);
       k::df_prep(q, m, 0, cd.pf_rec, hq_, hkv_, nullptr, b.ykv, ly.qn, ly.kn, eps, rp, nullptr, nullptr, nullptr, ly.ring);
     }
   }
@@ -1188,7 +1252,7 @@ void DFlash::flush(int slot, int m) {
     auto &q = fab_.compute(c);
     k::df_rec_set(q, cd.fl_rec + static_cast<size_t>(slot) * k::kSegRec, p0, slot);
     const bf16 *feat = cd.backlog + static_cast<size_t>(slot) * opt_.ctx_defer * fcols_;
-    k::pf_dense(q, m, cd.fc, feat, fcols_, k::PfOut{cd.fl_part, nullptr, H});
+    k::pf_dense(q, m, cd.fc, feat, fcols_, k::PfOut{cd.fl_part, nullptr, H}, a8_for(cd.fc, cd.a8, opt_.int8_act));
   }
   for (size_t c = 0; c < cards_.size(); ++c)
     k::pair_reduce_rows(fab_.compute(c), m, H, cards_[c].fl_part, cards_.size() > 1 ? &cards_[c].fl_wire : nullptr, par, cards_[c].fl_t);
@@ -1198,8 +1262,14 @@ void DFlash::flush(int slot, int m) {
     int32_t *rec = cd.fl_rec + static_cast<size_t>(slot) * k::kSegRec;
     k::rms_norm_plain(q, m, H, cd.fl_t, nullptr, cd.hnorm, eps, cd.fl_tn);
     const k::DfRope rp{cd.cos, cd.sin, static_cast<int>(cap_)};
+    k::PfA8 kv8 = cd.a8;
+    const bool share = opt_.int8_act && a8_for(cd.layers[0].kv, cd.a8, true) != nullptr;
+    if (share) {
+      k::pf_a8_quantize(q, m, cd.fl_tn, H, H, kv8);
+      kv8.ready = true;
+    }
     for (const Layer &ly : cd.layers) {
-      k::pf_dense(q, m, ly.kv, cd.fl_tn, H, k::PfOut{cd.fl_ykv, nullptr, ly.kv.n});
+      k::pf_dense(q, m, ly.kv, cd.fl_tn, H, k::PfOut{cd.fl_ykv, nullptr, ly.kv.n}, share && a8_takes(ly.kv) ? &kv8 : nullptr);
       k::df_prep(q, m, 0, rec, hq_, hkv_, nullptr, cd.fl_ykv, ly.qn, ly.kn, eps, rp, nullptr, nullptr, nullptr, ly.ring);
     }
   }

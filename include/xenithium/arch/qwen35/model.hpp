@@ -160,6 +160,7 @@ struct ModelOptions {
   // int8 per row (1) or bf16 (2); the draft vocabulary is mtp_vocab.
   std::string dflash_dir;
   int dflash_dense_bytes = 1;
+  bool dflash_a8 = false;  // DFlashOptions::int8_act: its int8 matrices on W8A8 (server `--drafter-int8 w8a8`)
   bool dflash_profile = false;  // diagnostic: DFlashOptions:profile (stage wall times; waits inside the pass)
   int dflash_ctx_defer = 64;  // DFlashOptions:ctx_defer (deferred context rows per slot; 0 = off)
   double dflash_conf_cut = 0.02;  // DFlashOptions:conf_cut (draft confidence chain cut; 0 = off)
