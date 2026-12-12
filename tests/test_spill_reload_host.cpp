@@ -231,6 +231,41 @@ class SpillModel final : public core::StepModel {
     return disk_snap_.count(key) > 0 || disk_kv_.count(key) > 0;
   }
 
+  // read-ahead (the NVMe tier's reader threads): the engine asks for the records of the sequence it picked, and leaves the request
+  // waiting while the model says the record is not ready (the test makes it unready for a number of asks)
+  void spill_prefetch(uint64_t kv_key, uint64_t snap_key) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++prefetches_;
+    last_pf_kv_ = kv_key;
+    last_pf_snap_ = snap_key;
+  }
+  bool spill_ready(uint64_t kv_key, uint64_t snap_key) const override {
+    (void)kv_key, (void)snap_key;
+    std::lock_guard<std::mutex> lk(mu_);
+    ++ready_asks_;
+    if (not_ready_ > 0) {
+      --not_ready_;
+      return false;
+    }
+    return true;
+  }
+  void set_not_ready(int asks) {
+    std::lock_guard<std::mutex> lk(mu_);
+    not_ready_ = asks;
+  }
+  int prefetches() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return prefetches_;
+  }
+  int ready_asks() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ready_asks_;
+  }
+  uint64_t last_prefetch_snap() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_pf_snap_;
+  }
+
   core::KvOffloadIo spill_io() const override {
     std::lock_guard<std::mutex> lk(mu_);
     return io_;
@@ -278,6 +313,9 @@ class SpillModel final : public core::StepModel {
   uint64_t next_key_ = 0;
   core::KvOffloadIo io_;
   int bad_tokens_ = 0, unreserved_writes_ = 0, disk_reloads_ = 0, prefill_calls_ = 0;
+  int prefetches_ = 0;
+  uint64_t last_pf_kv_ = 0, last_pf_snap_ = 0;
+  mutable int not_ready_ = 0, ready_asks_ = 0;
 };
 
 struct Got {
@@ -411,6 +449,44 @@ void test_shift(bool b_past_end) {
          std::string("shift (") + what + "): snapshot-only records move the tier counters and the load histogram, not the store histogram");
 }
 
+// 1b. A record still being read ahead (or written back): the request that continues it is read-ahead started at admission, waits for
+// its own record (the model says not ready for a number of asks) while another request keeps decoding, and then reloads: its answer is
+// a cold prefill's and it continues from the record.
+void test_deferred() {
+  TmpDir dir;
+  SpillModel fm(3, 4096, 0);
+  core::BatchEngine e(fm, cfg(dir.path, 8));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto PA = prompt_of(100, 1, 21), PB = prompt_of(100, 2, 22), PC = prompt_of(100, 3, 23), PD = prompt_of(100, 4, 24), PF = prompt_of(60, 5, 25);
+  const Got a = run_one(e, sink, 1, PA, out_n);
+  run_one(e, sink, 2, PB, out_n);
+  run_one(e, sink, 3, PC, out_n);
+  run_one(e, sink, 4, PD, out_n);  // 3 slots: A's slot is evicted to the tier for D
+  std::vector<int32_t> PE = PA;
+  PE.insert(PE.end(), a.toks.begin(), a.toks.end());
+  for (int k = 0; k < 5; ++k) PE.push_back(static_cast<int32_t>(20 + k));
+  const int asks0 = fm.ready_asks(), pf0 = fm.prefetches();
+  fm.set_not_ready(40);
+  e.submit(6, PF, greedy(200));  // a long request that keeps the engine stepping
+  e.submit(5, PE, greedy(out_n));
+  const bool done = sink.wait_all({5, 6}, 30);
+  const auto s1 = e.stats();
+  e.stop();
+  Got g, f;
+  {
+    std::lock_guard<std::mutex> lk(sink.mu);
+    g = sink.by[5];
+    f = sink.by[6];
+  }
+  expect(done, "deferred: both requests finish");
+  expect(fm.prefetches() > pf0 && fm.last_prefetch_snap() != 0, "deferred: the engine asked the model to read the record ahead (" + std::to_string(fm.prefetches() - pf0) + " asks)");
+  expect(fm.ready_asks() - asks0 >= 40, "deferred: the request waited through the 40 'not ready' answers (" + std::to_string(fm.ready_asks() - asks0) + " asks)");
+  expect(g.toks == reference(PE, out_n) && f.toks == reference(PF, 200), "deferred: both answer as a cold prefill would");
+  expect(g.cached == static_cast<int32_t>(PA.size()) && s1.spill_restores >= 1, "deferred: the waiting request continued from its record once it was ready (cached " + std::to_string(g.cached) + ")");
+}
+
 // 2. A soak: conversations over a common system prefix, several turns each, on 4 slots whose shared pool holds about two
 // requests' worth, 3 Tier-2 records. Every answer must be the reference answer.
 // Returns whether the run covered what it is for (preemptions and Tier-2 reloads both happened): the schedule depends on
@@ -538,6 +614,7 @@ int main() {
   try {
     test_shift(false);
     test_shift(true);
+    test_deferred();
     bool covered = false;
     for (int attempt = 0; attempt < 3 && !covered; ++attempt) covered = test_soak(attempt);
     expect(covered, "soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened in one run (up to 3 runs)");
