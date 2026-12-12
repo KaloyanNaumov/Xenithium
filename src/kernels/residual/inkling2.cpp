@@ -30,6 +30,8 @@ using vf = esimd::simd<float, kW>;
 class I2EmbedK;
 class I2RmsK;
 class I2NormK;
+class I2FfnRouteK;
+class I2AttnMixCtrlK;
 class I2MixK;
 class I2CtrlDownK;
 class I2CtrlBlendK;
@@ -212,243 +214,27 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
   });
 }
 
-// The wide mix: each kernel below runs one work-item per (row, stream, piece). Scratch of one row: three stream slots
-// of [scores 8, last-state RMS factor, pad][controller dots 2 x 64, RMS factors 2, pad][work row E], then the router's
-// sigmoid scores [128] and biased scores [128].
-namespace {
-
-constexpr int kWideE = i2res::width, kRouteExperts = 128, kRouteTopk = 8;
-constexpr size_t kSlotScores = 0, kSlotCtrl = 16, kSlotWork = kSlotCtrl + 2 * kCtrlRank + kW;
-constexpr size_t kSlotFloats = kSlotWork + kWideE, kRowFloats = 3 * kSlotFloats + 2 * kRouteExperts;
-
-class I2WScoreK;
-class I2WMixK;
-class I2WCtrlDownK;
-class I2WBlendK;
-class I2WNormK;
-class I2WRouteScoreK;
-class I2WTopkK;
-
-struct WideMix {
-  const float *query[3];
-  const float *states[kI2MixMaxStates];
-  int n_states, streams;
-  bool ctrl, norm;
-  float *save_last;  // stream 0 only
-  I2CtrlStream stream[3];
-  float *scratch;
-};
-
-inline const float *pick_state(const WideMix &w, int i) SYCL_ESIMD_FUNCTION {
-  return i == 0 ? w.states[0] : i == 1 ? w.states[1] : i == 2 ? w.states[2] : i == 3 ? w.states[3] :
-         i == 4 ? w.states[4] : i == 5 ? w.states[5] : i == 6 ? w.states[6] : w.states[7];
-}
-inline I2CtrlStream pick_stream(const WideMix &w, int k) SYCL_ESIMD_FUNCTION {
-  return k == 0 ? w.stream[0] : k == 1 ? w.stream[1] : w.stream[2];
-}
-inline const float *pick_query(const WideMix &w, int k) SYCL_ESIMD_FUNCTION {
-  return k == 0 ? w.query[0] : k == 1 ? w.query[1] : w.query[2];
-}
-inline float *slot(float *scratch, int r, int k) SYCL_ESIMD_FUNCTION {
-  return scratch + static_cast<size_t>(r) * kRowFloats + static_cast<size_t>(k) * kSlotFloats;
-}
-
-// The score of each state, then its softmax and the weighted rows, then the controller, then the norm.
-sycl::event wide_mix(sycl::queue &q, int T, const WideMix w) {
-  constexpr int n16 = kWideE / kW, pieces = kWideE / 64;
-  const float inv_e = 1.f / kWideE, inv_sqrt_e = 1.f / 48.f;
-  const size_t slots = static_cast<size_t>(T) * w.streams;
-  i2_trace_queue(q, "I2WScoreK").parallel_for<I2WScoreK>(sycl::nd_range<1>(slots * w.n_states, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int gid = static_cast<int>(it.get_global_id(0)), i = gid % w.n_states, j = gid / w.n_states;
-    const int r = j / w.streams, k = j % w.streams;
-    const float *src = pick_state(w, i) + static_cast<size_t>(r) * kWideE, *qv = pick_query(w, k);
-    float *sc = slot(w.scratch, r, k) + kSlotScores;
-    const bool last = i == w.n_states - 1;
-    const float scale = last ? rms_scale(row_ss(src, n16), inv_e) : 1.f;
-    vf acc(0.f);
-    for (int c = 0; c < kWideE; c += kW) {
-      const vf v = esimd::block_load<float, kW>(src + c);
-      acc += esimd::block_load<float, kW>(qv + c) * (last ? vf(v * scale) : v);
-    }
-    sc[i] = esimd::reduce<float>(acc, std::plus<>()) * inv_sqrt_e;
-    if (last) sc[kI2MixMaxStates] = scale;
-  });
-  sycl::event e = i2_trace_queue(q, "I2WMixK").parallel_for<I2WMixK>(sycl::nd_range<1>(slots * pieces, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int gid = static_cast<int>(it.get_global_id(0)), c0 = (gid % pieces) * 64, j = gid / pieces;
-    const int r = j / w.streams, k = j % w.streams, n = w.n_states;
-    float *sl = slot(w.scratch, r, k);
-    esimd::simd<float, 16> sv = esimd::block_load<float, 16>(sl + kSlotScores);
-    // I2WScoreK writes the first n scores only. The other lanes hold old scratch: they must not reach the softmax's max.
-    esimd::simd<float, kI2MixMaxStates> scores = sv.template select<kI2MixMaxStates, 1>(0);
-    scores.merge(esimd::simd<float, kI2MixMaxStates>(-1e30f), esimd::simd<int32_t, kI2MixMaxStates>(0, 1) >= n);
-    const float scale = sv[kI2MixMaxStates];
-    const auto mix = mix_weights(scores, n);
-    const size_t base = static_cast<size_t>(r) * kWideE;
-    float *dst = w.ctrl || w.norm ? sl + kSlotWork : pick_stream(w, k).output + base;
-    float *save = k == 0 && w.save_last ? w.save_last + base : nullptr;
-#pragma unroll
-    for (int c = c0; c < c0 + 64; c += kW) {
-      vf v(0.f);
-      for (int i = 0; i < n; ++i) {
-        vf x = esimd::block_load<float, kW>(pick_state(w, i) + base + c);
-        if (i == n - 1) {
-          x = x * scale;
-          if (save) esimd::block_store<float, kW>(save + c, x);
-        }
-        v += x * static_cast<float>(mix[i]);
-      }
-      esimd::block_store<float, kW>(dst + c, v);
-    }
-  });
-  if (w.ctrl) {
-    i2_trace_queue(q, "I2WCtrlDownK").parallel_for<I2WCtrlDownK>(sycl::nd_range<1>(slots * kCtrlRank, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      const int gid = static_cast<int>(it.get_global_id(0)), rank = gid % kCtrlRank, j = gid / kCtrlRank;
-      const int r = j / w.streams, k = j % w.streams;
-      const I2CtrlStream s = pick_stream(w, k);
-      float *sl = slot(w.scratch, r, k), *sr = sl + kSlotCtrl;
-      const float *dr = sl + kSlotWork, *mr = s.message + static_cast<size_t>(r) * kWideE;
-      const float *wd = s.down + static_cast<size_t>(rank) * 2 * kWideE;
-      vf ad(0.f), am(0.f);
-      for (int c = 0; c < kWideE; c += kW) {
-        ad += esimd::block_load<float, kW>(wd + c) * esimd::block_load<float, kW>(dr + c);
-        am += esimd::block_load<float, kW>(wd + kWideE + c) * esimd::block_load<float, kW>(mr + c);
-      }
-      sr[rank] = esimd::reduce<float>(ad, std::plus<>());
-      sr[kCtrlRank + rank] = esimd::reduce<float>(am, std::plus<>());
-      if (rank == 0) {
-        sr[2 * kCtrlRank] = rms_scale(row_ss(dr, n16), inv_e);
-        sr[2 * kCtrlRank + 1] = rms_scale(row_ss(mr, n16), inv_e);
-      }
-    });
-    // The blend is in place: a work-item reads only its own 16 columns of the work row.
-    e = i2_trace_queue(q, "I2WBlendK").parallel_for<I2WBlendK>(sycl::nd_range<1>(slots * n16, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      const int gid = static_cast<int>(it.get_global_id(0)), c0 = (gid % n16) * kW, j = gid / n16;
-      const int r = j / w.streams, k = j % w.streams;
-      const I2CtrlStream s = pick_stream(w, k);
-      float *sl = slot(w.scratch, r, k);
-      const float *sr = sl + kSlotCtrl;
-      const float rd = sr[2 * kCtrlRank], rm = sr[2 * kCtrlRank + 1];
-      const esimd::simd<float, kCtrlRank> a =
-          esimd::block_load<float, kCtrlRank>(sr) * rd + esimd::block_load<float, kCtrlRank>(sr + kCtrlRank) * rm;
-      vf gv, fv;
-      for (int i = 0; i < kW; ++i) {
-        const size_t c = static_cast<size_t>(c0 + i) * kCtrlRank;
-        gv[i] = esimd::reduce<float>(esimd::block_load<float, kCtrlRank>(s.gain + c) * a, std::plus<>());
-        fv[i] = esimd::reduce<float>(esimd::block_load<float, kCtrlRank>(s.forget + c) * a, std::plus<>());
-      }
-      const size_t base = static_cast<size_t>(r) * kWideE;
-      const vf dv = esimd::block_load<float, kW>(sl + kSlotWork + c0);
-      const vf mv = esimd::block_load<float, kW>(s.message + base + c0);
-      const vf v = (vf(1.f) - xesimd::tanh_cody_waite(fv)) * dv + xesimd::tanh_cody_waite(gv) * mv;
-      esimd::block_store<float, kW>(w.norm ? sl + kSlotWork + c0 : s.output + base + c0, v);
-    });
-  }
-  if (w.norm) {
-    e = i2_trace_queue(q, "I2WNormK").parallel_for<I2WNormK>(sycl::nd_range<1>(slots * pieces, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      const int gid = static_cast<int>(it.get_global_id(0)), c0 = (gid % pieces) * 64, j = gid / pieces;
-      const int r = j / w.streams, k = j % w.streams;
-      const I2CtrlStream s = pick_stream(w, k);
-      const float *src = slot(w.scratch, r, k) + kSlotWork;
-      const float scale = rms_scale(row_ss(src, n16), inv_e);
-      float *dst = s.output + static_cast<size_t>(r) * kWideE;
-#pragma unroll
-      for (int c = c0; c < c0 + 64; c += kW)
-        esimd::block_store<float, kW>(dst + c, esimd::block_load<float, kW>(src + c) * scale * esimd::block_load<float, kW>(s.norm + c));
-    });
-  }
-  return e;
-}
-
-}  // namespace
-
-size_t i2_wide_mix_scratch_floats(int T) { return static_cast<size_t>(T) * kRowFloats; }
+// The 40db9840 kernels: one work-group per row (and stream). The wide kernels of 0f82a7f gave wrong rows at T > 1.
+size_t i2_wide_mix_scratch_floats(int T) { return static_cast<size_t>(T); }  // the per-row kernels use no scratch
 
 sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next) {
-  need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates && next.scratch, "invalid next attention mix");
-  WideMix w{};
-  w.streams = next.global || next.streams[0].message ? 3 : 1;
-  for (int k = 0; k < 3; ++k) {
-    w.query[k] = next.global ? next.queries + static_cast<size_t>(k) * kWideE : next.queries;
-    w.stream[k] = next.streams[k];
-  }
-  for (int i = 0; i < next.n_states; ++i) w.states[i] = next.states[i];
-  w.n_states = next.n_states;
-  w.ctrl = next.streams[0].message != nullptr;
-  w.norm = next.streams[0].norm != nullptr;
-  w.save_last = next.save_last;
-  w.scratch = next.scratch;
-  return wide_mix(q, T, w);
+  need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates, "invalid next attention mix");
+  using i2res::wg;
+  const int streams = next.global || next.streams[0].message ? 3 : 1;
+  return i2_trace_queue(q, "I2AttnMixCtrlK").parallel_for<I2AttnMixCtrlK>(sycl::nd_range<1>(static_cast<size_t>(T) * streams * wg, wg),
+                                       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<i2res::ctrl_bytes>();
+    const int group = it.get_group(0), item = it.get_local_id(0);
+    i2res::next_attention_stream(item, group / streams, group % streams, next);
+  });
 }
 
 sycl::event i2_ffn_route(sycl::queue &q, int T, I2FfnRoute ffn) {
-  need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates && ffn.stream.norm && ffn.scratch, "unsupported FFN mix shape");
-  WideMix w{};
-  w.streams = 1;
-  w.query[0] = w.query[1] = w.query[2] = ffn.query;
-  w.stream[0] = w.stream[1] = w.stream[2] = ffn.stream;
-  for (int i = 0; i < ffn.n_states; ++i) w.states[i] = ffn.states.rows[i];
-  w.n_states = ffn.n_states;
-  w.ctrl = ffn.stream.message != nullptr;
-  w.norm = true;
-  w.scratch = ffn.scratch;
-  wide_mix(q, T, w);
-  // Four experts per work-item share the loads of the normalized row.
-  constexpr int per_item = 4, items = kRouteExperts / per_item;
-  const float *x = ffn.stream.output, *router = ffn.router, *bias = ffn.bias;
-  float *scratch = ffn.scratch;
-  i2_trace_queue(q, "I2WRouteScoreK").parallel_for<I2WRouteScoreK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int gid = static_cast<int>(it.get_global_id(0)), r = gid / items, e0 = (gid % items) * per_item;
-    const float *xr = x + static_cast<size_t>(r) * kWideE;
-    vf acc[per_item];
-#pragma unroll
-    for (int j = 0; j < per_item; ++j) acc[j] = 0.f;
-    for (int c = 0; c < kWideE; c += kW) {
-      const vf v = esimd::block_load<float, kW>(xr + c);
-#pragma unroll
-      for (int j = 0; j < per_item; ++j) acc[j] += esimd::block_load<float, kW>(router + static_cast<size_t>(e0 + j) * kWideE + c) * v;
-    }
-    esimd::simd<float, per_item> dot;
-#pragma unroll
-    for (int j = 0; j < per_item; ++j) dot[j] = esimd::reduce<float>(acc[j], std::plus<>());
-    const esimd::simd<float, per_item> sg = i2dev::sigmoid_dev<per_item>(dot);
-    float *rs = scratch + static_cast<size_t>(r) * kRowFloats + 3 * kSlotFloats;
-    esimd::block_store<float, per_item>(rs + e0, sg);
-    esimd::block_store<float, per_item>(rs + kRouteExperts + e0, sg + esimd::block_load<float, per_item>(bias + e0));
-  });
-  int32_t *ids = ffn.ids;
-  float *weights = ffn.weights;
-  // Top 8 by biased score, the lower expert first on a tie. A NaN score is never picked.
-  return i2_trace_queue(q, "I2WTopkK").parallel_for<I2WTopkK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_global_id(0));
-    const float *rs = scratch + static_cast<size_t>(r) * kRowFloats + 3 * kSlotFloats;
-    esimd::simd<float, kRouteExperts> sg, be;
-#pragma unroll
-    for (int c = 0; c < kRouteExperts; c += 32) {
-      sg.template select<32, 1>(c) = esimd::block_load<float, 32>(rs + c);
-      be.template select<32, 1>(c) = esimd::block_load<float, 32>(rs + kRouteExperts + c);
-    }
-    be.merge(esimd::simd<float, kRouteExperts>(-INFINITY), be != be);
-    const esimd::simd<int32_t, kRouteExperts> lane(0, 1);
-    esimd::simd<float, kRouteTopk> sel(0.f);
-    esimd::simd<int32_t, kRouteTopk> sel_ids(0);
-#pragma unroll
-    for (int k = 0; k < kRouteTopk; ++k) {
-      const float m = esimd::hmax<float>(be);
-      esimd::simd<int32_t, kRouteExperts> cand = lane;
-      cand.merge(esimd::simd<int32_t, kRouteExperts>(kRouteExperts), be != m);
-      const int32_t first = esimd::hmin<int32_t>(cand);
-      esimd::simd<float, kRouteExperts> hit(0.f);
-      hit.merge(sg, lane == first);
-      sel[k] = esimd::reduce<float>(hit, std::plus<>());
-      sel_ids[k] = first;
-      be.merge(esimd::simd<float, kRouteExperts>(-INFINITY), lane == first);
-    }
-    float total = 0.f;
-#pragma unroll
-    for (int k = 0; k < kRouteTopk; ++k) total += sel[k];
-    const esimd::simd<float, kRouteTopk> wv = esimd::div_ieee(sel, esimd::simd<float, kRouteTopk>(total + 1e-20f)) * static_cast<float>(kRouteTopk);
-    esimd::block_store<float, kRouteTopk>(weights + r * kRouteTopk, wv);
-    esimd::block_store<int32_t, kRouteTopk>(ids + r * kRouteTopk, sel_ids);
+  constexpr int items = i2res::wg;
+  need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates, "unsupported FFN mix shape");
+  return i2_trace_queue(q, "I2FfnRouteK").parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<i2res::ctrl_bytes>();
+    i2res::ffn_row(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
   });
 }
 
