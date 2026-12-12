@@ -23,6 +23,7 @@ target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_D
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 xenithium_test(chat LIBS xenithium_text)
+xenithium_test(han-mask LIBS xenithium_text)  # the Han mask's host half: the set (synthetic vocabulary, the real tokenizer when XEN_HAN_TOKENIZER_DIR names a folder), the gate, the auto rule over the user's own words
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
