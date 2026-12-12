@@ -83,6 +83,13 @@
 //     load() only back_fill writes to the slab (to an extent that back_take gave).
 // back_take and back_fill may run on any thread.
 //
+// Stripes (IqStoreOptions::stripe, iq_stripe.hpp; deepseek41, glm53 --expert-store-config). The experts' bytes are then read
+// from a copy on several drives (one file on each, a 4 KiB-aligned record for each expert) in place of the GGUF, and the
+// GGUF is not opened. Every read of an expert (the hot set at load, the direct cache's reads, a gather) goes to the drive
+// that holds it, and the direct cache has a reader pool and a queue for each drive (model::KvIoPool, the NVMe KV tier's
+// workers: the reads of a request that waits first, the read-ahead behind them), so a slow drive delays only its own
+// experts. dir_stats() gives each drive's bytes, reads and latencies.
+//
 // Host mode (the constructor without a Fabric): no card is used. The hot card blobs go to host memory in place of
 // VRAM, and card_blob returns a host pointer. For tests and tools on a computer without cards.
 #pragma once
@@ -100,10 +107,14 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/arch/common/iq_stripe.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 
 namespace xenithium {
 class Fabric;
+}
+namespace xenithium::model {
+class KvIoPool;  // the NVMe tier's task pool (model/kv_spill.hpp): the direct cache's readers run on one for each drive
 }
 
 namespace xenithium::arch::common {
@@ -131,6 +142,25 @@ struct IqStoreOptions {
                                               // populate = false: when no direct cache is made, load() populates
   uint64_t host_reserve_bytes = 0;            // host memory that the caller takes later (prefix-cache snapshots): the
                                               // direct cache's size is smaller by this
+  IqStripeSpec stripe;                        // --expert-store-config: the experts on several drives (off without dirs)
+  std::function<void(int)> read_hook;         // tests: called with the drive's index before each of the direct cache's reads
+};
+
+// One drive of the store, from load on (the GGUF's directory when the experts are read in place).
+struct IqDirStats {
+  std::string path;                 // the directory (stripes), or the GGUF's
+  double weight = 1;
+  uint64_t placed_bytes = 0;        // bytes of the experts' records the drive holds (stripes; 0 in place)
+  uint64_t experts = 0;
+  int readers = 0;                  // threads of its direct-cache pool
+  uint64_t read_bytes = 0;          // bytes its reads returned (whole 4 KiB ranges)
+  uint64_t reads = 0;               // experts read from it (one read = one expert's bytes: the direct cache, the hot set's load, gather)
+  double read_s = 0;                // the sum of the reads' wall times
+  double max_read_ms = 0;
+  uint64_t buckets[kIqReadBuckets + 1] = {};  // per bucket of kIqReadBounds (not cumulative); the last one is +Inf
+  uint64_t buffered = 0;            // reads this drive's O_DIRECT descriptor refused (done buffered)
+  int inflight = 0;                 // reads running now
+  uint64_t queued = 0;              // reads waiting for one of its threads
 };
 
 // The direct cache's counters, from load on. A pin counts once for each card that asks.
@@ -369,6 +399,15 @@ class IqExpertStore {
   // (the pre-warm's WILLNEED calls give no read result). true = both ended or never started. Engine thread.
   bool wait_warm(double max_s, const std::string &tag) const;
   IqStoreStats stats() const;  // a copy: the background read and other threads update some fields
+  std::vector<IqDirStats> dir_stats() const;  // [drive]; one entry for the GGUF in place. Any thread
+  bool striped() const { return stripe_; }
+  // Builds the stripes of the pack in model_dir (its native/XIQ.json) in the directories of `spec` and writes the manifest
+  // into each: the placement by iq_stripe_plan (rank: the best first, may be null), every record read from the GGUF and
+  // written to its drive on a pool of `threads` for each (spec.build_threads), the files synced, and with verify read back
+  // and compared. No card. Returns the manifest's build id. Throws on any failure (the files of the failed build are
+  // removed). `log` (may be null) gets one line for each step.
+  static std::string build_stripe(const std::string &model_dir, const IqStripeSpec &spec, const std::vector<double> *rank, bool verify,
+                                  const std::function<void(const std::string &)> &log);
   bool host_mode() const { return fab_ == nullptr; }
   int cards() const { return cards_; }
 
@@ -389,12 +428,39 @@ class IqExpertStore {
     int fd = -1, fd_direct = -1;
     uint8_t *map = nullptr;
     bool mincore_ok = false;  // mincore says "all resident" for a file that we neither own nor may write
+    bool used = true;         // false: a GGUF shard that the stripes replace (not opened, not checked)
+    int dev = 0;              // the drive (devs_) that its reads are counted on
   };
+  // Where one of an expert's three parts (0 gate, 1 up, 2 down) is: a shard and the offset in it. The GGUF's tensors, or the
+  // expert's record in its stripe file.
+  struct Loc {
+    int shard;
+    uint64_t off;
+  };
+  Loc loc(int m, int e, int k) const {
+    const Slot &s = slots_[static_cast<size_t>(m)];
+    if (stripe_) {
+      const size_t kk = key(m, e);
+      const uint64_t gu = iq_stripe_pad(s.gu_expert);
+      return {sshard_[static_cast<size_t>(sdev_[kk])], soff_[kk] + (k == 0 ? 0 : k == 1 ? gu : 2 * gu)};
+    }
+    const Part &p = k == 0 ? s.gate : k == 1 ? s.up : s.down;
+    return {p.shard, p.offset + static_cast<uint64_t>(e) * (k == 2 ? s.dn_expert : s.gu_expert)};
+  }
+  const uint8_t *map_at(int m, int e, int k) const {
+    const Loc l = loc(m, e, k);
+    return shards_[static_cast<size_t>(l.shard)].map + l.off;
+  }
+  uint64_t part_bytes(int m, int k) const { return k == 2 ? slots_[static_cast<size_t>(m)].dn_expert : slots_[static_cast<size_t>(m)].gu_expert; }
+  int dev_of(int m, int e) const { return stripe_ ? sdev_[key(m, e)] : 0; }
+  void stripe_open(const IqStoreOptions &opt);
+  bool stripe_find(const std::vector<std::string> &dirs, IqStripeManifest &man, std::vector<int> &where, std::string &why) const;
+  void start_readers(const IqStoreOptions &opt);  // the direct cache's pools, one for each drive
   size_t key(int m, int e) const { return static_cast<size_t>(m) * cfg_.experts + e; }
   size_t loc_idx(int card, int m, int e) const { return (static_cast<size_t>(card) * cfg_.layers + m) * cfg_.experts + e; }
   void check(int m, int e, int card) const;
   void read_manifest(const std::string &path);
-  void open_shards();
+  void open_shards(bool direct_io);
   void gather_hot(const IqStoreOptions &opt);
   void populate_cold(const IqStoreOptions &opt);
   void start_warm(const IqStoreOptions &opt);
@@ -408,18 +474,23 @@ class IqExpertStore {
     int64_t key = -1;           // key(m, expert); -1 = empty (on the free list)
     int pins = 0;
     int ref = 0;                // the clock's counter
+    uint32_t gen = 0;           // the slot's read job: a task of an older expert in this slot finds another generation and does nothing
+    bool claimed = false;       // a reader took the job (a second task for it, from a promotion, does nothing)
+    bool warm_queued = false;   // the read waits in the read-ahead lane of its drive
   };
   struct DirectJob {
     int slot;
     bool hold, warm;  // hold: the pin stays after the read (the pool's unpin ends it); warm: the warm read's job
+    uint32_t gen = 0;
   };
+  void direct_submit(const DirectJob &j, size_t key, bool first);  // dmu_ held: the job on its drive's pool
+  void direct_run(const DirectJob &j);
   enum class DirectUse { decode, scan, warm, exchange };
   DirectParts direct_parts(int m, int e) const;
   void direct_setup(const IqStoreOptions &opt);
   bool full_setup(const IqStoreOptions &opt, uint64_t bound, uint64_t one_size_bytes);
   uint8_t *dslot_ptr(int s) const { return slab_ + (dfull_ ? dext_off_[static_cast<size_t>(s)] : static_cast<size_t>(s) * dslot_bytes_); }
   void direct_stop();
-  void direct_reader();
   bool direct_read(int m, int e, uint8_t *buf) const;
   int direct_victim(bool scan, bool free_only);  // dmu_ held: a slot for a new expert, -1 = none
   int direct_insert(size_t k, DirectUse use, bool hold);  // dmu_ held: a slot and a queued read for an expert not cached
@@ -469,6 +540,16 @@ class IqExpertStore {
   void advise_cold_now(const uint64_t *handles, int n) const;  // the advise thread's work on one list
   std::unique_ptr<IqAdviseWorker> advise_;  // made by load(), stopped before the shard fds close
   std::unique_ptr<std::atomic<uint64_t>[]> advised_ms_;  // [m][expert]: advise_cold's last claim (steady-clock ms)
+  // ---- stripes and drives ----
+  struct Dev;  // one drive: its counters and its direct-cache reader pool (iq_expert_store.cpp)
+  std::vector<std::unique_ptr<Dev>> devs_;
+  bool stripe_ = false;
+  int gguf_shards_ = 0;           // shards_[0, gguf_shards_) are the GGUF's; the stripe files follow
+  std::vector<int32_t> sdev_;     // [key] the drive that holds the expert's record
+  std::vector<uint64_t> soff_;    // [key] the record's offset in that drive's file
+  std::vector<int> sshard_;       // [drive] the stripe file's index in shards_
+  std::function<void(int)> read_hook_;
+  bool direct_io_ = true;         // IqStripeSpec::direct
   // ---- the direct cache. dmu_ guards the slots' key / pins / ref, the queues, the free list and the plain counters ----
   bool direct_ = false;
   std::atomic<bool> scan_{false};
@@ -479,9 +560,7 @@ class IqExpertStore {
   std::vector<int32_t> dslot_of_;  // [m][expert]: the expert's slot, -1 = not cached
   std::vector<int> dfree_;
   mutable std::mutex dmu_;
-  std::condition_variable dcv_, ddone_cv_;  // a job is queued; a read ended
-  std::deque<DirectJob> dq_, dq_warm_;      // the readers take dq_ (pins, exchange) first
-  std::vector<std::thread> dreaders_;
+  std::condition_variable ddone_cv_;        // a read ended
   bool dstop_ = false;
   int dhand_ = 0, dwarm_out_ = 0, dinflight_ = 0;
   std::chrono::steady_clock::time_point dbusy_t0_{};

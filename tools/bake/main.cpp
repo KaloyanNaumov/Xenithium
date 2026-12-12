@@ -12,6 +12,8 @@
 // A GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
 // xenithium-bake gguf-pack-ds41 --gguf SHARD1.gguf --out DIR [--layers A-B,C] (gguf_pack_ds41.cpp)
 // The same for DeepSeek-V4.1-Flash.
+// xenithium-bake expert-stripe --model PACK_DIR --dirs /a,/b [--weights 1,1] [--verify] (expert_stripe.cpp)
+// The routed experts of a GGUF pack copied onto several drives, for --expert-store-config.
 // xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
 // The PLE n-gram table as int8 rows (fp32 scale per row).
 // Tuning runs on the GPUs: --gpus N (default every GPU). The host cores feed them (weight
@@ -76,7 +78,7 @@ int cmd_calib(const Args &a) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds41 [--options]\n");
+    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds41|expert-stripe [--options]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -104,6 +106,7 @@ int main(int argc, char **argv) {
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
     if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);
     if (cmd == "gguf-pack-ds41") return xenithium::bake::cmd_gguf_pack_ds41(a);
+    if (cmd == "expert-stripe") return xenithium::bake::cmd_expert_stripe(a);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "bake %s: %s\n", cmd.c_str(), e.what());
     return 1;

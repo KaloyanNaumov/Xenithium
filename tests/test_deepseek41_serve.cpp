@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -532,9 +533,37 @@ void exchange() {
 
 }  // namespace
 
+// The expert store's per-drive counters reach the engine's stats through the adapter: null for a model with no store, a snapshot
+// that is refreshed four times a second for one that has (the engine asks every step).
+struct FakeStoreModel : FakeModel {
+  mutable int calls = 0;
+  std::shared_ptr<const xenithium::core::ExpertStoreInfo> expert_store_info() const {
+    auto i = std::make_shared<xenithium::core::ExpertStoreInfo>();
+    xenithium::core::ExpertStoreDir d;
+    d.path = "/x", d.reads = static_cast<uint64_t>(++calls);
+    i->dirs.push_back(d);
+    return i;
+  }
+};
+
+void store_info() {
+  FakeModel plain;
+  d::StepAdapter<FakeModel> a(plain, 128);
+  expect(a.expert_store() == nullptr, "expert store: a model with no store reports none");
+  FakeStoreModel fm;
+  d::StepAdapter<FakeStoreModel> b(fm, 128);
+  const auto first = b.expert_store();
+  expect(first && first->dirs.size() == 1 && first->dirs[0].reads == 1, "expert store: the first call takes a snapshot");
+  expect(b.expert_store() == first && fm.calls == 1, "expert store: a second call within 250 ms is the same snapshot (the model is asked once)");
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const auto later = b.expert_store();
+  expect(later && later != first && later->dirs[0].reads == 2 && fm.calls == 2, "expert store: after 250 ms a new snapshot");
+}
+
 int main() {
   try {
     adapter_alone();
+    store_info();
     multi_slots();
     engine_greedy();
     meter();

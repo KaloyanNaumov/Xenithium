@@ -39,6 +39,7 @@
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/expert_exchange_metrics.hpp"
+#include "xenithium/server/expert_store_metrics.hpp"
 #include "xenithium/server/expert_plan_view.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
 #include "xenithium/server/spec_metrics.hpp"
@@ -1712,6 +1713,7 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.kv_capacity_errors));
     append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
     append_expert_exchange_metrics(s, st, label);  // xenithium:expert_exchange_*, xenithium:experts_* with the exchange on
+    append_expert_store_metrics(s, st, label);  // xenithium:expert_store_*{dir}: glm53, deepseek41 (the cold experts' drives)
     append_expert_plan_metrics(s, st, label);  // xenithium:expert_* (the measured load and the hot set's hit ratio) whenever the load is measured
     if (st.ple_cache.on) {
       metric("xenithium:ple_cache_hits_total", "counter", "N-gram table rows the row cache held when a step asked for them.", static_cast<double>(st.ple_cache.hits));

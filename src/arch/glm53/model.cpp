@@ -1,4 +1,5 @@
 #include "xenithium/arch/glm53/model.hpp"
+#include "xenithium/arch/common/iq_store_info.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -333,6 +334,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     ls_.hot_budget = hot;
     so.rank = rank.empty() ? nullptr : &rank;
     so.threads = opt.threads;
+    so.stripe = opt.expert_store;
     if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
     // The cold experts in host memory, read with O_DIRECT: the store's full slab when they all fit, else its cache of
     // slots (iq_expert_store.hpp). XEN_DIRECT_FULL=0: the page cache, as before (populate at load, then the pre-warm).
@@ -1449,6 +1451,8 @@ double Model::gpu_span_ms() const {
                              e.embed.get_profiling_info<sycl::info::event_profiling::command_start>()) /
          1e6;
 }
+
+std::shared_ptr<const core::ExpertStoreInfo> Model::expert_store_info() const { return experts_ ? common::iq_expert_store_info(*experts_) : nullptr; }
 
 Model::MoeCpuStats Model::moe_cpu_stats() const {
   MoeCpuStats st;

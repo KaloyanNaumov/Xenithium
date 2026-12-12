@@ -48,6 +48,7 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,15 @@ class StepAdapter final : public core::StepModel {
   int slots() const override {
     if constexpr (kMulti) return m_.slots();
     return 1;
+  }
+  // The expert store's per-drive counters for the engine's stats, refreshed four times a second (the engine asks every step).
+  std::shared_ptr<const core::ExpertStoreInfo> expert_store() const override {
+    if constexpr (requires { m_.expert_store_info(); }) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!store_ || now - store_t_ > std::chrono::milliseconds(250)) store_ = m_.expert_store_info(), store_t_ = now;
+      return store_;
+    }
+    return nullptr;
   }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
@@ -312,6 +322,8 @@ class StepAdapter final : public core::StepModel {
   M &m_;
   int chunk_ = 0;
   int last_ = 0;            // row of the last prompt token in the last step of the last prefill call
+  mutable std::shared_ptr<const core::ExpertStoreInfo> store_;  // expert_store(): the last snapshot and when it was taken
+  mutable std::chrono::steady_clock::time_point store_t_{};
   std::vector<float> all_;  // logits of one step [rows][vocab]
   std::vector<int> vslots_;  // the last verify's slots, segment after segment (empty: none since the last accept)
   int vrows_ = 0;            // its rows per segment

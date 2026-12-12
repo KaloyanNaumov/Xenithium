@@ -1,4 +1,5 @@
 #include "xenithium/arch/deepseek41/model.hpp"
+#include "xenithium/arch/common/iq_store_info.hpp"
 #include "xenithium/arch/deepseek41/prompt_stream.hpp"
 #include "xenithium/arch/deepseek41/warm_hold.hpp"
 
@@ -346,6 +347,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     so.populate = false;  // MADV_POPULATE_READ reads only about 1.3 GB/s; the warm read after load is faster
     so.warm_gib = opt.warm_gib;
     so.direct_lru = true;  // XEN_DIRECT_LRU and the cold experts' size decide (iq_expert_store.hpp)
+    so.stripe = opt.expert_store;
     if (opt.exchange.on && opt.exchange.limit > 0) so.spares = common::ExpertExchange::spares_for(opt.exchange.limit);
     experts_->load(so);
     ls_.experts_s = experts_->stats().load_s;
@@ -1023,6 +1025,8 @@ uint64_t Model::background_read_bytes() const {
 common::IqDirectStats Model::direct_stats(bool take_max) const {
   return experts_ ? experts_->direct_stats(take_max) : common::IqDirectStats{};
 }
+
+std::shared_ptr<const core::ExpertStoreInfo> Model::expert_store_info() const { return experts_ ? common::iq_expert_store_info(*experts_) : nullptr; }
 
 bool Model::wait_warm(double max_s) const { return !experts_ || experts_->wait_warm(max_s, "deepseek41"); }
 

@@ -46,6 +46,7 @@
 {"key":"XEN_EXPERT_EXCHANGE","flag":"--expert-exchange","group":"capacity","kind":"choice","default":"on","bounds":{"choices":["on","off"]},"delivery":"flag","needs":["expert_tiering"],"output":"same","hidden":false},
 {"key":"XEN_ENABLE_EPLB","flag":"--enable-eplb","group":"capacity","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["expert_tiering"],"output":"same","hidden":true},
 {"key":"XEN_EPLB_CONFIG","flag":"--eplb-config","group":"capacity","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["expert_tiering"],"output":"same","hidden":false},
+{"key":"XEN_EXPERT_STORE_CONFIG","flag":"--expert-store-config","group":"capacity","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["expert_store"],"output":"same","hidden":false},
 {"key":"XEN_WAIT_WARM_S","flag":"--wait-warm","group":"capacity","kind":"integer","default":"0","bounds":{"lo":0},"delivery":"flag","needs":[],"output":"same","hidden":true},
 {"key":"XEN_EXCHANGE_LIMIT","flag":"","group":"capacity","kind":"integer","default":"","bounds":{"lo":0,"hi":8,"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
 {"key":"XEN_EXCHANGE_CACHE_GIB","flag":"","group":"capacity","kind":"real","default":"","bounds":{"lo":0,"hi":1000000,"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},

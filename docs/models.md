@@ -157,6 +157,23 @@ xenithium-server --model ~/models/glm53 --slots 1 --context 8192 --moe-cpu auto 
 Their switches are in server-env.md: [glm53](server-env.md#glm-53-flash-arch-glm53) and
 [deepseek41](server-env.md#deepseek-v41-flash-arch-deepseek41).
 
+### Experts on several drives
+
+When the cold experts do not fit the page cache or the direct cache, their reads go to the drive that holds the GGUF.
+`--expert-store-config` (vLLM's flag) spreads them over several drives: `xenithium-bake expert-stripe` copies the routed
+experts, bit for bit, into one file on each drive (one 4 KiB-aligned record for each expert, placed by weight, the most-used
+experts first), and the server then reads each expert from its drive, with a reader pool and a queue for each drive, so one
+slow drive delays only its own experts. The GGUF stays the source and is not read once the stripes exist:
+
+```
+xenithium-bake expert-stripe --model ~/models/deepseek41 --dirs /ssd0/x,/ssd1/x,/ssd2/x --weights 1,1,0.7 --verify
+xenithium-server --model ~/models/deepseek41 --expert-store-config '{"dirs":["/ssd0/x","/ssd1/x","/ssd2/x"],"io_threads":12}'
+```
+
+Without the bake step the first start builds the stripes itself (`"build":"auto"`); `"build":"never"` refuses to load without
+them. Each drive's bytes, reads and read times are `xenithium:expert_store_*{dir}` on `/metrics`. The keys, and what each
+one does, are in server-env.md under `--expert-store-config`.
+
 ## Per-model settings
 
 A checkpoint's own settings (slots, context, drafter, KV cache, …) live in a `<id>.env` file beside it — the

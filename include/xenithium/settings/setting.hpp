@@ -71,8 +71,9 @@ enum class Capability : uint8_t {
   yarn,
   step_graphs,
   han_mask,
+  expert_store,  // glm53, deepseek41: the routed experts are read through the IQ expert store (--expert-store-config)
 };
-inline constexpr int kCapabilityCount = 30;
+inline constexpr int kCapabilityCount = 31;
 
 class Capabilities {
  public:

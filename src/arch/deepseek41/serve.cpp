@@ -66,6 +66,7 @@ ModelOptions model_options(const serve::Options &o) {
   // are read through the page cache. XEN_DS_MIN_MEM_GIB lowers or raises the bound; 0 = no check.
   mo.min_mem_avail_gib = checked_env_number("XEN_DS_MIN_MEM_GIB", mo.min_mem_avail_gib, 0, 1e6, "GiB, 0 = no check");
   mo.rank_file = o.hot_rank;
+  if (std::string err; !common::parse_expert_store_config(o.expert_store_config, mo.expert_store, err)) throw serve::OptionError(option_rule(), err);
   mo.moe_cpu.mode = s.moe_cpu;
   mo.moe_cpu.threads = o.moe_cpu_threads;
   mo.moe_cpu.timeout_ms = o.moe_cpu_timeout_ms;

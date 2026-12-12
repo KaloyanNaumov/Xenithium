@@ -398,6 +398,27 @@ constexpr Setting kEntries[] = {
          "smallest one leaves the difference unused: `GET /xenithium/v1/experts` shows it).\n"
          "Metrics: `xenithium:expert_*`; the load and the placement: `GET /xenithium/v1/experts`."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_EXPERT_STORE_CONFIG", .flag = "--expert-store-config", .label = "Experts on several drives (JSON)", .group = Group::capacity, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::expert_store_config>(), .value_hint = "JSON", .needs = {Capability::expert_store},
+     .unsupported = Unsupported::refused, .output = Output::same,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash, vLLM's `--expert-store-config` as a subset: the routed experts read from a copy on several drives, "
+         "load-balanced across them, in place of the GGUF in place.\n"
+         "\n"
+         "`{\"dirs\":[\"/mnt/nvme0/x\",\"/mnt/nvme1/x\",\"/mnt/nvme2/x\"],\"io_threads\":12}`\n"
+         "\n"
+         "`dirs`  one directory for each drive (absolute, distinct); non-empty turns the stripes on. A stripe file in each holds the experts it was "
+         "given, bit for bit from the GGUF, one 4 KiB-aligned record for each; the experts are placed best rank first on the drive that is least full "
+         "against its weight\n"
+         "`io_threads`  reader threads of the direct cache over all drives, split in proportion to the weights, at least 1 each (default: `XEN_DIRECT_READERS`, 4, for each drive). "
+         "Each drive has its own pool and queue, so a slow drive delays only its own experts\n"
+         "`direct`  O_DIRECT reads (default true); false: through the page cache\n"
+         "`build`  `auto` (default): build the stripes at load when the dirs hold none that fits this pack; `never`: refuse to load without them; `rebuild`: build them anew at every load. "
+         "`xenithium-bake expert-stripe` builds them ahead of the load (and `--verify` reads them back against the GGUF)\n"
+         "This engine's own: `xen_weights` (a drive's share of the read bandwidth, one number for each dir, default 1 each), `xen_max_gib` (the most a drive may hold, one number "
+         "for each dir; 0 = its file system's free space less 2 %), `xen_build_threads` (threads of the build for each drive, default 8).\n"
+         "Any other key is refused with the list above (vLLM's `pool_gib`, `verify`, `scrub_every` and the CPU-expert keys belong to its own store).\n"
+         "Metrics: `xenithium:expert_store_*{dir}` (bytes, reads, read seconds, queue, in-flight reads of each drive).\n"
+         "Needs: the GGUF pack (`xenithium-bake gguf-pack`); the stripes are rebuilt when the pack is packed again. Output: the same as without."},
     {.key = "XEN_WAIT_WARM_S", .flag = "--wait-warm", .label = "Wait for the cold-expert warm read", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0}, .bind = bind<&serve::Options::wait_warm_s>(), .unit = "s", .value_hint = "S", .hidden = true,
      .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: before it serves, the server waits up to this many seconds for the background warm read of the "

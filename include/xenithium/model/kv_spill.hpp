@@ -85,21 +85,24 @@ namespace xenithium::model {
 // so the chunks of one record can be summed on different threads and folded in order.
 uint32_t kv_crc32_combine(uint32_t crc_a, uint32_t crc_b, uint64_t len_b);
 
-// A fixed set of threads running queued tasks. The destructor finishes everything queued and joins.
+// A fixed set of threads running queued tasks. The destructor finishes everything queued and joins. A task submitted with
+// `first` waits behind the tasks already running only: the threads take every first-lane task before any other (the expert
+// store's reads for a request that waits, ahead of its read-ahead).
 class KvIoPool {
  public:
   explicit KvIoPool(int threads);
   ~KvIoPool();
   KvIoPool(const KvIoPool &) = delete;
   KvIoPool &operator=(const KvIoPool &) = delete;
-  void submit(std::function<void()> task);
+  void submit(std::function<void()> task, bool first = false);
   int threads() const { return static_cast<int>(th_.size()); }
+  size_t queued() const;  // tasks waiting for a thread (both lanes)
 
  private:
   void run();
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::condition_variable cv_;
-  std::deque<std::function<void()>> q_;
+  std::deque<std::function<void()>> q_, qfirst_;
   std::vector<std::thread> th_;
   bool stop_ = false;
 };

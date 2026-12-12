@@ -323,16 +323,21 @@ KvIoPool::~KvIoPool() {
     if (t.joinable()) t.join();  // run() leaves only when stopped and the queue is empty: every queued task ran
 }
 
-void KvIoPool::submit(std::function<void()> task) {
+void KvIoPool::submit(std::function<void()> task, bool first) {
   if (th_.empty()) {  // no thread could start: run it here rather than lose it
     task();
     return;
   }
   {
     std::lock_guard<std::mutex> lk(mu_);
-    q_.push_back(std::move(task));
+    (first ? qfirst_ : q_).push_back(std::move(task));
   }
   cv_.notify_one();
+}
+
+size_t KvIoPool::queued() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return q_.size() + qfirst_.size();
 }
 
 void KvIoPool::run() {
@@ -340,10 +345,11 @@ void KvIoPool::run() {
     std::function<void()> f;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
-      if (q_.empty()) return;
-      f = std::move(q_.front());
-      q_.pop_front();
+      cv_.wait(lk, [&] { return stop_ || !q_.empty() || !qfirst_.empty(); });
+      if (q_.empty() && qfirst_.empty()) return;
+      std::deque<std::function<void()>> &q = qfirst_.empty() ? q_ : qfirst_;
+      f = std::move(q.front());
+      q.pop_front();
     }
     f();
   }
