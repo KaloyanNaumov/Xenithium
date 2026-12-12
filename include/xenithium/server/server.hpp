@@ -36,6 +36,7 @@
 #include "xenithium/server/http.hpp"
 #include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
 #include "xenithium/util/image.hpp"
@@ -181,6 +182,13 @@ struct Config {
   json::Value plan;
   // The decode floor (/xenithium/v1/stats, the events' ticks, /metrics); nullopt = not known.
   std::optional<DecodeFloor> decode_floor;
+  // The Han mask (text/han_mask; XEN_CJK_MASK): cjk_mask = the engine carries it, so each request resolves a flag
+  // (SamplingParams::cjk_mask) from its own `cjk_mask`, else cjk_mask_default (auto: the user's latest turn decides). false =
+  // a request's `cjk_mask` is checked and ignored. cjk_mask_set: the denied ids, for the prompt scan of requests with no chat
+  // turns (/v1/completions) and the metrics (null = no scan).
+  bool cjk_mask = false;
+  text::han::Mode cjk_mask_default = text::han::Mode::automatic;
+  std::shared_ptr<const text::han::Mask> cjk_mask_set;
 };
 
 // What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).

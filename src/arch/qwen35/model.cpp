@@ -2478,6 +2478,12 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (moe_) moe_->set_wire_bf16(sopt_.wire_bf16);
   mlp_->set_fused(sopt_.fused_swiglu);
   head_->set_ids(tokens, rows);  // waits for the cards: the pinned records are free
+  if (head_->han_mask_on()) {  // each row carries its slot's Han flag (the pick's rows are the segments' rows in order)
+    uint8_t han_rows[k::kStepRows32];
+    for (int i = 0, r0 = 0; i < ns; r0 += segs[static_cast<size_t>(i)].rows, ++i)
+      std::fill_n(han_rows + r0, segs[static_cast<size_t>(i)].rows, han_of(segs[static_cast<size_t>(i)].slot));
+    head_->set_han_rows(han_rows, rows);
+  }
   std::memcpy(rec_host_, rec, sizeof(rec));
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).memcpy(cards_[c]->seg, rec_host_, static_cast<size_t>(ns) * k::kSegRec * 4);
   head_->embed(rows);
@@ -3754,6 +3760,11 @@ bool Model::pf_step(int layers) {
       add[c] = cards_[c]->pf_mlp + s * sl;
     }
     head_->final_norm(rows[s], add);
+    if (head_->han_mask_on()) {  // the prompt's rows (the last one's pick is the first token) carry the slot's Han flag
+      uint8_t han_rows[4];
+      std::fill_n(han_rows, rows[s], han_of(pf_.slot));
+      head_->set_han_rows(han_rows, rows[s]);
+    }
     head_->lm_pick(rows[s]);
     head_->wait();
     if (on_rows) on_rows(pos[s], rows[s]);
@@ -3976,6 +3987,11 @@ void Model::pf_tail_many(double split_ms) {
     add[c] = cd.pf_mix;
   }
   head_->final_norm(K, add);
+  if (head_->han_mask_on()) {  // row i is segment i's last prompt row: its slot's Han flag
+    uint8_t han_rows[Head::kRows];
+    for (int i = 0; i < K; ++i) han_rows[i] = han_of(pf_.segs[static_cast<size_t>(i)].slot);
+    head_->set_han_rows(han_rows, K);
+  }
   head_->lm_pick(K);
   head_->wait();
   for (size_t c = 0; c < C; ++c) fab_.compute(c).memcpy(cards_[c]->pf_hx, head_->card(static_cast<int>(c)).xn, static_cast<size_t>(K) * row);

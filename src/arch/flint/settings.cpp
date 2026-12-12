@@ -35,7 +35,7 @@ std::vector<st::Rule> own_rules() {
 st::Profile settings_profile(const model::ModelConfig *) {
   st::Profile p = qwen35::runtime_profile({.arch = "flint", .step_graph_switch = false, .fixed_rows = true});
   using C = st::Capability;
-  p.has = {C::dense_runtime_cards, C::int4_prefill_numerics, C::block_drafter, C::drafter_switch, C::dense_step, C::gqa_prefill, C::step_graphs};
+  p.has = {C::dense_runtime_cards, C::int4_prefill_numerics, C::block_drafter, C::drafter_switch, C::dense_step, C::gqa_prefill, C::step_graphs, C::han_mask};
   p.windowed_rotary = true;
   qwen35::refuse_dense27_features(p);
   std::vector<st::Rule> rules = own_rules();

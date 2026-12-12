@@ -11,7 +11,7 @@ namespace st = settings;
 st::Profile settings_profile(const model::ModelConfig *) {
   st::Profile p = qwen35::runtime_profile({.arch = "llama", .drafts = false});
   using C = st::Capability;
-  p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::adapters, C::yarn};
+  p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::adapters, C::yarn, C::han_mask};
   qwen35::refuse_dense27_features(p);
   p.rules.insert(p.rules.begin(), st::Rule{.id = "mtp-depth.no-mtp-layer", .keys = {"XEN_MTP_DEPTH"}, .when = st::never(), .why = "no MTP layer"});
   return p;

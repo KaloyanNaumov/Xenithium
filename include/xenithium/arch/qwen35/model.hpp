@@ -789,6 +789,18 @@ class Model {
   // Coupled drafts for a sampled request on both drafters (Mtp::set_noise, DFlash::set_noise): the slot's next drafts
   // pick argmax of logit / T + the target's Gumbel noise per output position; inv_t 0 = argmax.
   void set_draft_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
+  // The Han mask (text/han_mask; kernels::han_mask in the head's pick): set_han_mask uploads the denied ids to every card
+  // (call it once, before the first step: the step graphs record the launch); set_han_slot(slot, on) = the slot's request
+  // gets the mask (set when the request is admitted; a slot of no request is off). Rows of a slot that is off keep their
+  // logits bit for bit. The drafter is not masked: a drafted denied id is rejected by the target (acceptance only).
+  void set_han_mask(const std::vector<uint64_t> &bits) {
+    head_->set_han_mask(bits);
+    han_slot_.assign(seqs_.size(), 0);
+  }
+  bool han_mask_on() const { return head_->han_mask_on(); }
+  void set_han_slot(int slot, bool on) {
+    if (slot >= 0 && static_cast<size_t>(slot) < han_slot_.size()) han_slot_[static_cast<size_t>(slot)] = on ? 1 : 0;
+  }
   // Drafts after a verified step: call after step(ids, rows) + accept(keep). next[r] = the token after row r of that step
   // (its picks: the accepted drafts, then the correction or bonus token; rows past keep: any token). Pass 1 runs over all
   // `rows` rows (their drafter KV: rows past keep are rewritten by later passes), then depth - 1 passes chained from row
@@ -845,6 +857,8 @@ class Model {
   void load_seq();
   void reset_slot(int s);
   std::vector<Seq> seqs_;
+  std::vector<uint8_t> han_slot_;  // per slot: its request gets the Han mask (empty while the mask is off)
+  uint8_t han_of(int slot) const { return static_cast<size_t>(slot) < han_slot_.size() ? han_slot_[static_cast<size_t>(slot)] : 0; }
   int slot_ = 0;
   std::vector<int> batch_slots_;  // the last verify's segments (slots, row order)
   int batch_rows_ = 0;

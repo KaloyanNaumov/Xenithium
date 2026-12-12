@@ -2499,6 +2499,7 @@ void BatchEngine::loop() {
         break;
       }
       r.slot = slot;
+      m_.han_slot(slot, r.params.cjk_mask);
       r.tier = tier;
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
@@ -2626,6 +2627,7 @@ void BatchEngine::loop() {
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
       }
       r->slot = slot;
+      m_.han_slot(slot, r->params.cjk_mask);
       r->tier = tier;
       r->prefilled = static_cast<size_t>(start);
       r->cached = static_cast<size_t>(start);

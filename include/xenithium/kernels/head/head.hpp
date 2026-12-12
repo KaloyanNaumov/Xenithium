@@ -83,6 +83,17 @@ struct DraftNoiseRec {
 void draft_gumbel(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, int sub_k, int sub_s0, const int32_t *seg, int seg_stride,
                   int seg_rows, int slot_fixed, const DraftNoiseRec *noise, int pass);
 
+// The Han mask (text/han_mask): in place on one card's fp32 logits [rows][ld] (n columns, column c's token id col_base + c),
+// row r with row_flags[r] != 0 gets -inf at every id whose bit is set in `denied` (bit t of word t / 64, indexed by the
+// token id: the whole vocabulary on every card); other rows are untouched, bit for bit. Run it after the head's GEMM and
+// before the pick (greedy_pick, head_select_tiles, head_cand_tiles, the host copy of the rows): a denied id then loses
+// every comparison there (-inf is the lowest finite-or-infinite key; the host sampler drops it). One launch, a grid of
+// rows x ceil(n / kPickChunk) work-groups; a group of an unflagged row ends at once, so the launch is the same one for
+// every step (a recorded graph keeps it). row_flags may be pinned host memory (read at run time, as the embed's ids).
+sycl::event han_mask(sycl::queue &q, float *logits, int ld, int rows, int n, int col_base, const uint64_t *denied, const uint8_t *row_flags);
+// The host reference of one row.
+void han_mask_ref(float *row, int n, int col_base, const uint64_t *denied);
+
 // ---- the two-stage lm_head's shortlist ---------------------------------
 // head_select_tiles: per row r < rows of logits [rows][ld] (n columns on this card), the T 16-column tiles (tile t = columns
 // [16 t, 16 t + 16)) with the largest maxima, exactly (ties to the lowest tile), into tiles[r * T + i] in ascending order.

@@ -175,6 +175,8 @@ class StepModelAdapter final : public core::StepModel {
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
+  bool han_mask(const std::vector<uint64_t> &bits) override { return m_.set_han_mask(bits), true; }
+  void han_slot(int slot, bool on) override { m_.set_han_slot(slot, on); }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   int32_t prefill_pick() override;

@@ -71,6 +71,10 @@ struct SamplingParams {
   // This request's reasoning-token budget (the request's `thinking_token_budget`): >= 0 = that many tokens, -1 = no
   // budget for it, -2 = the engine-wide BatchConfig::thinking_budget (none when that is 0).
   int32_t thinking_budget = -2;
+  // The Han mask (text/han_mask): the target's picks of this request never take a Han token. The server resolves it per
+  // request (the flag, the default, the auto rule) and the model applies it on the device (StepModel::han_slot): the
+  // device pick stays the device pick (greedy() is unchanged). A model without the mask ignores it.
+  bool cjk_mask = false;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {

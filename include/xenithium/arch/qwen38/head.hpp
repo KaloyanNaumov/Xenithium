@@ -36,6 +36,7 @@ class Head {
     int32_t *tokens = nullptr;
     void *scratch = nullptr;
     kernels::PickWire wire;
+    uint64_t *han_bits = nullptr;  // the Han mask's denied ids (set_han_mask), the whole vocabulary
   };
   struct Events {  // the last launch of each stage, per card (profiling)
     sycl::event embed, norm, down, mix, lm, chunks, pick;  // mix = the mixer's last launch
@@ -78,6 +79,16 @@ class Head {
   kernels::HcState &state(int c) { return cards_[static_cast<size_t>(c)].st; }
   bf16 *residual(int c) const { return cards_[static_cast<size_t>(c)].st.residual(); }
   void lm_pick(int rows);
+  // The Han mask (text/han_mask). set_han_mask: the denied ids' bits (bit t of word t / 64, the whole vocabulary: cards x
+  // vocab_per_card ids) go to every card; from then lm_pick(rows) sets the denied ids of every flagged row to -inf in place on
+  // the card's logits, between the lm_head and the pick (kernels::han_mask), so the pick, the host's copy of the rows, the
+  // candidates and the logprobs all see the masked row. Empty bits = off (no launch, no buffer). The drafter's lm_pick
+  // (the overload below) is not masked. set_han_rows(flags, rows): row r's flag for the next lm_pick(rows) (pinned memory
+  // the kernel reads at run time; written after the cards' earlier work, and only when a flag changed); call it for the rows
+  // of every lm_pick, next to set_ids. Both are no-ops while the mask is off.
+  void set_han_mask(const std::vector<uint64_t> &bits);
+  bool han_mask_on() const { return han_host_ != nullptr; }
+  void set_han_rows(const uint8_t *flags, int rows);
   // lm_head + pick on other inputs (the MTP drafter's final mixer output): in[c] bf16 [buf_rows][hidden]
   // (all rows finite), tokens[c] device int32 [rows], logits[c] fp32 [buf_rows][logits_floats() / buf_rows]
   // (the caller's: the target's logits stay readable for host sampling).
@@ -112,6 +123,8 @@ class Head {
   int buf_rows_ = kRows;
   std::vector<Card> cards_;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]
+  uint8_t *han_host_ = nullptr;  // the Han mask's row flags, pinned host [kPickMaxRows] (null: the mask is off)
+  std::vector<uint8_t> han_shadow_;  // what han_host_ holds
   std::vector<Events> ev_;
   // weights per card
   std::vector<const bf16 *> embed_;

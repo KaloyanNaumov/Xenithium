@@ -39,6 +39,7 @@
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
@@ -404,6 +405,7 @@ int server_main(int argc, char **argv) {
   std::unique_ptr<core::Engine> engine;
   std::optional<memory::Plan> plan;  // what --plan prints for this start (none behind --stub: no weights to place)
   int64_t vocab = 0;
+  std::shared_ptr<const text::han::Mask> han_set;  // --cjk-mask 1: the ids the mask denies
   if (o.stub) {
     core::StubConfig sc;
     info.max_model_len = static_cast<int32_t>(o.context);
@@ -415,6 +417,7 @@ int server_main(int argc, char **argv) {
     sc.slots = o.slots;
     sc.admission = adm;
     engine = std::make_unique<core::StubEngine>(sc);
+    if (o.cjk_mask) han_set = std::make_shared<const text::han::Mask>(text::han::build(tok, tok.vocab_size()));  // the server's half: the decisions, no picks
   } else {
     plan = start_plan(o, mcfg, arch->id());  // before the load: the cards' free VRAM as a start finds it
     try {
@@ -424,6 +427,13 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
+    if (o.cjk_mask) {  // the Han mask: the set from the tokenizer, into the step before the first launch (the warm-up records it)
+      han_set = std::make_shared<const text::han::Mask>(text::han::build(tok, vocab));
+      if (!backend->step_model().han_mask(han_set->bits)) {
+        std::fprintf(stderr, "server: --cjk-mask 1: this model's step has no Han mask\n");
+        return 2;
+      }
+    }
     for (const int32_t id : backend->stop_ids())
       if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
     core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
@@ -463,6 +473,19 @@ int server_main(int argc, char **argv) {
   }
   scfg.thinking_table = thinking_table;
   scfg.eos_ids = eos;
+  if (han_set) {
+    bool mode_ok = true;
+    scfg.cjk_mask = true;
+    scfg.cjk_mask_default = text::han::parse_mode(o.cjk_mask_default, mode_ok);
+    scfg.cjk_mask_set = han_set;
+    const text::han::Counts &hc = han_set->counts;
+    std::fprintf(stderr, "server: Han mask: %llu of %lld ids denied (%llu with Han, %llu cut leads; %llu special left alone), default %s%s (--cjk-mask)\n",
+                 static_cast<unsigned long long>(hc.masked), static_cast<long long>(han_set->vocab), static_cast<unsigned long long>(hc.han),
+                 static_cast<unsigned long long>(hc.partial), static_cast<unsigned long long>(hc.special),
+                 std::string(text::han::mode_name(scfg.cjk_mask_default)).c_str(), o.stub ? "; the stub engine picks no tokens" : "");
+  } else if (o.cjk_mask_default != "auto") {
+    std::fprintf(stderr, "server: --cjk-mask-default %s is ignored: --cjk-mask is 0\n", o.cjk_mask_default.c_str());
+  }
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
   if (backend) {  // What the model runs on (GET /v1/models): its cards, their count the TP width

@@ -835,6 +835,62 @@ void test_pick_one(xenithium::Device &dev) {
   }
 }
 
+// The Han mask (kernels::han_mask): a flagged row has -inf at every denied id and nothing else changed, an unflagged row is
+// bit-identical, the kernel == han_mask_ref, a strided row (ld > n) and a column offset (col_base: the second card's slice)
+// are honoured, and the pick over a masked row is the best allowed token (never a denied one).
+void test_han_mask(xenithium::Device &dev) {
+  auto &q = dev.compute();
+  using MK = xenithium::l0::MemKind;
+  for (const int n : {124160, 4097, 4096, 16, 1}) {
+    for (const int rows : {1, 4, 8, 16}) {
+      const int col_base = n == 124160 ? 124160 : 1000, vocab = col_base + n + 77;
+      const int ld = n + 8;  // strided
+      auto lg = make_logits(rows, ld, 21u + n + rows, 0);
+      std::vector<uint64_t> bits(static_cast<size_t>((vocab + 63) / 64), 0);
+      std::mt19937 g(5u + n + rows);
+      for (int id = 0; id < vocab; ++id)
+        if (g() % 100 < 22) bits[static_cast<size_t>(id) >> 6] |= uint64_t{1} << (id & 63);  // ~22 % of the ids, as the Han mask on Qwen
+      std::vector<uint8_t> flags(static_cast<size_t>(rows));
+      for (int r = 0; r < rows; ++r) flags[static_cast<size_t>(r)] = (r % 3 != 1);  // rows 1, 4, 7, ... unflagged
+      auto *d_l = dev.alloc<float>(lg.size(), MK::Device);
+      auto *d_b = dev.alloc<uint64_t>(bits.size(), MK::Device);
+      auto *d_f = dev.alloc<uint8_t>(flags.size(), MK::Device);
+      auto *d_t = dev.alloc<int32_t>(rows, MK::Device);
+      void *scratch = dev.alloc<uint8_t>(k::pick_scratch_bytes(n), MK::Device);
+      q.memcpy(d_l, lg.data(), lg.size() * 4).wait();
+      q.memcpy(d_b, bits.data(), bits.size() * 8).wait();
+      q.memcpy(d_f, flags.data(), flags.size()).wait();
+      k::han_mask(q, d_l, ld, rows, n, col_base, d_b, d_f).wait_and_throw();
+      std::vector<float> got(lg.size());
+      q.memcpy(got.data(), d_l, got.size() * 4).wait();
+      bool ok = true, picks_ok = true;
+      for (int r = 0; r < rows; ++r) {
+        std::vector<float> want(lg.begin() + static_cast<size_t>(r) * ld, lg.begin() + static_cast<size_t>(r + 1) * ld);
+        if (flags[static_cast<size_t>(r)]) k::han_mask_ref(want.data(), n, col_base, bits.data());
+        ok &= std::memcmp(want.data(), got.data() + static_cast<size_t>(r) * ld, want.size() * 4) == 0;  // incl. the stride's tail
+      }
+      k::greedy_pick(q, d_l, ld, rows, n, col_base, scratch, nullptr, d_t).wait_and_throw();
+      std::vector<int32_t> t(rows);
+      q.memcpy(t.data(), d_t, rows * 4).wait();
+      for (int r = 0; r < rows; ++r) {
+        picks_ok &= t[r] == k::pick_ref(got.data() + static_cast<size_t>(r) * ld, n, col_base);
+        const uint32_t id = static_cast<uint32_t>(t[r]);
+        if (flags[static_cast<size_t>(r)]) picks_ok &= !((bits[id >> 6] >> (id & 63)) & 1u) || n == 1;  // n == 1: the only column may be denied
+      }
+      char what[128];
+      std::snprintf(what, sizeof what, "han mask n=%d rows=%d col_base=%d: == reference (unflagged rows bit-identical)", n, rows, col_base);
+      expect(ok, what);
+      std::snprintf(what, sizeof what, "han mask n=%d rows=%d: the pick of a flagged row is the best allowed token", n, rows);
+      expect(picks_ok, what);
+      dev.release(d_l);
+      dev.release(d_b);
+      dev.release(d_f);
+      dev.release(d_t);
+      dev.release(scratch);
+    }
+  }
+}
+
 // C = 2 or 4 cards (four: the two-hop pick, PickWire:peer2_inbox), the vocabulary in C parts.
 void test_pick_cards(const xenithium::l0::Loader &loader, const int rows, const int C) {  // rows 4 and 16
   std::vector<size_t> ids;
@@ -959,6 +1015,7 @@ int main() {
     for (int rows : {1, 4, 8}) test_rms_norm(dev, 5120, rows, 60u + rows);
     test_rms_norm(dev, 256, 3, 70u);
     test_pick_one(dev);
+    test_han_mask(dev);
     test_logprob(dev);
     test_logprob_rows(dev);
     if (loader.size() > 1) test_pick_cards(loader, 4, 2), test_pick_cards(loader, 16, 2);

@@ -70,6 +70,7 @@ enum class Capability : uint8_t {
   adapters,
   yarn,
   step_graphs,
+  han_mask,
 };
 inline constexpr int kCapabilityCount = 29;
 
