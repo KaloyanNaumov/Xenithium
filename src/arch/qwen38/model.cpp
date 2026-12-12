@@ -899,7 +899,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     const double free_now = known ? *std::min_element(vram_free.begin(), vram_free.end()) : 0.0;
     if (!known && opt.hot < 0) throw std::runtime_error("qwen38 model: sysman free VRAM unavailable; pass a hot count");
     int64_t fit = per_total;
-    double room = 0;
+    double room = 0, extra_cold = 0;
     if (known) {
       ls_.free_after_dense_gib = free_now / 1073741824.0;
       room = free_now - (opt.reserve_gib + ls_.onednn_gib) * 1073741824.0;
@@ -952,10 +952,21 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         }
       }
       const double extra = static_cast<double>(static_cast<size_t>(cz.blobs()) * cz.blob);
+      extra_cold = extra;
       if (known) fit = std::clamp<int64_t>(static_cast<int64_t>((room - extra) / static_cast<double>(stride)), 0, per_total);
     }
     so.hot_per_card = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
     if (opt.hot >= 0 && so.hot_per_card < std::min(opt.hot, per_total)) ls_.hot_asked = opt.hot;
+    // what each card's VRAM could hold hot (the planner's view: GET /xenithium/v1/experts); the placement above takes the
+    // smallest card's (one set for all cards)
+    card_budgets_.clear();
+    if (known)
+      for (const double f : vram_free) {
+        model::HotBudget hb;
+        hb.free_bytes = f, hb.reserve_bytes = (opt.reserve_gib + ls_.onednn_gib) * 1073741824.0, hb.cold_bytes = extra_cold;
+        hb.stride = stride, hb.total = per_total, hb.asked = opt.hot >= 0 ? opt.hot : -1;
+        card_budgets_.push_back(model::hot_blobs_for(hb));
+      }
   }
   if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
   {  // the cold experts are pinned (never swapped): a plan past the host's RAM gets the process OOM-killed mid-load
@@ -1030,6 +1041,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   setup_moe_cpu(opt);
   lend_setup(opt, so.rank);
+  load_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
   dsel_ = {.layer = util::env_int_or("XEN_DEC_PROFILE_LAYER", -1), .rows = util::env_int_or("XEN_DEC_PROFILE_ROWS", 0)};
@@ -1056,7 +1068,7 @@ Model::~Model() {
   drain();
   spill_close();  // the offload store's background writer drains and stops before any pinned buffer goes
   dec_profile_flush();  // XEN_DEC_PROFILE: the steps since the last 512
-  if (xpl_) {
+  if (xpn_) {
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
                  static_cast<long long>(x_st_.swaps), static_cast<long long>(x_st_.rounds), static_cast<long long>(x_st_.deferred), x_st_.host_ms);
   }
@@ -1362,7 +1374,7 @@ bool Model::lend_raise(int short_pages) {
   const int keep = std::min(lend_n_, lend_.usable(want));
   // every kernel and copy-engine transfer that may touch a blob or table entry finishes first: drain ccs, side, and bcs,
   // and finish any in-flight exchange Stage 2 so experts_->blob() and lend_cand_ are consistent before eviction.
-  if (xpl_) {
+  if (xpn_) {
     exchange_quiesce(pf_run_slot() < 0);
   } else {
     for (int c = 0; c < nc_; ++c) {
@@ -1409,7 +1421,7 @@ int Model::lend_idle(int max_blobs) {
   if (n <= 0) return 0;
   // Quiesce any in-flight expert-exchange round (and drain compute/side/bcs queues) before lowering kvp_.limit_
   // and reusing top KV pages for lend_copy().
-  if (xpl_) {
+  if (xpn_) {
     exchange_quiesce(true);
   } else {
     for (int c = 0; c < nc_; ++c) {
@@ -1913,6 +1925,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
+  load_tick();  // the cards' expert reads into the measured load (once a period)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
   if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
@@ -2989,12 +3002,98 @@ void Model::route_ids(int rows, std::vector<int32_t> &ids) {
       for (int j = 0; j < K; ++j) ids[(static_cast<size_t>(l) * rows + r) * K + j] = rec[static_cast<size_t>(l)].ids[r][j];
 }
 
+// ---- the measured expert load (the expert planner) ----------------------------------------------------------------
+
+void Model::load_setup(const ModelOptions &opt, const std::vector<double> *rank) {
+  if (!hits_ || !experts_) return;  // no counters (no ranking, no exchange, or the ranking file is another model's)
+  const int L = cfg_.layers, E = cfg_.experts;
+  load_ = std::make_unique<model::ExpertLoad>(L, E, opt.exchange_half_life);
+  if (rank && rank->size() == static_cast<size_t>(L) * E) load_->seed(*rank);  // the ranking starts the load; the traffic soon decides
+  ld_seen_.assign(static_cast<size_t>(L) * E, 0u);
+  fab_.compute(0).memcpy(ld_seen_.data(), hits_, ld_seen_.size() * 4).wait();
+  ld_info_t_ = std::chrono::steady_clock::time_point{};
+}
+
+std::vector<uint8_t> Model::hot_flags() const {
+  const int L = cfg_.layers, E = cfg_.experts;
+  std::vector<uint8_t> hot(static_cast<size_t>(L) * E, 1);
+  if (!experts_) return hot;
+  for (int l = 0; l < L; ++l)
+    for (int e = 0; e < E; ++e) {
+      bool h = true;
+      experts_->blob(l, e, &h, 0);
+      hot[static_cast<size_t>(l) * E + e] = h ? 1 : 0;
+    }
+  return hot;
+}
+
+// Once a period of decode steps (the exchange's period; 32 with the exchange off): what the cards counted since the last
+// time is folded into the measured load. The warm-up's counts are dropped (learn_ off). About once a second the planner's
+// view for the stats is rebuilt.
+void Model::load_tick() {
+  if (!load_ || !hits_) return;
+  ++ld_step_;
+  const int64_t period = x_st_.on ? std::max(1, opt_.exchange_period) : 32;
+  if (ld_step_ % period != 0) return;
+  std::vector<uint32_t> now(ld_seen_.size());
+  fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
+  if (learn_) {
+    std::vector<double> delta(now.size());
+    for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - ld_seen_[i]);  // uint32 wrap-safe
+    load_->add(delta, period);
+  }
+  ld_seen_ = std::move(now);
+  const auto t = std::chrono::steady_clock::now();
+  if (t - ld_info_t_ >= std::chrono::seconds(1)) {
+    ld_info_t_ = t;
+    plan_info_ = plan_info();
+  }
+}
+
+std::shared_ptr<const core::ExpertPlanInfo> Model::plan_info() const {
+  if (!load_) return nullptr;
+  auto i = std::make_shared<core::ExpertPlanInfo>();
+  const int L = cfg_.layers, E = cfg_.experts;
+  i->layers = L, i->experts = E, i->cards = nc_;
+  i->exchange = x_st_.on;
+  i->scope = opt_.exchange_global ? "global" : "layer";
+  i->layout = "shared";
+  i->window_steps = load_->window_steps(), i->window_reads = load_->total(), i->half_life = load_->half_life();
+  i->hot = hot_flags();
+  i->hot_total = static_cast<int64_t>(i->hot.size());
+  i->hot_now = std::count(i->hot.begin(), i->hot.end(), uint8_t{1});
+  i->hit_ratio = load_->hit_ratio(i->hot), i->hit_ratio_best = load_->best_hit_ratio(i->hot_now);
+  i->budget_blobs = card_budgets_;
+  i->shared_budget = model::shared_budget(card_budgets_, &i->unused_blobs);
+  i->stride = experts_ ? experts_->stride() : 0;
+  for (int l = 0; l < L; ++l) {
+    i->layer_reads.push_back(load_->layer_total(l));
+    i->layer_hit.push_back(load_->layer_hit_ratio(i->hot, l));
+    i->layer_hot.push_back(static_cast<int>(std::count(i->hot.begin() + static_cast<std::ptrdiff_t>(l) * E, i->hot.begin() + static_cast<std::ptrdiff_t>(l + 1) * E, uint8_t{1})));
+  }
+  std::vector<int64_t> counts;
+  for (int k = 1; k <= 16; ++k) counts.push_back(i->hot_total * k / 16);
+  counts.push_back(i->hot_now);
+  std::sort(counts.begin(), counts.end());
+  counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+  i->curve = load_->curve(counts);
+  i->hot_for_95 = load_->hot_for_hit(0.95), i->hot_for_99 = load_->hot_for_hit(0.99);
+  i->round_moves = xp_round_moves_, i->round_bytes = xp_round_bytes_;
+  i->rounds = static_cast<uint64_t>(xpn_ ? xpn_->rounds() : 0);
+  if (rec_) {
+    i->state_path = rec_->path(), i->state_loaded = rec_->loaded();
+    i->state_saves = static_cast<uint64_t>(rec_->saves()), i->state_age_s = rec_->since_save_s();
+  }
+  i->loads.assign(load_->loads().begin(), load_->loads().end());
+  return i;
+}
+
 // ---- the live expert exchange (ModelOptions::exchange) ------------------------------------------------------------
 // Every stage runs at a step boundary: the step before is done on both cards and none runs, so no kernel reads a blob
 // or a table entry while it changes (a split prompt call in flight would: the stage waits for its end). The copies go
 // on the copy queues and are not waited for: a stage that finds them running tries again at the next boundary.
 
-void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *rank) {
+void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *) {
   ls_.exchange = "off";
   auto refuse = [&](const std::string &why) {
     ls_.exchange = "off (" + why + ")";
@@ -3009,34 +3108,31 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
   // the CPU path that runs, not the one asked for: a refused one (W4A8 experts, an unfit layout, no ISA) leaves the exchange on
   if (cpu_on_) return refuse("the MoE CPU path is on (--moe-cpu " + opt.moe_cpu.mode + ")");
   if (ls_.cold[0] == 0) return refuse("every expert is in VRAM");
-  if (!hits_ || x_spare_[0].empty()) return refuse("no spare VRAM blobs");
+  if (!hits_ || !load_ || x_spare_[0].empty()) return refuse("no spare VRAM blobs");
   const int L = cfg_.layers, E = cfg_.experts, per = experts_->per_card();
   if (per != E) return refuse("needs every expert on every card");
-  std::vector<uint8_t> hot(static_cast<size_t>(L) * E, 0);
-  for (int l = 0; l < L; ++l)
-    for (int e = 0; e < E; ++e) {
-      bool h = false;
-      experts_->blob(l, e, &h, 0);
-      hot[static_cast<size_t>(l) * E + e] = h ? 1 : 0;
-    }
+  std::vector<uint8_t> hot = hot_flags();
   x_st_.experts = static_cast<int64_t>(hot.size());
   x_st_.hot_experts = static_cast<int64_t>(std::count(hot.begin(), hot.end(), uint8_t{1}));
-  model::PlacementOptions po;
-  po.budget = opt.exchange_budget;
-  po.max_swaps = static_cast<int>(x_spare_[0].size());
-  po.decay = opt.exchange_decay;
-  const bool prior = rank && rank->size() == hot.size();
-  xpl_ = std::make_unique<model::Placement>(L, E, std::move(hot), prior ? rank : nullptr, po);
+  model::PlannerOptions po;
+  po.scope = opt.exchange_global ? model::PlanScope::global : model::PlanScope::layer;
+  po.max_moves = static_cast<int>(x_spare_[0].size());
+  if (opt.exchange_max_moves > 0) po.max_moves = std::min(po.max_moves, opt.exchange_max_moves);
+  po.max_per_layer = opt.exchange_budget;
+  po.stride = experts_->stride();
+  po.max_bytes = opt.exchange_round_mib * 1048576;
+  po.hysteresis = opt.exchange_hysteresis;
+  po.min_gain = opt.exchange_min_gain;
+  xpn_ = std::make_unique<model::ExpertPlanner>(L, E, std::move(hot), po);
   lend_pos_.assign(static_cast<size_t>(L) * per, -1);
   for (size_t k = 0; k < lend_cand_.size(); ++k)
     lend_pos_[static_cast<size_t>(lend_cand_[k].first) * per + lend_cand_[k].second] = static_cast<int>(k);
-  x_seen_.assign(static_cast<size_t>(L) * E, 0u);
-  fab_.compute(0).memcpy(x_seen_.data(), hits_, x_seen_.size() * 4).wait();
   for (int c = 0; c < nc_; ++c) x_upd_[c] = static_cast<XUpd *>(fab_.alloc_host(2 * x_spare_[c].size() * sizeof(XUpd)));
   x_st_.on = true;
-  char b[200];
-  std::snprintf(b, sizeof b, "on: %zu spare blobs per card, a round every %d decode steps (up to %d per layer, %zu in all)", x_spare_[0].size(),
-                opt.exchange_period, opt.exchange_budget, x_spare_[0].size());
+  char b[260];
+  std::snprintf(b, sizeof b, "on: %zu spare blobs per card, a round every %d decode steps (up to %d swaps a round%s), scope %s, load window %.0f steps",
+                x_spare_[0].size(), opt.exchange_period, po.max_moves, opt.exchange_round_mib > 0 ? ", byte-capped" : "", opt.exchange_global ? "global" : "layer",
+                2 * opt.exchange_half_life);
   ls_.exchange = b;
 }
 
@@ -3084,10 +3180,10 @@ void Model::exchange_step_stage1() {
   // it takes the cold one's place in the lending order; on the compute queue, behind the entries that left it)
   std::vector<std::vector<l0::Queue::CopyOp>> back(static_cast<size_t>(nc_));
   for (const XSwap &x : xr_) {
-    const size_t ec = static_cast<size_t>(x.layer) * per + x.cold, eh = static_cast<size_t>(x.layer) * per + x.hot;
+    const size_t ec = static_cast<size_t>(x.layer) * per + x.cold, eh = static_cast<size_t>(x.hlayer) * per + x.hot;
     const int k = lend_pos_[ec];
     if (k >= 0) {
-      lend_cand_[static_cast<size_t>(k)] = {x.layer, x.hot};
+      lend_cand_[static_cast<size_t>(k)] = {x.hlayer, x.hot};
       lend_pos_[eh] = k;
       lend_pos_[ec] = -1;
     }
@@ -3117,13 +3213,13 @@ void Model::exchange_step_stage2() {
     XUpd *u = x_upd_[c] + spares;  // x_upd_[c] holds [2][spares]: stage 1 [0..spares), stage 2 [spares..2*spares)
     int m = 0;
     for (const XSwap &x : xr_) {
-      const size_t e = static_cast<size_t>(x.layer) * per + x.hot;
+      const size_t e = static_cast<size_t>(x.hlayer) * per + x.hot;
       const int k = lend_pos_[e];
       const bool lent = k >= 0 && k < lend_n_;
       uint8_t *at = lent ? lent_at(k, c) : x.host[c];
       u[m++] = {at, static_cast<uint32_t>(e), lent ? 0u : 1u};
       // Record the expert's home pinned host slot (not lent_at) so a later lend_raise() restores x.host[c].
-      experts_->relocate(c, x.layer, x.hot, x.host[c], false);
+      experts_->relocate(c, x.hlayer, x.hot, x.host[c], false);
       if (!tab_host_[c].empty()) tab_host_[c][e] = at;
       if (!cold_host_[c].empty()) cold_host_[c][e] = lent ? 0 : 1;
       if (!cold_orig_[c].empty()) cold_orig_[c][e] = 1;
@@ -3146,6 +3242,8 @@ void Model::exchange_step_stage2() {
   const int64_t moved = static_cast<int64_t>(xr_.size()) * static_cast<int64_t>(experts_->stride()) * nc_;
   x_st_.bytes_in += moved;
   x_st_.bytes_out += moved;
+  xp_round_moves_ = xr_.size();
+  xp_round_bytes_ = static_cast<uint64_t>(xr_.size()) * experts_->stride();  // per card, one direction
   xr_.clear();
   xr_stage_ = 0;
 }
@@ -3164,7 +3262,7 @@ void Model::exchange_quiesce(bool finish_stage1) {
 }
 
 void Model::exchange_tick() {
-  if (!xpl_) return;
+  if (!xpn_) return;
   const auto t0 = std::chrono::steady_clock::now();
   ++x_step_;
   const int per = experts_->per_card();
@@ -3180,34 +3278,30 @@ void Model::exchange_tick() {
       ++x_st_.deferred;
       return;
     }
-    // the reads since the last round (card 0's counters; the steps before are done)
-    std::vector<uint32_t> now(x_seen_.size());
-    fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
-    if (learn_) {
-      std::vector<double> delta(now.size());
-      for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - x_seen_[i]);  // uint32 wrap-safe
-      xpl_->add_counts(delta);
-    }
-    x_seen_ = std::move(now);
-    if (!learn_) return;  // synthetic warm-up refreshes x_seen_ only; never run live bcs/ccs swaps during warm-up
+    // the reads since the last round are in the load already (load_tick, this step)
+    if (!learn_) return;  // the synthetic warm-up only refreshes the counters; never run live bcs/ccs swaps during warm-up
     // a lent expert is in VRAM already: it does not enter
     std::vector<uint8_t> lent;
     if (lend_n_ > 0) {
-      lent.assign(x_seen_.size(), 0);
+      lent.assign(static_cast<size_t>(cfg_.layers) * static_cast<size_t>(per), 0);
       for (int k = 0; k < lend_n_; ++k) lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
     }
-    auto sw = xpl_->round(lent.empty() ? nullptr : &lent);
-    while (sw.size() > x_spare_[0].size()) xpl_->undo(sw.back()), sw.pop_back();
-    if (!sw.empty()) {
+    // the swaps keep the hot count: the budget is what is hot now (a card's VRAM that grew or shrank shows in the stats)
+    model::Plan pl = xpn_->plan(load_->loads(), xpn_->hot_count(), lent.empty() ? nullptr : &lent);
+    while (pl.moves.size() > x_spare_[0].size()) xpn_->undo(pl.moves.back()), pl.moves.pop_back();
+    if (!pl.moves.empty()) {
+      if (opt_.exchange_log)
+        std::fprintf(stderr, "qwen38: expert planner: round %lld: %zu swaps, %.1f MiB per card each way, hit ratio %.3f -> %.3f of the window's reads\n",
+                     static_cast<long long>(xpn_->rounds()), pl.moves.size(), static_cast<double>(pl.moves.size() * S) / 1048576.0, pl.hit_before, pl.hit_after);
       std::vector<std::vector<l0::Queue::CopyOp>> ops(static_cast<size_t>(nc_));
       xr_.clear();
-      for (const auto &w : sw) {
-        XSwap x{w.layer, w.hot, w.cold, {}, {}, {}};
+      for (const auto &w : pl.moves) {
+        XSwap x{w.in_layer, w.out_expert, w.in_expert, w.out_layer, {}, {}, {}};
         for (int c = 0; c < nc_; ++c) {
           x.spare[c] = x_spare_[c].back();
           x_spare_[c].pop_back();
-          x.host[c] = experts_->where(w.layer, w.cold, c);
-          x.vram[c] = experts_->where(w.layer, w.hot, c);
+          x.host[c] = experts_->where(x.layer, x.cold, c);
+          x.vram[c] = experts_->where(x.hlayer, x.hot, c);
           ops[static_cast<size_t>(c)].push_back({x.spare[c], x.host[c], S});
         }
         xr_.push_back(x);
@@ -3246,7 +3340,10 @@ void Model::take_hits(bool keep) {
 }
 
 void Model::set_learning(bool on) {
-  if (on && !learn_) take_hits(false);  // what the cards counted meanwhile (the warm-up) is dropped
+  if (on && !learn_) {
+    take_hits(false);  // what the cards counted meanwhile (the warm-up) is dropped
+    if (load_ && hits_) fab_.compute(0).memcpy(ld_seen_.data(), hits_, ld_seen_.size() * 4).wait();
+  }
   learn_ = on;
 }
 
