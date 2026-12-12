@@ -211,7 +211,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
     xenithium::model::KvOffloadPlan kp;
     std::string kerr;
     if (xenithium::model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir,
-                                         xenithium::model::KvFsNative{o.kv_fs_dir, o.kv_fs_gib, o.kv_fs_records, o.kv_fs_min_tokens}, kp, kerr) && kp.on) {
+                                         xenithium::model::KvFsNative{o.kv_fs_dir, o.kv_fs_gib, o.kv_fs_records, o.kv_fs_min_tokens, o.kv_fs_read_threads,
+                                                                      o.kv_fs_write_threads, o.kv_fs_stage_mib, o.kv_fs_queue_depth},
+                                         kp, kerr) && kp.on) {
       const uint64_t slots = kp.ram ? kp.ram_bytes / xenithium::model::kCpuSlotBytes : 0;
       bc.kv_cpu_tier = kp.ram;
       bc.kv_cpu_bytes = slots * xenithium::model::kCpuSlotBytes;
@@ -229,6 +231,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
                             .access_mode = kp.access_mode,
                             .n_read_threads = kp.n_read_threads,
                             .n_write_threads = kp.n_write_threads,
+                            .queue_depth = kp.queue_depth,
+                            .stage_bytes = kp.stage_bytes,
+                            .n_dirs = static_cast<int>(kp.root_dirs.size()),
                             .max_bytes = kp.max_bytes,
                             .max_records = kp.max_records,
                             .min_tokens = kp.min_tokens};

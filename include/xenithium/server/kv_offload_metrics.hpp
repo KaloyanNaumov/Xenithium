@@ -159,8 +159,9 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
     tier_metric("vllm:kv_offload_tiering_chunk_hits_total", "counter", "Number of chunk lookup hits in a tier, labeled by tier.",
                 static_cast<double>(st.spill_hits));
     tier_metric("vllm:kv_offload_tiering_backpressure_stores_dropped_total", "counter",
-                "Number of store operations dropped due to back-pressure on a secondary tier (here: saves the tier did not commit).",
-                static_cast<double>(io.stores_dropped));
+                "Number of store operations dropped due to back-pressure on a secondary tier (here: writes the bounded staging or the writer queue had no room "
+                "for; the engine thread never waits for them).",
+                static_cast<double>(io.backpressure_dropped));
   }
 
   // the CPU primary tier (vllm/v1/kv_offload/cpu): occupancy by chunks (pool slots), evictions by whether a reload ever asked for them
@@ -225,6 +226,12 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
     metric("xenithium:kv_offload_fs_bytes", "gauge", "Payload bytes the file-system tier's directory holds now.", static_cast<double>(st.spill_bytes));
     metric("xenithium:kv_offload_fs_evictions_total", "counter", "Records the file-system tier's byte cap or record bound removed.",
            static_cast<double>(st.spill_evictions));
+    metric("xenithium:kv_offload_fs_write_queue_records", "gauge", "Records staged or being written by the file-system tier's writer threads now.",
+           static_cast<double>(io.write_queue_records));
+    metric("xenithium:kv_offload_fs_write_staged_bytes", "gauge", "Staging bytes the writes in flight hold now.", static_cast<double>(io.write_staged_bytes));
+    metric("xenithium:kv_offload_fs_read_queue_records", "gauge", "Records being read ahead, or read ahead and not yet used, by the file-system tier now.",
+           static_cast<double>(io.read_queue_records));
+    metric("xenithium:kv_offload_fs_read_staged_bytes", "gauge", "Staging bytes the read-ahead holds now.", static_cast<double>(io.read_staged_bytes));
   }
   metric("xenithium:kv_offload_index_moved_total", "counter",
          "Reloads whose record had moved in the index between its choice and its reload (found again by its id).",

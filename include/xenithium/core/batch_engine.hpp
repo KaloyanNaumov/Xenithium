@@ -350,6 +350,17 @@ class StepModel {
     (void)key;
     return true;
   }
+  // Read-ahead of the file-tier records of a sequence the engine is about to continue (admission): the model starts the reads on
+  // its reader threads, so the reload at placement is a copy out of memory. Idempotent; a model without the tier ignores it.
+  virtual void spill_prefetch(uint64_t kv_key, uint64_t snap_key) { (void)kv_key, (void)snap_key; }
+  // false while one of the two records is still being written or read ahead: the engine leaves the request waiting rather than
+  // wait for it on the engine thread (the other slots keep stepping). A model without the tier says true.
+  virtual bool spill_ready(uint64_t kv_key, uint64_t snap_key) const {
+    (void)kv_key, (void)snap_key;
+    return true;
+  }
+  // Until the background writers have nothing queued (shutdown's flush: its saves must not be dropped for a full queue).
+  virtual void spill_drain() {}
   // The store's bytes on disk now (its cap's accounting), for the engine's stats.
   virtual uint64_t spill_disk_bytes() const { return 0; }
   // Records the store's cap or record bound removed, for the engine's Stats::spill_evictions.

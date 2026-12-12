@@ -611,15 +611,20 @@ class Model {
   // request's state, an evicted cache entry) goes to a directory and comes back when the same conversation returns,
   // instead of its whole prompt being prefilled again. Off by default: with the store closed none of these run.
   // Opens the store (created when missing; a directory under /dev/shm is refused, one that is not the server's own, or is
-  // reachable by group or others, or sits behind a symlink). `stage_bytes` = --kv-offloading-size: the pinned offload
-  // buffer in front of the store (the background writer's staging chunks). Non-fatal: on false the server runs without the
-  // tier. err carries the refusal, or on success a one-line note on what it applied.
-  bool spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stage_bytes, std::string *err);
+  // reachable by group or others, or sits behind a symlink). `dirs`: one directory, or several the records are striped over
+  // (by key; the first holds the index). `io`: the tier's own I/O (model/kv_spill.hpp KvIoConfig): the writer threads and the
+  // pinned staging a save's device copies land in (`write_stage_bytes`; XEN_SPILL_STAGE_MIB wins when set), the reader
+  // threads of the read-ahead, the queue depth. A save with no room in staging is dropped and counted, never waited for.
+  // Non-fatal: on false the server runs without the tier. err carries the refusal, or on success a one-line note on what it applied.
+  bool spill_init(const std::vector<std::string> &dirs, uint64_t cap_bytes, const model::KvIoConfig &io, std::string *err);
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stage_bytes, std::string *err);  // one directory, `stage_bytes` of staging, default threads
   // The CPU primary tier (--kv-offloading-size, native backend): the same store over `ram_bytes` of pinned host memory,
   // allocated here once (in 1 GiB blocks, refused with the numbers when the host cannot spare it: MemAvailable less the
-  // n-gram table's page cache and a 16 GiB floor). `fs_dir` non-empty opens the directory tier behind it, capped at
-  // `fs_cap`. Non-fatal like spill_init: false = no tier, err says why; true = err is a one-line note.
-  bool ram_tier_init(uint64_t ram_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err);
+  // n-gram table's page cache and a 16 GiB floor). `fs_dirs` non-empty opens the directory tier behind it, capped at
+  // `fs_cap`; what the pool gives up is staged and written by `io`'s writer threads. Non-fatal like spill_init: false = no
+  // tier, err says why; true = err is a one-line note.
+  bool ram_tier_init(uint64_t ram_bytes, const std::vector<std::string> &fs_dirs, uint64_t fs_cap, const model::KvIoConfig &io, std::string *err);
+  bool ram_tier_init(uint64_t ram_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err);  // one directory, default I/O
   model::KvCpuTierStats cpu_tier_stats() const { return spill_.cpu_stats(); }
   uint64_t spill_ram_bytes() const { return spill_.stats().ram_bytes; }
   uint64_t kv_token_bytes() const;     // the KV bytes one token takes over every card
@@ -652,6 +657,13 @@ class Model {
   void spill_drop(uint64_t kv_key, uint64_t snap_key);
   // the store holds record `key` (waited for when the writer still holds it).
   bool spill_has(uint64_t key) const;
+  // Reads the file records of a sequence ahead (the reader threads, into staging): the engine calls it when a request that
+  // would continue from them is admitted, so the reload at placement is a copy out of memory. Idempotent.
+  void spill_drain();  // until the background writer and the store's writers have nothing in flight (shutdown's flush)
+  void spill_prefetch(uint64_t kv_key, uint64_t snap_key);
+  // false while either record is still being written by the background writer or read ahead: the engine leaves the request
+  // waiting (the other slots keep stepping) instead of waiting for it on its own thread.
+  bool spill_ready(uint64_t kv_key, uint64_t snap_key) const;
   // the background writer drained and stopped, its staging chunks and the bounce released (the destructor, and
   // spill_init before it starts again).
   void spill_close();

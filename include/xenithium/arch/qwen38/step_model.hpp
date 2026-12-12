@@ -229,6 +229,9 @@ class StepModelAdapter final : public core::StepModel {
   bool snap_restore_disk(int slot, uint64_t key) override { return m_.spill_load_snapshot(key, slot); }
   void spill_drop(uint64_t kv_key, uint64_t snap_key) override { m_.spill_drop(kv_key, snap_key); }
   bool spill_has(uint64_t key) const override { return m_.spill_has(key); }
+  void spill_drain() override { m_.spill_drain(); }
+  void spill_prefetch(uint64_t kv_key, uint64_t snap_key) override { m_.spill_prefetch(kv_key, snap_key); }
+  bool spill_ready(uint64_t kv_key, uint64_t snap_key) const override { return m_.spill_ready(kv_key, snap_key); }
   uint64_t spill_disk_bytes() const override { return m_.spill_disk_bytes(); }
   uint64_t spill_evictions() const override { return m_.spill_evictions(); }
   model::KvCpuTierStats cpu_tier_stats() const override { return m_.cpu_tier_stats(); }

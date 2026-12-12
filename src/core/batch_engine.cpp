@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace xenithium::core {
 
@@ -202,6 +203,7 @@ BatchEngine::~BatchEngine() {
       }
       const SlotCache &sc = pc_[static_cast<size_t>(s)];
       if (!sc.hist.empty() && !sc.snaps.empty()) {
+        m_.spill_drain();  // the writers' staging is bounded and a save that finds no room is dropped: here, at shutdown, the writes already queued finish first
         const size_t n0 = spill_idx_.size();
         pc_tier2_write(s, sc.hist, /*save_idx=*/false);
         if (spill_idx_.size() > n0) ++flushed;
@@ -2187,6 +2189,9 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
         const int64_t ram = best.ram_R;
         best = {-2, e->pos, i, -1, e->id};
         best.ram_R = ram;
+        // the record's file read starts now, on the reader threads (a no-op when it is read already or in memory): by the
+        // time a slot is free for this request its bytes are in staging, and placement only copies them to the cards
+        m_.spill_prefetch(e->kv_key, e->snap_key);
       }
     }
   }
@@ -2240,6 +2245,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   }
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
   PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
+  if (best.src == -2) {
+    // The record's file is still being read ahead (or written back by the background writer): this request waits for its own
+    // record and no one else's. The slots that run keep stepping; the engine thread never blocks on a file here.
+    if (const model::KvSpillIndex::Entry *re = spill_idx_.get(best.snap); re && !m_.spill_ready(re->kv_key, re->snap_key)) {
+      if (active_.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // nothing else to step: not a busy spin
+      return -1;
+    }
+  }
   const int64_t ram_R = best.ram_R;
   const int64_t TN = static_cast<int64_t>(T.size());
   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots

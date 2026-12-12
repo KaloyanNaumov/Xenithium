@@ -232,7 +232,19 @@ bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view
       err = "--kv-fs-records and --kv-fs-min-tokens take integers >= 0";
       return false;
     }
+    if (fsn.read_threads < 1 || fsn.write_threads < 1 || fsn.read_threads > 1024 || fsn.write_threads > 1024) {
+      err = "--kv-fs-read-threads and --kv-fs-write-threads take 1..1024";
+      return false;
+    }
+    if (fsn.stage_mib < 64 || fsn.queue_depth < 1) {
+      err = "--kv-fs-stage-mib takes at least 64 MiB and --kv-fs-queue-depth at least 1";
+      return false;
+    }
     out.root_dir = fsn.dir;
+    out.n_read_threads = fsn.read_threads;
+    out.n_write_threads = fsn.write_threads;
+    out.stage_bytes = static_cast<uint64_t>(fsn.stage_mib) << 20;
+    out.queue_depth = fsn.queue_depth;
     out.max_bytes = static_cast<uint64_t>(fsn.gib * kGiB);
     out.max_records = static_cast<int>(std::min<long long>(fsn.records, 1000000000));
     out.max_records_given = true;
@@ -252,7 +264,28 @@ bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view
     out.ram_bytes = static_cast<uint64_t>(out.size_gib * kGiB);
   }
   if (have_tier) {  // the file-system tier: with the pool above it, or alone (the T1b store)
-    if (!check_kv_offload_dir(out.root_dir, model_dir, err)) return false;
+    // one directory, or a comma-separated list (several NVMes: records are striped over them by key, each judged by the same rules)
+    out.root_dirs.clear();
+    for (size_t i = 0; i <= out.root_dir.size();) {
+      const size_t j = std::min(out.root_dir.find(',', i), out.root_dir.size());
+      std::string d = out.root_dir.substr(i, j - i);
+      while (!d.empty() && d.front() == ' ') d.erase(d.begin());
+      while (!d.empty() && d.back() == ' ') d.pop_back();
+      if (d.empty()) {
+        err = "the file-system tier's directory list has an empty entry: " + out.root_dir;
+        return false;
+      }
+      out.root_dirs.push_back(std::move(d));
+      i = j + 1;
+    }
+    for (size_t i = 0; i < out.root_dirs.size(); ++i) {
+      if (std::find(out.root_dirs.begin(), out.root_dirs.begin() + static_cast<std::ptrdiff_t>(i), out.root_dirs[i]) != out.root_dirs.begin() + static_cast<std::ptrdiff_t>(i)) {
+        err = "the file-system tier's directory " + out.root_dirs[i] + " is named twice";
+        return false;
+      }
+      if (!check_kv_offload_dir(out.root_dirs[i], model_dir, err)) return false;
+    }
+    out.root_dir = out.root_dirs[0];  // the first is the tier's own (index.bin)
     out.fs = true;
   }
   out.on = true;

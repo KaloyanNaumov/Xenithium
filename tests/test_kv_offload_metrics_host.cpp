@@ -120,7 +120,12 @@ core::Stats sample_stats() {
                       .tier_read_bytes = 1000000,
                       .tier_write_s = 2.25,
                       .tier_read_s = 0.75,
-                      .stores_dropped = 2};
+                      .stores_dropped = 5,  // (every drop reason; the backpressure series counts only the staging / queue ones)
+                      .backpressure_dropped = 2,
+                      .write_queue_records = 3,
+                      .write_staged_bytes = 3000000,
+                      .read_queue_records = 2,
+                      .read_staged_bytes = 2000000};
   st.kv_offload_store_size.observe(3e6);
   st.kv_offload_store_size.observe(150e6);
   st.kv_offload_store_size.observe(900e6);  // past the last bound: +Inf
@@ -192,6 +197,10 @@ int main() {
       {"xenithium:kv_offload_cpu_bytes", "gauge"},
       {"xenithium:kv_offload_fs_bytes", "gauge"},
       {"xenithium:kv_offload_fs_evictions_total", "counter"},
+      {"xenithium:kv_offload_fs_write_queue_records", "gauge"},
+      {"xenithium:kv_offload_fs_write_staged_bytes", "gauge"},
+      {"xenithium:kv_offload_fs_read_queue_records", "gauge"},
+      {"xenithium:kv_offload_fs_read_staged_bytes", "gauge"},
       {"xenithium:kv_offload_index_moved_total", "counter"},
   };
   expect(p.type == want, "both tiers on: exactly the vLLM series and the xenithium: ones, with their types (" + std::to_string(p.type.size()) + " of " +
@@ -223,7 +232,10 @@ int main() {
   expect(val("vllm:kv_offload_tiering_write_bytes_total") == 4000000 && val("vllm:kv_offload_tiering_read_bytes_total") == 1000000, "tier write / read bytes");
   expect(val("vllm:kv_offload_tiering_write_time_total") == 2.25 && val("vllm:kv_offload_tiering_read_time_total") == 0.75, "tier write / read time in seconds");
   expect(val("vllm:kv_offload_tiering_chunk_queries_total") == 7 && val("vllm:kv_offload_tiering_chunk_hits_total") == 3, "chunk queries and hits");
-  expect(val("vllm:kv_offload_tiering_backpressure_stores_dropped_total") == 2, "stores dropped");
+  expect(val("vllm:kv_offload_tiering_backpressure_stores_dropped_total") == 2, "stores dropped for back-pressure (staging or queue full), not every failed save");
+  expect(val("xenithium:kv_offload_fs_write_queue_records") == 3 && val("xenithium:kv_offload_fs_write_staged_bytes") == 3000000 &&
+             val("xenithium:kv_offload_fs_read_queue_records") == 2 && val("xenithium:kv_offload_fs_read_staged_bytes") == 2000000,
+         "the writers' and readers' queue gauges");
   expect(val("vllm:external_prefix_cache_queries_total") == 9000 && val("vllm:external_prefix_cache_hits_total") == 4096, "external prefix cache tokens");
   expect(val("xenithium:kv_offload_fs_bytes") == 123456 && val("xenithium:kv_offload_fs_evictions_total") == 5 && val("xenithium:kv_offload_index_moved_total") == 1,
          "the engine's own series");

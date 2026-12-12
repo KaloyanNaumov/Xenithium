@@ -29,8 +29,12 @@
 //     vLLM's fs tier is uncapped; ours is capped by default (`xen_max_bytes`, 64 GiB; 0 = uncapped) and bounded in records
 //     (`xen_max_records`; the RAM-only tier has no record bound, the pool is its bound); `xen_min_tokens` (1024) skips
 //     sequences too short to be worth a write. These three have no vLLM counterpart and carry its `xen_` prefix.
-//   - n_read_threads / n_write_threads are accepted as vLLM spells them and reported in vllm:kv_offload_config_info; the
-//     store reads on the engine thread, so the numbers do not change the I/O.
+//   - n_read_threads / n_write_threads are vLLM's names for the tier's reader and writer threads (native: --kv-fs-read-threads,
+//     --kv-fs-write-threads) and are applied: every write to the tier (a demotion from the pool, or an NVMe-only save) goes
+//     through the writer threads, and a record the engine is about to continue is read ahead by the reader threads. The
+//     staging between them and the engine thread is bounded (--kv-fs-stage-mib, --kv-fs-queue-depth): a write that finds it
+//     full is dropped and counted (vllm:kv_offload_tiering_backpressure_stores_dropped), never waited for.
+//   - the directory may be a comma-separated list (several NVMes): records are striped over it by key.
 //   - the directory holds users' prompts and replies: it must be absolute, not inside the model directory, not on a
 //     shared mount (NFS, SMB, Ceph, FUSE ...), not /dev/shm; the store itself then refuses one that is not the server's
 //     own or is reachable by group or others.
@@ -39,6 +43,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace xenithium::model {
 
@@ -52,10 +57,13 @@ struct KvOffloadPlan {
   bool fs = false;           // the file-system tier (--kv-fs-dir, or the secondary_tiers alias)
   double size_gib = 0;       // --kv-offloading-size (or the config's cpu_bytes_to_use)
   uint64_t ram_bytes = 0;    // the same in bytes: the pinned host pool
-  std::string root_dir;      // the fs tier's directory (empty without the fs tier)
+  std::string root_dir;      // the fs tier's directory (the first one when several; empty without the fs tier)
+  std::vector<std::string> root_dirs;  // every directory the tier stripes over (one entry normally; root_dirs[0] == root_dir)
   std::string access_mode = "readwrite";
-  int n_read_threads = 16, n_write_threads = 16;  // vLLM's defaults
+  int n_read_threads = 16, n_write_threads = 16;  // the tier's reader / writer threads (vLLM's names and defaults; applied)
   bool threads_given = false;                     // the config named one of them
+  uint64_t stage_bytes = uint64_t{4096} << 20;    // the bound of each side's staging (writes, read-ahead)
+  int queue_depth = 16;                           // records in flight to the writers at most
   uint64_t max_bytes = kKvOffloadDefaultMaxBytes;
   int max_records = 64;
   bool max_records_given = false;  // the config named xen_max_records (else the RAM-only tier is bound by its pool alone)
@@ -70,10 +78,14 @@ struct KvOffloadPlan {
 
 // The native switch of the file-system tier (--kv-fs-dir and its settings); dir empty = not named this way.
 struct KvFsNative {
-  std::string dir;
+  std::string dir;             // one directory, or several separated by commas (striped by record key)
   double gib = 64;             // the directory's byte cap (0 = uncapped)
   long long records = 0;       // sequences held (0 = no bound: the byte cap and the pool bound them)
   long long min_tokens = 1024;
+  long long read_threads = 16;   // --kv-fs-read-threads: reader threads of the read-ahead (vLLM's n_read_threads)
+  long long write_threads = 16;  // --kv-fs-write-threads: writer threads (vLLM's n_write_threads)
+  long long stage_mib = 4096;    // --kv-fs-stage-mib: the bound of each side's staging
+  long long queue_depth = 16;    // --kv-fs-queue-depth: records in flight to the writers at most
 };
 [[nodiscard]] bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view transfer_config, std::string_view model_dir,
                                    const KvFsNative &fs, KvOffloadPlan &out, std::string &err);

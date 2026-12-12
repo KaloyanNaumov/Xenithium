@@ -327,7 +327,9 @@ class Backend final : public serve::Backend {
       model::KvOffloadPlan kp;
       std::string kerr;
       if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir,
-                               model::KvFsNative{o_.kv_fs_dir, o_.kv_fs_gib, o_.kv_fs_records, o_.kv_fs_min_tokens}, kp, kerr))
+                               model::KvFsNative{o_.kv_fs_dir, o_.kv_fs_gib, o_.kv_fs_records, o_.kv_fs_min_tokens, o_.kv_fs_read_threads,
+                                                 o_.kv_fs_write_threads, o_.kv_fs_stage_mib, o_.kv_fs_queue_depth},
+                               kp, kerr))
         throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
       if (kp.ram) {
         model::KvRamBudget hb;
@@ -410,14 +412,21 @@ class Backend final : public serve::Backend {
       model::KvOffloadPlan kp;
       std::string kerr;
       if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir,
-                               model::KvFsNative{o_.kv_fs_dir, o_.kv_fs_gib, o_.kv_fs_records, o_.kv_fs_min_tokens}, kp, kerr))
+                               model::KvFsNative{o_.kv_fs_dir, o_.kv_fs_gib, o_.kv_fs_records, o_.kv_fs_min_tokens, o_.kv_fs_read_threads,
+                                                 o_.kv_fs_write_threads, o_.kv_fs_stage_mib, o_.kv_fs_queue_depth},
+                               kp, kerr))
         throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
       if (kp.on) {
         std::string note;
         // the two tiers are independent: the pool (with the directory behind it when named), or the directory alone (the T1b store;
-        // its pinned staging is XEN_SPILL_ASYNC / XEN_SPILL_STAGE_MIB)
-        const bool opened = kp.ram ? model_->ram_tier_init(kp.ram_bytes, kp.fs ? kp.root_dir : std::string(), kp.max_bytes, &note)
-                                   : model_->spill_init(kp.root_dir, kp.max_bytes, 0, &note);
+        // its pinned staging is --kv-fs-stage-mib). The tier's I/O (writer and reader threads, staging, queue depth) is the plan's.
+        model::KvIoConfig io;
+        io.n_read = kp.n_read_threads;
+        io.n_write = kp.n_write_threads;
+        io.write_stage_bytes = io.read_stage_bytes = kp.stage_bytes;
+        io.queue_depth = kp.queue_depth;
+        const bool opened = kp.ram ? model_->ram_tier_init(kp.ram_bytes, kp.fs ? kp.root_dirs : std::vector<std::string>{}, kp.max_bytes, io, &note)
+                                   : model_->spill_init(kp.root_dirs, kp.max_bytes, io, &note);
         if (!opened)
           throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory),
                                    kp.fs ? "KV offloading (the fs tier's directory " + kp.root_dir + "): " + note : note);
@@ -428,9 +437,12 @@ class Backend final : public serve::Backend {
         if (kp.ram) std::fprintf(stderr, "server: KV offloading: CPU tier: %s%s%s\n", note.c_str(), kp.fs ? "; the fs tier behind it: " : "",
                                  kp.fs ? model_->spill_dir().c_str() : "");
         else std::fprintf(stderr, "server: KV offloading: fs tier %s (%s)\n", model_->spill_dir().c_str(), note.c_str());
-        if (kp.fs && kp.threads_given)
-          std::fprintf(stderr, "server: KV offloading: n_read_threads %d / n_write_threads %d are recorded as vLLM spells them; this store reads and writes on the "
-                               "engine thread\n", kp.n_read_threads, kp.n_write_threads);
+        if (kp.fs)
+          std::fprintf(stderr,
+                       "server: KV offloading: fs tier I/O off the engine thread: %d writer threads, %d reader threads, staging %.2f GiB a side, queue depth %d records, "
+                       "%zu director%s (a write that finds no room is dropped and counted)\n",
+                       kp.n_write_threads, kp.n_read_threads, static_cast<double>(kp.stage_bytes) / 1073741824.0, kp.queue_depth, kp.root_dirs.size(),
+                       kp.root_dirs.size() == 1 ? "y" : "ies");
       }
     }
     if (const serve::VisionPlan vp = vision_plan(o_, cfg); vp.on) {  // the tower in the VRAM the reserve kept

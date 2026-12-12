@@ -27,6 +27,14 @@ struct KvOffloadIo {
   uint64_t tier_write_bytes = 0, tier_read_bytes = 0;
   double tier_write_s = 0, tier_read_s = 0;
   uint64_t stores_dropped = 0;  // saves that did not commit (the writer failed, the snapshot record was gone, no buffer)
+  // Writes of the file-system tier dropped because its bounded staging or its queue was full (vLLM's
+  // vllm:kv_offload_tiering_backpressure_stores_dropped): the engine thread never waits for the writers, the record is not
+  // stored and the sequence's next turn prefills cold. Counts a save refused at the writer's door and a demotion the RAM tier
+  // dropped instead of staging.
+  uint64_t backpressure_dropped = 0;
+  // The I/O workers' queues now (gauges, not cumulative): records staged or being written, the staging they hold; records
+  // read ahead or being read ahead, the staging they hold (xenithium:kv_offload_fs_*).
+  uint64_t write_queue_records = 0, write_staged_bytes = 0, read_queue_records = 0, read_staged_bytes = 0;
 };
 
 // What vllm:kv_offload_config_info carries as labels: the static configuration of this engine's offload tiers.
@@ -40,7 +48,10 @@ struct KvOffloadInfo {
   int64_t cpu_kv_cache_size_tokens = -1; // KV tokens the pool holds (its bytes over the cards' bytes per token); -1 = unknown
   std::string tier_type = "fs";          // the secondary tier's type
   std::string access_mode = "readwrite";
-  int n_read_threads = 0, n_write_threads = 0;  // as configured (vLLM's names; see the settings catalog for what applies)
+  int n_read_threads = 0, n_write_threads = 0;  // the reader / writer threads of the file-system tier (vLLM's names; applied)
+  int queue_depth = 0;                          // records in flight to the writers at most
+  uint64_t stage_bytes = 0;                     // the bound of each side's staging (writes, read-ahead)
+  int n_dirs = 0;                               // directories the tier stripes over
   uint64_t max_bytes = 0;                // xen_max_bytes
   int max_records = 0;                   // xen_max_records
   int64_t min_tokens = 0;                // xen_min_tokens

@@ -181,6 +181,11 @@ struct Options {
   double kv_fs_gib = 64;           // its byte cap (0 = uncapped)
   long long kv_fs_records = 0;     // sequences held (0 = no bound)
   long long kv_fs_min_tokens = 1024;  // shorter sequences are not written
+  // the tier's own I/O: writer and reader threads (vLLM's n_write_threads / n_read_threads), the bound of each side's staging, the queue depth
+  long long kv_fs_write_threads = 16;
+  long long kv_fs_read_threads = 16;
+  long long kv_fs_stage_mib = 4096;
+  long long kv_fs_queue_depth = 16;
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

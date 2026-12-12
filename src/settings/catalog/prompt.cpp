@@ -21,6 +21,9 @@ constexpr Choice kKvOffloadingBackendChoices[] = {{"native"}};
 constexpr Choice kKvFsGibChoices[] = {{"0", "uncapped"}, {"64"}, {"256"}, {"1024"}};
 constexpr Choice kKvFsRecordsChoices[] = {{"0", "no bound"}, {"64"}, {"256"}};
 constexpr Choice kKvFsMinTokensChoices[] = {{"1024"}, {"4096"}};
+constexpr Choice kKvFsThreadsChoices[] = {{"4"}, {"8"}, {"16"}, {"32"}};
+constexpr Choice kKvFsStageChoices[] = {{"1024"}, {"4096"}, {"16384"}};
+constexpr Choice kKvFsQueueChoices[] = {{"4"}, {"16"}, {"64"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -202,8 +205,8 @@ constexpr Setting kEntries[] = {
          "`{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"TieringOffloadingSpec\","
          "\"secondary_tiers\":[{\"type\":\"fs\",\"root_dir\":\"/var/lib/xenithium/kv\"}]}}`\n"
          "\n"
-         "The tier entry also takes vLLM's `n_read_threads`, `n_write_threads` (accepted and reported; the store reads and writes on the engine "
-         "thread) and `access_mode` (`readwrite`), and three keys of this engine: `xen_max_bytes` (the directory's byte cap; default "
+         "The tier entry also takes vLLM's `n_read_threads`, `n_write_threads` (the reader and writer threads of the tier; they are `XEN_KV_FS_READ_THREADS` "
+         "and `XEN_KV_FS_WRITE_THREADS`) and `access_mode` (`readwrite`), and three keys of this engine: `xen_max_bytes` (the directory's byte cap; default "
          "68719476736 = 64 GiB, 0 = uncapped), `xen_max_records` (sequences held, default no bound: the pool bounds them), `xen_min_tokens` (shorter sequences are not "
          "written, default 1024). Any other key is refused.\n"
          "\n"
@@ -227,12 +230,13 @@ constexpr Setting kEntries[] = {
          "\n"
          "`empty`  off\n"
          "`a path`  on: what the cards give up is written to one file per record, and reloaded from there\n"
+         "`a,b,c`  several directories (several NVMes): records are striped over them by key, the byte cap and the index are shared; the first holds the index\n"
          "\n"
          "Alone it is the directory store: records go from the cards to files. With `XEN_KV_OFFLOADING_SIZE` also on, the CPU pool is above it: a record "
          "the pool has to drop is written to a file first and reloads from there.\n"
          "The directory holds users' prompts and replies: it must be absolute, owned by the server's user with no group or other access, not inside the "
          "model folder, not under /dev/shm, not on a shared mount (NFS, SMB, Ceph, FUSE). It survives a restart.\n"
-         "Gives: + conversations survive the pool and a restart. Takes: - the directory's disk, - the scheduler's time for a save or a reload.\n"
+         "Gives: + conversations survive the pool and a restart. Takes: - the directory's disk, - the host memory of its staging (`XEN_KV_FS_STAGE_MIB`), - the scheduler's time for the device copies of a save or a reload (the file I/O is on `XEN_KV_FS_WRITE_THREADS` / `XEN_KV_FS_READ_THREADS`).\n"
          "Metrics: `vllm:kv_offload_tiering_*` (tier `1:fs`), `xenithium:kv_offload_fs_*`."},
     {.key = "XEN_KV_FS_GIB", .flag = "--kv-fs-gib", .label = "NVMe tier byte cap", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kKvFsGibChoices}, .bind = bind<&serve::Options::kv_fs_gib>(), .unit = "GiB", .value_hint = "GiB",
@@ -250,6 +254,34 @@ constexpr Setting kEntries[] = {
      .bounds = {.lo = 0, .choices = kKvFsMinTokensChoices}, .bind = bind<&serve::Options::kv_fs_min_tokens>(), .unit = "tokens", .value_hint = "N",
      .needs = {Capability::kv_offload},
      .brief = "A sequence shorter than this is not worth a write and is not offloaded. Default 1024.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_FS_WRITE_THREADS", .flag = "--kv-fs-write-threads", .label = "NVMe tier writer threads", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 1024, .choices = kKvFsThreadsChoices}, .bind = bind<&serve::Options::kv_fs_write_threads>(), .unit = "threads", .value_hint = "N",
+     .needs = {Capability::kv_offload},
+     .brief = "Threads that write the NVMe tier's files (vLLM's `n_write_threads`). Every write to the tier, a record the CPU pool gives up or a save "
+         "from the cards, goes through them: the engine thread copies the record into bounded staging and goes on, and each staging chunk is written "
+         "(and its CRC computed) by one of these threads, so one big record uses all of them. Default 16.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_FS_READ_THREADS", .flag = "--kv-fs-read-threads", .label = "NVMe tier reader threads", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 1024, .choices = kKvFsThreadsChoices}, .bind = bind<&serve::Options::kv_fs_read_threads>(), .unit = "threads", .value_hint = "N",
+     .needs = {Capability::kv_offload},
+     .brief = "Threads that read the NVMe tier's files ahead (vLLM's `n_read_threads`). When a request that continues a record in a file is admitted, "
+         "its file is read into staging on these threads (several records, and the chunks of each, in flight at once), so the reload at placement is a "
+         "copy out of memory and the other slots keep stepping meanwhile. Default 16.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_FS_STAGE_MIB", .flag = "--kv-fs-stage-mib", .label = "NVMe tier staging", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 64, .hi = 1048576, .choices = kKvFsStageChoices}, .bind = bind<&serve::Options::kv_fs_stage_mib>(), .unit = "MiB", .value_hint = "MiB",
+     .needs = {Capability::kv_offload},
+     .brief = "The bound of the NVMe tier's staging memory, for each side: writes in flight (the pinned chunks a save copies into when the tier is alone, "
+         "host memory for a record the CPU pool gives up) and files read ahead. A write that finds no room is dropped, not waited for, and counted in "
+         "`vllm:kv_offload_tiering_backpressure_stores_dropped`; a record bigger than the staging is never written. A directory-only tier pins this much at "
+         "start (`XEN_SPILL_STAGE_MIB`, the b-line name, wins when set); the other staging is taken as traffic needs it. Default 4096.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_FS_QUEUE_DEPTH", .flag = "--kv-fs-queue-depth", .label = "NVMe tier queue depth", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 4096, .choices = kKvFsQueueChoices}, .bind = bind<&serve::Options::kv_fs_queue_depth>(), .unit = "records", .value_hint = "N",
+     .needs = {Capability::kv_offload},
+     .brief = "Records in flight to the NVMe tier's writers at most (staged or being written). Past it a write is dropped and counted, as when staging "
+         "is full. Default 16.\n"
          "Needs: `XEN_KV_FS_DIR`."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
@@ -389,9 +421,10 @@ constexpr Setting kEntries[] = {
          "`XEN_SPILL_ASYNC`."},
     {.key = "XEN_SPILL_ASYNC", .label = "KV offloading background writer", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .moves_memory = true, .hidden = true,
-     .brief = "KV offloading: saves land in pinned host staging chunks (`XEN_SPILL_STAGE_MIB`) and a background thread writes the file, so the engine "
-         "thread does not wait for the disk. Off by default (a save writes on the engine thread). Gives: + a long save no longer holds every running "
-         "request. Takes: - the staging's pinned RAM. Refused with `XEN_SPILL_BATCH=0`. Applies to a directory-only store (Model::spill_init); the server's `--kv-offloading-size` opens the CPU tier, which does not use the writer."},
+     .brief = "KV offloading: saves land in pinned host staging chunks (`XEN_KV_FS_STAGE_MIB`) and the writer threads (`XEN_KV_FS_WRITE_THREADS`) write the "
+         "file, so the engine thread does not wait for the disk, and a save that finds no room in the staging is dropped and counted. On by default for "
+         "the directory-only tier; `0` writes on the engine thread (the old behaviour, which blocks every running request for the whole write). "
+         "Takes: - the staging's pinned RAM. Needs `XEN_SPILL_BATCH` on. The CPU tier's demotions to files always go through the writer threads."},
     {.key = "XEN_SPILL_BOUNCE_MIB", .label = "KV offloading copy buffer", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 1024, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::kv_offload},
      .moves_memory = true, .hidden = true,
@@ -399,7 +432,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_SPILL_STAGE_MIB", .label = "KV offloading staging", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 128, .hi = 65536, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::kv_offload},
      .moves_memory = true, .hidden = true,
-     .brief = "KV offloading with `XEN_SPILL_ASYNC`: the pinned host RAM of the staging chunks the background writer drains. Empty: 6144. 128 to 65536."},
+     .brief = "KV offloading, directory-only tier: the pinned host RAM of the staging chunks the background writer drains; wins over `XEN_KV_FS_STAGE_MIB`. Empty: that setting. 128 to 65536."},
     {.key = "XEN_SPILL_LOG", .label = "KV offloading log", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .hidden = true,
      .brief = "KV offloading: one stderr line for every save and reload with the time it held the engine thread; without it, only those over 1 s."},

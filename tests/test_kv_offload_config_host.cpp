@@ -117,6 +117,24 @@ int main() {
     expect(plan_kv_offload(8, "native", cfg(root), model, none, p, err) && p.on && p.ram && p.fs, "RAM + NVMe, the alias: size and secondary_tiers");
     KvFsNative capped{nroot, 0, 10, 4096};
     expect(plan_kv_offload(0, "native", "", model, capped, p, err) && p.max_bytes == 0 && p.max_records == 10 && p.min_tokens == 4096, "--kv-fs-gib 0 = uncapped; records and min tokens land");
+    // the tier's own I/O: threads, staging, queue depth (vLLM's n_read_threads / n_write_threads are applied), several directories
+    expect(p.n_read_threads == 16 && p.n_write_threads == 16 && p.stage_bytes == (4096ull << 20) && p.queue_depth == 16 && p.root_dirs.size() == 1,
+           "native defaults: 16 / 16 threads, 4 GiB of staging a side, queue depth 16, one directory");
+    KvFsNative io{nroot, 64, 0, 1024, 4, 2, 512, 3};
+    expect(plan_kv_offload(0, "native", "", model, io, p, err) && p.n_read_threads == 4 && p.n_write_threads == 2 && p.stage_bytes == (512ull << 20) && p.queue_depth == 3,
+           "--kv-fs-read-threads / --kv-fs-write-threads / --kv-fs-stage-mib / --kv-fs-queue-depth land in the plan (" + err + ")");
+    KvFsNative zero{nroot, 64, 0, 1024, 0, 2, 512, 3};
+    expect(!plan_kv_offload(0, "native", "", model, zero, p, err) && err.find("--kv-fs-read-threads") != std::string::npos, "zero reader threads are refused, naming the flag");
+    KvFsNative tiny{nroot, 64, 0, 1024, 4, 2, 8, 3};
+    expect(!plan_kv_offload(0, "native", "", model, tiny, p, err) && err.find("--kv-fs-stage-mib") != std::string::npos, "staging under 64 MiB is refused, naming the flag");
+    const std::string second = (tmp / "native-tier-2").string();
+    KvFsNative multi{nroot + "," + second, 64, 0, 1024};
+    expect(plan_kv_offload(0, "native", "", model, multi, p, err) && p.root_dirs.size() == 2 && p.root_dirs[0] == nroot && p.root_dirs[1] == second && p.root_dir == nroot,
+           "--kv-fs-dir takes a comma-separated list: two directories, the first is the tier's own (" + err + ")");
+    KvFsNative dup{nroot + "," + nroot, 64, 0, 1024};
+    expect(!plan_kv_offload(0, "native", "", model, dup, p, err) && err.find("named twice") != std::string::npos, "a directory named twice in the list is refused");
+    KvFsNative bad2{nroot + ",relative", 64, 0, 1024};
+    expect(!plan_kv_offload(0, "native", "", model, bad2, p, err) && err.find("absolute") != std::string::npos, "every directory of the list is judged by the directory rules");
     // naming the tier twice, bad numbers, the directory rules still hold
     expect(!plan_kv_offload(0, "native", cfg(root), model, n, p, err) && err.find("named twice") != std::string::npos, "--kv-fs-dir and a secondary_tiers entry: refused as one tier named twice (" + err + ")");
     KvFsNative neg{nroot, -1, 0, 1024};

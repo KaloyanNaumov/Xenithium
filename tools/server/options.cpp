@@ -248,7 +248,9 @@ int check_settings(const serve::Options &o, std::span<const std::string> command
   model::KvOffloadPlan plan;
   std::string err;
   if (!model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir,
-                                   model::KvFsNative{o.kv_fs_dir, o.kv_fs_gib, o.kv_fs_records, o.kv_fs_min_tokens}, plan, err)) {
+                                   model::KvFsNative{o.kv_fs_dir, o.kv_fs_gib, o.kv_fs_records, o.kv_fs_min_tokens, o.kv_fs_read_threads, o.kv_fs_write_threads,
+                                                     o.kv_fs_stage_mib, o.kv_fs_queue_depth},
+                         plan, err)) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 2;
   }
