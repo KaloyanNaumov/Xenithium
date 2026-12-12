@@ -1653,6 +1653,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
       std::copy_n(path_ids.data() + static_cast<size_t>(n - 1) * heads, heads, ple_ids.data() + static_cast<size_t>(r0 + r) * heads);
     }
   }
+  // set_ids waits the cards' queues first: it comes before the writes into pinned memory below (the PLE step number,
+  // the segment records), which an earlier step's still-queued work may read
+  head_->set_ids(tokens, rows);
   const uint32_t ple_n = ++ple_seq_;
   __atomic_store_n(&ple_words_[0], ple_n, __ATOMIC_RELEASE);  // the step's number, before the submission
   const auto t1 = std::chrono::steady_clock::now();
@@ -1685,7 +1688,6 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // The records go to pinned memory; the step's first command (inside the graph) copies them
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
-  head_->set_ids(tokens, rows);
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept
@@ -2630,7 +2632,15 @@ void Model::logits(int rows, std::vector<float> &out) {
   const int V = head_->vocab_per_card();
   if (rows < 0 || rows > buf_rows()) throw std::invalid_argument("model logits: rows 0.." + std::to_string(buf_rows()) + ", got " + std::to_string(rows));
   const size_t n = static_cast<size_t>(rows) * V, per = head_->logits_floats();
-  if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
+  if (!lg_host_) {
+    // a pinned host allocation (VM_BIND) while work is queued on a card is a suspect of a lost device: drain first
+    for (int c = 0; c < nc_; ++c) {
+      fab_.compute(c).wait_and_throw();
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait_and_throw();
+      fab_.copy(static_cast<size_t>(c)).wait();
+    }
+    lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
+  }
   sycl::event ev[kMaxCards];
   for (int c = 0; c < nc_; ++c) ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(c).logits, n * 4);
   out.resize(static_cast<size_t>(rows) * nc_ * V);
@@ -2669,6 +2679,10 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   const size_t R = static_cast<size_t>(buf_rows());
   head_->wait();
   if (!lp_tgt_) {
+    for (int c = 0; c < nc_; ++c) {  // drain the side and copy queues too before the pinned and device allocations (see logits)
+      if (cards_[static_cast<size_t>(c)]->pf.side) cards_[static_cast<size_t>(c)]->pf.side->wait_and_throw();
+      fab_.copy(static_cast<size_t>(c)).wait();
+    }
     lp_tgt_ = static_cast<int32_t *>(fab_.alloc_host(R * 4));
     lp_xt_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * R * 4));
     for (int c = 0; c < nc_; ++c) {

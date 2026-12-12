@@ -96,7 +96,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
     if (C > 1) {
       k.wire.peer_inbox = cards_[static_cast<size_t>((c + 1) % C)].wire.inbox;
       std::vector<uint32_t> empty(kPickWireInboxBytes / sizeof(uint32_t), kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), kPickWireInboxBytes);
+      q.memcpy(k.wire.inbox, empty.data(), kPickWireInboxBytes).wait_and_throw();  // empty is stack-local: finish the copy before scope exit
       q.memset(k.wire.step, 0, *bytes.wire_step);
       q.memset(k.wire.error, 0, *bytes.wire_error);
     }
@@ -128,8 +128,9 @@ sycl::event Head::gather(int c, const int32_t *ids, int rows, bf16 *out) { retur
 sycl::event Head::gather_on(sycl::queue &q, int c, const int32_t *ids, int rows, bf16 *out) const {
   const size_t k = static_cast<size_t>(c);
   if (embed8_) return kernels::embed_aff8(q, rows, ids, e8_[k], e8s_[k], e8b_[k], vocab_, hidden_, out, hidden_);
-  if (!ext_.empty()) return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_);  // the image rows (set_ext)
-  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out);
+  const int32_t vocab = static_cast<int32_t>(vocab_);  // ids outside the table clamp to row 0
+  if (!ext_.empty()) return kernels::embed_gather_ext(q, embed_[k], ids, rows, hidden_, 1, out, ext_[k], ext_base_, vocab, ext_rows_);  // the image rows (set_ext)
+  return kernels::embed_gather(q, embed_[k], ids, rows, hidden_, 1, out, vocab);
 }
 
 void Head::final_norm(int rows) {

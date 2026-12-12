@@ -105,21 +105,30 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
 
 }  // namespace
 
-sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res) {
+sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res, int32_t vocab) {
   return q.parallel_for<EmbedGather>(sycl::range<1>(static_cast<size_t>(rows) * hidden), [=](sycl::id<1> id) {
     const int r = static_cast<int>(id[0]) / hidden, c = static_cast<int>(id[0]) % hidden;
-    const head_bf16 v = table[static_cast<size_t>(ids[r]) * hidden + c];
+    int32_t t = ids[r];
+    if (vocab > 0 && (t < 0 || t >= vocab)) t = 0;
+    const head_bf16 v = table[static_cast<size_t>(t) * hidden + c];
     for (int s = 0; s < streams; ++s) res[(static_cast<size_t>(r) * streams + s) * hidden + c] = v;
   });
 }
 
 sycl::event embed_gather_ext(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res, const head_bf16 *extra,
-                             int32_t base) {
-  if (!extra) return embed_gather(q, table, ids, rows, hidden, streams, res);
+                             int32_t base, int32_t vocab, int32_t extra_rows) {
+  if (!extra) return embed_gather(q, table, ids, rows, hidden, streams, res, vocab);
   return q.parallel_for<EmbedGatherExt>(sycl::range<1>(static_cast<size_t>(rows) * hidden), [=](sycl::id<1> id) {
     const int r = static_cast<int>(id[0]) / hidden, c = static_cast<int>(id[0]) % hidden;
     const int32_t t = ids[r];
-    const head_bf16 v = t >= base ? extra[static_cast<size_t>(t - base) * hidden + c] : table[static_cast<size_t>(t) * hidden + c];
+    head_bf16 v;
+    if (t >= base) {
+      const int64_t off = static_cast<int64_t>(t) - static_cast<int64_t>(base);
+      v = extra[static_cast<size_t>((extra_rows > 0 && off >= extra_rows) ? 0 : off) * hidden + c];
+    } else {
+      const int32_t idx = (vocab > 0 && (t < 0 || t >= vocab)) ? 0 : t;  // a gap [vocab, base) clamps too
+      v = table[static_cast<size_t>(idx) * hidden + c];
+    }
     for (int s = 0; s < streams; ++s) res[(static_cast<size_t>(r) * streams + s) * hidden + c] = v;
   });
 }

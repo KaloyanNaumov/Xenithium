@@ -202,6 +202,22 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
   const int N = in.patches_n(), H = vc_.hidden, I = vc_.inter, M = vc_.merged_dim(), hd = vc_.head_dim(), heads = vc_.heads;
   if (N > max_patches_ || N % (vc_.merge * vc_.merge)) throw std::invalid_argument("vision tower: " + std::to_string(N) + " patches (at most " + std::to_string(max_patches_) + ")");
   const size_t half = static_cast<size_t>(hd / 2);
+  // an exception below must not unwind (freeing the caller's VisionInput) while a queued copy still reads it
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    size_t nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (size_t c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, std::min(fab_.size(), std::max(cards_.size(), dst.size())), drained};
   int cur = 0;
   for (auto &Cp : cards_) {
     Card &C = *Cp;
@@ -244,6 +260,7 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
     }
   }
   for (size_t c = 0; c < dst.size(); ++c) fab_.compute(c).wait();
+  drained = true;
   last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 

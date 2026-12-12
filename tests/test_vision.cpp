@@ -459,7 +459,9 @@ void store_cases(const std::string &model_dir) {
     auto *out = static_cast<hb *>(fab.alloc(c, rows[c].size() * 2 + 4096));
     auto *table = static_cast<hb *>(fab.alloc(c, static_cast<size_t>(H) * 2 + 4096));  // no id < vocab: never read
     q.memcpy(dev_ids, mapped.data(), mapped.size() * 4).wait();
-    xenithium::kernels::embed_gather_ext(q, table, dev_ids, n, H, 1, out, static_cast<const hb *>(store.pool(static_cast<int>(c))), vocab).wait();
+    xenithium::kernels::embed_gather_ext(q, table, dev_ids, n, H, 1, out, static_cast<const hb *>(store.pool(static_cast<int>(c))), vocab, vocab,
+                                         static_cast<int32_t>(store.rows()))
+        .wait();
     q.memcpy(rows[c].data(), out, rows[c].size() * 2).wait();
     for (void *p : {static_cast<void *>(dev_ids), static_cast<void *>(out), static_cast<void *>(table)}) fab.release(p);
   }

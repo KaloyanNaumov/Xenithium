@@ -107,7 +107,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
       k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
       if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
       std::vector<uint32_t> empty(z.wire_inbox / sizeof(uint32_t), kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), z.wire_inbox);
+      q.memcpy(k.wire.inbox, empty.data(), z.wire_inbox).wait_and_throw();  // empty is stack-local: finish the copy before scope exit
       q.memset(k.wire.step, 0, z.wire_step);
       q.memset(k.wire.error, 0, z.wire_error);
     }
@@ -134,7 +134,8 @@ void Head::set_ids(const int32_t *ids, int rows) {
 
 void Head::embed(int rows) {
   for (size_t c = 0; c < cards_.size(); ++c)
-    ev_[c].embed = kernels::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hc_.hidden, hc_.streams, cards_[c].st.residual());
+    ev_[c].embed = kernels::embed_gather(fab_.compute(c), embed_[c], ids_host_, rows, hc_.hidden, hc_.streams, cards_[c].st.residual(),
+                                           static_cast<int32_t>(vpc_ * cards_.size()));  // ids outside the table clamp to row 0
 }
 
 void Head::final_mix(int rows, const std::vector<bf16 *> &block, kernels::HcPath path) {

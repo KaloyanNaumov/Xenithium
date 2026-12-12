@@ -30,11 +30,13 @@ namespace xenithium::kernels {
 
 using head_bf16 = sycl::ext::oneapi::bfloat16;
 
-sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res);
+// vocab > 0 (and extra_rows > 0 for embed_gather_ext): out-of-range token ids (including < 0) are clamped to row 0
+// instead of indexing past the pinned host embedding table / device image pool. 0 = the caller knows no bound (unchecked).
+sycl::event embed_gather(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res, int32_t vocab = 0);
 // Image input: ids >= base read row (id - base) of `extra` (arch:VisionStore's image rows on this card)
 // instead of the table. extra null = embed_gather.
 sycl::event embed_gather_ext(sycl::queue &q, const head_bf16 *table, const int32_t *ids, int rows, int hidden, int streams, head_bf16 *res, const head_bf16 *extra,
-                             int32_t base);
+                             int32_t base, int32_t vocab = 0, int32_t extra_rows = 0);
 
 inline constexpr int kPickChunk = 4096;
 inline constexpr int kPickMaxRows = kMaxRows;

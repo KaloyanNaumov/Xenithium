@@ -980,7 +980,13 @@ int32_t *ks_scratch(sycl::queue &q, size_t ints) {
   static std::map<size_t, std::pair<int32_t *, size_t>> bufs;  // by device
   auto &b = bufs[std::hash<sycl::device>{}(q.get_device())];
   if (b.second < ints) {
-    if (b.first) sycl::free(b.first, q);
+    // the previous launch's kernels may still read the old scratch: drain before the free (and the new allocation)
+    q.wait();
+    if (b.first) {
+      sycl::free(b.first, q);
+      b.first = nullptr;
+      b.second = 0;
+    }
     b.first = sycl::malloc_device<int32_t>(ints, q);
     if (!b.first) throw std::runtime_error("pf_dense: the k-split parts scratch");
     b.second = ints;

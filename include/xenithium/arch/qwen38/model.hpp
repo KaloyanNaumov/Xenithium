@@ -1198,6 +1198,7 @@ class Model {
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
+  std::vector<sycl::event> snap_stage_ev_[kMaxCards];  // the staging buffer's last users (the previous snap_copy's tail): the next call waits on them
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);

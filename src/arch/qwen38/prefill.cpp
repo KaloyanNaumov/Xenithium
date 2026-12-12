@@ -112,7 +112,23 @@ bool Model::prefill_advance(int layers) {
 }
 
 void Model::prefill_abort() {
-  if (pf_run_) seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
+  if (!pf_run_) return;
+  // Drain every card's compute and side queues before releasing pf_run_ (R.tokens, the source of pf_start's pageable
+  // copy) or letting the next prefill rewrite the pinned words. A faulted queue's exception is swallowed per queue, so
+  // it never skips draining the other cards or resetting pf_run_.
+  for (int c = 0; c < nc_; ++c) {
+    try {
+      fab_.compute(c).wait();
+    } catch (...) {
+    }
+    if (cards_[static_cast<size_t>(c)]->pf.side) {
+      try {
+        cards_[static_cast<size_t>(c)]->pf.side->wait();
+      } catch (...) {
+      }
+    }
+  }
+  seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
   pf_run_.reset();
 }
 
@@ -1737,7 +1753,28 @@ void Model::pf_head_rows() {
   const int G = std::min(cards_[0]->pf.lp_rows, cards_[static_cast<size_t>(nc_ - 1)]->pf.lp_rows);
   std::vector<int32_t> tg(static_cast<size_t>(m));
   std::vector<std::vector<float>> own(static_cast<size_t>(nc_), std::vector<float>(static_cast<size_t>(m)));
-  for (int i = 0; i < m; ++i) tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
+  const int64_t vocab_total = static_cast<int64_t>(nc_) * V;
+  for (int i = 0; i < m; ++i) {
+    tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
+    if (static_cast<int64_t>(tg[static_cast<size_t>(i)]) >= vocab_total) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+  }
+  // an exception below (a device fault surfaced by one card's wait) must not unwind while another card's queue still
+  // writes `own`: drain every queue first
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    int nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (int c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, nc_, drained};
   for (int g0 = 0; g0 < m; g0 += G) {
     const int gr = std::min(G, m - g0);
     for (int c = 0; c < nc_; ++c) {
@@ -1755,7 +1792,6 @@ void Model::pf_head_rows() {
     float *xt = L.xt + R.row_base + g0;
     for (int i = 0; i < gr; ++i) {
       const int32_t t = tg[static_cast<size_t>(g0 + i)];
-      if (t >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
       xt[i] = t < 0 ? std::numeric_limits<float>::infinity() : own[t / V][static_cast<size_t>(g0 + i)];
     }
     for (int c = 0; c < nc_; ++c) {
@@ -1769,6 +1805,7 @@ void Model::pf_head_rows() {
                              static_cast<size_t>(gr) * k::kLpRec * 4);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+  drained = true;
 }
 
 // ---- calibration (the drafter's) --------------------------------------------------
@@ -2040,10 +2077,11 @@ const int32_t *Model::vis_map(const int32_t *tokens, int m, std::vector<int32_t>
 
 void Model::embed_rows(sycl::queue &q, int c, const int32_t *ids, int rows, int streams, bf16 *out) {
   if (!vis_) {
-    k::embed_gather(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out);
+    k::embed_gather(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<int32_t>(cfg_.vocab));
     return;
   }
-  k::embed_gather_ext(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<const bf16 *>(vis_->pool(c)), static_cast<int32_t>(vis_->vocab()));
+  k::embed_gather_ext(q, head_->embed_table(c), ids, rows, cfg_.hidden, streams, out, static_cast<const bf16 *>(vis_->pool(c)), static_cast<int32_t>(vis_->vocab()),
+                      static_cast<int32_t>(cfg_.vocab), static_cast<int32_t>(vis_->rows()));
 }
 
 }  // namespace xenithium::arch::qwen38

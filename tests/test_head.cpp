@@ -463,13 +463,58 @@ void test_embed(xenithium::Device &dev) {
   auto *d_res = dev.alloc<bf16>(static_cast<size_t>(rows) * S * H, MK::Device);
   auto &q = dev.compute();
   q.memcpy(d_ids, ids, sizeof ids).wait();
-  k::embed_gather(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res).wait_and_throw();
+  k::embed_gather(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res, vocab).wait_and_throw();
   std::vector<uint16_t> got(static_cast<size_t>(rows) * S * H);
   q.memcpy(got.data(), d_res, got.size() * 2).wait();
   bool ok = true;
   for (int r = 0; r < rows; ++r)
     for (int s = 0; s < S; ++s) ok &= !std::memcmp(&got[(static_cast<size_t>(r) * S + s) * H], table + static_cast<size_t>(ids[r]) * H, H * 2);
   expect(ok, "embed_gather from pinned host: every stream equals the table row (4 rows, repeated id)");
+  // Bounds-clamping guard: out-of-range ids (< 0 or >= vocab) must clamp to row 0 instead of faulting host USM.
+  {
+    const int32_t oob[rows] = {-1, vocab, vocab + 1000, 17};
+    q.memcpy(d_ids, oob, sizeof oob).wait();
+    k::embed_gather(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res, vocab).wait_and_throw();
+    q.memcpy(got.data(), d_res, got.size() * 2).wait();
+    bool clamped = true;
+    const int32_t want[rows] = {0, 0, 0, 17};
+    for (int r = 0; r < rows; ++r)
+      for (int s = 0; s < S; ++s) clamped &= !std::memcmp(&got[(static_cast<size_t>(r) * S + s) * H], table + static_cast<size_t>(want[r]) * H, H * 2);
+    expect(clamped, "embed_gather: out-of-range ids (< 0, >= vocab) clamp safely to row 0");
+
+    const int extra_rows = 4;
+    auto *d_extra = dev.alloc<uint16_t>(static_cast<size_t>(extra_rows) * H, MK::Device);
+    std::vector<uint16_t> h_extra(static_cast<size_t>(extra_rows) * H);
+    for (size_t i = 0; i < h_extra.size(); ++i) h_extra[i] = static_cast<uint16_t>(rng());
+    q.memcpy(d_extra, h_extra.data(), h_extra.size() * 2).wait();
+    const int32_t oob_ext[rows] = {-5, vocab + 2, vocab + extra_rows + 50, 17};
+    q.memcpy(d_ids, oob_ext, sizeof oob_ext).wait();
+    k::embed_gather_ext(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res, reinterpret_cast<const bf16 *>(d_extra), vocab, vocab, extra_rows).wait_and_throw();
+    q.memcpy(got.data(), d_res, got.size() * 2).wait();
+    bool clamped_ext = true;
+    for (int s = 0; s < S; ++s) {
+      clamped_ext &= !std::memcmp(&got[(0u * S + s) * H], table, H * 2);                    // -5 -> table[0]
+      clamped_ext &= !std::memcmp(&got[(1u * S + s) * H], h_extra.data() + 2u * H, H * 2);  // vocab + 2 -> extra[2]
+      clamped_ext &= !std::memcmp(&got[(2u * S + s) * H], h_extra.data(), H * 2);           // past extra_rows -> extra[0]
+      clamped_ext &= !std::memcmp(&got[(3u * S + s) * H], table + 17u * H, H * 2);          // 17 -> table[17]
+    }
+    expect(clamped_ext, "embed_gather_ext: negative and past-extra_rows ids clamp safely");
+    // Gap between vocab and base (base > vocab) must clamp to table[0] rather than indexing past table.
+    const int32_t gap_base = vocab + 10;
+    const int32_t gap_ids[rows] = {vocab + 5, gap_base + 2, gap_base + extra_rows, 17};
+    q.memcpy(d_ids, gap_ids, sizeof gap_ids).wait();
+    k::embed_gather_ext(q, reinterpret_cast<const bf16 *>(table), d_ids, rows, H, S, d_res, reinterpret_cast<const bf16 *>(d_extra), gap_base, vocab, extra_rows).wait_and_throw();
+    q.memcpy(got.data(), d_res, got.size() * 2).wait();
+    bool clamped_gap = true;
+    for (int s = 0; s < S; ++s) {
+      clamped_gap &= !std::memcmp(&got[(0u * S + s) * H], table, H * 2);                    // vocab+5 in [vocab, base) -> table[0]
+      clamped_gap &= !std::memcmp(&got[(1u * S + s) * H], h_extra.data() + 2u * H, H * 2);  // gap_base+2 -> extra[2]
+      clamped_gap &= !std::memcmp(&got[(2u * S + s) * H], h_extra.data(), H * 2);           // gap_base+extra_rows -> extra[0]
+      clamped_gap &= !std::memcmp(&got[(3u * S + s) * H], table + 17u * H, H * 2);          // 17 -> table[17]
+    }
+    expect(clamped_gap, "embed_gather_ext: gap ids in [vocab, base) clamp safely to table[0]");
+    dev.release(d_extra);
+  }
   dev.release(table);
   dev.release(d_ids);
   dev.release(d_res);
