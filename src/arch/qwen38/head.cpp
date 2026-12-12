@@ -107,7 +107,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
       k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
       if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
       std::vector<uint32_t> empty(z.wire_inbox / sizeof(uint32_t), kernels::kMailEmpty);
-      q.memcpy(k.wire.inbox, empty.data(), z.wire_inbox);
+      q.memcpy(k.wire.inbox, empty.data(), z.wire_inbox).wait_and_throw();  // empty is stack-local: finish the copy before scope exit
       q.memset(k.wire.step, 0, z.wire_step);
       q.memset(k.wire.error, 0, z.wire_error);
     }
