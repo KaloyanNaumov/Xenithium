@@ -365,6 +365,8 @@ class StepModel {
   virtual uint64_t spill_disk_bytes() const { return 0; }
   // The n-gram table's row cache, for the engine's Stats::ple_cache (on = false: none).
   virtual PleCacheInfo ple_cache() const { return {}; }
+  // The live expert exchange's counters, for the engine's Stats::expert_exchange (on = false: none).
+  virtual ExpertExchangeInfo expert_exchange() const { return {}; }
   // Records the store's cap or record bound removed, for the engine's Stats::spill_evictions.
   virtual uint64_t spill_evictions() const { return 0; }
   // The CPU primary tier (the store's host-RAM backend): its occupancy gauges and eviction counters, the payload bytes its

@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/dec_profile.hpp"
@@ -595,8 +596,18 @@ class Model {
     bool on = false;
     int64_t rounds = 0, swaps = 0, deferred = 0;
     double host_ms = 0;
+    int64_t bytes_in = 0, bytes_out = 0;  // blob bytes copied host -> cards / cards -> host, all cards
+    int64_t hot_experts = 0, experts = 0;  // experts in VRAM / all routed experts (a swap keeps the first constant)
   };
   ExchangeStats exchange_stats() const { return x_st_; }
+  core::ExpertExchangeInfo expert_exchange_info() const {  // the engine's Stats::expert_exchange (xenithium:expert_exchange_*)
+    core::ExpertExchangeInfo i;
+    i.on = x_st_.on;
+    i.rounds = static_cast<uint64_t>(x_st_.rounds), i.swaps = static_cast<uint64_t>(x_st_.swaps), i.deferred = static_cast<uint64_t>(x_st_.deferred);
+    i.bytes_in = static_cast<uint64_t>(x_st_.bytes_in), i.bytes_out = static_cast<uint64_t>(x_st_.bytes_out);
+    i.hot_experts = static_cast<uint64_t>(x_st_.hot_experts), i.experts = static_cast<uint64_t>(x_st_.experts);
+    return i;
+  }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only
   // ---- the prefix cache (ModelOptions:snap_gib) ----
   // A snapshot is what a slot's sequence holds outside its KV pages, at its position right after a prefill call: every

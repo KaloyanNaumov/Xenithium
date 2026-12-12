@@ -63,6 +63,8 @@ xenithium_test(kernel-guard-host)  # bodogfoo's kernel < 7.2 guard for XEN_UNCOM
 xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
 xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a KV offload reload from the fs tier restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt; a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer; the offloading counters
 xenithium_test(kv-offload-metrics-host LIBS xenithium_serve)  # /metrics names KV offloading as vLLM does: the exact series list, types, the tier label, TRANSFER_SIZE_BUCKETS, the config info
+xenithium_test(expert-exchange-metrics-host LIBS xenithium_serve)  # /metrics carries the expert exchange: the exact series list, types, the direction label, the values, nothing with the exchange off
+xenithium_test(prefill-moe-rule-host LIBS xenithium_model)  # the prefill experts' form as a pure rule: auto = w4a8 at 2 and 4 cards (cold experts or not), w4a16 at 1 and for int8/FP8 experts; the flag overrides; the banner words
 xenithium_test(kv-offload-config-host LIBS xenithium_model)  # --kv-offloading-size / --kv-transfer-config: vLLM's JSON subset, the size alone = the CPU tier (size + fs = both), the host-memory check with its numbers, closed keys, the directory rules
 xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
@@ -169,6 +171,10 @@ xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
 # and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
 xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The qwen38 exchange follows the MoE CPU path that runs, not the mode asked for: the VRAM plan's spare blobs, the CPU
+# state and the refusal words (W4A8 decode experts with --moe-cpu auto keep the exchange). Host only; a SYCL target because xenithium_arch is.
+xenithium_test(exchange-guard-host GPU TIMEOUT 120 LIBS xenithium_arch)
+set_tests_properties(exchange-guard-host PROPERTIES LABELS host)
 # The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
 xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)

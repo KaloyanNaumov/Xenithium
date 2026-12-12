@@ -18,6 +18,7 @@
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
+#include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/fused.hpp"
@@ -53,7 +54,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
-  if (cold_flags_on(opt, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
+  if (cold_flags_on(cfg, opt, d.cards, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
   const bool mtp = !opt.mtp_dir.empty();
   if (mtp) {
     const MtpPassBytes m = Model::mtp_pass_bytes(cfg, d);
@@ -434,12 +435,34 @@ size_t fork_pages_bytes(const ModelDims &d) { return 2 * static_cast<size_t>(d.c
 
 // ---- the cold experts --------------------------------------------------------------------------------------------
 
-bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched) { return staged || fetched || opt.moe_cpu.mode != "off"; }
+std::string moe_cpu_static_refusal(const Config &cfg, const ModelOptions &opt, int cards) {
+  const k::MoeShape s = model_moe_shape(cfg, opt, cards);
+  if (!opt.moe_tp) return "needs the expert TP layout";
+  if (s.rot) return "its kernels read bf16 activations, and these experts are rotated";
+  if (s.a8) return "W4A8 decode experts (--decode-moe w4a8): its kernels read bf16 activations, not int8";
+  if (s.w8()) return "its kernels read int4 experts, not FP8 or int8";
+  // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
+  // experts then stream over PCIe as at moe_cpu off)
+  if (k::moe_tp_piece(cfg.moe_inter / cards) != 64) return "its kernels read 64-column halves; TP4's experts are in 32-column quarters";
+  if (k::kMoeCpuRows * cfg.topk > k::kMoeCpuMax) return "top-k past the pool's request size";
+  if (k::moe_cpu_detect(opt.moe_cpu.mode) == k::MoeCpuIsa::none)
+    return opt.moe_cpu.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + opt.moe_cpu.mode;
+  return {};
+}
+
+bool moe_cpu_wanted(const Config &cfg, const ModelOptions &opt, int cards) {
+  return !opt.moe_cpu.mode.empty() && opt.moe_cpu.mode != "off" && moe_cpu_static_refusal(cfg, opt, cards).empty();
+}
+
+bool cold_flags_on(const Config &cfg, const ModelOptions &opt, int cards, bool staged, bool fetched) {
+  return staged || fetched || moe_cpu_wanted(cfg, opt, cards);
+}
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
   expert_card_layout(cfg, cards, opt.moe_tp, &z.blob);
-  const bool cpu_off = opt.moe_cpu.mode == "off";  // the exchange and the fetch run only without the MoE CPU path
+  // the exchange and the fetch run only without the MoE CPU path: the one that runs, not the one asked for (a refused CPU path leaves them on)
+  const bool cpu_off = !moe_cpu_wanted(cfg, opt, cards);
   const size_t experts = static_cast<size_t>(cfg.experts);
   if (opt.moe_tp && opt.prefill_cold_stage > 0) {
     z.stage_blobs = opt.prefill_cold_stage;
@@ -492,7 +515,7 @@ ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards) {
   if (staged) tables += buf(z.stage_table) + buf(z.stage_list);
   if (fetched) tables += kPfFetchBufs * (page(z.fetch_table) + page(z.fetch_flags));
   // the cold flags come with the cold experts unless the CPU path brings them anyway (model_vram counts them then)
-  if (cold_flags_on(opt, staged, fetched) && !cold_flags_on(opt, false, false)) tables += page(z.cold_flags);
+  if (cold_flags_on(cfg, opt, cards, staged, fetched) && !cold_flags_on(cfg, opt, cards, false, false)) tables += page(z.cold_flags);
   return ColdVram{.blob_bytes = z.blob, .blobs = z.blobs(), .table_bytes = tables};
 }
 

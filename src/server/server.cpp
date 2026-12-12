@@ -38,6 +38,7 @@
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
+#include "xenithium/server/expert_exchange_metrics.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
@@ -1587,6 +1588,7 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
            static_cast<double>(st.kv_capacity_errors));
     append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
+    append_expert_exchange_metrics(s, st, label);  // xenithium:expert_exchange_*, xenithium:experts_* with the exchange on
     if (st.ple_cache.on) {
       metric("xenithium:ple_cache_hits_total", "counter", "N-gram table rows the row cache held when a step asked for them.", static_cast<double>(st.ple_cache.hits));
       metric("xenithium:ple_cache_misses_total", "counter", "N-gram table rows the row cache did not hold (read from the drive).", static_cast<double>(st.ple_cache.misses));

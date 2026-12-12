@@ -55,14 +55,14 @@ constexpr Setting kEntries[] = {
      .needs = {Capability::moe_numerics},
      .brief = "qwen38: precision of the expert activations while reading the prompt.\n"
          "\n"
-         "`auto`  `w4a8` on four cards, `w4a16` on one or two (the default)\n"
+         "`auto`  `w4a8` on two and four cards, `w4a16` on one (the default)\n"
          "`w4a8`  int8 activations\n"
          "`w4a16`  the same numerics as generation\n"
          "`w4a16-fast`  bf16 activations, the 4-bit weights unpacked in fewer steps\n"
          "\n"
-         "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`.\n"
+         "Gives (`w4a8`): + prompt reading speed over `w4a16`: about 3 % on four cards, 8-15 % on two (8K-128K, cold experts and the exchange on).\n"
          "Takes (`w4a8`, `w4a16-fast`): - exactness: the output changes slightly.\n"
-         "Note: on two cards `w4a8` reads the prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card slower."},
+         "Note: on one card `w4a8` is the per-segment form, slower than `w4a16`."},
     {.key = "XEN_W8_EXPERT_ACT", .flag = "--w8-expert-act", .label = "Prefill int8 expert activations", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kW8ExpertActChoices}, .bind = bind<&serve::Options::w8_expert_act>(), .value_hint = "bf16|int8",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
