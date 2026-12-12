@@ -340,6 +340,27 @@ void test_unread_flags() {
   expect(!finding(open, "unread.command-line"), "no model: every setting is read, no flag refused");
 }
 
+// qwen38's lm_head is the int8 rows (per-row int8 + scales) whatever is asked: --lm-head auto / int8 pass on the command
+// line, the 4-bit formats are the dense 27B's and are refused.
+void test_qwen38_lm_head() {
+  const st::Profile q38 = xenithium::model::arch_settings("qwen38");
+  const std::vector<std::string> given = {"XEN_LM_HEAD"};
+  for (const char *v : {"auto", "int8"}) {
+    const st::Report r = st::check({.values = {{"XEN_LM_HEAD", v}}, .profile = q38, .command_line = given});
+    expect(!finding_on(r, "XEN_LM_HEAD") && !finding(r, "unread.command-line"), std::string("qwen38: --lm-head ") + v + " passes on the command line");
+  }
+  for (const char *v : {"int4", "int4-rescore"}) {
+    const st::Report r = st::check({.values = {{"XEN_LM_HEAD", v}}, .profile = q38, .command_line = given});
+    const st::Finding *f = finding_on(r, "XEN_LM_HEAD");
+    expect(f && f->severity == st::Severity::error, std::string("qwen38: --lm-head ") + v + " is refused (the head is the int8 rows)");
+  }
+  expect(unused_on("qwen38", "XEN_LM_HEAD", {{"XEN_LM_HEAD", "int8"}}).empty(), "qwen38: XEN_LM_HEAD is read");
+  expect(!unused_on("qwen38", "XEN_LM_HEAD_TILES", {{"XEN_LM_HEAD", "int8"}}).empty(), "qwen38: the two-stage head's tiles stay unread");
+  expect(unused_on("qwen35", "XEN_LM_HEAD", {{"XEN_LM_HEAD", "int4"}}).empty() &&
+             !finding_on(st::check({.values = {{"XEN_LM_HEAD", "int4"}}, .profile = xenithium::model::arch_settings("qwen35"), .command_line = given}), "XEN_LM_HEAD"),
+         "qwen35: int4 still passes");
+}
+
 // glm53 and deepseek41 read the MoE runtime's cards (XEN_Q38_TP): their four-card launches (core5) pass the check, and
 // TP4 stays refused for the dense runtime (XEN_TP: 2 / 1).
 void test_moe_gguf_launch() {
@@ -654,6 +675,7 @@ int main() {
   test_unsupported();
   test_cjk_mask();
   test_unread_flags();
+  test_qwen38_lm_head();
   test_moe_gguf_launch();
   test_flag_spelling();
   test_snapshot();

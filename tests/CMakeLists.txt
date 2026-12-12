@@ -86,6 +86,7 @@ xenithium_test(moe-iq-ds-host LIBS xenithium_pack)  # DeepSeek IQ experts (iq1_m
 xenithium_test(moe-cpu-iq-host LIBS xenithium_pack)  # the CPU cold path's IQ kernels: AVX-512 == scalar bits, NMSE vs moe_iq_ref on GGUF experts
 xenithium_test(moe-cpu-iq-ds-host LIBS xenithium_pack xenithium_model)  # the same on DeepSeek-V4.1-Flash experts (IQ1_M, IQ2_XS, inner 2,304); Q4_K_M's types on 4 cards vs gguf_dequant_row
 xenithium_test(moe-shared-split-host LIBS xenithium_pack)  # glm53's shared expert split over the cards: the kernels' calls and scales == the replicated matrices'
+xenithium_test(lm-head-i8-host LIBS xenithium_pack)  # the int8 lm_head (qwen38's output layer): per-row int8 + scales, the round trip, the logits' error bound, argmax agreement with the bf16 head
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)

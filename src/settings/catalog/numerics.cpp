@@ -359,7 +359,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_LM_HEAD", .flag = "--lm-head", .label = "lm_head format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kLmHeadChoices}, .bind = bind<&serve::Options::lm_head>(), .value_hint = "auto|int8|int4|int4-rescore",
      .needs = {Capability::lm_head_formats}, .moves_memory = true,
-     .brief = "qwen35: format of the output layer.\n"
+     .brief = "qwen35 and qwen38: format of the output layer. qwen38 always runs the int8 rows (per-row int8 codes + scales, converted at load): "
+         "`auto` and `int8` name that, `int4` and `int4-rescore` are refused.\n"
          "\n"
          "`auto`  the best the folder offers: int4-rescore with both heads, int4 when int4-only, else int8\n"
          "`int8`  converted at load\n"
