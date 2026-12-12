@@ -32,7 +32,7 @@ namespace xenithium::arch::inkling2 {
 struct ModelOptions {
   int card = 0;          // Level Zero card index
   int context = 16384;   // positions of the global KV caches (8 visits x 32,768 B per position)
-  int max_rows = 64;     // most rows per forward call (prefill chunk). The window KV rings have 1024 + max_rows cells.
+  int max_rows = 512;    // most rows per forward call (prefill chunk). The window KV rings have 1024 + max_rows cells.
   bool host_reference = false;
   int host_threads = 0;  // host_reference only: 0 = all cores
   bool graph = true;     // record and replay device steps of 1..8 rows

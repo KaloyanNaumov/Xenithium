@@ -6,7 +6,6 @@
 #include <string>
 
 #include "common/inkling2_conv.hpp"
-#include "common/inkling2_mix.hpp"
 #include "gemm/inkling2_dpas.hpp"
 #include "common/inkling2_route.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
@@ -30,8 +29,6 @@ template <int TYPE>
 class I2TiledGateUpK;
 template <int TYPE>
 class I2TiledDownK;
-template <int TYPE>
-class I2DownNextK;
 
 constexpr int kGuRows = 4;  // output rows of gate and of up per work-item (8 row dots share the activation loads)
 constexpr int kDnRows = 4;  // output rows of down per work-item
@@ -137,37 +134,9 @@ inline simd<float, 16> sum_ranks(uint32_t slm_offset, int topk, const float *wei
   return raw;
 }
 
-// A group computes four output tiles over the eight experts. Only the last group mixes the resulting row.
-template <int TYPE>
-sycl::event down_next(sycl::queue &q, const float *h, const int32_t *ids, const float *w, const uint8_t *layer, size_t stride,
-                      int F, size_t down_off, size_t tile_bytes, I2ConvEpilogue ep, float *sum, I2NextAttention next) {
-  constexpr int width = i2res::width, wg = i2res::wg, group_tiles = 4, topk = 8, groups = width / (16 * group_tiles);
-  static_assert(wg == group_tiles * topk);
-  return i2_trace_queue(q, "I2DownNextK").parallel_for<I2DownNextK<TYPE>>(sycl::nd_range<1>(groups * wg, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    // Counter election uses its own SLM word. Down rank values and subsequent mix temporaries can share SLM.
-    esimd::slm_init<i2res::ctrl_bytes + sizeof(uint32_t)>();
-    const int item = it.get_local_id(0), tile = it.get_group(0) * group_tiles + item / topk, rank = item % topk;
-    const auto d = down_rank<TYPE>(h, ids, layer, stride, F, down_off, tile_bytes, rank, tile);
-    esimd::slm_block_store<float, 16>(item * 64, d);
-    esimd::barrier();
-    if (rank == 0) {
-      const auto raw = sum_ranks(item * 64, topk, w);
-      const auto result = i2dev::conv_epilogue<16>(ep, 0, tile * 16, raw, 0);
-      i2dev::publish_row<16>(sum + tile * 16, result);
-    }
-    if (!i2dev::last_group(item, groups, next.counter, i2res::ctrl_bytes)) return;
-
-    const int streams = next.global || next.streams[0].message ? 3 : 1;
-    for (int k = 0; k < streams; ++k) {
-      i2res::next_attention_stream(item, 0, k, next);
-      esimd::barrier();
-    }
-  });
-}
-
 template <int TYPE>
 sycl::event tiled_decode(sycl::queue &q, int T, const float *x, const int32_t *ids, const float *w, const uint8_t *layer,
-                         size_t stride, int E, int F, int topk, float *sum, float *h, I2ConvEpilogue ep, const I2NextAttention *next) {
+                         size_t stride, int E, int F, int topk, float *sum, float *h, I2ConvEpilogue ep) {
   const size_t gu_tile = 16 * i2_packed_row_bytes(TYPE, E), dn_tile = 16 * i2_packed_row_bytes(TYPE, F);
   const size_t down_off = i2_expert_down_off(TYPE, F, E);
   i2_trace_queue(q, "I2TiledGateUpK").parallel_for<I2TiledGateUpK<TYPE>>(sycl::nd_range<2>({static_cast<size_t>(T) * topk, static_cast<size_t>(F / 8)}, {1, 1}),
@@ -178,7 +147,6 @@ sycl::event tiled_decode(sycl::queue &q, int T, const float *x, const int32_t *i
     const auto dot = i2dev::packed_dpas_rows<TYPE, 1, false, true>(xp, blob + kI2ExpertHead + tile * gu_tile, E);
     esimd::block_store<float, 8>(h + static_cast<size_t>(pair) * F + tile * 8, situ8(dot, reinterpret_cast<const float *>(blob)));
   });
-  if (next) return down_next<TYPE>(q, h, ids, w, layer, stride, F, down_off, dn_tile, ep, sum, *next);
   const int group_rows = ep.taps ? T : 1;
   return i2_trace_queue(q, "I2TiledDownK").parallel_for<I2TiledDownK<TYPE>>(
       sycl::nd_range<2>({static_cast<size_t>(T / group_rows) * topk, static_cast<size_t>(E / 16)}, {static_cast<size_t>(topk), 1}),
@@ -304,22 +272,18 @@ sycl::event i2_experts(sycl::queue &q, int T, const float *x, const int32_t *ids
 }
 
 sycl::event i2_experts_tiled(sycl::queue &q, int T, const float *x, const int32_t *ids, const float *w, const uint8_t *layer,
-                             size_t stride, int type, int E, int F, int topk, float *sum, float *scratch, int expert_count, I2ConvEpilogue ep,
-                             const I2NextAttention *next) {
+                             size_t stride, int type, int E, int F, int topk, float *sum, float *scratch, int expert_count, I2ConvEpilogue ep) {
   if (type != kI2PackNvfp4 && type != kI2PackQ8) throw std::invalid_argument("i2_experts: the type is not NVFP4 (40) or Q8_0 (8)");
   if (T < 1 || E < 64 || E % 64 || F < 64 || F % 64 || topk < 1 || topk > 8)
     throw std::invalid_argument("i2_experts: T, E or F (multiples of 64) or topk (1..8)");
   if (expert_count < topk || expert_count > kMoeMaxExperts) throw std::invalid_argument("i2_experts_tiled: invalid expert count");
   if (ep.taps && (T > 8 || ep.width != E || !ep.hist)) throw std::invalid_argument("i2_experts_tiled: invalid convolution epilogue");
-  if (next && (T != 1 || topk != 8 || E != i2res::width || !ep.taps || !next->counter || !next->queries ||
-               next->n_states < 1 || next->n_states > kI2MixMaxStates || next->states[next->n_states - 1] != sum))
-    throw std::invalid_argument("i2_experts_tiled: invalid next attention mix");
   if (T >= 16) {
     if (type == kI2PackNvfp4) return grouped_experts<kI2PackNvfp4>(q, T, x, ids, w, layer, stride, E, F, topk, sum, scratch, expert_count);
     return grouped_experts<kI2PackQ8>(q, T, x, ids, w, layer, stride, E, F, topk, sum, scratch, expert_count);
   }
-  if (type == kI2PackNvfp4) return tiled_decode<kI2PackNvfp4>(q, T, x, ids, w, layer, stride, E, F, topk, sum, scratch, ep, next);
-  return tiled_decode<kI2PackQ8>(q, T, x, ids, w, layer, stride, E, F, topk, sum, scratch, ep, next);
+  if (type == kI2PackNvfp4) return tiled_decode<kI2PackNvfp4>(q, T, x, ids, w, layer, stride, E, F, topk, sum, scratch, ep);
+  return tiled_decode<kI2PackQ8>(q, T, x, ids, w, layer, stride, E, F, topk, sum, scratch, ep);
 }
 
 }  // namespace xenithium::kernels

@@ -6,7 +6,6 @@
 
 #include "common/inkling2_conv.hpp"
 #include "common/inkling2_rms.hpp"
-#include "common/inkling2_mix.hpp"
 #include "gemm/block_scaled_dev.hpp"
 #include "gemm/inkling2_dpas.hpp"
 
@@ -16,7 +15,7 @@ namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
 class I2NormQkvK;
-template <bool FinishFfn> class I2OutputK;
+class I2OutputK;
 template <int M> class I2Q8TiledK;
 
 template <int Splits>
@@ -96,24 +95,20 @@ sycl::event i2_norm_qkv(sycl::queue &q, int T, I2Projection query, I2Projection 
   });
 }
 
-template <bool FinishFfn>
-static sycl::event q8_output(sycl::queue &q, int T, const float *x, int cols, const uint8_t *weights, I2ConvEpilogue conv, float *out,
-                             I2FfnRoute ffn, uint32_t *finish_count) {
+sycl::event i2_q8_output(sycl::queue &q, int T, const float *x, int cols, const uint8_t *weights, I2ConvEpilogue conv, float *out) {
   constexpr int R = 16, splits = 8;
   constexpr uint32_t partial_at = 8 * R * sizeof(float);
   if (T < 1 || T > 8 || conv.width % R) throw std::invalid_argument("i2_q8_output: invalid shape");
   const size_t tile_bytes = static_cast<size_t>(cols / 64) * i2_dpas_block_bytes(kI2PackQ8);
-  constexpr int tiles_per_group = FinishFfn ? 4 : 1;
   constexpr int partials_slm = 8 * R * (splits + 1) * sizeof(float);
-  const size_t wg = FinishFfn ? i2res::wg : static_cast<size_t>(T) * splits;
-  const int groups = conv.width / (tiles_per_group * R);
-  return i2_trace_queue(q, "I2OutputK").parallel_for<I2OutputK<FinishFfn>>(sycl::nd_range<1>(groups * wg, wg),
+  const size_t wg = static_cast<size_t>(T) * splits;
+  const int groups = conv.width / R;
+  return i2_trace_queue(q, "I2OutputK").parallel_for<I2OutputK>(sycl::nd_range<1>(groups * wg, wg),
       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        esimd::slm_init<FinishFfn ? i2res::ctrl_bytes : partials_slm>();
+        esimd::slm_init<partials_slm>();
         const int lid = static_cast<int>(it.get_local_id(0)), piece = lid % splits;
-        const int t = FinishFfn ? 0 : lid / splits;
-        const int tile_id = static_cast<int>(it.get_group(0)) * tiles_per_group + (FinishFfn ? lid / splits : 0);
-        const int col = tile_id * R;
+        const int t = lid / splits;
+        const int col = static_cast<int>(it.get_group(0)) * R;
         const int blocks = cols / 64, k0 = blocks * piece / splits, k1 = blocks * (piece + 1) / splits;
         const float *xp[1] = {x + static_cast<size_t>(t) * cols + k0 * 64};
         const auto *tile = weights + (col / R) * tile_bytes + k0 * i2_dpas_block_bytes(kI2PackQ8);
@@ -128,23 +123,9 @@ static sycl::event q8_output(sycl::queue &q, int T, const float *x, int cols, co
         if (T > 1) esimd::barrier();
         if (piece == 0) {
           const auto result = i2dev::conv_epilogue<R>(conv, t, col, raw, 0);
-          float *dest = out + static_cast<size_t>(t) * conv.width + col;
-          if constexpr (FinishFfn) i2dev::publish_row<R>(dest, result);
-          else esimd::block_store<float, R>(dest, result);
-        }
-        if constexpr (FinishFfn) {
-          if (i2dev::last_group(lid, groups, finish_count, 0)) i2res::ffn_row(lid, 0, ffn);
+          esimd::block_store<float, R>(out + static_cast<size_t>(t) * conv.width + col, result);
         }
       });
-}
-
-sycl::event i2_q8_output(sycl::queue &q, int T, const float *x, int cols, const uint8_t *weights, I2ConvEpilogue conv, float *out,
-                         const I2FfnRoute *ffn, uint32_t *finish_count) {
-  if (ffn) {
-    if (T != 1 || conv.width != i2res::width || !finish_count) throw std::invalid_argument("i2_q8_output: invalid fused FFN shape");
-    return q8_output<true>(q, T, x, cols, weights, conv, out, *ffn, finish_count);
-  }
-  return q8_output<false>(q, T, x, cols, weights, conv, out, {}, nullptr);
 }
 
 sycl::event i2_q8_projection(sycl::queue &q, int T, const float *x, int cols, const uint8_t *W, int rows, float *y, int stride) {
