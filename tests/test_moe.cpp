@@ -689,7 +689,7 @@ void test_a8(xenithium::Fabric &f, const Model &m, const char *tag) {
     return read16(*d.q, d.out, static_cast<size_t>(rows) * H);
   };
   char what[240];
-  for (int rows : {1, 4, 5, 8}) {
+  for (int rows : {1, 4, 5, 8, 16, 17, 32}) {  // 17 and 32: the 32-row shape, h quantised in gate_up's epilogue in two SLM passes
     const int M = k::row_shape(rows);
     const auto x = make_x(H, 900u + rows);
     const auto xb = bits_of(x);
@@ -798,8 +798,8 @@ void test_a8(xenithium::Fabric &f, const Model &m, const char *tag) {
     std::snprintf(what, sizeof what, "%s a8 rows 8 (8-row shape) == rows 0-3 and 4-7 as their own steps, bit for bit", tag);
     expect(all == parts, what);
   }
-  {  // the 32-row shape == rows 0-15 and 16-31 as their own steps, every W4A8 form (the 32-row
-     // shape's h quantised by its own launch where the 16-row shape's gate_up epilogue / down quantise it: the same bits)
+  {  // the 32-row shape == rows 0-15 and 16-31 as their own steps, every W4A8 form (the 32-row shape's gate_up epilogue
+     // quantises h in two SLM passes, the 16-row shape's in one, the other forms by their own launch / in down: the same bits)
     const auto x = make_x(H, 1800u);
     const auto xb = bits_of(x);
     d.q->memcpy(d.x, xb.data(), xb.size() * 2).wait();
