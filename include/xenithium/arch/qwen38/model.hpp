@@ -976,6 +976,7 @@ class Model {
   // for the device (encoding images on first use) and the embedding gathers read those rows; the PLE n-grams see the
   // image token there. nullptr = text only. Throws when the store has no image rows on one of the model's cards.
   void set_vision(VisionStore *v);
+  VisionStore *vision() const { return vis_; }
   bool moe_tp() const { return ms_.shape.tp; }
   StepProfile profile() const;
   // The decode step's module times under graph replay. XEN_DEC_PROFILE set (1): every recorded step graph carries a

@@ -479,6 +479,48 @@ void linear_cases(sycl::queue &q) {
   std::printf("  vit_linear: the tower's 7 shapes at 308 / 936 / 4048 patches checked (row 0 vs double, run to run)\n");
 }
 
+// An encode in parts (VisionTower::encode_advance) gives the whole encode's rows on every card at any cut, and a
+// dropped one leaves the next encode's rows unchanged. The rows are poisoned before each encode, so every one of them
+// is written by it.
+void parts_cases(xenithium::arch::VisionTower &tower, xenithium::Fabric &fab, const m::VisionConfig &vc, const m::VisionInput &in, const std::vector<void *> &dst,
+                 const std::vector<uint16_t> &whole, const std::string &key) {
+  constexpr double kOneUnitMs = 1e-3;  // shorter than any unit: every part runs one
+  constexpr double kFewUnitsMs = 4;
+  constexpr int kPartsBeforeDrop = 5;
+  const int units_min = 2 + 3 * vc.depth;  // the embedding, per block q / k / v, attention, MLP, the merger
+  const size_t bytes = whole.size() * 2;
+  auto poison = [&] {
+    for (size_t c = 0; c < fab.size(); ++c) fab.compute(c).memset(dst[c], 0xff, bytes).wait();
+  };
+  auto same_on_every_card = [&] {
+    std::vector<uint16_t> got(whole.size());
+    bool same = true;
+    for (size_t c = 0; c < fab.size(); ++c) {
+      fab.compute(c).memcpy(got.data(), dst[c], bytes).wait();
+      same = same && got == whole;
+    }
+    return same;
+  };
+  for (const double budget_ms : {kOneUnitMs, kFewUnitsMs}) {
+    poison();
+    tower.encode_begin(in, dst);
+    int parts = 1;
+    while (!tower.encode_advance(budget_ms)) ++parts;
+    const auto &t = tower.last_times();
+    CHECK(same_on_every_card() && t.parts == parts, "%s: an encode in %d parts of %.3f ms gives the whole encode's rows on every card (%d parts counted)", key.c_str(),
+          parts, budget_ms, t.parts);
+    if (budget_ms == kOneUnitMs) CHECK(parts >= units_min, "%s: parts of %.3f ms run one unit each (%d parts, at least %d units)", key.c_str(), budget_ms, parts, units_min);
+    std::printf("      in parts of %.3f ms: %d parts, %.1f ms of work\n", budget_ms, parts, t.total_ms);
+  }
+  tower.encode_begin(in, dst);
+  for (int i = 0; i < kPartsBeforeDrop; ++i) CHECK(!tower.encode_advance(kOneUnitMs), "%s: part %d of a cut encode is not its last", key.c_str(), i);
+  tower.encode_drop();
+  CHECK(!tower.encoding(), "%s: a dropped encode is not under way", key.c_str());
+  poison();
+  tower.encode(in, dst);
+  CHECK(same_on_every_card(), "%s: an encode after a dropped one gives the whole encode's rows", key.c_str());
+}
+
 void tower_cases(const std::string &gold, const std::string &model_dir, const std::string &tag) {
   const std::string di = read_all(gold + "/dec/index.json"), pi = read_all(gold + "/pp/u8.json"), ti = read_all(gold + "/tower/index.json");
   if (di.empty() || pi.empty() || ti.empty()) {
@@ -561,6 +603,7 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
               "%s: a profiled encode gives the same rows (%s) and its op kinds add up (%.2f of %.2f ms)", key.c_str(), prof == got[0] ? "same" : "differ",
               ops, p.total_ms);
       }
+      parts_cases(tower, fab, vc, in, dst, got[0], key);
       // against the fp32 tower (the truth both bf16 implementations approximate), next to the reference's own bf16 run
       const std::string want32 = read_all(gold + "/tower/" + kv.first + ".fp32");
       const float *ref = reinterpret_cast<const float *>(want.data());
@@ -737,6 +780,39 @@ void store_cases(const std::string &model_dir) {
     CHECK(s.images == 2 && s.hits == 1 && s.encoded == 1 && s.encode_ms > 0 && s.host.hash_ms > 0 && s.host.decode_ms == 2.5,
           "store stats: %llu images, %llu hits, %llu encoded, %.1f ms encode, %.3f ms hash, %.1f ms decode", static_cast<unsigned long long>(s.images),
           static_cast<unsigned long long>(s.hits), static_cast<unsigned long long>(s.encoded), s.encode_ms, s.host.hash_ms, s.host.decode_ms);
+  }
+  {  // images encoded ahead in parts: prepare() then maps without encoding; one dropped halfway is encoded by prepare()
+    constexpr double kOneUnitMs = 1e-3;
+    auto other_image = [&](int shift) {
+      xenithium::util::Image o = im;
+      for (size_t i = 0; i < o.rgb.size(); ++i) o.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(shift)) % 251);
+      m::VisionInput oin;
+      CHECK(m::preprocess(vc, o, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, oin, err), "%s", err.c_str());
+      return store.add(std::move(oin), err);
+    };
+    auto ids_of = [](const xenithium::arch::VisionStore::Lease &l) {
+      std::vector<int32_t> ids(static_cast<size_t>(l.tokens));
+      for (int i = 0; i < l.tokens; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>(l.base + i);
+      return ids;
+    };
+    const uint64_t encoded0 = store.stats().encoded;
+    const auto ahead = other_image(1), dropped = other_image(2);
+    CHECK(ahead && dropped, "store add: %s", err.c_str());
+    if (!ahead || !dropped) return;
+    std::vector<int32_t> ids = ids_of(*ahead), out(ids.size());
+    CHECK(store.encode_ahead(ids.data(), static_cast<int>(ids.size())), "an image not encoded yet is taken for the encode ahead");
+    int parts = 1;
+    while (!store.encode_advance(kOneUnitMs)) ++parts;
+    CHECK(parts > 1 && !store.encode_ahead(ids.data(), static_cast<int>(ids.size())), "the encode ahead ran in %d parts; its image is not taken again", parts);
+    store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
+    CHECK(store.stats().encoded == encoded0 + 1, "prepare() after the encode ahead encodes nothing (%llu encodes)",
+          static_cast<unsigned long long>(store.stats().encoded - encoded0));
+    ids = ids_of(*dropped), out.resize(ids.size());
+    CHECK(store.encode_ahead(ids.data(), static_cast<int>(ids.size())) && !store.encode_advance(kOneUnitMs), "a second encode ahead is under way after a part");
+    store.encode_drop();
+    store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
+    CHECK(store.stats().encoded == encoded0 + 2, "an image whose encode ahead was dropped is encoded by prepare() (%llu encodes)",
+          static_cast<unsigned long long>(store.stats().encoded - encoded0));
   }
 
   using hb = xenithium::kernels::head_bf16;

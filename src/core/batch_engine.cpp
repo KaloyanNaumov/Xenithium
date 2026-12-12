@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -1679,8 +1680,44 @@ bool BatchEngine::pf_group_leave(uint64_t id) {
   return true;
 }
 
+bool BatchEngine::inputs_wait(Req &r, double budget_ms) {
+  if (r.inputs_ready) return false;
+  const int rest = static_cast<int>(r.prompt.size() - r.prefilled);
+  if (!m_.prefill_inputs_begin(r.slot, r.prompt.data() + r.prefilled, rest)) {
+    r.inputs_ready = true;
+    return false;
+  }
+  in_pend_ = InputsPending{.id = r.id};
+  inputs_part(budget_ms);
+  return budget_ms > 0;
+}
+
+void BatchEngine::inputs_part(double budget_ms) {
+  const auto t0 = clock::now();
+  bool done = m_.prefill_inputs_advance(budget_ms);
+  while (!done && budget_ms <= 0) done = m_.prefill_inputs_advance(budget_ms);
+  const double ms = dsec(clock::now() - t0).count() * 1e3;
+  in_pend_->ms += ms;
+  ++in_pend_->parts;
+  static const bool part_log = util::env_flag("XEN_PF_LOG");  // each part of a prompt's input work
+  if (part_log)
+    std::fprintf(stderr, "pf-inputs at %.1f took %.1f ms%s\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), ms,
+                 done ? std::format(" (last; {} parts, {:.1f} ms)", in_pend_->parts, in_pend_->ms).c_str() : "");
+  if (!done) return;
+  for (auto &a : active_)
+    if (a->id == in_pend_->id) a->inputs_ready = true;
+  in_pend_.reset();
+}
+
+void BatchEngine::inputs_drop(uint64_t id) {
+  if (!in_pend_ || in_pend_->id != id) return;
+  m_.prefill_inputs_abort();
+  in_pend_.reset();
+}
+
 void BatchEngine::preempt_now(size_t i) {
   Req &r = *active_[i];
+  inputs_drop(r.id);
   if (pf_group_leave(r.id)) {
   } else if (pf_pend_.active && pf_pend_.id == r.id) {  // its split prefill call ends here
     m_.prefill_abort();
@@ -2649,6 +2686,7 @@ void BatchEngine::loop() {
       } else {
         for (size_t i = 0; i < active_.size(); ++i)
           if (active_[i]->id == id) {
+            inputs_drop(id);
             if (pf_group_leave(id)) {
             } else if (pf_pend_.active && pf_pend_.id == id) {  // its split prefill call ends here
               m_.prefill_abort();
@@ -3036,7 +3074,11 @@ void BatchEngine::loop() {
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
       const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
+      // a prompt's input work runs in parts of about prefill_part_ms while others decode, else whole
+      const double inputs_budget_ms = decoding ? cfg_.prefill_part_ms : 0;
       if (pf_hold) {
+      } else if (in_pend_) {
+        inputs_part(inputs_budget_ms);  // the next part of a prompt's input work (the call starts in a later loop)
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
           const auto ta = clock::now();
@@ -3066,6 +3108,8 @@ void BatchEngine::loop() {
           pf_pend_.active = false;
           complete(i, pf_pend_.n, pf_pend_.depth, false, pf_pend_.fit, pf_pend_.t0, pf_pend_.ms, pf_pend_.parts);
         }
+      } else if (best < active_.size() && inputs_wait(*active_[best], inputs_budget_ms)) {
+        // its prompt's input work began in parts: the call starts once it is done
       } else if (best < active_.size()) {
         const size_t i = best;
         Req &r = *active_[i];

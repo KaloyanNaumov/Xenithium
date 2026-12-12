@@ -520,6 +520,7 @@ class Model {
   // interleaved M-RoPE: 3-D positions for image rows (per-row rope rows of the prefill call), every later row of the
   // sequence at position + its delta (segment records' kSegRope, snapshots keep it). Before the first request.
   void set_vision(VisionStore *store);
+  VisionStore *vision() const { return vis_; }
   int64_t rope_delta(int slot) const { return seqs_.at(static_cast<size_t>(slot)).rope_delta; }
   // the static YaRN factor of the rotary table (1 = none; qsa_yarn_for). Arch flint keeps 1 at any context: its rotary
   // layers attend within a 513-token window and its full-attention layers have no rotary

@@ -24,6 +24,8 @@
 // prefill chunk's tokens: images not yet encoded are encoded then, and the chunk's ids are mapped for the device to
 // vocab + pool row (the embedding gather reads rows >= vocab from the pool). A Lease keeps an image's rows while its
 // request lives; rows of images without a lease are evicted least recently used first when a new image needs room.
+// The engine can also encode a prompt's images ahead of its prefill calls, in parts with other requests' decode steps
+// between them (encode_ahead / encode_advance: core::StepModel::prefill_inputs_*); prepare() then finds them encoded.
 #pragma once
 
 #include <array>
@@ -57,10 +59,12 @@ inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::gather) + 1;
 // Where one encode's wall time went, by the host clock. Always measured, with no wait the encode does not need anyway:
 // exchange_ms sums the waits for the copies of the k / v rows between the cards (each wait starts once every card has
 // written its own rows, so it times the copies alone), gather_ms is the wait for the merged rows' copies to every
-// card. build_ms is the host time oneDNN spent building kernels for a new image size.
+// card. build_ms is the host time oneDNN spent building kernels for a new image size. An encode in parts
+// (VisionTower::encode_advance) sums its parts' times: what other work ran between them is not in total_ms.
 struct EncodeTimes {
   double total_ms = 0;
   int cards = 0;  // the cards the image's rows were split over (the most over a sum of encodes)
+  int parts = 0;  // the calls it ran in (1: whole)
   double exchange_ms = 0;
   double gather_ms = 0;
   double build_ms = 0;
@@ -100,6 +104,16 @@ class VisionTower {
   // One image -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card of the fabric). Blocks until
   // written.
   void encode(const model::VisionInput &in, const std::vector<void *> &dst);
+  // The same encode in parts, so other work can run on the cards between them: encode_begin starts it (nothing runs
+  // yet; `in` must live until the encode ends), encode_advance runs about budget_ms of it in whole units (the upload
+  // and patch embedding; per block the q / k / v with their copies, the attention by query rows, the projection and
+  // MLP; the merger with its copies), at least one unit (<= 0: all of it), and returns true once dst holds the rows;
+  // encode_drop discards a started encode. The parts run the kernels of one encode on the same rows (only the
+  // attention is launched per range of query rows, which keeps each row's bits), so the rows do not depend on the cut.
+  void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst);
+  [[nodiscard]] bool encode_advance(double budget_ms);
+  void encode_drop();
+  [[nodiscard]] bool encoding() const { return job_ != nullptr; }
   double last_ms() const { return last_.total_ms; }
   const EncodeTimes &last_times() const { return last_; }
 
@@ -111,6 +125,7 @@ class VisionTower {
     int begin = 0, rows = 0;
   };
   struct QkvViews;
+  struct Job;
   void load_weights(const model::Checkpoint &ck);
   void alloc_scratch();
   void *device_alloc(int c, size_t bytes);
@@ -120,11 +135,13 @@ class VisionTower {
   QkvViews qkv_views(const Card &C, bool split) const;
   void qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &at, OpClock &ops);
   void exchange_kv(std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
-  void attend_rows(Card &C, int N, RowSlice s, const QkvViews &at);  // q of the card's rows, k / v of every row -> o of the card's rows
-  void attention_mlp_rows(Card &C, const Block &B, int N, RowSlice s, const QkvViews &at, OpClock &ops);
-  void run_blocks(int N, std::span<const RowSlice> slices, EncodeTimes &t, OpClock &ops);
+  // q of the card's rows [first, first + rows) (counted from its slice's start), k / v of every row -> o of those rows
+  void attend_rows(Card &C, int N, RowSlice s, int first, int rows, const QkvViews &at, OpClock &ops);
+  void proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops);
   void merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops);
   void gather_tokens(std::span<const RowSlice> slices, const std::vector<void *> &dst, EncodeTimes &t, OpClock &ops);
+  // the job's next unit (an attention unit: query rows [attn_row, attn_row + attn_rows) of every card's slice)
+  void run_unit(Job &j, int attn_rows);
 
   Fabric &fab_;
   model::VisionConfig vc_;
@@ -136,6 +153,7 @@ class VisionTower {
   bool xmx_attention_ = false;
   std::vector<std::unique_ptr<Card>> cards_;  // the cards the tower runs on: the fabric's first ones
   std::vector<void *> owned_;  // device allocations (released in the destructor)
+  std::unique_ptr<Job> job_;   // the encode in parts under way (null: none)
   EncodeTimes last_{};
 };
 
@@ -163,8 +181,16 @@ class VisionStore {
 
   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
   // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
-  // out may equal tokens. An id of no held image maps to the image token (logged once).
+  // out may equal tokens. An id of no held image maps to the image token (logged once). An encode ahead still under
+  // way runs to its end first.
   void prepare(const int32_t *tokens, int m, int32_t *out);
+  // Engine thread, the encode ahead of the prefill calls (core::StepModel::prefill_inputs_*): encode_ahead takes the
+  // images tokens[0, m) name that are not encoded yet (held until encoded or dropped; true = some), encode_advance
+  // runs about budget_ms of their encodes (<= 0: all of them; one log line when the last ends) and returns true once
+  // none is left, encode_drop discards what is left (those images are encoded by a later call).
+  bool encode_ahead(const int32_t *tokens, int m);
+  [[nodiscard]] bool encode_advance(double budget_ms);
+  void encode_drop();
   // Any thread: the image a virtual id names (its first id, tokens and merged grid: the M-RoPE geometry); false = none.
   bool image(int64_t id, model::MropeImage &out) const;
   // The token every id-based input (PLE n-grams, penalties) reads at an image position.
@@ -203,6 +229,15 @@ class VisionStore {
   };
   int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
   void release(uint64_t key);
+  struct EncodeLog;
+  // The images tokens[0, m) name that are not encoded and not in `held` yet, appended to it; each gets a reference
+  // (held while it encodes outside the lock).
+  void collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held);
+  std::vector<void *> rows_of(int64_t row) const;  // every card's pool at a pool row
+  // Starts the tower on the held image `key`
+  void begin_encode(uint64_t key);
+  // The tower's encode of `key` ended: the entry is encoded, its reference dropped, the times into the stats and log
+  void encoded(uint64_t key, EncodeLog &log);
 
   Fabric &fab_;
   std::unique_ptr<VisionTower> tower_;
@@ -216,6 +251,8 @@ class VisionStore {
   uint64_t tick_ = 0;
   Stats stats_;
   bool warned_ = false;
+  std::vector<uint64_t> ahead_;          // the images of the encode ahead still to encode; the first may be in the tower
+  std::unique_ptr<EncodeLog> ahead_log_;  // what it encoded so far
 };
 
 }  // namespace xenithium::arch
