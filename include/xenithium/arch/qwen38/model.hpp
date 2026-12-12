@@ -283,7 +283,7 @@ struct ModelOptions {
   // Prefill: rows per prefill chunk (a multiple of 4; sizes the chunk buffers, allocated
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
-  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 or 6 q
+  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 6, 8 or 12 q
   // heads per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
   // for that many rows are allocated before the KV pool.
