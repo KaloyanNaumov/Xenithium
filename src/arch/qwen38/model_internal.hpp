@@ -81,10 +81,10 @@ struct Model::Card {
     kernels::GdnRowsScratch gdn;         // the many-row GDN
     kernels::PairRowsWire pw;            // chunk-sized two-card sums (GDN, QSA)
     kernels::PairSplit split;            // the same sums split over the cards, from 64 rows
-    kernels::PairSplit lane[kPfLanesMax];  // the split per lane (its own recv and flag lines; lane 0 = split)
+    kernels::PairSplit lane[kPfLaneBufs];  // the split per lane (its own recv and flag lines; lane 0 = split)
     // the QSA selection shared by owner rows, a flag line of its own per lane (on the lane's line, a peer's next write
     // could land before this card read the out projection's flag value: a wait on == seq)
-    kernels::PairSplit sel[kPfLanesMax];
+    kernels::PairSplit sel[kPfLaneBufs];
     // The split sums' flag lines (pf.split's): [0] the launches' (the lines pf.split names at load), [1 + i] prompt-call
     // graph flag set i (Model::pf_flag_set). A recorded graph replays its sequence numbers, so it owns its lines: a
     // line then only ever holds that graph's numbers (or 0), and its first wait never matches the line's old value.
@@ -288,6 +288,8 @@ struct Model::PfRun {
   // Model::pf_layers_owner: the call's rows by owner, in lanes. Empty: every card holds every row.
   struct Lane {
     int r0 = 0, m = 0;         // the call's rows [r0, r0 + m)
+    int slot = 0;              // the slot whose state the lane's rows run on (a merged call: one slot per lane)
+    int64_t pos = 0;           // absolute position of the lane's first row
     int w0 = 0;                // its first slice record in Pf::lane_words
     int gp0 = 0;               // the slot's GDN parity as the lane's rows start (each lane commits as a call does)
     int pend_kind = -1;        // the module sum the lane's next mixer combines: -1 none, 0 GDN, 1 QSA, 2 MoE
@@ -295,6 +297,13 @@ struct Model::PfRun {
     uint32_t share_seq = 0;    // the lane's last share's
   };
   std::vector<Lane> lanes;
+  bool merged = false;         // one lane per sequence (Model::prefill_begin(PrefillSeg *, count))
+  // PF_FUSED: the lanes above are GROUPS of members (pfm::fuse); `members` are the per-prompt lanes (empty unless merged: then
+  // the lanes themselves are the members) and groups[j] names lane j's member range.
+  bool fused = false;
+  std::vector<Lane> members;
+  std::vector<pfm::Group> groups;
+  pfm::Plan plan;
   int moe_lanes = 1;           // the lanes one MoE call spans (pf_lanes_moe)
   // The MoE input by owner (W4A8 blocks): each row's owner routes it and quantises it to int8 after its MLP mixer, and
   // shares the routing and the int8 row instead of the bf16 one (pf_lane_mixers, kernels::moe_rows_route).

@@ -1540,8 +1540,23 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
 
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
-                   int wire_parity, bf16 *out, std::optional<int64_t> bound) {
-  if (m < 1 || pos0 + m > c.max_tokens) throw std::invalid_argument("qsa_rows: rows / capacity");
+                   int wire_parity, bf16 *out, std::optional<int64_t> bound, std::span<const QsaMember> mem) {
+  // PF_FUSED: with `mem` the call's m rows are several members' rows; the projections and the o / pair stages run once over all of
+  // them, each member's prep / attention / merge on its own words and position (the members run one after the other, like the lanes did)
+  const bool group = !mem.empty();
+  if (m < 1 || (!group && pos0 + m > c.max_tokens)) throw std::invalid_argument("qsa_rows: rows / capacity");
+  if (group && bound) throw std::invalid_argument("qsa_rows: a fused group takes no bound");
+  if (group && (rs.call_part != QsaRowsPart::all || (rs.between && rs.sel_hi > rs.sel_lo)))
+    throw std::invalid_argument("qsa_rows: a fused group takes no owner selection (its members select nothing)");
+  if (group) {
+    int sum = 0;
+    for (const QsaMember &mb : mem) {
+      if (mb.rel != sum || mb.m < 1 || !mb.words || mb.pos0 < 0 || mb.pos0 + mb.m > c.max_tokens || (mb.pos0 + mb.m) / kQsaCompress > kQsaTopBlocks)
+        throw std::invalid_argument("qsa_rows: a fused group's members are contiguous, in the cache and select-free (end <= 512 blocks)");
+      sum += mb.m;
+    }
+    if (sum != m) throw std::invalid_argument("qsa_rows: a fused group's members must add up to the call's rows");
+  }
   if (bound && (*bound < pos0 + m || *bound > c.max_tokens)) throw std::invalid_argument("qsa_rows: the bound must hold the call's rows and fit the cache");
   check_heads(s, "qsa_rows");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("qsa_rows: a wire is needed exactly with more than one card");
@@ -1557,8 +1572,6 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
   if (rs.call_part != QsaRowsPart::all && !owner) throw std::invalid_argument("qsa_rows: a call in two parts needs the owner selection");
   const bool first_part = rs.call_part != QsaRowsPart::rest, last_part = rs.call_part != QsaRowsPart::select;
-  // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
-  const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
   QsaEvents e;
   // prefill profiling (rs.trace): each launch's event under its stage
   auto traced = [&](QsaStage stage, const sycl::event &ev) {
@@ -1572,6 +1585,31 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     e.qkv = e.idx;
     traced(QsaStage::projections, e.idx);
   }
+  const QsaMember one{0, m, words, pos0};
+  const std::span<const QsaMember> members = group ? mem : std::span<const QsaMember>(&one, 1);
+  const std::optional<int64_t> bound0 = bound;
+  const QsaRowsScratch rs0 = rs;
+  const bool split = s.kv_ways() > 1;  // (after the loop: the pair's one combine)
+  for (const QsaMember &mb : members) {  // (a call of one member: the loop runs once on the call's own rows and names)
+  const int m = mb.m;
+  const int32_t *const words = mb.words;
+  const int64_t pos0 = mb.pos0;
+  const std::optional<int64_t> bound = group ? std::nullopt : bound0;
+  QsaRowsScratch rs = rs0;  // the member's rows of the call's buffers
+  {
+    const size_t rel = static_cast<size_t>(mb.rel);
+    rs.y += rel * w.qkv.n;
+    rs.yi += rel * w.idx.n;
+    rs.attn += rel * s.o_k();
+    if (group && rs.pend) {
+      const size_t pw = rel * static_cast<size_t>(s.hq()) * kQsaPairWords;
+      rs.pend += pw;
+      if (rs.pair.inbox) rs.pair.inbox += pw;
+      if (rs.pair.peer_inbox) rs.pair.peer_inbox += pw;
+    }
+  }
+  // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
+  const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
   // prep over the chunk: every row's K / V / compressed keys are in the cache before any row reads
   QsaScratch v = sc;
   v.y = rs.y;
@@ -1628,7 +1666,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // (attn's kWhole): one launch over the call's rows after every select, no partials and no fold. With the decode's
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
-  const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
+  const bool whole = split && tpw != 1;
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
     throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 8 or 6 q heads per kv head without the split by tokens (this card: " +
                                 std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
@@ -1652,6 +1690,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     u.pend = rs.pend, u.pair = rs.pair, u.pair_parity = rs.pair_parity;
     e.attn = traced(QsaStage::attention, attn_kv(q, s, m, c, all, u, kQsaSplitPfTiles));
   }
+  }  // the member loop
   // the split: one combine of the pair's states over the call's rows
   if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, rs.attn));
   if (wire && wire->split && wire->send) {
