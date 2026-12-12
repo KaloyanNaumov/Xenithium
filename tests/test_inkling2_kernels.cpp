@@ -409,6 +409,38 @@ std::vector<float> run(const Tiny &t, const std::vector<int32_t> &ids, int T) {
 
 bool same(const std::vector<float> &a, const std::vector<float> &b) { return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * 4); }
 
+// The verify path of xenithium-inkling2-quality --parity: a prompt chunk of `pre` rows, then windows of T rows. Each
+// window first runs with wrong ids after its first row (a rejected draft), then again with the true ids at the same
+// position. The logits of the second runs.
+std::vector<float> run_rejected(const Tiny &t, const std::vector<int32_t> &ids, int pre, int T) {
+  RefModel m(t.d, t.w);
+  const int n = static_cast<int>(ids.size()), V = t.d.vocab;
+  std::vector<float> logits(static_cast<size_t>(n) * V);
+  m.forward(ids.data(), pre, 0, logits.data(), pre);
+  std::vector<int32_t> wrong(static_cast<size_t>(T));
+  for (int p = pre; p < n; p += T) {
+    const int rows = std::min(T, n - p);
+    wrong[0] = ids[static_cast<size_t>(p)];
+    for (int i = 1; i < rows; ++i) wrong[static_cast<size_t>(i)] = (ids[static_cast<size_t>(p + i)] + 5 * i) % V;
+    m.forward(wrong.data(), rows, p, &logits[static_cast<size_t>(p) * V], rows);
+    m.forward(ids.data() + p, rows, p, &logits[static_cast<size_t>(p) * V], rows);
+  }
+  return logits;
+}
+
+// A rejected verify window leaves no state behind: the window KV ring (16 cells), the relative table (8) and the
+// convolution histories (16 slots) are crossed twice, with windows that start at every offset of the ring.
+void test_rejected_windows() {
+  Tiny t;
+  const int n = 45, V = t.d.vocab;
+  std::vector<int32_t> ids(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>((i * 11 + 5) % V);
+  const std::vector<float> one = run(t, ids, 1);
+  check(same(one, run_rejected(t, ids, 5, 8)), "verify windows of 8 after a rejected draft == single rows, bit for bit");
+  check(same(one, run_rejected(t, ids, 3, 7)), "verify windows of 7 after a rejected draft == single rows, bit for bit");
+  check(same(one, run_rejected(t, ids, 1, 2)), "verify windows of 2 after a rejected draft == single rows, bit for bit");
+}
+
 void test_model() {
   Tiny t;
   const int n = 28, V = t.d.vocab;  // past the window ring's 16 cells, the relative table and the convolution histories
@@ -491,6 +523,7 @@ void test_model() {
 }  // namespace
 
 int main() {
+  test_rejected_windows();
   test_formats();
   test_nvfp4();
   test_q8_0();

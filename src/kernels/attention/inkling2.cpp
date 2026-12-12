@@ -190,7 +190,7 @@ sycl::event i2_attn(sycl::queue &q, const I2AttnShape &shape, int T, int64_t pos
   const float scale = 0.08838834764831845f;  // 1 / sqrt(128)
   float *part = scratch;
 
-  // The pieces. A row with fewer keys than the launch's largest row leaves its last pieces empty.
+  // The pieces. A row with fewer pieces than the launch's largest row leaves its last pieces empty.
   q.parallel_for<I2AttnPartK>(sycl::nd_range<1>(static_cast<size_t>(T) * Hkv * S, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const int s = static_cast<int>(gid % S);
@@ -199,8 +199,12 @@ sycl::event i2_attn(sycl::queue &q, const I2AttnShape &shape, int T, int64_t pos
     const int p = p0 + r;
     const int lo = global ? 0 : (p - window + 1 > 0 ? p - window + 1 : 0);
     const int nk = p - lo + 1;
-    const int len = (nk + S - 1) / S;
-    const int t0 = lo + s * len;
+    // The row's own piece count, as a call of this row alone has it: a row's bits do not depend on the call's other
+    // rows. S (the call's largest row) is not less; the pieces past the row's count stay empty and merge as zeros.
+    const int nr = (nk + kI2AttnSplitKeys - 1) / kI2AttnSplitKeys;
+    const int Sr = nr < 1 ? 1 : nr > S ? S : nr;
+    const int len = (nk + Sr - 1) / Sr;
+    const int t0 = s < Sr ? lo + s * len : p + 1;
     const int t1 = t0 + len < p + 1 ? t0 + len : p + 1;
     const size_t hrow = static_cast<size_t>(r) * Hq + static_cast<size_t>(g) * kG;
     const vd q0 = esimd::block_load<float, kD>(qout + hrow * kD);

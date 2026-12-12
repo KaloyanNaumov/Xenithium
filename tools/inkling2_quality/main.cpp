@@ -4,7 +4,9 @@
 //       Full-vocabulary KLD against llama.cpp's BF16 base, by Basalt's rule: per chunk reset the model, prefill positions
 //       0..255, score the teacher-forced positions 256..510 against tokens 257..511. --verify-width T scores windows of
 //       T causal rows (1 = plain decode). --parity runs each window twice (first with wrong ids after its first row, as a
-//       rejected draft, then with the true ids from the same position) and compares the logits with a T = 1 pass.
+//       rejected draft, then with the true ids from the same position). It compares the logits bit for bit with the same
+//       windows without the rejected runs (rollback; exit 1 when a row differs), and with a T = 1 pass (width; exit 2
+//       when only a top-1 pick differs). --rows-log also lists each row that differs.
 //   --model PACK.basalt --kld-base FILE.kld --compare-host N
 //       Runs the first N tokens of chunk 0 on the card and on the FP32 host reference. Prints the largest difference of
 //       the DSpark taps (visit 5, 23, 41 inputs, the head input) and of the logits per row. Device bring-up.
@@ -136,9 +138,9 @@ int run_kld(const Args &a, Model &m, const KldFile &kld) {
   if (log) std::fprintf(log, "chunk\tposition\ttrue_id\tnll_ref\tnll_cand\tkld\ttop_ref\ttop_cand\tdlogp_top\n");
 
   std::vector<KldRowScore> scores;
-  std::vector<float> logits, plain;
-  double parity_max = 0;
-  long parity_flips = 0;
+  std::vector<float> logits, plain, clean;
+  double parity_max = 0, rollback_max = 0;
+  long parity_flips = 0, rollback_rows = 0;
   const double t0 = now_s();
   for (int c = 0; c < chunks; ++c) {
     const std::span<const int32_t> toks = kld.tokens(c);
@@ -154,13 +156,29 @@ int run_kld(const Args &a, Model &m, const KldFile &kld) {
                      s.dlogp_top);
     }
     if (a.parity) {
+      // Rollback: the same windows without the rejected runs. The kernels and inputs are the same, so any difference
+      // is state that a rejected window left behind.
+      m.reset();
+      prefill(m, toks.data(), first);
+      score_rows(m, toks, first, rows, a.verify_width, false, clean);
+      // Width: single rows. The dense and head kernels tile T = 1 and T > 1 calls differently, so the bits can differ.
       m.reset();
       prefill(m, toks.data(), first);
       score_rows(m, toks, first, rows, 1, false, plain);
       for (int r = 0; r < rows; ++r) {
-        const float *x = logits.data() + static_cast<size_t>(r) * vocab, *y = plain.data() + static_cast<size_t>(r) * vocab;
-        for (int i = 0; i < vocab; ++i) parity_max = std::max(parity_max, static_cast<double>(std::fabs(x[i] - y[i])));
-        parity_flips += first_argmax(x, vocab) != first_argmax(y, vocab);
+        const size_t at = static_cast<size_t>(r) * vocab;
+        const float *x = logits.data() + at, *y = plain.data() + at, *z = clean.data() + at;
+        double row_max = 0;
+        for (int i = 0; i < vocab; ++i) {
+          parity_max = std::max(parity_max, static_cast<double>(std::fabs(z[i] - y[i])));
+          row_max = std::max(row_max, static_cast<double>(std::fabs(x[i] - z[i])));
+        }
+        rollback_max = std::max(rollback_max, row_max);
+        rollback_rows += std::memcmp(x, z, static_cast<size_t>(vocab) * sizeof(float)) != 0;
+        parity_flips += first_argmax(z, vocab) != first_argmax(y, vocab);
+        if (log && (row_max > 0 || first_argmax(z, vocab) != first_argmax(y, vocab)))
+          std::fprintf(log, "# parity chunk %d position %d: rollback max %.6g, width top-1 %d vs %d\n", c, first + r, row_max,
+                       first_argmax(z, vocab), first_argmax(y, vocab));
       }
     }
     const xenithium::eval::KldSummary s = xenithium::eval::kld_summarize(scores);
@@ -177,8 +195,12 @@ int run_kld(const Args &a, Model &m, const KldFile &kld) {
   std::printf("Basalt 3090 FE, 20 chunks, its Q8_1 activations: KLD mean 0.00256466 median 0.0010152 p99 0.0249223 max 0.373693, top-1 97.7647%%, "
               "PPL 7.67619, reference PPL 7.64597\n");
   if (a.parity) {
-    std::printf("parity vs T = 1 after a rejected window: max |dlogit| %.6g, top-1 changes %ld of %zu rows\n", parity_max, parity_flips, s.rows);
-    if (parity_flips) return 1;
+    std::printf("rollback: T = %d windows after a rejected window vs the same windows without: %ld of %zu rows differ, max |dlogit| %.6g\n",
+                a.verify_width, rollback_rows, s.rows, rollback_max);
+    std::printf("width: T = %d windows vs T = 1: max |dlogit| %.6g, top-1 changes %ld of %zu rows\n", a.verify_width, parity_max,
+                parity_flips, s.rows);
+    if (rollback_rows) return 1;  // a rejected window left state behind
+    if (parity_flips) return 2;   // no rollback fault: the T = 1 and T > 1 kernels round differently
   }
   return 0;
 }

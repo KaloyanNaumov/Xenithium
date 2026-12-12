@@ -52,6 +52,12 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTI
 # already orders, so the fast floating point may give the same bits there. No GPU gate has shown that yet.
 # XENITHIUM_W8_FP_FAST=ON compiles the two files on the fast floating point, to run that gate on it and to measure the
 # difference. Keep it OFF for a build that serves until the gate passes with it ON.
+# The Inkling 2 kernels are compiled with -fp-model=precise for the same reason: the dense and head kernels have a T = 1
+# instance and a T > 1 instance, and a verify window's rows must have the bits of single-row decode
+# (xenithium-inkling2-quality --parity).
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gemm/block_scaled.cpp ${CMAKE_CURRENT_SOURCE_DIR}/head/inkling2.cpp
+                            ${CMAKE_CURRENT_SOURCE_DIR}/moe/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/attention/inkling2.cpp
+                            ${CMAKE_CURRENT_SOURCE_DIR}/residual/inkling2.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 option(XENITHIUM_W8_FP_FAST "The 8-bit expert kernels without -fp-model=precise (an experiment: gate xenithium-test-moe-fp8 first)" OFF)
 if(NOT XENITHIUM_W8_FP_FAST)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_fp8.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_i8.cpp
