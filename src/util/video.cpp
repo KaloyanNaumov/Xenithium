@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <span>
+#include <string_view>
 
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/json.hpp"
@@ -60,6 +61,41 @@ std::string on_path(const std::string &name) {
     if (!dir.empty() && executable(dir + "/" + name)) return dir + "/" + name;
     a = b + 1;
   }
+  return {};
+}
+
+// The one protocol the memfd input needs (ISSUE-9 item 3): the bytes sit in a memory file at fd 3 and are read
+// as /proc/self/fd/3 through the file protocol. ffmpeg allows every input protocol by default, which leaves the
+// network protocols (http, https, tcp, tls, udp, ...) and the nested-read protocols (concat:, data:, crypto:,
+// ...) open to the uploaded bytes; only "file" is allowed here.
+constexpr const char kProtocolWhitelist[] = "file";
+
+// The demuxer to force from the container's magic (ISSUE-9 item 3), so ffmpeg never autodetects a playlist
+// demuxer (hls, dash, concat) that would open nested files or URLs from the uploaded bytes: only single-file
+// containers, each mapped to its one demuxer. Empty when the bytes are none of them; the caller then refuses
+// the input before spawning ffmpeg. (ffmpeg's own -format_whitelist option restricts demuxers too, but only on
+// the versions that have it; forcing -f works on every ffmpeg the engine can find.)
+std::string forced_demuxer(std::string_view b) {
+  if (b.size() < 8) return {};
+  const auto *p = reinterpret_cast<const unsigned char *>(b.data());
+  // MP4 / MOV / 3GP / M4V: an ISO-BMFF first box ("....ftyp") or a classic QuickTime first box.
+  if (b.compare(4, 4, "ftyp") == 0) return "mov";
+  for (const char *cc : {"moov", "mdat", "free", "skip", "wide", "pnot"})
+    if (b.compare(4, 4, cc) == 0) return "mov";
+  // WebM / MKV: the EBML header.
+  if (p[0] == 0x1A && p[1] == 0x45 && p[2] == 0xDF && p[3] == 0xA3) return "matroska";
+  // AVI: "RIFF" + size + "AVI ".
+  if (b.size() >= 12 && b.compare(0, 4, "RIFF") == 0 && b.compare(8, 4, "AVI ") == 0) return "avi";
+  // Ogg: "OggS".
+  if (b.compare(0, 4, "OggS") == 0) return "ogg";
+  // FLV: "FLV" + version 1.
+  if (b.compare(0, 3, "FLV") == 0 && p[3] == 1) return "flv";
+  // MPEG-TS: the 0x47 sync byte at the start of every 188-byte packet.
+  if (p[0] == 0x47 && b.size() >= 189 && p[188] == 0x47) return "mpegts";
+  // ASF / WMV / WMA: the ASF header object's GUID (mixed-endian).
+  static const unsigned char kAsf[16] = {0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+                                         0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x35};
+  if (b.size() >= 16 && std::memcmp(p, kAsf, 16) == 0) return "asf";
   return {};
 }
 
@@ -224,15 +260,23 @@ bool find_video_tools(const std::string &ffmpeg, VideoTools &out, std::string &w
 }
 
 bool probe_video(const std::string &bytes, const VideoTools &tools, double timeout_s, VideoInfo &out, std::string &err) {
+  const std::string demuxer = forced_demuxer(bytes);
+  if (demuxer.empty()) return err = "not a readable video: unsupported container", false;
   Fd mf;
   if (!memfile(bytes, mf, err)) return false;
   const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
   std::string text, tail;
   bool ok = false;
-  const std::vector<std::string> argv = {tools.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+  const std::vector<std::string> argv = {tools.ffprobe,
+                                         "-v", "error",
+                                         "-protocol_whitelist", kProtocolWhitelist,
+                                         "-f", demuxer,
+                                         "-select_streams", "v:0",
+                                         "-show_entries",
                                          "stream=codec_name,width,height,nb_frames,avg_frame_rate,r_frame_rate,duration:"
                                          "stream_side_data=rotation:format=duration",
-                                         "-of", "json", "/proc/self/fd/3"};
+                                         "-of", "json",
+                                         "/proc/self/fd/3"};
   if (!run(argv, mf.fd, deadline, [&](const char *p, size_t n) { text.append(p, n); return text.size() < (1u << 20); }, tail, ok, err)) return false;
   json::Value v;
   if (!ok || !json::parse(text, v)) return err = "not a readable video" + (tail.empty() ? std::string() : ": " + last_line(tail)), false;
@@ -263,13 +307,22 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
                          const std::function<bool(size_t, Image &&)> &on_frame, size_t &delivered, std::string &err) {
   delivered = 0;
   if (indices.empty()) return true;
+  const std::string demuxer = forced_demuxer(bytes);
+  if (demuxer.empty()) return err = "not a readable video: unsupported container", false;
   Fd mf;
   if (!memfile(bytes, mf, err)) return false;
   std::string sel = "select=";
   append_select_sum(indices, sel);
-  const std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "/proc/self/fd/3",
-                                         "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", sel, "-fps_mode", "passthrough",
-                                         "-sws_flags", "bicubic", "-pix_fmt", "rgb24", "-c:v", "ppm", "-f", "image2pipe", "-"};
+  const std::vector<std::string> argv = {tools.ffmpeg,
+                                         "-nostdin", "-hide_banner", "-loglevel", "error",
+                                         "-protocol_whitelist", kProtocolWhitelist,
+                                         "-f", demuxer,
+                                         "-i", "/proc/self/fd/3",
+                                         "-map", "0:v:0", "-an", "-sn", "-dn",
+                                         "-vf", sel,
+                                         "-fps_mode", "passthrough",
+                                         "-sws_flags", "bicubic", "-pix_fmt", "rgb24",
+                                         "-c:v", "ppm", "-f", "image2pipe", "-"};
   const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
   // incremental binary PPM reader: "P6" ws W ws H ws 255 one-ws, then W x H x 3 bytes
   std::string buf;

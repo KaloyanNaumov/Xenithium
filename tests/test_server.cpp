@@ -3486,7 +3486,10 @@ void test_images(const std::string &tokdir) {
   media.pad = tok.token_id("<|image_pad|>");
   const int32_t vs = tok.token_id("<|vision_start|>"), ve = tok.token_id("<|vision_end|>");
   Running r;
-  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  // the fetcher's SSRF gate refuses loopback; the local file server below is on loopback, so this test server (only) uses the gate's test seam
+  xenithium::util::FetchOptions fetch_seam;
+  fetch_seam.ssrf_test_loopback = true;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab, &fetch_seam);
   int st = 0;
   const auto v2 = post(r.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Compare\"}," + img_obj + "," + img_in), &st);
   if (st != 200) std::printf("  two images: %s\n", json::dump(v2).c_str());

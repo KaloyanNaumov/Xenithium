@@ -266,6 +266,52 @@ void mrope_cases(const std::string &dir) {
   std::printf("  mrope: %d rows (an image + a video of %zu frames) == the reference's positions, delta %lld\n", n, frames, static_cast<long long>(delta));
 }
 
+// ISSUE-9 item 3: the video bytes reach ffmpeg untrusted. A malicious playlist/concat input must be refused (no
+// nested playlist/concat reads: only the file protocol is whitelisted, and only a single-file container's demuxer
+// is ever forced), while the normal memfd path still decodes.
+void security_cases() {
+  u::VideoTools tools;
+  std::string why;
+  if (!u::find_video_tools("ffmpeg", tools, why)) {
+    std::printf("  video security: %s (skipped)\n", why.c_str());
+    return;
+  }
+  const std::string hls = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nfile:///etc/hostname\n#EXT-X-ENDLIST\n";
+  const std::string ffconcat = "ffconcat version 1.0\nfile '/etc/hostname'\n";
+  const std::string spoof = std::string("\0\0\0\0ftypisom", 12) + hls;  // playlist bytes behind an MP4 magic box
+  u::VideoInfo vi;
+  std::string err;
+  const std::vector<int64_t> one = {0};
+  for (const std::string &m : {hls, ffconcat, spoof}) {
+    CHECK(!u::probe_video(m, tools, 10, vi, err), "security: probe accepted a malicious playlist/concat input (%s)", err.c_str());
+    size_t got = 99;
+    const bool d = u::decode_video_frames(m, tools, one, 10, [](size_t, u::Image &&) { return true; }, got, err);
+    CHECK(!d, "security: decode accepted a malicious playlist/concat input");
+  }
+  // the normal memfd path still works: a fresh clip, probed and decoded through the memory file
+  constexpr int kFrames = 10;
+  const std::string clip = (std::filesystem::temp_directory_path() / ("xen-sec-video-" + std::to_string(::getpid()) + ".mp4")).string();
+  const std::string cmd = "'" + tools.ffmpeg + "' -nostdin -loglevel error -y -f lavfi -i testsrc2=size=32x32:rate=25:duration=" +
+                          std::to_string(static_cast<double>(kFrames) / 25) + " -c:v mpeg4 -q:v 5 '" + clip + "'";
+  const int rc = std::system(cmd.c_str());
+  const std::string bytes = read_all(clip);
+  std::filesystem::remove(clip);
+  CHECK(rc == 0 && !bytes.empty(), "security: ffmpeg made the %d-frame clip (exit %d)", kFrames, rc);
+  if (bytes.empty()) return;
+  CHECK(u::probe_video(bytes, tools, 30, vi, err) && vi.width == 32 && vi.height == 32 && vi.total_frames > 0,
+        "security: probe of a normal clip (%dx%d, %lld frames, %s)", vi.width, vi.height, static_cast<long long>(vi.total_frames), err.c_str());
+  std::vector<int64_t> want = {0, 4, kFrames - 1};
+  size_t got = 0;
+  int dims_bad = 0;
+  const bool ok = u::decode_video_frames(bytes, tools, want, 30,
+                                         [&](size_t, u::Image &&im) {
+                                           dims_bad += im.w != 32 || im.h != 32;
+                                           return true;
+                                         },
+                                         got, err);
+  CHECK(ok && got == want.size() && dims_bad == 0, "security: %zu of %zu frames decoded through the memfd path (%s)", got, want.size(), err.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -279,6 +325,7 @@ int main(int argc, char **argv) {
   golden_cases(dir, tokdir);
   mrope_cases(dir + "/mrope");
   long_video_cases();
+  security_cases();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

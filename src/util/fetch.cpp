@@ -1,11 +1,14 @@
 // Xenithium · media URLs: data: in place, http(s) GET with redirects, size cap and timeout. Written for
 // this engine (POSIX sockets; TLS by util/tls).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/util/fetch.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -13,6 +16,7 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 
@@ -48,14 +52,13 @@ bool wait_fd(int fd, short ev, Clock::time_point deadline) {
   }
 }
 
-// A non-blocking connected socket to host:port within the deadline.
-bool dial(const std::string &host, const std::string &port, Clock::time_point deadline, Fd &s, std::string &err) {
-  addrinfo hints{}, *res = nullptr;
-  hints.ai_socktype = SOCK_STREAM;
-  if (const int r = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res); r != 0)
-    return err = "cannot resolve " + host + ": " + gai_strerror(r), false;
+// A non-blocking connected socket to one of the addresses already resolved and already vetted by the gate below
+// (resolve_allowed), within the deadline. Nothing here resolves a name: the connection goes to the address that was
+// checked, so a second answer for the same name cannot swap it (the pinned-IP rule). `host` only names the peer in
+// the error message.
+bool dial(const std::vector<addrinfo *> &allowed, const std::string &host, Clock::time_point deadline, Fd &s, std::string &err) {
   std::string last = "no address";
-  for (addrinfo *a = res; a; a = a->ai_next) {
+  for (addrinfo *a : allowed) {
     s.fd = ::socket(a->ai_family, a->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a->ai_protocol);
     if (s.fd < 0) continue;
     int rc = ::connect(s.fd, a->ai_addr, a->ai_addrlen);
@@ -75,8 +78,7 @@ bool dial(const std::string &host, const std::string &port, Clock::time_point de
     ::close(s.fd);
     s.fd = -1;
   }
-  ::freeaddrinfo(res);
-  if (s.fd < 0) return err = "cannot connect to " + host + ":" + port + ": " + last, false;
+  if (s.fd < 0) return err = "cannot connect to " + host + ": " + last, false;
   return true;
 }
 
@@ -189,6 +191,164 @@ struct Dechunk {
   }
 };
 
+// ---- the SSRF gate --------------------------------------------------------------------------------------------------
+// A media URL is chosen by whoever sent the request, so its host must not be a way into the network this server sits
+// on. Before a connection is made the host is resolved and every address it answers with is checked; the connection
+// then goes to one of those checked addresses (pinned: the name is not resolved a second time, so a later answer
+// cannot swap it). The same check runs again on every redirect hop, so a public host cannot lead to an internal one.
+// Refused, for IPv4 and IPv6 alike: loopback, private (RFC1918), link-local, CGNAT (RFC6598), unique-local
+// (RFC4193), multicast, the unspecified / reserved / documentation / benchmarking space, and the cloud metadata
+// addresses (169.254.169.254, 100.100.100.200 inside CGNAT, fd00:ec2::254 inside unique-local). The IPv4 carried
+// inside an IPv6 address is checked as IPv4: ::ffff:0:0/96 (mapped), ::/96 (compatible), 64:ff9b::/96 (NAT64) and
+// 2002::/16 (6to4). An address is only ever connected to after it passed, and a host whose every address is refused
+// is refused.
+
+// One refusal: the class an address falls in when the gate refuses it ("" = the gate allows a connection to it),
+// and whether that class is loopback, the only class FetchOptions::ssrf_test_loopback lifts so the gate's own tests
+// can fetch from a local server (nothing in the server, its command line or its environment sets that field).
+struct Refusal {
+  std::string why;
+  bool loopback = false;
+  bool refused() const { return !why.empty(); }
+};
+
+// The IPv4 class an address falls in when the gate refuses it. `be` is in network byte order, so the octets are read
+// as bytes and never as a number (no endianness to get wrong).
+Refusal v4_refusal(uint32_t be) {
+  const uint8_t *b = reinterpret_cast<const uint8_t *>(&be);
+  const uint32_t a = b[0], c = b[1];
+  if (a == 0) return {"the unspecified address (0.0.0.0/8)"};
+  if (a == 10) return {"a private address (10.0.0.0/8, RFC1918)"};
+  if (a == 100 && (c & 0xc0) == 0x40) return {"a CGNAT address (100.64.0.0/10, RFC6598)"};
+  if (a == 127) return {"a loopback address (127.0.0.0/8)", true};
+  if (a == 169 && c == 254)
+    return (b[2] == 169 && b[3] == 254) ? Refusal{"a cloud metadata address (169.254.169.254)"}
+                                        : Refusal{"a link-local address (169.254.0.0/16, RFC3927)"};
+  if (a == 172 && c >= 16 && c <= 31) return {"a private address (172.16.0.0/12, RFC1918)"};
+  if (a == 192 && c == 0 && b[2] == 2) return {"a documentation address (192.0.2.0/24, TEST-NET-1)"};
+  if (a == 192 && c == 0 && b[2] == 0) return {"a reserved address (192.0.0.0/24, IETF protocol assignments)"};
+  if (a == 192 && c == 88 && b[2] == 99) return {"a deprecated 6to4 relay anycast (192.88.99.0/24, RFC7526)"};
+  if (a == 192 && c == 168) return {"a private address (192.168.0.0/16, RFC1918)"};
+  if (a == 198 && (c == 18 || c == 19)) return {"a benchmarking address (198.18.0.0/15, RFC2544)"};
+  if (a == 198 && c == 51 && b[2] == 100) return {"a documentation address (198.51.100.0/24, TEST-NET-2)"};
+  if (a == 203 && c == 0 && b[2] == 113) return {"a documentation address (203.0.113.0/24, TEST-NET-3)"};
+  if (a >= 224 && a <= 239) return {"a multicast address (224.0.0.0/4)"};
+  if (a >= 240) return {"a reserved address (240.0.0.0/4, including broadcast)"};
+  return {};
+}
+
+// The IPv6 class an address falls in when the gate refuses it. The IPv4 inside a v6 address is not looked at here:
+// address_refusal checks that part with v4_refusal first.
+Refusal v6_refusal(const uint8_t *b) {
+  bool tail_zero = true;
+  for (int i = 0; i < 15; ++i)
+    if (b[i] != 0) tail_zero = false;
+  if (tail_zero && b[15] == 0) return {"the unspecified address (::)"};
+  if (tail_zero && b[15] == 1) return {"a loopback address (::1)", true};
+  if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return {"a link-local address (fe80::/10)"};
+  if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0) return {"a deprecated site-local address (fec0::/10)"};
+  // fc00::/7 (RFC4193) carries fd00::/8, and with it the IPv6 metadata address fd00:ec2::254.
+  if ((b[0] & 0xfe) == 0xfc) return {"a unique-local address (fc00::/7, RFC4193; fd00::/8 inside it)"};
+  if (b[0] == 0xff) return {"a multicast address (ff00::/8)"};
+  if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) return {"a Teredo tunnel address (2001::/32)"};
+  if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) return {"a documentation address (2001:db8::/32)"};
+  if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01)
+    return {"a local-use NAT64 address (64:ff9b:1::/48, RFC8215)"};
+  return {};
+}
+
+// The IPv4 an IPv6 address carries, when it carries one, in network byte order: ::/96 (compatible, :: and ::1 among
+// them), ::ffff:0:0/96 (mapped), 64:ff9b::/96 (NAT64) and 2002::/16 (6to4, whose IPv4 sits in bytes 2..5).
+bool embedded_v4(const uint8_t *b, uint32_t &out) {
+  auto zero = [&](int from, int to) {
+    for (int i = from; i < to; ++i)
+      if (b[i] != 0) return false;
+    return true;
+  };
+  if (zero(0, 10) && (zero(10, 12) || (b[10] == 0xff && b[11] == 0xff))) {
+    std::memcpy(&out, b + 12, 4);
+    return true;
+  }
+  if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && zero(4, 12)) {
+    std::memcpy(&out, b + 12, 4);
+    return true;
+  }
+  if (b[0] == 0x20 && b[1] == 0x02) {
+    std::memcpy(&out, b + 2, 4);
+    return true;
+  }
+  return false;
+}
+
+// One resolved address -> the class the gate refuses it for ("" = allowed).
+Refusal address_refusal(const sockaddr *sa, socklen_t len) {
+  if (sa->sa_family == AF_INET && len >= static_cast<socklen_t>(sizeof(sockaddr_in))) {
+    uint32_t be = 0;
+    std::memcpy(&be, &reinterpret_cast<const sockaddr_in *>(sa)->sin_addr, sizeof be);
+    return v4_refusal(be);
+  }
+  if (sa->sa_family == AF_INET6 && len >= static_cast<socklen_t>(sizeof(sockaddr_in6))) {
+    const uint8_t *b = reinterpret_cast<const sockaddr_in6 *>(sa)->sin6_addr.s6_addr;
+    uint32_t v4 = 0;
+    bool low_only = true;  // :: and ::1 are IPv6 classes of their own, not an IPv4 0.0.0.x
+    for (int i = 0; i < 15; ++i)
+      if (b[i] != 0) low_only = false;
+    if (!low_only && embedded_v4(b, v4)) {
+      const Refusal r = v4_refusal(v4);
+      if (r.refused()) return r;
+    }
+    return v6_refusal(b);
+  }
+  return {"an address family this build does not fetch over"};
+}
+
+// The address of a resolved one, as text, for the error message (the gate never trusts the name for that).
+std::string address_text(const sockaddr *sa) {
+  char buf[INET6_ADDRSTRLEN] = {};
+  if (sa->sa_family == AF_INET) {
+    const auto *s4 = reinterpret_cast<const sockaddr_in *>(sa);
+    if (::inet_ntop(AF_INET, &s4->sin_addr, buf, sizeof buf)) return buf;
+  } else if (sa->sa_family == AF_INET6) {
+    const auto *s6 = reinterpret_cast<const sockaddr_in6 *>(sa);
+    if (::inet_ntop(AF_INET6, &s6->sin6_addr, buf, sizeof buf)) return buf;
+  }
+  return "?";
+}
+
+// Resolve a host and keep only the addresses the gate allows, in the order the resolver gave them. `all` receives
+// the resolver's list and the caller owns it (freeaddrinfo on it; the entries in `allowed` point into it, so they
+// are only valid until then). A host whose every address is refused, or that does not resolve, is refused: err names
+// the class, and for a literal address in the URL that class is the whole answer (no connection is tried).
+bool resolve_allowed(const std::string &host, const std::string &port, addrinfo *&all,
+                     std::vector<addrinfo *> &allowed, bool allow_loopback, std::string &err) {
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_family = AF_UNSPEC;
+  // the port goes to the resolver so the addresses it hands back carry it: connecting to one of them is then
+  // connecting to host:port, and to no other port.
+  if (const int r = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res); r != 0) {
+    all = nullptr;
+    return err = "cannot resolve " + host + ": " + gai_strerror(r), false;
+  }
+  all = res;
+  std::string first_class, first_ip;
+  for (addrinfo *a = res; a; a = a->ai_next) {
+    const Refusal r = address_refusal(a->ai_addr, a->ai_addrlen);
+    if (!r.refused() || (allow_loopback && r.loopback)) {
+      allowed.push_back(a);
+      continue;
+    }
+    if (first_class.empty()) {
+      first_class = r.why;
+      first_ip = address_text(a->ai_addr);
+    }
+  }
+  if (!allowed.empty()) return true;  // every address passed, or the refused ones are simply not connected to
+  return err = host + " (" + first_ip + ") is " + first_class +
+                   " (media URLs may only name public hosts)",
+           false;
+}
+
 std::string resolve_location(const UrlParts &base, const std::string &loc) {
   if (loc.find("://") != std::string::npos) return loc;
   const bool v6 = base.host.find(':') != std::string::npos;
@@ -273,8 +433,19 @@ bool fetch_url(const std::string &url0, const FetchOptions &opt, std::string &bo
     const bool https = u.scheme == "https";
     std::string why;
     if (https && !tls::available(&why)) return err = why, false;
+    // The SSRF gate, on every hop (the first one and each redirect): resolve the host, refuse the denied classes and
+    // keep only the addresses that passed. The connection below goes to one of those and nothing resolves the name
+    // again, so the peer is the address that was checked.
+    addrinfo *resolved = nullptr;
+    std::vector<addrinfo *> allowed;
+    if (!resolve_allowed(u.host, u.port, resolved, allowed, opt.ssrf_test_loopback, err)) {
+      ::freeaddrinfo(resolved);
+      return false;
+    }
     Fd s;
-    if (!dial(u.host, u.port, deadline, s, err)) return false;
+    const bool connected = dial(allowed, u.host, deadline, s, err);
+    ::freeaddrinfo(resolved);
+    if (!connected) return false;
     Stream st;
     st.fd = s.fd;
     if (https) {
