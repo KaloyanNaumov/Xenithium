@@ -220,6 +220,7 @@ DensePlan mtp_dense_plan_of(const model::Checkpoint &ck, const ModelOptions &opt
 Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, const ModelOptions &opt)
     : loader_(&loader), fab_(fab), opt_(opt), ck_(model::Checkpoint::open(dir)) {
   const auto t_all = std::chrono::steady_clock::now();
+  model_dir_ = dir;
   if (fab.size() != 1 && fab.size() != 2 && fab.size() != static_cast<size_t>(kMaxCards))
     throw std::runtime_error("qwen38 model: runs on one card (TP1), two (TP2 + EP2) or four (TP4)");
   nc_ = static_cast<int>(fab.size());  // TP1, TP2 or TP4
@@ -1026,6 +1027,7 @@ void Model::drain() {
 
 Model::~Model() {
   drain();
+  spill_close();  // the offload store's background writer drains and stops before any pinned buffer goes
   dec_profile_flush();  // XEN_DEC_PROFILE: the steps since the last 512
   if (xpl_) {
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",

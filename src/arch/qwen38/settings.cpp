@@ -100,6 +100,7 @@ std::vector<st::Rule> backend_rules() {
       declared("drafter-model.this-target", {"XEN_DRAFTER_MODEL"}, "a drafter for another model (hidden size or layers)", st::Stage::model),
       declared("experts.cards", {"XEN_HOT", "XEN_Q38_TP"}, "the expert options do not fit these cards", st::Stage::plan),
       declared("mtp-depth.adapter", {"XEN_MTP_DEPTH"}, "past the depth the adapter drafts", st::Stage::load),
+      declared("kv-offload.directory", {"XEN_KV_TRANSFER_CONFIG"}, "the file-system tier's directory cannot be opened as the offload store", st::Stage::load),
   };
 }
 
@@ -115,7 +116,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.arch = "qwen38";
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
-           C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs};
+           C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::kv_offload, C::yarn, C::step_graphs};
   p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit

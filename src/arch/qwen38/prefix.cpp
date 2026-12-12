@@ -9,7 +9,9 @@
 // kernels:kv_copy_pages, then restores.
 #include <cstdio>
 #include <algorithm>
+#include <exception>
 #include <limits>
+#include <utility>
 #include <stdexcept>
 #include <string>
 
@@ -51,6 +53,25 @@ size_t Model::snap_bytes(int c) const {
   return b;
 }
 
+// Every copy that touches r.host[c] is done (their events consumed). The offload store calls it before it reads a record's
+// host buffers from the host; with throw_err the first device error is rethrown after every wait ran.
+void Model::snap_wait(SnapRec &r, bool throw_err) {
+  std::exception_ptr first_err;
+  for (int c = 0; c < nc_; ++c) {
+    if (!r.ev_valid[c]) continue;
+    r.ev_valid[c] = false;
+    sycl::event e = std::move(r.ev[c]);
+    r.ev[c] = sycl::event{};
+    try {
+      if (throw_err) e.wait_and_throw();
+      else e.wait();
+    } catch (...) {
+      if (throw_err && !first_err) first_err = std::current_exception();
+    }
+  }
+  if (first_err) std::rethrow_exception(first_err);
+}
+
 void Model::snap_copy(int slot, SnapRec &r, bool save) {
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
@@ -63,16 +84,34 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
     // buffer is shared by every call: this call's first writer of it waits for the previous call's last users
     // (snap_stage_ev_), else a save's host copy and the next call's writes into the buffer could overtake each other.
     const std::vector<sycl::event> prev = snap_stage_ev_[c];
+    // r.host[c] has its own history: an earlier save or restore (or, once the record is freed and reused, the last owner's)
+    // may still be copying it; this call's host copy waits on it, and records its own event for whoever reads the buffer next.
+    std::vector<sycl::event> host_prev;
+    if (r.ev_valid[c]) host_prev.push_back(r.ev[c]);
     std::vector<sycl::event> deps;
-    if (!save) deps.push_back(q.memcpy(stage, r.host[c], total, prev));
+    if (!save) {
+      std::vector<sycl::event> d = prev;
+      d.insert(d.end(), host_prev.begin(), host_prev.end());
+      deps.push_back(q.memcpy(stage, r.host[c], total, d));
+      r.ev[c] = deps.back();
+      r.ev_valid[c] = true;
+    }
     std::vector<sycl::event> done;
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
       done.push_back(save ? k::copy_by_kernel(q, stage + off, dev, n, prev) : k::copy_by_kernel(q, dev, stage + off, n, deps));
       off += n;
     }
-    if (save) snap_stage_ev_[c] = {q.memcpy(r.host[c], stage, total, done)};
-    else snap_stage_ev_[c] = std::move(done);
+    if (save) {
+      std::vector<sycl::event> d = done;
+      d.insert(d.end(), host_prev.begin(), host_prev.end());
+      const sycl::event e = q.memcpy(r.host[c], stage, total, d);
+      snap_stage_ev_[c] = {e};
+      r.ev[c] = e;
+      r.ev_valid[c] = true;
+    } else {
+      snap_stage_ev_[c] = std::move(done);
+    }
   }
 }
 
@@ -128,7 +167,10 @@ void Model::snap_restore(int slot, int id) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
   if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a restore with the slot's prefill call pending");
-  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  snap_apply(slot, snaps_[static_cast<size_t>(id)]);
+}
+
+void Model::snap_apply(int slot, SnapRec &r) {
   if (kv_held_tokens(slot) < r.pos) throw std::logic_error("qwen38 model: the slot holds no pages for the snapshot's positions");
   if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows are replaced with the snapshot's rings
   snap_copy(slot, r, false);

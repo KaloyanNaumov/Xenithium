@@ -64,13 +64,14 @@ enum class Capability : uint8_t {
   onednn_prefill,
   vision,
   kv_lend,
+  kv_offload,
   dense_step,
   gqa_prefill,
   adapters,
   yarn,
   step_graphs,
 };
-inline constexpr int kCapabilityCount = 28;
+inline constexpr int kCapabilityCount = 29;
 
 class Capabilities {
  public:

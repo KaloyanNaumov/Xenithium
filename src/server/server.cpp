@@ -37,6 +37,7 @@
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
+#include "xenithium/server/kv_offload_metrics.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
@@ -1544,6 +1545,7 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.kv_state_retries));
     metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
            static_cast<double>(st.kv_capacity_errors));
+    append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
     metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",

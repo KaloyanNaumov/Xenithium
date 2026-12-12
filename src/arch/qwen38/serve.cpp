@@ -28,6 +28,8 @@
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_offload_plan.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/util/host_mem.hpp"
 
@@ -319,6 +321,18 @@ class Backend final : public serve::Backend {
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
                                "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
+    {  // --kv-transfer-config's fs tier: the directory judged before the minutes of loading (the model opens the store again below)
+      model::KvOffloadPlan kp;
+      std::string kerr;
+      if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir, kp, kerr))
+        throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
+      if (kp.on) {
+        model::KvSpill probe;
+        if (!probe.open(kp.root_dir, kp.max_bytes, &kerr))
+          throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), "--kv-transfer-config: the fs tier's root_dir " + kp.root_dir + ": " + kerr);
+        probe.close();
+      }
+    }
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
     const ModelOptions mo = model_options(o_, cfg);
@@ -380,6 +394,29 @@ class Backend final : public serve::Backend {
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
     serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), m.cards() > 1 ? static_cast<double>(m.snap_bytes(1)) : 0.0, o_, false,
                             std::max(0, m.cards() - 2));  // TP4
+    // --kv-offloading-size + the `fs` tier of --kv-transfer-config: the offload store under the prefix cache's RAM tier
+    // (src/arch/qwen38/kv_spill.cpp). The operator asked for persistence of conversations: a directory the store refuses
+    // (not the server's own, group or other access, a symlink, /dev/shm) stops the start; it does not run without.
+    {
+      model::KvOffloadPlan kp;
+      std::string kerr;
+      if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir, kp, kerr))
+        throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
+      if (kp.on) {
+        std::string note;
+        if (!model_->spill_init(kp.root_dir, kp.max_bytes, kp.stage_bytes, &note))
+          throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), "--kv-transfer-config: the fs tier's root_dir " + kp.root_dir + ": " + note);
+        if (o_.kv_offload_purge) {
+          model_->spill_purge();
+          std::fprintf(stderr, "server: KV offloading: --kv-offload-purge emptied %s\n", kp.root_dir.c_str());
+        }
+        std::fprintf(stderr, "server: KV offloading: %.2f GiB pinned offload buffer in front of the fs tier %s (%s)\n", kp.size_gib,
+                     model_->spill_dir().c_str(), note.c_str());
+        if (kp.threads_given)
+          std::fprintf(stderr, "server: KV offloading: n_read_threads %d / n_write_threads %d are recorded as vLLM spells them; this store reads on the engine "
+                               "thread and writes on one background thread\n", kp.n_read_threads, kp.n_write_threads);
+      }
+    }
     if (const serve::VisionPlan vp = vision_plan(o_, cfg); vp.on) {  // the tower in the VRAM the reserve kept
       vis_ = serve::load_vision(*fab_, o_, vp, m.config().vocab);
       model_->set_vision(vis_.get());

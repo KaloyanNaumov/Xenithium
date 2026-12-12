@@ -246,12 +246,9 @@ class KvSpill {
 inline constexpr size_t kKvSpillPageBounce = 4u << 20;
 
 inline size_t kv_spill_env_mib(const char *name, size_t def, size_t lo, size_t hi) {  // a MiB count, clamped; def when unset or unreadable
-  const char *v = std::getenv(name);
-  if (!v || !*v) return def;
-  char *end = nullptr;
-  const long long x = std::strtoll(v, &end, 10);
-  if (end == v || x <= 0) return def;
-  return std::clamp<size_t>(static_cast<size_t>(x), lo, hi);
+  const auto v = util::env_int(name);  // nullopt: unset or empty
+  if (!v || *v <= 0) return def;       // (a text that is not a number reads 0: the default)
+  return std::clamp<size_t>(static_cast<size_t>(*v), lo, hi);
 }
 
 struct KvSpillConfig {
@@ -265,8 +262,7 @@ struct KvSpillConfig {
 
 inline KvSpillConfig kv_spill_config_from_env() {
   KvSpillConfig c;
-  const char *b = std::getenv("XEN_SPILL_BATCH");
-  c.batch = !(b && b[0] == '0' && b[1] == '\0');
+  c.batch = util::env_unless_zero("XEN_SPILL_BATCH");
   c.bounce_bytes = c.batch ? kv_spill_env_mib("XEN_SPILL_BOUNCE_MIB", 64, 1, 1024) << 20 : kKvSpillPageBounce;
   const bool asked = util::env_flag("XEN_SPILL_ASYNC");
   c.async = asked && c.batch;

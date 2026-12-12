@@ -16,6 +16,8 @@ constexpr Choice kPrefillFetchChoices[] = {{"0", "off"}, {"96"}, {"160"}};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
+constexpr Choice kKvOffloadingSizeChoices[] = {{"0", "off"}, {"4"}, {"8"}, {"16"}};
+constexpr Choice kKvOffloadingBackendChoices[] = {{"native"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -169,6 +171,46 @@ constexpr Setting kEntries[] = {
          "Gives (1): + time to first token of the next turns when several conversations share a small store.\n"
          "Takes (1): - a slot that finds the store full of other slots' kept snapshots saves none.\n"
          "Needs: the prefix cache. Output: the same as without the cache."},
+    {.key = "XEN_KV_OFFLOADING_SIZE", .flag = "--kv-offloading-size", .label = "KV offloading buffer", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvOffloadingSizeChoices}, .bind = bind<&serve::Options::kv_offloading_size>(), .unit = "GiB", .value_hint = "GiB",
+     .needs = {Capability::kv_offload}, .unsupported = Unsupported::refused, .moves_memory = true,
+     .brief = "KV offloading, vLLM's flag of the same name: the size of the pinned host buffer the offload tier is written and read through.\n"
+         "\n"
+         "`0`  off: what the prefix cache gives up is dropped, the next turn of that conversation reads its prompt again from the start\n"
+         "`a size`  on: needs the file-system tier in `XEN_KV_TRANSFER_CONFIG` (this build has no CPU-only offloading); at least 0.125\n"
+         "\n"
+         "Gives: + a conversation the prefix cache no longer holds continues from its saved state: time to first token of its next turn.\n"
+         "Takes: - this much pinned host RAM, - the file-system tier's disk, - the scheduler's time for a save or a reload (a long state takes seconds).\n"
+         "Metrics: `vllm:kv_offload_*`, `vllm:kv_offload_tiering_*`, `vllm:external_prefix_cache_*`.\n"
+         "Needs: the prefix cache. Output: the same as without the tier."},
+    {.key = "XEN_KV_OFFLOADING_BACKEND", .flag = "--kv-offloading-backend", .label = "KV offloading backend", .group = Group::prompt,
+     .kind = Kind::choice, .bounds = {.choices = kKvOffloadingBackendChoices}, .bind = bind<&serve::Options::kv_offloading_backend>(),
+     .value_hint = "native", .needs = {Capability::kv_offload}, .hidden = true,
+     .brief = "KV offloading, vLLM's flag of the same name. `native` is the only backend here (vLLM's `lmcache` is a separate server process)."},
+    {.key = "XEN_KV_TRANSFER_CONFIG", .flag = "--kv-transfer-config", .label = "KV offloading tiers", .group = Group::prompt, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::kv_transfer_config>(), .value_hint = "JSON",
+     .needs = {Capability::kv_offload}, .unsupported = Unsupported::refused,
+     .brief = "KV offloading, vLLM's flag of the same name: the connector's JSON, as a subset. The secondary tier behind the buffer is a directory:\n"
+         "\n"
+         "`{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"TieringOffloadingSpec\","
+         "\"secondary_tiers\":[{\"type\":\"fs\",\"root_dir\":\"/var/lib/xenithium/kv\"}]}}`\n"
+         "\n"
+         "The tier entry also takes vLLM's `n_read_threads`, `n_write_threads` (accepted and reported; the store reads on the engine thread and writes on "
+         "one background thread) and `access_mode` (`readwrite`), and three keys of this engine: `xen_max_bytes` (the directory's byte cap; default "
+         "68719476736 = 64 GiB, 0 = uncapped), `xen_max_records` (sequences held, default 64, 0 = no bound), `xen_min_tokens` (shorter sequences are not "
+         "written, default 1024). Any other key is refused.\n"
+         "\n"
+         "The directory holds users' prompts and replies: it must be absolute, owned by the server's user with no group or other access, not inside the "
+         "model folder, not under /dev/shm, not on a shared mount (NFS, SMB, Ceph, FUSE). It survives a restart; encryption at rest is the volume's.\n"
+         "Needs: `XEN_KV_OFFLOADING_SIZE`."},
+    {.key = "XEN_KV_OFFLOAD_PURGE", .flag = "--kv-offload-purge", .label = "KV offloading purge at start", .group = Group::prompt, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::kv_offload_purge>(), .value_hint = "0|1", .needs = {Capability::kv_offload},
+     .brief = "Empties the file-system tier's directory (every record and the index) when the server starts.\n"
+         "\n"
+         "`1`  start with an empty tier\n"
+         "`0`  keep what the last run left (the default)\n"
+         "\n"
+         "Needs: the file-system tier."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
      .brief = "Prefix cache policy. A snapshot that continues in another slot of a model that shares the pages below the snapshot (Qwen3.8-27B) "
@@ -300,6 +342,27 @@ constexpr Setting kEntries[] = {
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: a layer streams when its cold pairs are at least this many times its cold experts. "
          "Empty: 12."},
+    {.key = "XEN_SPILL_BATCH", .label = "KV offloading batched copies", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .hidden = true,
+     .brief = "KV offloading: the device copies of a saved or reloaded sequence go as runs of consecutive pages through a pinned buffer of "
+         "`XEN_SPILL_BOUNCE_MIB`. On by default; `0` is the page-by-page path (a 4 MiB bounce, every write on the engine thread) and wins over "
+         "`XEN_SPILL_ASYNC`."},
+    {.key = "XEN_SPILL_ASYNC", .label = "KV offloading background writer", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .moves_memory = true, .hidden = true,
+     .brief = "KV offloading: saves land in pinned host staging chunks (`XEN_SPILL_STAGE_MIB`) and a background thread writes the file, so the engine "
+         "thread does not wait for the disk. Off by default (a save writes on the engine thread). Gives: + a long save no longer holds every running "
+         "request. Takes: - the staging's pinned RAM. Refused with `XEN_SPILL_BATCH=0`; `--kv-offloading-size` turns it on by itself."},
+    {.key = "XEN_SPILL_BOUNCE_MIB", .label = "KV offloading copy buffer", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 1024, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::kv_offload},
+     .moves_memory = true, .hidden = true,
+     .brief = "KV offloading: the pinned host buffer one batched device copy goes through, and the size of a staging chunk. Empty: 64. 1 to 1024."},
+    {.key = "XEN_SPILL_STAGE_MIB", .label = "KV offloading staging", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 128, .hi = 65536, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::kv_offload},
+     .moves_memory = true, .hidden = true,
+     .brief = "KV offloading with `XEN_SPILL_ASYNC`: the pinned host RAM of the staging chunks the background writer drains. Empty: 6144. 128 to 65536."},
+    {.key = "XEN_SPILL_LOG", .label = "KV offloading log", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .hidden = true,
+     .brief = "KV offloading: one stderr line for every save and reload with the time it held the engine thread; without it, only those over 1 s."},
 };
 
 }  // namespace
