@@ -16,7 +16,7 @@ enum class PoolSizing : uint8_t {
   fixed,          // --kv-pool-tokens N: N tokens, rounded up to whole pages
   per_slot,       // --kv-pool-tokens 0: every slot at the max context
   vram_left,      // auto on a dense card: the VRAM the other parts leave, at most every slot at the max context
-  after_experts,  // auto on a MoE card: at least `least_tokens`, grown into the VRAM every routed expert leaves
+  after_experts,  // auto on a MoE card: memory::pool_after_experts (its least while experts stay cold)
 };
 
 // What one card holds besides the KV pool and the hot experts (GiB, the tightest card: the loads size all alike).
@@ -38,7 +38,8 @@ struct KvDemand {
   // VRAM the warm-up takes later is still free then), and what an auto pool leaves free (the reserve)
   double first_check_keep_gib = 0;
   double auto_keep_gib = 0;
-  // after_experts: what the load keeps free once the pool grows past its least (the larger pool's graphs)
+  // after_experts: what the load keeps free for the step graphs once every expert is hot beside the least (the
+  // experts' keep_gib among it)
   double grown_keep_gib = 0;
 };
 
@@ -52,6 +53,9 @@ struct ExpertDemand {
   // Blobs the load sets aside out of the hot experts' VRAM once some experts stay cold (the prompt reads' cold-expert
   // stage, the live exchange's spares, the fetch buffers); none while every expert is hot.
   int64_t cold_set_aside = 0;
+  // VRAM the hot experts leave free for graphs recorded after the load (a drafter's warm-up), unless the pool already
+  // keeps it in the step graphs' room (Plan::pool_keeps_graph_room)
+  double keep_gib = 0;
 };
 
 struct HostDemand {

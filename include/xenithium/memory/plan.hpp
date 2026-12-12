@@ -25,6 +25,7 @@ struct Plan {
   int64_t kv_tokens = 0;    // the KV pool, over all slots
   double kv_gib = 0;        // per card, with the rings
   double runtime_gib = 0;   // the runtime, the reserve and what a grown pool keeps free (the plan's "scratch")
+  bool pool_keeps_graph_room = false;  // the pool left the step graphs' room (memory::pool_after_experts) in runtime_gib
   int64_t hot_experts = 0;  // routed experts in VRAM, over all layers
   int64_t hot_fit = 0;      // the most routed experts the VRAM left holds (what auto places; a pinned count is cut to it)
   double hot_gib = 0;       // per card

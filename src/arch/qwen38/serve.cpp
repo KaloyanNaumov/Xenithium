@@ -191,8 +191,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
     mo.dflash_feature = o.drafter_feature == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
   }
-  // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
-  // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
+  // a KV pool shared by the slots; auto = min(slots, 4) contexts, each counted at most at the trained positions, and at
+  // least one whole context (past the trained positions the max context runs on YaRN), as its least: grown into the
+  // VRAM every expert leaves, or under it for the step graphs' room (memory::pool_after_experts)
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.gpu_memory_utilization = o.gpu_memory_utilization;  // the ceiling of that fill, measured after the graph capture
@@ -242,8 +243,9 @@ int64_t cold_set_aside_blobs(const Config &c, const ModelOptions &mo, int cards,
 // --plan: what a launch takes, before it (memory::Demand; the memory calculator fits it to the cards). An ESTIMATE of the
 // load's own arithmetic, per card:
 //   room    = the card - the weights - the runtime (scratch, states, graphs, staging) - the reserve
-//   KV pool = a number: that many tokens; auto: the room every routed expert leaves (room - all experts), at least
-//             min(slots, 4) contexts of at most the trained length (serve::shared_pool_auto), at most slots x max context
+//   KV pool = a number: that many tokens; auto: memory::pool_after_experts: min(slots, 4) contexts of at most the
+//             trained length (serve::shared_pool_auto) while experts stay cold, else the room every routed expert and
+//             the step graphs leave, at least one context, at most slots x max context
 //   hot     = what the room holds after the pool, at most every expert (a pinned --hot is cut to it)
 // Experts come before the pool: while some stay cold, every pool GiB is ~800 experts read over PCIe, so the auto pool
 // grows past its least only once every expert has its place (TP4 here). Every size the code fixes is the load's own:
@@ -336,13 +338,14 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
                  .least_tokens = mo.kv_pool_tokens,
                  // a pool of a set size: the load books it with the rest, the reserve kept free
                  .first_check_keep_gib = o.reserve_gib,
-                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage)},
+                 .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage) + Model::drafter_warm_up_gib(mo)},
           .experts = memory::ExpertDemand{.total = static_cast<int64_t>(c.layers) * c.experts,
                                           .moe_layers = c.layers,
                                           .card_bytes_each = static_cast<double>(stride),
                                           .host_bytes_each = static_cast<double>(stride) * cards,
                                           .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
-                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride)},
+                                          .cold_set_aside = cold_set_aside_blobs(c, mo, cards, stride),
+                                          .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
                    .process_gib = util::kLoadHostOverheadGib,
@@ -435,6 +438,8 @@ class Backend final : public serve::Backend {
     if (ls.onednn_gib > 0)
       std::fprintf(stderr, "server: prefill trunk GEMMs on oneDNN from %d rows per call (--prefill-gemm onednn; %.3f GiB per card of repack slots)\n",
                    mo.prefill_dense_onednn, ls.onednn_gib);
+    if (ls.warm_up_keep_gib > 0)
+      std::fprintf(stderr, "server: %.3f GiB per card kept out of the hot experts for the drafter's warm-up graphs\n", ls.warm_up_keep_gib);
     serve::log_rope(m.capacity(), m.config().max_positions, m.yarn_factor(), nullptr, m.rope_tiers() > 1);
     {
       std::vector<std::pair<int64_t, double>> tiers;

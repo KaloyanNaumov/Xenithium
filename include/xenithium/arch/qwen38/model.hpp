@@ -54,6 +54,7 @@
 #include "xenithium/arch/qwen38/qsa.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
+#include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/memory/kv_resize.hpp"
 #include "xenithium/model/kv_lend.hpp"
@@ -375,9 +376,10 @@ struct ModelOptions {
   // VRAM not reserved for idle contexts goes to hot experts.
   int64_t kv_pool_tokens = 0;
   bool kv_pool_scramble = false;  // pages handed out in a fixed shuffled order (a gate: results must not depend on it)
-  // The server's `--kv-pool-tokens auto`: kv_pool_tokens is the least the pool holds, and the VRAM still left once every
-  // routed expert has its place (minus reserve_gib) goes to the pool too, up to slots x context. Experts come first: a
-  // pool GiB is ~800 experts read over PCIe, so a model whose experts do not all fit gets exactly kv_pool_tokens.
+  // The server's `--kv-pool-tokens auto`: kv_pool_tokens is the pool's least, and once every routed expert has its
+  // place beside it the pool takes the VRAM they and the step graphs leave (minus reserve_gib and pool_fill_keep_gib),
+  // up to slots x context, down to one context (memory::pool_after_experts). Experts come first: a pool GiB is ~800
+  // experts read over PCIe, so a model whose experts do not all fit gets exactly kv_pool_tokens.
   bool kv_pool_fill = false;
   // With kv_pool_fill the pool's address range is reserved for slots x context and kv_pool_tokens' pages are committed at
   // the load; Model::kv_commit_after_capture then commits the rest from the memory measured free once the warm-up and the
@@ -435,6 +437,7 @@ struct ModelLoadStats {
   int64_t hot[kMaxCards] = {}, cold[kMaxCards] = {};
   double free_after_dense_gib = 0;    // tighter card, after dense + states + caches
   double onednn_gib = 0;  // VRAM per card kept for the oneDNN prefill route (out of the hot experts)
+  double warm_up_keep_gib = 0;  // VRAM per card kept for the drafters' warm-up graphs (out of the hot experts)
   int64_t hot_asked = -1;             // a pinned --hot past the VRAM left (minus the reserve): the count asked; -1 = not cut
   std::string moe_cpu;  // the CPU path's state line ("off", "on: avx512-bf16, 8 threads ...", or why not)
   std::string kv_lend;  // "off", "off (why)" or the lend state at load
@@ -623,6 +626,15 @@ class Model {
   static constexpr double kBucketGraphGiBPerMiTokens = 0.64;
   static constexpr double pool_fill_keep_gib(int64_t context) {
     return kPoolFillSlackGiB + kBucketGraphGiBPerMiTokens * static_cast<double>(context) / 1048576.0;
+  }
+  // The VRAM the drafters' warm-up graphs take on the tighter card beyond the target's own, whatever the context
+  // (measured on Qwen4-35B-A3B TP2 and Flash-Next TP2 / TP4: DFlash 2 0.18-0.21 GiB, MTP 0.05-0.08). The warm-up runs
+  // after the pool and the experts are sized, so unbooked it came out of the reserve and left less than the graph room
+  // (kGraphRoomMiB) free. Booked once: in the step graphs' room when the pool keeps it (every expert hot), else out of
+  // the hot experts.
+  static constexpr double kDFlashWarmUpGiB = 0.21, kMtpWarmUpGiB = 0.085;
+  [[nodiscard]] static double drafter_warm_up_gib(const ModelOptions &o) {
+    return (o.dflash_dir.empty() ? 0.0 : kDFlashWarmUpGiB) + (o.mtp_dir.empty() ? 0.0 : kMtpWarmUpGiB);
   }
   // KV lending (ModelOptions::kv_lend): lend_idle refills up to max_blobs lent experts when the held pages allow a
   // lower limit (copies on the compute queues; waits); returns the count (0: nothing to do or lending off).
@@ -1332,10 +1344,14 @@ class Model {
   void kv_upload();                        // the host table's changed range to both cards (waits)
   // The pool's buffers (model.cpp), allocated once, after everything but the routed experts so an auto pool can be sized
   // from the VRAM they leave. kv_page_bytes: one 64-token page of every QSA layer (+ the MTP drafter's) on card c.
-  // kv_pool_pages_for: the pool's size in pages (ModelOptions::kv_pool_fill grows it; vram_free = free VRAM per card,
-  // empty = unknown; expert_bytes = every routed expert blob of a card). kv_pool_alloc: sized pages, table uploaded.
+  // kv_pool_pages_for: the pool's size in pages and whether it keeps the step graphs' room (ModelOptions::kv_pool_fill
+  // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of a card).
+  // kv_pool_alloc: sized pages, table uploaded.
   size_t kv_page_bytes(int c) const;
-  int kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const;
+  // `extensible`: the load commits only the pool's floor (kv_commit_after_capture grows it), so the pages are
+  // memory::extensible_load_pages, never past the least.
+  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes, bool extensible = false) const;
+  int64_t kv_graph_keep_bytes(double extra_gib) const;
   void kv_pool_alloc(int pool_pages);
   // The extensible pool's arrays: one virtual reservation each (rt::VmmRegion), `per_page` bytes a pool page, the tree
   // step area after the largest pool; committed by kv_pool_commit(pages) for every region of every card.

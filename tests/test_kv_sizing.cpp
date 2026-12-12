@@ -14,12 +14,14 @@
 #include <vector>
 
 #include "xenithium/memory/kv_sizing.hpp"
+#include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/vmm.hpp"
 
 namespace mem = xenithium::memory;
 namespace rt = xenithium::rt;
 using xenithium::model::KvPages;
+using xenithium::memory::fixed;
 
 namespace {
 
@@ -75,6 +77,60 @@ void test_sizing() {
   rq.utilization = 0.3;
   s = mem::size_kv_pool(one, rq);
   expect(s.pages == 64 && s.below_least, "sizing: a ceiling under the server's own use gives the least");
+}
+
+// The extensible pool's floor at load, and what a commit leaves free (cell F-KV; Niluthon's pool_after_experts and
+// drafter warm-up booking on our commit-after-capture path).
+void test_graph_room() {
+  using mem::PoolAfterExpertsRoom;
+  // Qwen4-class TP2: every expert hot beside the least (4 contexts of 1,048,576 tokens), 80 MiB over it. 64 KiB pages: one
+  // context 16,384 pages (1 GiB), the least 65,536 (4 GiB). The graphs: pool_fill_keep (0.0625 + 0.64 GiB at 1 Mi tokens)
+  // and DFlash 2's warm-up 0.21 GiB.
+  const int64_t page = 64 * 1024, one = 16384, least = 4 * one, all = 16 * one;
+  const double graphs_gib = 0.0625 + 0.64 + 0.21;
+  auto pages_of = [&](double gib) { return static_cast<int64_t>(gib * static_cast<double>(kGiB) / static_cast<double>(page)); };
+  const int64_t beside_experts = least + pages_of(80.0 / 1024.0), beside_graphs = beside_experts - pages_of(graphs_gib);
+  const PoolAfterExpertsRoom tight{.least_pages = least, .one_context_pages = one, .all_pages = all, .beside_experts_pages = beside_experts, .beside_graphs_pages = beside_graphs};
+  const mem::ExtensibleLoadPages f = mem::extensible_load_pages(tight);
+  // what the base did: the floor of an extensible pool was the least whatever was left (kvp_.pool_pages())
+  const double base_free_gib = static_cast<double>(beside_experts - least) * static_cast<double>(page) / static_cast<double>(kGiB);
+  const double new_free_gib = static_cast<double>(beside_experts - f.pages) * static_cast<double>(page) / static_cast<double>(kGiB);
+  constexpr double kRecordAheadFloorGiB = 0.125;  // serve.cpp: no bound-bucket graph is recorded ahead under it
+  expect(base_free_gib < kRecordAheadFloorGiB, "the base's floor (the least) leaves " + fixed(base_free_gib, 3) + " GiB: no graph recorded ahead (the window's 0.08)");
+  expect(f.pages == beside_graphs && f.pages < least && f.pages >= one && f.keeps_graph_room,
+         "every expert hot, the graphs' room not beside the least: the floor goes under it (" + std::to_string(f.pages) + " of " + std::to_string(least) + " pages)");
+  expect(new_free_gib >= graphs_gib - static_cast<double>(page) / static_cast<double>(kGiB) && new_free_gib > kRecordAheadFloorGiB,
+         "the VRAM the graphs and the drafter's warm-up take is free when they run (" + fixed(new_free_gib, 3) + " GiB)");
+  // room beside the least for the graphs: the floor stays the least (the commit grows it), the room is kept
+  PoolAfterExpertsRoom roomy = tight;
+  roomy.beside_experts_pages = least + 3 * one, roomy.beside_graphs_pages = least + 3 * one - pages_of(graphs_gib);
+  const mem::ExtensibleLoadPages g = mem::extensible_load_pages(roomy);
+  expect(g.pages == least && g.keeps_graph_room, "room beside the least: the floor is the least, never grown at load, the graphs' room kept");
+  // some experts cold beside the least: the floor is the least, the room is not kept (booked out of the hot experts)
+  PoolAfterExpertsRoom cold = tight;
+  cold.beside_experts_pages = least - 100, cold.beside_graphs_pages = least - 100 - pages_of(graphs_gib);
+  const mem::ExtensibleLoadPages c = mem::extensible_load_pages(cold);
+  expect(c.pages == least && !c.keeps_graph_room, "experts cold beside the least: the least, the graphs' room not kept");
+  // never under one context, and then the room is not kept
+  PoolAfterExpertsRoom none = tight;
+  none.beside_graphs_pages = one / 2;
+  const mem::ExtensibleLoadPages n = mem::extensible_load_pages(none);
+  expect(n.pages == one && !n.keeps_graph_room, "never under one context");
+
+  // the commit leaves the graphs' room: --reserve 0 left 0 free on the base, the graph LRU then evicts and re-records
+  constexpr int64_t kGraphRoom = (64 + 32) * kMiB;
+  expect(mem::kv_keep_free_bytes(0.25, 0, kGraphRoom) == kGiB / 4, "the reserve above the graphs' room is the reserve");
+  expect(mem::kv_keep_free_bytes(0, 0, kGraphRoom) == kGraphRoom, "--reserve 0: the graphs' room is what stays free");
+  expect(mem::kv_keep_free_bytes(0.25, 1.5, kGraphRoom) == kGiB / 4 + 3 * kGiB / 2, "no warm-up yet: the extra is kept too");
+  const int64_t pg = 4 * kMiB;
+  const mem::KvCard card[] = {{32 * kGiB, 20 * kGiB, 0, pg}};
+  mem::KvSizingRequest rq;
+  rq.min_pages = 1, rq.max_pages = 1 << 20;
+  rq.reserve_bytes = 0;  // the base
+  const int64_t base_left = 20 * kGiB - mem::size_kv_pool(card, rq).pages * pg;
+  rq.reserve_bytes = mem::kv_keep_free_bytes(0, 0, kGraphRoom);
+  const int64_t kept_left = 20 * kGiB - mem::size_kv_pool(card, rq).pages * pg;
+  expect(base_left < 64 * kMiB && kept_left >= kGraphRoom, "a pool sized with --reserve 0 leaves " + std::to_string(base_left / kMiB) + " MiB on the base, " + std::to_string(kept_left / kMiB) + " MiB with the graphs' room");
 }
 
 void test_override() {
@@ -222,6 +278,7 @@ void test_kv_pages_grow() {
 
 int main() {
   test_sizing();
+  test_graph_room();
   test_override();
   test_usage();
   test_text();
