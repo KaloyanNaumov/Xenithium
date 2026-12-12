@@ -66,7 +66,7 @@ int step_rows_cap_of(const serve::Options &o, const Config &c) {
 // The banner's words after the step rows: the budget, the leg that set it (a gate or the memory) and the free memory it
 // was fitted to. An explicit --step-rows is judged against the most an explicit ask takes (the model refuses past it).
 std::string budget_note(const serve::Options &o, const Config &c, const std::optional<StepRowsChoice> &choice) {
-  if (choice) return " (" + budget_text(choice->budget, choice->free_gib) + ")";  // the default, resolved (o.step_rows then carries its rows)
+  if (choice) return " (" + choice_text(*choice) + ")";  // the default, resolved (o.step_rows then carries its rows)
   if (o.step_rows > 0) return " (--step-rows; " + budget_text(explicit_budget(wide_layout_of(o.tp), expert_form_of(c))) + ")";
   return " (" + budget_text(step_budget_of(o, c)) + ")";
 }
@@ -402,6 +402,11 @@ class Backend final : public serve::Backend {
           memory::read_available({.cards = o_.tp, .first_card = o_.card, .emu_card = o_.emu_card, .figures = memory::CardFigures::measured});
       step_choice_ = resolve_step_rows_of(o_, cfg, free_now);
       o_.step_rows = step_choice_->budget.rows;
+      if (step_choice_->memory_unread)
+        std::fprintf(stderr,
+                     "server: warning: %.2f GiB free per card was read before the load, too little for it even at 16-row steps: the step rows (%d) were decided by the gates, "
+                     "not by memory (the cards are held by another process, or a previous run is still releasing them)\n",
+                     step_choice_->free_gib, o_.step_rows);
     }
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4

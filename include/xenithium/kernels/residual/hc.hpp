@@ -94,6 +94,9 @@ struct HcScratch {
   hc_bf16 *xn = nullptr;  // [4][S * hidden]
   hc_bf16 *s = nullptr;  // unfused path only: [4][lowrank]
   float *gate = nullptr;  // unfused path only: [4][S * hidden]
+  // The rows the buffers hold (a row shape: the down GEMM and the combine write their whole shape past the last live row),
+  // 0 = not stated (not checked). A caller that states it gets a refusal, not a device fault, when a call needs more.
+  int rows = 0;  // checked by hc_mixer / hc_mixer_at with buffers_hold_shape (rows.hpp)
 };
 enum class HcPath : uint8_t {
   unfused,  // 5 launches: combine+norm, down, silu, up, gate mix (SYCL element-wise)

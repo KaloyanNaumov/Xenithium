@@ -119,6 +119,9 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
     throw std::invalid_argument("hc_mixer: weight shapes do not match the mixer");
   if (block && st.lora_ld < s.lowrank + s.streams) throw std::invalid_argument("hc_mixer: no injection logits pending for the combine");
   if (own.lo < 0 || own.rows() < 1) throw std::invalid_argument("hc_mixer: row range");
+  if (!buffers_hold_shape(sc.rows, own.rows()))
+    throw std::invalid_argument("hc_mixer: the scratch holds " + std::to_string(sc.rows) + " rows and " + std::to_string(own.rows()) + " rows write their whole row shape of " +
+                                std::to_string(row_shape(own.rows())) + " (a larger call needs larger buffers)");
   if (path != HcPath::unfused && !hc_fast_supported(s)) path = HcPath::unfused;
   HcEvents e;
   // The range's rows of the state, the block and out; the scratch from its start.

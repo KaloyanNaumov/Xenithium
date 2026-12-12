@@ -21,10 +21,24 @@ RouteRecord::RouteRecord(int layers, int experts, std::string path, double every
     score_ = read_route_counts(path_, layers, experts);
     loaded_ = true;
     status_ = "ranking " + path_;
+  } catch (const RouteCountsDamaged &e) {
+    // empty or torn (a power loss between the rename and the data): no state. Keep the remains beside it, start over.
+    damaged_ = true;
+    damage_ = e.what();
+    std::error_code ec;
+    std::filesystem::rename(path_, path_ + ".damaged", ec);
+    status_ = "damaged ranking file, treated as no state (" + damage_ + ")" + (ec ? "; it could not be moved aside: " + ec.message() : "; kept as " + path_ + ".damaged");
   } catch (const std::exception &e) {
-    ok_ = false;  // another model's file (or a broken one): never overwrite it
+    ok_ = false;  // another model's file: never overwrite it
     status_ = e.what();
   }
+}
+
+bool RouteRecord::seed(const std::vector<double> &scores) {
+  if (loaded_ || seeded_ || !ok_ || scores.size() != score_.size() || pending() > 0 || periods_ > 0) return false;
+  score_ = scores;
+  seeded_ = true;
+  return true;
 }
 
 void RouteRecord::add_step(int layer, const int32_t *ids, int n) {
@@ -65,9 +79,7 @@ bool RouteRecord::save() {
   try {
     const std::filesystem::path p(path_);
     if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
-    const std::string tmp = path_ + ".tmp";
-    write_route_counts(tmp, L_, E_, score_);
-    std::filesystem::rename(tmp, p);
+    write_route_counts(path_, L_, E_, score_);  // temporary, fsync, rename, fsync of the folder
     ++saves_;
     wrote_ = true;
     written_ = std::chrono::steady_clock::now();

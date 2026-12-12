@@ -97,8 +97,8 @@ void memory_decides() {
   const Resolved ample = resolve(L::by_owner, F::int4, cards_with(31.85), moe_at);
   CHECK(ample.choice.budget.rows == 64 && !ample.choice.budget.memory_limited && ample.choice.budget.gate && ample.choice.budget.gate->name == "owner-rows-128-opt-in",
         "ample room: 64 rows by the gate (got %d)", ample.choice.budget.rows);
-  CHECK(ample.calls == 2 && ample.widest == 64, "the plan is asked of 32 and 64 only: not the smallest shape, not past the gates' ceiling (%d calls, widest %d)", ample.calls,
-        ample.widest);
+  CHECK(ample.calls == 3 && ample.widest == 64 && !ample.choice.memory_unread,
+        "the plan is asked of 16 (once: can the load be read at all), 32 and 64: not past the gates' ceiling (%d calls, widest %d)", ample.calls, ample.widest);
   // 11.25 + 0.43 = 11.68 GiB holds the 64-row shape with the floor whole; 0.01 GiB less does not, and 32 rows (11.34) do
   const Resolved edge = resolve(L::by_owner, F::int4, cards_with(11.69), moe_at);
   CHECK(edge.choice.budget.rows == 64, "11.69 GiB: the 64-row scratch and the floor fit (got %d)", edge.choice.budget.rows);
@@ -107,10 +107,13 @@ void memory_decides() {
         "11.67 GiB: 32 rows, decided by memory with the gates allowing 64 (got %d)", short64.choice.budget.rows);
   const Resolved short32 = resolve(L::by_owner, F::int4, cards_with(11.33), moe_at);
   CHECK(short32.choice.budget.rows == 16 && short32.choice.budget.memory_limited, "11.33 GiB: 16 rows, by memory (got %d)", short32.choice.budget.rows);
-  // no room for the model itself: still the smallest shape (the plan refuses the load in its own words)
+  // a reading with no room for the model itself says nothing about the scratch: the memory leg is not applied, the gates
+  // decide (here 64) and the choice says so; the load that does not fit then fails in the plan's own words
   const Resolved none = resolve(L::by_owner, F::int4, cards_with(8.0), moe_at);
-  CHECK(none.choice.budget.rows == 16 && none.choice.budget.memory_limited, "no room: 16 rows, and the plan refuses the load");
-  CHECK(none.calls == 1 && none.widest == 32, "the climb stops at the first shape that does not fit (%d calls)", none.calls);
+  CHECK(none.choice.budget.rows == 64 && !none.choice.budget.memory_limited && none.choice.memory_unread, "no room for the load: the gates' 64 rows, memory unread (got %d)",
+        none.choice.budget.rows);
+  CHECK(none.calls == 1 && none.widest == 16, "the plan is asked of the smallest shape once, found unreadable, and nothing wider (%d calls, widest %d)", none.calls, none.widest);
+  CHECK(q::choice_text(none.choice).find("the memory leg was NOT applied") != std::string::npos, "the banner says the memory leg was not applied: %s", q::choice_text(none.choice).c_str());
   // the card's free memory is the tightest card's
   mem::Available uneven = cards_with(31.85);
   uneven.cards[2].free_gib = 11.67;
@@ -125,7 +128,7 @@ void gate_decides() {
   const Resolved two = resolve(L::every_card, F::int4, cards_with(31.85), moe_at);
   CHECK(two.choice.budget.rows == 32 && two.choice.budget.gate && two.choice.budget.gate->name == "every-card-64-unmeasured" && !two.choice.budget.memory_limited,
         "two cards: 32 rows by the gate");
-  CHECK(two.calls == 1 && two.widest == 32, "a gate at 32 asks the plan of 32 only (%d calls, widest %d)", two.calls, two.widest);
+  CHECK(two.calls == 2 && two.widest == 32, "a gate at 32 asks the plan of 16 and 32 only (%d calls, widest %d)", two.calls, two.widest);
   const Resolved two_tight = resolve(L::every_card, F::int4, cards_with(11.33), moe_at);
   CHECK(two_tight.choice.budget.rows == 16 && two_tight.choice.budget.memory_limited && two_tight.choice.budget.gate_rows == 32,
         "two cards, short of the 32-row scratch: 16 rows, by memory, the gate allowing 32");
@@ -136,6 +139,37 @@ void gate_decides() {
   const Resolved w8_tight = resolve(L::by_owner, F::w8, cards_with(11.33), moe_at);
   CHECK(w8_tight.choice.budget.rows == 16 && w8_tight.choice.budget.memory_limited && w8_tight.choice.budget.gate_rows == 32,
         "four cards, 8-bit experts, short of the 32-row scratch: 16 rows, by memory, the gate allowing 32");
+}
+
+// The card window's case (W3, util 1.0, two cards, int4): the free memory read before the load was 0.03-0.06 GiB per card
+// and the default came out 16 rows (-31 % at c16 against 32). A reading that cannot hold the load at 16 rows does not
+// decide the scratch: the gates do (32 at two cards, TF3's cap), the banner names the leg, and a reading that holds the
+// load still decides by the memory.
+void tp2_util1() {
+  using L = q::WideLayout;
+  using F = q::ExpertForm;
+  const auto two_at = [](int rows) {
+    mem::Demand d = moe_at(rows);
+    d.cards = 2;
+    return d;
+  };
+  for (const double free_gib : {0.03, 0.06}) {
+    const Resolved r = resolve(L::every_card, F::int4, cards_with(free_gib, 2), two_at);
+    CHECK(r.choice.budget.rows == 32 && !r.choice.budget.memory_limited && r.choice.memory_unread && r.choice.budget.gate &&
+              r.choice.budget.gate->name == "every-card-64-unmeasured",
+          "%.2f GiB read at util 1.0: 32 rows by the gate (got %d)", free_gib, r.choice.budget.rows);
+    const std::string t = q::choice_text(r.choice);
+    CHECK(t.find("budget 32, gate every-card-64-unmeasured") == 0 && t.find("GiB free per card") != std::string::npos && t.find("NOT applied") != std::string::npos,
+          "the banner names the leg that decided and that memory was not applied: %s", t.c_str());
+  }
+  const Resolved room = resolve(L::every_card, F::int4, cards_with(31.85, 2), two_at);
+  CHECK(room.choice.budget.rows == 32 && !room.choice.memory_unread && !room.choice.budget.memory_limited, "a card with room: 32 rows by the gate, memory read");
+  const Resolved tight = resolve(L::every_card, F::int4, cards_with(11.3, 2), two_at);
+  CHECK(tight.choice.budget.rows == 16 && tight.choice.budget.memory_limited && !tight.choice.memory_unread,
+        "a reading that holds the load but not the 32-row scratch: 16 rows by memory (got %d)", tight.choice.budget.rows);
+  // a load that fits nowhere on a single card: the same (the gate's 16 here, nothing wider to take)
+  const Resolved one = resolve(L::single_card, F::int4, cards_with(0.06, 1), two_at);
+  CHECK(one.choice.budget.rows == 16 && !one.choice.budget.memory_limited, "one card: its 16-row default");
 }
 
 // The plan the resolution is made from is the plan of the load: the rows it returns fit with the KV floor whole, and
@@ -198,6 +232,7 @@ void words() {
 int main() {
   memory_decides();
   gate_decides();
+  tp2_util1();
   plan_agrees();
   floors();
   words();

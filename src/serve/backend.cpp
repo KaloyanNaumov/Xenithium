@@ -140,6 +140,11 @@ void log_ranking(const model::RouteRecord *rec, const std::string &file) {
     return;
   }
   if (!rec) return;  // the model said why (another model's file)
+  if (rec->damaged()) {  // the model warned; the state it starts from is part of the banner too
+    std::fprintf(stderr, "server: WARNING hot-expert ranking %s was damaged (empty or torn, e.g. after a power loss), treated as no state: %s; recorded while serving, rewritten at the first save\n",
+                 file.c_str(), rec->seeded() ? "the hot set placed from the checkpoint's own ranking" : "the default placement this run, so the first minutes run on it");
+    return;
+  }
   std::fprintf(stderr, "server: hot-expert ranking %s: %s; recorded while serving, saved every 60 s of decoding and at exit\n", file.c_str(),
                rec->loaded() ? "the hot set placed from it" : "none yet (the default placement this run)");
 }

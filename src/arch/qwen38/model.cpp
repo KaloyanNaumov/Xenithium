@@ -29,6 +29,7 @@
 #include "xenithium/arch/qwen38/kv_split.hpp"
 #include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/route_counts.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "xenithium/memory/kv_sizing.hpp"  // the extensible pool's measured size
 #include "xenithium/util/host_mem.hpp"
@@ -887,8 +888,16 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run\n", opt.rank_file.c_str(), rec_->status().c_str());
       rec_.reset();
       hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
-    } else if (rec_->loaded() && !so.rank) {
-      so.rank = &rec_->scores();
+    } else {
+      if (rec_->damaged()) {  // empty or torn (a power loss): no state, not "off": record from here, seeded by the checkpoint's ranking when it has one
+        std::vector<double> seed;
+        std::string note;
+        const bool have = model::read_checkpoint_ranking(dir, L, cfg_.experts, seed, note) && rec_->seed(seed);
+        std::fprintf(stderr,
+                     "qwen38: WARNING hot-expert ranking %s: %s. The expert exchange and the recording stay ON: %s; the file is rewritten at the first save\n",
+                     opt.rank_file.c_str(), rec_->status().c_str(), have ? ("the hot set is placed from " + note).c_str() : ("the default placement this run (" + note + ")").c_str());
+      }
+      if ((rec_->loaded() || rec_->seeded()) && !so.rank) so.rank = &rec_->scores();
     }
   }
   {

@@ -46,6 +46,10 @@ constexpr int row_shape(int rows) {
   return rows <= 4 ? 4 : rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= kStepRows32 ? kStepRows32 : rows <= kStepRows64 ? kStepRows64 : kMaxShape;
 }
 
+// Whether per-row buffers of `have` rows (0 = not stated, not checked) serve a call of `rows` live rows: the launches write
+// the call's whole row shape past the last live row (a down GEMM, a combine), so the buffers hold the shape, not the rows.
+constexpr bool buffers_hold_shape(int have, int rows) { return have == 0 || have >= row_shape(rows); }
+
 // Rows [lo, hi) of a step: the part of it one launch runs (a card's own rows: comm/wire.hpp, rows by owner).
 struct RowRange {
   int lo = 0, hi = 0;

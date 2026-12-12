@@ -390,6 +390,13 @@ void test_route_record(xenithium::Fabric &f) {
       sycl::free(dl, q);
       std::memset(want.get(), kFill, sizeof(k::MoeRoute));
       k::MoeRoute &w = *want;
+      // Every route launch writes the combine's join (moe.cpp: "every route launch: the combine reads join.mail"; 682b3a9f, 2026-12-10,
+      // after this test): no pool here (a default MoeCpuLink), so no join in the step: mail null, y null, the link's wait bound. The
+      // slot map join.at is the pool's (written with the CPU path only) and keeps its fill, as do the hot list and the pool's list
+      // (no iq, no mailbox).
+      w.join.mail = nullptr;
+      w.join.y = nullptr;
+      w.join.wait_cycles = k::MoeCpuLink{}.wait_cycles;
       std::vector<std::vector<int>> listed_rows(static_cast<size_t>(E));  // expert -> its routed rows
       for (int r = 0; r < shape; ++r) {
         std::vector<std::pair<uint32_t, int>> keys(static_cast<size_t>(E));
