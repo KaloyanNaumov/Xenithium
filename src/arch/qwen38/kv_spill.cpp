@@ -59,7 +59,8 @@
 // The pool's saves leave the engine thread too (spill_kv_async; XEN_SPILL_SAVE_ASYNC=0 = the synchronous save above). An eviction or a
 // preemption plans the copy, gives the slot's physical pages one more holder (KvPages::hold) and queues it on a worker with its own
 // pinned bounce (model::KvAsyncSave); kv_release(slot) then frees nothing the copy still reads. The worker copies the image in blocks of
-// logical pages through the card's compute queue and writes each block at its record offset; the pages a block covered go back to the
+// logical pages through a Level Zero copy queue of its own per card (never a compute queue: the engine thread records command graphs
+// there) and writes each block at its record offset; the engine thread settles the compute queues before it queues the save; the pages a block covered go back to the
 // pool on the engine thread (spill_poll, kv_reserve, kv_save_wait), and the record joins the catalog only at the end. The engine publishes
 // the index entry at once; spill_ready is false until the record commits, so a request that continues it waits for that record alone. A
 // request that needs pages the save still holds waits for the next block (kv_save_wait; KvOffloadIo::save_wait_s is the time it
@@ -387,8 +388,15 @@ bool Model::ram_tier_init(uint64_t ram_bytes, const std::vector<std::string> &fs
   if (cfg.batch && util::env_unless_zero("XEN_SPILL_SAVE_ASYNC") && kvp_.shared()) {
     spill_save_bounce_ = try_alloc_host(fab_, spill_save_bounce_bytes_);
     if (spill_save_bounce_) {
-      save_pool_ = std::make_unique<model::KvIoPool>(1);
-      spill_save_async_ = true;
+      try {  // one copy queue per card for the worker (a driver that refuses one: the synchronous save)
+        for (int c = 0; c < nc_; ++c) save_q_.push_back(fab_.make_copy_queue(static_cast<size_t>(c), "kv-save"));
+        save_pool_ = std::make_unique<model::KvIoPool>(1);
+        spill_save_async_ = true;
+      } catch (...) {
+        save_q_.clear();
+        fab_.release(spill_save_bounce_);
+        spill_save_bounce_ = nullptr;
+      }
     }
   }
   std::string e;
@@ -410,6 +418,7 @@ void Model::spill_close() {
   save_pool_.reset();                          // the worker joins (every queued save ran or was cancelled)
   save_reap(false);
   saves_.clear();
+  save_q_.clear();                             // (a queue waits for its last submit before it goes)
   if (spill_save_bounce_) {
     fab_.release(spill_save_bounce_);
     spill_save_bounce_ = nullptr;
@@ -858,7 +867,7 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
 // commits.
 uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key) {
   if (!spill_save_async_ || !spill_.is_open() || !spill_.ram() || !kvp_.shared() || spill_writer_.running() || !spill_save_bounce_ || !save_pool_ ||
-      slot < 0 || slot >= slots() || tokens <= 0)
+      save_q_.size() != static_cast<size_t>(nc_) || slot < 0 || slot >= slots() || tokens <= 0)
     return spill_kv(slot, tokens, snap_key);
   const int n = std::min(model::KvPages::pages_for(tokens), kvp_.held_pages(slot));
   if (n <= 0) return 0;
@@ -881,24 +890,25 @@ uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key) {
   m.aux[0] = nc_;
   m.aux[kAuxCards] = nc_;
   m.companion = snap_key;
-  // the copies go on the card's compute queue from the worker thread, and the worker waits on their events (one wait per block);
-  // what the slot held (its last steps) is settled first, as in the synchronous save
-  auto evs = std::make_shared<std::vector<std::vector<sycl::event>>>(static_cast<size_t>(nc_));
-  auto copy = [this, bases, evs](int c, size_t b, uint64_t off, size_t bytes, unsigned char *dst) {
-    (*evs)[static_cast<size_t>(c)].push_back(fab_.compute(c).memcpy(dst, (*bases)[static_cast<size_t>(c)][b] + off, bytes));
-  };
-  auto sync = [evs](int c) {
-    auto &v = (*evs)[static_cast<size_t>(c)];
-    for (auto &e : v) e.wait_and_throw();
-    v.clear();
+  // What the slot held (its last steps) is settled here, on the engine thread, as the synchronous save settles it: the worker must not
+  // touch a compute queue (the engine thread records command graphs on them; a copy submitted from another thread is recorded into
+  // the graph and a wait on the queue throws). (Not wait_and_throw: an asynchronous error of the queue is the engine thread's to see.)
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  // The copies of a block go to the card's own save queue (Level Zero copy engine) as one batch, which the worker waits for on that queue
+  // alone; it submits nothing to, and waits on nothing of, the compute queues.
+  auto batch = std::make_shared<model::KvCopyBatch>(nc_, [this](int c, const std::vector<model::KvCopyBatch::Op> &ops) {
+    std::vector<l0::Queue::CopyOp> v;
+    v.reserve(ops.size());
+    for (const auto &o : ops) v.push_back({o.dst, o.src, o.bytes});
+    save_q_[static_cast<size_t>(c)].copy_batch(v, true);
     return true;
+  });
+  auto copy = [bases, batch](int c, size_t b, uint64_t off, size_t bytes, unsigned char *dst) {
+    batch->add(c, dst, (*bases)[static_cast<size_t>(c)][b] + off, bytes);
   };
-  auto settle = [this](int c) {
-    fab_.compute(c).wait();  // (not wait_and_throw: an asynchronous error of the queue is the engine thread's to see)
-    return true;
-  };
+  auto sync = [batch](int c) { return batch->flush(c); };
   auto job = std::make_shared<model::KvAsyncSave>(spill_, m, std::move(plan), static_cast<unsigned char *>(spill_save_bounce_), spill_save_bounce_bytes_,
-                                                  std::move(copy), std::move(sync), std::move(settle));
+                                                  std::move(copy), std::move(sync));
   if (!job->start()) {  // the pool cannot hold it (nothing was evicted for it): the cold path, as the synchronous save
     ++spill_io_.stores_dropped;
     return 0;

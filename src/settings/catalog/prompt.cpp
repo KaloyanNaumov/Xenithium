@@ -454,7 +454,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_SPILL_SAVE_ASYNC", .label = "KV offloading saves off the scheduler", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .moves_memory = true, .hidden = true,
      .brief = "KV offloading, CPU tier (`--kv-offloading-size`): a slot's KV image the engine evicts or preempts is copied into the pool by a worker thread "
-         "and its pages go back to the KV pool block by block as they are copied, so the scheduler does not wait for the copy "
+         "(on a copy queue of its own, never a compute queue a command graph may be recording) and its pages go back to the KV pool block by block as they are copied, so the scheduler does not wait for the copy "
          "(`xenithium:kv_offload_save_wait_seconds_total` counts the time it did wait for pages a save still held). On by default; `0` copies on the "
          "scheduler thread as before (a roughly one second stall for a 250K-token slot). Takes: - one pinned bounce of `XEN_SPILL_BOUNCE_MIB` and one thread. "
          "Needs `XEN_SPILL_BATCH` on and the shared KV pool."},

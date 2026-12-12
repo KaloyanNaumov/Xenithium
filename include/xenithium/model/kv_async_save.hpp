@@ -18,8 +18,11 @@
 //
 // The device is behind two callbacks, so the whole mechanism runs on the host in a test: `copy` queues the copy of
 // `bytes` at byte offset `src_off` of card c's buffer b into `dst` (pinned host memory), `sync` waits for the copies
-// queued on card c, `settle` for what was queued before the save (false = a device error). The caller keeps the source pages alive (and unwritten) until pages_done()
-// covers them or finished() is true.
+// queued on card c (false = a device error). The caller keeps the source pages alive (and unwritten) until pages_done()
+// covers them or finished() is true, and has settled what wrote them (the engine thread waits for its compute queues before
+// it queues the save): the worker never touches a compute queue, which may be recording a command graph on the engine thread
+// (a copy submitted there is recorded into the graph, a wait on it throws). KvCopyBatch below is the callbacks' device side:
+// the copies of a block collected per card and submitted as one batch on a Level Zero copy queue the save owns.
 //
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #pragma once
@@ -60,22 +63,55 @@ struct KvSavePlan {
   }
 };
 
+// The copies of a block, per card, collected by `add` (any thread that owns the batch) and submitted by `flush(c)` as ONE batch to
+// `submit(c, ops)`, which returns when they are done: the device side of KvAsyncSave's `copy` and `sync` callbacks. A copy longer than
+// kChunk is split (the engine's other copy-queue users split at the same 64 MiB). `flush` clears the card's ops whether `submit`
+// returns false or throws, so a failed block leaves nothing behind for the next one; an empty card submits nothing.
+class KvCopyBatch {
+ public:
+  struct Op {
+    void *dst;
+    const void *src;
+    size_t bytes;
+  };
+  using SubmitFn = std::function<bool(int card, const std::vector<Op> &ops)>;
+  static constexpr size_t kChunk = 64ull << 20;
+
+  KvCopyBatch(int cards, SubmitFn submit) : ops_(static_cast<size_t>(std::max(cards, 0))), submit_(std::move(submit)) {}
+
+  void add(int card, void *dst, const void *src, size_t bytes) {
+    auto &v = ops_.at(static_cast<size_t>(card));
+    for (size_t off = 0; off < bytes; off += kChunk)
+      v.push_back({static_cast<unsigned char *>(dst) + off, static_cast<const unsigned char *>(src) + off, std::min(kChunk, bytes - off)});
+  }
+  size_t pending(int card) const { return ops_.at(static_cast<size_t>(card)).size(); }
+  bool flush(int card) {
+    auto &v = ops_.at(static_cast<size_t>(card));
+    if (v.empty()) return true;
+    std::vector<Op> ops;
+    ops.swap(v);
+    return submit_(card, ops);
+  }
+
+ private:
+  std::vector<std::vector<Op>> ops_;
+  SubmitFn submit_;
+};
+
 class KvAsyncSave {
  public:
   using CopyFn = std::function<void(int card, size_t buf, uint64_t src_off, size_t bytes, unsigned char *dst)>;
   using SyncFn = std::function<bool(int card)>;
 
-  // settle(c): everything queued on card c before the save began is done (the pages' last writers); sync(c): the copies this
-  // save queued on card c are done. Both false = a device error.
-  KvAsyncSave(KvSpill &store, KvSpill::Meta meta, KvSavePlan plan, unsigned char *bounce, size_t bounce_bytes, CopyFn copy, SyncFn sync, SyncFn settle)
+  // sync(c): the copies this save queued on card c are done (false = a device error).
+  KvAsyncSave(KvSpill &store, KvSpill::Meta meta, KvSavePlan plan, unsigned char *bounce, size_t bounce_bytes, CopyFn copy, SyncFn sync)
       : store_(store),
         meta_(std::move(meta)),
         plan_(std::move(plan)),
         bounce_(bounce),
         cap_(bounce_bytes),
         copy_(std::move(copy)),
-        sync_(std::move(sync)),
-        settle_(std::move(settle)) {}
+        sync_(std::move(sync)) {}
   KvAsyncSave(const KvAsyncSave &) = delete;
   KvAsyncSave &operator=(const KvAsyncSave &) = delete;
 
@@ -166,10 +202,6 @@ class KvAsyncSave {
     const int n = plan_.pages();
     const size_t P = std::max<size_t>(1, cap_ / std::max<size_t>(1, plan_.page_bytes()));  // pages of a block
     const int cards = static_cast<int>(plan_.per.size());
-    if (ok) {
-      // what the slot held is settled before its pages are read (the synchronous save waits for each card's queue first)
-      for (int c = 0; c < cards && ok; ++c) ok = settle_(c);
-    }
     // the record offset of card c's buffer b, page 0
     std::vector<std::vector<uint64_t>> base(plan_.per.size());
     {
@@ -239,7 +271,7 @@ class KvAsyncSave {
   unsigned char *bounce_ = nullptr;
   size_t cap_ = 0;
   CopyFn copy_;
-  SyncFn sync_, settle_;
+  SyncFn sync_;
   KvSpill::Out out_;
   bool started_ = false;
   std::chrono::steady_clock::time_point t0_{};

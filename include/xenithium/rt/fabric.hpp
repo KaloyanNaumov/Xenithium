@@ -43,6 +43,12 @@ class Fabric {
   sycl::device &device(size_t r) { return sdevs_.at(r); }
   sycl::queue &compute(size_t r) { return compute_.at(r); }
   l0::Queue &copy(size_t r) { return copy_.at(r); }
+  // A further Level Zero copy queue of card r (its own command list, the copy family's ordinal as copy(r)), for ONE other thread's
+  // device-to-host or host-to-device copies: copy(r) belongs to the engine thread (the expert exchange, the stores), and a SYCL
+  // compute queue cannot take another thread's copies while the engine thread records a command graph on it (the copy is recorded
+  // into the graph, a wait on it throws). The caller owns the queue and uses it from one thread at a time. Throws when the card
+  // has no copy family.
+  l0::Queue make_copy_queue(size_t r, const char *label);
 
   void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
