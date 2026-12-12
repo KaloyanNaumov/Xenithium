@@ -1,5 +1,6 @@
 // Xenithium · the console's endpoint bodies (engine_api.hpp).
 #include "xenithium/server/engine_api.hpp"
+#include "xenithium/server/spec_metrics.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -157,10 +158,11 @@ Value spec(const ServerView &s, const core::Stats &st) {
   v.set("drafter", drafter ? Value::string(s.cfg.drafter) : Value());
   v.set("depth", depth > 0 ? Value::integer(depth) : Value());
   Value positions = Value::array();
-  for (int i = 0; i < depth; ++i) {
+  const int npos = spec_position_count(st);  // every position up to the configured depth (zeros where no draft reached it)
+  for (int i = 0; i < npos; ++i) {
     Value p = Value::object();
     p.set("position", Value::integer(i + 1));
-    p.set("drafted", count(st.spec_drafts));
+    p.set("drafted", count(st.spec_drafted_at[i]));
     p.set("accepted", count(st.spec_accepted_at[i]));
     positions.push(std::move(p));
   }

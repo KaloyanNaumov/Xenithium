@@ -39,6 +39,7 @@
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
+#include "xenithium/server/spec_metrics.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
@@ -1607,27 +1608,21 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lookup_steps));
     metric("xenithium:lookup_accepted_tokens_total", "counter", "Accepted lookup draft tokens.",
            static_cast<double>(st.lookup_accepted_tokens));
-    {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
+    {  // per draft position, every one up to the configured depth (zeros where no draft reached it); [i] / drafted[i] is position i's acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";
       s += name;
       s += " Accepted draft tokens by draft position.\n# TYPE ";
       s += name;
       s += " counter\n";
-      // depth = draft tokens per speculative step (the stub engine reports none: no lines)
-      const int npos = st.spec_drafts ? static_cast<int>(std::min<uint64_t>(core::Stats::kSpecPositions,
-                                                                            st.spec_draft_tokens / st.spec_drafts))
-                                      : 0;
-      for (int i = 0; i < npos; ++i) {
-        s += name;
-        s += label.substr(0, label.size() - 1);
-        s += ",position=\"";
-        s += std::to_string(i);
-        s += "\"}";
-        char b[48];
-        std::snprintf(b, sizeof(b), " %.17g\n", static_cast<double>(st.spec_accepted_at[i]));
-        s += b;
-      }
+      append_spec_position_samples(s, name, label, st, st.spec_accepted_at);
+      const char* drafted = "xenithium:spec_decode_num_drafted_tokens_per_pos_total";
+      s += "# HELP ";
+      s += drafted;
+      s += " Draft tokens proposed by draft position (the steps whose draft reached it): a position's acceptance is accepted / drafted.\n# TYPE ";
+      s += drafted;
+      s += " counter\n";
+      append_spec_position_samples(s, drafted, label, st, st.spec_drafted_at);
     }
     metric("xenithium:engine_steps_total", "counter", "Engine steps.", static_cast<double>(st.steps));
     {  // host RAM as /metrics: the engine's status line and the watchdog's warning already print it; a steady climb ends in the kernel's OOM kill (exit 137)
