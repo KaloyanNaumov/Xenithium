@@ -164,6 +164,15 @@ struct Options {
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
 
+  // ---- KV offloading (vLLM's flags; core::BatchConfig::kv_spill_*, model/kv_offload_plan.hpp, model/kv_spill.hpp) ----
+  // What the prefix cache's RAM tier gives up goes to a directory and comes back when the conversation returns. 0 / empty =
+  // off. kv_offloading_size is the pinned offload buffer in GiB (vLLM's CPU primary tier size), kv_transfer_config the
+  // connector JSON whose secondary_tiers entry of type "fs" names the directory (model/kv_offload_plan.hpp spells it out).
+  double kv_offloading_size = 0;
+  std::string kv_offloading_backend = "native";
+  std::string kv_transfer_config;
+  int kv_offload_purge = 0;  // 1: empty the tier's directory (records and index) at start
+
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)

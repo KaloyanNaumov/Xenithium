@@ -176,7 +176,7 @@ std::vector<Rule> make_generic_rules() {
       {.id = "draft-head.needs-checkpoint-drafter", .keys = {"XEN_DRAFT_HEAD"}, .when = is("XEN_DRAFTER", "1"), .why = "needs the checkpoint drafter on"},
       {.id = "prefix-cache.needs-cache",
        .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE", "XEN_PC_FORK_UNSHARED",
-                "XEN_PC_LCP_LOG"},
+                "XEN_PC_LCP_LOG", "XEN_KV_OFFLOADING_SIZE", "XEN_KV_TRANSFER_CONFIG", "XEN_KV_OFFLOAD_PURGE"},
        .when = is("XEN_PREFIX_CACHE", "1"),
        .why = "needs the prefix cache on"},
       {.id = "vision.needs-image-input",

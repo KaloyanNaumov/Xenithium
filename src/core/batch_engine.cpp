@@ -1,6 +1,9 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/kv_capacity_error.hpp"
 #include "xenithium/util/host_mem.hpp"
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <numeric>
@@ -8,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -141,12 +145,66 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (pc_on_ && (cfg_.prefix_mark_last || cfg_.prefix_slot_reserve || cfg_.prefix_fork_unshared) && util::env_flag("XEN_PF_LOG"))
     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
+  ready_.store(!pc_on_ || m_.snap_prepin_done(), std::memory_order_relaxed);
   tiers_ = std::max(1, m_.rope_tiers());
+  // KV offloading to the file-system tier: only with a directory named and a model that has the store open. Off, nothing
+  // below runs.
+  spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
+  spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+  if (spill_on_) {
+    std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
+                 cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
+    const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+    const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
+    if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
+      std::fprintf(stderr, "engine: KV offload index %s belongs to another model or configuration; dropping the index and sweeping the old records\n",
+                   idx_path.c_str());
+      ::unlink(idx_path.c_str());
+      m_.spill_clear();
+      stats_.spill_bytes = m_.spill_disk_bytes();
+    } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
+      spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+        return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
+      });
+      spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+      for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
+      if (spill_idx_.size() > 0) {
+        std::fprintf(stderr, "engine: KV offload restored %zu persistent sequence(s) from %s\n", spill_idx_.size(), idx_path.c_str());
+        stats_.spill_bytes = m_.spill_disk_bytes();
+      }
+    }
+    kv_info_ = cfg_.kv_offload_info;
+    kv_info_.on = true;
+  }
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
 }
 
 BatchEngine::~BatchEngine() {
   stop();
+  // Flush parked slots to the tier before freeing their snapshots so active sessions survive restarts. Runs before the
+  // model's destructor closes the writer, bounded by a 20 s cap so a service shutdown stays within SIGKILL timeouts.
+  if (spill_on_) {
+    constexpr double kFlushLimitS = 20.0;
+    const auto t0 = clock::now();
+    int flushed = 0;
+    bool timed_out = false;
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      if (dsec(clock::now() - t0).count() >= kFlushLimitS) {
+        timed_out = true;
+        break;
+      }
+      const SlotCache &sc = pc_[static_cast<size_t>(s)];
+      if (!sc.hist.empty() && !sc.snaps.empty()) {
+        const size_t n0 = spill_idx_.size();
+        pc_tier2_write(s, sc.hist, /*save_idx=*/false);
+        if (spill_idx_.size() > n0) ++flushed;
+      }
+    }
+    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+    if (flushed > 0 || timed_out)
+      std::fprintf(stderr, "engine: KV offload shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed, dsec(clock::now() - t0).count(),
+                   timed_out ? " (20 s cap reached)" : "");
+  }
   // the prefix cache's snapshots go back to the model (a later engine over the same model would
   // otherwise find its snapshot pool held by this one's)
   if (pc_on_)
@@ -197,6 +255,7 @@ Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   Stats s = stats_;
   s.loop_s = loop_clock_.read();
+  s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
   return s;
 }
 
@@ -219,6 +278,14 @@ void BatchEngine::publish_slots() {
                           .context_tokens = r->pos,
                           .prompt_tokens = static_cast<int64_t>(r->prompt_len),
                           .prefilled_tokens = static_cast<int64_t>(std::min(r->prefilled, r->prompt_len))});
+}
+
+int BatchEngine::prepin() {
+  int pinned = 0;
+  if (pc_on_)
+    for (int n; (n = m_.snap_prepin(16)) > 0;) pinned += n;
+  ready_.store(true, std::memory_order_release);
+  return pinned;
 }
 
 double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) {
@@ -250,12 +317,18 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   }
   stop();
   sink_ = nullptr;
-  pc_clear();  // the scratch requests' sequences are not kept (the pool may be re-sized next: kv_fit)
+  {
+    const bool so = spill_on_;
+    spill_on_ = false;  // the scratch sequences are not offloaded to the persistent tier
+    pc_clear();         // (the pool may be re-sized next: kv_fit)
+    spill_on_ = so;
+  }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     const uint32_t slots = stats_.slots;
     stats_ = Stats{};
     stats_.slots = slots;
+    if (spill_on_) stats_.spill_bytes = m_.spill_disk_bytes();  // the disk keeps what the warm-up's reset does not see
     loop_clock_ = LoopClock{};  // the warm-up's time is not serving time
     slots_pub_.clear();
   }
@@ -1417,6 +1490,13 @@ void BatchEngine::preempt_now(size_t i) {
     m_.prefill_abort();
     pf_pend_.active = false;
   }
+  if (spill_on_) {  // the tokens its next turn will ask for: its prompt and every token it emitted so far
+    std::vector<int32_t> hist;
+    hist.reserve(static_cast<size_t>(r.prompt_len) + r.out.size());
+    hist.insert(hist.end(), r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
+    hist.insert(hist.end(), r.out.begin(), r.out.end());
+    pc_tier2_write(r.slot, hist);  // its KV pages and its newest snapshot go to the tier before the pages go back
+  }
   m_.kv_release(r.slot);
   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
   r.preempt = true;
@@ -1602,6 +1682,7 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 }
 
 void BatchEngine::pc_evict(int slot) {
+  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist);  // what the RAM tier gives up goes to the file-system tier first
   pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   c.hist.clear();
@@ -1609,6 +1690,152 @@ void BatchEngine::pc_evict(int slot) {
   c.live = -1;
   c.pend = -1;
   if (kv_shared_) m_.kv_release(slot);
+}
+
+// ---- KV offloading to the file-system tier (BatchConfig::kv_spill_dir, model/kv_spill.hpp) -------------------------
+//
+// The prefix cache's RAM tier throws state away in three places: a parked sequence's KV pages are needed for another
+// request's step (kv_ensure -> pc_evict_lru -> pc_evict), a parked slot is taken by a new request (place -> pc_evict),
+// and a running request is preempted (preempt_now). After that, the next turn of the same conversation prefills its
+// whole prompt again from token 0. With the tier on, what is about to go is written to the directory first: the newest
+// snapshot's bytes (the state outside the KV pages: the GDN states and conv windows, the QSA rings, the PLE context)
+// and the slot's KV page image below that position. The engine keeps the tokens behind the state in spill_idx_, so the
+// next request whose prompt starts with them continues from that position instead of from 0.
+//
+// Only a snapshot's worth of state can go: what a sequence holds mid-decode outside a snapshot is not something the
+// model can write, and the KV pages alone would resume nothing. A slot with no snapshot is dropped exactly as before.
+//
+// Nothing here runs unless spill_on_: a directory in the config and the model's store open.
+
+void BatchEngine::tier2_publish_io(const KvOffloadIo &before, bool store) {
+  const KvOffloadIo now = m_.spill_io();
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  const uint64_t moved = store ? now.store_bytes - before.store_bytes : now.load_bytes - before.load_bytes;
+  if (moved > 0) (store ? stats_.kv_offload_store_size : stats_.kv_offload_load_size).observe(static_cast<double>(moved));
+  stats_.kv_offload_io = now;
+  stats_.spill_bytes = m_.spill_disk_bytes();
+  stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+}
+
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
+  if (!spill_on_ || hist.empty()) return;
+  SlotCache &c = pc_[static_cast<size_t>(slot)];
+  if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
+  const int64_t pos = c.snaps.back().pos;
+  if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
+  if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
+  if (spill_idx_.holds(hist, pos)) return;               // the same state is already in the tier
+  // what this costs the scheduler (every running request waits for it: a soak test's 30-35 s pauses were
+  // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
+  const auto t_spill = clock::now();
+  const KvOffloadIo io0 = m_.spill_io();
+  const uint64_t snap_key = m_.snap_spill(slot, c.snaps.back().id);
+  if (snap_key == 0) {  // nothing written (the store is closed, or the record did not commit): the cold path, as without the tier
+    tier2_publish_io(io0, true);
+    return;
+  }
+  const uint64_t kv_key = kv_shared_ ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // paired with its snapshot record
+  if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
+    m_.spill_drop(0, snap_key);
+    tier2_publish_io(io0, true);
+    return;
+  }
+  model::KvSpillIndex::Entry e;
+  e.hist = hist;
+  e.pos = pos;
+  e.tier = c.tier;
+  e.snap_key = snap_key;
+  e.kv_key = kv_key;
+  e.kv_tokens = kv_key != 0 ? pos : 0;
+  spill_idx_.add(std::move(e));
+  for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
+  if (save_idx) spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+  {
+    const double ms = dsec(clock::now() - t_spill).count() * 1e3;
+    static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
+    if (sp_log || ms > 1000.0)
+      std::fprintf(stderr, "engine: KV offload save of slot %d (%lld tokens) held the scheduler %.0f ms (%zu requests running)\n", slot,
+                   static_cast<long long>(pos), ms, active_.size());
+  }
+  tier2_publish_io(io0, true);
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.spill_saves++;
+}
+
+bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start) {
+  start = 0;
+  // The record by its id, not by the place pc_find saw it at: place() evicted parked sequences for this request since then
+  // (pc_evict -> pc_tier2_write), and once the index holds kv_spill_records records every write drops the least recently
+  // used one, which moves every record behind it down by one. The place then named the NEXT record: another conversation's
+  // state came onto the slot, and when that record's position was past the end of T the request's prefill read past its
+  // prompt every loop (r.prompt.data() + r.prefilled) until the slot reached its KV capacity or the read left mapped memory.
+  int entry = spill_idx_.find(c.rec);
+  if (entry != c.snap) {
+    const model::KvSpillIndex::Entry *o = spill_idx_.get(c.snap);  // what the place alone names now
+    const char *was = !o ? "no record"
+                      : model::KvSpillIndex::continues(*o, T, tier, cfg_.prefix_min_tokens) ? "a record that also continues this prompt"
+                      : o->pos >= static_cast<int64_t>(T.size())                              ? "another sequence's record that ends past this prompt"
+                                                                                               : "another sequence's record";
+    std::fprintf(stderr, "engine: KV offload record %llu (%lld tokens) for a %zu-token prompt moved in the index from place %d to %d before its reload "
+                         "(the place alone now names %s)\n",
+                 static_cast<unsigned long long>(c.rec), static_cast<long long>(c.R), T.size(), c.snap, entry, was);
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.spill_index_moved++;
+  }
+  if (entry < 0) entry = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);  // it left the index: another record may still continue T
+  model::KvSpillIndex::Entry *e = spill_idx_.get(entry);
+  if (!e) return false;
+  // what the request relies on from here: a state at a position inside T (one token left) over T's own first tokens
+  if (!model::KvSpillIndex::continues(*e, T, tier, cfg_.prefix_min_tokens)) {
+    std::fprintf(stderr, "engine: KV offload record %llu at position %lld does not continue a %zu-token prompt: not reloaded (a cold prefill)\n",
+                 static_cast<unsigned long long>(e->id), static_cast<long long>(e->pos), T.size());
+    return false;
+  }
+  const int64_t r = e->pos;
+  const uint64_t kv_key = e->kv_key, snap_key = e->snap_key;
+  const int64_t kv_tokens = e->kv_tokens;
+  const auto t_in = clock::now();  // the scheduler's time in the reload (a line over 1 s, as for a save)
+  const KvOffloadIo io0 = m_.spill_io();
+  // the snapshot first. Without it the KV image resumes nothing, and an earlier version read the whole image (GiBs from the
+  // tier, a CRC, four cards' copies, all on the scheduler) before it found the snapshot record gone.
+  if (kv_key != 0 && snap_key != 0 && !m_.spill_has(snap_key)) {
+    spill_idx_.erase(entry);
+    m_.spill_drop(kv_key, snap_key);
+    return false;
+  }
+  if (kv_key != 0 && !m_.kv_restore(dst, kv_key, kv_tokens)) {
+    spill_idx_.erase(entry);          // the bytes are gone (the cap took the record): cold prefill
+    m_.spill_drop(kv_key, snap_key);  // the dead record's files no longer leak against the cap
+    tier2_publish_io(io0, false);
+    return false;
+  }
+  if (!m_.snap_restore_disk(dst, snap_key)) {
+    spill_idx_.erase(entry);
+    m_.spill_drop(kv_key, snap_key);
+    tier2_publish_io(io0, false);
+    return false;
+  }
+  m_.spill_drop(kv_key, snap_key);  // the bytes live on the slot now: the room they took comes back to the cap
+  start = r;  // the restored state stands at position r, the prompt continues from there
+  // The RAM tier keeps its own resume point: the state that stands on the slot is snapshotted, so a second eviction of
+  // this sequence is written again instead of finding nothing to write.
+  const int nid = m_.snap_save(dst);
+  if (nid >= 0) {
+    pc_[static_cast<size_t>(dst)].snaps.push_back({r, nid, true});
+    ++pc_count_;
+  }
+  spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
+  tier2_publish_io(io0, false);
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
+  stats_.spill_restores++;
+  stats_.spill_hits++;
+  stats_.external_prefix_hits += static_cast<uint64_t>(r);
+  static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
+  const double ms = dsec(clock::now() - t_in).count() * 1e3;
+  if (sp_log || ms > 1000.0)
+    std::fprintf(stderr, "engine: KV offload: %lld prompt tokens from the file-system tier onto slot %d (the scheduler held %.0f ms)\n", static_cast<long long>(r), dst, ms);
+  return true;
 }
 
 void BatchEngine::pc_clear() {
@@ -1696,6 +1923,8 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     }
     if (vs >= 0) {
       SlotCache &c = pc_[static_cast<size_t>(vs)];
+      // the slot's last snapshot is its resume point; written to the tier before it goes (pc_evict below finds none left)
+      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist);
       m_.snap_free(c.snaps[vk].id);
       c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(vk));
       --pc_count_;
@@ -1725,6 +1954,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
   if (victim < 0) return false;
   SlotCache &c = pc_[static_cast<size_t>(victim)];
   const size_t k = pick(victim);
+  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist);  // as above
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;
@@ -1851,6 +2081,20 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
         break;
       }
   }
+  best.ram_R = best.src >= 0 ? best.R : 0;  // what the RAM tier alone continues (the tier's query is for the rest)
+  // The file-system tier: a sequence the RAM tier gave up but the directory still holds. It loses a tie with anything in
+  // RAM (rank -1): the copy back costs a read of the record, so a state already in memory or on a slot is taken first.
+  if (spill_on_) {
+    const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);
+    if (i >= 0) {
+      const model::KvSpillIndex::Entry *e = spill_idx_.get(i);
+      if (e && (best.src < 0 || e->pos > best.R)) {
+        const int64_t ram = best.ram_R;
+        best = {-2, e->pos, i, -1, e->id};
+        best.ram_R = ram;
+      }
+    }
+  }
   return best;
 }
 
@@ -1901,6 +2145,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   }
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
   PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
+  const int64_t ram_R = best.ram_R;
   const int64_t TN = static_cast<int64_t>(T.size());
   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
   // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
@@ -1950,6 +2195,11 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     else if (parked) in_place = true;
     if (in_place) dst = best.src;
     else if (fork) dst = pick_free(best.src);
+  } else if (best.src == -2) {  // an offload record: no source slot, it comes onto a free one
+    dst = pick_free(-1);
+    // chosen is used: the parked sequences evicted below go to the tier first, and the record bound then drops the least
+    // recently used record, which must not be the one about to come back
+    spill_idx_.touch(best.rec);
   }
   if (dst < 0) {  // no usable prefix: a fresh sequence on an empty slot, else on the least recently used parked one
     best = PcCand{};
@@ -1979,7 +2229,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   if (!fits(in_place, dst, fork ? best.src : -1)) {
     if (fork && is_free(best.src) && fits(true, best.src, -1)) {
       fork = false, in_place = true, dst = best.src;
-    } else if (best.src >= 0) {
+    } else if (best.src != -1) {  // a RAM prefix or an offload record the pool cannot hold: run cold rather than wait
       best = PcCand{};
       fork = in_place = false;
       dst = pick_free(-1);
@@ -2028,11 +2278,18 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     }
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
+  } else if (best.src == -2) {
+    const PhaseScope restoring(*this, LoopClock::Phase::restore);
+    if (!pc_tier2_in(best, dst, T, tier, start)) best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.prefix_queries += static_cast<uint64_t>(TN);
-    stats_.prefix_hits += static_cast<uint64_t>(start);
+    stats_.prefix_hits += best.src >= 0 ? static_cast<uint64_t>(start) : 0;  // (the tier's tokens are vllm:external_prefix_cache_hits)
+    if (spill_on_ && use_cache) {  // the file-system tier was asked about the tokens the RAM tier did not continue
+      stats_.spill_queries++;
+      stats_.external_prefix_queries += static_cast<uint64_t>(std::max<int64_t>(0, TN - ram_R));
+    }
     if (best.src >= 0) (in_place ? (best.snap < 0 ? stats_.prefix_live : stats_.prefix_restores) : stats_.prefix_forks)++;
   }
   static const bool pc_log = util::env_flag("XEN_PF_LOG");
@@ -2044,6 +2301,18 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
 }
 
 void BatchEngine::loop() {
+  // Finish pinning every prefix-cache snapshot host buffer before advertising readiness (/health -> 200) or admitting
+  // requests, so on-demand host pinning never races with early GPU copy-engine (bcs) transfers.
+  if (pc_on_ && !ready_.load(std::memory_order_relaxed)) {
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return;
+      }
+      if (m_.snap_prepin(1) <= 0) break;
+    }
+    ready_.store(true, std::memory_order_release);
+  }
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
   log_at_ = clock::now();
@@ -2156,7 +2425,7 @@ void BatchEngine::loop() {
       int64_t start = 0;
       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
-      const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps, start, tier);
+      const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
       if (slot < 0) {
         kv_blocked = true;
         break;
@@ -2245,9 +2514,13 @@ void BatchEngine::loop() {
         Event e;
         e.id = s.id;
         e.finish = s.params.max_tokens <= 0 ? Finish::length : Finish::error;
-        if (e.finish == Finish::error)
-          e.error = s.params.prompt_logprobs >= 0 && !m_.prompt_logprobs() ? "this engine cannot return prompt logprobs"
-                                                                             : "the prompt does not fit the model's context";
+        if (e.finish == Finish::error) {
+          const bool no_lp = s.params.prompt_logprobs >= 0 && !m_.prompt_logprobs();
+          e.error_status = 400;
+          e.error = no_lp ? "this engine cannot return prompt logprobs"
+                          : "This model's maximum context length is " + std::to_string(m_.capacity()) + " tokens. Your prompt has " +
+                                std::to_string(s.prompt.size()) + " tokens, which does not fit.";
+        }
         events_.push_back(std::move(e));
         std::lock_guard<std::mutex> lk(stats_mu_);
         stats_.finished_by[static_cast<int>(e.finish)]++;
@@ -2473,6 +2746,7 @@ void BatchEngine::loop() {
       } else if (best < active_.size()) {
         const size_t i = best;
         Req &r = *active_[i];
+        try {
         const bool rows_lp = r.params.prompt_logprobs >= 0 && !r.resumed;  // a resumed prompt sent them already
         const int L = m_.prefill_layers();
         // whole calls in parts for every prompt (StepModel:prefill_long_parts)
@@ -2657,6 +2931,45 @@ void BatchEngine::loop() {
           m_.prefill(r.slot, r.prompt.data() + r.prefilled, n, next);
         }
         complete(i, n, depth, rows_lp, fit, t0, dsec(clock::now() - t0).count() * 1e3, 1);
+        }
+        } catch (const util::KvCapacityError &ex) {
+          // The model refused this request's call before it touched the device: the slot's position + the call's rows are past
+          // the slot's KV. One request's error, never the server's (it used to escape the engine thread: std::terminate).
+          m_.prefill_abort();
+          pf_pend_ = PfPending{};
+          if (!r.no_cache && static_cast<int64_t>(r.prompt.size()) < m_.capacity()) {
+            // The prompt itself fits (admission checked), so the slot's state was ahead of what the engine thought (a cached
+            // prefix it continued from): drop what the slot held and run the request again from token 0, no cache. The
+            // preempted-request path (step 5) takes it back to the waiting list and places it afresh.
+            std::fprintf(stderr, "engine: request %llu: %s; its prompt has %zu tokens and fits, so it runs again from token 0 without the prefix cache\n",
+                         static_cast<unsigned long long>(r.id), ex.what(), r.prompt.size());
+            pc_free_snaps(r.slot);
+            SlotCache &c = pc_[static_cast<size_t>(r.slot)];
+            c.hist.clear();
+            c.live = -1;
+            c.pend = -1;
+            if (kv_shared_) m_.kv_release(r.slot);
+            r.no_cache = true;
+            r.preempt = true;
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.kv_state_retries++;
+          } else {
+            // It cannot fit even from token 0: it ends alone, with the counts; its slot and pages go back (Finish::error: its state is
+            // not trusted, pc_park drops it); every other request goes on.
+            r.aborted = true;
+            Event e;
+            e.id = r.id;
+            e.finish = Finish::error;
+            e.error_status = 400;
+            e.error = "This model's maximum context length is " + std::to_string(m_.capacity()) + " tokens per request. Your prompt has " +
+                      std::to_string(r.prompt.size()) + " tokens (" + std::to_string(r.prefilled) + " already prefilled; the next call of " +
+                      std::to_string(ex.rows()) + " rows starts at position " + std::to_string(ex.pos()) + "), which does not fit.";
+            std::fprintf(stderr, "engine: request %llu failed alone: %s\n", static_cast<unsigned long long>(r.id), ex.what());
+            events_.push_back(std::move(e));
+            done.push_back({i, Finish::error});
+            std::lock_guard<std::mutex> lk(stats_mu_);
+            stats_.kv_capacity_errors++;
+          }
         }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
@@ -2850,7 +3163,7 @@ void BatchEngine::loop() {
       if (dsec(now - log_at_).count() >= cfg_.log_interval_s && (!step_ms_.empty() || log_prefill_tokens_)) {
         std::vector<double> v = step_ms_;
         std::sort(v.begin(), v.end());
-        char kvs[96] = "", pcs[128] = "";
+        char kvs[96] = "", pcs[320] = "";
         const auto st = stats();
         if (kv_shared_)
           std::snprintf(kvs, sizeof kvs, "; KV pool %lld / %lld tokens used, %llu preemptions", static_cast<long long>(st.kv_used_tokens),
@@ -2858,6 +3171,12 @@ void BatchEngine::loop() {
         if (pc_on_)  // 
           std::snprintf(pcs, sizeof pcs, "; prefix cache %llu / %llu prompt tokens hit, %u snapshots", static_cast<unsigned long long>(st.prefix_hits),
                         static_cast<unsigned long long>(st.prefix_queries), st.prefix_snapshots);
+        if (pc_on_ && spill_on_) {  // the offload tier's counters in the periodic line (a resume that missed was invisible before)
+          const size_t used = std::strlen(pcs);
+          std::snprintf(pcs + used, sizeof pcs - used, "; kv offload %llu saves, %llu reloads, %llu prompt tokens from the fs tier, %.1f GiB on disk",
+                        static_cast<unsigned long long>(st.spill_saves), static_cast<unsigned long long>(st.spill_restores),
+                        static_cast<unsigned long long>(st.external_prefix_hits), static_cast<double>(st.spill_bytes) / 1073741824.0);
+        }
         // host RAM: a growing RSS shows up here long before the kernel's OOM killer ends the process (exit 137, no log)
         char hms[96] = "";
         const util::HostMem hm = util::host_mem();

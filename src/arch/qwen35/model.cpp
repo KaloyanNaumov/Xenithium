@@ -1789,12 +1789,29 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {  // every paged KV 
 void Model::kv_copy_pairs(const std::vector<int32_t> &pairs) {  // [n src pages][n dst pages], every card, waits
   const int n = static_cast<int>(pairs.size() / 2);
   if (n < 1) return;
+  // an exception below must not unwind (freeing the caller's `pairs`) while a queue's copy still reads them
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    size_t nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (size_t c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, cards_.size(), drained};
   for (size_t c = 0; c < cards_.size(); ++c) {
     auto &q = fab_.compute(c);
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4);
     k::kv_copy_pages(q, kv_page_bufs(static_cast<int>(c)), fork_pages_[c], fork_pages_[c] + n, n);
   }
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();  // the pairs live in host memory here
+  drained = true;
 }
 
 // Before a slot writes at position pos (its row pos - 1 too: the drafter KV of the row before a call), its shared
@@ -3004,7 +3021,7 @@ void Model::set_vision(VisionStore *store) {
     cd.mem.push_back(p);
     cd.pf_rope = static_cast<bf16 *>(p);
   }
-  head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
+  head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab), static_cast<int32_t>(store->rows()));
   attn_.shape.mrope = true;
   if (mtp_) mtp_->set_mrope(true);
 }
@@ -3253,16 +3270,37 @@ bool Model::pf_step(int layers) {
         fab_.compute(c).memcpy(cards_[c]->pf_res + s * sl, head_->card(static_cast<int>(c)).res, static_cast<size_t>(rows[s]) * H * 2);
     }
   }
-  for (size_t c = 0; c < C; ++c) {
-    auto &q = fab_.compute(c);
-    q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
-    q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
-    if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);  // (host rows kept to the chunk's end)
-    if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
-                          // takes no image row): position + delta, as their attention rope rows
-      const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
-      trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
+  {
+    // The small pageable host-to-device copies (pos, acc, the rope rows) are waited before the layers run, so an
+    // exception while the layers are submitted never destroys the stack-local pos / acc under a queued copy.
+    bool drained = false;
+    struct DrainGuard {
+      Fabric &fab;
+      size_t nc;
+      bool &done;
+      ~DrainGuard() {
+        if (done) return;
+        for (size_t c = 0; c < nc; ++c) {
+          try {
+            fab.compute(c).wait();
+          } catch (...) {
+          }
+        }
+      }
+    } guard{fab_, C, drained};
+    for (size_t c = 0; c < C; ++c) {
+      auto &q = fab_.compute(c);
+      q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
+      q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
+      if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);  // (host rows kept to the chunk's end)
+      if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
+                            // takes no image row): position + delta, as their attention rope rows
+        const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
+        trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
+      }
     }
+    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
+    drained = true;
   }
   mark(pf_prof_.embed);
   if (lh_.level > 0)  // the embedded rows, and the slices' position / accept words as the kernels will read them (host copies above)
@@ -4371,7 +4409,14 @@ void Model::logits(int rows, std::vector<float> &out) {
   const size_t C = cards_.size(), V = static_cast<size_t>(vpc) * C, per = static_cast<size_t>(Head::kRows) * vpc;
   if (rows < 0 || rows > head_->rows()) throw std::invalid_argument("model logits: rows 0..rows_cap");
   out.resize(static_cast<size_t>(rows) * V);
-  if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(C * per * 4));
+  if (!lg_host_) {
+    // a pinned host allocation (VM_BIND) while work is queued on a card is a suspect of a lost device: drain first
+    for (size_t c = 0; c < C; ++c) {
+      fab_.compute(c).wait_and_throw();
+      fab_.copy(c).wait();
+    }
+    lg_host_ = static_cast<float *>(fab_.alloc_host(C * per * 4));
+  }
   std::vector<sycl::event> ev(C);
   for (size_t c = 0; c < C; ++c)
     ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(static_cast<int>(c)).logits, static_cast<size_t>(rows) * vpc * 4);
@@ -4389,11 +4434,16 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   if (rows < 1 || rows > k::kLpMaxRows || rows > head_->rows()) throw std::invalid_argument("qwen35 model: logprob rows 1..32");
   const int V = head_->vocab_per_card();
   const size_t C = cards_.size();
-  if (lp_dev_.empty())
+  if (lp_dev_.empty()) {
+    for (size_t c = 0; c < C; ++c) {  // drain before the device and pinned allocations (see logits)
+      fab_.compute(c).wait_and_throw();
+      fab_.copy(c).wait();
+    }
     for (size_t c = 0; c < C; ++c) {
       lp_dev_.push_back(static_cast<float *>(fab_.alloc(c, static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4)));
       lp_raw_.push_back(static_cast<float *>(fab_.alloc_host(static_cast<size_t>(k::kLpMaxRows) * 4)));
     }
+  }
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();  // the head's rows written
   std::vector<sycl::event> ev;
   for (int r = 0; r < rows; ++r) {

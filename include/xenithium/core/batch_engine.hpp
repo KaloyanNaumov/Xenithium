@@ -40,6 +40,7 @@
 // (core:Sampler), one host thread per row.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -57,7 +58,9 @@
 
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/kv_offload.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/model/kv_spill.hpp"
 
 namespace xenithium::core {
 
@@ -305,6 +308,55 @@ class StepModel {
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
+  // Prefix-cache startup pinning: pins the host buffers of up to `n` snapshot ids ahead of first use and returns how
+  // many were pinned (0 when all are pinned, or when the model has no prefix cache). snap_prepin_done() reports whether
+  // every snapshot host buffer is already pinned (true by default for models without host-buffer prepinning).
+  // BatchEngine finishes this before advertising ready() (/health -> 200) or admitting requests.
+  virtual int snap_prepin(int n) { (void)n; return 0; }
+  virtual bool snap_prepin_done() const { return true; }
+  // KV offloading to the file-system tier (BatchConfig::kv_spill_dir, model/kv_spill.hpp; the server's
+  // --kv-offloading-size and the `fs` secondary tier of --kv-transfer-config): what the engine is about to throw away goes
+  // to the tier and comes back on the next turn of the same conversation, instead of the whole prompt being prefilled again.
+  //   spill_on(): the model has an open store (off by default, and then none of these run).
+  //   snap_spill(slot, id): the bytes behind a snapshot - its pinned host buffers plus the host-side state (position, the
+  //     YaRN rope delta, the PLE context) - are written to the store; a key, 0 = nothing was written. The id stays the
+  //     engine's to free as usual: what the tier wins back is the slot's KV pages and the table's place, not
+  //     driver-pinned bytes (nothing in this codebase releases a snapshot's host buffers; the store reuses them).
+  //   kv_spill(slot, tokens): the slot's KV pages of positions [0, tokens) are copied out to the store while the slot
+  //     still holds them; a key, 0 = nothing written.
+  //   kv_restore(slot, key, tokens): the bytes of a KV record go into slot's pages, which the caller has reserved for
+  //     them (kv_reserve(slot, tokens) or more). false = the record is gone (the cap took it, or a bad file).
+  //   snap_restore_disk(slot, key): the snapshot's bytes come back from the store and the slot stands at its position,
+  //     as after snap_restore. false = gone; the caller takes the cold path.
+  virtual bool spill_on() const { return false; }
+  virtual uint64_t spill_model_tag() const { return static_cast<uint64_t>(vocab()); }
+  virtual void spill_clear() {}
+  virtual uint64_t snap_spill(int slot, int id) { (void)slot, (void)id; return 0; }
+  virtual uint64_t kv_spill(int slot, int64_t tokens) { (void)slot, (void)tokens; return 0; }
+  virtual bool kv_restore(int slot, uint64_t key, int64_t tokens) { (void)slot, (void)key, (void)tokens; return false; }
+  virtual bool snap_restore_disk(int slot, uint64_t key) { (void)slot, (void)key; return false; }
+  // The bytes of a record the engine has consumed (they live on a slot now) leave the store: the space is the cap's to
+  // keep for the sequences still spilled. A key of 0 is skipped; a record already gone is not an error.
+  virtual void spill_drop(uint64_t kv_key, uint64_t snap_key) { (void)kv_key, (void)snap_key; }
+  // kv_spill of an image that belongs to the snapshot record snap_key (a store may keep or evict the two
+  // together, and stop a save whose snapshot is already gone). The default ignores the pairing.
+  virtual uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) {
+    (void)snap_key;
+    return kv_spill(slot, tokens);
+  }
+  // the store still holds record `key` (a reload checks the snapshot before it reads a multi-GiB KV image). The
+  // default says yes, and the reload itself answers the miss.
+  virtual bool spill_has(uint64_t key) const {
+    (void)key;
+    return true;
+  }
+  // The store's bytes on disk now (its cap's accounting), for the engine's stats.
+  virtual uint64_t spill_disk_bytes() const { return 0; }
+  // Records the store's cap or record bound removed, for the engine's Stats::spill_evictions.
+  virtual uint64_t spill_evictions() const { return 0; }
+  // The store's transfer counters (cumulative): the engine reads them around each save and reload for the offloading
+  // metrics (core/kv_offload.hpp).
+  virtual KvOffloadIo spill_io() const { return {}; }
   // KV lending (qwen38). kv_blocks_lend(slot): the slot holds KV pages above the lend keep (they keep lent
   // experts out of VRAM); kv_reserve_lends(slot, tokens): that reservation would give lent experts back.
   virtual bool kv_blocks_lend(int slot) const { (void)slot; return false; }
@@ -370,6 +422,19 @@ struct BatchConfig {
   // there (pc_cut: a snapshot the conversation's next turn continues from) when the mark is at least this far into the
   // prompt. The cut costs an extra call; below the mark the prompt is cheap to redo.
   int prefix_mark_min = 1024;
+  // KV offloading to the file-system tier (model/kv_spill.hpp), from --kv-offloading-size and the `fs` secondary tier of
+  // --kv-transfer-config (serve/kv_offload.hpp parses them). What the prefix cache's RAM tier gives up - a parked sequence
+  // whose KV pages were handed to another request, a preempted request, an evicted cache entry - is written to the
+  // directory (one file per record, .tmp + fsync + rename, so a reader sees a whole record or none) and its tokens kept in
+  // the engine's index (a record is one "chunk" of the tiering metrics). The next request whose prompt starts with those
+  // tokens reads the bytes back onto a slot and prefills only its new tail. Off ("") by default: then no part of it runs.
+  // The names inside the engine and the store are b-line's (kv_spill_*) so its fixes still diff; the surfaces (flags,
+  // settings, log lines, metrics) take vLLM's.
+  std::string kv_spill_dir;
+  double kv_spill_gib = 0;    // the cap over the directory (the tier entry's xen_max_bytes); 0 = uncapped
+  int kv_spill_records = 64;  // at most this many sequences held on disk (xen_max_records; least recently used first; 0 = no bound)
+  int64_t kv_spill_min_tokens = 1024;  // a sequence shorter than this is not worth a write (xen_min_tokens)
+  KvOffloadInfo kv_offload_info;       // what vllm:kv_offload_config_info reports (filled by the server's options)
   // With a model that snapshots inside a prefill call (StepModel:snap_inside), the cut's
   // snapshot is taken inside the call that spans it instead of ending a call there (the same state bits, no extra call).
   // false = the cut calls (an A/B switch for probes; no server setting).
@@ -464,6 +529,11 @@ class BatchEngine final : public Engine {
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
+  bool ready() const override { return ready_.load(std::memory_order_acquire); }
+  // Pins every prefix-cache snapshot host buffer now, on the calling thread; returns the ids pinned. The backend's start
+  // calls it before the warm-up and the listener, while no step runs (the pin cannot race a copy-engine transfer). Without
+  // it, loop() finishes the pinning before it admits a request, and ready() stays false until then.
+  int prepin();
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
   // loop one after another (a wave's requests submitted together, the next wave once all finished),
@@ -525,6 +595,7 @@ class BatchEngine final : public Engine {
     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
+    bool no_cache = false;  // its slot's state was out of step with the engine's (KvCapacityError): placed again without the prefix cache
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
@@ -675,8 +746,10 @@ class BatchEngine final : public Engine {
   struct PcCand {  // a cached state a prompt can continue from
     int src = -1;   // its slot (-1: none)
     int64_t R = 0;  // the position
-    int snap = -1;  // index in the source's snapshots; -1 = its live state
+    int snap = -1;  // index in the source's snapshots; -1 = its live state (src -2: the record's place in spill_idx_ when chosen)
     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
+    uint64_t rec = 0;  // src -2: the offload record's id (KvSpillIndex::Entry::id), what pc_tier2_in reloads by
+    int64_t ram_R = 0;  // the position the RAM tier alone continues (0: none); the file-system tier's query covers the tokens past it
   };
   PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
   Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
@@ -732,6 +805,21 @@ class BatchEngine final : public Engine {
   uint64_t pc_tick_ = 0;
   int pc_count_ = 0;                         // snapshots held
   std::optional<uint64_t> snap_host_bytes_;  // one snapshot's pinned host bytes (StepModel::snap_host_bytes), read once
+  // KV offloading (BatchConfig::kv_spill_dir): the sequences the RAM tier gave up, with the model's store keys of their
+  // bytes. spill_on_ is false unless the model has a store and the config names a directory: then none of this runs.
+  bool spill_on_ = false;
+  KvOffloadInfo kv_info_;  // BatchConfig::kv_offload_info once the tier is on (Stats::kv_offload)
+  model::KvSpillIndex spill_idx_;
+  // The state a slot gives up goes to the tier: its newest snapshot's bytes and the KV page image below it, with the
+  // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
+  // request its prompt and output).
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
+  // The record c names comes back onto dst: its KV image into the pages place() reserved, its snapshot as snap_restore
+  // would; found by its id (place()'s own evictions write and trim records, so the index's places move) and checked to
+  // continue the prompt T. false = the cold prefill runs; start = the position the prompt continues from.
+  bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start);
+  // the model's transfer counters into the stats after a save or a reload, and the bytes the op moved into the size histogram
+  void tier2_publish_io(const KvOffloadIo &before, bool store);
   bool pc_reserved(int slot, size_t k, int current) const;  // prefix_slot_reserve: slot's snapshot k kept for it
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before
@@ -781,6 +869,7 @@ class BatchEngine final : public Engine {
   uint64_t log_prefill_tokens_ = 0;
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;
+  std::atomic<bool> ready_{true};
 };
 
 }  // namespace xenithium::core

@@ -21,6 +21,7 @@ enum class BackendRule : uint8_t {
   drafter_other_target,  // a drafter for another target
   experts,  // the expert options against the cards
   mtp_depth,  // the MTP depth past the adapter's
+  kv_offload_directory,  // the file-system tier's directory refused by the store
 };
 [[nodiscard]] const settings::Rule &backend_rule(BackendRule r);
 

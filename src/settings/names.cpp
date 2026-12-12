@@ -75,6 +75,7 @@ std::string_view capability_name(Capability c) {
     case Capability::onednn_prefill: return "onednn_prefill";
     case Capability::vision: return "vision";
     case Capability::kv_lend: return "kv_lend";
+    case Capability::kv_offload: return "kv_offload";
     case Capability::dense_step: return "dense_step";
     case Capability::gqa_prefill: return "gqa_prefill";
     case Capability::adapters: return "adapters";

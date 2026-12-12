@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/kv_offload.hpp"
 
 namespace xenithium::core {
 
@@ -108,6 +109,9 @@ struct Event {
   // part of the text.
   bool stop_token = false;
   std::string error;  // set with Finish::error
+  // With Finish::error: the HTTP status the request's error is (0 = an engine fault, 500). A request that cannot fit its slot is the
+  // client's (400) and names its token counts in `error`.
+  uint16_t error_status = 0;
   // Only when the request asked for them (SamplingParams::logprobs / prompt_logprobs):
   std::vector<TokenLogprob> logprobs;         // one per token in `tokens`
   std::vector<TokenLogprob> prompt_logprobs;  // once, on the request's first event: one per prompt
@@ -235,6 +239,21 @@ struct Stats {
   std::optional<uint64_t> prefix_host_bytes;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
+  uint64_t kv_state_retries = 0;    // prefill calls the model refused for a prompt that fits (its slot's state was ahead): the request ran again from token 0
+  uint64_t kv_capacity_errors = 0;  // requests a prefill call refused (position + rows past the slot's KV): failed alone with a 400
+  // KV offloading to the file-system tier (BatchConfig::kv_spill_dir; names after vLLM's offloading metrics, which
+  // /metrics emits from these: core/kv_offload.hpp). A record is one chunk: one sequence's state at one position.
+  KvOffloadInfo kv_offload;                  // the static configuration (vllm:kv_offload_config_info); on = false: the tier is off
+  KvOffloadIo kv_offload_io;                 // GPU <-> offload buffer and offload buffer <-> tier transfers, cumulative
+  BasicHistogram<kOffloadSizeBounds> kv_offload_store_size, kv_offload_load_size;  // bytes per save / per reload
+  uint64_t spill_saves = 0, spill_restores = 0;  // records written / reloaded onto a slot (a reload that continues a request)
+  uint64_t spill_queries = 0, spill_hits = 0;    // placements that consulted the tier (chunk queries) / that it served (chunk hits)
+  uint64_t external_prefix_queries = 0, external_prefix_hits = 0;  // prompt tokens the tier was asked about / continued from it
+  uint64_t spill_evictions = 0;  // records the store's byte cap or record bound removed
+  uint64_t spill_bytes = 0;      // payload bytes the directory holds now
+  // reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote and
+  // trimmed records: the index's places move; the reload goes by the record's id, so this is a diagnostic, not an error)
+  uint64_t spill_index_moved = 0;
   // Request timing, from submit(): time in the queue, admission to the first token
   // (prefill), submit to the first token (TTFT), submit to the last event.
   Histogram queue_time, prefill_time, ttft, e2e;
@@ -267,6 +286,8 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
+  virtual bool ready() const { return true; }
 };
 
 }  // namespace xenithium::core

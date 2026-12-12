@@ -18,6 +18,8 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
 xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(kv-spill-host LIBS xenithium_model)  # the KV offload store: save -> give up RAM -> byte-identical reload, the byte cap, the atomic .tmp + fsync + rename write, a restart over the directory
+xenithium_test(kv-spill-async-host LIBS xenithium_model Threads::Threads)  # the batched KV-image copy plan, the slice-by-8 CRC, the background record writer, the persisted index
 xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: ids, IQ4_NL rows vs gguf-py, direct reads (skips without the model)
 target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
@@ -50,6 +52,10 @@ xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
+xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a KV offload reload from the fs tier restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt; a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer; the offloading counters
+xenithium_test(kv-offload-metrics-host LIBS xenithium_serve)  # /metrics names KV offloading as vLLM does: the exact series list, types, the tier label, TRANSFER_SIZE_BUCKETS, the config info
+xenithium_test(kv-offload-config-host LIBS xenithium_model)  # --kv-offloading-size / --kv-transfer-config: vLLM's JSON subset, the CPU-only refusal, closed keys, the directory rules
+xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "xenithium/model/arch.hpp"
+#include "xenithium/model/kv_offload_plan.hpp"
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/check.hpp"
 #include "xenithium/settings/profile.hpp"
@@ -242,7 +243,15 @@ int check_settings(const serve::Options &o, std::span<const std::string> command
       case st::Severity::notice: std::fprintf(stderr, "server: %s\n", text.c_str()); break;
     }
   }
-  return report.ok() ? -1 : 2;
+  if (!report.ok()) return 2;
+  // KV offloading: vLLM's three settings judged together (the CPU primary tier is not in this build, the directory rules)
+  model::KvOffloadPlan plan;
+  std::string err;
+  if (!model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir, plan, err)) {
+    std::fprintf(stderr, "%s\n", err.c_str());
+    return 2;
+  }
+  return -1;
 }
 
 }  // namespace xenithium::server_cli

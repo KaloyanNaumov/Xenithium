@@ -52,7 +52,9 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
+#include "xenithium/core/kv_offload.hpp"
 #include "xenithium/model/kv_pages.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch {
@@ -589,9 +591,10 @@ class Model {
   size_t snap_bytes(int c) const;
   int snap_capacity() const { return snap_cap_; }
   int snap_save(int slot);  // an id, -1 = every snapshot in use (or no store)
-  // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine's idle work after the
-  // load); returns the ids pinned (0: all are)
+  // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine finishes this at startup
+  // before signalling ready / admitting requests); returns the ids pinned (0: all are).
   int snap_prepin(int n);
+  bool snap_prepin_done() const { return static_cast<int>(snaps_.size()) >= snap_cap_; }
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
@@ -600,6 +603,49 @@ class Model {
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
   bool live_ok(int slot) const;
+  // ---- KV offloading to the file-system tier (--kv-offloading-size + the `fs` secondary tier of --kv-transfer-config;
+  // model/kv_spill.hpp, src/arch/qwen38/kv_spill.cpp) ----
+  // The store under the prefix cache's RAM tier: what the batch engine gives up (a parked sequence's KV pages, a preempted
+  // request's state, an evicted cache entry) goes to a directory and comes back when the same conversation returns,
+  // instead of its whole prompt being prefilled again. Off by default: with the store closed none of these run.
+  // Opens the store (created when missing; a directory under /dev/shm is refused, one that is not the server's own, or is
+  // reachable by group or others, or sits behind a symlink). `stage_bytes` = --kv-offloading-size: the pinned offload
+  // buffer in front of the store (the background writer's staging chunks). Non-fatal: on false the server runs without the
+  // tier. err carries the refusal, or on success a one-line note on what it applied.
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stage_bytes, std::string *err);
+  bool spill_on() const { return spill_.is_open(); }
+  uint64_t spill_model_tag() const;
+  void spill_clear();
+  void spill_purge();  // every record and the persisted index leave the directory (--kv-offload-purge, at start)
+  const std::string &spill_dir() const { return spill_.dir(); }
+  uint64_t spill_disk_bytes() const { return spill_.stats().bytes; }  // what the directory holds now
+  uint64_t spill_evictions() const { return spill_.stats().evictions; }  // records the cap or the record bound removed
+  core::KvOffloadIo spill_io() const;  // the transfer counters (vLLM's offloading metrics), cumulative since the store opened
+  // The snapshot's bytes (its PLE n-gram context, then every card's pieces in snap_pieces order) to the store: the
+  // record's key, 0 = nothing written. The live snapshot is left alone: releasing the RAM it holds is the prefix
+  // cache's own, and spilling the same state again rewrites the file rather than leaking one. Waits for the copies that
+  // touch the record's host buffers (SnapRec::ev) first, nothing else.
+  uint64_t spill_snapshot(int id);
+  // The record comes back and the slot stands at its position as after snap_restore (the caller reserved the pages its
+  // positions need). false = gone (the cap took it, a torn or rotted file, another card count): the cold prefill runs.
+  bool spill_load_snapshot(uint64_t key, int slot);
+  // The slot's KV page image of positions [0, tokens), page by page in LOGICAL order (no physical page numbers in a
+  // record: a resume writes the bytes into whatever pages the destination slot holds); and back onto a slot whose pages
+  // the caller reserved. The keys, and false = gone. snap_key = the snapshot record the image belongs to (the
+  // store keeps or evicts the two together, and the save stops once that record is gone); 0 = none.
+  uint64_t spill_kv(int slot, int64_t tokens, uint64_t snap_key = 0);
+  bool spill_load_kv(uint64_t key, int slot, int64_t tokens);
+  // A record the engine has consumed leaves the store: its bytes live on a slot, and the room is the cap's again.
+  // a record the background writer still holds is cancelled (never committed, nothing waits for it); a committed
+  // one leaves the catalog now and its file is unlinked on the writer's commit thread.
+  void spill_drop(uint64_t kv_key, uint64_t snap_key);
+  // the store holds record `key` (waited for when the writer still holds it).
+  bool spill_has(uint64_t key) const;
+  // the background writer drained and stopped, its staging chunks and the bounce released (the destructor, and
+  // spill_init before it starts again).
+  void spill_close();
+  // until the background writer is done with record `key` (no-op without the writer or for a record it is not holding).
+  void spill_wait(uint64_t key) const;
   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
   // capacity is exceeded.
   void step(const int32_t *tokens, int rows);
@@ -1193,13 +1239,37 @@ class Model {
     kernels::PleContext ple;
     bool used = false;
     void *host[kMaxCards] = {};
+    // The last copy that touches host[c] (a save's device-to-host, a restore's host-to-device). Whoever reads or reuses the
+    // host buffer from the host (the offload store writes it to a file) or queues another copy over it waits on these
+    // first (snap_wait / snap_copy's dependencies); a freed record keeps them until its buffer is used again.
+    sycl::event ev[kMaxCards];
+    bool ev_valid[kMaxCards] = {};
   };
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
+  std::vector<sycl::event> snap_stage_ev_[kMaxCards];  // the staging buffer's last users (the previous snap_copy's tail): the next call waits on them
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
+  void snap_wait(SnapRec &r, bool throw_err = true);  // the copies that touch r.host[c] are done (their events consumed)
+  // The body of snap_restore: the record's bytes onto the slot and its host state applied. spill_load_snapshot uses it
+  // with a record read from the file, snap_restore with one of snaps_.
+  void snap_apply(int slot, SnapRec &r);
+  // KV offloading: one card's KV page buffers (base, bytes per page) in the fork's order, and the store (it hands out the
+  // record keys, above every key in its directory) with the one pinned buffer its device copies go through.
+  std::vector<std::pair<void *, size_t>> spill_page_bufs(int c) const;
+  model::KvSpill spill_;
+  void *spill_bounce_ = nullptr;
+  // the batched copies' bounce size (XEN_SPILL_BOUNCE_MIB, 64; the page-by-page path's 4 MiB with XEN_SPILL_BATCH=0), and the
+  // background writer with its pinned staging chunks (--kv-offloading-size; XEN_SPILL_ASYNC=1 / XEN_SPILL_STAGE_MIB without
+  // it). Declared after spill_: the writer's thread uses the store, so it stops (its destructor) before the store goes.
+  size_t spill_bounce_bytes_ = 0;
+  bool spill_batch_ = true;
+  model::KvSpillWriter spill_writer_;
+  std::vector<void *> spill_stage_;
+  core::KvOffloadIo spill_io_;
+  std::string model_dir_;  // the checkpoint's folder (the offload index's model tag)
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.
   struct Seq {

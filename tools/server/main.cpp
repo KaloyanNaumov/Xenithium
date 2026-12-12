@@ -32,6 +32,7 @@
 #include "xenithium/memory/plan.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_offload_plan.hpp"
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/serve/stop.hpp"
@@ -202,6 +203,25 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
   bc.prefix_fork_unshared = xenithium::util::env_flag("XEN_PC_FORK_UNSHARED");  // a switch the server reads (unset = off)
+  {  // KV offloading to the file-system tier (the backend opens the store from the same plan; options.cpp refused a bad one)
+    xenithium::model::KvOffloadPlan kp;
+    std::string kerr;
+    if (xenithium::model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir, kp, kerr) && kp.on) {
+      bc.kv_spill_dir = kp.root_dir;
+      bc.kv_spill_gib = static_cast<double>(kp.max_bytes) / 1073741824.0;
+      bc.kv_spill_records = kp.max_records;
+      bc.kv_spill_min_tokens = kp.min_tokens;
+      bc.kv_offload_info = {.on = true,
+                            .cpu_kv_cache_size_bytes = kp.stage_bytes,
+                            .tier_type = "fs",
+                            .access_mode = kp.access_mode,
+                            .n_read_threads = kp.n_read_threads,
+                            .n_write_threads = kp.n_write_threads,
+                            .max_bytes = kp.max_bytes,
+                            .max_records = kp.max_records,
+                            .min_tokens = kp.min_tokens};
+    }
+  }
   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;

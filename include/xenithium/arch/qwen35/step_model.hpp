@@ -6,6 +6,7 @@
 // Prefill calls run the many-row path (Model::prefill) in ModelOptions::prefill_chunk pieces; prompt logprobs read the
 // head's rows per 4-row slice. Decode rows' logprobs are computed on the cards (device_logprobs(), Model::
 // logprob_stats; set_device_logprobs(false) = the host path of full logits rows).
+// Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #pragma once
 
 #include <algorithm>
@@ -192,6 +193,8 @@ class StepModelAdapter final : public core::StepModel {
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(std::min(budget, 16));
   }
+  int snap_prepin(int n) override { return m_.snap_prepin(n); }
+  bool snap_prepin_done() const override { return m_.snap_prepin_done(); }
   int snap_save(int slot) override { return m_.snap_save(slot); }
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
