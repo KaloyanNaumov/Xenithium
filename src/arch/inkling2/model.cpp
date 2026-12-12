@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <tuple>
+#include <utility>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -401,6 +402,7 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   // The attention's inputs. The current state's RMS joins the finished blocks after the attention of a boundary visit.
   const auto inputs = attention_inputs(v, h, nb, T);
   const float *x_in[3] = {h, h, h};
+  kernels::i2_profile_stage("attn-res mix");
   if (L.attn_query) {
     float *outputs[3];
     for (int k = 0; k < 3; ++k) x_in[k] = outputs[k] = inputs.streams[k].output;
@@ -419,6 +421,7 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   sh.global = L.global, sh.ring = S.cells;
   sh.device_pos = device_pos;
   const int kv_rows = d_.Hkv * d_.D + (L.global ? d_.Hkv * kernels::kI2Conv : 0);
+  kernels::i2_profile_stage("norm+QKV+gate+sink proj");
   if (T < 16) {
     kernels::i2_norm_qkv(q, T, {x_in[0], L.attn_norm[0], L.wq, qproj_, sh.q_cols(), sh.q_cols()},
                           {x_in[1], L.attn_norm[1], L.wk, kproj_, kv_rows, sh.kv_cols()},
@@ -431,6 +434,7 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
     kernels::i2_q8_projection(q, T, xin_[norm_rows == 1 ? 0 : 1], E, L.wk, kv_rows, kproj_, sh.kv_cols());
     kernels::i2_q8_projection(q, T, xin_[norm_rows == 1 ? 0 : 2], E, L.wv, kv_rows, vproj_, sh.kv_cols());
   }
+  kernels::i2_profile_stage("shortconv+relpos attn");
   if (T <= 8) {
     kernels::i2_attn_decode(q, sh, T, pos, qproj_, kproj_, vproj_, L.q_clip, L.rel_clip, L.k_conv, L.v_conv,
                            S.hist_k, S.hist_v, S.k, S.v, L.rel_table, att_);
@@ -450,6 +454,7 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   }
   ffn.stream.norm = L.ffn_norm, ffn.stream.output = x_;
   ffn.router = L.router, ffn.bias = L.router_bias, ffn.ids = route_ids_, ffn.weights = route_w_;
+  kernels::i2_profile_stage(T == 1 ? "O+postconv+resmix+router" : "O+postconv+resmix");
   if (T <= 8) {
     kernels::I2ConvEpilogue conv{static_cast<int>(pos), device_pos, E, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h};
     kernels::i2_q8_output(q, T, att_, QD, L.wo, conv, res_, T == 1 ? &ffn : nullptr, finish_count_);
@@ -458,7 +463,9 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
     kernels::i2_conv_update(q, T, pos, device_pos, E, oraw_, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h, res_);
   }
 
+  kernels::i2_profile_stage("router");
   if (T != 1) kernels::i2_ffn_route(q, T, ffn);
+  kernels::i2_profile_stage(L.type == kernels::kI2PackNvfp4 ? "NVFP4 MoE (L0-19)" : "Q8_0 MoE (L20-23)");
 
   kernels::I2ConvEpilogue ffn_post{static_cast<int>(pos), device_pos, E, L.ffn_post_conv, S.hist_m, res_};
   kernels::I2NextAttention next{};
@@ -476,6 +483,7 @@ void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_o
   const size_t row_bytes = static_cast<size_t>(T) * static_cast<size_t>(E) * sizeof(float);
 
   int cur = 0, nb = 0, pre_nb = 0, mid_block = 0;
+  kernels::i2_profile_stage("embed");
   kernels::i2_embed(q, T, ids_, embd_, embd_norm_, E, h_[cur]);
   for (const Visit &v : visits_) {
     if (auto *trace = kernels::I2KernelTrace::current) trace->visit = v.visit;
@@ -484,6 +492,7 @@ void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_o
         q.memcpy(prelude_, h_[cur], row_bytes);
         pre_nb = nb;
       } else {
+        kernels::i2_profile_stage("loop pass mix+copy");
         // All four queries of each core layer read the same bank before the next pass overwrites it.
         const float *const bank[2] = {blocks_[static_cast<size_t>(mid_block)], h_[cur]};
         kernels::i2_mix(q, T, E, core * kernels::kI2Streams, msg_queries_, bank, 2, &msgs_, true, nullptr, nullptr,
@@ -507,8 +516,10 @@ void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_o
   for (int i = 0; i < nb; ++i) states[i] = blocks_[static_cast<size_t>(i)];
   states[nb] = h_[cur];
   float *const head_out[1] = {xfin_};
+  kernels::i2_profile_stage("head mix+norm");
   kernels::i2_mix(q, T, E, 1, out_query_, states, nb + 1, head_out, true, nullptr, out_norm_);
   if (n_out > 0) {
+    kernels::i2_profile_stage("Q8_0 LM head");
     kernels::i2_head_tiled(q, n_out, xfin_ + static_cast<size_t>(T - n_out) * static_cast<size_t>(E), head_, d_.vocab, E, logits_,
                            0, pad(), tile_winners_);
     kernels::i2_head_merge(q, n_out, (d_.vocab + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile, tile_winners_, device_pick_);
@@ -522,14 +533,17 @@ DeviceModel::Graph &DeviceModel::step_graph(int T, int n_out, bool taps) {
 
   sycl::queue &q = dev_.compute();
   sx::command_graph<sx::graph_state::modifiable> recording(q.get_context(), q.get_device());
+  kernels::I2Profile *const profile = std::exchange(kernels::I2Profile::current, nullptr);  // no barriers in a graph
   recording.begin_recording(q);
   try {
     submit_step(T, 0, step_input_, n_out, taps);
   } catch (...) {
     recording.end_recording();
+    kernels::I2Profile::current = profile;
     throw;
   }
   recording.end_recording();
+  kernels::I2Profile::current = profile;
   auto result = graphs_.emplace(key, recording.finalize());
   recorded_ = true;
   const auto nodes = recording.get_nodes();
@@ -550,14 +564,18 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
   std::array<int32_t, 1 + max_graph_rows> input;
   if (opt_.graph && !opt_.trace_kernels && T <= max_graph_rows) {
     auto &graph = step_graph(T, n_out, taps != nullptr);
+    kernels::i2_profile_stage("graph");
+    kernels::i2_trace_queue(q, "replay (whole step)");
     input[0] = static_cast<int32_t>(pos);
     std::copy_n(ids, T, input.data() + 1);
     q.memcpy(step_input_, input.data(), (1 + static_cast<size_t>(T)) * sizeof(int32_t));
     q.ext_oneapi_graph(graph);
   } else {
+    kernels::i2_profile_stage("io");
     kernels::i2_trace_queue(q, "copy token IDs").memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
     submit_step(T, pos, nullptr, n_out, taps != nullptr);
   }
+  kernels::i2_profile_stage("io");
   kernels::i2_trace_queue(q, "copy outputs");
   if (taps) {
     const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(d_.E) * sizeof(float);
@@ -568,7 +586,10 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
     if (logits) q.memcpy(logits, logits_, static_cast<size_t>(n_out) * static_cast<size_t>(d_.vocab) * sizeof(float));
     else q.memcpy(host_picks_.data(), device_pick_, static_cast<size_t>(n_out) * sizeof(int32_t));
   }
+  auto *const profile = kernels::I2Profile::current;
+  if (profile) profile->mark(q, nullptr);
   q.wait_and_throw();
+  if (profile) profile->collect();
   if (taps) *taps = {taps_[0].data(), taps_[1].data(), taps_[2].data(), taps_[3].data(), T};
 }
 

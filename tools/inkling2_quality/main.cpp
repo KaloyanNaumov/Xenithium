@@ -24,11 +24,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "xenithium/arch/inkling2/arch.hpp"
+#include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/arch/inkling2/model.hpp"
 #include "xenithium/eval/kld_file.hpp"
 #include "xenithium/util/sha256.hpp"
@@ -45,7 +47,7 @@ struct Args {
   std::string model, kld_base, rows_log, energy_file, make_model_dir;
   double max_kld = INFINITY;
   int chunks = 2, verify_width = 1, compare_host = 0, threads = 0;
-  bool parity = false, bench = false;
+  bool parity = false, bench = false, profile = false;
   ModelOptions opt;
 };
 
@@ -54,7 +56,7 @@ struct Args {
                "xenithium-inkling2-quality: %s\n"
                "  --model PACK.basalt --kld-base FILE.kld [--chunks N] [--max-kld X] [--verify-width 1..8] [--parity] [--rows-log FILE]\n"
                "  --model PACK.basalt --kld-base FILE.kld --compare-host N\n"
-               "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE]\n"
+               "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE] [--profile (GPU ms of each stage and kernel; pp2048 only)]\n"
                "  --model PACK.basalt --make-model-dir DIR\n"
                "  common: --backend gpu|host  --card N  --no-graph  --trace-kernels (synchronized eager GPU execution)  --context N  --max-rows N  --threads N\n",
                why);
@@ -89,6 +91,7 @@ Args parse(int argc, char **argv) {
     else if (k == "--trace-kernels") a.opt.trace_kernels = true;
     else if (k == "--no-graph") a.opt.graph = false;
     else if (k == "--bench") a.bench = true;
+    else if (k == "--profile") a.profile = true;
     else if (k == "--backend") {
       const std::string b = val();
       if (b != "gpu" && b != "host") usage("--backend takes gpu or host");
@@ -99,7 +102,8 @@ Args parse(int argc, char **argv) {
   if (a.model.empty()) usage("--model is required");
   if (a.verify_width < 1 || a.verify_width > 8) usage("--verify-width takes 1..8");
   if (a.make_model_dir.empty() && a.kld_base.empty()) usage("--kld-base is required");
-  if (a.bench) a.opt.context = std::max(a.opt.context, 16384 + 256);
+  if (a.profile && !a.bench) usage("--profile needs --bench");
+  if (a.bench) a.opt.context = std::max(a.opt.context, a.profile ? 2048 + 256 : 16384 + 256);
   return a;
 }
 
@@ -267,6 +271,31 @@ double read_microjoules(const std::string &path) {
   return v;
 }
 
+// The stage and kernel GPU times of one bench phase, from the in-order queue's profiling timestamps (I2Profile).
+void print_profile(const char *name, const xenithium::kernels::I2Profile &p, int steps, double wall_s) {
+  std::map<std::string, double> stages;
+  std::vector<std::pair<double, std::string>> rows;
+  double gpu = 0;
+  for (const auto &[label, t] : p.totals) {
+    gpu += t.ns;
+    stages[label.substr(0, label.find(" | "))] += t.ns;
+    char line[256];
+    std::snprintf(line, sizeof line, "%-60s %8.2f", label.c_str(), static_cast<double>(t.calls) / steps);
+    rows.emplace_back(t.ns, line);
+  }
+  const double per = 1e-6 / steps;
+  std::printf("profile %s (event timestamps, eager kernels; a graph replay is one row): %d steps, wall %.3f ms/step, GPU %.3f ms/step, "
+              "host gaps %.3f ms/step\n", name, steps, 1e3 * wall_s / steps, gpu * per, 1e3 * wall_s / steps - gpu * per);
+  std::vector<std::pair<double, std::string>> by_stage;
+  for (const auto &[stage, ns] : stages) by_stage.emplace_back(ns, stage);
+  std::sort(by_stage.rbegin(), by_stage.rend());
+  for (const auto &[ns, stage] : by_stage) std::printf("  stage  %-50s %9.3f ms/step %6.2f%%\n", stage.c_str(), ns * per, 100 * ns / gpu);
+  std::sort(rows.rbegin(), rows.rend());
+  std::printf("  %-60s %8s %9s %7s\n", "stage | kernel", "calls", "ms/step", "%");
+  for (const auto &[ns, line] : rows) std::printf("  %s %9.3f %6.2f%%\n", line.c_str(), ns * per, 100 * ns / gpu);
+  std::fflush(stdout);
+}
+
 int run_bench(const Args &a, Model &m, const KldFile &kld) {
   std::vector<int32_t> ids;
   for (int c = 0; c < kld.chunks(); ++c) {
@@ -279,10 +308,14 @@ int run_bench(const Args &a, Model &m, const KldFile &kld) {
     return p;
   };
   auto timed = [&](const char *name, int64_t tokens, int steps, auto &&body) {
+    xenithium::kernels::I2Profile profile;
+    if (a.profile) xenithium::kernels::I2Profile::current = &profile;
     const double e0 = a.energy_file.empty() ? 0 : read_microjoules(a.energy_file), t0 = now_s();
     body();
     m.drain();
     const double dt = now_s() - t0;
+    xenithium::kernels::I2Profile::current = nullptr;
+    if (a.profile) print_profile(name, profile, steps ? steps : static_cast<int>((tokens + m.max_rows() - 1) / m.max_rows()), dt);
     std::printf("%s: %lld tokens in %.3f s = %.2f tok/s", name, static_cast<long long>(tokens), dt, static_cast<double>(tokens) / dt);
     if (steps) std::printf(", %.3f ms/step", 1000.0 * dt / steps);
     if (!a.energy_file.empty()) std::printf(", %.1f W", (read_microjoules(a.energy_file) - e0) * 1e-6 / dt);
@@ -291,6 +324,7 @@ int run_bench(const Args &a, Model &m, const KldFile &kld) {
   };
   int result = 0;
   for (const int64_t n : {int64_t{2048}, int64_t{16384}}) {
+    if (a.profile && n != 2048) break;
     const std::vector<int32_t> p = prompt(n);
     m.reset();
     timed(n == 2048 ? "pp2048" : "pp16384", n, 0, [&] { prefill(m, p.data(), n); });
