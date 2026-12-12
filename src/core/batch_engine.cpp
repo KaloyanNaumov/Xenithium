@@ -3074,11 +3074,28 @@ void BatchEngine::loop() {
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
       const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
-      // a prompt's input work runs in parts of about prefill_part_ms while others decode, else whole
-      const double inputs_budget_ms = decoding ? cfg_.prefill_part_ms : 0;
+      // A prompt's input work (its images' encode) runs beside decoding streams in parts, else whole. A part is about
+      // prefill_part_ms; where the loop's prefill is sized by --max-num-batched-tokens (not the TP4 whole-call parts) it
+      // is at least the time of the call that budget gives that prompt, so an image takes the loop's share a text call
+      // takes: the budget is the one knob for both.
+      auto inputs_budget = [&](const Req *q) {
+        if (!decoding || cfg_.prefill_part_ms <= 0) return 0.0;
+        double ms = cfg_.prefill_part_ms;
+        if (q && pfp.step_tokens > 0 && !m_.prefill_long_parts()) {
+          const pfplan::Waiter w{q->prompt.size(), q->prompt.size() - q->prefilled, 0, 0};
+          const int n = std::min(std::max(1, m_.prefill_chunk()), pfplan::rows_cap(pfp, w, dec_rows));
+          const auto [fa, fb] = pf_fit();
+          ms = std::max(ms, fa + fb * n);
+        }
+        return ms;
+      };
+      const Req *in_req = nullptr;
+      if (in_pend_)
+        for (const auto &a : active_)
+          if (a->id == in_pend_->id) in_req = a.get();
       if (pf_hold) {
       } else if (in_pend_) {
-        inputs_part(inputs_budget_ms);  // the next part of a prompt's input work (the call starts in a later loop)
+        inputs_part(inputs_budget(in_req));  // the next part of a prompt's input work (the call starts in a later loop)
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
           const auto ta = clock::now();
@@ -3108,7 +3125,7 @@ void BatchEngine::loop() {
           pf_pend_.active = false;
           complete(i, pf_pend_.n, pf_pend_.depth, false, pf_pend_.fit, pf_pend_.t0, pf_pend_.ms, pf_pend_.parts);
         }
-      } else if (best < active_.size() && inputs_wait(*active_[best], inputs_budget_ms)) {
+      } else if (best < active_.size() && inputs_wait(*active_[best], inputs_budget(active_[best].get()))) {
         // its prompt's input work began in parts: the call starts once it is done
       } else if (best < active_.size()) {
         const size_t i = best;

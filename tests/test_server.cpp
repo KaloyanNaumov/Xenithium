@@ -926,8 +926,14 @@ class FakeModel final : public core::StepModel {
   std::vector<int32_t> in_todo_;
   bool in_pend_ = false;
   int in_left_ = 0, in_job_parts_ = 0, in_steps_ = 0;
+  // inputs_hook false: the model has no work ahead (the default virtuals: what an engine without the hook sees), so the
+  // first call naming an image encodes it inside itself. gap_track: the longest time between two decode steps from
+  // the arming on, the stall a decoding stream sees.
+  bool inputs_hook = true, gap_track = false;
+  double max_gap_ms = 0;
+  std::chrono::steady_clock::time_point last_step_t_{};
   bool prefill_inputs_begin(int s, const int32_t *t, int n) override {
-    if (img_units <= 0) return false;
+    if (img_units <= 0 || !inputs_hook) return false;
     if (in_pend_ || pend_ || s < 0 || s >= slots()) ++errors;
     in_todo_.clear();
     for (int j = 0; j < n; ++j)
@@ -1050,6 +1056,11 @@ class FakeModel final : public core::StepModel {
     held_ = picks_;
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
     ++steps;
+    if (gap_track) {
+      const auto now = std::chrono::steady_clock::now();
+      max_gap_ms = std::max(max_gap_ms, std::chrono::duration<double, std::milli>(now - last_step_t_).count());
+      last_step_t_ = now;
+    }
     if (step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
   }
   void picks(int rows, int32_t *out) override {
@@ -6837,6 +6848,75 @@ void test_prefill_inputs() {
   }
 }
 
+// The vision stall (Niluthon/Xenithium #67): an image's encode ran inside its prompt's first prefill call, so every
+// decoding stream stopped for all of it. Modelled with a fake image of 20 units of 10 ms (two images: ~400 ms) and a
+// stream decoding all along (2 ms steps); the longest gap between two of its steps while an image prompt arrives:
+//   no hook (a model without work ahead: the encode inside the call): the gap is the whole encode;
+//   the hook, the time budget (--max-num-batched-tokens 0): parts of about prefill_part_ms, a decode step between;
+//   the hook under the token budget: a part is the time of the call the budget gives the prompt (the same share as text).
+void test_vision_stall() {
+  constexpr int32_t kImgA = kVocab + 21, kImgB = kVocab + 22;
+  struct Out {
+    double gap_ms = 0;
+    int parts = 0, inline_encodes = 0, steps_between = 0, errors = 0;
+    std::vector<int32_t> toks;
+  };
+  auto run = [&](bool hook, int tokens, int salt) {
+    FakeModel fm(3, 8192, 256, kVocab);
+    fm.img_units = 20, fm.img_unit_us = 10000;
+    fm.step_us = 2000;
+    fm.inputs_hook = hook;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_part_ms = 20;
+    bc.max_num_batched_tokens = tokens;
+    bc.prefix_cache = false;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    core::SamplingParams p = dp;
+    p.max_tokens = 8;
+    e.submit(1, prompt_of(8 + salt, 5), dp);
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    fm.last_step_t_ = std::chrono::steady_clock::now();  // the gap is counted from the arming: the stall may come before the next step
+    fm.gap_track = true;
+    std::vector<int32_t> pr = prompt_of(60 + salt, 20);
+    pr.insert(pr.end(), 8, kImgA);
+    pr.push_back(5);
+    pr.insert(pr.end(), 8, kImgB);
+    e.submit(2, pr, p);
+    c.wait(1);
+    fm.gap_track = false;
+    e.cancel(1);
+    c.wait(2);
+    e.stop();
+    return Out{fm.max_gap_ms, fm.inputs_parts, fm.inline_encodes, fm.steps_between_inputs, fm.errors, c.toks[2]};
+  };
+  // distinct image ids per run: a fake model's encoded set is per run already, the salt only varies the prompts
+  const Out inside = run(false, 0, 0), timed = run(true, 0, 1), budget = run(true, 1024, 2);
+  std::printf("  vision stall: encode inside the call: gap %.0f ms (%d encodes inside); parts of the time budget: gap %.0f ms, %d parts;\n"
+              "                token budget: gap %.0f ms, %d parts\n",
+              inside.gap_ms, inside.inline_encodes, timed.gap_ms, timed.parts, budget.gap_ms, budget.parts);
+  expect(inside.inline_encodes == 2 && inside.gap_ms >= 300, "batch engine: with the encode inside the prompt's call, every decoding stream stops for all of it (the defect)");
+  expect(timed.inline_encodes == 0 && timed.gap_ms <= 150 && timed.gap_ms * 2 < inside.gap_ms,
+         "batch engine: the encode in parts keeps a decoding stream's gap to a part and a step, not the encode");
+  expect(timed.parts > 5 && timed.steps_between > 0, "batch engine: a decode step runs between the encode's parts");
+  expect(budget.inline_encodes == 0 && budget.gap_ms <= 300 && budget.gap_ms * 2 < inside.gap_ms,
+         "batch engine: under the token budget the encode still leaves the decoding stream a step between its parts");
+  expect(budget.parts < timed.parts, "batch engine: under the token budget a part is the time of the call the budget gives (longer than prefill_part_ms)");
+  expect(inside.errors == 0 && timed.errors == 0 && budget.errors == 0, "batch engine: no slot misuse while images encode beside a decoding stream");
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -6857,6 +6937,7 @@ int main() {
   test_prefix_policy();
   test_prefill_fit();
   test_prefill_inputs();
+  test_vision_stall();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);

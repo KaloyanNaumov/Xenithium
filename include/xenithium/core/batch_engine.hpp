@@ -15,7 +15,8 @@
 //      gets its first token from that call and joins this loop's step (4). A short prompt's single call
 //      predicted longer than prefill_part_ms while others decode runs in parts of whole layers, one part per loop.
 //      A prompt whose inputs need work first (StepModel::prefill_inputs_begin: images to encode) has it done before
-//      its call: while others decode in parts of about prefill_part_ms, one per loop, no other prefill call between;
+//      its call: while others decode in parts, one per loop, no other prefill call between; a part is about prefill_part_ms,
+//      or, with max_num_batched_tokens, the time of the call that budget gives that prompt, if longer;
 //   4. one shared decode step over every request that has a token to feed (one row each); with a
 //      drafter (StepModel::draft_depth(1) > 0) a speculative step instead: each request's token and
 //      its drafts verified in one step, the accepted prefix plus one more token emitted (several
