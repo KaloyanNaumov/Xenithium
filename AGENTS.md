@@ -1,6 +1,6 @@
-# AGENTS — Xenithium, our line (`lumnus/main`)
+# AGENTS — Xenithium, our line (`main`)
 
-Branch `lumnus/main` is our line of the Xenithium engine (native C++20 / SYCL / ESIMD LLM inference for Intel Arc Pro B-series). It is
+Branch `main` is our line of the Xenithium engine (native C++20 / SYCL / ESIMD LLM inference for Intel Arc Pro B-series). It is
 Niluthon/Xenithium v0.1.0 (`b0885338`) as the base and source of truth, plus the model line of khr0za/Xenithium
 (GGUF/IQ expert store, GLM-5.3-Flash, DeepSeek-V4.1-Flash), plus later picks from the b-line (nxtlvlyt/b-line) and
 others. Unofficial; Apache-2.0. The original engine's conservatism is kept: when in doubt the base behaviour wins.
@@ -18,11 +18,13 @@ others. Unofficial; Apache-2.0. The original engine's conservatism is kept: when
 
 ## Branches
 
-1. `lumnus/main`: our line. Changes land here after review.
+1. `main`: our line. Changes land here after review. (`master` is Niluthon's, so `main` is free for ours.)
 2. `master`, `dev/rc`, `b-line` and `<source>/<branch>`: fast-forward copies of upstream and contributor branches; never
-   committed to.
-3. `wip/*`: work in progress, cut from `lumnus/main`; not published.
-4. No force-push on `lumnus/main`. Merge, do not rebase, when taking in a line.
+   committed to. `b-line` is nxtlvlyt's main, kept current.
+3. `pr/<topic>`: topic work, cut from `main` and published as it is (not rebased onto upstream), so the work is visible and
+   easy to port. `main`, `b-line`, `master` and `pr/*` reach the public fork `KaloyanNaumov/Xenithium` through the push mirror.
+4. `wip/*`: scratch nobody needs to see; not published.
+5. No force-push on `main`. Merge, do not rebase, when taking in a line.
 
 ## Commits
 
