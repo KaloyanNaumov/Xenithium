@@ -111,10 +111,12 @@ constexpr Setting kEntries[] = {
          "\n"
          "Use it where the steps' row counts vary: the times of one row shape stay apart from the others."},
     {.key = "XEN_UNFUSED", .label = "Unfused launches", .group = Group::diagnostics, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 63, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .bounds = {.lo = 0, .hi = 1023, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic: runs a fused launch as the launches it replaced. A sum of: 1 the 8-bit experts' shared slot in the routed "
          "launches, 2 the int8 experts' prompt quantiser, 4 the attention's card sum in the MLP mixer, 8 the MoE's combine in the next mixer, 16 "
-         "the GDN prompt rows' norm, 32 the drafter pass's waits (set: every queue drains, not only the pass's graphs end).\n"
+         "the GDN prompt rows' norm, 32 the drafter pass's waits (set: every queue drains, not only the pass's graphs end), 64 the W4A8 decode "
+         "experts' h quantiser in gate_up's epilogue (set: inside down up to 16 rows, its own launch above), 128 their x quantiser in the "
+         "router's launch (set: its own launch), 256 the same gate_up's work-group shared local memory (set: up to 40 KiB, not 128), 512 the same gate_up's and down's row tiers (set: every slot on the 8-row chain).\n"
          "\n"
          "Use it to time a fused launch against the launches it replaced, and to find the fused launch that a GPU gate fails on."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,

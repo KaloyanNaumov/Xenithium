@@ -664,6 +664,11 @@ void test_a8(xenithium::Fabric &f, const Model &m, const char *tag) {
   s8d.a8_h_in_down = true;
   k::MoeShape s8g = s8f;  // the shipped path: h in gate_up's epilogue
   s8g.a8_h_in_gate_up = true;
+  k::MoeShape s8nt = s8, s8gnt = s8g;  // the same two forms on the 8-row chain only (no row tiers)
+  s8nt.a8_tiers = false;
+  s8gnt.a8_tiers = false;
+  k::MoeShape s8gs = s8g;  // the shipped path at up to 40 KiB of shared local memory (more passes)
+  s8gs.a8_slm_kib = 40;
   const int H = s.hidden, I = s.inter_local(), G = H / 128, NH = I / 64, HW = std::max(s.inter, s.shared_inter);
   auto rot_bf = [](float *p, int n) {  // bf16(H_n p), the device's butterflies and rounding
     for (int hh = 1; hh < n; hh <<= 1)
@@ -765,6 +770,13 @@ void test_a8(xenithium::Fabric &f, const Model &m, const char *tag) {
         }
       std::snprintf(what, sizeof what, "%s a8 rows %d ks %d: h quantised in gate_up's epilogue == the launch (hq, hs, out) bit for bit", tag, rows, ks);
       expect(hsame && o8g == o8, what);
+      {  // the row tiers (a slot of 1-4 rows on the 2- / 4-row chain) and the 40 KiB passes: the 8-row chain's bits
+        const auto o8nt = run(s8nt, rows, ks, d.x);
+        const auto o8gnt = run(s8gnt, rows, ks, d.x);
+        const auto o8gs = run(s8gs, rows, ks, d.x);
+        std::snprintf(what, sizeof what, "%s a8 rows %d ks %d: row tiers and the 40 KiB SLM passes == the 8-row chain, out bit for bit (both forms)", tag, rows, ks);
+        expect(o8nt == o8 && o8gnt == o8g && o8gs == o8g && o8nt == o8g, what);
+      }
       // (2) out vs the reference from the device's dequantised h
       k::MoeRefOut of;
       k::moe_ref(s, rows, x.data(), m.ref, of, &force);
