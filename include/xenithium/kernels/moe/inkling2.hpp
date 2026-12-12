@@ -35,7 +35,6 @@ sycl::event i2_experts(sycl::queue &q, int T, const float *x, const int32_t *ids
 // At T >= 16, group tokens by expert for eight-row XMX blocks. Both paths accumulate in rank order.
 // scratch holds i2_experts_device_scratch_floats(T, topk, F, E, experts) floats.
 sycl::event i2_experts_tiled(sycl::queue &q, int T, const float *x, const int32_t *ids, const float *w, const uint8_t *layer,
-                             size_t stride, int type, int E, int F, int topk, float *sum, float *scratch, int experts, I2ConvEpilogue ep = {},
-                             const I2NextAttention *next = nullptr);
+                             size_t stride, int type, int E, int F, int topk, float *sum, float *scratch, int experts, I2ConvEpilogue ep = {});
 
 }  // namespace xenithium::kernels

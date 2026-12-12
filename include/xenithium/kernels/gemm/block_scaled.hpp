@@ -16,10 +16,8 @@ sycl::event i2_q8_gemv(sycl::queue &q, int T, const float *x, size_t x_stride, c
                        size_t y_stride, int y_col0);
 
 struct I2ConvEpilogue;
-struct I2FfnRoute;
 // O projection, post-attention short convolution, history update and residual, T = 1..8.
-sycl::event i2_q8_output(sycl::queue &q, int T, const float *x, int cols, const uint8_t *weights, I2ConvEpilogue conv, float *out,
-                         const I2FfnRoute *ffn = nullptr, uint32_t *finish_count = nullptr);
+sycl::event i2_q8_output(sycl::queue &q, int T, const float *x, int cols, const uint8_t *weights, I2ConvEpilogue conv, float *out);
 
 // Weights are packed in 16-row Q8 DPAS tiles. The last tile may contain padding.
 sycl::event i2_q8_projection(sycl::queue &q, int T, const float *x, int cols, const uint8_t *W, int rows, float *y, int stride);

@@ -30,7 +30,7 @@ const settings::Rule &option_rule() {
 }
 
 constexpr int kDefaultPrefillChunk = 256;  // prompt tokens per engine call: 4 forward calls of 64 rows
-constexpr int kModelRows = 64;             // rows per forward call
+constexpr int kModelRows = 512;            // rows per forward call
 constexpr int64_t kContextMax = 1048576;   // the checkpoint's positions
 constexpr int64_t kContextMin = 1024;      // the sliding window (Model::open)
 

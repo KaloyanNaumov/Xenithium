@@ -107,7 +107,7 @@ class DeviceModel final : public Model {
  public:
   DeviceModel(const std::string &path, const ModelOptions &opt)
       : opt_(opt), pack_(model::BasaltFile::open(path)), loader_(l0::Loader::open()), dev_(Device::open(loader_, static_cast<size_t>(opt.card))) {
-    if (opt.max_rows < 8 || opt.max_rows > 128) throw std::runtime_error("inkling2: max_rows takes 8 .. 128");
+    if (opt.max_rows < 8 || opt.max_rows > 512) throw std::runtime_error("inkling2: max_rows takes 8 .. 512");
     w_ = bind_weights(pack_);
     d_ = w_->dims;
     check_kernel_constants();
@@ -300,8 +300,7 @@ class DeviceModel final : public Model {
     const int R = opt_.max_rows, core = d_.core_end - d_.core_begin;
     step_input_ = alloc<int32_t>(1 + static_cast<size_t>(R));  // absolute position followed by token ids
     ids_ = step_input_ + 1;
-    finish_count_ = alloc<uint32_t>(1);
-    dev_.compute().memset(finish_count_, 0, sizeof(uint32_t)).wait_and_throw();
+    mix_scratch_ = alloc<float>(kernels::i2_wide_mix_scratch_floats(R));
     h_[0] = rows(E), h_[1] = rows(E), prelude_ = rows(E);
     blocks_.resize(static_cast<size_t>(d_.layers / d_.block));
     for (float *&b : blocks_) b = rows(E);
@@ -331,9 +330,6 @@ class DeviceModel final : public Model {
   }
 
   kernels::I2NextAttention attention_inputs(const Visit &v, const float *h, int nb, int T) const;
-  bool prepare_in_previous(const Visit &v, int T) const {
-    return T == 1 && v.visit > 0 && !(v.layer == d_.core_begin && v.pass > 0) && layers_[v.layer].attn_query;
-  }
 
   // One visit of T rows: reads h, writes out. `nb`: the finished blocks before the visit; a boundary visit adds one.
   void run_visit(const Visit &v, int T, int64_t pos, const int *device_pos, const float *h, float *out, int &nb);
@@ -376,7 +372,7 @@ class DeviceModel final : public Model {
   int32_t *device_pick_ = nullptr;
   float *logits_ = nullptr;
   int32_t *step_input_ = nullptr;
-  uint32_t *finish_count_ = nullptr;
+  float *mix_scratch_ = nullptr;  // the wide mix, controller and router kernels
   float *visit_taps_[3] = {};
   std::vector<float> taps_[4];  // host: visit 5, 23, 41 inputs, the head input
 };
@@ -390,7 +386,7 @@ kernels::I2NextAttention DeviceModel::attention_inputs(const Visit &v, const flo
   for (int i = 0; i < nb; ++i) a.states[i] = blocks_[i];
   a.states[nb] = h;
   a.save_last = v.boundary ? blocks_[nb] : nullptr;
-  a.counter = finish_count_;
+  a.scratch = mix_scratch_;
   for (int k = 0; k < 3; ++k) {
     if (v.messages) {
       a.streams[k] = {message(v.core, k), layer.ctrl_down[k], layer.ctrl_gain[k], layer.ctrl_forget[k],
@@ -416,12 +412,10 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   if (L.attn_query) {
     float *outputs[3];
     for (int k = 0; k < 3; ++k) x_in[k] = outputs[k] = inputs.streams[k].output;
-    if (!prepare_in_previous(v, T)) {
-      if (T <= 8 || v.messages)
-        kernels::i2_next_attention(q, T, inputs);
-      else
-        kernels::i2_mix(q, T, E, n_in, L.attn_query, inputs.states, inputs.n_states, outputs, true, inputs.save_last);
-    }
+    if (T <= 8 || v.messages)
+      kernels::i2_next_attention(q, T, inputs);
+    else
+      kernels::i2_mix(q, T, E, n_in, L.attn_query, inputs.states, inputs.n_states, outputs, true, inputs.save_last);
   } else if (inputs.save_last) {
     kernels::i2_rms(q, T, h, E, inputs.save_last);
   }
@@ -464,26 +458,23 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   }
   ffn.stream.norm = L.ffn_norm, ffn.stream.output = x_;
   ffn.router = L.router, ffn.bias = L.router_bias, ffn.ids = route_ids_, ffn.weights = route_w_;
-  kernels::i2_profile_stage(T == 1 ? "O+postconv+resmix+router" : "O+postconv+resmix");
+  ffn.scratch = mix_scratch_;
+  kernels::i2_profile_stage("O+postconv+resmix");
   if (T <= 8) {
     kernels::I2ConvEpilogue conv{static_cast<int>(pos), device_pos, E, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h};
-    kernels::i2_q8_output(q, T, att_, QD, L.wo, conv, res_, T == 1 ? &ffn : nullptr, finish_count_);
+    kernels::i2_q8_output(q, T, att_, QD, L.wo, conv, res_);
   } else {
     kernels::i2_q8_projection(q, T, att_, QD, L.wo, E, oraw_, E);
     kernels::i2_conv_update(q, T, pos, device_pos, E, oraw_, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h, res_);
   }
 
   kernels::i2_profile_stage("router");
-  if (T != 1) kernels::i2_ffn_route(q, T, ffn);
+  kernels::i2_ffn_route(q, T, ffn);
   kernels::i2_profile_stage(L.type == kernels::kI2PackNvfp4 ? "NVFP4 MoE (L0-19)" : "Q8_0 MoE (L20-23)");
 
   kernels::I2ConvEpilogue ffn_post{static_cast<int>(pos), device_pos, E, L.ffn_post_conv, S.hist_m, res_};
-  kernels::I2NextAttention next{};
-  if (v.visit + 1 < static_cast<int>(visits_.size()) && prepare_in_previous(visits_[v.visit + 1], T))
-    next = attention_inputs(visits_[v.visit + 1], out, nb, T);
   kernels::i2_experts_tiled(q, T, x_, route_ids_, route_w_, L.experts, L.expert_stride, L.type, E, d_.F, d_.topk,
-                            T <= 8 ? out : msum_, expert_scratch_, d_.experts, T <= 8 ? ffn_post : kernels::I2ConvEpilogue{},
-                            next.queries ? &next : nullptr);
+                            T <= 8 ? out : msum_, expert_scratch_, d_.experts, T <= 8 ? ffn_post : kernels::I2ConvEpilogue{});
   if (T > 8) kernels::i2_conv_update(q, T, pos, device_pos, E, msum_, L.ffn_post_conv, S.hist_m, res_, out);
 }
 

@@ -60,10 +60,14 @@ struct I2NextAttention {
   const float *states[kI2MixMaxStates];
   float *save_last;
   I2CtrlStream streams[3];
-  uint32_t *counter;
+  float *scratch;  // i2_wide_mix_scratch_floats(T) floats, for the wide kernels of i2_next_attention
 };
 
-// Apply the same attention mix used by the down projection's T=1 final workgroup.
+// Scratch of the wide mix, controller and router kernels for T rows.
+size_t i2_wide_mix_scratch_floats(int T);
+
+// The attention mix of each stream, then its controller and its norm. Every step is a wide kernel. A row's result
+// does not depend on T: each row has the same sums in the same order.
 sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next);
 
 struct I2MixInputs {
@@ -77,6 +81,7 @@ struct I2FfnRoute {
   const float *router, *bias;
   int32_t *ids;
   float *weights;
+  float *scratch;  // i2_wide_mix_scratch_floats(T) floats
 };
 
 // Mix residual states (last state is raw), optionally blend the FFN message, normalize and route 8 of 128 experts.
