@@ -32,6 +32,8 @@ class I2RmsK;
 class I2NormK;
 class I2FfnRouteK;
 class I2AttnMixCtrlK;
+class I2WRouteScoreK;
+class I2WTopkK;
 class I2MixK;
 class I2CtrlDownK;
 class I2CtrlBlendK;
@@ -215,7 +217,7 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
 }
 
 // The 40db9840 kernels: one work-group per row (and stream). The wide kernels of 0f82a7f gave wrong rows at T > 1.
-size_t i2_wide_mix_scratch_floats(int T) { return static_cast<size_t>(T); }  // the per-row kernels use no scratch
+size_t i2_wide_mix_scratch_floats(int T) { return static_cast<size_t>(T) * 256; }  // the router scores of each row
 
 sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next) {
   need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates, "invalid next attention mix");
@@ -230,11 +232,69 @@ sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next
 }
 
 sycl::event i2_ffn_route(sycl::queue &q, int T, I2FfnRoute ffn) {
-  constexpr int items = i2res::wg;
-  need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates, "unsupported FFN mix shape");
-  return i2_trace_queue(q, "I2FfnRouteK").parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  constexpr int kWideE = i2res::width, kRouteExperts = 128, kRouteTopk = 8;
+  need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates && ffn.scratch, "unsupported FFN mix shape");
+  // The mix, the controller and the norm: one work-group per row. The router: 32 work-items per row, then the top 8.
+  i2_trace_queue(q, "I2FfnRouteK").parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * i2res::wg, i2res::wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<i2res::ctrl_bytes>();
-    i2res::ffn_row(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
+    i2res::ffn_mix_row(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
+  });
+  constexpr int per_item = 4, items = kRouteExperts / per_item;
+  const float *x = ffn.stream.output, *router = ffn.router, *bias = ffn.bias;
+  float *scratch = ffn.scratch;
+  i2_trace_queue(q, "I2WRouteScoreK").parallel_for<I2WRouteScoreK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int gid = static_cast<int>(it.get_global_id(0)), r = gid / items, e0 = (gid % items) * per_item;
+    const float *xr = x + static_cast<size_t>(r) * kWideE;
+    vf acc[per_item];
+#pragma unroll
+    for (int j = 0; j < per_item; ++j) acc[j] = 0.f;
+    for (int c = 0; c < kWideE; c += kW) {
+      const vf v = i2dev::read_row<kW>(xr + c);  // x comes from the kernel before: no L1
+#pragma unroll
+      for (int j = 0; j < per_item; ++j) acc[j] += esimd::block_load<float, kW>(router + static_cast<size_t>(e0 + j) * kWideE + c) * v;
+    }
+    esimd::simd<float, per_item> dot;
+#pragma unroll
+    for (int j = 0; j < per_item; ++j) dot[j] = esimd::reduce<float>(acc[j], std::plus<>());
+    const esimd::simd<float, per_item> sg = i2dev::sigmoid_dev<per_item>(dot);
+    float *rs = scratch + static_cast<size_t>(r) * 2 * kRouteExperts;
+    esimd::block_store<float, per_item>(rs + e0, sg);
+    esimd::block_store<float, per_item>(rs + kRouteExperts + e0, sg + esimd::block_load<float, per_item>(bias + e0));
+  });
+  int32_t *ids = ffn.ids;
+  float *weights = ffn.weights;
+  // Top 8 by biased score, the lower expert first on a tie. A NaN score is never picked.
+  return i2_trace_queue(q, "I2WTopkK").parallel_for<I2WTopkK>(sycl::nd_range<1>(static_cast<size_t>(T), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int r = static_cast<int>(it.get_global_id(0));
+    const float *rs = scratch + static_cast<size_t>(r) * 2 * kRouteExperts;
+    esimd::simd<float, kRouteExperts> sg, be;
+#pragma unroll
+    for (int c = 0; c < kRouteExperts; c += 32) {
+      sg.template select<32, 1>(c) = i2dev::read_row<32>(rs + c);
+      be.template select<32, 1>(c) = i2dev::read_row<32>(rs + kRouteExperts + c);
+    }
+    be.merge(esimd::simd<float, kRouteExperts>(-INFINITY), be != be);
+    const esimd::simd<int32_t, kRouteExperts> lane(0, 1);
+    esimd::simd<float, kRouteTopk> sel(0.f);
+    esimd::simd<int32_t, kRouteTopk> sel_ids(0);
+#pragma unroll
+    for (int k = 0; k < kRouteTopk; ++k) {
+      const float m = esimd::hmax<float>(be);
+      esimd::simd<int32_t, kRouteExperts> cand = lane;
+      cand.merge(esimd::simd<int32_t, kRouteExperts>(kRouteExperts), be != m);
+      const int32_t first = esimd::hmin<int32_t>(cand);
+      esimd::simd<float, kRouteExperts> hit(0.f);
+      hit.merge(sg, lane == first);
+      sel[k] = esimd::reduce<float>(hit, std::plus<>());
+      sel_ids[k] = first;
+      be.merge(esimd::simd<float, kRouteExperts>(-INFINITY), lane == first);
+    }
+    float total = 0.f;
+#pragma unroll
+    for (int k = 0; k < kRouteTopk; ++k) total += sel[k];
+    const esimd::simd<float, kRouteTopk> wv = esimd::div_ieee(sel, esimd::simd<float, kRouteTopk>(total + 1e-20f)) * static_cast<float>(kRouteTopk);
+    esimd::block_store<float, kRouteTopk>(weights + r * kRouteTopk, wv);
+    esimd::block_store<int32_t, kRouteTopk>(ids + r * kRouteTopk, sel_ids);
   });
 }
 

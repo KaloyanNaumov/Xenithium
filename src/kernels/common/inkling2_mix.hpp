@@ -23,7 +23,7 @@ inline esimd::simd<float, kI2MixMaxStates> mix_weights(esimd::simd<float, kI2Mix
   const float den = esimd::reduce<float>(e, std::plus<>());
   return esimd::div_ieee(e, esimd::simd<float, kI2MixMaxStates>(den));
 }
-inline constexpr int width = 2304, wg = i2dev::kRouteItems, rank_size = 64;
+inline constexpr int width = 2304, wg = i2dev::kRouteItems, rank_size = 64;  // 64 items: T=1 -13%, pp2048 x1.7 slower
 inline constexpr uint32_t message_off = width * sizeof(float);
 inline constexpr uint32_t rank_off = 2 * message_off;
 inline constexpr uint32_t scale_off = rank_off + rank_size * sizeof(float);
@@ -146,7 +146,8 @@ inline void mix_to_slm(int item, size_t base, const float *query, I2MixInputs st
   }
 }
 
-inline void ffn_row(int item, int r, I2FfnRoute ffn) SYCL_ESIMD_FUNCTION {
+// ffn_row without the router: the mixed, blended and normalized row goes to ffn.stream.output.
+inline void ffn_mix_row(int item, int r, I2FfnRoute ffn) SYCL_ESIMD_FUNCTION {
   constexpr float inv_sqrt_e = 1.f / 48.f;
   const size_t base = static_cast<size_t>(r) * width;
   mix_to_slm(item, base, ffn.query, ffn.states, ffn.n_states, inv_sqrt_e, nullptr);
@@ -154,9 +155,7 @@ inline void ffn_row(int item, int r, I2FfnRoute ffn) SYCL_ESIMD_FUNCTION {
     esimd::barrier();
     controller_row(item, base, ffn.stream);
   }
-  weighted_norm<true>(item, ffn.stream.norm, ffn.stream.output + base);
-  esimd::barrier();
-  i2dev::route_row<true, message_off>(item, width, 128, 8, nullptr, ffn.router, ffn.bias, ffn.ids + r * 8, ffn.weights + r * 8);
+  weighted_norm<false>(item, ffn.stream.norm, ffn.stream.output + base);
 }
 
 inline void next_attention_stream(int item, int row, int k, const I2NextAttention &next) SYCL_ESIMD_FUNCTION {
