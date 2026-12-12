@@ -255,7 +255,9 @@ void test_refuses_and_warns() {
 }
 
 // qwen38's step rows and slots against the step budget (arch/qwen38/step_budget.hpp): the refusals that were a card count
-// (wide steps and slots past 16 "on four cards") name the budget; the same table the model's load reads.
+// (wide steps and slots past 16 "on four cards") are the budget's gates, the same table the model's load reads. With
+// the experts' form unknown (the settings are judged before the checkpoint is read) the form gates pass; what stands
+// is a gate of the layout alone, and below four cards none does, so every ask the shapes allow is quiet.
 void test_step_budget_rules() {
   // the refusal's message ("" when the rule does not fire); the report outlives the lookup
   const auto refusal = [](std::string_view rule, st::Values values) {
@@ -264,18 +266,18 @@ void test_step_budget_rules() {
     return f ? f->message : std::string();
   };
   const auto rows = [&](const char *tp, const char *n) { return refusal("step-rows.exceeds-budget", {{"XEN_Q38_TP", tp}, {"XEN_STEP_ROWS", n}}); };
-  const auto slots = [&](const char *tp, const char *n) { return refusal("slots.exceeds-budget", {{"XEN_Q38_TP", tp}, {"XEN_SLOTS", n}}); };
-  expect(rows("4", "64").empty() && rows("4", "128").empty() && rows("2", "64").empty() && rows("2", "32").empty() && rows("1", "32").empty() &&
-             rows("1", "16").empty() && rows("1", "0").empty(),
-         "step budget: the asks each layout allows are quiet (auto, 0, asks nothing)");
-  expect(!rows("2", "128").empty() && !rows("1", "64").empty() && !rows("1", "128").empty(), "step budget: 128 rows on two cards, 64 and 128 on one are refused");
-  expect(has(rows("2", "128"), "128 rows exceeds the budget: 64"), "step budget: the refusal names the budget (two cards: 64): " + rows("2", "128"));
-  expect(has(rows("1", "64"), "64 rows exceeds the budget: 32"), "step budget: the refusal names the budget (one card: 32): " + rows("1", "64"));
-  expect(slots("4", "64").empty() && slots("2", "16").empty() && slots("1", "16").empty(), "slot budget: 64 where rows run by owner, 16 elsewhere");
-  expect(!slots("2", "17").empty() && !slots("1", "32").empty(), "slot budget: more than 16 slots on two cards or one are refused");
-  expect(has(slots("2", "17"), "17 slots exceeds the budget: 16"), "slot budget: the refusal names the budget: " + slots("2", "17"));
+  for (const char *tp : {"1", "2", "4"})
+    for (const char *n : {"0", "16", "32", "64", "128"})
+      expect(rows(tp, n).empty(), std::string("step budget: ") + n + " rows at TP" + tp + " is quiet (the form gates wait for the checkpoint)");
+  const auto value_problem = [&](const char *key, const char *n) {
+    const st::Report r = check_on("qwen38", {{"XEN_Q38_TP", "2"}, {key, n}});
+    return r.names(key);
+  };
+  expect(!value_problem("XEN_SLOTS", "17") && !value_problem("XEN_SLOTS", "64") && value_problem("XEN_SLOTS", "65"),
+         "slot budget: 17 and 64 slots on two cards are accepted, 65 is past the catalog's bound");
   expect(refusal("step-rows.wide-on-four-cards", {{"XEN_Q38_TP", "1"}, {"XEN_STEP_ROWS", "128"}}).empty() &&
-             refusal("slots.past-16-on-four-cards", {{"XEN_Q38_TP", "2"}, {"XEN_SLOTS", "17"}}).empty(),
+             refusal("slots.past-16-on-four-cards", {{"XEN_Q38_TP", "2"}, {"XEN_SLOTS", "17"}}).empty() &&
+             refusal("slots.exceeds-budget", {{"XEN_Q38_TP", "2"}, {"XEN_SLOTS", "17"}}).empty(),
          "step budget: the card-count rules are gone");
 }
 

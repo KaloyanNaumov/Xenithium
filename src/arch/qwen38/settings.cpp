@@ -34,12 +34,6 @@ bool step_rows_exceed_budget(const st::View &v) { return whole(v.get("XEN_STEP_R
 std::string step_rows_exceed_text(const st::View &v) {
   return exceeds_budget_text(whole(v.get("XEN_STEP_ROWS")), asked_rows_budget(v), "rows");
 }
-// The slots a table holds (slot_budget).
-bool slots_exceed_budget(const st::View &v) { return whole(v.get("XEN_SLOTS")) > slot_budget(layout_of(v)); }
-std::string slots_exceed_text(const st::View &v) {
-  return std::to_string(whole(v.get("XEN_SLOTS"))) + " slots exceeds the budget: " + std::to_string(slot_budget(layout_of(v))) + " (XEN_SLOTS 1.." +
-         std::to_string(slot_budget(layout_of(v))) + " at this XEN_Q38_TP)";
-}
 
 std::vector<st::Rule> option_rules() {
   const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MODEL")});
@@ -69,6 +63,11 @@ std::vector<st::Rule> option_rules() {
        .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
       {.id = "prefill-owner-rows.two-cards", .keys = {"XEN_PREFILL_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
        .why = "only with TP2 (four cards always run by owner rows)"},
+      // TP1 has one card to split a step over (refused); four cards always run by owner rows (the switch is moot)
+      {.id = "decode-owner-rows.not-one-card", .keys = {"XEN_DEC_OWNER_ROWS"}, .when = st::is_not("XEN_Q38_TP", "1"),
+       .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
+      {.id = "decode-owner-rows.two-cards", .keys = {"XEN_DEC_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
+       .why = "only with TP2 (four cards always run by owner rows)"},
       {.id = "qsa-prefill.xmx-needs-int8-v4", .keys = {"XEN_QSA_PREFILL"}, .when = st::is("XEN_KV", "int8-v4"),
        .why = "xmx needs the int8-v4 KV (XEN_KV); simd is the only kernel here", .unsupported = st::Unsupported::refused},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},
@@ -90,7 +89,6 @@ std::vector<st::Rule> option_rules() {
       // ---- refuses ----
       {.id = "step-rows.exceeds-budget", .kind = st::RuleKind::refuses, .keys = {"XEN_STEP_ROWS"}, .custom = step_rows_exceed_budget,
        .message = step_rows_exceed_text},
-      {.id = "slots.exceeds-budget", .kind = st::RuleKind::refuses, .keys = {"XEN_SLOTS"}, .custom = slots_exceed_budget, .message = slots_exceed_text},
       {.id = "prefill-owner-rows.no-fetch", .kind = st::RuleKind::refuses, .keys = {"XEN_PREFILL_OWNER_ROWS", "XEN_PREFILL_FETCH"},
        .when = st::all_of({st::is("XEN_PREFILL_OWNER_ROWS", "1"), st::at_least("XEN_PREFILL_FETCH", 1)}),
        .why = "the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0"},

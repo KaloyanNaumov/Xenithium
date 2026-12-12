@@ -44,18 +44,20 @@ struct Row {
 
 void budget_table() {
   using F = q::ExpertForm;
-  // TP4 int4: 64 (today's default), 128 only asked for. TP2: 16 by default; 64 asked for with 8-bit experts, 32 with int4
-  // (the untested 64-row path). TP1: 16, 32 asked for. TP4 with 8-bit experts: the owner layout's untested 8-bit
-  // kernels hold the budget at 32 (the load refused today's 64 there).
+  // TP4 int4: 64 (today's default), 128 only asked for. TP2: 32 by default (measured), up to 128 asked for with int4
+  // experts and 64 with 8-bit ones (moe_decode's kernel limit). TP1: 16 by default (nothing measured there), the same asks
+  // as TP2. TP4 with 8-bit experts: the owner layout's untested 8-bit kernels hold the budget at 32 (the load refused
+  // today's 64 there).
   const Row rows[] = {
       {4, F::int4, 64, "owner-rows-128-opt-in", 128},
       {4, F::w8, 32, "owner-rows-8bit-untested", 32},
       {4, F::unknown, 64, "owner-rows-128-opt-in", 128},
-      {2, F::int4, 16, "every-card-wide-default", 32},
-      {2, F::w8, 16, "every-card-wide-default", 64},
-      {2, F::unknown, 16, "every-card-wide-default", 64},
-      {1, F::int4, 16, "single-card-wide-rows", 32},
-      {1, F::w8, 16, "single-card-wide-rows", 32},
+      {2, F::int4, 32, "every-card-64-unmeasured", 128},
+      {2, F::w8, 32, "every-card-64-unmeasured", 64},
+      {2, F::unknown, 32, "every-card-64-unmeasured", 128},
+      {1, F::int4, 16, "single-card-default-unmeasured", 128},
+      {1, F::w8, 16, "single-card-default-unmeasured", 64},
+      {1, F::unknown, 16, "single-card-default-unmeasured", 128},
   };
   for (const Row &r : rows) {
     const q::BudgetInput in{.layout = q::wide_layout_of(r.cards), .form = r.form};
@@ -86,20 +88,33 @@ void memory_leg() {
   CHECK(at(0).rows == 16, "no room at all: the smallest shape stays (it is the model's own floor)");
   // the gates still hold with room to spare
   CHECK(at(1u << 20).rows == 64, "the ample room does not lift the 128-row opt-in");
-  CHECK(at(1u << 20, q::WideLayout::every_card).rows == 16, "the ample room does not lift the every-card default");
+  CHECK(at(1u << 20, q::WideLayout::every_card).rows == 32, "the ample room does not lift the every-card default past its measured 32");
+  // TP2 with the room measured: the default takes the 32-row shape where its scratch leaves the floor whole, else 16
+  CHECK(at(floor / kMiB + 90, q::WideLayout::every_card).rows == 32 && at(floor / kMiB + 89, q::WideLayout::every_card).rows == 16 &&
+            at(floor / kMiB + 89, q::WideLayout::every_card).memory_limited,
+        "two cards: 32 rows where the memory leg allows, 16 where it does not");
   // unmeasured room: the memory leg passes
   CHECK(q::step_budget({.layout = q::WideLayout::by_owner, .form = q::ExpertForm::int4, .costs = costs, .kv_floor_bytes = floor}).rows == 64, "room unmeasured: the gates decide");
 }
 
 void refusal_words() {
-  const q::Budget two = q::explicit_budget(q::WideLayout::every_card, q::ExpertForm::int4);
-  const std::string text = q::exceeds_budget_text(64, two);
-  CHECK(text.find("64 rows exceeds the budget: 32") == 0, "the refusal names the budget: %s", text.c_str());
-  CHECK(text.find("every-card-int4-64-untested") != std::string::npos, "and the gate that set it: %s", text.c_str());
-  const q::Budget one = q::explicit_budget(q::WideLayout::single_card, q::ExpertForm::unknown);
-  CHECK(q::exceeds_budget_text(64, one).find("exceeds the budget: 32 (single-card-wide-rows") != std::string::npos, "one card: 64 rows refused naming 32");
+  // 8-bit experts: the kernel limit names itself, on every layout it holds
+  for (const q::WideLayout l : {q::WideLayout::single_card, q::WideLayout::every_card}) {
+    const q::Budget w8 = q::explicit_budget(l, q::ExpertForm::w8);
+    const std::string text = q::exceeds_budget_text(128, w8);
+    CHECK(w8.rows == 64 && w8.gate && w8.gate->kernel_limit, "8-bit experts ask up to 64 rows, a kernel limit (layout %d)", static_cast<int>(l));
+    CHECK(text.find("128 rows exceeds the budget: 64 (w8-experts-64-rows-kernel") == 0, "the refusal names the kernel limit: %s", text.c_str());
+  }
+  // int4 experts below four cards ask up to 128, no gate (an untested path lifted, TF-3d)
+  for (const q::WideLayout l : {q::WideLayout::single_card, q::WideLayout::every_card}) {
+    const q::Budget i4 = q::explicit_budget(l, q::ExpertForm::int4);
+    CHECK(i4.rows == k::kMaxRows && i4.gate == nullptr, "int4 experts below four cards ask up to 128 rows with no gate (layout %d)", static_cast<int>(l));
+  }
   const q::Budget four = q::explicit_budget(q::WideLayout::by_owner, q::ExpertForm::int4);
   CHECK(four.rows == k::kMaxRows && four.gate == nullptr, "four cards with int4 experts ask up to 128 rows with no gate");
+  const q::Budget four_w8 = q::explicit_budget(q::WideLayout::by_owner, q::ExpertForm::w8);
+  CHECK(four_w8.rows == 32 && four_w8.gate && std::string(four_w8.gate->name) == "owner-rows-8bit-untested" && !four_w8.gate->kernel_limit,
+        "four cards, 8-bit experts: the untested-path gate (32) stands before the kernel limit (64)");
 }
 
 void gate_table() {
@@ -109,16 +124,22 @@ void gate_table() {
     auto shape = [](int rows) { return rows == 0 || rows == 16 || rows == 32 || rows == 64 || rows == 128; };
     CHECK(shape(g.explicit_max) && shape(g.auto_max), "gate %s limits are compiled shapes", g.name.data());
   }
-  // lifting the TF-3a gate is one row: without it the two-card int4 ask is the 8-bit one (64)
-  int left = 0;
-  for (const q::Gate &g : q::kGates) left += g.name == "every-card-int4-64-untested";
-  CHECK(left == 1, "the int4 64-row gate is one row");
+  // TF-3a deleted the int4 gate: the two-card ask is the same for either form of experts
+  for (const q::Gate &g : q::kGates) CHECK(g.name != "every-card-int4-64-untested", "the int4 64-row gate is gone");
+  CHECK(q::kW4GemmRows == k::kStepRows32, "the int4 projections' kernel limit is a constant, not a gate");
+  // a kernel limit holds on every layout and is no default's business; an untested path names a layout
+  int limits = 0;
+  for (const q::Gate &g : q::kGates)
+    if (g.kernel_limit) {
+      ++limits;
+      CHECK(g.any_layout && g.auto_max == 0 && g.explicit_max > 0, "kernel limit %s: every layout, an explicit ask only", g.name.data());
+    }
+  CHECK(limits == 1, "one kernel limit in the table (the 8-bit experts' 64 rows)");
+  CHECK(std::string(q::kGates[0].name) == "w8-experts-64-rows-kernel", "the kernel limit is the first row, so it names itself where it ties with a gate");
 }
 
 void slots() {
-  CHECK(q::slot_budget(q::WideLayout::by_owner) == k::kMaxSegs && q::slot_budget(q::WideLayout::every_card) == k::kSegs16 &&
-            q::slot_budget(q::WideLayout::single_card) == k::kSegs16,
-        "slots: 64 where rows run by owner, 16 elsewhere");
+  CHECK(q::slot_budget() == k::kMaxSegs && k::kMaxSegs == 64, "slots: 64 on every card count (every qwen38 table is kMaxSegs; 16 was qwen35's)");
 }
 
 // The ladder as it ran before it was a table (the three constants and the nested conditionals).

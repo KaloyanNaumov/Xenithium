@@ -439,6 +439,19 @@ constexpr Setting kEntries[] = {
          "Takes: - prompt reading speed on Qwen3.8 Flash-Next, where it is slower; it replaces the layer-ahead expert fetch (`XEN_PREFILL_FETCH` "
          "must be 0).\n"
          "Output: identical. Nothing to do on one card; four cards always run this way."},
+    {.key = "XEN_DEC_OWNER_ROWS", .flag = "--decode-owner-rows", .label = "Two-card decode rows by owner", .group = Group::numerics,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::decode_owner_rows>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
+     .unsupported = Unsupported::refused,
+     .brief = "qwen38 on two cards: a decode step of 6 or more rows is split between the two cards as four cards always split it. Each card mixes "
+         "only its own half of the rows (otherwise both cards repeat that work for every row), and the cards sum each module's partials into the "
+         "row's owner in one hop and share the mixers' outputs; from 24 rows the exchanges are peer copies.\n"
+         "\n"
+         "`0`  off: both cards run every row\n"
+         "`1`  on\n"
+         "\n"
+         "Gives: + decode speed with many streams in wide steps (`XEN_STEP_ROWS` 32 and 64), the saving four cards measure at 24-64 rows.\n"
+         "Takes: - VRAM: about 25 MiB per card for the exchanges' mailboxes and receive buffers.\n"
+         "Output: identical (the owner's sum is the pair wire's add). Not measured on two cards yet. Nothing to do on one card; four cards always run this way."},
     {.key = "XEN_PLE_READ_AHEAD", .flag = "--ple-read-ahead", .label = "N-gram table rows read ahead", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::ple_read_ahead>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
      .brief = "qwen38: the rows of the model's n-gram table that a prompt needs are read from the drive on a second reader while the cards compute: "

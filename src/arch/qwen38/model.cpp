@@ -26,6 +26,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/arch/qwen38/kv_split.hpp"
 #include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
@@ -100,7 +101,7 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
 
-static_assert(kOwnerRowsCards == kMaxCards && kOwnerRowsCards == kernels::kWireCardsMax, "the layout that runs rows by owner is the wire's card count");
+static_assert(kOwnerRowsCards == kMaxCards && kOwnerRowsCards == kernels::kWireCardsMax, "the layout that runs rows by owner by default is the wire's card count");
 
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
   if (!cfg.w8_experts()) return std::nullopt;
@@ -229,21 +230,19 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (nc_ == 1 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP1 needs the expert TP layout (every expert whole on the card)");
   if (nc_ == 4 && !opt.moe_tp) throw std::invalid_argument("qwen38 model: TP4 needs the expert TP layout (every expert in quarters; there is no EP4)");
   if (nc_ != 2 && opt.calib) throw std::invalid_argument("qwen38 model: calibration runs at TP2");
-  if (opt.kv_split == k::QsaKvSplit::tokens && nc_ != kMaxCards)
-    throw std::invalid_argument("qwen38 model: the KV split by tokens needs four cards (TP4: the two cards of a kv head split its tokens)");
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  opt_.kv_split = effective_kv_split(cfg_, nc_, opt.kv_split);  // `tokens` where each card holds whole kv heads is a split of one: `heads`
   if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
   cap_ = slot_capacity(opt);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
   seg_rows_max_ = seg_rows_max_of(opt);
   if (cap_ > k::kQsaMaxTokens) throw std::runtime_error("qwen38 model: context above the select limit (1,048,576)");
-  // 17-64 slots where rows run by owner (opt-in: more streams in one step): slot_budget
-  if (opt.slots < 1 || opt.slots > slot_budget(wide_layout_of(nc_)))
-    throw std::invalid_argument("qwen38 model: " + std::to_string(opt.slots) + " slots exceeds the budget: " + std::to_string(slot_budget(wide_layout_of(nc_))) + " (" +
-                                std::to_string(nc_) + " cards)");
+  // 17-64 slots on any card count (opt-in: more streams in one step): slot_budget
+  if (opt.slots < 1 || opt.slots > slot_budget())
+    throw std::invalid_argument("qwen38 model: " + std::to_string(opt.slots) + " slots exceeds the budget: " + std::to_string(slot_budget()) + " (" + std::to_string(nc_) + " cards)");
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128, got " + std::to_string(opt.step_rows_cap));
   step_cap_ = step_capacity(opt);
@@ -251,10 +250,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // (step_budget.hpp), which name what each one stands on.
   if (const Budget b = explicit_budget(wide_layout_of(nc_), cfg_.w8_experts() ? ExpertForm::w8 : ExpertForm::int4); step_cap_ > b.rows)
     throw std::invalid_argument("qwen38 model: " + exceeds_budget_text(step_cap_, b) + " (" + std::to_string(nc_) + " cards)");
-  // Where every card runs every row a card's launches see all 64 rows, and the int4 GDN projections' kernel takes 32
-  // (w4a16_gemm_rows): a kernel's limit, not a gate.
-  if (step_cap_ > k::kStepRows32 && wide_layout_of(nc_) == WideLayout::every_card && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
-    throw std::invalid_argument("qwen38 model: 64-row steps on two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4)");
+  // Where a card runs every row (one or two cards) a card's launches see the whole step, and the int4 GDN projections' kernel takes 32
+  // (w4a16_gemm_rows: "rows 1..32", step_budget.hpp kW4GemmRows): a kernel's limit, not a gate.
+  if (step_cap_ > kW4GemmRows && wide_layout_of(nc_) != WideLayout::by_owner && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
+    throw std::invalid_argument("qwen38 model: steps above " + std::to_string(kW4GemmRows) + " rows on one or two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4: the int4 kernel takes " +
+                                std::to_string(kW4GemmRows) + " rows)");
   const size_t NS = static_cast<size_t>(opt.slots);
   seqs_.resize(NS);
   {  // the KV pages, fixed per slot (identity) or one pool shared by the slots
@@ -273,7 +273,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
 
   // ---- non-expert weights ----
-  DensePlan dense_plan = dense_plan_of(ck_, *arch, opt, nc_);
+  DensePlan dense_plan = dense_plan_of(ck_, *arch, opt_, nc_);
   ls_.bf16_overrides = dense_plan.bf16_overrides;
   ls_.w4_overrides = dense_plan.w4_overrides;
   auto &plan = dense_plan.specs;
@@ -315,9 +315,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
                                   ") run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path; they conflict with " +
                                   clash + ". Take --step-rows 32 or drop that switch");
   }
-  // (the int4 experts' 64-row launches on two cards are the budget's gate every-card-int4-64-untested, checked above)
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
-  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
+  qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt_.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
@@ -765,6 +764,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     dec_owner_init();  // after the four-card wires: the owner sums' wires start as copies of them
   }
+  if (nc_ == 2 && dec_owner_rows(opt, nc_)) dec_owner_init();  // two cards (--decode-owner-rows): the owner sums' wires start as copies of the pair wires
   pf_gdn_owner_init();
   pf_ready_peer_targets();  // after every prefill buffer (pf_gdn_owner_init's too)
   // ---- the MTP drafter: before the placement (its weights, experts and KV come out of the VRAM
@@ -1939,9 +1939,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
 }
 
 // ---- a decode step's rows by owner -----------------------------------------------------------------------------------
-// The residual mixers are the same work on every card. Below kDecOwnerMinRows rows (or on fewer than four cards) each
-// card runs both mixers of every layer on every row of the step, and every module's sum goes to every card. From
-// kDecOwnerMinRows rows at four cards a row belongs to one card (kernels::owner_rows): only the owner keeps the row's
+// The residual mixers are the same work on every card. Below kDecOwnerMinRows rows (or on one card, or two without
+// dec_owner_rows_tp2) each card runs both mixers of every layer on every row of the step, and every module's sum goes to
+// every card. From kDecOwnerMinRows rows at C cards (four; two on request) a row belongs to one card (kernels::owner_rows(c, rows, C)): only the owner keeps the row's
 // residual streams and injection logits current and runs its mixers (dec_mixer). A mixer's output is the next module's
 // input on every card, so the owner shares it (kernels::owner_share); a module's sum is read by the owner's next mixer
 // only, so the partials go to the owner in one hop (the owner sum: Card::own's wires). Every card needs every row's
@@ -1957,7 +1957,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
 namespace {
 // The residual streams' mailbox carries two messages a step: before the PLE block and after the final mixer.
 constexpr int kDecResParityPle = 0, kDecResParityEnd = 1;
-static_assert(kDecOwnerMinRows >= k::kOwnerMinRows, "a step by owner needs a row for every card");
+static_assert(kDecOwnerMinRows >= k::kWireCardsMax, "a step by owner needs a row for every card");
 // `share` with its copy path's buffers named (card d's is buf_of(d)): a share by copies writes into every card's buffer.
 template <class BufOf>
 k::OwnerShare share_into(k::OwnerShare share, int cards, BufOf buf_of) {
@@ -1987,6 +1987,7 @@ void Model::dec_owner_init() {
       k::owner_mail_init(fab_.compute(c), inbox, words).wait();
       mail.inbox[static_cast<size_t>(c)] = inbox;
     }
+    mail.cards = nc_;
     return mail;
   };
   const k::OwnerMail attn_sum = mailboxes(z.sum_inbox), moe_sum = mailboxes(z.sum_inbox);
@@ -2016,7 +2017,7 @@ void Model::dec_owner_init() {
     return p;
   };
   auto flags = [&]() {
-    std::array<k::OwnerFlags, k::kWireCardsMax> fl{};
+    std::array<k::OwnerFlags, k::kWireCardsMax> fl{};  // (the first nc_ entries)
     std::array<uint32_t *, k::kWireCardsMax> lines{};
     for (int c = 0; c < nc_; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, z.copy_flags, true));
     for (int c = 0; c < nc_; ++c) {
@@ -2073,7 +2074,7 @@ k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
   if (!dec_by_owner(rows))
     return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pending);
-  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
+  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, dec_own_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
   const k::OwnerShare share = share_into(*m.share, nc_, [&](int d) { return xa ? cards_[static_cast<size_t>(d)]->xa : cards_[static_cast<size_t>(d)]->xm; });
@@ -2085,7 +2086,7 @@ sycl::event Model::dec_ple_combine(int c, int rows, const bf16 *block) {
   auto &q = fab_.compute(c);
   auto &st = head_->state(c);
   if (!dec_by_owner(rows)) return k::hc_combine(q, hs_.shape, rows, st, block);
-  k::hc_combine_at(q, hs_.shape, k::owner_rows(c, rows), st, block);
+  k::hc_combine_at(q, hs_.shape, dec_own_rows(c, rows), st, block);
   // the combine flipped this card's residual buffer; every card's flips in the same order, so a peer's buffer of the
   // same index is the one its own combine leaves current
   const int cur = st.cur;
@@ -2108,7 +2109,7 @@ void Model::dec_feature(int c, int rows, int feature) {
   // The card's own rows of the whole mean into ya (free until this layer's GDN / QSA sum), shared, then the card's
   // columns of every row (the prefill's rows by owner do the same: pf_lane_mixers). Features alternate the parity.
   const int H = cfg_.hidden;
-  const k::RowRange own = k::owner_rows(c, rows);
+  const k::RowRange own = dec_own_rows(c, rows);
   k::df_mean_cols(q, own.rows(), res + static_cast<size_t>(own.lo) * hs_.shape.width(), hs_.shape.streams, H, 0, K.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
   k::owner_share(q, rows, H, K.ya, share_into(K.own.feat, nc_, [&](int d) { return cards_[static_cast<size_t>(d)]->ya; }), feature);
   dflash_->capture(c, q, feature, K.ya, rows, dflash_->step_features(c));
@@ -2207,7 +2208,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         // from kDecSelOwnerFrom tokens of step bound each owner scores and selects its own rows and shares their
         // selection (the same bits as every card selecting every row)
         if (by_owner && bound >= kDecSelOwnerFrom) {
-          const k::RowRange own = k::owner_rows(c, rows);
+          const k::RowRange own = dec_own_rows(c, rows);
           qsc.sel_lo = own.lo, qsc.sel_hi = own.hi;
           qsc.sel_share = &K.own.sel;
           qsc.sel_parity = pair_parity_;

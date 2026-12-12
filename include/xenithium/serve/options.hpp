@@ -52,6 +52,7 @@ struct Options {
   bool graphs = true;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
   bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
+  bool decode_owner_rows = false;   // qwen38, two cards: decode steps of 6+ rows by owner rows (--decode-owner-rows)
   bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
 
   // ---- prefill ----
@@ -137,8 +138,7 @@ struct Options {
   // entries and "" keep the default table 7,7,4,3,1,1,1,1,0..); each <= seg_rows - 1, n x (depth + 1) <= step_rows;
   // drafter_wide: with seg_rows 16, one stream drafts 15 (a 16-row tree of drafter_tree_wide nodes, or a chain without
   // trees) after a verify that accepted this many drafts or more, else the table's pick (0 = the table only).
-  // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count; qwen38
-  // on four cards also takes 128, on two cards with 8-bit experts 64);
+  // step_rows 0 ("auto") = the model's default (qwen35 32; qwen38: its step budget, step_budget.hpp);
   // step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }

@@ -143,12 +143,13 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
   st.lcur ^= 1;
   st.lora_ld = w.down.n;
   if (path != HcPath::unfused) {
-    // 33-64 rows (the MTP layer over a 64-row step, which is not split by owner) as two up + mix
-    // launches of rows 0-31 and the rest: each row's operations are its own (the same bits)
+    // 33-128 rows (a step that one or two cards run whole, and the MTP layer over a wide step, which is not split by owner)
+    // as up + mix launches of 32 rows each (hc_up_mix takes 32 at most): each row's operations are its own (the same bits)
     if (rows > kStepRows32) {
-      const size_t h = kStepRows32;
-      hc_up_mix(q, s, kStepRows32, lora, w.down.n, w.up, sc.xn, o, up_ksplit);
-      e.up = hc_up_mix(q, s, rows - kStepRows32, lora + h * w.down.n, w.down.n, w.up, sc.xn + h * s.width(), o + h * s.hidden, up_ksplit);
+      for (int r0 = 0; r0 < rows; r0 += kStepRows32) {
+        const size_t h = static_cast<size_t>(r0);
+        e.up = hc_up_mix(q, s, std::min(kStepRows32, rows - r0), lora + h * w.down.n, w.down.n, w.up, sc.xn + h * s.width(), o + h * s.hidden, up_ksplit);
+      }
     } else {
       e.up = hc_up_mix(q, s, rows, lora, w.down.n, w.up, sc.xn, o, up_ksplit);
     }

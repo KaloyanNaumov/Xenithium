@@ -133,8 +133,9 @@ inline constexpr int kPfGraphMaxRows = 128;
 inline constexpr int kPfGraphRecordAt = 2;
 inline constexpr int kPfGraphsMax = 32;
 inline constexpr int kPfGraphSeenMax = 4096;  // shapes counted but not recorded yet (the count restarts past it)
-// A decode step's rows by owner (model.cpp, "a decode step's rows by owner"): at four cards, steps of at least this
-// many rows run each row's residual mixers on one card. Below it every card runs every row.
+// A decode step's rows by owner (model.cpp, "a decode step's rows by owner"): at four cards (two with
+// dec_owner_rows_tp2), steps of at least this many rows run each row's residual mixers on one card. Below it every card
+// runs every row. (Measured at four cards; the same number stands at two until it is measured there.)
 inline constexpr int kDecOwnerMinRows = 6;
 // The step bound (tokens) from which a step by owner selects the QSA indexer's blocks by owner rows.
 inline constexpr int kDecSelOwnerFrom = 8192;
@@ -226,6 +227,9 @@ struct ModelOptions {
   // Two cards: prompt calls by owner rows in lanes, as four cards always run them (Model::pf_owner_cards; server
   // --prefill-owner-rows). The same bits; each card mixes, routes and quantises only its own rows.
   bool prefill_owner_rows_tp2 = false;
+  // Two cards: decode steps of kDecOwnerMinRows rows and more by owner rows, as four cards always run them (dec_owner_rows;
+  // server --decode-owner-rows). The same bits as every card running every row; the mixers and sums' copies are halved.
+  bool dec_owner_rows_tp2 = false;
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
@@ -458,6 +462,10 @@ struct StepProfile {
   std::vector<double> combine_ms[kMaxCards];  // [card][layer]
   static const char *moe_name(int m);  // a part's name, m < kMoeLaunches
 };
+
+// This card count runs a decode step's rows by owner (Model::dec_by_owner, model.cpp "a decode step's rows by owner"): four
+// cards always, two with ModelOptions::dec_owner_rows_tp2. One card has no peer.
+[[nodiscard]] constexpr bool dec_owner_rows(const ModelOptions &opt, int cards) { return cards == kMaxCards || (cards == 2 && opt.dec_owner_rows_tp2); }
 
 // The tokens one slot holds (ModelOptions::context rounded up to whole 64-token pages).
 [[nodiscard]] int64_t slot_capacity(const ModelOptions &opt);
@@ -1094,8 +1102,9 @@ class Model {
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
   // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= kDecOwnerMinRows; }
-  void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (four cards)
+  bool dec_by_owner(int rows) const { return dec_owner_rows(opt_, nc_) && rows >= kDecOwnerMinRows; }
+  kernels::RowRange dec_own_rows(int card, int rows) const { return kernels::owner_rows(card, rows, nc_); }  // the rows card `card` owns of a step by owner
+  void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (every card's)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
   sycl::event dec_ple_combine(int c, int rows, const sycl::ext::oneapi::bfloat16 *block);  // the pending block, before the PLE block

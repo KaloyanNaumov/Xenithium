@@ -975,9 +975,10 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
                   "%s: steps of 64 / 48 / 33 rows (64-row shape) == rows 0-31 and 32.., of 128 / 96 / 65 rows (128-row shape) == rows 0-63 and 64.., as their own steps, every card",
                   who.c_str());
     expect(wide_ok, what);
-    if (C == k::kWireCardsMax) {  // the owner sum's mailbox holds kPairRows / 4 rows per card: a longer step is refused
+    if (C == 2 || C == k::kWireCardsMax) {  // the owner sum's mailbox holds kPairRows / C rows per card (the wire's inbox: kPairRows rows): a longer step is refused
       k::MoeWire w = d[0].wire;
       k::OwnerMail mail;
+      mail.cards = C;
       for (int c = 0; c < C; ++c) mail.inbox[c] = d[c].wire.inbox;  // never reached: the check comes first
       w.owner = mail, w.owner.card = 0;
       bool refused = false;
@@ -1017,10 +1018,11 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     expect(c.scaled <= 1.0 / 128, what);
   }
   // A decode step's rows by owner: the combine as an owner sum (MoeWire:owner). A card's own rows of
-  // out == the four-card wire's, bit for bit; its other rows are not written (a sentinel stays).
-  if (C == k::kWireCardsMax) {
-    const size_t sum_words = k::owner_sum_words(m.s.hidden);
+  // out == the cards' wire's (four-card or the pair wire), bit for bit; its other rows are not written (a sentinel stays).
+  if (C == 2 || C == k::kWireCardsMax) {
+    const size_t sum_words = k::owner_sum_words(m.s.hidden, C);
     k::OwnerMail mail;
+    mail.cards = C;
     for (int c = 0; c < C; ++c) {
       mail.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, sum_words * 4));
       k::owner_mail_init(f.compute(c), mail.inbox[c], sum_words).wait();
@@ -1029,7 +1031,8 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     const uint16_t sentinel_bits = bits_of(std::vector<float>{-777.f})[0];
     bool own_ok = true, others_untouched = true;
     int parity = 0;
-    for (const int r : {4, 5, 8, 16, 20, 32, 8}) {
+    for (const int r : {2, 3, 4, 5, 8, 16, 20, 32, 8, 33, 48, 64}) {
+      if (r < C || r > m.s.rows_cap || (r > k::kStepRows32 && (m.s.a8 || m.s.rot))) continue;  // (wide steps run bf16 x only)
       const size_t elems = static_cast<size_t>(r) * m.s.hidden;
       for (int c = 0; c < C; ++c) k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &d[c].wire, parity, dout[c][0]);
       for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
@@ -1044,7 +1047,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
       for (int c = 0; c < C; ++c) {
         const auto got = read16(f.compute(c), dout[c][1], elems);
         for (size_t e = 0; e < elems; ++e) {
-          if (k::row_owner(static_cast<int>(e / m.s.hidden), r) == c) own_ok &= got[e] == want[e];
+          if (k::row_owner(static_cast<int>(e / m.s.hidden), r, C) == c) own_ok &= got[e] == want[e];
           else others_untouched &= got[e] == sentinel_bits;
         }
       }
@@ -1058,7 +1061,7 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
       for (uint32_t v : box) no_timeout &= v == k::kMoeMailEmpty;
       f.release(mail.inbox[c]);
     }
-    std::snprintf(what, sizeof what, "%s: the combine as an owner sum, 4 / 5 / 8 / 16 / 20 / 32 rows: each card's own rows == the four-card wire's", who.c_str());
+    std::snprintf(what, sizeof what, "%s: the combine as an owner sum, 2 / 3 / 4 / 5 / 8 / 16 / 20 / 32 / 33 / 48 / 64 rows (>= the cards): each card's own rows == the cards' wire's (four-card or pair)", who.c_str());
     expect(own_ok, what);
     std::snprintf(what, sizeof what, "%s: the owner sum writes no other card's rows; no mailbox timeout, inboxes empty after", who.c_str());
     expect(others_untouched && no_timeout, what);

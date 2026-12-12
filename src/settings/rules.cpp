@@ -190,8 +190,6 @@ std::vector<Rule> make_generic_rules() {
        .why = "needs images by link on"},
       {.id = "card.tp1-only", .keys = {"XEN_CARD"}, .when = is("XEN_TP", "1"), .why = "only with TP1 (TP2 runs on cards 0 and 1)",
        .unsupported = Unsupported::refused},
-      {.id = "kv-split.four-cards", .keys = {"XEN_KV_SPLIT"}, .when = is("XEN_Q38_TP", "4"),
-       .why = "only with TP4 (at TP1 / TP2 each card holds whole KV heads)", .unsupported = Unsupported::refused},
       {.id = "q38-card.tp1-only", .keys = {"XEN_Q38_CARD"}, .when = is("XEN_Q38_TP", "1"), .why = "only with TP1 (TP2 runs on cards 0 and 1, TP4 on 0-3)",
        .unsupported = Unsupported::refused},
       {.id = "wire.two-cards", .keys = {"XEN_WIRE"}, .when = is_not("XEN_TP", "1"), .why = "TP1 has no two-card sums"},

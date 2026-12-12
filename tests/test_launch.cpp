@@ -266,9 +266,9 @@ void test_catalog(const std::string &root) {
     const Spec *ks = cat.find("XEN_KV_SPLIT");
     Values t4 = dv, t2 = dv;
     t4["XEN_Q38_TP"] = "4", t2["XEN_Q38_TP"] = "2";
-    expect(ks && ks->kind == Kind::Choice && dv.at("XEN_KV_SPLIT") == "heads" && unused_reason(*ks, "qwen38", t4).empty() && !unused_reason(*ks, "qwen38", t2).empty() &&
+    expect(ks && ks->kind == Kind::Choice && dv.at("XEN_KV_SPLIT") == "heads" && unused_reason(*ks, "qwen38", t4).empty() && unused_reason(*ks, "qwen38", t2).empty() &&
                !unused_reason(*ks, "qwen35", t4).empty() && moves_memory("XEN_KV_SPLIT"),
-           "XEN_KV_SPLIT: qwen38 at TP4 only, heads by default, moves the memory plan");
+           "XEN_KV_SPLIT: qwen38 at any card count (a split of one below TP4), heads by default, moves the memory plan");
   }
   {  // Unequal segments on the dense 27B with its drafter (not llama / flint)
     const Spec *uq = cat.find("XEN_UNEQUAL_SEGMENTS");
@@ -660,7 +660,9 @@ void test_validate(const std::string &root) {
   const Catalog cat = library_catalog();
   auto chk = [&](const char *k, const std::string &v, const char *arch) { return check_value(*cat.find(k), v, arch, root); };
   expect(chk("XEN_SLOTS", "64", "qwen38").empty() && chk("XEN_SLOTS", "65", "qwen38").empty() == false && chk("XEN_SLOTS", "16", "qwen35").empty() && !chk("XEN_SLOTS", "17", "qwen35").empty() && !chk("XEN_SLOTS", "9", "llama").empty() && chk("XEN_SLOTS", "8", "flint").empty(),
-         "slots: qwen38 1..64 (engine round 276; 17+ needs four cards: a cross-setting check), qwen35 1..16 (qwen38-27b round 71), llama/flint 1..8");
+         "slots: qwen38 1..64 (engine round 276; any card count since TF-3d), qwen35 1..16 (qwen38-27b round 71), llama/flint 1..8");
+  expect(chk("XEN_STEP_ROWS", "auto", "qwen38").empty() && chk("XEN_STEP_ROWS", "0", "qwen38").empty() && !chk("XEN_STEP_ROWS", "7", "qwen38").empty(),
+         "step rows: auto is the spelling of 0 (the model's default)");
   expect(!chk("XEN_PREFILL_CHUNK", "6", "").empty() && chk("XEN_PREFILL_CHUNK", "512", "").empty(), "prefill chunk: a multiple of 4");
   expect(!chk("XEN_DRAFT_VOCAB", "100", "qwen35").empty() && chk("XEN_DRAFT_VOCAB", "0", "qwen35").empty(), "draft vocabulary: a multiple of 32");
   expect(!chk("XEN_DRAFT_VOCAB", "32", "qwen38").empty() && chk("XEN_DRAFT_VOCAB", "98304", "qwen38").empty(), "draft vocabulary: a multiple of 64 for qwen38 (round 106)");
@@ -775,7 +777,7 @@ void test_validate(const std::string &root) {
                     errs({{"XEN_SEG_ROWS", "16"}, {"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "4"}}) == "XEN_SEG_ROWS;" &&
                     errs({{"XEN_SEG_ROWS", "8"}, {"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "16"}}) == "XEN_STEP_ROWS;";  // 8 pinned - the default 16-row segments would add their own error first
     expect(ok, "step rows: XEN_STEP_ROWS / XEN_SEG_ROWS / XEN_DRAFT_DEPTHS checked as the server checks them");
-    // The wide steps are qwen38's: 128 rows on four cards, 64 rows on four or two (the model refuses int4 experts there)
+    // The wide steps are qwen38's: 64 and 128 rows on any card count (the model's gates on the experts' form wait for the checkpoint)
     auto wide_errs = [&](const char *arch, const char *rows, const char *tp) {
       Values w = defaults_of(cat);
       w["XEN_STEP_ROWS"] = rows, w["XEN_Q38_TP"] = tp;
@@ -783,10 +785,10 @@ void test_validate(const std::string &root) {
       for (const auto &i : validate(w, arch, root)) n += i.error && i.key == "XEN_STEP_ROWS";
       return n;
     };
-    expect(wide_errs("qwen38", "128", "4") == 0 && wide_errs("qwen38", "64", "4") == 0 && wide_errs("qwen38", "128", "2") == 1 && wide_errs("qwen38", "64", "2") == 0 &&
-               wide_errs("qwen38", "64", "1") == 1 && wide_errs("qwen38", "128", "1") == 1 && wide_errs("qwen35", "128", "4") == 1 &&
+    expect(wide_errs("qwen38", "128", "4") == 0 && wide_errs("qwen38", "64", "4") == 0 && wide_errs("qwen38", "128", "2") == 0 && wide_errs("qwen38", "64", "2") == 0 &&
+               wide_errs("qwen38", "64", "1") == 0 && wide_errs("qwen38", "128", "1") == 0 && wide_errs("qwen35", "128", "4") == 1 &&
                wide_errs("qwen35", "64", "4") == 1,
-           "step rows: 128 takes qwen38 on four cards, 64 on four or two");
+           "step rows: qwen38 takes 64 and 128 on one, two or four cards (the experts' form gates wait for the checkpoint), qwen35 neither");
     // Flint's DFlash drafter in its 8-row steps: 7,3 clean, 7,7 (2 x 8 rows) an error
     auto errs_f = [&](const std::map<std::string, std::string> &set) {
       Values w = defaults_of(cat);

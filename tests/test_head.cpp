@@ -375,16 +375,23 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   // 8-row slices (the 8-row shape), 4: on 16-row slices (the 16-row shape), 5: on 32-row slices (the 32-row shape)
   // A step's rows by owner (4..32 rows): 6: both mixers as hc_mixer_at on the four owners' ranges;
   // 7: mixer 1 that way, then the pending combine as hc_combine_at per range; 8: the same with hc_combine on every row
+  // 9: one hc_mixer call over all m rows (33..128 rows run as up + mix launches of 32 rows: TF-3d);
+  // 10 / 11: modes 6 / 7 over two owners (TF-3c: two cards run a step by owner)
   auto path = [&](int mode) {
     k::HcState st = fresh();
-    if (mode >= 6) {
+    if (mode == 9) {
+      k::hc_mixer(q, s, m, st, blk, hw1, sc, out1, k::HcPath::three);
+      k::hc_mixer(q, s, m, st, out1, hw2, sc, out2, k::HcPath::three);
+    } else if (mode >= 6) {
+      const int C = mode >= 10 ? 2 : k::kWireCardsMax;
+      if (mode >= 10) mode -= 4;
       // The four cards' ranges on this one state: every range runs a launch before any runs the next (a range's down
       // GEMM writes its whole row shape, past its last row), each on a copy of the indices, which flip once.
       auto each_owner = [&](auto &&launch) {
         k::HcState after = st;
-        for (int c = 0; c < k::kWireCardsMax; ++c) {
+        for (int c = 0; c < C; ++c) {
           after = st;
-          launch(k::owner_rows(c, m), after);
+          launch(k::owner_rows(c, m, C), after);
         }
         st = after;
       };
@@ -447,6 +454,16 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
            std::string(tag) + ": hc_mixer_at on the four owners' row ranges == hc_mixer on 4-row slices, bit for bit");
     expect(combined_own.out1 == a.out1 && combined_own.res == combined.res,
            std::string(tag) + ": hc_combine_at on the owners' ranges == hc_combine on every row, bit for bit");
+    const Got own2 = path(10), combined_own2 = path(11);  // two cards by owner (TF-3c): halves of the step
+    expect(own2.out1 == a.out1 && own2.out2 == a.out2 && own2.res == a.res,
+           std::string(tag) + ": hc_mixer_at on the two owners' row ranges == hc_mixer on 4-row slices, bit for bit");
+    expect(combined_own2.out1 == a.out1 && combined_own2.res == combined.res,
+           std::string(tag) + ": hc_combine_at on two owners' ranges == hc_combine on every row, bit for bit");
+  }
+  if (m > k::kStepRows32 && m <= k::kPairRows) {  // a step a card runs whole: up + mix in pieces of 32 rows (hc_up_mix takes 32)
+    const Got wide = path(9);
+    expect(wide.out1 == a.out1 && wide.out2 == a.out2 && wide.res == a.res,
+           std::string(tag) + ": one hc_mixer over " + std::to_string(m) + " rows (up + mix in 32-row pieces) == on 4-row slices, bit for bit");
   }
   for (void *p : mem) dev.release(p);
 }
@@ -1003,14 +1020,14 @@ int main() {
     test_hc(dev, small, 4, true, 30u);
     test_hc(dev, k::HcShape{4, 512, 80, 1e-6f}, 2, true, 40u);  // fused path with a k tail only (no full group)
     // 16 / 17: the one-launch up + mix threshold; 5 / 16 / 17 / 30: a step's rows by owner (hc_mixer_at: 1-8 rows a card)
-    for (int m : {1, 5, 16, 17, 30, 37, 300, 700}) test_hc_rows(dev, real, m, 50u + m);
+    for (int m : {1, 5, 16, 17, 30, 37, 100, 128, 300, 700}) test_hc_rows(dev, real, m, 50u + m);
     // Qwen4-35B-A3B: hidden 2048, low rank 256 (inject rows 256 + 4), the 256-per-item register norm
     const k::HcShape qwen4{4, 2048, 256, 1e-6f};
     for (int rows : {1, 3, 4}) {
       test_hc(dev, qwen4, rows, false, 110u + rows);
       test_hc(dev, qwen4, rows, true, 120u + rows);
     }
-    for (int m : {1, 16, 17, 37, 300}) test_hc_rows(dev, qwen4, m, 150u + m);
+    for (int m : {1, 16, 17, 37, 100, 128, 300}) test_hc_rows(dev, qwen4, m, 150u + m);
     test_embed(dev);
     for (int rows : {1, 4, 8}) test_rms_norm(dev, 5120, rows, 60u + rows);
     test_rms_norm(dev, 256, 3, 70u);

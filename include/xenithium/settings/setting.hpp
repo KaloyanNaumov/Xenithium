@@ -212,6 +212,20 @@ constexpr Binding bind_auto() {
           .type = detail::field_type<T>()};
 }
 
+// An integer member whose 0 may also be written "auto" (XEN_STEP_ROWS: 0 = the model's own default); it reads back as 0.
+template <auto Member>
+  requires std::is_member_object_pointer_v<decltype(Member)> && std::is_integral_v<typename detail::member_of<decltype(Member)>::type>
+constexpr Binding bind_auto_is_zero() {
+  using T = typename detail::member_of<decltype(Member)>::type;
+  return {.get = [](const serve::Options &o) { return format_value(o.*Member); },
+          .set = [](serve::Options &o, std::string_view s) {
+            if (s == "auto") return o.*Member = T{0}, true;
+            return parse_value(s, o.*Member);
+          },
+          .field = [](const serve::Options &o) -> const void * { return &(o.*Member); },
+          .type = detail::field_type<T>()};
+}
+
 struct Setting {
   std::string_view key{};  // "XEN_SLOTS"; empty for a flag-only entry
   std::string_view flag{};  // "--slots"; empty unless Delivery::flag

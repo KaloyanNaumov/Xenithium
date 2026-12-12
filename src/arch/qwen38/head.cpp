@@ -152,10 +152,10 @@ void Head::final_mix(int rows, const std::vector<bf16 *> &block, kernels::HcPath
 
 void Head::final_mix_own(int rows, const std::vector<bf16 *> &block) {
   const size_t C = cards_.size();
-  if (static_cast<int>(C) != kernels::kWireCardsMax || rows < kernels::kOwnerMinRows || block.size() != C)
-    throw std::invalid_argument("qwen38 head: rows by owner need four cards, 4+ rows and every card's block");
+  if (C < 2 || C > static_cast<size_t>(kernels::kWireCardsMax) || rows < static_cast<int>(C) || block.size() != C)
+    throw std::invalid_argument("qwen38 head: rows by owner need two or four cards, a row for each and every card's block");
   for (size_t c = 0; c < C; ++c) {
-    const auto e = kernels::hc_mixer_at(fab_.compute(c), hc_, kernels::owner_rows(static_cast<int>(c), rows), cards_[c].st, block[c], mix_[c],
+    const auto e = kernels::hc_mixer_at(fab_.compute(c), hc_, kernels::owner_rows(static_cast<int>(c), rows, static_cast<int>(C)), cards_[c].st, block[c], mix_[c],
                                         scratch(static_cast<int>(c)), cards_[c].out);
     ev_[c].norm = e.norm;
     ev_[c].down = e.down;

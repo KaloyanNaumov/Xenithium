@@ -597,17 +597,18 @@ static void test_pair_sum_norm(const xenithium::l0::Loader &loader, int nc) {
 // the sums from kOwnerCopyMinRows, 24) up to kPairRows, where the shares and sums go by peer copies (the widths it does
 // not take fall back to the mailbox) and the reading launch waits for the flags itself, and below them (11 rows; the
 // sums at 12-23), where the mailbox still runs with the copy path armed.
-static void test_owner(const xenithium::l0::Loader &loader) {
-  constexpr int kC = 4, kNMax = 10240, kCalls = 3;
+static void test_owner(const xenithium::l0::Loader &loader, const int kC) {
+  constexpr int kNMax = 10240, kCalls = 3;
   constexpr uint16_t kSentinel = 0x1234;
-  xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
-  float *part[kC];
-  bf16 *out[kC];
-  uint32_t *err[kC];
+  xenithium::Fabric f(loader, kC == 2 ? std::vector<size_t>{0, 1} : std::vector<size_t>{0, 1, 2, 3}, false);
+  float *part[k::kWireCardsMax];
+  bf16 *out[k::kWireCardsMax];
+  uint32_t *err[k::kWireCardsMax];
   k::OwnerMail sum_mail, share_mail;
+  sum_mail.cards = share_mail.cards = kC;
   // the copy path's memory: per use every card's flag lines (mailbox memory) and count line, the sum's receive buffers
-  k::OwnerFlags sum_flags[kC], share_flags[kC];
-  float *recv[kC];
+  k::OwnerFlags sum_flags[k::kWireCardsMax], share_flags[k::kWireCardsMax];
+  float *recv[k::kWireCardsMax];
   std::vector<void *> copy_mem;
   auto zeroed = [&](int c, size_t bytes, bool mailbox) {
     bytes = std::max<size_t>(bytes, 4096);
@@ -617,11 +618,11 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     return p;
   };
   for (k::OwnerFlags *use : {sum_flags, share_flags}) {
-    std::array<uint32_t *, kC> lines{};
+    std::array<uint32_t *, k::kWireCardsMax> lines{};
     for (int c = 0; c < kC; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
     for (int c = 0; c < kC; ++c) use[c].lines = lines, use[c].count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
   }
-  for (int c = 0; c < kC; ++c) recv[c] = static_cast<float *>(zeroed(c, k::owner_sum_copy_elems(kNMax) * 4, false));
+  for (int c = 0; c < kC; ++c) recv[c] = static_cast<float *>(zeroed(c, k::owner_sum_copy_elems(kNMax, kC) * 4, false));
   bool copy = false;  // the wires below carry the copy path
   for (int c = 0; c < kC; ++c) {
     auto &q = f.compute(c);
@@ -629,8 +630,8 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     out[c] = static_cast<bf16 *>(f.alloc(c, size_t(k::kPairRows) * kNMax * 2));
     err[c] = static_cast<uint32_t *>(f.alloc(c, 4096));
     q.memset(err[c], 0, 64).wait();
-    sum_mail.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::owner_sum_words(kNMax) * 4));
-    k::owner_mail_init(q, sum_mail.inbox[c], k::owner_sum_words(kNMax)).wait();
+    sum_mail.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::owner_sum_words(kNMax, kC) * 4));
+    k::owner_mail_init(q, sum_mail.inbox[c], k::owner_sum_words(kNMax, kC)).wait();
     share_mail.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::owner_share_words(kNMax) * 4));
     k::owner_mail_init(q, share_mail.inbox[c], k::owner_share_words(kNMax)).wait();
   }
@@ -669,13 +670,13 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     return s;
   };
   bool inverse = true;  // owner_rows and row_owner agree for every row count
-  for (int rows = k::kOwnerMinRows; rows <= k::kPairRows; ++rows)
+  for (int rows = kC; rows <= k::kPairRows; ++rows)
     for (int c = 0; c < kC; ++c) {
-      const k::RowRange own = k::owner_rows(c, rows);
-      inverse = inverse && own.rows() >= 1 && own.rows() <= k::kOwnerRowsMax;
-      for (int r = own.lo; r < own.hi; ++r) inverse = inverse && k::row_owner(r, rows) == c;
+      const k::RowRange own = k::owner_rows(c, rows, kC);
+      inverse = inverse && own.rows() >= 1 && own.rows() <= k::owner_rows_cap(kC);
+      for (int r = own.lo; r < own.hi; ++r) inverse = inverse && k::row_owner(r, rows, kC) == c;
     }
-  expect(inverse, "owner_rows / row_owner: every card owns 1.." + std::to_string(k::kOwnerRowsMax) + " rows of 4.." + std::to_string(k::kPairRows) +
+  expect(inverse, std::to_string(kC) + " cards: owner_rows / row_owner: every card owns 1.." + std::to_string(k::owner_rows_cap(kC)) + " rows of " + std::to_string(kC) + ".." + std::to_string(k::kPairRows) +
                       ", and each row's owner is the card whose range holds it");
   std::mt19937 rng(23);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -683,13 +684,14 @@ static void test_owner(const xenithium::l0::Loader &loader) {
   for (const bool with_copy : {false, true})
   for (const bool same_parity : {false, true})
     for (const int n : {2560, 10240, 1152, 1088})
-      for (const int rows : {4, 5, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 33, 47, 48, 63, 64}) {
+      for (const int rows : {2, 3, 4, 5, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 33, 47, 48, 63, 64, 65, 96, 127, 128}) {
+        if (rows < kC || (kC == 4 && rows > 64)) continue;  // (four cards' recorded rows stop at 64; two cards' mailbox slots hold 64 rows each, so they run to kPairRows)
         // armed: the mailbox still runs below the copy thresholds (11; the sums at 12 .. 23), the copies from them
         if (with_copy ? rows < 11 : rows > 32 || rows == 11 || rows == 12 || rows == 23 || rows == 24) continue;
         copy = with_copy;
         size_t bad_sum = 0, touched = 0, bad_share = 0;
         for (int call = 0; call < kCalls; ++call) {
-          std::vector<float> h[kC];
+          std::vector<float> h[k::kWireCardsMax];
           const std::vector<uint16_t> sentinel(size_t(rows) * n, kSentinel);
           for (int c = 0; c < kC; ++c) {
             h[c].resize(size_t(rows) * n);
@@ -702,7 +704,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
             const k::PairWire w = sum_wire(c);
             k::pair_reduce(f.compute(c), rows, n, part[c], &w, p, out[c]);
           }
-          std::vector<uint16_t> summed[kC], shared[kC];
+          std::vector<uint16_t> summed[k::kWireCardsMax], shared[k::kWireCardsMax];
           for (int c = 0; c < kC; ++c) {
             summed[c].resize(size_t(rows) * n);
             f.compute(c).memcpy(summed[c].data(), out[c], summed[c].size() * 2).wait();
@@ -718,11 +720,12 @@ static void test_owner(const xenithium::l0::Loader &loader) {
           for (int r = 0; r < rows; ++r)
             for (int x = 0; x < n; ++x) {
               const size_t e = size_t(r) * n + x;
-              volatile float lo = h[0][e] + h[1][e], hi = h[2][e] + h[3][e];
-              volatile float sum = lo + hi;
+              // four cards (p0 + p1) + (p2 + p3); two cards p0 + p1 (the pair wire's sum)
+              volatile float lo = h[0][e] + h[1][e], hi = kC == 4 ? h[2][e] + h[3][e] : 0.f;
+              volatile float sum = kC == 4 ? lo + hi : lo;
               const uint16_t want = bits(bf16(static_cast<float>(sum)));
               for (int c = 0; c < kC; ++c) {
-                if (k::row_owner(r, rows) == c) bad_sum += summed[c][e] != want;
+                if (k::row_owner(r, rows, kC) == c) bad_sum += summed[c][e] != want;
                 else touched += summed[c][e] != kSentinel;
                 if (!shared[c].empty()) bad_share += shared[c][e] != want;
               }
@@ -736,7 +739,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
           e |= x;
         }
         expect(bad_sum == 0 && touched == 0 && bad_share == 0 && e == 0,
-               std::string(with_copy ? "copy path armed: " : "") + "owner sum" + (n % 128 == 0 ? " + owner_share" : "") + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " +
+               std::to_string(kC) + " cards: " + std::string(with_copy ? "copy path armed: " : "") + "owner sum" + (n % 128 == 0 ? " + owner_share" : "") + ", n " + std::to_string(n) + ", " + std::to_string(rows) + " rows, " +
                    std::to_string(kCalls) + " calls" + (same_parity ? " on one parity" : "") +
                    ": own rows == host (p0 + p1) + (p2 + p3), other rows untouched" + (n % 128 == 0 ? ", every row on every card after the share" : "") +
                    (bad_sum ? " (" + std::to_string(bad_sum) + " sum elements differ)" : "") + (touched ? " (" + std::to_string(touched) + " foreign elements written)" : "") +
@@ -752,8 +755,8 @@ static void test_owner(const xenithium::l0::Loader &loader) {
   };
   expect(refuses([&] {
            const k::PairWire w = sum_wire(0);
-           k::pair_reduce(f.compute(0), k::kOwnerMinRows - 1, 2560, part[0], &w, 0, out[0]);
-         }) && refuses([&] { k::owner_share(f.compute(0), k::kOwnerMinRows - 1, 2560, out[0], share_of(0), 0); }),
+           k::pair_reduce(f.compute(0), kC - 1, 2560, part[0], &w, 0, out[0]);
+         }) && refuses([&] { k::owner_share(f.compute(0), kC - 1, 2560, out[0], share_of(0), 0); }),
          "owner sum / owner_share: fewer rows than cards are refused");
   expect(refuses([&] {
            k::PairWire w = sum_wire(0);
@@ -767,11 +770,11 @@ static void test_owner(const xenithium::l0::Loader &loader) {
          "owner sum: the bf16 and the int8 wire are refused");
   expect(refuses([&] {
            k::PairWire w = sum_wire(0);
-           w.owner.inbox[2] = nullptr;
+           w.owner.inbox[kC - 1] = nullptr;
            k::pair_reduce(f.compute(0), 8, 2560, part[0], &w, 0, out[0]);
          }) && refuses([&] {
            k::OwnerShare s = share_of(0);
-           s.mail.inbox[3] = nullptr;
+           s.mail.inbox[kC - 1] = nullptr;
            k::owner_share(f.compute(0), 8, 2560, out[0], s, 0);
          }),
          "owner sum / owner_share: a mailbox without every card's inbox is refused");
@@ -786,7 +789,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
            k::owner_share(f.compute(0), 64, 2560, out[0], s, 0);
          }) && refuses([&] {
            k::OwnerShare s = share_of(0);
-           s.copy.flags.lines[2] = nullptr;
+           s.copy.flags.lines[kC - 1] = nullptr;
            k::owner_share(f.compute(0), 64, 2560, out[0], s, 0);
          }),
          "copy path: a missing receive buffer or flag line, or another buffer named for this card, is refused");
@@ -914,7 +917,8 @@ int main() {
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
   test_pair_sum_norm(loader, 2);
-  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_pair_sum_norm(loader, 4), test_owner(loader);
+  test_owner(loader, 2);  // rows by owner over two cards (TF-3c): the owner sum's bits are the pair wire's
+  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_pair_sum_norm(loader, 4), test_owner(loader, 4);
   if (loader.size() >= 4) test_quad_split(loader, true);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);

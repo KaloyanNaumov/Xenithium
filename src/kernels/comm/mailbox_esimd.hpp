@@ -254,37 +254,41 @@ struct OwnerBoxes {
 };
 inline OwnerBoxes owner_boxes(const OwnerMail &m) {
   OwnerBoxes b;
-  for (int c = 0; c < kWireCardsMax; ++c) b.of[c] = m.inbox[static_cast<size_t>(c)];
+  for (int c = 0; c < m.cards; ++c) b.of[c] = m.inbox[static_cast<size_t>(c)];
   b.card = m.card;
   return b;
 }
-// The owner sum's slot of (source card, the owner's row `own_row`) in the owner's inbox; n = the sum's columns.
+// The owner sum's slot of (source card, the owner's row `own_row`) in the owner's inbox; n = the sum's columns; C cards.
+template <int C>
 inline size_t owner_sum_at(int parity, int src, int own_row, int n) SYCL_ESIMD_FUNCTION {
-  return ((static_cast<size_t>(parity) * kWireCardsMax + src) * kOwnerRowsMax + own_row) * static_cast<size_t>(n);
+  return owner_sum_slot(C, parity, src, own_row, n);
 }
-// One item of an owner sum: this card's fp32 partial `acc` of row r, columns [c0, c0 + N) of n. A card that does not
-// own the row sends it to the owner and returns false. The owner takes the three other cards' partials, leaves
-// (p0 + p1) + (p2 + p3) in acc - the four-card mailbox's order, operands by card index, each pair's sum opaque so the
-// build's fast floating point cannot reassociate the four - and returns true. zero: a runtime 0 (see opaque).
-template <int N>
+// One item of an owner sum over C cards (2 or 4): this card's fp32 partial `acc` of row r, columns [c0, c0 + N) of n. A card
+// that does not own the row sends it to the owner and returns false. The owner takes the C - 1 other cards' partials, leaves
+// in acc p0 + p1 (two cards: the pair wire's sum, bit for bit: an fp32 add commutes) or (p0 + p1) + (p2 + p3) (four: the
+// four-card mailbox's order, operands by card index, each pair's sum opaque so the build's fast floating point cannot
+// reassociate the four) and returns true. zero: a runtime 0 (see opaque).
+template <int N, int C = kWireCardsMax>
 inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, int rows, int n, int c0, int parity, uint32_t empty, uint64_t wait_cycles,
                       uint32_t *error, uint32_t zero) SYCL_ESIMD_FUNCTION {
-  const int owner = row_owner(r, rows), own_row = r - rows * owner / kWireCardsMax;
+  static_assert(C == 2 || C == 4, "two or four cards");
+  const int owner = row_owner(r, rows, C), own_row = r - rows * owner / C;
   if (owner != b.card) {
-    mail_send_words<N>(b.of[owner] + owner_sum_at(parity, b.card, own_row, n) + c0, acc.template bit_cast_view<uint32_t>().read(), empty, kNanWord);
+    mail_send_words<N>(b.of[owner] + owner_sum_at<C>(parity, b.card, own_row, n) + c0, acc.template bit_cast_view<uint32_t>().read(), empty, kNanWord);
     return false;
   }
-  esimd::simd<float, N> p[kWireCardsMax];
+  esimd::simd<float, N> p[C];
 #pragma unroll
-  for (int s = 0; s < kWireCardsMax; ++s) {
+  for (int s = 0; s < C; ++s) {
     if (s == b.card) {
       p[s] = acc;
     } else {
-      esimd::simd<uint32_t, N> got = mail_take_words<N>(b.of[b.card] + owner_sum_at(parity, s, own_row, n) + c0, empty, wait_cycles, error, kNanWord);
+      esimd::simd<uint32_t, N> got = mail_take_words<N>(b.of[b.card] + owner_sum_at<C>(parity, s, own_row, n) + c0, empty, wait_cycles, error, kNanWord);
       p[s] = got.template bit_cast_view<float>().read();
     }
   }
-  acc = opaque<N>(p[0] + p[1], zero) + opaque<N>(p[2] + p[3], zero);
+  if constexpr (C == 4) acc = opaque<N>(p[0] + p[1], zero) + opaque<N>(p[2] + p[3], zero);
+  else acc = opaque<N>(p[0] + p[1], zero);
   return true;
 }
 

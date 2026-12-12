@@ -16,6 +16,7 @@
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
+#include "xenithium/arch/qwen38/kv_split.hpp"
 #include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/arch/qwen38/step_rows_fit.hpp"
@@ -46,8 +47,8 @@ constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 tru
 // The rows a decode step may carry when --step-rows is 0 (the model's default): step_budget (step_budget.hpp), the
 // largest compiled shape the gates allow. Where rows run by owner (four cards) that is the 64-row shape, whose budget
 // follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so few
-// streams keep their narrow steps; elsewhere the default is 16 and wider steps are asked for (--step-rows 32, or 64 with
-// 8-bit experts on two cards). Its cost is the shape's scratch (plan(): 0.42 GiB per card at 64 rows, 3-4 % of the KV
+// streams keep their narrow steps; on two cards the default is the 32-row shape (measured there: +13..+29 % decode from 16
+// streams), on one card 16, and wider steps are asked for (--step-rows 64). Its cost is the shape's scratch (plan(): 0.42 GiB per card at 64 rows, 3-4 % of the KV
 // pool's tokens), so the gates set the widest shape the default may take and the memory plan's fit decides how far up
 // that ladder the free memory goes (resolve_step_rows_of, below: the options resolve before the cards are opened and
 // after the plan is fitted, by --plan and by the load alike) and is carried as the options' step_rows; without it
@@ -65,8 +66,8 @@ int step_rows_cap_of(const serve::Options &o, const Config &c) {
 // The banner's words after the step rows: the budget, the leg that set it (a gate or the memory) and the free memory it
 // was fitted to. An explicit --step-rows is judged against the most an explicit ask takes (the model refuses past it).
 std::string budget_note(const serve::Options &o, const Config &c, const std::optional<StepRowsChoice> &choice) {
+  if (choice) return " (" + budget_text(choice->budget, choice->free_gib) + ")";  // the default, resolved (o.step_rows then carries its rows)
   if (o.step_rows > 0) return " (--step-rows; " + budget_text(explicit_budget(wide_layout_of(o.tp), expert_form_of(c))) + ")";
-  if (choice) return " (" + budget_text(choice->budget, choice->free_gib) + ")";
   return " (" + budget_text(step_budget_of(o, c)) + ")";
 }
 
@@ -133,7 +134,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
-  mo.kv_split = o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads;
+  mo.kv_split = effective_kv_split(Config::parse(cfg), o.tp, o.kv_split == "tokens" ? kernels::QsaKvSplit::tokens : kernels::QsaKvSplit::heads);
   qsa_prefill_options(o, Config::parse(cfg), mo);
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
@@ -142,6 +143,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+  mo.dec_owner_rows_tp2 = o.decode_owner_rows;
   mo.ple_read_ahead = o.ple_read_ahead;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg));

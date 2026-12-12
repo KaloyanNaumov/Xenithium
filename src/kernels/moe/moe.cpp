@@ -59,10 +59,10 @@ class MoeGateUpK;
 template <int M, int KS, bool A8, bool FH, int MC, int PK, int TW, bool OV>
 class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
-// sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
+// sum, or the owner sum over four cards (owner) or two (owner2) (comm/wire.hpp, rows by owner: the card's own rows only).
 // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows); quad1: launch 1 of the four-card sum in
 // three launches (combine_quad)
-enum class CombineSum { local, pair, quad, owner, fp32, quad1 };
+enum class CombineSum { local, pair, quad, owner, owner2, fp32, quad1 };
 template <int M, CombineSum SUM>
 class MoeCombineK;
 class MoeQuadPairK;
@@ -1740,14 +1740,14 @@ static_assert(kMoeRows == kPairRows, "the combine's inbox is laid out as pair_re
 
 template <int kM, CombineSum SUM>
 sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, MoeWire wire, int parity, bf16 *out) {
-  constexpr int COLS = SUM == CombineSum::owner || SUM == CombineSum::fp32 ? kOwnerCombineCols : kCombineCols;  // the item's columns
+  constexpr int COLS = SUM == CombineSum::owner || SUM == CombineSum::owner2 || SUM == CombineSum::fp32 ? kOwnerCombineCols : kCombineCols;  // the item's columns
   static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
   const int H = s.hidden, topk = s.topk, chunks = H / COLS;
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
   const mail::QuadPeers qp = SUM == CombineSum::quad || SUM == CombineSum::quad1 ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = pair_hop_words(H);  // (quad) hop 2's slot region after hop 1's
-  const mail::OwnerBoxes boxes = SUM == CombineSum::owner ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
+  const mail::OwnerBoxes boxes = SUM == CombineSum::owner || SUM == CombineSum::owner2 ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
   const uint32_t opaque0 = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument the compiler cannot know
   float *accbuf = sc.acc;
   float *hold = sc.partial + static_cast<size_t>(kM) * topk * kM * H;  // (quad1) the shared expert's rows, which the item read
@@ -1767,8 +1767,8 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
           mail::mail_send_words<COLS>(qp.partner + at, acc.template bit_cast_view<uint32_t>().read(), kMoeMailEmpty, mail::kNanWord);
           return;
         }
-        if constexpr (SUM == CombineSum::owner) {  // The row's owner sums, the other cards send
-          if (!mail::owner_sum<COLS>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wire.wait_cycles, wire.error, opaque0)) return;
+        if constexpr (SUM == CombineSum::owner || SUM == CombineSum::owner2) {  // The row's owner sums, the other cards send
+          if (!mail::owner_sum<COLS, SUM == CombineSum::owner2 ? 2 : kWireCardsMax>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wire.wait_cycles, wire.error, opaque0)) return;
         } else if constexpr (SUM == CombineSum::quad) {  // Four cards, ((p0 + p1) + (p2 + p3)) on every card
           acc = mail::quad_sum<COLS>(acc, qp, pair_slot_at(parity, r, H, c0), hop_words, kMoeMailEmpty, wire.wait_cycles, wire.error);
         } else if constexpr (SUM == CombineSum::pair) {
@@ -2170,7 +2170,8 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
     pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.owner = wire->owner, pw.copy = wire->copy;
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
-  if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->owner.on())
+    return wire->owner.cards == 2 ? combine<kM, CombineSum::owner2>(q, s, rows, sc, *wire, parity & 1, out) : combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
   if (wire->quad.on()) return combine_quad<kM>(q, s, rows, sc, *wire, parity & 1, out);
   return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
@@ -2385,8 +2386,8 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   // above kPairRows rows until that capacity grows)
   if (wire && wire->owner.on() && rows > kPairRows)
     throw std::invalid_argument("moe_decode: an owner sum carries steps of up to " + std::to_string(kPairRows) + " rows, got " + std::to_string(rows));
-  if (wire && wire->owner.on() && (s.cards != kWireCardsMax || !wire->owner.complete() || wire->owner.card != s.card || rows < kOwnerMinRows))
-    throw std::invalid_argument("moe_decode: an owner sum (MoeWire::owner) needs four cards, this card's index, every card's inbox and 4+ rows");
+  if (wire && wire->owner.on() && (s.cards < 2 || wire->owner.cards != s.cards || !wire->owner.complete() || wire->owner.card != s.card || rows < s.cards))
+    throw std::invalid_argument("moe_decode: an owner sum (MoeWire::owner) needs two or four cards, this card's index, every card's inbox and a row for every card");
   if (s.tp && s.inter % (kQuarter * s.cards))
     throw std::invalid_argument("moe_decode: tp needs inter a multiple of 32 x cards");
   if (cpu && cpu->mail &&

@@ -61,7 +61,7 @@ constexpr Setting kEntries[] = {
          "KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool "
          "grows with the slots, up to 4 contexts.\n"
          "\n"
-         "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 "
+         "Limits: qwen35 up to 16, llama and flint up to 8. qwen38 takes up to 64 on one, two or four cards; each slot above 16 takes about 0.05 "
          "GiB of VRAM per card.\n"
          "\n"
          "vLLM: `--max-num-seqs` means the same and is accepted.",
@@ -200,19 +200,20 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four cards", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kKvSplitChoices}, .bind = bind<&serve::Options::kv_split>(), .value_hint = "heads|tokens",
      .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
-     .brief = "qwen38 on four cards: how the two cards that share a KV head store its KV cache.\n"
+     .brief = "qwen38: how the cards that share a KV head store its KV cache. Only four cards share one (Qwen4 has 2 KV heads); on one or two "
+         "cards every card holds whole KV heads, `tokens` is a split of one and runs as `heads`.\n"
          "\n"
          "`heads`  both cards hold every token of the head (each card stores half of the model's KV)\n"
          "`tokens`  each card holds every other token (each card stores a quarter)\n"
          "\n"
          "Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.\n"
          "Takes (tokens): - a little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.\n"
-         "Needs: four cards (XEN_Q38_TP 4).",
-     .docs = "qwen38 on four cards (`XEN_Q38_TP` 4): how the two cards that share a KV head store its KV cache.<br><br>`heads`  both cards hold every "
+         "Matters: on four cards (XEN_Q38_TP 4); on one or two cards both values are the same layout.",
+     .docs = "qwen38: how the cards that share a KV head store its KV cache. Only four cards share one (Qwen4 has 2 KV heads); on one or two cards every card holds whole KV heads, `tokens` is a split of one and runs as `heads`.<br><br>`heads`  both cards hold every "
         "token of the head (each card stores half of the model's KV)<br>`tokens`  each card holds every other token (each card stores a "
         "quarter)<br><br>Gives (tokens): + KV pool: about 1.75x the tokens per GiB, so longer or more conversations fit.<br>Takes (tokens): - a "
-        "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Needs: four cards; "
-        "other card counts and models refuse `tokens`."},
+        "little decode speed (one more exchange between the two cards per attention layer), - a small numerics change.<br>Matters: on four cards; "
+        "on one or two cards both values are the same layout."},
     {.key = "XEN_HOT", .flag = "--hot", .label = "Hot experts in VRAM", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .empty_ok = true}, .names = kHotNames, .bind = bind<&serve::Options::hot>(), .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true, .default_text = "",
