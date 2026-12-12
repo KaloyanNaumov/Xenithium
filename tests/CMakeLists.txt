@@ -169,6 +169,10 @@ xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
 # and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).
 xenithium_test(iq-store-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-host PROPERTIES LABELS host)
+# The qwen38 exchange follows the MoE CPU path that runs, not the mode asked for: the VRAM plan's spare blobs, the CPU
+# state and the refusal words (W4A8 decode experts with --moe-cpu auto keep the exchange). Host only; a SYCL target because xenithium_arch is.
+xenithium_test(exchange-guard-host GPU TIMEOUT 120 LIBS xenithium_arch)
+set_tests_properties(exchange-guard-host PROPERTIES LABELS host)
 # The same store with DeepSeek-V4.1-Flash's shape (inter 2,304) on a deepseek41 pack. Skips without the pack.
 xenithium_test(iq-store-ds-host GPU TIMEOUT 600 LIBS xenithium_arch)
 set_tests_properties(iq-store-ds-host PROPERTIES LABELS host)

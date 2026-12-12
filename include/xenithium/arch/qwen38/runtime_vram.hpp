@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -229,12 +230,19 @@ struct ColdBytes {
   size_t stage_table{}, stage_list{};
   size_t fetch_table{}, fetch_flags{};  // per fetch buffer
   size_t cold_flags{};                  // when cold_flags_on
-  size_t cpu_state{};                   // ModelOptions::moe_cpu not off (its other checks may still refuse it)
+  size_t cpu_state{};                   // the CPU path is asked for and no static check refuses it (moe_cpu_wanted)
   [[nodiscard]] int64_t blobs() const;
 };
 [[nodiscard]] ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards);
+// Why the decode MoE's CPU path cannot run for these experts and options, from what is known before any VRAM is
+// planned (the experts' format and numerics, the layout, the cards, the CPU's instruction set); empty when none of it
+// stops it. The path may still stay off for a reason only the load knows (every expert is in VRAM).
+[[nodiscard]] std::string moe_cpu_static_refusal(const Config &cfg, const ModelOptions &opt, int cards);
+// The CPU path's effective state for the VRAM plan: --moe-cpu asks for it and nothing static refuses it. The set-aside
+// (spare blobs of the exchange, the fetch buffers, the pool's state) follows this, never the requested mode alone.
+[[nodiscard]] bool moe_cpu_wanted(const Config &cfg, const ModelOptions &opt, int cards);
 // The cards hold cold flags (Card::cold): for the prompt stage, the fetch or the CPU path.
-[[nodiscard]] bool cold_flags_on(const ModelOptions &opt, bool staged, bool fetched);
+[[nodiscard]] bool cold_flags_on(const Config &cfg, const ModelOptions &opt, int cards, bool staged, bool fetched);
 
 // The MTP drafter's per-pass buffers and its KV ring (Model::load_mtp; Model::mtp_pass_bytes sizes them), floored to
 // kBufFloorBytes but the blob table.

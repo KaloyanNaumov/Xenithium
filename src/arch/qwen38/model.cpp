@@ -300,12 +300,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step
   // (the CPU path reads int4 experts only: setup_moe_cpu turns it off for the 8-bit formats, whatever moe_cpu asks)
-  if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || (opt.moe_cpu.mode != "off" && !ms_.shape.w8())))
-    throw std::invalid_argument("qwen38 model: steps above 32 rows run the experts on bf16 activations (W4A16, W8A16), tensor-parallel, without rotation and "
-                                "without the CPU path");
+  // Steps above 32 rows run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path
+  // that runs: a CPU path that refused itself (W4A8 and W4A16 alike, see moe_cpu_static_refusal) does not stop them.
+  if (step_cap_ > k::kStepRows32) {
+    std::string clash;
+    if (!opt.moe_tp) clash = "the experts' EP layout (--moe-tp 0)";
+    else if (ms_.shape.rot) clash = "rotated experts (a checkpoint baked in the Hadamard basis, or moe_rotate)";
+    else if (ms_.shape.a8) clash = "W4A8 decode experts (--decode-moe w4a8)";
+    else if (moe_cpu_wanted(cfg_, opt, nc_)) clash = "the MoE CPU path (--moe-cpu " + opt.moe_cpu.mode + ")";
+    if (!clash.empty())
+      throw std::invalid_argument("qwen38 model: refused: " + std::to_string(step_cap_) + "-row steps (--step-rows " + std::to_string(step_cap_) +
+                                  ") run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path; they conflict with " +
+                                  clash + ". Take --step-rows 32 or drop that switch");
+  }
   // (the int4 experts' 64-row launches have run on four cards only: their owner sums)
   if (step_cap_ > k::kStepRows32 && nc_ == 2 && !ms_.shape.w8())
-    throw std::invalid_argument("qwen38 model: 64-row steps on two cards need FP8 or int8 experts (the int4 experts take them on four cards)");
+    throw std::invalid_argument("qwen38 model: refused: " + std::to_string(step_cap_) + "-row steps (--step-rows " + std::to_string(step_cap_) +
+                                ") on two cards (--tp 2) need FP8 or int8 experts; the int4 experts take them on four cards. Take --step-rows 32 or --tp 4");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
@@ -980,7 +991,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.tab = static_cast<const uint8_t **>(fab.alloc(c, expert_table_bytes(cfg_, dims)));
     K.mem.push_back(K.tab);
     fab.compute(c).memcpy(K.tab, t.data(), t.size() * 8).wait();
-    if (cold_flags_on(opt, K.pf.moe.stage_cap > 0, pf_fetch_cap_ > 0)) {  // cold flags for the prefill staging, the fetch and the CPU path
+    if (cold_flags_on(cfg_, opt, nc_, K.pf.moe.stage_cap > 0, pf_fetch_cap_ > 0)) {  // cold flags for the prefill staging, the fetch and the CPU path
       std::vector<uint8_t> cf(static_cast<size_t>(L) * per, 0);
       for (int l = 0; l < L; ++l)
         for (int i = 0; i < per; ++i) {
@@ -988,7 +999,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           if (opt.moe_tp) experts_->blob(l, i, &hot, c);
           cf[static_cast<size_t>(l) * per + i] = hot ? 0 : 1;
         }
-      if (opt.moe_cpu.mode != "off" && opt.moe_tp) {
+      if (moe_cpu_wanted(cfg_, opt, nc_)) {
         // The CPU path's fixed set (flag 2), per layer pct % of its cold experts interleaved in ranking order
         // (most routed first; no ranking: by id), so the set carries about pct % of the cold reads. A row hands its
         // set experts to the pool by its own count (MoeCpuLink::min_cold): batch-invariant, unlike a per-step pick.
@@ -2908,17 +2919,9 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   }
   auto refuse = [&](const std::string &why) { ls_.moe_cpu = "off (" + why + ")"; };
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
-  if (!opt.moe_tp) return refuse("needs the expert TP layout");
-  if (ms_.shape.rot || ms_.shape.a8) return refuse("needs the W4A16 decode experts without rotation");
-  if (ms_.shape.w8()) return refuse("its kernels read int4 experts, not FP8 or int8");
-  // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
-  // experts then stream over PCIe as at moe_cpu off)
-  if (k::moe_tp_piece(cfg_.moe_inter / nc_) != 64) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");
+  if (const std::string why = moe_cpu_static_refusal(cfg_, opt, nc_); !why.empty()) return refuse(why);  // the checks the VRAM plan shares
   if (!experts_ || ls_.cold[0] == 0) return refuse("every expert is in VRAM");
-  if (k::kMoeCpuRows * cfg_.topk > k::kMoeCpuMax) return refuse("top-k past the pool's request size");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
-  if (isa == k::MoeCpuIsa::none)
-    return refuse(o.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
@@ -2995,7 +2998,8 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
   };
   if (!opt.exchange) return refuse("--expert-exchange off");
   if (!opt.moe_tp || !experts_) return refuse("needs the expert TP layout");
-  if (cpu_on_ || opt.moe_cpu.mode != "off") return refuse("the MoE CPU path is on");
+  // the CPU path that runs, not the one asked for: a refused one (W4A8 experts, an unfit layout, no ISA) leaves the exchange on
+  if (cpu_on_) return refuse("the MoE CPU path is on (--moe-cpu " + opt.moe_cpu.mode + ")");
   if (ls_.cold[0] == 0) return refuse("every expert is in VRAM");
   if (!hits_ || x_spare_[0].empty()) return refuse("no spare VRAM blobs");
   const int L = cfg_.layers, E = cfg_.experts, per = experts_->per_card();
