@@ -36,6 +36,7 @@ xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
 xenithium_test(thinking-budget-host TIMEOUT 120 LIBS xenithium_serve xenithium_settings)  # the thinking budget: the cutoff closes a runaway reasoning block with the encoded --thinking-end-str, drops its pending drafts, keeps the KV state consistent; a request's own thinking_token_budget; the catalog's settings
+xenithium_test(otel-host TIMEOUT 120 LIBS xenithium_serve Threads::Threads)  # request tracing: traceparent parsing, span assembly from a fake request record, the OTLP protobuf and JSON bodies against goldens, the exporter queue (a stuck send drops and counts, never blocks), the server end to end with a fake sender
 xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # the per-effort budget table, the reasoning.effort alias, thinking_token_budget as vLLM validates it, --thinking-budget-table text
 target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/vision
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)

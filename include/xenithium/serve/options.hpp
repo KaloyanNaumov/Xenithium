@@ -243,6 +243,8 @@ struct Options {
   std::string admin_token;    // the bearer token of the admin endpoints (requests log, drain); empty = loopback peers only
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
+  // Request tracing (server/otel.hpp): the OTLP/HTTP URL the per-request spans go to (vLLM's --otlp-traces-endpoint); empty = off.
+  std::string otlp_traces_endpoint;
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)
