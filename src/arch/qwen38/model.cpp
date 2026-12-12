@@ -3011,6 +3011,8 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *r
       experts_->blob(l, e, &h, 0);
       hot[static_cast<size_t>(l) * E + e] = h ? 1 : 0;
     }
+  x_st_.experts = static_cast<int64_t>(hot.size());
+  x_st_.hot_experts = static_cast<int64_t>(std::count(hot.begin(), hot.end(), uint8_t{1}));
   model::PlacementOptions po;
   po.budget = opt.exchange_budget;
   po.max_swaps = static_cast<int>(x_spare_[0].size());
@@ -3132,6 +3134,10 @@ void Model::exchange_step_stage2() {
     for (const XSwap &x : xr_) x_spare_[c].push_back(x.vram[c]);
   ++x_st_.rounds;
   x_st_.swaps += static_cast<int64_t>(xr_.size());
+  // each swap copied one cold blob to every card (stage 1's host -> spare) and one hot blob back (card -> host slot)
+  const int64_t moved = static_cast<int64_t>(xr_.size()) * static_cast<int64_t>(experts_->stride()) * nc_;
+  x_st_.bytes_in += moved;
+  x_st_.bytes_out += moved;
   xr_.clear();
   xr_stage_ = 0;
 }

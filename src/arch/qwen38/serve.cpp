@@ -27,6 +27,7 @@
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/memory/kv_sizing.hpp"
+#include "xenithium/arch/qwen38/prefill_moe_rule.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_offload_plan.hpp"
@@ -52,15 +53,10 @@ int step_rows_cap_of(const serve::Options &o) {
   return rows > kernels::kStepRows32 ? kernels::row_shape(rows) : 0;
 }
 
-// The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
-// s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
-// cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
-// change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks. FP8 experts have
-// one form, W8A16 (experts_option_conflict refuses the int4 forms); int8 experts take theirs from --w8-expert-act.
-std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
-  if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 && !c.w8_experts() ? "w4a8" : "w4a16";
-}
+// The prefill experts' form (--prefill-moe; the rule is prefill_moe_choose, prefill_moe_rule.hpp). FP8 experts have one
+// form, W8A16 (experts_option_conflict refuses the int4 forms); int8 experts take theirs from --w8-expert-act.
+PrefillMoeChoice prefill_moe_pick(const serve::Options &o, const Config &c) { return prefill_moe_choose(o.prefill_moe, o.tp, !c.w8_experts()); }
+std::string prefill_moe_of(const serve::Options &o, const Config &c) { return prefill_moe_pick(o, c).form; }
 
 // ModelOptions::prefill_moe_a8: the int4 experts' W4A8 (--prefill-moe), or the int8 experts' W8A8 (--w8-expert-act int8).
 bool prefill_moe_a8_of(const serve::Options &o, const Config &c) {
@@ -386,12 +382,13 @@ class Backend final : public serve::Backend {
     if (m.has_dflash())  // --drafter-feature
       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
-    const std::string_view pf_moe = m.config().fp8_experts()    ? "w8a16 (FP8 experts)"
-                                    : !m.config().int8_experts() ? prefill_moe_of(o_, m.config())
-                                    : o_.w8_expert_act == "int8" ? "w8a8 (int8 experts, --w8-expert-act int8)"
-                                                                 : "w8a16 (int8 experts)";
-    std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
-                 o_.prefill_moe.c_str());
+    const PrefillMoeChoice pf_pick = prefill_moe_pick(o_, m.config());
+    const std::string pf_moe = m.config().fp8_experts()    ? "w8a16 (FP8 experts)"
+                               : !m.config().int8_experts() ? pf_pick.form
+                               : o_.w8_expert_act == "int8" ? "w8a8 (int8 experts, --w8-expert-act int8)"
+                                                            : "w8a16 (int8 experts)";
+    std::fprintf(stderr, "server: prompt reads run the experts %s (--prefill-moe %s%s%s)\n", pf_moe.c_str(), o_.prefill_moe.c_str(),
+                 !m.config().w8_experts() && o_.prefill_moe == "auto" ? ": " : "", !m.config().w8_experts() && o_.prefill_moe == "auto" ? pf_pick.why.c_str() : "");
     if (ls.prefill_fetch > 0)  // --prefill-fetch
       std::fprintf(stderr, "server: prompt reads fetch each layer's cold experts ahead: %d blobs x %d per card\n", ls.prefill_fetch, kPfFetchBufs);
     else
