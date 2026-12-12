@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -246,7 +247,14 @@ int run_stub_engine(int port) {
   http.start("127.0.0.1", port);
   std::printf("server: stub engine on 127.0.0.1:%d\n", http.port());
   std::fflush(stdout);
-  while (!g_stub_stop) std::this_thread::sleep_for(kPoll);
+  // The console starts it in its own session, so ctest's kill of a timed-out test does not reach it: it ends when the
+  // test process that started it (CONSOLE_TEST_OWNER) is gone.
+  const char *owner_env = std::getenv("CONSOLE_TEST_OWNER");
+  const pid_t owner = owner_env ? static_cast<pid_t>(std::atol(owner_env)) : 0;
+  while (!g_stub_stop) {
+    if (owner > 0 && kill(owner, 0) != 0 && errno == ESRCH) break;
+    std::this_thread::sleep_for(kPoll);
+  }
   stub.stopping = true;
   http.stop();
   return 0;
@@ -687,7 +695,33 @@ void test_relay() {
 struct LifecycleRig {
   fs::path dir = scratch_dir("lifecycle");
   int engine_port = free_port();
+  fs::path stub_pids = dir / "stub.pids";  // the start script appends the stub's pid (it execs into it)
+  // Ends every stub engine the rig's launches started, whatever the checks found: the console starts the server in its
+  // own process group and a stop of it can fail (an adopted server that was not found), so nothing else reaps it.
+  ~LifecycleRig() {
+    std::ifstream in(stub_pids);
+    long pid = 0;
+    std::vector<pid_t> pids;
+    while (in >> pid)
+      if (pid > 1) pids.push_back(static_cast<pid_t>(pid));
+    const auto gone = [](pid_t p) {
+      int st = 0;
+      const pid_t r = waitpid(p, &st, WNOHANG);  // a child of this process: reaped here
+      return r == p || (r < 0 && kill(p, 0) != 0 && errno == ESRCH);
+    };
+    const auto signal_all = [&](int sig) {
+      for (pid_t p : pids)
+        if (!gone(p) && kill(-p, sig) != 0) kill(p, sig);  // its group, which the stub leads; else the pid alone
+    };
+    signal_all(SIGTERM);
+    wait_for([&] { return std::ranges::all_of(pids, gone); }, std::chrono::seconds(5));
+    signal_all(SIGKILL);
+    wait_for([&] { return std::ranges::all_of(pids, gone); }, std::chrono::seconds(5));
+  }
+  LifecycleRig(const LifecycleRig &) = delete;
+  LifecycleRig &operator=(const LifecycleRig &) = delete;
   LifecycleRig() {
+    setenv("CONSOLE_TEST_PIDS", stub_pids.c_str(), 1);
     write_file(dir / "root/scripts/start-server.sh",
                "# The console test's start script: the stub engine on the settings' port, or a start that fails.\n"
                "port=$(sed -n 's/^XEN_PORT=//p' \"$SERVE_ENV\")\n"
@@ -695,6 +729,7 @@ struct LifecycleRig {
                "lines=$(grep -c '^XEN_ADMIN_TOKEN=\\|^XEN_PRESET_NAME=' \"$SERVE_ENV\")\n"
                "echo \"start-server: the stub engine on $port, preset '${XEN_PRESET_NAME:-}', admin token ${XEN_ADMIN_TOKEN:+set}, "
                "$lines file lines for them\"\n"
+               "echo $$ >> \"$CONSOLE_TEST_PIDS\"\n"
                "exec \"$CONSOLE_TEST_STUB\" --stub-engine \"$port\"\n");
     write_file(dir / "models/stubmodel/config.json", R"({"model_type":"console_test"})");
     // A settings file is the model's by its XEN_MODEL line.
@@ -847,6 +882,7 @@ void test_adopt() {
 int main(int argc, char **argv) {
   if (argc == 3 && std::string(argv[1]) == "--stub-engine") return run_stub_engine(std::atoi(argv[2]));
   setenv("XEN_ADMIN_TOKEN", kAdminToken, 1);
+  setenv("CONSOLE_TEST_OWNER", std::to_string(getpid()).c_str(), 1);  // the stub engines end with this process
   unsetenv("XEN_CONSOLE_TOKEN");
   unsetenv("XEN_CONSOLE_AUTH");
   char self[4096] = {};
