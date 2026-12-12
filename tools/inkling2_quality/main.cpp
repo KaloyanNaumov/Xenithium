@@ -1,0 +1,289 @@
+// xenithium-inkling2-quality: the Inkling 2 Mini quality gate and speed check on one card.
+//
+//   --model PACK.basalt --kld-base FILE.kld [--chunks N] [--verify-width T] [--parity] [--rows-log FILE]
+//       Full-vocabulary KLD against llama.cpp's BF16 base, by Basalt's rule: per chunk reset the model, prefill positions
+//       0..255, score the teacher-forced positions 256..510 against tokens 257..511. --verify-width T scores windows of
+//       T causal rows (1 = plain decode). --parity runs each window twice (first with wrong ids after its first row, as a
+//       rejected draft, then with the true ids from the same position) and compares the logits with a T = 1 pass.
+//   --model PACK.basalt --kld-base FILE.kld --compare-host N
+//       Runs the first N tokens of chunk 0 on the card and on the FP32 host reference. Prints the largest difference of
+//       the DSpark taps (visit 5, 23, 41 inputs, the head input) and of the logits per row. Device bring-up.
+//   --model PACK.basalt --kld-base FILE.kld --bench [--energy-file /sys/.../energy1_input]
+//       pp2048, pp16384 (prefill) and tg128 (greedy decode after a 2,048-token prompt) in tokens per second. The prompt
+//       tokens are the base file's chunks in order, repeated. With --energy-file (a microjoule counter): mean watts.
+//   --model PACK.basalt --make-model-dir DIR
+//       Writes the folder that xenithium-server takes with --model DIR.
+// Common: --backend gpu|host (default gpu), --card N, --context N, --max-rows N, --threads N (host backend).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/inkling2/arch.hpp"
+#include "xenithium/arch/inkling2/model.hpp"
+#include "xenithium/eval/kld_file.hpp"
+
+namespace {
+
+using xenithium::arch::inkling2::Model;
+using xenithium::arch::inkling2::ModelOptions;
+using xenithium::arch::inkling2::Taps;
+using xenithium::eval::KldFile;
+using xenithium::eval::KldRowScore;
+
+struct Args {
+  std::string model, kld_base, rows_log, energy_file, make_model_dir;
+  int chunks = 2, verify_width = 1, compare_host = 0, threads = 0;
+  bool parity = false, bench = false;
+  ModelOptions opt;
+};
+
+[[noreturn]] void usage(const char *why) {
+  std::fprintf(stderr,
+               "xenithium-inkling2-quality: %s\n"
+               "  --model PACK.basalt --kld-base FILE.kld [--chunks N] [--verify-width 1..8] [--parity] [--rows-log FILE]\n"
+               "  --model PACK.basalt --kld-base FILE.kld --compare-host N\n"
+               "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE]\n"
+               "  --model PACK.basalt --make-model-dir DIR\n"
+               "  common: --backend gpu|host  --card N  --context N  --max-rows N  --threads N\n",
+               why);
+  std::exit(2);
+}
+
+Args parse(int argc, char **argv) {
+  Args a;
+  for (int i = 1; i < argc; ++i) {
+    const std::string k = argv[i];
+    auto val = [&]() -> std::string {
+      if (i + 1 >= argc) usage((k + " needs a value").c_str());
+      return argv[++i];
+    };
+    if (k == "--model") a.model = val();
+    else if (k == "--kld-base") a.kld_base = val();
+    else if (k == "--rows-log") a.rows_log = val();
+    else if (k == "--energy-file") a.energy_file = val();
+    else if (k == "--make-model-dir") a.make_model_dir = val();
+    else if (k == "--chunks") a.chunks = std::stoi(val());
+    else if (k == "--verify-width") a.verify_width = std::stoi(val());
+    else if (k == "--compare-host") a.compare_host = std::stoi(val());
+    else if (k == "--card") a.opt.card = std::stoi(val());
+    else if (k == "--context") a.opt.context = std::stoi(val());
+    else if (k == "--max-rows") a.opt.max_rows = std::stoi(val());
+    else if (k == "--threads") a.opt.host_threads = std::stoi(val());
+    else if (k == "--parity") a.parity = true;
+    else if (k == "--bench") a.bench = true;
+    else if (k == "--backend") {
+      const std::string b = val();
+      if (b != "gpu" && b != "host") usage("--backend takes gpu or host");
+      a.opt.host_reference = b == "host";
+    } else usage(("unknown option " + k).c_str());
+  }
+  if (a.model.empty()) usage("--model is required");
+  if (a.verify_width < 1 || a.verify_width > 8) usage("--verify-width takes 1..8");
+  if (a.make_model_dir.empty() && a.kld_base.empty()) usage("--kld-base is required");
+  return a;
+}
+
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// Prefill tokens [0, n) of `ids` in chunks of the model's row limit. No logits.
+void prefill(Model &m, const int32_t *ids, int64_t n) {
+  for (int64_t p = 0; p < n;) {
+    const int t = static_cast<int>(std::min<int64_t>(m.max_rows(), n - p));
+    m.forward(ids + p, t, p, nullptr, 0);
+    p += t;
+  }
+}
+
+int first_argmax(const float *l, int n) {
+  int best = 0;
+  for (int i = 1; i < n; ++i)
+    if (l[i] > l[best]) best = i;
+  return best;
+}
+
+// One chunk's scored rows at window width T. With `wrong_first`, each window first runs with wrong ids after its first
+// row (a fully rejected draft), then again with the true ids: the second run must not see the first one's state.
+void score_rows(Model &m, std::span<const int32_t> toks, int first, int rows, int T, bool wrong_first, std::vector<float> &logits_out) {
+  const int vocab = m.vocab();
+  logits_out.resize(static_cast<size_t>(rows) * vocab);
+  std::vector<int32_t> wrong(8);
+  for (int r = 0; r < rows;) {
+    const int t = std::min(T, rows - r);
+    const int64_t pos = first + r;
+    if (wrong_first && t > 1) {
+      wrong[0] = toks[static_cast<size_t>(pos)];
+      for (int i = 1; i < t; ++i) wrong[static_cast<size_t>(i)] = (toks[static_cast<size_t>(pos + i)] + 7919 * i) % vocab;
+      m.forward(wrong.data(), t, pos, logits_out.data() + static_cast<size_t>(r) * vocab, t);
+    }
+    m.forward(toks.data() + pos, t, pos, logits_out.data() + static_cast<size_t>(r) * vocab, t);
+    r += t;
+  }
+}
+
+int run_kld(const Args &a, Model &m, const KldFile &kld) {
+  const int vocab = m.vocab(), first = kld.first_position(), rows = kld.rows_per_chunk();
+  const int chunks = std::min(a.chunks, kld.chunks());
+  std::FILE *log = a.rows_log.empty() ? nullptr : std::fopen(a.rows_log.c_str(), "w");
+  if (!a.rows_log.empty() && !log) throw std::runtime_error(a.rows_log + ": cannot write");
+  if (log) std::fprintf(log, "chunk\tposition\ttrue_id\tnll_ref\tnll_cand\tkld\ttop_ref\ttop_cand\tdlogp_top\n");
+
+  std::vector<KldRowScore> scores;
+  std::vector<float> logits, plain;
+  double parity_max = 0;
+  long parity_flips = 0;
+  const double t0 = now_s();
+  for (int c = 0; c < chunks; ++c) {
+    const std::span<const int32_t> toks = kld.tokens(c);
+    m.reset();
+    prefill(m, toks.data(), first);
+    score_rows(m, toks, first, rows, a.verify_width, a.parity, logits);
+    for (int r = 0; r < rows; ++r) {
+      const int32_t true_id = toks[static_cast<size_t>(first + r + 1)];
+      const KldRowScore s = xenithium::eval::kld_score_row(kld.row(c, r), logits.data() + static_cast<size_t>(r) * vocab, vocab, true_id);
+      scores.push_back(s);
+      if (log)
+        std::fprintf(log, "%d\t%d\t%d\t%.6f\t%.6f\t%.8f\t%d\t%d\t%.6f\n", c, first + r, true_id, s.nll_ref, s.nll_cand, s.kld, s.top_ref, s.top_cand,
+                     s.dlogp_top);
+    }
+    if (a.parity) {
+      m.reset();
+      prefill(m, toks.data(), first);
+      score_rows(m, toks, first, rows, 1, false, plain);
+      for (int r = 0; r < rows; ++r) {
+        const float *x = logits.data() + static_cast<size_t>(r) * vocab, *y = plain.data() + static_cast<size_t>(r) * vocab;
+        for (int i = 0; i < vocab; ++i) parity_max = std::max(parity_max, static_cast<double>(std::fabs(x[i] - y[i])));
+        parity_flips += first_argmax(x, vocab) != first_argmax(y, vocab);
+      }
+    }
+    const xenithium::eval::KldSummary s = xenithium::eval::kld_summarize(scores);
+    std::printf("chunk %d/%d: rows %zu  mean KLD %.8f  top-1 %.4f%%  PPL %.5f  (%.1f s)\n", c + 1, chunks, s.rows, s.mean, s.top1_pct, s.ppl,
+                now_s() - t0);
+    std::fflush(stdout);
+  }
+  if (log) std::fclose(log);
+
+  const xenithium::eval::KldSummary s = xenithium::eval::kld_summarize(scores);
+  std::printf("\nrows %zu  verify width %d  backend %s\n", s.rows, a.verify_width, a.opt.host_reference ? "host" : "gpu");
+  std::printf("KLD mean %.8f  median %.8f  p99 %.7f  max %.6f\n", s.mean, s.median, s.p99, s.max);
+  std::printf("top-1 %.4f%%  PPL %.5f  reference PPL %.5f  mean |dlogp| at the reference top %.6f\n", s.top1_pct, s.ppl, s.ref_ppl, s.dlogp_top);
+  std::printf("Basalt 3090 FE, 20 chunks, its Q8_1 activations: KLD mean 0.00256466 median 0.0010152 p99 0.0249223 max 0.373693, top-1 97.7647%%, "
+              "PPL 7.67619, reference PPL 7.64597\n");
+  if (a.parity) {
+    std::printf("parity vs T = 1 after a rejected window: max |dlogit| %.6g, top-1 changes %ld of %zu rows\n", parity_max, parity_flips, s.rows);
+    if (parity_flips) return 1;
+  }
+  return 0;
+}
+
+double max_diff(const float *x, const float *y, size_t n) {
+  double d = 0;
+  for (size_t i = 0; i < n; ++i) d = std::max(d, static_cast<double>(std::fabs(x[i] - y[i])));
+  return d;
+}
+
+int run_compare_host(const Args &a, Model &gpu, const KldFile &kld) {
+  ModelOptions ho = a.opt;
+  ho.host_reference = true;
+  const std::unique_ptr<Model> host = Model::open(a.model, ho);
+  const std::span<const int32_t> toks = kld.tokens(0);
+  const int n = std::min<int>(a.compare_host, static_cast<int>(toks.size())), vocab = gpu.vocab();
+  const size_t e = static_cast<size_t>(gpu.pack().hidden());
+  std::vector<float> lg(static_cast<size_t>(vocab)), lh(static_cast<size_t>(vocab));
+  gpu.reset(), host->reset();
+  std::printf("pos\tid\ttap5\ttap23\ttap41\tfinal\tlogits\ttop_gpu\ttop_host\n");
+  int bad = 0;
+  for (int p = 0; p < n; ++p) {
+    Taps tg, th;
+    gpu.forward(&toks[static_cast<size_t>(p)], 1, p, lg.data(), 1, &tg);
+    host->forward(&toks[static_cast<size_t>(p)], 1, p, lh.data(), 1, &th);
+    const int ag = first_argmax(lg.data(), vocab), ah = first_argmax(lh.data(), vocab);
+    bad += ag != ah;
+    std::printf("%d\t%d\t%.3g\t%.3g\t%.3g\t%.3g\t%.3g\t%d\t%d\n", p, toks[static_cast<size_t>(p)], max_diff(tg.visit5, th.visit5, e),
+                max_diff(tg.visit23, th.visit23, e), max_diff(tg.visit41, th.visit41, e), max_diff(tg.final_norm, th.final_norm, e),
+                max_diff(lg.data(), lh.data(), static_cast<size_t>(vocab)), ag, ah);
+    std::fflush(stdout);
+  }
+  std::printf("top-1 differences: %d of %d rows\n", bad, n);
+  return bad ? 1 : 0;
+}
+
+double read_microjoules(const std::string &path) {
+  std::ifstream f(path);
+  double v = 0;
+  if (!(f >> v)) throw std::runtime_error(path + ": cannot read the energy counter");
+  return v;
+}
+
+int run_bench(const Args &a, Model &m, const KldFile &kld) {
+  std::vector<int32_t> ids;
+  for (int c = 0; c < kld.chunks(); ++c) {
+    const std::span<const int32_t> t = kld.tokens(c);
+    ids.insert(ids.end(), t.begin(), t.end());
+  }
+  auto prompt = [&](int64_t n) {
+    std::vector<int32_t> p(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) p[static_cast<size_t>(i)] = ids[static_cast<size_t>(i) % ids.size()];
+    return p;
+  };
+  auto timed = [&](const char *name, int64_t tokens, auto &&body) {
+    const double e0 = a.energy_file.empty() ? 0 : read_microjoules(a.energy_file), t0 = now_s();
+    body();
+    m.drain();
+    const double dt = now_s() - t0;
+    std::printf("%s: %lld tokens in %.3f s = %.2f tok/s", name, static_cast<long long>(tokens), dt, static_cast<double>(tokens) / dt);
+    if (!a.energy_file.empty()) std::printf(", %.1f W", (read_microjoules(a.energy_file) - e0) * 1e-6 / dt);
+    std::printf("\n");
+    std::fflush(stdout);
+  };
+  const int vocab = m.vocab();
+  std::vector<float> logits(static_cast<size_t>(vocab));
+  for (const int64_t n : {int64_t{2048}, int64_t{16384}}) {
+    if (n + 136 > m.context()) {
+      std::printf("pp%lld: skipped, --context %d is too small\n", static_cast<long long>(n), m.context());
+      continue;
+    }
+    const std::vector<int32_t> p = prompt(n);
+    m.reset();
+    timed(n == 2048 ? "pp2048" : "pp16384", n, [&] { prefill(m, p.data(), n); });
+    if (n != 2048) continue;
+    int32_t id = p.back();
+    timed("tg128 (after pp2048)", 128, [&] {
+      for (int i = 0; i < 128; ++i) {
+        m.forward(&id, 1, n + i, logits.data(), 1);
+        id = first_argmax(logits.data(), vocab);
+      }
+    });
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  try {
+    const Args a = parse(argc, argv);
+    if (!a.make_model_dir.empty()) {
+      xenithium::arch::inkling2::write_model_dir(a.model, a.make_model_dir);
+      std::printf("%s: written. Serve it with xenithium-server --model %s\n", a.make_model_dir.c_str(), a.make_model_dir.c_str());
+      return 0;
+    }
+    const KldFile kld = KldFile::open(a.kld_base);
+    const std::unique_ptr<Model> m = Model::open(a.model, a.opt);
+    if (kld.vocab() != m->vocab())
+      throw std::runtime_error(a.kld_base + ": vocabulary " + std::to_string(kld.vocab()) + ", the model serves " + std::to_string(m->vocab()));
+    if (a.compare_host > 0) return run_compare_host(a, *m, kld);
+    if (a.bench) return run_bench(a, *m, kld);
+    return run_kld(a, *m, kld);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "xenithium-inkling2-quality: %s\n", e.what());
+    return 1;
+  }
+}

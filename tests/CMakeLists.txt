@@ -79,6 +79,9 @@ target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOUR
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches
 xenithium_test(glm53-mtp-host LIBS xenithium_model)  # GLM-5.3 MTP block 45: the expert repack (Q2_K / Q3_K / Q4_K -> the types of the iq4 / iq3 / iq2 sidecar formats), the reference pass and its rollback
+xenithium_test(inkling2-host LIBS xenithium_model xenithium_eval)  # Inkling 2: the .basalt container (a synthetic pack, each refusal), the _logits_ base reader and Basalt's KLD row score
+xenithium_test(inkling2-kernels TIMEOUT 600 LIBS xenithium_pack)  # Inkling 2 host reference: NVFP4 / Q8_0 blocks by hand, SiTU, clip, shortconv, relative attention with a sink, the 48-visit walk, T = 1 vs windows vs rollback on a tiny model
+xenithium_test(inkling2-pack LIBS xenithium_pack)  # Inkling 2 device tile layouts: pack then unpack == the native decode, the half split, the host twin of the expert kernels
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
