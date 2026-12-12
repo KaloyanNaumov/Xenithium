@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 
@@ -53,6 +55,40 @@ struct QsaShape {
   int v_row_bytes() const { return qsa_kv_v4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's V of one head
   int v_scale_bytes() const { return qsa_kv_v4(kv) ? kQsaV4Scales * 2 : 4; }  // V scale bytes per (token, kv head)
 };
+
+// ---- the indexer's compressed keys: how they are stored (qsa.hpp QsaCache::kc / kc8) ----
+// bf16: kc, [pages][16][128] bf16. int8 (--qsa-index-keys int8): INSTEAD of kc, kc8 [pages][16][128] int8 codes and kcs
+// [pages][16] fp32 scales (qsa_ref_i8 per block: scale = amax / 127), 2,112 bytes a page against 4,096. A cache holds
+// one form: the pointer that is set says which (QsaCache::index_i8()).
+enum class QsaIndexKeys : uint8_t { bf16, int8 };
+inline constexpr size_t kQsaPageKcBytes = static_cast<size_t>(kQsaPageBlocks) * kQsaIdxDim * 2;
+inline constexpr size_t kQsaPageKc8Bytes = static_cast<size_t>(kQsaPageBlocks) * kQsaIdxDim;
+inline constexpr size_t kQsaPageKcsBytes = static_cast<size_t>(kQsaPageBlocks) * 4;
+inline constexpr size_t qsa_page_index_bytes(QsaIndexKeys m) { return m == QsaIndexKeys::int8 ? kQsaPageKc8Bytes + kQsaPageKcsBytes : kQsaPageKcBytes; }
+
+// The buffers of one cache's pool, in the order every page mover walks them (the fork copy, the RAM / NVMe spill
+// record, the KV lending): K, V, the K and V scales (8-bit KV), then the index keys (kc, or kc8 and kcs). `bytes` is the
+// size of ONE page of that buffer. A pool that lacks a buffer (null) contributes nothing; the page movers take this list
+// and nothing else, so a new pool is carried by all of them or by none.
+struct QsaPagePtrs {
+  void *k = nullptr, *v = nullptr, *ks = nullptr, *vs = nullptr, *kc = nullptr, *kc8 = nullptr, *kcs = nullptr;
+};
+struct QsaPageSizes {
+  size_t k = 0, v = 0, ks = 0, vs = 0;  // bytes of one page
+};
+inline std::vector<std::pair<void *, size_t>> qsa_page_buffers(const QsaPagePtrs &p, const QsaPageSizes &z) {
+  std::vector<std::pair<void *, size_t>> b;
+  if (p.k) b.push_back({p.k, z.k});
+  if (p.v) b.push_back({p.v, z.v});
+  if (p.ks && p.vs) {
+    b.push_back({p.ks, z.ks});
+    b.push_back({p.vs, z.vs});
+  }
+  if (p.kc) b.push_back({p.kc, kQsaPageKcBytes});
+  if (p.kc8) b.push_back({p.kc8, kQsaPageKc8Bytes});
+  if (p.kcs) b.push_back({p.kcs, kQsaPageKcsBytes});
+  return b;
+}
 
 // ---- the prefill attention on integer XMX (qsa.hpp QsaPrefillAttn::xmx; src/kernels/attention/qsa_pf_xmx.cpp) ----
 // Its DPAS calls take q heads in lane groups of 8: head h is lane h % 8 of group h / 8, a group's unused lanes hold

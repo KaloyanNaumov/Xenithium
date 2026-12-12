@@ -76,9 +76,9 @@ double onednn_cap_gib(const load::DenseStore &dense, int cards) {
   return static_cast<double>(k::onednn_dense_scratch_bytes(mb)) / kGiB;
 }
 
-// One 64-token page of one QSA layer: K, V, their scales and the indexer's compressed keys.
-size_t qsa_page_bytes(const k::QsaShape &s) {
-  return k::qsa_page_kv_bytes(s) + k::qsa_page_v_bytes(s) + (k::qsa_page_scale_floats(s) + k::qsa_page_vscale_floats(s)) * 4 + k::qsa_page_kc_elems() * 2;
+// One 64-token page of one QSA layer: K, V, their scales and the indexer's compressed keys (bf16, or int8 codes + scales).
+size_t qsa_page_bytes(const k::QsaShape &s, k::QsaIndexKeys ik) {
+  return k::qsa_page_kv_bytes(s) + k::qsa_page_v_bytes(s) + (k::qsa_page_scale_floats(s) + k::qsa_page_vscale_floats(s)) * 4 + k::qsa_page_index_bytes(ik);
 }
 }  // namespace
 
@@ -448,6 +448,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       cc.ring = static_cast<bf16 *>(dev(z.qsa_ring));
       if (z.qsa_tkc > 0)  // a tree step's per-row compressed keys (DFlash trees)
         cc.tkc = static_cast<bf16 *>(dev(z.qsa_tkc));
+      if (z.qsa_tkc8 > 0) {  // --qsa-index-keys int8: the same keys as codes and scales
+        cc.tkc8 = static_cast<int8_t *>(dev(z.qsa_tkc8));
+        cc.tkcs = static_cast<float *>(dev(z.qsa_tkcs));
+      }
       cc.pages = kv_table_[c];
       cc.max_tokens = static_cast<int>(cap_);
       cc.slot_pages = static_cast<int>(P);
@@ -1276,11 +1280,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
       bytes.push_back(b);
     };
     auto add_cache = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
-      add(cc.k, k::qsa_page_kv_bytes(sh));
-      add(cc.v, k::qsa_page_v_bytes(sh));
-      add(cc.ks, k::qsa_page_scale_floats(sh) * 4);
-      add(cc.vs, k::qsa_page_vscale_floats(sh) * 4);
-      add(cc.kc, k::qsa_page_kc_elems() * 2);
+      for (const auto &[p, b] : k::qsa_cache_buffers(cc, sh)) add(p, b);
     };
     const Card &K = *cards_[static_cast<size_t>(c)];
     for (int l : qs_.layers) add_cache(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
@@ -1526,7 +1526,8 @@ void Model::kv_upload() {
 }
 
 size_t Model::kv_page_bytes(int c) const {
-  return qs_.layers.size() * qsa_page_bytes(qs_.shape_of(c)) + (mtp_ ? qsa_page_bytes(mtp_shape(qs_, opt_.mtp_kv, c)) : 0);
+  return qs_.layers.size() * qsa_page_bytes(qs_.shape_of(c), opt_.qsa_index_keys) +
+         (mtp_ ? qsa_page_bytes(mtp_shape(qs_, opt_.mtp_kv, c), opt_.qsa_index_keys) : 0);
 }
 
 // The auto pool's rule: at least the pool asked for (kv_pool_tokens); with kv_pool_fill, the pages the tighter card holds
@@ -1588,13 +1589,18 @@ void Model::kv_pool_alloc(int pool_pages) {
     };
     auto pages = [&](k::QsaCache &cc, const k::QsaShape &s, std::vector<void *> &mem) {
       // the KV split by tokens with draft trees: the tree step area's rows past the pool's (QsaCache::tree_row0)
-      const size_t area = s.kv_ways() > 1 && cc.tkc ? static_cast<size_t>(k::kQsaTreeAreaRows) * s.hkv() : 0;
+      const size_t area = s.kv_ways() > 1 && cc.tree_keys() ? static_cast<size_t>(k::kQsaTreeAreaRows) * s.hkv() : 0;
       auto arr = [&](size_t per_page, size_t area_bytes) -> void * { return ext ? vm(per_page, area_bytes) : dev(PP * per_page + area_bytes, mem); };
       cc.k = static_cast<uint8_t *>(arr(k::qsa_page_kv_bytes(s), area * k::kQsaDim * s.kv_elem()));
       cc.v = static_cast<uint8_t *>(arr(k::qsa_page_v_bytes(s), area * s.v_row_bytes()));
       cc.ks = static_cast<float *>(arr(k::qsa_page_scale_floats(s) * 4, area * 4));
       cc.vs = static_cast<float *>(arr(k::qsa_page_vscale_floats(s) * 4, area * s.v_scale_bytes()));
-      cc.kc = static_cast<bf16 *>(arr(k::qsa_page_kc_elems() * 2, 0));
+      if (opt_.qsa_index_keys == k::QsaIndexKeys::int8) {  // --qsa-index-keys int8: codes + one scale per block, instead of kc
+        cc.kc8 = static_cast<int8_t *>(arr(k::kQsaPageKc8Bytes, 0));
+        cc.kcs = static_cast<float *>(arr(k::kQsaPageKcsBytes, 0));
+      } else {
+        cc.kc = static_cast<bf16 *>(arr(k::kQsaPageKcBytes, 0));
+      }
       cc.tree_row0 = area ? static_cast<int>(MP * s.hkv() * s.page_tokens()) : -1;
     };
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -1602,7 +1608,7 @@ void Model::kv_pool_alloc(int pool_pages) {
     if (mtp_) {
       const auto ms = mtp_shape(qs_, opt_.mtp_kv, c);
       pages(mtp_->cards[static_cast<size_t>(c)].qc, ms, mtp_->mem);
-      if (c == 0) ls_.mtp_vram += PP * qsa_page_bytes(ms);
+      if (c == 0) ls_.mtp_vram += PP * qsa_page_bytes(ms, opt_.qsa_index_keys);
     }
     kv_bytes_[c] = PP * kv_page_bytes(c);
     q.memcpy(kv_table_[c], kvp_.table().data(), kvp_.table().size() * 4);

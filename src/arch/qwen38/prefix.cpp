@@ -202,13 +202,7 @@ void Model::snap_fork(int dst, int src, int id) {
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4).wait();
     std::vector<k::KvPageBuf> bufs;
     auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
-      bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
-      bufs.push_back({cc.v, k::qsa_page_v_bytes(sh)});
-      if (cc.ks && cc.vs) {
-        bufs.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
-        bufs.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
-      }
-      bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
+      for (const auto &[p, b] : k::qsa_cache_buffers(cc, sh)) bufs.push_back({p, b});
     };
     const Card &K = *cards_[static_cast<size_t>(c)];
     for (int l : qs_.layers) add(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));

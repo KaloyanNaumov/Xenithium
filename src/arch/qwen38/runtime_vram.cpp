@@ -194,7 +194,12 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
   z.gdn_log_ab = NS * z.gdn_slot_ab * 4;
   if (trees) {
     z.gdn_tree_S = k::gdn_tree_S_elems(gsh, d.buf_rows) * 4;
-    z.qsa_tkc = static_cast<size_t>(k::kMaxRows) * k::kQsaIdxDim * 2;
+    if (opt.qsa_index_keys == k::QsaIndexKeys::int8) {
+      z.qsa_tkc8 = k::kQsaTreeKc8Bytes;
+      z.qsa_tkcs = k::kQsaTreeKcsBytes;
+    } else {
+      z.qsa_tkc = static_cast<size_t>(k::kMaxRows) * k::kQsaIdxDim * 2;
+    }
   }
   // QSA: the page table of every slot, a raw indexer key ring per layer and slot, the step's scratch
   z.kv_table = static_cast<size_t>(d.capacity) / k::kQsaPage * NS * 4;
@@ -247,7 +252,8 @@ size_t DecodeBytes::scratch_bytes() const {
   if (moe_xq > 0) sum += buf(moe_xq) + buf(moe_xs) + buf(moe_hq) + buf(moe_hs);
   if (hits > 0) sum += buf(hits);
   sum += buf(gdn_core) + buf(gdn_partial) + buf(gdn_y);
-  if (gdn_tree_S > 0) sum += buf(gdn_tree_S) + static_cast<size_t>(qsa_layers) * buf(qsa_tkc);
+  if (gdn_tree_S > 0)
+    sum += buf(gdn_tree_S) + static_cast<size_t>(qsa_layers) * ((qsa_tkc ? buf(qsa_tkc) : 0) + (qsa_tkc8 ? buf(qsa_tkc8) + buf(qsa_tkcs) : 0));
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
          buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial);
   if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;

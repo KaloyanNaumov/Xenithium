@@ -99,6 +99,8 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   const float eps = s.eps;
   const float *y = sc.y, *yi = sc.yi;
   bf16 *qo = sc.q, *iqo = sc.iq, *ring0 = c.ring, *kc = c.kc, *tkc = c.tkc;
+  int8_t *kc8 = c.kc8, *tkc8 = c.tkc8;  // QsaIndexKeys::int8: the keys as codes + a scale per block (kc / tkc unset)
+  float *kcs = c.kcs, *tkcs = c.tkcs;
   uint8_t *kp = c.k, *vp = c.v;
   float *ksp = c.ks, *vsp = c.vs;
   int32_t *nblk = sc.nblk;
@@ -238,13 +240,162 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           const float o = norm_rope(bfr(sum / static_cast<float>(kQsaCompress)), kID, ikw, b * kQsaCompress);
           // the pool's key where a chain puts it: every chain row and a tree's main-chain rows (one per block: their
           // virtual positions differ); a tree row's own key in tkc (its descendants' scores, qsa_kv_move)
-          if (d < kID && tr.depth == sr.j) kc[(static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks)) * kID + d] = bf16(o);
-          if constexpr (TREE)
-            if (d < kID && tr.tree) tkc[static_cast<size_t>(r) * kID + d] = bf16(o);
+          const size_t kblk = static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks);
+          if (kc8) {
+            // int8 keys: qsa_ref_i8 of the block's bf16 key (o is already a bf16 value): scale = amax / 127, codes =
+            // rne(o (127 / amax)), the divisions IEEE (fdiv_rn: the plain operator is approximate on the card); one amax
+            // for the group (the group is the indexer unit of this row: every item meets the reduction)
+            namespace imf = sycl::ext::intel::math;
+            const float am = sycl::reduce_over_group(grp, d < kID ? sycl::fabs(o) : 0.f, sycl::maximum<float>());
+            if (d == 0) {
+              qd[0] = am > 0.f ? imf::fdiv_rn(127.f, am) : 0.f;
+              qd[1] = am > 0.f ? imf::fdiv_rn(am, 127.f) : 0.f;
+            }
+            sycl::group_barrier(grp);
+            const int8_t code = am > 0.f ? i8_enc(o, qd[0]) : int8_t(0);
+            if (d < kID && tr.depth == sr.j) kc8[kblk * kID + d] = code;
+            if (d == 0 && tr.depth == sr.j) kcs[kblk] = qd[1];
+            if constexpr (TREE) {
+              if (d < kID && tr.tree) tkc8[static_cast<size_t>(r) * kID + d] = code;
+              if (d == 0 && tr.tree) tkcs[r] = qd[1];
+            }
+          } else {
+            if (d < kID && tr.depth == sr.j) kc[kblk * kID + d] = bf16(o);
+            if constexpr (TREE)
+              if (d < kID && tr.tree) tkc[static_cast<size_t>(r) * kID + d] = bf16(o);
+          }
         }
       }
     });
   });
+}
+
+// ---- score on int8 keys (QsaIndexKeys::int8: QsaCache::kc8 / kcs instead of kc) ----
+// The same work split and key bits as score<TREE> below; the DPAS is s8 x s8: A = 8 blocks' int8 key codes (4 DPAS calls
+// of 32 dims instead of 8 of 16 on bf16), B = q's 16 columns (row x indexer head) as 8-bit codes, quantised here (qsa_ref_i8
+// per column: scale = amax / 127, codes = rne(q (127 / amax))), int32 accumulate. A block's score is
+// sum_h relu(acc_h x qscale_h) / sqrt(128) x kscale_b: the key's scale is >= 0 and common to the heads, so it leaves the
+// relu and the head sum (qsa_ref_score_i8). Per 8 blocks of one 4-row group it reads 1,024 B of codes + 32 B of scales
+// where the bf16 form read 2,048 B, and issues half the DPAS calls (16,384 MACs either way: 15.5 against 8 MAC per byte
+// read); no widening ALU work, which is why the codes stay int8 into the DPAS and are not converted to bf16 in registers.
+// TREE: the blocks closed inside the step are rescored per row from the closing ancestor's tkc8 / tkcs, as on bf16.
+template <bool TREE>
+class QsaScoreI8K;
+template <bool TREE>
+sycl::event score_i8(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride, int r_lo, int r_hi) {
+  const int bpi = blk_bound <= kScoreShortBound ? kScoreBlocksShort : kScoreBlocks;
+  const int wgs = std::max(1, (blk_bound + kScoreItems * bpi - 1) / (kScoreItems * bpi));
+  const int sr_rows = seg_size(rows, sw.seg_rows), nseg = seg_count(rows, sw.seg_rows), gps = (sr_rows + kM - 1) / kM;
+  const bf16 *iq0 = sc.iq;
+  const int8_t *kc8 = c.kc8, *tkc8 = c.tkc8;
+  const float *kcs = c.kcs, *tkcs = c.tkcs;
+  const int32_t *pages0 = c.pages, *rec = sw.rec;
+  const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
+  uint32_t *out0 = sc.score;
+  return q.parallel_for<QsaScoreI8K<TREE>>(
+      sycl::nd_range<3>({static_cast<size_t>(nseg), static_cast<size_t>(gps), static_cast<size_t>(wgs) * kScoreItems}, {1, 1, kScoreItems}),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int sg = static_cast<int>(it.get_group(0)), gi = static_cast<int>(it.get_group(1));
+        const int b0 = (static_cast<int>(it.get_group(2)) * kScoreItems + static_cast<int>(it.get_local_id(2))) * bpi;
+        int sg0 = 0, seg_n = 0;
+        seg_span(seg_rows, rows, sg, sg0, seg_n);
+        const int r0 = sg0 + gi * kM;
+        const int rows_g = seg_n - gi * kM < kM ? seg_n - gi * kM : kM;
+        if (rows_g <= 0 || r0 + rows_g <= r_lo || r0 >= r_hi) return;
+        const SegRow srw = seg_row(rec, rstride, seg_rows, r0);
+        const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
+        const int nmax = (srw.pos + rows_g) / kQsaCompress;
+        if (b0 >= nmax) return;
+        const bf16 *iq = iq0 + static_cast<size_t>(r0) * kQsaIdxHeads * kID;
+        uint32_t *out = out0 + static_cast<size_t>(r0) * stride;
+        // B: q's 16 columns as int8 codes packed for DPAS: dword (t, lane) at t * 16 + lane, t = k / 4 (four dims a dword);
+        // the columns' scales sq. Columns past the group's rows: zero codes, scale 0.
+        esimd::simd<uint32_t, 512> bq(0u);
+        esimd::simd<float, 16> sq(0.f);
+#pragma unroll
+        for (int L = 0; L < 16; ++L) {
+          if (L < rows_g * kQsaIdxHeads) {
+            const esimd::simd<float, kID> qf = esimd::block_load<bf16, kID>(iq + L * kID);
+            const float am = esimd::hmax<float>(esimd::abs<float>(qf));
+            const float inv = am > 0.f ? 127.f / am : 0.f;
+            esimd::simd<int32_t, kID> Q = esimd::rnde<float>(qf * inv);
+            Q.merge(esimd::simd<int32_t, kID>(127), Q > 127);
+            Q.merge(esimd::simd<int32_t, kID>(-127), Q < -127);
+            esimd::simd<int8_t, kID> codes = Q;
+            esimd::simd<uint32_t, kID / 4> dw = codes.template bit_cast_view<uint32_t>().read();
+            bq.template select<kID / 4, 16>(L) = dw;
+            sq[L] = am > 0.f ? am / 127.f : 0.f;
+          }
+        }
+        const float inv = 1.f / sycl::sqrt(static_cast<float>(kID));
+        // C (8 blocks x 16 query columns) = A (8 keys, 128 int8 dims each) . B, int32
+        auto dpas8 = [&](esimd::simd<int8_t, 8 * kID> &A) SYCL_ESIMD_FUNCTION {
+          esimd::simd<int32_t, 128> acc(0);
+#pragma unroll
+          for (int j = 0; j < kID / 32; ++j) {
+            esimd::simd<int8_t, 256> a;
+#pragma unroll
+            for (int m = 0; m < 8; ++m) a.template select<32, 1>(m * 32) = A.template select<32, 1>(m * kID + j * 32);
+            esimd::simd<uint32_t, 128> bj = bq.template select<128, 1>(j * 128);
+            esimd::simd<int8_t, 512> b = bj.template bit_cast_view<int8_t>().read();
+            acc = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(acc, b, a);
+          }
+          return acc;
+        };
+        // row r's keys of the 8 blocks from bg: sum_h relu(acc x sq_h) / sqrt(128) x kscale_b, the sign bit cleared
+        auto store_keys = [&](esimd::simd<int32_t, 128> &acc, const esimd::simd<float, 8> &ks, int r, int bg) SYCL_ESIMD_FUNCTION {
+          esimd::simd<float, 8> s(0.f);
+#pragma unroll
+          for (int hh = 0; hh < kQsaIdxHeads; ++hh) {
+            esimd::simd<float, 8> v = acc.template select<8, 16>(r * kQsaIdxHeads + hh);
+            const float sqc = sq[r * kQsaIdxHeads + hh];
+            v *= sqc;
+            v.merge(esimd::simd<float, 8>(0.f), v < 0.f);
+            s += v;
+          }
+          s *= inv;
+          s *= ks;
+          esimd::simd<uint32_t, 8> key = s.template bit_cast_view<uint32_t>();
+          key &= 0x7FFFFFFFu;
+          esimd::block_store<uint32_t, 8>(out + static_cast<size_t>(r) * stride + bg, key);
+        };
+        uint64_t tw = 0;
+        if constexpr (TREE) tw = rstride >= kSegRec ? rec_word(rec + srw.seg * rstride, kSegTree, kSegTreeHi) : 0ull;
+        const int p0 = srw.pos - srw.j;
+        for (int g = 0; g < bpi / 8; ++g) {
+          const int bg = b0 + g * 8;
+          if (bg >= nmax) break;
+          const size_t row = static_cast<size_t>(pages[bg / kQsaPageBlocks]) * kQsaPageBlocks + (bg % kQsaPageBlocks);
+          esimd::simd<int8_t, 8 * kID> A;
+#pragma unroll
+          for (int j = 0; j < 2; ++j) A.template select<512, 1>(j * 512) = esimd::block_load<int8_t, 512>(kc8 + row * kID + j * 512);
+          esimd::simd<float, 8> ks = esimd::block_load<float, 8>(kcs + row);
+          esimd::simd<int32_t, 128> acc = dpas8(A);
+          for (int r = 0; r < rows_g; ++r) store_keys(acc, ks, r, bg);
+          if constexpr (TREE) {
+            if ((tw & kTreeFlag) && bg + 8 > p0 / kQsaCompress) {
+              for (int r = 0; r < rows_g; ++r) {
+                int dep = 0;
+                const uint64_t anc = tree_anc_word(tw, srw.j + r, &dep);
+                const int nb = (p0 + dep + 1) / kQsaCompress;
+                esimd::simd<int8_t, 8 * kID> At = A;
+                esimd::simd<float, 8> kst = ks;
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                  const int b = bg + m, t = b * kQsaCompress + kQsaCompress - 1 - p0;
+                  if (t >= 0 && b < nb) {
+                    const size_t tr = static_cast<size_t>(sg0 + anc_row(anc, t));
+                    At.template select<kID, 1>(m * kID) = esimd::block_load<int8_t, kID>(tkc8 + tr * kID);
+                    kst[m] = tkcs[tr];
+                  }
+                }
+                esimd::simd<int32_t, 128> acct = dpas8(At);
+                store_keys(acct, kst, r, bg);
+              }
+            }
+          }
+        }
+      });
 }
 
 // ---- score: every complete block of every row on DPAS (A = 8 compressed keys, B = the 16 query
@@ -263,6 +414,7 @@ class QsaScoreK;
 template <bool TREE>
 sycl::event score(sycl::queue &q, int rows, const QsaCache &c, const SegW &sw, int blk_bound, const QsaScratch &sc, int stride, int r_lo = 0,
                   int r_hi = std::numeric_limits<int>::max()) {
+  if (c.index_i8()) return score_i8<TREE>(q, rows, c, sw, blk_bound, sc, stride, r_lo, r_hi);
   const int bpi = blk_bound <= kScoreShortBound ? kScoreBlocksShort : kScoreBlocks;
   const int wgs = std::max(1, (blk_bound + kScoreItems * bpi - 1) / (kScoreItems * bpi));
   const int sr_rows = seg_size(rows, sw.seg_rows), nseg = seg_count(rows, sw.seg_rows), gps = (sr_rows + kM - 1) / kM;
@@ -1381,6 +1533,14 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
   return q.fill(inbox, kPairMailEmpty, qsa_pair_words(rows_max, hq));
 }
 size_t qsa_page_kc_elems() { return static_cast<size_t>(kQsaPageBlocks) * kID; }
+std::vector<std::pair<void *, size_t>> qsa_cache_buffers(const QsaCache &c, const QsaShape &s) {
+  QsaPagePtrs p;
+  p.k = c.k, p.v = c.v, p.ks = c.ks, p.vs = c.vs, p.kc = c.kc, p.kc8 = c.kc8, p.kcs = c.kcs;
+  return qsa_page_buffers(p, qsa_page_sizes(s));
+}
+QsaPageSizes qsa_page_sizes(const QsaShape &s) {
+  return {qsa_page_kv_bytes(s), qsa_page_v_bytes(s), qsa_page_scale_floats(s) * 4, qsa_page_vscale_floats(s) * 4};
+}
 size_t qsa_score_words(int max_tokens, int rows) {
   const size_t blocks = (static_cast<size_t>(max_tokens) / kQsaCompress + 63) / 64 * 64;
   return static_cast<size_t>(rows) * blocks;
@@ -1404,7 +1564,7 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_decode: 8-bit KV needs scale pools");
   if (!seg_rows_ok(rows, step.seg_rows, step.stride) || (step.seg_rows > 0 && step.stride < kSegRec))
     throw std::invalid_argument("qsa_decode: segments need records (stride >= kSegRec) and 1..rows rows each");
-  if (step.tree && (step.stride < kSegRec || !c.tkc || seg_size(rows, step.seg_rows) > kQsaTreeRows))
+  if (step.tree && (step.stride < kSegRec || !c.tree_keys() || seg_size(rows, step.seg_rows) > kQsaTreeRows))
     throw std::invalid_argument("qsa_decode: a tree step needs segment records (stride >= kSegRec), the per-row compressed keys (cache.tkc) and "
                                 "at most " + std::to_string(kQsaTreeRows) + " rows per segment (got " + std::to_string(seg_size(rows, step.seg_rows)) +
                                 "): the 16-entry raw-key ring holds the row slots and the 3 committed keys a straddling block reads");
@@ -1456,6 +1616,10 @@ struct QsaMoveBufs {
   float *ks[kQsaMoveCaches], *vs[kQsaMoveCaches];
   bf16 *kc[kQsaMoveCaches], *ring[kQsaMoveCaches];
   const bf16 *tkc[kQsaMoveCaches];
+  int8_t *kc8[kQsaMoveCaches];  // QsaIndexKeys::int8: the keys' codes and scales (kc / tkc null)
+  float *kcs[kQsaMoveCaches];
+  const int8_t *tkc8[kQsaMoveCaches];
+  const float *tkcs[kQsaMoveCaches];
   const int32_t *pages[kQsaMoveCaches];
   int area[kQsaMoveCaches];  // the split by tokens: QsaCache::tree_row0
 };
@@ -1478,7 +1642,7 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
   if (r0 + mv.from[mv.n - 1] >= kMaxRows) throw std::invalid_argument("qsa_kv_move: the path's step rows past kMaxRows (tkc)");
   for (int l = 0; l < n_caches; ++l) {
     const QsaCache &c = caches[l];
-    if (!c.k || !c.v || !c.kc || !c.ring || !c.pages || !c.tkc || (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) || p0 + mv.from[mv.n - 1] >= c.max_tokens)
+    if (!c.k || !c.v || !(c.kc || (c.kc8 && c.kcs)) || !c.ring || !c.pages || !(c.tkc || (c.tkc8 && c.tkcs)) || (c.kc != nullptr) != (c.tkc != nullptr) || (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) || p0 + mv.from[mv.n - 1] >= c.max_tokens)
       throw std::invalid_argument("qsa_kv_move: cache " + std::to_string(l) + " lacks a pool / ring / page table / tkc, or the path passes its capacity");
     if (s.kv_ways() > 1 && c.tree_row0 < 0) throw std::invalid_argument("qsa_kv_move: the KV split by tokens needs cache " + std::to_string(l) + "'s step area");
   }
@@ -1495,6 +1659,7 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
     for (int l = 0; l < nl; ++l) {
       const QsaCache &c = caches[l0 + l];
       b.k[l] = c.k, b.v[l] = c.v, b.ks[l] = c.ks, b.vs[l] = c.vs, b.kc[l] = c.kc, b.tkc[l] = c.tkc;
+      b.kc8[l] = c.kc8, b.kcs[l] = c.kcs, b.tkc8[l] = c.tkc8, b.tkcs[l] = c.tkcs;
       b.ring[l] = c.ring + static_cast<size_t>(slot) * kQsaRing * kID;
       b.pages[l] = c.pages + static_cast<size_t>(slot) * c.slot_pages;
       b.area[l] = c.tree_row0;
@@ -1529,7 +1694,13 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
           if ((p0 + x + 1) % kQsaCompress == 0) {
             const int blk = (p0 + x) / kQsaCompress;
             const size_t kr = static_cast<size_t>(b.pages[l][blk / kQsaPageBlocks]) * kQsaPageBlocks + blk % kQsaPageBlocks;
-            reinterpret_cast<chunk *>(b.kc[l])[kr * kRow + c] = reinterpret_cast<const chunk *>(b.tkc[l])[static_cast<size_t>(r0 + fx) * kRow + c];
+            const size_t tr = static_cast<size_t>(r0 + fx);
+            if (b.kc8[l]) {  // int8 keys: 128 code bytes (8 chunks) and the block's scale
+              if (c * kMoveChunk < kID) reinterpret_cast<chunk *>(b.kc8[l])[kr * (kID / kMoveChunk) + c] = reinterpret_cast<const chunk *>(b.tkc8[l])[tr * (kID / kMoveChunk) + c];
+              if (c == 0) b.kcs[l][kr] = b.tkcs[l][tr];
+            } else {
+              reinterpret_cast<chunk *>(b.kc[l])[kr * kRow + c] = reinterpret_cast<const chunk *>(b.tkc[l])[tr * kRow + c];
+            }
           }
         }
       }

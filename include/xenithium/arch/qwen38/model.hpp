@@ -290,6 +290,10 @@ struct ModelOptions {
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
   // for that many rows are allocated before the KV pool.
   kernels::QsaPrefillAttn qsa_prefill = kernels::QsaPrefillAttn::simd;
+  // How the indexer's compressed keys are stored (server --qsa-index-keys): bf16, or int8 codes with a scale per block
+  // (kc8 / kcs instead of kc: 2,112 B a page and layer against 4,096; the block score runs s8 x s8; not the same bits:
+  // a rank's near-ties can flip). Every pool mover carries the pool (kernels::qsa_cache_buffers).
+  kernels::QsaIndexKeys qsa_index_keys = kernels::QsaIndexKeys::bf16;
   int qsa_prefill_rows = kernels::kQsaRowsBatch;
   // Prefill MoE numerics: true = W4A8 (x and h quantised to int8 per row and group, s8 x s4 DPAS); false = W4A16 (bf16
   // activations, the numerics the bit-exact gates check). The served model runs W4A16 only: the default is false (W4A8
