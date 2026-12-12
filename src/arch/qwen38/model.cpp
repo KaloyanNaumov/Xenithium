@@ -251,10 +251,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // (step_budget.hpp), which name what each one stands on.
   if (const Budget b = explicit_budget(wide_layout_of(nc_), cfg_.w8_experts() ? ExpertForm::w8 : ExpertForm::int4); step_cap_ > b.rows)
     throw std::invalid_argument("qwen38 model: " + exceeds_budget_text(step_cap_, b) + " (" + std::to_string(nc_) + " cards)");
-  // Where every card runs every row a card's launches see all 64 rows, and the int4 GDN projections' kernel takes 32
-  // (w4a16_gemm_rows): a kernel's limit, not a gate.
-  if (step_cap_ > k::kStepRows32 && wide_layout_of(nc_) == WideLayout::every_card && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
-    throw std::invalid_argument("qwen38 model: 64-row steps on two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4)");
+  // Where every card runs every row a card's launches see the whole step, and the int4 GDN projections' kernel takes 32
+  // (w4a16_gemm_rows: "rows 1..32", step_budget.hpp kW4GemmRows): a kernel's limit, not a gate.
+  if (step_cap_ > kW4GemmRows && wide_layout_of(nc_) == WideLayout::every_card && (opt.gdn_w4 != 0 || !opt.w4_tensors.empty() || opt.mtp_head_w4))
+    throw std::invalid_argument("qwen38 model: steps above " + std::to_string(kW4GemmRows) + " rows on two cards do not run the int4 GDN projections or MTP head (gdn_w4, w4_tensors, mtp_head_w4: the int4 kernel takes " +
+                                std::to_string(kW4GemmRows) + " rows)");
   const size_t NS = static_cast<size_t>(opt.slots);
   seqs_.resize(NS);
   {  // the KV pages, fixed per slot (identity) or one pool shared by the slots
@@ -315,7 +316,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
                                   ") run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path; they conflict with " +
                                   clash + ". Take --step-rows 32 or drop that switch");
   }
-  // (the int4 experts' 64-row launches on two cards are the budget's gate every-card-int4-64-untested, checked above)
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt.kv_split);
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);

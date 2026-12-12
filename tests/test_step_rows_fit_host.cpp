@@ -121,11 +121,14 @@ void memory_decides() {
 void gate_decides() {
   using L = q::WideLayout;
   using F = q::ExpertForm;
-  // two cards: the default stays 16 (the gate), whatever the room, and the plan is not asked at all
-  const Resolved two = resolve(L::every_card, F::int4, cards_with(31.85, 2), moe_at);
-  CHECK(two.choice.budget.rows == 16 && two.choice.budget.gate && two.choice.budget.gate->name == "every-card-wide-default" && !two.choice.budget.memory_limited,
-        "two cards: 16 rows by the gate");
-  CHECK(two.calls == 0, "a gate at the smallest shape asks the plan nothing (%d calls)", two.calls);
+  // two cards: the default stops at the measured 32 (the gate), whatever the room, and the plan is asked of 32 only
+  const Resolved two = resolve(L::every_card, F::int4, cards_with(31.85), moe_at);
+  CHECK(two.choice.budget.rows == 32 && two.choice.budget.gate && two.choice.budget.gate->name == "every-card-64-unmeasured" && !two.choice.budget.memory_limited,
+        "two cards: 32 rows by the gate");
+  CHECK(two.calls == 1 && two.widest == 32, "a gate at 32 asks the plan of 32 only (%d calls, widest %d)", two.calls, two.widest);
+  const Resolved two_tight = resolve(L::every_card, F::int4, cards_with(11.33), moe_at);
+  CHECK(two_tight.choice.budget.rows == 16 && two_tight.choice.budget.memory_limited && two_tight.choice.budget.gate_rows == 32,
+        "two cards, short of the 32-row scratch: 16 rows, by memory, the gate allowing 32");
   // four cards, 8-bit experts: the gate's 32 with the room, memory's 16 without; the budget says which leg
   const Resolved w8 = resolve(L::by_owner, F::w8, cards_with(31.85), moe_at);
   CHECK(w8.choice.budget.rows == 32 && w8.choice.budget.gate && w8.choice.budget.gate->name == "owner-rows-8bit-untested" && !w8.choice.budget.memory_limited,
