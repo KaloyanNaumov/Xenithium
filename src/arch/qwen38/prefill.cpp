@@ -1736,7 +1736,28 @@ void Model::pf_head_rows() {
   const int G = std::min(cards_[0]->pf.lp_rows, cards_[static_cast<size_t>(nc_ - 1)]->pf.lp_rows);
   std::vector<int32_t> tg(static_cast<size_t>(m));
   std::vector<std::vector<float>> own(static_cast<size_t>(nc_), std::vector<float>(static_cast<size_t>(m)));
-  for (int i = 0; i < m; ++i) tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
+  const int64_t vocab_total = static_cast<int64_t>(nc_) * V;
+  for (int i = 0; i < m; ++i) {
+    tg[static_cast<size_t>(i)] = L.targets[R.row_base + i];
+    if (static_cast<int64_t>(tg[static_cast<size_t>(i)]) >= vocab_total) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+  }
+  // an exception below (a device fault surfaced by one card's wait) must not unwind while another card's queue still
+  // writes `own`: drain every queue first
+  bool drained = false;
+  struct DrainGuard {
+    Fabric &fab;
+    int nc;
+    bool &done;
+    ~DrainGuard() {
+      if (done) return;
+      for (int c = 0; c < nc; ++c) {
+        try {
+          fab.compute(c).wait();
+        } catch (...) {
+        }
+      }
+    }
+  } guard{fab_, nc_, drained};
   for (int g0 = 0; g0 < m; g0 += G) {
     const int gr = std::min(G, m - g0);
     for (int c = 0; c < nc_; ++c) {
@@ -1754,7 +1775,6 @@ void Model::pf_head_rows() {
     float *xt = L.xt + R.row_base + g0;
     for (int i = 0; i < gr; ++i) {
       const int32_t t = tg[static_cast<size_t>(g0 + i)];
-      if (t >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
       xt[i] = t < 0 ? std::numeric_limits<float>::infinity() : own[t / V][static_cast<size_t>(g0 + i)];
     }
     for (int c = 0; c < nc_; ++c) {
@@ -1768,6 +1788,7 @@ void Model::pf_head_rows() {
                              static_cast<size_t>(gr) * k::kLpRec * 4);
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+  drained = true;
 }
 
 // ---- calibration (the drafter's) --------------------------------------------------
