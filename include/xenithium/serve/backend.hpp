@@ -94,6 +94,10 @@ struct BackendEntry {
   // The archs (of `archs`) whose runtime places a LoRA adapter (--lora). Empty = none: open_backend / plan_backend
   // refuse the option for every other arch, so a runtime without adapter code never ignores it.
   std::vector<std::string_view> lora_archs = {};
+  // The options with the settings that follow the memory resolved against `available` (the cards' free memory, read
+  // without opening a device): an auto step width fitted to it. The runtime's own load calls the same function before
+  // it opens the cards, so --plan and the load size alike. nullptr = nothing resolves from memory.
+  Options (*resolve)(const Options &opt, const model::ModelConfig &cfg, std::string_view arch_id, const memory::Available &available) = nullptr;
 };
 
 const std::vector<BackendEntry> &backend_registry();

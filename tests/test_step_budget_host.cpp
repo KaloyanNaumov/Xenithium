@@ -1,8 +1,8 @@
 // Xenithium · gate step-budget-host: qwen38's step budget (arch/qwen38/step_budget.hpp), the same code the server and
 // the model run. Written for this engine. Host only.
 // step_budget is a pure function over (the shapes' costs, the room, the KV floor, the gates): the table below is its
-// expected output for one, two and four cards with int4 and 8-bit experts, with the memory leg unmeasured (what the
-// server feeds) and measured (what a caller with the card's free bytes feeds). The gates stand by name; an explicit ask
+// expected output for one, two and four cards with int4 and 8-bit experts, with the memory leg unmeasured (the gates alone) and
+// measured as a table (the server fits the plan instead: step-rows-fit-host). The gates stand by name; an explicit ask
 // past the budget is refused in words that name it; the ladder takes the rungs it took before it was a table.
 #include <array>
 #include <cstdio>
@@ -81,12 +81,13 @@ void memory_leg() {
   CHECK(at(floor / kMiB + 430).rows == 64 && !at(floor / kMiB + 430).memory_limited, "room for the 64-row scratch over the floor: 64 rows");
   const q::Budget tight = at(floor / kMiB + 429);
   CHECK(tight.rows == 32 && tight.memory_limited, "one MiB short of the 64-row scratch: 32 rows, limited by memory (got %d)", tight.rows);
+  CHECK(tight.gate == nullptr && tight.gate_rows == 64, "the memory stopped it, not a gate: the gates allow 64 (got %d)", tight.gate_rows);
   CHECK(at(floor / kMiB + 89).rows == 16 && at(floor / kMiB + 89).memory_limited, "short of the 32-row scratch: 16 rows");
   CHECK(at(0).rows == 16, "no room at all: the smallest shape stays (it is the model's own floor)");
   // the gates still hold with room to spare
   CHECK(at(1u << 20).rows == 64, "the ample room does not lift the 128-row opt-in");
   CHECK(at(1u << 20, q::WideLayout::every_card).rows == 16, "the ample room does not lift the every-card default");
-  // unmeasured room (the server's call): the memory leg passes
+  // unmeasured room: the memory leg passes
   CHECK(q::step_budget({.layout = q::WideLayout::by_owner, .form = q::ExpertForm::int4, .costs = costs, .kv_floor_bytes = floor}).rows == 64, "room unmeasured: the gates decide");
 }
 

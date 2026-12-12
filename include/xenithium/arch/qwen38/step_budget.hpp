@@ -3,13 +3,15 @@
 // that still stand; no card count appears in it except where the gate table names the layout a card count gives.
 //
 // A shape (16, 32, 64, 128 rows) costs scratch (runtime_vram.hpp's plan: 0.42 GiB per card at 64 rows) that comes out of
-// the KV pool, so the default is the largest shape whose scratch leaves the pool's floor whole. A gate is a statement
+// the KV pool, so the default is the largest shape whose scratch leaves the pool's floor whole. Whether it does is the
+// memory plan's own fit of the load at that shape (step_rows_fit.hpp), asked after the gates have set the ceiling. A gate is a statement
 // about a path nobody has run (or a kernel's limit), keyed by what the path needs: the layout the step's rows run in
 // (WideLayout) and the experts' form. Lifting one is editing its row of kGates.
 #pragma once
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -72,6 +74,13 @@ inline constexpr std::array<Gate, 5> kGates = {{
 // own floor, wider ones are asked for).
 inline constexpr std::array<int, 4> kShapes = {kernels::kStepRows16, kernels::kStepRows32, kernels::kStepRows64, kernels::kMaxRows};
 
+// The compiled shape after `rows` (the widest when there is none).
+[[nodiscard]] constexpr int next_shape_after(int rows) {
+  for (const int s : kShapes)
+    if (s > rows) return s;
+  return kShapes.back();
+}
+
 struct ShapeCost {
   int rows;
   uint64_t scratch_bytes;  // the step buffers of this shape on a card, beyond the smallest shape's (runtime_vram.hpp)
@@ -91,6 +100,7 @@ struct Budget {
   int rows = kernels::kStepRows16;     // the largest shape the budget allows
   const Gate *gate = nullptr;          // the gate that set the ceiling; nullptr when the shapes or the memory did
   bool memory_limited = false;         // a wider shape would have passed the gates and not the memory leg
+  int gate_rows = kernels::kMaxRows;   // the ceiling the gates alone give (what the budget would be with room to spare)
 };
 
 [[nodiscard]] constexpr bool gate_holds(const Gate &g, WideLayout layout, ExpertForm form) {
@@ -106,29 +116,58 @@ struct Budget {
   return b;
 }
 
-// The default (--step-rows 0): the largest compiled shape that the gates' explicit and default ceilings allow and whose
-// scratch leaves the KV floor whole in the room measured. Never below the smallest shape: it is the model's own floor.
-[[nodiscard]] constexpr Budget step_budget(const BudgetInput &in) {
-  Budget ceiling = explicit_budget(in.layout, in.form);
+// The default (--step-rows 0): the largest compiled shape that the gates' explicit and default ceilings allow and for
+// which `fits(rows)` holds (the memory leg: the shape's scratch leaves the KV pool its floor in the room the card has).
+// The ladder of shapes is climbed from the smallest: the first gate or the first shape that does not fit stops it, and
+// the Budget says which of the two did. Never below the smallest shape (the model's own floor, not asked of `fits`), and
+// `fits` is not asked of a shape past the gates' ceiling.
+template <class Fits>
+[[nodiscard]] constexpr Budget step_budget_by(WideLayout layout, ExpertForm form, Fits &&fits) {
+  Budget ceiling = explicit_budget(layout, form);
   for (const Gate &g : kGates)
-    if (gate_holds(g, in.layout, in.form) && g.auto_max > 0 && g.auto_max < ceiling.rows) ceiling.rows = g.auto_max, ceiling.gate = &g;
-  Budget out{.rows = kShapes.front(), .gate = nullptr, .memory_limited = false};
+    if (gate_holds(g, layout, form) && g.auto_max > 0 && g.auto_max < ceiling.rows) ceiling.rows = g.auto_max, ceiling.gate = &g;
+  Budget out{.rows = kShapes.front(), .gate = nullptr, .memory_limited = false, .gate_rows = ceiling.rows};
   for (const int shape : kShapes) {
     if (shape > ceiling.rows) {
       out.gate = ceiling.gate;
       break;
     }
-    bool fits = true;
-    if (in.free_bytes)
-      for (const ShapeCost &c : in.costs)
-        if (c.rows == shape && c.scratch_bytes + in.kv_floor_bytes > *in.free_bytes) fits = false;
-    if (!fits) {
+    if (shape != kShapes.front() && !fits(shape)) {
       out.memory_limited = true;
       break;
     }
     out.rows = shape;
   }
   return out;
+}
+
+// The same over a table: the shapes' scratch, the card's room for scratch and the KV floor together.
+[[nodiscard]] constexpr Budget step_budget(const BudgetInput &in) {
+  return step_budget_by(in.layout, in.form, [&](int shape) {
+    if (!in.free_bytes) return true;
+    for (const ShapeCost &c : in.costs)
+      if (c.rows == shape && c.scratch_bytes + in.kv_floor_bytes > *in.free_bytes) return false;
+    return true;
+  });
+}
+
+// The banner's words after the rows: the budget, which leg set it (a gate, the memory, or neither: the widest shape),
+// and the free VRAM it was weighed against when that is known.
+[[nodiscard]] inline std::string budget_text(const Budget &b, std::optional<double> free_gib = std::nullopt) {
+  std::string s = "budget " + std::to_string(b.rows);
+  if (b.memory_limited)
+    s += ", decided by memory: the " + std::to_string(next_shape_after(b.rows)) +
+         "-row shape's scratch would cut the KV pool below its floor (the gates allow " + std::to_string(b.gate_rows) + ")";
+  else if (b.gate)
+    s += ", gate " + std::string(b.gate->name);
+  else
+    s += ", the widest shape";
+  if (free_gib) {
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "; %.2f GiB free per card", *free_gib);
+    s += buf;
+  }
+  return s;
 }
 
 // The words a refusal ends with: "128 rows exceeds the budget: 64 (every-card-wide-default: ...)".
