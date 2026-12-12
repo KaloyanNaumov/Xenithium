@@ -16,6 +16,7 @@
 #include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/arch/inkling2/model.hpp"
 #include "xenithium/arch/inkling2/step_model.hpp"
+#include "dspark_hook.hpp"
 
 namespace xenithium::arch::inkling2 {
 
@@ -38,10 +39,11 @@ ModelOptions model_options(const serve::Options &o) {
   if (o.tp != 1)
     throw serve::OptionError(option_rule(), "--tp " + std::to_string(o.tp) + ": arch inkling2 runs on one card for now. Set --tp 1 (and --card N). "
                                             "The two-card TP2 and hybrid splits are Step 4");
-  if (!o.mtp.empty())
-    throw serve::OptionError(option_rule(), "--mtp " + o.mtp + ": arch inkling2 has no drafter yet. The DSpark drafter of the pack is Session 3B's work");
+  if (!o.mtp.empty() && o.mtp != "dspark" && o.mtp != "dspark-bf16" && o.mtp != "dspark-exhaustive")
+    throw serve::OptionError(option_rule(), "--mtp " + o.mtp + ": arch inkling2 drafts with the pack's DSpark: --mtp dspark (Q8_0 blocks, screen head), "
+                                            "dspark-bf16 (BF16 blocks) or dspark-exhaustive (exhaustive head)");
   if (!o.drafter_model.empty())
-    throw serve::OptionError(option_rule(), "--drafter-model: arch inkling2 has no drafter yet. The DSpark drafter of the pack is Session 3B's work");
+    throw serve::OptionError(option_rule(), "--drafter-model: arch inkling2 drafts with the pack's DSpark (--mtp dspark), not a separate model");
   if (o.vision != 0) throw serve::OptionError(option_rule(), "--vision 1: arch inkling2 serves text only. The pack's vision tower is not loaded");
   if (o.hot > 0) throw serve::OptionError(option_rule(), "--hot " + std::to_string(o.hot) + ": arch inkling2 keeps every expert on the card");
   if (o.context < kContextMin || o.context > kContextMax)
@@ -53,6 +55,7 @@ ModelOptions model_options(const serve::Options &o) {
   mo.max_rows = kModelRows;
   mo.host_threads = o.threads;
   mo.graph = o.graphs;
+  mo.dspark = !o.mtp.empty();
   return mo;
 }
 
@@ -72,7 +75,15 @@ class Backend final : public serve::Backend {
     if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch inkling2 holds 1 sequence, so 1 slot. More requests wait in the queue\n", o_.slots);
     std::fprintf(stderr, "server: prompts run in forward calls of up to %d rows, %d tokens per prefill call; a decode step is one row; step graphs %s\n",
                  model_->max_rows(), adapter_->prefill_chunk(), mo.graph && !mo.host_reference ? "on" : "off");
-    std::fprintf(stderr, "server: speculative decoding off (no drafter: DSpark attaches through StepAdapter::set_draft_hook)\n");
+    if (mo.dspark) {
+      hook_ = std::make_unique<DsparkHook>(*model_, o_.mtp == "dspark-bf16" ? DsparkBlockQuant::Bf16 : DsparkBlockQuant::Q8_0,
+                                           o_.mtp == "dspark-exhaustive" ? DsparkHeadMode::Exhaustive : DsparkHeadMode::Screen);
+      adapter_->set_draft_hook(hook_.get());
+      std::fprintf(stderr, "server: speculative decoding with DSpark (--mtp %s): up to %d drafts, verify windows of up to %d rows\n", o_.mtp.c_str(),
+                   hook_->depth(), kVerifyRowsMax);
+    } else {
+      std::fprintf(stderr, "server: speculative decoding off (--mtp dspark turns on the pack's DSpark drafter)\n");
+    }
   }
 
   // Fix B: the server stops the engine first, then calls this before the model's memory is released.
@@ -80,14 +91,15 @@ class Backend final : public serve::Backend {
     if (model_) model_->drain();
   }
   ~Backend() override {
-    adapter_.reset();  // the adapter refers to the model
+    adapter_.reset();  // the adapter refers to the model and the hook
     if (model_) model_->drain();
+    hook_.reset();     // the drafter frees its memory on the model's queue
   }
 
   core::StepModel &step_model() override { return *adapter_; }
   int64_t vocab() const override { return model_->vocab(); }
   double prefill_part_ms() const override { return 0; }  // one slot: prompt calls never split
-  std::string drafter() const override { return "none"; }
+  std::string drafter() const override { return hook_ ? "dspark" : "none"; }
   std::vector<int32_t> stop_ids() const override {
     std::vector<int32_t> ids;
     if (model_->eos() >= 0 && model_->eos() < model_->vocab()) ids.push_back(model_->eos());
@@ -121,6 +133,7 @@ class Backend final : public serve::Backend {
   serve::Options o_;
   Config cfg_;
   std::unique_ptr<Model> model_;
+  std::unique_ptr<DsparkHook> hook_;
   std::unique_ptr<StepAdapter> adapter_;
 };
 
