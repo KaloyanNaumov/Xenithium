@@ -1348,7 +1348,10 @@ class Model {
   // sizes it; vram_free = free VRAM per card, empty = unknown; expert_bytes = every routed expert blob of a card).
   // kv_pool_alloc: sized pages, table uploaded.
   size_t kv_page_bytes(int c) const;
-  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const;
+  // `extensible`: the load commits only the pool's floor (kv_commit_after_capture grows it), so the pages are
+  // memory::extensible_load_pages, never past the least.
+  memory::PoolAfterExpertsPages kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes, bool extensible = false) const;
+  int64_t kv_graph_keep_bytes(double extra_gib) const;
   void kv_pool_alloc(int pool_pages);
   // The extensible pool's arrays: one virtual reservation each (rt::VmmRegion), `per_page` bytes a pool page, the tree
   // step area after the largest pool; committed by kv_pool_commit(pages) for every region of every card.

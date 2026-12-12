@@ -847,9 +847,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // An auto pool is extensible: its address range is reserved for slots x context now and the pages the cards hold are
     // committed once the warm-up and the graph capture ran (kv_commit_after_capture); here only the least. The routed
     // experts take their place first, as before: whatever they leave is what the commit measures.
+    // Every expert hot beside the least but not the step graphs' and the drafters' warm-up room: the floor goes under the
+    // least (memory::extensible_load_pages), so that room is free when the commit measures; the commit grows the pool
+    // from there. With some experts cold the floor is the least and the warm-up is booked out of the hot experts.
     const bool extensible = opt.kv_pool_fill && kvp_.shared() && !opt.kv_pool_scramble;
-    const memory::PoolAfterExpertsPages pool = kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride));
-    kv_pool_alloc(extensible ? kvp_.pool_pages() : static_cast<int>(pool.pages));
+    const memory::PoolAfterExpertsPages pool =
+        kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride), extensible);
+    kv_pool_alloc(static_cast<int>(pool.pages));
     if (pool.keeps_graph_room) warm_up_keep_gib = 0;
   }
 
@@ -1540,7 +1544,7 @@ size_t Model::kv_page_bytes(int c) const {
 // kv_pool_fill, from the tightest card's free VRAM once every routed expert blob, the reserve and the oneDNN repack slots
 // are set aside: the least while experts stay cold, else what pool_fill_keep_gib (the step graphs) and the drafters'
 // warm-up graphs leave too, at most slots x context, at least one context.
-memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const {
+memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes, bool extensible) const {
   const int asked = kvp_.pool_pages();
   if (!opt_.kv_pool_fill || !kvp_.shared() || vram_free.empty()) return {.pages = asked, .keeps_graph_room = false};
   const int64_t one_context = cap_ / k::kQsaPage, all = static_cast<int64_t>(opt_.slots) * one_context;
@@ -1553,8 +1557,13 @@ memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double>
     beside_experts = std::min<int64_t>(beside_experts, left > 0 ? static_cast<int64_t>(left / page) : 0);
     beside_graphs = std::min<int64_t>(beside_graphs, left > graphs_bytes ? static_cast<int64_t>((left - graphs_bytes) / page) : 0);
   }
-  const memory::PoolAfterExpertsPages pool = memory::pool_after_experts(
-      {.least_pages = asked, .one_context_pages = one_context, .all_pages = all, .beside_experts_pages = beside_experts, .beside_graphs_pages = beside_graphs});
+  const memory::PoolAfterExpertsRoom room{
+      .least_pages = asked, .one_context_pages = one_context, .all_pages = all, .beside_experts_pages = beside_experts, .beside_graphs_pages = beside_graphs};
+  const memory::PoolAfterExpertsPages pool = [&]() -> memory::PoolAfterExpertsPages {
+    if (!extensible) return memory::pool_after_experts(room);
+    const memory::ExtensibleLoadPages f = memory::extensible_load_pages(room);
+    return {.pages = f.pages, .keeps_graph_room = f.keeps_graph_room};
+  }();
   if (pool.pages < asked)
     std::fprintf(stderr, "qwen38: KV pool %lld tokens, under the auto pool's least of %lld: every expert is hot, the step graphs keep %.2f GiB\n",
                  static_cast<long long>(pool.pages * k::kQsaPage), static_cast<long long>(asked) * k::kQsaPage, graphs_gib);
@@ -1668,6 +1677,12 @@ bool Model::kv_pool_commit(int pages) {
   return true;
 }
 
+// What a commit or a grow leaves free per card: the reserve (and `extra_gib`), at least the room a graph recording keeps
+// (kGraphRoomMiB) plus the margin the layout graphs keep over it (serve.cpp record_conf_layouts).
+int64_t Model::kv_graph_keep_bytes(double extra_gib) const {
+  return memory::kv_keep_free_bytes(opt_.reserve_gib, extra_gib, static_cast<int64_t>((kGraphRoomMiB + 32) * 1048576.0));
+}
+
 // After the warm-up and the graph capture (the server calls it): the pool takes the memory the cards have free under
 // the utilization ceiling, less the reserve. Everything resident except the KV already committed is the server's own.
 int64_t Model::kv_commit_after_capture(double extra_gib) {
@@ -1690,7 +1705,7 @@ int64_t Model::kv_commit_after_capture(double extra_gib) {
   }
   memory::KvSizingRequest rq;
   rq.utilization = opt_.gpu_memory_utilization;
-  rq.reserve_bytes = static_cast<int64_t>((opt_.reserve_gib + extra_gib) * kGiB);
+  rq.reserve_bytes = kv_graph_keep_bytes(extra_gib);  // the reserve, and never less than the graphs' room
   rq.min_pages = kv_committed_pages_;  // never below what the load committed
   rq.max_pages = static_cast<int64_t>(opt_.slots) * slot_pages;
   const memory::KvSizing sz = memory::size_kv_pool(cards, rq);
@@ -1744,7 +1759,7 @@ memory::KvResizeState Model::kv_resize_state() {
   }
   memory::KvSizingRequest rq;
   rq.utilization = opt_.gpu_memory_utilization;
-  rq.reserve_bytes = static_cast<int64_t>(opt_.reserve_gib * kGiB);
+  rq.reserve_bytes = kv_graph_keep_bytes(0);  // a grow never takes the room a graph recorded on first use keeps free
   rq.min_pages = 1;
   rq.max_pages = st.most;
   st.fit = memory::size_kv_pool(cards, rq).pages;

@@ -85,6 +85,30 @@ void test_sizing_tp2_qfn() {
   expect(f.below_least && f.pages == least_pages, "experts-first: nothing free after the capture -> below_least, the pool stays at the least (" + std::to_string(f.pages) + ")");
 }
 
+// A grow while serving (kv.fit, kv.resize) takes what is free; with --reserve under the graphs' room it must not take that room:
+// the graphs recorded on first use evict and re-record when the pool took it (F-KV).
+void test_grow_keeps_graph_room() {
+  const int64_t total = 32 * kGiB, page = 352 * 1024, pool = 16384, committed = pool * page;
+  const int64_t graph_room = (64 + 32) * kMiB;
+  const mem::KvCard cards[] = {{total, 3 * kGiB, committed, page}};
+  mem::KvSizingRequest rq;
+  rq.min_pages = 1, rq.max_pages = 32768;
+  rq.reserve_bytes = 0;  // --reserve 0 as the base sized a grow
+  mem::KvResizeState st;
+  st.pool = pool, st.high_water = 3000, st.least = 4096, st.most = 32768;
+  st.fit = mem::size_kv_pool(cards, rq).pages;
+  mem::KvResizeAsk fit;
+  fit.kind = mem::KvResizeAsk::Kind::fit;
+  const mem::KvResizePlan base = mem::plan_kv_resize(st, fit);
+  const int64_t base_left = 3 * kGiB + committed - base.pages * page;
+  rq.reserve_bytes = mem::kv_keep_free_bytes(0, 0, graph_room);
+  st.fit = mem::size_kv_pool(cards, rq).pages;
+  const mem::KvResizePlan kept = mem::plan_kv_resize(st, fit);
+  const int64_t kept_left = 3 * kGiB + committed - kept.pages * page;
+  expect(base.verdict == mem::KvResizeVerdict::grow && kept.verdict == mem::KvResizeVerdict::grow && base_left < graph_room, "--reserve 0, a fit grow: the base leaves " + std::to_string(base_left / kMiB) + " MiB free");
+  expect(kept.pages < base.pages && kept_left >= graph_room, "the grow keeps the graphs' room free: " + std::to_string(kept_left / kMiB) + " MiB");
+}
+
 // ---- the plan -------------------------------------------------------------------------------------------------------------
 
 mem::KvResizeState state(int64_t pool, int64_t high, int64_t fit) {
@@ -461,6 +485,7 @@ void test_engine_fixed() {
 
 int main() {
   test_sizing_tp2_qfn();
+  test_grow_keeps_graph_room();
   test_plan();
   test_kv_pages_shrink();
   test_vmm_release();

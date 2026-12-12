@@ -34,6 +34,13 @@ inline int64_t kv_pages_for_card(const KvCard &c, double utilization, int64_t re
   return available > 0 ? available / std::max<int64_t>(c.page_bytes, 1) : 0;
 }
 
+// What a commit or a grow leaves free on every card, bytes: the reserve (and `extra`, what the server has not taken yet),
+// never less than `graph_room`, the VRAM a step or drafter graph recorded on first use keeps free: under that the graph
+// LRU evicts and re-records (a decode step 30 % slower, the measured cost of a pool that took it).
+inline int64_t kv_keep_free_bytes(double reserve_gib, double extra_gib, int64_t graph_room) {
+  return std::max(static_cast<int64_t>((reserve_gib + extra_gib) * kKvGiB), graph_room);
+}
+
 enum class KvPoolSource : uint8_t {
   measured,         // the cards' free memory under the ceiling
   override_tokens,  // --kv-pool-tokens N: no measurement, the ceiling does not apply

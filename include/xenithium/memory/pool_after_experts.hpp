@@ -37,4 +37,20 @@ struct PoolAfterExpertsPages {
   return {.pages = pages, .keeps_graph_room = pages != r.least_pages && pages <= r.beside_graphs_pages};
 }
 
+// An extensible pool (the auto pool of a load whose kv_commit_after_capture takes the memory the cards have free after the
+// warm-up and the graph capture) commits only a floor at load; the commit grows it from what is free then, so the load
+// never commits more than its least. The same rule decides how far that floor goes down: every expert hot beside the
+// least, but not the step graphs' and the drafters' warm-up room: the floor goes under the least (at least one context),
+// so the commit measures that room free after the capture instead of finding it taken. `keeps_graph_room` is true when
+// that room stays free: every expert hot and the floor within what the graphs leave. While some experts stay cold the
+// floor is the least and the room is not kept (the caller books it out of the hot experts).
+struct ExtensibleLoadPages {
+  int64_t pages = 0;
+  bool keeps_graph_room = false;
+};
+[[nodiscard]] constexpr ExtensibleLoadPages extensible_load_pages(const PoolAfterExpertsRoom &r) {
+  const int64_t pages = std::min(pool_after_experts(r).pages, r.least_pages);
+  return {.pages = pages, .keeps_graph_room = r.beside_experts_pages >= r.least_pages && pages <= r.beside_graphs_pages};
+}
+
 }  // namespace xenithium::memory
