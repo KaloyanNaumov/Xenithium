@@ -20,4 +20,12 @@ namespace xenithium::kernels {
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                             const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, float *part);
 
+// The row form at 8 q heads per kv head (Niluthon/Xenithium 27a73a62): one work-group per (row, kv head) walks the row's whole
+// selection and ends it as the SIMD form's merge does (o / l rotated back, bf16, gated), so there are no partials and no merge
+// launch. aq: q heads on this card (hkv x 8); y / ldy: the rows' qkv projection (fp32, head h's gate at y[r ldy + 512 h + 256 ..]);
+// out: [rows][aq][256] the gated attention (o_proj's input). qcodes as above. Launches q's codes, then the attention.
+sycl::event qsa_attn_pf_xmx_row(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+                                const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, const float *y, int ldy,
+                                qsa_bf16 *out);
+
 }  // namespace xenithium::kernels

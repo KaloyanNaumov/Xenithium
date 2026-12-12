@@ -2,7 +2,8 @@
 // Written for this engine. Host only: no card, no checkpoint.
 // The R&D window measured --prefill-moe w4a8 at TP2 with cold experts and the exchange on: +15 % at 8K, +9 % at 32K, +8 % at
 // 128K prompt reading, decode unchanged; four cards measured +3.1..3.4 %. So `auto` takes W4A8 at two and four cards,
-// whatever the cold fraction (the rule has no such input), and w4a16 at one card (its W4A8 is the slower per-segment form)
+// whatever the cold fraction (the rule has no such input), and w4a16 at one card (its W4A8 is the slower per-segment form,
+// except where the W4A8 block kernels serve the card's expert columns: Qwen4's 512, one_card_a8_blocks)
 // and for experts without an int4 form. The flag overrides. The banner words come out of the same function.
 #include <cstdio>
 #include <string>
@@ -59,6 +60,15 @@ int main() {
   CHECK(q::prefill_moe_choose("auto", 4, true).form == "w4a8", "TP4 int4 auto is w4a8 as before");
   CHECK(q::prefill_moe_choose("auto", 1, true).form == "w4a16", "TP1 auto is w4a16 as before");
   CHECK(q::prefill_moe_choose("auto", 4, false).form == "w4a16", "TP4 w8 experts auto stays w4a16 (the caller maps them to w8a16 / w8a8)");
+  // one card, the W4A8 block kernels serve its expert columns (Qwen4's 512; Niluthon/Xenithium 27a73a62): auto takes w4a8
+  {
+    const q::PrefillMoeChoice c = q::prefill_moe_choose("auto", 1, true, true);
+    CHECK(c.form == "w4a8" && has(c.why, "block kernels"), "auto at one card with W4A8 blocks takes w4a8: %s / \"%s\"", c.form.c_str(), c.why.c_str());
+    CHECK(q::prefill_moe_choose("auto", 1, true, false).form == "w4a16", "one card without a W4A8 block shape (Flash-Next's 640) keeps w4a16");
+    CHECK(q::prefill_moe_choose("auto", 1, false, true).form == "w4a16", "no int4 experts: w4a16 whatever the block shape");
+    CHECK(q::prefill_moe_choose("w4a16", 1, true, true).form == "w4a16", "the flag overrides the one-card rule");
+    CHECK(q::prefill_moe_choose("auto", 2, true, true).form == "w4a8" && q::prefill_moe_choose("auto", 4, true, false).form == "w4a8", "two and four cards unchanged");
+  }
   // the one change: two cards
   CHECK(q::prefill_moe_choose("auto", 2, true).form == "w4a8", "TP2 int4 auto flips to w4a8 (the measured win)");
 

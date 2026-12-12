@@ -2151,6 +2151,10 @@ int main() {
         test_cpu(f, q4, "qwen4 dims, TP");
       }
       for (int M : {1, 37, 64}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
+      if (two) {  // one card's 512 columns (its own block kernels) beside the two cards' 256
+        xenithium::Fabric f1(loader, {0});
+        test_rows(f1, q4, "qwen4 dims, moe_rows, one card", 37);
+      }
       test_a8(f, tp, "qwen4 dims, TP");
       tp.s.rot = true;
       test_a8(f, tp, "qwen4 dims, TP, rotated");

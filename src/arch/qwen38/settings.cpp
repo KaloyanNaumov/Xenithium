@@ -132,8 +132,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   p.narrow = {
       {.key = "XEN_MTP_DEPTH", .without = {"4", "5", "6"}, .why = "1-3 for qwen38 (4-6 are the Qwen3.8-27B's)"},
       {.key = "XEN_DRAFT_VOCAB", .multiple_of = 64, .why = "a multiple of 64 for qwen38"},
-      // the head's rows are int8 per-row (W8A16) whatever is asked: `auto` and `int8` name that format
-      {.key = "XEN_LM_HEAD", .without = {"int4", "int4-rescore"}, .why = "int8 for qwen38 (its head is always the int8 rows; int4 and int4-rescore are the Qwen3.8-27B's)"},
+      {.key = "XEN_LM_HEAD", .without = {"int4"}, .why = "int4 alone is not served for qwen38 (int4-rescore keeps the int8 picks)"},
       {.key = "XEN_PREFILL_GEMM", .without = {"onednn-all"}, .why = "every int4 prefill GEMM on oneDNN is built for the dense 27B (onednn or esimd here)"},
   };
   p.rules = option_rules();
