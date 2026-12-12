@@ -153,7 +153,7 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 // --qsa-prefill).
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
-//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 8 or 6 q heads per kv head without the split by
+//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 6, 8 or 12 q heads per kv head without the split by
 //         tokens (qsa_shape.hpp qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
 enum class QsaPrefillAttn : uint8_t { simd, xmx };
 

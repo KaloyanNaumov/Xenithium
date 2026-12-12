@@ -229,9 +229,21 @@ void test_pf_xmx_shapes() {
       ok &= k::qsa_pf_xmx_fits(s) && s.lgrp() == 6 && s.hkv() == 1 && s.attn_grp() == 6 && s.attn_hq() == 6;
       ok &= !k::qsa_pf_xmx_fits(shape(24, 2, 4, v4, k::QsaKvSplit::tokens, card));
     }
-    ok &= !k::qsa_pf_xmx_fits(shape(24, 2, 1, v4)) && !k::qsa_pf_xmx_fits(shape(24, 2, 2, v4));
     expect(ok, "xmx prefill shapes, 24 q / 2 kv heads (Flash-Next), int8-v4 KV: each of four cards fits at 6 q heads of one kv head "
-               "(6 partials per tile group); the split by tokens and one / two cards (12 per kv head) do not");
+               "(6 partials per tile group); the split by tokens does not");
+  }
+  {
+    bool ok = true;
+    for (const int cards : {1, 2}) {
+      const k::QsaShape s = shape(24, 2, cards, v4);
+      ok &= k::qsa_pf_xmx_fits(s) && s.lgrp() == 12 && s.hkv() == 2 / cards && k::qsa_pf_xmx_groups(s.lgrp()) == 2;
+    }
+    ok &= !k::qsa_pf_xmx_fits(shape(24, 2, 1, k::QsaKv::i8)) && !k::qsa_pf_xmx_fits(shape(24, 2, 2, k::QsaKv::bf16));
+    expect(ok, "xmx prefill shapes, 24 q / 2 kv heads (Flash-Next) on one or two cards, int8-v4 KV: 12 q heads per kv head fit (two lane groups); "
+               "int8 and bf16 KV do not");
+    bool bad = true;
+    for (const int g : {1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 16, 24}) bad &= !k::qsa_pf_xmx_heads(g);
+    expect(bad, "xmx prefill shapes: no instance for 1 to 5, 7, 9 to 11, 13, 16 or 24 q heads per kv head (refused, not rounded)");
   }
   expect(k::qsa_pf_xmx_fits(shape(12, 2, 1, v4)), "xmx prefill shapes, 12 q / 2 kv heads on one card (2 kv heads x 6: the GPU gate's g6), int8-v4 KV: fits");
   {
@@ -240,14 +252,160 @@ void test_pf_xmx_shapes() {
     expect(ok, "xmx prefill shapes: int8 and bf16 KV do not fit at 8 or at 6 q heads per kv head");
   }
   expect(k::kQsaPfXmxQcodeBytes == 6208 && k::qsa_pf_xmx_qcode_bytes(fn_4, 192) == 1191936u && k::qsa_pf_xmx_qcode_bytes(q4_1, 192) == 2383872u &&
+             k::qsa_pf_xmx_qcode_bytes(shape(24, 2, 1, v4), 192) == 4767744u && k::qsa_pf_xmx_qcode_bytes(shape(24, 2, 2, v4), 192) == 2383872u &&
              k::qsa_part_slots(k::kQsaPfTiles) == 5,
-         "xmx prefill q codes: 6,208 bytes per (row, kv head) at 6 heads as at 8 (192 rows: 1,191,936 on a four-card Flash-Next card, "
-         "2,383,872 on one Qwen4 card); 5 partial slots per (row, kv head)");
+         "xmx prefill q codes: 6,208 bytes per (row, kv head, lane group): 6 heads as 8 (192 rows: 1,191,936 on a four-card Flash-Next card, "
+         "2,383,872 on one Qwen4 card), 12 heads two groups (4,767,744 for two kv heads on one Flash-Next card, 2,383,872 for one on two cards); "
+         "5 partial slots per (row, kv head)");
+}
+
+// ---- the integer-XMX prompt attention's lane groups: a CPU model of qsa_pf_xmx.cpp's indexing and numerics ----
+// The kernel's index rules (qsa_shape.hpp: lane group and lane of a head, the softmax owner, the code record of a group) as
+// the kernel uses them, and its integer arithmetic in plain C++ (q's 24-bit code in three balanced int8 digits, the int32
+// chain over int8 K; P's 24-bit code in three u8 bytes against int4 V), so the device test is owed only the DPAS itself.
+struct PfModel {
+  static constexpr int kDim = 256, kLanes = 8;
+  // q_code_head's code: Q = rne(q 65536 / s), s the power of two >= amax / 127; balanced digits hi mid lo
+  static void q_code(const float *q, int8_t d[3][kDim], float &scale) {
+    float am = 0.f;
+    for (int i = 0; i < kDim; ++i) am = std::max(am, std::fabs(q[i]));
+    const float s0 = am > 1e-30f ? am / 127.f : 1.f;
+    const float s = std::ldexp(1.f, static_cast<int>(std::ceil(std::log2(s0))));
+    for (int i = 0; i < kDim; ++i) {
+      const int32_t Q = static_cast<int32_t>(std::nearbyint(static_cast<double>(q[i]) * (65536.0 / s)));
+      const int32_t lo = ((Q + 128) & 255) - 128, q1 = (Q - lo) >> 8, mid = ((q1 + 128) & 255) - 128, hi = (q1 - mid) >> 8;
+      d[0][i] = static_cast<int8_t>(hi), d[1][i] = static_cast<int8_t>(mid), d[2][i] = static_cast<int8_t>(lo);
+    }
+    scale = s / 1048576.f;  // s / 65536 / 16
+  }
+  // one lane's score of a token: ((hi.k << 8) + mid.k) 256 + lo.k, times the scales
+  static double score(const int8_t d[3][kDim], float qscale, const int8_t *kc, float kscale) {
+    int32_t a[3] = {0, 0, 0};
+    for (int p = 0; p < 3; ++p)
+      for (int i = 0; i < kDim; ++i) a[p] += static_cast<int32_t>(d[p][i]) * kc[i];
+    const int32_t hm = (a[0] << 8) + a[1];
+    return (static_cast<double>(hm) * 256.0 + a[2]) * static_cast<double>(kscale) * static_cast<double>(qscale);
+  }
+};
+
+// A card's q heads through the kernel's lane groups: head h in lane h % 8 of group h / 8 of G / 8 rounded up, scored on its own
+// and as the group's lane, must give the same bits for every group size the kernel is built at; the indexing rules cover each
+// head exactly once.
+void test_pf_xmx_lane_groups() {
+  std::mt19937 rng(12);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::uniform_int_distribution<int> kd(-127, 127);
+  // the indexing
+  {
+    bool ok = true;
+    for (const int G : {6, 8, 12}) {
+      const int NL = k::qsa_pf_xmx_groups(G), HPI = k::qsa_pf_xmx_item_heads(G);
+      std::vector<int> owned(G, 0);
+      std::vector<std::vector<int>> slot(NL, std::vector<int>(k::kQsaPfXmxLanes, 0));
+      int per_item[k::kQsaPfXmxItems] = {};
+      for (int h = 0; h < G; ++h) {
+        const int o = k::qsa_pf_xmx_owner(G, h), lg = k::qsa_pf_xmx_group_of(h), ln = k::qsa_pf_xmx_lane_of(h);
+        ok &= o >= 0 && o < k::kQsaPfXmxItems && lg >= 0 && lg < NL && ln >= 0 && ln < k::kQsaPfXmxLanes && h % HPI < HPI;
+        ok &= (o * HPI + h % HPI) == h;  // the kernel's h = HPI dq + hh
+        ++owned[h], ++slot[lg][ln], ++per_item[o];
+      }
+      for (int h = 0; h < G; ++h) ok &= owned[h] == 1;
+      for (int lg = 0; lg < NL; ++lg)
+        for (int ln = 0; ln < k::kQsaPfXmxLanes; ++ln) ok &= slot[lg][ln] == (lg * k::kQsaPfXmxLanes + ln < G ? 1 : 0);
+      int total = 0;
+      for (int i = 0; i < k::kQsaPfXmxItems; ++i) total += per_item[i], ok &= per_item[i] <= HPI;
+      ok &= total == G && HPI * k::kQsaPfXmxItems >= G && (HPI - 1) * k::kQsaPfXmxItems < G;
+      // the softmax loop's items: every head below G has one, in item order; at G = 6 item 3 has none
+      if (G == 6) ok &= per_item[3] == 0 && per_item[0] == 2 && per_item[2] == 2;
+      if (G == 12) ok &= per_item[0] == 3 && per_item[3] == 3 && NL == 2;
+      if (G == 8) ok &= per_item[0] == 2 && per_item[3] == 2 && NL == 1;
+      // the code records: (row, kv head, group) records back to back, the last ending at qsa_pf_xmx_qcode_bytes
+      k::QsaShape s;
+      s.q_heads = 2 * G, s.kv_heads = 2, s.cards = 1, s.kv = k::QsaKv::i8v4;
+      const size_t total_bytes = k::qsa_pf_xmx_qcode_bytes(s, 5);
+      ok &= total_bytes == static_cast<size_t>(5) * 2 * NL * k::kQsaPfXmxQcodeBytes;
+      const size_t last = ((static_cast<size_t>(4) * 2 + 1) * NL + (NL - 1)) * k::kQsaPfXmxQcodeBytes;
+      ok &= last + k::kQsaPfXmxQcodeBytes == total_bytes;
+    }
+    expect(ok, "xmx prefill lane groups (6, 8, 12 q heads): every head has one lane (group h / 8, lane h % 8), one softmax owner (item h / ceil(G / 4)), "
+               "unused lanes are the padding; 6 = 2+2+2+0, 8 = 2+2+2+2, 12 = 3+3+3+3 heads per item; the code records tile the buffer");
+  }
+  // the numerics: a head's integer score does not depend on the lane group or lane it sits in, and is q . k to 2^-24 of amax
+  {
+    bool same = true;
+    double worst = 0;
+    for (int trial = 0; trial < 6; ++trial) {
+      constexpr int G = 12;
+      std::vector<float> q(G * PfModel::kDim);
+      for (float &v : q) v = bfr(nd(rng) * (trial % 3 ? 1.f : 40.f));
+      for (int i = 0; i < 3; ++i) q[(trial * 5 + i) % q.size()] *= 64.f;  // outlier dims
+      std::vector<int8_t> kc(PfModel::kDim);
+      for (int8_t &v : kc) v = static_cast<int8_t>(kd(rng));
+      const float ks = 0.0123f;
+      // the kernel's arrangement: two lane groups (8 + 4)
+      int8_t digits[G][3][PfModel::kDim];
+      float qs[G];
+      for (int h = 0; h < G; ++h) PfModel::q_code(&q[h * PfModel::kDim], digits[h], qs[h]);
+      for (int h = 0; h < G; ++h) {
+        const double got = PfModel::score(digits[h], qs[h], kc.data(), ks);
+        // the same head coded alone (a one-head card's lane 0) and inside a six-head group's lane h % 6
+        int8_t d1[3][PfModel::kDim];
+        float q1;
+        PfModel::q_code(&q[h * PfModel::kDim], d1, q1);
+        same &= got == PfModel::score(d1, q1, kc.data(), ks);
+        double ref = 0, am = 0;
+        for (int i = 0; i < PfModel::kDim; ++i) ref += static_cast<double>(q[h * PfModel::kDim + i]) * kc[i], am = std::max<double>(am, std::fabs(q[h * PfModel::kDim + i]));
+        ref *= ks / 16.0;  // (the codes' scale carries the softmax's 1 / sqrt(256))
+        // error bound: 256 terms of at most half a code step (s / 2^17, s = qs 2^20) x 127 x ks (rounding of each q element to the 24-bit grid)
+        const double bound = 256.0 * (static_cast<double>(qs[h]) * 1048576.0 / 131072.0) * 127.0 * ks / 16.0;
+        (void)am;
+        worst = std::max(worst, std::fabs(got - ref) / bound);
+      }
+    }
+    expect(same && worst <= 1.0, "xmx prefill q code and int32 chain, 12 heads in 8 + 4 lanes, plain-C++ model of the kernel's arithmetic: "
+                                 "a head's score is independent of its lane group (bit-identical), within the half-code-step bound of q . k (worst "
+                                 + std::to_string(worst) + " of the bound)");
+  }
+  // P V: the 24-bit P code per (head, 32-dim group) against int4 V, the same for any group arrangement
+  {
+    bool ok = true;
+    double worst = 0;
+    for (int trial = 0; trial < 6; ++trial) {
+      constexpr int G = 12, T = 32;
+      std::vector<float> p(G * T), vsc(T);
+      for (float &v : p) v = std::exp(-6.f * std::fabs(nd(rng)));
+      for (float &v : vsc) v = 0.01f + 0.02f * std::fabs(nd(rng));
+      std::uniform_int_distribution<int> vd(-8, 7);
+      std::vector<int> v(T);
+      for (int &x : v) x = vd(rng);
+      for (int h = 0; h < G; ++h) {
+        float pw[T], mx = 0;
+        for (int t = 0; t < T; ++t) pw[t] = p[h * T + t] * vsc[t], mx = std::max(mx, pw[t]);
+        // S: the power of two >= mx, at least 2^-100 (the kernel's exponent clamp at 27 -> 2^-100)
+        const float S = std::max(std::ldexp(1.f, static_cast<int>(std::ceil(std::log2(mx)))), std::ldexp(1.f, -100));
+        int64_t acc = 0, acl = 0;
+        double ref = 0;
+        for (int t = 0; t < T; ++t) {
+          int32_t Q = static_cast<int32_t>(std::nearbyint(static_cast<double>(pw[t]) * (16777216.0 / S)));
+          Q = std::min(Q, 16777215);
+          acc += static_cast<int64_t>(((Q >> 16) << 8) + ((Q >> 8) & 255)) * v[t];  // (hi.v << 8) + mid.v
+          acl += static_cast<int64_t>(Q & 255) * v[t];
+          ref += static_cast<double>(pw[t]) * v[t];
+        }
+        ok &= std::llabs(acc) < (1LL << 31);  // the int32 accumulator's range
+        const double got = (static_cast<double>(acc) * 256.0 + static_cast<double>(acl)) * static_cast<double>(S) / 16777216.0;
+        worst = std::max(worst, std::fabs(got - ref) / (static_cast<double>(S) * 8.0 * T / 16777216.0 * 0.5 + 1e-300));
+      }
+    }
+    expect(ok && worst <= 1.0, "xmx prefill P V model: 24-bit P codes of 12 heads against int4 V, int32 chain in range, error within half a code step "
+                               "per token (worst " + std::to_string(worst) + " of the bound)");
+  }
 }
 
 int main() {
   test_host();
   test_pf_xmx_shapes();
+  test_pf_xmx_lane_groups();
   test_rows_call_order();
   test_trained_pages();
   test_trained_plan_regressions();

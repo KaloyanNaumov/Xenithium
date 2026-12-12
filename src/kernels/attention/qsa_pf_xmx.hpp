@@ -1,4 +1,4 @@
-// Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.cpp), for int8-v4 KV at 8 or 6 q heads per kv head.
+// Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.cpp), for int8-v4 KV at 6, 8 or 12 q heads per kv head.
 // qsa.cpp's attn_tpw routes the prefill's tiling here (kQsaPfTiles per work-group, no tree, no split by tokens) when
 // QsaScratch::prefill_attn is xmx; the decode keeps its own instance and bits. The partials are attn<KV, grp,
 // kQsaPfTiles>'s (sc.part: o, max, sum per (row, kv head, tile group, q head)), so merge folds them unchanged.

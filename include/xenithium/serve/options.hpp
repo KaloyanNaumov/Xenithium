@@ -71,7 +71,7 @@ struct Options {
   std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on two and four cards, w4a16 on one)
   std::string w8_expert_act = "bf16";  // qwen38 int8 experts: bf16 | int8, their activations while reading the prompt
   std::string prefill_dense = "w8a8-row";  // qwen38
-  // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 8 or 6 q heads per
+  // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 6, 8 or 12 q heads per
   // kv head on a card), and its rows per launch (a multiple of 64)
   std::string qsa_prefill = "simd";
   int qsa_prefill_rows = 64;

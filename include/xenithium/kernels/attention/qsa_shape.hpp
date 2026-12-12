@@ -55,16 +55,32 @@ struct QsaShape {
 };
 
 // ---- the prefill attention on integer XMX (qsa.hpp QsaPrefillAttn::xmx; src/kernels/attention/qsa_pf_xmx.cpp) ----
-// Its DPAS calls take a kv head's q heads in 8 lanes: a card's 8 q heads per kv head (Qwen4-35B-A3B on one / two cards)
-// or its 6 with lanes 6 and 7 zero (Flash-Next on four cards).
+// Its DPAS calls take q heads in lane groups of 8: head h is lane h % 8 of group h / 8, a group's unused lanes hold
+// zero codes. A card's 8 q heads per kv head (Qwen4-35B-A3B on one / two cards) are one group; its 6 (Flash-Next on four
+// cards) one group with lanes 6 and 7 zero; its 12 (Flash-Next on one / two cards) two groups, the second with 4 heads
+// (lanes 4 to 7 zero). Each group has its own q-code record and its own DPAS chain; the K codes are gathered once and
+// feed every group. The softmax state of head h lives with the work-group's item qsa_pf_xmx_owner (of four).
+// A new group size is one more entry of qsa_pf_xmx_heads and one more instance in qsa_attn_pf_xmx.
 inline constexpr int kQsaPfXmxLanes = 8;
-inline constexpr bool qsa_pf_xmx_heads(int lgrp) { return lgrp == kQsaPfXmxLanes || lgrp == 6; }
-// q's codes per (row, kv head) the xmx kernel reads (QsaScratch::xmx_qcodes): three int8 digits of 256 dims x 8 lanes,
-// then the lanes' 8 fp32 scales in a 64-byte slot. The same record at 6 heads (their q rows and partials stay 6 wide).
+inline constexpr int kQsaPfXmxItems = 4;  // work-items per work-group (they split the 256 dims of o and the heads' softmax)
+inline constexpr bool qsa_pf_xmx_heads(int lgrp) { return lgrp == 6 || lgrp == kQsaPfXmxLanes || lgrp == 12; }
+// lane groups of a card's lgrp q heads per kv head
+inline constexpr int qsa_pf_xmx_groups(int lgrp) { return (lgrp + kQsaPfXmxLanes - 1) / kQsaPfXmxLanes; }
+// q heads whose softmax state one work-item carries (the last items may carry fewer: 6 heads = 2 + 2 + 2 + 0)
+inline constexpr int qsa_pf_xmx_item_heads(int lgrp) { return (lgrp + kQsaPfXmxItems - 1) / kQsaPfXmxItems; }
+// the work-item that carries head h's softmax state, and the head's DPAS lane group and lane
+inline constexpr int qsa_pf_xmx_owner(int lgrp, int h) { return h / qsa_pf_xmx_item_heads(lgrp); }
+inline constexpr int qsa_pf_xmx_group_of(int h) { return h / kQsaPfXmxLanes; }
+inline constexpr int qsa_pf_xmx_lane_of(int h) { return h % kQsaPfXmxLanes; }
+// q's codes per (row, kv head, lane group) the xmx kernel reads (QsaScratch::xmx_qcodes): three int8 digits of 256 dims x
+// 8 lanes, then the lanes' 8 fp32 scales in a 64-byte slot. The same record at 6 heads (their q rows and partials stay 6
+// wide); a (row, kv head) has qsa_pf_xmx_groups(lgrp) of them, group-major.
 inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxLanes + 64;  // 6,208
-// The xmx kernel serves this card's shape: int8-v4 KV, 8 or 6 q heads per kv head, no split by tokens.
+// The xmx kernel serves this card's shape: int8-v4 KV, 6, 8 or 12 q heads per kv head, no split by tokens.
 inline bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && qsa_pf_xmx_heads(s.lgrp()) && s.kv_ways() == 1; }
 // Bytes of xmx_qcodes for `rows` rows on this card.
-inline size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kQsaPfXmxQcodeBytes; }
+inline size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) {
+  return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_groups(s.lgrp()) * kQsaPfXmxQcodeBytes;
+}
 
 }  // namespace xenithium::kernels
