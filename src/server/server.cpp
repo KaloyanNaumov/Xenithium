@@ -40,6 +40,7 @@
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -545,6 +546,14 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<uint64_t, std::pair<Gen*, size_t>> slots;  // engine id -> group, choice
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
+
+  // The Han mask's decisions (Config::cjk_mask): requests masked, and unmasked by the rule that said so.
+  static constexpr const char* kCjkRules[] = {"explicit", "default-off", "auto-latest-user-han", "auto-asked-chinese", "auto-prompt-han"};
+  std::atomic<uint64_t> cjk_on{0}, cjk_off[std::size(kCjkRules)] = {};
+  std::mutex cjk_log_mu;  // the rate limit of the log line: 5 per 10 s window, the excess counted
+  std::chrono::steady_clock::time_point cjk_window = {};
+  int cjk_logged = 0;
+  uint64_t cjk_suppressed = 0;
 
   std::string fingerprint;
 
@@ -1656,6 +1665,26 @@ struct Server::Impl final : core::EventSink {
       }
     }
     histogram("xenithium:step_seconds", "Wall time of each decode step (a speculative verify with its accept, or a plain step).", st.decode_step);
+    if (cfg.cjk_mask) {  // the Han mask: requests masked, requests it was off for by the rule that said so, the ids it denies
+      metric("xenithium:cjk_mask_requests_total", "counter", "Requests whose target picks are Han-masked (XEN_CJK_MASK).", static_cast<double>(cjk_on.load()));
+      const char* name = "xenithium:cjk_mask_off_total";
+      s += "# HELP ";
+      s += name;
+      s += " Requests the Han mask was off for, by the rule that said so (explicit, default-off, auto-latest-user-han, auto-asked-chinese, auto-prompt-han).\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (size_t k = 0; k < std::size(kCjkRules); ++k) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",rule=\"";
+        s += kCjkRules[k];
+        s += "\"}";
+        char b[48];
+        std::snprintf(b, sizeof(b), " %llu\n", static_cast<unsigned long long>(cjk_off[k].load()));
+        s += b;
+      }
+      if (cfg.cjk_mask_set) metric("xenithium:cjk_mask_denied_ids", "gauge", "Vocabulary ids the Han mask denies.", static_cast<double>(cfg.cjk_mask_set->counts.masked));
+    }
     metric("xenithium:prompt_tokens_computed_total", "counter", "Prompt tokens the model prefilled (prefix-cache hits not; a recompute after a preemption again).",
            static_cast<double>(st.prompt_tokens_computed));
     if (cfg.decode_floor)  // a gauge only when known: a scraper reads an absent series as no floor, never as 0 s
@@ -1816,6 +1845,50 @@ struct Server::Impl final : core::EventSink {
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
   // inline with prepare_threads 0. False: p.err is the answer.
+  // The request's Han mask (Config::cjk_mask): its own `cjk_mask` (top level, or in vllm_xargs as the vLLM line takes it; a bool,
+  // 0 / 1 or a word: else 400 with param cjk_mask) wins; else the launch default; else, in auto, the user's latest turn (a chat)
+  // or the prompt's tokens (no turns). With the mask off at the launch the field is checked and nothing more.
+  bool cjk_resolve(const Value& r, bool chat, const std::vector<int32_t>& prompt, core::SamplingParams& sp, ApiError& err) {
+    const Value* v = nullptr;
+    if (const Value* xa = r.get_object("vllm_xargs"))
+      if (const Value* x = xa->get("cjk_mask"); x && !x->is_null()) v = x;
+    if (!v)
+      if (const Value* x = r.get("cjk_mask"); x && !x->is_null()) v = x;
+    std::optional<bool> flag;
+    if (v) {
+      bool b = false;
+      if (!text::han::parse_flag(*v, b))
+        return err = {400, "cjk_mask must be a boolean (true/false, 1/0, on/off)", "BadRequestError", "cjk_mask"}, false;
+      flag = b;
+    }
+    if (!cfg.cjk_mask) return true;
+    const text::han::Decision d =
+        chat ? text::han::decide_chat(cfg.cjk_mask_default, flag, r.get("messages"))
+             : text::han::decide_prompt(cfg.cjk_mask_default, flag,
+                                        cfg.cjk_mask_set && cfg.cjk_mask_set->prompt_has_han(prompt.data(), prompt.size()));
+    sp.cjk_mask = d.mask;
+    if (d.mask) {
+      cjk_on.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    size_t k = 0;
+    while (k + 1 < std::size(kCjkRules) && std::string_view(kCjkRules[k]) != d.rule) ++k;
+    cjk_off[k].fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(cjk_log_mu);  // never the text: the rule and the kind of request
+    const auto now = std::chrono::steady_clock::now();
+    if (now - cjk_window >= std::chrono::seconds(10)) {
+      if (cjk_suppressed) std::fprintf(stderr, "server: CJK-MASK off, not listed in the last window: %llu\n", static_cast<unsigned long long>(cjk_suppressed));
+      cjk_window = now, cjk_logged = 0, cjk_suppressed = 0;
+    }
+    if (cjk_logged < 5) {
+      ++cjk_logged;
+      std::fprintf(stderr, "server: CJK-MASK off for a %s request: rule=%s\n", chat ? "chat" : "completion", d.rule);
+    } else {
+      ++cjk_suppressed;
+    }
+    return true;
+  }
+
   bool prepare(Prepared& p) {
     const auto t_prep = std::chrono::steady_clock::now();
     const bool chat = p.chat;
@@ -2114,6 +2187,7 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    if (!cjk_resolve(r, chat, prompt, sp, err)) return send_error(err);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)

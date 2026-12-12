@@ -184,6 +184,11 @@ struct Options {
   // auto | on | off: whether a chat request that sends neither enable_thinking nor reasoning_effort thinks (auto = the
   // chat format's default: on for every shipped model)
   std::string thinking = "auto";
+  // The Han mask (text/han_mask): the target's picks never take a Han token for the requests that get it. cjk_mask builds the
+  // set at the load and puts the mask in the step (off: nothing is built or launched); cjk_mask_default = what a request
+  // that sends no `cjk_mask` gets: auto (on, unless the user's latest turn has Han or asks for Chinese) | on | off.
+  bool cjk_mask = false;
+  std::string cjk_mask_default = "auto";
 
   // ---- serving loop ----
   bool warmup = true;

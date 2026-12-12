@@ -271,6 +271,36 @@ void test_unsupported() {
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
 }
 
+// The Han mask's two settings (the master switch and the default), their arches, their bindings.
+void test_cjk_mask() {
+  const st::Catalog &cat = st::catalog();
+  const st::Setting *mask = cat.find("XEN_CJK_MASK"), *def = cat.find("XEN_CJK_MASK_DEFAULT");
+  expect(mask && def && mask->flag == "--cjk-mask" && def->flag == "--cjk-mask-default" && mask->kind == st::Kind::toggle && def->kind == st::Kind::choice,
+         "cjk mask: the keys, the flags and the kinds");
+  if (!mask || !def) return;
+  expect(cat.default_of(*mask) == "0" && cat.default_of(*def) == "auto", "cjk mask: off at the master switch, auto as the default");
+  serve::Options o;
+  expect(!o.cjk_mask && o.cjk_mask_default == "auto", "cjk mask: the options start off, auto");
+  expect(mask->bind.set(o, "1") && o.cjk_mask && !mask->bind.set(o, "2") && !mask->bind.set(o, "on"), "cjk mask: a toggle is 0 or 1");
+  expect(def->bind.set(o, "off") && o.cjk_mask_default == "off" && def->bind.get(o) == "off", "cjk mask: the default round-trips");
+  std::string words;
+  for (const st::Choice &c : def->bounds.choices) words += std::string(c.value) + " ";
+  expect(words == "auto on off ", "cjk mask: the default's closed list is auto, on, off (" + words + ")");
+  expect(mask->output == st::Output::numerics && def->output == st::Output::numerics, "cjk mask: both change the output bits (inexact_settings lists them)");
+  for (const char *arch : {"qwen35", "qwen38", "flint", "llama"}) {
+    expect(unused_on(arch, "XEN_CJK_MASK", {{"XEN_CJK_MASK", "1"}}).empty() && unused_on(arch, "XEN_CJK_MASK_DEFAULT", {{"XEN_CJK_MASK", "1"}}).empty(),
+           std::string("cjk mask: ") + arch + " reads both");
+    const st::Report on = check_on(arch, {{"XEN_CJK_MASK", "1"}, {"XEN_CJK_MASK_DEFAULT", "on"}});  // (other findings: the bare values name no model)
+    expect(!finding_on(on, "XEN_CJK_MASK") && !finding_on(on, "XEN_CJK_MASK_DEFAULT"), std::string("cjk mask: ") + arch + " has no finding on the mask on");
+  }
+  for (const char *arch : {"glm53", "deepseek41"}) {  // a runtime without the kernel's hookup: a non-default value is refused
+    const st::Report r = check_on(arch, {{"XEN_CJK_MASK", "1"}});
+    const st::Finding *f = finding_on(r, "XEN_CJK_MASK");
+    expect(f && f->severity == st::Severity::error, std::string("cjk mask: ") + arch + " refuses XEN_CJK_MASK 1");
+    expect(!finding_on(check_on(arch, {{"XEN_CJK_MASK", "0"}}), "XEN_CJK_MASK"), std::string("cjk mask: ") + arch + " has no finding on the default 0");
+  }
+}
+
 void test_unread_flags() {
   const st::Values values = {{"XEN_ATTN_SELECT", "512"}, {"XEN_DECODE_ATTN", "fast"}, {"XEN_SLOTS", "4"}};
   const std::vector<std::string> given = {"XEN_ATTN_SELECT", "XEN_SLOTS"};
@@ -523,6 +553,7 @@ int main() {
   test_needs();
   test_refuses_and_warns();
   test_unsupported();
+  test_cjk_mask();
   test_unread_flags();
   test_moe_gguf_launch();
   test_flag_spelling();

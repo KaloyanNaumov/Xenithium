@@ -244,3 +244,13 @@ end running requests: whoever drains it stops it (the console's launcher when id
 - `/metrics` adds `xenithium:loop_seconds_total{phase="prefill|restore|decode|idle"}`, the `xenithium:step_seconds`
   histogram, `xenithium:prompt_tokens_computed_total` and, when the decode floor is known, the gauge
   `xenithium:decode_floor_seconds` (the stats' `decode_floor_ms` in seconds; absent otherwise).
+- The Han mask (`XEN_CJK_MASK` 1, off by default): a request may send `cjk_mask` (a boolean, 0 / 1 or one of `true`, `false`,
+  `on`, `off`, `yes`, `no`; also inside `vllm_xargs`, as the vLLM line takes it; anything else gets 400 with
+  `param: cjk_mask`) and it wins over `XEN_CJK_MASK_DEFAULT`. With `true` the target's picks of that request never take a
+  token that holds a Han character; the device still picks (no host copy of the logits). With `auto`, a chat request is
+  masked unless the user's latest message, in the user's own words (blocks an agent client injects into the turn are cut
+  first), carries Han or asks in words for Chinese; earlier turns, system and developer turns and tool rows never count. A
+  `/v1/completions` request in `auto` is masked unless its prompt tokens may carry Han. `/metrics` adds
+  `xenithium:cjk_mask_requests_total`, `xenithium:cjk_mask_off_total{rule="explicit|default-off|auto-latest-user-han|auto-asked-chinese|auto-prompt-han"}`
+  and the gauge `xenithium:cjk_mask_denied_ids`; the log names the rule of an unmasked request (never its text), at most five lines per ten seconds.
+  With the mask off at the launch the field is checked and ignored.

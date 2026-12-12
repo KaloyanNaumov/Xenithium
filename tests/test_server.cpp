@@ -34,6 +34,7 @@
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/http.hpp"
@@ -3271,12 +3272,14 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+  std::vector<bool> cjk;                                       // each submit's SamplingParams::cjk_mask
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      cjk.push_back(p.cjk_mask);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -4162,6 +4165,137 @@ void test_prefix_mark(const std::string &tokdir) {
   expect(ok, "server: a chat request's prefix mark is its last <|im_start|> (" + std::to_string(got.empty() ? -2 : got[0].second) + " of " + std::to_string(want) +
                  "; status " + std::to_string(st1) + " / " + std::to_string(st2) + ", " + std::to_string(got.size()) + " submits, token " + std::to_string(ims) +
                  "), a completion has none");
+}
+
+// The Han mask's server half (text/han_mask over HTTP): the per-request flag, the launch default, the auto rule on the chat
+// turns and the prompt tokens, the Responses field, the checks that hold with the mask off, the metrics.
+void test_cjk_mask(const std::string &tokdir) {
+  namespace han = xenithium::text::han;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const auto set = std::make_shared<const han::Mask>(han::build(tok, tok.vocab_size()));
+  // the byte-level test vocabulary holds one token per byte: the leads E4..E9 are cut leads of Han (E3 and EF stay open)
+  expect(set->counts.masked == 6 && set->denied(0xE4) && set->denied(0xE9) && !set->denied(0xE3) && !set->denied(0xEF) && !set->denied('a'),
+         "cjk mask: the byte-level vocabulary denies the six Han leads (" + std::to_string(set->counts.masked) + ")");
+
+  struct Setup {
+    core::StubConfig sc;
+    std::unique_ptr<core::StubEngine> stub;
+    std::unique_ptr<RecEngine> rec;
+    Running r;
+  };
+  auto launch = [&](Setup &s, bool on, han::Mode mode) {
+    s.sc.model.name = "test-model";
+    s.sc.model.max_model_len = 4096;
+    s.sc.script = tok.encode("The answer is 4.");
+    s.sc.eos_ids = {tok.token_id("<|im_end|>")};
+    s.sc.step_ms = 1;
+    s.sc.slots = 2;
+    s.stub = std::make_unique<core::StubEngine>(s.sc);
+    s.rec = std::make_unique<RecEngine>(*s.stub);
+    start_server(s.r, *s.rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &c) {
+      c.cjk_mask = on;
+      c.cjk_mask_default = mode;
+      if (on) c.cjk_mask_set = set;
+    });
+  };
+  auto chat_body = [](const std::string &user, const std::string &extra = "") {
+    json::Value m = json::Value::object();
+    m.set("role", json::Value::string("user"));
+    m.set("content", json::Value::string(user));
+    return "{\"messages\":[" + json::dump(m) + "],\"max_tokens\":4" + (extra.empty() ? "" : "," + extra) + "}";
+  };
+  // submits one request, returns its resolved flag (-1: not submitted) and the status
+  auto ask = [&](Setup &s, const std::string &path, const std::string &body, int &status) {
+    size_t before;
+    {
+      std::lock_guard<std::mutex> lk(s.rec->mu);
+      before = s.rec->cjk.size();
+    }
+    post(s.r.base + path, body, &status);
+    std::lock_guard<std::mutex> lk(s.rec->mu);
+    return s.rec->cjk.size() == before + 1 ? static_cast<int>(s.rec->cjk.back()) : -1;
+  };
+  const std::string bg = "Здравей, как си?", zh = "用中文解释", asked = "Напиши го на китайски", en_ask = "Please translate this into Chinese.";
+
+  {  // auto (the launch default)
+    Setup s;
+    launch(s, true, han::Mode::automatic);
+    int st = 0;
+    expect(ask(s, "/v1/chat/completions", chat_body(bg), st) == 1 && st == 200, "cjk mask: auto, a Bulgarian turn is masked");
+    expect(ask(s, "/v1/chat/completions", chat_body("What is a hash table?"), st) == 1, "cjk mask: auto, an English turn is masked");
+    expect(ask(s, "/v1/chat/completions", chat_body(zh), st) == 0 && st == 200, "cjk mask: auto, a turn with Han is not");
+    expect(ask(s, "/v1/chat/completions", chat_body(asked), st) == 0, "cjk mask: auto, a Bulgarian ask for Chinese is not");
+    expect(ask(s, "/v1/chat/completions", chat_body(en_ask), st) == 0, "cjk mask: auto, an English ask for Chinese is not");
+    expect(ask(s, "/v1/chat/completions", chat_body("Don't answer in Chinese."), st) == 1, "cjk mask: auto, talk about Chinese is masked");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg + "\n\n<memory-context>\n- 蒙 leaked\n</memory-context>"), st) == 1, "cjk mask: auto, Han inside a recalled-memory fence is masked");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":false"), st) == 0, "cjk mask: the request's false wins");
+    expect(ask(s, "/v1/chat/completions", chat_body(zh, "\"cjk_mask\":true"), st) == 1, "cjk mask: the request's true wins over Han");
+    expect(ask(s, "/v1/chat/completions", chat_body(asked, "\"cjk_mask\":\"on\""), st) == 1, "cjk mask: a word spelling");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":0"), st) == 0, "cjk mask: 0");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"vllm_xargs\":{\"cjk_mask\":false}"), st) == 0, "cjk mask: vllm_xargs.cjk_mask");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"vllm_xargs\":{\"cjk_mask\":false},\"cjk_mask\":true"), st) == 0,
+           "cjk mask: vllm_xargs first, as the vLLM line reads it");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":null"), st) == 1, "cjk mask: null = absent");
+    for (const char *bad : {"\"cjk_mask\":\"maybe\"", "\"cjk_mask\":2", "\"cjk_mask\":[true]", "\"vllm_xargs\":{\"cjk_mask\":\"x\"}"}) {
+      const int flag = ask(s, "/v1/chat/completions", chat_body(bg, bad), st);
+      expect(flag == -1 && st == 400, std::string("cjk mask: 400 for ") + bad);
+    }
+    {
+      int st2 = 0;
+      const json::Value v = post(s.r.base + "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":\"maybe\""), &st2);
+      const json::Value *e = v.get_object("error");
+      const std::string *param = e ? e->get_string("param") : nullptr;
+      expect(st2 == 400 && param && *param == "cjk_mask", "cjk mask: the 400 names param cjk_mask");
+    }
+    // no chat turns: the prompt tokens decide in auto
+    expect(ask(s, "/v1/completions", "{\"prompt\":\"hello there\",\"max_tokens\":4}", st) == 1, "cjk mask: auto, a completion with a plain prompt is masked");
+    expect(ask(s, "/v1/completions", "{\"prompt\":\"说 用中文解释\",\"max_tokens\":4}", st) == 0, "cjk mask: auto, a completion whose prompt has Han is not");
+    expect(ask(s, "/v1/completions", "{\"prompt\":\"说 用中文解释\",\"max_tokens\":4,\"cjk_mask\":true}", st) == 1, "cjk mask: a completion's flag wins");
+    expect(ask(s, "/v1/responses", "{\"input\":\"Здравей\",\"max_output_tokens\":4,\"cjk_mask\":false}", st) == 0 && st == 200, "cjk mask: the Responses field");
+    expect(ask(s, "/v1/responses", "{\"input\":\"Здравей\",\"max_output_tokens\":4}", st) == 1, "cjk mask: Responses, auto");
+    const std::string m = xenithium::http::request("GET", s.r.base + "/metrics", "", 30).body;
+    auto count_of = [&](const std::string &name) {
+      const size_t at = m.find("\n" + name);
+      if (at == std::string::npos) return -1.0;
+      const size_t sp = m.find(' ', at + 1);
+      return std::strtod(m.c_str() + sp + 1, nullptr);
+    };
+    expect(count_of("xenithium:cjk_mask_requests_total{model_name=\"test-model\"}") == 10, "cjk mask: /metrics counts the masked requests (" +
+                                                                                                  std::to_string(count_of("xenithium:cjk_mask_requests_total{model_name=\"test-model\"}")) + ")");
+    expect(count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"explicit\"}") == 5 &&
+               count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-latest-user-han\"}") == 1 &&
+               count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-asked-chinese\"}") == 2 &&
+               count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-prompt-han\"}") == 1 &&
+               count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"default-off\"}") == 0,
+           "cjk mask: /metrics counts the unmasked ones by rule");
+    expect(count_of("xenithium:cjk_mask_denied_ids{model_name=\"test-model\"}") == 6, "cjk mask: /metrics reports the denied ids");
+  }
+  {  // the launch default on / off
+    Setup s_on, s_off;
+    launch(s_on, true, han::Mode::on);
+    launch(s_off, true, han::Mode::off);
+    int st = 0;
+    expect(ask(s_on, "/v1/chat/completions", chat_body(zh), st) == 1 && ask(s_on, "/v1/chat/completions", chat_body(asked), st) == 1, "cjk mask: default on masks a Han turn and an ask");
+    expect(ask(s_on, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":false"), st) == 0, "cjk mask: default on, the request's false wins");
+    expect(ask(s_on, "/v1/completions", "{\"prompt\":\"说 用中文解释\",\"max_tokens\":4}", st) == 1, "cjk mask: default on, a completion with Han");
+    expect(ask(s_off, "/v1/chat/completions", chat_body(bg), st) == 0, "cjk mask: default off masks nothing");
+    expect(ask(s_off, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":true"), st) == 1, "cjk mask: default off, the request's true wins");
+    const std::string m = xenithium::http::request("GET", s_off.r.base + "/metrics", "", 30).body;
+    expect(m.find("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"default-off\"} 1") != std::string::npos, "cjk mask: default-off is counted by its rule");
+  }
+  {  // off at the launch: the field is checked, nothing is resolved, no series
+    Setup s;
+    launch(s, false, han::Mode::automatic);
+    int st = 0;
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":true"), st) == 0 && st == 200, "cjk mask: master off, a request's true is ignored");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg), st) == 0, "cjk mask: master off, no request is masked");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":\"maybe\""), st) == -1 && st == 400, "cjk mask: master off, a bad value still gets 400");
+    const std::string m = xenithium::http::request("GET", s.r.base + "/metrics", "", 30).body;
+    expect(m.find("xenithium:cjk_mask") == std::string::npos, "cjk mask: master off, no cjk_mask series");
+  }
 }
 
 void test_server(const std::string &tokdir) {
@@ -6122,6 +6256,7 @@ int main() {
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
+  test_cjk_mask(dir);
   test_context_error(dir);
   test_images(dir);
   test_responses(dir);
