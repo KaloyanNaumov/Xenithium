@@ -198,6 +198,23 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
   mo.rank_file = o.hot_rank;  // read when it exists (the placement), recorded while serving
+  {  // the expert planner: vLLM's --enable-eplb and --eplb-config, mapped onto the exchange (model/expert_planner.hpp)
+    model::EplbConfig ec;
+    std::string eerr;
+    if (!model::parse_eplb_config(o.eplb_config, ec, eerr)) throw serve::OptionError(backend_rule(BackendRule::experts), eerr);
+    if (o.enable_eplb && o.expert_exchange != "on")
+      throw serve::OptionError(backend_rule(BackendRule::experts),
+                               "--enable-eplb is the expert planner on and --expert-exchange off is it off: give one of them");
+    if (!ec.state_path.empty()) mo.rank_file = ec.state_path;  // --eplb-config state_path: the ranking file, in place of --hot-rank's
+    if (ec.window_size > 0) mo.exchange_half_life = ec.window_size / 2.0;
+    if (ec.step_interval > 0) mo.exchange_period = ec.step_interval;
+    if (ec.max_moves_per_rank > 0) mo.exchange_max_moves = ec.max_moves_per_rank;
+    if (ec.tier_hysteresis > 0) mo.exchange_hysteresis = ec.tier_hysteresis;
+    mo.exchange_min_gain = ec.move_min_gain;
+    mo.exchange_global = ec.scope == model::PlanScope::global;
+    mo.exchange_round_mib = ec.round_mib;
+    mo.exchange_log = ec.log_balancedness;
+  }
   mo.moe_cpu.mode = o.moe_cpu;  // the decode MoE's CPU path for cold experts
   mo.moe_cpu.threads = o.moe_cpu_threads;
   mo.moe_cpu.pct = o.moe_cpu_pct;
@@ -417,7 +434,7 @@ class Backend final : public serve::Backend {
       for (int i = 0; i < m.rope_tiers(); ++i) tiers.emplace_back(m.rope_tier_limit(i), m.rope_tier_factor(i));
       serve::log_rope_tiers(tiers);
     }
-    serve::log_ranking(m.ranking(), o_.hot_rank);
+    serve::log_ranking(m.ranking(), m.ranking() ? m.ranking()->path() : o_.hot_rank);
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());  // --moe-cpu
     std::fprintf(stderr, "server: KV lending %s\n", ls.kv_lend.c_str());  // --kv-lend
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());  // --expert-exchange

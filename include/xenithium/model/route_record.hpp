@@ -45,6 +45,8 @@ class RouteRecord {
   // (status has it; the scores are kept and the next save tries again).
   bool save();
   int64_t periods() const { return periods_; }  // folds with reads since construction
+  int64_t saves() const { return saves_; }       // files written
+  double since_save_s() const;                   // seconds since the last file written; -1 none yet
   double pending() const;  // reads not folded yet
 
  private:
@@ -56,8 +58,9 @@ class RouteRecord {
   std::vector<double> score_, period_;
   std::vector<uint32_t> seen_;
   uint32_t stamp_ = 0;
-  int64_t periods_ = 0;
-  std::chrono::steady_clock::time_point t_;
+  int64_t periods_ = 0, saves_ = 0;
+  std::chrono::steady_clock::time_point t_, written_{};
+  bool wrote_ = false;
 };
 
 }  // namespace xenithium:model

@@ -59,7 +59,7 @@ xenithium_host(xenithium_eval)
 target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
-  model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/row_cache.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
+  model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/row_cache.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/expert_planner.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
   model/weights_id.cpp  # GET /v1/models/{id} weights_id
   model/kv_offload_plan.cpp  # --kv-offloading-size / --kv-transfer-config, vLLM's shape
   model/kv_spill.cpp  # the KV offload store (plain file I/O; include/xenithium/model/kv_spill.hpp), b-line's

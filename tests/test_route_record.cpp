@@ -46,6 +46,7 @@ int main() {
   {  // a first run: no file; counts, then the first save creates it (and its folder)
     RouteRecord r(L, E, file, 0.05);
     CHECK(r.ok() && !r.loaded() && !fs::exists(file), "no file: not loaded, nothing written yet (%s)", r.status().c_str());
+    CHECK(r.saves() == 0 && r.since_save_s() < 0, "nothing written yet: no saves, no age");
     const int32_t a[] = {1, 2, 2, 1, 7, -1, 9};  // two rows naming 1 and 2: one read each; out-of-range ids ignored
     r.add_step(0, a, 7);
     const int32_t b[] = {2, 3};
@@ -59,8 +60,10 @@ int main() {
     const auto c = xenithium::model::read_route_counts(file, L, E);
     CHECK(near(c[1], 1) && near(c[2], 2) && near(c[3], 1) && near(c[7], 1) && near(c[2 * E + 2], 1) && near(c[2 * E + 3], 1) && near(c[E + 1], 0),
           "the file holds the period's reads (layer 0: e1 1, e2 2, e3 1, e7 1; layer 2: e2, e3 1)");
+    CHECK(r.saves() == 1 && r.since_save_s() >= 0 && r.since_save_s() < 5, "one file written: saves 1, age counted (the expert planner's state series)");
     const auto t0 = fs::last_write_time(file);
     CHECK(r.save() && fs::last_write_time(file) == t0 && r.periods() == 1, "an idle period: no decay, no write");
+    CHECK(r.saves() == 1, "an idle period writes nothing: still one save");
     // a period with reads: the old scores decay once
     const int32_t e[] = {5};
     r.add_step(1, e, 1);

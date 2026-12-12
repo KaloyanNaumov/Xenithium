@@ -47,6 +47,7 @@
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/arch/qwen38/pf_merge.hpp"
 #include "xenithium/model/route_counts.hpp"
+#include "xenithium/model/expert_planner.hpp"
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
@@ -395,7 +396,18 @@ struct ModelOptions {
   int exchange_spares = 32;     // spare VRAM blobs per card: the most exchanges per round
   int exchange_period = 4;      // decode steps between rounds
   int exchange_budget = 16;     // exchanges per layer per round
-  double exchange_decay = 0.98;  // score decay per round
+  // The expert planner (model/expert_planner.hpp; --eplb-config, vLLM's keys): the measured load halves every
+  // exchange_half_life decode steps; a round makes at most exchange_max_moves swaps (0 = the spare blobs) and, with
+  // exchange_round_mib, copies at most that much per card; a swap needs the cold expert's load past the hot one's x
+  // exchange_hysteresis and the hit ratio up by exchange_min_gain (a fraction of the window's reads). exchange_global:
+  // the swaps go over all layers (a layer's hot count may move); false: each layer keeps its hot count.
+  double exchange_half_life = 137;
+  int exchange_max_moves = 0;
+  int64_t exchange_round_mib = 0;
+  double exchange_hysteresis = 1.25;
+  double exchange_min_gain = 0;
+  bool exchange_global = false;
+  bool exchange_log = false;    // one log line per round that moved experts
   // Pinned host memory for the prefix cache's snapshots (GiB over both cards; 0 = none). One snapshot = a slot's state
   // outside its KV pages: snap_bytes.
   double snap_gib = 0;
@@ -621,6 +633,7 @@ class Model {
     i.rounds = static_cast<uint64_t>(x_st_.rounds), i.swaps = static_cast<uint64_t>(x_st_.swaps), i.deferred = static_cast<uint64_t>(x_st_.deferred);
     i.bytes_in = static_cast<uint64_t>(x_st_.bytes_in), i.bytes_out = static_cast<uint64_t>(x_st_.bytes_out);
     i.hot_experts = static_cast<uint64_t>(x_st_.hot_experts), i.experts = static_cast<uint64_t>(x_st_.experts);
+    i.plan = plan_info_;
     return i;
   }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only
@@ -1333,7 +1346,8 @@ class Model {
   // ones left (copy queue; a lent slot gets the hot blob too, on the compute queue), 3 the hot experts' entries to their
   // host slot (or lent slot) and their VRAM slots to the spares. lend_pos_ = lend_cand_'s index of a blob, -1 none.
   struct XSwap {
-    int layer, hot, cold;
+    int layer, hot, cold;  // `layer` is the cold expert's; hlayer the hot one's (the same unless the planner's scope is global)
+    int hlayer;
     uint8_t *spare[kMaxCards], *host[kMaxCards], *vram[kMaxCards];
   };
   struct XUpd {  // one table entry (pinned; read by the update launch)
@@ -1347,14 +1361,27 @@ class Model {
   void exchange_step_stage2();
   void exchange_quiesce(bool finish_stage1);
   void exchange_apply(int c, const XUpd *u, int n);  // the entries (and cold flags) on card c's compute queue
-  std::unique_ptr<model::Placement> xpl_;
+  // The expert planner: the measured load (every decode step's reads, also with the exchange off) and the hot set's
+  // planner (xpn_, with the exchange on). load_tick() folds the cards' read counters into the load once a period and
+  // builds the planner's view for the stats about once a second.
+  void load_setup(const ModelOptions &opt, const std::vector<double> *rank);
+  void load_tick();
+  std::shared_ptr<const core::ExpertPlanInfo> plan_info() const;
+  std::unique_ptr<model::ExpertLoad> load_;
+  std::unique_ptr<model::ExpertPlanner> xpn_;
+  std::vector<uint8_t> hot_flags() const;  // [layer][expert] now, from the store
+  std::vector<int64_t> card_budgets_;      // blobs each card's VRAM plan could hold hot (set at load)
+  int64_t ld_step_ = 0;
+  std::vector<uint32_t> ld_seen_;
+  std::chrono::steady_clock::time_point ld_info_t_{};
+  std::shared_ptr<const core::ExpertPlanInfo> plan_info_;
+  uint64_t xp_round_moves_ = 0, xp_round_bytes_ = 0;
   std::vector<XSwap> xr_;
   int xr_stage_ = 0;
   int64_t x_step_ = 0;
   std::vector<uint8_t *> x_spare_[kMaxCards];
   std::vector<uint8_t *> x_spare_mem_[kMaxCards];  // the spares' own allocations (released at exit)
   XUpd *x_upd_[kMaxCards] = {};  // pinned [2][spares]: stage 2's and stage 3's entries
-  std::vector<uint32_t> x_seen_;
   std::vector<int> lend_pos_;
   ExchangeStats x_st_;
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's

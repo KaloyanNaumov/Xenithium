@@ -84,6 +84,8 @@ struct Options {
   std::string kv_lend_pressure = "kv";  // qwen38: kv | lru | idle (core:BatchConfig:lend_pressure)
   double kv_lend_grace_s = 60;  // qwen38: with idle, parked at least this long
   std::string expert_exchange = "on";  // qwen38: the hot experts follow the decode traffic while serving (on|off)
+  bool enable_eplb = false;  // qwen38: vLLM's --enable-eplb (given = the expert planner on; refused beside --expert-exchange off)
+  std::string eplb_config;  // qwen38: vLLM's --eplb-config JSON, a subset (model/expert_planner.hpp parse_eplb_config)
 
   // ---- weights ----
   std::string lm_head = "auto";  // auto | int8 | int4 | int4-rescore

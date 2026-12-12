@@ -362,7 +362,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_EXPERT_EXCHANGE", .flag = "--expert-exchange", .label = "Hot experts follow the traffic", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kExpertExchangeChoices}, .bind = bind<&serve::Options::expert_exchange>(), .value_hint = "on|off",
      .needs = {Capability::expert_tiering},
-     .brief = "qwen38 with experts that do not all fit in VRAM (TP1 / TP2): the experts kept in VRAM follow what is being generated now. Every few "
+     .brief = "qwen38 with experts that do not all fit in VRAM (any card count, once `--hot` or the VRAM leaves some cold): the experts kept in VRAM follow what is being generated now. Every few "
          "decode steps the most-read experts left in host memory change places with the least-read ones in VRAM, copied in the background while "
          "the cards generate.\n"
          "\n"
@@ -371,7 +371,32 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives: + decode speed when the traffic differs from what the ranking was recorded on, more with more streams.\n"
          "Takes: - 32 experts' worth of VRAM per card (the spare slots the copies land in), - a little PCIe traffic beside the cold reads.\n"
-         "Output: identical. Off by itself on four cards (every expert in VRAM) and with the MoE CPU path."},
+         "Output: identical. Off by itself when every expert is in VRAM (the usual case on four cards) and with the MoE CPU path. The load is measured either way: `GET /xenithium/v1/experts`."},
+    {.key = "XEN_ENABLE_EPLB", .flag = "--enable-eplb", .label = "Expert planner on (vLLM's name)", .group = Group::capacity, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::enable_eplb>(), .presence_flag = true, .value_hint = "0|1", .needs = {Capability::expert_tiering}, .hidden = true,
+     .brief = "qwen38, vLLM's flag for expert-parallel load balancing: the expert planner on. The planner measures how often each expert is read, "
+         "keeps that load in a decayed window, saves it to the ranking file (`--hot-rank`) and, with cold experts, moves the most-read ones into "
+         "VRAM while serving (`--expert-exchange on`, the default). So the flag changes nothing by itself: it is accepted so a vLLM command line "
+         "runs, and refused beside `--expert-exchange off`. Tune it with `--eplb-config`."},
+    {.key = "XEN_EPLB_CONFIG", .flag = "--eplb-config", .label = "Expert planner settings (JSON)", .group = Group::capacity, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::eplb_config>(), .value_hint = "JSON", .needs = {Capability::expert_tiering},
+     .unsupported = Unsupported::refused, .output = Output::same,
+     .brief = "qwen38, vLLM's `--eplb-config` as a subset: the expert planner's JSON.\n"
+         "\n"
+         "`window_size`  decode steps the load window holds: a read's weight halves every window_size / 2 steps (default 274)\n"
+         "`step_interval`  decode steps between rounds (default 4)\n"
+         "`max_moves_per_rank`  the most swaps one round makes (default: the spare blobs the VRAM plan holds)\n"
+         "`move_min_gain`  a swap must raise the share of reads served from VRAM by this fraction, 0 to 1 (default 0)\n"
+         "`tier_hysteresis`  a cold expert replaces a hot one when its load passes the hot one's times this (default 1.25)\n"
+         "`state_path`  the ranking file the load is saved to every 60 s of decoding and at exit, and read at the next start (in place of `--hot-rank`)\n"
+         "`log_balancedness`  one log line per round that moved experts\n"
+         "`policy` `\"incremental\"`, `use_async` `true`, `num_redundant_experts` `0`: the only values this build has; others are refused\n"
+         "This engine's own: `xen_scope` `\"layer\"` (each layer keeps its hot count, the default) or `\"global\"` (one budget over all layers: a layer "
+         "whose hot experts nobody reads gives its slots to another layer), `xen_round_mib` (the most one card copies in one direction per round; "
+         "0 = no cap).\n"
+         "Any other key is refused with the list above. The placement is the same on every card (one set; a card with more free VRAM than the "
+         "smallest one leaves the difference unused: `GET /xenithium/v1/experts` shows it).\n"
+         "Metrics: `xenithium:expert_*`; the load and the placement: `GET /xenithium/v1/experts`."},
     // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
     {.key = "XEN_WAIT_WARM_S", .flag = "--wait-warm", .label = "Wait for the cold-expert warm read", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0}, .bind = bind<&serve::Options::wait_warm_s>(), .unit = "s", .value_hint = "S", .hidden = true,

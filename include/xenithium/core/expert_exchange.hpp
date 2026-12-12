@@ -3,8 +3,41 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace xenithium::core {
+
+// The expert planner's view (model/expert_planner.hpp): the measured load and where the hot set stands against it. Built
+// by the model about once a second while it decodes, shared (const) with the stats; the server renders it as the
+// xenithium:expert_* gauges and as GET /xenithium/v1/experts. Present whenever the load is measured (also with the
+// exchange off, and with every expert in VRAM).
+struct ExpertPlanInfo {
+  int layers = 0, experts = 0, cards = 0;
+  bool exchange = false;                  // the live exchange moves experts (otherwise the set placed at load stays)
+  std::string scope, layout;              // "layer" | "global"; "shared"
+  double window_steps = 0, window_reads = 0;  // decode steps the load holds / its reads (decayed)
+  double half_life = 0;                   // steps
+  double hit_ratio = 0, hit_ratio_best = 0;   // reads that hit VRAM now / the best set of this size would
+  int64_t hot_now = 0, hot_total = 0;     // experts in VRAM (all layers) / all routed experts
+  std::vector<int64_t> budget_blobs;      // per card: what its VRAM could hold hot (the VRAM plan)
+  int64_t shared_budget = 0, unused_blobs = 0;  // the shared layout's (the smallest card's) and what the richer cards leave
+  size_t stride = 0;                      // bytes of one blob on a card
+  std::vector<double> layer_reads, layer_hit;   // [layer]
+  std::vector<int> layer_hot;             // [layer]
+  std::vector<std::pair<int64_t, double>> curve;  // (hot count, best hit ratio): the marginal value of VRAM
+  int64_t hot_for_95 = 0, hot_for_99 = 0;       // hot counts that would reach those hit ratios
+  uint64_t round_moves = 0, round_bytes = 0;    // the last round that moved experts
+  uint64_t rounds = 0;                    // planner rounds run
+  std::string state_path;                 // the ranking file; empty = not recorded
+  bool state_loaded = false;              // the load was seeded from it
+  uint64_t state_saves = 0;
+  double state_age_s = -1;                // since the last save; -1 never
+  std::vector<float> loads;               // [layer][experts] the decayed reads
+  std::vector<uint8_t> hot;               // [layer][experts] flags
+};
 
 struct ExpertExchangeInfo {
   bool on = false;                                // the exchange is running (ModelOptions::exchange and its plan held)
@@ -13,6 +46,7 @@ struct ExpertExchangeInfo {
   uint64_t deferred = 0;                          // rounds put off (a split prompt call in flight, or the copies not done)
   uint64_t bytes_in = 0, bytes_out = 0;           // blob bytes copied host -> cards and cards -> host, all cards, cumulative
   uint64_t hot_experts = 0, experts = 0;          // experts in VRAM now / all routed experts (layers x experts per layer)
+  std::shared_ptr<const ExpertPlanInfo> plan;     // the planner's view; null while no load is measured
 };
 
 }  // namespace xenithium::core

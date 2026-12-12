@@ -45,6 +45,10 @@ void RouteRecord::add_counts(const std::vector<double> &delta) {
 
 bool RouteRecord::due() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_).count() >= every_s_; }
 
+double RouteRecord::since_save_s() const {
+  return wrote_ ? std::chrono::duration<double>(std::chrono::steady_clock::now() - written_).count() : -1.0;
+}
+
 double RouteRecord::pending() const {
   double s = 0;
   for (double v : period_) s += v;
@@ -64,6 +68,9 @@ bool RouteRecord::save() {
     const std::string tmp = path_ + ".tmp";
     write_route_counts(tmp, L_, E_, score_);
     std::filesystem::rename(tmp, p);
+    ++saves_;
+    wrote_ = true;
+    written_ = std::chrono::steady_clock::now();
     status_ = "ranking " + path_;
     return true;
   } catch (const std::exception &e) {

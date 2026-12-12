@@ -39,6 +39,7 @@
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/expert_exchange_metrics.hpp"
+#include "xenithium/server/expert_plan_view.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
 #include "xenithium/server/spec_metrics.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
@@ -1192,19 +1193,21 @@ struct Server::Impl final : core::EventSink {
 
   api::ServerView view() { return {.cfg = cfg, .model = engine.model(), .state = state, .started_at_ms = started_at_ms, .keys = keys.mode()}; }
 
-  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain.
+  // GET /xenithium/v1/{status,config,stats,experts,events,requests}, POST /xenithium/v1/drain.
   void handle_console(Conn* c, const http::Request& req) {
     const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET";
     const std::string_view route = std::string_view(req.path).substr(kConsolePrefix.size());
     const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
     if (route == "drain") return req.method == "POST" ? drain(c, req) : send_error(c, wrong_method, ka);
-    if (route != "status" && route != "config" && route != "stats" && route != "events" && route != "requests")
+    if (route != "status" && route != "config" && route != "stats" && route != "experts" && route != "events" && route != "requests")
       return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
     if (!get) return send_error(c, wrong_method, ka);
     if (route == "status") return send_json(c, 200, json::dump(api::status_body(view(), engine.stats(), api::unix_ms())), ka, head);
     if (route == "config") return send_json(c, 200, json::dump(api::config_body(view())), ka, head);
     if (route == "stats") return send_json(c, 200, json::dump(api::stats_body(view(), engine.stats(), api::unix_ms())), ka, head);
     if (route == "requests") return requests(c, req, head);
+    // GET /xenithium/v1/experts[?detail=1]: the expert planner's view (read only): the measured load, the hot set, the budget
+    if (route == "experts") return send_json(c, 200, json::dump(expert_plan_json(engine.stats(), req.query.find("detail=1") != std::string::npos)), ka, head);
     open_events_stream(c, req, head);
   }
 
@@ -1659,6 +1662,7 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.kv_capacity_errors));
     append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
     append_expert_exchange_metrics(s, st, label);  // xenithium:expert_exchange_*, xenithium:experts_* with the exchange on
+    append_expert_plan_metrics(s, st, label);  // xenithium:expert_* (the measured load and the hot set's hit ratio) whenever the load is measured
     if (st.ple_cache.on) {
       metric("xenithium:ple_cache_hits_total", "counter", "N-gram table rows the row cache held when a step asked for them.", static_cast<double>(st.ple_cache.hits));
       metric("xenithium:ple_cache_misses_total", "counter", "N-gram table rows the row cache did not hold (read from the drive).", static_cast<double>(st.ple_cache.misses));
