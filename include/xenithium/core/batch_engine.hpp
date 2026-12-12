@@ -9,7 +9,9 @@
 //   3. one prefill call for the admitted request with the fewest prompt tokens left (shortest
 //      remaining first, so prompts finish one after another instead of all at the end).
 //      While other requests decode, the call is sized to the stall budget (prefill_stall_ms): the
-//      decoding streams wait at most about that long per loop. A request whose prompt completes
+//      decoding streams wait at most about that long per loop. With max_num_batched_tokens the call is instead
+//      the loop's token budget less the decode rows, and with max_num_partial_prefills above 1 the prompts in flight
+//      take the calls in turn (core/prefill_plan.hpp). A request whose prompt completes
 //      gets its first token from that call and joins this loop's step (4). A short prompt's single call
 //      predicted longer than prefill_part_ms while others decode runs in parts of whole layers, one part per loop;
 //   4. one shared decode step over every request that has a token to feed (one row each); with a
@@ -440,6 +442,15 @@ struct BatchConfig {
   // (ms), from a cost model (fixed + per row) fitted to the engine's own recent prefill calls.
   // 0 = off: full prefill_chunk calls always.
   double prefill_stall_ms = 0;
+  // vLLM's chunked-prefill knobs, over the same loop (core/prefill_plan.hpp). While any request decodes, a prefill call
+  // takes max_num_batched_tokens less the rows of the loop's decode step (a token and its drafts per stream), whole
+  // quanta, and replaces the stall budget's time sizing. 0 = off: prefill_stall_ms sizes the call.
+  int max_num_batched_tokens = 0;
+  // The prompts in flight at once: this many (the ones with the fewest tokens left) take the calls in turn, the one
+  // served longest ago first. 1 = the prompt with the fewest tokens left runs to its end.
+  int max_num_partial_prefills = 1;
+  // A prompt longer than this takes at most this many rows per call beside decoding. 0 = off.
+  int long_prefill_token_threshold = 0;
   // While any request decodes, a prompt prefilled in one call (it fits the call: a short
   // prompt) whose call is predicted longer than this (ms) runs in parts of whole layers with a decode
   // step between them (bit-identical to one call; its first token comes those steps later). Longer
@@ -645,6 +656,7 @@ class BatchEngine final : public Engine {
     std::vector<int32_t> drafts;           // speculative: the drafts for the next step
     std::vector<int> tree;  // their parent rows when they are a tree (StepModel::draft_parents)
     clock::time_point t_submit, t_admit;
+    uint64_t pf_served = 0;            // the loop stamp of this request's last prefill call (pf_seq_); prompts in flight rotate on it
     RequestFacts fx;                   // what it alone saw (core/request_facts.hpp): plain counters, the engine thread's, sent on its last event
     clock::time_point t_first{};       // XEN_REQ_LOG: its first emitted token
     size_t cached = 0;                 // prompt tokens continued from the prefix cache (first event, XEN_REQ_LOG)
@@ -942,6 +954,7 @@ class BatchEngine final : public Engine {
   std::vector<float> cand_vals_;
   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)
   bool pf_skipped_ = false;  // the last call's sample was left out of the fit (record_prefill)
+  uint64_t pf_seq_ = 0;      // prefill calls started (stamps Req::pf_served)
   struct PfPending {  // a prefill call split into parts
     bool active = false;
     uint64_t id = 0;   // its request

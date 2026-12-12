@@ -1,4 +1,5 @@
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/prefill_plan.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -2783,10 +2784,12 @@ void BatchEngine::loop() {
       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
       size_t best = active_.size();
       bool decoding = false;
+      int dec_rows = 0;  // the rows the loop's decode step carries: a token and its drafts per decoding request
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) {
           decoding |= r.next >= 0;
+          if (r.next >= 0) dec_rows += 1 + static_cast<int>(r.drafts.size());
           continue;
         }
         if (best == active_.size()) best = i;
@@ -2795,6 +2798,20 @@ void BatchEngine::loop() {
           const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
           if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
         }
+      }
+      // --max-num-partial-prefills above 1: the prompts in flight take the calls in turn (core/prefill_plan.hpp)
+      const pfplan::Policy pfp{cfg_.max_num_batched_tokens, cfg_.max_num_partial_prefills, cfg_.long_prefill_token_threshold,
+                               std::max(1, m_.prefill_chunk()), kPfQuantum};
+      if (best < active_.size() && pfp.max_partial > 1) {
+        std::vector<pfplan::Waiter> ws;
+        std::vector<size_t> at;
+        for (size_t i = 0; i < active_.size(); ++i) {
+          const Req &r = *active_[i];
+          if (r.prefilled == r.prompt.size()) continue;
+          ws.push_back({r.prompt.size(), r.prompt.size() - r.prefilled, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(r.t_admit.time_since_epoch()).count()), r.pf_served});
+          at.push_back(i);
+        }
+        best = at[static_cast<size_t>(pfplan::pick(pfp, ws))];
       }
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
       // ms: the model's call alone (the parts' sum of a split call). The first token's sampling and the first drafts
@@ -2965,7 +2982,13 @@ void BatchEngine::loop() {
         auto call_rows = [&](const Req &q, bool lp_rows) {
         const bool lp_long = decoding && !lp_rows && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
-        if (decoding && !lp_long) n = std::min(n, budget_rows());
+        // beside decoding streams: --max-num-batched-tokens (the loop's token budget less the decode rows) when set, else
+        // the time budget --prefill-stall-ms; a prompt past --long-prefill-token-threshold takes at most that many rows
+        if (decoding && !lp_long) {
+          const pfplan::Waiter w{q.prompt.size(), q.prompt.size() - q.prefilled, 0, 0};
+          n = std::min(n, pfplan::rows_cap(pfp, w, dec_rows));
+          if (pfp.step_tokens <= 0) n = std::min(n, budget_rows());
+        }
         if (decoding && !lp_long) {
           // a budgeted call keeps snap_align's rule too (a multiple of it, no tail under it left behind): the model's
           // calls of fewer rows run another GDN path (the chunked scan needs 64-row chunks), which gives other bits than
@@ -3044,8 +3067,12 @@ void BatchEngine::loop() {
         const size_t depth = r.prefilled;
         const size_t end = r.prefilled + static_cast<size_t>(n);
         const int32_t next = end < r.prompt.size() ? r.prompt[end] : -1;
+        r.pf_served = ++pf_seq_;
+        for (const auto &g : grp) active_[g.first]->pf_served = pf_seq_;
+        // with prompts taking turns the next call is likely another prompt's: no read-ahead hint for this one's
+        const bool turns = pfp.max_partial > 1 && std::count_if(active_.begin(), active_.end(), [](const auto &a) { return a->prefilled < a->prompt.size(); }) > 1;
         // the next call's tokens (at most a chunk), so the model can read ahead what they need while this call runs
-        if (grp.empty() && end < r.prompt.size())
+        if (grp.empty() && end < r.prompt.size() && !turns)
           m_.prefill_ahead(r.slot, r.prompt.data() + r.prefilled, n, r.prompt.data() + end,
                            static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, m_.prefill_chunk())), r.prompt.size() - end)));
         // while others decode, a prompt prefilled in this one call (a short prompt) whose call
