@@ -1841,6 +1841,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
     throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 6, 8 or 12 q heads per kv head without the split by tokens (this card: " +
                                 std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
+  // The integer-XMX form at 8 q heads per kv head (the prompt reads of Qwen4-35B-A3B at one and two cards) is the row form: a
+  // work-group per (row, kv head) walks the row's whole selection and ends it as merge does, so the 8-tile partials (87 KB
+  // of fp32 a row) and their merge launch go (Niluthon/Xenithium 27a73a62: one B70, 32K, -16 % with the W4A8 experts; two,
+  // -4 %). 6 and 12 heads (Flash-Next) keep the tile groups with partials. XEN_QSA_PF_ROW=0: the tile groups at 8 heads too.
+  static const bool row_env = util::env_int_or("XEN_QSA_PF_ROW", 1) != 0;
+  const bool row_xmx = row_env && rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1 && !split && s.lgrp() == kQsaPfXmxLanes;
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
   const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
   for (int b = 0; b < m; b += ba) {
@@ -1850,6 +1856,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
       for (int sb = b; sb < b + rows; sb += kQsaRowsBatch) select_rows(sb, std::min(kQsaRowsBatch, b + rows - sb));
     if (whole) continue;
     const QsaScratch u = batch_of(b);
+    if (row_xmx) {  // one work-group a (row, kv head) ends the row itself: no partials, no merge launch
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_row(q, rows, s.hkv(), s.attn_hq(), c, pos.rec, pos.stride, pos.seg_rows, u.q, u.sel, u.sel_n,
+                                                               u.xmx_qcodes, u.y, w.qkv.n, u.attn));
+      e.merge = e.attn;
+      continue;
+    }
     e.attn = traced(QsaStage::attention, attn_kv(q, s, rows, c, pos, u, tpw));
     if (split)  // the batch's states to the partner / pend
       e.merge = traced(QsaStage::attention, merge_send(q, s, rows, pos, u.part, u.sel_n, rs.pend, rs.pair, rs.pair_parity, b));

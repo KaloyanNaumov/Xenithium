@@ -9,6 +9,8 @@ namespace {
 
 constexpr Choice kPfProfileChoices[] = {{"", "off"}, {"1", "1 (host wall per phase)"}, {"2", "2 (device time, barriers)"}, {"3", "3 (GT stamps)"}};
 constexpr Choice kUncompressedChoices[] = {{"", "off (the driver decides)"}, {"peer", "peer (the cards' mailboxes)"}, {"all", "all (every allocation)"}};
+constexpr Choice kOnOffDefaultOn[] = {{"", "on (default)"}, {"1", "on"}, {"0", "off"}};
+constexpr Choice kGdnSlm80Choices[] = {{"", "by the card (default)"}, {"1", "80 KB staging on every card"}};
 constexpr Choice kQsaPfTilesChoices[] = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
 constexpr Choice kIqRowsChoices[] = {{"", "DPAS (default)"}, {"dp4a", "dp4a (the decode kernels' int8 form)"}};
 
@@ -67,6 +69,30 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (1): + bit-equality of prompt reading with generation.\n"
          "Takes (1): - a little prompt reading speed."},
+    {.key = "XEN_QSA_PF_ROW", .label = "Prompt attention row form", .group = Group::diagnostics, .kind = Kind::choice,
+     .bounds = {.choices = kOnOffDefaultOn, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
+     .brief = "qwen38 switch for the integer-XMX prompt attention (--qsa-prefill xmx) at 8 q heads per kv head.\n"
+         "\n"
+         "`empty`  one work-group per row ends the row itself, no partials and no merge launch (the default, read as 1)\n"
+         "`0`  the 8-tile groups with partials and the merge launch\n"
+         "\n"
+         "Takes (0): - prompt reading speed. The two forms differ in the last bits of the softmax sums."},
+    {.key = "XEN_GDN_SCAN_PF", .label = "GDN scan prefetch", .group = Group::diagnostics, .kind = Kind::choice,
+     .bounds = {.choices = kOnOffDefaultOn, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 switch for the GDN prompt scan's L1 prefetches (the fused norm's z rows, the next chunk's staged blocks).\n"
+         "\n"
+         "`empty`  on (the default)\n"
+         "`0`  off\n"
+         "\n"
+         "Note: prefetches only, the same bits."},
+    {.key = "XEN_GDN_SCAN_SLM80", .label = "GDN scan staging", .group = Group::diagnostics, .kind = Kind::choice,
+     .bounds = {.choices = kGdnSlm80Choices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 switch for the GDN prompt scan's staging form.\n"
+         "\n"
+         "`empty`  the 64 KB form where it saves a wave (more value heads than the card's cores), else 80 KB (the default)\n"
+         "`1`  the 80 KB form on every card\n"
+         "\n"
+         "Note: the same bits either way."},
     {.key = "XEN_UNCOMPRESSED", .label = "Uncompressed card memory", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kUncompressedChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for a driver that corrupts compressed card memory: asks Level Zero for memory that is not compressible "

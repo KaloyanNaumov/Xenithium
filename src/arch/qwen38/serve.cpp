@@ -27,6 +27,7 @@
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
 #include "xenithium/memory/kv_sizing.hpp"
@@ -73,7 +74,16 @@ std::string budget_note(const serve::Options &o, const Config &c, const std::opt
 
 // The prefill experts' form (--prefill-moe; the rule is prefill_moe_choose, prefill_moe_rule.hpp). FP8 experts have one
 // form, W8A16 (experts_option_conflict refuses the int4 forms); int8 experts take theirs from --w8-expert-act.
-PrefillMoeChoice prefill_moe_pick(const serve::Options &o, const Config &c) { return prefill_moe_choose(o.prefill_moe, o.tp, !c.w8_experts()); }
+PrefillMoeChoice prefill_moe_pick(const serve::Options &o, const Config &c) {
+  // one card: the W4A8 block kernels serve the expert columns of Qwen4-35B-A3B's 512 (Niluthon/Xenithium 27a73a62)
+  bool one_card_a8_blocks = false;
+  if (o.tp == 1 && !c.w8_experts()) {
+    kernels::MoeShape card = moe_shape(c, 1, true);
+    card.rot = c.w_rotate;
+    one_card_a8_blocks = kernels::moe_rows_blk8_shape(card);
+  }
+  return prefill_moe_choose(o.prefill_moe, o.tp, !c.w8_experts(), one_card_a8_blocks);
+}
 std::string prefill_moe_of(const serve::Options &o, const Config &c) { return prefill_moe_pick(o, c).form; }
 
 // ModelOptions::prefill_moe_a8: the int4 experts' W4A8 (--prefill-moe), or the int8 experts' W8A8 (--w8-expert-act int8).
