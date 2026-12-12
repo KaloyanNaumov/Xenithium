@@ -111,7 +111,23 @@ bool Model::prefill_advance(int layers) {
 }
 
 void Model::prefill_abort() {
-  if (pf_run_) seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
+  if (!pf_run_) return;
+  // Drain every card's compute and side queues before releasing pf_run_ (R.tokens, the source of pf_start's pageable
+  // copy) or letting the next prefill rewrite the pinned words. A faulted queue's exception is swallowed per queue, so
+  // it never skips draining the other cards or resetting pf_run_.
+  for (int c = 0; c < nc_; ++c) {
+    try {
+      fab_.compute(c).wait();
+    } catch (...) {
+    }
+    if (cards_[static_cast<size_t>(c)]->pf.side) {
+      try {
+        cards_[static_cast<size_t>(c)]->pf.side->wait();
+      } catch (...) {
+      }
+    }
+  }
+  seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
   pf_run_.reset();
 }
 
