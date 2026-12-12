@@ -477,6 +477,21 @@ struct BatchConfig {
   double lend_park_s = 3600;
   std::string lend_pressure = "kv";
   double lend_grace_s = 60;
+  // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET; a request's own `thinking_token_budget` as
+  // SamplingParams::thinking_budget). A request whose prompt ends inside its reasoning block (SamplingParams::reasoning_open,
+  // the server sets it for a thinking chat) and has a budget N >= 0 may emit N reasoning tokens; at the Nth the engine closes
+  // the block itself: the request's pending drafts are dropped, its closing string (thinking_close, the encoded
+  // --thinking-end-str) is emitted one token per step in place of the model's picks, and the request keeps generating its
+  // answer with the tokens `max_tokens` still leaves it. The same cut fires earlier when the budget would otherwise run out
+  // inside the close and leave the answer empty: fewer than thinking_close.size() + kThinkingHeadroom tokens of `max_tokens`
+  // left. A request that closes its own block first (it emits thinking_end) is never touched. thinking_budget is the budget
+  // of a request that names none (0 = none: such a request is not touched and the engine decodes exactly as before). With
+  // neither a closing string nor the block's end token there is nothing to inject and no request is cut. Not implemented
+  // yet: a request with a structured-output constraint should close with the bare thinking_end token only (it is left alone).
+  int thinking_budget = 0;
+  std::vector<int32_t> thinking_close;  // --thinking-end-str encoded with the checkpoint's tokenizer (empty = no cut)
+  int32_t thinking_end = -1;            // the id of "</think>" (the block's own end; -1: the tokenizer has no such token)
+  static constexpr int kThinkingHeadroom = 8;  // answer tokens the close must leave room for
   // The draft depth of a speculative step chosen from the running requests' acceptance
   // (per request: an average of each draft position's acceptance given the ones before it, over its recent steps) and the
   // engine's own step times per (sequences, rows per sequence): the depth in [0, StepModel::draft_depth(n)] with the most
@@ -613,6 +628,12 @@ class BatchEngine final : public Engine {
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
+    // The thinking budget (BatchConfig::thinking_budget): reasoning tokens the request may still emit before the engine
+    // closes its reasoning block (-1: not counting, because the request has no budget, does not start inside its
+    // reasoning, already closed the block itself, or the engine cut it), and the closing tokens still to emit.
+    int32_t think_left = -1;
+    std::vector<int32_t> think_force;
+    bool think_forced_tail = false;  // the last token emitted was the engine's close, not the model's pick (its drafts would continue the pick)
   };
   // A row to sample on the host: in (logits row), out (token, its logprob).
   struct Pick {
@@ -628,8 +649,32 @@ class BatchEngine final : public Engine {
 
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
-  // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
-  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev);
+  // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues). `forced`: the engine's own
+  // token (a thinking close) rather than the model's pick, so the request's stop tokens do not end it.
+  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false);
+  // ---- the thinking budget (BatchConfig::thinking_budget) ----
+  // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
+  // nothing to inject, so every request runs as if it had no budget.
+  bool think_on() const { return cfg_.thinking_end >= 0 || !cfg_.thinking_close.empty(); }
+  // The request's reasoning block is still the engine's to close (a thinking request with a budget, no close armed,
+  // no constraint that would have to swallow the injected tokens).
+  bool think_open(const Req &r) const {
+    return think_on() && r.params.reasoning_open && r.think_left >= 0 && r.think_force.empty() && !r.constraint;
+  }
+  // The close is armed: its tokens go out one per step in place of the model's picks.
+  bool think_pending(const Req &r) const { return !r.think_force.empty(); }
+  // The next token to emit: the model's pick, or the armed close's next token when one is pending.
+  int32_t think_take(Req &r, int32_t tok) {
+    if (r.think_force.empty()) return tok;
+    const int32_t t = r.think_force.front();
+    r.think_force.erase(r.think_force.begin());
+    return t;
+  }
+  // The block ran out its budget, or `max_tokens` no longer leaves room for the close and an answer.
+  bool think_due(const Req &r) const;
+  // Arm the close: drop the request's pending drafts (they continue the reasoning the cut abandons), queue its closing
+  // tokens and count the cut.
+  void think_cut(Req &r);
   // Logprobs on the model's side (device_logprobs) for the rows of the last step / verify:
   // row i belongs to reqs[i] (null: no logprobs wanted) and emitted toks[i]. Fills lps[i] (one model call).
   void device_lps(const std::vector<const Req *> &reqs, const int32_t *toks, std::vector<TokenLogprob> &lps);

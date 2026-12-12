@@ -34,6 +34,7 @@
 #include "xenithium/util/machine.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
@@ -131,6 +132,9 @@ struct Config {
   // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A
   // request's own value always wins, so the default never meets an effort it conflicts with.
   std::optional<bool> thinking;
+  // Per-effort thinking budgets (on = the table decides every thinking chat request's budget; see thinking_budget.hpp);
+  // a request's own `thinking_token_budget` (vLLM's field) wins over it.
+  ThinkingTable thinking_table;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

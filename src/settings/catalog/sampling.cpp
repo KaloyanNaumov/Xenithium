@@ -15,6 +15,7 @@ constexpr Choice kMinPChoices[] = {{"", "the checkpoint's"}, {"0", "off"}, {"0.0
 constexpr Choice kPresencePenaltyChoices[] = {{"", "off"}, {"0", "off"}, {"0.5"}, {"1.0"}, {"1.5"}};
 constexpr Choice kRepetitionPenaltyChoices[] = {{"", "the checkpoint's"}, {"1", "off"}, {"1.05"}, {"1.1"}};
 constexpr Choice kThinkingChoices[] = {{"auto", "auto (the model's)"}, {"on"}, {"off"}};
+constexpr Choice kThinkingBudgetNames[] = {{"0", "no budget"}};
 // XEN_THINKING_DEFAULT, a name settings files already use for this setting: read as XEN_THINKING, with a notice
 // naming it.
 constexpr std::string_view kThinkingFormerKeys[] = {"XEN_THINKING_DEFAULT"};
@@ -81,6 +82,39 @@ constexpr Setting kEntries[] = {
          "Note: whether the model calls a tool more or less often without thinking depends on the prompt; try both on your own requests. "
          "`XEN_THINKING_DEFAULT` is read as this setting.",
      .former_keys = kThinkingFormerKeys},
+    {.key = "XEN_THINKING_BUDGET", .flag = "--thinking-budget", .label = "Thinking budget", .group = Group::sampling, .kind = Kind::integer,
+     .bounds = {.lo = 0}, .names = kThinkingBudgetNames, .bind = bind<&serve::Options::thinking_budget>(), .unit = "tokens", .value_hint = "N",
+     .brief = "How many reasoning tokens a thinking chat request may spend before the server closes its reasoning block itself and lets it "
+         "answer. It is the budget of requests that send no `thinking_token_budget` of their own (a budget table, when set, decides instead).\n"
+         "\n"
+         "`0`  no budget: such requests reason as long as they like and are not touched\n"
+         "\n"
+         "A request's own `thinking_token_budget` always wins: a number of tokens, or `-1` for no budget.\n"
+         "The block is closed with `XEN_THINKING_END_STR`; the same cut happens early when `max_tokens` would run out inside the close and "
+         "leave the answer empty. A request that closes its own block first is never touched. `xenithium:thinking_cuts_total` counts the cuts.\n"
+         "Gives: + a reasoning loop cannot eat `max_tokens` and leave an empty answer.\n"
+         "Takes: - a cut reasoning block: the answer follows from what was thought so far.\n"
+         "Note: requests with structured output (`response_format`, `guided_choice`) are not cut."},
+    {.key = "XEN_THINKING_BUDGET_TABLE", .flag = "--thinking-budget-table", .label = "Thinking budget per effort", .group = Group::sampling,
+     .kind = Kind::text, .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::thinking_budget_table>(), .value_hint = "EFFORT=N,...",
+     .brief = "Reasoning-token budgets by the `reasoning_effort` a request sends, as `effort=tokens` pairs: `minimal=512,low=1024,medium=4096,high=8192,"
+         "default=8192`. The effort is the request's `reasoning_effort`, else `reasoning.effort`, else `chat_template_kwargs.reasoning_effort`; "
+         "`default` covers a request that sends none or one the table does not name.\n"
+         "\n"
+         "`empty`  no table: `XEN_THINKING_BUDGET` for every request\n"
+         "`-1` or no number  no budget for that effort\n"
+         "\n"
+         "With a table, a thinking chat request gets the entry of its effort (no budget when the table has none for it and no `default`); a "
+         "request that turns thinking off, or sends the effort `none` / `off`, gets none. A request's own `thinking_token_budget` always wins.\n"
+         "Note: a malformed table stops the start with the entry named."},
+    {.key = "XEN_THINKING_END_STR", .flag = "--thinking-end-str", .label = "Thinking close text", .group = Group::sampling, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::thinking_end_str>(), .value_hint = "TEXT",
+     .brief = "The text the server writes into a reply when it closes a reasoning block (a thinking budget ran out), one token per step, before the "
+         "answer. The block's own `</think>` follows when the text does not end with it.\n"
+         "\n"
+         "`empty`  a short built-in sentence, a line break, `</think>` and a blank line\n"
+         "\n"
+         "Note: it is part of the reply's reasoning; a sentence that tells the model to answer now keeps the answer on topic."},
 };
 
 }  // namespace

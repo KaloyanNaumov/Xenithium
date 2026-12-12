@@ -27,6 +27,13 @@ nxtlvltech, Apache-2.0 like this repository (https://github.com/nxtlvlyt/b-line,
 credit): the record store, the background writer, the page-run planner and the token-history index. The directory
 checks (owner, mode, no symlinks, exclusive creates) are ours.
 
+Thinking budget — the engine's reasoning-token budget (XEN_THINKING_BUDGET, XEN_THINKING_BUDGET_TABLE, XEN_THINKING_END_STR).
+Ported from b-line (https://github.com/nxtlvlyt/b-line, an unofficial modified copy of Xenithium, Copyright 2026 nxtlvltech,
+Apache License 2.0): include/xenithium/server/thinking_budget.hpp and the host gates tests/test_thinking_budget_host.cpp and
+tests/test_thinking_effort_host.cpp carry that header, and the budget's engine side (BatchEngine::think_*) follows
+b-line's. The request field `thinking_token_budget` and its validation follow vLLM
+(https://github.com/vllm-project/vllm, Apache License 2.0); no vLLM source code is included.
+
 ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
 Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
 Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,

@@ -188,7 +188,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 }
 
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms) {
+                               double arch_part_ms, const text::Tokenizer &tok) {
   core::BatchConfig bc;
   bc.model = info;
   bc.eos_ids = eos;
@@ -231,6 +231,11 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
   bc.conf_rows = o.conf_rows != 0;
+  // The thinking budget: what the engine writes to close a reasoning block, encoded with this checkpoint's tokenizer,
+  // and the id of the block's own end token. A tokenizer with neither leaves the engine nothing to inject (no cut).
+  bc.thinking_budget = o.thinking_budget;
+  bc.thinking_close = tok.encode(o.thinking_end_str.empty() ? std::string(xenithium::server::kDefaultThinkingEnd) : o.thinking_end_str);
+  bc.thinking_end = tok.token_id("</think>");
   return bc;
 }
 
@@ -318,6 +323,11 @@ int server_main(int argc, char **argv) {
   xenithium::server_cli::Provenance provenance;
   if (const int rc = xenithium::server_cli::parse(argc, argv, o, command_line, provenance); rc >= 0) return rc;
   if (const int rc = xenithium::server_cli::check_settings(o, command_line); rc >= 0) return rc;
+  xenithium::server::ThinkingTable thinking_table;  // --thinking-budget-table, judged before anything loads
+  if (std::string terr; !xenithium::server::parse_thinking_table(o.thinking_budget_table, thinking_table, terr)) {
+    std::fprintf(stderr, "--thinking-budget-table: %s\n", terr.c_str());
+    return 2;
+  }
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
@@ -416,7 +426,12 @@ int server_main(int argc, char **argv) {
     vocab = backend->vocab();
     for (const int32_t id : backend->stop_ids())
       if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
+    if (o.thinking_budget > 0 || thinking_table.on) {
+      const std::string end_note = bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
+      const std::string what = thinking_table.on ? "per reasoning effort (--thinking-budget-table)" : std::to_string(o.thinking_budget) + " reasoning tokens";
+      std::fprintf(stderr, "server: thinking budget %s, then %zu close token(s)%s\n", what.c_str(), bc.thinking_close.size(), end_note.c_str());
+    }
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
@@ -446,6 +461,7 @@ int server_main(int argc, char **argv) {
     if (y > x) scfg.model_aliases.emplace_back(o.model_alias.substr(x, y - x));
     b = e + 1;
   }
+  scfg.thinking_table = thinking_table;
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)

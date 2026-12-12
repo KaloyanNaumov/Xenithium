@@ -412,24 +412,68 @@ bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tok) != cfg_.eos_ids.end();
 }
 
-Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
-  if (lp) ev.logprobs.push_back(std::move(*lp));
+Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced) {
+  // A forced token (the thinking close) is not the model's pick: its logprob would be another token's, so an empty one
+  // goes out in its place to keep `logprobs` aligned with `tokens`.
+  if (lp) ev.logprobs.push_back(forced ? TokenLogprob{} : std::move(*lp));
   if (r.sampler) r.sampler->accept(tok);
   if (r.constraint) r.constraint->accept(tok);
   if (ev.n >= Event::kMaxTokens) throw std::logic_error("batch engine: a step kept more tokens than Event::kMaxTokens");
   ev.tokens[ev.n++] = tok;
+  r.think_forced_tail = forced;
   if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
   ++r.generated;
   r.next = tok;
-  if (is_stop(r, tok)) {
+  // The reasoning block's own accounting (BatchConfig::thinking_budget): the model's tokens spend the budget, and the
+  // block ends when the model says so itself - then the engine never touches this request again.
+  if (r.think_left >= 0) {
+    if (!forced) {
+      --r.think_left;
+      if (tok == cfg_.thinking_end) r.think_left = -1;  // the model closed its reasoning: no cut
+    } else if (r.think_force.empty())
+      r.think_left = -1;  // the engine's close is out: the block is closed, the rest is the answer
+  }
+  if (!forced && is_stop(r, tok)) {  // the close is the engine's token: a stop id inside it must not end the request
     ev.stop_token = true;
     return Finish::stop;
   }
   if (r.generated >= r.params.max_tokens) return Finish::length;
   if (r.pos >= m_.capacity()) return Finish::length;  // no position left to feed it
   return Finish::none;
+}
+
+bool BatchEngine::think_due(const Req &r) const {
+  if (!think_open(r)) return false;
+  if (r.think_left <= 0) return true;  // the budget's reasoning tokens are out
+  // The other half of the failure this feature fixes: a request that reasons until `max_tokens` runs dry answers with
+  // nothing. When what is left cannot hold the close and a real answer, close now.
+  // the close is thinking_close plus the block's own end token when the string lacks it (think_cut appends it)
+  int close = static_cast<int>(cfg_.thinking_close.size());
+  if (cfg_.thinking_end >= 0 &&
+      std::find(cfg_.thinking_close.begin(), cfg_.thinking_close.end(), cfg_.thinking_end) == cfg_.thinking_close.end())
+    ++close;
+  return r.params.max_tokens - r.generated <= close + BatchConfig::kThinkingHeadroom;
+}
+
+void BatchEngine::think_cut(Req &r) {
+  r.think_left = -1;
+  r.think_force = cfg_.thinking_close;
+  // Whatever the user's --thinking-end-str holds, the block has to end with its own end token or the server's parser
+  // would read the whole reply as reasoning.
+  if (cfg_.thinking_end >= 0 &&
+      std::find(r.think_force.begin(), r.think_force.end(), cfg_.thinking_end) == r.think_force.end())
+    r.think_force.push_back(cfg_.thinking_end);
+  // The drafts waiting for the next step continue the reasoning this cut abandons: they go, and the request runs one row
+  // until its close is out (spec_step sizes its segment from r.drafts).
+  r.drafts.clear();
+  r.tree.clear();
+  r.conf.clear();  // (--conf-rows: the dropped drafts' probabilities)
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    ++stats_.thinking_cuts;
+  }
 }
 
 void BatchEngine::publish_early(std::vector<Event> &evs) {
@@ -709,6 +753,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int32_t> next(static_cast<size_t>(rows));
   std::vector<StepModel::SpecAccept> acc(static_cast<size_t>(N));
   std::vector<Finish> fin(static_cast<size_t>(N), Finish::none);
+  std::vector<char> cut(static_cast<size_t>(N), 0);  // this segment's walk ended on a thinking close, not on a stop (written by the walks in parallel: not a bit vector)
   std::vector<Event> evs(static_cast<size_t>(N));
   // a candidate row's logprobs, scored once its token is drawn: (event index, row, token)
   struct LpLater {
@@ -737,8 +782,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           const float *srow = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
           tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], srow, m_.vocab(), -1) : r.sampler->speculate(srow, m_.vocab(), -1);
         }
+        const bool forced = think_pending(r);  // an armed thinking close takes this row
+        tok = think_take(r, tok);
         TokenLogprob lp;
-        if (r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
+        if (!forced && r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
           const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
           if (r.host && cn > 0) lp_later[k].push_back({e.logprobs.size(), row_i, tok});
           else if (r.host && lp_ready[k]) Sampler::raw_logprobs_from(row, m_.vocab(), tok, r.prep_lp[static_cast<size_t>(j)], lp);
@@ -748,7 +795,12 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         path[keep] = j;
         nx[keep++] = tok;
         r.pos += 1;
-        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e);
+        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+        if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
+          think_cut(r);
+          cut[static_cast<size_t>(k)] = 1;
+          break;
+        }
         int c = -1;
         for (int x = j + 1; x < rk && c < 0; ++x)
           if (par[x] == j && t[x] == tok) c = x;
@@ -770,17 +822,24 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       if (r.sampler)
         tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
                           : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+      const bool forced = think_pending(r);  // an armed thinking close takes this row
+      tok = think_take(r, tok);
       TokenLogprob lp;
-      if (r.params.logprobs >= 0 && r.host && cn > 0) {
+      if (!forced && r.params.logprobs >= 0 && r.host && cn > 0) {
         lp_later[k].push_back({e.logprobs.size(), row_i, tok});  // from the model's records after the walk
-      } else if (r.params.logprobs >= 0) {
+      } else if (!forced && r.params.logprobs >= 0) {
         if (r.host && lp_ready[k]) Sampler::raw_logprobs_from(row, m_.vocab(), tok, r.prep_lp[static_cast<size_t>(j)], lp);
         else if (r.host) Sampler::raw_logprobs(row, m_.vocab(), tok, r.params.logprobs, lp);
         else lp = dlp[row_i];
       }
       nx[keep++] = tok;
       r.pos += 1;
-      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e);
+      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+      if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
+        think_cut(r);
+        cut[static_cast<size_t>(k)] = 1;
+        break;
+      }
       if (f != Finish::none || tok != draft) break;  // finished, or the draft was not this token
     }
     fin[k] = f;
@@ -819,6 +878,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (rk < 2) continue;
     auto &a = acc[static_cast<size_t>(k)];
     if (fin[static_cast<size_t>(k)] != Finish::none) continue;  // a stop cuts the row walk short: not an acceptance
+    if (cut[static_cast<size_t>(k)]) continue;  // neither is a thinking close: its walk ends on the engine's token
     (void)a;
     const int accepted = confirmed(k);
     if (!active_[dec[static_cast<size_t>(k)]]->lk_used) wide_acc = std::min(accepted, rk - 1);
@@ -874,7 +934,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   for (int k = 0; k < N; ++k) {
     auto &a = acc[static_cast<size_t>(k)];
     const bool goes = fin[static_cast<size_t>(k)] == Finish::none;
-    a.depth = goes && !lk_step ? (uneq ? req_depth[gi] : depth) : 0;
+    // a request with a thinking close queued drafts nothing: its next rows carry the engine's tokens
+    // (also none when the step's last token was the close's own: the drafts were made from the model's pick, which the close replaced)
+    a.depth = goes && !lk_step && !think_pending(*active_[dec[static_cast<size_t>(k)]]) && !active_[dec[static_cast<size_t>(k)]]->think_forced_tail
+                  ? (uneq ? req_depth[gi] : depth)
+                  : 0;
     gi += goes;
     gen_add += static_cast<uint64_t>(a.n);
     const int rk = rv[static_cast<size_t>(k)];
@@ -922,6 +986,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
+    if (think_pending(r)) {  // the close is queued: nothing drafts until it is out (think_cut already dropped them)
+      r.drafts.clear();
+      r.tree.clear();
+    }
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
@@ -2546,6 +2614,13 @@ void BatchEngine::loop() {
         }
       }
       if (r->params.constraint) r->constraint = r->params.constraint->start();
+      // The thinking budget starts counting with this request's first output token (BatchConfig::thinking_budget; -1 = the
+      // request has no budget, does not start inside its reasoning block, or there is nothing to close it with). Its own
+      // budget (SamplingParams::thinking_budget, >= 0) wins; -2 takes the engine-wide one, where 0 means none.
+      {
+        const int32_t tb = r->params.thinking_budget == -2 ? (cfg_.thinking_budget > 0 ? cfg_.thinking_budget : -1) : r->params.thinking_budget;
+        r->think_left = think_on() && r->params.reasoning_open && tb >= 0 ? tb : -1;
+      }
       if (r->params.prompt_logprobs >= 0) {
         r->prompt_lps.resize(r->prompt.size());
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
@@ -2646,7 +2721,12 @@ void BatchEngine::loop() {
             e.cached_tokens = static_cast<int32_t>(r.cached);
             e.queue_s = static_cast<float>(dsec(r.t_admit - r.t_submit).count());
           }
-          const Finish f = emit(r, pk[0].tok, pk[0].has_lp ? &pk[0].lp : nullptr, e);
+          if (think_due(r)) think_cut(r);  // a budget of 0 (or no room left): the block closes before the model's first token
+          const bool th_forced = think_pending(r);  // a thinking close queued before the prompt's end (a 1-token budget)
+          const int32_t th_tok = think_take(r, pk[0].tok);
+          pk[0].tok = th_tok;
+          const Finish f = emit(r, th_tok, pk[0].has_lp ? &pk[0].lp : nullptr, e, th_forced);
+          if (f == Finish::none && think_due(r)) think_cut(r);
           // a first token that does not finish its request goes to the client here (before its first
           // drafts and the other requests' step); TTFT is taken when it is handed over
           const auto t1 = clock::now();
@@ -2659,7 +2739,7 @@ void BatchEngine::loop() {
             now[0] = std::move(e);
             publish_early(now);
           }
-          if (f == Finish::none && m_.draft_depth(1) > 0) {
+          if (f == Finish::none && m_.draft_depth(1) > 0 && r.think_force.empty() && !r.think_forced_tail) {
             // the drafts for the step it joins: as many as a step of the decoding requests allows
             int dec_n = 0;
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
@@ -3083,7 +3163,11 @@ void BatchEngine::loop() {
           r.pos += 1;
           Event e;
           e.id = r.id;
-          const Finish f = emit(r, p.tok, p.has_lp ? &p.lp : nullptr, e);
+          const bool th_forced = think_pending(r);  // the row's pick gives way to an armed thinking close
+          const int32_t th_tok = think_take(r, p.tok);
+          p.tok = th_tok;
+          const Finish f = emit(r, th_tok, p.has_lp ? &p.lp : nullptr, e, th_forced);
+          if (f == Finish::none && think_due(r)) think_cut(r);
           ++gen_add;
           e.finish = f;
           if (f == Finish::none) {

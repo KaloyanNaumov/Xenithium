@@ -1557,6 +1557,7 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
            static_cast<double>(st.kv_capacity_errors));
     append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
+    metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
     metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",
@@ -2140,6 +2141,16 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    {  // vLLM's `thinking_token_budget`: checked on every generation request, acting only where the prompt ends inside a reasoning block
+      std::string berr;
+      if (!check_thinking_token_budget(r, berr)) return send_error({400, berr, "BadRequestError", "thinking_token_budget"});
+    }
+    // parse_sampling() starts from model.default_sampling, so the flags are set after it, never before
+    sp.reasoning_open = chat && thinking;
+    // the request's reasoning-token budget: its own thinking_token_budget, else the per-effort table, else (-2) the
+    // engine's --thinking-budget
+    if (chat && (cfg.thinking_table.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
+      sp.thinking_budget = thinking_budget_for(cfg.thinking_table, r, !thinking);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
