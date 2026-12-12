@@ -25,6 +25,7 @@
 //   (NVFP4) or 32 (Q8_0): 576 is both.
 #pragma once
 
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -114,6 +115,37 @@ inline void i2_nvfp4_unpack_row(const uint8_t *packed, int rows, int cols, int r
 inline size_t i2_q8_packed_row_bytes(int cols) { return static_cast<size_t>(cols / 32) * 34; }
 inline size_t i2_q8_packed_bytes(int rows, int cols) { return static_cast<size_t>(rows) * i2_q8_packed_row_bytes(cols); }
 
+// Vocabulary GEMV reads eight output rows together. Each 272-byte K block
+// holds eight FP16 scales followed by eight 32-byte vectors of signed codes.
+inline constexpr int kI2HeadTile = 8;
+inline constexpr int kI2HeadBlockBytes = kI2HeadTile * 34;
+// Integer ordering for an FP32 maximum, then the lowest token ID on ties.
+inline uint64_t i2_head_pick_key(float score, uint32_t id) {
+  uint32_t bits = std::bit_cast<uint32_t>(score);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return ~id;
+  if (bits == 0x80000000u) bits = 0;
+  const uint32_t ordered = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+  return (static_cast<uint64_t>(ordered) << 32) | ~id;
+}
+
+inline size_t i2_head_tile_bytes(int rows, int cols) {
+  return static_cast<size_t>((rows + kI2HeadTile - 1) / kI2HeadTile) * (cols / 32) * kI2HeadBlockBytes;
+}
+inline void i2_head_pack(const uint8_t *src, int rows, int cols, uint8_t *dst) {
+  if (rows < 1 || cols < 32 || cols % 32) throw std::invalid_argument("i2_head_pack: invalid shape");
+  const int blocks = cols / 32;
+  for (int r0 = 0; r0 < rows; r0 += kI2HeadTile) {
+    for (int b = 0; b < blocks; ++b, dst += kI2HeadBlockBytes) {
+      for (int r = 0; r < kI2HeadTile; ++r) {
+        const int row = r0 + r < rows ? r0 + r : rows - 1;
+        const uint8_t *block = src + (static_cast<size_t>(row) * blocks + b) * 34;
+        std::memcpy(dst + 2 * r, block, 2);
+        std::memcpy(dst + 2 * kI2HeadTile + r * 32, block + 2, 32);
+      }
+    }
+  }
+}
+
 inline void i2_q8_pack_row(const uint8_t *src, int c0, int c1, uint8_t *dst) {
   const int nb = (c1 - c0) / 32;
   for (int b = 0; b < nb; ++b) {
@@ -182,6 +214,65 @@ inline void i2_expert_pack(int type, const uint8_t *native, int F, int E, uint8_
   }
 }
 inline void i2_expert_pack(int type, const uint8_t *native, int F, int E, uint8_t *dst) { i2_expert_pack(type, native, F, E, dst, 0, F); }
+
+// XMX tile of 16 output rows, 64 K columns per block. The 64 scale bytes are [scale][row].
+// Codes follow in [K pair][row] order: two signed bytes (Q8) or low/even and high/odd nibbles (NVFP4).
+inline constexpr size_t i2_dpas_block_bytes(int type) { return type == kI2PackNvfp4 ? 576 : 1088; }
+inline void i2_pack_dpas_tile(int type, const uint8_t *const (&native_rows)[16], int c0, int cols, uint8_t *dst) {
+  if ((type != kI2PackNvfp4 && type != kI2PackQ8) || c0 < 0 || c0 % 64 || cols < 64 || cols % 64)
+    throw std::invalid_argument("i2_pack_dpas_tile: expected NVFP4 or Q8 and a 64-column block range");
+  for (int c = 0; c < cols; c += 64, dst += i2_dpas_block_bytes(type)) {
+    for (int r = 0; r < 16; ++r) {
+      if (type == kI2PackNvfp4) {
+        const uint8_t *b = native_rows[r] + static_cast<size_t>((c0 + c) / 64) * 36;
+        for (int g = 0; g < 4; ++g) {
+          dst[g * 16 + r] = b[g];
+          const uint8_t *q = b + 4 + g * 8;
+          for (int j = 0; j < 4; ++j) {
+            const uint8_t a = q[2 * j], d = q[2 * j + 1];
+            uint8_t *lo = dst + 64 + (g * 8 + j) * 16 + r;
+            lo[0] = static_cast<uint8_t>((a & 15) | (d << 4));
+            lo[4 * 16] = static_cast<uint8_t>((a >> 4) | (d & 240));
+          }
+        }
+      } else {
+        const uint8_t *b = native_rows[r] + static_cast<size_t>((c0 + c) / 32) * 34;
+        for (int g = 0; g < 2; ++g, b += 34) {
+          std::memcpy(dst + (g * 16 + r) * 2, b, 2);
+          for (int j = 0; j < 16; ++j)
+            std::memcpy(dst + 64 + ((g * 16 + j) * 16 + r) * 2, b + 2 + 2 * j, 2);
+        }
+      }
+    }
+  }
+}
+
+// Same size and matrix scales as the row pack. Each gate/up tile contains eight gate rows then eight up rows.
+// A down tile contains sixteen output rows of the selected intermediate-channel shard.
+inline void i2_expert_dpas_pack(int type, const uint8_t *native, int F, int E, uint8_t *dst, int f0, int f1) {
+  if ((type != kI2PackQ8 && type != kI2PackNvfp4) || E < 64 || E % 64 || F % 64 ||
+      f0 < 0 || f1 > F || f1 <= f0 || f0 % 64 || f1 % 64)
+    throw std::invalid_argument("i2_expert_dpas_pack: invalid type, dimensions or shard");
+  const size_t rbE = i2_packed_row_bytes(type, E), rbF = i2_packed_row_bytes(type, F);
+  const uint8_t *up = native + F * rbE, *down = up + F * rbE;
+  const float scale[4] = {1.f, 1.f, 1.f, 0.f};
+  std::memset(dst, 0, kI2ExpertHead);
+  std::memcpy(dst, type == kI2PackNvfp4 ? down + E * rbF : static_cast<const void *>(scale), sizeof(scale));
+  dst += kI2ExpertHead;
+  const uint8_t *rows[16];
+  for (int i = f0; i < f1; i += 8, dst += rbE * 16) {
+    for (int j = 0; j < 8; ++j) {
+      rows[j] = native + (i + j) * rbE;
+      rows[j + 8] = up + (i + j) * rbE;
+    }
+    i2_pack_dpas_tile(type, rows, 0, E, dst);
+  }
+  const size_t tile = 16 * i2_packed_row_bytes(type, f1 - f0);
+  for (int i = 0; i < E; i += 16, dst += tile) {
+    for (int j = 0; j < 16; ++j) rows[j] = down + (i + j) * rbF;
+    i2_pack_dpas_tile(type, rows, f0, f1 - f0, dst);
+  }
+}
 
 // ---- host twins of the device kernels (the packed layout, FP32, the kernels' lane sums) -----------------------------
 // A device row dot keeps 32 lane sums (lane i: every value whose index is i mod 32) and adds the lanes at the end. The
@@ -278,6 +369,15 @@ inline void i2_route_ref(int T, const float *x, const float *router, const float
 // h = SiTU(s_gate x Wgate x[t], s_up x Wup x[t]). layer: the layer's packed experts, expert e at e x expert_stride.
 // scratch: i2_experts_scratch_floats(T, topk, F) floats (h of every (row, rank)).
 inline size_t i2_experts_scratch_floats(int T, int topk, int F) { return static_cast<size_t>(T) * topk * F; }
+// An expert has at most seven unused lanes in its final eight-row DPAS block.
+inline int i2_expert_blocks(int pairs, int experts) { return (pairs + 7 * experts) / 8; }
+inline size_t i2_experts_device_scratch_floats(int T, int topk, int F, int E, int experts) {
+  const int pairs = T * topk;
+  const size_t h = i2_experts_scratch_floats(T, topk, F);
+  if (T < 16) return h;
+  // h and down output in expert order, token and slot maps, and four ints per block plus the count.
+  return h + static_cast<size_t>(pairs) * (E + 2) + 4 * i2_expert_blocks(pairs, experts) + 1;
+}
 inline void i2_experts_ref(int T, const float *x, const int32_t *ids, const float *w, const uint8_t *layer, size_t expert_stride, int type, int E,
                            int F, int topk, float *sum, float *scratch) {
   const size_t rbE = i2_packed_row_bytes(type, E), rbF = i2_packed_row_bytes(type, F);

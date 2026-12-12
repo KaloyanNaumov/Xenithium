@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "xenithium/arch/inkling2/walk.hpp"
+#include "xenithium/kernels/attention/inkling2_split.hpp"
 #include "xenithium/kernels/moe/inkling2_ref.hpp"
 
 using namespace xenithium::kernels;
@@ -29,6 +30,27 @@ void near(double got, double want, double tol, const char *what) {
   if (!(std::fabs(got - want) <= tol)) {
     std::printf("[FAIL] %s: got %.9g, want %.9g\n", what, got, want);
     ++failures;
+  }
+}
+
+void test_graph_attention_splits() {
+  // A graph recorded at position 0 runs across split boundaries, wraps the sliding window, then reuses
+  // earlier positions after a partial acceptance. The split order for each row must match eager T=1.
+  for (bool global : {false, true}) {
+    for (int piece_keys : {kI2DecodePieceKeys, kI2AttnSplitKeys}) {
+      const int grid = i2_attn_split(16640, 1024, global, piece_keys).count;
+      for (int pos : {0, 29, 30, 508, 510, 1019, 16378, 16379, 1021, 509}) {
+        for (int r = 0; r < 8; ++r) {
+          const int end = pos + r + 1;
+          const int first = global ? 0 : std::max(0, end - 1024);
+          const auto row = i2_attn_split(end, 1024, global, piece_keys);
+          check(row.count <= grid && row.count == std::min(32, (end - first + piece_keys - 1) / piece_keys),
+                "replay has enough pieces for actual position");
+          check(row.begin(0) == first && row.end == end, "replay excludes future and expired keys");
+          check(row.begin(row.count - 1) < end && row.begin(row.count) >= end, "every active piece covers live keys");
+        }
+      }
+    }
   }
 }
 
@@ -523,6 +545,7 @@ void test_model() {
 }  // namespace
 
 int main() {
+  test_graph_attention_splits();
   test_rejected_windows();
   test_formats();
   test_nvfp4();

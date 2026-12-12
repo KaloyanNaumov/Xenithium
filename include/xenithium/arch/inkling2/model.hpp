@@ -17,9 +17,13 @@
 // expert intermediate 1152 -> 576, head 200,058 rows -> 2 shards). This file serves the single-card range only.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "xenithium/model/basalt.hpp"
 
@@ -31,6 +35,7 @@ struct ModelOptions {
   int max_rows = 64;     // most rows per forward call (prefill chunk). The window KV rings have 1024 + max_rows cells.
   bool host_reference = false;
   int host_threads = 0;  // host_reference only: 0 = all cores
+  bool graph = true;     // record and replay device steps of 1..8 rows
 };
 
 // The DSpark taps of one forward call: host FP32 [rows][2304] each, valid until the next forward call.
@@ -55,14 +60,43 @@ class Model {
 
   // An empty sequence: clears the KV caches and the shortconv histories of all 48 visits.
   virtual void reset() = 0;
+  virtual bool step_recorded() const { return false; }
 
   // Causal rows ids[0..T) at absolute positions pos..pos+T-1, 1 <= T <= max_rows(), pos + T <= context().
   // Every position < pos must hold committed state. State at positions >= pos is overwritten.
   // logits: FP32 softcapped [n_out][vocab] for the LAST n_out rows (0 <= n_out <= T). taps receives all T rows.
   virtual void forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps = nullptr) = 0;
 
+  // Keep the last n_out rows until the next forward call. The server can request
+  // greedy IDs or sampling logits after the step. Both exclude the PAD token.
+  virtual void forward_retained(const int32_t *ids, int T, int64_t pos, int n_out, Taps *taps = nullptr) {
+    if (n_out < 0 || n_out > T || T > max_rows()) throw std::invalid_argument("inkling2: invalid retained row count");
+    retained_.resize(static_cast<size_t>(n_out) * vocab());
+    forward(ids, T, pos, retained_.data(), n_out, taps);
+    mask_pad(retained_.data(), n_out);
+  }
+  virtual void read_picks(int rows, int32_t *ids) {
+    for (int r = 0; r < rows; ++r) {
+      const float *row = retained_.data() + static_cast<size_t>(r) * vocab();
+      ids[r] = static_cast<int32_t>(std::max_element(row, row + vocab()) - row);
+    }
+  }
+  virtual void read_logits(int rows, float *out) {
+    std::copy_n(retained_.data(), static_cast<size_t>(rows) * vocab(), out);
+  }
+
   // Waits for all device work. The stop path calls it before memory release.
   virtual void drain() = 0;
+
+ protected:
+  void mask_pad(float *logits, int rows) const {
+    const int id = pad();
+    if (id >= 0 && id < vocab())
+      for (int r = 0; r < rows; ++r) logits[static_cast<size_t>(r) * vocab() + id] = -std::numeric_limits<float>::infinity();
+  }
+
+ private:
+  std::vector<float> retained_;
 };
 
 }  // namespace xenithium::arch::inkling2

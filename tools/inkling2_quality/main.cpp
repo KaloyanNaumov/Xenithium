@@ -31,6 +31,7 @@
 #include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/arch/inkling2/model.hpp"
 #include "xenithium/eval/kld_file.hpp"
+#include "xenithium/util/sha256.hpp"
 
 namespace {
 
@@ -42,6 +43,7 @@ using xenithium::eval::KldRowScore;
 
 struct Args {
   std::string model, kld_base, rows_log, energy_file, make_model_dir;
+  double max_kld = INFINITY;
   int chunks = 2, verify_width = 1, compare_host = 0, threads = 0;
   bool parity = false, bench = false;
   ModelOptions opt;
@@ -50,11 +52,11 @@ struct Args {
 [[noreturn]] void usage(const char *why) {
   std::fprintf(stderr,
                "xenithium-inkling2-quality: %s\n"
-               "  --model PACK.basalt --kld-base FILE.kld [--chunks N] [--verify-width 1..8] [--parity] [--rows-log FILE]\n"
+               "  --model PACK.basalt --kld-base FILE.kld [--chunks N] [--max-kld X] [--verify-width 1..8] [--parity] [--rows-log FILE]\n"
                "  --model PACK.basalt --kld-base FILE.kld --compare-host N\n"
                "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE]\n"
                "  --model PACK.basalt --make-model-dir DIR\n"
-               "  common: --backend gpu|host  --card N  --context N  --max-rows N  --threads N\n",
+               "  common: --backend gpu|host  --card N  --no-graph  --context N  --max-rows N  --threads N\n",
                why);
   std::exit(2);
 }
@@ -73,6 +75,10 @@ Args parse(int argc, char **argv) {
     else if (k == "--energy-file") a.energy_file = val();
     else if (k == "--make-model-dir") a.make_model_dir = val();
     else if (k == "--chunks") a.chunks = std::stoi(val());
+    else if (k == "--max-kld") {
+      a.max_kld = std::stod(val());
+      if (!(a.max_kld >= 0) || !std::isfinite(a.max_kld)) usage("--max-kld takes a finite, nonnegative limit");
+    }
     else if (k == "--verify-width") a.verify_width = std::stoi(val());
     else if (k == "--compare-host") a.compare_host = std::stoi(val());
     else if (k == "--card") a.opt.card = std::stoi(val());
@@ -80,6 +86,7 @@ Args parse(int argc, char **argv) {
     else if (k == "--max-rows") a.opt.max_rows = std::stoi(val());
     else if (k == "--threads") a.opt.host_threads = std::stoi(val());
     else if (k == "--parity") a.parity = true;
+    else if (k == "--no-graph") a.opt.graph = false;
     else if (k == "--bench") a.bench = true;
     else if (k == "--backend") {
       const std::string b = val();
@@ -87,9 +94,11 @@ Args parse(int argc, char **argv) {
       a.opt.host_reference = b == "host";
     } else usage(("unknown option " + k).c_str());
   }
+  if (a.chunks < 1) usage("--chunks must be positive");
   if (a.model.empty()) usage("--model is required");
   if (a.verify_width < 1 || a.verify_width > 8) usage("--verify-width takes 1..8");
   if (a.make_model_dir.empty() && a.kld_base.empty()) usage("--kld-base is required");
+  if (a.bench) a.opt.context = std::max(a.opt.context, 16384 + 256);
   return a;
 }
 
@@ -132,10 +141,12 @@ void score_rows(Model &m, std::span<const int32_t> toks, int first, int rows, in
 
 int run_kld(const Args &a, Model &m, const KldFile &kld) {
   const int vocab = m.vocab(), first = kld.first_position(), rows = kld.rows_per_chunk();
+  if (std::isfinite(a.max_kld) && a.chunks > kld.chunks())
+    throw std::runtime_error("the KLD base has fewer chunks than requested for the quality gate");
   const int chunks = std::min(a.chunks, kld.chunks());
   std::FILE *log = a.rows_log.empty() ? nullptr : std::fopen(a.rows_log.c_str(), "w");
   if (!a.rows_log.empty() && !log) throw std::runtime_error(a.rows_log + ": cannot write");
-  if (log) std::fprintf(log, "chunk\tposition\ttrue_id\tnll_ref\tnll_cand\tkld\ttop_ref\ttop_cand\tdlogp_top\n");
+  if (log) std::fprintf(log, "chunk\tposition\ttrue_id\tnll_ref\tnll_cand\tkld\ttop_ref\ttop_cand\tdlogp_top\tlogits_sha256\n");
 
   std::vector<KldRowScore> scores;
   std::vector<float> logits, plain, clean;
@@ -151,9 +162,12 @@ int run_kld(const Args &a, Model &m, const KldFile &kld) {
       const int32_t true_id = toks[static_cast<size_t>(first + r + 1)];
       const KldRowScore s = xenithium::eval::kld_score_row(kld.row(c, r), logits.data() + static_cast<size_t>(r) * vocab, vocab, true_id);
       scores.push_back(s);
-      if (log)
-        std::fprintf(log, "%d\t%d\t%d\t%.6f\t%.6f\t%.8f\t%d\t%d\t%.6f\n", c, first + r, true_id, s.nll_ref, s.nll_cand, s.kld, s.top_ref, s.top_cand,
-                     s.dlogp_top);
+      if (log) {
+        const char *row = reinterpret_cast<const char *>(logits.data() + static_cast<size_t>(r) * vocab);
+        const auto digest = xenithium::util::sha256_hex({row, static_cast<size_t>(vocab) * sizeof(float)});
+        std::fprintf(log, "%d\t%d\t%d\t%.6f\t%.6f\t%.8f\t%d\t%d\t%.6f\t%s\n", c, first + r, true_id, s.nll_ref, s.nll_cand, s.kld, s.top_ref,
+                     s.top_cand, s.dlogp_top, digest.c_str());
+      }
     }
     if (a.parity) {
       // Rollback: the same windows without the rejected runs. The kernels and inputs are the same, so any difference
@@ -201,6 +215,10 @@ int run_kld(const Args &a, Model &m, const KldFile &kld) {
                 parity_flips, s.rows);
     if (rollback_rows) return 1;  // a rejected window left state behind
     if (parity_flips) return 2;   // no rollback fault: the T = 1 and T > 1 kernels round differently
+  }
+  if (!std::isfinite(s.mean) || s.mean > a.max_kld) {
+    std::fprintf(stderr, "mean KLD %.8f exceeds the quality gate %.8f or is nonfinite\n", s.mean, a.max_kld);
+    return 3;
   }
   return 0;
 }
@@ -255,36 +273,62 @@ int run_bench(const Args &a, Model &m, const KldFile &kld) {
     for (int64_t i = 0; i < n; ++i) p[static_cast<size_t>(i)] = ids[static_cast<size_t>(i) % ids.size()];
     return p;
   };
-  auto timed = [&](const char *name, int64_t tokens, auto &&body) {
+  auto timed = [&](const char *name, int64_t tokens, int steps, auto &&body) {
     const double e0 = a.energy_file.empty() ? 0 : read_microjoules(a.energy_file), t0 = now_s();
     body();
     m.drain();
     const double dt = now_s() - t0;
     std::printf("%s: %lld tokens in %.3f s = %.2f tok/s", name, static_cast<long long>(tokens), dt, static_cast<double>(tokens) / dt);
+    if (steps) std::printf(", %.3f ms/step", 1000.0 * dt / steps);
     if (!a.energy_file.empty()) std::printf(", %.1f W", (read_microjoules(a.energy_file) - e0) * 1e-6 / dt);
     std::printf("\n");
     std::fflush(stdout);
   };
-  const int vocab = m.vocab();
-  std::vector<float> logits(static_cast<size_t>(vocab));
+  int result = 0;
   for (const int64_t n : {int64_t{2048}, int64_t{16384}}) {
-    if (n + 136 > m.context()) {
-      std::printf("pp%lld: skipped, --context %d is too small\n", static_cast<long long>(n), m.context());
-      continue;
-    }
     const std::vector<int32_t> p = prompt(n);
     m.reset();
-    timed(n == 2048 ? "pp2048" : "pp16384", n, [&] { prefill(m, p.data(), n); });
+    timed(n == 2048 ? "pp2048" : "pp16384", n, 0, [&] { prefill(m, p.data(), n); });
     if (n != 2048) continue;
-    int32_t id = p.back();
-    timed("tg128 (after pp2048)", 128, [&] {
+
+    // Use the next corpus token as the anchor. Warm each graph at its timed
+    // starting position, then overwrite the warm-up rows with the measured call.
+    int32_t id = ids[static_cast<size_t>(n) % ids.size()];
+    std::vector<int32_t> greedy(128);
+    m.forward_retained(&id, 1, n, 1);
+    int32_t warm_id;
+    m.read_picks(1, &warm_id);
+    timed("tg128 (after pp2048, T=1)", 128, 128, [&] {
       for (int i = 0; i < 128; ++i) {
-        m.forward(&id, 1, n + i, logits.data(), 1);
-        id = first_argmax(logits.data(), vocab);
+        greedy[i] = id;
+        m.forward_retained(&id, 1, n + i, 1);
+        m.read_picks(1, &id);
       }
     });
+
+    m.reset();
+    prefill(m, p.data(), n);
+    Taps taps;
+    std::vector<int32_t> verify_picks(128);
+    m.forward_retained(greedy.data(), 8, n, 8, &taps);
+    m.read_picks(8, verify_picks.data());
+    timed("verify128 (after pp2048, T=8)", 128, 16, [&] {
+      for (int i = 0; i < 128; i += 8) {
+        m.forward_retained(greedy.data() + i, 8, n + i, 8, &taps);
+        m.read_picks(8, verify_picks.data() + i);
+      }
+    });
+    for (int i = 0; i < 128; ++i) {
+      const int32_t expected = i + 1 < 128 ? greedy[i + 1] : id;
+      if (verify_picks[i] != expected) {
+        std::fprintf(stderr, "verify128: at position %lld, T=8 picked %d and T=1 picked %d\n",
+                     static_cast<long long>(n + i), verify_picks[i], expected);
+        result = 2;
+        break;
+      }
+    }
   }
-  return 0;
+  return result;
 }
 
 }  // namespace

@@ -139,6 +139,20 @@ void test_random_rows() {
   check(dot, "Q8_0: the row dot twin equals the dense dot");
 }
 
+// One weight as an XMX instruction sees it: B VNNI pair, then the lane's group scale.
+float xmx_weight(int type, const uint8_t *tile, int lane, int c) {
+  const uint8_t *b = tile + (c / 64) * i2_dpas_block_bytes(type);
+  const int k = c % 64, pair = (k / 2) * 16 + lane;
+  if (type == kI2PackNvfp4) {
+    const uint8_t byte = b[64 + pair];
+    const int code = (k & 1) ? byte >> 4 : byte & 15;
+    return (code & 8 ? -1.f : 1.f) * kE2M1[code & 7] * ue4m3(b[(k / 16) * 16 + lane]);
+  }
+  uint16_t h;
+  std::memcpy(&h, b + 2 * ((k / 32) * 16 + lane), 2);
+  return half_native(h) * static_cast<int8_t>(b[64 + 2 * pair + (k & 1)]);
+}
+
 // A tiny layer: E = 128, F = 128 (two NVFP4 blocks, four Q8_0 blocks), 4 experts, top-2. The dense reference decodes the
 // source blobs with the test's own decoders.
 void test_experts(int type) {
@@ -174,6 +188,28 @@ void test_experts(int type) {
     if (type == kI2PackNvfp4) std::memcpy(&s, blob + nb - 16 + 4 * m, 4);
     return static_cast<double>(type == kI2PackNvfp4 ? nvfp4_native(row, c) : q8_native(row, c)) * s;
   };
+  // A whole expert and both TP shards: check every DPAS output lane and K pair against the native format.
+  for (int slice = 0; slice < 3; ++slice) {
+    const int f0 = slice == 2 ? F / 2 : 0, count = slice == 0 ? F : F / 2;
+    std::vector<uint8_t> tiled(i2_expert_packed_bytes(type, count, E));
+    i2_expert_dpas_pack(type, src.data(), F, E, tiled.data(), f0, f0 + count);
+    float scales[3];
+    std::memcpy(scales, tiled.data(), sizeof(scales));
+    bool exact = true;
+    for (int m = 0; m < 3; ++m) {
+      const int rows = m == 2 ? E : count, cols = m == 2 ? count : E;
+      const size_t base = m == 2 ? i2_expert_down_off(type, count, E) : i2_expert_gate_off();
+      for (int r = 0; r < rows; ++r) {
+        const int pos = m == 2 ? r / 16 : r / 8, lane = m == 2 ? r % 16 : 8 * m + r % 8;
+        const uint8_t *tile = tiled.data() + base + pos * 16 * i2_packed_row_bytes(type, cols);
+        for (int c = 0; c < cols; ++c) {
+          const double native = weight(0, m, m == 2 ? r : r + f0, m == 2 ? c + f0 : c);
+          exact = exact && static_cast<double>(xmx_weight(type, tile, lane, c)) * scales[m] == native;
+        }
+      }
+    }
+    check(exact, "expert XMX tile: gate, up, down and shard columns equal native weights");
+  }
   std::vector<float> x(T * E), sum(T * E), scratch(i2_experts_scratch_floats(T, topk, F));
   for (auto &v : x) v = frand();
   const int32_t ids[T * topk] = {2, 0, 1, 3, 3, 2};
@@ -256,11 +292,24 @@ void test_route_head() {
   const int vocab = 70;  // not a multiple of 8 or 32
   std::vector<uint8_t> src(vocab * i2_q8_packed_row_bytes(E)), head(src.size());
   for (size_t i = 0; i < src.size(); i += 34) {
-    const uint16_t h = 0x3800;  // 0.5
+    const uint16_t h = static_cast<uint16_t>(0x3800 + rnd() % 1024);
     std::memcpy(src.data() + i, &h, 2);
     for (int j = 0; j < 32; ++j) src[i + 2 + j] = static_cast<uint8_t>(rnd());
   }
   i2_q8_pack(src.data(), vocab, E, head.data());
+  std::vector<uint8_t> tiled(i2_head_tile_bytes(vocab, E));
+  i2_head_pack(src.data(), vocab, E, tiled.data());
+  bool same_bytes = true;
+  for (int r = 0; r < (vocab + 7) / 8 * 8; ++r) {
+    const int src_row = r < vocab ? r : vocab - 1;
+    for (int b = 0; b < E / 32; ++b) {
+      const uint8_t *native = src.data() + (src_row * (E / 32) + b) * 34;
+      const uint8_t *block = tiled.data() + (r / 8 * (E / 32) + b) * 272;
+      same_bytes &= std::memcmp(native, block + (r % 8) * 2, 2) == 0;
+      same_bytes &= std::memcmp(native + 2, block + 16 + (r % 8) * 32, 32) == 0;
+    }
+  }
+  check(same_bytes, "head tile: native scales and signed codes, including the partial vocabulary tile");
   std::vector<float> logits(T * vocab), y(T * vocab);
   i2_head_ref(T, x.data(), head.data(), 0, vocab, E, logits.data(), vocab, 0);
   i2_q8_gemv_ref(T, x.data(), E, head.data(), 0, vocab, E, y.data(), vocab, 0);
@@ -274,6 +323,10 @@ void test_route_head() {
   }
   check(ok && capped, "head: Q8_0 rows and the 30 tanh(l / 30) softcap, past the cap");
   logits[vocab + 69] = logits[vocab + 11] = 31.f;  // row 1: the same maximum twice (above every capped logit)
+  check(i2_head_pick_key(1.00002f, 42) > i2_head_pick_key(1.f, 17) &&
+        i2_head_pick_key(-2.f, 9) > i2_head_pick_key(-3.f, 1) &&
+        i2_head_pick_key(-0.f, 1) > i2_head_pick_key(+0.f, 2) &&
+        i2_head_pick_key(3.f, 11) > i2_head_pick_key(3.f, 69), "tiled head: FP32 order and lowest ID on ties");
   int32_t pick[T];
   i2_head_argmax_ref(T, logits.data(), vocab, vocab, pick);
   check(pick[1] == 11, "head: the first maximum wins a tie");

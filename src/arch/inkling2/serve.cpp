@@ -2,7 +2,7 @@
 // plain decode. The model reads the pack that the folder's config.json names (arch.hpp). Prompts run as forward calls of
 // up to Model::max_rows() rows, --prefill-chunk tokens per engine call. A decode step is one row. Sampling runs on the
 // host from the FP32 softcapped logits of the working vocabulary. No drafter yet: Session 3B attaches DSpark through
-// StepAdapter::set_draft_hook (step_model.hpp). No step graphs yet: every call is eager. No prefix cache, no vision.
+// StepAdapter::set_draft_hook (step_model.hpp). Decode and verify can replay step graphs. No prefix cache, no vision.
 // XEN_INKLING2_HOST_REF=1 runs the exact CPU reference in place of the card (slow: a debug aid).
 #include "xenithium/arch/inkling2/serve.hpp"
 
@@ -52,6 +52,7 @@ ModelOptions model_options(const serve::Options &o) {
   mo.context = static_cast<int>(o.context);
   mo.max_rows = kModelRows;
   mo.host_threads = o.threads;
+  mo.graph = o.graphs;
   return mo;
 }
 
@@ -69,8 +70,8 @@ class Backend final : public serve::Backend {
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
     adapter_ = make_step_model(*model_, chunk);
     if (o_.slots != 1) std::fprintf(stderr, "server: --slots %d: arch inkling2 holds 1 sequence, so 1 slot. More requests wait in the queue\n", o_.slots);
-    std::fprintf(stderr, "server: prompts run in forward calls of up to %d rows, %d tokens per prefill call; a decode step is one row; eager calls (no step graphs)\n",
-                 model_->max_rows(), adapter_->prefill_chunk());
+    std::fprintf(stderr, "server: prompts run in forward calls of up to %d rows, %d tokens per prefill call; a decode step is one row; step graphs %s\n",
+                 model_->max_rows(), adapter_->prefill_chunk(), mo.graph && !mo.host_reference ? "on" : "off");
     std::fprintf(stderr, "server: speculative decoding off (no drafter: DSpark attaches through StepAdapter::set_draft_hook)\n");
   }
 

@@ -12,10 +12,10 @@
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
+#include "xenithium/kernels/attention/inkling2_split.hpp"
+
 namespace xenithium::kernels {
 
-inline constexpr int kI2AttnMaxSplits = 32;     // most key-range pieces of one (row, KV head)
-inline constexpr int kI2AttnSplitKeys = 512;    // keys per piece until the piece count reaches the maximum
 inline constexpr int kI2AttnPartFloats = 144;   // one piece's partial of one query head: max, denominator, 128 weighted V
 inline constexpr float kI2QkClip = 22.62741661f;
 inline constexpr float kI2RelClip = 8.f;
@@ -28,6 +28,7 @@ struct I2AttnShape {
   int ring = 1032;
   // Row stride of kproj and vproj. 0 = Hkv * D + Hkv * 4. The tap columns are read on global visits only.
   int kv_stride = 0;
+  const int *device_pos = nullptr;  // replay reads the absolute start position here
 
   int q_cols() const { return Hq * D + Hq * R + Hq * D + Hq; }  // Q | R | gate | sink
   int kv_cols() const { return kv_stride ? kv_stride : Hkv * D + Hkv * 4; }
@@ -47,6 +48,12 @@ struct I2AttnShape {
 sycl::event i2_attn_prep(sycl::queue &q, const I2AttnShape &shape, int T, int64_t pos0, const float *qproj, const float *kproj,
                          const float *vproj, const float *q_clip, const float *rel_clip, const float *conv_k, const float *conv_v,
                          float *hist_k, float *hist_v, sycl::half *kcache, sycl::half *vcache, float *qout, float *rout);
+
+// One workgroup per (row, query head). T=1..8. Fuses the projection epilogue, attention, sink and gate.
+sycl::event i2_attn_decode(sycl::queue &q, const I2AttnShape &shape, int T, int64_t pos0, const float *qproj,
+                          const float *kproj, const float *vproj, const float *q_clip, const float *rel_clip,
+                          const float *conv_k, const float *conv_v, float *hist_k, float *hist_v, sycl::half *kcache,
+                          sycl::half *vcache, const float *table, float *out);
 
 // Scratch of i2_attn for calls of at most T rows, in floats.
 size_t i2_attn_scratch_floats(const I2AttnShape &shape, int T);

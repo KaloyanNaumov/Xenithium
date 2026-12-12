@@ -96,6 +96,9 @@ struct MoeRowsScratch {
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
 };
+// Group picks in expert order. rows maps list position to token. slots maps (token, rank) to list position.
+sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
+                             int32_t *rows, int32_t *slots, int32_t *blocks, int32_t *count);
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries
 // Element counts of the scratch buffers for rows_max rows.

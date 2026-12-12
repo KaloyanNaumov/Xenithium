@@ -2,6 +2,7 @@
 // Each kernel keeps the written order of its sums. A row's sum of squares is 16 lane sums that meet in one reduce.
 #include "xenithium/kernels/residual/inkling2.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <stdexcept>
@@ -11,6 +12,8 @@
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 
 #include "common/exp_cw.hpp"
+#include "common/inkling2_rms.hpp"
+#include "common/inkling2_mix.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -28,6 +31,8 @@ class I2NormK;
 class I2MixK;
 class I2CtrlDownK;
 class I2CtrlBlendK;
+class I2FfnRouteK;
+class I2AttnMixCtrlK;
 template <bool Add>
 class I2ConvFixedK;
 class I2ConvStoreK;
@@ -36,22 +41,10 @@ void need(bool ok, const char *what) {
   if (!ok) throw std::invalid_argument(std::string("inkling2 residual kernels: ") + what);
 }
 
-// 1 / sqrt(ss / n + 1e-6), IEEE square root and division
-inline float rms_scale(float ss, float inv_n) SYCL_ESIMD_FUNCTION {
-  const esimd::simd<float, 1> m(ss * inv_n + kI2RmsEps);
-  return esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(m))[0];
-}
+using i2rms::rms_scale;
+using i2rms::row_ss;
 
-// sum of x^2 over n16 x 16 columns
-template <typename T>
-inline float row_ss(const T *x, int n16) SYCL_ESIMD_FUNCTION {
-  vf acc(0.f);
-  for (int i = 0; i < n16; ++i) {
-    const vf v = esimd::block_load<T, kW>(x + i * kW);
-    acc += v * v;
-  }
-  return esimd::reduce<float>(acc, std::plus<>());
-}
+using i2res::mix_weights;
 
 }  // namespace
 
@@ -106,18 +99,20 @@ sycl::event i2_norm(sycl::queue &q, int T, int E, const float *x, const float *w
 }
 
 // One item per (row, query): the scores of the states, their softmax, the weighted sum in state order.
-sycl::event i2_mix(sycl::queue &q, int T, int E, int nq, const float *queries, const float *const *states, int n_states, float *const *out) {
+sycl::event i2_mix(sycl::queue &q, int T, int E, int nq, const float *queries, const float *const *states, int n_states, float *const *out,
+                   bool raw_last, float *save_last, const float *norm_out, size_t out_stride) {
   need(T > 0 && E > 0 && E % kW == 0, "mix: E must be a multiple of 16");
-  need(nq >= 1 && nq <= kI2MixMaxQueries, "mix: 1 to 4 queries");
+  need(nq >= 1 && (out_stride ? out_stride >= static_cast<size_t>(T) * E : nq <= kI2MixMaxQueries), "mix: invalid output layout");
   need(n_states >= 1 && n_states <= kI2MixMaxStates, "mix: 1 to 8 states");
   const float *sp[kI2MixMaxStates] = {};
   float *op[kI2MixMaxQueries] = {};
   for (int i = 0; i < n_states; ++i) sp[i] = states[i];
-  for (int k = 0; k < nq; ++k) op[k] = out[k];
+  for (int k = 0; k < (out_stride ? 1 : nq); ++k) op[k] = out[k];
   const float *s0 = sp[0], *s1 = sp[1], *s2 = sp[2], *s3 = sp[3], *s4 = sp[4], *s5 = sp[5], *s6 = sp[6], *s7 = sp[7];
   float *o0 = op[0], *o1 = op[1], *o2 = op[2], *o3 = op[3];
   const int n = E / kW;
   const float inv_sqrt_e = 1.f / std::sqrt(static_cast<float>(E));
+  const float inv_e = 1.f / static_cast<float>(E);
   return q.parallel_for<I2MixK>(sycl::nd_range<1>(static_cast<size_t>(T) * nq, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const size_t r = gid / nq;
@@ -125,28 +120,39 @@ sycl::event i2_mix(sycl::queue &q, int T, int E, int nq, const float *queries, c
     auto state = [=](int i) SYCL_ESIMD_FUNCTION {
       return i == 0 ? s0 : i == 1 ? s1 : i == 2 ? s2 : i == 3 ? s3 : i == 4 ? s4 : i == 5 ? s5 : i == 6 ? s6 : s7;
     };
+    const float scale = raw_last ? rms_scale(row_ss(state(n_states - 1) + r * E, n), inv_e) : 1.f;
+    auto read_state = [=](int i, int c) SYCL_ESIMD_FUNCTION {
+      const vf v = esimd::block_load<float, kW>(state(i) + r * E + c * kW);
+      return raw_last && i == n_states - 1 ? vf(v * scale) : v;
+    };
     const float *qv = queries + static_cast<size_t>(k) * E;
     esimd::simd<float, kI2MixMaxStates> sc(-1e30f);
     for (int i = 0; i < n_states; ++i) {
-      const float *s = state(i) + r * E;
       vf acc(0.f);
-      for (int c = 0; c < n; ++c) acc += esimd::block_load<float, kW>(qv + c * kW) * esimd::block_load<float, kW>(s + c * kW);
+      for (int c = 0; c < n; ++c) {
+        const vf v = read_state(i, c);
+        acc += esimd::block_load<float, kW>(qv + c * kW) * v;
+        if (save_last && k == 0 && i == n_states - 1) esimd::block_store<float, kW>(save_last + r * E + c * kW, v);
+      }
       sc[i] = esimd::reduce<float>(acc, std::plus<>()) * inv_sqrt_e;
     }
-    const float m = esimd::hmax<float>(sc);
-    esimd::simd<float, kI2MixMaxStates> e = expdev::exp_cw<kI2MixMaxStates>(sc - m);
-    const esimd::simd<int32_t, kI2MixMaxStates> lane(0, 1);
-    e.merge(esimd::simd<float, kI2MixMaxStates>(0.f), lane >= n_states);
-    const float den = esimd::reduce<float>(e, std::plus<>());
-    const esimd::simd<float, kI2MixMaxStates> w = esimd::div_ieee(e, esimd::simd<float, kI2MixMaxStates>(den));
-    float *o = (k == 0 ? o0 : k == 1 ? o1 : k == 2 ? o2 : o3) + r * E;
+    const auto w = mix_weights(sc, n_states);
+    float *o = (out_stride ? o0 + k * out_stride : k == 0 ? o0 : k == 1 ? o1 : k == 2 ? o2 : o3) + r * E;
     for (int c = 0; c < n; ++c) {
       vf acc(0.f);
       for (int i = 0; i < n_states; ++i) {
         const float wi = w[i];
-        acc += esimd::block_load<float, kW>(state(i) + r * E + c * kW) * wi;
+        acc += read_state(i, c) * wi;
       }
       esimd::block_store<float, kW>(o + c * kW, acc);
+    }
+    if (norm_out) {
+      const float gain = rms_scale(row_ss(o, n), inv_e);
+      for (int c = 0; c < n; ++c) {
+        const vf v = esimd::block_load<float, kW>(o + c * kW);
+        const vf wv = esimd::block_load<float, kW>(norm_out + c * kW);
+        esimd::block_store<float, kW>(o + c * kW, v * gain * wv);
+      }
     }
   });
 }
@@ -206,18 +212,39 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
   });
 }
 
+sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next) {
+  need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates, "invalid next attention mix");
+  using i2res::wg;
+  const int streams = next.global || next.streams[0].message ? 3 : 1;
+  return q.parallel_for<I2AttnMixCtrlK>(sycl::nd_range<1>(static_cast<size_t>(T) * streams * wg, wg),
+                                       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<i2res::ctrl_bytes>();
+    const int group = it.get_group(0), item = it.get_local_id(0);
+    i2res::next_attention_stream(item, group / streams, group % streams, next);
+  });
+}
+
+sycl::event i2_ffn_route(sycl::queue &q, int T, I2FfnRoute ffn) {
+  constexpr int items = i2res::wg;
+  need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates, "unsupported FFN mix shape");
+  return q.parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * items, items), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<i2res::ctrl_bytes>();
+    i2res::ffn_row(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
+  });
+}
+
 namespace {
 
 template <bool Add>
 sycl::event conv_fixed(sycl::queue &q, int T, int pos0, int C, const float *x_raw, const float *taps, const float *hist, const float *add,
-                       float *y) {
+                       float *y, const int *device_pos = nullptr, float *write_hist = nullptr) {
   const int n = C / kW;
   const float inv_s = 0.44721359549995794f;  // 1 / sqrt(5)
   return q.parallel_for<I2ConvFixedK<Add>>(sycl::nd_range<1>(static_cast<size_t>(T) * n, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t gid = it.get_global_id(0);
     const int r = static_cast<int>(gid / n);
     const size_t c0 = (gid % n) * kW;
-    const int p = pos0 + r;
+    const int p = (device_pos ? *device_pos : pos0) + r;
     esimd::simd<float, 4 * kW> tv = esimd::block_load<float, 4 * kW>(taps + c0 * 4);  // [16 columns][4 taps]
     const vf x0 = esimd::block_load<float, kW>(x_raw + static_cast<size_t>(r) * C + c0);
     vf acc(0.f);
@@ -236,6 +263,7 @@ sycl::event conv_fixed(sycl::queue &q, int T, int pos0, int C, const float *x_ra
     vf o = (acc + x0) * inv_s;
     if constexpr (Add) o += esimd::block_load<float, kW>(add + static_cast<size_t>(r) * C + c0);
     esimd::block_store<float, kW>(y + static_cast<size_t>(r) * C + c0, o);
+    if (write_hist) esimd::block_store<float, kW>(write_hist + static_cast<size_t>(p % kI2ConvSlots) * C + c0, x0);
   });
 }
 
@@ -248,6 +276,20 @@ sycl::event i2_conv_fixed(sycl::queue &q, int T, int64_t pos0, int C, const floa
   need(y != x_raw, "conv: y must not be x_raw");
   const int p0 = static_cast<int>(pos0);
   return add ? conv_fixed<true>(q, T, p0, C, x_raw, taps, hist, add, y) : conv_fixed<false>(q, T, p0, C, x_raw, taps, hist, add, y);
+}
+
+sycl::event i2_conv_update(sycl::queue &q, int T, int64_t pos0, const int *device_pos, int C, const float *x_raw,
+                           const float *taps, float *hist, const float *add, float *y) {
+  if (T > kI2ConvSlots - 3) {
+    // The new rows overlap slots that other work-items still read. Two ordered kernels protect those reads.
+    need(!device_pos, "conv update: device position is for decode and verify steps");
+    i2_conv_fixed(q, T, pos0, C, x_raw, taps, hist, add, y);
+    return i2_conv_store(q, T, pos0, C, x_raw, hist);
+  }
+  need(T > 0 && C > 0 && C % kW == 0 && y != x_raw, "conv update: invalid shape or output");
+  const int p0 = static_cast<int>(pos0);
+  return add ? conv_fixed<true>(q, T, p0, C, x_raw, taps, hist, add, y, device_pos, hist)
+             : conv_fixed<false>(q, T, p0, C, x_raw, taps, hist, add, y, device_pos, hist);
 }
 
 sycl::event i2_conv_store(sycl::queue &q, int T, int64_t pos0, int C, const float *x_raw, float *hist, int stride) {

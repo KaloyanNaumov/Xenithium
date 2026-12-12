@@ -4,12 +4,15 @@
 // order of operations, on T rows at a time. A difference between the two backends is located with
 // `xenithium-inkling2-quality --compare-host`.
 //
-// Eager execution: every launch goes to the card's in-order queue and forward waits once at its end. No Level Zero
-// graph capture yet (Step 4).
+// Decode and verify replay the in-order queue's graph for that row count and output layout.
 #include "xenithium/arch/inkling2/model.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstring>
+#include <map>
+#include <tuple>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,6 +32,8 @@
 
 namespace xenithium::arch::inkling2 {
 namespace {
+
+namespace sx = sycl::ext::oneapi::experimental;
 
 using kernels::RefDims;
 using kernels::RefLayerWeights;
@@ -85,7 +90,7 @@ struct LayerDev {
   size_t expert_stride = 0;
   const float *attn_query = nullptr, *attn_norm[3] = {}, *q_clip = nullptr, *rel_clip = nullptr, *rel_table = nullptr;
   const float *k_conv = nullptr, *v_conv = nullptr, *attn_post_conv = nullptr, *ffn_post_conv = nullptr;
-  const float *ffn_query = nullptr, *ffn_norm = nullptr, *router = nullptr, *router_bias = nullptr, *msg_query = nullptr;
+  const float *ffn_query = nullptr, *ffn_norm = nullptr, *router = nullptr, *router_bias = nullptr;
   const float *ctrl_down[kernels::kI2Streams] = {}, *ctrl_gain[kernels::kI2Streams] = {}, *ctrl_forget[kernels::kI2Streams] = {};
 };
 
@@ -117,6 +122,7 @@ class DeviceModel final : public Model {
   }
   ~DeviceModel() override {
     drain();
+    graphs_.clear();
     release();
   }
 
@@ -130,16 +136,28 @@ class DeviceModel final : public Model {
   // Positions index all state and a row before position 0 reads as zero, so an empty sequence needs no cleared cache.
   void reset() override { drain(); }
 
+  bool step_recorded() const override { return recorded_; }
   void drain() override { dev_.compute().wait_and_throw(); }
 
   void forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) override;
 
  private:
+  void forward_retained(const int32_t *ids, int T, int64_t pos, int n_out, Taps *taps) override {
+    forward(ids, T, pos, nullptr, n_out, taps);
+  }
+  void read_picks(int rows, int32_t *ids) override {
+    std::copy_n(host_picks_.data(), rows, ids);
+  }
+  void read_logits(int rows, float *out) override {
+    dev_.compute().memcpy(out, logits_, static_cast<size_t>(rows) * d_.vocab * sizeof(float)).wait_and_throw();
+    mask_pad(out, rows);
+  }
+
   // The kernels fix these constants. A pack with other values needs kernel changes, not a silent mismatch.
   void check_kernel_constants() const {
     const bool ok = d_.expert_scale == static_cast<float>(d_.topk) && d_.gate_cap == 4.f && d_.up_cap == 25.f && d_.logit_cap == 30.f &&
                     d_.qk_clip == kernels::kI2QkClip && d_.rel_clip == kernels::kI2RelClip && d_.log_floor == 8192.f && d_.log_alpha == 0.1f &&
-                    d_.eps == kernels::kI2RmsEps && d_.rank <= 64 && d_.layers / d_.block + 1 <= kernels::kI2MixMaxStates;
+                    d_.eps == kernels::kI2RmsEps && d_.rank == 64 && d_.layers / d_.block + 1 <= kernels::kI2MixMaxStates;
     if (!ok)
       throw std::runtime_error(pack_.path() + ": the pack's softcaps, clips, expert weight scale or epsilon differ from the constants of the "
                                               "device kernels (4, 25, 30, 22.62741661, 8, scale = expert_used_count, 1e-6)");
@@ -167,15 +185,17 @@ class DeviceModel final : public Model {
 
   // Native Q8_0 tensors of `cols` columns, one after the other, as one packed matrix.
   const uint8_t *upload_q8(std::initializer_list<std::pair<const uint8_t *, int64_t>> parts, int cols) {
-    int64_t total = 0;
-    for (const auto &p : parts) total += p.first ? p.second : 0;
     const size_t rb = kernels::i2_q8_packed_row_bytes(cols);
-    std::vector<uint8_t> host(static_cast<size_t>(total) * rb);
-    int64_t row = 0;
-    for (const auto &p : parts) {
-      if (!p.first) continue;
-      kernels::i2_q8_pack(p.first, static_cast<int>(p.second), cols, host.data() + static_cast<size_t>(row) * rb);
-      row += p.second;
+    std::vector<const uint8_t *> all_rows;
+    for (const auto &[data, count] : parts) {
+      if (data) for (int64_t r = 0; r < count; ++r) all_rows.push_back(data + static_cast<size_t>(r) * rb);
+    }
+    const size_t tiles = (all_rows.size() + 15) / 16, tile_bytes = static_cast<size_t>(cols / 64) * kernels::i2_dpas_block_bytes(kernels::kI2PackQ8);
+    std::vector<uint8_t> host(tiles * tile_bytes);
+    for (size_t t = 0; t < tiles; ++t) {
+      const uint8_t *rows[16];
+      for (size_t j = 0; j < 16; ++j) rows[j] = all_rows[std::min(t * 16 + j, all_rows.size() - 1)];
+      kernels::i2_pack_dpas_tile(kernels::kI2PackQ8, rows, 0, cols, host.data() + t * tile_bytes);
     }
     return upload(host.data(), host.size());
   }
@@ -187,7 +207,7 @@ class DeviceModel final : public Model {
     for (int t = 0; t < n; ++t)
       pool.emplace_back([&, t] {
         for (int e = t; e < d_.experts; e += n)
-          kernels::i2_expert_pack(lw.gu_type, lw.experts + static_cast<size_t>(e) * lw.blob_bytes, d_.F, d_.E, host.data() + static_cast<size_t>(e) * stride);
+          kernels::i2_expert_dpas_pack(lw.gu_type, lw.experts + static_cast<size_t>(e) * lw.blob_bytes, d_.F, d_.E, host.data() + static_cast<size_t>(e) * stride, 0, d_.F);
       });
     for (std::thread &t : pool) t.join();
     return upload(host.data(), host.size());
@@ -200,7 +220,13 @@ class DeviceModel final : public Model {
     embd_norm_ = up(r.token_embd_norm, E);
     out_norm_ = up(r.output_norm, E);
     out_query_ = up(r.output_query, E);
-    head_ = upload_q8({{r.head, d_.vocab}}, d_.E);
+    {
+      std::vector<uint8_t> tiled(kernels::i2_head_tile_bytes(d_.vocab, d_.E));
+      kernels::i2_head_pack(r.head, d_.vocab, d_.E, tiled.data());
+      head_ = upload(tiled.data(), tiled.size());
+    }
+    const size_t stream_weights = static_cast<size_t>(kernels::kI2Streams) * E;
+    msg_queries_ = alloc<float>(static_cast<size_t>(d_.core_end - d_.core_begin) * stream_weights);
     layers_.resize(static_cast<size_t>(d_.layers));
     for (int l = 0; l < d_.layers; ++l) {
       const RefLayerWeights &s = r.layers[static_cast<size_t>(l)];
@@ -225,7 +251,8 @@ class DeviceModel final : public Model {
       L.ffn_norm = up(s.ffn_norm, E);
       L.router = up(s.router, int64_t{d_.experts} * E);
       L.router_bias = up(s.router_bias, d_.experts);
-      L.msg_query = up(s.msg_query, kernels::kI2Streams * E);
+      if (s.msg_query)
+        dev_.compute().memcpy(msg_queries_ + static_cast<size_t>(l - d_.core_begin) * stream_weights, s.msg_query, stream_weights * sizeof(float)).wait();
       for (int k = 0; k < kernels::kI2Streams; ++k) {
         L.ctrl_down[k] = up(s.ctrl_down[k], int64_t{d_.rank} * 2 * E);
         L.ctrl_gain[k] = up(s.ctrl_gain[k], E * d_.rank);
@@ -251,34 +278,48 @@ class DeviceModel final : public Model {
       s.hist_m = alloc<float>(static_cast<size_t>(kernels::kI2ConvSlots) * static_cast<size_t>(E));
     }
     const int R = opt_.max_rows, core = d_.core_end - d_.core_begin;
-    ids_ = alloc<int32_t>(static_cast<size_t>(R));
-    h_[0] = rows(E), h_[1] = rows(E), hn_ = rows(E), prelude_ = rows(E), blend_ = rows(E);
+    step_input_ = alloc<int32_t>(1 + static_cast<size_t>(R));  // absolute position followed by token ids
+    ids_ = step_input_ + 1;
+    finish_count_ = alloc<uint32_t>(1);
+    dev_.compute().memset(finish_count_, 0, sizeof(uint32_t)).wait_and_throw();
+    h_[0] = rows(E), h_[1] = rows(E), prelude_ = rows(E);
     blocks_.resize(static_cast<size_t>(d_.layers / d_.block));
     for (float *&b : blocks_) b = rows(E);
-    bank_[0] = rows(E), bank_[1] = rows(E);
-    msgs_.resize(static_cast<size_t>(core) * kernels::kI2Streams);
-    for (float *&m : msgs_) m = rows(E);
+    msgs_ = rows(core * kernels::kI2Streams * E);
     for (int j = 0; j < 3; ++j) mix_[j] = rows(E), xin_[j] = rows(E);
     kernels::I2AttnShape sh;
     qproj_ = rows(sh.q_cols()), kproj_ = rows(sh.kv_cols()), vproj_ = rows(sh.kv_cols());
     qout_ = rows(QD), rout_ = rows(int64_t{d_.Hq} * d_.R), att_ = rows(QD);
-    oraw_ = rows(E), res_ = rows(E), resn_ = rows(E), u_ = rows(E), x_ = rows(E), msum_ = rows(E), xfin_ = rows(E);
+    oraw_ = rows(E), res_ = rows(E), x_ = rows(E), msum_ = rows(E), xfin_ = rows(E);
     route_ids_ = alloc<int32_t>(static_cast<size_t>(R) * static_cast<size_t>(d_.topk));
     route_w_ = alloc<float>(static_cast<size_t>(R) * static_cast<size_t>(d_.topk));
-    route_scratch_ = alloc<float>(kernels::i2_route_scratch_floats(R, d_.experts, d_.topk));
-    expert_scratch_ = alloc<float>(kernels::i2_experts_scratch_floats(R, d_.topk, d_.F));
-    ctrl_scratch_ = alloc<float>(kernels::i2_ctrl_scratch_floats(R, d_.rank));
+    expert_scratch_ = alloc<float>(kernels::i2_experts_device_scratch_floats(R, d_.topk, d_.F, E, d_.experts));
     sh.global = true, sh.ring = opt_.context;
     size_t attn = kernels::i2_attn_scratch_floats(sh, R);
     sh.global = false, sh.ring = d_.window + opt_.max_rows;
     attn = std::max(attn, kernels::i2_attn_scratch_floats(sh, R));
     attn_scratch_ = alloc<float>(attn);
+    host_picks_.resize(static_cast<size_t>(R));
+    tile_winners_ = alloc<uint64_t>(static_cast<size_t>(R) * ((d_.vocab + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile));
+    device_pick_ = alloc<int32_t>(static_cast<size_t>(R));
     logits_ = alloc<float>(static_cast<size_t>(R) * static_cast<size_t>(d_.vocab));
+    for (float *&t : visit_taps_) t = rows(E);
     for (std::vector<float> &t : taps_) t.resize(static_cast<size_t>(R) * static_cast<size_t>(E));
   }
 
+  kernels::I2NextAttention attention_inputs(const Visit &v, const float *h, int nb, int T) const;
+  bool prepare_in_previous(const Visit &v, int T) const {
+    return T == 1 && v.visit > 0 && !(v.layer == d_.core_begin && v.pass > 0) && layers_[v.layer].attn_query;
+  }
+
   // One visit of T rows: reads h, writes out. `nb`: the finished blocks before the visit; a boundary visit adds one.
-  void run_visit(const Visit &v, int T, int64_t pos, const float *h, float *out, int &nb);
+  void run_visit(const Visit &v, int T, int64_t pos, const int *device_pos, const float *h, float *out, int &nb);
+
+  using Graph = sx::command_graph<sx::graph_state::executable>;
+  bool recorded_ = false;
+  std::map<std::tuple<int, int, bool>, Graph> graphs_;  // (input rows, output rows, return taps)
+  void submit_step(int T, int64_t pos, const int *device_pos, int n_out, bool taps);
+  Graph &step_graph(int T, int n_out, bool taps);
 
   ModelOptions opt_;
   model::BasaltFile pack_;
@@ -297,92 +338,130 @@ class DeviceModel final : public Model {
 
   // the step's rows, [max_rows][cols] each
   int32_t *ids_ = nullptr, *route_ids_ = nullptr;
-  float *h_[2] = {}, *hn_ = nullptr, *prelude_ = nullptr, *blend_ = nullptr, *bank_[2] = {}, *mix_[3] = {}, *xin_[3] = {};
+  float *h_[2] = {}, *prelude_ = nullptr, *mix_[3] = {}, *xin_[3] = {};
   std::vector<float *> blocks_;  // the finished blocks, RMS-normalized
-  std::vector<float *> msgs_;    // [core layer][stream]: the pass's messages
+  float *msg_queries_ = nullptr, *msgs_ = nullptr;  // queries [core, stream, E], messages [core, stream, max_rows, E]
+  float *message(int core, int stream) const {
+    return msgs_ + (static_cast<size_t>(core) * kernels::kI2Streams + stream) * opt_.max_rows * d_.E;
+  }
   float *qproj_ = nullptr, *kproj_ = nullptr, *vproj_ = nullptr, *qout_ = nullptr, *rout_ = nullptr, *att_ = nullptr;
-  float *oraw_ = nullptr, *res_ = nullptr, *resn_ = nullptr, *u_ = nullptr, *x_ = nullptr, *msum_ = nullptr, *xfin_ = nullptr;
-  float *route_w_ = nullptr, *route_scratch_ = nullptr, *expert_scratch_ = nullptr, *ctrl_scratch_ = nullptr, *attn_scratch_ = nullptr;
+  float *oraw_ = nullptr, *res_ = nullptr, *x_ = nullptr, *msum_ = nullptr, *xfin_ = nullptr;
+  float *route_w_ = nullptr, *expert_scratch_ = nullptr, *attn_scratch_ = nullptr;
+  std::vector<int32_t> host_picks_;
+  uint64_t *tile_winners_ = nullptr;
+  int32_t *device_pick_ = nullptr;
   float *logits_ = nullptr;
+  int32_t *step_input_ = nullptr;
+  uint32_t *finish_count_ = nullptr;
+  float *visit_taps_[3] = {};
   std::vector<float> taps_[4];  // host: visit 5, 23, 41 inputs, the head input
 };
 
-void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const float *h, float *out, int &nb) {
+kernels::I2NextAttention DeviceModel::attention_inputs(const Visit &v, const float *h, int nb, int T) const {
+  const auto &layer = layers_[v.layer];
+  kernels::I2NextAttention a{};
+  a.queries = layer.attn_query;
+  a.global = layer.global;
+  a.n_states = nb + 1;
+  for (int i = 0; i < nb; ++i) a.states[i] = blocks_[i];
+  a.states[nb] = h;
+  a.save_last = v.boundary ? blocks_[nb] : nullptr;
+  a.counter = finish_count_;
+  for (int k = 0; k < 3; ++k) {
+    if (v.messages) {
+      a.streams[k] = {message(v.core, k), layer.ctrl_down[k], layer.ctrl_gain[k], layer.ctrl_forget[k],
+                      T >= 16 ? layer.attn_norm[k] : nullptr, xin_[k]};
+    } else {
+      a.streams[k].output = mix_[layer.global ? k : 0];
+    }
+  }
+  return a;
+}
+
+void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *device_pos, const float *h, float *out, int &nb) {
   sycl::queue &q = dev_.compute();
   const LayerDev &L = layers_[static_cast<size_t>(v.layer)];
   SlotDev &S = slots_[static_cast<size_t>(v.slot)];
   const int E = d_.E, QD = d_.Hq * d_.D;
-  const size_t row_bytes = static_cast<size_t>(T) * static_cast<size_t>(E) * sizeof(float);
   const int n_in = L.global ? 3 : 1;
 
   // The attention's inputs. The current state's RMS joins the finished blocks after the attention of a boundary visit.
-  float *cur = v.boundary ? blocks_[static_cast<size_t>(nb)] : hn_;
-  kernels::i2_rms(q, T, h, E, cur);
-  const float *states[kernels::kI2MixMaxStates];
-  for (int i = 0; i < nb; ++i) states[i] = blocks_[static_cast<size_t>(i)];
-  states[nb] = cur;
-  const float *mixed[3] = {h, h, h};  // layer 0 has no query: its attention reads the row as it is
+  const auto inputs = attention_inputs(v, h, nb, T);
+  const float *x_in[3] = {h, h, h};
   if (L.attn_query) {
-    float *const outs[3] = {mix_[0], mix_[1], mix_[2]};
-    kernels::i2_mix(q, T, E, n_in, L.attn_query, states, nb + 1, outs);
-    for (int j = 0; j < 3; ++j) mixed[j] = mix_[L.global ? j : 0];
-  }
-  const float *x_in[3];
-  if (!v.messages) {
-    for (int j = 0; j < n_in; ++j) kernels::i2_norm(q, T, E, mixed[j], L.attn_norm[j], xin_[j]);
-    for (int s = 0; s < 3; ++s) x_in[s] = xin_[L.global ? s : 0];
-  } else {
-    for (int s = 0; s < 3; ++s) {
-      q.memcpy(blend_, mixed[s], row_bytes);
-      kernels::i2_ctrl(q, T, E, d_.rank, blend_, msgs_[static_cast<size_t>(v.core) * kernels::kI2Streams + s], L.ctrl_down[s], L.ctrl_gain[s],
-                       L.ctrl_forget[s], ctrl_scratch_);
-      kernels::i2_norm(q, T, E, blend_, L.attn_norm[s], xin_[s]);
-      x_in[s] = xin_[s];
+    float *outputs[3];
+    for (int k = 0; k < 3; ++k) x_in[k] = outputs[k] = inputs.streams[k].output;
+    if (!prepare_in_previous(v, T)) {
+      if (T <= 8 || v.messages)
+        kernels::i2_next_attention(q, T, inputs);
+      else
+        kernels::i2_mix(q, T, E, n_in, L.attn_query, inputs.states, inputs.n_states, outputs, true, inputs.save_last);
     }
+  } else if (inputs.save_last) {
+    kernels::i2_rms(q, T, h, E, inputs.save_last);
   }
-
   // the projections, the convolutions and clips, the cache, the attention
   kernels::I2AttnShape sh;
   sh.Hq = d_.Hq, sh.Hkv = d_.Hkv, sh.D = d_.D, sh.R = d_.R, sh.rel = d_.rel, sh.window = d_.window;
   sh.global = L.global, sh.ring = S.cells;
+  sh.device_pos = device_pos;
   const int kv_rows = d_.Hkv * d_.D + (L.global ? d_.Hkv * kernels::kI2Conv : 0);
-  kernels::i2_q8_gemv(q, T, x_in[0], static_cast<size_t>(E), L.wq, 0, sh.q_cols(), E, qproj_, static_cast<size_t>(sh.q_cols()), 0);
-  kernels::i2_q8_gemv(q, T, x_in[1], static_cast<size_t>(E), L.wk, 0, kv_rows, E, kproj_, static_cast<size_t>(sh.kv_cols()), 0);
-  kernels::i2_q8_gemv(q, T, x_in[2], static_cast<size_t>(E), L.wv, 0, kv_rows, E, vproj_, static_cast<size_t>(sh.kv_cols()), 0);
-  kernels::i2_attn_prep(q, sh, T, pos, qproj_, kproj_, vproj_, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, S.hist_k, S.hist_v, S.k, S.v, qout_, rout_);
-  kernels::i2_attn(q, sh, T, pos, qout_, rout_, qproj_, L.rel_table, S.k, S.v, att_, attn_scratch_);
-  kernels::i2_q8_gemv(q, T, att_, static_cast<size_t>(QD), L.wo, 0, E, QD, oraw_, static_cast<size_t>(E), 0);
-  kernels::i2_conv_fixed(q, T, pos, E, oraw_, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h, res_);
-  kernels::i2_conv_store(q, T, pos, E, oraw_, S.hist_a);
-
-  // the MLP's input
+  if (T < 16) {
+    kernels::i2_norm_qkv(q, T, {x_in[0], L.attn_norm[0], L.wq, qproj_, sh.q_cols(), sh.q_cols()},
+                          {x_in[1], L.attn_norm[1], L.wk, kproj_, kv_rows, sh.kv_cols()},
+                          {x_in[2], L.attn_norm[2], L.wv, vproj_, kv_rows, sh.kv_cols()});
+  } else {
+    const int norm_rows = v.messages ? 3 : n_in;
+    if (!v.messages)
+      for (int j = 0; j < norm_rows; ++j) kernels::i2_norm(q, T, E, x_in[j], L.attn_norm[j], xin_[j]);
+    kernels::i2_q8_projection(q, T, xin_[0], E, L.wq, sh.q_cols(), qproj_, sh.q_cols());
+    kernels::i2_q8_projection(q, T, xin_[norm_rows == 1 ? 0 : 1], E, L.wk, kv_rows, kproj_, sh.kv_cols());
+    kernels::i2_q8_projection(q, T, xin_[norm_rows == 1 ? 0 : 2], E, L.wv, kv_rows, vproj_, sh.kv_cols());
+  }
+  if (T <= 8) {
+    kernels::i2_attn_decode(q, sh, T, pos, qproj_, kproj_, vproj_, L.q_clip, L.rel_clip, L.k_conv, L.v_conv,
+                           S.hist_k, S.hist_v, S.k, S.v, L.rel_table, att_);
+  } else {
+    kernels::i2_attn_prep(q, sh, T, pos, qproj_, kproj_, vproj_, L.q_clip, L.rel_clip, L.k_conv, L.v_conv, S.hist_k, S.hist_v, S.k, S.v, qout_, rout_);
+    kernels::i2_attn(q, sh, T, pos, qout_, rout_, qproj_, L.rel_table, S.k, S.v, att_, attn_scratch_);
+  }
   if (v.boundary) ++nb;
-  kernels::i2_rms(q, T, res_, E, resn_);
-  for (int i = 0; i < nb; ++i) states[i] = blocks_[static_cast<size_t>(i)];
-  states[nb] = resn_;
-  float *const u_out[1] = {u_};
-  kernels::i2_mix(q, T, E, 1, L.ffn_query, states, nb + 1, u_out);
-  if (v.messages)
-    kernels::i2_ctrl(q, T, E, d_.rank, u_, msgs_[static_cast<size_t>(v.core) * kernels::kI2Streams + 3], L.ctrl_down[3], L.ctrl_gain[3],
-                     L.ctrl_forget[3], ctrl_scratch_);
-  kernels::i2_norm(q, T, E, u_, L.ffn_norm, x_);
+  kernels::I2FfnRoute ffn{};
+  for (int i = 0; i < nb; ++i) ffn.states.rows[i] = blocks_[static_cast<size_t>(i)];
+  ffn.states.rows[nb] = res_;
+  ffn.n_states = nb + 1;
+  ffn.query = L.ffn_query;
+  if (v.messages) {
+    ffn.stream.message = message(v.core, 3);
+    ffn.stream.down = L.ctrl_down[3], ffn.stream.gain = L.ctrl_gain[3], ffn.stream.forget = L.ctrl_forget[3];
+  }
+  ffn.stream.norm = L.ffn_norm, ffn.stream.output = x_;
+  ffn.router = L.router, ffn.bias = L.router_bias, ffn.ids = route_ids_, ffn.weights = route_w_;
+  if (T <= 8) {
+    kernels::I2ConvEpilogue conv{static_cast<int>(pos), device_pos, E, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h};
+    kernels::i2_q8_output(q, T, att_, QD, L.wo, conv, res_, T == 1 ? &ffn : nullptr, finish_count_);
+  } else {
+    kernels::i2_q8_projection(q, T, att_, QD, L.wo, E, oraw_, E);
+    kernels::i2_conv_update(q, T, pos, device_pos, E, oraw_, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h, res_);
+  }
 
-  // the router and the experts, then the residual
-  kernels::i2_route(q, T, x_, L.router, L.router_bias, d_.experts, E, d_.topk, route_ids_, route_w_, route_scratch_);
-  kernels::i2_experts(q, T, x_, route_ids_, route_w_, L.experts, L.expert_stride, L.type, E, d_.F, d_.topk, msum_, expert_scratch_);
-  kernels::i2_conv_fixed(q, T, pos, E, msum_, L.ffn_post_conv, S.hist_m, res_, out);
-  kernels::i2_conv_store(q, T, pos, E, msum_, S.hist_m);
+  if (T != 1) kernels::i2_ffn_route(q, T, ffn);
+
+  kernels::I2ConvEpilogue ffn_post{static_cast<int>(pos), device_pos, E, L.ffn_post_conv, S.hist_m, res_};
+  kernels::I2NextAttention next{};
+  if (v.visit + 1 < static_cast<int>(visits_.size()) && prepare_in_previous(visits_[v.visit + 1], T))
+    next = attention_inputs(visits_[v.visit + 1], out, nb, T);
+  kernels::i2_experts_tiled(q, T, x_, route_ids_, route_w_, L.experts, L.expert_stride, L.type, E, d_.F, d_.topk,
+                            T <= 8 ? out : msum_, expert_scratch_, d_.experts, T <= 8 ? ffn_post : kernels::I2ConvEpilogue{},
+                            next.queries ? &next : nullptr);
+  if (T > 8) kernels::i2_conv_update(q, T, pos, device_pos, E, msum_, L.ffn_post_conv, S.hist_m, res_, out);
 }
 
-void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) {
-  check_call(*this, T, pos, n_out);
-  for (int r = 0; r < T; ++r)
-    if (ids[r] < 0 || ids[r] >= d_.vocab) throw std::runtime_error("inkling2: token id " + std::to_string(ids[r]) + " is outside the vocabulary");
+void DeviceModel::submit_step(int T, int64_t pos, const int *device_pos, int n_out, bool taps) {
   sycl::queue &q = dev_.compute();
   const int E = d_.E, mid_layer = d_.core_begin + d_.block, core = d_.core_end - d_.core_begin;
   const size_t row_bytes = static_cast<size_t>(T) * static_cast<size_t>(E) * sizeof(float);
 
-  q.memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
   int cur = 0, nb = 0, pre_nb = 0, mid_block = 0;
   kernels::i2_embed(q, T, ids_, embd_, embd_norm_, E, h_[cur]);
   for (const Visit &v : visits_) {
@@ -391,11 +470,10 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
         q.memcpy(prelude_, h_[cur], row_bytes);
         pre_nb = nb;
       } else {
-        // the pass's messages: every core layer's four streams from the previous pass's bank
-        const float *const bank[2] = {bank_[0], bank_[1]};
-        for (int c = 0; c < core; ++c)
-          kernels::i2_mix(q, T, E, kernels::kI2Streams, layers_[static_cast<size_t>(d_.core_begin + c)].msg_query, bank, 2,
-                          &msgs_[static_cast<size_t>(c) * kernels::kI2Streams]);
+        // All four queries of each core layer read the same bank before the next pass overwrites it.
+        const float *const bank[2] = {blocks_[static_cast<size_t>(mid_block)], h_[cur]};
+        kernels::i2_mix(q, T, E, core * kernels::kI2Streams, msg_queries_, bank, 2, &msgs_, true, nullptr, nullptr,
+                        static_cast<size_t>(opt_.max_rows) * E);
         q.memcpy(h_[cur], prelude_, row_bytes);
         nb = pre_nb;
       }
@@ -403,27 +481,75 @@ void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits,
     if (v.layer == mid_layer) mid_block = nb;  // this boundary visit puts RMS(its input) in blocks_[nb]
     if (taps)
       for (int k = 0; k < 3; ++k)
-        if (v.visit == kTapVisits[k]) q.memcpy(taps_[k].data(), h_[cur], row_bytes);
-    run_visit(v, T, pos, h_[cur], h_[cur ^ 1], nb);
+        if (v.visit == kTapVisits[k]) q.memcpy(visit_taps_[k], h_[cur], row_bytes);
+    run_visit(v, T, pos, device_pos, h_[cur], h_[cur ^ 1], nb);
     cur ^= 1;
-    if (v.layer == d_.core_end - 1 && v.pass + 1 < d_.passes) {  // the bank of the next pass: layer 12's input, layer 17's output
-      q.memcpy(bank_[0], blocks_[static_cast<size_t>(mid_block)], row_bytes);
-      kernels::i2_rms(q, T, h_[cur], E, bank_[1]);
-    }
   }
 
+  if (n_out == 0 && !taps) return;
   // the head
-  kernels::i2_rms(q, T, h_[cur], E, hn_);
   const float *states[kernels::kI2MixMaxStates];
   for (int i = 0; i < nb; ++i) states[i] = blocks_[static_cast<size_t>(i)];
-  states[nb] = hn_;
-  float *const u_out[1] = {u_};
-  kernels::i2_mix(q, T, E, 1, out_query_, states, nb + 1, u_out);
-  kernels::i2_norm(q, T, E, u_, out_norm_, xfin_);
-  if (taps) q.memcpy(taps_[3].data(), xfin_, row_bytes);
+  states[nb] = h_[cur];
+  float *const head_out[1] = {xfin_};
+  kernels::i2_mix(q, T, E, 1, out_query_, states, nb + 1, head_out, true, nullptr, out_norm_);
   if (n_out > 0) {
-    kernels::i2_head(q, n_out, xfin_ + static_cast<size_t>(T - n_out) * static_cast<size_t>(E), head_, d_.vocab, E, logits_);
-    q.memcpy(logits, logits_, static_cast<size_t>(n_out) * static_cast<size_t>(d_.vocab) * sizeof(float));
+    kernels::i2_head_tiled(q, n_out, xfin_ + static_cast<size_t>(T - n_out) * static_cast<size_t>(E), head_, d_.vocab, E, logits_,
+                           0, pad(), tile_winners_);
+    kernels::i2_head_merge(q, n_out, (d_.vocab + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile, tile_winners_, device_pick_);
+  }
+}
+
+DeviceModel::Graph &DeviceModel::step_graph(int T, int n_out, bool taps) {
+  const auto key = std::make_tuple(T, n_out, taps);
+  const auto cached = graphs_.find(key);
+  if (cached != graphs_.end()) return cached->second;
+
+  sycl::queue &q = dev_.compute();
+  sx::command_graph<sx::graph_state::modifiable> recording(q.get_context(), q.get_device());
+  recording.begin_recording(q);
+  try {
+    submit_step(T, 0, step_input_, n_out, taps);
+  } catch (...) {
+    recording.end_recording();
+    throw;
+  }
+  recording.end_recording();
+  auto result = graphs_.emplace(key, recording.finalize());
+  recorded_ = true;
+  const auto nodes = recording.get_nodes();
+  const auto kernels = std::count_if(nodes.begin(), nodes.end(), [](const auto &n) { return n.get_type() == sx::node_type::kernel; });
+  std::fprintf(stderr, "inkling2: recorded T=%d, outputs=%d, taps=%d: %lld kernels, %zu nodes per replay\n",
+               T, n_out, static_cast<int>(taps), static_cast<long long>(kernels), nodes.size());
+  return result.first->second;
+}
+
+void DeviceModel::forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) {
+  check_call(*this, T, pos, n_out);
+  for (int r = 0; r < T; ++r)
+    if (ids[r] < 0 || ids[r] >= d_.vocab) throw std::runtime_error("inkling2: token id " + std::to_string(ids[r]) + " is outside the vocabulary");
+  sycl::queue &q = dev_.compute();
+  recorded_ = false;
+  constexpr int max_graph_rows = 8;
+  std::array<int32_t, 1 + max_graph_rows> input;
+  if (opt_.graph && T <= max_graph_rows) {
+    auto &graph = step_graph(T, n_out, taps != nullptr);
+    input[0] = static_cast<int32_t>(pos);
+    std::copy_n(ids, T, input.data() + 1);
+    q.memcpy(step_input_, input.data(), (1 + static_cast<size_t>(T)) * sizeof(int32_t));
+    q.ext_oneapi_graph(graph);
+  } else {
+    q.memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
+    submit_step(T, pos, nullptr, n_out, taps != nullptr);
+  }
+  if (taps) {
+    const size_t bytes = static_cast<size_t>(T) * static_cast<size_t>(d_.E) * sizeof(float);
+    for (int k = 0; k < 3; ++k) q.memcpy(taps_[k].data(), visit_taps_[k], bytes);
+    q.memcpy(taps_[3].data(), xfin_, bytes);
+  }
+  if (n_out > 0) {
+    if (logits) q.memcpy(logits, logits_, static_cast<size_t>(n_out) * static_cast<size_t>(d_.vocab) * sizeof(float));
+    else q.memcpy(host_picks_.data(), device_pick_, static_cast<size_t>(n_out) * sizeof(int32_t));
   }
   q.wait_and_throw();
   if (taps) *taps = {taps_[0].data(), taps_[1].data(), taps_[2].data(), taps_[3].data(), T};

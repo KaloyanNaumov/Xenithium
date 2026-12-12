@@ -18,6 +18,11 @@ inline sycl::event i2_head(sycl::queue &q, int T, const float *x, const uint8_t 
   return i2_head(q, T, x, W, 0, vocab, E, logits, static_cast<size_t>(vocab), 0);
 }
 
+// Project a local vocabulary shard packed by i2_head_pack. No padded row is returned.
+sycl::event i2_head_tiled(sycl::queue &q, int T, const float *x, const uint8_t *weights, int rows, int cols, float *logits,
+                          int32_t id0, int32_t excluded, uint64_t *tile_winners);
+sycl::event i2_head_merge(sycl::queue &q, int T, int tiles, const uint64_t *tile_winners, int32_t *ids);
+
 // ids[t] = id0 + the index of the first maximum of logits[t][0, n). n >= 32. logits: FP32 [T][stride].
 sycl::event i2_head_argmax(sycl::queue &q, int T, const float *logits, size_t stride, int n, int32_t *ids, int32_t id0 = 0);
 inline sycl::event i2_head_argmax(sycl::queue &q, int T, const float *logits, int vocab, int32_t *ids) {

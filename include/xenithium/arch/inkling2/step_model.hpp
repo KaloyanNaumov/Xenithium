@@ -48,9 +48,7 @@ class DraftHook {
 
 class StepAdapter final : public core::StepModel {
  public:
-  StepAdapter(Model &m, int prefill_chunk) : m_(m), chunk_(std::max(1, prefill_chunk)), vocab_(m.vocab()), pad_(m.pad()) {
-    logits_.resize(static_cast<size_t>(kVerifyRowsMax) * static_cast<size_t>(vocab_));
-  }
+  StepAdapter(Model &m, int prefill_chunk) : m_(m), chunk_(std::max(1, prefill_chunk)), vocab_(m.vocab()) {}
   void on_begin(std::function<void()> fn) { on_begin_ = std::move(fn); }
   void set_draft_hook(DraftHook *hook) { hook_ = hook; }
   int64_t position() const { return pos_; }
@@ -59,6 +57,7 @@ class StepAdapter final : public core::StepModel {
   int64_t capacity() const override { return m_.context(); }
   int64_t vocab() const override { return vocab_; }
   int max_rows() const override { return hook_ ? kVerifyRowsMax : 1; }
+  bool step_recorded() const override { return m_.step_recorded(); }
   int seg_rows_max() const override { return max_rows(); }
   int prefill_chunk() const override { return chunk_; }
 
@@ -79,31 +78,34 @@ class StepAdapter final : public core::StepModel {
       const int t = std::min(n - i, rows_max);
       const bool last = i + t == n;
       Taps taps;
-      m_.forward(tokens + i, t, pos_, last ? logits_.data() : nullptr, last ? 1 : 0, hook_ ? &taps : nullptr);
+      m_.forward_retained(tokens + i, t, pos_, last ? 1 : 0, hook_ ? &taps : nullptr);
       if (hook_) hook_->commit(pos_, taps, t);
       pos_ += t, i += t;
     }
     rows_ = 1;
-    mask(1);
   }
-  int32_t prefill_pick() override { return pick(0); }
-  void prefill_logits(std::vector<float> &row) override { row.assign(logits_.begin(), logits_.begin() + vocab_); }
+  int32_t prefill_pick() override {
+    int32_t id;
+    picks(1, &id);
+    return id;
+  }
+  void prefill_logits(std::vector<float> &row) override { logits(1, row); }
 
   void step(const std::vector<int> &slots, const int32_t *tokens) override {
     if (slots.size() != 1) throw std::runtime_error("inkling2: a decode step carries one sequence");
     check_slot(slots[0]);
-    m_.forward(tokens, 1, pos_, logits_.data(), 1, nullptr);
+    m_.forward_retained(tokens, 1, pos_, 1);
     ++pos_;
     rows_ = 1;
-    mask(1);
   }
   void picks(int rows, int32_t *out) override {
     check_rows(rows);
-    for (int r = 0; r < rows; ++r) out[r] = pick(r);
+    if (rows) m_.read_picks(rows, out);
   }
   void logits(int rows, std::vector<float> &out) override {
     check_rows(rows);
-    out.assign(logits_.begin(), logits_.begin() + static_cast<ptrdiff_t>(rows) * vocab_);
+    out.resize(static_cast<size_t>(rows) * vocab_);
+    if (rows) m_.read_logits(rows, out.data());
   }
 
   // ---- the drafter seam ----
@@ -121,9 +123,8 @@ class StepAdapter final : public core::StepModel {
     check_slot(s.slot);
     if (s.parent) throw std::runtime_error("inkling2: a verify segment is a chain, not a tree");
     if (s.rows < 1 || s.rows > kVerifyRowsMax) throw std::runtime_error("inkling2: a verify segment carries 1.." + std::to_string(kVerifyRowsMax) + " rows");
-    m_.forward(s.tokens, s.rows, pos_, logits_.data(), s.rows, &verify_taps_);
+    m_.forward_retained(s.tokens, s.rows, pos_, s.rows, &verify_taps_);
     rows_ = s.rows;
-    mask(s.rows);
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     if (a.size() != 1) throw std::runtime_error("inkling2: an accept carries one sequence");
@@ -143,22 +144,11 @@ class StepAdapter final : public core::StepModel {
   void check_rows(int rows) const {
     if (rows < 0 || rows > rows_) throw std::runtime_error("inkling2: " + std::to_string(rows) + " rows asked, the last call has " + std::to_string(rows_));
   }
-  void mask(int rows) {
-    if (pad_ < 0 || pad_ >= vocab_) return;
-    for (int r = 0; r < rows; ++r) logits_[static_cast<size_t>(r) * static_cast<size_t>(vocab_) + static_cast<size_t>(pad_)] = -std::numeric_limits<float>::infinity();
-  }
-  int32_t pick(int row) const {
-    const float *l = logits_.data() + static_cast<size_t>(row) * static_cast<size_t>(vocab_);
-    return static_cast<int32_t>(std::max_element(l, l + vocab_) - l);  // the first maximum: the lowest id
-  }
-
   Model &m_;
   int chunk_;
   int64_t vocab_;
-  int32_t pad_;
   int64_t pos_ = 0;
-  int rows_ = 0;               // rows of the last call that logits_ holds
-  std::vector<float> logits_;  // [kVerifyRowsMax][vocab]
+  int rows_ = 0;
   Taps verify_taps_;           // the last verify's taps (valid until the next forward)
   DraftHook *hook_ = nullptr;
   std::function<void()> on_begin_;
