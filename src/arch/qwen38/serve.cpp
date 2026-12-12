@@ -16,7 +16,9 @@
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/arch/qwen38/settings.hpp"
+#include "xenithium/arch/qwen38/step_budget.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
+#include "xenithium/arch/qwen38/step_rows_fit.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
@@ -41,16 +43,31 @@ namespace {
 
 constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 trunk runs on oneDNN
 
-// The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards take the 64-row shape: the
-// budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
-// few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
-// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in: 32, and on two cards with 8-bit experts 64).
-constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
-int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
+// The rows a decode step may carry when --step-rows is 0 (the model's default): step_budget (step_budget.hpp), the
+// largest compiled shape the gates allow. Where rows run by owner (four cards) that is the 64-row shape, whose budget
+// follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so few
+// streams keep their narrow steps; elsewhere the default is 16 and wider steps are asked for (--step-rows 32, or 64 with
+// 8-bit experts on two cards). Its cost is the shape's scratch (plan(): 0.42 GiB per card at 64 rows, 3-4 % of the KV
+// pool's tokens), so the gates set the widest shape the default may take and the memory plan's fit decides how far up
+// that ladder the free memory goes (resolve_step_rows_of, below: the options resolve before the cards are opened and
+// after the plan is fitted, by --plan and by the load alike) and is carried as the options' step_rows; without it
+// (a caller that did not resolve) the gates decide alone.
+ExpertForm expert_form_of(const Config &c) { return c.w8_experts() ? ExpertForm::w8 : ExpertForm::int4; }
+Budget step_budget_of(const serve::Options &o, const Config &c) {
+  return step_budget({.layout = wide_layout_of(o.tp), .form = expert_form_of(c)});
+}
+int step_rows_of(const serve::Options &o, const Config &c) { return o.step_rows_or(step_budget_of(o, c).rows); }
 // The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
-int step_rows_cap_of(const serve::Options &o) {
-  const int rows = step_rows_of(o);
+int step_rows_cap_of(const serve::Options &o, const Config &c) {
+  const int rows = step_rows_of(o, c);
   return rows > kernels::kStepRows32 ? kernels::row_shape(rows) : 0;
+}
+// The banner's words after the step rows: the budget, the leg that set it (a gate or the memory) and the free memory it
+// was fitted to. An explicit --step-rows is judged against the most an explicit ask takes (the model refuses past it).
+std::string budget_note(const serve::Options &o, const Config &c, const std::optional<StepRowsChoice> &choice) {
+  if (o.step_rows > 0) return " (--step-rows; " + budget_text(explicit_budget(wide_layout_of(o.tp), expert_form_of(c))) + ")";
+  if (choice) return " (" + budget_text(choice->budget, choice->free_gib) + ")";
+  return " (" + budget_text(step_budget_of(o, c)) + ")";
 }
 
 // The prefill experts' form (--prefill-moe; the rule is prefill_moe_choose, prefill_moe_rule.hpp). FP8 experts have one
@@ -112,7 +129,7 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_cap_of(o);  // 64-row steps (four cards, or two with 8-bit experts) or 128-row steps (four cards)
+  mo.step_rows_cap = step_rows_cap_of(o, Config::parse(cfg));  // wide steps: the budget's, or the shape asked for (the model refuses past its budget)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
@@ -315,6 +332,23 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
           .decode_step_bytes = model::least_decode_step_bytes(*arch, ck, p)};
 }
 
+// The default step rows (--step-rows 0) of this load against the memory `a`: the gates' ceiling, then each shape's plan
+// (the demand with that shape's scratch) fitted to `a`. The one function --plan (resolve_options, through
+// serve::plan_backend) and the load (Backend::Backend) both call, before the cards are opened.
+StepRowsChoice resolve_step_rows_of(const serve::Options &o, const model::ModelConfig &cfg, const memory::Available &a) {
+  return resolve_step_rows(wide_layout_of(o.tp), expert_form_of(Config::parse(cfg)), a, [&](int rows) {
+    serve::Options oo = o;
+    oo.step_rows = rows;
+    return demand(oo, cfg, {});
+  });
+}
+
+serve::Options resolve_options(const serve::Options &o, const model::ModelConfig &cfg, std::string_view, const memory::Available &a) {
+  serve::Options r = o;
+  if (o.step_rows == 0) r.step_rows = resolve_step_rows_of(o, cfg, a).budget.rows;
+  return r;
+}
+
 class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
@@ -343,6 +377,12 @@ class Backend final : public serve::Backend {
           throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), "--kv-transfer-config: the fs tier's root_dir " + kp.root_dir + ": " + kerr);
         probe.close();
       }
+    }
+    if (o_.step_rows == 0) {  // the default step rows: the plan's fit to the cards' free memory (read without opening them), as --plan does
+      const memory::Available free_now =
+          memory::read_available({.cards = o_.tp, .first_card = o_.card, .emu_card = o_.emu_card, .figures = memory::CardFigures::measured});
+      step_choice_ = resolve_step_rows_of(o_, cfg, free_now);
+      o_.step_rows = step_choice_->budget.rows;
     }
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
@@ -398,8 +438,8 @@ class Backend final : public serve::Backend {
                    kPfGraphRecordAt, kPfGraphsMax);
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
-    adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
-    std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
+    adapter_->set_step_rows(step_rows_of(o_, Config::parse(cfg)));  // --step-rows / XEN_STEP_ROWS, 0 = the step budget
+    std::fprintf(stderr, "server: steps of up to %d rows%s\n", adapter_->max_rows(), budget_note(o_, Config::parse(cfg), step_choice_).c_str());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
@@ -563,6 +603,7 @@ class Backend final : public serve::Backend {
                  serve::vram_free_gib(*loader_, *fab_));
   }
   serve::Options o_;
+  std::optional<StepRowsChoice> step_choice_;  // the default step rows' resolution (empty with an explicit --step-rows)
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<Model> model_;
@@ -576,7 +617,9 @@ class Backend final : public serve::Backend {
 serve::BackendEntry serve_entry() {
   return {"qwen38", {"qwen38"},
           [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view) -> std::unique_ptr<serve::Backend> { return std::make_unique<Backend>(o, cfg); },
-          demand};
+          demand,
+          {},
+          resolve_options};
 }
 
 }  // namespace xenithium::arch::qwen38

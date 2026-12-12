@@ -86,12 +86,16 @@ memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std
         if (!e.demand) throw OptionError(settings::engine_rule(settings::EngineRule::no_plan), "--plan: the " + std::string(e.name) + " runtime has no memory plan (its weights are all in VRAM)");
         check_options(opt, cfg, arch_id);
         check_lora(e, opt, arch_id);
-        const memory::Demand demand = e.demand(opt, cfg, arch_id);
+        memory::Demand demand = e.demand(opt, cfg, arch_id);
         const memory::Available available =
             memory::read_available({.cards = demand.cards, .first_card = opt.card, .emu_card = opt.emu_card, .figures = figures});
+        // what follows the memory (an auto step width) is resolved against the free memory just read, as the load does,
+        // and the plan is the resolved options' demand fitted to those same figures
+        const Options resolved = e.resolve ? e.resolve(opt, cfg, arch_id, available) : opt;
+        if (e.resolve) demand = e.demand(resolved, cfg, arch_id);
         memory::Plan plan = memory::fit(demand, available);
         if (settings::Finding *f = first_memory_refusal(plan); f && f->fix.empty())
-          f->fix = memory::fitting_values(demand, demand_at(e, opt, cfg, arch_id), available);
+          f->fix = memory::fitting_values(demand, demand_at(e, resolved, cfg, arch_id), available);
         return plan;
       }
   throw OptionError(settings::engine_rule(settings::EngineRule::no_runtime), "no serving adapter for arch " + std::string(arch_id));

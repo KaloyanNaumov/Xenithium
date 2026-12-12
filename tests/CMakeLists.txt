@@ -75,6 +75,8 @@ xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests,
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
+xenithium_test(step-rows-fit-host LIBS xenithium_memory)  # qwen38's default step rows after the plan's fit: the climb over the shapes' scratch against the free memory and the KV floor, which leg decided, the plan agreeing with the rows chosen
+xenithium_test(step-budget-host LIBS xenithium_util)  # qwen38's step budget: the gates by name, the memory leg, the refusal words, the TP4-measured ladder
 xenithium_test(fused-host LIBS xenithium_util)  # a mixer launch that runs a decode sum itself: every message of a row once at the sum's slots, the rule that picks the form
 xenithium_test(kda-host LIBS xenithium_pack xenithium_util)  # the KDA reference on real GLM layers vs numpy and llama.cpp golden data (skips without the files)
 xenithium_test(moe-iq-host LIBS xenithium_pack)  # GLM IQ experts: dequantisers == gguf-py, card blob == GGUF in place, ref vs plain
