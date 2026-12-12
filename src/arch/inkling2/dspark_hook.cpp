@@ -89,21 +89,16 @@ DsparkHook::DsparkHook(Model &target, DsparkBlockQuant quant, DsparkHeadMode hea
   std::string err;
   if (!drafter_.init(*q_, w_, dspark_shared(s), dspark_config(target, quant, head), err)) throw std::runtime_error(err);
   rows_max_ = target.max_rows();
-  taps_ = sycl::malloc_device<float>(static_cast<size_t>(ds::kTaps) * rows_max_ * ds::kWidth, *q_);
-  if (!taps_) throw std::runtime_error("dspark: out of device memory for the taps");
+  taps_ = s.taps;
+  tap_stride_ = s.tap_stride;
 }
 
-DsparkHook::~DsparkHook() {
-  if (taps_) sycl::free(taps_, *q_);
-}
+DsparkHook::~DsparkHook() = default;
 
 void DsparkHook::commit(int64_t pos, const Taps &taps, int rows) {
   if (rows < 1 || rows > rows_max_ || taps.rows < rows) throw std::runtime_error("dspark: a commit of " + std::to_string(rows) + " rows");
-  const float *const src[ds::kTaps] = {taps.visit5, taps.visit23, taps.visit41, taps.final_norm};
-  const int64_t stride = static_cast<int64_t>(rows) * ds::kWidth;
-  for (int i = 0; i < ds::kTaps; ++i) q_->memcpy(taps_ + i * stride, src[i], static_cast<size_t>(stride) * sizeof(float));
   drafter_.rollback(pos);
-  drafter_.commit(taps_, stride, rows, pos);
+  drafter_.commit(taps_, tap_stride_, rows, pos);
 }
 
 std::vector<int32_t> DsparkHook::draft(int32_t anchor, int64_t pos, int depth) {

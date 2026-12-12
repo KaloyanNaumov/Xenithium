@@ -149,7 +149,8 @@ class DeviceModel final : public Model {
   void drain() override { dev_.compute().wait_and_throw(); }
   DraftShare draft_share() override {
     if (!head_rows_) throw std::runtime_error("inkling2: open the model with ModelOptions::dspark for the DSpark drafter");
-    return {&dev_.compute(), head_rows_, w_->head_q8.data(), reinterpret_cast<const uint16_t *>(embd_), embd_norm_};
+    return {&dev_.compute(), head_rows_, w_->head_q8.data(), reinterpret_cast<const uint16_t *>(embd_), embd_norm_, visit_taps_[0],
+            static_cast<int64_t>(opt_.max_rows) * d_.E};
   }
 
   void forward(const int32_t *ids, int T, int64_t pos, float *logits, int n_out, Taps *taps) override;
@@ -309,7 +310,7 @@ class DeviceModel final : public Model {
     kernels::I2AttnShape sh;
     qproj_ = rows(sh.q_cols()), kproj_ = rows(sh.kv_cols()), vproj_ = rows(sh.kv_cols());
     qout_ = rows(QD), rout_ = rows(int64_t{d_.Hq} * d_.R), att_ = rows(QD);
-    oraw_ = rows(E), res_ = rows(E), x_ = rows(E), msum_ = rows(E), xfin_ = rows(E);
+    oraw_ = rows(E), res_ = rows(E), x_ = rows(E), msum_ = rows(E);
     route_ids_ = alloc<int32_t>(static_cast<size_t>(R) * static_cast<size_t>(d_.topk));
     route_w_ = alloc<float>(static_cast<size_t>(R) * static_cast<size_t>(d_.topk));
     expert_scratch_ = alloc<float>(kernels::i2_experts_device_scratch_floats(R, d_.topk, d_.F, E, d_.experts));
@@ -322,7 +323,10 @@ class DeviceModel final : public Model {
     tile_winners_ = alloc<uint64_t>(static_cast<size_t>(R) * ((d_.vocab + kernels::kI2HeadTile - 1) / kernels::kI2HeadTile));
     device_pick_ = alloc<int32_t>(static_cast<size_t>(R));
     logits_ = alloc<float>(static_cast<size_t>(R) * static_cast<size_t>(d_.vocab));
-    for (float *&t : visit_taps_) t = rows(E);
+    // the taps of visits 5, 23, 41 and the head input, one after the other: DSpark commits them from the card
+    float *const taps = alloc<float>(4 * static_cast<size_t>(R) * static_cast<size_t>(E));
+    for (int k = 0; k < 3; ++k) visit_taps_[k] = taps + static_cast<size_t>(k) * R * E;
+    xfin_ = taps + static_cast<size_t>(3) * R * E;
     for (std::vector<float> &t : taps_) t.resize(static_cast<size_t>(R) * static_cast<size_t>(E));
   }
 

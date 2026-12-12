@@ -20,7 +20,8 @@ DsparkConfig dspark_config(const Model &target, DsparkBlockQuant quant, DsparkHe
 DsparkDeviceShared dspark_shared(const Model::DraftShare &s);
 
 #if defined(SYCL_LANGUAGE_VERSION)
-// The target's taps come to the host (Taps) and go back to the card once per commit: [4][rows][2304].
+// commit() reads the taps of the target's last forward on the card (Model::DraftShare::taps): no host copy. It must
+// follow the forward that made them, before the next one.
 class DsparkHook final : public DraftHook {
  public:
   DsparkHook(Model &target, DsparkBlockQuant quant, DsparkHeadMode head);
@@ -39,7 +40,8 @@ class DsparkHook final : public DraftHook {
   sycl::queue *q_ = nullptr;
   DsparkWeightsDesc w_;
   DsparkDeviceDrafter drafter_;
-  float *taps_ = nullptr;
+  const float *taps_ = nullptr;
+  int64_t tap_stride_ = 0;
   int rows_max_ = 0;
   DsparkDraftResult last_;
 };

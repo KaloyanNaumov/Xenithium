@@ -47,7 +47,8 @@ using xenithium::eval::KldFile;
 using xenithium::eval::KldRowScore;
 
 struct Args {
-  std::string model, kld_base, rows_log, energy_file, make_model_dir;
+  std::string model, kld_base, rows_log, energy_file, make_model_dir, draft_prompts;
+  int draft_tokens = 128;
   double max_kld = INFINITY;
   int chunks = 2, verify_width = 1, compare_host = 0, threads = 0;
   bool parity = false, bench = false, profile = false, verify_dspark = false, bench_draft = false;
@@ -64,6 +65,7 @@ struct Args {
                "  --model PACK.basalt --kld-base FILE.kld --bench [--energy-file FILE] [--profile (GPU ms of each stage and kernel; pp2048 only)]\n"
                "  --model PACK.basalt --kld-base FILE.kld --verify-dspark (the card's drafter vs the host reference, BF16 and Q8_0 blocks, both heads)\n"
                "  --model PACK.basalt --kld-base FILE.kld --bench-draft [--dspark-quant bf16|q8] [--dspark-head exhaustive|screen] [--energy-file FILE]\n"
+               "      [--draft-prompts DIR (conv.ids, struct.ids, prose.ids: one line of comma-separated chat-templated ids each, as basalt-bench)] [--draft-tokens N]\n"
                "  --model PACK.basalt --make-model-dir DIR\n"
                "  common: --backend gpu|host  --card N  --no-graph  --trace-kernels (synchronized eager GPU execution)  --context N  --max-rows N  --threads N\n",
                why);
@@ -100,6 +102,8 @@ Args parse(int argc, char **argv) {
     else if (k == "--bench") a.bench = true;
     else if (k == "--profile") a.profile = true;
     else if (k == "--verify-dspark") a.verify_dspark = true;
+    else if (k == "--draft-prompts") a.draft_prompts = val();
+    else if (k == "--draft-tokens") a.draft_tokens = std::stoi(val());
     else if (k == "--bench-draft") a.bench_draft = true;
     else if (k == "--dspark-quant") {
       const std::string v = val();
@@ -469,22 +473,40 @@ int run_bench_draft(const Args &a, Model &m, const KldFile &kld) {
                       "<|end_message|><|message_model|>");
   };
   const std::span<const int32_t> corpus = kld.tokens(0);
-  const std::vector<std::pair<const char *, std::vector<int32_t>>> prompts = {
+  std::vector<std::pair<const char *, std::vector<int32_t>>> prompts = {
       {"chat", chat("What are three practical tips for staying focused while working from home? Answer briefly.")},
       {"structured", chat("Return only JSON: a list of 5 objects with fields \"id\" (int), \"name\" (string), \"email\" (string) and "
                           "\"active\" (bool) for example users, then a Python function that validates one such object.")},
       {"prose", std::vector<int32_t>(corpus.begin(), corpus.begin() + 256)},
   };
-  constexpr int kTokens = 128;
+  if (!a.draft_prompts.empty()) {
+    prompts.clear();
+    for (const char *name : {"conv", "struct", "prose"}) {
+      std::ifstream f(a.draft_prompts + "/" + name + ".ids");
+      std::vector<int32_t> ids;
+      std::string id;
+      while (std::getline(f, id, ',')) ids.push_back(static_cast<int32_t>(std::stol(id)));
+      if (ids.empty()) throw std::runtime_error(a.draft_prompts + "/" + name + ".ids: no ids");
+      prompts.emplace_back(name, std::move(ids));
+    }
+  }
+  const int kTokens = a.draft_tokens;
   ik::DsparkHook hook(m, a.dspark_quant, a.dspark_head);
   std::printf("bench-draft: blocks %s, head %s, %d committed tokens per prompt, greedy\n", quant_name(a.dspark_quant), head_name(a.dspark_head), kTokens);
   auto energy = [&] { return a.energy_file.empty() ? 0.0 : read_microjoules(a.energy_file) * 1e-6; };
+  ik::DsparkDepthPolicy policy;
   {
     // Record the T = 1 decode graph and the T = 2..8 verify graphs before the timed loops.
     const std::array<int32_t, 8> warm{};
     Taps taps;
     m.forward_retained(warm.data(), 1, 0, 1);
-    for (int T = 2; T <= 8; ++T) m.forward_retained(warm.data(), T, 0, T, &taps);
+    for (int T = 1; T <= 8; ++T) m.forward_retained(warm.data(), T, 0, T, &taps);
+    // the depth policy starts from measured verify times
+    for (int T = 1; T <= 8; ++T) {
+      const double t = now_s();
+      m.forward_retained(warm.data(), T, 0, T, &taps);
+      policy.observe_verify(T, now_s() - t);
+    }
   }
   int result = 0;
   for (const auto &[name, p] : prompts) {
@@ -501,56 +523,74 @@ int run_bench_draft(const Args &a, Model &m, const KldFile &kld) {
     }
     const double plain_s = now_s() - t0, plain_j = energy() - e0;
 
-    // drafted
-    m.reset();
-    hook.reset();
-    std::vector<int32_t> out{prefill_pick(m, p, &hook)};
-    int64_t pos = n;
-    int steps = 0, drafted = 0, accepted = 0;
-    double draft_s = 0, verify_s = 0, peak_w = 0, win_t = now_s(), win_e = energy();
-    e0 = energy(), t0 = now_s();
-    while (static_cast<int>(out.size()) < kTokens) {
-      const int32_t anchor = out.back();
-      double t = now_s();
-      const std::vector<int32_t> d = hook.draft(anchor, pos, ik::ds::kMaxDrafts);
-      draft_s += now_s() - t;
-      std::array<int32_t, 8> window{}, y{};
-      window[0] = anchor;
-      std::copy(d.begin(), d.end(), window.begin() + 1);
-      const int T = 1 + static_cast<int>(d.size());
-      t = now_s();
-      Taps taps;
-      m.forward_retained(window.data(), T, pos, T, &taps);
-      m.read_picks(T, y.data());
-      verify_s += now_s() - t;
-      int acc = 0;
-      while (acc < static_cast<int>(d.size()) && d[static_cast<size_t>(acc)] == y[static_cast<size_t>(acc)]) ++acc;
-      hook.commit(pos, taps, acc + 1);
-      pos += acc + 1;
-      for (int i = 0; i <= acc; ++i) out.push_back(y[static_cast<size_t>(i)]);
-      ++steps, drafted += static_cast<int>(d.size()), accepted += acc;
-      if (!a.energy_file.empty() && now_s() - win_t >= 0.05) {
-        const double tn = now_s(), en = energy();
-        peak_w = std::max(peak_w, (en - win_e) / (tn - win_t));
-        win_t = tn, win_e = en;
-      }
-    }
-    const double draft_wall = now_s() - t0, draft_j = energy() - e0;
-    out.resize(kTokens);
-    int first_diff = -1;
-    for (int i = 0; i < kTokens && first_diff < 0; ++i)
-      if (out[static_cast<size_t>(i)] != plain[static_cast<size_t>(i)]) first_diff = i;
     std::printf("%s: prompt %lld tokens. plain T=1: %.2f tok/s", name, static_cast<long long>(n), (kTokens - 1) / plain_s);
     if (!a.energy_file.empty()) std::printf(", %.1f W, %.3f J/tok", plain_j / plain_s, plain_j / (kTokens - 1));
-    std::printf("\n  drafted: %d steps, draft %.3f ms/step, verify %.3f ms/step, acceptance %.1f%% (%d of %d drafts), %.2f committed tok/s (x%.2f)",
-                steps, 1e3 * draft_s / steps, 1e3 * verify_s / steps, 100.0 * accepted / std::max(1, drafted), accepted, drafted,
-                (kTokens - 1) / draft_wall, plain_s / draft_wall);
-    if (!a.energy_file.empty()) std::printf(", mean %.1f W, peak %.1f W (50 ms windows), %.3f J/tok", draft_j / draft_wall, peak_w, draft_j / (kTokens - 1));
-    if (first_diff < 0) std::printf("\n  lossless: drafted output == plain T=1 output, %d tokens\n", kTokens);
-    else {
-      std::printf("\n  LOSSY: first difference at output token %d: drafted %d, plain %d\n", first_diff, out[static_cast<size_t>(first_diff)],
-                  plain[static_cast<size_t>(first_diff)]);
-      result = 2;
+    std::printf("\n");
+
+    // drafted: 7 drafts each step, then the depth that DsparkDepthPolicy chooses from the drafts' confidences
+    for (const bool adaptive : {false, true}) {
+      m.reset();
+      hook.reset();
+      std::vector<int32_t> out{prefill_pick(m, p, &hook)};
+      int64_t pos = n;
+      int steps = 0, drafted = 0, accepted = 0;
+      double draft_s = 0, verify_s = 0, peak_w = 0, win_t = now_s(), win_e = energy();
+      e0 = energy(), t0 = now_s();
+      while (static_cast<int>(out.size()) < kTokens) {
+        const int32_t anchor = out.back();
+        double t = now_s();
+        std::vector<int32_t> d = hook.draft(anchor, pos, ik::ds::kMaxDrafts);
+        const double dt_draft = now_s() - t;
+        draft_s += dt_draft;
+        const ik::DsparkDraftResult &dr = hook.last();
+        if (adaptive) {
+          policy.observe_draft(dt_draft);
+          d.resize(static_cast<size_t>(policy.choose(dr.conf.data(), static_cast<int>(d.size()), kTokens - static_cast<int>(out.size()))));
+        }
+        std::array<int32_t, 8> window{}, y{};
+        window[0] = anchor;
+        std::copy(d.begin(), d.end(), window.begin() + 1);
+        const int T = 1 + static_cast<int>(d.size());
+        t = now_s();
+        Taps taps;
+        m.forward_retained(window.data(), T, pos, T, &taps);
+        m.read_picks(T, y.data());
+        const double dt_verify = now_s() - t;
+        verify_s += dt_verify;
+        int acc = 0;
+        while (acc < static_cast<int>(d.size()) && d[static_cast<size_t>(acc)] == y[static_cast<size_t>(acc)]) ++acc;
+        if (adaptive) {
+          policy.observe_verify(T, dt_verify);
+          policy.observe_accept(dr.conf.data(), static_cast<int>(d.size()), acc);
+        }
+        hook.commit(pos, taps, acc + 1);
+        pos += acc + 1;
+        for (int i = 0; i <= acc; ++i) out.push_back(y[static_cast<size_t>(i)]);
+        ++steps, drafted += static_cast<int>(d.size()), accepted += acc;
+        if (!a.energy_file.empty() && now_s() - win_t >= 0.05) {
+          const double tn = now_s(), en = energy();
+          peak_w = std::max(peak_w, (en - win_e) / (tn - win_t));
+          win_t = tn, win_e = en;
+        }
+      }
+      const double draft_wall = now_s() - t0, draft_j = energy() - e0;
+      out.resize(kTokens);
+      int first_diff = -1;
+      for (int i = 0; i < kTokens && first_diff < 0; ++i)
+        if (out[static_cast<size_t>(i)] != plain[static_cast<size_t>(i)]) first_diff = i;
+      std::printf("  drafted (%s): %d steps, %.2f tokens/step, draft %.3f ms/step, verify %.3f ms/step, acceptance %.1f%% (%d of %d drafts), "
+                  "%.2f committed tok/s (x%.2f)",
+                  adaptive ? "adaptive depth" : "k=7", steps, static_cast<double>(kTokens - 1) / steps, 1e3 * draft_s / steps,
+                  1e3 * verify_s / steps, 100.0 * accepted / std::max(1, drafted), accepted, drafted, (kTokens - 1) / draft_wall,
+                  plain_s / draft_wall);
+      if (!a.energy_file.empty())
+        std::printf(", mean %.1f W, peak %.1f W (50 ms windows), %.3f J/tok", draft_j / draft_wall, peak_w, draft_j / (kTokens - 1));
+      if (first_diff < 0) std::printf("\n  lossless: drafted output == plain T=1 output, %d tokens\n", kTokens);
+      else {
+        std::printf("\n  LOSSY: first difference at output token %d: drafted %d, plain %d\n", first_diff, out[static_cast<size_t>(first_diff)],
+                    plain[static_cast<size_t>(first_diff)]);
+        result = 2;
+      }
     }
     std::fflush(stdout);
   }

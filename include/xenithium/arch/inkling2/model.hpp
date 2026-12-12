@@ -97,6 +97,9 @@ class Model {
     const void *head_q8 = nullptr, *host_head_q8 = nullptr;
     const uint16_t *token_embd = nullptr;
     const float *token_embd_norm = nullptr;
+    // the last forward's taps on the card: visit 5, 23, 41 inputs and the head input, slice i at taps + i * tap_stride
+    const float *taps = nullptr;
+    int64_t tap_stride = 0;
   };
   virtual DraftShare draft_share() { throw std::runtime_error("inkling2: DSpark runs on the device backend only"); }
 

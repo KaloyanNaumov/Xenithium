@@ -735,7 +735,7 @@ sycl::event qk_prepare(sycl::queue &q, float *qv, const float *q_norm, float *k,
 // A work-group per (KV head, key split): the three query heads of the group and all 8 rows share each key and value read
 // (24 query rows per key). Splits are merged by block_attn_merge's log-sum-exp.
 namespace {
-constexpr int kAttnSplit = 256;   // keys per split
+constexpr int kAttnSplit = 16;    // keys per split: each key costs 24 group reductions in series, so splits stay short
 class DsAttnMerge;
 }  // namespace
 
