@@ -17,6 +17,9 @@
 //   1. the shift itself (no shared pool): A's record is chosen, the eviction for it writes C and the record bound drops
 //      the oldest; the reload must be A's (or, when A itself was dropped, another record that continues the prompt, or a
 //      cold prefill), never B's. Once with B's position past the end of the prompt, once inside it.
+//   1c. a KV image the model copies off the engine thread (StepModel::kv_spill_async): the record is in flight for a number of loops,
+//      its pages are held back from the pool and come back block by block; the request that continues it waits for that record alone
+//      and then reloads it (answer = a cold prefill's, cached = the record's position); nothing reads a record that is not committed.
 //   2. a soak with a shared pool small enough to preempt: multi-turn conversations over a common system prefix on 4 slots,
 //      3 Tier-2 records; every answer equals the reference, no request is cached past its prompt, the model never
 //      refuses a call (Stats::kv_state_retries 0), and preemptions + Tier-2 reloads both happen.
@@ -35,6 +38,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
@@ -193,8 +197,64 @@ class SpillModel final : public core::StepModel {
     io_.tier_write_bytes += it->second.size() * 512;  // the real model counts a snapshot record's file write in the tier counters only
     return key;
   }
+  // the copy off the engine thread: the record is in flight for `delay` polls; the slot's pages stay held (pinned) and go back
+  // 128 tokens (two pages) per poll, as the real worker's blocks cover them; it commits when both are done
+  uint64_t kv_spill_async(int s, int64_t tokens, uint64_t snap_key) override {
+    (void)snap_key;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!async_) return spill_kv_locked(s, tokens);
+    if (pool_ > 0 && held_.at(static_cast<size_t>(s)) < up(tokens)) return 0;
+    const uint64_t key = ++next_key_;
+    Save sv;
+    sv.tokens = tokens;
+    sv.pinned = pool_ > 0 ? up(tokens) : 0;
+    sv.delay = delay_polls_;
+    saves_[key] = sv;
+    pinned_total_ += sv.pinned;
+    ++async_saves_;
+    return key;
+  }
+  bool kv_save_pending() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pinned_total_ > 0;
+  }
+  bool kv_save_wait() override {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (pinned_total_ <= 0) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    lk.unlock();
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    lk.lock();
+    poll_locked();
+    io_.save_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+  }
+  void spill_poll() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    poll_locked();
+  }
+  void set_async(bool on, int delay_polls) {
+    std::lock_guard<std::mutex> lk(mu_);
+    async_ = on;
+    delay_polls_ = delay_polls;
+  }
+  int async_saves() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return async_saves_;
+  }
+  int bad_reads() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return bad_reads_;
+  }
+  int64_t pinned_now() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pinned_total_;
+  }
   uint64_t kv_spill(int s, int64_t tokens) override {
     std::lock_guard<std::mutex> lk(mu_);
+    return spill_kv_locked(s, tokens);
+  }
+  uint64_t spill_kv_locked(int s, int64_t tokens) {
     if (held_.at(static_cast<size_t>(s)) < up(tokens) && pool_ > 0) return 0;
     const uint64_t key = ++next_key_;
     disk_kv_[key] = tokens;
@@ -204,6 +264,10 @@ class SpillModel final : public core::StepModel {
   }
   bool kv_restore(int s, uint64_t key, int64_t tokens) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (saves_.count(key)) {  // a record still in flight is read by no one
+      ++bad_reads_;
+      return false;
+    }
     const auto it = disk_kv_.find(key);
     if (it == disk_kv_.end() || it->second != tokens) return false;
     if (pool_ > 0 && held_.at(static_cast<size_t>(s)) < up(tokens)) ++unreserved_writes_;  // the caller reserves them first
@@ -223,12 +287,13 @@ class SpillModel final : public core::StepModel {
   }
   void spill_drop(uint64_t kv_key, uint64_t snap_key) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (const auto it = saves_.find(kv_key); it != saves_.end()) it->second.dropped = true;  // it never commits
     disk_kv_.erase(kv_key);
     disk_snap_.erase(snap_key);
   }
   bool spill_has(uint64_t key) const override {
     std::lock_guard<std::mutex> lk(mu_);
-    return disk_snap_.count(key) > 0 || disk_kv_.count(key) > 0;
+    return disk_snap_.count(key) > 0 || disk_kv_.count(key) > 0 || (saves_.count(key) > 0 && !saves_.at(key).dropped);
   }
 
   // read-ahead (the NVMe tier's reader threads): the engine asks for the records of the sequence it picked, and leaves the request
@@ -240,9 +305,10 @@ class SpillModel final : public core::StepModel {
     last_pf_snap_ = snap_key;
   }
   bool spill_ready(uint64_t kv_key, uint64_t snap_key) const override {
-    (void)kv_key, (void)snap_key;
+    (void)snap_key;
     std::lock_guard<std::mutex> lk(mu_);
     ++ready_asks_;
+    if (saves_.count(kv_key)) return false;  // still being copied
     if (not_ready_ > 0) {
       --not_ready_;
       return false;
@@ -286,9 +352,35 @@ class SpillModel final : public core::StepModel {
  private:
   static int64_t up(int64_t t) { return (t + 63) / 64 * 64; }
   int64_t free_locked() const {
-    int64_t used = 0;
+    int64_t used = pinned_total_;  // pages held for saves in flight are not free
     for (int64_t h : held_) used += h;
     return pool_ - used;
+  }
+  struct Save {
+    int64_t tokens = 0, pinned = 0;
+    int delay = 0;
+    bool dropped = false;
+  };
+  void poll_locked() {
+    for (auto it = saves_.begin(); it != saves_.end();) {
+      Save &sv = it->second;
+      const int64_t give = std::min<int64_t>(sv.pinned, 128);
+      sv.pinned -= give;
+      pinned_total_ -= give;
+      if (sv.delay > 0) --sv.delay;
+      if (sv.pinned > 0 || sv.delay > 0) {
+        ++it;
+        continue;
+      }
+      if (!sv.dropped) {
+        disk_kv_[it->first] = sv.tokens;
+        io_.store_bytes += static_cast<uint64_t>(sv.tokens) * 512;
+        io_.tier_write_bytes += static_cast<uint64_t>(sv.tokens) * 512;
+        ++io_.saves_async;
+      }
+      it = saves_.erase(it);
+    }
+    io_.saves_inflight = saves_.size();
   }
   bool reserve_locked(int s, int64_t tokens) {
     if (pool_ <= 0) return true;
@@ -316,6 +408,10 @@ class SpillModel final : public core::StepModel {
   int prefetches_ = 0;
   uint64_t last_pf_kv_ = 0, last_pf_snap_ = 0;
   mutable int not_ready_ = 0, ready_asks_ = 0;
+  bool async_ = false;
+  int delay_polls_ = 0, async_saves_ = 0, bad_reads_ = 0;
+  int64_t pinned_total_ = 0;
+  std::map<uint64_t, Save> saves_;
 };
 
 struct Got {
@@ -487,14 +583,57 @@ void test_deferred() {
   expect(g.cached == static_cast<int32_t>(PA.size()) && s1.spill_restores >= 1, "deferred: the waiting request continued from its record once it was ready (cached " + std::to_string(g.cached) + ")");
 }
 
+// 1c. A KV image copied off the engine thread (kv_spill_async): D evicts A's parked slot, A's image is in flight for 150 loops (its pages
+// held back from the shared pool, 128 tokens a loop); A's next turn E, submitted meanwhile beside a long request that keeps the
+// engine stepping, waits for A's record alone, then reloads it: nothing read a half-written record, E's answer is a cold prefill's and it
+// continues from A's position, the long request is not held up by it, and the scheduler never waited for the save (no pool pressure).
+void test_async_inflight() {
+  TmpDir dir;
+  SpillModel fm(3, 4096, 3 * 4096);
+  fm.set_async(true, 150);
+  core::BatchEngine e(fm, cfg(dir.path, 8));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto PA = prompt_of(100, 1, 31), PB = prompt_of(100, 2, 32), PC = prompt_of(100, 3, 33), PD = prompt_of(100, 4, 34), PF = prompt_of(60, 5, 35);
+  const Got a = run_one(e, sink, 1, PA, out_n);
+  run_one(e, sink, 2, PB, out_n);
+  run_one(e, sink, 3, PC, out_n);
+  run_one(e, sink, 4, PD, out_n);  // 3 slots: A's slot is evicted for D, its image copied in the background
+  std::vector<int32_t> PE = PA;
+  PE.insert(PE.end(), a.toks.begin(), a.toks.end());
+  for (int k = 0; k < 5; ++k) PE.push_back(static_cast<int32_t>(20 + k));
+  const int asks0 = fm.ready_asks();
+  e.submit(6, PF, greedy(400));  // keeps the engine stepping while E waits for its record
+  e.submit(5, PE, greedy(out_n));
+  const bool done = sink.wait_all({5, 6}, 30);
+  const auto s1 = e.stats();
+  e.stop();
+  Got g, f;
+  {
+    std::lock_guard<std::mutex> lk(sink.mu);
+    g = sink.by[5];
+    f = sink.by[6];
+  }
+  expect(done, "async save: both requests finish");
+  expect(fm.async_saves() >= 1, "async save: evictions went through kv_spill_async (" + std::to_string(fm.async_saves()) + ")");
+  expect(fm.bad_reads() == 0, "async save: no one read a record that was still in flight (" + std::to_string(fm.bad_reads()) + ")");
+  expect(fm.ready_asks() - asks0 >= 2, "async save: the request waited for its record while it was in flight (" + std::to_string(fm.ready_asks() - asks0) + " asks)");
+  expect(g.toks == reference(PE, out_n) && f.toks == reference(PF, 400), "async save: both answer as a cold prefill would");
+  expect(g.cached == static_cast<int32_t>(PA.size()) && s1.spill_restores >= 1, "async save: E continued from A's record once it committed (cached " + std::to_string(g.cached) + ")");
+  expect(s1.kv_offload_io.save_wait_s == 0.0, "async save: the scheduler never waited for a save (no pool pressure)");
+  expect(s1.kv_state_retries == 0 && fm.unreserved_writes() == 0 && fm.bad_tokens() == 0, "async save: the model never refused a call, no write past a reserved page");
+}
+
 // 2. A soak: conversations over a common system prefix, several turns each, on 4 slots whose shared pool holds about two
 // requests' worth, 3 Tier-2 records. Every answer must be the reference answer.
 // Returns whether the run covered what it is for (preemptions and Tier-2 reloads both happened): the schedule depends on
 // thread timing, so main() runs it again (another seed, up to 3 times) when it did not; every run's answers are checked.
-bool test_soak(int attempt) {
+bool test_soak(int attempt, bool async = false) {
   TmpDir dir;
   const int slots = 4;
   SpillModel fm(slots, 4096, 1536);
+  if (async) fm.set_async(true, 3);  // every image in flight for 3 loops, its pages held back and returned 128 tokens a loop
   core::BatchConfig bc = cfg(dir.path, 3);
   core::BatchEngine e(fm, bc);
   Collect sink;
@@ -601,8 +740,14 @@ bool test_soak(int attempt) {
   expect(st.kv_offload_store_size.count > 0 && st.kv_offload_load_size.count > 0 && st.kv_offload_io.store_bytes > 0 && st.kv_offload_io.load_bytes > 0 &&
              st.kv_offload_io.tier_write_bytes >= st.kv_offload_io.store_bytes,
          "soak: KV page images moved the store and load histograms and the transfer counters");
+  if (async) {
+    expect(fm.async_saves() > 0, "async soak: the evictions and preemptions went through kv_spill_async (" + std::to_string(fm.async_saves()) + ")");
+    expect(fm.bad_reads() == 0, "async soak: no record was read while it was in flight (" + std::to_string(fm.bad_reads()) + ")");
+    std::printf("[INFO] async soak: %d images copied in the background, the scheduler waited %.4f s for pages a save held\n", fm.async_saves(),
+                st.kv_offload_io.save_wait_s);
+  }
   const bool covered = st.preemptions > 0&& st.spill_saves > 3 && st.spill_restores > 0 && st.prefix_hits + st.external_prefix_hits > 0;
-  std::printf("[%s] soak (run %d): %llu preemptions, %llu Tier-2 saves, %llu reloads, %llu RAM prefix-cache tokens\n", covered ? "PASS" : "INFO",
+  std::printf("[%s] soak%s (run %d): %llu preemptions, %llu Tier-2 saves, %llu reloads, %llu RAM prefix-cache tokens\n", covered ? "PASS" : "INFO", async ? " (async saves)" : "",
               attempt + 1, static_cast<unsigned long long>(st.preemptions), static_cast<unsigned long long>(st.spill_saves),
               static_cast<unsigned long long>(st.spill_restores), static_cast<unsigned long long>(st.prefix_hits));
   return covered;
@@ -618,6 +763,10 @@ int main() {
     bool covered = false;
     for (int attempt = 0; attempt < 3 && !covered; ++attempt) covered = test_soak(attempt);
     expect(covered, "soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened in one run (up to 3 runs)");
+    test_async_inflight();
+    bool covered_async = false;
+    for (int attempt = 0; attempt < 3 && !covered_async; ++attempt) covered_async = test_soak(attempt, true);
+    expect(covered_async, "async soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened with the saves off the engine thread (up to 3 runs)");
   } catch (const std::exception &ex) {
     std::printf("[FAIL] exception: %s\n", ex.what());
     ++g_failures;

@@ -222,6 +222,14 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
   }
 
   if (k.ram_on) metric("xenithium:kv_offload_cpu_bytes", "gauge", "Payload bytes the CPU tier's records hold now.", static_cast<double>(st.cpu_bytes));
+  if (k.ram_on) {  // a slot's KV image saved off the scheduler thread (the model's copy worker)
+    metric("xenithium:kv_offload_saves_async_total", "counter", "KV images saved into the CPU tier by the copy worker, off the scheduler thread.",
+           static_cast<double>(io.saves_async));
+    metric("xenithium:kv_offload_save_wall_seconds_total", "counter", "Wall seconds those saves took (the worker's time, not the scheduler's).", io.save_wall_s);
+    metric("xenithium:kv_offload_save_wait_seconds_total", "counter",
+           "Seconds the scheduler waited for a save in flight (it needed pages the save still held). 0 unless the KV pool is under pressure.", io.save_wait_s);
+    metric("xenithium:kv_offload_saves_inflight", "gauge", "KV images being copied into the CPU tier now.", static_cast<double>(io.saves_inflight));
+  }
   if (k.fs_on) {
     metric("xenithium:kv_offload_fs_bytes", "gauge", "Payload bytes the file-system tier's directory holds now.", static_cast<double>(st.spill_bytes));
     metric("xenithium:kv_offload_fs_evictions_total", "counter", "Records the file-system tier's byte cap or record bound removed.",

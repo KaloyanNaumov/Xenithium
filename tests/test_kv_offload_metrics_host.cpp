@@ -125,7 +125,11 @@ core::Stats sample_stats() {
                       .write_queue_records = 3,
                       .write_staged_bytes = 3000000,
                       .read_queue_records = 2,
-                      .read_staged_bytes = 2000000};
+                      .read_staged_bytes = 2000000,
+                      .saves_async = 4,
+                      .save_wall_s = 2.5,
+                      .save_wait_s = 0.0,
+                      .saves_inflight = 1};
   st.kv_offload_store_size.observe(3e6);
   st.kv_offload_store_size.observe(150e6);
   st.kv_offload_store_size.observe(900e6);  // past the last bound: +Inf
@@ -195,6 +199,10 @@ int main() {
       {"vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds", "histogram"},
       // no vLLM counterpart: the engine's own (decision D1)
       {"xenithium:kv_offload_cpu_bytes", "gauge"},
+      {"xenithium:kv_offload_saves_async_total", "counter"},
+      {"xenithium:kv_offload_save_wall_seconds_total", "counter"},
+      {"xenithium:kv_offload_save_wait_seconds_total", "counter"},
+      {"xenithium:kv_offload_saves_inflight", "gauge"},
       {"xenithium:kv_offload_fs_bytes", "gauge"},
       {"xenithium:kv_offload_fs_evictions_total", "counter"},
       {"xenithium:kv_offload_fs_write_queue_records", "gauge"},
@@ -258,6 +266,9 @@ int main() {
   expect(val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_bucket", "le=\"0.5\"") == 1 && val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_bucket", "le=\"0.1\"") == 0,
          "time to first demand uses vLLM's buckets (0.1, 0.5, 1, 5, ...): 0.2 s lands in 0.5");
   expect(val("xenithium:kv_offload_cpu_bytes") == 777, "the pool's payload bytes");
+  expect(val("xenithium:kv_offload_saves_async_total") == 4 && val("xenithium:kv_offload_save_wall_seconds_total") == 2.5 &&
+             val("xenithium:kv_offload_save_wait_seconds_total") == 0.0 && val("xenithium:kv_offload_saves_inflight") == 1,
+         "the async saves' count, wall seconds, the scheduler's wait (0) and the saves in flight");
 
   // the histograms: vLLM's TRANSFER_SIZE_BUCKETS (bytes), cumulative, count and sum
   {

@@ -682,7 +682,23 @@ bool KvSpill::Out::write(const void *data, size_t bytes) {
 }
 
 bool KvSpill::Out::write_at(uint64_t off, const void *data, size_t bytes) {
-  if (ram_open_ || fd_ < 0 || (bytes != 0 && data == nullptr)) return false;
+  if (ram_open_) {  // arena slots: the record's whole size was reserved up front; bytes land at their offsets (disjoint ranges)
+    if (bytes == 0) return true;
+    const size_t C = sp_->chunk_;
+    if (data == nullptr || off + bytes > static_cast<uint64_t>(chunks_.size()) * C) return false;
+    const unsigned char *src = static_cast<const unsigned char *>(data);
+    uint64_t pos = off;
+    size_t left = bytes;
+    while (left > 0) {
+      const size_t ci = static_cast<size_t>(pos / C), co = static_cast<size_t>(pos % C), n = std::min(left, C - co);
+      std::memcpy(sp_->slot(chunks_[ci]) + co, src, n);
+      src += n;
+      pos += n;
+      left -= n;
+    }
+    return true;
+  }
+  if (fd_ < 0 || (bytes != 0 && data == nullptr)) return false;
   const unsigned char *p = static_cast<const unsigned char *>(data);
   size_t done = 0;
   while (done < bytes) {

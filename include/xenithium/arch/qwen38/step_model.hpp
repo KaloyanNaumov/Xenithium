@@ -172,6 +172,7 @@ class StepModelAdapter final : public core::StepModel {
   bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
   void kv_release(int slot) override { m_.kv_release(slot); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
+    m_.spill_poll();  // pages of finished KV saves go back to the pool (lending moves the limit over them)
     const int p = m_.snap_prepin(1);
     return p ? p : m_.lend_idle(budget);
   }
@@ -205,6 +206,10 @@ class StepModelAdapter final : public core::StepModel {
   }
   uint64_t kv_spill(int slot, int64_t tokens) override { return m_.spill_kv(slot, tokens); }
   uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) override { return m_.spill_kv(slot, tokens, snap_key); }
+  uint64_t kv_spill_async(int slot, int64_t tokens, uint64_t snap_key) override { return m_.spill_kv_async(slot, tokens, snap_key); }
+  bool kv_save_pending() const override { return m_.kv_save_pending(); }
+  bool kv_save_wait() override { return m_.kv_save_wait(); }
+  void spill_poll() override { m_.spill_poll(); }
   bool kv_restore(int slot, uint64_t key, int64_t tokens) override { return m_.spill_load_kv(key, slot, tokens); }
   bool snap_restore_disk(int slot, uint64_t key) override { return m_.spill_load_snapshot(key, slot); }
   void spill_drop(uint64_t kv_key, uint64_t snap_key) override { m_.spill_drop(kv_key, snap_key); }
