@@ -63,6 +63,15 @@ constexpr Setting kEntries[] = {
          "`all`  every device allocation\n"
          "\n"
          "Note: a hint. A driver without the extension ignores it. Try it when sums between cards are wrong after a kernel or driver change."},
+    {.key = "XEN_UNCOMPRESSED_ALL_OLD_KERNEL", .label = "Keep uncompressed memory on an old kernel", .group = Group::diagnostics, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true, .value_hint = "1",
+     .brief = "Diagnostic for `XEN_UNCOMPRESSED` `all`: on a Linux kernel older than 7.2 the server ignores `all` with a warning, because asking the "
+         "driver for uncompressed memory on every allocation there ends in a lost device. Set this to `1` to keep `all` anyway, for a patched kernel.\n"
+         "\n"
+         "`empty`  `all` is ignored on a kernel older than 7.2 (the default)\n"
+         "`1`  `all` is kept\n"
+         "\n"
+         "Takes: - the risk of a lost device on an unpatched kernel."},
     {.key = "XEN_DEC_PROFILE", .label = "Decode profile", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic: GPU clock stamps around every module of the generation step and around the launches of its MoE and attention. "
