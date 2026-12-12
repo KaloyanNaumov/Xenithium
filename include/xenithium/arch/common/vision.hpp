@@ -86,7 +86,9 @@ struct VisionTowerOptions {
 
 class VisionTower {
  public:
-  // max_patches: the largest image's patches (scratch sizing; preprocess() never exceeds it at the server's cap).
+  // max_patches: the largest image's patches (scratch sizing; preprocess() never exceeds it at the server's cap). Also
+  // makes oneDNN's kernels for the linears at every row count an encode can give them (the cards at once, on the host:
+  // ~0.7-1.4 s at 4,096-49,152 patches per card on B70s), so no encode generates one.
   VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches, VisionTowerOptions opts = {});
   VisionTower(const VisionTower &) = delete;
   VisionTower &operator=(const VisionTower &) = delete;
@@ -128,6 +130,7 @@ class VisionTower {
   struct Job;
   void load_weights(const model::Checkpoint &ck);
   void alloc_scratch();
+  void prepare_linears();
   void *device_alloc(int c, size_t bytes);
   void wait_cards(size_t used);
   void upload_rows(Card &C, const model::VisionInput &in, RowSlice s, OpClock &ops);

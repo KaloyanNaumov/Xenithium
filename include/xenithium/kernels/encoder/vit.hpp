@@ -45,6 +45,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <type_traits>
 
 #include <sycl/sycl.hpp>
@@ -75,8 +76,26 @@ sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, cons
 
 enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
 
-sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
-                       const vit_bf16 *res, vit_bf16 *out, int ldo);
+// One linear layer's shape, all but its rows: out [m][n] (row stride ldo) from a [m][k] (row stride lda); a residual
+// res has out's layout.
+struct VitLinearShape {
+  int n = 0, k = 0;
+  int lda = 0, ldo = 0;
+  VitAct act = VitAct::none;
+  bool bias = false, residual = false;  // whether the call passes a bias / a residual
+};
+
+// m rows of `s`; bias and res non-null exactly where s says (refused by name otherwise).
+sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const vit_bf16 *res,
+                       vit_bf16 *out);
+
+// Makes vit_linear's later calls of `shapes` on q's card, at any rows 1 .. max_rows, build no GPU kernel: oneDNN keeps
+// the kernels it generates, and one kernel serves a range of row counts, so building (and dropping) each shape's
+// primitive at a ladder of row counts generates every kernel those calls pick. A call then makes its primitive in
+// ~0.04 ms instead of 3-60 ms. The kernel oneDNN picks for a row count does not depend on what it generated before, so
+// the calls' bits do not change. Returns the host ms; not counted in vit_build_totals. Any thread: the cards'
+// queues can prepare at once (the generation runs on the host, one card's alone took ~0.9 s for 12,288 rows).
+double vit_linear_prepare(sycl::queue &q, std::span<const VitLinearShape> shapes, int max_rows);
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o);
 
 // Whether vit_attention_xmx is built for a tower's heads; it refuses the others by name (vit_attention takes any).
@@ -84,8 +103,9 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, VitRows<co
 sycl::event vit_attention_xmx(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, vit_bf16 *o, int row0, int rows);
 
 // Host time vit_linear / vit_attention spent building oneDNN primitives and compiling attention partitions, over the
-// process's life and every queue (a new image size builds its own; a size seen before builds nothing). The tower
-// reads it before and after an encode to say how much of that encode was building.
+// process's life and every queue (a new image size builds its own: generating kernels unless vit_linear_prepare did;
+// a size seen before builds nothing). The tower reads it before and after an encode to say how much of that encode
+// was building.
 struct VitBuildTotals {
   double ms = 0;
   uint64_t builds = 0;

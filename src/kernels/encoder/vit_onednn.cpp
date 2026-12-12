@@ -1,18 +1,21 @@
 // Xenithium · the vision encoder's oneDNN ops (xenithium/kernels/encoder/vit.hpp): linear layers with bias +
 // activation / residual post-ops and the fused bidirectional attention (oneDNN Graph SDPA). Primitives
-// and compiled partitions are cached per queue and shape (an image's patch count is its own shape: a new one compiles
-// once).
+// and compiled partitions are cached per queue and shape (an image's patch count is its own shape: a new one builds
+// once; a linear's build generates no kernel once vit_linear_prepare ran for its rows).
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_graph.hpp>
 #include <oneapi/dnnl/dnnl_graph_sycl.hpp>
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <format>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -127,34 +130,71 @@ Attn build_attn(Dev &d, int seq, int heads, int hd, int q_row_words, int kv_row_
   return a;
 }
 
+// Rows of a [m][cols] bf16 matrix whose row r starts at r x stride elements.
+md rows_md(int64_t m, int cols, int stride) { return md({m, cols}, dt::bf16, dnnl::memory::dims{stride, 1}); }
+md weights_md(const VitLinearShape &s) { return md({s.k, s.n}, dt::bf16, tag::ba); }
+md bias_md(const VitLinearShape &s) { return md({1, s.n}, dt::bf16, tag::ab); }
+
+// vit_linear's primitive for m rows of s; vit_linear_prepare builds the same ones, so it generates the kernels the
+// calls pick.
+dnnl::matmul linear_primitive(const dnnl::engine &eng, int64_t m, const VitLinearShape &s) {
+  const md amd = rows_md(m, s.k, s.lda), omd = rows_md(m, s.n, s.ldo);
+  dnnl::primitive_attr attr;
+  attr.set_deterministic(true);  // small-m calls (the merger's 1 / 4 rows) otherwise take split-k with atomic sums
+  dnnl::post_ops po;
+  if (s.act == VitAct::gelu_tanh) po.append_eltwise(dnnl::algorithm::eltwise_gelu_tanh, 0.f, 0.f);
+  if (s.act == VitAct::gelu_erf) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
+  if (s.residual) po.append_binary(dnnl::algorithm::binary_add, omd);
+  attr.set_post_ops(po);
+  const dnnl::matmul::primitive_desc pd = s.bias ? dnnl::matmul::primitive_desc(eng, amd, weights_md(s), bias_md(s), omd, attr)
+                                                 : dnnl::matmul::primitive_desc(eng, amd, weights_md(s), omd, attr);
+  return dnnl::matmul(pd);
+}
+
+// The row counts vit_linear_prepare builds up to max_rows. oneDNN (3.13 on a B70, every row count 1 .. 49,152 of the
+// qwen38 tower's seven shapes built after this ladder: none generated a kernel) picks its GEMM kernel by ranges of row
+// counts, narrow up to 64 rows and at least kLadderStepRows wide above.
+constexpr int kLadderDenseRows = 64;
+constexpr int kLadderStepRows = 32;
+std::vector<int> prepare_ladder(int max_rows) {
+  std::vector<int> rows;
+  for (int m = 1; m <= std::min(kLadderDenseRows, max_rows); ++m) rows.push_back(m);
+  for (int m = kLadderDenseRows + kLadderStepRows; m < max_rows; m += kLadderStepRows) rows.push_back(m);
+  if (max_rows > kLadderDenseRows) rows.push_back(max_rows);
+  return rows;
+}
+
 }  // namespace
 
-sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
-                       const vit_bf16 *res, vit_bf16 *out, int ldo) {
+sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const vit_bf16 *res,
+                       vit_bf16 *out) {
+  if ((bias != nullptr) != s.bias || (res != nullptr) != s.residual)
+    throw std::invalid_argument(std::format("vit_linear {} x {}: bias {}, residual {} passed, the shape says bias {}, residual {}", s.n, s.k, bias != nullptr,
+                                            res != nullptr, s.bias, s.residual));
   std::lock_guard<std::mutex> lk(g_mu);
   Dev &d = dev_of(q);
-  const md amd({m, k}, dt::bf16, dnnl::memory::dims{lda, 1}), wmd({k, n}, dt::bf16, tag::ba), bmd({1, n}, dt::bf16, tag::ab),
-      omd({m, n}, dt::bf16, dnnl::memory::dims{ldo, 1});
-  const auto key = std::make_tuple(m, n, k, lda, ldo, static_cast<int>(act) | (bias ? 8 : 0), res ? 1 : 0);
+  const auto key = std::make_tuple(m, s.n, s.k, s.lda, s.ldo, static_cast<int>(s.act) | (s.bias ? 8 : 0), s.residual ? 1 : 0);
   auto it = d.mm.find(key);
-  if (it == d.mm.end()) {
-    dnnl::primitive_attr attr;
-    attr.set_deterministic(true);  // small-m calls (the merger's 1 / 4 rows) otherwise take split-k with atomic sums
-    dnnl::post_ops po;
-    if (act == VitAct::gelu_tanh) po.append_eltwise(dnnl::algorithm::eltwise_gelu_tanh, 0.f, 0.f);
-    if (act == VitAct::gelu_erf) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
-    if (res) po.append_binary(dnnl::algorithm::binary_add, omd);
-    attr.set_post_ops(po);
-    it = d.mm.emplace(key, timed_build([&] {
-                 const dnnl::matmul::primitive_desc pd = bias ? dnnl::matmul::primitive_desc(d.eng, amd, wmd, bmd, omd, attr)
-                                                              : dnnl::matmul::primitive_desc(d.eng, amd, wmd, omd, attr);
-                 return dnnl::matmul(pd);
-               })).first;
-  }
-  std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_SRC, mem(d, amd, a)}, {DNNL_ARG_WEIGHTS, mem(d, wmd, w)}, {DNNL_ARG_DST, mem(d, omd, out)}};
-  if (bias) args[DNNL_ARG_BIAS] = mem(d, bmd, bias);
-  if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] = mem(d, omd, res);
+  if (it == d.mm.end()) it = d.mm.emplace(key, timed_build([&] { return linear_primitive(d.eng, m, s); })).first;
+  const md omd = rows_md(m, s.n, s.ldo);
+  std::unordered_map<int, dnnl::memory> args = {
+      {DNNL_ARG_SRC, mem(d, rows_md(m, s.k, s.lda), a)}, {DNNL_ARG_WEIGHTS, mem(d, weights_md(s), w)}, {DNNL_ARG_DST, mem(d, omd, out)}};
+  if (bias) args[DNNL_ARG_BIAS] = mem(d, bias_md(s), bias);
+  if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(s.act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] = mem(d, omd, res);
   return dnnl::sycl_interop::execute(it->second, d.st, args);
+}
+
+double vit_linear_prepare(sycl::queue &q, std::span<const VitLinearShape> shapes, int max_rows) {
+  const auto t0 = std::chrono::steady_clock::now();
+  dnnl::engine eng;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    eng = dev_of(q).eng;  // the engine vit_linear builds on: oneDNN keeps the generated kernels per engine's card
+  }
+  // outside the lock: another card's queue prepares at the same time, and the calls on this one are not held
+  for (const VitLinearShape &s : shapes)
+    for (const int m : prepare_ladder(max_rows)) linear_primitive(eng, m, s);
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o) {

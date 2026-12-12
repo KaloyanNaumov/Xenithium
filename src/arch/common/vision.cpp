@@ -6,12 +6,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <stdexcept>
+#include <thread>
 
 #include "xenithium/kernels/encoder/vit.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -54,6 +57,21 @@ size_t weight_bytes(const model::VisionConfig &v) {
 int tower_cards(const model::VisionConfig &v, int cards) { return k::vit_attention_xmx_takes(v.heads, v.head_dim()) ? cards : 1; }
 
 int merge_group(const model::VisionConfig &v) { return v.merge * v.merge; }
+
+// The tower's linear layers, every one with a bias: the calls and the kernels prepared at load read their shapes here.
+struct TowerLinears {
+  k::VitLinearShape embed, qkv, proj, fc1, fc2, merger_fc1, merger_fc2;
+};
+TowerLinears tower_linears(const model::VisionConfig &v) {
+  const int H = v.hidden, I = v.inter, P = v.patch_dim(), M = v.merged_dim(), O = v.out_hidden;
+  return {.embed = {.n = H, .k = P, .lda = P, .ldo = H, .bias = true},
+          .qkv = {.n = 3 * H, .k = H, .lda = H, .ldo = 3 * H, .bias = true},
+          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true},
+          .fc1 = {.n = I, .k = H, .lda = H, .ldo = I, .act = k::VitAct::gelu_tanh, .bias = true},
+          .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true},
+          .merger_fc1 = {.n = M, .k = M, .lda = M, .ldo = M, .act = k::VitAct::gelu_erf, .bias = true},
+          .merger_fc2 = {.n = O, .k = M, .lda = M, .ldo = O, .bias = true}};
+}
 
 // The card that card i sends its rows to at step d (1 .. n - 1) of an all-to-all copy over n cards: at each step every
 // card sends to a different card and receives from a different one, where in card order every card would send to the
@@ -275,6 +293,38 @@ VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::
   }
   load_weights(ck);
   alloc_scratch();
+  prepare_linears();
+}
+
+// oneDNN generates a GPU kernel the first time a linear meets a range of row counts. Generated inside an encode, they
+// held one part far over its budget while other streams waited (the first image of each new size) and were most of a
+// small image's encode; here every card generates them at load, one thread each, for every row count it can meet.
+void VisionTower::prepare_linears() {
+  const TowerLinears L = tower_linears(vc_);
+  const std::array trunk{L.embed, L.qkv, L.proj, L.fc1, L.fc2};
+  const std::array merger{L.merger_fc1, L.merger_fc2};
+  const int rows = card_rows_max(vc_, max_patches_, static_cast<int>(cards_.size()), opts_.min_patches_per_card);
+  const auto t0 = Clock::now();
+  std::vector<std::exception_ptr> errors(cards_.size());
+  {
+    std::vector<std::jthread> threads;
+    for (size_t i = 0; i < cards_.size(); ++i)
+      threads.emplace_back([&, i] {
+        try {
+          sycl::queue &q = fab_.compute(static_cast<size_t>(cards_[i]->c));
+          k::vit_linear_prepare(q, trunk, rows);
+          k::vit_linear_prepare(q, merger, rows / merge_group(vc_));
+        } catch (...) {
+          errors[i] = std::current_exception();
+        }
+      });
+  }
+  for (const std::exception_ptr &e : errors)
+    if (e) std::rethrow_exception(e);
+  std::fprintf(stderr, "%s\n",
+               std::format("vision: oneDNN kernels of the tower's linears for 1 .. {} rows per card made on {} card{} in {:.0f} ms", rows, cards_.size(),
+                           cards_.size() == 1 ? "" : "s", ms_between(t0, Clock::now()))
+                   .c_str());
 }
 
 VisionTower::~VisionTower() {
@@ -386,7 +436,7 @@ void VisionTower::upload_rows(Card &C, const model::VisionInput &in, RowSlice s,
 void VisionTower::embed_rows(Card &C, RowSlice s, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden;
-  k::vit_linear(q, s.rows, H, vc_.patch_dim(), C.patches, vc_.patch_dim(), C.patch_w, C.patch_b, k::VitAct::none, nullptr, C.x[0], H);
+  k::vit_linear(q, s.rows, tower_linears(vc_).embed, C.patches, C.patch_w, C.patch_b, nullptr, C.x[0]);
   k::vit_pos_add(q, s.rows, H, C.pos, C.idx, C.pw, C.x[0]);
   ops.mark(q, TowerOp::embed);
 }
@@ -413,7 +463,7 @@ void VisionTower::qkv_rows(Card &C, const Block &B, RowSlice s, const QkvViews &
   const k::VitRows<bf16> own_kv{.data = at.kv.data + static_cast<size_t>(s.begin) * static_cast<size_t>(at.kv.row_words), .row_words = at.kv.row_words};
   k::vit_layer_norm(q, s.rows, H, C.x[0], B.n1g, B.n1b, kLnEps, C.xn);
   ops.mark(q, TowerOp::norm);
-  k::vit_linear(q, s.rows, 3 * H, H, C.xn, H, B.qkv_w, B.qkv_b, k::VitAct::none, nullptr, qkv, 3 * H);
+  k::vit_linear(q, s.rows, tower_linears(vc_).qkv, C.xn, B.qkv_w, B.qkv_b, nullptr, qkv);
   ops.mark(q, TowerOp::qkv);
   k::vit_rope(q, s.rows, vc_.heads, vc_.head_dim(), C.cs, C.sn, {.data = qkv, .row_words = 3 * H}, at.q, own_kv);
   ops.mark(q, TowerOp::rope);
@@ -458,25 +508,27 @@ void VisionTower::attend_rows(Card &C, int N, RowSlice s, int first, int rows, c
 
 void VisionTower::proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
-  const int H = vc_.hidden, I = vc_.inter, M = s.rows;
+  const int H = vc_.hidden, M = s.rows;
+  const TowerLinears L = tower_linears(vc_);
   // the hidden state stays in x[0]: the attention's residual sum goes to x[1], the MLP's back to x[0]
   bf16 *x = C.x[0], *y = C.x[1];
-  k::vit_linear(q, M, H, H, C.o, H, B.proj_w, B.proj_b, k::VitAct::none, x, y, H);
+  k::vit_linear(q, M, L.proj, C.o, B.proj_w, B.proj_b, x, y);
   ops.mark(q, TowerOp::proj);
   k::vit_layer_norm(q, M, H, y, B.n2g, B.n2b, kLnEps, C.xn);
   ops.mark(q, TowerOp::norm);
-  k::vit_linear(q, M, I, H, C.xn, H, B.fc1_w, B.fc1_b, k::VitAct::gelu_tanh, nullptr, C.h, I);
-  k::vit_linear(q, M, H, I, C.h, I, B.fc2_w, B.fc2_b, k::VitAct::none, y, x, H);
+  k::vit_linear(q, M, L.fc1, C.xn, B.fc1_w, B.fc1_b, nullptr, C.h);
+  k::vit_linear(q, M, L.fc2, C.h, B.fc2_w, B.fc2_b, y, x);
   ops.mark(q, TowerOp::mlp);
 }
 
 // The card's rows through the merger into `tokens`: its slice's first merged token in the card's image rows.
 void VisionTower::merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
-  const int T = s.rows / merge_group(vc_), M = vc_.merged_dim();
+  const int T = s.rows / merge_group(vc_);
+  const TowerLinears L = tower_linears(vc_);
   k::vit_layer_norm(q, s.rows, vc_.hidden, C.x[0], C.mn_g, C.mn_b, kLnEps, C.xn);  // per patch, then [T][merge^2 x hidden]
-  k::vit_linear(q, T, M, M, C.xn, M, C.m1_w, C.m1_b, k::VitAct::gelu_erf, nullptr, C.mrg, M);
-  k::vit_linear(q, T, vc_.out_hidden, M, C.mrg, M, C.m2_w, C.m2_b, k::VitAct::none, nullptr, static_cast<bf16 *>(tokens), vc_.out_hidden);
+  k::vit_linear(q, T, L.merger_fc1, C.xn, C.m1_w, C.m1_b, nullptr, C.mrg);
+  k::vit_linear(q, T, L.merger_fc2, C.mrg, C.m2_w, C.m2_b, nullptr, static_cast<bf16 *>(tokens));
   ops.mark(q, TowerOp::merger);
 }
 

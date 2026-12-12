@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -431,52 +432,102 @@ void attention_cases(sycl::queue &q) {
               g_failures - failures_before);
 }
 
+// The tower's seven linear shapes (qwen38: hidden 1152, inter 4304, patch 1536, merged 4608, out 2560), every one
+// with a bias; the merger's at a quarter of the patches.
+struct LinearCase {
+  k::VitLinearShape shape;
+  bool merger = false;
+};
+constexpr LinearCase kLinearCases[] = {
+    {{.n = 3456, .k = 1152, .lda = 1152, .ldo = 3456, .bias = true}},
+    {{.n = 1152, .k = 1152, .lda = 1152, .ldo = 1152, .bias = true, .residual = true}},
+    {{.n = 4304, .k = 1152, .lda = 1152, .ldo = 4304, .act = k::VitAct::gelu_tanh, .bias = true}},
+    {{.n = 1152, .k = 4304, .lda = 4304, .ldo = 1152, .bias = true, .residual = true}},
+    {{.n = 4608, .k = 4608, .lda = 4608, .ldo = 4608, .act = k::VitAct::gelu_erf, .bias = true}, true},
+    {{.n = 2560, .k = 4608, .lda = 4608, .ldo = 2560, .bias = true}, true},
+    {{.n = 1152, .k = 1536, .lda = 1536, .ldo = 1152, .bias = true}},
+};
+
+// m rows of `sh` on random data: run to run the same, row 0 near a double reference (bias, activation, residual).
+void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt19937 &rng) {
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<uint16_t> a(static_cast<size_t>(m) * sh.k), w(static_cast<size_t>(sh.n) * sh.k), b(sh.n), r(static_cast<size_t>(m) * sh.n);
+  for (auto &v : a) v = k::bf16_bits(nd(rng));
+  for (auto &v : w) v = k::bf16_bits(nd(rng) * 0.03f);
+  for (auto &v : b) v = k::bf16_bits(nd(rng) * 0.1f);
+  for (auto &v : r) v = k::bf16_bits(nd(rng));
+  auto *da = sycl::malloc_device<uint16_t>(a.size(), q);
+  auto *dw = sycl::malloc_device<uint16_t>(w.size(), q);
+  auto *db = sycl::malloc_device<uint16_t>(b.size(), q);
+  auto *dr = sycl::malloc_device<uint16_t>(r.size(), q);
+  auto *dout = sycl::malloc_device<uint16_t>(r.size(), q);
+  q.memcpy(da, a.data(), a.size() * 2), q.memcpy(dw, w.data(), w.size() * 2), q.memcpy(db, b.data(), b.size() * 2), q.memcpy(dr, r.data(), r.size() * 2).wait();
+  std::vector<uint16_t> o1(r.size()), o2(r.size());
+  for (auto *o : {&o1, &o2}) {
+    k::vit_linear(q, m, sh, reinterpret_cast<bf16 *>(da), reinterpret_cast<bf16 *>(dw), reinterpret_cast<bf16 *>(db), sh.residual ? reinterpret_cast<bf16 *>(dr) : nullptr,
+                  reinterpret_cast<bf16 *>(dout))
+        .wait();
+    q.memcpy(o->data(), dout, o->size() * 2).wait();
+  }
+  // loose: the rounding is bf16's
+  double num = 0, den = 0;
+  for (int j = 0; j < sh.n; ++j) {
+    double acc = k::bf16_value(b[j]);
+    for (int t = 0; t < sh.k; ++t) acc += static_cast<double>(k::bf16_value(a[t])) * k::bf16_value(w[static_cast<size_t>(j) * sh.k + t]);
+    if (sh.act == k::VitAct::gelu_tanh) acc = 0.5 * acc * (1 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
+    if (sh.act == k::VitAct::gelu_erf) acc = 0.5 * acc * (1 + std::erf(acc / std::sqrt(2.0)));
+    if (sh.residual) acc += k::bf16_value(r[j]);
+    const double g = k::bf16_value(o1[j]);
+    num += (g - acc) * (g - acc), den += acc * acc;
+  }
+  const bool det = o1 == o2;
+  CHECK(det, "vit_linear %d x %d x %d: not deterministic run to run", m, sh.n, sh.k);
+  CHECK(std::sqrt(num / den) < 0.01, "vit_linear %d x %d x %d: row 0 rel rms %.5f vs double", m, sh.n, sh.k, std::sqrt(num / den));
+  if (!det) std::printf("  vit_linear %d x %d x %d: NOT deterministic\n", m, sh.n, sh.k);
+  for (void *p : {static_cast<void *>(da), static_cast<void *>(dw), static_cast<void *>(db), static_cast<void *>(dr), static_cast<void *>(dout)}) sycl::free(p, q);
+}
+
 // vit_linear run to run on the tower's shapes at a few patch counts
 void linear_cases(sycl::queue &q) {
   std::mt19937 rng(11);
-  std::normal_distribution<float> nd(0.f, 1.f);
-  struct S { int n, k; k::VitAct act; bool res; };
-  const S shapes[] = {{3456, 1152, k::VitAct::none, false}, {1152, 1152, k::VitAct::none, true}, {4304, 1152, k::VitAct::gelu_tanh, false},
-                      {1152, 4304, k::VitAct::none, true}, {4608, 4608, k::VitAct::gelu_erf, false}, {2560, 4608, k::VitAct::none, false}, {1152, 1536, k::VitAct::none, false}};
-  for (const int m0 : {308, 936, 4048}) {
-    for (const S &sh : shapes) {
-      const int m = sh.k == 4608 ? m0 / 4 : m0;
-      std::vector<uint16_t> a(static_cast<size_t>(m) * sh.k), w(static_cast<size_t>(sh.n) * sh.k), b(sh.n), r(static_cast<size_t>(m) * sh.n);
-      for (auto &v : a) v = k::bf16_bits(nd(rng));
-      for (auto &v : w) v = k::bf16_bits(nd(rng) * 0.03f);
-      for (auto &v : b) v = k::bf16_bits(nd(rng) * 0.1f);
-      for (auto &v : r) v = k::bf16_bits(nd(rng));
-      auto *da = sycl::malloc_device<uint16_t>(a.size(), q);
-      auto *dw = sycl::malloc_device<uint16_t>(w.size(), q);
-      auto *db = sycl::malloc_device<uint16_t>(b.size(), q);
-      auto *dr = sycl::malloc_device<uint16_t>(r.size(), q);
-      auto *dout = sycl::malloc_device<uint16_t>(r.size(), q);
-      q.memcpy(da, a.data(), a.size() * 2), q.memcpy(dw, w.data(), w.size() * 2), q.memcpy(db, b.data(), b.size() * 2), q.memcpy(dr, r.data(), r.size() * 2).wait();
-      std::vector<uint16_t> o1(r.size()), o2(r.size());
-      for (auto *o : {&o1, &o2}) {
-        k::vit_linear(q, m, sh.n, sh.k, reinterpret_cast<bf16 *>(da), sh.k, reinterpret_cast<bf16 *>(dw), reinterpret_cast<bf16 *>(db), sh.act,
-                      sh.res ? reinterpret_cast<bf16 *>(dr) : nullptr, reinterpret_cast<bf16 *>(dout), sh.n).wait();
-        q.memcpy(o->data(), dout, o->size() * 2).wait();
-      }
-      // one row against a double reference (bias, activation, residual), loose: the rounding is bf16's
-      double num = 0, den = 0;
-      for (int j = 0; j < sh.n; ++j) {
-        double acc = k::bf16_value(b[j]);
-        for (int t = 0; t < sh.k; ++t) acc += static_cast<double>(k::bf16_value(a[t])) * k::bf16_value(w[static_cast<size_t>(j) * sh.k + t]);
-        if (sh.act == k::VitAct::gelu_tanh) acc = 0.5 * acc * (1 + std::tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)));
-        if (sh.act == k::VitAct::gelu_erf) acc = 0.5 * acc * (1 + std::erf(acc / std::sqrt(2.0)));
-        if (sh.res) acc += k::bf16_value(r[j]);
-        const double g = k::bf16_value(o1[j]);
-        num += (g - acc) * (g - acc), den += acc * acc;
-      }
-      const bool det = o1 == o2;
-      CHECK(det, "vit_linear %d x %d x %d: not deterministic run to run", m, sh.n, sh.k);
-      CHECK(std::sqrt(num / den) < 0.01, "vit_linear %d x %d x %d: row 0 rel rms %.5f vs double", m, sh.n, sh.k, std::sqrt(num / den));
-      if (!det) std::printf("  vit_linear %d x %d x %d: NOT deterministic\n", m, sh.n, sh.k);
-      for (void *p : {static_cast<void *>(da), static_cast<void *>(dw), static_cast<void *>(db), static_cast<void *>(dr), static_cast<void *>(dout)}) sycl::free(p, q);
-    }
-  }
+  for (const int m0 : {308, 936, 4048})
+    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng);
   std::printf("  vit_linear: the tower's 7 shapes at 308 / 936 / 4048 patches checked (row 0 vs double, run to run)\n");
+}
+
+// After vit_linear_prepare up to some rows, a call at a row count not built before makes its primitive without
+// generating a kernel (a generated one took 2-59 ms on a B70, a reused one ~0.04 ms), and its rows pass the same
+// checks. A bias or a residual the shape does not name is refused.
+void linear_prepare_cases(sycl::queue &q) {
+  constexpr int kPreparedPatches = 5000;
+  constexpr int kNewPatches[] = {1700, 2900, 4999};  // not built by linear_cases
+  constexpr double kNoKernelMs = 1.0;                // per build, on average: far under one generated kernel
+  std::vector<k::VitLinearShape> trunk, merger;
+  for (const LinearCase &c : kLinearCases) (c.merger ? merger : trunk).push_back(c.shape);
+  const double prepare_ms = k::vit_linear_prepare(q, trunk, kPreparedPatches) + k::vit_linear_prepare(q, merger, kPreparedPatches / 4);
+  const k::VitBuildTotals before = k::vit_build_totals();
+  std::mt19937 rng(12);
+  for (const int m0 : kNewPatches)
+    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng);
+  const k::VitBuildTotals after = k::vit_build_totals();
+  const uint64_t builds = after.builds - before.builds;
+  const double ms_per_build = (after.ms - before.ms) / static_cast<double>(std::max<uint64_t>(builds, 1));
+  CHECK(builds == std::size(kNewPatches) * std::size(kLinearCases), "vit_linear: %llu builds for %zu new shapes", static_cast<unsigned long long>(builds),
+        std::size(kNewPatches) * std::size(kLinearCases));
+  CHECK(ms_per_build < kNoKernelMs, "vit_linear after vit_linear_prepare: %.3f ms per build (a kernel generated)", ms_per_build);
+  const k::VitLinearShape sh = kLinearCases[1].shape;  // bias and residual
+  for (const auto &[what, no_bias, no_res] : {std::tuple{"no bias", true, false}, std::tuple{"no residual", false, true}}) {
+    bool refused = false;
+    try {
+      const bf16 dummy{};
+      k::vit_linear(q, 4, sh, &dummy, &dummy, no_bias ? nullptr : &dummy, no_res ? nullptr : &dummy, nullptr);
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    CHECK(refused, "vit_linear refuses a call with %s where the shape names one", what);
+  }
+  std::printf("  vit_linear_prepare: 1 .. %d patches in %.0f ms, then %llu new shapes at %.3f ms per build\n", kPreparedPatches, prepare_ms,
+              static_cast<unsigned long long>(builds), ms_per_build);
 }
 
 // An encode in parts (VisionTower::encode_advance) gives the whole encode's rows on every card at any cut, and a
@@ -849,6 +900,7 @@ int main(int argc, char **argv) {
     kernel_cases(q);
     attention_cases(q);
     linear_cases(q);
+    linear_prepare_cases(q);
   }
   if (std::filesystem::exists(model_dir + "/config.json")) {
     tower_cases(gold, model_dir, tag);
