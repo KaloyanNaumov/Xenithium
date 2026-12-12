@@ -1197,6 +1197,7 @@ void Model::pf_ready_peer_targets() {
 bool Model::kv_reserve(int slot, int64_t tokens) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   if (tokens > cap_) return false;
+  if (!saves_.empty()) spill_poll();  // pages of saves that have copied them come back first
   if (!kvp_.reserve(slot, tokens)) {
     // pages past the lend limit come back from the lent experts first
     if (!lend_st_.on || !lend_raise(kvp_.pages_short(slot, tokens)) || !kvp_.reserve(slot, tokens)) return false;

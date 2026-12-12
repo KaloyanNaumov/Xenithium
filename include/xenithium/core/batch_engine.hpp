@@ -344,6 +344,22 @@ class StepModel {
     (void)snap_key;
     return kv_spill(slot, tokens);
   }
+  // kv_spill_for for a slot whose pages the caller gives back right after this call (an eviction, a preemption): a model
+  // that can copy the image off the engine thread does, and returns the record's key at once with the record still being
+  // written. It keeps the physical pages out of the pool until they are copied (kv_release(slot) then frees nothing the
+  // copy still reads) and hands them back as the copy goes. Until the record commits, spill_has(key) is true and
+  // spill_ready says false (a request that wants it waits for it; no one reads half of it); a spill_drop cancels it.
+  // The default is the synchronous kv_spill_for.
+  virtual uint64_t kv_spill_async(int slot, int64_t tokens, uint64_t snap_key) { return kv_spill_for(slot, tokens, snap_key); }
+  // Pages held back for saves in flight (kv_spill_async): true while any are. The engine does not evict another
+  // sequence for pages that are on their way back.
+  virtual bool kv_save_pending() const { return false; }
+  // The engine needs pages the saves in flight hold: waits (a few ms at most) until some come back. true = a save is still
+  // in flight, ask kv_reserve again; false = none (evict, or fail, as before). The model counts the time it waited
+  // (KvOffloadIo::save_wait_s: the time the scheduler spent waiting for a save).
+  virtual bool kv_save_wait() { return false; }
+  // Engine thread, once per loop: pages of finished saves come back, a failed save's record is forgotten.
+  virtual void spill_poll() {}
   // the store still holds record `key` (a reload checks the snapshot before it reads a multi-GiB KV image). The
   // default says yes, and the reload itself answers the miss.
   virtual bool spill_has(uint64_t key) const {
@@ -888,7 +904,11 @@ class BatchEngine final : public Engine {
   // The state a slot gives up goes to the tier: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and output).
-  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
+  // release_after: the caller gives the slot's pages back right after (pc_evict, preempt_now): the image may be copied off the
+  // engine thread (StepModel::kv_spill_async). Every other caller keeps the pages and its copy is synchronous.
+  void poll_saves();
+  bool save_busy_ = false;  // a KV image is being copied off this thread (the model's worker): the loop watches it until it is done
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true, bool release_after = false);
   // The record c names comes back onto dst: its KV image into the pages place() reserved, its snapshot as snap_restore
   // would; found by its id (place()'s own evictions write and trim records, so the index's places move) and checked to
   // continue the prompt T. false = the cold prefill runs; start = the position the prompt continues from.

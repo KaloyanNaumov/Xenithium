@@ -1584,7 +1584,7 @@ void BatchEngine::preempt_now(size_t i) {
     hist.reserve(static_cast<size_t>(r.prompt_len) + r.out.size());
     hist.insert(hist.end(), r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     hist.insert(hist.end(), r.out.begin(), r.out.end());
-    pc_tier2_write(r.slot, hist);  // its KV pages and its newest snapshot go to the tier before the pages go back
+    pc_tier2_write(r.slot, hist, true, /*release_after=*/true);  // its KV pages and its newest snapshot go to the tier before the pages go back
   }
   m_.kv_release(r.slot);
   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
@@ -1644,6 +1644,9 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
     const int64_t need = std::min<int64_t>(m_.capacity(), r.pos + ahead);
     lend_pressure(r.slot, need, -1, -1);
     while (!m_.kv_reserve(r.slot, need)) {
+      // pages that saves in flight hold are on their way back (the copy hands them over block by block): wait for those, not for another
+      // parked sequence to be evicted for pages the pool is about to have. The model counts the time (KvOffloadIo::save_wait_s).
+      if (m_.kv_save_wait()) continue;
       if (free_cached()) continue;  // 
       // the youngest request still holding pages, this one included (an older request never yields to a younger)
       size_t victim = active_.size();
@@ -1771,7 +1774,7 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 }
 
 void BatchEngine::pc_evict(int slot) {
-  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist);  // what the RAM tier gives up goes to the file-system tier first
+  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist, true, /*release_after=*/true);  // what the RAM tier gives up goes to the file-system tier first
   pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   c.hist.clear();
@@ -1821,7 +1824,7 @@ void BatchEngine::tier2_prune_gone() {
   });
 }
 
-void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx, bool release_after) {
   if (!spill_on_ || hist.empty()) return;
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
@@ -1838,7 +1841,11 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
     tier2_publish_io(io0, true);
     return;
   }
-  const uint64_t kv_key = kv_shared_ ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // paired with its snapshot record
+  // paired with its snapshot record. A slot whose pages go back right after (release_after) is copied off this thread: the key is
+  // returned with the record still being written (spill_has true, spill_ready false until it commits), the pages come back to the
+  // pool as the copy covers them, and the index entry below is published now, so a request that wants it waits for it alone
+  const uint64_t kv_key = !kv_shared_ ? 0 : release_after ? m_.kv_spill_async(slot, pos, snap_key) : m_.kv_spill_for(slot, pos, snap_key);
+  if (kv_key != 0 && release_after) save_busy_ = true;
   if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
     m_.spill_drop(0, snap_key);
     tier2_publish_io(io0, true);
@@ -1856,6 +1863,8 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   if (cfg_.kv_cpu_tier) tier2_prune_gone();
   if (save_idx) spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
   {
+    // the time the scheduler spent on this save: with the image copied by the model's worker, the planning and the snapshot; the
+    // copy's own wall time is the model's line ("off the engine thread") and KvOffloadIo::save_wall_s
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
     if (sp_log || ms > 1000.0)
@@ -2378,13 +2387,17 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     const PhaseScope restoring(*this, LoopClock::Phase::restore);
     m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
   }
-  while (kv_shared_ && !m_.kv_reserve(dst, need))
-    if (!pc_evict_lru(dst, keep_src)) {  // counted free above, so not expected: the slot goes back empty, the request waits
+  while (kv_shared_ && !m_.kv_reserve(dst, need)) {
+    // pages held for a save in flight are not free yet: this request waits for them (the other slots keep stepping) instead of evicting
+    // another parked sequence for pages that are on their way back, or the scheduler waiting for the copy
+    if (m_.kv_save_pending() || !pc_evict_lru(dst, keep_src)) {  // else counted free above, so not expected: the slot goes back empty, the request waits
+      if (m_.kv_save_pending() && active_.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // the copy's next block: not a busy spin
       pc_evict(dst);
       if (late) m_.begin(dst);  // the forked state is dropped with its pages
       free_slots_.push_back(dst);
       return -1;
     }
+  }
   if (best.src >= 0) {
     {
       const PhaseScope restoring(*this, LoopClock::Phase::restore);
@@ -2414,6 +2427,20 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
                  static_cast<long long>(TN), best.src, in_place ? (best.snap < 0 ? "live state" : "snapshot, in place") : "snapshot, copied", dst);
   m_.note_prompt(dst,TN,start);
   return dst;
+}
+
+// KV images the model copies off this thread (pc_tier2_write, release_after): pages of the finished blocks go back to the pool, and
+// the counters and gauges are published once the saves in flight are done or moved on.
+void BatchEngine::poll_saves() {
+  if (!spill_on_) return;
+  if (!save_busy_) {  // nothing was in flight at the last look
+    m_.spill_poll();
+    return;
+  }
+  const KvOffloadIo io0 = m_.spill_io();
+  m_.spill_poll();
+  save_busy_ = m_.spill_io().saves_inflight > 0;
+  tier2_publish_io(io0, true);
 }
 
 void BatchEngine::loop() {
@@ -2466,6 +2493,7 @@ void BatchEngine::loop() {
       cancels.swap(cancels_);
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
+    poll_saves();
     events_.clear();
     try {  // a model error the model recovers from (StepModel::recover) ends the running requests; body not re-indented
     for (auto &s : submits) waiting_.push_back(std::move(s));

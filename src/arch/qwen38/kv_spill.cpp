@@ -55,6 +55,15 @@
 //   - a KV image carries its snapshot's key (Meta::companion): the cap keeps or evicts the two together, and a save
 //     stops copying off the cards as soon as the writer failed on it (a full disk) or its snapshot record is gone;
 //   - the staging chunk and the open record are released on every way out of a save (exceptions included).
+//
+// The pool's saves leave the engine thread too (spill_kv_async; XEN_SPILL_SAVE_ASYNC=0 = the synchronous save above). An eviction or a
+// preemption plans the copy, gives the slot's physical pages one more holder (KvPages::hold) and queues it on a worker with its own
+// pinned bounce (model::KvAsyncSave); kv_release(slot) then frees nothing the copy still reads. The worker copies the image in blocks of
+// logical pages through the card's compute queue and writes each block at its record offset; the pages a block covered go back to the
+// pool on the engine thread (spill_poll, kv_reserve, kv_save_wait), and the record joins the catalog only at the end. The engine publishes
+// the index entry at once; spill_ready is false until the record commits, so a request that continues it waits for that record alone. A
+// request that needs pages the save still holds waits for the next block (kv_save_wait; KvOffloadIo::save_wait_s is the time it
+// waited), and the engine does not evict another parked sequence for pages that are on their way back.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 
 #include <fcntl.h>
@@ -196,6 +205,10 @@ core::KvOffloadIo Model::spill_io() const {
     io.write_queue_records += spill_writer_.pending_records();
     io.write_staged_bytes += static_cast<uint64_t>(spill_writer_.chunks() - spill_writer_.free_chunks()) * spill_writer_.chunk_bytes();
   }
+  io.saves_async = saves_async_;
+  io.save_wall_s = save_wall_s_;
+  io.save_wait_s = save_wait_s_;
+  io.saves_inflight = saves_.size();
   const auto g = spill_.io_gauges();
   io.write_queue_records += g.write_records;
   io.write_staged_bytes += g.write_staged_bytes;
@@ -367,6 +380,17 @@ bool Model::ram_tier_init(uint64_t ram_bytes, const std::vector<std::string> &fs
   spill_batch_ = cfg.batch;
   spill_bounce_bytes_ = cfg.bounce_bytes;
   spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_);  // (none yet: the first save tries again)
+  // the pool's saves go off the engine thread (spill_kv_async) with a bounce of their own and one worker; XEN_SPILL_SAVE_ASYNC=0 keeps
+  // the synchronous save. The pages of a block (the bounce over one page of every card's buffers) must fit, or the save stays synchronous.
+  spill_save_async_ = false;
+  spill_save_bounce_bytes_ = spill_bounce_bytes_;
+  if (cfg.batch && util::env_unless_zero("XEN_SPILL_SAVE_ASYNC") && kvp_.shared()) {
+    spill_save_bounce_ = try_alloc_host(fab_, spill_save_bounce_bytes_);
+    if (spill_save_bounce_) {
+      save_pool_ = std::make_unique<model::KvIoPool>(1);
+      spill_save_async_ = true;
+    }
+  }
   std::string e;
   spill_.set_io(fs_dirs.empty() ? model::KvIoConfig{} : io);  // writer threads: what the pool gives up is staged and written to the directory in the background (none without one)
   if (!spill_.open_ram(regions, kSlot, fs_dirs, fs_cap, &e)) return fail(e);
@@ -374,13 +398,22 @@ bool Model::ram_tier_init(uint64_t ram_bytes, const std::vector<std::string> &fs
     char buf[320];
     std::snprintf(buf, sizeof buf, "%.2f GiB pinned host pool in %zu x 2 MiB slots (MemAvailable was %.2f GiB; the n-gram table's cache %.2f GiB); %s",
                   static_cast<double>(got) / kGiB, got / kSlot, static_cast<double>(b.mem_available) / kGiB, static_cast<double>(b.ple_cache_bytes) / kGiB,
-                  spill_batch_ ? "batched device copies through the bounce" : "page-by-page device copies (XEN_SPILL_BATCH=0)");
+                  spill_batch_ ? (spill_save_async_ ? "batched device copies through the bounce, saves on a worker thread" : "batched device copies through the bounce")
+                                       : "page-by-page device copies (XEN_SPILL_BATCH=0)");
     *err = buf;
   }
   return true;
 }
 
 void Model::spill_close() {
+  for (auto &[k, r] : saves_) r.job->cancel();  // a save in flight stops at its next block; its pages come back below
+  save_pool_.reset();                          // the worker joins (every queued save ran or was cancelled)
+  save_reap(false);
+  saves_.clear();
+  if (spill_save_bounce_) {
+    fab_.release(spill_save_bounce_);
+    spill_save_bounce_ = nullptr;
+  }
   spill_writer_.stop();  // every queued record committed (or dropped) before its chunks go
   if (!ram_arena_.empty()) {  // the pool's pinned memory: the store lets go of it first
     spill_.close();
@@ -408,6 +441,10 @@ void Model::spill_wait(uint64_t key) const {
 void Model::spill_drop(uint64_t kv_key, uint64_t snap_key) {
   for (const uint64_t k : {kv_key, snap_key}) {
     if (k == 0) continue;
+    if (const auto it = saves_.find(k); it != saves_.end()) {  // an image still being copied: it never commits (its pages come back at the reap)
+      it->second.job->cancel();
+      it->second.dropped = true;
+    }
     // with the writer, a record still being written is cancelled (an earlier version waited here for its whole write and
     // fsync, and its commit could evict older sessions under the cap, for a record about to be deleted); a committed
     // one leaves the catalog now and its file is unlinked on the writer's commit thread, not on this one.
@@ -418,11 +455,13 @@ void Model::spill_drop(uint64_t kv_key, uint64_t snap_key) {
 
 bool Model::spill_has(uint64_t key) const {
   if (key == 0 || !spill_.is_open()) return false;
+  if (const auto it = saves_.find(key); it != saves_.end() && !it->second.dropped) return !(it->second.job->finished() && !it->second.job->ok());  // on its way, or committed
   spill_wait(key);  // a record still being written: its outcome first
   return spill_.has(key);
 }
 
 void Model::spill_drain() {
+  save_reap(true);  // the images being copied finish first (shutdown's flush)
   if (spill_writer_.running()) spill_writer_.drain();
   spill_.drain();
 }
@@ -441,6 +480,7 @@ bool Model::spill_ready(uint64_t kv_key, uint64_t snap_key) const {
   if (!spill_.is_open()) return true;
   for (const uint64_t k : {snap_key, kv_key}) {
     if (k == 0) continue;
+    if (const auto it = saves_.find(k); it != saves_.end() && !it->second.job->finished()) return false;  // an image still being copied
     if (spill_writer_.running() && spill_writer_.pending(k)) return false;  // still being written
     if (spill_.ready(k) == sp::Ready::kLoading) return false;               // being read ahead
   }
@@ -805,6 +845,134 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
                  slot, static_cast<long long>(tokens), static_cast<double>(bytes) / 1073741824.0, nruns, ms, dev_ms, file_ms, commit_ms,
                  back_ms, async ? "; the writer commits it in the background" : (spill_batch_ ? "" : "; page by page (XEN_SPILL_BATCH=0)"));
   return m.key;
+}
+
+// ---- the slot's KV image to the CPU tier, off the engine thread ----
+//
+// The synchronous spill_kv held the scheduler for the whole device-to-host copy (about a second for a 250K-token slot) while the
+// slot's pages were about to be given back anyway. Here the engine thread only plans the copy and takes a hold on the pages
+// (KvPages::hold: they stay allocated after kv_release(slot)), and one worker (model::KvAsyncSave) copies them block by block
+// into the pool's slots, with its own pinned bounce. Pages go back to the pool as the copy covers them, on the engine thread
+// (save_reap); a request that needs pages waits for the next block (kv_save_wait), not for the whole image, and the
+// engine does not evict another sequence for pages that are on their way back. The record is in the catalog only when it
+// commits.
+uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key) {
+  if (!spill_save_async_ || !spill_.is_open() || !spill_.ram() || !kvp_.shared() || spill_writer_.running() || !spill_save_bounce_ || !save_pool_ ||
+      slot < 0 || slot >= slots() || tokens <= 0)
+    return spill_kv(slot, tokens, snap_key);
+  const int n = std::min(model::KvPages::pages_for(tokens), kvp_.held_pages(slot));
+  if (n <= 0) return 0;
+  const auto t0 = clk::now();
+  model::KvSavePlan plan;
+  plan.per.resize(static_cast<size_t>(nc_));
+  auto bases = std::make_shared<std::vector<std::vector<unsigned char *>>>(static_cast<size_t>(nc_));
+  for (int c = 0; c < nc_; ++c)
+    for (const auto &[base, per] : spill_page_bufs(c)) {
+      (*bases)[static_cast<size_t>(c)].push_back(static_cast<unsigned char *>(base));
+      plan.per[static_cast<size_t>(c)].push_back(base ? per : 0);
+    }
+  plan.phys.resize(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) plan.phys[static_cast<size_t>(i)] = kvp_.page(slot, i);
+  sp::Meta m;
+  m.key = spill_.next_key();
+  m.kind = sp::kSlotKv;
+  m.slot = slot;
+  m.pos = tokens;
+  m.aux[0] = nc_;
+  m.aux[kAuxCards] = nc_;
+  m.companion = snap_key;
+  // the copies go on the card's compute queue from the worker thread, and the worker waits on their events (one wait per block);
+  // what the slot held (its last steps) is settled first, as in the synchronous save
+  auto evs = std::make_shared<std::vector<std::vector<sycl::event>>>(static_cast<size_t>(nc_));
+  auto copy = [this, bases, evs](int c, size_t b, uint64_t off, size_t bytes, unsigned char *dst) {
+    (*evs)[static_cast<size_t>(c)].push_back(fab_.compute(c).memcpy(dst, (*bases)[static_cast<size_t>(c)][b] + off, bytes));
+  };
+  auto sync = [evs](int c) {
+    auto &v = (*evs)[static_cast<size_t>(c)];
+    for (auto &e : v) e.wait_and_throw();
+    v.clear();
+    return true;
+  };
+  auto settle = [this](int c) {
+    fab_.compute(c).wait();  // (not wait_and_throw: an asynchronous error of the queue is the engine thread's to see)
+    return true;
+  };
+  auto job = std::make_shared<model::KvAsyncSave>(spill_, m, std::move(plan), static_cast<unsigned char *>(spill_save_bounce_), spill_save_bounce_bytes_,
+                                                  std::move(copy), std::move(sync), std::move(settle));
+  if (!job->start()) {  // the pool cannot hold it (nothing was evicted for it): the cold path, as the synchronous save
+    ++spill_io_.stores_dropped;
+    return 0;
+  }
+  SaveRec rec;
+  rec.job = job;
+  rec.hold = kvp_.hold(slot, n);
+  rec.slot = slot;
+  rec.tokens = tokens;
+  rec.t0 = t0;
+  saves_[m.key] = std::move(rec);
+  save_pool_->submit([job] { job->run(); });
+  if (spill_log())
+    std::fprintf(stderr, "qwen38 spill: KV image of slot %d, %lld tokens (%d pages): queued for the copy worker after %.1f ms on the engine thread\n", slot,
+                 static_cast<long long>(tokens), n, ms_since(t0));
+  return m.key;
+}
+
+bool Model::kv_save_pending() const {
+  for (const auto &[k, r] : saves_)
+    if (r.released < static_cast<int>(r.hold.size())) return true;
+  return false;
+}
+
+// Pages the copies have covered go back to the pool; a finished save is folded into the counters (and a commit that raced a drop is erased).
+void Model::save_reap(bool all) {
+  for (auto it = saves_.begin(); it != saves_.end();) {
+    SaveRec &r = it->second;
+    if (all) r.job->wait_finished();
+    const bool fin = r.job->finished();
+    const int done = fin ? static_cast<int>(r.hold.size()) : std::min<int>(r.job->pages_done(), static_cast<int>(r.hold.size()));
+    if (done > r.released) {
+      kvp_.unhold(r.hold.data() + r.released, done - r.released);
+      r.released = done;
+    }
+    if (!fin) {
+      ++it;
+      continue;
+    }
+    const double wall = r.job->wall_ms();
+    if (r.job->ok()) {
+      spill_io_.store_bytes += r.job->bytes();
+      spill_io_.store_s += wall / 1000.0;
+      ++saves_async_;
+      save_wall_s_ += wall / 1000.0;
+      if (r.dropped) spill_.erase(it->first);
+    } else {
+      ++spill_io_.stores_dropped;
+      if (!r.job->cancelled())
+        std::fprintf(stderr, "qwen38 spill: KV image of slot %d (record %llu, %lld tokens) was not saved: %s\n", r.slot, static_cast<unsigned long long>(it->first),
+                     static_cast<long long>(r.tokens), r.job->error().c_str());
+    }
+    if (r.job->ok() && (spill_log() || wall > 1000.0))
+      std::fprintf(stderr, "qwen38 spill: KV image of slot %d, %lld tokens (%.2f GiB, %d pages): %.0f ms, off the engine thread\n", r.slot,
+                   static_cast<long long>(r.tokens), static_cast<double>(r.job->bytes()) / 1073741824.0, r.job->pages(), wall);
+    it = saves_.erase(it);
+  }
+}
+
+void Model::spill_poll() {
+  if (!saves_.empty()) save_reap(false);
+}
+
+bool Model::kv_save_wait() {
+  save_reap(false);
+  for (auto &[k, r] : saves_) {
+    if (r.released >= static_cast<int>(r.hold.size())) continue;
+    const auto t0 = clk::now();
+    r.job->wait_progress(r.job->pages_done(), std::chrono::milliseconds(20));
+    save_wait_s_ += ms_since(t0) / 1000.0;
+    save_reap(false);
+    return true;
+  }
+  return false;
 }
 
 bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {

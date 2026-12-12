@@ -24,9 +24,11 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -54,6 +56,7 @@
 #include "xenithium/model/placement.hpp"
 #include "xenithium/core/kv_offload.hpp"
 #include "xenithium/model/kv_pages.hpp"
+#include "xenithium/model/kv_async_save.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/vmm.hpp"
@@ -668,6 +671,17 @@ class Model {
   // the caller reserved. The keys, and false = gone. snap_key = the snapshot record the image belongs to (the
   // store keeps or evicts the two together, and the save stops once that record is gone); 0 = none.
   uint64_t spill_kv(int slot, int64_t tokens, uint64_t snap_key = 0);
+  // spill_kv for a slot whose pages the caller releases right after, on the CPU tier: the image is copied by a worker thread
+  // (model::KvAsyncSave) and this returns the record's key at once. The slot's physical pages get one more holder
+  // (KvPages::hold) so kv_release(slot) frees nothing the copy still reads, and they go back to the pool block by block as the copy
+  // covers them (spill_poll, kv_reserve, kv_save_wait on the engine thread). The record is in the catalog only when it
+  // commits: spill_has(key) is true meanwhile (it is on its way), spill_ready false, spill_drop cancels it. Anything the
+  // async path cannot do (no CPU tier, the directory tier's writer, a fixed KV layout, XEN_SPILL_SAVE_ASYNC=0, no side
+  // bounce) is the synchronous spill_kv. 0 = nothing written.
+  uint64_t spill_kv_async(int slot, int64_t tokens, uint64_t snap_key = 0);
+  bool kv_save_pending() const;  // pages are still held back for a save in flight
+  bool kv_save_wait();           // waits (a few ms) for such a save's next block; false = none in flight. Counts the wait.
+  void spill_poll();             // engine thread: finished blocks' pages go back to the pool, finished saves are folded in
   bool spill_load_kv(uint64_t key, int slot, int64_t tokens);
   // A record the engine has consumed leaves the store: its bytes live on a slot, and the room is the cap's again.
   // a record the background writer still holds is cancelled (never committed, nothing waits for it); a committed
@@ -1330,6 +1344,26 @@ class Model {
   // record keys, above every key in its directory) with the one pinned buffer its device copies go through.
   std::vector<std::pair<void *, size_t>> spill_page_bufs(int c) const;
   model::KvSpill spill_;
+  // KV images saved off the engine thread (spill_kv_async): one worker, its own pinned bounce (the engine thread's spill_bounce_
+  // serves reloads), and the saves in flight by record key. Touched by the engine thread only, except what each job
+  // keeps behind its own lock.
+  struct SaveRec {
+    std::shared_ptr<model::KvAsyncSave> job;
+    std::vector<int32_t> hold;  // the physical pages held for it (KvPages::hold), in logical order
+    int released = 0;           // hold[0, released) went back to the pool
+    int slot = -1;
+    int64_t tokens = 0;
+    bool dropped = false;       // the engine dropped it (spill_drop): a commit that raced the cancel is erased at the reap
+    std::chrono::steady_clock::time_point t0;
+  };
+  std::map<uint64_t, SaveRec> saves_;
+  std::unique_ptr<model::KvIoPool> save_pool_;
+  void *spill_save_bounce_ = nullptr;
+  size_t spill_save_bounce_bytes_ = 0;
+  bool spill_save_async_ = false;
+  double save_wait_s_ = 0, save_wall_s_ = 0;
+  uint64_t saves_async_ = 0;
+  void save_reap(bool all);  // spill_poll's body: unhold what the jobs have copied; `all` waits for every job (spill_close)
   std::vector<void *> ram_arena_;  // the pool's pinned blocks (ram_tier_init); released after the store lets go of them (spill_close)
   void *spill_bounce_ = nullptr;
   // the batched copies' bounce size (XEN_SPILL_BOUNCE_MIB, 64; the page-by-page path's 4 MiB with XEN_SPILL_BATCH=0), and the

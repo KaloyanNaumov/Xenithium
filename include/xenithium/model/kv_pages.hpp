@@ -17,6 +17,10 @@
 // reference count per physical page; release / trim return a page to the free list when its last holder lets go.
 // unshare(slot, from) gives the slot private copies of its shared pages from logical page `from` on (copy-on-write: the
 // caller copies the returned (old, new) physical pairs before it writes there).
+// Holds: hold(slot, n) gives the slot's first n physical pages one more holder and returns their ids; the pages stay allocated
+// after release(slot) / trim / begin until unhold hands them back (a save of the slot's image to the CPU tier copies pages the
+// slot no longer maps: nothing may allocate them before the copy is done). A held page shared with another slot is
+// copied-on-write by it, as for any page with two holders.
 // KV lending: a shared, unscrambled pool has a limit: pages >= limit are lent (their memory holds other
 // data, model/kv_lend.hpp) and never handed out. reserve / unshare take pages below it only; set_limit raises it, or
 // lowers it to no less than high_water (the pages from there up are free).
@@ -192,6 +196,30 @@ class KvPages {
     if (!scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
     return true;
   }
+  // the first n logical pages of the slot (n <= held_pages), each with one more holder; empty on the fixed layout
+  std::vector<int32_t> hold(int slot, int n) {
+    check(slot);
+    std::vector<int32_t> out;
+    if (!shared_) return out;
+    n = std::clamp(n, 0, held_[static_cast<size_t>(slot)]);
+    const size_t row = static_cast<size_t>(slot) * slot_pages_;
+    out.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      const int32_t p = table_[row + i];
+      ++ref_[static_cast<size_t>(p)];
+      out.push_back(p);
+    }
+    return out;
+  }
+  // one holder of each of the n physical pages lets go; a page whose last holder this was is free again
+  void unhold(const int32_t *pages, int n) {
+    if (!shared_ || n <= 0) return;
+    const size_t before = free_.size();
+    for (int i = 0; i < n; ++i) drop(pages[i]);
+    if (free_.size() != before && !scramble_) std::sort(free_.begin(), free_.end(), std::greater<int32_t>());
+  }
+  // holders of physical page p (tests, gauges)
+  int holders(int32_t p) const { return shared_ ? ref_.at(static_cast<size_t>(p)) : 1; }
   bool page_shared(int slot, int i) const {
     return shared_ && i >= 0 && i < held_.at(static_cast<size_t>(slot)) && ref_[static_cast<size_t>(table_[static_cast<size_t>(slot) * slot_pages_ + i])] > 1;
   }

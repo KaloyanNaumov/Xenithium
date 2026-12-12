@@ -419,6 +419,13 @@ constexpr Setting kEntries[] = {
      .brief = "KV offloading: the device copies of a saved or reloaded sequence go as runs of consecutive pages through a pinned buffer of "
          "`XEN_SPILL_BOUNCE_MIB`. On by default; `0` is the page-by-page path (a 4 MiB bounce, every write on the engine thread) and wins over "
          "`XEN_SPILL_ASYNC`."},
+    {.key = "XEN_SPILL_SAVE_ASYNC", .label = "KV offloading saves off the scheduler", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .moves_memory = true, .hidden = true,
+     .brief = "KV offloading, CPU tier (`--kv-offloading-size`): a slot's KV image the engine evicts or preempts is copied into the pool by a worker thread "
+         "and its pages go back to the KV pool block by block as they are copied, so the scheduler does not wait for the copy "
+         "(`xenithium:kv_offload_save_wait_seconds_total` counts the time it did wait for pages a save still held). On by default; `0` copies on the "
+         "scheduler thread as before (a roughly one second stall for a 250K-token slot). Takes: - one pinned bounce of `XEN_SPILL_BOUNCE_MIB` and one thread. "
+         "Needs `XEN_SPILL_BATCH` on and the shared KV pool."},
     {.key = "XEN_SPILL_ASYNC", .label = "KV offloading background writer", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .moves_memory = true, .hidden = true,
      .brief = "KV offloading: saves land in pinned host staging chunks (`XEN_KV_FS_STAGE_MIB`) and the writer threads (`XEN_KV_FS_WRITE_THREADS`) write the "

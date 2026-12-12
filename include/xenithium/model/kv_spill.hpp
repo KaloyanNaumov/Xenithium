@@ -309,7 +309,9 @@ class KvSpill {
     bool write(const void *data, size_t bytes);
     // A file record written out of order from several threads: `bytes` of payload at payload offset `off` (pwrite; safe to
     // call concurrently for disjoint ranges). The caller sums the CRCs (kv_crc32_combine) and gives the whole's size and CRC to
-    // set_payload() before finish(). Not for arena records.
+    // set_payload() before finish(). An arena record takes it too, after reserve() of its whole size (false: past what was
+    // reserved): the bytes are copied to their slots, the CRC is not kept (the length is the check), and set_payload() gives
+    // the size finish() commits (KvAsyncSave writes a KV image this way, off the engine thread).
     bool write_at(uint64_t off, const void *data, size_t bytes);
     void set_payload(uint64_t total_bytes, uint32_t crc) {
       off_ = total_bytes;
