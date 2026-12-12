@@ -3231,8 +3231,10 @@ void BatchEngine::loop() {
     }
     if (kv_shared_) kv_stats();
     if (pc_on_) pc_stats();
+    const PleCacheInfo ple_cache = m_.ple_cache();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);
+      stats_.ple_cache = ple_cache;
       ++stats_.steps;
       stats_.prompt_tokens += prompt_add;
       stats_.prompt_tokens_computed += computed_add;

@@ -16,8 +16,10 @@
 
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/ple_read_ahead.hpp"
+#include "xenithium/core/ple_cache.hpp"
 #include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/row_cache.hpp"
 #include "xenithium/model/row_reader.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -28,6 +30,12 @@ struct PleTableOptions {
   // The table held in memory by mapping its shard files (RowReader::make_resident). A refusal is printed with its reason
   // and the table is read from the drive as without it. A table that is resident needs no read-ahead: it is not queued.
   model::Residency resident = model::Residency::off;
+  // A row cache of this many bytes in front of the drive reads (model::RowCache: plain memory, CLOCK). 0 = none. Not made when
+  // the table is resident (it is in memory already). Refused (std::invalid_argument, with the numbers) below the floor or past
+  // the host RAM available less keep_gib.
+  uint64_t cache_bytes = 0;
+  double keep_gib = util::kHostKeepGib;
+  const util::HostMem *host = nullptr;  // the RAM figures to judge by (tests); null = the host's
 };
 
 class PleTable {
@@ -62,6 +70,8 @@ class PleTable {
   [[nodiscard]] bool take_ahead(const int64_t *ids, int n, uint8_t *codes);
   [[nodiscard]] bool ahead_queued(const int64_t *ids, int n) const;
   [[nodiscard]] PleReadAhead::Stats ahead_stats() const;
+  // The row cache's counters for the engine's stats (on = false: none).
+  [[nodiscard]] core::PleCacheInfo cache_info() const;
   // codes -> bf16 bits [n][dim].
   void dequant(const uint8_t *codes, int n, uint16_t *emb) const;
 
@@ -75,6 +85,7 @@ class PleTable {
   uint16_t scale_ = 0;
   std::array<uint16_t, 256> lut_{};
   std::unique_ptr<model::RowReader> reader_;
+  std::unique_ptr<model::RowCache> cache_;  // null: no row cache
   std::unique_ptr<PleReadAhead> ahead_;  // null: PleTableOptions::read_ahead off
 };
 

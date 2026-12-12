@@ -1566,6 +1566,13 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
            static_cast<double>(st.kv_capacity_errors));
     append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
+    if (st.ple_cache.on) {
+      metric("xenithium:ple_cache_hits_total", "counter", "N-gram table rows the row cache held when a step asked for them.", static_cast<double>(st.ple_cache.hits));
+      metric("xenithium:ple_cache_misses_total", "counter", "N-gram table rows the row cache did not hold (read from the drive).", static_cast<double>(st.ple_cache.misses));
+      metric("xenithium:ple_cache_evictions_total", "counter", "N-gram table rows pushed out of the row cache for others.", static_cast<double>(st.ple_cache.evictions));
+      metric("xenithium:ple_cache_bytes", "gauge", "Host RAM the row cache's rows hold now.", static_cast<double>(st.ple_cache.bytes));
+      metric("xenithium:ple_cache_capacity_bytes", "gauge", "The row cache's cap (--ple-cache-gib).", static_cast<double>(st.ple_cache.capacity_bytes));
+    }
     metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));

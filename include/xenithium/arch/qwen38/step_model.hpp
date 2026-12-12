@@ -231,6 +231,7 @@ class StepModelAdapter final : public core::StepModel {
   bool spill_has(uint64_t key) const override { return m_.spill_has(key); }
   uint64_t spill_disk_bytes() const override { return m_.spill_disk_bytes(); }
   uint64_t spill_evictions() const override { return m_.spill_evictions(); }
+  core::PleCacheInfo ple_cache() const override { return m_.ple_cache_info(); }
   core::KvOffloadIo spill_io() const override { return m_.spill_io(); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }

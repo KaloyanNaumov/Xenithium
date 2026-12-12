@@ -142,6 +142,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_cold_stage = o.prefill_cold_stage;
   mo.prefill_fetch = o.prefill_fetch;
   mo.ple_dir = o.ple_dir;  // --ple-dir: the n-gram table from another folder (empty: the model's)
+  mo.ple_cache_gib = o.ple_cache_gib;  // --ple-cache-gib: the rows of the table read from the drive that stay in RAM
   mo.ple_resident = o.ple_resident;  // --ple-resident: the table held in memory by mapping its files
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;
   mo.exchange = o.expert_exchange == "on";

@@ -14,6 +14,7 @@ constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"}};
 constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kPleResidentChoices[] = {{"off"}, {"map"}, {"lock"}};
+constexpr Choice kPleCacheChoices[] = {{"0"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
@@ -474,6 +475,22 @@ constexpr Setting kEntries[] = {
          "Note: the start prints its decision before it touches memory. When the table does not fit in the RAM the kernel cannot give back "
          "(or the lock limit is too low) the server says why and reads from the drive as with `off`.\n"
          "Output: the same."},
+    {.key = "XEN_PLE_CACHE_GIB", .flag = "--ple-cache-gib", .label = "N-gram table row cache", .group = Group::numerics, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 512, .choices = kPleCacheChoices}, .bind = bind<&serve::Options::ple_cache_gib>(), .unit = "GiB", .value_hint = "GIB",
+     .needs = {Capability::layer_pipeline}, .moves_memory = true,
+     .brief = "qwen38: GiB of the n-gram (PLE) table's rows kept in host RAM while the table is read from the drive (`--ple-resident off`). "
+         "A step's rows are looked up in the cache first; the rows it does not hold are read from the drive in one batch and enter the cache, "
+         "and the least recently used ones leave (a clock). Common n-grams repeat, so a part of the table serves most steps.\n"
+         "\n"
+         "`0`  no cache: every row is read through the page cache\n"
+         "`8`  default: 8 GiB, a sixth of the 47.7 GiB FP8 table and a twelfth of the 95 GiB BF16 one\n"
+         "\n"
+         "Gives: + decode speed when the table is on the drive and the host cannot hold it (a desktop with 64 GB or less).\n"
+         "Takes: - host RAM: the rows (plain, pageable memory, taken as rows arrive) plus about 9 bytes a row and 4 bytes per row of the table "
+         "(1.2 GiB for 320 M rows). The cache is not made when the table is held in memory (`--ple-resident map|lock`).\n"
+         "Note: the start refuses a cache below 65,536 rows, or one that does not fit the RAM available less 2 GiB, and names the largest size "
+         "that fits. With 32 GB of RAM use 2 to 4; with 64 GB and two cards 8 to 16.\n"
+         "Output: the same. Counters: `xenithium:ple_cache_hits_total`, `_misses_total`, `_evictions_total`, `_bytes`."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
