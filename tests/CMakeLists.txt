@@ -51,6 +51,7 @@ xenithium_test(mhc-host LIBS xenithium_model)  # GLM-5.3 mHC reference vs the go
 xenithium_test(gguf-host LIBS xenithium_model)  # GGUF reader, dense decoders vs gguf-py
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
+xenithium_test(kernel-guard-host)  # bodogfoo's kernel < 7.2 guard for XEN_UNCOMPRESSED=all (issue #15): the release parse, the threshold, the override
 xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
 xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a KV offload reload from the fs tier restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt; a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer; the offloading counters
 xenithium_test(kv-offload-metrics-host LIBS xenithium_serve)  # /metrics names KV offloading as vLLM does: the exact series list, types, the tier label, TRANSFER_SIZE_BUCKETS, the config info

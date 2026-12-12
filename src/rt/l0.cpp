@@ -3,6 +3,7 @@
 #include <level_zero/zes_api.h>
 
 #include "xenithium/rt/card.hpp"
+#include "xenithium/rt/kernel_guard.hpp"
 #include "xenithium/util/env.hpp"
 
 #include <mutex>
@@ -11,6 +12,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+
+#include <sys/utsname.h>
+
+#include <sys/utsname.h>
 
 namespace xenithium::l0 {
 namespace {
@@ -205,13 +210,31 @@ Context::~Context() {
   if (ctx_ && owns_) zeContextDestroy(ctx_);
 }
 
+// XEN_UNCOMPRESSED=all asks the driver for uncompressed memory on every device allocation. On Linux older than 7.2 that ends
+// in UR_RESULT_ERROR_DEVICE_LOST (bodogfoo, b-line issue #15): the knob is then ignored with a warning, unless
+// XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 keeps it.
+static bool uncompressed_all_honoured() {
+  if (util::env_text("XEN_UNCOMPRESSED") != "all") return false;
+  struct utsname u {};
+  const auto keep = util::env_text("XEN_UNCOMPRESSED_ALL_OLD_KERNEL");
+  const std::string keep_s(keep.value_or(""));
+  if (::uname(&u) == 0 && !uncompressed_all_allowed(u.release, keep_s.empty() ? nullptr : keep_s.c_str())) {
+    std::fprintf(stderr,
+                 "l0: warning: XEN_UNCOMPRESSED=all on kernel %s (older than 7.2) causes UR_RESULT_ERROR_DEVICE_LOST; ignoring it "
+                 "(XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1 keeps all)\n",
+                 u.release);
+    return false;
+  }
+  return true;
+}
+
 void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device, bool plain) const {
   ze_device_mem_alloc_desc_t device_desc{};
   device_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
   ze_memory_compression_hints_ext_desc_t hint{};
   hint.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
   hint.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
-  static const bool all_plain = util::env_text("XEN_UNCOMPRESSED") == "all";
+  static const bool all_plain = uncompressed_all_honoured();
   if (plain || all_plain) device_desc.pNext = &hint;
   ze_host_mem_alloc_desc_t host_desc{};
   host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;

@@ -1219,6 +1219,9 @@ class Model {
   };
   void exchange_setup(const ModelOptions &opt, const std::vector<double> *rank);
   void exchange_tick();
+  void exchange_step_stage1();
+  void exchange_step_stage2();
+  void exchange_quiesce(bool finish_stage1);
   void exchange_apply(int c, const XUpd *u, int n);  // the entries (and cold flags) on card c's compute queue
   std::unique_ptr<model::Placement> xpl_;
   std::vector<XSwap> xr_;
