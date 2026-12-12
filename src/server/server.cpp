@@ -40,6 +40,7 @@
 #include "xenithium/server/engine_api.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
+#include "xenithium/server/otel.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/vllm_compat.hpp"
@@ -435,6 +436,9 @@ struct Server::Impl final : core::EventSink {
     int32_t steps = 0;
     std::optional<std::chrono::steady_clock::time_point> t_first;
     float queue_s = -1.0f;
+    // For the request's span (OTLP): the speculative steps that gave it tokens, and their drafts proposed / accepted.
+    int32_t spec_steps = 0;
+    int64_t drafted = 0, accepted = 0;
     const char* finish = "stop";
     text::Detokenizer detok;
     text::StopMatcher stop;
@@ -494,6 +498,11 @@ struct Server::Impl final : core::EventSink {
     std::string client;
     std::chrono::steady_clock::time_point t_submit{};
     int64_t context_limit_tokens = 0;
+    // The request's span (--otlp-traces-endpoint): its traceparent when it sent a valid one, and the sampling it asked for.
+    std::optional<otel::TraceContext> parent;
+    double temperature = 0, top_p = 0;
+    int64_t max_tokens = 0;
+    int n = 1;
     bool trace = false;
     // The last time a chunk went to the client (a stream's head, a delta): a long silence gets an SSE comment.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
@@ -524,6 +533,7 @@ struct Server::Impl final : core::EventSink {
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
     std::string client;  // who sent it (Impl::client_of)
+    std::optional<otel::TraceContext> parent;  // its traceparent (only read with --otlp-traces-endpoint)
     bool trace = false;  // "xenithium": {"trace": true}
   };
 
@@ -551,6 +561,10 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<uint64_t, std::pair<Gen*, size_t>> slots;  // engine id -> group, choice
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
+
+  // Request spans (Config::otlp_traces_endpoint; null = off): the exporter owns a thread and a bounded queue.
+  std::unique_ptr<otel::Exporter> exporter;
+  std::atomic<uint64_t> otel_unsampled{0};  // spans of requests whose traceparent said "not sampled"
 
   // The Han mask's decisions (Config::cjk_mask): requests masked, and unmasked by the rule that said so.
   static constexpr const char* kCjkRules[] = {"explicit", "default-off", "auto-latest-user-han", "auto-asked-chinese", "auto-prompt-han"};
@@ -594,6 +608,17 @@ struct Server::Impl final : core::EventSink {
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (!cfg.otlp_traces_endpoint.empty()) {
+      otel::ExporterOptions eo;
+      eo.url = cfg.otlp_traces_endpoint;
+      eo.protocol = cfg.otlp_protocol;
+      eo.resource.service_name = cfg.otel_service_name;
+      eo.resource.service_version = cfg.build;
+      eo.resource.pid = static_cast<int64_t>(::getpid());
+      eo.delay = std::chrono::milliseconds(std::max(1, cfg.otel_flush_ms));
+      if (cfg.otel_sender) eo.sender = cfg.otel_sender;
+      exporter = std::make_unique<otel::Exporter>(std::move(eo));
+    }
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
@@ -623,6 +648,7 @@ struct Server::Impl final : core::EventSink {
 
   ~Impl() override {
     stop_prepare();
+    if (exporter) exporter->stop();  // sends what is queued (one pass), then the thread ends
     for (Conn* c : conns) {
       if (c->fd >= 0) ::close(c->fd);
       delete c;
@@ -812,6 +838,10 @@ struct Server::Impl final : core::EventSink {
     p->responses = responses;
     p->ka = req.keep_alive;
     p->client = client_of(*c, req);
+    if (exporter) {  // a valid traceparent parents the span; an absent or malformed one starts a trace of its own
+      otel::TraceContext tc;
+      if (otel::trace_context_of(req.header("traceparent"), req.header("tracestate"), tc) == otel::ParentKind::parent) p->parent = std::move(tc);
+    }
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
@@ -1395,7 +1425,46 @@ struct Server::Impl final : core::EventSink {
     r.finish = f == "length" || f == "abort" || f == "error" ? std::string(f) : std::string("stop");
     if (g.expired) r.finish = "error";
     if (!events_clients.empty()) broadcast("request", to_json(r), true);
+    if (exporter) export_span(g, r);
     request_log.add(std::move(r));
+  }
+
+  // The request's span onto the exporter's queue (loop thread; it never waits: a full queue drops the span and counts it).
+  // A parent that says "not sampled" is honoured as OpenTelemetry's default sampler does (counted, not sent).
+  void export_span(const Gen& g, const RequestRecord& r) {
+    if (g.parent && !g.parent->sampled()) {
+      otel_unsampled.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    otel::RequestTrace t;
+    t.request_id = g.rid;
+    t.model = engine.model().name;
+    t.prompt_tokens = r.prompt_tokens;
+    t.completion_tokens = r.completion_tokens;
+    t.cached_tokens = r.cached_tokens;
+    // the times from the clocks, not from the log record's whole milliseconds: vLLM's are float seconds
+    const auto now = clock::now();
+    std::optional<clock::time_point> first;
+    for (const auto& ch : g.choices)
+      if (ch->t_first && (!first || *ch->t_first < *first)) first = ch->t_first;
+    const Choice& ch0 = *g.choices.front();
+    if (ch0.queue_s >= 0) t.queue_s = static_cast<double>(ch0.queue_s);
+    if (first) t.ttft_s = std::chrono::duration<double>(*first - g.t_submit).count();
+    t.e2e_s = std::chrono::duration<double>(now - g.t_submit).count();
+    t.end_unix_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    t.temperature = g.temperature;
+    t.top_p = g.top_p;
+    t.max_tokens = g.max_tokens;
+    t.n = g.n;
+    t.steps = r.steps;
+    for (const auto& ch : g.choices) {
+      t.spec_steps += ch->spec_steps;
+      t.drafted_tokens += ch->drafted;
+      t.accepted_tokens += ch->accepted;
+    }
+    t.finish = r.finish;
+    t.parent = g.parent;
+    exporter->submit(otel::build_span(t));
   }
 
   // GET /version: the build's `git describe` (a release build: its tag, "v0.2.0"; between releases
@@ -1595,6 +1664,14 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:ple_cache_capacity_bytes", "gauge", "The row cache's cap (--ple-cache-gib).", static_cast<double>(st.ple_cache.capacity_bytes));
     }
     metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
+    if (exporter) {  // --otlp-traces-endpoint: the span exporter's counters
+      const otel::ExporterStats os = exporter->stats();
+      metric("xenithium:otel_spans_exported_total", "counter", "Request spans a collector accepted.", static_cast<double>(os.exported));
+      metric("xenithium:otel_spans_dropped_total", "counter", "Request spans dropped because the exporter's queue was full.", static_cast<double>(os.dropped));
+      metric("xenithium:otel_spans_failed_total", "counter", "Request spans lost with an export the collector refused or never answered.", static_cast<double>(os.failed));
+      metric("xenithium:otel_spans_unsampled_total", "counter", "Request spans not exported because the request's traceparent said not sampled.",
+             static_cast<double>(otel_unsampled.load(std::memory_order_relaxed)));
+    }
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
     metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",
@@ -2343,6 +2420,11 @@ struct Server::Impl final : core::EventSink {
     g->t_submit = clock::now();
     g->context_limit_tokens = std::min<int64_t>(model.max_model_len, static_cast<int64_t>(prompt.size()) + sp.max_tokens);
     g->trace = p.trace && chat && stream && !p.responses;  // the trace rides on chat chunks
+    g->parent = std::move(p.parent);
+    g->temperature = sp.temperature;
+    g->top_p = sp.top_p;
+    g->max_tokens = sp.max_tokens;
+    g->n = n;
     if (p.responses) {
       g->responses = true;
       g->rid = "resp_" + random_hex(32);
@@ -2844,6 +2926,11 @@ struct Server::Impl final : core::EventSink {
     if (ev.queue_s >= 0) ch.queue_s = ev.queue_s;
     if (ev.n == 0) return;
     ++ch.steps;
+    if (ev.drafted > 0) {
+      ++ch.spec_steps;
+      ch.drafted += ev.drafted;
+      ch.accepted += ev.accepted;
+    }
     if (!ch.t_first) ch.t_first = clock::now();
   }
 

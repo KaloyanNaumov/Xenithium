@@ -1,0 +1,180 @@
+// Xenithium · request tracing as OpenTelemetry: one span per finished request, exported over OTLP/HTTP.
+//
+// Names follow vLLM's request tracing (vllm/tracing, OutputProcessor.do_tracing): the flag `--otlp-traces-endpoint`, the
+// span `llm_request` of kind SERVER, the parent read from the W3C `traceparent` / `tracestate` headers, and the attributes
+// under `gen_ai.*` (`gen_ai.latency.*` in seconds, `gen_ai.usage.*` in tokens, `gen_ai.request.id`). What only this engine
+// knows is `xenithium.*`. No prompt or completion text ever goes into a span.
+//
+// The wire is OTLP/HTTP with a protobuf body (the OTLP default) or a JSON body (`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=
+// http/json`), both written here: the bundle gains no library. gRPC (vLLM's default) and https:// are not supported.
+//
+// The exporter never blocks the caller: submit() puts the span on a bounded queue and a thread of its own batches and
+// POSTs it; a full queue drops the new span and counts it (`xenithium:otel_spans_dropped_total`). Like OpenTelemetry's
+// BatchSpanProcessor (the one vLLM uses) it holds 2048 spans, sends up to 512 per request at least every 5 s and gives
+// one export 30 s; a failed export drops its batch (no retry) and counts it.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <variant>
+#include <vector>
+
+namespace xenithium::server::otel {
+
+// ---- the parent: W3C Trace Context -------------------------------------------------------------------------------------
+
+struct TraceContext {
+  std::array<uint8_t, 16> trace_id{};
+  std::array<uint8_t, 8> parent_id{};  // the caller's span: the new span's parent
+  uint8_t flags = 0;                   // bit 0: sampled
+  std::string state;                   // tracestate, passed on as it came
+  [[nodiscard]] bool sampled() const { return (flags & 1) != 0; }
+};
+
+// `traceparent` as the W3C recommendation reads it: `00-<32 hex>-<16 hex>-<2 hex>` in lower case, neither id all zero;
+// a later version may append `-...` (its first four fields are read), version `ff` is invalid. false = not a valid header
+// (`out` untouched): the request then starts a trace of its own.
+[[nodiscard]] bool parse_traceparent(std::string_view header, TraceContext &out);
+
+enum class ParentKind : uint8_t { none, parent, invalid };  // no header / a valid one / one that does not parse
+// The headers of a request (null = absent). `tracestate` only rides with a valid `traceparent`.
+[[nodiscard]] ParentKind trace_context_of(const std::string *traceparent, const std::string *tracestate, TraceContext &out);
+
+// ---- the span ----------------------------------------------------------------------------------------------------------
+
+using AttrValue = std::variant<std::string, int64_t, double, bool>;
+struct Attr {
+  std::string key;
+  AttrValue value;
+};
+
+struct Span {
+  std::array<uint8_t, 16> trace_id{};
+  std::array<uint8_t, 8> span_id{}, parent_span_id{};
+  bool has_parent = false;
+  std::string trace_state;
+  std::string name;
+  int kind = 2;  // SPAN_KIND_SERVER
+  uint64_t start_ns = 0, end_ns = 0;  // Unix time
+  std::vector<Attr> attrs;
+  bool error = false;  // STATUS_CODE_ERROR
+  std::string status_message;
+};
+
+// What the server knows of a finished request (a record the tests can fake).
+struct RequestTrace {
+  std::string request_id;  // the response id (chatcmpl-..., cmpl-..., resp_...)
+  std::string model;
+  int64_t prompt_tokens = 0, completion_tokens = 0;
+  int64_t cached_tokens = 0;           // prompt tokens the prefix cache served
+  std::optional<double> queue_s;       // submit to admission
+  std::optional<double> ttft_s;        // submit to the first token (the queue included)
+  double e2e_s = 0;                    // submit to the last event
+  uint64_t end_unix_ns = 0;            // when it finished (the span ends here and starts e2e_s before)
+  double temperature = 0, top_p = 0;   // the request's sampling; 0 = not sent (vLLM omits those)
+  int64_t max_tokens = 0;
+  int n = 1;
+  int64_t steps = 0;                   // engine steps that gave it tokens
+  int64_t spec_steps = 0;              // of them, speculative steps
+  int64_t drafted_tokens = 0, accepted_tokens = 0;  // drafts proposed / accepted over those steps
+  std::string finish;                  // "stop", "length", "abort" or "error"
+  std::optional<TraceContext> parent;  // the request's traceparent, when it sent a valid one
+};
+
+using RandomFill = std::function<void(uint8_t *, size_t)>;
+// Random bytes from a per-thread generator seeded by the system's entropy.
+void random_bytes(uint8_t *p, size_t n);
+
+// The request's span. Ids come from `fill` (never all zero: a zero draw is redrawn). Parent: the request's traceparent
+// when it sent one, else a new trace.
+[[nodiscard]] Span build_span(const RequestTrace &r, const RandomFill &fill = random_bytes);
+
+// ---- the wire ----------------------------------------------------------------------------------------------------------
+
+struct Resource {
+  std::string service_name = "xenithium";
+  std::string service_version;
+  int64_t pid = 0;
+};
+inline constexpr const char *kScopeName = "xenithium.server";
+
+// An ExportTraceServiceRequest as OTLP/JSON (ids in hex, 64-bit integers as strings) and as protobuf.
+[[nodiscard]] std::string encode_json(const std::vector<Span> &spans, const Resource &res);
+[[nodiscard]] std::string encode_protobuf(const std::vector<Span> &spans, const Resource &res);
+
+// ---- the endpoint ------------------------------------------------------------------------------------------------------
+
+enum class Protocol : uint8_t { protobuf, json };
+// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`'s value: "" / "http/protobuf" / "http/json"; false (with `err`) for "grpc" and the rest.
+[[nodiscard]] bool parse_protocol(std::string_view v, Protocol &out, std::string &err);
+
+// The endpoint is the full URL of the traces signal, as OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is (used as given); a URL with no
+// path gets `/v1/traces`. Only http:// is supported.
+[[nodiscard]] bool normalize_endpoint(std::string_view url, std::string &out, std::string &err);
+
+// ---- the exporter ------------------------------------------------------------------------------------------------------
+
+// Sends one request body; false + `err` on a connection failure or a status other than 2xx.
+using Sender = std::function<bool(const std::string &url, const std::string &content_type, const std::string &body, std::string &err)>;
+// The real sender: POST over util/http (plain http://, 30 s).
+[[nodiscard]] bool http_send(const std::string &url, const std::string &content_type, const std::string &body, std::string &err);
+
+struct ExporterOptions {
+  std::string url;  // normalized
+  Protocol protocol = Protocol::protobuf;
+  Resource resource;
+  size_t queue_capacity = 2048;
+  size_t batch_size = 512;
+  std::chrono::milliseconds delay{5000};  // the longest a span waits for a full batch
+  Sender sender = http_send;
+};
+
+struct ExporterStats {
+  uint64_t exported = 0;  // spans a collector accepted
+  uint64_t dropped = 0;   // spans refused by a full queue
+  uint64_t failed = 0;    // spans lost with a failed export
+  uint64_t batches = 0, failed_batches = 0;
+};
+
+class Exporter {
+ public:
+  explicit Exporter(ExporterOptions o);  // starts the thread
+  ~Exporter();                           // stop()
+  Exporter(const Exporter &) = delete;
+  Exporter &operator=(const Exporter &) = delete;
+
+  // Never blocks on the network or on the thread's export; false = dropped (the queue was full).
+  bool submit(Span s);
+  // Sends what is queued (one pass, not looped) and joins the thread. Idempotent.
+  void stop();
+  // Waits until the queue is empty and no export is in flight, up to `limit`; for tests and the shutdown.
+  bool flush(std::chrono::milliseconds limit);
+  [[nodiscard]] ExporterStats stats() const;
+  [[nodiscard]] size_t queued() const;
+
+ private:
+  void loop();
+  bool send_batch(const std::vector<Span> &batch);
+
+  ExporterOptions o_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_, idle_cv_;
+  std::deque<Span> q_;
+  bool stop_ = false, sending_ = false, kick_ = false;
+  ExporterStats st_;
+  bool last_ok_ = true;  // the log line is on a change of state, not per batch
+  std::thread th_;
+};
+
+}  // namespace xenithium::server::otel

@@ -348,6 +348,25 @@ int server_main(int argc, char **argv) {
     std::fprintf(stderr, "--thinking-budget-table: %s\n", terr.c_str());
     return 2;
   }
+  // --otlp-traces-endpoint (vLLM's flag), judged before anything loads: the URL, the protocol (OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, as
+  // vLLM reads it; http/protobuf here by default, there grpc) and the resource's service.name (OTEL_SERVICE_NAME).
+  std::string otel_url, otel_service = "xenithium";
+  xenithium::server::otel::Protocol otel_protocol = xenithium::server::otel::Protocol::protobuf;
+  if (!o.otlp_traces_endpoint.empty()) {
+    std::string oerr;
+    const char *proto = xenithium::util::env_value("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
+    if (!xenithium::server::otel::normalize_endpoint(o.otlp_traces_endpoint, otel_url, oerr) ||
+        !xenithium::server::otel::parse_protocol(proto ? proto : "", otel_protocol, oerr)) {
+      std::fprintf(stderr, "%s\n", oerr.c_str());
+      return 2;
+    }
+    if (const char *sn = xenithium::util::env_value("OTEL_SERVICE_NAME"); sn && *sn) otel_service = sn;
+    std::fprintf(stderr, "server: request spans to %s (OTLP/%s, service.name %s; --otlp-traces-endpoint)\n", otel_url.c_str(),
+                 otel_protocol == xenithium::server::otel::Protocol::json ? "JSON" : "protobuf", otel_service.c_str());
+    if (otel_service.rfind("xenithium", 0) != 0)
+      std::fprintf(stderr, "server: OTEL_SERVICE_NAME %s does not start with \"xenithium\": the estate's collector routes only those to Langfuse\n",
+                   otel_service.c_str());
+  }
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
@@ -491,6 +510,9 @@ int server_main(int argc, char **argv) {
     b = e + 1;
   }
   scfg.thinking_table = thinking_table;
+  scfg.otlp_traces_endpoint = otel_url;
+  scfg.otlp_protocol = otel_protocol;
+  scfg.otel_service_name = otel_service;
   scfg.eos_ids = eos;
   if (han_set) {
     bool mode_ok = true;

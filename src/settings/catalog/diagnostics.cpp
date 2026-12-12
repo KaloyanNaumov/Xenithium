@@ -30,6 +30,20 @@ constexpr Setting kEntries[] = {
         "without this: the build, the oneAPI version, the drafter, the cards (name, memory, PCI address, driver) and the machine (OS, kernel, "
         "CPU, RAM). The launch repeats only on the same host and paths; `build` is the checkout when it was compiled (`-dirty`: uncommitted "
         "changes then), `unknown` without a checkout (a Docker build without `XEN_BUILD_REV`, or git refusing the folder)."},
+    {.key = "XEN_OTLP_TRACES_ENDPOINT", .flag = "--otlp-traces-endpoint", .label = "OpenTelemetry traces endpoint", .group = Group::diagnostics,
+     .kind = Kind::text, .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::otlp_traces_endpoint>(), .value_hint = "http://HOST:4318/v1/traces",
+     .brief = "Sends one OpenTelemetry span per finished request to this OTLP/HTTP endpoint (vLLM's `--otlp-traces-endpoint`). The span is `llm_request`, "
+         "parented on the request's W3C `traceparent` header when it sends one, with vLLM's attributes (`gen_ai.latency.*` in seconds, "
+         "`gen_ai.usage.*` tokens, `gen_ai.request.id`) and the engine's own under `xenithium.*` (speculative drafts, prefix-cache hit tokens, steps). "
+         "No prompt or completion text goes into a span.\n"
+         "\n"
+         "`empty`  off (the default)\n"
+         "\n"
+         "The URL is the traces endpoint itself, used as given; one with no path gets `/v1/traces`. Only `http://` and the collector's HTTP port "
+         "(4318) work: vLLM's default protocol gRPC (4317) and `https://` are refused at the start. The body is protobuf; "
+         "`OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json` sends JSON. The resource's `service.name` is `xenithium`, or `OTEL_SERVICE_NAME`.\n"
+         "Takes: nothing on the decode path: spans wait on a bounded queue (2048) and a thread of their own sends them in batches; a full queue drops "
+         "the new span (`xenithium:otel_spans_dropped_total`)."},
     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
