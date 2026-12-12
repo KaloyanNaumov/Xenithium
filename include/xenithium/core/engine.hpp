@@ -225,6 +225,12 @@ struct Stats {
   // draft i, so [i] / [i - 1] is position i's conditional acceptance ([0] / spec_drafts).
   static constexpr int kSpecPositions = 8;
   uint64_t spec_accepted_at[kSpecPositions] = {};
+  // Drafted by position: [i] counts the steps whose draft reached position i (the depth varies per step, so a position's
+  // acceptance rate is spec_accepted_at[i] / spec_drafted_at[i], not / spec_drafts).
+  uint64_t spec_drafted_at[kSpecPositions] = {};
+  // The deepest draft the drafter is set up to make (0: none); filled when the stats are read, for the exports to list
+  // every position up to it.
+  int spec_depth_max = 0;
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;

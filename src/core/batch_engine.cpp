@@ -263,6 +263,7 @@ void BatchEngine::cancel(uint64_t id) {
 Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   Stats s = stats_;
+  s.spec_depth_max = std::max(m_.draft_depth(1), m_.wide_depth());
   s.loop_s = loop_clock_.read();
   s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
   if (cfg_.kv_cpu_tier) {   // the pool's gauges are read live (a scrape between two saves still sees the occupancy)
@@ -967,6 +968,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.spec_draft_tokens += static_cast<uint64_t>(rk - 1);
       stats_.spec_accepted_tokens += static_cast<uint64_t>(got);
       for (int j = 0; j < got && j < Stats::kSpecPositions; ++j) stats_.spec_accepted_at[j]++;
+      for (int j = 0; j < rk - 1 && j < Stats::kSpecPositions; ++j) stats_.spec_drafted_at[j]++;
     }
   }
   for (int k = 0; k < N; ++k) {  // coupled drafts for sampled requests (argmax for the rest)
