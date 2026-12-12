@@ -34,6 +34,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
@@ -1544,10 +1545,29 @@ struct Server::Impl final : core::EventSink {
     metric("vllm:num_requests_running", "gauge", "Requests in decode.", st.running);
     metric("vllm:num_requests_waiting", "gauge", "Requests waiting to be scheduled.", st.waiting);
     if (st.kv_pool_tokens > 0) {  // the shared KV pool
-      metric("vllm:kv_cache_usage_perc", "gauge", "KV pool usage (1 = full).", static_cast<double>(st.kv_used_tokens) / static_cast<double>(st.kv_pool_tokens));
+      // vLLM's usage: the pages running requests hold; pages of parked prefix-cache sequences are cached-free
+      metric("vllm:kv_cache_usage_perc", "gauge", "KV pool usage (1 = full); pages of parked prefix-cache sequences count as free.",
+             memory::kv_usage_fraction(st.kv_pool_tokens, st.kv_used_tokens, st.kv_cached_free_tokens));
+      metric("xenithium:kv_cache_parked_perc", "gauge", "Share of the KV pool that parked prefix-cache sequences hold (free for a request that needs pages).",
+             memory::kv_parked_fraction(st.kv_pool_tokens, st.kv_used_tokens, st.kv_cached_free_tokens));
       metric("vllm:num_preemptions_total", "counter", "Requests preempted to free KV pages.", static_cast<double>(st.preemptions));
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
-      metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
+      metric("xenithium:kv_used_tokens", "gauge", "Pool tokens in use: held by running requests and by parked prefix-cache sequences.", static_cast<double>(st.kv_used_tokens));
+      metric("xenithium:kv_cached_free_tokens", "gauge", "Pool tokens that parked prefix-cache sequences hold (dropped first when a request needs pages).",
+             static_cast<double>(st.kv_cached_free_tokens));
+      {  // vllm:cache_config_info: an info gauge of the cache configuration (labels as vLLM's CacheConfig.metrics_info())
+        const core::ModelInfo &mi = engine.model();
+        memory::CacheConfigInfo ci;
+        ci.block_size = 64;
+        ci.gpu_memory_utilization = mi.gpu_memory_utilization;
+        ci.cache_dtype = mi.cache_dtype;
+        ci.num_gpu_blocks_override = mi.num_gpu_blocks_override >= 0 ? (mi.num_gpu_blocks_override + 63) / 64 : -1;
+        ci.enable_prefix_caching = mi.enable_prefix_caching;
+        ci.num_gpu_blocks = st.kv_pool_tokens / 64;
+        ci.kv_cache_size_tokens = st.kv_pool_tokens;
+        ci.kv_cache_max_concurrency = mi.max_model_len > 0 ? static_cast<double>(st.kv_pool_tokens) / mi.max_model_len : 0.0;
+        s += memory::cache_config_info_metric(ci);
+      }
     }
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens of the requests looked up in the prefix cache.", static_cast<double>(st.prefix_queries));

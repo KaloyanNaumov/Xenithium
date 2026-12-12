@@ -86,6 +86,19 @@ class KvPages {
     while (h > 0 && ref_[static_cast<size_t>(h - 1)] == 0) --h;
     return h;
   }
+  // The pool grows to new_pool_pages (more than it holds): the added pages join the free list behind every page it
+  // holds now (they are handed out last), and every table entry and refcount stays as it is. false (unchanged): a
+  // fixed or scrambled pool, a lend limit below the pool (the added pages would sit above it), or no growth.
+  bool grow(int new_pool_pages) {
+    if (!shared_ || scramble_ || limit_ < pool_pages_ || new_pool_pages <= pool_pages_) return false;
+    std::vector<int32_t> add;
+    add.reserve(static_cast<size_t>(new_pool_pages - pool_pages_));
+    for (int p = new_pool_pages - 1; p >= pool_pages_; --p) add.push_back(p);
+    free_.insert(free_.begin(), add.begin(), add.end());
+    ref_.resize(static_cast<size_t>(new_pool_pages), 0);
+    pool_pages_ = limit_ = new_pool_pages;
+    return true;
+  }
   // pages -> [1, pool_pages] (page 0 is what unmapped table entries address); false (unchanged): a scrambled or fixed
   // pool, or below high_water
   bool set_limit(int pages) {

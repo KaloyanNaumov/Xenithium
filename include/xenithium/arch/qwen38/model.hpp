@@ -56,6 +56,7 @@
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/vmm.hpp"
 
 namespace xenithium::arch {
 class VisionStore;
@@ -356,6 +357,11 @@ struct ModelOptions {
   // routed expert has its place (minus reserve_gib) goes to the pool too, up to slots x context. Experts come first: a
   // pool GiB is ~800 experts read over PCIe, so a model whose experts do not all fit gets exactly kv_pool_tokens.
   bool kv_pool_fill = false;
+  // With kv_pool_fill the pool's address range is reserved for slots x context and kv_pool_tokens' pages are committed at
+  // the load; Model::kv_commit_after_capture then commits the rest from the memory measured free once the warm-up and the
+  // graph capture ran: under gpu_memory_utilization (the fraction of each card the server may occupy) and reserve_gib.
+  double gpu_memory_utilization = 1.0;
+  bool kv_commit_debug = false;  // log each card's free VRAM after the commit's mapping and again after its pages were written
   // KV lending: the pool's pages no sequence holds keep cold experts in VRAM (model/kv_lend.hpp). Pages >= the lend
   // limit are not handed to KV; the limit starts at kv_lend_keep tokens, rises (evicting the lowest-ranked lent
   // experts: back to their host copies, no copy) when a reservation needs pages past it (to the need + kv_lend_keep),
@@ -543,6 +549,14 @@ class Model {
   bool kv_reserve(int slot, int64_t tokens);
   void kv_release(int slot);
   int64_t kv_pool_tokens() const { return kvp_.pool_tokens(); }
+  // The extensible pool (ModelOptions::kv_pool_fill): after the warm-up and the graph capture, commits the pages the
+  // cards' free memory holds under the utilization ceiling, less reserve_gib (and extra_gib: first-use memory a run
+  // without a warm-up has not taken yet). Recorded graphs keep their addresses. Returns the pool in tokens (unchanged
+  // when the pool is not extensible, KV lending is on, or nothing more fits). Not while a request holds pages.
+  bool kv_extensible() const { return !kv_vmm_[0].empty(); }
+  int64_t kv_commit_after_capture(double extra_gib = 0);
+  // what the last commit measured (the boot line): the tightest card's free VRAM before it, GiB; pool GiB per card
+  double kv_commit_free_gib() const { return kv_commit_free_gib_; }
   int64_t kv_free_tokens() const { return kvp_.free_tokens(); }
   int64_t kv_used_tokens() const { return kvp_.used_tokens(); }
   int64_t kv_held_tokens(int slot) const { return static_cast<int64_t>(kvp_.held_pages(slot)) * model::KvPages::kPageTokens; }
@@ -1204,6 +1218,20 @@ class Model {
   size_t kv_page_bytes(int c) const;
   int kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const;
   void kv_pool_alloc(int pool_pages);
+  // The extensible pool's arrays: one virtual reservation each (rt::VmmRegion), `per_page` bytes a pool page, the tree
+  // step area after the largest pool; committed by kv_pool_commit(pages) for every region of every card.
+  struct KvVm {
+    std::unique_ptr<rt::VmmRegion> region;
+    size_t per_page = 0, area_off = 0, area_bytes = 0, zeroed = 0;
+  };
+  std::array<std::vector<KvVm>, kMaxCards> kv_vmm_;
+  std::array<std::shared_ptr<rt::VmmBackend>, kMaxCards> kv_vmm_be_;
+  int kv_committed_pages_ = 0;
+  double kv_commit_free_gib_ = 0;
+  // the pool's pages [kv_committed_pages_, pages) mapped on every card, then zeroed (waits); false: a card could not map
+  // them (the committed pages stay as they were; mapped ones beyond are unused)
+  bool kv_pool_commit(int pages);
+  void kv_zero_to(int c, KvVm &v, size_t pool_end_bytes);  // the region's pool bytes up to a granule past pool_end_bytes, zeroed (async)
   // KV lending (model.cpp). lend_cand_[k] = (layer, blob index) lent in slot k of lend_ (k < lend_n_); tab_host_ /
   // cold_host_ mirror each card's blob table and cold flags.
   void lend_setup(const ModelOptions &opt, const std::vector<double> *rank);

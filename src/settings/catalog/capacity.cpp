@@ -25,6 +25,7 @@ constexpr Choice kKvSplitChoices[] = {{"heads", "by head (both cards of a head h
     {"tokens", "by token (a quarter of the KV per card)"}};
 constexpr Choice kHotNames[] = {{"", "auto (as many as fit)"}, {"0", "auto (as many as fit)"}};
 constexpr Choice kReserveChoices[] = {{"0.25"}, {"0.5"}, {"1"}, {"2"}};
+constexpr Choice kGpuMemoryUtilizationChoices[] = {{"1"}, {"0.95"}, {"0.9"}};
 constexpr std::string_view kHotRankWords[] = {"auto"};
 constexpr Choice kHotRankNames[] = {{"auto", "auto (recorded for this model)"}, {"", "none (default placement, not recorded)"}};
 constexpr Choice kMoeCpuChoices[] = {{"off", "off (cold experts on the cards)"}, {"auto", "auto (AVX-512 BF16, else AVX2)"},
@@ -136,17 +137,36 @@ constexpr Setting kEntries[] = {
      .brief = "The size of the KV pool: one block of KV memory shared by all slots, so a long conversation can use the room the others leave free.\n"
          "\n"
          "`auto`  sized for the model (below)\n"
-         "`a number`  that many tokens, at least one max context\n"
+         "`a number`  that many tokens, at least one max context; nothing is measured and `--gpu-memory-utilization` does not apply\n"
          "\n"
          "What auto gives:\n"
-         "- qwen35 / llama / flint: all the VRAM left after loading, at most slots x max context\n"
-         "- qwen38, every expert in VRAM (TP4): all the VRAM left after loading, at most slots x max context\n"
+         "- llama / flint: all the VRAM left after loading, at most slots x max context\n"
+         "- qwen35, and qwen38 with every expert in VRAM (TP4): measured after the load, the warm-up and the graph capture: the memory under "
+         "`--gpu-memory-utilization` that the server does not use, less `--reserve`, at most slots x max context\n"
          "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
          "least one max context\n"
          "\n"
          "Gives (a larger number): + room for long conversations running side by side.\n"
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
          "Note: when the pool runs out, the newest stream pauses and recomputes later. Nothing is lost."},
+    {.key = "XEN_GPU_MEMORY_UTILIZATION", .flag = "--gpu-memory-utilization", .label = "GPU memory utilization", .group = Group::capacity,
+     .kind = Kind::real, .bounds = {.lo = 0, .hi = 1, .lo_open = true, .choices = kGpuMemoryUtilizationChoices}, .bind = bind<&serve::Options::gpu_memory_utilization>(),
+     .unit = "of each card", .value_hint = "F", .moves_memory = true,
+     .brief = "The fraction of each card's memory the server may occupy, as in vLLM. With `--kv-pool-tokens auto` the KV pool takes what is left of "
+         "it after the weights, the experts, the warm-up and the graph capture, measured on the cards then, and keeps `--reserve` free.\n"
+         "\n"
+         "`1`  every card's memory less the reserve: the server manages its own headroom\n"
+         "`0.9`  a tenth of each card stays for other programs\n"
+         "\n"
+         "Gives (a larger value): + KV pool: room for more and longer conversations.\n"
+         "Takes (a larger value): - memory for other programs on the cards.\n"
+         "Needs: qwen35 and qwen38 (`--kv-pool-tokens auto`). A pool size given as a number ignores it.\n"
+         "Note: the pool's address range is reserved at load and its memory is committed once the graphs are captured, so recorded graphs keep valid "
+         "addresses."},
+    {.key = "XEN_KV_COMMIT_DEBUG", .label = "KV commit memory log", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "qwen38 with `--kv-pool-tokens auto`: log the tightest card's free memory after the KV pool's memory is mapped and again after every "
+         "committed page was written once (the driver counts memory as used only when it is written). Off by default; `1` turns it on."},
     {.key = "XEN_KV", .flag = "--kv", .label = "KV cache dtype", .group = Group::capacity, .kind = Kind::choice, .bounds = {.choices = kKvChoices},
      .bind = bind<&serve::Options::kv>(), .value_hint = "int8|bf16|int8-v4", .output = Output::numerics, .moves_memory = true,
      .brief = "Precision of the KV cache. It decides how many tokens fit in the pool.\n"

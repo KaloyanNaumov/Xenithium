@@ -26,6 +26,7 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
+#include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_offload_plan.hpp"
@@ -176,6 +177,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
+  mo.gpu_memory_utilization = o.gpu_memory_utilization;  // the ceiling of that fill, measured after the graph capture
+  mo.kv_commit_debug = util::env_flag("XEN_KV_COMMIT_DEBUG");
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
   mo.rank_file = o.hot_rank;  // read when it exists (the placement), recorded while serving
@@ -440,7 +443,26 @@ class Backend final : public serve::Backend {
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     be.prepin();  // every snapshot's host buffers pinned before the listener opens or a request runs
-    if (!warmup) return;
+    if (warmup) warm_and_capture(be, tok);
+    commit_kv(be, warmup);
+  }
+
+  // The extensible KV pool (--kv-pool-tokens auto): its pages are committed now, from the memory the cards have free once the
+  // warm-up ran and the graphs are captured, under --gpu-memory-utilization. Without a warm-up the runtime's first-use
+  // memory is not taken yet: keep it free too.
+  void commit_kv(core::BatchEngine &be, bool warmup) {
+    Model &m = *model_;
+    if (!m.kv_extensible()) return;
+    const int64_t t = m.kv_commit_after_capture(warmup ? 0.0 : 1.5);
+    be.kv_refresh();  // stats() and /v1/models report the committed pool from the first request on
+    char gib[64];
+    std::snprintf(gib, sizeof gib, "%.2f GiB per card", static_cast<double>(m.kv_bytes(0)) / 1073741824.0);
+    std::fprintf(stderr, "server: %s\n", memory::kv_boot_line(t, static_cast<double>(m.kv_bytes(0)) / 1073741824.0, o_.context).c_str());
+    std::fprintf(stderr, "server: KV pool committed after the graph capture: %lld tokens (%s), utilization %.2f, reserve %.2f GiB; VRAM free %.2f GiB\n",
+                 static_cast<long long>(t), gib, o_.gpu_memory_utilization, o_.reserve_gib, serve::vram_free_gib(*loader_, *fab_));
+  }
+
+  void warm_and_capture(core::BatchEngine &be, const text::Tokenizer &tok) {
     Model &m = *model_;
     const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking

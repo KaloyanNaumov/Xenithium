@@ -25,6 +25,7 @@
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/memory/demand.hpp"
+#include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/model/adapter.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -103,6 +104,7 @@ ModelOptions model_options(const serve::Options &o, bool flint) {
   mo.step_rows = o.step_rows_or(32);  // 32 = the default (the model runs llama / flint at 8)
   mo.context = o.context;
   mo.kv_pool_tokens = o.kv_pool_tokens;
+  mo.gpu_memory_utilization = o.gpu_memory_utilization;  // the ceiling of the auto pool (kv_fit)
   mo.kv_lend = o.kv_lend == "on", mo.kv_lend_keep = o.kv_lend_keep;  // the wide prefill matrices' oneDNN layouts
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
   if (o.prefill_chunk > 0) mo.prefill_chunk = o.prefill_chunk;
@@ -427,8 +429,9 @@ class Backend final : public serve::Backend {
       const double res = o_.reserve_gib + (warmup ? 0.0 : 1.5);
       const int64_t t = model_->kv_fit(res);
       be.kv_refresh();  // stats() and /v1/models report the re-sized pool from the first request on
-      std::fprintf(stderr, "server: KV pool sized to the VRAM left: %lld tokens (%s), %.2f GiB reserve; VRAM free %.2f GiB\n", static_cast<long long>(t),
-                   gib_per_card().c_str(), res, serve::vram_free_gib(*loader_, *fab_));
+      std::fprintf(stderr, "server: %s\n", memory::kv_boot_line(t, static_cast<double>(model_->kv_bytes(0)) / 1073741824.0, o_.context).c_str());
+      std::fprintf(stderr, "server: KV pool sized to the VRAM left under utilization %.2f: %lld tokens (%s), %.2f GiB reserve; VRAM free %.2f GiB\n",
+                   o_.gpu_memory_utilization, static_cast<long long>(t), gib_per_card().c_str(), res, serve::vram_free_gib(*loader_, *fab_));
     }
     std::fprintf(stderr, "server: KV lending %s\n", model_->kv_lend_note().c_str());  // --kv-lend
   }

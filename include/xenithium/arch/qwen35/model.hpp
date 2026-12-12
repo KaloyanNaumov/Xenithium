@@ -205,6 +205,9 @@ struct ModelOptions {
   // per card of the fabric, or none.
   std::vector<size_t> later_bytes;
   bool kv_pool_scramble = false;  // pages handed out in a fixed shuffled order (a check: results must not depend on it)
+  // The auto pool (kv_pool_tokens -1), sized by kv_fit from the memory measured free after the warm-up, under this
+  // fraction of each card's memory (--gpu-memory-utilization) and the reserve (memory/kv_sizing.hpp).
+  double gpu_memory_utilization = 1.0;
   // KV lending. The shared pool's pages no sequence holds keep the oneDNN layouts of the wide prefill matrices
   // (kernels::onednn_pf_keep: gate | up, the GDN q|k|v|z and the attention q|k|v of every layer whose width takes the
   // oneDNN route), so a prefill call reads them instead of repacking each matrix per call. The stored weights stay the

@@ -1,5 +1,6 @@
 #include <array>
 #include "xenithium/arch/qwen35/model.hpp"
+#include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
@@ -1521,13 +1522,23 @@ int64_t Model::kv_fit(double reserve_gib) {
   kv_release();
   const double free = vram_free_gib();
   if (free < 0) throw std::runtime_error("qwen35 model: sysman free VRAM unavailable; pass kv_pool_tokens");
-  // the tighter card: the free VRAM beyond the reserve, less the sliding layers' rings (allocated again at their size)
-  int64_t fit = INT64_MAX;
+  // The pool: what each card holds of its memory under the utilization ceiling beyond what the server uses (the free VRAM
+  // measured now, less the sliding layers' rings, which are allocated again at their size), less the reserve
+  // (memory/kv_sizing.hpp: vLLM's measure_kv_cache_bytes). The pool is freed, so no KV is committed.
+  std::vector<memory::KvCard> kcards(cards_.size());
   for (size_t c = 0; c < cards_.size(); ++c) {
-    const double have = (free - reserve_gib) * 1073741824.0 - static_cast<double>(ring_bytes_of(static_cast<int>(c)));
-    fit = std::min<int64_t>(fit, have > 0 ? static_cast<int64_t>(have / static_cast<double>(kv_page_bytes(static_cast<int>(c)))) : 0);
+    const auto v = l0::vram_state(opt_.loader->info(fab_.rank_index(c)));
+    if (!v.ok) throw std::runtime_error("qwen35 model: sysman free VRAM unavailable; pass kv_pool_tokens");
+    kcards[c] = {static_cast<int64_t>(v.size), static_cast<int64_t>(v.free) - static_cast<int64_t>(ring_bytes_of(static_cast<int>(c))), 0,
+                 static_cast<int64_t>(kv_page_bytes(static_cast<int>(c)))};
   }
   const int64_t slot_pages = cap_ / k::kQsaPage;
+  memory::KvSizingRequest req;
+  req.utilization = opt_.gpu_memory_utilization;
+  req.reserve_bytes = static_cast<int64_t>(reserve_gib * 1073741824.0);
+  req.min_pages = 0;
+  req.max_pages = INT64_MAX;
+  const int64_t fit = memory::size_kv_pool(kcards, req).pages;
   if (fit < slot_pages) {
     kv_alloc(slot_pages);  // the load's one context again, so the model stays whole
     throw std::runtime_error("qwen35 model: the VRAM left (" + std::to_string(free) + " GiB free) holds less than one context of KV");
