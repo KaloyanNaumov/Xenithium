@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdint>
@@ -65,6 +66,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/model/kv_cpu_tier_stats.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::model {
@@ -106,7 +108,14 @@ class KvSpill {
     // The rename is the commit point, and it is only durable if the directory's entry for the new name is synced too.
     uint64_t dir_syncs = 0;         // the directory fsynced after a rename
     uint64_t dir_sync_failures = 0;  // of them, the open or fsync failed: the record is live, its rename is not crash-durable
-    uint64_t bytes = 0;        // payload bytes held now
+    uint64_t bytes = 0;        // payload bytes the directory holds now (the file-system tier)
+    // the host-RAM backend (open_ram): payload bytes its committed records hold, records it dropped for room, and
+    // records it moved on to the file-system tier instead
+    uint64_t ram_bytes = 0;
+    uint64_t ram_evictions = 0;
+    uint64_t demotions = 0;
+    uint64_t demote_bytes = 0;  // payload bytes those demotions wrote to the directory
+    double demote_s = 0;        // and the seconds they took (the records' file writes and commits)
   };
 
   KvSpill() = default;
@@ -115,6 +124,26 @@ class KvSpill {
   // Opening an open store reopens it (the catalog is rebuilt from the new directory); no KvSpillWriter may be running
   // over it then (Model::spill_init stops its writer first).
   bool open(const std::string &dir, uint64_t cap_bytes, std::string *err);
+
+  // ---- the host-RAM backend: vLLM's CPU primary tier -------------------------------------------------------------
+  // The store over pinned host memory the caller allocated once (`regions`, each pinned and kept alive by the caller until
+  // close()), cut into `chunk_bytes` slots: a record is a list of slots, written and read through the same Out / In as a
+  // file record, so the engine's index, keys and companion rule are the file store's. The slots are the tier's whole
+  // capacity (the byte cap does not apply to them). A save that finds no free slot evicts the oldest-written records (a
+  // record and its companion go together; a record being read is not touched) until it fits, and fails (the record is
+  // dropped: the cold path) when the tier cannot hold it at all.
+  // `fs_dir` non-empty opens the file-system tier behind it, capped at `fs_cap` bytes: a record the RAM tier would drop is
+  // first written to a file (synchronously, on the evicting thread) and stays in the catalog under its key; reads find it
+  // wherever it is. Empty: nothing is written to disk. false + reason: the arena is below two slots, or the directory is
+  // refused (the file store's own rules).
+  struct RamRegion {
+    void *p = nullptr;
+    size_t bytes = 0;
+  };
+  bool open_ram(const std::vector<RamRegion> &regions, size_t chunk_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err);
+  bool ram() const { return ram_; }
+  bool has_fs() const { return !dir_.empty(); }  // a directory is open (the file store, or the secondary tier of the RAM one)
+  KvCpuTierStats cpu_stats() const;              // the RAM tier's gauges and counters (vllm:kv_offload_cpu_*); on = false without one
   // closed again (the files stay; a later open sweeps them). The same rule: no writer running over it.
   void close();
   bool is_open() const { return open_.load(std::memory_order_acquire); }
@@ -144,24 +173,35 @@ class KvSpill {
     ~Out() { close(); }  // an exception between open() and finish() leaves no fd and no .tmp behind
     Out(const Out &) = delete;
     Out &operator=(const Out &) = delete;
-    bool open(class KvSpill &s, const Meta &m, std::string *err);
+    // On a RAM store the record goes to arena slots (`to_file` writes it as a file instead: the demotion of a record the
+    // arena gave up, on a store that has the file-system tier behind it).
+    bool open(class KvSpill &s, const Meta &m, std::string *err, bool to_file = false);
     bool write(const void *data, size_t bytes);
+    // The record's whole size, when the caller knows it before it writes (a KV image: pages x bytes per page; a snapshot): on a RAM
+    // store takes every slot it needs now, evicting for them once, and false = it cannot fit and NOTHING was evicted for it, so
+    // a record bigger than the pool does not wear the pool away piece by piece. A file store: true, nothing to do. A record that
+    // grows past what was reserved takes its further slots as it writes.
+    bool reserve(uint64_t total_bytes);
     // fsync, rename into place, enforce the cap. a record whose Meta::companion the store no longer holds is
     // not committed (false, the .tmp removed): its partner is gone and it would resume nothing. Nor is one whose
     // `abandon` flag is set by the time it would enter the catalog (KvSpillWriter: the engine dropped it during its
     // fsync), so it evicts nothing under the cap.
     bool finish(std::string *err, const std::atomic<bool> *abandon = nullptr);
     void close();                   // the file descriptor, and the .tmp when finish() never ran
-    bool active() const { return fd_ >= 0; }
+    bool active() const { return fd_ >= 0 || ram_open_; }
     uint64_t written() const { return off_; }
 
    private:
+    bool write_ram(const void *data, size_t bytes);
+    bool finish_ram(std::string *err, const std::atomic<bool> *abandon);
     class KvSpill *sp_ = nullptr;
     Meta m_;
     int fd_ = -1;
     uint64_t off_ = 0;
     uint32_t crc_ = 0;
     std::string tmp_, final_;
+    bool ram_open_ = false;         // a record being written to arena slots
+    std::vector<uint32_t> chunks_;  // its slots, in order
   };
 
   // Chunked read of one record. open() reads and checks the header; read() fills the caller's buffer with payload bytes
@@ -176,12 +216,15 @@ class KvSpill {
     size_t read(void *data, size_t bytes);
     bool finish(std::string *err);
     void close();
-    bool active() const { return fd_ >= 0; }
+    bool active() const { return fd_ >= 0 || ram_pinned_; }
+    bool in_ram() const { return ram_pinned_; }  // the open record is in arena slots (else a file)
 
    private:
     class KvSpill *sp_ = nullptr;
     Meta m_;
     int fd_ = -1;
+    bool ram_pinned_ = false;       // a record in arena slots, pinned against eviction while it is read
+    std::vector<uint32_t> chunks_;  // its slots (a copy: the catalog's list does not change while the record is pinned)
     uint64_t off_ = 0;
     uint32_t want_ = 0;  // the payload CRC the header carries
     uint32_t fold_ = 0;  // the CRC of the bytes read so far
@@ -210,10 +253,29 @@ class KvSpill {
   static uint32_t crc32_bytewise(uint32_t crc, const void *data, size_t bytes);
 
  private:
+  using Clock = std::chrono::steady_clock;
+  static double now_s() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
   struct Entry {
     Meta m;
     uint64_t seq = 0;  // save order (the cap evicts the lowest first)
+    // the RAM backend: the record lives in these arena slots (`ram`), not in a file. `readers` pin it against eviction
+    // (a reload in flight); `demoting` marks one whose file is being written (the eviction that chose it is its owner).
+    bool ram = false;
+    std::vector<uint32_t> chunks;
+    int readers = 0;
+    bool demoting = false;
+    bool used = false;           // a reload asked for it at least once (vllm's ever_used)
+    double ready_s = 0, demand_s = 0;  // when it became readable / its last demand (steady clock, seconds)
   };
+  // ---- the RAM backend's arena (all under mu_ unless noted) ----
+  // Takes `n` free slots into *out, evicting (or demoting) records until there are enough; keep_a / keep_b are records that
+  // may not be touched (the companion of the record being written). Called WITHOUT mu_ held (demotion writes files).
+  bool ram_reserve(size_t n, uint64_t keep_a, uint64_t keep_b, std::vector<uint32_t> *out);
+  void ram_give_back(std::vector<uint32_t> &slots);          // takes mu_
+  void ram_free_locked(std::vector<uint32_t> &slots);        // the caller holds mu_
+  void ram_note_evict_locked(const Entry &e, bool demoted);  // the eviction counters and age histograms
+  bool demote(uint64_t key);                                 // writes the record's slots to a file; no lock held on entry
+  unsigned char *slot(uint32_t i) const { return chunk_ptr_[i]; }
   std::string path_of(const Meta &m) const;
   bool path_of_key(uint64_t key, std::string *p) const;
   void note_bytes(int64_t delta) { st_.bytes = static_cast<uint64_t>(std::max<int64_t>(0, static_cast<int64_t>(st_.bytes) + delta)); }
@@ -226,8 +288,17 @@ class KvSpill {
     ++(st_.*field);
   }
 
+  bool open_dir(const std::string &dir, uint64_t cap_bytes, std::string *err);  // open()'s body after the close
+
   std::atomic<bool> open_{false};
   std::string dir_;
+  // the RAM backend (open_ram): the arena's slots, the free ones, the slots pinned by a write / a read in flight, the counters
+  bool ram_ = false;
+  size_t chunk_ = 0;
+  std::vector<unsigned char *> chunk_ptr_;
+  std::vector<uint32_t> free_;
+  uint64_t write_pinned_ = 0, read_pinned_ = 0;
+  KvCpuTierStats cs_;
   uint64_t cap_ = 0;
   uint64_t seq_ = 0;
   uint64_t max_key_ = 0;  // the highest key written or found (next_key() hands out the next one)

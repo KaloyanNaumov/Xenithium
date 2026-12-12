@@ -147,14 +147,19 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
   ready_.store(!pc_on_ || m_.snap_prepin_done(), std::memory_order_relaxed);
   tiers_ = std::max(1, m_.rope_tiers());
-  // KV offloading to the file-system tier: only with a directory named and a model that has the store open. Off, nothing
-  // below runs.
-  spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
+  // KV offloading: the CPU primary tier (a pinned host pool) and/or the file-system tier, only with a model that has the
+  // store open. Off, nothing below runs.
+  spill_on_ = pc_on_ && (!cfg_.kv_spill_dir.empty() || cfg_.kv_cpu_tier) && m_.spill_on();
   spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
   if (spill_on_) {
-    std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
-                 cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
-    const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+    if (cfg_.kv_cpu_tier)
+      std::fprintf(stderr, "engine: KV offloading to the CPU tier on: %.2f GiB pinned host memory%s, sequences of %lld tokens or more\n",
+                   static_cast<double>(cfg_.kv_cpu_bytes) / 1073741824.0, cfg_.kv_spill_dir.empty() ? "" : " with the file-system tier behind it",
+                   static_cast<long long>(cfg_.kv_spill_min_tokens));
+    if (!cfg_.kv_spill_dir.empty())
+      std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
+                   cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
+    const std::string idx_path = spill_idx_path();  // "": the CPU tier alone keeps nothing across a restart
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
     if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
       std::fprintf(stderr, "engine: KV offload index %s belongs to another model or configuration; dropping the index and sweeping the old records\n",
@@ -175,6 +180,8 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     }
     kv_info_ = cfg_.kv_offload_info;
     kv_info_.on = true;
+    if (cfg_.kv_cpu_tier && m_.kv_token_bytes() > 0)  // the pool's bytes over the cards' bytes per token (vllm cpu_kv_cache_size_tokens)
+      kv_info_.cpu_kv_cache_size_tokens = static_cast<int64_t>(cfg_.kv_cpu_bytes / m_.kv_token_bytes());
   }
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
 }
@@ -183,7 +190,7 @@ BatchEngine::~BatchEngine() {
   stop();
   // Flush parked slots to the tier before freeing their snapshots so active sessions survive restarts. Runs before the
   // model's destructor closes the writer, bounded by a 20 s cap so a service shutdown stays within SIGKILL timeouts.
-  if (spill_on_) {
+  if (spill_on_ && !cfg_.kv_cpu_tier) {  // (a pool of host memory outlives nothing: its flush would be written to be lost)
     constexpr double kFlushLimitS = 20.0;
     const auto t0 = clock::now();
     int flushed = 0;
@@ -200,7 +207,7 @@ BatchEngine::~BatchEngine() {
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+    spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: KV offload shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed, dsec(clock::now() - t0).count(),
                    timed_out ? " (20 s cap reached)" : "");
@@ -256,6 +263,10 @@ Stats BatchEngine::stats() const {
   Stats s = stats_;
   s.loop_s = loop_clock_.read();
   s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
+  if (cfg_.kv_cpu_tier) {   // the pool's gauges are read live (a scrape between two saves still sees the occupancy)
+    s.kv_cpu = m_.cpu_tier_stats();
+    s.cpu_bytes = m_.spill_ram_bytes();
+  }
   return s;
 }
 
@@ -1783,6 +1794,21 @@ void BatchEngine::tier2_publish_io(const KvOffloadIo &before, bool store) {
   stats_.kv_offload_io = now;
   stats_.spill_bytes = m_.spill_disk_bytes();
   stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+  if (cfg_.kv_cpu_tier) {
+    stats_.kv_cpu = m_.cpu_tier_stats();
+    stats_.cpu_bytes = m_.spill_ram_bytes();
+  }
+}
+
+// The pool gives records up on its own (a save that needs room evicts the oldest): the index entries whose bytes are gone
+// leave with them, and a record whose other half went is dropped with them. Without it a pool that cycles would grow the
+// index with token histories of sequences nothing can reload.
+void BatchEngine::tier2_prune_gone() {
+  spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+    if (m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key))) return true;
+    m_.spill_drop(e.kv_key, e.snap_key);
+    return false;
+  });
 }
 
 void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
@@ -1817,7 +1843,8 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
-  if (save_idx) spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+  if (cfg_.kv_cpu_tier) tier2_prune_gone();
+  if (save_idx) spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");

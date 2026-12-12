@@ -615,6 +615,15 @@ class Model {
   // buffer in front of the store (the background writer's staging chunks). Non-fatal: on false the server runs without the
   // tier. err carries the refusal, or on success a one-line note on what it applied.
   bool spill_init(const std::string &dir, uint64_t cap_bytes, uint64_t stage_bytes, std::string *err);
+  // The CPU primary tier (--kv-offloading-size, native backend): the same store over `ram_bytes` of pinned host memory,
+  // allocated here once (in 1 GiB blocks, refused with the numbers when the host cannot spare it: MemAvailable less the
+  // n-gram table's page cache and a 16 GiB floor). `fs_dir` non-empty opens the directory tier behind it, capped at
+  // `fs_cap`. Non-fatal like spill_init: false = no tier, err says why; true = err is a one-line note.
+  bool ram_tier_init(uint64_t ram_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err);
+  model::KvCpuTierStats cpu_tier_stats() const { return spill_.cpu_stats(); }
+  uint64_t spill_ram_bytes() const { return spill_.stats().ram_bytes; }
+  uint64_t kv_token_bytes() const;     // the KV bytes one token takes over every card
+  uint64_t ple_table_bytes() const;    // the n-gram table's bytes in the checkpoint it is read from
   bool spill_on() const { return spill_.is_open(); }
   uint64_t spill_model_tag() const;
   void spill_clear();
@@ -1277,6 +1286,7 @@ class Model {
   // record keys, above every key in its directory) with the one pinned buffer its device copies go through.
   std::vector<std::pair<void *, size_t>> spill_page_bufs(int c) const;
   model::KvSpill spill_;
+  std::vector<void *> ram_arena_;  // the pool's pinned blocks (ram_tier_init); released after the store lets go of them (spill_close)
   void *spill_bounce_ = nullptr;
   // the batched copies' bounce size (XEN_SPILL_BOUNCE_MIB, 64; the page-by-page path's 4 MiB with XEN_SPILL_BATCH=0), and the
   // background writer with its pinned staging chunks (--kv-offloading-size; XEN_SPILL_ASYNC=1 / XEN_SPILL_STAGE_MIB without

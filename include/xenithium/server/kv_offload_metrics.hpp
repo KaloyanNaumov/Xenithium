@@ -1,15 +1,22 @@
 // Xenithium · /metrics series of KV offloading, under vLLM's names so a vLLM dashboard reads them (header only: the
 // server's metrics_body appends it, and tests/test_kv_offload_metrics_host.cpp checks every name against the list).
 //
-// Names, labels and units are vLLM's, from its sources (vllm at 46d586a3f, Loom code-vllm-upstream):
+// Names, labels and units are vLLM's, from its sources (vllm at 6bd44f0c2, Loom code-vllm-upstream):
 //   vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py  vllm:kv_offload_{store,load}_{bytes,time,size},
 //                                                                        vllm:kv_offload_config_info (TRANSFER_SIZE_BUCKETS)
+//   vllm/v1/kv_offload/cpu/common.py (CPUOffloadingMetrics), cpu/spec.py  vllm:kv_offload_cpu_cache_{usage,write_usage,read_usage,
+//                                                                        resident,retained}_perc, vllm:kv_offload_cpu_allocation_size,
+//                                                                        vllm:kv_offload_cpu_chunk_{evictions,lifetime_seconds,
+//                                                                        idle_before_evict_seconds,time_to_first_demand_seconds}
 //   vllm/v1/kv_offload/tiering/base.py (TieringOffloadingMetrics)        vllm:kv_offload_tiering_*, label tier="<n>:<type>"
 //   vllm/v1/metrics/loggers.py                                           vllm:external_prefix_cache_{queries,hits}
 // Counters carry the `_total` suffix the Prometheus client adds to them (as every counter of this server); times are
-// seconds, sizes bytes. A record is one chunk. What vLLM has and this store does not: the CPU primary tier's gauges and
-// evictions (vllm:kv_offload_cpu_*, cell T2), lookup latency histograms, the promotion and cascade job metrics.
-// Series with no vLLM counterpart keep `xenithium:` (decision D1): the directory's bytes, its evictions, the index moves.
+// seconds, sizes bytes. A record is one chunk of the tiering counters; a pool slot (core::kCpuSlotBytes, 2 MiB) is one
+// chunk of the CPU gauges and evictions, as vLLM's gauges divide by cpu_num_chunks. What vLLM has and this store does not:
+// retention leases (the retained gauge reads 0), lookup latency histograms, the promotion and cascade job metrics, the
+// chunk_lifetime reason "invalidation" (nothing invalidates a record here).
+// Series with no vLLM counterpart keep `xenithium:` (decision D1): the pool's and the directory's bytes, the directory's
+// evictions, the index moves.
 #pragma once
 
 #include <cmath>
@@ -22,7 +29,8 @@
 
 namespace xenithium::server {
 
-inline constexpr const char *kKvOffloadTierLabel = "1:fs";  // vLLM's tier_label: "<index + 1>:<tier type>"
+inline constexpr const char *kKvOffloadTierLabel = "1:fs";            // vLLM's tier_label: "<index + 1>:<tier type>"
+inline constexpr const char *kKvOffloadPrimaryLabel = "0:primary";     // TieringOffloadingSpec's label of the CPU primary tier
 
 // A bucket bound as prometheus_client prints `le`: floatToGoString(d) = Python repr(float(d)), except that a value whose
 // repr has its dot past the sixth character is cut to Go's mantissa-and-exponent form ("1e+06", "1.5e+08"). repr is the
@@ -101,21 +109,23 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
     head(name, type, help);
     num(name, with(std::string("tier=\"") + kKvOffloadTierLabel + "\""), v);
   };
-  auto histogram = [&](const char *name, const char *help, const auto &h) {
-    head(name, "histogram", help);
+  // `extra` = one more label of every series (`reason="eviction"`); `with_head` false: another series of a histogram already declared
+  auto histogram = [&](const char *name, const char *help, const auto &h, const std::string &extra = "", bool with_head = true) {
+    if (with_head) head(name, "histogram", help);
+    const std::string lab = extra.empty() ? label : with(extra);
     uint64_t cum = 0;
     char b[48];
     for (int i = 0; i <= h.kBounds; ++i) {
       cum += h.bucket[i];
       s += name;
       s += "_bucket";
-      s += label.substr(0, label.size() - 1);
+      s += lab.substr(0, lab.size() - 1);
       s += ",le=\"" + (i < h.kBounds ? prom_le(h.bounds[i]) : std::string("+Inf")) + "\"}";
       std::snprintf(b, sizeof b, " %llu\n", static_cast<unsigned long long>(cum));
       s += b;
     }
-    num((std::string(name) + "_sum").c_str(), label, h.sum);
-    num((std::string(name) + "_count").c_str(), label, static_cast<double>(h.count));
+    num((std::string(name) + "_sum").c_str(), lab, h.sum);
+    num((std::string(name) + "_count").c_str(), lab, static_cast<double>(h.count));
   };
 
   metric("vllm:external_prefix_cache_queries_total", "counter",
@@ -134,45 +144,88 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
   metric("vllm:kv_offload_store_time_total", "counter", "Total store time from GPU to offload storage, in seconds.", io.store_s);
   histogram("vllm:kv_offload_store_size", "Histogram of KV offload store operation size, in bytes.", st.kv_offload_store_size);
 
-  tier_metric("vllm:kv_offload_tiering_read_bytes_total", "counter", "Total bytes read from secondary tiers into the primary tier, labeled by tier.",
-              static_cast<double>(io.tier_read_bytes));
-  tier_metric("vllm:kv_offload_tiering_read_time_total", "counter",
-              "Total time spent reading from secondary tiers into the primary tier, in seconds, labeled by tier.", io.tier_read_s);
-  tier_metric("vllm:kv_offload_tiering_write_bytes_total", "counter",
-              "Total bytes written from the primary tier to secondary tiers, labeled by tier.", static_cast<double>(io.tier_write_bytes));
-  tier_metric("vllm:kv_offload_tiering_write_time_total", "counter",
-              "Total time spent writing from the primary tier to secondary tiers, in seconds, labeled by tier.", io.tier_write_s);
-  tier_metric("vllm:kv_offload_tiering_chunk_queries_total", "counter", "Number of chunk lookup queries sent to a tier, labeled by tier.",
-              static_cast<double>(st.spill_queries));
-  tier_metric("vllm:kv_offload_tiering_chunk_hits_total", "counter", "Number of chunk lookup hits in a tier, labeled by tier.",
-              static_cast<double>(st.spill_hits));
-  tier_metric("vllm:kv_offload_tiering_backpressure_stores_dropped_total", "counter",
-              "Number of store operations dropped due to back-pressure on a secondary tier (here: saves the tier did not commit).",
-              static_cast<double>(io.stores_dropped));
+  const core::KvOffloadInfo &k = st.kv_offload;
+  if (k.fs_on) {  // the file-system tier behind the pool: vLLM's TieringOffloadingMetrics, label tier="1:fs"
+    tier_metric("vllm:kv_offload_tiering_read_bytes_total", "counter", "Total bytes read from secondary tiers into the primary tier, labeled by tier.",
+                static_cast<double>(io.tier_read_bytes));
+    tier_metric("vllm:kv_offload_tiering_read_time_total", "counter",
+                "Total time spent reading from secondary tiers into the primary tier, in seconds, labeled by tier.", io.tier_read_s);
+    tier_metric("vllm:kv_offload_tiering_write_bytes_total", "counter",
+                "Total bytes written from the primary tier to secondary tiers, labeled by tier.", static_cast<double>(io.tier_write_bytes));
+    tier_metric("vllm:kv_offload_tiering_write_time_total", "counter",
+                "Total time spent writing from the primary tier to secondary tiers, in seconds, labeled by tier.", io.tier_write_s);
+    tier_metric("vllm:kv_offload_tiering_chunk_queries_total", "counter", "Number of chunk lookup queries sent to a tier, labeled by tier.",
+                static_cast<double>(st.spill_queries));
+    tier_metric("vllm:kv_offload_tiering_chunk_hits_total", "counter", "Number of chunk lookup hits in a tier, labeled by tier.",
+                static_cast<double>(st.spill_hits));
+    tier_metric("vllm:kv_offload_tiering_backpressure_stores_dropped_total", "counter",
+                "Number of store operations dropped due to back-pressure on a secondary tier (here: saves the tier did not commit).",
+                static_cast<double>(io.stores_dropped));
+  }
 
-  // vllm:kv_offload_config_info: the static configuration as labels, value 1 (the tier's own keys, as vLLM's tier config spells them)
+  // the CPU primary tier (vllm/v1/kv_offload/cpu): occupancy by chunks (pool slots), evictions by whether a reload ever asked for them
+  if (const model::KvCpuTierStats &c = st.kv_cpu; k.ram_on && c.on) {
+    const double n = c.num_chunks > 0 ? static_cast<double>(c.num_chunks) : 1.0;
+    const double wr = static_cast<double>(c.write_pinned_chunks) / n, rd = static_cast<double>(c.read_pinned_chunks) / n;
+    metric("vllm:kv_offload_cpu_cache_usage_perc", "gauge",
+           "Fraction of CPU KV-cache space currently pinned by active transfers (0.0 = idle, 1.0 = saturated). Sustained high values indicate "
+           "transfers (stores or promotions) may be dropped due to insufficient capacity.",
+           wr + rd);
+    metric("vllm:kv_offload_cpu_cache_write_usage_perc", "gauge", "Fraction of CPU KV-cache space currently pinned by active stores.", wr);
+    metric("vllm:kv_offload_cpu_cache_read_usage_perc", "gauge", "Fraction of CPU KV-cache space currently pinned by active loads.", rd);
+    metric("vllm:kv_offload_cpu_cache_retained_perc", "gauge",
+           "Fraction of the CPU KV-cache pool whose chunks carry a live retention lease (this store has no leases: always 0).", 0.0);
+    metric("vllm:kv_offload_cpu_cache_resident_perc", "gauge",
+           "Fraction of the CPU KV-cache pool that holds KV at all: allocated chunks minus the free ones (0.0 = empty, 1.0 = the pool is full).",
+           static_cast<double>(c.resident_chunks) / n);
+    histogram("vllm:kv_offload_cpu_allocation_size", "Histogram of the number of CPU chunks requested by each KV offload prepare_store call.",
+              c.allocation_size);
+    head("vllm:kv_offload_cpu_chunk_evictions_total", "counter", "Capacity evictions by whether a GPU load or a peer ever demanded the chunk.");
+    num("vllm:kv_offload_cpu_chunk_evictions_total", with("ever_used=\"true\""), static_cast<double>(c.evicted_used_chunks));
+    num("vllm:kv_offload_cpu_chunk_evictions_total", with("ever_used=\"false\""), static_cast<double>(c.evicted_unused_chunks));
+    histogram("vllm:kv_offload_cpu_chunk_lifetime_seconds",
+              "Seconds from CPU chunk readiness to its removal, by whether a capacity eviction or a cpu.invalidate hint removed it.",
+              c.lifetime_eviction, "reason=\"eviction\"");
+    histogram("vllm:kv_offload_cpu_chunk_idle_before_evict_seconds",
+              "Seconds since the last demand of a used chunk, at its capacity eviction (an unused chunk's idle time equals its lifetime, so it is not observed).",
+              c.idle_before_evict);
+    histogram("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds", "Seconds from CPU chunk readiness to its first demand.",
+              c.time_to_first_demand);
+  }
+
+  // vllm:kv_offload_config_info: the static configuration as labels, value 1. One series per tier, as TieringOffloadingSpec declares
+  // them (tier="0:primary" holds the cpu_ labels, tier="1:fs" the tier's own); a label another series owns reads empty.
   {
-    const core::KvOffloadInfo &k = st.kv_offload;
     const char *name = "vllm:kv_offload_config_info";
     head(name, "gauge",
          "Static configuration of the KV offload managers of this engine instance. Each engine reports its own configuration, not the instance total.");
-    std::string l = label.substr(0, label.size() - 1);
-    auto add = [&](const char *key, const std::string &v) { l += std::string(",") + key + "=\"" + v + "\""; };
-    add("cpu_kv_cache_size_bytes", std::to_string(k.cpu_kv_cache_size_bytes));
-    add("tier", kKvOffloadTierLabel);
-    add("tier_type", k.tier_type);
-    add("access_mode", k.access_mode);
-    add("n_read_threads", std::to_string(k.n_read_threads));
-    add("n_write_threads", std::to_string(k.n_write_threads));
-    add("xen_max_bytes", std::to_string(k.max_bytes));
-    add("xen_max_records", std::to_string(k.max_records));
-    add("xen_min_tokens", std::to_string(k.min_tokens));
-    num(name, l + "}", 1);
+    const auto series = [&](const char *tier, bool primary) {
+      std::string l = label.substr(0, label.size() - 1);
+      const auto add = [&](const char *key, const std::string &v) { l += std::string(",") + key + "=\"" + v + "\""; };
+      add("tier", tier);
+      add("cpu_num_chunks", primary ? std::to_string(k.cpu_num_chunks) : "");
+      add("cpu_blocks_per_chunk", primary ? std::to_string(k.cpu_blocks_per_chunk) : "");
+      add("cpu_kv_cache_size_bytes", primary ? std::to_string(k.cpu_kv_cache_size_bytes) : "");
+      add("cpu_kv_cache_size_tokens", primary && k.cpu_kv_cache_size_tokens >= 0 ? std::to_string(k.cpu_kv_cache_size_tokens) : "");
+      add("tier_type", primary ? "" : k.tier_type);
+      add("access_mode", primary ? "" : k.access_mode);
+      add("n_read_threads", primary ? "" : std::to_string(k.n_read_threads));
+      add("n_write_threads", primary ? "" : std::to_string(k.n_write_threads));
+      add("xen_max_bytes", primary ? "" : std::to_string(k.max_bytes));
+      add("xen_max_records", primary ? "" : std::to_string(k.max_records));
+      add("xen_min_tokens", primary ? "" : std::to_string(k.min_tokens));
+      num(name, l + "}", 1);
+    };
+    if (k.ram_on) series(kKvOffloadPrimaryLabel, true);
+    if (k.fs_on) series(kKvOffloadTierLabel, false);
   }
 
-  metric("xenithium:kv_offload_fs_bytes", "gauge", "Payload bytes the file-system tier's directory holds now.", static_cast<double>(st.spill_bytes));
-  metric("xenithium:kv_offload_fs_evictions_total", "counter", "Records the file-system tier's byte cap or record bound removed.",
-         static_cast<double>(st.spill_evictions));
+  if (k.ram_on) metric("xenithium:kv_offload_cpu_bytes", "gauge", "Payload bytes the CPU tier's records hold now.", static_cast<double>(st.cpu_bytes));
+  if (k.fs_on) {
+    metric("xenithium:kv_offload_fs_bytes", "gauge", "Payload bytes the file-system tier's directory holds now.", static_cast<double>(st.spill_bytes));
+    metric("xenithium:kv_offload_fs_evictions_total", "counter", "Records the file-system tier's byte cap or record bound removed.",
+           static_cast<double>(st.spill_evictions));
+  }
   metric("xenithium:kv_offload_index_moved_total", "counter",
          "Reloads whose record had moved in the index between its choice and its reload (found again by its id).",
          static_cast<double>(st.spill_index_moved));

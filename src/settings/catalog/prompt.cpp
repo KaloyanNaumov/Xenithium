@@ -18,6 +18,9 @@ constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
 constexpr Choice kKvOffloadingSizeChoices[] = {{"0", "off"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kKvOffloadingBackendChoices[] = {{"native"}};
+constexpr Choice kKvFsGibChoices[] = {{"0", "uncapped"}, {"64"}, {"256"}, {"1024"}};
+constexpr Choice kKvFsRecordsChoices[] = {{"0", "no bound"}, {"64"}, {"256"}};
+constexpr Choice kKvFsMinTokensChoices[] = {{"1024"}, {"4096"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -171,17 +174,21 @@ constexpr Setting kEntries[] = {
          "Gives (1): + time to first token of the next turns when several conversations share a small store.\n"
          "Takes (1): - a slot that finds the store full of other slots' kept snapshots saves none.\n"
          "Needs: the prefix cache. Output: the same as without the cache."},
-    {.key = "XEN_KV_OFFLOADING_SIZE", .flag = "--kv-offloading-size", .label = "KV offloading buffer", .group = Group::prompt, .kind = Kind::real,
+    {.key = "XEN_KV_OFFLOADING_SIZE", .flag = "--kv-offloading-size", .label = "KV offloading size (CPU tier)", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kKvOffloadingSizeChoices}, .bind = bind<&serve::Options::kv_offloading_size>(), .unit = "GiB", .value_hint = "GiB",
      .needs = {Capability::kv_offload}, .unsupported = Unsupported::refused, .moves_memory = true,
-     .brief = "KV offloading, vLLM's flag of the same name: the size of the pinned host buffer the offload tier is written and read through.\n"
+     .brief = "KV offloading, vLLM's flag of the same name: the size of the CPU primary tier, a pool of pinned host memory allocated once at start. "
+         "What the cards give up (a parked conversation evicted for pages, a preempted request) is kept in it, with the snapshot state outside the KV "
+         "pages, and the next request that starts with the same tokens reloads it over PCIe instead of prefilling it again. As in vLLM it does not "
+         "extend the live KV pool.\n"
          "\n"
          "`0`  off: what the prefix cache gives up is dropped, the next turn of that conversation reads its prompt again from the start\n"
-         "`a size`  on: needs the file-system tier in `XEN_KV_TRANSFER_CONFIG` (this build has no CPU-only offloading); at least 0.125\n"
+         "`a size`  on, at least 0.125; independent of the disk tier (`XEN_KV_FS_DIR`). Checked against the host before the model loads and again after: MemAvailable must cover the pool, the n-gram "
+         "table's page cache and a 16 GiB floor, or the start is refused with the numbers\n"
          "\n"
-         "Gives: + a conversation the prefix cache no longer holds continues from its saved state: time to first token of its next turn.\n"
-         "Takes: - this much pinned host RAM, - the file-system tier's disk, - the scheduler's time for a save or a reload (a long state takes seconds).\n"
-         "Metrics: `vllm:kv_offload_*`, `vllm:kv_offload_tiering_*`, `vllm:external_prefix_cache_*`.\n"
+         "Gives: + a conversation the cards no longer hold continues from its saved state: time to first token of its next turn.\n"
+         "Takes: - this much pinned host RAM for the life of the server, - the scheduler's time for a save or a reload (host copies plus the PCIe transfer).\n"
+         "Metrics: `vllm:kv_offload_cpu_*`, `vllm:kv_offload_{store,load}_*`, `vllm:kv_offload_config_info`, `vllm:external_prefix_cache_*`.\n"
          "Needs: the prefix cache. Output: the same as without the tier."},
     {.key = "XEN_KV_OFFLOADING_BACKEND", .flag = "--kv-offloading-backend", .label = "KV offloading backend", .group = Group::prompt,
      .kind = Kind::choice, .bounds = {.choices = kKvOffloadingBackendChoices}, .bind = bind<&serve::Options::kv_offloading_backend>(),
@@ -190,19 +197,19 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_KV_TRANSFER_CONFIG", .flag = "--kv-transfer-config", .label = "KV offloading tiers", .group = Group::prompt, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::kv_transfer_config>(), .value_hint = "JSON",
      .needs = {Capability::kv_offload}, .unsupported = Unsupported::refused,
-     .brief = "KV offloading, vLLM's flag of the same name: the connector's JSON, as a subset. The secondary tier behind the buffer is a directory:\n"
+     .brief = "KV offloading, vLLM's flag of the same name: the connector's JSON, as a subset. The secondary tier behind the CPU tier is a directory; a record the pool has to drop for room is written there first and reloaded from there:\n"
          "\n"
          "`{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"TieringOffloadingSpec\","
          "\"secondary_tiers\":[{\"type\":\"fs\",\"root_dir\":\"/var/lib/xenithium/kv\"}]}}`\n"
          "\n"
-         "The tier entry also takes vLLM's `n_read_threads`, `n_write_threads` (accepted and reported; the store reads on the engine thread and writes on "
-         "one background thread) and `access_mode` (`readwrite`), and three keys of this engine: `xen_max_bytes` (the directory's byte cap; default "
-         "68719476736 = 64 GiB, 0 = uncapped), `xen_max_records` (sequences held, default 64, 0 = no bound), `xen_min_tokens` (shorter sequences are not "
+         "The tier entry also takes vLLM's `n_read_threads`, `n_write_threads` (accepted and reported; the store reads and writes on the engine "
+         "thread) and `access_mode` (`readwrite`), and three keys of this engine: `xen_max_bytes` (the directory's byte cap; default "
+         "68719476736 = 64 GiB, 0 = uncapped), `xen_max_records` (sequences held, default no bound: the pool bounds them), `xen_min_tokens` (shorter sequences are not "
          "written, default 1024). Any other key is refused.\n"
          "\n"
          "The directory holds users' prompts and replies: it must be absolute, owned by the server's user with no group or other access, not inside the "
-         "model folder, not under /dev/shm, not on a shared mount (NFS, SMB, Ceph, FUSE). It survives a restart; encryption at rest is the volume's.\n"
-         "Needs: `XEN_KV_OFFLOADING_SIZE`."},
+         "model folder, not under /dev/shm, not on a shared mount (NFS, SMB, Ceph, FUSE). It survives a restart; encryption at rest is the volume's. The CPU tier alone writes nothing to disk and keeps nothing across a restart.\n"
+         "The CPU tier's size comes from `XEN_KV_OFFLOADING_SIZE` (or `cpu_bytes_to_use`); this flag is the alias of `XEN_KV_FS_DIR` for the disk tier."},
     {.key = "XEN_KV_OFFLOAD_PURGE", .flag = "--kv-offload-purge", .label = "KV offloading purge at start", .group = Group::prompt, .kind = Kind::toggle,
      .bind = bind<&serve::Options::kv_offload_purge>(), .value_hint = "0|1", .needs = {Capability::kv_offload},
      .brief = "Empties the file-system tier's directory (every record and the index) when the server starts.\n"
@@ -211,6 +218,39 @@ constexpr Setting kEntries[] = {
          "`0`  keep what the last run left (the default)\n"
          "\n"
          "Needs: the file-system tier."},
+    {.key = "XEN_KV_FS_DIR", .flag = "--kv-fs-dir", .label = "KV offloading to disk (NVMe tier)", .group = Group::prompt, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::kv_fs_dir>(), .value_hint = "PATH",
+     .needs = {Capability::kv_offload}, .unsupported = Unsupported::refused, .moves_memory = false,
+     .brief = "The file-system (NVMe) tier of KV offloading, with its own switch: a directory turns it on, independent of `XEN_KV_OFFLOADING_SIZE`. "
+         "vLLM's spelling of the same tier, a `secondary_tiers` entry of type `fs` in `XEN_KV_TRANSFER_CONFIG`, is accepted as an alias; naming it both "
+         "ways is refused.\n"
+         "\n"
+         "`empty`  off\n"
+         "`a path`  on: what the cards give up is written to one file per record, and reloaded from there\n"
+         "\n"
+         "Alone it is the directory store: records go from the cards to files. With `XEN_KV_OFFLOADING_SIZE` also on, the CPU pool is above it: a record "
+         "the pool has to drop is written to a file first and reloads from there.\n"
+         "The directory holds users' prompts and replies: it must be absolute, owned by the server's user with no group or other access, not inside the "
+         "model folder, not under /dev/shm, not on a shared mount (NFS, SMB, Ceph, FUSE). It survives a restart.\n"
+         "Gives: + conversations survive the pool and a restart. Takes: - the directory's disk, - the scheduler's time for a save or a reload.\n"
+         "Metrics: `vllm:kv_offload_tiering_*` (tier `1:fs`), `xenithium:kv_offload_fs_*`."},
+    {.key = "XEN_KV_FS_GIB", .flag = "--kv-fs-gib", .label = "NVMe tier byte cap", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvFsGibChoices}, .bind = bind<&serve::Options::kv_fs_gib>(), .unit = "GiB", .value_hint = "GiB",
+     .needs = {Capability::kv_offload},
+     .brief = "The most payload bytes the NVMe tier's directory holds; every save keeps the total under it by removing the oldest-written records. "
+         "`0` is uncapped. Default 64. The filesystem needs room for the cap plus the largest record being written.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_FS_RECORDS", .flag = "--kv-fs-records", .label = "NVMe tier record bound", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .choices = kKvFsRecordsChoices}, .bind = bind<&serve::Options::kv_fs_records>(), .unit = "sequences", .value_hint = "N",
+     .needs = {Capability::kv_offload},
+     .brief = "At most this many sequences held by the offload index, least recently used first (it counts the CPU pool's records too when both tiers "
+         "are on). `0` is no bound: the byte cap and the pool bound them. Default 0.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_FS_MIN_TOKENS", .flag = "--kv-fs-min-tokens", .label = "NVMe tier shortest sequence", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .choices = kKvFsMinTokensChoices}, .bind = bind<&serve::Options::kv_fs_min_tokens>(), .unit = "tokens", .value_hint = "N",
+     .needs = {Capability::kv_offload},
+     .brief = "A sequence shorter than this is not worth a write and is not offloaded. Default 1024.\n"
+         "Needs: `XEN_KV_FS_DIR`."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
      .brief = "Prefix cache policy. A snapshot that continues in another slot of a model that shares the pages below the snapshot (Qwen3.8-27B) "
@@ -351,7 +391,7 @@ constexpr Setting kEntries[] = {
      .delivery = Delivery::environment, .needs = {Capability::kv_offload}, .moves_memory = true, .hidden = true,
      .brief = "KV offloading: saves land in pinned host staging chunks (`XEN_SPILL_STAGE_MIB`) and a background thread writes the file, so the engine "
          "thread does not wait for the disk. Off by default (a save writes on the engine thread). Gives: + a long save no longer holds every running "
-         "request. Takes: - the staging's pinned RAM. Refused with `XEN_SPILL_BATCH=0`; `--kv-offloading-size` turns it on by itself."},
+         "request. Takes: - the staging's pinned RAM. Refused with `XEN_SPILL_BATCH=0`. Applies to a directory-only store (Model::spill_init); the server's `--kv-offloading-size` opens the CPU tier, which does not use the writer."},
     {.key = "XEN_SPILL_BOUNCE_MIB", .label = "KV offloading copy buffer", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 1024, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .needs = {Capability::kv_offload},
      .moves_memory = true, .hidden = true,

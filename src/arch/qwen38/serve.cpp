@@ -322,12 +322,20 @@ class Backend final : public serve::Backend {
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
                                "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
-    {  // --kv-transfer-config's fs tier: the directory judged before the minutes of loading (the model opens the store again below)
+    {  // the KV offloading tiers judged before the minutes of loading (the model opens the store again below): the pool against
+       // the host's memory (the n-gram table's cache is counted once the model is loaded), and --kv-transfer-config's fs directory
       model::KvOffloadPlan kp;
       std::string kerr;
-      if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir, kp, kerr))
+      if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir,
+                               model::KvFsNative{o_.kv_fs_dir, o_.kv_fs_gib, o_.kv_fs_records, o_.kv_fs_min_tokens}, kp, kerr))
         throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
-      if (kp.on) {
+      if (kp.ram) {
+        model::KvRamBudget hb;
+        if (!model::read_host_memory(hb.mem_total, hb.mem_available))
+          throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), "--kv-offloading-size: /proc/meminfo cannot be read, so the host's room for a pinned pool cannot be checked");
+        if (!model::check_kv_ram_tier(kp.ram_bytes, hb, kerr)) throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
+      }
+      if (kp.fs) {
         model::KvSpill probe;
         if (!probe.open(kp.root_dir, kp.max_bytes, &kerr))
           throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), "--kv-transfer-config: the fs tier's root_dir " + kp.root_dir + ": " + kerr);
@@ -395,27 +403,34 @@ class Backend final : public serve::Backend {
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
     serve::log_prefix_cache(m.snap_capacity(), static_cast<double>(m.snap_bytes(0)), m.cards() > 1 ? static_cast<double>(m.snap_bytes(1)) : 0.0, o_, false,
                             std::max(0, m.cards() - 2));  // TP4
-    // --kv-offloading-size + the `fs` tier of --kv-transfer-config: the offload store under the prefix cache's RAM tier
-    // (src/arch/qwen38/kv_spill.cpp). The operator asked for persistence of conversations: a directory the store refuses
-    // (not the server's own, group or other access, a symlink, /dev/shm) stops the start; it does not run without.
+    // --kv-offloading-size (the CPU primary tier: a pinned host pool, src/arch/qwen38/kv_spill.cpp) and, behind it, the `fs`
+    // tier of --kv-transfer-config. The operator asked for them: a pool the host cannot spare, or a directory the store
+    // refuses (not the server's own, group or other access, a symlink, /dev/shm), stops the start; it does not run without.
     {
       model::KvOffloadPlan kp;
       std::string kerr;
-      if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir, kp, kerr))
+      if (!model::plan_kv_offload(o_.kv_offloading_size, o_.kv_offloading_backend, o_.kv_transfer_config, o_.model_dir,
+                               model::KvFsNative{o_.kv_fs_dir, o_.kv_fs_gib, o_.kv_fs_records, o_.kv_fs_min_tokens}, kp, kerr))
         throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), kerr);
       if (kp.on) {
         std::string note;
-        if (!model_->spill_init(kp.root_dir, kp.max_bytes, kp.stage_bytes, &note))
-          throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory), "--kv-transfer-config: the fs tier's root_dir " + kp.root_dir + ": " + note);
-        if (o_.kv_offload_purge) {
+        // the two tiers are independent: the pool (with the directory behind it when named), or the directory alone (the T1b store;
+        // its pinned staging is XEN_SPILL_ASYNC / XEN_SPILL_STAGE_MIB)
+        const bool opened = kp.ram ? model_->ram_tier_init(kp.ram_bytes, kp.fs ? kp.root_dir : std::string(), kp.max_bytes, &note)
+                                   : model_->spill_init(kp.root_dir, kp.max_bytes, 0, &note);
+        if (!opened)
+          throw serve::OptionError(backend_rule(BackendRule::kv_offload_directory),
+                                   kp.fs ? "KV offloading (the fs tier's directory " + kp.root_dir + "): " + note : note);
+        if (kp.fs && o_.kv_offload_purge) {
           model_->spill_purge();
           std::fprintf(stderr, "server: KV offloading: --kv-offload-purge emptied %s\n", kp.root_dir.c_str());
         }
-        std::fprintf(stderr, "server: KV offloading: %.2f GiB pinned offload buffer in front of the fs tier %s (%s)\n", kp.size_gib,
-                     model_->spill_dir().c_str(), note.c_str());
-        if (kp.threads_given)
-          std::fprintf(stderr, "server: KV offloading: n_read_threads %d / n_write_threads %d are recorded as vLLM spells them; this store reads on the engine "
-                               "thread and writes on one background thread\n", kp.n_read_threads, kp.n_write_threads);
+        if (kp.ram) std::fprintf(stderr, "server: KV offloading: CPU tier: %s%s%s\n", note.c_str(), kp.fs ? "; the fs tier behind it: " : "",
+                                 kp.fs ? model_->spill_dir().c_str() : "");
+        else std::fprintf(stderr, "server: KV offloading: fs tier %s (%s)\n", model_->spill_dir().c_str(), note.c_str());
+        if (kp.fs && kp.threads_given)
+          std::fprintf(stderr, "server: KV offloading: n_read_threads %d / n_write_threads %d are recorded as vLLM spells them; this store reads and writes on the "
+                               "engine thread\n", kp.n_read_threads, kp.n_write_threads);
       }
     }
     if (const serve::VisionPlan vp = vision_plan(o_, cfg); vp.on) {  // the tower in the VRAM the reserve kept

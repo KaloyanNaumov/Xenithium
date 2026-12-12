@@ -255,12 +255,14 @@ struct Stats {
   // /metrics emits from these: core/kv_offload.hpp). A record is one chunk: one sequence's state at one position.
   KvOffloadInfo kv_offload;                  // the static configuration (vllm:kv_offload_config_info); on = false: the tier is off
   KvOffloadIo kv_offload_io;                 // GPU <-> offload buffer and offload buffer <-> tier transfers, cumulative
+  model::KvCpuTierStats kv_cpu;              // the CPU primary tier's gauges and counters (vllm:kv_offload_cpu_*)
   BasicHistogram<kOffloadSizeBounds> kv_offload_store_size, kv_offload_load_size;  // bytes per save / per reload
   uint64_t spill_saves = 0, spill_restores = 0;  // records written / reloaded onto a slot (a reload that continues a request)
   uint64_t spill_queries = 0, spill_hits = 0;    // placements that consulted the tier (chunk queries) / that it served (chunk hits)
   uint64_t external_prefix_queries = 0, external_prefix_hits = 0;  // prompt tokens the tier was asked about / continued from it
   uint64_t spill_evictions = 0;  // records the store's byte cap or record bound removed
-  uint64_t spill_bytes = 0;      // payload bytes the directory holds now
+  uint64_t spill_bytes = 0;      // payload bytes the directory holds now (the file-system tier)
+  uint64_t cpu_bytes = 0;        // payload bytes the CPU tier's records hold now
   // reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote and
   // trimmed records: the index's places move; the reload goes by the record's id, so this is a diagnostic, not an error)
   uint64_t spill_index_moved = 0;

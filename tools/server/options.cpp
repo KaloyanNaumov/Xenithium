@@ -244,10 +244,11 @@ int check_settings(const serve::Options &o, std::span<const std::string> command
     }
   }
   if (!report.ok()) return 2;
-  // KV offloading: vLLM's three settings judged together (the CPU primary tier is not in this build, the directory rules)
+  // KV offloading: vLLM's three settings judged together (the CPU primary tier's size, the fs tier behind it, the directory rules)
   model::KvOffloadPlan plan;
   std::string err;
-  if (!model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir, plan, err)) {
+  if (!model::plan_kv_offload(o.kv_offloading_size, o.kv_offloading_backend, o.kv_transfer_config, o.model_dir,
+                                   model::KvFsNative{o.kv_fs_dir, o.kv_fs_gib, o.kv_fs_records, o.kv_fs_min_tokens}, plan, err)) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 2;
   }

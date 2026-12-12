@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 
 #include "xenithium/util/json.hpp"
@@ -128,6 +129,11 @@ bool check_kv_offload_dir(const std::string &root_dir, std::string_view model_di
 
 bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view transfer_config, std::string_view model_dir,
                      KvOffloadPlan &out, std::string &err) {
+  return plan_kv_offload(size_gib, backend, transfer_config, model_dir, KvFsNative{}, out, err);
+}
+
+bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view transfer_config, std::string_view model_dir,
+                     const KvFsNative &fsn, KvOffloadPlan &out, std::string &err) {
   out = KvOffloadPlan{};
   err.clear();
   if (!(size_gib >= 0) || !std::isfinite(size_gib)) {
@@ -138,7 +144,7 @@ bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view
     err = "--kv-offloading-backend " + std::string(backend) + ": this build has the native backend only (vLLM's lmcache is another process)";
     return false;
   }
-  if (size_gib == 0 && transfer_config.empty()) return true;  // off
+  if (size_gib == 0 && transfer_config.empty() && fsn.dir.empty()) return true;  // off
 
   json::Value cfg;
   bool have_tier = false;
@@ -201,7 +207,7 @@ bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view
         if (!want_uint(t, "xen_max_bytes", where, 0, g, v, err)) return false;
         if (g) out.max_bytes = static_cast<uint64_t>(v);
         if (!want_uint(t, "xen_max_records", where, 0, g, v, err)) return false;
-        if (g) out.max_records = static_cast<int>(std::min(v, 1.0e9));
+        if (g) out.max_records = static_cast<int>(std::min(v, 1.0e9)), out.max_records_given = true;
         if (!want_uint(t, "xen_min_tokens", where, 0, g, v, err)) return false;
         if (g) out.min_tokens = static_cast<int64_t>(v);
         have_tier = true;
@@ -211,27 +217,77 @@ bool plan_kv_offload(double size_gib, std::string_view backend, std::string_view
   // vLLM: the flag's size replaces the config's cpu_bytes_to_use
   if (size_gib > 0) out.size_gib = size_gib;
   else if (cpu_bytes > 0) out.size_gib = cpu_bytes / kGiB;
-  if (out.size_gib > 0 && !have_tier) {
-    err = "CPU-only offloading is not in this build: --kv-offloading-size alone would be accepted and ignored. Add the file-system tier "
-          "(--kv-transfer-config with a secondary_tiers entry of type \"fs\"), or drop the size";
-    return false;
+  // the file-system tier is its own switch: the native --kv-fs-dir, or vLLM's secondary_tiers entry as its alias; both together are
+  // one tier named twice, which is refused rather than merged
+  if (!fsn.dir.empty()) {
+    if (have_tier) {
+      err = "the file-system tier is named twice: --kv-fs-dir and a secondary_tiers entry of --kv-transfer-config (its alias). Use one";
+      return false;
+    }
+    if (!(fsn.gib >= 0) || !std::isfinite(fsn.gib)) {
+      err = "--kv-fs-gib takes a size in GiB >= 0 (0 = uncapped)";
+      return false;
+    }
+    if (fsn.records < 0 || fsn.min_tokens < 0) {
+      err = "--kv-fs-records and --kv-fs-min-tokens take integers >= 0";
+      return false;
+    }
+    out.root_dir = fsn.dir;
+    out.max_bytes = static_cast<uint64_t>(fsn.gib * kGiB);
+    out.max_records = static_cast<int>(std::min<long long>(fsn.records, 1000000000));
+    out.max_records_given = true;
+    out.min_tokens = fsn.min_tokens;
+    have_tier = true;
   }
-  if (have_tier && out.size_gib <= 0) {
-    err = "the \"fs\" secondary tier sits behind the CPU primary tier: give --kv-offloading-size (the pinned offload buffer its records pass through)";
-    return false;
-  }
-  if (!have_tier && out.size_gib <= 0) {  // a connector object with nothing in it
+  if (out.size_gib <= 0 && !have_tier) {  // a connector object with nothing in it
     err = "--kv-transfer-config names no secondary_tiers and no size: nothing to offload to";
     return false;
   }
-  if (out.size_gib < kKvOffloadMinGiB) {
-    err = "--kv-offloading-size " + std::to_string(out.size_gib) + " GiB is less than two staging chunks (at least 0.125 GiB)";
+  if (out.size_gib > 0 && out.size_gib < kKvOffloadMinGiB) {
+    err = "--kv-offloading-size " + std::to_string(out.size_gib) + " GiB is below the least the CPU tier takes (0.125 GiB)";
     return false;
   }
-  out.stage_bytes = static_cast<uint64_t>(out.size_gib * kGiB);
-  if (!check_kv_offload_dir(out.root_dir, model_dir, err)) return false;
+  if (out.size_gib > 0) {  // the CPU primary tier: a pinned host pool
+    out.ram = true;
+    out.ram_bytes = static_cast<uint64_t>(out.size_gib * kGiB);
+  }
+  if (have_tier) {  // the file-system tier: with the pool above it, or alone (the T1b store)
+    if (!check_kv_offload_dir(out.root_dir, model_dir, err)) return false;
+    out.fs = true;
+  }
   out.on = true;
   return true;
+}
+
+bool read_host_memory(uint64_t &mem_total, uint64_t &mem_available) {
+  FILE *f = std::fopen("/proc/meminfo", "r");
+  if (!f) return false;
+  char line[256];
+  bool t = false, a = false;
+  while (std::fgets(line, sizeof line, f)) {
+    unsigned long long kb = 0;
+    if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) mem_total = kb << 10, t = true;
+    else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) mem_available = kb << 10, a = true;
+  }
+  std::fclose(f);
+  return t && a;
+}
+
+bool check_kv_ram_tier(uint64_t ram_bytes, const KvRamBudget &b, std::string &err) {
+  const uint64_t reserve = b.ple_cache_bytes + b.floor_bytes;
+  const uint64_t need = ram_bytes + reserve;
+  if (need <= b.mem_available) return true;
+  const uint64_t fit = b.mem_available > reserve ? b.mem_available - reserve : 0;
+  char buf[640];
+  std::snprintf(buf, sizeof buf,
+                "--kv-offloading-size %.2f GiB does not fit the host: MemAvailable is %.2f GiB of %.2f GiB, and the pinned pool must leave the n-gram "
+                "table's page cache (%.2f GiB) and the %.2f GiB floor free (%.2f GiB reserved), so it needs %.2f GiB available. The largest pool that "
+                "fits now is %.2f GiB",
+                static_cast<double>(ram_bytes) / kGiB, static_cast<double>(b.mem_available) / kGiB, static_cast<double>(b.mem_total) / kGiB,
+                static_cast<double>(b.ple_cache_bytes) / kGiB, static_cast<double>(b.floor_bytes) / kGiB, static_cast<double>(reserve) / kGiB,
+                static_cast<double>(need) / kGiB, static_cast<double>(fit) / kGiB);
+  err = buf;
+  return false;
 }
 
 }  // namespace xenithium::model

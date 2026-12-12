@@ -263,7 +263,9 @@ uint32_t KvSpill::crc32(uint32_t crc, const void *data, size_t bytes) {
   return r;
 }
 
-bool KvSpill::open(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+bool KvSpill::open(const std::string &dir, uint64_t cap_bytes, std::string *err) { return open_dir(dir, cap_bytes, err); }
+
+bool KvSpill::open_dir(const std::string &dir, uint64_t cap_bytes, std::string *err) {
   if (dir.empty()) {
     if (err) *err = "the spill directory is empty";
     return false;
@@ -297,6 +299,75 @@ void KvSpill::close() {
   std::lock_guard<std::mutex> lk(mu_);
   cat_.clear();
   st_.bytes = 0;
+  st_.ram_bytes = 0;
+  ram_ = false;  // the caller owns the arena: nothing to release here
+  chunk_ = 0;
+  chunk_ptr_.clear();
+  free_.clear();
+  write_pinned_ = read_pinned_ = 0;
+  cs_ = KvCpuTierStats{};
+}
+
+bool KvSpill::open_ram(const std::vector<RamRegion> &regions, size_t chunk_bytes, const std::string &fs_dir, uint64_t fs_cap, std::string *err) {
+  if (chunk_bytes == 0) {
+    if (err) *err = "the RAM tier's slot size is 0";
+    return false;
+  }
+  size_t slots = 0;
+  for (const RamRegion &r : regions) {
+    if (!r.p) {
+      if (err) *err = "the RAM tier's arena has a null region";
+      return false;
+    }
+    slots += r.bytes / chunk_bytes;
+  }
+  if (slots < 2) {
+    if (err) *err = "the RAM tier's arena holds fewer than two " + std::to_string(chunk_bytes >> 10) + " KiB slots";
+    return false;
+  }
+  if (slots > 0xFFFFFFF0ull) {
+    if (err) *err = "the RAM tier's arena has more slots than the store numbers";
+    return false;
+  }
+  // the file-system tier first: it closes and reopens the store, so the RAM state is set up over what it left
+  if (!fs_dir.empty()) {
+    if (!open_dir(fs_dir, fs_cap, err)) return false;
+  } else {
+    close();
+    dir_.clear();
+    cap_ = 0;
+  }
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    ram_ = true;
+    chunk_ = chunk_bytes;
+    chunk_ptr_.clear();
+    chunk_ptr_.reserve(slots);
+    for (const RamRegion &r : regions)
+      for (size_t i = 0; i + chunk_bytes <= r.bytes; i += chunk_bytes) chunk_ptr_.push_back(static_cast<unsigned char *>(r.p) + i);
+    free_.clear();
+    free_.reserve(slots);
+    for (size_t i = slots; i-- > 0;) free_.push_back(static_cast<uint32_t>(i));  // slot 0 is taken first
+    write_pinned_ = read_pinned_ = 0;
+    cs_ = KvCpuTierStats{};
+    cs_.on = true;
+    cs_.chunk_bytes = chunk_bytes;
+    cs_.num_chunks = slots;
+  }
+  open_.store(true, std::memory_order_release);
+  return true;
+}
+
+KvCpuTierStats KvSpill::cpu_stats() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  KvCpuTierStats s = cs_;
+  s.on = ram_;
+  if (ram_) {
+    s.resident_chunks = chunk_ptr_.size() - free_.size();
+    s.write_pinned_chunks = write_pinned_;
+    s.read_pinned_chunks = read_pinned_;
+  }
+  return s;
 }
 
 std::string KvSpill::path_of(const Meta &m) const {
@@ -326,10 +397,14 @@ bool KvSpill::save(const Meta &m, const void *data, size_t bytes, std::string *e
   return out.finish(err);
 }
 
-bool KvSpill::Out::open(class KvSpill &s, const Meta &m, std::string *err) {
+bool KvSpill::Out::open(class KvSpill &s, const Meta &m, std::string *err, bool to_file) {
   close();
   if (!s.is_open()) {
     if (err) *err = "the spill store is not open";
+    return false;
+  }
+  if (to_file && !s.has_fs()) {
+    if (err) *err = "the spill store has no directory";
     return false;
   }
   sp_ = &s;
@@ -337,6 +412,11 @@ bool KvSpill::Out::open(class KvSpill &s, const Meta &m, std::string *err) {
   m_.bytes = 0;
   off_ = 0;
   crc_ = 0;
+  if (s.ram_ && !to_file) {  // the CPU primary tier: arena slots, taken as the payload grows
+    chunks_.clear();
+    ram_open_ = true;
+    return true;
+  }
   final_ = s.path_of(m);
   // a sequence after the pid. With the commit on its own thread, two writes of one key can be in flight at once
   // (the second being written while the first waits for its fsync), and a shared `.tmp.<pid>` was truncated under the
@@ -363,7 +443,38 @@ bool KvSpill::Out::open(class KvSpill &s, const Meta &m, std::string *err) {
   return true;
 }
 
+bool KvSpill::Out::write_ram(const void *data, size_t bytes) {
+  KvSpill &s = *sp_;
+  const size_t C = s.chunk_;
+  const size_t need = static_cast<size_t>((off_ + bytes + C - 1) / C);
+  if (need > chunks_.size()) {
+    // the companion (the snapshot this KV image is useless without) is not a victim of its own image's room
+    if (!s.ram_reserve(need - chunks_.size(), m_.companion, 0, &chunks_)) return false;
+  }
+  const unsigned char *src = static_cast<const unsigned char *>(data);
+  uint64_t pos = off_;
+  size_t left = bytes;
+  while (left > 0) {
+    const size_t ci = static_cast<size_t>(pos / C), co = static_cast<size_t>(pos % C), n = std::min(left, C - co);
+    std::memcpy(s.slot(chunks_[ci]) + co, src, n);
+    src += n;
+    pos += n;
+    left -= n;
+  }
+  off_ = pos;
+  return true;
+}
+
+bool KvSpill::Out::reserve(uint64_t total_bytes) {
+  if (!ram_open_) return fd_ >= 0;
+  const size_t C = sp_->chunk_;
+  const size_t need = static_cast<size_t>((total_bytes + C - 1) / C);
+  if (need <= chunks_.size()) return true;
+  return sp_->ram_reserve(need - chunks_.size(), m_.companion, 0, &chunks_);
+}
+
 bool KvSpill::Out::write(const void *data, size_t bytes) {
+  if (ram_open_) return (bytes == 0 || data != nullptr) && write_ram(data, bytes);
   if (fd_ < 0 || (bytes != 0 && data == nullptr)) return false;
   if (!write_all(fd_, static_cast<const unsigned char *>(data), bytes)) return false;
   crc_ = KvSpill::crc32(crc_, data, bytes);
@@ -371,7 +482,61 @@ bool KvSpill::Out::write(const void *data, size_t bytes) {
   return true;
 }
 
+bool KvSpill::Out::finish_ram(std::string *err, const std::atomic<bool> *abandon) {
+  KvSpill &s = *sp_;
+  const bool gone_companion = m_.companion != 0 && !s.has(m_.companion);
+  const bool was_dropped = abandon && abandon->load(std::memory_order_acquire);
+  if (gone_companion || was_dropped) {
+    if (err) *err = "record " + std::to_string(m_.key) + (was_dropped ? " was dropped" : "'s companion record " + std::to_string(m_.companion) + " is gone");
+    close();
+    return false;
+  }
+  m_.bytes = off_;
+  std::vector<std::string> gone;  // files of a record this one replaced (a key written again)
+  bool orphan = false, dropped = false;
+  {
+    std::lock_guard<std::mutex> lk(s.mu_);
+    s.write_pinned_ -= chunks_.size();
+    orphan = m_.companion != 0 && s.cat_.count(m_.companion) == 0;  // its partner left while this was written
+    dropped = abandon && abandon->load(std::memory_order_acquire);
+    orphan = orphan || dropped;
+    if (const auto prev = s.cat_.find(m_.key); prev != s.cat_.end()) {
+      if (prev->second.ram) {
+        s.st_.ram_bytes -= std::min<uint64_t>(s.st_.ram_bytes, prev->second.m.bytes);
+        s.ram_free_locked(prev->second.chunks);
+      } else {
+        s.note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
+        gone.push_back(s.path_of(prev->second.m));
+      }
+      s.cat_.erase(prev);
+    }
+    s.max_key_ = std::max(s.max_key_, m_.key);
+    if (orphan) {
+      s.ram_free_locked(chunks_);
+    } else {
+      Entry e;
+      e.m = m_;
+      e.seq = ++s.seq_;
+      e.ram = true;
+      s.cs_.allocation_size.observe(static_cast<double>(chunks_.size()));
+      e.chunks = std::move(chunks_);
+      e.ready_s = e.demand_s = now_s();
+      s.st_.ram_bytes += off_;
+      s.st_.saves++;
+      s.cat_[m_.key] = std::move(e);
+    }
+  }
+  for (const std::string &p : gone) ::unlink(p.c_str());
+  chunks_.clear();
+  ram_open_ = false;
+  sp_ = nullptr;
+  if (orphan && err)
+    *err = "record " + std::to_string(m_.key) + (dropped ? " was dropped" : "'s companion record " + std::to_string(m_.companion) + " is gone");
+  return !orphan;
+}
+
 bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
+  if (ram_open_) return finish_ram(err, abandon);
   if (fd_ < 0) {
     if (err) *err = "no spill write in progress";
     return false;
@@ -433,7 +598,22 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
     orphan = m_.companion != 0 && sp_->cat_.count(m_.companion) == 0;  // its partner left while it was synced
     dropped = abandon && abandon->load(std::memory_order_acquire);    // the engine dropped it while it was synced
     orphan = orphan || dropped;  // either way it does not enter the catalog, and the cap evicts nothing for it
-    const auto prev = sp_->cat_.find(m_.key);  // the same key rewritten: its bytes leave the total
+    auto prev = sp_->cat_.find(m_.key);  // the same key rewritten: its bytes leave the total
+    if (prev != sp_->cat_.end() && prev->second.ram) {
+      // a record the arena gave up, written to a file (KvSpill::demote): a reload that pinned its slots meanwhile keeps
+      // them (the file is dropped, the record stays in the arena); otherwise the file replaces it and the slots go back
+      if (prev->second.readers > 0) {
+        orphan = true;
+        prev = sp_->cat_.end();
+      } else {
+        sp_->st_.ram_bytes -= std::min<uint64_t>(sp_->st_.ram_bytes, prev->second.m.bytes);
+        sp_->ram_note_evict_locked(prev->second, true);
+        sp_->ram_free_locked(prev->second.chunks);
+        sp_->cat_.erase(prev);
+        sp_->st_.demotions++;
+        prev = sp_->cat_.end();
+      }
+    }
     if (prev != sp_->cat_.end()) {
       sp_->note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
       // the rename replaced the old file only when it had the same name; one of another kind (`1-K.bin` under
@@ -459,6 +639,11 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
 }
 
 void KvSpill::Out::close() {
+  if (ram_open_) {  // an unfinished RAM write gives its slots back
+    if (sp_) sp_->ram_give_back(chunks_);
+    chunks_.clear();
+    ram_open_ = false;
+  }
   if (fd_ >= 0) {
     ::close(fd_);
     fd_ = -1;
@@ -474,6 +659,30 @@ bool KvSpill::In::open(class KvSpill &s, uint64_t key, Meta *m, std::string *err
   if (!s.is_open()) {
     if (err) *err = "the spill store is not open";
     return false;
+  }
+  {  // a record in arena slots: pinned against eviction until close(); a demand (vllm's ever_used) for the age metrics
+    std::lock_guard<std::mutex> lk(s.mu_);
+    const auto it = s.cat_.find(key);
+    if (it != s.cat_.end() && it->second.ram) {
+      Entry &e = it->second;
+      ++e.readers;
+      s.read_pinned_ += e.chunks.size();
+      const double t = now_s();
+      if (!e.used) {
+        e.used = true;
+        s.cs_.time_to_first_demand.observe(t - e.ready_s);
+      }
+      e.demand_s = t;
+      chunks_ = e.chunks;
+      m_ = e.m;
+      off_ = 0;
+      fold_ = want_ = 0;
+      short_read_ = false;
+      ram_pinned_ = true;
+      sp_ = &s;
+      if (m) *m = m_;
+      return true;
+    }
   }
   Meta known;
   if (!s.meta(key, &known)) {
@@ -531,6 +740,20 @@ bool KvSpill::In::open(class KvSpill &s, uint64_t key, Meta *m, std::string *err
 }
 
 size_t KvSpill::In::read(void *data, size_t bytes) {
+  if (ram_pinned_) {
+    const size_t C = sp_->chunk_;
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(bytes, m_.bytes - off_));
+    unsigned char *dst = static_cast<unsigned char *>(data);
+    size_t left = n;
+    while (left > 0) {
+      const size_t ci = static_cast<size_t>(off_ / C), co = static_cast<size_t>(off_ % C), k = std::min(left, C - co);
+      std::memcpy(dst, sp_->slot(chunks_[ci]) + co, k);
+      dst += k;
+      off_ += k;
+      left -= k;
+    }
+    return n;
+  }
   if (fd_ < 0 || short_read_) return 0;
   const uint64_t n = std::min<uint64_t>(bytes, m_.bytes - off_);
   if (n == 0) return 0;
@@ -554,6 +777,17 @@ size_t KvSpill::In::read(void *data, size_t bytes) {
 }
 
 bool KvSpill::In::finish(std::string *err) {
+  if (ram_pinned_) {  // no CRC over host memory: the length is the check
+    const bool whole = off_ == m_.bytes;
+    auto *store = sp_;
+    close();
+    if (!whole) {
+      if (err) *err = "a short read of record " + std::to_string(m_.key);
+      return false;
+    }
+    store->count(&Stats::loads);
+    return true;
+  }
   if (fd_ < 0) {
     if (err) *err = "no spill read in progress";
     return false;
@@ -579,6 +813,15 @@ bool KvSpill::In::finish(std::string *err) {
 }
 
 void KvSpill::In::close() {
+  if (ram_pinned_) {
+    {
+      std::lock_guard<std::mutex> lk(sp_->mu_);
+      if (const auto it = sp_->cat_.find(m_.key); it != sp_->cat_.end() && it->second.readers > 0) --it->second.readers;
+      sp_->read_pinned_ -= std::min<uint64_t>(sp_->read_pinned_, chunks_.size());
+    }
+    chunks_.clear();
+    ram_pinned_ = false;
+  }
   if (fd_ >= 0) {
     ::close(fd_);
     fd_ = -1;
@@ -611,6 +854,14 @@ bool KvSpill::forget(uint64_t key, std::string *path) {
   std::lock_guard<std::mutex> lk(mu_);
   const auto it = cat_.find(key);
   if (it == cat_.end()) return false;
+  if (it->second.ram) {  // arena slots: they go back at once, nothing to unlink (a record being read or demoted stays)
+    if (it->second.readers > 0 || it->second.demoting) return false;
+    if (path) path->clear();
+    st_.ram_bytes -= std::min<uint64_t>(st_.ram_bytes, it->second.m.bytes);
+    ram_free_locked(it->second.chunks);
+    cat_.erase(it);
+    return true;
+  }
   if (path) *path = path_of(it->second.m);
   note_bytes(-static_cast<int64_t>(it->second.m.bytes));
   cat_.erase(it);
@@ -620,7 +871,128 @@ bool KvSpill::forget(uint64_t key, std::string *path) {
 bool KvSpill::erase(uint64_t key) {
   std::string p;
   if (!forget(key, &p)) return false;
-  return ::unlink(p.c_str()) == 0;  // keys are never reused (next_key()), so no record can take this name between the two
+  return p.empty() || ::unlink(p.c_str()) == 0;  // keys are never reused (next_key()), so no record can take this name between the two
+}
+
+// ---- the RAM backend's arena ----
+
+void KvSpill::ram_free_locked(std::vector<uint32_t> &slots) {
+  for (const uint32_t s : slots) free_.push_back(s);
+  slots.clear();
+}
+
+void KvSpill::ram_give_back(std::vector<uint32_t> &slots) {
+  std::lock_guard<std::mutex> lk(mu_);
+  write_pinned_ -= std::min<uint64_t>(write_pinned_, slots.size());
+  ram_free_locked(slots);
+}
+
+void KvSpill::ram_note_evict_locked(const Entry &e, bool demoted) {
+  const uint64_t n = e.chunks.size();
+  const double t = now_s();
+  (e.used ? cs_.evicted_used_chunks : cs_.evicted_unused_chunks) += n;
+  cs_.lifetime_eviction.observe(t - e.ready_s);
+  if (e.used) cs_.idle_before_evict.observe(t - e.demand_s);
+  if (demoted) cs_.demoted_chunks += n;
+  else ++st_.ram_evictions;
+}
+
+bool KvSpill::demote(uint64_t key) {
+  Meta m;
+  std::vector<uint32_t> chunks;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = cat_.find(key);
+    if (it == cat_.end() || !it->second.ram) return false;
+    m = it->second.m;
+    chunks = it->second.chunks;  // not freed while `demoting` is set: nothing else takes a record that is being moved
+  }
+  const auto t0 = Clock::now();
+  Out out;
+  std::string e;
+  if (!out.open(*this, m, &e, /*to_file=*/true)) return false;
+  uint64_t left = m.bytes;
+  for (const uint32_t c : chunks) {
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(left, chunk_));
+    if (!out.write(slot(c), n)) {
+      out.close();
+      return false;
+    }
+    left -= n;
+  }
+  // finish() swaps the catalog entry for the file's and gives the slots back (or, when a reload pinned the record
+  // meanwhile, keeps the record in the arena and drops the file)
+  if (!out.finish(&e)) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  st_.demote_bytes += m.bytes;
+  st_.demote_s += std::chrono::duration<double>(Clock::now() - t0).count();
+  return true;
+}
+
+bool KvSpill::ram_reserve(size_t n, uint64_t keep_a, uint64_t keep_b, std::vector<uint32_t> *out) {
+  bool judged = false;
+  for (;;) {
+    std::vector<uint64_t> moving;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!judged) {  // can it fit at all? Judged once, before any record is given up for it: a request that cannot fit evicts nothing
+        judged = true;
+        uint64_t room = free_.size();
+        for (const auto &[k, e] : cat_)
+          if (e.ram && e.readers == 0 && !e.demoting && k != keep_a && k != keep_b) room += e.chunks.size();
+        if (room < n) return false;
+      }
+      if (free_.size() >= n) {
+        for (size_t i = 0; i < n; ++i) {
+          out->push_back(free_.back());
+          free_.pop_back();
+        }
+        write_pinned_ += n;
+        return true;
+      }
+      // the oldest-written record the arena may give up: not one being read or moved, nor the writer's own companion
+      const auto kept = [&](uint64_t k, const Entry &e) { return !e.ram || e.readers > 0 || e.demoting || k == keep_a || k == keep_b; };
+      auto victim = cat_.end();
+      for (auto it = cat_.begin(); it != cat_.end(); ++it) {
+        if (kept(it->first, it->second)) continue;
+        if (victim == cat_.end() || it->second.seq < victim->second.seq) victim = it;
+      }
+      if (victim == cat_.end()) return false;  // nothing left to give up: the record cannot fit
+      // a KV image and its snapshot are one resume: they go together
+      std::vector<uint64_t> set{victim->first};
+      const auto add = [&](uint64_t k) {
+        const auto p = cat_.find(k);
+        if (k != 0 && p != cat_.end() && !kept(k, p->second) && std::find(set.begin(), set.end(), k) == set.end()) set.push_back(k);
+      };
+      add(victim->second.m.companion);
+      for (const auto &[k, e] : cat_)
+        if (e.m.companion == victim->first) add(k);
+      if (!has_fs()) {
+        for (const uint64_t k : set) {
+          const auto it = cat_.find(k);
+          ram_note_evict_locked(it->second, false);
+          st_.ram_bytes -= std::min<uint64_t>(st_.ram_bytes, it->second.m.bytes);
+          ram_free_locked(it->second.chunks);
+          cat_.erase(it);
+        }
+        continue;
+      }
+      for (const uint64_t k : set) cat_[k].demoting = true;
+      moving = std::move(set);
+    }
+    for (const uint64_t k : moving) {  // outside the lock: these write files
+      if (demote(k)) continue;
+      std::lock_guard<std::mutex> lk(mu_);  // the file could not be written (disk full, the companion gone): the record is dropped
+      const auto it = cat_.find(k);
+      if (it == cat_.end() || !it->second.ram) continue;
+      it->second.demoting = false;
+      if (it->second.readers > 0) continue;
+      ram_note_evict_locked(it->second, false);
+      st_.ram_bytes -= std::min<uint64_t>(st_.ram_bytes, it->second.m.bytes);
+      ram_free_locked(it->second.chunks);
+      cat_.erase(it);
+    }
+  }
 }
 
 void KvSpill::cap_victims_locked(uint64_t keep_key, std::vector<std::string> *gone) {
@@ -631,7 +1003,7 @@ void KvSpill::cap_victims_locked(uint64_t keep_key, std::vector<std::string> *go
   uint64_t keep_partner = 0;
   if (const auto it = cat_.find(keep_key); it != cat_.end()) keep_partner = it->second.m.companion;
   const auto kept = [&](uint64_t k, const Entry &e) {
-    return k == keep_key || (keep_partner != 0 && k == keep_partner) || (keep_key != 0 && e.m.companion == keep_key);
+    return e.ram || k == keep_key || (keep_partner != 0 && k == keep_partner) || (keep_key != 0 && e.m.companion == keep_key);  // (the arena's records are not the directory's)
   };
   const auto evict = [&](std::unordered_map<uint64_t, Entry>::iterator it) {
     gone->push_back(path_of(it->second.m));

@@ -2,13 +2,16 @@
 // (vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py, vllm/v1/kv_offload/tiering/base.py), so that
 // /metrics feeds the same Prometheus series and the same dashboards.
 //
-// The tiers here: the prefix cache's host-RAM snapshots and the pinned offload buffer are the primary side; the file
-// system is the one secondary tier (`fs`). A record is one sequence's state at one position (a recurrent snapshot and the
-// KV image of [0, pos)); it counts as one "chunk" in the tiering counters (design: runs/.../P-bline-port-plan.md §3).
+// The tiers here: the CPU primary tier is a pinned host-RAM pool that retains what the cards give up (vLLM's native
+// backend, --kv-offloading-size); the file system is the one optional secondary tier (`fs`) behind it. A record is one
+// sequence's state at one position (a recurrent snapshot and the KV image of [0, pos)); it counts as one "chunk" in the
+// tiering counters (design: runs/.../P-bline-port-plan.md §3, XK-extensible-kv.md §3 XK4).
 #pragma once
 
 #include <cstdint>
 #include <string>
+
+#include "xenithium/model/kv_cpu_tier_stats.hpp"
 
 namespace xenithium::core {
 
@@ -29,7 +32,12 @@ struct KvOffloadIo {
 // What vllm:kv_offload_config_info carries as labels: the static configuration of this engine's offload tiers.
 struct KvOffloadInfo {
   bool on = false;
-  uint64_t cpu_kv_cache_size_bytes = 0;  // --kv-offloading-size
+  bool ram_on = false;                   // the CPU primary tier is on
+  bool fs_on = false;                    // the file-system tier is on
+  uint64_t cpu_kv_cache_size_bytes = 0;  // --kv-offloading-size (the pool's slots, in bytes)
+  uint64_t cpu_num_chunks = 0;           // the pool's slots
+  int64_t cpu_blocks_per_chunk = 0;      // 0: a record is not block-addressed (a slot is a run of bytes, not of KV blocks)
+  int64_t cpu_kv_cache_size_tokens = -1; // KV tokens the pool holds (its bytes over the cards' bytes per token); -1 = unknown
   std::string tier_type = "fs";          // the secondary tier's type
   std::string access_mode = "readwrite";
   int n_read_threads = 0, n_write_threads = 0;  // as configured (vLLM's names; see the settings catalog for what applies)
