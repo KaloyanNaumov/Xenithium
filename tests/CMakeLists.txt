@@ -65,6 +65,7 @@ xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a KV offlo
 xenithium_test(kv-offload-metrics-host LIBS xenithium_serve)  # /metrics names KV offloading as vLLM does: the exact series list, types, the tier label, TRANSFER_SIZE_BUCKETS, the config info
 xenithium_test(kv-offload-config-host LIBS xenithium_model)  # --kv-offloading-size / --kv-transfer-config: vLLM's JSON subset, the size alone = the CPU tier (size + fs = both), the host-memory check with its numbers, closed keys, the directory rules
 xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
+xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call (XEN_QWEN38_PF_MERGE): the lane planner, its budget sweep, its refusals, and a toy hybrid model run merged vs solo bit for bit
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD

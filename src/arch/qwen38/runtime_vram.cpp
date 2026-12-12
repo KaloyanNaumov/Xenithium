@@ -20,6 +20,7 @@
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/util/fused.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -108,6 +109,8 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
 }
 
 bool prefill_owner_rows(const ModelOptions &opt, int cards) { return cards == kMaxCards || (cards == 2 && opt.prefill_owner_rows_tp2); }
+
+bool prefill_merge_lanes(const ModelOptions &opt, int cards) { return cards == kMaxCards && opt.moe_tp && util::env_flag("XEN_QWEN38_PF_MERGE"); }
 
 bool pf_gdn_owner_on(const Config &cfg, const ModelOptions &opt, int cards) {
   return prefill_owner_rows(opt, cards) && opt.moe_tp && opt.prefill_dense_a8 && opt.prefill_dense_a8_row && !opt.calib && gdn_qkvz_int8(cfg, opt);
@@ -264,7 +267,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.ids = rows * 4;
   z.calib_tmp = rows * static_cast<size_t>(d.hc.streams) * 4;
   z.words = (rows / kPfSliceRows + 1) * k::kSegRec * 4;
-  z.lane_words = (rows / kPfSliceRows + 1 + kPfLanesMax) * k::kSegRec * 4;  // (a lane's last slice may be short)
+  z.lane_words = (rows / kPfSliceRows + 1 + kPfLaneBufs) * k::kSegRec * 4;  // (a lane's last slice may be short)
   z.hc_xn = rows * W * 2;
   z.hc_s = rows * static_cast<size_t>(d.hc.lowrank) * 2;
   z.hc_gate = rows * W * 4;
@@ -327,13 +330,17 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.gdn_partial = g.partial * 4;
   if (d.cards > 1) {  // one card has no split sum; four: a quarter per card
     z.pair_inbox = k::pair_rows_wire_words(R, cfg.hidden, d.cards) * 4;
-    z.lanes = kPfLanesMax;
+    z.lanes = prefill_merge_lanes(opt, d.cards) ? kPfLaneBufs : kPfLanesMax;
+    if (z.lanes > kPfLanesMax) {  // a merged call's lane carries one short prompt: a smaller recv / stage
+      z.merge_recv = k::pair_split_recv_elems(pfm::kSegMax, cfg.hidden, d.cards) * sizeof(float);
+      if (opt.prefill_wire_bf16) z.merge_stage = k::pair_split_stage_elems(pfm::kSegMax, cfg.hidden, d.cards) * 2;
+    }
     z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards) * sizeof(float);
     z.split_flags = k::kPairSplitFlagBytes;
     if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards) * 2;  // the peer's rows as bf16
     z.split_seq_tab = k::kPairSplitSeqTabBytes;
     if (opt.prefill_graphs) z.graph_flag_sets = kPfFlagSetStride * kPfGraphsMax;
-    if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = kPfLanesMax, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
+    if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = z.lanes, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
   }
   const kernels::QsaShape qsh = on_card(d.qsa, card);
   const size_t rr = rows + kQsaRowsScratchPad, B = k::kQsaRowsBatch;
@@ -381,9 +388,9 @@ size_t PrefillBytes::scratch_bytes() const {
   sum += kScanWk * buf(scan_wk) + buf(scan_mt) + buf(scan_uv) + buf(scan_gc) + kGdnOut * buf(gdn_o) + buf(gdn_partial);
   if (lanes > 0) {
     // lane 0 is pf.split (floored like the chunk buffers); the later lanes' recv and stage are allocated as they are
-    const size_t later = static_cast<size_t>(lanes - 1);
-    sum += pair_inbox + buf(split_recv) + later * split_recv + static_cast<size_t>(lanes) * split_flags + buf(split_seq_tab) + graph_flag_sets;
-    if (split_stage > 0) sum += buf(split_stage) + later * split_stage;
+    const size_t later = static_cast<size_t>(std::min(lanes, kPfLanesMax) - 1), merged = static_cast<size_t>(std::max(lanes - kPfLanesMax, 0));
+    sum += pair_inbox + buf(split_recv) + later * split_recv + merged * merge_recv + static_cast<size_t>(lanes) * split_flags + buf(split_seq_tab) + graph_flag_sets;
+    if (split_stage > 0) sum += buf(split_stage) + later * split_stage + merged * merge_stage;
     sum += static_cast<size_t>(sel_lanes) * sel_flags;
   }
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_attn) + buf(qsa_partial) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_sel) + buf(qsa_sel_n) + buf(qsa_part);

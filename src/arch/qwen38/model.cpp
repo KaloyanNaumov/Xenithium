@@ -672,6 +672,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         cards_[static_cast<size_t>(c)]->pf.split.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.split.flags;
       }
   }
+  // XEN_QWEN38_PF_MERGE=1 (four cards, expert TP): one prefill call may carry several sequences, one lane each (pf_merge.hpp);
+  // XEN_QWEN38_PF_FUSED=1 runs them in a few group lanes (XEN_QWEN38_PF_FUSED_LANES: how many)
+  pf_merge_ = prefill_merge_lanes(opt, nc_);
+  pf_fused_ = pf_merge_ && util::env_flag("XEN_QWEN38_PF_FUSED");
+  if (const auto fl = util::env_int("XEN_QWEN38_PF_FUSED_LANES")) pf_fused_lanes_ = static_cast<int>(std::clamp<long long>(*fl, 0, pfm::kMaxGroups));
+  if (pf_fused_) std::fprintf(stderr, "qwen38 model: XEN_QWEN38_PF_FUSED=1: merged prefill calls run in %s group lanes\n", pf_fused_lanes_ ? std::to_string(pf_fused_lanes_).c_str() : "1");
+  const int pf_lanes_wired = pf_merge_ ? kPfLaneBufs : kPfLanesMax;  // the lanes the cards' split buffers are wired for
   // The split sums' buffers per prefill lane. Lane 0 is pf.split; each later lane has its own recv and
   // flag lines (and bf16 stage), because its copies are in flight while the lane before it computes.
   for (int c = 0; c < nc_ && nc_ > 1; ++c) {
@@ -688,11 +695,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     for (int j = 1; j < pz.lanes; ++j) {
       k::PairSplit &s = K.pf.lane[j];
       s = K.pf.split;
-      s.recv = static_cast<float *>(zeroed(pz.split_recv));
+      if (j >= kPfLanesMax) s.rows_max = pfm::kSegMax;  // a merged call's lane carries one short prompt: a smaller recv / stage
+      s.recv = static_cast<float *>(zeroed(j >= kPfLanesMax ? pz.merge_recv : pz.split_recv));
       s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.split_flags));
       K.mem.push_back(s.flags);
       q.memset(s.flags, 0, pz.split_flags);
-      if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(pz.split_stage));
+      if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(j >= kPfLanesMax ? pz.merge_stage : pz.split_stage));
     }
     for (int j = 0; j < pz.sel_lanes; ++j) {  // rows by owner: the selection's flag lines (copies only: no recv)
       k::PairSplit &s = K.pf.sel[j];
@@ -704,7 +712,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
   }
   for (int c = 0; c < nc_ && nc_ > 1; ++c)
-    for (int j = 1; j < kPfLanesMax; ++j) {
+    for (int j = 1; j < pf_lanes_wired; ++j) {
       k::PairSplit &s = cards_[static_cast<size_t>(c)]->pf.lane[j];
       if (nc_ == 2) {
         s.peer_recv = cards_[static_cast<size_t>(1 - c)]->pf.lane[j].recv;
@@ -717,7 +725,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   // the selection's lines (pz.sel_lanes: rows by owner): two cards write the peer's, four each other card's
   for (int c = 0; c < nc_ && nc_ > 1; ++c)
-    for (int j = 0; j < kPfLanesMax; ++j) {
+    for (int j = 0; j < pf_lanes_wired; ++j) {
       k::PairSplit &s = cards_[static_cast<size_t>(c)]->pf.sel[j];
       if (nc_ == 2) s.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.sel[j].flags;
       for (int d = 0; d < nc_ && nc_ == kMaxCards; ++d) s.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
