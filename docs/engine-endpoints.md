@@ -254,3 +254,31 @@ end running requests: whoever drains it stops it (the console's launcher when id
   `xenithium:cjk_mask_requests_total`, `xenithium:cjk_mask_off_total{rule="explicit|default-off|auto-latest-user-han|auto-asked-chinese|auto-prompt-han"}`
   and the gauge `xenithium:cjk_mask_denied_ids`; the log names the rule of an unmasked request (never its text), at most five lines per ten seconds.
   With the mask off at the launch the field is checked and ignored.
+
+## vLLM names
+
+Where this engine has a native name, it stays the canonical one and vLLM's is accepted with the same meaning; a name that
+is new on this engine is vLLM's; metrics keep vLLM's series names (one name per series, no duplicates); where the meaning
+differs there is no alias. Two spellings of one setting or field in one command line, settings file, environment or
+request are refused, naming both. Only the names this engine's clients and serving definitions use are aliased.
+
+| native | vLLM spelling, same meaning |
+| --- | --- |
+| `--slots` | `--max-num-seqs` |
+| `--context` | `--max-model-len` (a plain token count: no `32k`) |
+| `--tp` | `--tensor-parallel-size`, `-tp` |
+| request `cjk_mask` | `vllm_xargs.cjk_mask` |
+| request `guided_json` | `structured_outputs.json` |
+| request `guided_choice` | `structured_outputs.choice` |
+
+The flag aliases show beside the native flag in `--help` and in `server-env.md`; the explicit command line prints the
+native one. A request with both spellings gets 400, `"cjk_mask and vllm_xargs.cjk_mask are the same request field: send
+one"`. The names that are already vLLM's (`--served-model-name`, `--chat-template`, `--host`, `--port`, `--model`,
+`top_k`, `min_p`, `repetition_penalty`, `logprobs`, `prompt_logprobs`, `return_tokens_as_token_ids`,
+`chat_template_kwargs`, `reasoning_effort`, `thinking_token_budget`) need no alias.
+
+Not aliased, the meaning differs: `--kv-cache-dtype` (vLLM's dtypes, not `--kv`'s layouts), `--max-num-batched-tokens` (a
+step's token budget; `--prefill-chunk` is the prompt chunk), `--enable-prefix-caching` (a block cache; `--prefix-cache`
+keeps sequence-state snapshots), `--scheduling-policy` (`--queue-policy fifo|sjf`), `--api-key` (`--api-keys-file`,
+`--admin-token`), `--allowed-origins` (a list; `--cors-origin` is one origin), `--language-model-only` (`--vision 0`),
+`--speculative-config` (the drafter flags).

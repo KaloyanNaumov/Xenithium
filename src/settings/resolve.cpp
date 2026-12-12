@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <set>
 
 #include "paths.hpp"
@@ -165,6 +166,7 @@ class Resolver {
   // A file's lines into `layer`: catalog keys (a former key with a notice), the pointer; every other line is passed
   // through to the server's environment (an unknown XEN_ key with a notice).
   void read_file_into(Layer &layer, const std::string &path, LayerKind kind, bool pass_other_lines) {
+    std::map<std::string, std::string> spelled;  // setting id -> the key the file used first
     for (const EnvFile::Entry &e : EnvFile::read(path).entries()) {
       const Origin origin{.layer = kind, .file = path, .line = e.line};
       if (e.key == kModelFileKey || e.key == kExplicitPresetKey) {
@@ -172,8 +174,12 @@ class Resolver {
         continue;
       }
       if (const Setting *s = catalog().find(e.key)) {
-        if (s->id() != e.key)
+        if (s->has_former_key(e.key))
           notice("file.former-key", e.key, path + ":" + std::to_string(e.line) + ": " + e.key + " is now " + std::string(s->id()));
+        if (const std::string both = both_spellings(spelled, *s, e.key); !both.empty()) {
+          error("file.alias-both", std::string(s->id()), path + ":" + std::to_string(e.line) + ": " + both);
+          continue;
+        }
         layer.values[std::string(s->id())] = {e.value, origin};
         continue;
       }
@@ -196,15 +202,33 @@ class Resolver {
     read_file_into(file_, relative(path), LayerKind::settings_file, true);
   }
 
+  // The refusal text when `key` and the key the layer used before for the same setting are two spellings of it (one of them an
+  // alias: a former key beside its new name has always let the later line win); empty = fine. Records the spelling.
+  static std::string both_spellings(std::map<std::string, std::string> &spelled, const Setting &s, const std::string &key) {
+    const auto [at, fresh] = spelled.try_emplace(std::string(s.id()), key);
+    if (fresh || at->second == key || !(s.has_alias_key(key) || s.has_alias_key(at->second))) return {};
+    return at->second + " and " + key + " are two spellings of one setting (" + std::string(s.label) + "): give one";
+  }
+
   void read_environment() {
+    std::map<std::string, std::string> spelled;
     for (const auto &[k, v] : in_.environment) {
       if (k == kModelFileKey) caller_pointer_ = v;
-      if (const Setting *s = catalog().find(k); s && k.starts_with("XEN_"))
+      if (const Setting *s = catalog().find(k); s && (k.starts_with("XEN_") || s->has_alias_key(k))) {
+        if (const std::string both = both_spellings(spelled, *s, k); !both.empty()) {
+          error("env.alias-both", std::string(s->id()), "environment: " + both);
+          continue;
+        }
         env_.values[std::string(s->id())] = {v, Origin{.layer = LayerKind::environment}};
+      }
     }
   }
 
   void read_flags() {
+    if (const std::optional<std::string> both = catalog().spelling_conflict(in_.args)) {
+      error("flag.alias-both", "", *both);
+      return;
+    }
     for (size_t i = 0; i < in_.args.size(); ++i) {
       const std::string &a = in_.args[i];
       const Setting *s = catalog().find_flag(a);

@@ -70,6 +70,8 @@ Value snapshot_entry(const Catalog &cat, const Setting &s) {
   if (s.file == FileScope::model) o.set("file", Value::string("model"));
   if (s.path != PathRole::none) o.set("path", Value::string(path_role_name(s.path)));
   if (!s.former_keys.empty()) o.set("former_keys", string_array(s.former_keys));
+  if (!s.flag_aliases.empty()) o.set("flag_aliases", string_array(s.flag_aliases));
+  if (!s.key_aliases.empty()) o.set("key_aliases", string_array(s.key_aliases));
   return o;
 }
 
@@ -96,6 +98,7 @@ std::string help_text(bool all) {
       }
       if (&s != cat.find_flag(s.flag)) continue;  // a flag two runtimes' keys share: once
       std::string line = "  " + std::string(s.flag);
+      for (const std::string_view alias : s.flag_aliases) line += ", " + std::string(alias);  // vLLM's spelling, the same setting
       if (!s.presence_flag) line += " " + std::string(s.value_hint.empty() ? "VALUE" : s.value_hint);
       // the binary's own default (a settings file's default words, XEN_HOT_RANK auto, are the resolver's)
       const std::string def = s.bound() ? s.bind.get(serve::Options{}) : cat.default_of(s);

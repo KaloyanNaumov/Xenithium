@@ -17,6 +17,11 @@ constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
 constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
+// vLLM's names for the same settings (decision D4: ours stay canonical): --max-num-seqs is the cap on sequences decoded at
+// once, --max-model-len the longest prompt plus answer, --tensor-parallel-size / -tp the card count.
+constexpr std::string_view kSlotsAliases[] = {"--max-num-seqs"};
+constexpr std::string_view kContextAliases[] = {"--max-model-len"};
+constexpr std::string_view kTpAliases[] = {"--tensor-parallel-size", "-tp"};
 constexpr Choice kKvPoolTokensChoices[] = {{"auto", "auto (sized for the model)"}};
 constexpr std::string_view kKvPoolTokensWords[] = {"auto"};
 constexpr RefusedValue kKvPoolTokensRefused[] = {{"0", "auto or a token count (0, a fixed context per slot, was removed: the slots share the pool)"}};
@@ -57,7 +62,10 @@ constexpr Setting kEntries[] = {
          "grows with the slots, up to 4 contexts.\n"
          "\n"
          "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 "
-         "GiB of VRAM per card."},
+         "GiB of VRAM per card.\n"
+         "\n"
+         "vLLM: `--max-num-seqs` means the same and is accepted.",
+     .flag_aliases = kSlotsAliases},
     {.key = "XEN_CONTEXT", .flag = "--context", .label = "Max context", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 256, .choices = kContextChoices}, .bind = bind<&serve::Options::context>(), .unit = "tokens", .value_hint = "N",
      .moves_memory = true, .stub_reads = true,
@@ -71,7 +79,10 @@ constexpr Setting kEntries[] = {
          "- flint needs no YaRN.\n"
          "\n"
          "Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that "
-         "does."},
+         "does.\n"
+         "\n"
+         "vLLM: `--max-model-len` means the same and is accepted; the value is a plain token count (no `32k`).",
+     .flag_aliases = kContextAliases},
     {.key = "XEN_TP", .flag = "--tp", .label = "Cards (tensor parallel)", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kTpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4", .needs = {Capability::dense_runtime_cards},
      .moves_memory = true, .file = FileScope::model,
@@ -82,7 +93,8 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (2): + decode speed, + prompt reading speed, + KV pool.\n"
          "Takes (2): - both cards.\n"
-         "KV context: with one card the whole model sits on it, so far fewer KV tokens fit."},
+         "KV context: with one card the whole model sits on it, so far fewer KV tokens fit.",
+     .flag_aliases = kTpAliases},  // the flag is shared with XEN_Q38_TP, which carries the note
     {.key = "XEN_CARD", .flag = "--card", .label = "TP1 card", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 7, .choices = kCardChoices}, .bind = bind<&serve::Options::card>(), .value_hint = "N",
      .needs = {Capability::dense_runtime_cards},
@@ -126,7 +138,10 @@ constexpr Setting kEntries[] = {
          "Takes (4): - all four cards. No CPU expert path (nothing is cold).\n"
          "Gives (1): + a free card for a second server.\n"
          "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
-         "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
+         "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it.\n"
+         "\n"
+         "vLLM: `--tensor-parallel-size` and `-tp` mean the same and are accepted.",
+     .flag_aliases = kTpAliases},
     {.key = "XEN_Q38_CARD", .flag = "--card", .label = "TP1 card", .group = Group::capacity, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 7, .choices = kQ38CardChoices}, .bind = bind<&serve::Options::card>(), .value_hint = "N",
      .needs = {Capability::moe_runtime_cards},

@@ -3,6 +3,7 @@
 #include "xenithium/settings/catalog.hpp"
 
 #include <array>
+#include <map>
 
 #include "catalog/entries.hpp"
 
@@ -68,17 +69,29 @@ Catalog::Catalog() {
 
 const Setting *Catalog::find(std::string_view id) const {
   for (const Setting &s : entries_) {
-    if (s.id() == id) return &s;
-    for (const std::string_view former : s.former_keys)
-      if (former == id) return &s;
+    if (s.id() == id || s.has_alias_key(id) || s.has_former_key(id)) return &s;
   }
   return nullptr;
 }
 
 const Setting *Catalog::find_flag(std::string_view flag) const {
   for (const Setting &s : entries_)
-    if (!s.flag.empty() && s.flag == flag) return &s;
+    if (s.has_flag(flag)) return &s;
   return nullptr;
+}
+
+std::optional<std::string> Catalog::spelling_conflict(std::span<const std::string> args) const {
+  std::map<const Setting *, std::string_view> seen;  // the setting -> the spelling the line used first
+  for (size_t i = 0; i < args.size(); ++i) {
+    const Setting *s = find_flag(args[i]);
+    if (!s) continue;  // unknown: the flag parser names it
+    const auto [at, fresh] = seen.try_emplace(s, args[i]);
+    if (!fresh && at->second != args[i])
+      return std::string(at->second) + " and " + std::string(args[i]) + " are two spellings of one setting (" + std::string(s->label) +
+             "): give one";
+    if (!s->presence_flag) ++i;  // its value
+  }
+  return std::nullopt;
 }
 
 std::string Catalog::default_of(const Setting &s) const {

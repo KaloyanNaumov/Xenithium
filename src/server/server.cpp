@@ -42,6 +42,7 @@
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/responses.hpp"
+#include "xenithium/server/vllm_compat.hpp"
 #include "xenithium/text/han_mask.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
@@ -1964,6 +1965,10 @@ struct Server::Impl final : core::EventSink {
     ApiError err;
     int& n = p.n;
     if (!check_request(r, chat, n, err)) return send_error(err);
+    // vLLM names: one field in both of its spellings is refused (not a silent precedence)
+    if (const auto dup = compat::duplicate_spelling(r))
+      return send_error({400, std::string(dup->native) + " and " + std::string(dup->vllm) + " are the same request field: send one",
+                         "BadRequestError", std::string(dup->native)});
 
     bool& stream = p.stream;
     bool& include_usage = p.include_usage;

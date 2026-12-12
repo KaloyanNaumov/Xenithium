@@ -187,6 +187,7 @@ int resolve_settings(const Modes &m, char **argv, serve::Options &o, Provenance 
 int parse(int argc, char **argv, serve::Options &o, std::vector<std::string> &command_line, Provenance &provenance) {
   Modes m;
   if (const int rc = split(argc, argv, m); rc >= 0) return rc;
+  if (const std::optional<std::string> both = st::catalog().spelling_conflict(m.flags)) return refuse(*both);  // a flag and its vLLM alias
   if (!m.settings && (m.print_command || m.explain)) return refuse("--print-command and --explain read the layers of --settings FILE (\"\" = none)");
   if (const int rc = m.settings ? resolve_settings(m, argv, o, provenance) : parse_flags(m.flags, o); rc >= 0) return rc;
   o.plan = m.plan;

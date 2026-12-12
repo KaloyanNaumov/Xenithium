@@ -4362,8 +4362,8 @@ void test_cjk_mask(const std::string &tokdir) {
     expect(ask(s, "/v1/chat/completions", chat_body(asked, "\"cjk_mask\":\"on\""), st) == 1, "cjk mask: a word spelling");
     expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":0"), st) == 0, "cjk mask: 0");
     expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"vllm_xargs\":{\"cjk_mask\":false}"), st) == 0, "cjk mask: vllm_xargs.cjk_mask");
-    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"vllm_xargs\":{\"cjk_mask\":false},\"cjk_mask\":true"), st) == 0,
-           "cjk mask: vllm_xargs first, as the vLLM line reads it");
+    expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"vllm_xargs\":{\"cjk_mask\":false},\"cjk_mask\":true"), st) == -1 && st == 400,
+           "cjk mask: both spellings in one request get 400 (they are the same field), not a silent precedence");
     expect(ask(s, "/v1/chat/completions", chat_body(bg, "\"cjk_mask\":null"), st) == 1, "cjk mask: null = absent");
     for (const char *bad : {"\"cjk_mask\":\"maybe\"", "\"cjk_mask\":2", "\"cjk_mask\":[true]", "\"vllm_xargs\":{\"cjk_mask\":\"x\"}"}) {
       const int flag = ask(s, "/v1/chat/completions", chat_body(bg, bad), st);
@@ -4391,7 +4391,7 @@ void test_cjk_mask(const std::string &tokdir) {
     };
     expect(count_of("xenithium:cjk_mask_requests_total{model_name=\"test-model\"}") == 10, "cjk mask: /metrics counts the masked requests (" +
                                                                                                   std::to_string(count_of("xenithium:cjk_mask_requests_total{model_name=\"test-model\"}")) + ")");
-    expect(count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"explicit\"}") == 5 &&
+    expect(count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"explicit\"}") == 4 &&  // (the request that gave both spellings is refused, not counted)
                count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-latest-user-han\"}") == 1 &&
                count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-asked-chinese\"}") == 2 &&
                count_of("xenithium:cjk_mask_off_total{model_name=\"test-model\",rule=\"auto-prompt-han\"}") == 1 &&
@@ -6352,6 +6352,46 @@ void test_model_alias(const std::string &tokdir) {
          "alias: without aliases only the served name is listed and accepted");
 }
 
+// vLLM's names over HTTP (decision D4), on the stub engine: a request field in both of its spellings gets 400 naming both, on
+// each endpoint; either spelling alone is served.
+void test_vllm_compat(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubEngine stub(console_stub(tok, 1, 2));
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const int port = r.srv->port();
+  const auto ask = [&](const std::string &extra, const std::string &path = "/v1/chat/completions") {
+    const std::string body = path == "/v1/completions" ? "{\"prompt\":\"Hello\",\"max_tokens\":3" + (extra.empty() ? "" : "," + extra) + "}"
+                                                         : kChatBody + ",\"max_tokens\":3" + (extra.empty() ? "" : "," + extra) + "}";
+    return raw_call(r.srv->port(), "POST", path, {}, body);
+  };
+  const auto message = [](const RawReply &x) { return str_at(json_of(x), {"error", "message"}); };
+  const auto param = [](const RawReply &x) { return str_at(json_of(x), {"error", "param"}); };
+  const auto names = [&](const RawReply &x, std::initializer_list<const char *> words) {
+    const std::string m = message(x);
+    return std::all_of(words.begin(), words.end(), [&](const char *w) { return m.find(w) != std::string::npos; });
+  };
+
+  // a field in both spellings
+  const RawReply d1 = ask("\"cjk_mask\":true,\"vllm_xargs\":{\"cjk_mask\":true}");
+  expect(d1.status == 400 && names(d1, {"cjk_mask", "vllm_xargs.cjk_mask"}) && param(d1) == "cjk_mask",
+         "vllm names: cjk_mask and vllm_xargs.cjk_mask together get 400 naming both, even with equal values");
+  const RawReply d2 = ask("\"guided_json\":{\"type\":\"object\"},\"structured_outputs\":{\"json\":{\"type\":\"object\"}}");
+  expect(d2.status == 400 && names(d2, {"guided_json", "structured_outputs.json"}), "vllm names: guided_json and structured_outputs.json together get 400 naming both");
+  const RawReply d3 = ask("\"guided_choice\":[\"a\",\"b\"],\"structured_outputs\":{\"choice\":[\"a\",\"b\"]}");
+  expect(d3.status == 400 && names(d3, {"guided_choice", "structured_outputs.choice"}), "vllm names: guided_choice and structured_outputs.choice together get 400 naming both");
+  expect(ask("\"vllm_xargs\":{\"cjk_mask\":true}").status == 200 && ask("\"cjk_mask\":true").status == 200 &&
+             ask("\"structured_outputs\":{\"choice\":[\"a\",\"b\"]}").status == 200 && ask("\"guided_choice\":[\"a\",\"b\"]").status == 200,
+         "vllm names: either spelling alone is served");
+  expect(ask("\"cjk_mask\":null,\"vllm_xargs\":{\"cjk_mask\":true}").status == 200, "vllm names: a null spelling is not given");
+  expect(ask("\"cjk_mask\":true,\"vllm_xargs\":{\"cjk_mask\":true}", "/v1/completions").status == 400, "vllm names: the same refusal on /v1/completions");
+  const RawReply d4 = raw_call(port, "POST", "/v1/responses", {}, "{\"input\":\"hi\",\"max_output_tokens\":4,\"cjk_mask\":true,\"vllm_xargs\":{\"cjk_mask\":true}}");
+  expect(d4.status == 400 && names(d4, {"cjk_mask", "vllm_xargs.cjk_mask"}), "vllm names: the same refusal on /v1/responses");
+}
+
 // The generation trace: "xenithium": {"trace": true} on a chat stream: the drafts and the model's own token of each
 // step in chunks of their own, each with {step, drafted, accepted, source, logprob, t_ms}; the text and usage are the
 // same as without it; a level string or a non-object gets 400; off by default adds nothing.
@@ -6466,6 +6506,7 @@ int main() {
   test_stop_wait();
   test_api_keys(dir);
   test_model_alias(dir);
+  test_vllm_compat(dir);
   test_trace(dir);
   test_sse_keepalive(dir);
   std::filesystem::remove_all(dir);
