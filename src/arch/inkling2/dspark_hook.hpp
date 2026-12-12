@@ -32,7 +32,13 @@ class DsparkHook final : public DraftHook {
   int depth() const override { return ds::kMaxDrafts; }
   void reset() override { drafter_.rollback(0); }
   void commit(int64_t pos, const Taps &taps, int rows) override;
+  // With adaptive depth on, the drafts are cut to the depth DsparkDepthPolicy chooses from their confidences.
   std::vector<int32_t> draft(int32_t anchor, int64_t pos, int depth) override;
+  void verified(int T, double seconds, int accepted) override;
+
+  // The server's adaptive depth (as --bench-draft's): times the verify windows T = 1..8 on `target` (state at position
+  // 0 is overwritten: call it before the first sequence), then draft() returns the policy's depth.
+  void adapt_depth(Model &target);
 
   const DsparkDraftResult &last() const { return last_; }
 
@@ -44,6 +50,9 @@ class DsparkHook final : public DraftHook {
   int64_t tap_stride_ = 0;
   int rows_max_ = 0;
   DsparkDraftResult last_;
+  bool adaptive_ = false;
+  DsparkDepthPolicy policy_;
+  int used_ = 0;  // drafts the last draft() returned
 };
 #endif
 

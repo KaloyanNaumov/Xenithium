@@ -1,5 +1,5 @@
-// Xenithium · Inkling 2 Mini's serving backend (arch inkling2): one card (--tp 1, --card N), one sequence at a time,
-// plain decode. The model reads the pack that the folder's config.json names (arch.hpp). Prompts run as forward calls of
+// Xenithium · Inkling 2 Mini's serving backend (arch inkling2): one card (--tp 1, --card N) or two (--tp 2: cards 0 and 1,
+// tensor parallel), one sequence at a time. The model reads the pack that the folder's config.json names (arch.hpp). Prompts run as forward calls of
 // up to Model::max_rows() rows, --prefill-chunk tokens per engine call. A decode step is one row. Sampling runs on the
 // host from the FP32 softcapped logits of the working vocabulary. No drafter yet: Session 3B attaches DSpark through
 // StepAdapter::set_draft_hook (step_model.hpp). Decode and verify can replay step graphs. No prefix cache, no vision.
@@ -36,9 +36,8 @@ constexpr int64_t kContextMin = 1024;      // the sliding window (Model::open)
 
 // The server's settings as the model's options. Throws serve::OptionError for a setting this arch cannot honour.
 ModelOptions model_options(const serve::Options &o) {
-  if (o.tp != 1)
-    throw serve::OptionError(option_rule(), "--tp " + std::to_string(o.tp) + ": arch inkling2 runs on one card for now. Set --tp 1 (and --card N). "
-                                            "The two-card TP2 and hybrid splits are Step 4");
+  if (o.tp != 1 && o.tp != 2)
+    throw serve::OptionError(option_rule(), "--tp " + std::to_string(o.tp) + ": arch inkling2 runs on one card (--tp 1, --card N) or on cards 0 and 1 (--tp 2)");
   if (!o.mtp.empty() && o.mtp != "dspark" && o.mtp != "dspark-bf16" && o.mtp != "dspark-exhaustive")
     throw serve::OptionError(option_rule(), "--mtp " + o.mtp + ": arch inkling2 drafts with the pack's DSpark: --mtp dspark (Q8_0 blocks, screen head), "
                                             "dspark-bf16 (BF16 blocks) or dspark-exhaustive (exhaustive head)");
@@ -51,6 +50,8 @@ ModelOptions model_options(const serve::Options &o) {
                                             " positions (32,768 B of global KV per position)");
   ModelOptions mo;
   mo.card = o.card;
+  mo.tp = o.tp;
+  if (o.tp == 2) mo.cards = {0, 1};
   mo.context = static_cast<int>(o.context);
   mo.max_rows = kModelRows;
   mo.host_threads = o.threads;
@@ -68,7 +69,8 @@ class Backend final : public serve::Backend {
     cfg_.apply_pack(model_->pack());
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "server: model loaded in %.1f s (%s; pack %s); 1 slot x %d positions; working vocab %d, eos %d, pad %d\n", load_s,
-                 mo.host_reference ? "CPU reference, XEN_INKLING2_HOST_REF=1" : ("TP1, card " + std::to_string(mo.card)).c_str(), cfg_.basalt_path.c_str(),
+                 mo.host_reference ? "CPU reference, XEN_INKLING2_HOST_REF=1" : (mo.tp == 2 ? std::string("TP2, cards 0 and 1") : "TP1, card " + std::to_string(mo.card)).c_str(),
+                 cfg_.basalt_path.c_str(),
                  model_->context(), model_->vocab(), static_cast<int>(model_->eos()), static_cast<int>(model_->pad()));
     const int chunk = o_.prefill_chunk > 0 ? o_.prefill_chunk : kDefaultPrefillChunk;
     adapter_ = make_step_model(*model_, chunk);
@@ -78,9 +80,10 @@ class Backend final : public serve::Backend {
     if (mo.dspark) {
       hook_ = std::make_unique<DsparkHook>(*model_, o_.mtp == "dspark-bf16" ? DsparkBlockQuant::Bf16 : DsparkBlockQuant::Q8_0,
                                            o_.mtp == "dspark-exhaustive" ? DsparkHeadMode::Exhaustive : DsparkHeadMode::Screen);
+      if (!mo.host_reference) hook_->adapt_depth(*model_);
       adapter_->set_draft_hook(hook_.get());
-      std::fprintf(stderr, "server: speculative decoding with DSpark (--mtp %s): up to %d drafts, verify windows of up to %d rows\n", o_.mtp.c_str(),
-                   hook_->depth(), kVerifyRowsMax);
+      std::fprintf(stderr, "server: speculative decoding with DSpark (--mtp %s): up to %d drafts, %s, verify windows of up to %d rows\n", o_.mtp.c_str(),
+                   hook_->depth(), mo.host_reference ? "fixed depth" : "adaptive depth (DsparkDepthPolicy, verify times measured at load)", kVerifyRowsMax);
     } else {
       std::fprintf(stderr, "server: speculative decoding off (--mtp dspark turns on the pack's DSpark drafter)\n");
     }

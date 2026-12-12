@@ -67,7 +67,8 @@ struct Args {
                "  --model PACK.basalt --kld-base FILE.kld --bench-draft [--dspark-quant bf16|q8] [--dspark-head exhaustive|screen] [--energy-file FILE]\n"
                "      [--draft-prompts DIR (conv.ids, struct.ids, prose.ids: one line of comma-separated chat-templated ids each, as basalt-bench)] [--draft-tokens N]\n"
                "  --model PACK.basalt --make-model-dir DIR\n"
-               "  common: --backend gpu|host  --card N  --no-graph  --trace-kernels (synchronized eager GPU execution)  --context N  --max-rows N  --threads N\n",
+               "  common: --backend gpu|host  --card N  --tp 1|2  --cards A,B (--tp 2; default 0,1)  --no-graph  --trace-kernels (synchronized eager GPU\n"
+               "      execution)  --context N  --max-rows N  --threads N  --energy-file accepts a comma-separated list (one hwmon path per card)\n",
                why);
   std::exit(2);
 }
@@ -93,6 +94,16 @@ Args parse(int argc, char **argv) {
     else if (k == "--verify-width") a.verify_width = std::stoi(val());
     else if (k == "--compare-host") a.compare_host = std::stoi(val());
     else if (k == "--card") a.opt.card = std::stoi(val());
+    else if (k == "--tp") a.opt.tp = std::stoi(val());
+    else if (k == "--cards") {
+      const std::string v = val();
+      a.opt.cards.clear();
+      for (size_t at = 0; at <= v.size();) {
+        const size_t end = std::min(v.find(',', at), v.size());
+        a.opt.cards.push_back(std::stoi(v.substr(at, end - at)));
+        at = end + 1;
+      }
+    }
     else if (k == "--context") a.opt.context = std::stoi(val());
     else if (k == "--max-rows") a.opt.max_rows = std::stoi(val());
     else if (k == "--threads") a.opt.host_threads = std::stoi(val());
@@ -125,6 +136,10 @@ Args parse(int argc, char **argv) {
   if (a.verify_width < 1 || a.verify_width > 8) usage("--verify-width takes 1..8");
   if (a.make_model_dir.empty() && a.kld_base.empty()) usage("--kld-base is required");
   if (a.profile && !a.bench) usage("--profile needs --bench");
+  if (a.opt.tp != 1 && a.opt.tp != 2) usage("--tp takes 1 or 2");
+  if (a.opt.tp == 2 && a.opt.cards.empty()) a.opt.cards = {0, 1};
+  if (a.opt.tp == 2 && (a.opt.cards.size() != 2 || a.opt.cards[0] == a.opt.cards[1])) usage("--tp 2 takes two different cards: --cards A,B");
+  if (a.opt.tp == 1 && !a.opt.cards.empty()) usage("--cards is for --tp 2. One card: --card N");
   if (a.verify_dspark || a.bench_draft) a.opt.dspark = true;
   if (a.bench) a.opt.context = std::max(a.opt.context, a.profile ? 2048 + 256 : 16384 + 256);
   return a;
@@ -287,11 +302,20 @@ int run_compare_host(const Args &a, Model &gpu, const KldFile &kld) {
   return bad ? 1 : 0;
 }
 
-double read_microjoules(const std::string &path) {
-  std::ifstream f(path);
-  double v = 0;
-  if (!(f >> v)) throw std::runtime_error(path + ": cannot read the energy counter");
-  return v;
+// `paths`: one hwmon energy counter, or a comma-separated list (one per card): the sum of their microjoules.
+double read_microjoules(const std::string &paths) {
+  double sum = 0;
+  size_t at = 0;
+  while (at <= paths.size()) {
+    const size_t end = std::min(paths.find(',', at), paths.size());
+    const std::string path = paths.substr(at, end - at);
+    std::ifstream f(path);
+    double v = 0;
+    if (!(f >> v)) throw std::runtime_error(path + ": cannot read the energy counter");
+    sum += v;
+    at = end + 1;
+  }
+  return sum;
 }
 
 // The stage and kernel GPU times of one bench phase, from the in-order queue's profiling timestamps (I2Profile).

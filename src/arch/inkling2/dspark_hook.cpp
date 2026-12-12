@@ -2,6 +2,8 @@
 #include "dspark_hook.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <stdexcept>
 
 namespace xenithium::arch::inkling2 {
@@ -103,11 +105,37 @@ void DsparkHook::commit(int64_t pos, const Taps &taps, int rows) {
 
 std::vector<int32_t> DsparkHook::draft(int32_t anchor, int64_t pos, int depth) {
   std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
   if (!drafter_.draft(anchor, pos, std::clamp(depth, 1, ds::kMaxDrafts), last_, err)) {
     last_.n = 0;
+    used_ = 0;
     return {};
   }
-  return {last_.ids.begin(), last_.ids.begin() + last_.n};
+  used_ = last_.n;
+  if (adaptive_) {
+    policy_.observe_draft(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    used_ = policy_.choose(last_.conf.data(), last_.n, depth);
+  }
+  return {last_.ids.begin(), last_.ids.begin() + used_};
+}
+
+void DsparkHook::verified(int T, double seconds, int accepted) {
+  if (!adaptive_) return;
+  policy_.observe_verify(T, seconds);
+  policy_.observe_accept(last_.conf.data(), std::min(used_, T - 1), accepted);
+}
+
+void DsparkHook::adapt_depth(Model &target) {
+  const std::array<int32_t, kVerifyRowsMax> warm{};
+  Taps taps;
+  for (int T = 1; T <= kVerifyRowsMax; ++T) target.forward_retained(warm.data(), T, 0, T, &taps);  // records the graphs
+  for (int T = 1; T <= kVerifyRowsMax; ++T) {
+    const auto t0 = std::chrono::steady_clock::now();
+    target.forward_retained(warm.data(), T, 0, T, &taps);
+    policy_.observe_verify(T, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
+  target.reset();
+  adaptive_ = true;
 }
 
 }  // namespace xenithium::arch::inkling2

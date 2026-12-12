@@ -20,6 +20,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -44,6 +45,10 @@ class DraftHook {
   virtual void commit(int64_t pos, const Taps &taps, int rows) = 0;
   // Up to `depth` drafts that follow `anchor`, the unconsumed token of position pos.
   virtual std::vector<int32_t> draft(int32_t anchor, int64_t pos, int depth) = 0;
+  // The verify window of T = 1 + drafts rows took `seconds`, and the target accepted `accepted` drafts.
+  virtual void verified(int T, double seconds, int accepted) {
+    (void)T, (void)seconds, (void)accepted;
+  }
 };
 
 class StepAdapter final : public core::StepModel {
@@ -123,14 +128,19 @@ class StepAdapter final : public core::StepModel {
     check_slot(s.slot);
     if (s.parent) throw std::runtime_error("inkling2: a verify segment is a chain, not a tree");
     if (s.rows < 1 || s.rows > kVerifyRowsMax) throw std::runtime_error("inkling2: a verify segment carries 1.." + std::to_string(kVerifyRowsMax) + " rows");
+    const auto t0 = std::chrono::steady_clock::now();
     m_.forward_retained(s.tokens, s.rows, pos_, s.rows, &verify_taps_);
+    verify_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     rows_ = s.rows;
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     if (a.size() != 1) throw std::runtime_error("inkling2: an accept carries one sequence");
     const SpecAccept &x = a[0];
     if (x.n < 1 || x.n > rows_) throw std::runtime_error("inkling2: accept keeps 1.." + std::to_string(rows_) + " rows of the last verify");
-    if (hook_) hook_->commit(pos_, verify_taps_, x.n);
+    if (hook_) {
+      hook_->verified(rows_, verify_s_, x.n - 1);
+      hook_->commit(pos_, verify_taps_, x.n);
+    }
     pos_ += x.n;
     std::vector<std::vector<int32_t>> out(1);
     if (hook_ && x.depth > 0 && x.next) out[0] = hook_->draft(x.next[x.n - 1], pos_, x.depth);
@@ -150,6 +160,7 @@ class StepAdapter final : public core::StepModel {
   int64_t pos_ = 0;
   int rows_ = 0;
   Taps verify_taps_;           // the last verify's taps (valid until the next forward)
+  double verify_s_ = 0;        // the last verify's wall time
   DraftHook *hook_ = nullptr;
   std::function<void()> on_begin_;
 };
