@@ -142,6 +142,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+  mo.dec_owner_rows_tp2 = o.decode_owner_rows;
   mo.ple_read_ahead = o.ple_read_ahead;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg));

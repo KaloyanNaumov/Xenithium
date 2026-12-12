@@ -28,8 +28,7 @@ inline constexpr uint32_t kPairMailEmpty = 0xFFFFFFFFu;
 // recursive doubling: hop 1 with the partner (card ^ 1), hop 2 the pair's sum with the other pair (card ^ 2). Every card
 // writes bf16((p0 + p1) + (p2 + p3)), the same bits on all four whatever the rows or the columns per item. An inbox then
 // holds a slot region per hop (its words x kQuadHops, hop 2's region after hop 1's).
-inline constexpr int kWireCardsMax = 4;
-inline constexpr int kQuadHops = 2;
+inline constexpr int kQuadHops = 2;  // (kWireCardsMax: row_sum.hpp)
 
 // The first timed-out take's record (diagnostics; no cost on a take that succeeds). A host that keeps 16 words at a
 // wire's `error` arms it: error[kWireCapAt] = kWireCapArmed, the words between 0. The first take that times out on that
@@ -53,31 +52,33 @@ struct WireQuad {
 // The slot regions an inbox needs for `cards` cards (1 or 2: one; 4: one per hop).
 inline constexpr int wire_hops(int cards) { return cards == kWireCardsMax ? kQuadHops : 1; }
 
-// ---- a decode step's rows by owner (four cards) --------------------------------------------
+// ---- a decode step's rows by owner (two or four cards) --------------------------------------
 // Work that is the same on every card (qwen38's residual mixers) runs each row of a step on one card,
-// the row's owner: card c owns rows [rows c / 4, rows (c + 1) / 4) (owner_rows; a kernel finds a row's card with
-// row_owner). Two mailbox launches carry it. Both are replay-safe, unlike the prefill's split (whose flag lines hold
+// the row's owner: card c of C owns rows [rows c / C, rows (c + 1) / C) (owner_rows; a kernel finds a row's card with
+// row_owner). C is the wire's card count (OwnerMail::cards: 2 or 4; the default is kWireCardsMax). Two mailbox launches carry it. Both are replay-safe, unlike the prefill's split (whose flag lines hold
 // sequence numbers the host bakes into the launch): every word is its own flag, as in the sums above.
 //   owner sum    pair_reduce on a wire whose `owner` is on (the decode MoE's combine likewise): a card stores its fp32
 //                partial of each row it does not own into the owner's inbox slot [parity][source card][the owner's row],
-//                the owner takes its three sources and writes bf16((p0 + p1) + (p2 + p3)) - the four-card mailbox's order
-//                and bits - for its own rows only. One hop and 3/8 of the two-hop sum's bytes.
+//                the owner takes its C - 1 sources and writes bf16((p0 + p1) + (p2 + p3)) (four cards: the four-card
+//                mailbox's order and bits) or bf16(p0 + p1) (two cards: the pair wire's) for its own rows only. One hop;
+//                at four cards 3/8 of the two-hop sum's bytes.
 //   owner_share  the owner stores its rows of a bf16 buffer (a mixer's output, which every card needs as the next module's
 //                input) into every other card's inbox slot [parity][row]; the others take them into the same rows of
 //                their own buffer.
 // The rows of a `rows`-row step card `card` owns (rows.hpp RowRange), and the card that owns row r (inverse of each other).
-constexpr RowRange owner_rows(int card, int rows) { return {rows * card / kWireCardsMax, rows * (card + 1) / kWireCardsMax}; }
-constexpr int row_owner(int r, int rows) { return (kWireCardsMax * r + kWireCardsMax - 1) / rows; }
+// (owner_rows, row_owner, owner_rows_cap: row_sum.hpp, host-only)
 // One use's mailbox on every card (a sum's, or one shared buffer's): each use needs its own, because a slot holds one
 // pending message. Off by default (card -1).
 struct OwnerMail {
-  int card = -1;                                  // this card in [0, 4)
-  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox for this use, this card's included
+  int card = -1;                                  // this card in [0, cards)
+  int cards = kWireCardsMax;                      // the cards of the wire: 2 or 4
+  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox for this use, this card's included (the first `cards`)
   bool on() const { return card >= 0; }
   bool complete() const {  // on, this card in range, every inbox named (a null peer inbox would fault the device)
-    if (card < 0 || card >= kWireCardsMax) return false;
-    for (const uint32_t *ib : inbox)
-      if (!ib) return false;
+    if (cards != 2 && cards != kWireCardsMax) return false;
+    if (card < 0 || card >= cards) return false;
+    for (int c = 0; c < cards; ++c)
+      if (!inbox[static_cast<size_t>(c)]) return false;
     return true;
   }
 };
@@ -86,7 +87,7 @@ struct OwnerMail {
 // From kOwnerCopyMinRows rows (a sum) or kOwnerShareCopyMinRows rows (a share) an exchange moves faster as copies than
 // through a mailbox (512-byte stores per item): a card copies the rows another card needs straight into that card's
 // memory (three peer copies on its queue), then one launch stores its send count to its flag line on each of them
-// (every card sends once per exchange of a use, so the counts agree). The launch that reads the arrived rows - the sum,
+// (every card sends once per exchange of a use, so the counts agree; at two cards one peer). The launch that reads the arrived rows - the sum,
 // or the share's take - waits in each work-group until the lines it needs hold this card's own send count, polling
 // them through L2 (a separate one-item wait launch ahead of it cost ~2 us a call). The count is a device word, so a
 // recorded step replays the launches; the lines are mailbox memory.
@@ -166,13 +167,13 @@ struct PairSum {
   sycl::ext::oneapi::bfloat16 *out = nullptr;
 };
 
-// Rows by owner (above). The fewest rows an owner launch takes: every card owns at least one.
+// Rows by owner (above). The fewest rows an owner launch takes: every card owns at least one (`cards`, four by default).
 inline constexpr int kOwnerMinRows = kWireCardsMax;
-inline constexpr int kOwnerRowsMax = (kPairRows + kWireCardsMax - 1) / kWireCardsMax;  // the most rows one card owns
+inline constexpr int kOwnerRowsMax = owner_rows_cap(kWireCardsMax);  // the most rows one of four cards owns (owner_rows_cap)
 // words of one card's inbox for an owner sum of up to n_max columns / for shared rows of up to n_max bf16 values
-size_t owner_sum_words(int n_max);
+size_t owner_sum_words(int n_max, int cards = kWireCardsMax);
 size_t owner_share_words(int n_max);
-size_t owner_sum_copy_elems(int n_max);  // fp32 elements of an owner sum's receive buffer (OwnerSumCopy::recv)
+size_t owner_sum_copy_elems(int n_max, int cards = kWireCardsMax);  // fp32 elements of an owner sum's receive buffer (OwnerSumCopy::recv)
 sycl::event owner_mail_init(sycl::queue &q, uint32_t *inbox, size_t words);
 struct OwnerShare {
   OwnerMail mail;             // inboxes of owner_share_words(n_max) each

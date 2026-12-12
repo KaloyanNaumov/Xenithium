@@ -69,6 +69,11 @@ std::vector<st::Rule> option_rules() {
        .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
       {.id = "prefill-owner-rows.two-cards", .keys = {"XEN_PREFILL_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
        .why = "only with TP2 (four cards always run by owner rows)"},
+      // TP1 has one card to split a step over (refused); four cards always run by owner rows (the switch is moot)
+      {.id = "decode-owner-rows.not-one-card", .keys = {"XEN_DEC_OWNER_ROWS"}, .when = st::is_not("XEN_Q38_TP", "1"),
+       .why = "only with TP2 (four cards always run by owner rows)", .unsupported = st::Unsupported::refused},
+      {.id = "decode-owner-rows.two-cards", .keys = {"XEN_DEC_OWNER_ROWS"}, .when = st::is("XEN_Q38_TP", "2"),
+       .why = "only with TP2 (four cards always run by owner rows)"},
       {.id = "qsa-prefill.xmx-needs-int8-v4", .keys = {"XEN_QSA_PREFILL"}, .when = st::is("XEN_KV", "int8-v4"),
        .why = "xmx needs the int8-v4 KV (XEN_KV); simd is the only kernel here", .unsupported = st::Unsupported::refused},
       {.id = "draft-trees.need-block-drafter", .keys = {"XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS"},

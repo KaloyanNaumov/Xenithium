@@ -52,7 +52,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   ModelVram v{.state_bytes = dec.state_bytes() + pf.state_bytes(),
               .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
-  if (d.cards == kMaxCards) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
+  if (dec_owner_rows(opt, d.cards)) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
   if (cold_flags_on(cfg, opt, d.cards, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
@@ -404,13 +404,13 @@ size_t PrefillBytes::scratch_bytes() const {
 
 DecOwnerBytes dec_owner_bytes(const ModelDims &d) {
   const int H = d.hc.hidden;
-  return DecOwnerBytes{.sum_inbox = k::owner_sum_words(H) * sizeof(uint32_t),
+  return DecOwnerBytes{.sum_inbox = k::owner_sum_words(H, d.cards) * sizeof(uint32_t),
                        .hidden_share_inbox = k::owner_share_words(H) * sizeof(uint32_t),
                        .res_share_inbox = k::owner_share_words(d.hc.width()) * sizeof(uint32_t),
                        .sel_share_inbox = k::owner_share_words(2 * k::kQsaTopBlocks) * sizeof(uint32_t),  // sel rows as bf16 pairs
                        .copy_flags = k::kOwnerCopyLineBytes,
                        .copy_count = k::kOwnerCopyCountBytes,
-                       .sum_recv = k::owner_sum_copy_elems(H) * sizeof(float),
+                       .sum_recv = k::owner_sum_copy_elems(H, d.cards) * sizeof(float),
                        .moe_acc = static_cast<size_t>(k::kMoeRows) * static_cast<size_t>(H) * sizeof(float)};
 }
 

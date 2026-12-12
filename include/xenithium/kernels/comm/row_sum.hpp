@@ -12,6 +12,22 @@
 namespace xenithium::kernels {
 
 inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (rows.hpp): the inbox layout
+inline constexpr int kWireCardsMax = 4;      // the most cards a mailbox wire joins (qwen38 TP4)
+
+// A step's rows by owner over C cards (two or four; comm/wire.hpp, qwen38's decode): card c of C owns the rows
+// [rows c / C, rows (c + 1) / C) and a kernel finds a row's card with row_owner (the inverse, for every C and rows >= C).
+// owner_rows_cap: the most rows one card owns in a step of kPairRows; an inbox's slot regions are laid out by it, so the
+// same words serve two cards (twice the rows each) and four.
+constexpr RowRange owner_rows(int card, int rows, int cards = kWireCardsMax) { return {rows * card / cards, rows * (card + 1) / cards}; }
+constexpr int row_owner(int r, int rows, int cards = kWireCardsMax) { return (cards * r + cards - 1) / rows; }
+constexpr int owner_rows_cap(int cards) { return (kPairRows + cards - 1) / cards; }
+// The owner sum's slot (first word) of (parity, source card, the owner's row `own_row` = r - owner_rows(owner).lo) in the
+// owner's inbox of n-column rows, and the words of that inbox for up to n_max columns (comm/wire.hpp owner_sum_words).
+constexpr size_t owner_sum_slot(int cards, int parity, int src, int own_row, int n) {
+  return ((static_cast<size_t>(parity) * static_cast<size_t>(cards) + static_cast<size_t>(src)) * static_cast<size_t>(owner_rows_cap(cards)) + static_cast<size_t>(own_row)) *
+         static_cast<size_t>(n);
+}
+constexpr size_t owner_sum_words_of(int n_max, int cards) { return 2ull * static_cast<size_t>(cards) * static_cast<size_t>(owner_rows_cap(cards)) * static_cast<size_t>(n_max); }
 
 // The columns one work-item of pair_reduce / pair_reduce_rows exchanges: its slot bytes grow with the rows (64 columns
 // at 1-2 rows, 512 B at 3-5, 1 KiB from 6; halved while n is not a multiple). Both cards compute it from the same

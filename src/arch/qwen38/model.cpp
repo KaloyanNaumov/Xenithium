@@ -100,7 +100,7 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int, int, int, int64_t>, Entry> map;  // rows, seg_rows, parities, bound
 };
 
-static_assert(kOwnerRowsCards == kMaxCards && kOwnerRowsCards == kernels::kWireCardsMax, "the layout that runs rows by owner is the wire's card count");
+static_assert(kOwnerRowsCards == kMaxCards && kOwnerRowsCards == kernels::kWireCardsMax, "the layout that runs rows by owner by default is the wire's card count");
 
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
   if (!cfg.w8_experts()) return std::nullopt;
@@ -765,6 +765,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
     dec_owner_init();  // after the four-card wires: the owner sums' wires start as copies of them
   }
+  if (nc_ == 2 && dec_owner_rows(opt, nc_)) dec_owner_init();  // two cards (--decode-owner-rows): the owner sums' wires start as copies of the pair wires
   pf_gdn_owner_init();
   pf_ready_peer_targets();  // after every prefill buffer (pf_gdn_owner_init's too)
   // ---- the MTP drafter: before the placement (its weights, experts and KV come out of the VRAM
@@ -1939,9 +1940,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
 }
 
 // ---- a decode step's rows by owner -----------------------------------------------------------------------------------
-// The residual mixers are the same work on every card. Below kDecOwnerMinRows rows (or on fewer than four cards) each
-// card runs both mixers of every layer on every row of the step, and every module's sum goes to every card. From
-// kDecOwnerMinRows rows at four cards a row belongs to one card (kernels::owner_rows): only the owner keeps the row's
+// The residual mixers are the same work on every card. Below kDecOwnerMinRows rows (or on one card, or two without
+// dec_owner_rows_tp2) each card runs both mixers of every layer on every row of the step, and every module's sum goes to
+// every card. From kDecOwnerMinRows rows at C cards (four; two on request) a row belongs to one card (kernels::owner_rows(c, rows, C)): only the owner keeps the row's
 // residual streams and injection logits current and runs its mixers (dec_mixer). A mixer's output is the next module's
 // input on every card, so the owner shares it (kernels::owner_share); a module's sum is read by the owner's next mixer
 // only, so the partials go to the owner in one hop (the owner sum: Card::own's wires). Every card needs every row's
@@ -1957,7 +1958,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
 namespace {
 // The residual streams' mailbox carries two messages a step: before the PLE block and after the final mixer.
 constexpr int kDecResParityPle = 0, kDecResParityEnd = 1;
-static_assert(kDecOwnerMinRows >= k::kOwnerMinRows, "a step by owner needs a row for every card");
+static_assert(kDecOwnerMinRows >= k::kWireCardsMax, "a step by owner needs a row for every card");
 // `share` with its copy path's buffers named (card d's is buf_of(d)): a share by copies writes into every card's buffer.
 template <class BufOf>
 k::OwnerShare share_into(k::OwnerShare share, int cards, BufOf buf_of) {
@@ -1987,6 +1988,7 @@ void Model::dec_owner_init() {
       k::owner_mail_init(fab_.compute(c), inbox, words).wait();
       mail.inbox[static_cast<size_t>(c)] = inbox;
     }
+    mail.cards = nc_;
     return mail;
   };
   const k::OwnerMail attn_sum = mailboxes(z.sum_inbox), moe_sum = mailboxes(z.sum_inbox);
@@ -2016,7 +2018,7 @@ void Model::dec_owner_init() {
     return p;
   };
   auto flags = [&]() {
-    std::array<k::OwnerFlags, k::kWireCardsMax> fl{};
+    std::array<k::OwnerFlags, k::kWireCardsMax> fl{};  // (the first nc_ entries)
     std::array<uint32_t *, k::kWireCardsMax> lines{};
     for (int c = 0; c < nc_; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, z.copy_flags, true));
     for (int c = 0; c < nc_; ++c) {
@@ -2073,7 +2075,7 @@ k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
   if (!dec_by_owner(rows))
     return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pending);
-  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
+  k::HcEvents e = k::hc_mixer_at(q, hs_.shape, dec_own_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
   const k::OwnerShare share = share_into(*m.share, nc_, [&](int d) { return xa ? cards_[static_cast<size_t>(d)]->xa : cards_[static_cast<size_t>(d)]->xm; });
@@ -2085,7 +2087,7 @@ sycl::event Model::dec_ple_combine(int c, int rows, const bf16 *block) {
   auto &q = fab_.compute(c);
   auto &st = head_->state(c);
   if (!dec_by_owner(rows)) return k::hc_combine(q, hs_.shape, rows, st, block);
-  k::hc_combine_at(q, hs_.shape, k::owner_rows(c, rows), st, block);
+  k::hc_combine_at(q, hs_.shape, dec_own_rows(c, rows), st, block);
   // the combine flipped this card's residual buffer; every card's flips in the same order, so a peer's buffer of the
   // same index is the one its own combine leaves current
   const int cur = st.cur;
@@ -2108,7 +2110,7 @@ void Model::dec_feature(int c, int rows, int feature) {
   // The card's own rows of the whole mean into ya (free until this layer's GDN / QSA sum), shared, then the card's
   // columns of every row (the prefill's rows by owner do the same: pf_lane_mixers). Features alternate the parity.
   const int H = cfg_.hidden;
-  const k::RowRange own = k::owner_rows(c, rows);
+  const k::RowRange own = dec_own_rows(c, rows);
   k::df_mean_cols(q, own.rows(), res + static_cast<size_t>(own.lo) * hs_.shape.width(), hs_.shape.streams, H, 0, K.ya + static_cast<size_t>(own.lo) * H, H, 0, H);
   k::owner_share(q, rows, H, K.ya, share_into(K.own.feat, nc_, [&](int d) { return cards_[static_cast<size_t>(d)]->ya; }), feature);
   dflash_->capture(c, q, feature, K.ya, rows, dflash_->step_features(c));
@@ -2207,7 +2209,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         // from kDecSelOwnerFrom tokens of step bound each owner scores and selects its own rows and shares their
         // selection (the same bits as every card selecting every row)
         if (by_owner && bound >= kDecSelOwnerFrom) {
-          const k::RowRange own = k::owner_rows(c, rows);
+          const k::RowRange own = dec_own_rows(c, rows);
           qsc.sel_lo = own.lo, qsc.sel_hi = own.hi;
           qsc.sel_share = &K.own.sel;
           qsc.sel_parity = pair_parity_;
