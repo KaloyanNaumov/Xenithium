@@ -90,27 +90,36 @@ class HostModel final : public Model {
 
 // ---- TP2: the all-reduce over host-USM mailboxes ---------------------------------------------------------------------
 // Each rank has one inbox in pinned host USM (Fabric::alloc_mailbox(r, bytes, true): no device export, no dma-buf).
-// An inbox holds 2 parities x max_rows x E words of 64 bits: (tag << 32) | FP32 bits. A rank pushes its partial into
-// the PEER's inbox, then polls its OWN inbox until each word holds this exchange's tag, and writes own + peer. FP32
-// addition commutes, so both ranks get the same bits (rank0 + rank1). tag = step x 256 + k: `step` is a device word
-// that one launch increments at the start of each forward call, k = 2 x visit (+1 after the MoE). A replayed graph
-// keeps k and reads the step word, so the tags stay correct. Parity = k & 1: a rank writes parity p of exchange k + 2
-// only after it read the peer's exchange k + 1, which the peer sent after it had read exchange k.
+// An inbox holds 2 parities. A parity: kTp2Groups epoch flags of 64 bytes, then max_rows x E FP16 values. One sum runs
+// 1..16 work-groups of 16 threads. A work-group stores its share of this rank's partial as FP16 into the PEER's inbox,
+// fences at system scope, then one thread stores the group's 64-bit epoch flag. The same group of the peer polls that
+// flag in its OWN inbox, reads the FP16 share and writes FP32(own FP16) + FP32(peer FP16). Both ranks add the same two
+// FP16-rounded values, so both get the same bits (FP32 addition commutes). epoch = step << 8 | k: `step` is a device
+// word that one launch increments at the start of each forward call, k = 2 x visit (+1 after the MoE, k < 256). A
+// replayed graph keeps k and reads the step word, so the epochs stay unique; step never goes back (also not on reset).
+// Parity = k & 1: a rank writes parity p of exchange k + 2 only after it read the peer's exchange k + 1, which the peer
+// sent after it had read exchange k.
 // The inboxes are stored and polled L1/L2-uncached with plain block loads and a system fence per poll, as the two-card
 // mailbox of the other models (kernels/comm/mailbox_esimd.hpp); no other path polls host USM through SYCL atomics.
-// A wait past the step bound (T <= 8) or the prompt bound (kernels/comm/wait_bound.hpp) sets the error word; a sum that
-// finds the error word set only pushes. So a lost exchange ends the call in seconds and run() throws, instead of a GPU
-// spin that outlives the process (the kill then tears the VM down under queued copies: an xe copy-engine fault).
+// A wait past the step or prompt bound (kernels/comm/wait_bound.hpp; Tp2Model sets the floor defaults: at most 500 ms,
+// below xe's 640 ms preempt timeout) sets the error word; a sum that finds the error word set only pushes. So a lost
+// exchange ends the call quickly and run() throws, instead of a GPU spin that outlives the process.
 struct Tp2Mail {
   int rank = 0;
   uint64_t *own = nullptr, *peer = nullptr;  // host USM inboxes
   uint32_t *step = nullptr, *error = nullptr;  // device words of this rank
-  size_t parity_words = 0;                     // max_rows x E
+  size_t parity_words = 0;                     // kTp2FlagWords + max_rows x E / 4
 };
 constexpr auto kTp2Uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
                                           esimd::alignment<64>};
-constexpr int kTp2Block = 16;     // 64-bit words per load and store (128 bytes)
-constexpr int kTp2Threads = 256;  // one launch's threads: few enough to be resident on both cards
+constexpr int kTp2Block = 32;      // FP16 values per load and store (64 bytes)
+constexpr int kTp2Wg = 16;         // threads per work-group: one epoch flag each
+constexpr int kTp2Groups = 16;     // work-groups of the widest sum: few enough to be resident on both cards
+constexpr int kTp2GroupBlocks = 64;  // blocks per work-group before the sum takes one more group
+constexpr size_t kTp2FlagWords = kTp2Groups * 8;  // one 64-byte flag line per work-group
+constexpr float kTp2HalfMax = 65504.f;
+
+size_t tp2_parity_words(int max_rows, int E) { return kTp2FlagWords + static_cast<size_t>(max_rows) * static_cast<size_t>(E) / 4; }
 
 class I2Tp2TickK;
 class I2Tp2SumK;
@@ -121,41 +130,51 @@ void tp2_tick(sycl::queue &q, const Tp2Mail &m) {
   q.single_task<I2Tp2TickK>([=] { *step += 1u; });
 }
 
-// part FP32 [T][E]: this rank's partial on entry, the rank sum on exit. Word i of an inbox: (tag << 32) | FP32 bits.
+// part FP32 [T][E]: this rank's partial on entry, the rank sum of the FP16-rounded partials on exit.
 void tp2_sum(sycl::queue &q, const Tp2Mail &m, int T, int E, float *part, uint32_t k) {
   const size_t n = static_cast<size_t>(T) * static_cast<size_t>(E), blocks = n / kTp2Block;
-  if (n % kTp2Block || m.parity_words % kTp2Block) throw std::runtime_error("inkling2: the TP2 sum takes rows of a multiple of 16 values");
+  if (n % kTp2Block) throw std::runtime_error("inkling2: the TP2 sum takes rows of a multiple of 32 values");
+  if (k > 255u) throw std::runtime_error("inkling2: the TP2 sum takes at most 256 exchanges per forward call");
+  const size_t groups = std::clamp<size_t>((blocks + kTp2GroupBlocks - 1) / kTp2GroupBlocks, 1, kTp2Groups);
+  const size_t per_group = (blocks + groups - 1) / groups;
   uint64_t *const own = m.own + (k & 1u) * m.parity_words, *const peer = m.peer + (k & 1u) * m.parity_words;
   const uint32_t *step = m.step;
   uint32_t *error = m.error;
   const uint64_t wait = T <= 8 ? kernels::step_wait_ticks() : kernels::prompt_wait_ticks();
-  q.parallel_for<I2Tp2SumK>(sycl::range<1>(kTp2Threads), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-    const uint32_t tag = *step * 256u + k;
-    for (size_t b = id[0]; b < blocks; b += kTp2Threads) {
+  q.parallel_for<I2Tp2SumK>(sycl::nd_range<1>(groups * kTp2Wg, kTp2Wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const size_t g = it.get_group(0), j = it.get_local_id(0);
+    const size_t b0 = g * per_group, b1 = std::min(blocks, b0 + per_group);
+    const uint64_t epoch = static_cast<uint64_t>(*step) << 8 | k;
+    uint32_t *const out = reinterpret_cast<uint32_t *>(peer + kTp2FlagWords);
+    for (size_t b = b0 + j; b < b1; b += kTp2Wg) {
       esimd::simd<float, kTp2Block> mine = esimd::block_load<float, kTp2Block>(part + b * kTp2Block);
-      esimd::simd<uint32_t, 2 * kTp2Block> words;
-      words.template select<kTp2Block, 2>(0) = mine.template bit_cast_view<uint32_t>().read();
-      words.template select<kTp2Block, 2>(1) = tag;
-      esimd::block_store<uint32_t, 2 * kTp2Block>(reinterpret_cast<uint32_t *>(peer + b * kTp2Block), words, kTp2Uc);
+      esimd::simd<sycl::half, kTp2Block> h = esimd::max(esimd::min(mine, kTp2HalfMax), -kTp2HalfMax);
+      esimd::block_store<uint32_t, kTp2Block / 2>(out + b * (kTp2Block / 2), h.template bit_cast_view<uint32_t>().read(), kTp2Uc);
     }
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+    esimd::barrier();
+    if (j == 0) esimd::block_store<uint64_t, 8>(peer + g * 8, esimd::simd<uint64_t, 8>(epoch), kTp2Uc);
+
     bool late = error[0] != 0u;  // an earlier sum of this call timed out: push, do not wait again
     const uint64_t t0 = esimd::rdtsc();
-    for (size_t b = id[0]; b < blocks; b += kTp2Threads) {
-      const uint32_t *box = reinterpret_cast<const uint32_t *>(own + b * kTp2Block);
-      esimd::simd<uint32_t, 2 * kTp2Block> got = esimd::block_load<uint32_t, 2 * kTp2Block>(box, kTp2Uc);
-      while (!late && (got.template select<kTp2Block, 2>(1) != tag).any()) {
-        if (esimd::rdtsc() - t0 > wait) {
-          error[0] = 1u;
-          late = true;
-          break;
-        }
-        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-        got = esimd::block_load<uint32_t, 2 * kTp2Block>(box, kTp2Uc);
+    esimd::simd<uint64_t, 8> flag = esimd::block_load<uint64_t, 8>(own + g * 8, kTp2Uc);
+    while (!late && flag[0] != epoch) {
+      if (esimd::rdtsc() - t0 > wait) {
+        error[0] = 1u;
+        late = true;
+        break;
       }
-      esimd::simd<float, kTp2Block> sum = esimd::block_load<float, kTp2Block>(part + b * kTp2Block);
-      esimd::simd<uint32_t, kTp2Block> theirs = got.template select<kTp2Block, 2>(0);
-      sum += theirs.template bit_cast_view<float>().read();  // own + peer: FP32 addition commutes, both ranks get the same bits
-      esimd::block_store<float, kTp2Block>(part + b * kTp2Block, sum);
+      esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+      flag = esimd::block_load<uint64_t, 8>(own + g * 8, kTp2Uc);
+    }
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+    const uint32_t *const in = reinterpret_cast<const uint32_t *>(own + kTp2FlagWords);
+    for (size_t b = b0 + j; b < b1; b += kTp2Wg) {
+      esimd::simd<uint32_t, kTp2Block / 2> got = esimd::block_load<uint32_t, kTp2Block / 2>(in + b * (kTp2Block / 2), kTp2Uc);
+      esimd::simd<float, kTp2Block> mine = esimd::block_load<float, kTp2Block>(part + b * kTp2Block);
+      const esimd::simd<sycl::half, kTp2Block> h = esimd::max(esimd::min(mine, kTp2HalfMax), -kTp2HalfMax);
+      const esimd::simd<float, kTp2Block> a = h, t = got.template bit_cast_view<sycl::half>().read();
+      esimd::block_store<float, kTp2Block>(part + b * kTp2Block, a + t);  // the same FP16 inputs on both ranks: the same bits
     }
   });
 }
@@ -193,11 +212,51 @@ struct SlotDev {
   float *hist_k = nullptr, *hist_v = nullptr, *hist_a = nullptr, *hist_m = nullptr;  // raw rings [16][C]
 };
 
-// A TP2 rank: the fabric over both cards, this rank's index and its mailboxes.
+// Both TP2 ranks pass this gate after their host work (graph recording and finalize) and before their first launch of
+// a forward call. So a rank's mailbox wait only covers GPU work that the peer has already submitted, never the peer's
+// host work, a lagging thread or the host work between calls (KLD scoring).
+class Tp2Gate {
+ public:
+  void arrive_and_wait() {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (broken_) throw std::runtime_error("inkling2: the other TP2 rank failed before its launches");
+    const uint64_t gen = gen_;
+    if (++count_ == 2) {
+      count_ = 0;
+      ++gen_;
+      cv_.notify_all();
+      return;
+    }
+    cv_.wait(lock, [&] { return gen_ != gen || broken_; });
+    if (gen_ == gen) throw std::runtime_error("inkling2: the other TP2 rank failed before its launches");
+  }
+  // A rank that throws: the peer stops at the gate instead of launching exchanges that nobody answers.
+  void abandon() {
+    std::lock_guard<std::mutex> lock(mu_);
+    broken_ = true;
+    cv_.notify_all();
+  }
+  // Before each call (both ranks idle).
+  void reopen() {
+    std::lock_guard<std::mutex> lock(mu_);
+    broken_ = false;
+    count_ = 0;
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int count_ = 0;
+  uint64_t gen_ = 0;
+  bool broken_ = false;
+};
+
+// A TP2 rank: the fabric over both cards, this rank's index, its mailboxes and the ranks' launch gate.
 struct RankOf {
   Fabric *fab = nullptr;
   Tp2Mail mail{};
   int tp = 1;
+  Tp2Gate *gate = nullptr;
 };
 
 class DeviceModel final : public Model {
@@ -727,6 +786,7 @@ void DeviceModel::submit_forward(const int32_t *ids, int T, int64_t pos, int n_o
   std::array<int32_t, 1 + max_graph_rows> input;
   if (opt_.graph && !opt_.trace_kernels && T <= max_graph_rows) {
     auto &graph = step_graph(T, n_out, taps);
+    if (rank_.gate) rank_.gate->arrive_and_wait();
     kernels::i2_profile_stage("graph");
     kernels::i2_trace_queue(q, "replay (whole step)");
     input[0] = static_cast<int32_t>(pos);
@@ -734,6 +794,7 @@ void DeviceModel::submit_forward(const int32_t *ids, int T, int64_t pos, int n_o
     q.memcpy(step_input_, input.data(), (1 + static_cast<size_t>(T)) * sizeof(int32_t));
     q.ext_oneapi_graph(graph);
   } else {
+    if (rank_.gate) rank_.gate->arrive_and_wait();
     kernels::i2_profile_stage("io");
     kernels::i2_trace_queue(q, "copy token IDs").memcpy(ids_, ids, static_cast<size_t>(T) * sizeof(int32_t));
     submit_step(T, pos, nullptr, n_out, taps);
@@ -796,7 +857,8 @@ class Tp2Model final : public Model {
     fab_ = std::make_unique<Fabric>(loader_, std::vector<size_t>{static_cast<size_t>(cards[0]), static_cast<size_t>(cards[1])}, true);  // profiling queues, as the TP1 device (--profile)
     auto pack = std::make_shared<model::BasaltFile>(model::BasaltFile::open(path));
     std::shared_ptr<BoundWeights> w(bind_weights(*pack));
-    const size_t parity_words = static_cast<size_t>(opt.max_rows) * static_cast<size_t>(w->dims.E);
+    kernels::wait_floor_defaults();  // mailbox waits of at most 500 ms: below xe's 640 ms preempt timeout (Card A drives a display)
+    const size_t parity_words = tp2_parity_words(opt.max_rows, w->dims.E);
     uint64_t *inbox[2];
     for (size_t r = 0; r < 2; ++r) {
       inbox[r] = static_cast<uint64_t *>(fab_->alloc_mailbox(r, 2 * parity_words * sizeof(uint64_t), true));
@@ -805,7 +867,7 @@ class Tp2Model final : public Model {
       fab_->compute(r).memset(words_[r], 0, 2 * sizeof(uint32_t)).wait_and_throw();
     }
     for (int r = 0; r < 2; ++r) {
-      RankOf of{fab_.get(), {r, inbox[r], inbox[r ^ 1], words_[r], words_[r] + 1, parity_words}, 2};
+      RankOf of{fab_.get(), {r, inbox[r], inbox[r ^ 1], words_[r], words_[r] + 1, parity_words}, 2, &gate_};
       ranks_[r] = std::make_unique<DeviceModel>(pack, w, opt, of);
     }
     DeviceModel::release_host_weights(*w, opt.dspark);
@@ -831,7 +893,11 @@ class Tp2Model final : public Model {
   int context() const override { return opt_.context; }
   int max_rows() const override { return opt_.max_rows; }
   const model::BasaltFile &pack() const override { return ranks_[0]->pack(); }
-  void reset() override { drain(); }
+  void reset() override {
+    drain();
+    for (auto &r : ranks_)
+      if (r->mail_error()) throw std::runtime_error("inkling2: a TP2 mailbox wait timed out (the ranks lost step)");
+  }
   bool step_recorded() const override { return ranks_[0]->step_recorded(); }
   void drain() override {
     for (auto &r : ranks_) if (r) r->drain();
@@ -883,9 +949,17 @@ class Tp2Model final : public Model {
     }
   }
   void run(const int32_t *ids, int T, int64_t pos, int n_out, bool want_logits, Taps *taps) {
+    gate_.reopen();  // before rank 1 can wake: both ranks are idle here
     {
       std::lock_guard<std::mutex> lock(mu_);
-      job_ = [=, this] { ranks_[1]->forward_rank(ids, T, pos, n_out, want_logits, nullptr); };
+      job_ = [=, this] {
+        try {
+          ranks_[1]->forward_rank(ids, T, pos, n_out, want_logits, nullptr);
+        } catch (...) {
+          gate_.abandon();
+          throw;
+        }
+      };
       done_ = false;
     }
     cv_.notify_all();
@@ -893,6 +967,7 @@ class Tp2Model final : public Model {
     try {
       ranks_[0]->forward_rank(ids, T, pos, n_out, want_logits, taps);
     } catch (...) {
+      gate_.abandon();
       failed0 = std::current_exception();
     }
     std::exception_ptr failed1;
@@ -921,6 +996,7 @@ class Tp2Model final : public Model {
   ModelOptions opt_;
   l0::Loader loader_;
   std::unique_ptr<Fabric> fab_;
+  Tp2Gate gate_;
   std::unique_ptr<DeviceModel> ranks_[2];
   uint32_t *words_[2] = {};
   std::vector<int32_t> picks_;
