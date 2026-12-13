@@ -1239,7 +1239,93 @@ struct Server::Impl final : core::EventSink {
     body.set("schema", Value::string("xenithium.runtime_control/1"));
     body.set("kv", std::move(kv));
     body.set("spec", spec_state_json(st));
+    body.set("tower", tower_state_json(st));
     return body;
+  }
+
+  // The vision tower as the control routes report it (vLLM's `tower` part): `dynamic` false when the engine has none that moves (the
+  // tower is on the cards for good, or image input is off); else its policy, place and the moves so far.
+  static Value tower_state_json(const core::Stats& st) {
+    Value v = Value::object();
+    const core::TowerView& t = st.tower;
+    v.set("dynamic", Value::boolean(t.present));
+    if (!t.present) return v;
+    v.set("policy", Value::string(t.policy));
+    v.set("place", Value::string(t.place));
+    v.set("phase", Value::string(t.phase));
+    v.set("demote_idle_s", Value::real(t.demote_idle_s));
+    v.set("card_reserve_mib", Value::integer(t.card_reserve_mib));
+    v.set("bytes_per_card", Value::integer(static_cast<int64_t>(t.bytes_per_card)));
+    v.set("host_bytes", Value::integer(static_cast<int64_t>(t.host_bytes)));
+    v.set("promotions", Value::integer(static_cast<int64_t>(t.promotions)));
+    v.set("demotions", Value::integer(static_cast<int64_t>(t.demotions)));
+    v.set("failed_promotions", Value::integer(static_cast<int64_t>(t.failed_promotions)));
+    v.set("last_room_ms", Value::real(t.last_room_ms));
+    v.set("last_upload_ms", Value::real(t.last_upload_ms));
+    v.set("last_release_ms", Value::real(t.last_release_ms));
+    v.set("idle_s", Value::real(t.idle_s));
+    v.set("last_error", t.last_error.empty() ? Value() : Value::string(t.last_error));
+    return v;
+  }
+
+  // POST /runtime_control/tower.set {"policy": "dynamic"|"card", "demote_idle_s": S, "card_reserve_mib": N}, /tower.promote, /tower.demote
+  // (vLLM's names). The engine thread does the move between steps (the KV pool gives the room, the weights go up); 400: a malformed body,
+  // nothing changed; 409 with the reason: refused (no dynamic tower in this engine: `restart_required`; policy host; a tower already where
+  // it was asked to go; the KV pool could not give the room).
+  void handle_tower_op(Conn* c, const http::Request& req, const std::string& op) {
+    const bool ka = req.keep_alive;
+    Value body = Value::object();
+    if (!req.body.empty() && (!json::parse(req.body, body) || !body.is_object()))
+      return send_error(c, {400, "the body must be a JSON object", "BadRequestError"}, ka);
+    core::Engine::TowerAsk ask;
+    if (op == "tower.set") {
+      ask.op = core::Engine::TowerAsk::Op::set;
+      for (const auto& kv : body.obj)
+        if (kv.first != "policy" && kv.first != "demote_idle_s" && kv.first != "card_reserve_mib")
+          return send_error(c, {400, "unknown tower settings [" + kv.first + "]; known: [card_reserve_mib, demote_idle_s, policy]", "BadRequestError", kv.first}, ka);
+      if (const Value* p = body.get("policy"); p && !p->is_null()) {
+        if (!p->is_string()) return send_error(c, {400, "policy must be a string: dynamic or card", "BadRequestError", "policy"}, ka);
+        ask.policy = p->str;
+      }
+      ApiError err;
+      double idle = 0;
+      if (const Value* d = body.get("demote_idle_s"); d && !d->is_null()) {
+        if (!read_number(body, "demote_idle_s", idle, err)) return send_error(c, err, ka);
+        if (!(idle >= 0)) return send_error(c, {400, "demote_idle_s must be a number >= 0", "BadRequestError", "demote_idle_s"}, ka);
+        ask.demote_idle_s = idle;
+      }
+      long long mib = 0;
+      bool present = false;
+      if (!read_int(body, "card_reserve_mib", mib, present, err)) return send_error(c, err, ka);
+      if (present) {
+        if (mib < 0 || mib > 65536) return send_error(c, {400, "card_reserve_mib must be an integer >= 0", "BadRequestError", "card_reserve_mib"}, ka);
+        ask.card_reserve_mib = static_cast<int>(mib);
+      }
+    } else {
+      if (!body.obj.empty()) return send_error(c, {400, op + " takes no settings; unknown: " + body.obj.begin()->first, "BadRequestError", body.obj.begin()->first}, ka);
+      ask.op = op == "tower.promote" ? core::Engine::TowerAsk::Op::promote : core::Engine::TowerAsk::Op::demote;
+    }
+    const core::Engine::TowerResult r = engine.tower_op(ask);
+    std::fprintf(stderr, "server: runtime control %s: %s%s%s\n", op.c_str(), r.ok ? "applied" : "refused", r.reason.empty() ? "" : ": ", r.reason.c_str());
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.tower_op/1"));
+    v.set("ok", Value::boolean(r.ok));
+    if (!r.ok) {
+      v.set("reason", Value::string(r.reason));
+      if (r.restart_required) v.set("restart_required", Value::boolean(true));
+      return send_json(c, 409, json::dump(v), ka);
+    }
+    v.set("op", Value::string(op));
+    Value changes = Value::object();
+    for (const auto& [name, ba] : r.changes) {
+      Value pair = Value::array();
+      pair.push(Value::string(ba.first));
+      pair.push(Value::string(ba.second));
+      changes.set(name, std::move(pair));
+    }
+    v.set("changes", std::move(changes));
+    v.set("tower", tower_state_json(engine.stats()));
+    send_json(c, 200, json::dump(v), ka);
   }
 
   // The drafter as the control routes report it (vLLM's `spec` part): `drafter` false when the engine started without one; else
@@ -1319,6 +1405,10 @@ struct Server::Impl final : core::EventSink {
     verbs.push(schema_verb("kv.fit", "Grow the KV pool to everything the cards hold now.", {"kv.partial"}, "action"));
     verbs.push(schema_verb("spec.set", "The drafter's draft tokens per step (up to the start number), on or off, an acceptance-readout reset. A change lands at the next step.",
                            {"spec.num_speculative_tokens", "spec.enabled", "spec.reset_stats"}, "set"));
+    verbs.push(schema_verb("tower.set", "The vision tower's placement policy (dynamic: host memory until an image needs it; card: on the cards for good) and its thresholds.",
+                           {"tower.policy", "tower.demote_idle_s", "tower.card_reserve_mib"}, "set"));
+    verbs.push(schema_verb("tower.promote", "Bring the dynamic vision tower to the cards now (the KV pool gives the room).", {}, "action"));
+    verbs.push(schema_verb("tower.demote", "Send it back to host memory now (the KV pool grows into the room).", {}, "action"));
     Value params = Value::array();
     const bool drafter = st.spec_depth_max > 0;
     const char* none = "no drafter in this engine: it is loaded, and its buffers and graphs are sized, at start (--drafter)";
@@ -1336,6 +1426,25 @@ struct Server::Impl final : core::EventSink {
     params.push(std::move(reset));
     params.push(schema_param("kv.partial", "bool", "A shrink goes as far as the held blocks allow instead of refusing.", "kv.resize", "partial", Value()));
     params.push(schema_param("kv.evict_parked", "bool", "A shrink first drops the parked prefix-cache sequences that hold blocks above the target.", "kv.resize", "evict_parked", Value()));
+    {
+      const core::TowerView& t = st.tower;
+      const char* none = "no dynamic vision tower in this engine: its placement is chosen at start (--vision 1 --vision-tower dynamic)";
+      Value policy = schema_param("tower.policy", "enum", "Placement: dynamic (by image prompts and idle time), card (always). host (the CPU encodes) is not in this engine.",
+                                  "tower.set", "policy", t.present ? Value::string(t.policy) : Value());
+      Value choices = Value::array();
+      choices.push(Value::string("dynamic"));
+      choices.push(Value::string("card"));
+      policy.set("choices", std::move(choices));
+      Value idle = schema_param("tower.demote_idle_s", "float", "Idle time on the cards before the tower goes back to host memory.", "tower.set", "demote_idle_s",
+                                t.present ? Value::real(t.demote_idle_s) : Value(), "s", 0);
+      Value reserve = schema_param("tower.card_reserve_mib", "int", "Activation room asked of the KV pool on top of the tower's weights.", "tower.set", "card_reserve_mib",
+                                   t.present ? Value::integer(t.card_reserve_mib) : Value(), "MiB", 0);
+      if (!t.present)
+        for (Value* p : {&policy, &idle, &reserve}) p->set("live", Value::boolean(false)), p->set("unavailable", Value::string(none));
+      params.push(std::move(policy));
+      params.push(std::move(idle));
+      params.push(std::move(reserve));
+    }
     Value fields = Value::array();
     Value f = Value::object();
     f.set("name", Value::string("xen_speculative"));
@@ -1442,6 +1551,10 @@ struct Server::Impl final : core::EventSink {
     if (p == "/runtime_control/spec.set") {
       if (!post) return send_error(c, wrong_method, ka);
       return handle_spec_set(c, req);
+    }
+    if (p == "/runtime_control/tower.set" || p == "/runtime_control/tower.promote" || p == "/runtime_control/tower.demote") {
+      if (!post) return send_error(c, wrong_method, ka);
+      return handle_tower_op(c, req, p.substr(std::string("/runtime_control/").size()));
     }
     const bool fit = p == "/runtime_control/kv.fit";
     if (!fit && p != "/runtime_control/kv.resize") return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
@@ -1964,6 +2077,16 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_pool_grows_total", "counter", "Runtime resizes that grew the KV pool.", static_cast<double>(st.kv_resize_grows));
       metric("xenithium:kv_pool_shrinks_total", "counter", "Runtime resizes that shrank the KV pool.", static_cast<double>(st.kv_resize_shrinks));
       metric("xenithium:kv_resize_refusals_total", "counter", "Runtime resizes of the KV pool that were refused (held blocks, the cards' memory).", static_cast<double>(st.kv_resize_refusals));
+      if (st.tower.present) {  // --vision-tower dynamic
+        metric("xenithium:vision_tower_resident", "gauge", "1 while the vision tower is on the cards, 0 while it waits in host memory.", st.tower.place == "card" ? 1.0 : 0.0);
+        metric("xenithium:vision_tower_bytes_per_card", "gauge", "What the vision tower takes on each card while it is there (weights and scratch).", static_cast<double>(st.tower.bytes_per_card));
+        metric("xenithium:vision_tower_promotions_total", "counter", "Times the vision tower came up to the cards.", static_cast<double>(st.tower.promotions));
+        metric("xenithium:vision_tower_demotions_total", "counter", "Times the vision tower went back to host memory.", static_cast<double>(st.tower.demotions));
+        metric("xenithium:vision_tower_failed_promotions_total", "counter", "Promotions that found no room or failed to upload (the prompt waited and tried again).",
+               static_cast<double>(st.tower.failed_promotions));
+        metric("xenithium:vision_tower_upload_seconds", "gauge", "The last promotion's upload time (the KV shrink is in vision_tower_room_seconds).", st.tower.last_upload_ms / 1e3);
+        metric("xenithium:vision_tower_room_seconds", "gauge", "The last promotion's time to get the room from the KV pool.", st.tower.last_room_ms / 1e3);
+      }
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens in use: held by running requests and by parked prefix-cache sequences.", static_cast<double>(st.kv_used_tokens));
       metric("xenithium:kv_cached_free_tokens", "gauge", "Pool tokens that parked prefix-cache sequences hold (dropped first when a request needs pages).",
              static_cast<double>(st.kv_cached_free_tokens));

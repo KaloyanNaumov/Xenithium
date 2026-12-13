@@ -616,6 +616,9 @@ class Model {
     int64_t released_bytes = 0, committed_bytes = 0;
   };
   memory::KvResizeState kv_resize_state();
+  // The tightest card's free VRAM now (sysman), -1 when it cannot be read (the vision tower's room: core::TowerPlacement).
+  int64_t vram_free_bytes();
+  int64_t kv_page_bytes_of(int c) const { return static_cast<int64_t>(kv_page_bytes(c)); }
   KvResizeOutcome kv_resize_to(int pages);
   int kv_slot_high_pages(int slot) const { return kvp_.slot_high(slot); }
   int64_t kv_committed_bytes() const;

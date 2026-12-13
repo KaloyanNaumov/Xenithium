@@ -190,6 +190,14 @@ class StepModelAdapter final : public core::StepModel {
     return {o.ok, o.reason, o.released_bytes, o.committed_bytes};
   }
   int kv_slot_high_pages(int slot) const override { return m_.kv_slot_high_pages(slot); }
+  // The vision tower's placement (--vision-tower dynamic: VisionStore holds the pinned host copy; core/tower_placement.hpp)
+  TowerFacts tower_facts() const override;
+  bool tower_busy() const override;
+  bool prefill_inputs_need_tower(const int32_t *tokens, int n) override;
+  std::string tower_upload() override;
+  void tower_release() override;
+  int64_t vram_free_bytes() override { return m_.vram_free_bytes(); }
+  int64_t kv_page_bytes() const override { return m_.kv_extensible() ? m_.kv_page_bytes_of(0) : 0; }
   int64_t kv_committed_bytes() const override { return m_.kv_committed_bytes(); }
   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
     m_.spill_poll();  // pages of finished KV saves go back to the pool (lending moves the limit over them)

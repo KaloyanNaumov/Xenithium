@@ -273,6 +273,19 @@ end running requests: whoever drains it stops it (the console's launcher when id
   the start one is 409 with `reason` (and `restart_required`). The change lands at the next engine step. `GET /runtime_control/schema`
   lists the verbs, their parameters (`live`, `value`, `restart_reason`) and the per-request fields. `/xenithium/v1/stats` `spec`
   carries `enabled`, `tokens_now` and `tokens_max`.
+- The vision tower's placement (`--vision 1 --vision-tower dynamic`, qwen38; vLLM's names): `GET /runtime_control` `tower` reads it
+  (`dynamic` false on an engine whose tower is on the cards for good; else `policy`, `place` host or card, `phase` steady, uploading or
+  releasing, `bytes_per_card`, `host_bytes`, the promotion, demotion and failed-promotion counts, the last promotion's `last_room_ms`
+  and `last_upload_ms`, `idle_s`, `last_error`). `POST /runtime_control/tower.set` takes `policy` (`dynamic`: host memory until an
+  image prompt needs it, `card`: on the cards for good; `host`, the CPU encode, is 409: not in this engine), `demote_idle_s` (>= 0,
+  default 1800, or `--vision-tower-idle-s`) and `card_reserve_mib` (>= 0, default 128: room asked of the KV pool on top of the
+  weights); `tower.promote` and `tower.demote` move it now (409 when it is already there, under policy card for the demote, or with
+  an image encode under way). An engine without a dynamic tower answers 409 with `restart_required`. An image prompt that arrives
+  while the tower is in host memory waits for the KV pool's room and the upload and is then served; it is never failed for it (a
+  pool held by running requests, or a fixed pool without the free VRAM, holds the prompt and the retry comes a second later). The
+  engine thread does the move between steps, so the streams pause for the upload. `/metrics`: `xenithium:vision_tower_resident`,
+  `..._bytes_per_card`, `..._promotions_total`, `..._demotions_total`, `..._failed_promotions_total`, `..._upload_seconds`,
+  `..._room_seconds`.
 - Per request: `xen_speculative` (a boolean at the top level of a chat, completions or responses request, or inside `vllm_xargs`;
   anything else gets 400 with `param: xen_speculative`, both spellings 400): `false` = the request is not drafted for. vLLM has no
   per-request speculative setting (its `SamplingParams` and request schemas carry none), so this is Xenithium's own field. The request

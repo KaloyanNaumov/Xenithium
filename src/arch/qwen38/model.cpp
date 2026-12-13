@@ -1773,6 +1773,17 @@ void Model::kv_note_peak(bool left) {
 
 // The numbers a resize is planned from (memory/kv_resize.hpp). `fit` is the pool the cards could hold now: the sizing function
 // of the load, run on the memory measured free now with the physical KV memory as the committed part.
+int64_t Model::vram_free_bytes() {
+  if (!loader_) return -1;
+  int64_t lo = INT64_MAX;
+  for (int c = 0; c < nc_; ++c) {
+    const auto v = l0::vram_state(loader_->info(fab_.rank_index(static_cast<size_t>(c))));
+    if (!v.ok) return -1;
+    lo = std::min(lo, static_cast<int64_t>(v.free));
+  }
+  return lo == INT64_MAX ? -1 : lo;
+}
+
 memory::KvResizeState Model::kv_resize_state() {
   memory::KvResizeState st;
   st.pool = kvp_.pool_pages();

@@ -6656,6 +6656,11 @@ struct ResizeEngine final : core::Engine {
   bool drafter = true;
   std::vector<core::Engine::SpecAsk> spec_asks;
   core::Engine::SpecResult spec_next;
+  // the vision tower (tower.set / promote / demote): tower = false is an engine without a dynamic one (the base class refuses); else its asks
+  // are kept and it answers tower_next
+  bool tower = false;
+  std::vector<core::Engine::TowerAsk> tower_asks;
+  core::Engine::TowerResult tower_next;
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override { stub.submit(id, std::move(prompt), p); }
@@ -6664,6 +6669,10 @@ struct ResizeEngine final : core::Engine {
     core::Stats st = stub.stats();
     st.kv_pool_tokens = 1024 * 64, st.kv_used_tokens = 100 * 64, st.kv_cached_free_tokens = 20 * 64, st.kv_committed_bytes = 12345;
     st.kv_resize_grows = 2, st.kv_resize_shrinks = 1, st.kv_resize_refusals = 3;
+    if (tower) {
+      st.tower.present = true, st.tower.place = "host", st.tower.policy = "dynamic", st.tower.demote_idle_s = 1800, st.tower.card_reserve_mib = 128;
+      st.tower.bytes_per_card = 1000ull << 20, st.tower.host_bytes = 900ull << 20, st.tower.promotions = 3, st.tower.demotions = 2, st.tower.failed_promotions = 1;
+    }
     if (drafter) {
       st.spec_depth_max = 4, st.spec_tokens_now = 4;
       st.spec_drafts = 10, st.spec_draft_tokens = 30, st.spec_accepted_tokens = 15;
@@ -6677,6 +6686,12 @@ struct ResizeEngine final : core::Engine {
     std::lock_guard<std::mutex> lk(mu);
     spec_asks.push_back(a);
     return spec_next;
+  }
+  core::Engine::TowerResult tower_op(const core::Engine::TowerAsk &a) override {
+    if (!tower) return core::Engine::tower_op(a);
+    std::lock_guard<std::mutex> lk(mu);
+    tower_asks.push_back(a);
+    return tower_next;
   }
   const core::ModelInfo &model() const override { return stub.model(); }
   bool ready() const override { return stub.ready(); }
@@ -6914,6 +6929,93 @@ void test_spec_control() {
 // The routes of the drafter: POST /runtime_control/spec.set hands the body to the engine, GET /runtime_control reads the drafter
 // (state and the acceptance since the last reset), GET /runtime_control/schema lists verbs and parameters; and the request field
 // `xen_speculative` reaches the engine as SamplingParams::speculative.
+void test_tower_routes(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    eng.tower = true;
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+    const int port = r.srv->port();
+    json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+    expect(bool_at(g, {"tower", "dynamic"}) && str_at(g, {"tower", "policy"}) == "dynamic" && str_at(g, {"tower", "place"}) == "host" && num_at(g, {"tower", "demote_idle_s"}) == 1800 &&
+               num_at(g, {"tower", "bytes_per_card"}) == 1000.0 * 1048576 && num_at(g, {"tower", "promotions"}) == 3 && num_at(g, {"tower", "failed_promotions"}) == 1,
+           "tower routes: GET /runtime_control reads the tower (dynamic, in host memory, 1000 MiB a card, 3 promotions)");
+    eng.tower_next.ok = true;
+    eng.tower_next.changes["policy"] = {"dynamic", "card"};
+    eng.tower_next.changes["demote_idle_s"] = {"1800", "60"};
+    RawReply ok = raw_call(port, "POST", "/runtime_control/tower.set", {}, "{\"policy\":\"card\",\"demote_idle_s\":60,\"card_reserve_mib\":256}");
+    json::Value v = json_of(ok);
+    expect(ok.status == 200 && eng.tower_asks.size() == 1 && eng.tower_asks[0].op == core::Engine::TowerAsk::Op::set && eng.tower_asks[0].policy == "card" &&
+               eng.tower_asks[0].demote_idle_s == 60.0 && eng.tower_asks[0].card_reserve_mib == 256 && bool_at(v, {"ok"}) && str_at(v, {"changes", "policy", "1"}) == "card" &&
+               bool_at(v, {"tower", "dynamic"}),
+           "tower routes: tower.set hands policy, demote_idle_s and card_reserve_mib to the engine and answers the changes (200)");
+    expect(raw_call(port, "POST", "/runtime_control/tower.promote").status == 200 && eng.tower_asks.size() == 2 && eng.tower_asks[1].op == core::Engine::TowerAsk::Op::promote &&
+               raw_call(port, "POST", "/runtime_control/tower.demote", {}, "{}").status == 200 && eng.tower_asks.size() == 3 && eng.tower_asks[2].op == core::Engine::TowerAsk::Op::demote,
+           "tower routes: tower.promote and tower.demote ask the engine (no body needed)");
+    const size_t asked = eng.tower_asks.size();
+    bool all400 = true;
+    for (const char *bad : {"{\"policy\":3}", "{\"demote_idle_s\":-1}", "{\"demote_idle_s\":\"5\"}", "{\"card_reserve_mib\":-2}", "{\"card_reserve_mib\":1.5}", "{\"bogus\":1}", "[1]"})
+      all400 &= raw_call(port, "POST", "/runtime_control/tower.set", {}, bad).status == 400;
+    all400 &= raw_call(port, "POST", "/runtime_control/tower.promote", {}, "{\"policy\":\"card\"}").status == 400;
+    expect(all400 && eng.tower_asks.size() == asked, "tower routes: a wrong type, a negative number, an unknown key or a body on promote / demote is 400, the engine not asked");
+    eng.tower_next = {};
+    eng.tower_next.reason = "policy host is not in this engine: the tower has no CPU encode path";
+    RawReply no = raw_call(port, "POST", "/runtime_control/tower.set", {}, "{\"policy\":\"host\"}");
+    v = json_of(no);
+    expect(no.status == 409 && !bool_at(v, {"ok"}) && str_at(v, {"reason"}).find("policy host") != std::string::npos, "tower routes: a refusal is 409 with the reason");
+    expect(raw_call(port, "GET", "/runtime_control/tower.set").status == 405 && raw_call(port, "GET", "/runtime_control/tower.promote").status == 405, "tower routes: the verbs are POST only");
+    const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
+    int verbs = 0;
+    bool param = false, live = false;
+    if (const json::Value *vs = sc.get("verbs"))
+      for (const json::Value &x : vs->arr) verbs += str_at(x, {"name"}).rfind("tower.", 0) == 0;
+    if (const json::Value *ps = sc.get("params"))
+      for (const json::Value &x : ps->arr)
+        if (str_at(x, {"name"}) == "tower.policy") param = true, live = bool_at(x, {"live"}) && str_at(x, {"value"}) == "dynamic" && x.get("choices") && x.get("choices")->arr.size() == 2;
+    expect(verbs == 3 && param && live, "tower routes: the schema lists tower.set, tower.promote and tower.demote, with tower.policy live (dynamic, choices dynamic / card)");
+    const auto mt = xenithium::http::request("GET", "http://127.0.0.1:" + std::to_string(port) + "/metrics", "", 10);
+    auto val = [&](const std::string &name) {
+      const size_t at = mt.body.find("\n" + name + "{");
+      if (at == std::string::npos) return -1.0;
+      const size_t q = mt.body.find("} ", at);
+      return q == std::string::npos ? -1.0 : std::stod(mt.body.substr(q + 2));
+    };
+    expect(val("xenithium:vision_tower_resident") == 0 && val("xenithium:vision_tower_promotions_total") == 3 && val("xenithium:vision_tower_demotions_total") == 2 &&
+               val("xenithium:vision_tower_failed_promotions_total") == 1 && val("xenithium:vision_tower_bytes_per_card") == 1000.0 * 1048576,
+           "tower routes: /metrics carries the tower's place and its counters");
+  }
+  {  // an engine without a dynamic tower: the state says so, the verbs are refused (409, restart_required), the schema marks them not live
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+    const int port = r.srv->port();
+    expect(!bool_at(json_of(raw_call(port, "GET", "/runtime_control")), {"tower", "dynamic"}), "tower routes: without a dynamic tower GET reports dynamic false");
+    RawReply no = raw_call(port, "POST", "/runtime_control/tower.promote");
+    const json::Value v = json_of(no);
+    expect(no.status == 409 && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("no dynamic vision tower") != std::string::npos && eng.tower_asks.empty(),
+           "tower routes: without a dynamic tower tower.promote is 409, 'no dynamic vision tower in this engine'");
+    const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
+    bool dead = false;
+    if (const json::Value *ps = sc.get("params"))
+      for (const json::Value &x : ps->arr) dead |= str_at(x, {"name"}) == "tower.policy" && !bool_at(x, {"live"}) && !str_at(x, {"unavailable"}).empty();
+    expect(dead, "tower routes: without a dynamic tower the schema marks tower.* not live, with the reason");
+  }
+  {  // routes off: 404
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    eng.tower = true;
+    Running r;
+    start_server(r, eng, tok, chat.get());
+    expect(raw_call(r.srv->port(), "POST", "/runtime_control/tower.promote").status == 404 && eng.tower_asks.empty(), "tower routes: without --enable-runtime-control tower.promote is 404");
+  }
+}
+
 void test_runtime_control_spec(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -7496,6 +7598,7 @@ int main() {
   test_drain(dir);
   test_runtime_control(dir);
   test_runtime_control_spec(dir);
+  test_tower_routes(dir);
   test_spec_control();
   test_stop_wait();
   test_loopback_admin(dir);

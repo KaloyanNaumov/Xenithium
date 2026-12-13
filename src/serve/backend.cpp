@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <format>
+#include <stdexcept>
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
@@ -325,10 +326,20 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab) {
   const auto t0 = std::chrono::steady_clock::now();
   const auto ck = model::Checkpoint::open(o.model_dir);
-  auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
+  const bool dynamic = o.vision_tower == "dynamic";
+  auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0, .keep_host = dynamic});
   auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
   store->max_pixels = o.vision_max_pixels;
   log_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  if (dynamic) {
+    // --vision-tower dynamic: the tower was loaded once (the checkpoint read into pinned host memory, the cards' kernels made, the load's own
+    // checks) and goes back to host memory now; core::TowerPlacement brings it up when an image prompt arrives. Its room is free for the KV pool's
+    // commit (which runs after this load).
+    const size_t per_card = store->tower_bytes();
+    if (const std::string err = store->release_tower(); !err.empty()) throw std::runtime_error("vision tower: --vision-tower dynamic could not release the load's copy: " + err);
+    std::fprintf(stderr, "server: vision tower dynamic: off the cards (%.3f GiB per card back to the KV pool), %.3f GiB in pinned host memory; an image prompt brings it up\n",
+                 static_cast<double>(per_card) / 1073741824.0, static_cast<double>(store->tower_host_bytes()) / 1073741824.0);
+  }
   return store;
 }
 
