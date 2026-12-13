@@ -208,6 +208,13 @@ size_t VmmRegion::committed_in(size_t start, size_t end) const {
   return n * granule_;
 }
 
+size_t VmmRegion::uncommitted_in(size_t start, size_t end) const {
+  size_t n = 0;
+  end = std::min(end, reserved_);
+  for (size_t g = start / granule_; g * granule_ < end; ++g) n += mapped_[g] ? 0 : 1;
+  return n * granule_;
+}
+
 size_t VmmRegion::mapped_end(size_t from) const {
   size_t g = from / granule_;
   while (g < mapped_.size() && mapped_[g]) ++g;

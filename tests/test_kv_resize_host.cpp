@@ -323,14 +323,17 @@ struct SimCard {
   int64_t most;
   double util;
   int64_t reserve;
-  bool fixed;  // false: the base's behaviour (no way back past the keep-free floor, graphs count the card's raw free memory)
-  int64_t peak = 0, hold = 0, hold_base = 0;
+  int fixed;  // 0: the base's behaviour (no way back past the keep-free floor, graphs count the card's raw free memory); 1: X-KV
+              // (regrow past the floor, the hold is pages x page bytes); 2: X-KV2 (the hold is the physical bytes given back, the
+              // regrow floor is what the pool left at its peak, a fit is checked against the granule cost of every array)
+  size_t chunk;
+  int64_t peak = 0, hold = 0, hold_base = 0, peak_phys = 0, peak_left = -1;
   KvPages kp;
-  SimCard(int64_t total_, int64_t other_, int64_t most_, int pool0, double util_, int64_t reserve_, const std::vector<size_t> &per_page, bool fixed_)
+  SimCard(int64_t total_, int64_t other_, int64_t most_, int pool0, double util_, int64_t reserve_, const std::vector<size_t> &per_page, int fixed_, size_t chunk_ = kChunk)
       : total(total_), other(other_), be(std::make_shared<rt::HostVmm>(G, static_cast<size_t>(total_ - other_))), pp(per_page), most(most_), util(util_),
-        reserve(reserve_), fixed(fixed_), kp(4, static_cast<int>(most_ / 4), pool0, true) {
+        reserve(reserve_), fixed(fixed_), chunk(chunk_), kp(4, static_cast<int>(most_ / 4), pool0, true) {
     for (size_t p : pp) {
-      reg.push_back(std::make_unique<rt::VmmRegion>(be, static_cast<size_t>(most) * p, kChunk));
+      reg.push_back(std::make_unique<rt::VmmRegion>(be, static_cast<size_t>(most) * p, chunk));
       reg.back()->commit(0, static_cast<size_t>(pool0) * p);
     }
     peak = pool0;
@@ -353,12 +356,30 @@ struct SimCard {
     mem::KvSizingRequest rq;
     rq.utilization = util, rq.reserve_bytes = mem::kv_keep_free_bytes(static_cast<double>(reserve) / kGiB, 0, 96 * kMiB), rq.min_pages = 1, rq.max_pages = most;
     st.fit = mem::size_kv_pool(c, rq).pages;
+    if (fixed >= 2 && peak <= kp.pool_pages() && peak_left < 0) note_peak(true);
     peak = std::max<int64_t>(peak, kp.pool_pages());
-    if (fixed && peak > st.pool) st.regrow = mem::kv_regrow_pages(c, util, kGraphRoom, std::min(peak, most));
+    const int64_t keep = rq.reserve_bytes;
+    if (fixed >= 2 && st.fit > st.pool) st.fit = mem::kv_pages_within(st.pool, st.fit, [&](int64_t p) { return cost(static_cast<int>(p)) <= free_bytes() - keep; });
+    if (fixed == 1 && peak > st.pool) st.regrow = mem::kv_regrow_pages(c, util, kGraphRoom, std::min(peak, most));
+    if (fixed >= 2 && peak > st.pool) {
+      const int64_t floor = mem::kv_regrow_floor_bytes(kGraphRoom, peak_left);
+      const int64_t floors[] = {floor};
+      st.regrow = mem::kv_regrow_pages(c, floors, util, std::min(peak, most));
+      if (st.regrow > st.pool) st.regrow = mem::kv_pages_within(st.pool, st.regrow, [&](int64_t p) { return cost(static_cast<int>(p)) <= free_bytes() - floor; });
+    }
     return st;
   }
+  int64_t cost(int pages) const {  // Model::kv_commit_cost
+    int64_t n = 0;
+    for (size_t i = 0; i < reg.size(); ++i) n += static_cast<int64_t>(reg[i]->uncommitted_in(0, static_cast<size_t>(pages) * pp[i]));
+    return n;
+  }
+  void note_peak(bool left) {  // Model::kv_note_peak
+    peak_phys = std::max(peak_phys, committed());
+    if (left) peak_left = free_bytes();
+  }
   void hold_update() {  // Model::kv_hold_update
-    const int64_t h = std::max<int64_t>(0, peak - kp.pool_pages()) * page_bytes();
+    const int64_t h = fixed >= 2 ? mem::kv_given_back_bytes(peak_phys, committed()) : std::max<int64_t>(0, peak - kp.pool_pages()) * page_bytes();
     hold = fixed ? h : 0, hold_base = free_bytes() - h;
   }
   bool resize_to(int pages) {  // Model::kv_resize_to
@@ -372,9 +393,11 @@ struct SimCard {
       }
       if (!kp.grow(pages)) return false;
     } else {
+      if (fixed >= 2 && cur >= peak) note_peak(true), peak = cur;
       if (!kp.shrink(pages)) return false;
       for (size_t i = 0; i < reg.size(); ++i) reg[i]->release(static_cast<size_t>(pages) * pp[i], static_cast<size_t>(most) * pp[i]);
     }
+    if (fixed >= 2) note_peak(pages >= peak);
     peak = std::max<int64_t>(peak, pages);
     hold_update();
     return true;
@@ -396,7 +419,8 @@ struct SimCard {
     int64_t took = 0;
     while (demand > 0) {
       const double f = mem::kv_graph_free(static_cast<double>(free_bytes()) / kMiB, static_cast<double>(hold) / kMiB, static_cast<double>(hold_base) / kMiB);
-      if (f < static_cast<double>(kGraphRoom / kMiB) || free_bytes() < kGraphStep) break;
+      // Model::graph_room: a count below zero is "unknown" and evicts nothing; between zero and the room the graphs replace one another
+      if ((f >= 0 && f < static_cast<double>(kGraphRoom / kMiB)) || free_bytes() < kGraphStep) break;
       be->create(static_cast<size_t>(kGraphStep));
       took += kGraphStep, demand -= kGraphStep;
     }
@@ -427,7 +451,7 @@ std::vector<size_t> sim_arrays() {  // 19 arrays of different page sizes (none a
 // W4 on a card: the pool booted past what a fit keeps free (72 MiB left, the keep-free floor is 384 MiB), shrinks to half, and
 // the way back to the boot pool must be open; shrink / fit cycles, with the graphs a load records into what is free, must
 // land on one pool.
-void run_cycles(bool fixed, std::vector<int> &lands, int &boot_pool, bool &back_ok, std::string &back_why) {
+void run_cycles(int fixed, std::vector<int> &lands, int &boot_pool, bool &back_ok, std::string &back_why) {
   SimCard c(2 * kGiB, 0, 8192, 2048, 1.0, 3 * kGiB / 8, sim_arrays(), fixed);
   c.other = c.total - static_cast<int64_t>(c.be->physical_used()) - 1 * kGiB;
   boot_pool = boot_pool_leaving(c, 72 * kMiB);
@@ -456,8 +480,8 @@ void test_shrink_fit_cycles() {
   int bootb = 0, bootf = 0;
   bool okb = false, okf = false;
   std::string whyb, whyf;
-  run_cycles(false, lb, bootb, okb, whyb);
-  run_cycles(true, lf, bootf, okf, whyf);
+  run_cycles(0, lb, bootb, okb, whyb);
+  run_cycles(1, lf, bootf, okf, whyf);
   auto join = [](const std::vector<int> &v) {
     std::string s;
     for (int x : v) s += (s.empty() ? "" : " ") + std::to_string(x);
@@ -474,6 +498,96 @@ void test_shrink_fit_cycles() {
   bool stable = !lf.empty();
   for (int v : lf) stable = stable && v == bootf;
   expect(stable, "cycles: every shrink + fit lands on the boot pool " + std::to_string(bootf) + " (" + join(lf) + ")");
+}
+
+// ---- W6 on the card: the numbers X-KV2 explains (cell X-KV2) ---------------------------------------------------------------
+// W6 measured X-KV on four cards: kv.resize back to the boot pool still refused (16377 held of 16384, 7 short), five shrink / kv.fit
+// cycles landing 16317 16290 16270 16217 16180, free after the touch 0.040 -> 0.018 GiB while xpu-smi used rose 85 MiB per card.
+// The geometry here is that card's: 64 MiB physical objects, arrays of several sizes (352 KiB a page in all), a shrink that gives
+// back less than the pages it drops because the object straddling the pool's end stays whole (W6: 2.25 of 2.74 GiB), a boot that
+// leaves 41 MiB free (less than the graphs' 64 MiB room). X-KV's hold (pages x page bytes) then overstates what is free, the base
+// goes negative, a negative free count is "unknown" and evicts nothing: the load's first-use graphs record into the memory the
+// shrink gave back, one window after another. X-KV2 books the physical bytes instead.
+std::vector<size_t> w6_arrays() {
+  std::vector<size_t> pp;
+  for (int i = 0; i < 8; ++i) pp.push_back(30011 + 37 * i);   // K / V of the big layers
+  for (int i = 0; i < 8; ++i) pp.push_back(9013 + 11 * i);    // scales
+  for (int i = 0; i < 10; ++i) pp.push_back(4703 + 3 * i);    // compressed keys
+  return pp;
+}
+
+struct W6Result {
+  int boot = 0;
+  int64_t nominal = 0, released = 0, base_mib = 0;
+  bool back_ok = false;
+  std::string back_why;
+  std::vector<int> lands;
+  int64_t used_growth = 0;  // physical bytes the graphs took across the sequence
+  int64_t free_end = 0;
+};
+
+W6Result run_w6(int mode) {
+  W6Result r;
+  constexpr int64_t kMost = 16384;
+  SimCard c(40 * kGiB, 0, kMost, 4096, 1.0, 3 * kGiB / 8, w6_arrays(), mode, 64 * kMiB);
+  c.other = c.total - static_cast<int64_t>(c.be->physical_used()) - c.cost(kMost) - 41 * kMiB - 1;  // the boot pool takes all of kMost, 41 MiB are left
+  r.boot = boot_pool_leaving(c, 41 * kMiB);
+  c.peak_phys = c.committed();
+  c.record_graphs(0);
+  if (mode >= 2) c.note_peak(true), c.peak = r.boot;
+  const int64_t graphs0 = static_cast<int64_t>(c.be->physical_used());
+  mem::KvResizeAsk shrink, fit, back;
+  shrink.blocks = r.boot / 2;
+  fit.kind = mem::KvResizeAsk::Kind::fit;
+  back.blocks = r.boot;
+  const int64_t used0 = static_cast<int64_t>(c.be->physical_used());
+  const mem::KvResizeResult s0 = c.run(shrink);
+  r.nominal = static_cast<int64_t>(r.boot - r.boot / 2) * c.page_bytes();
+  r.released = used0 - static_cast<int64_t>(c.be->physical_used());
+  r.base_mib = static_cast<int64_t>(c.hold_base / kMiB);
+  c.record_graphs(40 * kMiB);
+  const mem::KvResizeResult g0 = c.run(back);
+  r.back_ok = s0.ok && g0.ok && c.kp.pool_pages() == r.boot;
+  r.back_why = g0.verdict + ": " + g0.reason;
+  if (!r.back_ok && g0.verdict == "refused") c.run(fit);
+  for (int i = 0; i < 5; ++i) {
+    c.run(shrink);
+    c.record_graphs(40 * kMiB);
+    c.run(fit);
+    r.lands.push_back(c.kp.pool_pages());
+  }
+  r.used_growth = static_cast<int64_t>(c.be->physical_used()) - used0;
+  r.free_end = c.free_bytes();
+  (void)graphs0;
+  return r;
+}
+
+void test_w6_sequence() {
+  const W6Result a = run_w6(1), b = run_w6(2);
+  auto join = [](const std::vector<int> &v) {
+    std::string s;
+    for (int x : v) s += (s.empty() ? "" : " ") + std::to_string(x);
+    return s;
+  };
+  std::printf("  X-KV : boot %d, shrink gave back %lld MiB of %lld nominal, base %lld MiB; back: %s (%s); cycles %s; used +%lld MiB; free end %lld MiB\n", a.boot,
+              static_cast<long long>(a.released / kMiB), static_cast<long long>(a.nominal / kMiB), static_cast<long long>(a.base_mib), a.back_ok ? "ok" : "REFUSED", a.back_why.c_str(),
+              join(a.lands).c_str(), static_cast<long long>(a.used_growth / kMiB), static_cast<long long>(a.free_end / kMiB));
+  std::printf("  X-KV2: boot %d, shrink gave back %lld MiB of %lld nominal, base %lld MiB; back: %s (%s); cycles %s; used +%lld MiB; free end %lld MiB\n", b.boot,
+              static_cast<long long>(b.released / kMiB), static_cast<long long>(b.nominal / kMiB), static_cast<long long>(b.base_mib), b.back_ok ? "ok" : "REFUSED", b.back_why.c_str(),
+              join(b.lands).c_str(), static_cast<long long>(b.used_growth / kMiB), static_cast<long long>(b.free_end / kMiB));
+  expect(a.released < a.nominal, "w6: a shrink gives back less than the pages it drops (the straddling objects stay): " + std::to_string(a.released / kMiB) + " of " +
+                                   std::to_string(a.nominal / kMiB) + " MiB");
+  expect(a.base_mib < 0, "w6, X-KV: pages x page bytes held back more than was freed, the base is negative (" + std::to_string(a.base_mib) + " MiB): no room count, no eviction");
+  expect(!a.back_ok, "w6, X-KV: the way back to the boot pool is refused (" + a.back_why + ")");
+  bool drift = !a.lands.empty();
+  for (size_t i = 1; i < a.lands.size(); ++i) drift = drift && a.lands[i] < a.lands[i - 1];
+  expect(drift && a.used_growth > 0, "w6, X-KV: fit cycles land lower each time (" + join(a.lands) + ") while the card's used memory grows " + std::to_string(a.used_growth / kMiB) + " MiB");
+  expect(b.base_mib >= 0, "w6, X-KV2: the hold is the physical bytes given back, the base is what the card had free (" + std::to_string(b.base_mib) + " MiB)");
+  expect(b.back_ok, "w6, X-KV2: a shrink, then the way back to the boot pool " + std::to_string(b.boot) + ": " + b.back_why);
+  bool stable = !b.lands.empty();
+  for (int v : b.lands) stable = stable && v == b.boot;
+  expect(stable, "w6, X-KV2: every shrink + fit lands on the boot pool (" + join(b.lands) + ")");
+  expect(b.used_growth <= 0, "w6, X-KV2: no graph recorded into the memory the shrink gave back (used " + std::to_string(b.used_growth / kMiB) + " MiB)");
 }
 
 // ---- the engine ---------------------------------------------------------------------------------------------------------
@@ -684,6 +798,7 @@ int main() {
   test_lend_relayout();
   test_pool_protocol();
   test_shrink_fit_cycles();
+  test_w6_sequence();
   test_engine();
   test_engine_fixed();
   std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);

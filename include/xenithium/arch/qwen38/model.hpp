@@ -1372,6 +1372,12 @@ class Model {
   // recordings do not fill the pool's way back (memory::kv_graph_free). 0 hold: nothing given back.
   double kv_hold_mib_[kMaxCards] = {}, kv_hold_base_mib_[kMaxCards] = {};
   void kv_hold_update();
+  // The pool's books at its largest, per card: the physical bytes mapped then (what a shrink gave back is measured against it,
+  // not against pages x page bytes) and the card's free memory when the pool stood there (a grow back to it keeps no more free).
+  int64_t kv_peak_phys_[kMaxCards] = {}, kv_peak_left_[kMaxCards] = {};
+  bool kv_peak_left_known_ = false;
+  void kv_note_peak(bool left);
+  int64_t kv_commit_cost(int c, int pages) const;  // the bytes mapping `pages` on card c would take (granules of every array)
   double kv_commit_free_gib_ = 0;
   // the pool's pages [kv_committed_pages_, pages) mapped on every card, then zeroed (waits); false: a card could not map
   // them (the committed pages stay as they were; mapped ones beyond are unused)
