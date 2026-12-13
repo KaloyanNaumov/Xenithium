@@ -24,6 +24,8 @@
 //   the k-split scratch the parts scratch's size for every call the split body can take is within kPfKsReserveInts (swept over
 //                      m <= 32, n up to 16,384, groups 1 .. 80), and the growth rule refuses a growth while the queue records a
 //                      command graph (the wait that crashed the w8a8 drafter's warm-up capture), reuses what is held, grows otherwise.
+//   the row scale      (a8_scale.hpp) the quantiser's scale is an IEEE division by 127: amax x (1 / 127) is the one-ulp defect the card run saw above 32
+//                      rows; the model of it reproduces the card's miss rows over the 11 failing shapes, the kernel's rule moves none.
 // The device kernels (pf_dense's per-row body, pf_a8_quantize) are held to this reference by the card window (owed, see the run).
 #include <algorithm>
 #include <cmath>
@@ -40,6 +42,7 @@
 #include <unistd.h>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include "xenithium/kernels/gemm/ks_scratch.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/load/ct_i8.hpp"
@@ -558,6 +561,82 @@ void test_ks_scratch() {
   expect(never, "with the reserve held, no split call at m <= 32 asks for a growth while recording");
 }
 
+// The per-row quantiser's scale (a8_scale.hpp). xenithium-test-dflash saw pf_dense W8A8 per row miss the host rule by one ulp in 4 to 4.7 %
+// of the elements above 32 rows, the same in every body: the device scale was amax x (1 / 127), not amax / 127. This model is that
+// product over the test's own data (test_dense_a8's generator, the 11 failing shapes): the rows it moves are the rows the card run
+// missed in (the last row with a miss, rows below / above 32 with none, a count within 40 %: the cards own counts scatter around the models by up to a third), and the rule the kernel now takes
+// (a division by the captured 127) moves none.
+struct DiagShape {
+  int rows, n, kk;
+  unsigned seed;
+  bool neg128;
+  int last, lo, hi, off;  // the card run's [diag] line: last miss row, misses in rows < 32 / >= 32, misses
+};
+void test_a8_scale() {
+  const DiagShape shapes[] = {{33, 128, 2560, 73, true, 27, 199, 0, 199},    {37, 128, 2560, 77, true, 7, 82, 0, 82},
+                              {64, 128, 2560, 104, true, 63, 210, 83, 293},  {100, 128, 2560, 140, true, 74, 0, 279, 279},
+                              {128, 128, 2560, 168, true, 87, 199, 101, 300}, {64, 64, 3840, 126, true, 50, 36, 31, 67},
+                              {100, 64, 3840, 162, true, 95, 0, 217, 217},   {128, 64, 3840, 190, true, 92, 48, 199, 247},
+                              {64, 128, 2560, 154, false, 5, 86, 0, 86},     {100, 128, 2560, 190, false, 66, 187, 261, 448},
+                              {128, 128, 2560, 218, false, 127, 204, 267, 471}};
+  const float recip = 1.f / 127.f;
+  bool rule_ok = k::a8_scale_divisor() == 127.f;
+  for (const DiagShape &sh : shapes) {
+    std::mt19937 rng(sh.seed);
+    std::uniform_int_distribution<int> cd(sh.neg128 ? -128 : -127, 127);
+    std::vector<int8_t> codes(static_cast<size_t>(sh.n) * sh.kk);
+    for (auto &c : codes) c = static_cast<int8_t>(cd(rng));
+    if (sh.neg128)
+      for (int r = 0; r < sh.n; ++r) codes[static_cast<size_t>(r) * sh.kk] = -128;
+    std::vector<float> ws(static_cast<size_t>(sh.n));
+    std::uniform_real_distribution<float> sd(0.002f, 0.01f);
+    for (auto &v : ws) v = sd(rng);
+    std::mt19937 rx(sh.seed + 1);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x(static_cast<size_t>(sh.rows) * sh.kk);
+    for (auto &v : x) v = k::bf16_value(k::bf16_bits(nd(rx)));
+    if (sh.rows > 1) std::fill_n(x.begin() + sh.kk, sh.kk, 0.f);
+    size_t off_recip = 0, off_rule = 0, lo = 0, hi = 0, last = 0, one_ulp = 0;
+    std::vector<int8_t> q(static_cast<size_t>(sh.kk));
+    for (int r = 0; r < sh.rows; ++r) {
+      float amax = 0.f;
+      for (int i = 0; i < sh.kk; ++i) amax = std::fmax(amax, std::fabs(x[static_cast<size_t>(r) * sh.kk + i]));
+      const float s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
+      const float s_recip = amax * recip, s_rule = k::a8_row_scale(amax, k::a8_scale_divisor());
+      rule_ok &= s_rule == s;
+      for (int i = 0; i < sh.kk; ++i) q[static_cast<size_t>(i)] = inv == 0.f ? 0 : static_cast<int8_t>(std::clamp(std::nearbyint(x[static_cast<size_t>(r) * sh.kk + i] * inv), -127.f, 127.f));
+      for (int c = 0; c < sh.n; ++c) {
+        int32_t sum = 0;
+        for (int i = 0; i < sh.kk; ++i) sum += static_cast<int32_t>(q[static_cast<size_t>(i)]) * static_cast<int32_t>(codes[static_cast<size_t>(c) * sh.kk + i]);
+        const float want = (static_cast<float>(sum) * s) * ws[static_cast<size_t>(c)];
+        const float got = (static_cast<float>(sum) * s_recip) * ws[static_cast<size_t>(c)];
+        off_rule += (static_cast<float>(sum) * s_rule) * ws[static_cast<size_t>(c)] != want;
+        if (got == want) continue;
+        ++off_recip;
+        (r < 32 ? lo : hi)++;
+        last = std::max(last, static_cast<size_t>(r));
+        one_ulp += std::nextafter(want, 1e30f) == got || std::nextafter(want, -1e30f) == got;
+      }
+    }
+    const std::string tag = "a8 scale " + std::to_string(sh.rows) + " rows x n " + std::to_string(sh.n) + " x k " + std::to_string(sh.kk) + (sh.neg128 ? "" : " (no -128)") + ": ";
+    const bool pattern = static_cast<int>(last) == sh.last && ((sh.lo == 0) == (lo == 0)) && ((sh.hi == 0) == (hi == 0)) && std::abs(static_cast<int>(off_recip) - sh.off) * 100 <= sh.off * 40 &&
+                         one_ulp * 100 >= off_recip * 75;
+    expect(pattern, tag + "amax x (1 / 127) reproduces the card's misses: last row " + std::to_string(last) + " (card " + std::to_string(sh.last) + "), " + std::to_string(lo) + " / " + std::to_string(hi) +
+                        " in rows < 32 / >= 32 (card " + std::to_string(sh.lo) + " / " + std::to_string(sh.hi) + "), " + std::to_string(off_recip) + " off (card " + std::to_string(sh.off) + "), " + std::to_string(one_ulp) + " one ulp");
+    expect(off_rule == 0, tag + "the kernel's rule (amax / the captured 127) is the host rule bit for bit (" + std::to_string(off_rule) + " off)");
+  }
+  expect(rule_ok, "a8 scale: a8_row_scale(amax, a8_scale_divisor()) == amax / 127 for every row of the 11 shapes");
+  std::mt19937 rs(5u);
+  std::uniform_real_distribution<float> ad(1e-3f, 64.f);
+  size_t moved = 0, wrong = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const float amax = k::bf16_value(k::bf16_bits(ad(rs)));
+    moved += amax * recip != amax / 127.f;
+    wrong += k::a8_row_scale(amax, k::a8_scale_divisor()) != amax / 127.f;
+  }
+  expect(wrong == 0 && moved > 200000 / 100, "a8 scale: over 200,000 bf16 amaxes the rule never moves, the reciprocal product moves " + std::to_string(moved) + " (so the defect is not vacuous)");
+}
+
 }  // namespace
 
 int main() {
@@ -579,6 +658,7 @@ int main() {
   test_a8(100, 16, 3840, 6);
   test_tiling();
   test_ks_scratch();
+  test_a8_scale();
   std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "all passed", g_failures, g_failures == 1 ? "" : "s");
   return g_failures ? 1 : 0;
 }
