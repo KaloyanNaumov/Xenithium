@@ -15,7 +15,7 @@ constexpr int kMaxDepth = 24;  // frames per configuration (nesting)
 constexpr int kMaxWs = 32;  // whitespace bytes per run
 constexpr int kMaxNumDigits = 24;  // digits per number part
 constexpr int kMaxLits = 64;  // literals per enum / const set, properties per object
-constexpr size_t kMaxConfigs = 32;
+constexpr size_t kMaxConfigs = 256;  // live configurations of a state: one per alternative of an anyOf until the bytes tell them apart
 constexpr size_t kMaxMasks = 2048;  // cached states per spec (~31 KB each at 248K tokens)
 
 // ---------------------------------------------------------------- the compiled schema
@@ -95,6 +95,7 @@ class Compiler {
     for (const char *k : {"anyOf", "oneOf"})
       if (const json::Value *a = s.get_array(k)) {
         if (a->arr.empty()) return fail(std::string(k) + " is empty");
+        if (a->arr.size() > kMaxConfigs) return fail(std::string(k) + " has more than " + std::to_string(kMaxConfigs) + " alternatives");
         Node n;
         n.k = K::union_;
         for (const auto &b : a->arr) n.branches.push_back(compile(b, depth + 1));
