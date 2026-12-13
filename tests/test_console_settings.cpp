@@ -239,9 +239,9 @@ void test_catalogue(const Rig &rig, int port) {
   const json::Value *mtp = setting_in(cat, "XEN_MTP");
   const std::string found_mtp = (rig.dir / "models/q38-mtp-int4").string();
   const json::Value *mtp_values = mtp ? mtp->get_array("values") : nullptr;
-  expect(mtp && bool_at(*mtp, "folder_list") == true && mtp_values && mtp_values->arr.size() == 3 && mtp_values->arr[0].str.empty() &&
-             mtp_values->arr[1].str == "self" && mtp_values->arr[2].str == found_mtp,
-         "catalogue: the MTP drafter setting lists none, the model's own layer, and each MTP folder found");
+  expect(mtp && bool_at(*mtp, "folder_list") == true && mtp_values && mtp_values->arr.size() == 6 && mtp_values->arr[0].str.empty() &&
+             mtp_values->arr[1].str == "self" && mtp_values->arr[2].str == "dspark" && mtp_values->arr[5].str == found_mtp,
+         "catalogue: the MTP drafter setting lists none, the model's own layer, inkling2's DSpark words, and each MTP folder found");
   const json::Value *slots_again = setting_in(cat, "XEN_SLOTS");
   expect(slots_again && bool_at(*slots_again, "folder_list") == false, "catalogue: other settings do not list folders");
   expect(fetch(port, "GET", "/api/catalogue").status == status::kOk, "catalogue: without a model, every setting");

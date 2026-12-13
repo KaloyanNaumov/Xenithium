@@ -132,6 +132,11 @@ xenithium_tool(xenithium-evalrun HOST SOURCES evalrun/main.cpp LIBS xenithium_qu
 # The host side of the KL gate: the reference dumps, dump vs dump comparison.
 xenithium_tool(xenithium-kl HOST SOURCES kl/main.cpp LIBS xenithium_eval)
 
+# Inkling 2 Mini on one card: the full-vocabulary KLD against llama.cpp's BF16 base by Basalt's rule, the verify-window
+# parity, the card-vs-host-reference diff and pp / tg timing (tools/inkling2_quality/main.cpp).
+xenithium_tool(xenithium-inkling2-quality SOURCES inkling2_quality/main.cpp LIBS xenithium_gpu_engine xenithium_eval)
+target_include_directories(xenithium-inkling2-quality PRIVATE ${PROJECT_SOURCE_DIR}/src)  # arch/inkling2/dspark_hook.hpp
+
 xenithium_tool(xenithium-quant HOST SOURCES quant/main.cpp LIBS xenithium_model)
 
 # The GLM-5.3-Flash MTP sidecar: block 45 from the GGUF, its routed experts stored again as IQ4_XS / Q6_K (arch/glm53/mtp_drafter.hpp).

@@ -825,6 +825,20 @@ sycl::event route_picks(sycl::queue &q, int rows, int K, const MoeRoute *rt, int
 
 }  // namespace
 
+sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
+                             int32_t *rows, int32_t *slots, int32_t *blocks, int32_t *count) {
+  MoeShape shape;
+  shape.experts = experts;
+  shape.topk = topk;
+  MoeRowsScratch sc;
+  sc.ids = const_cast<int32_t *>(ids);  // group reads ids
+  sc.slot = slots;
+  sc.row = rows;
+  sc.blk = blocks;
+  sc.blk_n = count;
+  return group(q, shape, T, sc, nullptr, block_rows);
+}
+
 int moe_rows_max_segs(const MoeShape &s, int rows_max) { return s.experts + rows_max * s.topk / kSeg + 1; }
 int moe_rows_max_blks(const MoeShape &s, int rows_max) { return s.experts + rows_max * s.topk / kMoeBlkRows + 1; }
 

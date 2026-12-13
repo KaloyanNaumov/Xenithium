@@ -555,6 +555,21 @@ int main(int argc, char **argv) {
           "parser(thinking, bool): untyped arguments");
   }
 
+  // Inkling 2: the reply's thinking and text parts, the markers dropped, the same parse at every cut of the stream.
+  {
+    const auto ink = text::open_chat_format("inkling2");
+    if (check(ink != nullptr, "open_chat_format(inkling2)")) {
+      const std::string out =
+          "<|message_model|><|content_thinking|>plan a<b<|end_message|><|message_model|><|content_text|>Hello <world><|end_message|>";
+      bool same = true;
+      for (size_t cut = 1; cut < out.size(); ++cut) {
+        const Parsed r = run_parser(*ink, false, nullptr, out, {cut});
+        same = same && r.reasoning == "plan a<b" && r.content == "Hello <world>";
+      }
+      check(same, "inkling2 parser: thinking and text parts at every cut");
+    }
+  }
+
   // Nanbeige4.3 (arch llama): its template's renders (the parser is the same as above).
   size_t nb_render = 0;
   {

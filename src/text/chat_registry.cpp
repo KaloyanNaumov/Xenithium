@@ -45,6 +45,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "glm53") return make_glm53_chat_format();
   // DeepSeek-V4.1-Flash: its chat_template.jinja through the Jinja interpreter, DSML tool calls, <think> reasoning
   if (format_id == "deepseek41") return make_deepseek41_chat_format();
+  // Inkling 2 Mini: the pack's chat_template.jinja through the Jinja interpreter, <think> reasoning + XML tool calls
+  if (format_id == "inkling2") return make_inkling2_chat_format();
   return nullptr;
 }
 
