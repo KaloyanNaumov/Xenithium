@@ -1,6 +1,7 @@
 // Xenithium · moe_rows' W4A16 gate_up and down, and the W4A8 block pair at 160, 256 or 320 columns per card. Their own TU because
 // they need 256 GRF (gate_up spills at 128): built in xenithium_kernels_xl (-doubleGRF). gate_up is one item for both
 // projections, down two tiles per item.
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include <algorithm>
 #include <functional>
 #include <stdexcept>
@@ -501,7 +502,7 @@ inline constexpr int kGu8Slot = kGu8ABytes + kMoeBlkRows * 4;
 
 template <int TI, int NRB, int KG>
 inline void gate_up8_blk_body(int j, int n, int p0, int H, int I, int G, int k0, int NS, const uint8_t *codes, const sycl::half *scales,
-                              const int32_t *row, const int8_t *xq, const float *xs, int8_t *hq, float *hs) SYCL_ESIMD_FUNCTION {
+                              const int32_t *row, const int8_t *xq, const float *xs, int8_t *hq, float *hs, float d127) SYCL_ESIMD_FUNCTION {
   constexpr int R = NRB * 8, kMine = (R + TI - 1) / TI, kTile = 8 * kK8, kC8 = kGroup / kK8;
   int rr[kMine];
 #pragma unroll
@@ -582,7 +583,7 @@ inline void gate_up8_blk_body(int j, int n, int p0, int H, int I, int G, int k0,
   esimd::simd<float, R> inv(0.f), sv(0.f);
   const esimd::simd_mask<R> nz = sm > 0.f;
   inv.merge(esimd::div_ieee(esimd::simd<float, R>(127.f), sm), nz);
-  sv.merge(esimd::div_ieee(sm, esimd::simd<float, R>(127.f)), nz);
+  sv.merge(esimd::div_ieee(sm, esimd::simd<float, R>(d127)), nz);
   const bool first = j == 0 || (k0 + (j - 1) * kW) / kGroup - k0 / kGroup != seg;  // writes the segment's scales
 #pragma unroll
   for (int r = 0; r < R; ++r) {
@@ -606,6 +607,7 @@ sycl::event gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const 
   const float *xs = sc.xs;
   int8_t *hq = sc.hq;
   float *hs = sc.hs;
+  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
   return q.submit([&](sycl::handler &cgh) {
     cgh.parallel_for<MrGateUp8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<2 * KG * kGu8Slot>();
@@ -617,10 +619,10 @@ sycl::event gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const 
       const uint8_t *codes = blob + lay.gu_codes;
       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
       switch ((n + 7) / 8) {  // uniform over the work-group
-        case 1: gate_up8_blk_body<TI, 1, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-        case 2: gate_up8_blk_body<TI, 2, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-        case 3: gate_up8_blk_body<TI, 3, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-        default: gate_up8_blk_body<TI, 4, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
+        case 1: gate_up8_blk_body<TI, 1, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs, d127); break;
+        case 2: gate_up8_blk_body<TI, 2, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs, d127); break;
+        case 3: gate_up8_blk_body<TI, 3, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs, d127); break;
+        default: gate_up8_blk_body<TI, 4, KG>(j, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs, d127); break;
       }
     });
   });

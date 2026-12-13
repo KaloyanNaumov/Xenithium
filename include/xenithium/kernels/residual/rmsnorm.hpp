@@ -13,6 +13,7 @@
 // bit.
 #pragma once
 
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
@@ -39,6 +40,7 @@ struct RmsNormQ8 {
   int lds = 0;
   float *s_rows = nullptr;  // optional: the same scales row-major [rows][hidden / 128] (oneDNN's W4A8 reads them so)
   bool codes_only = false;  // the codes and scales only: xn is not written (its only readers take the codes)
+  float d127 = xenithium::kernels::a8_scale_divisor();  // the scale's divisor as a kernel argument (a8_scale.hpp)
 };
 sycl::event rms_norm_q8(sycl::queue &q, int rows, int hidden, rn_bf16 *res, const rn_bf16 *add_bf16, const float *add_f32, const rn_bf16 *w,
                         float eps, rn_bf16 *xn, const RmsNormQ8 &q8, int plain = 0);

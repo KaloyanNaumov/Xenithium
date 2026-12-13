@@ -1,4 +1,5 @@
 // Xenithium · GDN prefill recurrence as a chunked bf16-DPAS scan.
+#include "xenithium/kernels/linear_attention/gdn_norm.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -78,9 +79,6 @@ inline esimd::simd<float, N> round_bf16(esimd::simd<float, N> v) SYCL_ESIMD_FUNC
 template <int N>
 inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCTION {
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
-}
-inline float rsqrt_ieee(float v) SYCL_ESIMD_FUNCTION {
-  return esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(v)))[0];
 }
 
 inline int clamp_accept(int a) { return a < 0 ? 0 : (a > kGdnRows ? kGdnRows : a); }
@@ -533,13 +531,12 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
           if (fold) {  // gdn_rows' norm expression, verbatim. w and z load here, per row, as there:
                        // w hoisted out of the chunk loop or z loaded before the barrier would change y's bits (fast math).
             const esimd::simd<float, kD> ov = orow;
-            const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
             const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
             const size_t zat = static_cast<size_t>(row - A) * ldz + hv * kD;
             const esimd::simd<float, kD> z = nz16 ? esimd::simd<float, kD>(esimd::block_load<bf16, kD>(nz16 + zat)) : round_bf16<kD>(esimd::block_load<float, kD>(nz + zat));
             esimd::simd<float, kD> gate = sigmoid_v<kD>(z);
             if (nswish) gate = z * gate;  // qwen35
-            const esimd::simd<float, kD> yv = ov * rr * wn * gate;
+            const esimd::simd<float, kD> yv = gdn_gated_norm_y<kD>(ov, wn, gate, eps);  // gdn_norm.hpp: one arithmetic for every norm
             esimd::block_store<bf16, kD>(ny + static_cast<size_t>(row - A) * VW + hv * kD, esimd::simd<bf16, kD>(yv));
           } else {
             esimd::block_store<bf16, kD>(o + static_cast<size_t>(row - A) * VW + hv * kD, orow);

@@ -654,6 +654,25 @@ bool fused_norm_same(xenithium::Fabric &f, Card *d, int C, int M, const k::GdnRo
         if (!(x[j] == y[j])) {
           if (nd++ == 0) first = j;
           worst = std::max(worst, std::fabs(double(x[j]) - double(y[j])));
+          // each differing element: the fused value, the two-launch value and their distance in ulps of the field's format (bf16 when both
+          // values sit on bf16, else fp32; NaN / sign flips print as "n/a"), the first 24 per field
+          if (nd <= 24) {
+            auto key = [](float v, bool b16) -> int64_t {  // monotone integer of the float: the ulp distance is the difference of two
+              uint32_t u;
+              std::memcpy(&u, &v, 4);
+              if (b16) u &= 0xffff0000u;
+              const int64_t m = static_cast<int64_t>(u & 0x7fffffffu) >> (b16 ? 16 : 0);
+              return (u >> 31) ? -m : m;
+            };
+            uint32_t ux, uy;
+            std::memcpy(&ux, &x[j], 4);
+            std::memcpy(&uy, &y[j], 4);
+            const bool b16 = !(ux & 0xffffu) && !(uy & 0xffffu), nan = std::isnan(x[j]) || std::isnan(y[j]);
+            if (nan) std::fprintf(stderr, "    %s[%zu]: fused %.9g (0x%08x), two launches %.9g (0x%08x), ulp n/a\n", name, j, double(x[j]), ux, double(y[j]), uy);
+            else
+              std::fprintf(stderr, "    %s[%zu]: fused %.9g (0x%08x), two launches %.9g (0x%08x), %lld ulp (%s)\n", name, j, double(x[j]), ux, double(y[j]), uy,
+                           static_cast<long long>(std::llabs(key(x[j], b16) - key(y[j], b16))), b16 ? "bf16" : "fp32");
+          }
         }
     if (nd) {
       std::fprintf(stderr, "  fused_norm_same: %s differs (rows %d, pos %d, snap %d, %s qkvz): %zu / %zu elements, first at %zu, worst abs %.3e\n", name, M, pos,

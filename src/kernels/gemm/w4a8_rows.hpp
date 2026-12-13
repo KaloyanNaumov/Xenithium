@@ -10,6 +10,7 @@
 // stored).
 #pragma once
 
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include <cstdint>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
@@ -32,6 +33,7 @@ constexpr int rows_of(int live) { return live <= 4 ? 4 : live <= 8 ? 8 : live <=
 class Quant;
 inline sycl::event quant(sycl::queue &q, int live, const bf16 *a, int k, int8_t *codes, float *scales) {
   const int ng = k / kW4Group;
+  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
   return q.submit([&](sycl::handler &h) {
     h.parallel_for<Quant>(sycl::range<1>(static_cast<size_t>(live) * ng), [=](sycl::id<1> id) [[intel::sycl_explicit_simd]] {
       const int r = static_cast<int>(id[0]) / ng, g = static_cast<int>(id[0]) % ng;
@@ -39,7 +41,7 @@ inline sycl::event quant(sycl::queue &q, int live, const bf16 *a, int k, int8_t 
       const esimd::simd<float, kW4Group> x = esimd::block_load<bf16, kW4Group>(a + at);
       const float amax = esimd::hmax<float>(esimd::abs(x));
       float inv = 0.f, sv = 0.f;
-      if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, 127.f);
+      if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, d127);
       esimd::simd<float, kW4Group> t = esimd::rnde<float, kW4Group>(x * inv);
       t = esimd::max(esimd::min(t, 127.f), -127.f);
       const esimd::simd<int8_t, kW4Group> cd = t;
