@@ -210,7 +210,7 @@ DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, c
       const bool i8 = sp.store == model::DenseSpec::Store::i8 || (sp.store == model::DenseSpec::Store::w4d && sp.dense_bytes == 1);
       if (sl.card == 0 && i8 && sl.cols >= 32 && sl.cols % 32 == 0 && sl.cols <= kA8MaxK) kmax = std::max(kmax, static_cast<int>(sl.cols));
     }
-    v.weights_bytes += static_cast<double>(a8_scratch_bytes(std::max({step_rows, opt.prefill_rows, opt.ctx_defer}), kmax));
+    v.weights_bytes += static_cast<double>(a8_scratch_bytes(std::max({step_rows, opt.prefill_rows, opt.ctx_defer}), kmax) + k::kPfKsReserveInts * sizeof(int32_t));
   }
   const double fcols = static_cast<double>(cfg.target_layers.size()) * cfg.hidden / cards;
   v.snap_ring_bytes = ring_slot_bytes_of(cfg.layers, dflash_ring_rows(cfg.window, step_rows), cfg.kv_heads / cards);
@@ -344,6 +344,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       }
       const int a8_rows = std::max({static_cast<int>(R), opt.prefill_rows, opt.ctx_defer, 1});
       if (kmax > 0) {
+        k::pf_dense_reserve(q);  // before any pass graph records: a first split call inside a capture would wait the queue
         cd.a8.q = static_cast<int8_t *>(dev(static_cast<size_t>(a8_rows) * static_cast<size_t>(kmax)));
         cd.a8.s = static_cast<float *>(dev(k::pf_a8_scales(a8_rows, kmax) * 4));
         cd.a8.row = true;  // one scale per activation row (the checkpoint's `strategy token`), one exact int32 sum per (row, column)
