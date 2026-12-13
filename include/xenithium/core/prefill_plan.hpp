@@ -8,9 +8,11 @@
 //   --max-num-partial-prefills K     how many prompts are in flight at once; their calls rotate (1 = the shortest
 //                                    remaining prompt runs to its end)
 //   --long-prefill-token-threshold T a prompt longer than T takes at most T rows per call (0 = off)
+//   --max-decode-gap-ms G            (ours) the streams' longest gap between steps: whole-chunk calls in parts (0 = off)
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -77,6 +79,19 @@ inline int rows_cap(const Policy &p, const Waiter &w, int decode_rows) {
   if (p.step_tokens > 0) cap = std::min(cap, budget_rows(p, decode_rows));
   if (p.long_threshold > 0 && w.prompt > static_cast<size_t>(p.long_threshold)) cap = std::min(cap, std::max(p.long_threshold, std::min(p.quantum, p.chunk)));
   return cap;
+}
+
+// --max-decode-gap-ms G: while streams decode, the longest time between two of their steps is about G. A prompt call stays a
+// whole chunk (its fixed cost is paid once) and runs in parts of whole layers, a decode step between the parts; a part is
+// G less the decode step's time (at least `floor_ms`). Parts do not repeat the call's fixed cost (the layers run once each), so
+// the gap is bought with the steps alone: a call of C ms in p parts takes C + p x step ms, the streams get p steps of it.
+inline double part_ms(double gap_ms, double step_ms, double floor_ms = 6.0) { return std::max(floor_ms, gap_ms - step_ms); }
+
+// The parts of a call predicted to take `call_ms`, of about `part` ms each, at most one per layer.
+inline int parts(double call_ms, double part, int layers) {
+  if (!(part > 0) || layers < 2) return 1;
+  const double p = std::ceil(std::max(0.0, call_ms) / part);
+  return static_cast<int>(std::clamp(p, 1.0, static_cast<double>(layers)));
 }
 
 // The next call beside `decode_rows` decoding rows.

@@ -500,6 +500,12 @@ struct BatchConfig {
   // step between them (bit-identical to one call; its first token comes those steps later). Longer
   // prompts keep whole stall-budget calls. 0 = off. Calls with prompt logprobs never split.
   double prefill_part_ms = 0;
+  // The longest time (ms) between two decode steps of the streams while a prompt is read, about: a prompt call stays a whole
+  // chunk (not the token budget's or the stall budget's) and runs in parts of whole layers, a part G less the decode step's time
+  // (core/prefill_plan.hpp part_ms), a decode step between the parts. Bit-identical to one call. Replaces max_num_batched_tokens
+  // and prefill_stall_ms (and prefill_part_ms for prompt calls) while above 0; a model without split calls (prefill_layers 0)
+  // is not affected. 0 = off.
+  double max_decode_gap_ms = 0;
   // The waiting prompts one prefill call may carry (StepModel::prefill_begin_many; 0 / 1 = one
   // request per call). A member's rows are those of its own call, so replies do not change.
   int prefill_merge = 0;
@@ -1057,6 +1063,7 @@ class BatchEngine final : public Engine {
   double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE: prefill time credit while others decode
   clock::time_point pf_loop_t_{};    // XEN_PREFILL_SHARE: when the previous loop decided
   std::vector<double> step_ms_;
+  double dec_step_ms_ = 25;           // the decode step's time, smoothed (max_decode_gap_ms sizes the parts from it)
   uint64_t log_prefill_tokens_ = 0;
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;

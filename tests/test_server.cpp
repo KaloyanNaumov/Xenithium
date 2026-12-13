@@ -1839,15 +1839,20 @@ void test_prefill_interleave() {
   struct Out {
     std::vector<FakeModel::PfCall> log;
     std::vector<int32_t> t2, t3;
-    int errors = 0;
+    int errors = 0, parts = 0, begins = 0, steps_between = 0;
+    double max_gap_ms = 0;
   };
   // a stream decodes all along; two 500-token prompts arrive together; each call costs 15 ms + 0.02 ms per row, so a
-  // stall budget of 10 ms is under the fixed cost (the engine falls to its 64-row floor)
-  auto run = [&](int tokens, int partial, int longth) {
+  // stall budget of 10 ms is under the fixed cost (the engine falls to its 64-row floor). gap > 0: --max-decode-gap-ms, on a
+  // model whose calls split into 8 layers and cost 40 ms + 0.1 ms per row (a whole 256-row chunk 66 ms)
+  auto run = [&](int tokens, int partial, int longth, double gap = 0) {
     FakeModel fm(3, 8192, 256, V);
-    fm.pf_us_fixed = 15000;
-    fm.pf_us_row = 20;
+    fm.pf_us_fixed = gap > 0 ? 40000 : 15000;
+    fm.pf_us_row = gap > 0 ? 100 : 20;
+    fm.split_layers = 8;
+    fm.step_us = 2000;
     core::BatchConfig bc;
+    bc.max_decode_gap_ms = gap;
     bc.log_interval_s = 0;
     bc.prefill_stall_ms = 10;
     bc.max_num_batched_tokens = tokens;
@@ -1870,13 +1875,21 @@ void test_prefill_interleave() {
     core::SamplingParams p;
     p.temperature = 0;
     p.max_tokens = 10;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    fm.last_step_t_ = std::chrono::steady_clock::now();
+    fm.gap_track = true;
     e.submit(2, prompt_of(9, 500), p);
     e.submit(3, prompt_of(10, 500), p);
     c.wait(2);
     c.wait(3);
+    fm.gap_track = false;
     e.cancel(1);
     e.stop();
     Out o;
+    o.parts = fm.split_parts;
+    o.begins = fm.split_begins;
+    o.steps_between = fm.steps_between_parts;
+    o.max_gap_ms = fm.max_gap_ms;
     o.log = fm.pf_log;
     o.t2 = c.toks[2];
     o.t3 = c.toks[3];
@@ -1936,6 +1949,27 @@ void test_prefill_interleave() {
          "interleave: the tokens of each prompt are the same under every policy");
   expect(old.errors == 0 && tok.errors == 0 && turn.errors == 0 && lng.errors == 0, "interleave: no slot misuse");
   expect(old.t2.size() == 10 && old.t3.size() == 10, "interleave: both prompts finished");
+  // --max-decode-gap-ms: whole-chunk calls in parts of whole layers, a decode step between the parts
+  const Out nogap = run(192, 1, 0, 0);
+  const Out gap = run(192, 1, 0, 20);
+  const Out gap_turn = run(192, 2, 0, 20);
+  const Out gap_lng = run(192, 1, 64, 20);
+  std::printf("  decode gap: token budget 192: %d parts in %d split calls, longest gap between the stream's steps %.0f ms | max_decode_gap_ms 20: %d parts in %d calls, %d steps between parts, longest gap %.0f ms\n",
+              nogap.parts, nogap.begins, nogap.max_gap_ms, gap.parts, gap.begins, gap.steps_between, gap.max_gap_ms);
+  expect(max_n(gap) == 256 && max_n(nogap) == 128, "decode gap: the calls are whole 256-row chunks (the token budget's were 128)");
+  int rows_gap = 0;
+  for (int n : calls_of(gap, 1)) rows_gap += n;
+  for (int n : calls_of(gap, 2)) rows_gap += n;
+  expect(rows_gap == 1000, "decode gap: every prompt row is read once (1,000 rows)");
+  expect(nogap.begins == 0 && gap.begins >= 3, "decode gap: off, no call splits; on, the chunk calls split (" + std::to_string(gap.begins) + " split calls)");
+  expect(gap.parts >= 3 * gap.begins, "decode gap: a 66 ms call under a 20 ms gap runs in 3+ parts (" + std::to_string(gap.parts) + " parts in " + std::to_string(gap.begins) + " calls)");
+  expect(gap.steps_between >= gap.parts - gap.begins, "decode gap: a decode step between the parts of every call");
+  expect(gap.t2 == old.t2 && gap.t3 == old.t3 && gap_turn.t2 == old.t2 && gap_turn.t3 == old.t3 && gap_lng.t2 == old.t2 && gap_lng.t3 == old.t3 &&
+             nogap.t2 == old.t2,
+         "decode gap: the tokens of each prompt are the same as under the old time budget (parts, partial prefills 2, a call cap of 64)");
+  expect(changes(gap_turn) >= 3, "decode gap: max_num_partial_prefills 2 still takes the calls in turn (" + std::to_string(changes(gap_turn)) + " slot changes)");
+  expect(max_n(gap_lng) == 64, "decode gap: long_prefill_token_threshold 64 still caps a long prompt's call");
+  expect(gap.errors == 0 && gap_turn.errors == 0 && gap_lng.errors == 0 && nogap.errors == 0, "decode gap: no slot misuse");
 }
 
 // One prefill call for several waiting prompts (BatchConfig:prefill_merge).

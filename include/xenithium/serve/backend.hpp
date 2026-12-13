@@ -65,6 +65,8 @@ class Backend {
   virtual int64_t vocab() const = 0;  // logits row length (structured-output token masks)
   // The arch's prefill part length while others decode (--prefill-part-ms -1), ms.
   virtual double prefill_part_ms() const = 0;
+  // The arch's decode gap while a prompt is read (--max-decode-gap-ms -1), ms; 0 = off (the token budget's calls).
+  virtual double max_decode_gap_ms() const { return 0; }
   // Everything between the batch engine's creation and listening: the warm-up when `warmup, and what depends on it.
   virtual void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) = 0;
   // A clean stop, after the engine stopped: waits until every queue on every card is idle, so that nothing the model

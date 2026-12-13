@@ -13,6 +13,7 @@ constexpr Choice kMaxNumBatchedTokensChoices[] = {{"0", "off (the stall budget)"
 constexpr Choice kMaxNumPartialPrefillsChoices[] = {{"1", "one prompt at a time"}, {"2"}, {"4"}, {"8"}};
 constexpr Choice kLongPrefillThresholdChoices[] = {{"0", "off"}, {"512"}, {"1024"}, {"2048"}};
 constexpr Choice kPrefillPartMsChoices[] = {{"-1", "arch default"}, {"0", "whole calls"}, {"6"}, {"12"}, {"25"}, {"90"}};
+constexpr Choice kMaxDecodeGapMsChoices[] = {{"-1", "arch default"}, {"0", "off (the token budget)"}, {"40"}, {"50"}, {"100"}, {"200"}};
 constexpr Choice kPrefillMergeChoices[] = {{"1", "off (a call per prompt)"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kPrefillFetchChoices[] = {{"0", "off"}, {"96"}, {"160"}};
@@ -67,7 +68,7 @@ constexpr Setting kEntries[] = {
          "Gives (bigger): + prompt reading speed beside running streams.\n"
          "Takes (bigger): - smoothness of the running streams (they step once between calls).\n"
          "Note: replaces `--prefill-stall-ms` while above 0. Calls of a prompt read with nothing decoding stay whole chunks. The call stays a multiple of "
-         "64 tokens and within `--prefill-chunk`."},
+         "64 tokens and within `--prefill-chunk`. Not used while `--max-decode-gap-ms` is above 0 (qwen38 on two cards: the default); set that to 0 for this budget."},
     {.key = "XEN_MAX_NUM_PARTIAL_PREFILLS", .flag = "--max-num-partial-prefills", .label = "Prompts in flight", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 64, .choices = kMaxNumPartialPrefillsChoices}, .bind = bind<&serve::Options::max_num_partial_prefills>(), .unit = "prompts",
      .value_hint = "N",
@@ -105,6 +106,30 @@ constexpr Setting kEntries[] = {
          "Gives (shorter parts): + smoothness and speed of the running streams.\n"
          "Takes (shorter parts): - time to first token of the new request, growing with the number of running streams.\n"
          "Output: identical."},
+    {.key = "XEN_MAX_DECODE_GAP_MS", .flag = "--max-decode-gap-ms", .label = "Longest pause of running streams", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = -1, .choices = kMaxDecodeGapMsChoices}, .bind = bind<&serve::Options::max_decode_gap_ms>(), .unit = "ms", .value_hint = "MS",
+     .brief = "While other streams are generating, the longest time between two of their steps is about this many ms. A new prompt is read in whole "
+         "chunks, each run in parts of whole layers (a part is this less the decode step's time) with a generation step for the streams between "
+         "the parts. Splitting a call by layers does not repeat its fixed cost (the weights and the cold experts are read once per layer either "
+         "way), so the prompt keeps its chunk-sized reading speed and the streams step every part: the pause is bought with the steps alone.\n"
+         "\n"
+         "`-1`  the model's default (qwen38 on two cards: 50; on four cards the 90 ms parts of `--prefill-part-ms`)\n"
+         "`0`  off: `--max-num-batched-tokens` sizes the calls (a few calls of 1,024 tokens, the streams step once between them)\n"
+         "`50`  the streams run at about 45 % of their idle speed and the prompt reads at about 3,300 tokens/s beside two streams (QFN, two cards; "
+         "from the cost model, not yet measured)\n"
+         "\n"
+         "Gives (lower): + smoothness and speed of the running streams.\n"
+         "Takes (lower): - prompt reading speed and time to first token (the streams' steps take the loop's time).\n"
+         "Note: replaces `--max-num-batched-tokens` and `--prefill-stall-ms` while above 0; `--long-prefill-token-threshold` and "
+         "`--max-num-partial-prefills` still apply. Output: identical.",
+     .docs = "While other streams are generating, the longest time between two of their steps is about this many ms. A new prompt is read in whole "
+         "chunks, each run in parts of whole layers (a part is this less the decode step's time) with a generation step for the streams between "
+         "the parts. Splitting a call by layers does not repeat its fixed cost, so the prompt keeps its chunk-sized reading speed and the "
+         "streams step every part.<br><br>`-1`  the model's default (qwen38 on two cards: 50; on four cards the 90 ms parts of "
+         "`--prefill-part-ms`)<br>`0`  off: `--max-num-batched-tokens` sizes the calls<br>`50`  the streams run at about 45 % of their idle speed "
+         "and the prompt reads at about 3,300 tokens/s beside two streams (QFN, two cards; cost model)<br><br>Gives (lower): + smoothness and speed "
+         "of the running streams.<br>Takes (lower): - prompt reading speed and time to first token.<br>Note: replaces `--max-num-batched-tokens` and "
+         "`--prefill-stall-ms` while above 0; `--long-prefill-token-threshold` and `--max-num-partial-prefills` still apply. Output: identical."},
     {.key = "XEN_PREFILL_MERGE", .flag = "--prefill-merge", .label = "Prompts per prefill call", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 16, .choices = kPrefillMergeChoices}, .bind = bind<&serve::Options::prefill_merge>(), .unit = "prompts",
      .value_hint = "1..16", .needs = {Capability::arch_listed},

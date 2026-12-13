@@ -190,7 +190,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 }
 
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms, const text::Tokenizer &tok) {
+                               double arch_part_ms, double arch_gap_ms, const text::Tokenizer &tok) {
   core::BatchConfig bc;
   bc.model = info;
   bc.model.gpu_memory_utilization = o.gpu_memory_utilization;  // vllm:cache_config_info
@@ -205,6 +205,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.max_num_partial_prefills = o.max_num_partial_prefills;
   bc.long_prefill_token_threshold = o.long_prefill_token_threshold;
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
+  bc.max_decode_gap_ms = o.max_decode_gap_ms >= 0 ? o.max_decode_gap_ms : arch_gap_ms;
   bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
@@ -479,7 +480,7 @@ int server_main(int argc, char **argv) {
     }
     for (const int32_t id : backend->stop_ids())
       if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
+    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), backend->max_decode_gap_ms(), tok);
     if (o.thinking_budget > 0 || thinking_table.on) {
       const std::string end_note = bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
       const std::string what = thinking_table.on ? "per reasoning effort (--thinking-budget-table)" : std::to_string(o.thinking_budget) + " reasoning tokens";
