@@ -5,7 +5,7 @@
     <img src="media/logo.svg" alt="Xenithium" width="420" />
 </h1>
 
-<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
+<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, B60 and B50 GPUs</strong><br>
 Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
 
 <p align="center">
