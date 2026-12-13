@@ -1253,7 +1253,7 @@ class Model {
   int graph_room(bool all = false);
   int graphs_alive() const;  // step + MTP layer graphs held
   int graph_keep_ = -1;      // the population held below the room; < 0: the room has not run out yet
-  double vram_free_mib() const;  // the tighter card (sysman); < 0 unknown
+  double vram_free_mib() const;  // the tighter card (sysman), less what a shrink gave back and is still free (kv_hold_mib_); < 0 unknown
   const l0::Loader *loader_ = nullptr;
   uint64_t graph_tick_ = 0;
   int64_t graphs_evicted_ = 0;
@@ -1366,6 +1366,12 @@ class Model {
   std::array<std::vector<KvVm>, kMaxCards> kv_vmm_;
   std::array<std::shared_ptr<rt::VmmBackend>, kMaxCards> kv_vmm_be_;
   int kv_committed_pages_ = 0;
+  int kv_peak_pages_ = 0;  // the largest pool held so far: a grow back to it keeps only the graphs' room free (kv_resize_state)
+  // The memory a shrink gave back, per card, MiB: what the pool gave back (hold) and what the card had free without it (base,
+  // free less hold when the pool moved). A first-use graph recording counts the card's free memory less what is still held, so
+  // recordings do not fill the pool's way back (memory::kv_graph_free). 0 hold: nothing given back.
+  double kv_hold_mib_[kMaxCards] = {}, kv_hold_base_mib_[kMaxCards] = {};
+  void kv_hold_update();
   double kv_commit_free_gib_ = 0;
   // the pool's pages [kv_committed_pages_, pages) mapped on every card, then zeroed (waits); false: a card could not map
   // them (the committed pages stay as they were; mapped ones beyond are unused)
