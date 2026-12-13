@@ -9,7 +9,9 @@
 //    in turn; a short prompt is not held behind long ones; a long-prompt threshold caps its calls
 //  - decode rows are protected: every loop carries the decode step, and the prefill call never leaves fewer than a quantum
 //    nor takes more than the budget less the decode rows (above the floor)
-// The cost model's constants are the R&D engine's measured shape (PF / W3, 2026-12-12): a prefill call costs about 150 ms
+// The decode-gap block at the end refits the cost model to W5's card measurements (4 x 32K beside 2 decoders) and compares the
+// token budgets with --max-decode-gap-ms (whole chunks in parts of whole layers).
+// The first blocks' cost model constants are the R&D engine's measured shape (PF / W3, 2026-12-12): a prefill call costs about 150 ms
 // fixed + 0.17 ms per row (4,096 rows in about 850 ms = 4.8K tokens/s alone), a decode step with two streams about 35 ms.
 #include <algorithm>
 #include <cmath>
@@ -210,6 +212,65 @@ int main() {
     expect(rr.index == 0, "plan: K=2 takes the one served longest ago (stamp 4 against 7), though it has more tokens left");
     const pf::Call out = pf::plan(policy(1024, 2), 10, {{9000, 9000, 1, 0}, {900, 900, 3, 9}, {800, 800, 4, 8}});
     expect(out.index == 2, "plan: the in-flight pair are the two shortest: the 9K prompt (never served) is not one of them");
+  }
+
+  // ---- the decode gap (--max-decode-gap-ms): W5's 4 x 32K beside 2 decoders, refit to the card measurements ------------------------
+  // W5 (c7 build, QFN TP2, 4 x ~32K prompts beside 2 decoders) measured, per token budget, a loop of one call + one decode step:
+  // 512 -> 3,358 tok/s, 1024 -> 4,468, 2048 -> 5,302; the decoders at 7.8 / 5.1 / 3.1 chunks/s against 42-46 idle. Those three
+  // loops fit one call cost of 40 ms + 0.156 ms per row (448 rows 110 ms, 960 rows 190 ms, 1,984 rows 350 ms) and a decode step
+  // of 22 ms, and the old time budget's 3,269 tok/s (W4: 100 ms stall = 384-row calls) agrees. The PS constants above (150 ms +
+  // 0.17) were inferred before that data. A call split into parts by layers repeats no fixed cost: it takes the call's time
+  // plus one decode step per part.
+  {
+    constexpr double a = 40, b = 0.156, step = 22, idle_steps = 1000.0 / step;
+    constexpr int layers = 40, chunk = 4096;
+    const double total = 127300;  // 4 x ~32K prompt tokens (W5: 127.2-127.4K)
+    struct Res {
+      double tok_s = 0, steps_s = 0, share = 0, worst_gap_ms = 0, wall_s = 0;
+      int parts = 0;
+    };
+    // token budget: loop = call of `rows` + one decode step
+    auto budget = [&](int tokens) {
+      const int rows = pf::budget_rows(policy(tokens), 20);
+      const double loops = std::ceil(total / rows), wall = loops * (a + b * rows + step);
+      return Res{total / wall * 1e3, loops / wall * 1e3, loops / wall * 1e3 / idle_steps, a + b * rows + step, wall / 1e3, 1};
+    };
+    // decode gap G: whole chunks, parts of (G - step), `sync` ms per part of host sync on top (unmeasured: swept)
+    auto gap = [&](double G, double sync = 0) {
+      const double call = a + b * chunk, part = pf::part_ms(G, step);
+      const int p = pf::parts(call, part, layers);
+      const double loops = total / chunk, loop = call + p * (step + sync);
+      return Res{total / (loops * loop) * 1e3, p / loop * 1e3, p / loop * 1e3 / idle_steps, call / p + step + sync, loops * loop / 1e3, p};
+    };
+    const Res w512 = budget(512), w1k = budget(1024), w2k = budget(2048);
+    std::printf("  refit vs W5: 512 %.0f tok/s (measured 3,358), 1024 %.0f (4,468), 2048 %.0f (5,302); decoders %.1f / %.1f / %.1f steps/s (7.8 / 5.1 / 3.1)\n",
+                w512.tok_s, w1k.tok_s, w2k.tok_s, w512.steps_s, w1k.steps_s, w2k.steps_s);
+    expect(std::abs(w512.tok_s / 3358 - 1) < 0.03 && std::abs(w1k.tok_s / 4468 - 1) < 0.03 && std::abs(w2k.tok_s / 5302 - 1) < 0.03,
+           "W5 refit: the cost model (40 ms + 0.156 ms/row, step 22 ms) reproduces the three measured prefill rates within 3 %");
+    expect(std::abs(w512.steps_s / 7.8 - 1) < 0.12 && std::abs(w1k.steps_s / 5.1 - 1) < 0.12 && std::abs(w2k.steps_s / 3.1 - 1) < 0.15,
+           "W5 refit: and the decoders' measured step rates within 12-15 %");
+    expect(w1k.share < 0.12 && w2k.share < 0.07, "W5 refit: the budgets leave the decoders 11 % (1024) and 6 % (2048) of their idle rate, as measured");
+    const Res g40 = gap(40), g50 = gap(50), g60 = gap(60), g100 = gap(100), g200 = gap(200);
+    const Res g50s = gap(50, 2);
+    std::printf("  gap 40: %.0f tok/s, decoders %.1f/s = %.0f %% of idle, %d parts, worst gap %.0f ms\n"
+                "  gap 50: %.0f tok/s, decoders %.1f/s = %.0f %% of idle, %d parts, worst gap %.0f ms, 4 x 32K done in %.1f s (1024 budget %.1f s); with 2 ms host sync a part: %.0f tok/s, %.0f %%\n"
+                "  gap 60: %.0f tok/s, %.0f %% | gap 100: %.0f tok/s, %.0f %% | gap 200: %.0f tok/s, %.0f %%\n",
+                g40.tok_s, g40.steps_s, g40.share * 100, g40.parts, g40.worst_gap_ms, g50.tok_s, g50.steps_s, g50.share * 100, g50.parts, g50.worst_gap_ms,
+                g50.wall_s, w1k.wall_s, g50s.tok_s, g50s.share * 100, g60.tok_s, g60.share * 100, g100.tok_s, g100.share * 100, g200.tok_s, g200.share * 100);
+    expect(g50.tok_s >= 3269 && g50.share >= 0.40 && g50.share <= 0.50, "gap 50: prefill at or over the old budget-0 rate (3,269 tok/s) and the decoders at 40-50 % of their idle rate");
+    expect(g50.tok_s > w512.tok_s * 0.95 && g50.share > 2.0 * w512.share, "gap 50: the prefill rate of the 512 budget (3,358) with over 2x its decode share: the gap does not repay the fixed cost");
+    expect(g50.worst_gap_ms <= 52 && w1k.worst_gap_ms > 4 * g50.worst_gap_ms, "gap 50: the decoders' worst pause is about 50 ms (the 1024 budget: over 200 ms)");
+    expect(g50s.tok_s > 3100 && g50s.share > 0.40, "gap 50 with 2 ms of host sync per part: still over 3.1K tok/s and 40 %");
+    expect(g40.share > g50.share && g50.share > g60.share && g60.share > g100.share && g100.share > g200.share, "the share of decode rises as the gap tightens");
+    expect(g40.tok_s < g50.tok_s && g50.tok_s < g60.tok_s && g60.tok_s < g100.tok_s && g100.tok_s < g200.tok_s, "the prefill rate rises as the gap loosens");
+    expect(g200.tok_s > 5000 && g200.share < 0.13, "gap 200 sits on the old budgets' point (5.3K tok/s, 11 % like the 1024 budget)");
+    expect(pf::parts(a + b * chunk, 0, layers) == 1, "no part length (gap off): one part");
+    expect(pf::part_ms(50, 22) == 28 && pf::part_ms(20, 22) == 6 && pf::part_ms(50, 22, 10) == 28, "part_ms: the gap less the step, never under the floor");
+    expect(pf::parts(679, 28, 40) == 25 && pf::parts(679, 28, 10) == 10 && pf::parts(10, 28, 40) == 1 && pf::parts(679, 28, 1) == 1, "parts: ceil(call / part), at most one per layer, never under one");
+    // the same prompts, K = 1: first tokens, 4 x 32K one after another under the gap
+    const double per_prompt = 32000.0 / g50.tok_s;
+    expect(g50.wall_s > w1k.wall_s && g50.wall_s < w512.wall_s * 1.05, "gap 50: the burst takes longer than at the 1024 budget (the cost) and not longer than at the 512 budget");
+    expect(per_prompt > 8 && per_prompt < 11, "gap 50: each 32K prompt about 9.6 s (the 1024 budget: 7.1 s)");
   }
 
   std::printf("%s\n", g_failures ? "FAILED" : "all passed");

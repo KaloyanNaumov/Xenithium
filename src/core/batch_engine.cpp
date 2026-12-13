@@ -3074,14 +3074,17 @@ void BatchEngine::loop() {
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
       const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
+      // --max-decode-gap-ms: whole-chunk calls in parts of G less the decode step (pfplan::part_ms); else the model's part length
+      const bool gap_on = cfg_.max_decode_gap_ms > 0;
+      const double part_target = gap_on ? pfplan::part_ms(cfg_.max_decode_gap_ms, dec_step_ms_) : cfg_.prefill_part_ms;
       // A prompt's input work (its images' encode) runs beside decoding streams in parts, else whole. A part is about
       // prefill_part_ms; where the loop's prefill is sized by --max-num-batched-tokens (not the TP4 whole-call parts) it
       // is at least the time of the call that budget gives that prompt, so an image takes the loop's share a text call
       // takes: the budget is the one knob for both.
       auto inputs_budget = [&](const Req *q) {
-        if (!decoding || cfg_.prefill_part_ms <= 0) return 0.0;
-        double ms = cfg_.prefill_part_ms;
-        if (q && pfp.step_tokens > 0 && !m_.prefill_long_parts()) {
+        if (!decoding || part_target <= 0) return 0.0;
+        double ms = part_target;
+        if (q && pfp.step_tokens > 0 && !m_.prefill_long_parts() && !gap_on) {
           const pfplan::Waiter w{q->prompt.size(), q->prompt.size() - q->prefilled, 0, 0};
           const int n = std::min(std::max(1, m_.prefill_chunk()), pfplan::rows_cap(pfp, w, dec_rows));
           const auto [fa, fb] = pf_fit();
@@ -3134,13 +3137,19 @@ void BatchEngine::loop() {
         const bool rows_lp = r.params.prompt_logprobs >= 0 && !r.resumed;  // a resumed prompt sent them already
         const int L = m_.prefill_layers();
         // whole calls in parts for every prompt (StepModel:prefill_long_parts)
-        const bool long_parts = decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        const bool long_parts = decoding && !rows_lp && part_target > 0 && L > 1 && (m_.prefill_long_parts() || gap_on);
         // the next call of a request: its rows (the call it runs alone: who else waits changes nothing)
         auto call_rows = [&](const Req &q, bool lp_rows) {
-        const bool lp_long = decoding && !lp_rows && cfg_.prefill_part_ms > 0 && L > 1 && m_.prefill_long_parts();
+        const bool lp_long = decoding && !lp_rows && part_target > 0 && L > 1 && (m_.prefill_long_parts() || gap_on);
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(m_.prefill_chunk()), q.prompt.size() - q.prefilled));
         // beside decoding streams: --max-num-batched-tokens (the loop's token budget less the decode rows) when set, else
         // the time budget --prefill-stall-ms; a prompt past --long-prefill-token-threshold takes at most that many rows
+        if (decoding && lp_long && gap_on && pfp.long_threshold > 0) {  // the gap mode keeps a long prompt's call cap (not the token budget)
+          pfplan::Policy tp = pfp;
+          tp.step_tokens = 0;
+          const pfplan::Waiter w{q.prompt.size(), q.prompt.size() - q.prefilled, 0, 0};
+          n = std::min(n, pfplan::rows_cap(tp, w, dec_rows));
+        }
         if (decoding && !lp_long) {
           const pfplan::Waiter w{q.prompt.size(), q.prompt.size() - q.prefilled, 0, 0};
           n = std::min(n, pfplan::rows_cap(pfp, w, dec_rows));
@@ -3236,13 +3245,13 @@ void BatchEngine::loop() {
         // is predicted longer than prefill_part_ms runs in parts of whole layers, a decode step between
         // them (bit-identical to one call). Longer prompts keep their stall-budget calls whole.
         int parts = 1;
-        if (decoding && !rows_lp && cfg_.prefill_part_ms > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
-          parts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * n) / cfg_.prefill_part_ms)), 1, L);
+        if (decoding && !rows_lp && part_target > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
+          parts = pfplan::parts(fit.first + fit.second * n, part_target, L);
         if (!grp.empty()) {  // one call for the group, in parts while others decode
           const int total = grp_rows;
           int gparts = 1;
-          if (decoding && cfg_.prefill_part_ms > 0 && L > 1)
-            gparts = std::clamp(static_cast<int>(std::ceil((fit.first + fit.second * total) / cfg_.prefill_part_ms)), 1, L);
+          if (decoding && part_target > 0 && L > 1)
+            gparts = pfplan::parts(fit.first + fit.second * total, part_target, L);
           pf_pend_ = PfPending{};
           pf_pend_.active = true;
           pf_pend_.id = r.id;
@@ -3387,6 +3396,7 @@ void BatchEngine::loop() {
         spec_step(dec, done, gen_add);
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
         step_add.observe(step_ms_.back() * 1e-3);
+        dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
         last_step_end_ = clock::now();
       } else if (!dec.empty()) {
         std::vector<int> slots;
@@ -3475,6 +3485,7 @@ void BatchEngine::loop() {
         }
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
         step_add.observe(step_ms_.back() * 1e-3);
+        dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
         last_step_end_ = clock::now();
         std::vector<Event> now;  // the going requests' tokens at once (a finish at the iteration's end)
         for (int k = 0; k < rows; ++k) {
