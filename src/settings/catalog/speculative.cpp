@@ -7,7 +7,7 @@ namespace xenithium::settings::entries {
 
 namespace {
 
-constexpr std::string_view kMtpWords[] = {"self"};
+constexpr std::string_view kMtpWords[] = {"self", "dspark", "dspark-bf16", "dspark-exhaustive"};  // dspark*: inkling2's pack drafter
 constexpr Choice kMtpNames[] = {{"", "off"}, {"self", "the model's own MTP layer"}};
 constexpr Choice kDrafterModelNames[] = {{"", "MTP layer"}};
 constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"}};
@@ -37,6 +37,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`empty`  off\n"
          "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one); glm53: its block-45 sidecar in the model folder's `mtp`\n"
+         "`dspark`  inkling2: the pack's DSpark drafter (also `dspark-bf16`, `dspark-exhaustive`)\n"
          "\n"
          "Gives: + decode speed at 1-2 streams.\n"
          "Takes: - decode speed from about 4 streams (the checks crowd the step), - VRAM: about 0.7 GiB per card, taken from the hot experts.\n"
