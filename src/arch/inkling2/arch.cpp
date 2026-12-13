@@ -208,13 +208,14 @@ void write_model_dir(const std::string &basalt_path, const std::string &model_di
   export_tokenizer_files(pack, model_dir, true);
 }
 
-// The settings the inkling2 runtime reads: the general ones and the MoE cards (XEN_Q38_TP, XEN_Q38_CARD: --tp 1 and
-// --card N; serve.cpp refuses more cards until the two-card path). Every expert is on the card, no drafter, no step
-// graphs yet: serve.cpp refuses the flags of the rest.
+// The settings the inkling2 runtime reads: the general ones, the MoE cards (XEN_Q38_TP, XEN_Q38_CARD: --tp 1 or 2 and
+// --card N) and XEN_MTP (--mtp dspark: the pack's DSpark drafter). Every expert is on the card: serve.cpp refuses the
+// flags of the rest.
 settings::Profile settings_profile(const ModelConfig *) {
   settings::Profile p;
   p.arch = "inkling2";
   p.has = {settings::Capability::moe_runtime_cards};
+  p.reads = {"XEN_MTP"};
   p.setup_key = "XEN_Q38_TP";
   return p;
 }
