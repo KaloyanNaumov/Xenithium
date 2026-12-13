@@ -2582,6 +2582,18 @@ double Model::vram_free_mib() const {
   return f;
 }
 
+// The graph caches' events by kind. The trails keep the held counts as they record and evict, so this reads a few numbers
+// (it runs once per engine loop).
+core::GraphCacheInfo Model::graph_cache_info() const {
+  core::GraphCacheInfo i;
+  i.of(core::GraphKind::decode) = step_trail_.counts(core::GraphKind::decode);
+  i.of(core::GraphKind::verify) = step_trail_.counts(core::GraphKind::verify);
+  i.of(core::GraphKind::prefill) = pf_trail_.counts(core::GraphKind::prefill);
+  if (mtp_) i.of(core::GraphKind::drafter) += mtp_->trail.counts(core::GraphKind::drafter);
+  if (dflash_) i.of(core::GraphKind::drafter) += dflash_->graph_counts();
+  return i;
+}
+
 int Model::graphs_alive() const {
   return static_cast<int>((graphs_ ? graphs_->map.size() : 0) + (mtp_ ? mtp_->graphs.size() : 0) + (pf_graphs_ ? pf_graphs_->map.size() : 0));
 }
@@ -2620,9 +2632,16 @@ int Model::graph_room(bool all) {
       for (auto i = pf_graphs_->map.begin(); i != pf_graphs_->map.end(); ++i)
         if (i->second.used < best) best = i->second.used, which = 2, pit = i;
     if (which < 0) break;
-    if (which == 0) graphs_->map.erase(sit);
-    else if (which == 1) mtp_->graphs.erase(mit);
-    else pf_graphs_->erase(pit);
+    if (which == 0) {
+      step_trail_.evicted(std::get<1>(sit->first) > 1 ? core::GraphKind::verify : core::GraphKind::decode, sit->first);
+      graphs_->map.erase(sit);
+    } else if (which == 1) {
+      mtp_->trail.evicted(core::GraphKind::drafter, mit->first);
+      mtp_->graphs.erase(mit);
+    } else {
+      pf_trail_.evicted(core::GraphKind::prefill, pit->first);
+      pf_graphs_->erase(pit);
+    }
     ++n;
   }
   if (first && !all)
@@ -2701,6 +2720,7 @@ void Model::record_step_graph(int rows, int seg_rows, int64_t bound) {
       throw GraphRecordError(std::string("qwen38 model: step graph finalize: ") + x.what());
     }
     graphs_->map.emplace(key, std::move(e));
+    step_trail_.recorded(std::get<1>(key) > 1 ? core::GraphKind::verify : core::GraphKind::decode, key);
     t_.record = since_ms(t0);
     ++graphs_n_;
     graphs_ms_ += t_.record;

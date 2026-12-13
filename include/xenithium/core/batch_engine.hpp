@@ -426,6 +426,9 @@ class StepModel {
   virtual PleCacheInfo ple_cache() const { return {}; }
   // The live expert exchange's counters, for the engine's Stats::expert_exchange (on = false: none).
   virtual ExpertExchangeInfo expert_exchange() const { return {}; }
+  // The recorded step graphs' events (recorded, evicted, re-recorded, held) by kind, for the engine's Stats::graph_cache.
+  // Read on the engine thread, which is the thread that records and evicts: no lock.
+  virtual GraphCacheInfo graph_cache() const { return {}; }
   // The expert store's per-drive read counters, for the engine's Stats::expert_store (null: no store). Called every step: the
   // implementation hands out a snapshot that it refreshes now and then.
   virtual std::shared_ptr<const ExpertStoreInfo> expert_store() const { return nullptr; }
@@ -1063,6 +1066,7 @@ class BatchEngine final : public Engine {
   double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE: prefill time credit while others decode
   clock::time_point pf_loop_t_{};    // XEN_PREFILL_SHARE: when the previous loop decided
   std::vector<double> step_ms_;
+  StepHistogram draft_add_;  // the drafting passes since the last stats publish (engine thread; merged under stats_mu_ with the step's)
   double dec_step_ms_ = 25;           // the decode step's time, smoothed (max_decode_gap_ms sizes the parts from it)
   uint64_t log_prefill_tokens_ = 0;
   double log_prefill_s_ = 0;

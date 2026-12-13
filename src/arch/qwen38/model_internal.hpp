@@ -255,6 +255,7 @@ struct Model::Mtp {
     uint64_t used = 0;  // Model::graph_tick_ at the last replay (the room's LRU order)
   };
   std::map<GraphKey, Graph> graphs;
+  core::GraphTrail<GraphKey> trail;  // the pass graphs' events (recorded, evicted by the room's LRU)
   int graphs_n = 0;
   double graphs_ms = 0;
 };

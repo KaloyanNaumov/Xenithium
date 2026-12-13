@@ -1086,6 +1086,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   const auto t_acc1 = clock::now();
   bool drafts_after = false;  // the accept ran a drafting pass
   for (const auto &a : acc) drafts_after |= a.depth > 0;
+  if (drafts_after) draft_add_.observe(std::chrono::duration<double>(t_acc1 - t_acc0).count());  // the drafted pass, per engine step
   for (int k = 0; k < N; ++k) {
     const size_t i = dec[static_cast<size_t>(k)];
     Req &r = *active_[i];
@@ -3580,11 +3581,13 @@ void BatchEngine::loop() {
     if (pc_on_) pc_stats();
     const PleCacheInfo ple_cache = m_.ple_cache();
     const ExpertExchangeInfo expert_exchange = m_.expert_exchange();
+    const GraphCacheInfo graph_cache = m_.graph_cache();
     std::shared_ptr<const ExpertStoreInfo> expert_store = m_.expert_store();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);
       stats_.ple_cache = ple_cache;
       stats_.expert_exchange = expert_exchange;
+      stats_.graph_cache = graph_cache;
       stats_.expert_store = std::move(expert_store);
       ++stats_.steps;
       stats_.prompt_tokens += prompt_add;
@@ -3593,6 +3596,8 @@ void BatchEngine::loop() {
       merge(stats_.ttft, ttft_add);
       merge(stats_.prefill_time, prefill_add);
       stats_.decode_step.merge(step_add);
+      stats_.drafter_step.merge(draft_add_);
+      draft_add_ = StepHistogram{};
       publish_slots();
     }
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());

@@ -120,6 +120,20 @@ Value histogram(const core::BasicHistogram<Bounds> &h) {
   return v;
 }
 
+// The recorded step graphs' events by kind (xenithium:graph_*_total, xenithium:graphs_resident): every kind, zeros included.
+Value graph_cache(const core::GraphCacheInfo &g) {
+  Value v = Value::object();
+  for (int k = 0; k < core::kGraphKinds; ++k) {
+    Value o = Value::object();
+    o.set("recorded", count(g.kind[k].recorded));
+    o.set("evicted", count(g.kind[k].evicted));
+    o.set("rerecorded", count(g.kind[k].rerecorded));
+    o.set("resident", count(g.kind[k].resident));
+    v.set(core::graph_kind_name(k), std::move(o));
+  }
+  return v;
+}
+
 // Every monotonic counter of /metrics, under its metric name without the vllm: / xenithium: prefix.
 Value counters(const core::Stats &st) {
   Value c = Value::object();
@@ -276,12 +290,14 @@ json::Value stats_body(const ServerView &s, const core::Stats &st, int64_t now_m
   v.set("counters", counters(st));
   Value h = Value::object();
   h.set("step_seconds", histogram(st.decode_step));
+  h.set("drafter_step_seconds", histogram(st.drafter_step));
   h.set("queue_time_seconds", histogram(st.queue_time));
   h.set("prefill_time_seconds", histogram(st.prefill_time));
   h.set("ttft_seconds", histogram(st.ttft));
   h.set("e2e_seconds", histogram(st.e2e));
   v.set("histograms", std::move(h));
   v.set("loop_seconds", loop_seconds(st.loop_s));
+  v.set("graph_cache", graph_cache(st.graph_cache));
   const std::optional<DecodeFloor> &floor = s.cfg.decode_floor;
   v.set("decode_floor_ms", floor ? Value::real(floor->ms) : Value());
   v.set("decode_floor_source", floor ? Value::string(bandwidth_source_name(floor->source)) : Value());
