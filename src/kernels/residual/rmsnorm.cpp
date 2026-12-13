@@ -1,3 +1,4 @@
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 
 #include <cmath>
@@ -75,7 +76,7 @@ sycl::event launch(sycl::queue &q, int rows, int H, rn_bf16 *res, const rn_bf16 
       float sv = 0.f;
       if (amax > 0.f) {
         const float inv = esimd::div_ieee(127.f, amax);
-        sv = esimd::div_ieee(amax, q8.d127);
+        sv = xenithium::kernels::a8_quot127(amax, q8.r127);
         const esimd::simd<float, kC> t = esimd::rnde<float, kC>(v8 * inv);
         qv = esimd::simd<int8_t, kC>(esimd::max(esimd::min(t, 127.f), -127.f));
       }

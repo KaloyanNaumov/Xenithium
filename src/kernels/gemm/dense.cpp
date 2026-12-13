@@ -79,8 +79,8 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
         if (t >= tiles) {  // uniform per work-group
           const size_t id = static_cast<size_t>(t - tiles) * KS * HS + lid;
           if (id < rq_n) {
-            if (rq.rot) rot_quant_item<kGroup, true>(rq.src, rq.ld, rq.dst, rq.scl, id, rq_nb, rq.d127);
-            else rot_quant_item<kGroup, false>(rq.src, rq.ld, rq.dst, rq.scl, id, rq_nb, rq.d127);
+            if (rq.rot) rot_quant_item<kGroup, true>(rq.src, rq.ld, rq.dst, rq.scl, id, rq_nb, rq.r127);
+            else rot_quant_item<kGroup, false>(rq.src, rq.ld, rq.dst, rq.scl, id, rq_nb, rq.r127);
           }
           return;
         }

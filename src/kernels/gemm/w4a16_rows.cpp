@@ -772,7 +772,7 @@ sycl::event launch_a8n(sycl::queue &q, const Args &A, const int8_t *aq, const fl
 // The activation quantiser for W4A8 by 2D blocks (row_quant_rows' expressions, row_quant.hpp): item = 16 rows x one 128-k group, read as four 16 x 32 bf16
 // 2D loads and written as four 8 x 64-byte 2D stores (rows past m: read as zero, stores clipped; their scales are written
 // into the padded scale rows). The arithmetic is row_quant_rows' (s = amax / 127, rne, +-127), so the same bits.
-inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, float *scl, int lds, size_t id, float d127) SYCL_ESIMD_FUNCTION {
+inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, float *scl, int lds, size_t id, float r127) SYCL_ESIMD_FUNCTION {
   const int gpr = k / kG;
   const int rb = static_cast<int>(id / gpr), g = static_cast<int>(id % gpr), r0 = rb * 16;
   if (r0 >= m) return;
@@ -796,7 +796,7 @@ inline void quant_2d16(const bf16 *src, int lda, int m, int k, int8_t *dst, floa
     esimd::simd<int8_t, kG> qv(0);
     if (amax > 0.f) {
       const float inv = esimd::div_ieee(127.f, amax);
-      sv[i] = esimd::div_ieee(amax, d127);
+      sv[i] = xenithium::kernels::a8_quot127(amax, r127);
       const esimd::simd<float, kG> t = esimd::rnde<float, kG>(v * inv);
       qv = esimd::simd<int8_t, kG>(esimd::max(esimd::min(t, 127.f), -127.f));
     }
@@ -823,7 +823,7 @@ class W4A8GluQ8;
 sycl::event glu_q8(sycl::queue &q, int m, int nh, const bf16 *gu, const float *tab, bf16 *h, int ldh, int8_t *hq, float *hs, int lds, bool store_h) {
   const int gpr = nh / kG;
   const size_t items = static_cast<size_t>((m + 15) / 16) * gpr;
-  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
+  const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
   return q.parallel_for<W4A8GluQ8>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     const size_t id = it.get_global_id(0);
     if (id >= items) return;
@@ -850,7 +850,7 @@ sycl::event glu_q8(sycl::queue &q, int m, int nh, const bf16 *gu, const float *t
       esimd::simd<int8_t, kG> qv(0);
       if (amax > 0.f) {
         const float inv = esimd::div_ieee(127.f, amax);
-        sv[i] = esimd::div_ieee(amax, d127);
+        sv[i] = xenithium::kernels::a8_quot127(amax, r127);
         const esimd::simd<float, kG> t = esimd::rnde<float, kG>(v * inv);
         qv = esimd::simd<int8_t, kG>(esimd::max(esimd::min(t, 127.f), -127.f));
       }
@@ -1056,9 +1056,9 @@ sycl::event w4a8_pf(sycl::queue &q, const Args &A, bool glu) {
   const int lda = A.lda, m = A.m, k = A.k;
   int8_t *dq = sc.q;
   float *ds = sc.s;
-  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
+  const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
   q.parallel_for<W4A8Quant>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0), d127);
+    quant_2d16(src, lda, m, k, dq, ds, lds, it.get_global_id(0), r127);
   });
   if (onednn_pf_takes(A.m, A.n)) {
     if (glu) return onednn_glu_q8(q, A, dq, ds, lds);

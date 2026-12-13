@@ -176,7 +176,7 @@ constexpr int seg_hc(int nh) {
 template <QsaKv KV, int G, int RM, int Lib, bool Sel = false, int D = 256, int QK = 0, bool LO = true, int TR = 0, bool Blocks = false>
 sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int rstride, int seg_rows, const bf16 *qb,
                      float *part, int ns, const int32_t *sel = nullptr, const int32_t *sel_n = nullptr, bool pf = false) {
-  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
+  const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
   constexpr bool V4 = KV == QsaKv::i8v4;  // K int8, V int4 codes + a bf16 scale per 32 dims (head_dim 256)
   constexpr bool I8 = KV != QsaKv::bf16;  // K int8 with a scale per token (and V int8 unless V4)
   static_assert(!V4 || D == 256, "int8-v4 KV: head_dim 256");
@@ -366,7 +366,7 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
           amax = a > amax ? a : amax;
         }
         float inv = 0.f, sv = 0.f;
-        if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, d127);
+        if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = xenithium::kernels::a8_quot127(amax, r127);
         const esimd::simd<float, kDW> x = qf.template select<kDW, 1>(h * kDW).read() * inv;
         esimd::simd<float, kDW> th = esimd::rnde<float, kDW>(x);
         th = esimd::max(esimd::min(th, 127.f), -127.f);

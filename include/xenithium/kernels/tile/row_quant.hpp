@@ -15,7 +15,7 @@
 namespace xenithium::kernels {
 
 template <int G>
-inline void row_quant_item(const sycl::ext::oneapi::bfloat16 *src, int cols, int8_t *dst, float *scl, size_t id, size_t n, float d127) SYCL_ESIMD_FUNCTION {
+inline void row_quant_item(const sycl::ext::oneapi::bfloat16 *src, int cols, int8_t *dst, float *scl, size_t id, size_t n, float r127) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
   if (id >= n) return;
   const size_t gpr = static_cast<size_t>(cols / G);
@@ -26,7 +26,7 @@ inline void row_quant_item(const sycl::ext::oneapi::bfloat16 *src, int cols, int
   float sv = 0.f;
   if (amax > 0.f) {
     const float inv = esimd::div_ieee(127.f, amax);
-    sv = esimd::div_ieee(amax, d127);
+    sv = xenithium::kernels::a8_quot127(amax, r127);
     const esimd::simd<float, G> t = esimd::rnde<float, G>(v * inv);
     qv = esimd::simd<int8_t, G>(esimd::max(esimd::min(t, 127.f), -127.f));
   }
@@ -43,7 +43,7 @@ inline void row_quant_item(const sycl::ext::oneapi::bfloat16 *src, int cols, int
 // codes it stores.
 template <int G, int NR>
 inline void row_quant_rows(const sycl::ext::oneapi::bfloat16 *src, int src_ld, int rows, int cols, int8_t *dst, float *scl, int scl_ld,
-                           size_t id, float d127) SYCL_ESIMD_FUNCTION {
+                           size_t id, float r127) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
   static_assert(G % 32 == 0, "row_quant_rows: G in 32-wide pieces");
   const size_t gpr = static_cast<size_t>((cols + G - 1) / G);
@@ -75,7 +75,7 @@ inline void row_quant_rows(const sycl::ext::oneapi::bfloat16 *src, int src_ld, i
     float sv = 0.f;
     if (amax > 0.f) {
       const float inv = esimd::div_ieee(127.f, amax);
-      sv = esimd::div_ieee(amax, d127);
+      sv = xenithium::kernels::a8_quot127(amax, r127);
       const esimd::simd<float, G> t = esimd::rnde<float, G>(vg * inv);
       qv = esimd::simd<int8_t, G>(esimd::max(esimd::min(t, 127.f), -127.f));
     }

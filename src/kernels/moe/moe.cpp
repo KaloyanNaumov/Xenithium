@@ -1091,7 +1091,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
   const float *sgu_scale = w.shared_gu.scale;
   const uint8_t *xq = reinterpret_cast<const uint8_t *>(sc.xq);
   const float *xs = sc.xs;
-  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
+  const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
   return q.parallel_for<MoeGateUp8GK<kM, KS, MC, LIM>>(
       sycl::nd_range<1>(static_cast<size_t>(slots + 1) * groups * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         constexpr a8split::Plan kPlan = a8split::plan(kHS, KS, kR, static_cast<uint32_t>(LIM) * 1024u);
@@ -1161,7 +1161,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
                 v.template select<kW, 1>(t4 * kW) = esimd::slm_block_load<float, kW>(kPlan.h_at(t4, 0) + static_cast<uint32_t>(r * kW * sizeof(float)));
               if (rot) rot_block<kHalf>(v);
               float sv;
-              const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, d127);
+              const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, r127);
               const size_t row = static_cast<size_t>(u) * kM + pk.row[r];
               esimd::block_store<int8_t, kHalf>(hq + row * HW + jg * kHalf, qb);
               hs[row * NH + jg] = sv;
@@ -1280,7 +1280,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
             v.template select<kW, 1>(t4 * kW) = esimd::slm_block_load<float, kW>(kPlan.h_at(t4, hh) + static_cast<uint32_t>(rr * kW * sizeof(float)));
           if (rot) rot_block<kHalf>(v);
           float sv;
-          const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, d127);
+          const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, r127);
           const size_t row = static_cast<size_t>(u) * kM + pk.row[r];
           esimd::block_store<int8_t, kHalf>(hq + row * HW + jg * kHalf, qb);
           hs[row * NH + jg] = sv;
@@ -1333,7 +1333,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
   constexpr int kGroupTiles = TW > 1 ? 16 : 1;  // tiles (items) per work-group; with k parts (KS > 1) an item per part
   static_assert(kGroupTiles == 1 || KS == 1, "down: tile work-groups with one k part only");
   const size_t slot_rows = OV ? static_cast<size_t>(kOverflowRows) : static_cast<size_t>(nl + 1);
-  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
+  const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
   return q.parallel_for<MoeDownK<kM, KS, A8, FH, MC, PK, TW, OV>>(
       sycl::nd_range<2>({slot_rows, static_cast<size_t>(tiles) * KS}, {1, static_cast<size_t>(kGroupTiles > 1 ? kGroupTiles : KS)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
@@ -1478,7 +1478,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
                     esimd::simd<float, kHalf> v = esimd::block_load<bf16, kHalf>(hp + static_cast<size_t>(pk.row[hh * kR + r]) * HW + g * kHalf);
                     if (rot) rot_block<kHalf>(v);
                     float sv;
-                    esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, d127);
+                    esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, r127);
                     ah.template select<kHalf, 1>(r * kHalf) = qb.template bit_cast_view<uint8_t>();
                     sa[r] = sv;
                   }
@@ -2176,9 +2176,9 @@ struct MoeRotQuantK;
 template <int N, bool ROT>
 sycl::event rot_quant_rows(sycl::queue &q, int rows, int cols, int ld, const bf16 *src, int8_t *dst, float *scl) {
   const size_t nb = static_cast<size_t>(cols / N), items = static_cast<size_t>(rows) * nb;
-  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
+  const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
   return q.parallel_for<MoeRotQuantK<N, ROT>>(sycl::range<1>(items), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-    rot_quant_item<N, ROT>(src, ld, dst, scl, id[0], nb, d127);  // rot_quant.hpp
+    rot_quant_item<N, ROT>(src, ld, dst, scl, id[0], nb, r127);  // rot_quant.hpp
   });
 }
 template <int N>
