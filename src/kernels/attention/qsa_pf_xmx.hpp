@@ -18,7 +18,10 @@ namespace xenithium::kernels {
 // [rows][hkv][kQsaPfXmxQcodeBytes] scratch (QsaScratch::xmx_qcodes); part: the partials, grp per tile group. Launches
 // q's codes, then the attention, in order on q.
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, float *part);
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes, float *part, int form = 0);
+// form: 0 the 24-bit codes of q and P (the default kernel); at 12 q heads per kv head also 1 (16-bit codes of q and P: two s8 x s8 passes and
+// two u8 x s4 passes) and 2 (16-bit q, 8-bit P: two s8 x s8 passes, one u8 x s4 pass). The codes keep the most significant digits of the 24-bit
+// ones, P's rounded to them (qsa_pf_xmx_form of QsaPrefillAttn).
 
 // The row form at 8 q heads per kv head (Niluthon/Xenithium 27a73a62): one work-group per (row, kv head) walks the row's whole
 // selection and ends it as the SIMD form's merge does (o / l rotated back, bf16, gated), so there are no partials and no merge

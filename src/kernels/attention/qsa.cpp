@@ -1421,8 +1421,9 @@ sycl::event attn_tpw(sycl::queue &q, const QsaShape &s, int rows, const QsaCache
   if constexpr (!TREE) {
     constexpr int kPf = SPLIT ? kQsaSplitPfTiles : kQsaPfTiles;
     if constexpr (KV == QsaKv::i8v4 && qsa_pf_xmx_heads(G) && !SPLIT)  // the prefill on integer XMX (qsa_pf_xmx.cpp)
-      if (tpw == kPf && sc.prefill_attn == QsaPrefillAttn::xmx)
-        return qsa_attn_pf_xmx(q, rows, s.hkv(), G, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.xmx_qcodes, sc.part);
+      if (tpw == kPf && qsa_pf_is_xmx(sc.prefill_attn))
+        return qsa_attn_pf_xmx(q, rows, s.hkv(), G, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.xmx_qcodes, sc.part,
+                               qsa_pf_xmx_form(sc.prefill_attn));
     if (tpw == kPf) return attn<KV, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
   }
   if (tpw != 1) throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(tpw) + " tiles per work-group here");
@@ -1838,7 +1839,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
   const bool whole = split && tpw != 1;
-  if (rs.prefill_attn == QsaPrefillAttn::xmx && (!qsa_pf_xmx_fits(s) || !rs.xmx_qcodes))
+  if (qsa_pf_is_xmx(rs.prefill_attn) && (!qsa_pf_xmx_fits(s) || !qsa_pf_xmx_form_fits(s, qsa_pf_xmx_form(rs.prefill_attn)) || !rs.xmx_qcodes))
     throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 6, 8 or 12 q heads per kv head without the split by tokens (this card: " +
                                 std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
   // The integer-XMX form at 8 q heads per kv head (the prompt reads of Qwen4-35B-A3B at one and two cards) is the row form: a

@@ -652,11 +652,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           throw std::invalid_argument("qwen38 model: qsa_prefill_rows " + std::to_string(opt.qsa_prefill_rows) + ": a multiple of " + std::to_string(B) + " rows");
         r.part = static_cast<float *>(dev(pz.qsa_part));
         r.part_rows = pz.qsa_part_rows;
-        if (opt.qsa_prefill == k::QsaPrefillAttn::xmx) {
-          if (!k::qsa_pf_xmx_fits(qsh))
+        if (k::qsa_pf_is_xmx(opt.qsa_prefill)) {
+          if (!k::qsa_pf_xmx_fits(qsh) || !k::qsa_pf_xmx_form_fits(qsh, k::qsa_pf_xmx_form(opt.qsa_prefill)))
             throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8-v4 KV at 6, 8 or 12 q heads per kv head on a card without the "
                                         "split by tokens (" + std::to_string(qsh.lgrp()) + " here)");
-          r.prefill_attn = k::QsaPrefillAttn::xmx;
+          r.prefill_attn = opt.qsa_prefill;
           r.xmx_qcodes = static_cast<uint8_t *>(dev(pz.qsa_xmx_qcodes));
         }
         if (pz.qsa_pair_rows > 0) {  // the KV split by tokens: its merge states and mailbox for a call's rows (lanes by row offset)

@@ -46,7 +46,8 @@ constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has
     {"int8", "int8 rows (converted at load)"}, {"int4", "int4 g128 GPTQ (lm_head.qweight, numerics change)"},
     {"int4-rescore", "int4 scores + int8 rescore of the top tiles (two-stage)"}};
 constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
-constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
+constexpr Choice kQsaPrefillChoices[] = {{"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"},
+                                              {"xmx16", "integer XMX, 16-bit codes of q and P"}, {"xmx16p8", "integer XMX, 16-bit q codes, 8-bit P codes"}};
 constexpr Choice kQsaPrefillRowsChoices[] = {{"64"}, {"128"}, {"256"}};
 constexpr Choice kQsaIndexKeysChoices[] = {{"bf16", "bf16 keys, bf16 scores"}, {"int8", "int8 keys with a scale per block, integer XMX scores"}};
 
@@ -510,16 +511,18 @@ constexpr Setting kEntries[] = {
          "that fits. With 32 GB of RAM use 2 to 4; with 64 GB and two cards 8 to 16.\n"
          "Output: the same. Counters: `xenithium:ple_cache_hits_total`, `_misses_total`, `_evictions_total`, `_bytes`."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
-     .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
+     .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx|xmx16|xmx16p8", .needs = {Capability::qsa_prompt},
      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
      .brief = "qwen38: the kernel of the prompt's attention.\n"
          "\n"
          "`simd`  widens the stored KV to bf16 and multiplies in bf16\n"
          "`xmx`  multiplies the stored int8 / int4 KV codes on integer XMX (needs `XEN_KV` int8-v4 and 6, 8 or 12 query heads per KV head on a card: "
          "Qwen4 on one or two cards, Flash-Next on one, two or four with `XEN_KV_SPLIT` heads; the server refuses it otherwise)\n"
+         "`xmx16`  `xmx` with 16-bit codes of q and P (two passes of each product instead of three; 12 query heads per KV head)\n"
+         "`xmx16p8`  16-bit q codes and 8-bit P codes (two passes for q . k, one for P V; 12 query heads per KV head)\n"
          "\n"
          "Gives (xmx): + prompt reading speed.\n"
-         "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd`.\n"
+         "Takes (xmx): - VRAM for the queries' codes (allocated before the KV pool); its own rounding: not the same output as `simd` (`xmx16` and `xmx16p8` round more: in the host model the attention output is within 3.4e-4 and 6.5e-3 of its largest element, against 2e-7 for `xmx`).\n"
          "Output: a numerics change with `xmx`."},
     {.key = "XEN_QSA_INDEX_KEYS", .flag = "--qsa-index-keys", .label = "Indexer key format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaIndexKeysChoices}, .bind = bind<&serve::Options::qsa_index_keys>(), .value_hint = "bf16|int8", .needs = {Capability::qsa_prompt},

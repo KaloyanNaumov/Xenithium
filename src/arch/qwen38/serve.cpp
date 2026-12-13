@@ -129,14 +129,16 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
                              " rows (the default, " + std::to_string(kernels::kQsaRowsBatch) + ", launches the prompt attention per batch of that many)");
   mo.qsa_prefill_rows = o.qsa_prefill_rows;
   mo.qsa_index_keys = o.qsa_index_keys == "int8" ? kernels::QsaIndexKeys::int8 : kernels::QsaIndexKeys::bf16;
-  if (o.qsa_prefill != "xmx") return;
+  if (o.qsa_prefill != "xmx" && o.qsa_prefill != "xmx16" && o.qsa_prefill != "xmx16p8") return;
   const kernels::QsaShape s = qsa_shape_of(o, c, mo.kv, mo.kv_split);
-  if (!kernels::qsa_pf_xmx_fits(s))
+  const kernels::QsaPrefillAttn kind = o.qsa_prefill == "xmx16p8" ? kernels::QsaPrefillAttn::xmx16p8
+                                       : o.qsa_prefill == "xmx16" ? kernels::QsaPrefillAttn::xmx16 : kernels::QsaPrefillAttn::xmx;
+  if (!kernels::qsa_pf_xmx_fits(s) || !kernels::qsa_pf_xmx_form_fits(s, kernels::qsa_pf_xmx_form(kind)))
     throw serve::OptionError(backend_rule(BackendRule::qsa_prefill_xmx),
-                             "--qsa-prefill xmx: the integer-XMX prompt attention is built for --kv int8-v4 at 6, 8 or 12 q heads per kv head on a card "
-                             "without --kv-split tokens; here --kv " + o.kv + ", " + std::to_string(s.lgrp()) + " q heads per kv head at --tp " +
+                             "--qsa-prefill " + o.qsa_prefill + ": the integer-XMX prompt attention is built for --kv int8-v4 at 6, 8 or 12 q heads per kv head "
+                             "on a card without --kv-split tokens (xmx16 and xmx16p8 at 12 only); here --kv " + o.kv + ", " + std::to_string(s.lgrp()) + " q heads per kv head at --tp " +
                              std::to_string(o.tp) + ": take simd");
-  mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
+  mo.qsa_prefill = kind;
 }
 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
