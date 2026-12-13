@@ -90,8 +90,13 @@ class HostModel final : public Model {
 
 // ---- TP2: the all-reduce over host-USM mailboxes ---------------------------------------------------------------------
 // Each rank has one inbox in pinned host USM (Fabric::alloc_mailbox(r, bytes, true): no device export, no dma-buf).
-// An inbox holds 2 parities. A parity: kTp2Groups epoch flags of 64 bytes, then max_rows x E FP16 values. One sum runs
-// 1..16 work-groups of 16 threads. A work-group stores its share of this rank's partial as FP16 into the PEER's inbox,
+// An inbox holds 2 parities. A parity: kTp2Groups epoch flags of 64 bytes, max_rows x E FP16 values (prompt calls), then
+// 8 x E 32-bit words (T <= 8 calls).
+// T <= 8: one word per value, FP16 bits | 16-bit tag << 16. A thread stores its words into the PEER's inbox, polls its
+// OWN inbox until every word of its block holds this exchange's tag, adds, then stores zeros over the words it read.
+// So a word that the peer has not written for this exchange is always 0, never an old tag (a 16-bit tag repeats),
+// and the tag (never 0) only has to differ from 0. One PCIe round trip: the data comes with the tag.
+// Prompt calls (T > 8): one sum runs 1..16 work-groups of 16 threads. A work-group stores its share of this rank's partial as FP16 into the PEER's inbox,
 // fences at system scope, then one thread stores the group's 64-bit epoch flag. The same group of the peer polls that
 // flag in its OWN inbox, reads the FP16 share and writes FP32(own FP16) + FP32(peer FP16). Both ranks add the same two
 // FP16-rounded values, so both get the same bits (FP32 addition commutes). epoch = step << 8 | k: `step` is a device
@@ -108,7 +113,8 @@ struct Tp2Mail {
   int rank = 0;
   uint64_t *own = nullptr, *peer = nullptr;  // host USM inboxes
   uint32_t *step = nullptr, *error = nullptr;  // device words of this rank
-  size_t parity_words = 0;                     // kTp2FlagWords + max_rows x E / 4
+  size_t parity_words = 0;                     // tp2_parity_words()
+  size_t step_words = 0;                       // offset of the T <= 8 words in a parity, in 64-bit words
 };
 constexpr auto kTp2Uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
                                           esimd::alignment<64>};
@@ -119,10 +125,14 @@ constexpr int kTp2GroupBlocks = 64;  // blocks per work-group before the sum tak
 constexpr size_t kTp2FlagWords = kTp2Groups * 8;  // one 64-byte flag line per work-group
 constexpr float kTp2HalfMax = 65504.f;
 
-size_t tp2_parity_words(int max_rows, int E) { return kTp2FlagWords + static_cast<size_t>(max_rows) * static_cast<size_t>(E) / 4; }
+size_t tp2_step_words(int max_rows, int E) { return kTp2FlagWords + static_cast<size_t>(max_rows) * static_cast<size_t>(E) / 4; }
+size_t tp2_parity_words(int max_rows, int E) { return tp2_step_words(max_rows, E) + 8 * static_cast<size_t>(E) / 2; }
+constexpr int kTp2StepBlock = 16;     // T <= 8: 32-bit words per load and store (64 bytes)
+constexpr int kTp2StepThreads = 256;  // T <= 8: at most one launch's threads
 
 class I2Tp2TickK;
 class I2Tp2SumK;
+class I2Tp2StepSumK;
 class I2Tp2KeysK;
 
 void tp2_tick(sycl::queue &q, const Tp2Mail &m) {
@@ -130,11 +140,54 @@ void tp2_tick(sycl::queue &q, const Tp2Mail &m) {
   q.single_task<I2Tp2TickK>([=] { *step += 1u; });
 }
 
+// T <= 8: tp2_sum with tagged FP16 words.
+void tp2_step_sum(sycl::queue &q, const Tp2Mail &m, int T, int E, float *part, uint32_t k) {
+  const size_t n = static_cast<size_t>(T) * static_cast<size_t>(E), blocks = n / kTp2StepBlock;
+  const size_t threads = std::min<size_t>(blocks, kTp2StepThreads);
+  uint32_t *const own = reinterpret_cast<uint32_t *>(m.own + (k & 1u) * m.parity_words + m.step_words);
+  uint32_t *const peer = reinterpret_cast<uint32_t *>(m.peer + (k & 1u) * m.parity_words + m.step_words);
+  const uint32_t *step = m.step;
+  uint32_t *error = m.error;
+  const uint64_t wait = kernels::step_wait_ticks();
+  q.parallel_for<I2Tp2StepSumK>(sycl::range<1>(threads), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    const uint32_t tag = (((*step & 0xFFu) << 8 | k) % 0xFFFFu + 1u) << 16;  // 1..0xFFFF in the high half
+    for (size_t b = id[0]; b < blocks; b += threads) {
+      esimd::simd<float, kTp2StepBlock> mine = esimd::block_load<float, kTp2StepBlock>(part + b * kTp2StepBlock);
+      esimd::simd<sycl::half, kTp2StepBlock> h = esimd::max(esimd::min(mine, kTp2HalfMax), -kTp2HalfMax);
+      const esimd::simd<uint32_t, kTp2StepBlock> words = esimd::simd<uint32_t, kTp2StepBlock>(h.template bit_cast_view<uint16_t>().read()) | tag;
+      esimd::block_store<uint32_t, kTp2StepBlock>(peer + b * kTp2StepBlock, words, kTp2Uc);
+    }
+    bool late = error[0] != 0u;  // an earlier sum of this call timed out: push, do not wait again
+    const uint64_t t0 = esimd::rdtsc();
+    for (size_t b = id[0]; b < blocks; b += threads) {
+      esimd::simd<uint32_t, kTp2StepBlock> got = esimd::block_load<uint32_t, kTp2StepBlock>(own + b * kTp2StepBlock, kTp2Uc);
+      while (!late && ((got & 0xFFFF0000u) != tag).any()) {
+        if (esimd::rdtsc() - t0 > wait) {
+          error[0] = 1u;
+          late = true;
+          break;
+        }
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+        got = esimd::block_load<uint32_t, kTp2StepBlock>(own + b * kTp2StepBlock, kTp2Uc);
+      }
+      esimd::simd<float, kTp2StepBlock> mine = esimd::block_load<float, kTp2StepBlock>(part + b * kTp2StepBlock);
+      const esimd::simd<sycl::half, kTp2StepBlock> h = esimd::max(esimd::min(mine, kTp2HalfMax), -kTp2HalfMax);
+      esimd::simd<uint16_t, kTp2StepBlock> bits = got & 0xFFFFu;
+      const esimd::simd<float, kTp2StepBlock> a = h, t = bits.template bit_cast_view<sycl::half>().read();
+      esimd::block_store<float, kTp2StepBlock>(part + b * kTp2StepBlock, a + t);  // the same FP16 inputs on both ranks: the same bits
+      esimd::block_store<uint32_t, kTp2StepBlock>(own + b * kTp2StepBlock, esimd::simd<uint32_t, kTp2StepBlock>(0u), kTp2Uc);
+    }
+    // The zeros land before this rank's next exchange, which the peer must read before it writes this parity again.
+    esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+  });
+}
+
 // part FP32 [T][E]: this rank's partial on entry, the rank sum of the FP16-rounded partials on exit.
 void tp2_sum(sycl::queue &q, const Tp2Mail &m, int T, int E, float *part, uint32_t k) {
   const size_t n = static_cast<size_t>(T) * static_cast<size_t>(E), blocks = n / kTp2Block;
   if (n % kTp2Block) throw std::runtime_error("inkling2: the TP2 sum takes rows of a multiple of 32 values");
   if (k > 255u) throw std::runtime_error("inkling2: the TP2 sum takes at most 256 exchanges per forward call");
+  if (T <= 8) return tp2_step_sum(q, m, T, E, part, k);
   const size_t groups = std::clamp<size_t>((blocks + kTp2GroupBlocks - 1) / kTp2GroupBlocks, 1, kTp2Groups);
   const size_t per_group = (blocks + groups - 1) / groups;
   uint64_t *const own = m.own + (k & 1u) * m.parity_words, *const peer = m.peer + (k & 1u) * m.parity_words;
@@ -867,7 +920,7 @@ class Tp2Model final : public Model {
       fab_->compute(r).memset(words_[r], 0, 2 * sizeof(uint32_t)).wait_and_throw();
     }
     for (int r = 0; r < 2; ++r) {
-      RankOf of{fab_.get(), {r, inbox[r], inbox[r ^ 1], words_[r], words_[r] + 1, parity_words}, 2, &gate_};
+      RankOf of{fab_.get(), {r, inbox[r], inbox[r ^ 1], words_[r], words_[r] + 1, parity_words, tp2_step_words(opt.max_rows, w->dims.E)}, 2, &gate_};
       ranks_[r] = std::make_unique<DeviceModel>(pack, w, opt, of);
     }
     DeviceModel::release_host_weights(*w, opt.dspark);

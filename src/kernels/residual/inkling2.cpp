@@ -30,7 +30,9 @@ using vf = esimd::simd<float, kW>;
 class I2EmbedK;
 class I2RmsK;
 class I2NormK;
+template <int Wg>
 class I2FfnRouteK;
+template <int Wg>
 class I2AttnMixCtrlK;
 class I2WRouteScoreK;
 class I2WTopkK;
@@ -219,26 +221,38 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
 // The 40db9840 kernels: one work-group per row (and stream). The wide kernels of 0f82a7f gave wrong rows at T > 1.
 size_t i2_wide_mix_scratch_floats(int T) { return static_cast<size_t>(T) * 256; }  // the router scores of each row
 
-sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next) {
-  need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates, "invalid next attention mix");
-  using i2res::wg;
+namespace {
+template <int Wg>
+sycl::event next_attention_wg(sycl::queue &q, int T, const I2NextAttention &next) {
   const int streams = next.global || next.streams[0].message ? 3 : 1;
-  return i2_trace_queue(q, "I2AttnMixCtrlK").parallel_for<I2AttnMixCtrlK>(sycl::nd_range<1>(static_cast<size_t>(T) * streams * wg, wg),
+  return i2_trace_queue(q, "I2AttnMixCtrlK").parallel_for<I2AttnMixCtrlK<Wg>>(sycl::nd_range<1>(static_cast<size_t>(T) * streams * Wg, Wg),
                                        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     esimd::slm_init<i2res::ctrl_bytes>();
     const int group = it.get_group(0), item = it.get_local_id(0);
-    i2res::next_attention_stream(item, group / streams, group % streams, next);
+    i2res::next_attention_stream<Wg>(item, group / streams, group % streams, next);
   });
+}
+template <int Wg>
+void ffn_mix_wg(sycl::queue &q, int T, const I2FfnRoute &ffn) {
+  i2_trace_queue(q, "I2FfnRouteK").parallel_for<I2FfnRouteK<Wg>>(sycl::nd_range<1>(static_cast<size_t>(T) * Wg, Wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<i2res::ctrl_bytes>();
+    i2res::ffn_mix_row<Wg>(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
+  });
+}
+}  // namespace
+
+// T <= 8 (decode, verify): 64 items per row; prompts: 32 (64 made pp2048 x1.7 slower).
+sycl::event i2_next_attention(sycl::queue &q, int T, const I2NextAttention &next) {
+  need(T > 0 && next.queries && next.n_states > 0 && next.n_states <= kI2MixMaxStates, "invalid next attention mix");
+  return T <= 8 ? next_attention_wg<i2res::wg_step>(q, T, next) : next_attention_wg<i2res::wg>(q, T, next);
 }
 
 sycl::event i2_ffn_route(sycl::queue &q, int T, I2FfnRoute ffn) {
   constexpr int kWideE = i2res::width, kRouteExperts = 128, kRouteTopk = 8;
   need(T > 0 && ffn.n_states >= 1 && ffn.n_states <= kI2MixMaxStates && ffn.scratch, "unsupported FFN mix shape");
-  // The mix, the controller and the norm: one work-group per row. The router: 32 work-items per row, then the top 8.
-  i2_trace_queue(q, "I2FfnRouteK").parallel_for<I2FfnRouteK>(sycl::nd_range<1>(static_cast<size_t>(T) * i2res::wg, i2res::wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    esimd::slm_init<i2res::ctrl_bytes>();
-    i2res::ffn_mix_row(static_cast<int>(it.get_local_id(0)), static_cast<int>(it.get_group(0)), ffn);
-  });
+  // The mix, the controller and the norm: one work-group per row (64 items at T <= 8, else 32). The router: 32 work-items per row, then the top 8.
+  if (T <= 8) ffn_mix_wg<i2res::wg_step>(q, T, ffn);
+  else ffn_mix_wg<i2res::wg>(q, T, ffn);
   constexpr int per_item = 4, items = kRouteExperts / per_item;
   const float *x = ffn.stream.output, *router = ffn.router, *bias = ffn.bias;
   float *scratch = ffn.scratch;
