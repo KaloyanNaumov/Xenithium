@@ -641,8 +641,36 @@ bool fused_norm_same(xenithium::Fabric &f, Card *d, int C, int M, const k::GdnRo
     r[fused] = run_path(f, d, C, M, false, sc, rw, xd, xa, xn, nullptr, 0, nullptr, pos, snap_pos);
   }
   const RowsRun &two = r[0], &one = r[1];
-  return one.y == two.y && one.ycards == two.ycards && (C == 1 || !one.ycards.empty()) && one.out == two.out && one.S_call == two.S_call &&
-         one.win_call == two.win_call && one.snap_S == two.snap_S && one.snap_win == two.snap_win && one.out_after == two.out_after && one.S == two.S;
+  // Each field is named when it differs, with how many elements and how far (a failing line otherwise says only "no"):
+  // the fields the norm writes (y, out, the next step) apart from the ones it cannot touch (S, the window), so a miss in
+  // S or the window is a defect of the row core's recurrence and not of the norm. NaN on either side counts as different.
+  bool same = C == 1 || !one.ycards.empty();
+  if (!same) std::fprintf(stderr, "  fused_norm_same: the cards' out differ (rows %d, pos %d)\n", M, pos);
+  auto field = [&](const char *name, const std::vector<float> &x, const std::vector<float> &y) {
+    size_t nd = x.size() == y.size() ? 0 : std::max(x.size(), y.size()), first = 0;
+    double worst = 0;
+    if (x.size() == y.size())
+      for (size_t j = 0; j < x.size(); ++j)
+        if (!(x[j] == y[j])) {
+          if (nd++ == 0) first = j;
+          worst = std::max(worst, std::fabs(double(x[j]) - double(y[j])));
+        }
+    if (nd) {
+      std::fprintf(stderr, "  fused_norm_same: %s differs (rows %d, pos %d, snap %d, %s qkvz): %zu / %zu elements, first at %zu, worst abs %.3e\n", name, M, pos,
+                   snap_pos, yq_f32 ? "fp32" : "bf16", nd, x.size(), first, worst);
+      same = false;
+    }
+  };
+  field("y", one.y, two.y);
+  for (size_t c = 0; c < one.ycards.size() && c < two.ycards.size(); ++c) field("y (card)", one.ycards[c], two.ycards[c]);
+  field("out", one.out, two.out);
+  field("S after the call", one.S_call, two.S_call);
+  field("window after the call", one.win_call, two.win_call);
+  field("snapshot S", one.snap_S, two.snap_S);
+  field("snapshot window", one.snap_win, two.snap_win);
+  field("next step out", one.out_after, two.out_after);
+  field("S after the next step", one.S, two.S);
+  return same;
 }
 
 BoundCmp bound(const std::vector<float> &dev, const std::vector<float> &ref, int len) {
