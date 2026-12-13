@@ -40,6 +40,7 @@
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/http.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/debug_parts.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/sha256.hpp"
 
@@ -917,6 +918,31 @@ class FakeModel final : public core::StepModel {
   std::map<int, int32_t> many_pick_;
   bool many_quiet_ = false;
   std::vector<std::vector<int>> merge_log;  // the slots of each merged call
+  // the runtime control's model part: every verb the engine hands over is logged and answered with ctl_reply; ctl_model_params are the
+  // settings it reports; xchg_on = the model reports a live expert exchange (and its planner's view) from the start
+  std::vector<std::pair<std::string, core::CtlArgs>> ctl_log;
+  core::CtlResult ctl_reply = [] {
+    core::CtlResult r;
+    r.ok = true;
+    return r;
+  }();
+  std::vector<core::CtlParam> ctl_model_params;
+  bool xchg_on = false;
+  core::CtlResult runtime_set(const std::string &verb, const core::CtlArgs &a) override {
+    ctl_log.emplace_back(verb, a);
+    return ctl_reply;
+  }
+  std::vector<core::CtlParam> runtime_params() const override { return ctl_model_params; }
+  core::ExpertExchangeInfo expert_exchange() const override {
+    core::ExpertExchangeInfo i;
+    if (xchg_on) {
+      i.on = true, i.hot_experts = 10, i.experts = 16;
+      auto p = std::make_shared<core::ExpertPlanInfo>();
+      p->layers = 2, p->experts = 8, p->hot_now = 10, p->hot_total = 16;
+      i.plan = p;
+    }
+    return i;
+  }
   int prefill_merge_max() const override { return merge_max; }
   int prefill_merge_rows() const override { return merge_max > 1 ? merge_rows : 0; }
   int prefill_merge_pad() const override { return merge_pad; }
@@ -3552,6 +3578,7 @@ struct RecEngine final : core::Engine {
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
   std::vector<bool> cjk;                                       // each submit's SamplingParams::cjk_mask
   std::vector<bool> spec;                                      // each submit's SamplingParams::speculative
+  std::vector<core::SamplingParams> sampling;                  // each submit's whole SamplingParams
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
@@ -3560,6 +3587,7 @@ struct RecEngine final : core::Engine {
       got.push_back({prompt, p.prefix_mark});
       cjk.push_back(p.cjk_mask);
       spec.push_back(p.speculative);
+      sampling.push_back(p);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -6656,6 +6684,17 @@ struct ResizeEngine final : core::Engine {
   bool drafter = true;
   std::vector<core::Engine::SpecAsk> spec_asks;
   core::Engine::SpecResult spec_next;
+  // the other verbs (runtime_set): the asks are kept, every one is answered ctl_next; ctl_params are what the engine lists (none: it has no such verbs)
+  std::vector<std::pair<std::string, core::CtlArgs>> ctl_asks;
+  core::CtlResult ctl_next;
+  std::vector<core::CtlParam> ctl_params;
+  core::CtlResult runtime_set(const std::string &verb, const core::CtlArgs &a) override {
+    if (ctl_params.empty()) return core::Engine::runtime_set(verb, a);
+    std::lock_guard<std::mutex> lk(mu);
+    ctl_asks.emplace_back(verb, a);
+    return ctl_next;
+  }
+  std::vector<core::CtlParam> runtime_params() const override { return ctl_params; }
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override { stub.submit(id, std::move(prompt), p); }
@@ -7039,6 +7078,477 @@ void test_runtime_control_spec(const std::string &tokdir) {
     const std::string *param = e ? e->get_string("param") : nullptr;
     expect(s2 == 400 && param && *param == "xen_speculative", "xen_speculative: the 400 names param xen_speculative");
   }
+}
+
+// ---- the runtime control's other verbs: the routes (a fake engine that answers what the test sets), then the engine (BatchEngine over FakeModel)
+
+core::CtlParam ctl_test_param(const char *name, const char *verb, core::CtlValue v, double lo = 0, double hi = 1000, const char *type = "int") {
+  return core::ctl_param(name, type, verb, "test", std::move(v), "", lo, hi);
+}
+
+std::vector<core::CtlParam> ctl_test_params() {
+  using core::CtlValue;
+  std::vector<core::CtlParam> ps = {
+      ctl_test_param("sched.max_num_active_seqs", "sched.set", CtlValue::integer(4), 1, 4),
+      ctl_test_param("sched.prefill_stall_ms", "sched.set", CtlValue::real(100), 0, 60000, "float"),
+      ctl_test_param("kv.lend_park_s", "kv.set", CtlValue::real(3600), 0, 1e6, "float"),
+      ctl_test_param("kv.release_chunk_mib", "kv.set", CtlValue::none(), 0, 1e6, "float"),
+      ctl_test_param("eplb.step_interval", "eplb.set", CtlValue::integer(4), 1, 1000),
+      ctl_test_param("eplb.paused", "eplb.pause", CtlValue::boolean(false), 0, 0, "bool"),
+      ctl_test_param("debug.part", "debug.set", CtlValue::none(), 0, 0, "str"),
+      ctl_test_param("defaults.thinking_token_budget", "defaults.set", CtlValue::integer(0), 0, 1 << 20),
+  };
+  ps[3].live = false, ps[3].restart_reason = "the driver's granule";
+  ps.back().start = CtlValue::integer(100);
+  return ps;
+}
+
+void test_runtime_control_verbs(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  auto on = [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; };
+  {  // the verbs reach the engine as typed arguments; refusals keep their kind
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    eng.ctl_params = ctl_test_params();
+    eng.ctl_next.ok = true;
+    eng.ctl_next.changes.push_back({"max_num_active_seqs", core::CtlValue::integer(4), core::CtlValue::integer(2)});
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, on);
+    const int port = r.srv->port();
+    json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+    expect(num_at(g, {"sched", "max_num_active_seqs"}) == 4 && num_at(g, {"kv", "settings", "lend_park_s"}) == 3600 && g.get("eplb") && !bool_at(g, {"eplb", "enabled"}) &&
+               g.get("debug") && g.get("debug")->get("parts") && g.get("defaults") && num_at(g, {"defaults", "now", "thinking_token_budget"}) == 0,
+           "verbs: GET /runtime_control reads sched, the kv settings, eplb (off here), debug and the defaults");
+    g = json_of(raw_call(port, "GET", "/runtime_control?only=sched,debug"));
+    expect(g.get("sched") && g.get("debug") && !g.get("kv") && !g.get("spec") && !g.get("eplb"), "verbs: ?only= keeps the named parts");
+    RawReply ok = raw_call(port, "POST", "/runtime_control/sched.set", {}, "{\"max_num_active_seqs\":2,\"prefill_stall_ms\":50.5}");
+    json::Value v = json_of(ok);
+    bool typed = false;
+    {
+      std::lock_guard<std::mutex> lk(eng.mu);
+      typed = eng.ctl_asks.size() == 1 && eng.ctl_asks[0].first == "sched.set" && eng.ctl_asks[0].second.size() == 2 && eng.ctl_asks[0].second[0].second.is_integer() &&
+              eng.ctl_asks[0].second[0].second.i == 2 && eng.ctl_asks[0].second[1].second.kind == core::CtlValue::Kind::real && eng.ctl_asks[0].second[1].second.d == 50.5;
+    }
+    expect(ok.status == 200 && typed && bool_at(v, {"ok"}) && str_at(v, {"op"}) == "sched.set" && num_at(v, {"changes", "max_num_active_seqs", "1"}) == 2 && v.get("sched"),
+           "verbs: sched.set hands integers and fractions to the engine as such, answers the changes and the part (200)");
+    expect(raw_call(port, "POST", "/runtime_control/sched.set", {}, "[1]").status == 400 && raw_call(port, "POST", "/runtime_control/sched.set", {}, "{\"a\":{\"b\":1}}").status == 400 &&
+               raw_call(port, "POST", "/runtime_control/sched.set", {}, "{\"a\":[1]}").status == 400 && raw_call(port, "GET", "/runtime_control/sched.set").status == 405 &&
+               raw_call(port, "POST", "/runtime_control/eplb.nope").status == 404,
+           "verbs: a body that is no object or holds an object or array is 400, GET on a set verb 405, an unknown verb 404");
+    {
+      std::lock_guard<std::mutex> lk(eng.mu);
+      expect(eng.ctl_asks.size() == 1, "verbs: a malformed body never reaches the engine");
+    }
+    eng.ctl_next = core::CtlResult::bad("max_num_active_seqs must be in [1, 4], got 9");
+    RawReply bad = raw_call(port, "POST", "/runtime_control/sched.set", {}, "{\"max_num_active_seqs\":9}");
+    expect(bad.status == 400 && bad.body.find("[1, 4]") != std::string::npos, "verbs: an ask the engine calls invalid is 400 with its words");
+    eng.ctl_next = core::CtlResult::refuse("max_num_active_seqs 9 is above the 4 request slots (--slots)", true);
+    v = json_of(raw_call(port, "POST", "/runtime_control/sched.set", {}, "{\"max_num_active_seqs\":9}"));
+    RawReply no = raw_call(port, "POST", "/runtime_control/sched.set", {}, "{\"max_num_active_seqs\":9}");
+    expect(no.status == 409 && !bool_at(v, {"ok"}) && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("--slots") != std::string::npos,
+           "verbs: a refusal is 409 with the reason and restart_required");
+    eng.ctl_next = {};
+    eng.ctl_next.reason = "an EPLB round is in flight";
+    v = json_of(raw_call(port, "POST", "/runtime_control/eplb.pause"));
+    expect(!bool_at(v, {"ok"}) && !v.get("restart_required") && str_at(v, {"reason"}).find("in flight") != std::string::npos, "verbs: a busy refusal carries no restart_required");
+    eng.ctl_next = {};
+    eng.ctl_next.ok = true;
+    for (const char *verb : {"kv.set", "debug.set", "eplb.set", "eplb.pause", "eplb.resume", "eplb.rearrange", "eplb.save", "eplb.load"}) {
+      RawReply a = raw_call(port, "POST", std::string("/runtime_control/") + verb, {}, verb == std::string("debug.set") ? "{\"part\":\"pf_log\",\"duration_s\":5,\"count\":3}" : "{}");
+      bool seen = false;
+      {
+        std::lock_guard<std::mutex> lk(eng.mu);
+        seen = !eng.ctl_asks.empty() && eng.ctl_asks.back().first == verb;
+      }
+      expect(a.status == 200 && seen, std::string("verbs: ") + verb + " reaches the engine (200)");
+    }
+    {
+      std::lock_guard<std::mutex> lk(eng.mu);
+      const auto &a = eng.ctl_asks.back();
+      expect(a.first == "eplb.load" && a.second.empty(), "verbs: an empty body is an empty ask");
+    }
+    // every verb the schema lists answers: set and action verbs to a POST, read verbs to a GET
+    const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
+    std::set<std::string> listed;
+    bool all_ok = true;
+    if (const json::Value *vs = sc.get("verbs"))
+      for (const json::Value &x : vs->arr) {
+        const std::string name = str_at(x, {"name"}), kind = str_at(x, {"kind"});
+        listed.insert(name);
+        if (name == "kv.resize" || name == "kv.fit" || name == "spec.set") continue;  // (their own tests)
+        const bool read = kind == "read";
+        const RawReply a = raw_call(port, read ? "GET" : "POST", "/runtime_control/" + name, {}, read ? "" : "{}");
+        const bool fine = a.status == 200 || (name == "defaults.set" && a.status == 400 /* names at least one */);
+        if (!fine) all_ok = false;
+      }
+    for (const char *want : {"sched.set", "kv.set", "defaults.set", "defaults.state", "debug.set", "debug.state", "eplb.set", "eplb.pause", "eplb.resume", "eplb.rearrange", "eplb.save", "eplb.load", "eplb.state", "spec.set", "kv.resize", "kv.fit"})
+      all_ok &= listed.count(want) == 1;
+    expect(all_ok, "verbs: the schema lists sched.set, kv.set, defaults.*, debug.*, eplb.* and the earlier verbs, and each answers");
+    bool dead = false, live = false, thinking = false;
+    if (const json::Value *ps = sc.get("params"))
+      for (const json::Value &x : ps->arr) {
+        dead |= str_at(x, {"name"}) == "kv.release_chunk_mib" && !bool_at(x, {"live"}) && !str_at(x, {"restart_reason"}).empty();
+        live |= str_at(x, {"name"}) == "sched.max_num_active_seqs" && bool_at(x, {"live"}) && num_at(x, {"value"}) == 4 && num_at(x, {"max"}) == 4 && str_at(x, {"verb"}) == "sched.set" &&
+                str_at(x, {"key"}) == "max_num_active_seqs";
+        thinking |= str_at(x, {"name"}) == "defaults.thinking_token_budget" && num_at(x, {"start"}) == 100;
+      }
+    bool defaults_listed = false;
+    if (const json::Value *ps = sc.get("params"))
+      for (const json::Value &x : ps->arr) defaults_listed |= str_at(x, {"name"}) == "defaults.temperature" && str_at(x, {"verb"}) == "defaults.set";
+    expect(dead && live && thinking && defaults_listed, "verbs: the schema carries each setting's value, range, restart reason, start value, and the defaults' own");
+    // thinking_token_budget is the engine's: a number goes to it, null goes back to its start value
+    {
+      std::lock_guard<std::mutex> lk(eng.mu);
+      eng.ctl_asks.clear();
+    }
+    eng.ctl_next = {};
+    eng.ctl_next.ok = true;
+    RawReply tb = raw_call(port, "POST", "/runtime_control/defaults.set", {}, "{\"thinking_token_budget\":200}");
+    RawReply tn = raw_call(port, "POST", "/runtime_control/defaults.set", {}, "{\"thinking_token_budget\":null}");
+    {
+      std::lock_guard<std::mutex> lk(eng.mu);
+      expect(tb.status == 200 && tn.status == 200 && eng.ctl_asks.size() == 2 && eng.ctl_asks[0].first == "defaults.set" && eng.ctl_asks[0].second[0].second.i == 200 &&
+                 eng.ctl_asks[1].second[0].second.i == 100,
+             "verbs: defaults.set hands the thinking budget to the engine; null asks for its start value (100)");
+    }
+  }
+  {  // the engine has none of them: the verbs are not listed and answer 409 / 404
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, on);
+    const int port = r.srv->port();
+    const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
+    std::set<std::string> listed;
+    if (const json::Value *vs = sc.get("verbs"))
+      for (const json::Value &x : vs->arr) listed.insert(str_at(x, {"name"}));
+    expect(!listed.count("sched.set") && !listed.count("eplb.set") && !listed.count("debug.set") && !listed.count("kv.set") && listed.count("defaults.set") && listed.count("spec.set"),
+           "verbs: an engine without them lists only spec.set, kv.resize, kv.fit and the server's own defaults.*");
+    RawReply s = raw_call(port, "POST", "/runtime_control/sched.set", {}, "{}");
+    expect(s.status == 409 && raw_call(port, "GET", "/runtime_control/eplb.state").status == 404, "verbs: sched.set is 409 'no runtime', eplb.state 404");
+    const json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+    expect(!g.get("sched") && !g.get("eplb") && !g.get("debug") && g.get("defaults") && g.get("kv") && g.get("spec"), "verbs: GET /runtime_control leaves the absent parts out");
+    expect(raw_call(r.srv->port(), "POST", "/runtime_control/defaults.set", {}, "{\"thinking_token_budget\":5}").status == 409, "verbs: the thinking budget of an engine without one is 409");
+  }
+  {  // the sampling defaults are the server's: the next request reads them, null puts the start value back
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    sc.model.default_sampling.temperature = 0.7f;
+    sc.model.default_sampling.top_p = 0.9f;
+    sc.script = tok.encode("ok");
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    sc.step_ms = 1;
+    sc.slots = 2;
+    core::StubEngine stub(sc);
+    RecEngine rec(stub);
+    Running r;
+    start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, on);
+    const int port = r.srv->port();
+    auto sampling = [&] {
+      int st = 0;
+      post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":2}", &st);
+      std::lock_guard<std::mutex> lk(rec.mu);
+      return rec.sampling.back();
+    };
+    core::SamplingParams a = sampling();
+    expect(a.temperature == 0.7f && a.top_p == 0.9f && a.top_k == 0, "defaults: the start values are the model's");
+    json::Value st = json_of(raw_call(port, "GET", "/runtime_control/defaults.state"));
+    expect(num_at(st, {"defaults", "now", "temperature"}) > 0.69 && num_at(st, {"defaults", "start", "top_p"}) > 0.89, "defaults: defaults.state reads now and start");
+    RawReply ok = raw_call(port, "POST", "/runtime_control/defaults.set", {}, "{\"temperature\":0.2,\"top_k\":40,\"presence_penalty\":0.5,\"min_p\":0.05,\"repetition_penalty\":1.1,\"frequency_penalty\":-0.5}");
+    json::Value v = json_of(ok);
+    a = sampling();
+    expect(ok.status == 200 && bool_at(v, {"ok"}) && num_at(v, {"changes", "top_k", "1"}) == 40 && a.temperature == 0.2f && a.top_k == 40 && a.presence_penalty == 0.5f && a.min_p == 0.05f &&
+               a.repetition_penalty == 1.1f && a.frequency_penalty == -0.5f && a.top_p == 0.9f,
+           "defaults: set changes what the next request without its own values gets, the rest stays");
+    int s2 = 0;
+    post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":2,\"temperature\":1.5}", &s2);
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      expect(s2 == 200 && rec.sampling.back().temperature == 1.5f && rec.sampling.back().top_k == 40, "defaults: a request's own value still wins");
+    }
+    RawReply none = raw_call(port, "POST", "/runtime_control/defaults.set", {}, "{\"temperature\":null,\"top_k\":null,\"presence_penalty\":null,\"min_p\":null,\"repetition_penalty\":null,\"frequency_penalty\":null}");
+    a = sampling();
+    expect(none.status == 200 && a.temperature == 0.7f && a.top_k == 0 && a.presence_penalty == 0.0f && a.min_p == 0.0f && a.repetition_penalty == 1.0f, "defaults: null returns each to its start value");
+    bool all400 = true;
+    for (const char *bad : {"{}", "{\"temperature\":-1}", "{\"temperature\":\"hot\"}", "{\"top_p\":0}", "{\"top_p\":1.5}", "{\"top_k\":1.5}", "{\"top_k\":-2}", "{\"min_p\":2}",
+                            "{\"repetition_penalty\":0}", "{\"presence_penalty\":3}", "{\"frequency_penalty\":-3}", "{\"nope\":1}", "{\"thinking_token_budget\":1.5}", "{\"cjk_mask_default\":\"maybe\"}", "[1]"})
+      all400 &= raw_call(port, "POST", "/runtime_control/defaults.set", {}, bad).status == 400;
+    expect(all400, "defaults: an empty body, a value out of range or of the wrong type, an unknown key and a non-object are 400");
+    a = sampling();
+    expect(a.temperature == 0.7f, "defaults: a refused set changes nothing");
+    RawReply han = raw_call(port, "POST", "/runtime_control/defaults.set", {}, "{\"cjk_mask_default\":\"off\"}");
+    expect(han.status == 409 && bool_at(json_of(han), {"restart_required"}), "defaults: the Han mask default of a server without the mask is 409, restart_required");
+    expect(raw_call(port, "POST", "/runtime_control/defaults.set", {}, "{\"temperature\":0.1,\"top_p\":0}").status == 400 && sampling().temperature == 0.7f,
+           "defaults: a set with one bad value changes none of them");
+  }
+}
+
+// ---- the engine's part: BatchEngine over FakeModel
+
+void test_ctl_engine() {
+  namespace dbg = ::xenithium::util::dbg;
+  using core::CtlValue;
+  auto args = [](std::initializer_list<std::pair<const char *, CtlValue>> l) {
+    core::CtlArgs a;
+    for (const auto &kv : l) a.emplace_back(kv.first, kv.second);
+    return a;
+  };
+  auto param = [](const core::BatchEngine &e, const std::string &name) {
+    for (const core::CtlParam &p : e.runtime_params())
+      if (p.name == name) return p;
+    return core::CtlParam{};
+  };
+  {  // sched.set: the cap on running requests, read in each loop
+    FakeModel fm(4, 4096, 16, kVocab);
+    fm.step_us = 300;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    expect(param(e, "sched.max_num_active_seqs").value.i == 4 && param(e, "sched.max_num_active_seqs").hi == 4.0 && param(e, "sched.prefill_stall_ms").value.num() == 0 &&
+               param(e, "defaults.thinking_token_budget").value.i == 0 && param(e, "kv.lend_pressure").value.s == "kv" && !param(e, "kv.release_chunk_mib").live && !param(e, "kv.lend_keep").restart_reason.empty(),
+           "sched control: the settings are listed with their values now (4 sequences, stall off), the release chunk and the lend keep are not live");
+    core::CtlResult r = e.runtime_set("sched.set", args({{"max_num_active_seqs", CtlValue::integer(2)}}));
+    expect(r.ok && r.changes.size() == 1 && r.changes[0].name == "max_num_active_seqs" && r.changes[0].before.i == 4 && r.changes[0].after.i == 2 && param(e, "sched.max_num_active_seqs").value.i == 2,
+           "sched control: max_num_active_seqs 4 -> 2 answers the change and the cached value follows");
+    auto run4 = [&](uint64_t base) {
+      for (int i = 0; i < 4; ++i) {
+        core::SamplingParams p;
+        p.temperature = 0;
+        p.max_tokens = 60;
+        p.ignore_eos = true;
+        e.submit(base + static_cast<uint64_t>(i), prompt_of(i, 9 + 3 * i), p);
+      }
+    };
+    run4(100);
+    uint32_t max_running = 0;
+    while (c.fin.size() < 4) {
+      max_running = std::max(max_running, e.stats().running);
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    expect(fm.max_batch <= 2 && max_running <= 2 && fm.errors == 0, "sched control: with the cap at 2 no step carries more than 2 sequences (max batch " + std::to_string(fm.max_batch) + ")");
+    r = e.runtime_set("sched.set", args({{"max_num_active_seqs", CtlValue::integer(4)}}));
+    run4(200);
+    c.wait(8);
+    expect(r.ok && fm.max_batch == 4 && c.toks[100] == c.toks[200] && c.toks[103] == c.toks[203], "sched control: back at 4 all four run together, the same tokens as under the cap");
+    // the numbers
+    r = e.runtime_set("sched.set", args({{"max_num_scheduled_tokens", CtlValue::integer(256)}, {"long_prefill_token_threshold", CtlValue::integer(64)}, {"max_num_partial_prefills", CtlValue::integer(2)},
+                                         {"prefill_stall_ms", CtlValue::real(40.5)}, {"prefill_part_ms", CtlValue::integer(20)}, {"max_decode_gap_ms", CtlValue::real(15)}}));
+    expect(r.ok && r.changes.size() == 6 && param(e, "sched.max_num_scheduled_tokens").value.i == 256 && param(e, "sched.long_prefill_token_threshold").value.i == 64 &&
+               param(e, "sched.max_num_partial_prefills").value.i == 2 && param(e, "sched.prefill_stall_ms").value.d == 40.5 && param(e, "sched.prefill_part_ms").value.d == 20 &&
+               param(e, "sched.max_decode_gap_ms").value.d == 15,
+           "sched control: the scheduled tokens, the long-prompt threshold, the partial prefills and the stall, part and gap budgets change live");
+    r = e.runtime_set("sched.set", args({{"max_num_batched_tokens", CtlValue::integer(512)}}));
+    expect(r.ok && param(e, "sched.max_num_scheduled_tokens").value.i == 512, "sched control: max_num_batched_tokens is the same setting as max_num_scheduled_tokens");
+    expect(e.runtime_set("sched.set", args({{"max_num_batched_tokens", CtlValue::integer(512)}, {"max_num_scheduled_tokens", CtlValue::integer(256)}})).invalid, "sched control: the two names with two numbers are invalid");
+    const core::CtlResult nochange = e.runtime_set("sched.set", args({{"max_num_active_seqs", CtlValue::integer(4)}, {"prefill_stall_ms", CtlValue::real(40.5)}}));
+    expect(nochange.ok && nochange.changes.empty(), "sched control: the same values change nothing (200, no changes)");
+    // refusals
+    const core::CtlResult above = e.runtime_set("sched.set", args({{"max_num_active_seqs", CtlValue::integer(9)}}));
+    expect(!above.ok && above.restart_required && !above.invalid && above.reason.find("--slots") != std::string::npos, "sched control: above the loaded slots is a restart, naming --slots");
+    const core::CtlResult merge = e.runtime_set("sched.set", args({{"prefill_merge", CtlValue::integer(8)}}));
+    expect(!merge.ok && !merge.restart_required && !merge.invalid && merge.reason.find("carries") != std::string::npos, "sched control: a prefill_merge past the model's is refused, nothing changed");
+    bool all_bad = true;
+    for (const auto &bad : {args({{"max_num_active_seqs", CtlValue::integer(0)}}), args({{"max_num_active_seqs", CtlValue::real(1.5)}}), args({{"prefill_stall_ms", CtlValue::real(-1)}}),
+                            args({{"prefill_stall_ms", CtlValue::text("fast")}}), args({{"max_num_partial_prefills", CtlValue::integer(0)}}), args({{"long_prefill_token_threshold", CtlValue::integer(999999)}}),
+                            args({{"bogus", CtlValue::integer(1)}}), args({{"max_decode_gap_ms", CtlValue::none()}})})
+      all_bad &= e.runtime_set("sched.set", bad).invalid;
+    expect(all_bad && param(e, "sched.max_num_scheduled_tokens").value.i == 512, "sched control: zero, a fraction for an integer, a negative, a string, an unknown key, a null are invalid, nothing changed");
+    // the prefill budget acts: a prompt call beside decoding takes at most the budget less the decode rows
+    e.stop();
+  }
+  {  // the cap at 1 with requests waiting, raised while they wait; an idle engine takes the verb
+    FakeModel fm(4, 4096, 16, kVocab);
+    fm.step_us = 200;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    const auto t0 = std::chrono::steady_clock::now();
+    expect(e.runtime_set("sched.set", args({{"max_num_active_seqs", CtlValue::integer(1)}})).ok && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5), "sched control: an idle engine answers a verb at once");
+    for (int i = 0; i < 3; ++i) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 400;
+      p.ignore_eos = true;
+      e.submit(10 + static_cast<uint64_t>(i), prompt_of(i, 10), p);
+    }
+    for (int k = 0; k < 4000 && e.stats().running == 0; ++k) std::this_thread::sleep_for(std::chrono::microseconds(250));
+    const core::Stats s = e.stats();
+    expect(s.running == 1 && s.waiting == 2, "sched control: at a cap of 1 one request runs, two wait");
+    e.runtime_set("sched.set", args({{"max_num_active_seqs", CtlValue::integer(4)}}));
+    c.wait(3);
+    expect(c.fin.size() == 3 && fm.errors == 0 && fm.max_batch >= 2, "sched control: raising the cap lets the waiting requests in");
+    e.stop();
+  }
+  {  // kv.set: the lend policy is the engine's, the grow floor the model's; the release chunk and the lend keep are refused
+    FakeModel fm(2, 4096, 16, kVocab);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    fm.ctl_model_params.push_back(ctl_test_param("kv.grow_floor_mib", "kv.set", CtlValue::real(96), 0, 1e6, "float"));
+    core::CtlResult r = e.runtime_set("kv.set", args({{"lend_park_s", CtlValue::integer(60)}, {"lend_pressure", CtlValue::text("idle")}, {"lend_grace_s", CtlValue::real(2.5)}}));
+    expect(r.ok && r.changes.size() == 3 && param(e, "kv.lend_park_s").value.num() == 60 && param(e, "kv.lend_pressure").value.s == "idle" && param(e, "kv.lend_grace_s").value.d == 2.5 && fm.ctl_log.empty(),
+           "kv control: the lend policy (park time, pressure, grace) changes live, the model is not asked");
+    fm.ctl_reply = {};
+    fm.ctl_reply.ok = true;
+    fm.ctl_reply.changes.push_back({"grow_floor_mib", CtlValue::real(96), CtlValue::real(200)});
+    r = e.runtime_set("kv.set", args({{"grow_floor_mib", CtlValue::integer(200)}, {"lend_park_s", CtlValue::integer(30)}}));
+    expect(r.ok && fm.ctl_log.size() == 1 && fm.ctl_log[0].first == "kv.set" && fm.ctl_log[0].second.size() == 1 && fm.ctl_log[0].second[0].first == "grow_floor_mib" && r.changes.size() == 2 &&
+               param(e, "kv.lend_park_s").value.num() == 30,
+           "kv control: the grow floor goes to the model alone, the answer holds both changes");
+    fm.ctl_reply = core::CtlResult::refuse("the KV pool is not extensible");
+    r = e.runtime_set("kv.set", args({{"grow_floor_mib", CtlValue::integer(300)}, {"lend_park_s", CtlValue::integer(10)}}));
+    expect(!r.ok && param(e, "kv.lend_park_s").value.num() == 30, "kv control: a model refusal changes the engine's fields not at all");
+    const core::CtlResult chunk = e.runtime_set("kv.set", args({{"release_chunk_mib", CtlValue::integer(64)}}));
+    const core::CtlResult keep = e.runtime_set("kv.set", args({{"lend_keep", CtlValue::integer(1024)}}));
+    expect(!chunk.ok && chunk.restart_required && !keep.ok && keep.restart_required && keep.reason.find("lend_keep") != std::string::npos, "kv control: the release chunk and the lend keep are 'restart', with the reason");
+    expect(e.runtime_set("kv.set", args({{"lend_pressure", CtlValue::text("always")}})).invalid && e.runtime_set("kv.set", args({{"lend_park_s", CtlValue::real(-1)}})).invalid, "kv control: an unknown pressure or a negative time is invalid");
+    e.stop();
+  }
+  {  // defaults.set (the thinking budget), debug.set and the eplb verbs (the model's)
+    FakeModel fm(2, 4096, 16, kVocab);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.thinking_budget = 50;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    expect(param(e, "defaults.thinking_token_budget").value.i == 50 && param(e, "defaults.thinking_token_budget").start.i == 50, "defaults control: the thinking budget starts at 50 and remembers it");
+    core::CtlResult r = e.runtime_set("defaults.set", args({{"thinking_token_budget", CtlValue::integer(120)}}));
+    expect(r.ok && r.changes.size() == 1 && param(e, "defaults.thinking_token_budget").value.i == 120 && param(e, "defaults.thinking_token_budget").start.i == 50, "defaults control: the budget changes live, the start value stays");
+    expect(e.runtime_set("defaults.set", args({{"thinking_token_budget", CtlValue::integer(-1)}})).invalid && e.runtime_set("defaults.set", args({{"temperature", CtlValue::real(0.3)}})).invalid,
+           "defaults control: a negative budget and a key that is the server's are invalid");
+    // debug.set: bounded lines, off by itself
+    r = e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_log")}, {"count", CtlValue::integer(3)}, {"duration_s", CtlValue::integer(60)}}));
+    bool on = false;
+    for (const auto &p : dbg::state()) on |= std::string(p.name) == "pf_log" && p.on && p.lines_left == 3;
+    expect(r.ok && on && dbg::take(dbg::pf_log) && dbg::take(dbg::pf_log), "debug control: pf_log armed for 3 lines: two taken");
+    expect(dbg::take(dbg::pf_log) && !dbg::take(dbg::pf_log) && !dbg::armed(dbg::pf_log), "debug control: the third line switches the part off by itself, the fourth is not printed");
+    r = e.runtime_set("debug.set", args({{"part", CtlValue::text("req_log")}, {"duration_s", CtlValue::real(0.05)}, {"count", CtlValue::integer(1000)}}));
+    const bool took = dbg::take(dbg::req_log);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    expect(r.ok && took && !dbg::take(dbg::req_log) && !dbg::armed(dbg::req_log), "debug control: a part armed for 50 ms is off after it, with lines left");
+    r = e.runtime_set("debug.set", args({{"part", CtlValue::text("spill_log")}}));
+    const bool armed_default = dbg::armed(dbg::spill_log);
+    r = e.runtime_set("debug.set", args({{"part", CtlValue::text("spill_log")}, {"on", CtlValue::boolean(false)}}));
+    expect(armed_default && r.ok && !dbg::armed(dbg::spill_log), "debug control: without a duration or count the defaults bound it; on false switches it off");
+    bool bad = e.runtime_set("debug.set", args({{"part", CtlValue::text("bogus")}})).invalid && e.runtime_set("debug.set", args({{"on", CtlValue::boolean(true)}})).invalid &&
+               e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_log")}, {"count", CtlValue::integer(0)}})).invalid && e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_log")}, {"duration_s", CtlValue::real(0)}})).invalid &&
+               e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_log")}, {"count", CtlValue::real(2.5)}})).invalid && e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_log")}, {"mode", CtlValue::integer(2)}})).invalid &&
+               e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_log")}, {"on", CtlValue::text("yes")}})).invalid;
+    expect(bad && !dbg::armed(dbg::pf_log), "debug control: an unknown part, no part, a count of 0, a duration of 0, a fractional count, mode on another part, a non-boolean 'on' are invalid");
+    // the prefill profile: the model checks what its queues can do; the mode is latched per call
+    fm.ctl_reply = {};
+    fm.ctl_reply.ok = true;
+    r = e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_profile")}, {"mode", CtlValue::integer(3)}, {"count", CtlValue::integer(2)}, {"duration_s", CtlValue::integer(30)}}));
+    expect(r.ok && fm.ctl_log.size() == 1 && fm.ctl_log[0].first == "debug.set" && fm.ctl_log[0].second[0].first == "mode" && fm.ctl_log[0].second[0].second.i == 3 && dbg::armed(dbg::pf_profile),
+           "debug control: pf_profile mode 3 is checked by the model, then armed for 2 calls");
+    expect(dbg::pf_profile_acquire() == 3 && dbg::pf_profile_acquire() == 3 && dbg::pf_profile_acquire() == 0 && !dbg::armed(dbg::pf_profile), "debug control: the mode is latched at the start of 2 calls, then it is off");
+    fm.ctl_reply = core::CtlResult::refuse("pf_profile mode 2 reads the events of profiling queues, which are made at start", true);
+    r = e.runtime_set("debug.set", args({{"part", CtlValue::text("pf_profile")}, {"mode", CtlValue::integer(2)}}));
+    expect(!r.ok && r.restart_required && !dbg::armed(dbg::pf_profile), "debug control: a model that cannot profile that way refuses, restart_required, nothing armed");
+    // the eplb verbs go to the model; its parameters come back through runtime_params after each verb
+    fm.ctl_log.clear();
+    fm.ctl_model_params.push_back(ctl_test_param("eplb.step_interval", "eplb.set", CtlValue::integer(4), 1, 1000));
+    fm.ctl_reply = {};
+    fm.ctl_reply.ok = true;
+    fm.ctl_reply.changes.push_back({"step_interval", CtlValue::integer(4), CtlValue::integer(8)});
+    r = e.runtime_set("eplb.set", args({{"step_interval", CtlValue::integer(8)}}));
+    expect(r.ok && fm.ctl_log.size() == 1 && fm.ctl_log[0].first == "eplb.set" && r.changes.size() == 1 && param(e, "eplb.step_interval").value.i == 4, "eplb control: eplb.set reaches the model with its typed arguments and answers its changes");
+    fm.ctl_model_params.back().value = CtlValue::integer(8);
+    for (const char *v : {"eplb.pause", "eplb.resume", "eplb.rearrange", "eplb.save", "eplb.load"}) e.runtime_set(v, {});
+    expect(fm.ctl_log.size() == 6 && fm.ctl_log[5].first == "eplb.load" && param(e, "eplb.step_interval").value.i == 8, "eplb control: pause, resume, rearrange, save and load reach the model, the cached parameters are refreshed after a verb");
+    fm.ctl_reply = core::CtlResult::refuse("a round is in flight (stage 1): ask after it completes");
+    r = e.runtime_set("eplb.rearrange", {});
+    expect(!r.ok && !r.restart_required && r.reason.find("in flight") != std::string::npos, "eplb control: a model's busy refusal comes back as it is");
+    expect(e.runtime_set("eplb.bogus", {}).ok == false && e.runtime_set("nope.set", {}).invalid && e.runtime_set("eplb.set", {}).ok == false, "eplb control: an unknown verb is invalid (nothing reached the model: 7 asks)");
+    e.stop();
+  }
+  {  // a verb before start() runs on the caller; the planner's view is there before the first step
+    FakeModel fm(2, 4096, 16, kVocab);
+    fm.xchg_on = true;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    expect(e.runtime_set("sched.set", args({{"prefill_stall_ms", CtlValue::integer(10)}})).ok, "ctl: a verb before start() is applied by the caller");
+    Collect c;
+    e.start(&c);
+    const core::Stats s = e.stats();
+    expect(s.steps == 0 && s.expert_exchange.on && s.expert_exchange.plan && s.expert_exchange.hot_experts == 10 && s.expert_exchange.experts == 16,
+           "expert exchange: an engine that has not run a step yet already reports the exchange and the planner's view (not 'off', not 'not measured')");
+    e.stop();
+  }
+}
+
+// defaults.set cjk_mask_default: the Han mask default of a request that names no flag, changed live, null back to the launch value.
+void test_cjk_default_control(const std::string &tokdir) {
+  namespace han = xenithium::text::han;
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const auto set = std::make_shared<const han::Mask>(han::build(tok, tok.vocab_size()));
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [&](xenithium::server::Config &c) {
+    c.cjk_mask = true;
+    c.cjk_mask_default = han::Mode::automatic;
+    c.cjk_mask_set = set;
+    c.enable_runtime_control = true;
+  });
+  auto turn = [&](const std::string &user, const std::string &extra = "") {
+    json::Value m = json::Value::object();
+    m.set("role", json::Value::string("user"));
+    m.set("content", json::Value::string(user));
+    size_t before;
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      before = rec.cjk.size();
+    }
+    int st = 0;
+    post(r.base + "/v1/chat/completions", "{\"messages\":[" + json::dump(m) + "],\"max_tokens\":4" + (extra.empty() ? "" : "," + extra) + "}", &st);
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.cjk.size() == before + 1 ? static_cast<int>(rec.cjk.back()) : -1;
+  };
+  auto rc = [&](const std::string &verb, const std::string &body, int *st) { return post(r.base + "/runtime_control/" + verb, body, st); };
+  const std::string bg = "Здравей, как си?", zh = "用中文解释";
+  int st = 0;
+  expect(turn(bg) == 1 && turn(zh) == 0, "cjk default: auto at launch (Bulgarian masked, Han not)");
+  json::Value v = rc("defaults.set", "{\"cjk_mask_default\":\"off\"}", &st);
+  expect(st == 200 && str_at(v, {"changes", "cjk_mask_default", "1"}) == "off" && turn(bg) == 0, "cjk default: defaults.set off: a Bulgarian turn is not masked");
+  expect(turn(bg, "\"cjk_mask\":true") == 1, "cjk default: a request's own flag still wins");
+  v = rc("defaults.set", "{\"cjk_mask_default\":\"on\"}", &st);
+  expect(st == 200 && turn(zh) == 1, "cjk default: defaults.set on: a turn with Han is masked too");
+  v = rc("defaults.set", "{\"cjk_mask_default\":null}", &st);
+  expect(st == 200 && str_at(v, {"changes", "cjk_mask_default", "1"}) == "auto" && turn(zh) == 0 && turn(bg) == 1, "cjk default: null returns to auto, the launch value");
+  rc("defaults.set", "{\"cjk_mask_default\":\"maybe\"}", &st);
+  const int bad1 = st;
+  rc("defaults.set", "{\"cjk_mask_default\":3}", &st);
+  const int bad2 = st;
+  v = rc("defaults.state", "", &st);
+  expect(bad1 == 400 && bad2 == 400 && str_at(v, {"defaults", "now", "cjk_mask_default"}) == "auto", "cjk default: an unknown mode and a number are 400, the state still reads auto");
 }
 
 // The runtime control routes are admin routes: a loopback peer whose request a proxy relayed, a web page sent or a DNS name
@@ -7497,6 +8007,9 @@ int main() {
   test_runtime_control(dir);
   test_runtime_control_spec(dir);
   test_spec_control();
+  test_runtime_control_verbs(dir);
+  test_cjk_default_control(dir);
+  test_ctl_engine();
   test_stop_wait();
   test_loopback_admin(dir);
   test_runtime_control_admin(dir);

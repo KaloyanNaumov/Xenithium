@@ -66,6 +66,8 @@ class ExpertLoad {
   double layer_total(int layer) const;
   int64_t steps() const { return steps_; }          // decode steps counted since the start
   double half_life() const { return half_; }
+  // The window changes for the steps counted from now on (the load held so far keeps its weight; runtime control, eplb.set).
+  void set_half_life(double half_life_steps) { half_ = half_life_steps; }
   // The window as a number of steps: how many steps of traffic the loads hold now (min(steps, 2 x half-life)).
   double window_steps() const;
 
@@ -155,6 +157,10 @@ class ExpertPlanner {
   int64_t rounds() const { return rounds_; }
   int64_t moves() const { return moves_; }
   const PlannerOptions &options() const { return o_; }
+  // The bounds and thresholds of the next rounds (the scope and the stride stay: they shaped the planner's tables; runtime control).
+  void set_bounds(int max_moves, int64_t max_bytes, double hysteresis, double min_gain) {
+    o_.max_moves = max_moves, o_.max_bytes = max_bytes, o_.hysteresis = hysteresis, o_.min_gain = min_gain;
+  }
 
  private:
   size_t idx(int l, int e) const { return static_cast<size_t>(l) * static_cast<size_t>(E_) + static_cast<size_t>(e); }

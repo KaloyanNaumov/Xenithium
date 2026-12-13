@@ -15,6 +15,7 @@
 //        score / select / attn / merge per 64-row batch (stage B; bit-identical to stage A).
 //   PLE block: ple_rows over the whole chunk.
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <chrono>
 #include <cstdio>
@@ -32,6 +33,7 @@
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "model_internal.hpp"
+#include "xenithium/util/debug_parts.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 
@@ -161,10 +163,10 @@ std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int se
 }
 
 namespace {
-const char *pf_prof_env() {
-  static const char *e = util::env_value("XEN_PF_PROFILE");  // unset, empty or "0" = off
-  return e;
-}
+// The prefill profile mode of the call in flight (0 off): latched from util::dbg at the start of each call (debug.set's pf_profile
+// window, or the environment's XEN_PF_PROFILE), so it changes between calls only.
+std::atomic<int> g_pf_mode{util::dbg::env_mode(util::dbg::pf_profile)};
+int pf_mode_now() { return g_pf_mode.load(std::memory_order_relaxed); }
 // XEN_PF_PROFILE=1: both cards drained after each phase, host wall per phase summed over the
 // layers and printed per chunk (a diagnostic: the waits serialise the cards' queues).
 // XEN_PF_PROFILE=2: no waits; a barrier per phase on card 0's in-order queue, the
@@ -173,10 +175,9 @@ const char *pf_prof_env() {
 // GT-clock counter instead of a barrier, and the split sums' wait kernels write their own spans; no
 // barriers and no per-kernel events, so the side queue's copies keep their overlap. Cycles -> ms by a
 // calibration over the call (the first and last stamps' events on each card).
-bool pf_mode(const char *v) { return pf_prof_env() != nullptr && std::string(pf_prof_env()) == v; }
-bool pf_prof() { return pf_prof_env() != nullptr && !pf_mode("2") && !pf_mode("3"); }
-bool pf_dprof() { return pf_mode("2"); }
-bool pf_sprof() { return pf_mode("3"); }
+bool pf_prof() { return pf_mode_now() == 1; }
+bool pf_dprof() { return pf_mode_now() == 2; }
+bool pf_sprof() { return pf_mode_now() == 3; }
 bool pf_eprof() { return pf_prof() || pf_dprof(); }  // the modes that collect events and barriers
 // In the event modes on profiling queues, card 0's GDN / QSA launches go into the call's stage traces
 // (PfRun::gdn_trace / qsa_trace), printed per chunk by pf_finish
@@ -227,6 +228,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after, const pfm::Plan *mg) {
   if (!mg) pf_members_.clear();  // a call of one sequence: the head's row is the call's own last row (prefill_member_row is for merged calls)
   if (!mg) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter); a merged call's were taken per member
+  g_pf_mode.store(util::dbg::pf_profile_acquire(), std::memory_order_relaxed);  // the profile mode of this call (debug.set pf_profile: between calls only)
   pf_run_ = std::make_unique<PfRun>();
   PfRun &R = *pf_run_;
   R.tokens.assign(tokens, tokens + m);
@@ -547,7 +549,7 @@ void Model::pf_ple_rows() {
   }
   std::vector<uint8_t> codes(ids.size() * ple_tab_->row_bytes());
   // the rows the previous call's hint read ahead (prefill_ahead), when they are this call's; else read now
-  static const bool log = util::env_flag("XEN_PF_LOG");
+  const bool log = util::dbg::take(util::dbg::pf_log);
   const auto t0 = std::chrono::steady_clock::now();
   const bool ahead = ple_tab_->take_ahead(ids.data(), m, codes.data());
   const size_t read = ahead ? 0 : ple_tab_->read(ids.data(), m, codes.data());
@@ -1343,7 +1345,7 @@ static_assert(kPfGraphMaxRows <= kPfOwnerMinRows && kPfGraphMaxRows <= k::kPairS
 
 std::optional<Model::PfGraphKey> Model::pf_graph_key(int count) const {
   const PfRun &R = *pf_run_;
-  const bool diagnostic = profiling_ || pf_trace_ || calib_cap_ || calib_hook_ || pf_prof_env() != nullptr;
+  const bool diagnostic = profiling_ || pf_trace_ || calib_cap_ || calib_hook_ || pf_mode_now() != 0;
   if (!opt_.prefill_graphs || diagnostic || R.m >= kPfGraphMaxRows || !R.lanes.empty() || R.fetch || !ms_.shape.tp) return std::nullopt;
   const k::HcState &st = R.cs[0];
   return PfGraphKey{.rows = R.m,

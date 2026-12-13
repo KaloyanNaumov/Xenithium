@@ -273,6 +273,29 @@ end running requests: whoever drains it stops it (the console's launcher when id
   the start one is 409 with `reason` (and `restart_required`). The change lands at the next engine step. `GET /runtime_control/schema`
   lists the verbs, their parameters (`live`, `value`, `restart_reason`) and the per-request fields. `/xenithium/v1/stats` `spec`
   carries `enabled`, `tokens_now` and `tokens_max`.
+  The other verbs take vLLM's names and apply between two engine steps (the engine thread reads those fields in every loop); a body that
+  is no object, a wrong type or a number out of range is 400, a refusal (this engine, now) 409 with `reason` and `restart_required`
+  where only a restart with other flags gets there. The reply is `{"ok", "op", "changes": {name: [before, after]}, "<part>": state}`.
+  `GET /runtime_control[?only=kv,spec,sched,defaults,eplb,debug]` reads every part the engine has; `/runtime_control/schema` lists a verb
+  only when its part is there.
+  - `sched.set`: `max_num_active_seqs` (1 to the loaded slots: requests above a lower cap finish, new ones wait), `max_num_scheduled_tokens`
+    (alias `max_num_batched_tokens`; the loop's token budget, 0 = off), `long_prefill_token_threshold`, `max_num_partial_prefills`,
+    `prefill_stall_ms`, `prefill_part_ms`, `max_decode_gap_ms`, `prefill_merge`: the knobs of the prefill / decode balance, sweepable without
+    a restart. A cap above the loaded slots is a restart (`--slots`).
+  - `defaults.set` / `defaults.state`: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`
+    (what a request that sends none gets), `thinking_token_budget` (the engine's), `cjk_mask_default` (`auto`, `on`, `off`; a server without
+    `--cjk-mask` answers 409 restart_required). `null` returns a setting to its start value; the whole body is checked before anything changes.
+  - `kv.set`: `grow_floor_mib` (what a KV grow keeps free per card, never below the step graphs' room), `lend_park_s`, `lend_pressure`
+    (`kv`, `lru`, `idle`), `lend_grace_s`. `release_chunk_mib` and `lend_keep` are not live (409, restart_required, with the reason).
+  - `debug.set` / `debug.state`: `{"part": P, "on": true, "duration_s": S, "count": N}` for `pf_log` (prefill calls), `req_log`, `spill_log`,
+    `eplb` (one line per round that moves experts), and `pf_profile` with `"mode"` 1, 2 or 3 (count = prefill calls; the mode is latched at the
+    start of each call, so it changes between calls; modes 2 and 3 need an engine started with `XEN_PF_PROFILE` set, else 409 restart_required).
+    A part switches itself off after `duration_s` (default 120) or `count` lines (default 200), whichever comes first, and says so in the log.
+  - `eplb.set`: `step_interval`, `window_size`, `max_moves_per_rank` (up to the spare blobs set aside at load), `move_min_gain`,
+    `tier_hysteresis`, `round_mib`, `log_balancedness`; `eplb.pause` / `eplb.resume` (the load keeps being measured), `eplb.rearrange` (a round at
+    the next step boundary), `eplb.save` (the ranking file now), `eplb.load` (`path` in the ranking file's folder, `rearrange`: restart the
+    measured load from a ranking), `eplb.state`. Only with the expert exchange on (`--expert-exchange on` is the planner; vLLM's `--enable-eplb`
+    changes nothing here).
 - Per request: `xen_speculative` (a boolean at the top level of a chat, completions or responses request, or inside `vllm_xargs`;
   anything else gets 400 with `param: xen_speculative`, both spellings 400): `false` = the request is not drafted for. vLLM has no
   per-request speculative setting (its `SamplingParams` and request schemas carry none), so this is Xenithium's own field. The request

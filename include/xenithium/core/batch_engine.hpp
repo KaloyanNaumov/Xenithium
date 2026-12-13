@@ -426,6 +426,14 @@ class StepModel {
   virtual PleCacheInfo ple_cache() const { return {}; }
   // The live expert exchange's counters, for the engine's Stats::expert_exchange (on = false: none).
   virtual ExpertExchangeInfo expert_exchange() const { return {}; }
+  // The model's part of the runtime control (core/runtime_control.hpp), called by the engine thread between two steps: the expert
+  // planner's eplb.* verbs, kv.set's grow floor and debug.set's pf_profile. Default: the model has none of them. runtime_params:
+  // its settings with their values now (the engine caches them after each verb, for the schema and the state readout).
+  virtual CtlResult runtime_set(const std::string &verb, const CtlArgs &args) {
+    (void)args;
+    return CtlResult::refuse("this model has no runtime `" + verb + "`");
+  }
+  virtual std::vector<CtlParam> runtime_params() const { return {}; }
   // The recorded step graphs' events (recorded, evicted, re-recorded, held) by kind, for the engine's Stats::graph_cache.
   // Read on the engine thread, which is the thread that records and evicts: no lock.
   virtual GraphCacheInfo graph_cache() const { return {}; }
@@ -660,6 +668,10 @@ class BatchEngine final : public Engine {
   // The drafter's runtime state: a cap on the draft tokens per step (-1: none), read by the step thread at the start of each
   // speculative step (an atomic: a change lands at the next step boundary). 0 = off. Never above the start number.
   SpecResult spec_set(const SpecAsk &ask) override;
+  // sched.set, kv.set, defaults.set (thinking budget), debug.set, eplb.*: posted to the step thread, applied between two steps (a
+  // job like kv_resize's), answered; waits at most kResizeWaitS. Without a running thread the caller's, at once.
+  CtlResult runtime_set(const std::string &verb, const CtlArgs &args) override;
+  std::vector<CtlParam> runtime_params() const override;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
@@ -932,6 +944,17 @@ class BatchEngine final : public Engine {
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
   void pc_clear();                  // every cache (the warm-up's end)
   memory::KvResizeResult kv_resize_now(const memory::KvResizeAsk &ask);  // engine thread, between steps
+  CtlResult ctl_apply(const std::string &verb, const CtlArgs &args);     // engine thread, between steps
+  CtlResult ctl_sched(const CtlArgs &args);
+  CtlResult ctl_kv(const CtlArgs &args);
+  CtlResult ctl_defaults(const CtlArgs &args);
+  CtlResult ctl_debug(const CtlArgs &args);
+  void ctl_refresh();  // engine thread: the settings' values now, for runtime_params()
+  std::vector<CtlParam> ctl_build() const;
+  mutable std::mutex ctl_mu_;
+  std::vector<CtlParam> ctl_params_;  // under ctl_mu_
+  int cfg0_thinking_budget_ = 0;      // the thinking budget at start (defaults.set none)
+  int max_active_ = 0;                // sched.set max_num_active_seqs: requests running at once; 0 = every slot (engine thread)
   // The most draft tokens request r may be given now: 0 for a request that opted out (SamplingParams::speculative) and while the
   // drafter is off, else the runtime cap (INT_MAX: none).
   static int spec_allow(const Req &r, int cap);
@@ -953,6 +976,12 @@ class BatchEngine final : public Engine {
     std::promise<memory::KvResizeResult> done;
   };
   std::vector<std::shared_ptr<KvResizeJob>> resizes_;  // asked of the pool, drained between steps
+  struct CtlJob {
+    std::string verb;
+    CtlArgs args;
+    std::promise<CtlResult> done;
+  };
+  std::vector<std::shared_ptr<CtlJob>> ctls_;  // runtime_set's verbs, drained between steps
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;

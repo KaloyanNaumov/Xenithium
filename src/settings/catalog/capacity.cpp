@@ -399,6 +399,14 @@ constexpr Setting kEntries[] = {
          "number above the start one, answers 409 with the reason. A request opts out of drafting on its own with `\"xen_speculative\": false` "
          "(also in `vllm_xargs`; Xenithium's field, not vLLM's). `GET /runtime_control/schema` lists the verbs and parameters.\n"
          "\n"
+         "The other verbs, with vLLM's names, each applied between two steps (a refusal is 409 with the reason, `restart_required` where only a restart helps; a "
+         "wrong body is 400): `sched.set` (`max_num_active_seqs`, `max_num_scheduled_tokens`, `long_prefill_token_threshold`, and the engine's own "
+         "`max_num_partial_prefills`, `prefill_stall_ms`, `prefill_part_ms`, `max_decode_gap_ms`, `prefill_merge`), `defaults.set` (the sampling defaults, "
+         "`thinking_token_budget`, `cjk_mask_default`; `null` returns to the start value; `defaults.state` reads them), `kv.set` (`grow_floor_mib`, `lend_park_s`, "
+         "`lend_pressure`, `lend_grace_s`), `debug.set` (`part`, `on`, `duration_s`, `count`: bounded lines of `pf_log`, `req_log`, `spill_log`, `eplb`, or the prefill "
+         "profile `mode` 1 to 3; `debug.state`) and, with the expert exchange on, `eplb.set` (`step_interval`, `window_size`, `max_moves_per_rank`, `move_min_gain`, "
+         "`tier_hysteresis`, `round_mib`, `log_balancedness`), `eplb.pause`, `eplb.resume`, `eplb.rearrange`, `eplb.save`, `eplb.load` and `eplb.state`.\n"
+         "\n"
          "Needs: the KV verbs need qwen38 with `--kv-pool-tokens auto` (an extensible pool; a pool given as a number is fixed); `spec.set` needs a drafter.\n"
          "Note: off by default: without it the routes answer 404."},
     {.key = "XEN_EPLB_CONFIG", .flag = "--eplb-config", .label = "Expert planner settings (JSON)", .group = Group::capacity, .kind = Kind::text,

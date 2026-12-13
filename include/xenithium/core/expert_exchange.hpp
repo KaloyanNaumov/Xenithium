@@ -61,6 +61,7 @@ struct ExpertStoreInfo {
 
 struct ExpertExchangeInfo {
   bool on = false;                                // the exchange is running (ModelOptions::exchange and its plan held)
+  bool paused = false;                            // eplb.pause: no rounds start (one in flight completes); eplb.resume
   uint64_t rounds = 0;                            // rounds that moved experts, cumulative
   uint64_t swaps = 0;                             // experts moved: one cold in and one hot out per swap, cumulative
   uint64_t deferred = 0;                          // rounds put off (a split prompt call in flight, or the copies not done)
