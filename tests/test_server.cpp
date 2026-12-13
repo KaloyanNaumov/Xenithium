@@ -7204,6 +7204,7 @@ void test_decode_overlap() {
     fm.split_layers = 8;
     fm.step_us = 8000;
     fm.part_us = 8000;
+    fm.verify_us = 8000;  // a speculative step costs as a plain one
     fm.depth = depth;
     fm.overlap = overlap;
     core::BatchConfig bc;
