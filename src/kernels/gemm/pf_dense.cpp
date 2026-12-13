@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "xenithium/kernels/gemm/ks_scratch.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 
 #include "xenithium/kernels/tile/dpas_int8.hpp"
@@ -979,7 +980,11 @@ int32_t *ks_scratch(sycl::queue &q, size_t ints) {
   std::lock_guard<std::mutex> lk(g_ks_mu);
   static std::map<size_t, std::pair<int32_t *, size_t>> bufs;  // by device
   auto &b = bufs[std::hash<sycl::device>{}(q.get_device())];
-  if (b.second < ints) {
+  const bool recording = q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+  const KsPlan plan = pf_ks_plan(b.second, ints, recording);
+  if (plan == KsPlan::refuse_recording)
+    throw std::logic_error("pf_dense: the k-split parts scratch would grow while the queue records a command graph (the growth waits the queue); pf_dense_reserve sizes it before capture");
+  if (plan == KsPlan::grow) {
     // the previous launch's kernels may still read the old scratch: drain before the free (and the new allocation)
     q.wait();
     if (b.first) {
@@ -993,7 +998,7 @@ int32_t *ks_scratch(sycl::queue &q, size_t ints) {
   }
   return b.first;
 }
-constexpr int kA8rKs = 4;  // k parts of the split direct per-row body
+constexpr int kA8rKs = kPfA8rKs;  // k parts of the split direct per-row body
 sycl::event launch_direct_a8r_ks(sycl::queue &q, const Args &A0, int ks) {
   Args A = A0;
   A.ks = ks;
@@ -1264,6 +1269,8 @@ sycl::event dispatch_nt(sycl::queue &q, const Args &A, DenseKind kind) {
 constexpr int kPfMinWgs = 64;
 constexpr int kPfDirectRows = 32;
 constexpr int kPfDirectItems = 256;  // the direct kernel has one item per (tile, part): few tiles starve it
+static_assert(kPfDirectRows == kPfKsMaxRows && kPfDirectItems == kPfKsMaxItems && kMbA8 == kPfKsRowBlock && kW == kPfKsTileCols,
+              "ks_scratch.hpp mirrors the direct body's shape limits (the reserve is sized from them)");
 // The kernel pf_dense picks for A: -16 / -32 = direct with MB 16 / 32, 1 / 2 / 4 = SLM with nt tiles.
 // a8: the direct W8A8 body is always 16-row blocks (-16, up to 32 rows).
 int choose(const Args &A, int nt, bool a8 = false) {
@@ -1292,10 +1299,8 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
       if (c == -16) return launch_direct_a8r(q, A);
       // m <= 32 on fewer than kPfDirectItems tiles (GDN out, QSA o, shared down): the direct body split over k in kA8rKs
       // parts (the same bits)
-      if (nt == 0 && A.m <= kPfDirectRows && A.n == A.tiles * kW) {
-        const int groups = A.full + (A.tail > 0 ? 1 : 0), items = A.tiles * direct_rbs_a8(A);
-        const int ks = std::min(kA8rKs, groups);
-        if (ks >= 2 && items < kPfDirectItems) return launch_direct_a8r_ks(q, A, ks);
+      if (nt == 0 && A.n == A.tiles * kW) {
+        if (const int ks = pf_a8r_ks_parts(A.m, A.n, A.full + (A.tail > 0 ? 1 : 0))) return launch_direct_a8r_ks(q, A, ks);
       }
       if (nt == 0) {
         // 4 tiles x 1 group per barrier or 2 tiles x 2, by whole waves of work-groups (128 resident per B70 at 128 GRF:
@@ -1574,6 +1579,8 @@ sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a
   if (A.aq) quant_a8(q, A);
   return run_one<kStore>(q, A, w.kind);
 }
+
+void pf_dense_reserve(sycl::queue &q) { ks_scratch(q, kPfKsReserveInts); }
 
 void pf_dense_set_onednn(int min_m) {
   std::lock_guard<std::mutex> lk(g_dn_mu);

@@ -20,6 +20,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/ks_scratch.hpp"
 
 namespace xenithium::kernels {
 
@@ -42,6 +43,11 @@ struct PfOut {
 // The quantiser a W8A8 GEMM runs on its m rows of a (row stride lda, k columns) into a8.q / a8.s (a8.row: one scale per
 // row, else per 128-k group): the same bits, so a GEMM given a8 with PfA8::ready takes them as its own.
 sycl::event pf_a8_quantize(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *a, int lda, int k, const PfA8 &a8);
+
+// Sizes the scratch the W8A8 per-row split bodies keep per device to the most any call needs (ks_scratch.hpp kPfKsReserveInts ints).
+// Call it once per card before a command graph records a pf_dense: a growth waits the queue, and a queue that records a graph
+// cannot be waited on (the growth is refused there with an error naming this call).
+void pf_dense_reserve(sycl::queue &q);
 
 // C = A W^T. A: m rows of stride lda (multiple of 8 elements; 64-byte aligned base).
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda,

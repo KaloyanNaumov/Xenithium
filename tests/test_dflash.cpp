@@ -115,12 +115,14 @@ void test_norm_plain(xenithium::Device &dev, int rows) {
 // The drafter quantises a call's rows (pf_a8_quantize, or pf_dense itself) and runs the matrix on integer XMX: scale amax / 127 per row, rne,
 // +-127; the int32 sum is exact; out = (float(sum) x row scale) x column scale, both IEEE multiplies. The reference is that rule on the host
 // (bit for bit); the W8A16 path (bf16 activations) of the same call must sit within half an activation step x sum |w| of it.
-void test_dense_a8(xenithium::Device &dev, int rows, int n, int kk, unsigned seed) {
+// neg128 false: codes in [-127, 127] (separates a -128 defect from a row-count one when a shape fails).
+void test_dense_a8(xenithium::Device &dev, int rows, int n, int kk, unsigned seed, bool neg128 = true) {
   std::mt19937 rng(seed);
-  std::uniform_int_distribution<int> cd(-128, 127);
+  std::uniform_int_distribution<int> cd(neg128 ? -128 : -127, 127);
   std::vector<int8_t> codes(static_cast<size_t>(n) * kk);
   for (auto &c : codes) c = static_cast<int8_t>(cd(rng));
-  for (int r = 0; r < n; ++r) codes[static_cast<size_t>(r) * kk] = -128;
+  if (neg128)
+    for (int r = 0; r < n; ++r) codes[static_cast<size_t>(r) * kk] = -128;
   std::vector<float> ws(static_cast<size_t>(n));
   std::uniform_real_distribution<float> sd(0.002f, 0.01f);
   for (auto &v : ws) v = sd(rng);
@@ -157,7 +159,7 @@ void test_dense_a8(xenithium::Device &dev, int rows, int n, int kk, unsigned see
   auto *d_sc = dev.alloc<float>(k::pf_a8_scales(rows, kk), MK::Device);
   k::DenseWeights w;
   w.w = d_w, w.scale = d_s, w.kind = k::DenseKind::i8, w.n = n, w.k = kk;
-  const std::string tag = "pf_dense W8A8 per row, " + std::to_string(rows) + " rows x n " + std::to_string(n) + " x k " + std::to_string(kk) + ": ";
+  const std::string tag = "pf_dense W8A8 per row, " + std::to_string(rows) + " rows x n " + std::to_string(n) + " x k " + std::to_string(kk) + (neg128 ? "" : " (no -128)") + ": ";
   for (int shared = 0; shared < 2; ++shared) {  // pf_dense quantises itself / the rows were quantised before (a8.ready: two matrices on one x)
     k::PfA8 a8;
     a8.q = d_q, a8.s = d_sc, a8.row = true;
@@ -170,12 +172,89 @@ void test_dense_a8(xenithium::Device &dev, int rows, int n, int kk, unsigned see
     size_t off = 0;
     for (size_t i = 0; i < y.size(); ++i) off += static_cast<double>(y[i]) != ref[i];
     expect(off == 0, tag + (shared ? "quantised first (ready)" : "quantised in the call") + ": the host rule bit for bit (" + std::to_string(off) + " of " + std::to_string(y.size()) + " off)");
+    if (off && !shared) {  // what a card window needs to attribute a failure: where the misses sit, how far, and which body makes them
+      size_t one_ulp = 0, assoc = 0, last_row = 0, late_rows = 0, row0_32 = 0;
+      for (size_t i = 0; i < y.size(); ++i) {
+        if (static_cast<double>(y[i]) == ref[i]) continue;
+        const size_t r = i / static_cast<size_t>(n), c = i % static_cast<size_t>(n);
+        (r < 32 ? row0_32 : late_rows)++;
+        last_row = std::max(last_row, r);
+        const float want = static_cast<float>(ref[i]);
+        one_ulp += std::nextafter(want, 1e30f) == y[i] || std::nextafter(want, -1e30f) == y[i];
+        // the epilogue's two multiplies in the other order: float(sum) x (row scale x column scale)
+        int32_t sum = 0;
+        float amax = 0.f;
+        for (int t = 0; t < kk; ++t) amax = std::fmax(amax, std::fabs(xf[r * kk + t]));
+        const float s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
+        for (int t = 0; t < kk; ++t)
+          sum += static_cast<int32_t>(inv == 0.f ? 0 : static_cast<int8_t>(std::clamp(std::nearbyint(xf[r * kk + t] * inv), -127.f, 127.f))) * static_cast<int32_t>(codes[c * kk + t]);
+        assoc += y[i] == static_cast<float>(sum) * (s * ws[c]);
+      }
+      std::printf("[diag] %s%zu misses: %zu in rows < 32, %zu in rows >= 32 (last row %zu); %zu one ulp off; %zu equal float(sum) x (row scale x column scale)\n", tag.c_str(), off, row0_32, late_rows, last_row, one_ulp, assoc);
+      for (const int nt : {4, 2, 1}) {  // the forced SLM bodies (not the pipelined one the auto choice runs)
+        k::pf_dense_tiles(dev.compute(), rows, w, reinterpret_cast<const bf16 *>(d_x), kk, k::PfOut{d_y, nullptr, n}, nt, &a8).wait_and_throw();
+        const auto yt = down(dev, d_y, ref.size());
+        size_t o = 0;
+        for (size_t i = 0; i < yt.size(); ++i) o += static_cast<double>(yt[i]) != ref[i];
+        std::printf("[diag] %s forced SLM body, %d tiles: %zu off\n", tag.c_str(), nt, o);
+      }
+    }
   }
   k::pf_dense(dev.compute(), rows, w, reinterpret_cast<const bf16 *>(d_x), kk, k::PfOut{d_y, nullptr, n}).wait_and_throw();
   const auto y16 = down(dev, d_y, ref.size());
   size_t outside = 0;
   for (size_t i = 0; i < y16.size(); ++i) outside += std::fabs(static_cast<double>(y16[i]) - ref[i]) > bound[i] + 1e-4 * std::fabs(ref16[i]);
   expect(outside == 0, tag + "the W8A16 path of the same call within half an activation step x sum |w| of it (" + std::to_string(outside) + " outside)");
+  for (void *p : {(void *)d_w, (void *)d_s, (void *)d_x, (void *)d_y, (void *)d_q, (void *)d_sc}) dev.release(p);
+}
+
+// The drafter's warm-up records its passes into command graphs: a W8A8 call whose split body needs the parts scratch must not grow it
+// there (the growth waits the queue, which a recording queue refuses). pf_dense_reserve first, then the call records and replays
+// bit for bit like the eager one.
+void test_dense_a8_capture(xenithium::Device &dev) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  const int rows = 16, n = 128, kk = 2560;
+  std::mt19937 rng(77u);
+  std::uniform_int_distribution<int> cd(-128, 127);
+  std::vector<int8_t> codes(static_cast<size_t>(n) * kk);
+  for (auto &c : codes) c = static_cast<int8_t>(cd(rng));
+  std::vector<float> ws(static_cast<size_t>(n), 0.004f);
+  auto x = rnd_bf16(static_cast<size_t>(rows) * kk, 78u, 1.f);
+  std::vector<int8_t> pk(k::dense_packed_elems(n, kk));
+  k::pack_dense_i8(codes.data(), n, kk, pk.data());
+  auto *d_w = up(dev, pk);
+  auto *d_s = up(dev, ws);
+  auto *d_x = up(dev, x);
+  auto *d_y = dev.alloc<float>(static_cast<size_t>(rows) * n, MK::Device);
+  auto *d_q = dev.alloc<int8_t>(static_cast<size_t>(rows) * kk, MK::Device);
+  auto *d_sc = dev.alloc<float>(k::pf_a8_scales(rows, kk), MK::Device);
+  k::DenseWeights w;
+  w.w = d_w, w.scale = d_s, w.kind = k::DenseKind::i8, w.n = n, w.k = kk;
+  k::PfA8 a8;
+  a8.q = d_q, a8.s = d_sc, a8.row = true;
+  auto &q = dev.compute();
+  const std::string tag = "pf_dense W8A8 per row, " + std::to_string(rows) + " rows x n " + std::to_string(n) + " x k " + std::to_string(kk) + " (split body): ";
+  k::pf_dense_reserve(q);
+  k::pf_dense(q, rows, w, reinterpret_cast<const bf16 *>(d_x), kk, k::PfOut{d_y, nullptr, n}, &a8).wait_and_throw();
+  const auto eager = down(dev, d_y, static_cast<size_t>(rows) * n);
+  q.fill(d_y, -1.f, static_cast<size_t>(rows) * n).wait();
+  std::string err;
+  {
+    sx::command_graph<sx::graph_state::modifiable> g(q.get_context(), q.get_device());
+    g.begin_recording(q);
+    try {
+      k::pf_dense(q, rows, w, reinterpret_cast<const bf16 *>(d_x), kk, k::PfOut{d_y, nullptr, n}, &a8);
+    } catch (const std::exception &e) {
+      err = e.what();
+    }
+    g.end_recording();
+    if (err.empty()) {
+      auto exec = g.finalize();
+      q.ext_oneapi_graph(exec).wait_and_throw();
+    }
+  }
+  expect(err.empty(), tag + "records into a command graph with no wait (" + (err.empty() ? "ok" : err) + ")");
+  expect(err.empty() && down(dev, d_y, static_cast<size_t>(rows) * n) == eager, tag + "the graph replay equals the eager call bit for bit");
   for (void *p : {(void *)d_w, (void *)d_s, (void *)d_x, (void *)d_y, (void *)d_q, (void *)d_sc}) dev.release(p);
 }
 
@@ -761,9 +840,13 @@ int main() {
     expect(k::df_key(1.f, 5) > k::df_key(1.f, 6) && k::df_key_value(k::df_key(-2.5f, 3)) == -2.5f && k::df_key_index(k::df_key(7.f, 123456)) == 123456,
            "df_key: value order, ties to the lower index, value and index round-trip");
     for (int rows : {1, 4, 8}) test_norm_plain(dev, rows);
-    for (int rows : {1, 4, 16, 33}) test_dense_a8(dev, rows, 128, 2560, 40u + rows);
+    // 1-16 rows: the direct per-row body; 33 and up: the SLM bodies (the pipelined one at whole 128-k groups): the drafter's context
+    // passes run them
+    for (int rows : {1, 4, 16, 33, 37, 64, 100, 128}) test_dense_a8(dev, rows, 128, 2560, 40u + rows);
     test_dense_a8(dev, 8, 64, 6400, 61u);  // fc at TP2
-    test_dense_a8(dev, 64, 64, 3840, 62u);  // the widest step, down at TP2
+    for (int rows : {64, 100, 128}) test_dense_a8(dev, rows, 64, 3840, 62u + rows);  // the widest step, down at TP2
+    for (int rows : {37, 64, 100, 128}) test_dense_a8(dev, rows, 128, 2560, 90u + rows, false);  // the same shapes without -128 codes
+    test_dense_a8_capture(dev);
     test_conv(dev, 8, 8);
     test_conv(dev, 8, 4);
     test_conv(dev, 3, 0);

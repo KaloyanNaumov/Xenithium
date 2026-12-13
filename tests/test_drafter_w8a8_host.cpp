@@ -15,7 +15,15 @@
 //   the s8 x s8 body   the W8A8 reference (rows quantised per row: scale amax / 127, rne, clamp +-127; exact int32 sums; (sum x row
 //                      scale) x column scale) against the bf16-activation reference: every element within the activation rounding's
 //                      own bound (half a step per activation x sum of |w|), the int32 sums exact at the export's widest k, an
-//                      all-zero row stays zero, a row already on the grid is exact. -128 codes included.
+//                      all-zero row stays zero, a row already on the grid is exact. -128 codes included. Rows 1 to 128 (the decode step's
+//                      rows and the context passes' 33 / 37 / 64 / 100 / 128).
+//   the tiling         a host model of the per-row GEMM's work decomposition past 32 rows (the SLM / pipelined bodies: work-groups of
+//                      16 row blocks x NT tiles, row-block or column-block order, the wide and narrow stores, the staging units, the
+//                      k parts of the split body): every (row, tile) is accumulated over every 32-k operand exactly once and every
+//                      output column of every row is stored exactly once, at 1 .. 1,031 rows and 1 .. 160 tiles;
+//   the k-split scratch the parts scratch's size for every call the split body can take is within kPfKsReserveInts (swept over
+//                      m <= 32, n up to 16,384, groups 1 .. 80), and the growth rule refuses a growth while the queue records a
+//                      command graph (the wait that crashed the w8a8 drafter's warm-up capture), reuses what is held, grows otherwise.
 // The device kernels (pf_dense's per-row body, pf_a8_quantize) are held to this reference by the card window (owed, see the run).
 #include <algorithm>
 #include <cmath>
@@ -32,6 +40,7 @@
 #include <unistd.h>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/kernels/gemm/ks_scratch.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/load/ct_i8.hpp"
 #include "xenithium/load/dense_layout.hpp"
@@ -434,6 +443,121 @@ void test_a8(int rows, int n, int kk, unsigned seed) {
   }
 }
 
+// ---- the tiling model (pf_dense.cpp: slm_body_a8r, slm_pipe_a8r, store_a8r_tiles, launch_*, wg_blocks) -----------------------------
+
+// The SLM bodies' decomposition, index for index: work-group `gid` of ceil(tiles / NT) x rgs (wg_blocks: row blocks fastest, or
+// column blocks fastest with rbm), item `lid` = a 16-row block m0 = (rb x 16 + lid) x 16 of NT tiles cb x NT + t that exist; every such
+// item accumulates all `ops` 32-k operands for its rows (rows past m read as zero and are not stored); its stores are the wide one
+// (all NT tiles exist: NT x 16 adjacent columns) or one per existing tile.
+struct Model {
+  std::vector<int> acc;     // [row][tile] 32-k operands accumulated
+  std::vector<int> stored;  // [row][col] stores
+  std::vector<int> staged;  // per work-group, [tile][operand] staging units that stage it (one group of k)
+  bool staging_ok = true;
+};
+Model tiling_model(int m, int tiles, int NT, int ops, bool rbm) {
+  const int kWg = 16, MB = 16, kOps8 = 4;
+  Model md;
+  md.acc.assign(static_cast<size_t>(m) * tiles, 0);
+  md.stored.assign(static_cast<size_t>(m) * tiles * 16, 0);
+  const int rgs = (m + kWg * MB - 1) / (kWg * MB), cbs = (tiles + NT - 1) / NT;
+  for (int gid = 0; gid < cbs * rgs; ++gid) {
+    int rb, cb;
+    if (rbm) rb = gid / cbs, cb = gid % cbs;
+    else rb = gid % rgs, cb = gid / rgs;
+    std::vector<int> staged(static_cast<size_t>(NT) * kOps8, 0);
+    for (int lid = 0; lid < kWg; ++lid) {
+      for (int u = 0; u < (NT * kOps8 + kWg - 1) / kWg; ++u) {  // the pipelined body's staging units
+        const int x = lid + kWg * u;
+        if (x < NT * kOps8 && cb * NT + x / kOps8 < tiles) ++staged[static_cast<size_t>(x)];
+      }
+      const int m0 = (rb * kWg + lid) * MB;
+      if (m0 >= m) continue;
+      for (int t = 0; t < NT; ++t) {
+        if (cb * NT + t >= tiles) continue;
+        for (int r = 0; r < MB; ++r)
+          if (m0 + r < m) md.acc[static_cast<size_t>(m0 + r) * tiles + cb * NT + t] += ops;
+      }
+      for (int r = 0; r < MB; ++r) {
+        if (m0 + r >= m) continue;
+        if ((cb + 1) * NT <= tiles) {  // store_a8r_tiles' wide store
+          for (int c = 0; c < NT * 16; ++c) ++md.stored[static_cast<size_t>(m0 + r) * tiles * 16 + cb * NT * 16 + c];
+        } else {
+          for (int t = 0; t < NT; ++t)
+            if (cb * NT + t < tiles)
+              for (int c = 0; c < 16; ++c) ++md.stored[static_cast<size_t>(m0 + r) * tiles * 16 + (cb * NT + t) * 16 + c];
+        }
+      }
+    }
+    for (int t = 0; t < NT; ++t)
+      for (int j = 0; j < kOps8; ++j) md.staging_ok &= staged[static_cast<size_t>(t * kOps8 + j)] == (cb * NT + t < tiles ? 1 : 0);
+  }
+  return md;
+}
+
+void test_tiling() {
+  const int ops = 80;  // k = 2,560: 20 groups of 4 operands
+  int bad = 0, cases = 0;
+  std::string first;
+  for (const int m : {1, 16, 17, 32, 33, 37, 64, 100, 128, 255, 256, 257, 300, 512, 1031})
+    for (const int tiles : {1, 2, 3, 4, 5, 8, 20, 160})
+      for (const int NT : {1, 2, 4})
+        for (const bool rbm : {false, true}) {
+          const Model md = tiling_model(m, tiles, NT, ops, rbm);
+          bool ok = md.staging_ok;
+          for (const int a : md.acc) ok &= a == ops;
+          for (const int s : md.stored) ok &= s == 1;
+          ++cases;
+          if (!ok && ++bad == 1) first = "m " + std::to_string(m) + " tiles " + std::to_string(tiles) + " NT " + std::to_string(NT) + (rbm ? " rbm" : "");
+        }
+  expect(bad == 0, "tiling model: every (row, tile) accumulates all operands once, every output column of every row is stored once, every (tile, operand) is staged once per work-group (" + std::to_string(cases) + " shapes, 1 .. 1,031 rows" + (bad ? "; first miss: " + first : "") + ")");
+  bool parts = true;
+  for (int groups = 1; groups <= 80; ++groups)
+    for (int ks = 2; ks <= k::kPfA8rKs; ++ks) {
+      std::vector<int> seen(static_cast<size_t>(groups), 0);
+      for (int p = 0; p < ks; ++p)
+        for (int g = p * groups / ks; g < (p + 1) * groups / ks; ++g) ++seen[static_cast<size_t>(g)];
+      for (const int c : seen) parts &= c == 1;
+    }
+  expect(parts, "the split body's k parts (p x groups / ks .. (p + 1) x groups / ks) cover every 128-k group exactly once, 1 .. 80 groups");
+}
+
+// ---- the k-split parts scratch ----------------------------------------------------------------------------------------------------
+
+void test_ks_scratch() {
+  size_t worst = 0;
+  int worst_m = 0, worst_n = 0, taken = 0;
+  for (int m = 1; m <= 40; ++m)
+    for (int n = 0; n <= 16384; n += 16)
+      for (int groups = 1; groups <= 80; ++groups) {
+        const size_t ints = k::pf_a8r_ks_ints(m, n, groups);
+        if (m > k::kPfKsMaxRows) {
+          if (ints != 0) taken = -1000000;  // past 32 rows nothing splits
+          continue;
+        }
+        if (ints) ++taken;
+        if (ints > worst) worst = ints, worst_m = m, worst_n = n;
+      }
+  expect(taken > 0 && worst > 0 && worst <= k::kPfKsReserveInts,
+         "the reserve covers every split call: the largest parts scratch is " + std::to_string(worst) + " ints (m " + std::to_string(worst_m) + ", n " + std::to_string(worst_n) +
+             "), reserve " + std::to_string(k::kPfKsReserveInts) + " ints = " + std::to_string(k::kPfKsReserveInts * 4 / 1024) + " KiB");
+  expect(k::pf_a8r_ks_parts(16, 128, 20) == 4 && k::pf_a8r_ks_parts(16, 128, 3) == 3 && k::pf_a8r_ks_parts(16, 128, 1) == 0 && k::pf_a8r_ks_parts(33, 128, 20) == 0 &&
+             k::pf_a8r_ks_parts(16, 4096, 20) == 0 && k::pf_a8r_ks_parts(32, 2032, 20) == 4 && k::pf_a8r_ks_parts(32, 2048, 20) == 0,
+         "the split's conditions: m <= 32, items (tiles x 16-row blocks) < 256, at least 2 groups, up to 4 parts");
+  using P = k::KsPlan;
+  expect(k::pf_ks_plan(1000, 500, false) == P::reuse && k::pf_ks_plan(1000, 500, true) == P::reuse && k::pf_ks_plan(1000, 1000, true) == P::reuse,
+         "a held scratch that is big enough is reused, recording or not (no wait, no allocation)");
+  expect(k::pf_ks_plan(0, 500, false) == P::grow && k::pf_ks_plan(400, 500, false) == P::grow, "outside a capture a short scratch grows (the growth drains the queue first)");
+  expect(k::pf_ks_plan(0, 500, true) == P::refuse_recording && k::pf_ks_plan(400, 500, true) == P::refuse_recording,
+         "while the queue records a command graph a growth is refused: a wait on a recording queue throws, which was the w8a8 drafter's boot crash");
+  // after the reserve nothing a drafted pass can ask for grows, in or out of a capture
+  bool never = true;
+  for (int m = 1; m <= 32; ++m)
+    for (int n = 16; n <= 16384; n += 16)
+      for (int groups : {2, 3, 4, 20, 30, 50}) never &= k::pf_ks_plan(k::kPfKsReserveInts, k::pf_a8r_ks_ints(m, n, groups), true) == P::reuse;
+  expect(never, "with the reserve held, no split call at m <= 32 asks for a growth while recording");
+}
+
 }  // namespace
 
 int main() {
@@ -451,6 +575,10 @@ int main() {
   test_a8(64, 32, 3840, 3);   // the widest step; the down projection's k at TP2
   test_a8(5, 48, 6400, 4);    // fc's k at TP2
   test_a8(3, 16, 10240, 5);   // the quantiser's widest k
+  for (const int rows : {33, 37, 64, 100, 128}) test_a8(rows, 32, 2560, 100 + static_cast<unsigned>(rows));  // the context passes' rows (past the direct body's 32)
+  test_a8(100, 16, 3840, 6);
+  test_tiling();
+  test_ks_scratch();
   std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "all passed", g_failures, g_failures == 1 ? "" : "s");
   return g_failures ? 1 : 0;
 }
