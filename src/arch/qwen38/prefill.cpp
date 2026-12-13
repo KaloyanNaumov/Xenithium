@@ -100,6 +100,7 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
 
 bool Model::prefill_advance(int layers) {
   if (!pf_run_) throw std::logic_error("qwen38 model: prefill_advance without a pending prefill call");
+  prefill_part_wait();  // a part still in flight from prefill_advance_async ends first (the parts run one after the other)
   pf_layers_run(std::max(1, layers));
   if (pf_run_->l < cfg_.layers) {
     // the part's device time lands in its wall time (the engine's cost model times the parts); the
@@ -111,14 +112,68 @@ bool Model::prefill_advance(int layers) {
   return true;
 }
 
+// ---- the decode overlap: a part beside a decode step ---------------------------------------------------------------
+// What a part and a decode step share, and why they never touch the same bytes (read in this tree; the test that keeps
+// the ordering is tests/test_decode_overlap_host.cpp):
+//   1. Slots: the step's slots are not the call's (verify_batch refuses a step on a slot pf_uses_slot names). The slot's
+//      GDN state K.gst[l], its PLE ring K.ple_st, its KV pages (the shared table gives each slot its own pages) and its
+//      drafter state are addressed by the slot word of the segment record, so a part writes only its own slot's.
+//   2. Scratch: the part runs on K.pf.* (activations, HC scratch, the many-row GDN / QSA / PLE / MoE scratch, the chunk-sized
+//      exchange wires K.pf.pw / K.pf.mw / K.pf.split, the side queue's copies) and its own HC state (R.cs, indices copied from
+//      the head's, buffers K.pf.res / K.pf.lora). The step runs on K.xa / ya / xm / ym, K.msc, K.gsc, K.seg, the decode wires
+//      K.pw / K.mw / K.own.*, the head's buffers. The one scratch both used is K.qsc (qsa_rows takes it); the step now takes
+//      K.qsc_dec (Card::qsc_decode()). The EP2 prompt path runs moe_decode on K.msc and K.mw: pf_overlap_ok keeps it out.
+//   3. Tables: both only read K.tab / K.cold / K.rope. What rewrites them (lend_upload, the expert exchange, a KV resize)
+//      runs behind quiesce_for_kv / exchange_quiesce, which wait both queues, and the exchange does not run while a
+//      call is pending (exchange_tick's pf_run_slot() >= 0). kv_upload of the step's new pages rewrites a range of the
+//      shared page table with the host's values, the same ones the call's slot already has there.
+//   4. Cross-card waits: every card submits the same stream sequence in the same order; the two streams' mailboxes and flag
+//      lines are disjoint (above), so a wait on one stream is released only by the same stream's kernel on the peer. A stream
+//      whose peer kernel cannot start (the device's execution units held by the other stream) ends in the wait's own bound
+//      (rt wait_bound.hpp: 1 s for a step, 4 s for a prompt call), which raises the wire's error word and stops the model.
+bool Model::pf_uses_slot(int slot) const {
+  if (!pf_run_) return false;
+  const PfRun &R = *pf_run_;
+  if (R.slot == slot) return true;
+  for (const PfRun::Lane &ln : R.lanes)
+    if (ln.slot == slot) return true;
+  for (const PfRun::Lane &ln : R.members)
+    if (ln.slot == slot) return true;
+  return false;
+}
+
+bool Model::prefill_advance_async(int layers) {
+  if (!pf_run_) throw std::logic_error("qwen38 model: prefill_advance_async without a pending prefill call");
+  prefill_part_wait();
+  const int n = std::max(1, layers);
+  if (!pf_overlap_ok() || pf_run_->l + n >= cfg_.layers) return prefill_advance(layers);  // the last part carries the head and the drafter: alone
+  pf_layers_run(n);
+  pf_part_pending_ = true;  // submitted on the main queues; prefill_part_wait() is its end
+  return false;
+}
+
+void Model::prefill_part_wait() {
+  if (!pf_part_pending_) return;
+  pf_part_pending_ = false;  // (also when a queue throws: the call is then aborted by its owner)
+  for (int c = 0; c < nc_; ++c) fab_.compute_main(static_cast<size_t>(c)).wait();
+}
+
+void Model::decode_stream_begin() {
+  if (!dec_overlap_) return;
+  dec_scope_.emplace(rt::Stream::decode);
+}
+
+void Model::decode_stream_end() { dec_scope_.reset(); }
+
 void Model::prefill_abort() {
   if (!pf_run_) return;
+  pf_part_pending_ = false;  // the drain below covers it
   // Drain every card's compute and side queues before releasing pf_run_ (R.tokens, the source of pf_start's pageable
   // copy) or letting the next prefill rewrite the pinned words. A faulted queue's exception is swallowed per queue, so
   // it never skips draining the other cards or resetting pf_run_.
   for (int c = 0; c < nc_; ++c) {
     try {
-      fab_.compute(c).wait();
+      fab_.wait_compute(static_cast<size_t>(c));  // both queues
     } catch (...) {
     }
     if (cards_[static_cast<size_t>(c)]->pf.side) {
@@ -187,6 +242,18 @@ Trace *stage_trace(const Fabric &fab, int c, Trace &trace) {
 constexpr int kPfStampWords = 32768;  // per card per call (mode 3)
 constexpr int kPfSpanShared = 3;      // PfRun::SplitSpan::kind of a shared rows' wait (0 - 2: the GDN / QSA / MoE sums)
 }  // namespace
+
+// The pending call's next part may be submitted without a wait and run beside a decode step.
+bool Model::pf_overlap_ok() const {
+  if (!dec_overlap_ || !pf_run_) return false;
+  const PfRun &R = *pf_run_;
+  if (!ms_.shape.tp) return false;                                        // the EP2 path runs decode kernels on the step's scratch
+  if (pf_prof_env() != nullptr || pf_trace_ || calib_cap_ || calib_hook_) return false;  // the diagnostics wait and read between the layers
+  if (R.fetch) return false;                                              // the layer-ahead fetch steers the side queue and the tables between parts
+  if (opt_.prefill_graphs && R.m < kPfGraphMaxRows) return false;         // a prompt-call graph's replay keeps its own waits
+  return true;
+}
+
 
 void Model::pf_mark(int i) {
   PfRun &R = *pf_run_;

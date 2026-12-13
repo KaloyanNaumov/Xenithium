@@ -456,6 +456,25 @@ constexpr Setting kEntries[] = {
          "Gives: + decode speed with many streams in wide steps (`XEN_STEP_ROWS` 32 and 64), the saving four cards measure at 24-64 rows.\n"
          "Takes: - VRAM: about 25 MiB per card for the exchanges' mailboxes and receive buffers.\n"
          "Output: identical (the owner's sum is the pair wire's add). Not measured on two cards yet. Nothing to do on one card; four cards always run this way."},
+    {.key = "XEN_DECODE_OVERLAP", .flag = "--decode-overlap", .label = "Decode steps beside a prompt part", .group = Group::numerics,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::decode_overlap>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
+     .unsupported = Unsupported::refused,
+     .brief = "qwen38 with `XEN_MAX_DECODE_GAP_MS` or `XEN_PREFILL_PART_MS` on: while a long prompt is read in parts of whole layers, the streams' decode "
+         "step is submitted to a second queue of each card beside the part instead of after it, and the host waits for both. A decode step is a chain of "
+         "small launches waiting on each other and on the other card, so it fits into the idle execution units of a prompt part (probed on a B70: about "
+         "two thirds of a launch-bound chain hide behind a part; a step of big kernels hides nothing). With no prompt in flight the step runs on the first "
+         "queue as before.\n"
+         "\n"
+         "`0`  off: a part, then the step\n"
+         "`1`  on\n"
+         "\n"
+         "Gives: + decode speed of the running streams while a prompt is read, or the same speed with more of each loop given to the prompt (the gap "
+         "knob then times the part, not the part plus the step).\n"
+         "Takes: - VRAM: a second QSA scratch per card (a few MiB). The two streams' cross-card waits run at the same time: a stream that cannot start its "
+         "peer's kernel ends in the wait's own bound (1 s a step, 4 s a prompt part) and stops the model, as any wait does.\n"
+         "Note: only the expert-TP prompt path and parts that do not end their call overlap (the last part, with the head and the drafter, runs alone); "
+         "the expert exchange runs between calls as before. Not measured on a card yet.\n"
+         "Output: identical (the same kernels on the same inputs; the step reads its own scratch)."},
     {.key = "XEN_PLE_READ_AHEAD", .flag = "--ple-read-ahead", .label = "N-gram table rows read ahead", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::ple_read_ahead>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
      .brief = "qwen38: the rows of the model's n-gram table that a prompt needs are read from the drive on a second reader while the cards compute: "

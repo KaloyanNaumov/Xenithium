@@ -18,7 +18,7 @@ sycl::property_list Fabric::queue_props(bool profiling) {
   return sycl::property_list{sycl::property::queue::in_order()};
 }
 
-Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling) : ranks_(std::move(ranks)), profiling_(profiling) {
+Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling, bool decode_queue) : ranks_(std::move(ranks)), profiling_(profiling) {
   // one device = a single-card deployment (no peer link: alloc_mailbox makes nothing resident elsewhere)
   if (ranks_.empty()) throw std::runtime_error("fabric: no device");
   for (size_t r : ranks_)  // e.g. TP2 on a one-card host: name it, not an out_of_range from the device table
@@ -66,6 +66,10 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
     const l0::QueueFamily fam = l0::query_queue_families(devs_[i]);
     copy_.emplace_back(ctx_.handle(), devs_[i], static_cast<uint32_t>(fam.copy), "copy");
   }
+  if (decode_queue) {  // the decode stream: the same context, device and properties as compute_, a command list of its own
+    decode_.reserve(sdevs_.size());
+    for (size_t i = 0; i < sdevs_.size(); ++i) decode_.emplace_back(cctx_[i], sdevs_[i], props);
+  }
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes, bool host_mailbox) {
@@ -101,13 +105,13 @@ void *Fabric::alloc_mailbox(size_t r, size_t bytes, bool host_mailbox) {
 }
 
 void Fabric::ready_for_peer_copies(size_t r, std::span<void *const> ps) {
-  compute(r).wait();
+  wait_compute(r);
   const auto free_line = [this](void *line) { release(line); };
   for (size_t o = 0; o < devs_.size(); ++o) {
     if (o == r) continue;
     // a line on the copying card: each p's first bytes go there and come back unchanged (in order on q)
     const std::unique_ptr<void, decltype(free_line)> line(alloc(o, kPeerCopyReadyBytes), free_line);
-    sycl::queue &q = compute(o);
+    sycl::queue &q = compute_main(o);
     for (void *p : ps) {
       q.memcpy(line.get(), p, kPeerCopyReadyBytes);
       q.memcpy(p, line.get(), kPeerCopyReadyBytes);
@@ -133,6 +137,7 @@ l0::Queue Fabric::make_copy_queue(size_t r, const char *label) {
 void Fabric::drain() {
   for (size_t r = 0; r < compute_.size(); ++r) {
     compute_[r].wait();
+    if (!decode_.empty()) decode_[r].wait();
     copy_[r].wait();
   }
 }

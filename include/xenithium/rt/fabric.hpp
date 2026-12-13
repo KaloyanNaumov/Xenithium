@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/rt/stream.hpp"
 
 namespace xenithium {
 
@@ -21,7 +22,9 @@ class Fabric {
  public:
   // profiling: the compute queues record event timestamps (probes and tests read them). Servers pass false unless a
   // profile is requested: every submit to a profiling queue costs extra host time.
-  Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true);
+  // decode_queue: every card also gets a second in-order queue on the same compute queue group (the decode stream, rt/stream.hpp).
+  // A B70 exposes ONE compute queue (numQueues 1): the second queue is a second command list on it, not a second engine.
+  Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true, bool decode_queue = false);
   bool profiling() const { return profiling_; }
   // the property list of a compute queue (in order, plus profiling when on); side queues of a model take the same
   static sycl::property_list queue_props(bool profiling);
@@ -41,7 +44,16 @@ class Fabric {
   // contexts.
   sycl::context &card_context(size_t r) { return cctx_.at(r); }
   sycl::device &device(size_t r) { return sdevs_.at(r); }
-  sycl::queue &compute(size_t r) { return compute_.at(r); }
+  // The queue the calling thread submits to: the card's main compute queue, or its decode queue inside a
+  // StreamScope(Stream::decode) (only a fabric made with decode_queue has one).
+  sycl::queue &compute(size_t r) { return rt::pick_queue(compute_.at(r), decode_.empty() ? nullptr : &decode_.at(r)); }
+  // The main queue whatever the scope (the prefill's, the loads').
+  sycl::queue &compute_main(size_t r) { return compute_.at(r); }
+  bool has_decode_queue() const { return !decode_.empty(); }
+  // Waits card r's compute queues: the main one and, when there is one, the decode one. A drain that must cover every
+  // kernel of the card (a KV resize, a lend, a save, a slot handover) takes this, never compute(r).wait(): inside a decode
+  // scope compute(r) is the decode queue and would leave an in-flight prefill part running.
+  void wait_compute(size_t r) { rt::wait_both(compute_.at(r), decode_.empty() ? nullptr : &decode_.at(r)); }
   l0::Queue &copy(size_t r) { return copy_.at(r); }
   // A further Level Zero copy queue of card r (its own command list, the copy family's ordinal as copy(r)), for ONE other thread's
   // device-to-host or host-to-device copies: copy(r) belongs to the engine thread (the expert exchange, the stores), and a SYCL
@@ -94,6 +106,7 @@ class Fabric {
   std::vector<sycl::context> cctx_;  // [rank]: card_context
   l0::Context ctx_;
   std::vector<sycl::queue> compute_;
+  std::vector<sycl::queue> decode_;  // [rank]: the decode stream's queue (empty: no decode queue)
   std::vector<l0::Queue> copy_;
   std::unordered_map<void *, ze_ipc_mem_handle_t> exported_;  // alloc_mailbox's exports, put back on release
   struct HostMail {

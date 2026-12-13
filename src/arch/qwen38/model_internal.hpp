@@ -49,6 +49,11 @@ struct Model::Card {
   std::vector<kernels::GdnState> gst;                               // [layer] (linear layers)
   float *tree_S = nullptr;  // the GDN tree core's saved states (kernels::gdn_tree_S_elems; DFlash trees)
   kernels::QsaScratch qsc;
+  // The decode overlap's own QSA scratch (ModelOptions::decode_overlap; y == null without it): the decode step and the
+  // drafter's passes take it, so a prefill part (qsc) and a decode step never write the same scratch. Its pair
+  // mailboxes are its own too.
+  kernels::QsaScratch qsc_dec;
+  const kernels::QsaScratch &qsc_decode() const { return qsc_dec.y ? qsc_dec : qsc; }
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
   float *lp_xt = nullptr;                                           // the rows' target logits [buf_rows] (logprob_stats, on first use)

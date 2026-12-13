@@ -699,12 +699,12 @@ void Model::mtp_submit(int pass, int rows, const std::vector<const bf16 *> &hidd
     k::hc_mixer(q, hs_.shape, rows, X.st, nullptr, X.attn, head_->scratch(c), K.xa);
     if (kv_only) {
       k::qsa_store(q, mtp_shape(qs_, opt_.mtp_kv, c), rows, K.xa, X.qw, X.qc, K.rope,
-                   k::QsaStep{X.seg + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec, bound, k::kSegRec, seg_rows}, K.qsc);
+                   k::QsaStep{X.seg + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec, bound, k::kSegRec, seg_rows}, K.qsc_decode());
       continue;
     }
     k::QsaStep qst{X.seg + static_cast<size_t>(pass) * k::kMaxSegs * k::kSegRec, bound, k::kSegRec, seg_rows};
     qst.every = bound <= kDecEveryBound;  // the first bound bucket selects every block
-    k::qsa_decode(q, mtp_shape(qs_, opt_.mtp_kv, c), rows, K.xa, X.qw, X.qc, K.rope, qst, qsa_pair_region(K.qsc, static_cast<int>(qs_.layers.size())),
+    k::qsa_decode(q, mtp_shape(qs_, opt_.mtp_kv, c), rows, K.xa, X.qw, X.qc, K.rope, qst, qsa_pair_region(K.qsc_decode(), static_cast<int>(qs_.layers.size())),
                   wire_of(K.pw), pair_parity_, K.ya);
   }
   if (kv_only) return;

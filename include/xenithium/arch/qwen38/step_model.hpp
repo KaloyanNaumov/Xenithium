@@ -42,6 +42,12 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  bool decode_overlap() const override { return m_.decode_overlap(); }
+  bool prefill_advance_async(int layers) override { return m_.prefill_advance_async(layers); }
+  bool prefill_part_pending() const override { return m_.prefill_part_pending(); }
+  void prefill_part_wait() override { m_.prefill_part_wait(); }
+  void decode_stream_begin() override { m_.decode_stream_begin(); }
+  void decode_stream_end() override { m_.decode_stream_end(); }
   // one call for several slots (Model::prefill_begin(PrefillSeg *, count); off unless XEN_QWEN38_PF_MERGE=1)
   int prefill_merge_max() const override { return m_.prefill_merge_max(); }
   int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }

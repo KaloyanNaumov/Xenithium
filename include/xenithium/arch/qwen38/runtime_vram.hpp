@@ -142,6 +142,8 @@ struct DecodeBytes {
   int gdn_layers{}, qsa_layers{};
   [[nodiscard]] size_t state_bytes() const;
   [[nodiscard]] size_t scratch_bytes() const;
+  // The QSA scratch (and its score grid) once more: the decode overlap's own (ModelOptions::decode_overlap, Card::qsc_dec).
+  [[nodiscard]] size_t qsa_scratch_bytes() const;
   // One slot's state outside its KV pages, the target's part of a prefix-cache snapshot (Model::snap_pieces: every GDN
   // layer's S and windows, every QSA ring, the PLE ring).
   [[nodiscard]] size_t snapshot_bytes() const;

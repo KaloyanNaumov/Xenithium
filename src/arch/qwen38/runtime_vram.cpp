@@ -53,6 +53,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
               .scratch_bytes = dec.scratch_bytes() + pf.scratch_bytes() + Head::bytes_of(cfg, d.cards, d.buf_rows, opt.head_rescore).card_bytes() +
                                HeadCands::card_bytes(d.vocab_per_card, d.buf_rows)};
   if (dec_owner_rows(opt, d.cards)) v.scratch_bytes += dec_owner_bytes(d).card_bytes();
+  if (opt.decode_overlap) v.scratch_bytes += dec.qsa_scratch_bytes();  // the decode stream's own QSA scratch (Card::qsc_dec)
   if (pf_gdn_owner_on(cfg, opt, d.cards)) v.scratch_bytes += gdn_owner_bytes(d).card_bytes();
   // every expert hot: the cold flags only for the MoE CPU path (cold_vram counts them for the stage and the fetch)
   if (cold_flags_on(cfg, opt, d.cards, false, false)) v.scratch_bytes += page(cold_bytes(cfg, opt, d.cards).cold_flags);
@@ -259,6 +260,14 @@ size_t DecodeBytes::scratch_bytes() const {
   if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;
   sum += buf(ple_emb) + buf(ple_kv) + buf(ple_gated);
   return sum + expert_table;
+}
+
+// The QSA scratch the decode overlap allocates a second time (Card::qsc_dec): what Model's load gives K.qsc.
+size_t DecodeBytes::qsa_scratch_bytes() const {
+  size_t sum = buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
+               buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial) + buf(qsa_score);
+  if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;
+  return sum;
 }
 
 size_t DecodeBytes::snapshot_bytes() const {

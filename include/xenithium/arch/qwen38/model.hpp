@@ -59,6 +59,7 @@
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/memory/kv_resize.hpp"
+#include "xenithium/rt/stream.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/core/kv_offload.hpp"
@@ -238,6 +239,10 @@ struct ModelOptions {
   // Two cards: decode steps of kDecOwnerMinRows rows and more by owner rows, as four cards always run them (dec_owner_rows;
   // server --decode-owner-rows). The same bits as every card running every row; the mixers and sums' copies are halved.
   bool dec_owner_rows_tp2 = false;
+  // The decode overlap (server --decode-overlap): a decode step runs on the cards' second queue (rt/stream.hpp) while a
+  // prefill part runs on the first. The step takes its own QSA scratch (Card::qsc_dec); the Fabric must have its decode
+  // queue. Needs the expert-TP prompt path (ms_.shape.tp). Off: the model is as before.
+  bool decode_overlap = false;
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
@@ -864,6 +869,18 @@ class Model {
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
+  // The decode overlap (ModelOptions::decode_overlap; prefill.cpp). prefill_advance_async is prefill_advance except that a
+  // part that does not end the call is only submitted: it returns false at once and the part runs on the main queues
+  // while the caller runs a decode step inside decode_stream_begin() / decode_stream_end() (every Model call of the step
+  // between them takes the decode queues). prefill_part_wait() ends the part (the host waits for the main queues); every
+  // other prefill call, and the last part of a call, ends a pending part first. A part that cannot overlap (the model has
+  // no decode queue, a diagnostic is on, graphs, the layer-ahead fetch) runs as prefill_advance does.
+  bool decode_overlap() const { return dec_overlap_; }
+  bool prefill_advance_async(int layers);
+  bool prefill_part_pending() const { return pf_part_pending_; }
+  void prefill_part_wait();
+  void decode_stream_begin();
+  void decode_stream_end();
   // Drafts after a prefill: pass 1's last row with `first` as its next token (rerun when
   // that differs from the pick it ran with), then passes 2..depth. Waits.
   // seqs: the decoding sequences of the step the request joins (with both drafters it picks the drafter, mtp_drafts).
@@ -1520,6 +1537,11 @@ class Model {
   core::KvOffloadIo spill_io_;
   std::string model_dir_;  // the checkpoint's folder (the offload index's model tag)
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+  bool pf_uses_slot(int slot) const;  // prefill.cpp: the pending call holds this slot (its own, a lane's or a member's)
+  bool pf_overlap_ok() const;         // prefill.cpp: the pending call's next part may run beside a decode step
+  bool dec_overlap_ = false;          // ModelOptions::decode_overlap with the fabric's decode queues
+  bool pf_part_pending_ = false;      // a part was submitted by prefill_advance_async and not waited yet
+  std::optional<rt::StreamScope> dec_scope_;  // decode_stream_begin..end: this thread submits to the decode queues
   // One sequence slot's host state.
   struct Seq {
     int64_t pos = 0;
