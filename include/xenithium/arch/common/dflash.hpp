@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/core/graph_cache.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
@@ -280,6 +281,7 @@ class DFlash {
   int graphs() const { return graphs_n_; }                                // pass graphs recorded so far
   int graphs_held() const { return static_cast<int>(graphs_.size()); }  // of them still held (at most XEN_DRAFT_GRAPHS)
   int graphs_evicted() const { return graphs_evicted_; }                // the least recently used, dropped at the cap
+  const core::GraphCounts &graph_counts() const { return trail_.counts(core::GraphKind::drafter); }  // recorded / evicted / re-recorded / held
   double graphs_ms() const { return graphs_ms_; }                     // their recording time in all
   void clear_stages() {
     for (double &x : stage_ms_) x = 0;
@@ -394,6 +396,7 @@ class DFlash {
   };
   // at most XEN_DRAFT_GRAPHS (default 96) entries; each holds ~10 MiB of device memory per card
   std::map<GraphKey, Graph> graphs_;
+  core::GraphTrail<GraphKey> trail_;
   // The last pass's graph runs, per card: every launch that reads or writes the pinned words is in one of them. Empty
   // with DFlashOptions::profile, whose passes end with the queues drained.
   std::vector<sycl::event> pass_ev_;

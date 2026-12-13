@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenithium/core/graph_cache.hpp"
 #include "xenithium/core/kv_offload.hpp"
 #include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/core/ple_cache.hpp"
@@ -304,6 +305,8 @@ struct Stats {
   uint64_t finished_by[kFinishKinds] = {};
   LoopSeconds loop_s;           // since start (LoopClock)
   StepHistogram decode_step;    // each decode step's wall time (a speculative verify with its accept, or a plain step)
+  StepHistogram drafter_step;   // each speculative step's drafting pass (the accept's), steps that drafted only
+  GraphCacheInfo graph_cache;   // the recorded step graphs' events by kind (a model without graphs: zeros)
   uint64_t prompt_tokens_computed = 0;  // prompt rows the model prefilled: cached ones not, a recompute after a preemption again
 };
 

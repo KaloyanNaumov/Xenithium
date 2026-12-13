@@ -1043,6 +1043,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
           if (g->second.used < lru->second.used) lru = g;
+        trail_.evicted(core::GraphKind::drafter, lru->first);
         graphs_.erase(lru);
         if (graphs_evicted_++ == 0)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
@@ -1066,6 +1067,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       par_ = p0;
       for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
       it = graphs_.emplace(key, std::move(e)).first;
+      trail_.recorded(core::GraphKind::drafter, key);
       ++graphs_n_;
       graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
     }
@@ -1280,6 +1282,7 @@ void DFlash::flush(int slot, int m) {
 void DFlash::set_wire_bf16(bool on) {
   if (on == wire_bf16_) return;
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // no recorded pass in flight
+  for (const auto &g : graphs_) trail_.evicted(core::GraphKind::drafter, g.first);
   graphs_.clear();
   wire_bf16_ = on;
   for (auto &cd : cards_) cd.wire.bf16 = on;

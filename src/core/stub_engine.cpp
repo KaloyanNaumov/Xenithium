@@ -10,6 +10,7 @@ StubEngine::StubEngine(StubConfig cfg) : cfg_(std::move(cfg)) {
   if (cfg_.script.empty()) cfg_.script.push_back(0);
   cfg_.tokens_per_step = std::clamp(cfg_.tokens_per_step, 1, Event::kMaxTokens);
   stats_.slots = static_cast<uint32_t>(std::max(0, cfg_.slots));
+  stats_.graph_cache = cfg_.graph_cache;
 }
 
 StubEngine::~StubEngine() { stop(); }
@@ -310,6 +311,7 @@ void StubEngine::loop() {
       stats_.requests_finished += finished;
       stats_.running = static_cast<uint32_t>(active_.size());
       if (!prefill_step && generated > 0) stats_.decode_step.observe(cfg_.step_ms * 1e-3);  // the scripted step time
+      if (!prefill_step && generated > 0 && cfg_.drafter_step_ms > 0) stats_.drafter_step.observe(cfg_.drafter_step_ms * 1e-3);
       stats_.ttft.merge(ttft_add);
       stats_.prefill_time.merge(prefill_add);
       stats_.e2e.merge(e2e_add);

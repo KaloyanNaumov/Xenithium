@@ -29,12 +29,14 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "xenithium/core/graph_cache.hpp"
 #include "xenithium/core/expert_exchange.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -948,6 +950,9 @@ class Model {
     if (slot >= 0 && static_cast<size_t>(slot) < han_slot_.size()) han_slot_[static_cast<size_t>(slot)] = on ? 1 : 0;
   }
   const StepTimes &times() const { return t_; }
+  // The graph caches' events (step graphs by decode / verify, the drafter's pass graphs, prompt-call graphs): recorded,
+  // evicted, recorded again after an eviction, held now. Engine thread.
+  core::GraphCacheInfo graph_cache_info() const;
   // Step graphs recorded so far and the host time spent recording + finalizing them (ms).
   int graphs_recorded() const { return graphs_n_; }
   double graph_record_ms() const { return graphs_ms_; }
@@ -1187,6 +1192,7 @@ class Model {
   int pf_graphs_n_ = 0;
   double pf_graphs_ms_ = 0;
   int64_t pf_graphs_replayed_ = 0;
+  core::GraphTrail<PfGraphKey> pf_trail_;  // the prompt-call graphs' events
   // The layer-ahead fetch (ModelOptions::prefill_fetch, prefill.cpp): the lists of cold experts per layer to the cards
   // (as they stand at the call's start), and layer l's fetch into buffer l % 2 on every card (half 0 / 1 / 2 = all).
   void pf_fetch_lists(int m);
@@ -1649,6 +1655,7 @@ class Model {
   void take_hits(bool keep);
   int graphs_n_ = 0;
   double graphs_ms_ = 0;
+  core::GraphTrail<std::tuple<int, int, int, int, int, int64_t>> step_trail_;  // the step graphs' events (kind: seg_rows > 1 = verify)
   int32_t seg_words_[kernels::kMaxSegs * kernels::kSegRec] = {};  // this step's segment records (host build)
   float *lg_host_ = nullptr;    // pinned [cards][Head:kRows][vocab / cards], the host copy of a step's logits
   // logprob_stats, pinned, on first use: the rows' targets the cards' gather reads [buf_rows], and each card's record

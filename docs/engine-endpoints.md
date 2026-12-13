@@ -121,7 +121,12 @@ The cumulative counters and histograms; the events stream gives the same per int
   `prompt_tokens_total` = `prompt_tokens_computed_total` (prefilled by the model) + `prefix_cache_hits_total`
   (continued from the prefix cache); a recompute after a preemption counts as computed again.
 - Histogram `counts` are per bucket, not cumulative; the overflow bucket is `count` minus their sum.
-  `step_seconds` is the wall time of each decode step (a speculative verify with its accept, or a plain step).
+  `step_seconds` is the wall time of each decode step (a speculative verify with its accept, or a plain step);
+  `drafter_step_seconds` the wall time of the drafted pass of each speculative step that drafted (the accept's pass).
+- `graph_cache` holds, per kind (`decode`, `drafter`, `prefill`, `verify`), the recorded step graphs' events:
+  `recorded`, `evicted`, `rerecorded` (recordings of a shape that had been evicted before; counted in `recorded` too) and
+  `resident` (held now). All kinds are present, zeros included; qwen38 fills them (its step, drafter and prompt-call graph
+  caches), other models report zeros.
 - `loop_seconds` splits the step thread's time: prefill calls, copying prefix-cache snapshots back (`restore`), decode
   steps with the loop's bookkeeping (`decode`), and waiting for requests (`idle`). The four add up to its run time.
 - `spec` is `null` without a drafter; `positions[i].accepted` counts the steps whose draft at that position was
@@ -245,7 +250,10 @@ end running requests: whoever drains it stops it (the console's launcher when id
   server got the step's tokens. `xenithium` that is not an object, or a `trace` that is not a boolean, gets 400.
 - `/metrics` adds `xenithium:loop_seconds_total{phase="prefill|restore|decode|idle"}`, the `xenithium:step_seconds`
   histogram, `xenithium:prompt_tokens_computed_total` and, when the decode floor is known, the gauge
-  `xenithium:decode_floor_seconds` (the stats' `decode_floor_ms` in seconds; absent otherwise).
+  `xenithium:decode_floor_seconds` (the stats' `decode_floor_ms` in seconds; absent otherwise), the
+  `xenithium:drafter_step_seconds` histogram, and for every `kind` (`decode`, `drafter`, `prefill`, `verify`; zeros
+  included) the counters `xenithium:graph_recorded_total`, `xenithium:graph_evicted_total`,
+  `xenithium:graph_rerecorded_total` and the gauge `xenithium:graphs_resident`.
 - The Han mask (`XEN_CJK_MASK` 1, off by default): a request may send `cjk_mask` (a boolean, 0 / 1 or one of `true`, `false`,
   `on`, `off`, `yes`, `no`; also inside `vllm_xargs`, as the vLLM line takes it; anything else gets 400 with
   `param: cjk_mask`) and it wins over `XEN_CJK_MASK_DEFAULT`. With `true` the target's picks of that request never take a

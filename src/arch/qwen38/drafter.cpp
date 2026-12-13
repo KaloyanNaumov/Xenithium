@@ -627,6 +627,7 @@ void Model::mtp_record_graph(int pass, int rows, const std::vector<const bf16 *>
       throw GraphRecordError(std::string("qwen38 model: drafter pass graph finalize: ") + x.what());
     }
     M.graphs.emplace(key, std::move(e));
+    M.trail.recorded(core::GraphKind::drafter, key);
     ++M.graphs_n;
     M.graphs_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }

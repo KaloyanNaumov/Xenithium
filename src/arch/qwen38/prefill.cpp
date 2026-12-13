@@ -1400,6 +1400,7 @@ bool Model::pf_record_graph(const PfGraphKey &key, int count) {
     if (G.map.size() >= static_cast<size_t>(kPfGraphsMax)) {  // the least recently replayed prompt-call graph goes
       auto lru = std::min_element(G.map.begin(), G.map.end(), [](const auto &a, const auto &b) { return a.second.used < b.second.used; });
       drain();
+      pf_trail_.evicted(core::GraphKind::prefill, lru->first);
       G.erase(lru);
       ++graphs_evicted_;
     }
@@ -1464,6 +1465,7 @@ bool Model::pf_record_graph(const PfGraphKey &key, int count) {
     }
   }
   ++pf_graphs_n_;
+  pf_trail_.recorded(core::GraphKind::prefill, key);
   pf_graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
 }

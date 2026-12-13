@@ -38,6 +38,10 @@ struct StubConfig {
   AdmissionConfig admission;
   // Sent on every request's last event as the engine's facts of the request (null: none), for tests of what the server does with them.
   std::shared_ptr<const RequestFacts> request_facts;
+  // The stub's graph cache events (a fixed GraphCacheInfo in the stats) and its drafting pass: every decode step observes
+  // drafter_step_ms in Stats::drafter_step (0: none), for tests of what the server exports.
+  GraphCacheInfo graph_cache;
+  double drafter_step_ms = 0;
 };
 
 class StubEngine final : public Engine {

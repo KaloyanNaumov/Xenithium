@@ -6215,7 +6215,11 @@ void test_console_status(const std::string &tokdir) {
   std::string err;
   if (!tok.load(tokdir, err)) return;
   const auto chat = text::open_chat_format("qwen38");
-  core::StubEngine stub(console_stub(tok, 1, 2));
+  core::StubConfig scfg = console_stub(tok, 1, 2);
+  scfg.drafter_step_ms = 1;  // the drafted pass of every decode step
+  scfg.graph_cache.of(core::GraphKind::decode) = {.recorded = 7, .evicted = 3, .rerecorded = 2, .resident = 4};
+  scfg.graph_cache.of(core::GraphKind::drafter) = {.recorded = 5, .evicted = 0, .rerecorded = 0, .resident = 5};
+  core::StubEngine stub(scfg);
   Running r;
   start_server(r, stub, tok, chat.get(), 8, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) {
     cfg.build = "v0.2.0-5-gabc1234-dirty";
@@ -6285,6 +6289,41 @@ void test_console_status(const std::string &tokdir) {
                m.body.find("vllm:prompt_tokens_total{model_name=\"test-model\"}") != std::string::npos &&
                m.body.find("xenithium:decode_floor_seconds") == std::string::npos,
            "console: /metrics adds the loop phases, the step histogram and the computed prompt tokens; the floor stays absent; vllm:* names unchanged");
+  }
+  {  // the test kit's engine series (W6-6): every name, its type and its labels, zeros included; the stub's numbers flow through
+    const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 30);
+    bool shape = true;
+    for (const char *name : {"xenithium:graph_recorded_total", "xenithium:graph_evicted_total", "xenithium:graph_rerecorded_total"}) {
+      shape = shape && m.body.find(std::string("# TYPE ") + name + " counter\n") != std::string::npos;
+      for (const char *kind : {"decode", "drafter", "prefill", "verify"})
+        shape = shape && m.body.find(std::string(name) + "{model_name=\"test-model\",kind=\"" + kind + "\"} ") != std::string::npos;
+    }
+    shape = shape && m.body.find("# TYPE xenithium:graphs_resident gauge\n") != std::string::npos;
+    for (const char *kind : {"decode", "drafter", "prefill", "verify"})
+      shape = shape && m.body.find(std::string("xenithium:graphs_resident{model_name=\"test-model\",kind=\"") + kind + "\"} ") != std::string::npos;
+    const bool flows =
+        m.body.find("xenithium:graph_recorded_total{model_name=\"test-model\",kind=\"decode\"} 7\n") != std::string::npos &&
+        m.body.find("xenithium:graph_evicted_total{model_name=\"test-model\",kind=\"decode\"} 3\n") != std::string::npos &&
+        m.body.find("xenithium:graph_rerecorded_total{model_name=\"test-model\",kind=\"decode\"} 2\n") != std::string::npos &&
+        m.body.find("xenithium:graphs_resident{model_name=\"test-model\",kind=\"decode\"} 4\n") != std::string::npos &&
+        m.body.find("xenithium:graph_recorded_total{model_name=\"test-model\",kind=\"drafter\"} 5\n") != std::string::npos &&
+        m.body.find("xenithium:graph_recorded_total{model_name=\"test-model\",kind=\"verify\"} 0\n") != std::string::npos &&
+        m.body.find("xenithium:graph_evicted_total{model_name=\"test-model\",kind=\"prefill\"} 0\n") != std::string::npos;
+    const bool drafter =
+        m.body.find("# TYPE xenithium:drafter_step_seconds histogram\n") != std::string::npos &&
+        m.body.find("xenithium:drafter_step_seconds_bucket{model_name=\"test-model\",le=\"0.001\"}") != std::string::npos &&
+        m.body.find("xenithium:drafter_step_seconds_bucket{model_name=\"test-model\",le=\"+Inf\"}") != std::string::npos &&
+        m.body.find("xenithium:drafter_step_seconds_sum{model_name=\"test-model\"} ") != std::string::npos &&
+        m.body.find("xenithium:drafter_step_seconds_count{model_name=\"test-model\"} 0\n") == std::string::npos &&
+        m.body.find("xenithium:drafter_step_seconds_count{model_name=\"test-model\"} ") != std::string::npos;
+    const json::Value sv = json_of(raw_call(port, "GET", "/xenithium/v1/stats"));
+    const json::Value *gc = sv.get_object("graph_cache");
+    const json::Value *gd = gc ? gc->get_object("decode") : nullptr;
+    const json::Value *dh = sv.get_object("histograms") ? sv.get_object("histograms")->get_object("drafter_step_seconds") : nullptr;
+    expect(shape && flows && drafter && gd && num_at(*gd, {"recorded"}) == 7 && num_at(*gd, {"rerecorded"}) == 2 && num_at(*gd, {"resident"}) == 4 &&
+               dh && num_at(*dh, {"count"}) > 0,
+           "console: /metrics carries xenithium:drafter_step_seconds and xenithium:graph_{recorded,evicted,rerecorded}_total / graphs_resident{kind}, zeros included, "
+           "and the stub's counters flow through (/metrics and GET /xenithium/v1/stats)");
   }
   {
     const json::Value v = json_of(raw_call(port, "GET", "/v1/models/test-model"));
