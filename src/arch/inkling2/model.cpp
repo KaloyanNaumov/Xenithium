@@ -24,12 +24,14 @@
 #include <thread>
 #include <vector>
 
+#include <sycl/ext/intel/esimd.hpp>
 #include <sycl/sycl.hpp>
 
 #include "weights.hpp"
 #include "xenithium/kernels/inkling2_trace.hpp"
 #include "xenithium/arch/inkling2/walk.hpp"
 #include "xenithium/kernels/attention/inkling2.hpp"
+#include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/gemm/block_scaled.hpp"
 #include "xenithium/kernels/head/inkling2.hpp"
 #include "xenithium/kernels/moe/inkling2.hpp"
@@ -42,6 +44,7 @@ namespace xenithium::arch::inkling2 {
 namespace {
 
 namespace sx = sycl::ext::oneapi::experimental;
+namespace esimd = sycl::ext::intel::esimd;
 
 using kernels::RefDims;
 using kernels::RefLayerWeights;
@@ -93,15 +96,21 @@ class HostModel final : public Model {
 // that one launch increments at the start of each forward call, k = 2 x visit (+1 after the MoE). A replayed graph
 // keeps k and reads the step word, so the tags stay correct. Parity = k & 1: a rank writes parity p of exchange k + 2
 // only after it read the peer's exchange k + 1, which the peer sent after it had read exchange k.
-// A poll that does not see its tag after kTp2SpinLimit loads sets the error word and continues: no GPU hang.
+// The inboxes are stored and polled L1/L2-uncached with plain block loads and a system fence per poll, as the two-card
+// mailbox of the other models (kernels/comm/mailbox_esimd.hpp); no other path polls host USM through SYCL atomics.
+// A wait past the step bound (T <= 8) or the prompt bound (kernels/comm/wait_bound.hpp) sets the error word; a sum that
+// finds the error word set only pushes. So a lost exchange ends the call in seconds and run() throws, instead of a GPU
+// spin that outlives the process (the kill then tears the VM down under queued copies: an xe copy-engine fault).
 struct Tp2Mail {
   int rank = 0;
   uint64_t *own = nullptr, *peer = nullptr;  // host USM inboxes
   uint32_t *step = nullptr, *error = nullptr;  // device words of this rank
   size_t parity_words = 0;                     // max_rows x E
 };
-constexpr uint32_t kTp2SpinLimit = 1u << 26;
-constexpr int kTp2Items = 1024, kTp2Group = 64;  // one launch's items: few enough to be resident on both cards
+constexpr auto kTp2Uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+                                          esimd::alignment<64>};
+constexpr int kTp2Block = 16;     // 64-bit words per load and store (128 bytes)
+constexpr int kTp2Threads = 256;  // one launch's threads: few enough to be resident on both cards
 
 class I2Tp2TickK;
 class I2Tp2SumK;
@@ -112,27 +121,41 @@ void tp2_tick(sycl::queue &q, const Tp2Mail &m) {
   q.single_task<I2Tp2TickK>([=] { *step += 1u; });
 }
 
-// part FP32 [n]: this rank's partial on entry, the rank sum on exit.
-void tp2_sum(sycl::queue &q, const Tp2Mail &m, size_t n, float *part, uint32_t k) {
-  using sys_ref = sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::system, sycl::access::address_space::global_space>;
+// part FP32 [T][E]: this rank's partial on entry, the rank sum on exit. Word i of an inbox: (tag << 32) | FP32 bits.
+void tp2_sum(sycl::queue &q, const Tp2Mail &m, int T, int E, float *part, uint32_t k) {
+  const size_t n = static_cast<size_t>(T) * static_cast<size_t>(E), blocks = n / kTp2Block;
+  if (n % kTp2Block || m.parity_words % kTp2Block) throw std::runtime_error("inkling2: the TP2 sum takes rows of a multiple of 16 values");
   uint64_t *const own = m.own + (k & 1u) * m.parity_words, *const peer = m.peer + (k & 1u) * m.parity_words;
   const uint32_t *step = m.step;
   uint32_t *error = m.error;
-  q.parallel_for<I2Tp2SumK>(sycl::nd_range<1>(kTp2Items, kTp2Group), [=](sycl::nd_item<1> it) {
-    const uint64_t tag = static_cast<uint64_t>(*step * 256u + k) << 32;
-    const size_t i0 = it.get_global_id(0);
-    for (size_t i = i0; i < n; i += kTp2Items) sys_ref(peer[i]).store(tag | sycl::bit_cast<uint32_t>(part[i]));
-    for (size_t i = i0; i < n; i += kTp2Items) {
-      sys_ref box(own[i]);
-      uint64_t w = box.load();
-      for (uint32_t spin = 0; (w & 0xffffffff00000000ull) != tag; ++spin) {
-        if (spin == kTp2SpinLimit) {
-          *error = 1u;
+  const uint64_t wait = T <= 8 ? kernels::step_wait_ticks() : kernels::prompt_wait_ticks();
+  q.parallel_for<I2Tp2SumK>(sycl::range<1>(kTp2Threads), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    const uint32_t tag = *step * 256u + k;
+    for (size_t b = id[0]; b < blocks; b += kTp2Threads) {
+      esimd::simd<float, kTp2Block> mine = esimd::block_load<float, kTp2Block>(part + b * kTp2Block);
+      esimd::simd<uint32_t, 2 * kTp2Block> words;
+      words.template select<kTp2Block, 2>(0) = mine.template bit_cast_view<uint32_t>().read();
+      words.template select<kTp2Block, 2>(1) = tag;
+      esimd::block_store<uint32_t, 2 * kTp2Block>(reinterpret_cast<uint32_t *>(peer + b * kTp2Block), words, kTp2Uc);
+    }
+    bool late = error[0] != 0u;  // an earlier sum of this call timed out: push, do not wait again
+    const uint64_t t0 = esimd::rdtsc();
+    for (size_t b = id[0]; b < blocks; b += kTp2Threads) {
+      const uint32_t *box = reinterpret_cast<const uint32_t *>(own + b * kTp2Block);
+      esimd::simd<uint32_t, 2 * kTp2Block> got = esimd::block_load<uint32_t, 2 * kTp2Block>(box, kTp2Uc);
+      while (!late && (got.template select<kTp2Block, 2>(1) != tag).any()) {
+        if (esimd::rdtsc() - t0 > wait) {
+          error[0] = 1u;
+          late = true;
           break;
         }
-        w = box.load();
+        esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
+        got = esimd::block_load<uint32_t, 2 * kTp2Block>(box, kTp2Uc);
       }
-      part[i] = part[i] + sycl::bit_cast<float>(static_cast<uint32_t>(w));
+      esimd::simd<float, kTp2Block> sum = esimd::block_load<float, kTp2Block>(part + b * kTp2Block);
+      esimd::simd<uint32_t, kTp2Block> theirs = got.template select<kTp2Block, 2>(0);
+      sum += theirs.template bit_cast_view<float>().read();  // own + peer: FP32 addition commutes, both ranks get the same bits
+      esimd::block_store<float, kTp2Block>(part + b * kTp2Block, sum);
     }
   });
 }
@@ -598,7 +621,7 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
     kernels::i2_q8_output(q, T, att_, QD, L.wo, conv, res_);
   } else {
     kernels::i2_q8_projection(q, T, att_, QD, L.wo, E, oraw_, E);
-    if (tp2) tp2_sum(q, rank_.mail, static_cast<size_t>(T) * E, oraw_, xk);  // O partials: rank0 + rank1
+    if (tp2) tp2_sum(q, rank_.mail, T, E, oraw_, xk);  // O partials: rank0 + rank1
     kernels::i2_conv_update(q, T, pos, device_pos, E, oraw_, L.attn_post_conv, S.hist_a, v.boundary ? nullptr : h, res_);
   }
 
@@ -610,7 +633,7 @@ void DeviceModel::run_visit(const Visit &v, int T, int64_t pos, const int *devic
   const bool fused = T <= 8 && !tp2;
   kernels::i2_experts_tiled(q, T, x_, route_ids_, route_w_, L.experts, L.expert_stride, L.type, E, f_, d_.topk,
                             fused ? out : msum_, expert_scratch_, d_.experts, fused ? ffn_post : kernels::I2ConvEpilogue{});
-  if (tp2) tp2_sum(q, rank_.mail, static_cast<size_t>(T) * E, msum_, xk + 1);  // expert partials: rank0 + rank1
+  if (tp2) tp2_sum(q, rank_.mail, T, E, msum_, xk + 1);  // expert partials: rank0 + rank1
   if (!fused) kernels::i2_conv_update(q, T, pos, device_pos, E, msum_, L.ffn_post_conv, S.hist_m, res_, out);
 }
 
