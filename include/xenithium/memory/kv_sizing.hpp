@@ -41,6 +41,16 @@ inline int64_t kv_keep_free_bytes(double reserve_gib, double extra_gib, int64_t 
   return std::max(static_cast<int64_t>((reserve_gib + extra_gib) * kKvGiB), graph_room);
 }
 
+// The pool a grow back to a size the pool already held may reach: the same measure as the pool's sizing, but with only
+// `floor_bytes` kept free (the room a graph recording keeps, not the reserve and the layout margin), and never past `peak`
+// (the largest pool held so far). 0 when the cards cannot hold even that.
+inline int64_t kv_regrow_pages(std::span<const KvCard> cards, double utilization, int64_t floor_bytes, int64_t peak) {
+  int64_t fit = INT64_MAX;
+  for (const auto &c : cards) fit = std::min(fit, kv_pages_for_card(c, utilization, floor_bytes));
+  if (cards.empty()) fit = 0;
+  return std::max<int64_t>(0, std::min(fit, peak));
+}
+
 enum class KvPoolSource : uint8_t {
   measured,         // the cards' free memory under the ceiling
   override_tokens,  // --kv-pool-tokens N: no measurement, the ceiling does not apply

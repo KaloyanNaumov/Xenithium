@@ -159,6 +159,29 @@ void test_plan() {
 
 // ---- the pieces -----------------------------------------------------------------------------------------------------------
 
+// The way back to a size the pool held (X-KV): not held to the keep-free floor, only to the memory and the graphs' room.
+void test_regrow() {
+  mem::KvResizeState st = state(8192, 0, 6000);  // booted at 16384 once; the keep-free floor allows 6000 now
+  st.regrow = 0;
+  expect(mem::plan_kv_resize(st, ask(16384)).verdict == mem::KvResizeVerdict::refused, "regrow: unknown (0) keeps the fit's refusal");
+  st.regrow = 16384;
+  const mem::KvResizePlan back = mem::plan_kv_resize(st, ask(16384));
+  expect(back.verdict == mem::KvResizeVerdict::grow && back.pages == 16384, "regrow: back to the size the pool held is allowed past the fit");
+  expect(mem::plan_kv_resize(st, ask(20000)).verdict == mem::KvResizeVerdict::refused, "regrow: a size the pool never held keeps the fit (the regrow reach is the peak)");
+  mem::KvResizeAsk fit;
+  fit.kind = mem::KvResizeAsk::Kind::fit;
+  expect(mem::plan_kv_resize(st, fit).pages == 16384, "regrow: kv.fit takes the way back too");
+  st.regrow = 12000;  // less of it is free now: partial lands there
+  expect(mem::plan_kv_resize(st, ask(16384, true)).pages == 12000, "regrow: partial lands on what is free of it");
+  const mem::KvCard c[] = {{32 * kGiB, 72 * kMiB, 100 * kGiB / 10, 352 * 1024}};
+  const int64_t room = 64 * kMiB;
+  expect(mem::kv_regrow_pages(c, 1.0, room, 1000000) == (72 * kMiB + 100 * kGiB / 10 - room) / (352 * 1024), "regrow: pages from free + committed less only the graphs' room");
+  expect(mem::kv_regrow_pages(c, 1.0, room, 100) == 100 && mem::kv_regrow_pages(c, 1.0, 100 * kGiB, 1000000) == 0, "regrow: never past the peak, 0 when nothing fits");
+  expect(mem::kv_graph_free(500, 0, 0) == 500 && mem::kv_graph_free(2500, 2000, 500) == 500 && mem::kv_graph_free(2480, 2000, 500) == 500 - 20 + 20 && mem::kv_graph_free(600, 2000, 500) == 500 &&
+             mem::kv_graph_free(300, 2000, 500) == 300,
+         "graph free: the memory a shrink gave back is not free for a recording; what a tenant or a recording took has left the count; below the base nothing is held");
+}
+
 void test_kv_pages_shrink() {
   KvPages p(4, 4, 24, true);  // 4 slots x 4 pages, a pool of 24
   expect(p.reserve(0, 3 * 64) && p.reserve(1, 4 * 64) && p.reserve(2, 2 * 64), "shrink: three sequences hold 9 pages");
@@ -283,6 +306,174 @@ void test_pool_protocol() {
   expect(resize(16) && region.committed_bytes() <= 16 * per_page + 8 * kMiB, "protocol: after the sequences go, a shrink to 16 leaves at most one chunk mapped past the pool");
   expect(resize(128) && kp.pool_pages() == 128 && region.committed(0, 128 * per_page) && kp.reserve(3, 16 * 64) && kp.free_tokens() == (128 - 16) * 64,
          "protocol: grown again to the whole reservation, every page usable");
+}
+
+
+// ---- shrink / fit cycles over the real pieces (X-KV) ---------------------------------------------------------------------
+// One card as Model sees it: arrays of VmmRegions (per-page bytes differ, granule 2 MiB, chunks scaled down), a backend whose
+// budget is the card's VRAM less what is not KV, a page pool, and the sizing and plan the engine runs. free is the card's
+// budget less the physical objects (what sysman reports).
+struct SimCard {
+  static constexpr size_t G = 2 * kMiB, kChunk = 16 * kMiB;
+  static constexpr int64_t kGraphRoom = 64 * kMiB, kGraphStep = 4 * kMiB;
+  int64_t total, other;  // card VRAM, bytes in use that are not KV
+  std::shared_ptr<rt::HostVmm> be;
+  std::vector<std::unique_ptr<rt::VmmRegion>> reg;
+  std::vector<size_t> pp;  // bytes per page of each array
+  int64_t most;
+  double util;
+  int64_t reserve;
+  bool fixed;  // false: the base's behaviour (no way back past the keep-free floor, graphs count the card's raw free memory)
+  int64_t peak = 0, hold = 0, hold_base = 0;
+  KvPages kp;
+  SimCard(int64_t total_, int64_t other_, int64_t most_, int pool0, double util_, int64_t reserve_, const std::vector<size_t> &per_page, bool fixed_)
+      : total(total_), other(other_), be(std::make_shared<rt::HostVmm>(G, static_cast<size_t>(total_ - other_))), pp(per_page), most(most_), util(util_),
+        reserve(reserve_), fixed(fixed_), kp(4, static_cast<int>(most_ / 4), pool0, true) {
+    for (size_t p : pp) {
+      reg.push_back(std::make_unique<rt::VmmRegion>(be, static_cast<size_t>(most) * p, kChunk));
+      reg.back()->commit(0, static_cast<size_t>(pool0) * p);
+    }
+    peak = pool0;
+  }
+  int64_t page_bytes() const {
+    int64_t n = 0;
+    for (size_t p : pp) n += static_cast<int64_t>(p);
+    return n;
+  }
+  int64_t committed() const {  // Model::kv_phys_bytes
+    int64_t n = 0;
+    for (size_t i = 0; i < reg.size(); ++i) n += static_cast<int64_t>(reg[i]->committed_in(0, static_cast<size_t>(most) * pp[i]));
+    return n;
+  }
+  int64_t free_bytes() const { return total - other - static_cast<int64_t>(be->physical_used()); }
+  mem::KvResizeState state() {  // Model::kv_resize_state
+    mem::KvResizeState st;
+    st.pool = kp.pool_pages(), st.high_water = kp.high_water(), st.least = kp.slot_pages(), st.most = most;
+    const mem::KvCard c[] = {{total, free_bytes(), committed(), page_bytes()}};
+    mem::KvSizingRequest rq;
+    rq.utilization = util, rq.reserve_bytes = mem::kv_keep_free_bytes(static_cast<double>(reserve) / kGiB, 0, 96 * kMiB), rq.min_pages = 1, rq.max_pages = most;
+    st.fit = mem::size_kv_pool(c, rq).pages;
+    peak = std::max<int64_t>(peak, kp.pool_pages());
+    if (fixed && peak > st.pool) st.regrow = mem::kv_regrow_pages(c, util, kGraphRoom, std::min(peak, most));
+    return st;
+  }
+  void hold_update() {  // Model::kv_hold_update
+    const int64_t h = std::max<int64_t>(0, peak - kp.pool_pages()) * page_bytes();
+    hold = fixed ? h : 0, hold_base = free_bytes() - h;
+  }
+  bool resize_to(int pages) {  // Model::kv_resize_to
+    const int cur = kp.pool_pages();
+    if (pages == cur) return true;
+    if (pages > cur) {
+      try {
+        for (size_t i = 0; i < reg.size(); ++i) reg[i]->commit(0, static_cast<size_t>(pages) * pp[i]);
+      } catch (const std::exception &) {
+        return false;
+      }
+      if (!kp.grow(pages)) return false;
+    } else {
+      if (!kp.shrink(pages)) return false;
+      for (size_t i = 0; i < reg.size(); ++i) reg[i]->release(static_cast<size_t>(pages) * pp[i], static_cast<size_t>(most) * pp[i]);
+    }
+    peak = std::max<int64_t>(peak, pages);
+    hold_update();
+    return true;
+  }
+  mem::KvResizeResult run(const mem::KvResizeAsk &a) {  // BatchEngine::kv_resize_now
+    mem::KvResizeResult r;
+    const mem::KvResizePlan plan = mem::plan_kv_resize(state(), a);
+    r.verdict = mem::kv_resize_verdict_name(plan.verdict);
+    r.blocks_before = kp.pool_pages();
+    r.reason = plan.reason;
+    if (plan.verdict == mem::KvResizeVerdict::refused) return r;
+    r.ok = plan.verdict == mem::KvResizeVerdict::unchanged || resize_to(static_cast<int>(plan.pages));
+    r.blocks_after = kp.pool_pages();
+    return r;
+  }
+  // First-use graph recordings (Model::graph_room): each takes kGraphStep of the card while the free count it sees holds the
+  // room; below it the least recently used graph is replaced and nothing more is taken.
+  int64_t record_graphs(int64_t demand) {
+    int64_t took = 0;
+    while (demand > 0) {
+      const double f = mem::kv_graph_free(static_cast<double>(free_bytes()) / kMiB, static_cast<double>(hold) / kMiB, static_cast<double>(hold_base) / kMiB);
+      if (f < static_cast<double>(kGraphRoom / kMiB) || free_bytes() < kGraphStep) break;
+      be->create(static_cast<size_t>(kGraphStep));
+      took += kGraphStep, demand -= kGraphStep;
+    }
+    return took;
+  }
+};
+
+// A pool the way the boot commit leaves it: grown until `left` bytes are free (below the keep-free floor a fit keeps).
+int boot_pool_leaving(SimCard &c, int64_t left) {
+  int pages = c.kp.pool_pages();
+  while (true) {
+    const int next = pages + 1;
+    int64_t need = 0;
+    for (size_t i = 0; i < c.reg.size(); ++i) need += static_cast<int64_t>(c.reg[i]->round_up(static_cast<size_t>(next) * c.pp[i]) - c.reg[i]->committed_in(0, static_cast<size_t>(c.most) * c.pp[i]));
+    if (next > c.most || c.free_bytes() - std::max<int64_t>(need, 0) < left) break;
+    if (!c.resize_to(next)) break;
+    pages = next;
+  }
+  return pages;
+}
+
+std::vector<size_t> sim_arrays() {  // 19 arrays of different page sizes (none a granule multiple)
+  std::vector<size_t> pp;
+  for (int i = 0; i < 19; ++i) pp.push_back(static_cast<size_t>(1000 + 760 * i));
+  return pp;
+}
+
+// W4 on a card: the pool booted past what a fit keeps free (72 MiB left, the keep-free floor is 384 MiB), shrinks to half, and
+// the way back to the boot pool must be open; shrink / fit cycles, with the graphs a load records into what is free, must
+// land on one pool.
+void run_cycles(bool fixed, std::vector<int> &lands, int &boot_pool, bool &back_ok, std::string &back_why) {
+  SimCard c(2 * kGiB, 0, 8192, 2048, 1.0, 3 * kGiB / 8, sim_arrays(), fixed);
+  c.other = c.total - static_cast<int64_t>(c.be->physical_used()) - 1 * kGiB;
+  boot_pool = boot_pool_leaving(c, 72 * kMiB);
+  c.record_graphs(24 * kMiB);  // the load's first requests (the room is 64 MiB: they stop at it)
+  mem::KvResizeAsk shrink, fit, back;
+  shrink.blocks = boot_pool / 2;
+  fit.kind = mem::KvResizeAsk::Kind::fit;
+  back.blocks = boot_pool;
+  const mem::KvResizeResult s0 = c.run(shrink);
+  c.record_graphs(40 * kMiB);  // c4 under the shrunk pool
+  const mem::KvResizeResult g0 = c.run(back);
+  back_ok = s0.ok && g0.ok && c.kp.pool_pages() == boot_pool;
+  back_why = g0.verdict + ": " + g0.reason;
+  if (!back_ok && g0.verdict == "refused") c.run(fit);  // as W4: kv.fit takes what the keep-free floor allows
+  lands.clear();
+  for (int i = 0; i < 5; ++i) {
+    c.run(shrink);
+    c.record_graphs(40 * kMiB);
+    c.run(fit);
+    lands.push_back(c.kp.pool_pages());
+  }
+}
+
+void test_shrink_fit_cycles() {
+  std::vector<int> lb, lf;
+  int bootb = 0, bootf = 0;
+  bool okb = false, okf = false;
+  std::string whyb, whyf;
+  run_cycles(false, lb, bootb, okb, whyb);
+  run_cycles(true, lf, bootf, okf, whyf);
+  auto join = [](const std::vector<int> &v) {
+    std::string s;
+    for (int x : v) s += (s.empty() ? "" : " ") + std::to_string(x);
+    return s;
+  };
+  std::printf("  base:  boot %d, back to boot: %s (%s); fit cycles land on %s\n", bootb, okb ? "ok" : "REFUSED", whyb.c_str(), join(lb).c_str());
+  std::printf("  fixed: boot %d, back to boot: %s (%s); fit cycles land on %s\n", bootf, okf ? "ok" : "REFUSED", whyf.c_str(), join(lf).c_str());
+  expect(bootb == bootf && bootb > 2048, "cycles: the card boots at " + std::to_string(bootf) + " pages with the pool past the keep-free floor (72 MiB left)");
+  expect(!okb, "cycles, base behaviour: a shrink, then a resize back to the boot pool is refused (" + whyb + ")");
+  expect(okf, "cycles: a shrink, then a resize back to the boot pool succeeds (" + whyf + ")");
+  bool drift = lb.size() > 1;
+  for (size_t i = 1; i < lb.size(); ++i) drift = drift && lb[i] < lb[i - 1];
+  expect(drift, "cycles, base behaviour: every shrink + fit lands lower (" + join(lb) + "): the graphs recorded into the memory the shrink gave back");
+  bool stable = !lf.empty();
+  for (int v : lf) stable = stable && v == bootf;
+  expect(stable, "cycles: every shrink + fit lands on the boot pool " + std::to_string(bootf) + " (" + join(lf) + ")");
 }
 
 // ---- the engine ---------------------------------------------------------------------------------------------------------
@@ -487,10 +678,12 @@ int main() {
   test_sizing_tp2_qfn();
   test_grow_keeps_graph_room();
   test_plan();
+  test_regrow();
   test_kv_pages_shrink();
   test_vmm_release();
   test_lend_relayout();
   test_pool_protocol();
+  test_shrink_fit_cycles();
   test_engine();
   test_engine_fixed();
   std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "all passed", g_failures);

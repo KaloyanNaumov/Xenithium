@@ -1776,7 +1776,22 @@ memory::KvResizeState Model::kv_resize_state() {
   rq.min_pages = 1;
   rq.max_pages = st.most;
   st.fit = memory::size_kv_pool(cards, rq).pages;
+  // the way back to a size the pool ran at: the memory it gave back, with the graphs' room kept (the boot pool was sized once with
+  // whatever the cards had left, and graphs recorded since sit where the shrink freed room)
+  kv_peak_pages_ = std::max(kv_peak_pages_, kvp_.pool_pages());
+  if (kv_peak_pages_ > st.pool) st.regrow = memory::kv_regrow_pages(cards, opt_.gpu_memory_utilization, static_cast<int64_t>(kGraphRoomMiB * 1048576.0), std::min<int64_t>(kv_peak_pages_, st.most));
   return st;
+}
+
+// After a resize: what the pool gave back below the largest pool it held stays out of a graph recording's free count
+// (kv_hold_mib_, memory::kv_graph_free), measured when the pool moved.
+void Model::kv_hold_update() {
+  for (int c = 0; c < nc_; ++c) {
+    const auto v = l0::vram_state(loader_->info(fab_.rank_index(static_cast<size_t>(c))));
+    const double hold = v.ok ? std::max(0.0, static_cast<double>(kv_peak_pages_ - kvp_.pool_pages())) * static_cast<double>(kv_page_bytes(c)) / 1048576.0 : 0.0;
+    kv_hold_mib_[c] = hold;
+    kv_hold_base_mib_[c] = v.ok ? static_cast<double>(v.free) / 1048576.0 - hold : 0.0;
+  }
 }
 
 // The physical memory above the pool's `pages` goes back, whole chunks of every array on every card (the device work on it is
@@ -1836,7 +1851,9 @@ Model::KvResizeOutcome Model::kv_resize_to(int pages) {
       o.released_bytes = kv_pool_release(pages);
     }
     kv_committed_pages_ = pages;
+    kv_peak_pages_ = std::max(kv_peak_pages_, pages);
     for (int c = 0; c < nc_; ++c) kv_bytes_[c] = static_cast<size_t>(pages) * kv_page_bytes(c);
+    kv_hold_update();
     if (lend) lend_relayout(pages);
   } catch (const std::exception &e) {
     o.reason = std::string("the resize failed: ") + e.what();
@@ -2517,7 +2534,7 @@ double Model::vram_free_mib() const {
   for (int c = 0; c < nc_ && loader_; ++c) {
     const auto v = l0::vram_state(loader_->info(fab_.rank_index(static_cast<size_t>(c))));  // TP1 on card 1
     if (!v.ok) return -1;
-    const double m = static_cast<double>(v.free) / 1048576.0;
+    const double m = memory::kv_graph_free(static_cast<double>(v.free) / 1048576.0, kv_hold_mib_[c], kv_hold_base_mib_[c]);
     f = f < 0 ? m : std::min(f, m);
   }
   return f;

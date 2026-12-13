@@ -9,6 +9,9 @@
 //   2. a grow is limited by what the cards hold under --gpu-memory-utilization and the reserve (memory/kv_sizing.hpp, measured
 //      at the time of the call): more is refused, or, with `partial`, grown as far as it fits.
 //   3. `fit` is a grow to everything the cards hold now (never a shrink): the pool takes back what a tenant gave up.
+//      A grow back to a size the pool already ran at (`regrow`: the largest pool it held, as far as the memory it gave back is
+//      still free) is not held to the keep-free floor: the pool held those pages at boot with whatever the cards then left, and
+//      the floor guards growth past that.
 //   4. the pool never goes below one context (`least`) nor above slots x context (`most`).
 // plan_kv_resize decides what to do from the numbers; the model does it (commit / release of the physical pages, the page
 // pool, the lend layout) and the engine reports the result.
@@ -34,6 +37,8 @@ struct KvResizeState {
   int64_t least = 1;       // one context
   int64_t most = 0;        // slots x context: the reservation
   int64_t fit = 0;         // the pool the cards could hold now under the ceiling and the reserve (>= pool when memory is free)
+  int64_t regrow = 0;      // the pool the cards hold again of a size it ran at before (<= that size): free memory under the ceiling,
+                           // the graphs' room alone kept (memory/kv_sizing.hpp kv_regrow_pages); 0 = not known
 };
 
 enum class KvResizeVerdict : uint8_t { unchanged, grow, shrink, refused };
@@ -65,7 +70,8 @@ inline KvResizePlan plan_kv_resize(const KvResizeState &s, const KvResizeAsk &a)
     p.reason = std::move(why);
     return p;
   };
-  int64_t want = a.kind == KvResizeAsk::Kind::fit ? std::max(s.pool, std::min(s.fit, most)) : a.blocks;
+  const int64_t reach = std::max(s.fit, s.regrow);  // what a grow may take: the fit, or the way back to a size held before
+  int64_t want = a.kind == KvResizeAsk::Kind::fit ? std::max(s.pool, std::min(reach, most)) : a.blocks;
   if (a.kind == KvResizeAsk::Kind::blocks) {
     if (want < least)
       return refuse("below one context: the pool holds at least " + std::to_string(least) + " blocks, " + std::to_string(want) + " asked");
@@ -80,11 +86,11 @@ inline KvResizePlan plan_kv_resize(const KvResizeState &s, const KvResizeAsk &a)
     return p;
   }
   if (want > s.pool) {
-    if (want > s.fit) {
-      if (!a.partial || s.fit <= s.pool)
-        return refuse(std::to_string(want) + " blocks asked, the cards hold " + std::to_string(std::max(s.fit, s.pool)) +
+    if (want > reach) {
+      if (!a.partial || reach <= s.pool)
+        return refuse(std::to_string(want) + " blocks asked, the cards hold " + std::to_string(std::max(reach, s.pool)) +
                       " under the utilization ceiling and the reserve");
-      want = s.fit;
+      want = reach;
       p.partial = true;
       p.reason = "grown to what the cards hold: " + std::to_string(want) + " blocks";
     }
@@ -105,6 +111,16 @@ inline KvResizePlan plan_kv_resize(const KvResizeState &s, const KvResizeAsk &a)
   p.verdict = KvResizeVerdict::shrink;
   p.pages = want;
   return p;
+}
+
+// The VRAM a first-use graph recording may count as free while the pool is smaller than it was: the memory the pool gave back
+// stays the pool's (a graph recorded into it would be the pool's next refusal). `free` is what the card reports, `hold` what the
+// pool gave back, `base` what the card had free without it (free less hold, measured when the pool moved). What a tenant took
+// of it, or a recording, has already left `free`, so the hold is what is still there: the recording sees `base`, as it did
+// before the shrink. MiB, any unit as long as the three agree.
+inline double kv_graph_free(double free, double hold, double base) {
+  if (hold <= 0) return free;
+  return free - std::clamp(free - base, 0.0, hold);
 }
 
 // What the engine reports of a resize (and /runtime_control answers).
