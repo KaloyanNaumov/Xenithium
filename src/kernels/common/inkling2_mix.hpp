@@ -109,31 +109,35 @@ inline const float *state_row(const I2MixInputs &s, int i) SYCL_ESIMD_FUNCTION {
 
 inline void mix_to_slm(int item, size_t base, const float *query, I2MixInputs state, int n_states,
                        float inv_sqrt_e, float *save_last) SYCL_ESIMD_FUNCTION {
-  if (item == 0) {
-    vf ss(0.f);
-    for (int c = 0; c < width; c += kW) {
-      const vf v = i2dev::read_row<kW>(state_row(state, n_states - 1) + base + c);
-      ss += v * v;
+  // Each item: the dots of its columns with every state (the last one raw) and the square sum of the last state's
+  // columns. The partials meet in SLM (the message area, free until the controller) and every item adds them in item
+  // order, so a row's scores do not depend on T.
+  esimd::simd<float, 16> part(0.f);
+  for (int j = 0; j < n_states; ++j) {
+    const float *src = state_row(state, j) + base;
+    const bool last = j == n_states - 1;
+    vf a(0.f), ss(0.f);
+    for (int c = item * kW; c < width; c += wg * kW) {
+      const vf x = last ? i2dev::read_row<kW>(src + c) : esimd::block_load<float, kW>(src + c);
+      a += esimd::block_load<float, kW>(query + c) * x;
+      if (last) ss += x * x;
     }
-    esimd::slm_scalar_store<float>(scale_off, rms_scale(esimd::reduce<float>(ss, std::plus<>()), 1.f / width));
+    part[j] = esimd::reduce<float>(a, std::plus<>());
+    if (last) part[kI2MixMaxStates] = esimd::reduce<float>(ss, std::plus<>());
   }
+  esimd::slm_block_store<float, 16>(message_off + static_cast<uint32_t>(item) * 64, part);
   esimd::barrier();
-  const float scale = esimd::slm_scalar_load<float>(scale_off);
+  esimd::simd<float, 16> total(0.f);
+  for (int i = 0; i < wg; ++i) total += esimd::slm_block_load<float, 16>(message_off + static_cast<uint32_t>(i) * 64);
+  const float scale = rms_scale(total[kI2MixMaxStates], 1.f / width);
+  const esimd::simd<int32_t, kI2MixMaxStates> lane(0, 1);
+  esimd::simd<float, kI2MixMaxStates> scores = total.template select<kI2MixMaxStates, 1>(0) * inv_sqrt_e;
+  scores.merge(scores * scale, lane == n_states - 1);
+  scores.merge(esimd::simd<float, kI2MixMaxStates>(-1e30f), lane >= n_states);
   auto read = [=](int i, int c) SYCL_ESIMD_FUNCTION {
     const float *src = state_row(state, i) + base + c;
     return i == n_states - 1 ? vf(i2dev::read_row<kW>(src) * scale) : esimd::block_load<float, kW>(src);
   };
-  if (item < kI2MixMaxStates) {
-    float score = -1e30f;
-    if (item < n_states) {
-      vf sum(0.f);
-      for (int c = 0; c < width; c += kW) sum += esimd::block_load<float, kW>(query + c) * read(item, c);
-      score = esimd::reduce<float>(sum, std::plus<>()) * inv_sqrt_e;
-    }
-    esimd::slm_scalar_store<float>(rank_off + item * sizeof(float), score);
-  }
-  esimd::barrier();
-  const auto scores = esimd::slm_block_load<float, kI2MixMaxStates>(rank_off);
   const auto mix = mix_weights(scores, n_states);
   for (int c = item * kW; c < width; c += wg * kW) {
     vf v(0.f);

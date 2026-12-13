@@ -793,7 +793,7 @@ class Tp2Model final : public Model {
   Tp2Model(const std::string &path, const ModelOptions &opt) : opt_(opt), loader_(l0::Loader::open()) {
     std::vector<int> cards = opt.cards.empty() ? std::vector<int>{0, 1} : opt.cards;
     if (cards.size() != 2 || cards[0] == cards[1]) throw std::runtime_error("inkling2: --tp 2 takes two different cards");
-    fab_ = std::make_unique<Fabric>(loader_, std::vector<size_t>{static_cast<size_t>(cards[0]), static_cast<size_t>(cards[1])}, false);
+    fab_ = std::make_unique<Fabric>(loader_, std::vector<size_t>{static_cast<size_t>(cards[0]), static_cast<size_t>(cards[1])}, true);  // profiling queues, as the TP1 device (--profile)
     auto pack = std::make_shared<model::BasaltFile>(model::BasaltFile::open(path));
     std::shared_ptr<BoundWeights> w(bind_weights(*pack));
     const size_t parity_words = static_cast<size_t>(opt.max_rows) * static_cast<size_t>(w->dims.E);
