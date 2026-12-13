@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include "xenithium/kernels/gemm/ks_scratch.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 
@@ -1051,6 +1052,7 @@ template <int CPI>
 class PfA8QuantRow;
 template <int CPI>
 sycl::event quant_row(sycl::queue &q, const bf16 *a, int lda, int m, int k, int8_t *dst, float *scl) {
+  const float d127 = a8_scale_divisor();  // a kernel argument: a constant 127 becomes amax x (1 / 127), one ulp off for ~5 % of rows (a8_scale.hpp)
   return q.submit([&](sycl::handler &cgh) {
     cgh.parallel_for<PfA8QuantRow<CPI>>(sycl::nd_range<1>(static_cast<size_t>(m) * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<64>();
@@ -1076,7 +1078,7 @@ sycl::event quant_row(sycl::queue &q, const bf16 *a, int lda, int m, int k, int8
         const int ch = i + c * 16;
         if (ch < nch) esimd::block_store<int8_t, 32>(dst + static_cast<size_t>(r) * k + ch * 32, qv.template select<32, 1>(c * 32));
       }
-      if (i == 0) scl[r] = amax > 0.f ? esimd::div_ieee(amax, 127.f) : 0.f;
+      if (i == 0) scl[r] = amax > 0.f ? esimd::div_ieee(amax, d127) : 0.f;
     });
   });
 }
