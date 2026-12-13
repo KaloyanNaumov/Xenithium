@@ -123,6 +123,30 @@ inline double kv_graph_free(double free, double hold, double base) {
   return free - std::clamp(free - base, 0.0, hold);
 }
 
+// What the pool gave back, from the books: the physical bytes it held at its largest, less what it maps now. Not the page count
+// times a page: a physical object is given back whole, so the chunk that straddles the pool's end stays mapped and a shrink returns
+// less than the pages it dropped (W6: 2.25 GiB of 2.74 GiB nominal at 16384 -> 8192). The hold of kv_graph_free is this, so the
+// base (free less hold) stays what the card had free before the shrink instead of going negative.
+inline int64_t kv_given_back_bytes(int64_t peak_phys, int64_t phys) { return std::max<int64_t>(0, peak_phys - phys); }
+
+// What a grow back to the largest pool keeps free on a card: the graphs' room, but never more than the card had left when the pool
+// stood at that size (the commit leaves what the cards have under the granule rounding, which can be less than the room: W6 left
+// 41 MiB against a room of 64). `left_at_peak` < 0: not known, the room alone.
+inline int64_t kv_regrow_floor_bytes(int64_t graph_room, int64_t left_at_peak) {
+  return left_at_peak < 0 ? graph_room : std::clamp<int64_t>(left_at_peak, 0, graph_room);
+}
+
+// The largest page count in [lo, hi] for which `ok(pages)` holds (ok is monotone: true up to some count). lo when none above does.
+template <class Ok>
+inline int64_t kv_pages_within(int64_t lo, int64_t hi, Ok ok) {
+  while (lo < hi) {
+    const int64_t mid = lo + (hi - lo + 1) / 2;
+    if (ok(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
 // What the engine reports of a resize (and /runtime_control answers).
 struct KvResizeResult {
   bool ok = false;           // the pool is where the ask put it (a partial landing is ok with `partial`)

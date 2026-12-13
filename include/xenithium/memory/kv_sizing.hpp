@@ -51,6 +51,14 @@ inline int64_t kv_regrow_pages(std::span<const KvCard> cards, double utilization
   return std::max<int64_t>(0, std::min(fit, peak));
 }
 
+// The same with a floor per card (what each card keeps free): the tightest card sets the pool.
+inline int64_t kv_regrow_pages(std::span<const KvCard> cards, std::span<const int64_t> floors, double utilization, int64_t peak) {
+  int64_t fit = INT64_MAX;
+  for (size_t i = 0; i < cards.size(); ++i) fit = std::min(fit, kv_pages_for_card(cards[i], utilization, i < floors.size() ? floors[i] : 0));
+  if (cards.empty()) fit = 0;
+  return std::max<int64_t>(0, std::min(fit, peak));
+}
+
 enum class KvPoolSource : uint8_t {
   measured,         // the cards' free memory under the ceiling
   override_tokens,  // --kv-pool-tokens N: no measurement, the ceiling does not apply

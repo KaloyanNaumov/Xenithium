@@ -1754,6 +1754,23 @@ int64_t Model::kv_committed_bytes() const {
   return lo;
 }
 
+// What mapping a pool of `pages` takes on card c: the unmapped granules of every array, each array rounded up to a granule.
+int64_t Model::kv_commit_cost(int c, int pages) const {
+  int64_t n = 0;
+  for (const auto &v : kv_vmm_[static_cast<size_t>(c)]) n += static_cast<int64_t>(v.region->uncommitted_in(0, static_cast<size_t>(pages) * v.per_page));
+  return n;
+}
+
+// The pool's books at its largest: the physical bytes mapped, and (left) what the card has free while it stands there.
+void Model::kv_note_peak(bool left) {
+  for (int c = 0; c < nc_; ++c) {
+    kv_peak_phys_[c] = std::max(kv_peak_phys_[c], kv_phys_bytes(c));
+    if (!left || !loader_) continue;
+    const auto v = l0::vram_state(loader_->info(fab_.rank_index(static_cast<size_t>(c))));
+    if (v.ok) kv_peak_left_[c] = static_cast<int64_t>(v.free), kv_peak_left_known_ = true;
+  }
+}
+
 // The numbers a resize is planned from (memory/kv_resize.hpp). `fit` is the pool the cards could hold now: the sizing function
 // of the load, run on the memory measured free now with the physical KV memory as the committed part.
 memory::KvResizeState Model::kv_resize_state() {
@@ -1776,10 +1793,33 @@ memory::KvResizeState Model::kv_resize_state() {
   rq.min_pages = 1;
   rq.max_pages = st.most;
   st.fit = memory::size_kv_pool(cards, rq).pages;
+  // the sizing counts pages x page bytes; mapping a size costs every array rounded up to a granule, so a size that fits by the
+  // first is checked by the second and cut to what leaves the keep-free memory
+  const int64_t keep_fit = rq.reserve_bytes;
+  if (st.fit > st.pool)
+    st.fit = memory::kv_pages_within(st.pool, st.fit, [&](int64_t p) {
+      for (int c = 0; c < nc_; ++c)
+        if (kv_commit_cost(c, static_cast<int>(p)) > cards[static_cast<size_t>(c)].free - keep_fit) return false;
+      return true;
+    });
   // the way back to a size the pool ran at: the memory it gave back, with the graphs' room kept (the boot pool was sized once with
   // whatever the cards had left, and graphs recorded since sit where the shrink freed room)
+  if (kv_peak_pages_ <= kvp_.pool_pages()) kv_note_peak(!kv_peak_left_known_);  // standing at the largest pool: its books
   kv_peak_pages_ = std::max(kv_peak_pages_, kvp_.pool_pages());
-  if (kv_peak_pages_ > st.pool) st.regrow = memory::kv_regrow_pages(cards, opt_.gpu_memory_utilization, static_cast<int64_t>(kGraphRoomMiB * 1048576.0), std::min<int64_t>(kv_peak_pages_, st.most));
+  if (kv_peak_pages_ > st.pool) {
+    // the graphs' room, or less where the cards had less left at that size (the commit leaves what the cards have)
+    std::vector<int64_t> floors(static_cast<size_t>(nc_));
+    for (int c = 0; c < nc_; ++c)
+      floors[static_cast<size_t>(c)] = memory::kv_regrow_floor_bytes(static_cast<int64_t>(kGraphRoomMiB * 1048576.0), kv_peak_left_known_ ? kv_peak_left_[c] : -1);
+    const int64_t peak = std::min<int64_t>(kv_peak_pages_, st.most);
+    st.regrow = memory::kv_regrow_pages(cards, floors, opt_.gpu_memory_utilization, peak);
+    if (st.regrow > st.pool)
+      st.regrow = memory::kv_pages_within(st.pool, st.regrow, [&](int64_t p) {
+        for (int c = 0; c < nc_; ++c)
+          if (kv_commit_cost(c, static_cast<int>(p)) > cards[static_cast<size_t>(c)].free - floors[static_cast<size_t>(c)]) return false;
+        return true;
+      });
+  }
   return st;
 }
 
@@ -1788,7 +1828,7 @@ memory::KvResizeState Model::kv_resize_state() {
 void Model::kv_hold_update() {
   for (int c = 0; c < nc_; ++c) {
     const auto v = l0::vram_state(loader_->info(fab_.rank_index(static_cast<size_t>(c))));
-    const double hold = v.ok ? std::max(0.0, static_cast<double>(kv_peak_pages_ - kvp_.pool_pages())) * static_cast<double>(kv_page_bytes(c)) / 1048576.0 : 0.0;
+    const double hold = v.ok ? static_cast<double>(memory::kv_given_back_bytes(kv_peak_phys_[c], kv_phys_bytes(c))) / 1048576.0 : 0.0;
     kv_hold_mib_[c] = hold;
     kv_hold_base_mib_[c] = v.ok ? static_cast<double>(v.free) / 1048576.0 - hold : 0.0;
   }
@@ -1847,10 +1887,12 @@ Model::KvResizeOutcome Model::kv_resize_to(int pages) {
       if (!kv_pool_commit(pages)) return fail("a card could not map the pages (out of device memory); the pool stays at " + std::to_string(cur) + " blocks");
       if (!kvp_.grow(pages)) return fail("the page pool refused to grow");
     } else {
+      if (cur >= kv_peak_pages_) kv_note_peak(true), kv_peak_pages_ = cur;  // the largest pool's books, with the graphs it carries, before it gives memory back
       if (!kvp_.shrink(pages)) return fail("pages above block " + std::to_string(pages) + " are held; the pool stays at " + std::to_string(cur) + " blocks");
       o.released_bytes = kv_pool_release(pages);
     }
     kv_committed_pages_ = pages;
+    kv_note_peak(pages >= kv_peak_pages_);  // a new largest pool: what the cards have left at it
     kv_peak_pages_ = std::max(kv_peak_pages_, pages);
     for (int c = 0; c < nc_; ++c) kv_bytes_[c] = static_cast<size_t>(pages) * kv_page_bytes(c);
     kv_hold_update();

@@ -90,6 +90,9 @@ class VmmRegion {
   // Physical bytes mapped inside [start, end) (granules), and the end of the run of mapped granules that starts at `from`
   // (from itself when it is not mapped).
   size_t committed_in(size_t start, size_t end) const;
+  // What commit(start, end) would map: the unmapped granules from round_down(start) to round_up(end), bytes. The pool's real
+  // cost of a size is the sum of this over its arrays, each rounded up to a granule, not pages x page bytes.
+  size_t uncommitted_in(size_t start, size_t end) const;
   size_t mapped_end(size_t from) const;
   size_t chunk_bytes() const { return chunk_; }
   // The first byte of the granule `start` falls in, and the end of the one `end - 1` falls in: what commit(start, end)
