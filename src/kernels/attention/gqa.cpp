@@ -1,6 +1,7 @@
 // Xenithium · dense gated GQA decode (see gqa.hpp for the semantics, the cache layout and the split cut).
 // The prep and the per-tile score / P V body follow QSA's decode kernels (qsa.cpp); particular to this file are
 // the context splits with a running softmax, the 6-head DPAS shape and the W4 projections.
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 
 #include <algorithm>
@@ -217,6 +218,7 @@ inline float sumsq(esimd::simd<float, D> v) SYCL_ESIMD_FUNCTION {
 template <QsaKv KV, int D>
 sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights &w, const GqaCache &c, const bf16 *rope, const SegW &sw,
                    const GqaScratch &sc) {
+  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
   const int hq = s.hq(), hkv = s.hkv(), units = hq + hkv, ldy = w.qkv_n(), qn = s.q_n();
   const int rot = s.rot, qstride = (s.gate ? 2 : 1) * D;
   const bool norm = s.qk_norm;
@@ -286,8 +288,8 @@ sycl::event prep_e(sycl::queue &q, const GqaShape &s, int rows, const GqaWeights
       };
       esimd::block_store<int8_t, D>(reinterpret_cast<int8_t *>(kp) + slot * D, enc(kn, ki, kz));
       esimd::block_store<int8_t, D>(reinterpret_cast<int8_t *>(vp) + slot * D, enc(vv, vi, vz));
-      ksp[slot] = kz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(ka), esimd::simd<float, 1>(127.f))[0];
-      vsp[slot] = vz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(va), esimd::simd<float, 1>(127.f))[0];
+      ksp[slot] = kz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(ka), esimd::simd<float, 1>(d127))[0];
+      vsp[slot] = vz ? 0.f : esimd::div_ieee(esimd::simd<float, 1>(va), esimd::simd<float, 1>(d127))[0];
     } else {
       esimd::block_store<bf16, D>(reinterpret_cast<bf16 *>(kp) + slot * D, esimd::simd<bf16, D>(kn));
       esimd::block_store<bf16, D>(reinterpret_cast<bf16 *>(vp) + slot * D, esimd::simd<bf16, D>(vv));

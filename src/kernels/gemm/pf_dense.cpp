@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include "xenithium/kernels/gemm/ks_scratch.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 
@@ -1038,8 +1039,9 @@ constexpr int kQuantRows = 4;
 sycl::event launch_a8_quant(sycl::queue &q, const bf16 *a, int lda, int m, int k, int8_t *dst, float *scl) {
   const int gpr = (k + kGroup - 1) / kGroup, lds = pf_a8_ld(m);
   const size_t n = static_cast<size_t>((m + kQuantRows - 1) / kQuantRows) * gpr;
+  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
   return q.parallel_for<PfA8Quant>(sycl::nd_range<1>((n + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    row_quant_rows<kGroup, kQuantRows>(a, lda, m, k, dst, scl, lds, it.get_global_id(0));
+    row_quant_rows<kGroup, kQuantRows>(a, lda, m, k, dst, scl, lds, it.get_global_id(0), d127);
   });
 }
 
@@ -1051,6 +1053,7 @@ template <int CPI>
 class PfA8QuantRow;
 template <int CPI>
 sycl::event quant_row(sycl::queue &q, const bf16 *a, int lda, int m, int k, int8_t *dst, float *scl) {
+  const float d127 = a8_scale_divisor();  // a kernel argument: a constant 127 becomes amax x (1 / 127), one ulp off for ~5 % of rows (a8_scale.hpp)
   return q.submit([&](sycl::handler &cgh) {
     cgh.parallel_for<PfA8QuantRow<CPI>>(sycl::nd_range<1>(static_cast<size_t>(m) * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<64>();
@@ -1076,7 +1079,7 @@ sycl::event quant_row(sycl::queue &q, const bf16 *a, int lda, int m, int k, int8
         const int ch = i + c * 16;
         if (ch < nch) esimd::block_store<int8_t, 32>(dst + static_cast<size_t>(r) * k + ch * 32, qv.template select<32, 1>(c * 32));
       }
-      if (i == 0) scl[r] = amax > 0.f ? esimd::div_ieee(amax, 127.f) : 0.f;
+      if (i == 0) scl[r] = amax > 0.f ? esimd::div_ieee(amax, d127) : 0.f;
     });
   });
 }
@@ -1375,13 +1378,14 @@ struct PairQuant {
   float *scl = nullptr;
   size_t n = 0;  // items: rows x cols / 128
   bool rot = false;  // bf16(H_128 src) first (rot_quant.hpp)
+  float d127 = xenithium::kernels::a8_scale_divisor();  // the scale's divisor as a kernel argument (a8_scale.hpp)
 };
 constexpr int kQuantGroup = 128;
 inline void pair_quant_item(const PairQuant &pq, size_t id) SYCL_ESIMD_FUNCTION {
   if (pq.rot) {
-    if (id < pq.n) rot_quant_item<kQuantGroup, true>(pq.src, pq.cols, pq.dst, pq.scl, id, static_cast<size_t>(pq.cols / kQuantGroup));
+    if (id < pq.n) rot_quant_item<kQuantGroup, true>(pq.src, pq.cols, pq.dst, pq.scl, id, static_cast<size_t>(pq.cols / kQuantGroup), pq.d127);
   } else {
-    row_quant_item<kQuantGroup>(pq.src, pq.cols, pq.dst, pq.scl, id, pq.n);
+    row_quant_item<kQuantGroup>(pq.src, pq.cols, pq.dst, pq.scl, id, pq.n, pq.d127);
   }
 }
 

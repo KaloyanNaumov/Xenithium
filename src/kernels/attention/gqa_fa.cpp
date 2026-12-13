@@ -26,6 +26,7 @@
 // in ascending order instead of every tile of its context; a tile's arithmetic is the dense body's (the causal and
 // range masks take any tile), so a block that keeps every page computes the dense body's values.
 // Its own TU at 256 GRF (xenithium_kernels_xl).
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include <sycl/ext/intel/esimd.hpp>
 
 #include <algorithm>
@@ -106,6 +107,7 @@ template <QsaKv KV, int G, int QB, bool LO, int QK = 0, int D = 256, bool FL = f
 sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
                     bf16 *attn, const bf16 *sinks = nullptr, FaTail tp = {}, const GqaPageSets *sets = nullptr,
                     GqaTrainedPrefill trained = {}) {
+  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
   static_assert(!SKIP || (TRAINED && QK==1 && QB==40));
   static_assert(!TRAINED || (KV == QsaKv::i8v4 && !FL && !SEL && D == 256 && G == 6));
   static_assert(D == 256 || D == 128, "head_dim 256 (gated) or 128");
@@ -221,7 +223,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             esimd::simd<float, kD> f = row;
             const float amax = esimd::hmax<float>(esimd::abs(f));
             float sv = 0.f, inv = 0.f;
-            if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, 127.f);
+            if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, d127);
             const esimd::simd<float, kD> x = f * inv;
             esimd::simd<float, kD> th = esimd::rnde<float, kD>(x);
             th = esimd::max(esimd::min(th, 127.f), -127.f);

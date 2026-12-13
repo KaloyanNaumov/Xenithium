@@ -1,4 +1,5 @@
 // Xenithium · MoE block over many rows.
+#include "xenithium/kernels/gemm/a8_scale.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
 #include "xenithium/kernels/moe/moe_i8.hpp"
@@ -500,8 +501,9 @@ template <int G>
 sycl::event quant_rows(sycl::queue &q, int rows, int cols, const bf16 *src, int8_t *dst, float *scl) {
   const int gpr = cols / G;
   const size_t n = static_cast<size_t>(rows) * gpr;
+  const float d127 = xenithium::kernels::a8_scale_divisor();  // a runtime divisor: amax / 127 stays a division (a8_scale.hpp)
   return q.parallel_for<MrQuant<G>>(sycl::nd_range<1>((n + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    row_quant_item<G>(src, cols, dst, scl, it.get_global_id(0), n);  // row_quant.hpp (shared with pf_dense_pair)
+    row_quant_item<G>(src, cols, dst, scl, it.get_global_id(0), n, d127);  // row_quant.hpp (shared with pf_dense_pair)
   });
 }
 

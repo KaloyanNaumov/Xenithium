@@ -11,6 +11,7 @@
 
 #include "xenithium/kernels/comm/copy.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/linear_attention/gdn_norm.hpp"
 #include "xenithium/kernels/linear_attention/gdn_stage.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/card.hpp"
@@ -206,13 +207,12 @@ sycl::event row_core(sycl::queue &q, const GdnShape &s, int m, int pos, const Gd
             // as in gdn_scan's fold: hoisted or loaded before the barrier they would change y's bits (fast math).
             const esimd::simd<bf16, kD> orow = esimd::slm_block_load<bf16, kD>(static_cast<uint32_t>(gdn_stage_slot(row, t_lo)) * kRowB);
             const esimd::simd<float, kD> ov = orow;
-            const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
             const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
             const size_t zat = static_cast<size_t>(row - A) * ldz + hv * kD;
             const esimd::simd<float, kD> z = nz16 ? esimd::simd<float, kD>(esimd::block_load<bf16, kD>(nz16 + zat)) : round_bf16<kD>(esimd::block_load<float, kD>(nz + zat));
             esimd::simd<float, kD> zg = sigmoid_v<kD>(z);
             if (nswish) zg = z * zg;  // qwen35
-            const esimd::simd<float, kD> yv = ov * rr * wn * zg;
+            const esimd::simd<float, kD> yv = gdn_gated_norm_y<kD>(ov, wn, zg, eps);  // gdn_norm.hpp: one arithmetic for every norm
             esimd::block_store<bf16, kD>(ny + static_cast<size_t>(row - A) * VW + hv * kD, esimd::simd<bf16, kD>(yv));
           }
         }
@@ -519,13 +519,12 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
     const bool swish = s.swish;
     auto norm = [=](int r, int hv) SYCL_ESIMD_FUNCTION {
       const esimd::simd<float, kD> ov = esimd::block_load<bf16, kD>(o + static_cast<size_t>(r) * VW + hv * kD);
-      const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
       const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
       const size_t zat = static_cast<size_t>(r) * ldy + CC + hv * kD;
       const esimd::simd<float, kD> z = y16 ? esimd::simd<float, kD>(esimd::block_load<bf16, kD>(yh + zat)) : round_bf16<kD>(esimd::block_load<float, kD>(yq + zat));
       esimd::simd<float, kD> gate = sigmoid_v<kD>(z);
       if (swish) gate = z * gate;  // qwen35: silu(z) = z sigmoid(z), the decode core's expression
-      const esimd::simd<float, kD> yv = ov * rr * wn * gate;
+      const esimd::simd<float, kD> yv = gdn_gated_norm_y<kD>(ov, wn, gate, eps);  // gdn_norm.hpp: one arithmetic for every norm
       esimd::block_store<bf16, kD>(y + static_cast<size_t>(r) * VW + hv * kD, esimd::simd<bf16, kD>(yv));
     };
     if (!fold) {
