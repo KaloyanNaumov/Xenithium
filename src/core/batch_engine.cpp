@@ -3396,7 +3396,7 @@ void BatchEngine::loop() {
         spec_step(dec, done, gen_add);
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
         step_add.observe(step_ms_.back() * 1e-3);
-        dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
+        if (cfg_.max_decode_gap_ms > 0) dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
         last_step_end_ = clock::now();
       } else if (!dec.empty()) {
         std::vector<int> slots;
@@ -3485,7 +3485,7 @@ void BatchEngine::loop() {
         }
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
         step_add.observe(step_ms_.back() * 1e-3);
-        dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
+        if (cfg_.max_decode_gap_ms > 0) dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
         last_step_end_ = clock::now();
         std::vector<Event> now;  // the going requests' tokens at once (a finish at the iteration's end)
         for (int k = 0; k < rows; ++k) {
