@@ -12,6 +12,7 @@
 //                  own table, so a card with less free VRAM keeps fewer experts hot than its neighbour. The engine runs
 //                  the shared layout (one set, the smallest card's budget) until the tables' per-card sets are proven.
 //   parse_eplb_config  --eplb-config JSON (vLLM's keys, as a subset; every other key refused with the list it takes).
+//   combine_loads      the planning load of the two phases: decode_weight x decode reads + prefill_weight x prefill reads.
 //
 // Scores: a read is one expert in one decode step (the union over the step's rows). The loads are those reads, decayed.
 #pragma once
@@ -40,6 +41,12 @@ struct EplbConfig {
   // this engine's own keys
   PlanScope scope = PlanScope::layer;  // xen_scope: "layer" | "global"
   int64_t round_mib = 0;               // xen_round_mib: bytes one card copies per round in one direction; 0 = no cap
+  // vLLM's decode_token_weight / prefill_token_weight: whose routing the placement serves. A decode read is one expert in
+  // one decode step (the union over the step's rows); a prefill read is one routed pick of one prompt row (a 4096-row
+  // chunk makes 4096 x topk of them). -1 = the engine's own (decode 1, prefill 0: the placement follows decode, as before).
+  double decode_token_weight = -1;
+  double prefill_token_weight = -1;
+  bool paused = false;                 // paused (vLLM's eplb.pause): the load is measured, no round runs and the ranking file is not rewritten
   bool any = false;                    // the text named at least one key
 };
 
@@ -47,6 +54,9 @@ struct EplbConfig {
 // log_balancedness, plus the ones this build holds at their only value (policy "incremental", use_async true,
 // num_redundant_experts 0). Empty text = the defaults. false: `err` says which key or value is refused and why.
 bool parse_eplb_config(std::string_view text, EplbConfig &out, std::string &err);
+
+// The load a round plans by: the two phases' reads (same shape), each times its weight. A zero weight leaves the phase out.
+std::vector<double> combine_loads(const std::vector<double> &decode, double decode_weight, const std::vector<double> &prefill, double prefill_weight);
 
 // ---- the measured load -----------------------------------------------------------------------------------------------
 
@@ -150,6 +160,10 @@ class ExpertPlanner {
   Plan plan(const std::vector<double> &loads, int64_t budget_blobs, const std::vector<uint8_t> *no_enter = nullptr,
             const std::vector<uint8_t> *no_leave = nullptr);
   void undo(const Move &m);
+  // Paused (vLLM's eplb.pause): plan() answers an empty plan, counts no round and leaves the flags as they are.
+  void set_paused(bool p) { paused_ = p; }
+  bool paused() const { return paused_; }
+  int64_t paused_rounds() const { return paused_rounds_; }  // rounds asked for while paused
 
   bool hot(int layer, int expert) const { return hot_[idx(layer, expert)] != 0; }
   const std::vector<uint8_t> &flags() const { return hot_; }
@@ -167,7 +181,8 @@ class ExpertPlanner {
   int L_, E_;
   PlannerOptions o_;
   std::vector<uint8_t> hot_;
-  int64_t rounds_ = 0, moves_ = 0;
+  int64_t rounds_ = 0, moves_ = 0, paused_rounds_ = 0;
+  bool paused_ = false;
 };
 
 // One planner per card, each with its own budget (the expert TP layout: a table per card). The flags of a card are its own.

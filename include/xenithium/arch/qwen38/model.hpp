@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -422,6 +423,12 @@ struct ModelOptions {
   double exchange_min_gain = 0;
   bool exchange_global = false;
   bool exchange_log = false;    // one log line per round that moved experts
+  // Whose routing the load follows (vLLM's decode_token_weight / prefill_token_weight; see model::EplbConfig). Prefill counts
+  // one read per routed pick of a prompt row, so 0.01 makes a 4096-row chunk weigh about as much as one decode step per
+  // expert (4096 x topk / experts picks each). 0 (the default) = the load follows decode only, as before.
+  double exchange_decode_weight = 1.0;
+  double exchange_prefill_weight = 0.0;
+  bool exchange_paused = false;  // start paused (eplb.pause): measure, never move, never rewrite the ranking file
   // Pinned host memory for the prefix cache's snapshots (GiB over both cards; 0 = none). One snapshot = a slot's state
   // outside its KV pages: snap_bytes.
   double snap_gib = 0;
@@ -1076,7 +1083,7 @@ class Model {
   };
   MoeCpuStats moe_cpu_stats() const;
   void set_learning(bool on);
-  void save_ranking();
+  void save_ranking(bool force = false);  // force: also while paused (eplb.save)
 
   // ---- calibration (xenithium-bake) ------------------------------------------------------
   // The multi-stream state between two layers of a prefill chunk of m rows (card 0's copy; both cards
@@ -1234,6 +1241,9 @@ class Model {
   // The MoE input by owner (PfRun::moe_routed): card c's routing and int8 rows [lo, hi) of the MLP mixer's output, and the
   // buffers its share copies instead of the bf16 rows.
   sycl::event pf_moe_route_own(int c, int lo, int hi, int layer);
+  // The prompt call's routing into the expert load: one count per routed pick of the chunk's m rows, on card 0 (the
+  // counters' card; both cards route the rows alike), after the layer's MoE.
+  void pf_count_routes(int layer, int m);
   std::array<PfShared, 4> pf_moe_route_sets();
   // The GDN layers' attention input by owner (PfRun::gdn_owner): card c's rows [lo, hi) of the attention mixer's output
   // quantised per row and dotted with every card's a | b; the buffers its share copies instead of the bf16 rows; the
@@ -1454,6 +1464,12 @@ class Model {
   int64_t ld_step_ = 0;
   std::vector<uint32_t> ld_seen_;
   std::chrono::steady_clock::time_point ld_info_t_{};
+  // the two phases' loads (the planning load_ is decode_weight x load_dec_ + prefill_weight x load_pf_), cumulative counts
+  std::unique_ptr<model::ExpertLoad> load_dec_, load_pf_;
+  uint32_t *pf_hits_ = nullptr;  // card 0's prompt-call picks per (layer, expert): the second half of the hits block
+  double dec_reads_total_ = 0, pf_reads_total_ = 0;
+  uint64_t x_deferred_pf_ = 0;  // rounds put off for a prompt call in flight
+  size_t hits_words() const { return hits_seen_.size(); }  // the block the cards count into (decode, then prompt)
   std::shared_ptr<const core::ExpertPlanInfo> plan_info_;
   uint64_t xp_round_moves_ = 0, xp_round_bytes_ = 0;
   std::vector<XSwap> xr_;

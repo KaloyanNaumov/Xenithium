@@ -15,7 +15,7 @@ namespace {
 
 constexpr const char *kKeys =
     "window_size step_interval max_moves_per_rank move_min_gain tier_hysteresis state_path log_balancedness policy use_async "
-    "num_redundant_experts xen_scope xen_round_mib";
+    "num_redundant_experts decode_token_weight prefill_token_weight xen_scope xen_round_mib xen_pause";
 
 bool fail(std::string &err, const std::string &why) {
   err = "--eplb-config: " + why;
@@ -73,6 +73,12 @@ bool parse_eplb_config(std::string_view text, EplbConfig &out, std::string &err)
     } else if (k == "num_redundant_experts") {
       if (!want_int(v, "num_redundant_experts", 0, n, err)) return false;
       if (n != 0) return fail(err, "num_redundant_experts must be 0: this build holds no expert twice (the experts are split over the cards, not replicated)");
+    } else if (k == "decode_token_weight" || k == "prefill_token_weight") {
+      if (!v.is_number() || !(v.num >= 0.0) || v.num > 1.0e9) return fail(err, k + " must be a number >= 0 (0 leaves that phase out of the load)");
+      (k == "decode_token_weight" ? out.decode_token_weight : out.prefill_token_weight) = v.num;
+    } else if (k == "xen_pause") {
+      if (!v.is_bool()) return fail(err, "xen_pause must be true or false");
+      out.paused = v.b;
     } else if (k == "xen_scope") {
       if (!v.is_string() || (v.str != "layer" && v.str != "global")) return fail(err, "xen_scope must be \"layer\" (a layer keeps its hot count) or \"global\" (one budget over all layers)");
       out.scope = v.str == "global" ? PlanScope::global : PlanScope::layer;
@@ -87,6 +93,12 @@ bool parse_eplb_config(std::string_view text, EplbConfig &out, std::string &err)
 }
 
 // ---- the measured load -----------------------------------------------------------------------------------------------
+
+std::vector<double> combine_loads(const std::vector<double> &decode, double decode_weight, const std::vector<double> &prefill, double prefill_weight) {
+  std::vector<double> out(decode.size(), 0.0);
+  for (size_t i = 0; i < out.size(); ++i) out[i] = decode_weight * decode[i] + (i < prefill.size() ? prefill_weight * prefill[i] : 0.0);
+  return out;
+}
 
 ExpertLoad::ExpertLoad(int layers, int experts, double half_life_steps)
     : L_(layers), E_(experts), half_(half_life_steps), load_(static_cast<size_t>(std::max(layers, 0)) * static_cast<size_t>(std::max(experts, 0)), 0.0) {
@@ -236,6 +248,11 @@ Plan ExpertPlanner::plan(const std::vector<double> &loads, int64_t budget, const
   if (no_leave && no_leave->size() != hot_.size()) throw std::invalid_argument("expert planner: no_leave of another shape");
   Plan p;
   p.budget = budget;
+  if (paused_) {
+    ++paused_rounds_;
+    p.hot_now = hot_count();
+    return p;
+  }
   double total = 0;
   for (double v : loads) total += v;
   auto ratio = [&] {

@@ -118,7 +118,7 @@ struct DecodeBytes {
   size_t pair_inbox{}, moe_inbox{};
   size_t moe_logits{}, moe_route{}, moe_h{}, moe_partial{}, moe_xr{};
   size_t moe_xq{}, moe_xs{}, moe_hq{}, moe_hs{};  // the W4A8 decode's activations (0: W4A16)
-  size_t hits{};  // card 0's decode reads per (layer, expert): with a ranking file or the exchange
+  size_t hits{};  // card 0's reads per (layer, expert), the decode steps' then the prompt calls' (2 blocks): with a ranking file or the exchange
   size_t gdn_core{}, gdn_partial{}, gdn_y{};
   size_t gdn_tree_S{}, qsa_tkc{};  // DFlash trees: the tree verifies' GDN states, per QSA layer the rows' keys
   size_t qsa_tkc8{}, qsa_tkcs{};   // --qsa-index-keys int8: those keys as codes and scales (qsa_tkc is then 0)

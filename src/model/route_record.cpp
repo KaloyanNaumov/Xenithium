@@ -54,6 +54,7 @@ void RouteRecord::add_step(int layer, const int32_t *ids, int n) {
 
 void RouteRecord::add_counts(const std::vector<double> &delta) {
   if (delta.size() != period_.size()) throw std::invalid_argument("route record: counts of another shape");
+  if (frozen_) return;
   for (size_t i = 0; i < delta.size(); ++i) period_[i] += delta[i];
 }
 
@@ -71,6 +72,7 @@ double RouteRecord::pending() const {
 
 bool RouteRecord::save() {
   t_ = std::chrono::steady_clock::now();
+  if (frozen_) return ok_;
   if (pending() <= 0) return ok_;  // no decode steps this period: no decay, no write
   for (size_t i = 0; i < score_.size(); ++i) score_[i] = score_[i] * decay_ + period_[i];
   std::fill(period_.begin(), period_.end(), 0.0);

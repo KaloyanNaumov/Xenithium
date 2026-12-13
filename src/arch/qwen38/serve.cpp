@@ -230,6 +230,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.exchange_global = ec.scope == model::PlanScope::global;
     mo.exchange_round_mib = ec.round_mib;
     mo.exchange_log = ec.log_balancedness;
+    if (ec.decode_token_weight >= 0) mo.exchange_decode_weight = ec.decode_token_weight;
+    if (ec.prefill_token_weight >= 0) mo.exchange_prefill_weight = ec.prefill_token_weight;
+    mo.exchange_paused = ec.paused;
   }
   mo.moe_cpu.mode = o.moe_cpu;  // the decode MoE's CPU path for cold experts
   mo.moe_cpu.threads = o.moe_cpu_threads;

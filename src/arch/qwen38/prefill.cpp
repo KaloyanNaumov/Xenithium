@@ -744,6 +744,23 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
   for (int c = 0; c < nc_; ++c) k::hc_mixer_rows_flip(R.cs[static_cast<size_t>(c)], weights_of(c));
 }
 
+// The expert load's prompt-call side: one count per routed pick of the chunk's rows (the rows' top-k as moe_rows routed
+// them, card 0's), added to the second block of the hits counters on card 0's compute queue, behind the layer's MoE. The
+// engine folds the block with the decode counters (load_tick, take_hits). One small launch per MoE layer per call.
+void Model::pf_count_routes(int layer, int m) {
+  if (!pf_hits_ || m <= 0) return;
+  const int32_t *ids = cards_[0]->pf.moe.ids;
+  uint32_t *h = pf_hits_ + static_cast<size_t>(layer) * cfg_.experts;
+  const size_t n = static_cast<size_t>(m) * static_cast<size_t>(cfg_.topk);
+  const int E = cfg_.experts;
+  fab_.compute(0).parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+    const int32_t e = ids[i];
+    if (e < 0 || e >= E) return;
+    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> a(h[e]);
+    a.fetch_add(1u);
+  });
+}
+
 // The MoE's routing and int8 input of the card's own rows (the rows' places in the chunk-sized scratch: pf_lanes_moe
 // reads them there). Returns the last launch's event (what pf_lane_share copies after).
 sycl::event Model::pf_moe_route_own(int c, int lo, int hi, int layer) {
@@ -1292,6 +1309,7 @@ void Model::pf_layers(int count) {
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }
+      pf_count_routes(l, m);
       if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(l + 1 < l_end ? pf_fetch_gap(l + 1, 1) : 0, -1, fetch_last);
       pf_moe_parity_ ^= 1;

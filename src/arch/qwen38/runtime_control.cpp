@@ -45,6 +45,10 @@ std::vector<CtlParam> Model::runtime_params() const {
   eplb(ctl_param("eplb.move_min_gain", "float", ev, "A swap must raise the hit ratio by this fraction of the window's reads.", cr(opt_.exchange_min_gain), "", 0, 1));
   eplb(ctl_param("eplb.tier_hysteresis", "float", ev, "A cold expert replaces a hot one when its load exceeds the hot one's times this.", cr(opt_.exchange_hysteresis), "x", 1, 100));
   eplb(ctl_param("eplb.round_mib", "int", ev, "Bytes one card copies per round in one direction. 0 = no cap.", ci(opt_.exchange_round_mib), "MiB", 0, 1 << 20));
+  eplb(ctl_param("eplb.decode_token_weight", "float", ev, "What the planning load multiplies the decode steps' reads by (vLLM's decode_token_weight).", cr(opt_.exchange_decode_weight), "", 0, 1e9));
+  eplb(ctl_param("eplb.prefill_token_weight", "float", ev,
+                 "What the planning load multiplies the prompt calls' routed picks by (vLLM's prefill_token_weight). 0 = decode only; about 0.01 weighs one 4096-row chunk like one decode step per expert.",
+                 cr(opt_.exchange_prefill_weight), "", 0, 1e9));
   eplb(ctl_param("eplb.log_balancedness", "bool", ev, "One log line per round that moves experts (also debug.set part eplb, bounded).", CtlValue::boolean(opt_.exchange_log)));
   {
     CtlParam p = ctl_param("eplb.scope", "str", ev, "layer: a layer keeps its hot count; global: one budget over all layers.", CtlValue::text(opt_.exchange_global ? "global" : "layer"));
@@ -101,16 +105,17 @@ CtlResult Model::eplb_verb(const std::string &verb, const CtlArgs &args) {
   if (!xpn_ || !load_ || !x_st_.on) return CtlResult::refuse("the expert exchange is " + ls_.exchange + ": there is no planner to steer");
   CtlResult r;
   if (verb == "eplb.set") {
-    if (const std::string u = core::ctl_unknown(args, {"step_interval", "window_size", "max_moves_per_rank", "move_min_gain", "tier_hysteresis", "round_mib", "log_balancedness"}); !u.empty())
+    if (const std::string u = core::ctl_unknown(args, {"step_interval", "window_size", "max_moves_per_rank", "move_min_gain", "tier_hysteresis", "round_mib", "log_balancedness", "decode_token_weight", "prefill_token_weight"}); !u.empty())
       return CtlResult::bad(u);
     const int spares = static_cast<int>(x_spare_mem_[0].size());
     std::string why;
     std::optional<int64_t> interval, window, moves, round_mib;
-    std::optional<double> gain, hyst;
+    std::optional<double> gain, hyst, dw, pw;
     std::optional<bool> log;
     if (!core::ctl_int(args, "step_interval", 1, 1 << 20, interval, why) || !core::ctl_int(args, "window_size", 2, 1 << 20, window, why) ||
         !core::ctl_int(args, "max_moves_per_rank", 1, 1 << 20, moves, why) || !core::ctl_num(args, "move_min_gain", 0, 1, gain, why) ||
-        !core::ctl_num(args, "tier_hysteresis", 1, 100, hyst, why) || !core::ctl_int(args, "round_mib", 0, 1 << 20, round_mib, why) || !core::ctl_bool(args, "log_balancedness", log, why))
+        !core::ctl_num(args, "tier_hysteresis", 1, 100, hyst, why) || !core::ctl_int(args, "round_mib", 0, 1 << 20, round_mib, why) || !core::ctl_bool(args, "log_balancedness", log, why) ||
+        !core::ctl_num(args, "decode_token_weight", 0, 1e9, dw, why) || !core::ctl_num(args, "prefill_token_weight", 0, 1e9, pw, why))
       return CtlResult::bad(why);
     if (moves && *moves > spares)
       return CtlResult::refuse("max_moves_per_rank " + std::to_string(*moves) + " is above the " + std::to_string(spares) +
@@ -142,6 +147,14 @@ CtlResult Model::eplb_verb(const std::string &verb, const CtlArgs &args) {
       note(r, "round_mib", ci(opt_.exchange_round_mib), ci(*round_mib));
       opt_.exchange_round_mib = *round_mib;
     }
+    if (dw) {
+      note(r, "decode_token_weight", cr(opt_.exchange_decode_weight), cr(*dw));
+      opt_.exchange_decode_weight = *dw;
+    }
+    if (pw) {
+      note(r, "prefill_token_weight", cr(opt_.exchange_prefill_weight), cr(*pw));
+      opt_.exchange_prefill_weight = *pw;
+    }
     if (log) {
       note(r, "log_balancedness", CtlValue::boolean(opt_.exchange_log), CtlValue::boolean(*log));
       opt_.exchange_log = *log;
@@ -172,7 +185,7 @@ CtlResult Model::eplb_verb(const std::string &verb, const CtlArgs &args) {
   if (verb == "eplb.save") {
     if (!rec_) return CtlResult::refuse("no ranking file is recorded (--hot-rank empty): there is nothing to save");
     const uint64_t before = static_cast<uint64_t>(rec_->saves());
-    save_ranking();
+    save_ranking(true);
     if (static_cast<uint64_t>(rec_->saves()) == before) return CtlResult::refuse("the ranking file was not written: " + rec_->status());
     r.ok = true;
     r.extra.emplace_back("path", CtlValue::text(rec_->path()));

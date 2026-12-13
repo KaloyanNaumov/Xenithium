@@ -35,7 +35,14 @@ struct ExpertPlanInfo {
   bool state_loaded = false;              // the load was seeded from it
   uint64_t state_saves = 0;
   double state_age_s = -1;                // since the last save; -1 never
-  std::vector<float> loads;               // [layer][experts] the decayed reads
+  // The two phases (the planning load is decode_weight x decode + prefill_weight x prefill; the figures above are of it).
+  double decode_weight = 1, prefill_weight = 0;
+  double reads_decode = 0, reads_prefill = 0;          // the window's reads of each phase, unweighted (decayed)
+  double hit_ratio_decode = 0, hit_ratio_prefill = 0;  // share of each phase's reads that hit an expert in VRAM now
+  uint64_t decode_reads_total = 0, prefill_reads_total = 0;  // cumulative counts since the start (warm-up excluded)
+  bool paused = false;                    // no round runs, the ranking file is not rewritten (the load is still measured)
+  uint64_t deferred_prefill = 0;          // rounds put off because a prompt call was in flight (a subset of the exchange's deferred)
+  std::vector<float> loads;               // [layer][experts] the decayed reads (the planning load)
   std::vector<uint8_t> hot;               // [layer][experts] flags
 };
 
