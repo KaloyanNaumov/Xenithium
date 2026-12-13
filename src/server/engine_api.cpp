@@ -181,6 +181,10 @@ Value spec(const ServerView &s, const core::Stats &st) {
     positions.push(std::move(p));
   }
   v.set("positions", std::move(positions));
+  // the runtime state (POST /runtime_control/spec.set): draft tokens per step now (0 = off), the start number
+  v.set("enabled", st.spec_depth_max > 0 ? Value::boolean(st.spec_tokens_now > 0) : Value());
+  v.set("tokens_now", drafter ? Value::integer(st.spec_tokens_now) : Value());
+  v.set("tokens_max", st.spec_depth_max > 0 ? Value::integer(st.spec_depth_max) : Value());
   return v;
 }
 

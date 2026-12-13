@@ -20,6 +20,7 @@ struct FieldAlias {
 
 inline constexpr FieldAlias kFieldAliases[] = {
     {"cjk_mask", "vllm_xargs.cjk_mask"},  // the Han mask: ours is a top-level field, the vLLM line sends it in vllm_xargs
+    {"xen_speculative", "vllm_xargs.xen_speculative"},  // the per-request drafting opt-out: Xenithium's own field, carried in vllm_xargs by clients that only have that
     {"guided_json", "structured_outputs.json"},  // vLLM's current spelling of its own guided_json
     {"guided_choice", "structured_outputs.choice"},
 };

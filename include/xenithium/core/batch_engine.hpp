@@ -657,6 +657,9 @@ class BatchEngine final : public Engine {
   // most kResizeWaitS for the thread; a late answer is dropped, the resize still happens.
   memory::KvResizeResult kv_resize(const memory::KvResizeAsk &ask) override;
   static constexpr int kResizeWaitS = 120;
+  // The drafter's runtime state: a cap on the draft tokens per step (-1: none), read by the step thread at the start of each
+  // speculative step (an atomic: a change lands at the next step boundary). 0 = off. Never above the start number.
+  SpecResult spec_set(const SpecAsk &ask) override;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
@@ -929,6 +932,11 @@ class BatchEngine final : public Engine {
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
   void pc_clear();                  // every cache (the warm-up's end)
   memory::KvResizeResult kv_resize_now(const memory::KvResizeAsk &ask);  // engine thread, between steps
+  // The most draft tokens request r may be given now: 0 for a request that opted out (SamplingParams::speculative) and while the
+  // drafter is off, else the runtime cap (INT_MAX: none).
+  static int spec_allow(const Req &r, int cap);
+  std::atomic<int> spec_cap_{-1};  // spec_set: the cap on draft tokens per step (-1: none, 0: off)
+  std::mutex spec_mu_;             // one spec_set at a time
   void pc_stats();
 
   StepModel &m_;

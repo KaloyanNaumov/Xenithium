@@ -1238,6 +1238,118 @@ struct Server::Impl final : core::EventSink {
     Value body = Value::object();
     body.set("schema", Value::string("xenithium.runtime_control/1"));
     body.set("kv", std::move(kv));
+    body.set("spec", spec_state_json(st));
+    return body;
+  }
+
+  // The drafter as the control routes report it (vLLM's `spec` part): `drafter` false when the engine started without one; else
+  // the draft tokens per step now (0 = off) and the start number, and the acceptance counted since the last `reset_stats`
+  // (or since start; the monotonic counters in /metrics and /xenithium/v1/stats are not reset).
+  static Value spec_state_json(const core::Stats &st) {
+    Value v = Value::object();
+    if (st.spec_depth_max <= 0) {
+      v.set("drafter", Value::boolean(false));
+      return v;
+    }
+    const auto since = [](uint64_t now, uint64_t mark) { return now - std::min(now, mark); };
+    const uint64_t drafts = since(st.spec_drafts, st.spec_mark.drafts), drafted = since(st.spec_draft_tokens, st.spec_mark.draft_tokens),
+                   accepted = since(st.spec_accepted_tokens, st.spec_mark.accepted_tokens);
+    v.set("drafter", Value::boolean(true));
+    v.set("enabled", Value::boolean(st.spec_tokens_now > 0));
+    v.set("num_speculative_tokens", Value::integer(st.spec_tokens_now));
+    v.set("num_speculative_tokens_max", Value::integer(st.spec_depth_max));
+    if (drafts == 0) {
+      v.set("acceptance", Value());
+      return v;
+    }
+    Value a = Value::object();
+    a.set("drafts", Value::integer(static_cast<int64_t>(drafts)));
+    a.set("draft_tokens", Value::integer(static_cast<int64_t>(drafted)));
+    a.set("accepted_tokens", Value::integer(static_cast<int64_t>(accepted)));
+    a.set("acceptance_rate", drafted ? Value::real(static_cast<double>(accepted) / static_cast<double>(drafted)) : Value());
+    a.set("mean_acceptance_length", Value::real(1.0 + static_cast<double>(accepted) / static_cast<double>(drafts)));
+    Value pos = Value::array();
+    const int n = std::clamp(st.spec_depth_max, 0, core::Stats::kSpecPositions);
+    for (int i = 0; i < n; ++i) {
+      const uint64_t d = since(st.spec_drafted_at[i], st.spec_mark.drafted_at[i]), ac = since(st.spec_accepted_at[i], st.spec_mark.accepted_at[i]);
+      pos.push(d ? Value::real(static_cast<double>(ac) / static_cast<double>(d)) : Value());
+    }
+    a.set("per_position", std::move(pos));
+    v.set("acceptance", std::move(a));
+    return v;
+  }
+
+  // GET /runtime_control/schema: every verb with its parameters, as vLLM's schema route lists them (`verbs`, `params`: name,
+  // type, description, verb, key, unit, min, max, nullable, restart_reason, live, value now), plus `request_fields`: the request
+  // fields that act per request (Xenithium's own, not vLLM's).
+  static Value schema_param(const char* name, const char* type, const char* desc, const char* verb, const char* key, Value value, const char* unit = nullptr,
+                            std::optional<double> lo = std::nullopt, std::optional<double> hi = std::nullopt, const char* restart = nullptr) {
+    Value p = Value::object();
+    p.set("name", Value::string(name));
+    p.set("type", Value::string(type));
+    p.set("description", Value::string(desc));
+    p.set("verb", Value::string(verb));
+    p.set("key", Value::string(key));
+    if (unit) p.set("unit", Value::string(unit));
+    if (lo) p.set("min", Value::real(*lo));
+    if (hi) p.set("max", Value::real(*hi));
+    p.set("nullable", Value::boolean(false));
+    if (restart) p.set("restart_reason", Value::string(restart));
+    p.set("live", Value::boolean(true));
+    p.set("value", std::move(value));
+    return p;
+  }
+
+  static Value schema_verb(const char* name, const char* desc, std::initializer_list<const char*> params, const char* kind) {
+    Value v = Value::object();
+    v.set("name", Value::string(name));
+    v.set("description", Value::string(desc));
+    Value ps = Value::array();
+    for (const char* p : params) ps.push(Value::string(p));
+    v.set("params", std::move(ps));
+    v.set("args", Value::object());
+    v.set("side", Value::string("engine"));
+    v.set("kind", Value::string(kind));
+    return v;
+  }
+
+  static Value runtime_schema_body(const core::Stats &st) {
+    Value verbs = Value::array();
+    verbs.push(schema_verb("kv.resize", "Grow or shrink the KV pool to a block count (64 tokens a block); a shrink gives back only free blocks.", {"kv.partial", "kv.evict_parked"}, "action"));
+    verbs.push(schema_verb("kv.fit", "Grow the KV pool to everything the cards hold now.", {"kv.partial"}, "action"));
+    verbs.push(schema_verb("spec.set", "The drafter's draft tokens per step (up to the start number), on or off, an acceptance-readout reset. A change lands at the next step.",
+                           {"spec.num_speculative_tokens", "spec.enabled", "spec.reset_stats"}, "set"));
+    Value params = Value::array();
+    const bool drafter = st.spec_depth_max > 0;
+    const char* none = "no drafter in this engine: it is loaded, and its buffers and graphs are sized, at start (--drafter)";
+    Value tokens = schema_param("spec.num_speculative_tokens", "int", "Draft tokens per step; 0 is off. At most the start number.", "spec.set", "num_speculative_tokens",
+                                drafter ? Value::integer(st.spec_tokens_now) : Value(), "tokens", 0, drafter ? std::optional<double>(st.spec_depth_max) : std::nullopt,
+                                "above the start number the drafter's buffers and graphs are too small: restart with a deeper drafter setting");
+    Value enabled = schema_param("spec.enabled", "bool", "Drafting on or off. Off: no drafts, the drafter stays loaded, on again is instant.", "spec.set", "enabled",
+                                 drafter ? Value::boolean(st.spec_tokens_now > 0) : Value());
+    Value reset = schema_param("spec.reset_stats", "bool", "Zero the acceptance readout of GET /runtime_control (the /metrics counters stay monotonic).", "spec.set",
+                               "reset_stats", Value());
+    if (!drafter)
+      for (Value* p : {&tokens, &enabled, &reset}) p->set("live", Value::boolean(false)), p->set("unavailable", Value::string(none));
+    params.push(std::move(tokens));
+    params.push(std::move(enabled));
+    params.push(std::move(reset));
+    params.push(schema_param("kv.partial", "bool", "A shrink goes as far as the held blocks allow instead of refusing.", "kv.resize", "partial", Value()));
+    params.push(schema_param("kv.evict_parked", "bool", "A shrink first drops the parked prefix-cache sequences that hold blocks above the target.", "kv.resize", "evict_parked", Value()));
+    Value fields = Value::array();
+    Value f = Value::object();
+    f.set("name", Value::string("xen_speculative"));
+    f.set("type", Value::string("bool"));
+    f.set("description", Value::string("Per request, on /v1/chat/completions, /v1/completions and /v1/responses (also inside vllm_xargs): false = this request is not drafted for "
+                                       "(one row a step, in a batch where the others draft); true or absent = follows the drafter's state above. Not a vLLM field."));
+    f.set("default", Value::boolean(true));
+    fields.push(std::move(f));
+    Value body = Value::object();
+    body.set("schema", Value::string("xenithium.runtime_control_schema/1"));
+    body.set("verbs", std::move(verbs));
+    body.set("params", std::move(params));
+    body.set("request_fields", std::move(fields));
+    body.set("profile_sections", Value::array());
     return body;
   }
 
@@ -1260,7 +1372,59 @@ struct Server::Impl final : core::EventSink {
     return v;
   }
 
-  // GET /runtime_control, POST /runtime_control/kv.resize {"blocks": N, "partial": bool, "evict_parked": bool},
+  // POST /runtime_control/spec.set {"num_speculative_tokens": N, "enabled": bool, "reset_stats": bool} (vLLM's names): the drafter's
+  // tokens per step up to the start number, on / off, a reset of the acceptance readout; the engine applies it at the next step. 400: a
+  // malformed body or a value out of range, nothing changed; 409 with the reason: refused (no drafter in this engine, a number above
+  // the start number: `restart_required`).
+  void handle_spec_set(Conn* c, const http::Request& req) {
+    const bool ka = req.keep_alive;
+    Value body = Value::object();
+    if (!req.body.empty() && (!json::parse(req.body, body) || !body.is_object()))
+      return send_error(c, {400, "the body must be a JSON object", "BadRequestError"}, ka);
+    for (const auto& kv : body.obj)
+      if (kv.first != "num_speculative_tokens" && kv.first != "enabled" && kv.first != "reset_stats")
+        return send_error(c, {400, "unknown drafter setting `" + kv.first + "`; known: enabled, num_speculative_tokens, reset_stats", "BadRequestError", kv.first}, ka);
+    core::Engine::SpecAsk ask;
+    ApiError err;
+    long long tokens = 0;
+    bool present = false, enabled = false;
+    if (!read_int(body, "num_speculative_tokens", tokens, present, err)) return send_error(c, err, ka);
+    if (present) {
+      if (tokens < 0 || tokens > 1024) return send_error(c, {400, "num_speculative_tokens must be an integer >= 0", "BadRequestError", "num_speculative_tokens"}, ka);
+      ask.tokens = static_cast<int>(tokens);
+    }
+    if (!read_bool(body, "enabled", enabled, err) || !read_bool(body, "reset_stats", ask.reset_stats, err)) return send_error(c, err, ka);
+    if (const Value* e = body.get("enabled"); e && !e->is_null()) ask.enabled = enabled;
+    const core::Engine::SpecResult r = engine.spec_set(ask);
+    std::fprintf(stderr, "server: runtime control spec.set: %s%s%s\n", r.ok ? "applied" : "refused", r.reason.empty() ? "" : ": ", r.reason.c_str());
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.spec_set/1"));
+    v.set("ok", Value::boolean(r.ok));
+    if (!r.ok) {
+      v.set("reason", Value::string(r.reason));
+      if (r.restart_required) v.set("restart_required", Value::boolean(true));
+      return send_json(c, 409, json::dump(v), ka);
+    }
+    v.set("op", Value::string("spec.set"));
+    Value changes = Value::object();
+    if (r.tokens_before != r.tokens_after) {
+      Value pair = Value::array();
+      pair.push(Value::integer(r.tokens_before));
+      pair.push(Value::integer(r.tokens_after));
+      changes.set("num_speculative_tokens", std::move(pair));
+    }
+    if (r.stats_reset) {
+      Value pair = Value::array();
+      pair.push(Value::string("counted"));
+      pair.push(Value::string("reset"));
+      changes.set("acceptance", std::move(pair));
+    }
+    v.set("changes", std::move(changes));
+    v.set("spec", spec_state_json(engine.stats()));
+    send_json(c, 200, json::dump(v), ka);
+  }
+
+  // GET /runtime_control, GET /runtime_control/schema, POST /runtime_control/kv.resize {"blocks": N, "partial": bool, "evict_parked": bool},
   // POST /runtime_control/kv.fit {"partial": bool} (admins; vLLM's runtime control, names after l35's). The engine thread does the
   // resize between steps (core::Engine::kv_resize); the answer says what happened, a refusal is 409 with the reason.
   void handle_runtime_control(Conn* c, const http::Request& req, const std::string& p) {
@@ -1270,6 +1434,14 @@ struct Server::Impl final : core::EventSink {
     if (p == "/runtime_control") {
       if (!get) return send_error(c, wrong_method, ka);
       return send_json(c, 200, json::dump(runtime_control_body(engine.stats())), ka, head);
+    }
+    if (p == "/runtime_control/schema") {
+      if (!get) return send_error(c, wrong_method, ka);
+      return send_json(c, 200, json::dump(runtime_schema_body(engine.stats())), ka, head);
+    }
+    if (p == "/runtime_control/spec.set") {
+      if (!post) return send_error(c, wrong_method, ka);
+      return handle_spec_set(c, req);
     }
     const bool fit = p == "/runtime_control/kv.fit";
     if (!fit && p != "/runtime_control/kv.resize") return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
@@ -2160,6 +2332,18 @@ struct Server::Impl final : core::EventSink {
   // The request's Han mask (Config::cjk_mask): its own `cjk_mask` (top level, or in vllm_xargs as the vLLM line takes it; a bool,
   // 0 / 1 or a word: else 400 with param cjk_mask) wins; else the launch default; else, in auto, the user's latest turn (a chat)
   // or the prompt's tokens (no turns). With the mask off at the launch the field is checked and nothing more.
+  // The request's own `xen_speculative` (top level, or inside vllm_xargs; a boolean, else 400 with param xen_speculative): false =
+  // the request is not drafted for, whatever the drafter's runtime state. Xenithium's field: vLLM has no per-request speculative
+  // setting. Checked on every generation request; an engine without a drafter ignores it.
+  bool spec_resolve(const Value& r, core::SamplingParams& sp, ApiError& err) {
+    const Value* v = compat::field_at(r, "xen_speculative");
+    if (!v) v = compat::field_at(r, "vllm_xargs.xen_speculative");
+    if (!v) return true;
+    if (!v->is_bool()) return err = {400, "xen_speculative must be a boolean (true/false)", "BadRequestError", "xen_speculative"}, false;
+    sp.speculative = v->b;
+    return true;
+  }
+
   bool cjk_resolve(const Value& r, bool chat, const std::vector<int32_t>& prompt, core::SamplingParams& sp, ApiError& err) {
     const Value* v = nullptr;
     if (const Value* xa = r.get_object("vllm_xargs"))
@@ -2519,6 +2703,7 @@ struct Server::Impl final : core::EventSink {
     if (chat && (cfg.thinking_table.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
       sp.thinking_budget = thinking_budget_for(cfg.thinking_table, r, !thinking);
     if (!cjk_resolve(r, chat, prompt, sp, err)) return send_error(err);
+    if (!spec_resolve(r, sp, err)) return send_error(err);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)

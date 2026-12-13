@@ -265,6 +265,22 @@ end running requests: whoever drains it stops it (the console's launcher when id
   and the gauge `xenithium:cjk_mask_denied_ids`; the log names the rule of an unmasked request (never its text), at most five lines per ten seconds.
   With the mask off at the launch the field is checked and ignored.
 
+- Runtime control (`--enable-runtime-control`, admin routes; vLLM's names): `GET /runtime_control` reads the KV pool and the drafter
+  (`spec`: `enabled`, `num_speculative_tokens` now, `num_speculative_tokens_max` = the number the engine started with, and the
+  acceptance counted since the last reset). `POST /runtime_control/spec.set` takes `num_speculative_tokens` (0 up to the start
+  number), `enabled` (false = no drafts, the drafter stays loaded, true restores them at once) and `reset_stats` (zeroes that
+  readout; `/metrics` stays monotonic); an unknown key or a wrong type is 400, an engine started without a drafter or a number above
+  the start one is 409 with `reason` (and `restart_required`). The change lands at the next engine step. `GET /runtime_control/schema`
+  lists the verbs, their parameters (`live`, `value`, `restart_reason`) and the per-request fields. `/xenithium/v1/stats` `spec`
+  carries `enabled`, `tokens_now` and `tokens_max`.
+- Per request: `xen_speculative` (a boolean at the top level of a chat, completions or responses request, or inside `vllm_xargs`;
+  anything else gets 400 with `param: xen_speculative`, both spellings 400): `false` = the request is not drafted for. vLLM has no
+  per-request speculative setting (its `SamplingParams` and request schemas carry none), so this is Xenithium's own field. The request
+  decodes one row a step; in a batch where the others draft it runs a one-row segment beside their wider ones when the engine runs
+  unequal segments (the default for a model that takes them), else the batch's steps run one row for everyone while it is in them. The
+  drafter follows the request's tokens meanwhile; a lookup draft (`--lookup`) needs every request of the step to draft, so the step
+  goes without it. With no drafter the field is checked and ignored.
+
 ## vLLM names
 
 Where this engine has a native name, it stays the canonical one and vLLM's is accepted with the same meaning; a name that

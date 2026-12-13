@@ -393,7 +393,13 @@ constexpr Setting kEntries[] = {
          "as far as the held blocks allow instead of refusing. A running request is never preempted. A grow is limited by the cards' memory under "
          "`--gpu-memory-utilization` and `--reserve`.\n"
          "\n"
-         "Needs: qwen38 with `--kv-pool-tokens auto` (an extensible pool); a pool given as a number is fixed.\n"
+         "`POST /runtime_control/spec.set` steers the drafter while serving, with vLLM's names: `{\"num_speculative_tokens\": N}` (0 to the number it "
+         "started with), `{\"enabled\": false}` (no drafts, the drafter stays loaded: `true` drafts again at once), `{\"reset_stats\": true}` (zeroes "
+         "the acceptance readout of `GET /runtime_control`; `/metrics` stays monotonic). It lands at the next step; an engine without a drafter, or a "
+         "number above the start one, answers 409 with the reason. A request opts out of drafting on its own with `\"xen_speculative\": false` "
+         "(also in `vllm_xargs`; Xenithium's field, not vLLM's). `GET /runtime_control/schema` lists the verbs and parameters.\n"
+         "\n"
+         "Needs: the KV verbs need qwen38 with `--kv-pool-tokens auto` (an extensible pool; a pool given as a number is fixed); `spec.set` needs a drafter.\n"
          "Note: off by default: without it the routes answer 404."},
     {.key = "XEN_EPLB_CONFIG", .flag = "--eplb-config", .label = "Expert planner settings (JSON)", .group = Group::capacity, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::eplb_config>(), .value_hint = "JSON", .needs = {Capability::expert_tiering},

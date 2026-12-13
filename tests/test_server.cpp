@@ -3551,6 +3551,7 @@ struct RecEngine final : core::Engine {
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
   std::vector<bool> cjk;                                       // each submit's SamplingParams::cjk_mask
+  std::vector<bool> spec;                                      // each submit's SamplingParams::speculative
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
@@ -3558,6 +3559,7 @@ struct RecEngine final : core::Engine {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
       cjk.push_back(p.cjk_mask);
+      spec.push_back(p.speculative);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -6128,18 +6130,34 @@ json::Value json_of(const RawReply &r) {
   return v;
 }
 
-double num_at(const json::Value &v, std::initializer_list<const char *> path, double missing = -1) {
+// The member at `path` (object keys; a decimal key indexes an array), nullptr when absent.
+const json::Value *json_at(const json::Value &v, std::initializer_list<const char *> path) {
   const json::Value *p = &v;
-  for (const char *k : path)
-    if (!(p = p->get(k))) return missing;
-  return p->is_number() ? p->num : missing;
+  for (const char *k : path) {
+    if (p->type == json::Type::array) {
+      const size_t i = static_cast<size_t>(std::atoi(k));
+      if (i >= p->arr.size()) return nullptr;
+      p = &p->arr[i];
+    } else if (!(p = p->get(k))) {
+      return nullptr;
+    }
+  }
+  return p;
+}
+
+double num_at(const json::Value &v, std::initializer_list<const char *> path, double missing = -1) {
+  const json::Value *p = json_at(v, path);
+  return p && p->is_number() ? p->num : missing;
 }
 
 std::string str_at(const json::Value &v, std::initializer_list<const char *> path) {
-  const json::Value *p = &v;
-  for (const char *k : path)
-    if (!(p = p->get(k))) return {};
-  return p->is_string() ? p->str : std::string();
+  const json::Value *p = json_at(v, path);
+  return p && p->is_string() ? p->str : std::string();
+}
+
+bool bool_at(const json::Value &v, std::initializer_list<const char *> path) {
+  const json::Value *p = json_at(v, path);
+  return p && p->is_bool() && p->b;
 }
 
 // The events of an SSE stream read for `ms` from an open connection, and its heartbeat comment lines.
@@ -6633,6 +6651,11 @@ struct ResizeEngine final : core::Engine {
   std::mutex mu;
   std::vector<xenithium::memory::KvResizeAsk> asks;
   xenithium::memory::KvResizeResult next;
+  // the drafter (spec.set): drafter = false is an engine started without one (the base class refuses); else its asks are kept
+  // and it answers spec_next
+  bool drafter = true;
+  std::vector<core::Engine::SpecAsk> spec_asks;
+  core::Engine::SpecResult spec_next;
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override { stub.submit(id, std::move(prompt), p); }
@@ -6641,7 +6664,19 @@ struct ResizeEngine final : core::Engine {
     core::Stats st = stub.stats();
     st.kv_pool_tokens = 1024 * 64, st.kv_used_tokens = 100 * 64, st.kv_cached_free_tokens = 20 * 64, st.kv_committed_bytes = 12345;
     st.kv_resize_grows = 2, st.kv_resize_shrinks = 1, st.kv_resize_refusals = 3;
+    if (drafter) {
+      st.spec_depth_max = 4, st.spec_tokens_now = 4;
+      st.spec_drafts = 10, st.spec_draft_tokens = 30, st.spec_accepted_tokens = 15;
+      for (int i = 0; i < 3; ++i) st.spec_drafted_at[i] = 10;
+      st.spec_accepted_at[0] = 9, st.spec_accepted_at[1] = 5, st.spec_accepted_at[2] = 1;
+    }
     return st;
+  }
+  core::Engine::SpecResult spec_set(const core::Engine::SpecAsk &a) override {
+    if (!drafter) return core::Engine::spec_set(a);
+    std::lock_guard<std::mutex> lk(mu);
+    spec_asks.push_back(a);
+    return spec_next;
   }
   const core::ModelInfo &model() const override { return stub.model(); }
   bool ready() const override { return stub.ready(); }
@@ -6703,6 +6738,307 @@ void test_runtime_control(const std::string &tokdir) {
              m.body.find("xenithium:kv_pool_committed_bytes") != std::string::npos && m.body.find("xenithium:kv_pool_grows_total") != std::string::npos &&
              m.body.find("xenithium:kv_pool_shrinks_total") != std::string::npos && m.body.find("xenithium:kv_resize_refusals_total") != std::string::npos,
          "runtime control: /metrics has vllm:num_gpu_blocks (the live pool, 1024) and the pool's resize counters");
+}
+
+// 4 slots over the fake drafter model (depth 3, 8 rows): requests run through spec_set's state; the ones in `opt_out` do not take drafts.
+struct SpecRig {
+  static constexpr int kLens[4] = {5, 11, 23, 40};
+  FakeModel fm;
+  core::BatchConfig bc;
+  std::unique_ptr<core::BatchEngine> e;
+  Collect c;
+  explicit SpecRig(bool uneq) : fm(4, 4096, 16, kVocab) {
+    fm.depth = 3;
+    fm.rows_max = 8;
+    fm.uneq = uneq;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    e = std::make_unique<core::BatchEngine>(fm, bc);
+    e->start(&c);
+  }
+  ~SpecRig() { e->stop(); }
+  // 4 requests, ids base..base+3; waits until `total` have finished in all
+  void run(uint64_t base, const std::vector<int> &opt_out, size_t total) {
+    for (int i = 0; i < 4; ++i) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 90;
+      p.ignore_eos = true;
+      p.speculative = std::find(opt_out.begin(), opt_out.end(), i) == opt_out.end();
+      e->submit(base + static_cast<uint64_t>(i), prompt_of(i, kLens[i]), p);
+    }
+    c.wait(total);
+  }
+  bool same(uint64_t base, const std::vector<std::vector<int32_t>> &solo) {
+    bool eq = true;
+    for (int i = 0; i < 4; ++i) eq &= c.toks[base + static_cast<uint64_t>(i)] == solo[static_cast<size_t>(i)];
+    return eq;
+  }
+};
+
+// The drafter's runtime state (BatchEngine::spec_set, the step thread's per-step read) over the fake drafter model: off = no drafts
+// and the same tokens, on again drafts at once, a lower depth drafts shallower, a number above the start one is refused, a request
+// that opted out is not drafted for (in a batch where the others draft, with unequal segments), and a switch mid-run changes nothing
+// but the speed. Every output equals the request alone on a plain engine, token for token.
+void test_spec_control() {
+  const int V = kVocab;
+  auto plain = [&](int seed, int len, int max_tokens) {
+    FakeModel fm(1, 4096, 16, V);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = max_tokens;
+    p.ignore_eos = true;
+    e.submit(1, prompt_of(seed, len), p);
+    c.wait(1);
+    e.stop();
+    return c.toks[1];
+  };
+  const int lens[4] = {5, 11, 23, 40};  // (SpecRig's requests)
+  std::vector<std::vector<int32_t>> solo;
+  for (int i = 0; i < 4; ++i) solo.push_back(plain(i, lens[i], 90));
+  {
+    SpecRig r(false);
+    expect(r.e->stats().spec_tokens_now == 3 && r.e->stats().spec_depth_max == 3, "spec control: a drafter of 3 starts at 3 tokens a step");
+    r.run(100, {}, 4);
+    const uint64_t drafts_on = r.e->stats().spec_drafts;
+    expect(r.same(100, solo) && drafts_on > 0 && r.fm.errors == 0, "spec control: drafting on: the requests == each alone, " + std::to_string(drafts_on) + " drafting steps");
+    core::Engine::SpecAsk off;
+    off.enabled = false;
+    const auto o = r.e->spec_set(off);
+    expect(o.ok && o.tokens_before == 3 && o.tokens_after == 0 && o.tokens_max == 3 && r.e->stats().spec_tokens_now == 0, "spec control: off answers 3 -> 0 tokens");
+    const int one_row = r.fm.one_row_verifies, verifies = r.fm.verifies;
+    r.run(200, {}, 8);
+    expect(r.same(200, solo) && r.e->stats().spec_drafts == drafts_on && r.fm.errors == 0 && r.fm.verifies > verifies && r.fm.one_row_verifies - one_row == r.fm.verifies - verifies,
+           "spec control: off: the same tokens, no draft verified (" + std::to_string(r.fm.verifies - verifies) + " steps, all one row), the drafter stays loaded");
+    core::Engine::SpecAsk on;
+    on.enabled = true;
+    const auto n = r.e->spec_set(on);
+    expect(n.ok && n.tokens_before == 0 && n.tokens_after == 3, "spec control: on restores the 3 tokens");
+    r.run(300, {}, 12);
+    expect(r.same(300, solo) && r.e->stats().spec_drafts > drafts_on && r.fm.errors == 0, "spec control: on again drafts at once, the same tokens");
+    core::Engine::SpecAsk two;
+    two.tokens = 1;
+    const auto t1 = r.e->spec_set(two);
+    const uint64_t d0 = r.e->stats().spec_drafts, dt0 = r.e->stats().spec_draft_tokens;
+    r.run(400, {}, 16);
+    const uint64_t dd = r.e->stats().spec_drafts - d0, dtt = r.e->stats().spec_draft_tokens - dt0;
+    expect(t1.ok && t1.tokens_after == 1 && r.same(400, solo) && dd > 0 && dtt <= dd && r.fm.errors == 0,
+           "spec control: 1 token a step: drafts one token at most (" + std::to_string(dtt) + " tokens over " + std::to_string(dd) + " drafting steps), the same tokens");
+    core::Engine::SpecAsk above;
+    above.tokens = 4;
+    const auto ab = r.e->spec_set(above);
+    core::Engine::SpecAsk neg;
+    neg.tokens = -1;
+    const auto ng = r.e->spec_set(neg);
+    expect(!ab.ok && ab.restart_required && ab.reason.find("above 3") != std::string::npos && !ng.ok && r.e->stats().spec_tokens_now == 1,
+           "spec control: a number above the start one is refused (restart), a negative one too, the state stays");
+    core::Engine::SpecAsk reset;
+    reset.reset_stats = true;
+    const uint64_t before_reset = r.e->stats().spec_drafts;
+    const auto rs = r.e->spec_set(reset);
+    const core::Stats st = r.e->stats();
+    expect(rs.ok && rs.stats_reset && st.spec_mark.drafts == before_reset && st.spec_drafts == before_reset && st.spec_tokens_now == 1,
+           "spec control: reset_stats marks the readout and leaves the monotonic counters");
+  }
+  {  // a request that opts out: not drafted for, beside drafting ones in the same steps (unequal segments)
+    SpecRig r(true);
+    r.run(100, {0, 1, 2, 3}, 4);
+    expect(r.same(100, solo) && r.e->stats().spec_drafts == 0 && r.fm.errors == 0, "spec control: every request opted out: the same tokens, nothing drafted");
+    const uint64_t d0 = r.e->stats().spec_drafts;
+    const int het0 = r.fm.het_verifies;
+    r.run(200, {1, 3}, 8);
+    expect(r.same(200, solo) && r.e->stats().spec_drafts > d0 && r.fm.het_verifies > het0 && r.fm.errors == 0,
+           "spec control: two of four opt out: the others draft in the same steps (" + std::to_string(r.fm.het_verifies - het0) + " unequal verifies), every request == alone");
+  }
+  {  // equal segments: an opted-out request holds the batch to one row while it is in it; still the same tokens
+    SpecRig r(false);
+    r.run(100, {2}, 4);
+    expect(r.same(100, solo) && r.fm.errors == 0, "spec control: one request opted out on equal segments: the same tokens");
+  }
+  {  // a switch while requests run: off, then on, then a lower depth, between steps; output unchanged
+    FakeModel fm(4, 4096, 16, V);
+    fm.depth = 3;
+    fm.rows_max = 8;
+    fm.verify_us = 400;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    for (int i = 0; i < 4; ++i) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 90;
+      p.ignore_eos = true;
+      e.submit(static_cast<uint64_t>(100 + i), prompt_of(i, lens[i]), p);
+    }
+    bool ok = true;
+    for (int step = 0; step < 6; ++step) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      core::Engine::SpecAsk a;
+      if (step % 3 == 0) a.enabled = false;
+      else if (step % 3 == 1) a.enabled = true;
+      else a.tokens = 2;
+      ok &= e.spec_set(a).ok;
+    }
+    core::Engine::SpecAsk back;
+    back.enabled = true;
+    back.tokens = 3;
+    e.spec_set(back);
+    ok &= c.wait(4);
+    e.stop();
+    bool eq = true;
+    for (int i = 0; i < 4; ++i) eq &= c.toks[static_cast<uint64_t>(100 + i)] == solo[static_cast<size_t>(i)];
+    expect(ok && eq && fm.errors == 0, "spec control: off, on and a lower depth while requests run: every request == alone, token for token");
+  }
+  {  // no drafter: refused with the restart reason
+    FakeModel fm(1, 4096, 16, V);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine e(fm, bc);
+    core::Engine::SpecAsk a;
+    a.enabled = false;
+    const auto r = e.spec_set(a);
+    expect(!r.ok && r.restart_required && r.reason.find("no drafter") != std::string::npos, "spec control: an engine without a drafter refuses spec.set");
+  }
+}
+
+// The routes of the drafter: POST /runtime_control/spec.set hands the body to the engine, GET /runtime_control reads the drafter
+// (state and the acceptance since the last reset), GET /runtime_control/schema lists verbs and parameters; and the request field
+// `xen_speculative` reaches the engine as SamplingParams::speculative.
+void test_runtime_control_spec(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  {
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+    const int port = r.srv->port();
+    json::Value g = json_of(raw_call(port, "GET", "/runtime_control"));
+    expect(bool_at(g, {"spec", "drafter"}) && bool_at(g, {"spec", "enabled"}) && num_at(g, {"spec", "num_speculative_tokens"}) == 4 && num_at(g, {"spec", "num_speculative_tokens_max"}) == 4 &&
+               num_at(g, {"spec", "acceptance", "drafts"}) == 10 && num_at(g, {"spec", "acceptance", "draft_tokens"}) == 30 && num_at(g, {"spec", "acceptance", "accepted_tokens"}) == 15 &&
+               num_at(g, {"spec", "acceptance", "acceptance_rate"}) == 0.5 && num_at(g, {"spec", "acceptance", "mean_acceptance_length"}) == 2.5 &&
+               num_at(g, {"spec", "acceptance", "per_position", "0"}) == 0.9,
+           "spec routes: GET /runtime_control reads the drafter (4 of 4 tokens, acceptance 15 / 30 over 10 drafts)");
+    eng.spec_next.ok = true, eng.spec_next.tokens_before = 4, eng.spec_next.tokens_after = 2, eng.spec_next.tokens_max = 4, eng.spec_next.stats_reset = true;
+    RawReply ok = raw_call(port, "POST", "/runtime_control/spec.set", {}, "{\"num_speculative_tokens\":2,\"enabled\":true,\"reset_stats\":true}");
+    json::Value v = json_of(ok);
+    expect(ok.status == 200 && eng.spec_asks.size() == 1 && eng.spec_asks[0].tokens == 2 && eng.spec_asks[0].enabled == true && eng.spec_asks[0].reset_stats &&
+               bool_at(v, {"ok"}) && num_at(v, {"changes", "num_speculative_tokens", "0"}) == 4 && num_at(v, {"changes", "num_speculative_tokens", "1"}) == 2 &&
+               str_at(v, {"changes", "acceptance", "1"}) == "reset" && bool_at(v, {"spec", "drafter"}),
+           "spec routes: spec.set hands tokens, enabled and reset_stats to the engine and answers the change (200)");
+    RawReply off = raw_call(port, "POST", "/runtime_control/spec.set", {}, "{\"enabled\":false}");
+    expect(off.status == 200 && eng.spec_asks.size() == 2 && !eng.spec_asks[1].tokens && eng.spec_asks[1].enabled == false && !eng.spec_asks[1].reset_stats, "spec routes: {enabled:false} asks for off only");
+    RawReply nobody = raw_call(port, "POST", "/runtime_control/spec.set");
+    expect(nobody.status == 200 && eng.spec_asks.size() == 3 && !eng.spec_asks[2].tokens && !eng.spec_asks[2].enabled, "spec routes: no body is an empty ask");
+    const size_t asked = eng.spec_asks.size();
+    bool all400 = true;
+    for (const char *bad : {"{\"num_speculative_tokens\":-1}", "{\"num_speculative_tokens\":1.5}", "{\"num_speculative_tokens\":\"2\"}", "{\"enabled\":\"yes\"}", "{\"reset_stats\":1}",
+                            "{\"bogus\":1}", "[1]", "{\"num_speculative_tokens\":99999}"})
+      all400 &= raw_call(port, "POST", "/runtime_control/spec.set", {}, bad).status == 400;
+    expect(all400 && eng.spec_asks.size() == asked, "spec routes: a malformed body, a negative or fractional number, a wrong type or an unknown key is 400, the engine not asked");
+    eng.spec_next = {};
+    eng.spec_next.restart_required = true;
+    eng.spec_next.reason = "tokens 9 is above 4, the number the drafter's buffers were sized for at start";
+    RawReply no = raw_call(port, "POST", "/runtime_control/spec.set", {}, "{\"num_speculative_tokens\":9}");
+    v = json_of(no);
+    expect(no.status == 409 && !bool_at(v, {"ok"}) && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("above 4") != std::string::npos, "spec routes: a refusal is 409 with the reason and restart_required");
+    expect(raw_call(port, "GET", "/runtime_control/spec.set").status == 405 && raw_call(port, "POST", "/runtime_control/schema").status == 405, "spec routes: spec.set is POST only, schema GET only");
+    const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
+    bool has_verb = false, has_param = false;
+    if (const json::Value *vs = sc.get("verbs"))
+      for (const json::Value &x : vs->arr) has_verb |= str_at(x, {"name"}) == "spec.set" && x.get("params") && x.get("params")->arr.size() == 3;
+    if (const json::Value *ps = sc.get("params"))
+      for (const json::Value &x : ps->arr)
+        has_param |= str_at(x, {"name"}) == "spec.num_speculative_tokens" && str_at(x, {"verb"}) == "spec.set" && str_at(x, {"key"}) == "num_speculative_tokens" && bool_at(x, {"live"}) &&
+                     num_at(x, {"value"}) == 4 && num_at(x, {"max"}) == 4 && num_at(x, {"min"}) == 0;
+    bool field = false;
+    if (const json::Value *fs = sc.get("request_fields"))
+      for (const json::Value &x : fs->arr) field |= str_at(x, {"name"}) == "xen_speculative";
+    expect(str_at(sc, {"schema"}) == "xenithium.runtime_control_schema/1" && has_verb && has_param && field && sc.get("profile_sections"),
+           "spec routes: GET /runtime_control/schema lists spec.set with its parameters (value now 4, max 4, live) and the xen_speculative request field");
+    bool kv = false;
+    if (const json::Value *vs = sc.get("verbs"))
+      for (const json::Value &x : vs->arr) kv |= str_at(x, {"name"}) == "kv.resize";
+    expect(kv, "spec routes: the schema lists the KV verbs too");
+  }
+  {  // an engine started without a drafter: the state says so, spec.set is refused (409), the schema marks the parameters not live
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    eng.drafter = false;
+    Running r;
+    start_server(r, eng, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.enable_runtime_control = true; });
+    const int port = r.srv->port();
+    expect(!bool_at(json_of(raw_call(port, "GET", "/runtime_control")), {"spec", "drafter"}), "spec routes: without a drafter GET reports drafter false");
+    RawReply no = raw_call(port, "POST", "/runtime_control/spec.set", {}, "{\"enabled\":false}");
+    const json::Value v = json_of(no);
+    expect(no.status == 409 && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("no drafter") != std::string::npos && eng.spec_asks.empty(),
+           "spec routes: without a drafter spec.set is 409, 'no drafter in this engine'");
+    const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
+    bool dead = false;
+    if (const json::Value *ps = sc.get("params"))
+      for (const json::Value &x : ps->arr) dead |= str_at(x, {"name"}) == "spec.enabled" && !bool_at(x, {"live"}) && !str_at(x, {"unavailable"}).empty();
+    expect(dead, "spec routes: without a drafter the schema marks spec.* not live, with the reason");
+  }
+  {  // routes off: 404
+    core::StubEngine stub(console_stub(tok, 1, 2));
+    ResizeEngine eng(stub);
+    Running r;
+    start_server(r, eng, tok, chat.get());
+    expect(raw_call(r.srv->port(), "POST", "/runtime_control/spec.set", {}, "{}").status == 404 && raw_call(r.srv->port(), "GET", "/runtime_control/schema").status == 404 && eng.spec_asks.empty(),
+           "spec routes: without --enable-runtime-control spec.set and the schema are 404");
+  }
+  // the request's own field
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  auto ask = [&](const std::string &path, const std::string &body, int &status) {
+    size_t before;
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      before = rec.spec.size();
+    }
+    post(r.base + path, body, &status);
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.spec.size() == before + 1 ? static_cast<int>(rec.spec.back()) : -1;
+  };
+  auto chat_body = [](const std::string &extra) { return "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4" + (extra.empty() ? "" : "," + extra) + "}"; };
+  int st = 0;
+  expect(ask("/v1/chat/completions", chat_body(""), st) == 1 && st == 200, "xen_speculative: absent = the request may be drafted for");
+  expect(ask("/v1/chat/completions", chat_body("\"xen_speculative\":false"), st) == 0 && st == 200, "xen_speculative: false opts the request out");
+  expect(ask("/v1/chat/completions", chat_body("\"xen_speculative\":true"), st) == 1, "xen_speculative: true");
+  expect(ask("/v1/chat/completions", chat_body("\"xen_speculative\":null"), st) == 1, "xen_speculative: null = absent");
+  expect(ask("/v1/chat/completions", chat_body("\"vllm_xargs\":{\"xen_speculative\":false}"), st) == 0, "xen_speculative: also inside vllm_xargs");
+  expect(ask("/v1/chat/completions", chat_body("\"vllm_xargs\":{\"xen_speculative\":false},\"xen_speculative\":true"), st) == -1 && st == 400, "xen_speculative: both spellings are 400");
+  for (const char *bad : {"\"xen_speculative\":\"no\"", "\"xen_speculative\":0", "\"xen_speculative\":[false]", "\"vllm_xargs\":{\"xen_speculative\":1}"})
+    expect(ask("/v1/chat/completions", chat_body(bad), st) == -1 && st == 400, std::string("xen_speculative: 400 for ") + bad);
+  expect(ask("/v1/completions", "{\"prompt\":\"hello\",\"max_tokens\":4,\"xen_speculative\":false}", st) == 0, "xen_speculative: on /v1/completions");
+  {
+    int s2 = 0;
+    const json::Value v = post(r.base + "/v1/chat/completions", chat_body("\"xen_speculative\":\"no\""), &s2);
+    const json::Value *e = v.get_object("error");
+    const std::string *param = e ? e->get_string("param") : nullptr;
+    expect(s2 == 400 && param && *param == "xen_speculative", "xen_speculative: the 400 names param xen_speculative");
+  }
 }
 
 // The runtime control routes are admin routes: a loopback peer whose request a proxy relayed, a web page sent or a DNS name
@@ -7159,6 +7495,8 @@ int main() {
   test_events_stream(dir);
   test_drain(dir);
   test_runtime_control(dir);
+  test_runtime_control_spec(dir);
+  test_spec_control();
   test_stop_wait();
   test_loopback_admin(dir);
   test_runtime_control_admin(dir);
