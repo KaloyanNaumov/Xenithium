@@ -602,7 +602,7 @@ void test_a8_scale() {
       float amax = 0.f;
       for (int i = 0; i < sh.kk; ++i) amax = std::fmax(amax, std::fabs(x[static_cast<size_t>(r) * sh.kk + i]));
       const float s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
-      const float s_recip = amax * recip, s_rule = k::a8_row_scale(amax, k::a8_scale_divisor());
+      const float s_recip = amax * recip, s_rule = k::a8_row_scale(amax, k::a8_scale_recip());
       rule_ok &= s_rule == s;
       for (int i = 0; i < sh.kk; ++i) q[static_cast<size_t>(i)] = inv == 0.f ? 0 : static_cast<int8_t>(std::clamp(std::nearbyint(x[static_cast<size_t>(r) * sh.kk + i] * inv), -127.f, 127.f));
       for (int c = 0; c < sh.n; ++c) {
@@ -625,14 +625,14 @@ void test_a8_scale() {
                         " in rows < 32 / >= 32 (card " + std::to_string(sh.lo) + " / " + std::to_string(sh.hi) + "), " + std::to_string(off_recip) + " off (card " + std::to_string(sh.off) + "), " + std::to_string(one_ulp) + " one ulp");
     expect(off_rule == 0, tag + "the kernel's rule (amax / the captured 127) is the host rule bit for bit (" + std::to_string(off_rule) + " off)");
   }
-  expect(rule_ok, "a8 scale: a8_row_scale(amax, a8_scale_divisor()) == amax / 127 for every row of the 11 shapes");
+  expect(rule_ok, "a8 scale: a8_row_scale(amax, a8_scale_recip()) == amax / 127 for every row of the 11 shapes");
   std::mt19937 rs(5u);
   std::uniform_real_distribution<float> ad(1e-3f, 64.f);
   size_t moved = 0, wrong = 0;
   for (int i = 0; i < 200000; ++i) {
     const float amax = k::bf16_value(k::bf16_bits(ad(rs)));
     moved += amax * recip != amax / 127.f;
-    wrong += k::a8_row_scale(amax, k::a8_scale_divisor()) != amax / 127.f;
+    wrong += k::a8_row_scale(amax, k::a8_scale_recip()) != amax / 127.f;
   }
   expect(wrong == 0 && moved > 200000 / 100, "a8 scale: over 200,000 bf16 amaxes the rule never moves, the reciprocal product moves " + std::to_string(moved) + " (so the defect is not vacuous)");
 }

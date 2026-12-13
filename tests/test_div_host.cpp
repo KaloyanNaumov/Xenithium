@@ -55,7 +55,7 @@ Group quant_group(const std::vector<float> &v, bool reciprocal) {
   Group g{0.f, std::vector<int8_t>(v.size(), 0)};
   if (amax > 0.f) {
     const float inv = 127.f / amax;
-    g.scale = reciprocal ? amax * (1.f / 127.f) : k::a8_row_scale(amax, k::a8_scale_divisor());
+    g.scale = reciprocal ? amax * (1.f / 127.f) : k::a8_row_scale(amax, k::a8_scale_recip());
     for (size_t i = 0; i < v.size(); ++i) g.codes[i] = static_cast<int8_t>(std::clamp(std::nearbyint(v[i] * inv), -127.f, 127.f));
   }
   return g;
@@ -83,13 +83,32 @@ void test_group_scale() {
     codes_moved += recip.codes != rule.codes;
   }
   std::printf("  %d of %d groups: amax x (1 / 127) differs from amax / 127 (%.2f %%); first amax %.9g\n", moved, groups, 100.0 * moved / groups, double(example));
-  expect(rule_bad == 0, "the group rule: a8_row_scale(amax, a8_scale_divisor()) == amax / 127 for every group");
+  expect(rule_bad == 0, "the group rule: a8_row_scale(amax, a8_scale_recip()) == amax / 127 for every group");
   expect(moved > groups / 50 && moved < groups / 10, "the defect model: amax x (1 / 127) moves the scale of a few percent of groups (the card's 4 to 5 %)");
   expect(codes_moved == 0, "the codes use 127 / amax: the scale defect never moves a code, only the dequantised values");
   // the example is a real input of the defect, as a fixed case
   expect(example > 0.f && example * (1.f / 127.f) != example / 127.f, "an amax where the product and the quotient differ: " + std::to_string(example));
-  expect(k::a8_row_scale(example, k::a8_scale_divisor()) == example / 127.f, "the rule gives the quotient for it");
-  expect(k::a8_row_scale(0.f, k::a8_scale_divisor()) == 0.f, "an all-zero group has scale 0");
+  expect(k::a8_row_scale(example, k::a8_scale_recip()) == example / 127.f, "the rule gives the quotient for it");
+  expect(k::a8_row_scale(0.f, k::a8_scale_recip()) == 0.f, "an all-zero group has scale 0");
+}
+
+// the fma-corrected product is the correctly rounded quotient: every bf16 value, and a stride of 257 over all positive finite floats
+// (the full 2^31 was checked once on the host: 0 differ, subnormals included)
+void test_quot127_exact() {
+  const float r = k::a8_scale_recip();
+  volatile float div = 127.f;
+  uint64_t bad = 0, n = 0;
+  auto check = [&](uint32_t u) {
+    float a;
+    std::memcpy(&a, &u, 4);
+    const float want = a / div;
+    ++n;
+    bad += k::a8_quot127(a, r) != want;
+  };
+  for (uint32_t u = 0; u < 0x7f800000u; u += 257u) check(u);
+  for (uint32_t h = 0; h < 0x7f80u; ++h) check(h << 16);
+  expect(bad == 0, "a8_quot127(amax, 1/127) == amax / 127 for every checked amax (" + std::to_string(n) + " values, " + std::to_string(bad) + " differ)");
+  expect(k::a8_row_scale(0.f) == 0.f, "an all-zero group has scale 0 (quot127 rule)");
 }
 
 // y = o * rr * w * gate with the groupings a rank-based reassociation can produce; reference grouping first
@@ -133,6 +152,7 @@ void test_norm_grouping() {
 
 int main() {
   test_group_scale();
+  test_quot127_exact();
   test_norm_grouping();
   std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "all passed", g_failures, g_failures == 1 ? "" : "s");
   return g_failures ? 1 : 0;

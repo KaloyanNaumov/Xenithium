@@ -40,14 +40,14 @@ inline void rot_block(sycl::ext::intel::esimd::simd<float, N> &v) SYCL_ESIMD_FUN
 
 // int8 codes + scale of one block of bf16 values (as float).
 template <int N>
-inline sycl::ext::intel::esimd::simd<int8_t, N> quant_block(sycl::ext::intel::esimd::simd<float, N> v, float &sv, float d127) SYCL_ESIMD_FUNCTION {
+inline sycl::ext::intel::esimd::simd<int8_t, N> quant_block(sycl::ext::intel::esimd::simd<float, N> v, float &sv, float r127) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
   const float amax = esimd::hmax<float>(esimd::abs(v));
   esimd::simd<int8_t, N> qv(0);
   sv = 0.f;
   if (amax > 0.f) {
     const float inv = esimd::div_ieee(127.f, amax);
-    sv = esimd::div_ieee(amax, d127);
+    sv = xenithium::kernels::a8_quot127(amax, r127);
     const esimd::simd<float, N> t = esimd::rnde<float, N>(v * inv);
     qv = esimd::simd<int8_t, N>(esimd::max(esimd::min(t, 127.f), -127.f));
   }
@@ -55,13 +55,13 @@ inline sycl::ext::intel::esimd::simd<int8_t, N> quant_block(sycl::ext::intel::es
 }
 
 template <int N, bool ROT>
-inline void rot_quant_item(const sycl::ext::oneapi::bfloat16 *src, int ld, int8_t *dst, float *scl, size_t id, size_t nb, float d127) SYCL_ESIMD_FUNCTION {
+inline void rot_quant_item(const sycl::ext::oneapi::bfloat16 *src, int ld, int8_t *dst, float *scl, size_t id, size_t nb, float r127) SYCL_ESIMD_FUNCTION {
   namespace esimd = sycl::ext::intel::esimd;
   const size_t r = id / nb, b = id % nb;
   esimd::simd<float, N> v = esimd::block_load<sycl::ext::oneapi::bfloat16, N>(src + r * static_cast<size_t>(ld) + b * N);
   if constexpr (ROT) rot_block<N>(v);
   float sv;
-  const esimd::simd<int8_t, N> qv = quant_block<N>(v, sv, d127);
+  const esimd::simd<int8_t, N> qv = quant_block<N>(v, sv, r127);
   esimd::block_store<int8_t, N>(dst + r * static_cast<size_t>(ld) + b * N, qv);
   scl[id] = sv;
 }
@@ -73,7 +73,7 @@ struct RotQuantJob {
   float *scl = nullptr;
   int rows = 0, cols = 0, ld = 0;
   bool rot = false;
-  float d127 = xenithium::kernels::a8_scale_divisor();  // the scale's divisor as a kernel argument (a8_scale.hpp)
+  float r127 = xenithium::kernels::a8_scale_recip();  // the scale's divisor as a kernel argument (a8_scale.hpp)
 };
 
 }  // namespace xenithium:kernels
