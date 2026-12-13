@@ -211,3 +211,4 @@ xenithium_test(iq-store GPU TIMEOUT 600 LIBS xenithium_arch)
 # The live expert exchange on the cards with recorded routes: blob bytes at each table change, check_tables, hit rate
 # vs the replay, tick never waits. Skips without --model / --routes.
 xenithium_test(exchange GPU TIMEOUT 600 LIBS xenithium_arch)
+xenithium_test(tool-choice-host TIMEOUT 300 LIBS xenithium_serve xenithium_text)  # tool_choice required / named: the constraint over the request's tools, walked with a real tokenizer (XEN_TEST_TOKENIZER_DIR; skips without it)
