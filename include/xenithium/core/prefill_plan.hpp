@@ -87,6 +87,10 @@ inline int rows_cap(const Policy &p, const Waiter &w, int decode_rows) {
 // the gap is bought with the steps alone: a call of C ms in p parts takes C + p x step ms, the streams get p steps of it.
 inline double part_ms(double gap_ms, double step_ms, double floor_ms = 6.0) { return std::max(floor_ms, gap_ms - step_ms); }
 
+// The gap qwen38 takes on one and two cards (--max-decode-gap-ms -1): 40 ms, the decoders at about 44 % of their idle speed (W7 measured
+// 36-40 % at 50 ms; the prompt's reading speed did not move at any gap).
+inline constexpr double kQwen38DefaultGapMs = 40;
+
 // The parts of a call predicted to take `call_ms`, of about `part` ms each, at most one per layer.
 inline int parts(double call_ms, double part, int layers) {
   if (!(part > 0) || layers < 2) return 1;
