@@ -33,7 +33,7 @@
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/memory/kv_sizing.hpp"
-#include "xenithium/serve/backend.hpp"
+#include "xenithium/serve/warm_plan.hpp"
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -5257,6 +5257,9 @@ void test_warm_up() {
     fm.depth = depth;
     fm.split_layers = 4;
     fm.dev_lp = true;
+    // a wave's requests are submitted while the loop runs: a prefill call and a step that take a millisecond keep the loop busy
+    // until the whole wave is queued, so the 4-sequence step and the prompt in parts do not depend on thread timing
+    fm.pf_us_fixed = fm.step_us = fm.verify_us = 1000;
     core::BatchConfig bc;
     bc.eos_ids = {0};
     bc.log_interval_s = 0;
@@ -5323,16 +5326,18 @@ void test_warm_up() {
 // serve::warm_plan's ladder (the qwen38 backend asks for it): every stream count the slots allow runs as a step, a prompt
 // longer than the chunk runs in parts beside decoding streams, nothing is left behind, and the greedy outputs after the
 // warm-up are the outputs of an engine that never had one (--warmup 0).
-void test_warm_ladder() {
+void test_warm_ladder(const std::string &tokdir) {
   text::Tokenizer tok;
-  const auto base = xenithium::serve::warm_plan(tok, 64, 4096, false, 4, 0);
-  const auto lad = xenithium::serve::warm_plan(tok, 64, 4096, false, 4, 8);
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto base = xenithium::serve::warm_plan(tok, 16, 4096, false, 4, 0);
+  const auto lad = xenithium::serve::warm_plan(tok, 16, 4096, false, 4, 32);  // the hold qwen38 asks for
   size_t base_n = 0, lad_n = 0;
   for (const auto &w : base) base_n += w.size();
   for (const auto &w : lad) lad_n += w.size();
   expect(base.size() == 3 && lad.size() > base.size() && lad_n > base_n, "warm-up ladder: ladder 0 is the three waves, a ladder adds waves");
   for (size_t i = 0; i < base.size(); ++i) expect(lad[i].size() == base[i].size(), "warm-up ladder: the three waves are the same ones");
-  expect(xenithium::serve::warm_plan(tok, 64, 4096, false, 1, 8).size() > 3, "warm-up ladder: one slot still gets the mixed and short-prompt waves");
+  expect(xenithium::serve::warm_plan(tok, 16, 4096, false, 1, 8).size() > 3, "warm-up ladder: one slot still gets the mixed and short-prompt waves");
   const int N = 4;
   const int lens[N] = {2, 9, 33, 70};
   for (int depth : {0, 3}) {
@@ -5342,6 +5347,7 @@ void test_warm_ladder() {
       FakeModel fm(4, 4096, 16, kVocab);
       fm.depth = depth;
       fm.split_layers = 4;
+      fm.pf_us_fixed = fm.step_us = fm.verify_us = 1000;  // as in test_warm_up: the wave is queued before the loop is idle
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -7713,7 +7719,7 @@ int main() {
   test_prefill_inputs();
   test_vision_stall();
   test_warm_up();
-  test_warm_ladder();
+  test_warm_ladder(dir);
   test_constraint(dir);
   test_server(dir);
   test_health_readiness(dir);
