@@ -68,7 +68,7 @@ constexpr Setting kEntries[] = {
          "Gives (bigger): + prompt reading speed beside running streams.\n"
          "Takes (bigger): - smoothness of the running streams (they step once between calls).\n"
          "Note: replaces `--prefill-stall-ms` while above 0. Calls of a prompt read with nothing decoding stay whole chunks. The call stays a multiple of "
-         "64 tokens and within `--prefill-chunk`. Not used while `--max-decode-gap-ms` is above 0 (qwen38 on two cards: the default); set that to 0 for this budget."},
+         "64 tokens and within `--prefill-chunk`. Not used while `--max-decode-gap-ms` is above 0 (qwen38: the default); set that to 0 for this budget."},
     {.key = "XEN_MAX_NUM_PARTIAL_PREFILLS", .flag = "--max-num-partial-prefills", .label = "Prompts in flight", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 64, .choices = kMaxNumPartialPrefillsChoices}, .bind = bind<&serve::Options::max_num_partial_prefills>(), .unit = "prompts",
      .value_hint = "N",
@@ -113,8 +113,8 @@ constexpr Setting kEntries[] = {
          "the parts. Splitting a call by layers does not repeat its fixed cost (the weights and the cold experts are read once per layer either "
          "way), so the prompt keeps its chunk-sized reading speed and the streams step every part: the pause is bought with the steps alone.\n"
          "\n"
-         "`-1`  the model's default (qwen38 on two cards: 40; on four cards the 90 ms parts of `--prefill-part-ms`)\n"
-         "`0`  off: `--max-num-batched-tokens` sizes the calls (a few calls of 1,024 tokens, the streams step once between them)\n"
+         "`-1`  the model's default (qwen38: 40 on every card count)\n"
+         "`0`  off: `--max-num-batched-tokens` sizes the calls (a few calls of 1,024 tokens, the streams step once between them); on four cards the 90 ms parts of `--prefill-part-ms`\n"
          "`40`  the default: the streams run at about 44 % of their idle speed, the prompt reading speed does not change with the gap (QFN, two cards; "
          "measured: 36-40 % at 50)\n"
          "\n"
@@ -125,8 +125,8 @@ constexpr Setting kEntries[] = {
      .docs = "While other streams are generating, the longest time between two of their steps is about this many ms. A new prompt is read in whole "
          "chunks, each run in parts of whole layers (a part is this less the decode step's time) with a generation step for the streams between "
          "the parts. Splitting a call by layers does not repeat its fixed cost, so the prompt keeps its chunk-sized reading speed and the "
-         "streams step every part.<br><br>`-1`  the model's default (qwen38 on two cards: 40; on four cards the 90 ms parts of "
-         "`--prefill-part-ms`)<br>`0`  off: `--max-num-batched-tokens` sizes the calls<br>`40`  the default: the streams run at about 44 % of their idle speed "
+         "streams step every part.<br><br>`-1`  the model's default (qwen38: 40 on every card count)<br>`0`  off: `--max-num-batched-tokens` sizes the calls "
+         "(four cards: the 90 ms parts of `--prefill-part-ms`)<br>`40`  the default: the streams run at about 44 % of their idle speed "
          "and the prompt reading speed does not change with the gap (QFN, two cards; measured: 36-40 % at 50)<br><br>Gives (lower): + smoothness and speed "
          "of the running streams.<br>Takes (lower): - prompt reading speed and time to first token.<br>Note: replaces `--max-num-batched-tokens` and "
          "`--prefill-stall-ms` while above 0; `--long-prefill-token-threshold` and `--max-num-partial-prefills` still apply. Output: identical."},

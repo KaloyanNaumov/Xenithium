@@ -1160,7 +1160,7 @@ class Model {
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
   // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return dec_owner_rows(opt_, nc_) && rows >= kDecOwnerMinRows; }
+  bool dec_by_owner(int rows) const { return dec_owner_rows(opt_, nc_) && rows >= dec_owner_min_rows_; }
   kernels::RowRange dec_own_rows(int card, int rows) const { return kernels::owner_rows(card, rows, nc_); }  // the rows card `card` owns of a step by owner
   void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (every card's)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
@@ -1585,6 +1585,7 @@ class Model {
   // step_seqs: the sequences of the step the drafts are for (-1 = the segments'; trees: tree_step_seqs)
   std::vector<std::vector<int32_t>> dflash_drafts(const std::vector<arch::DFlash::Seg> &segs, int ctx_rows, int depth, int step_seqs = -1);
   int tree_step_seqs(int step_seqs) const;
+  int dec_owner_min_rows_ = kDecOwnerMinRows;  // set once at load (step_budget.hpp dec_owner_min_rows)
   int step_parity_ = 0, pair_parity_ = 0, moe_parity_ = 0;
   int pf_moe_parity_ = 0;  // the prefill MoE wire's (moe_rows)
   int pf_pair_parity_ = 0; // the prefill pair wire's (gdn_rows, qsa)

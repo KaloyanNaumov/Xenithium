@@ -785,6 +785,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     dec_owner_init();  // after the four-card wires: the owner sums' wires start as copies of them
   }
   if (nc_ == 2 && dec_owner_rows(opt, nc_)) dec_owner_init();  // two cards (--decode-owner-rows): the owner sums' wires start as copies of the pair wires
+  dec_owner_min_rows_ = dec_owner_min_rows(util::env_int_or("XEN_DEC_OWNER_MIN_ROWS", 0), kDecOwnerMinRows);
   pf_gdn_owner_init();
   pf_ready_peer_targets();  // after every prefill buffer (pf_gdn_owner_init's too)
   // ---- the MTP drafter: before the placement (its weights, experts and KV come out of the VRAM

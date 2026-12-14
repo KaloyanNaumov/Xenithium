@@ -217,6 +217,15 @@ inline constexpr std::array<LadderRung, 4> kLadder = {{{kernels::kStepRows16, 0}
   return rows;
 }
 
+// ---- the rows from which a decode step runs by owner ----
+// `dflt` (model.hpp kDecOwnerMinRows) unless `asked` is above 0 (XEN_DEC_OWNER_MIN_ROWS, a card-window knob for the four-card
+// round: a step of fewer rows runs every row on every card). Clamped to the least a step by owner needs (a row for every
+// card) and one past the widest shape (never by owner). The mode stays a function of the step's rows alone.
+[[nodiscard]] constexpr int dec_owner_min_rows(long long asked, int dflt) {
+  if (asked <= 0) return dflt;
+  return static_cast<int>(asked < kOwnerRowsCards ? kOwnerRowsCards : asked > kernels::kMaxRows + 1 ? kernels::kMaxRows + 1 : asked);
+}
+
 // ---- slots ----
 // The streams a slot table holds: the segment records of the kernels' launches are sized by kMaxSegs on every layout (every
 // qwen38 table is: model_internal.hpp, drafter.cpp, the step's seg_words_). The 16 the two-card and one-card setups stopped at
