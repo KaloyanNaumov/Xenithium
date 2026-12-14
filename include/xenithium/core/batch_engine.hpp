@@ -270,6 +270,7 @@ class StepModel {
     bool dynamic = false;
     bool resident = true;  // on the cards now
     uint64_t bytes_per_card = 0, host_bytes = 0;
+    uint64_t host_weight_bytes = 0;  // the CPU encode's fp32 weights in host RAM now
   };
   virtual TowerFacts tower_facts() const { return {}; }
   virtual bool tower_busy() const { return false; }  // an image encode under way or waiting
@@ -278,6 +279,11 @@ class StepModel {
     return false;
   }
   virtual std::string tower_upload() { return "this model has no dynamic vision tower"; }
+  // Images that begin to encode from now run on the host CPU (policy host) with `threads` threads; false: on the cards again. "" or why not.
+  virtual std::string tower_set_host_encode(bool on, int threads) {
+    (void)on, (void)threads;
+    return "this model has no vision tower that can encode on the CPU";
+  }
   virtual void tower_release() {}
   virtual int64_t vram_free_bytes() { return -1; }
   virtual int64_t kv_page_bytes() const { return 0; }
@@ -509,6 +515,8 @@ struct BatchConfig {
   // (ms), from a cost model (fixed + per row) fitted to the engine's own recent prefill calls.
   // 0 = off: full prefill_chunk calls always.
   double prefill_stall_ms = 0;
+  std::string tower_policy = "dynamic";  // the vision tower's policy at start: dynamic | host (--vision-tower; card has no placement)
+  int tower_host_threads = 1;            // the CPU encode's threads (policy host; tower.set host_threads)
   double tower_demote_idle_s = 1800;  // --vision-tower dynamic: idle seconds on the cards before the tower goes back to host memory (tower.set demote_idle_s)
   // vLLM's chunked-prefill knobs, over the same loop (core/prefill_plan.hpp). While any request decodes, a prefill call
   // takes max_num_batched_tokens less the rows of the loop's decode step (a token and its drafts per stream), whole

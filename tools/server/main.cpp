@@ -190,7 +190,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 }
 
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms, double arch_gap_ms, const text::Tokenizer &tok) {
+                               double arch_part_ms, double arch_gap_ms, const text::Tokenizer &tok, int cards) {
   core::BatchConfig bc;
   bc.model = info;
   bc.model.gpu_memory_utilization = o.gpu_memory_utilization;  // vllm:cache_config_info
@@ -202,6 +202,8 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
   bc.tower_demote_idle_s = o.vision_tower_idle_s;
+  bc.tower_policy = o.vision_tower == "host" ? "host" : "dynamic";
+  bc.tower_host_threads = serve::vision_tower_threads(o, cards);
   bc.max_num_batched_tokens = o.max_num_batched_tokens;
   bc.max_num_partial_prefills = o.max_num_partial_prefills;
   bc.long_prefill_token_threshold = o.long_prefill_token_threshold;
@@ -378,6 +380,9 @@ int server_main(int argc, char **argv) {
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
   setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
+  // a tower that can encode on the CPU (--vision-tower host, or dynamic switched to host while serving) needs oneDNN's CPU engine: a SYCL CPU device
+  if (o.vision && o.vision_tower != "card")
+    if (const std::string icd = serve::point_opencl_at_cpu_runtime(); !icd.empty()) std::fprintf(stderr, "server: OpenCL CPU runtime for the vision tower's CPU encode: %s (OCL_ICD_FILENAMES)\n", icd.c_str());
   core::AdmissionConfig adm;
   core::parse_queue_policy(o.queue_policy, adm.policy);  // one of the catalog's choices (checked at parse)
   adm.aging_s = o.queue_aging_s;
@@ -481,7 +486,7 @@ int server_main(int argc, char **argv) {
     }
     for (const int32_t id : backend->stop_ids())
       if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), backend->max_decode_gap_ms(), tok);
+    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), backend->max_decode_gap_ms(), tok, static_cast<int>(backend->devices().size()));
     if (o.thinking_budget > 0 || thinking_table.on) {
       const std::string end_note = bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
       const std::string what = thinking_table.on ? "per reasoning effort (--thinking-budget-table)" : std::to_string(o.thinking_budget) + " reasoning tokens";

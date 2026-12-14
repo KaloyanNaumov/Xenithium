@@ -14,6 +14,11 @@
 // by bf16 rounding between card counts (bounded against the one-card rows in tests/test_vision.cpp), and are the same
 // run to run for one count.
 //
+// The tower can also encode on the host CPU (--vision-tower host; set_host_encode): kernels/encoder/vit_host.hpp runs the same tower in fp32
+// on oneDNN's CPU engine from the pinned host copy of the weights (keep_host), on a worker thread of its own, and the merged rows
+// then go to every card's image rows exactly where a card encode's go. An encode begun on the CPU finishes there; one begun on the cards
+// finishes on the cards, whichever placement the tower is switched to meanwhile. The CPU encodes one image at a time (it uses its threads).
+//
 // The image rows (VisionStore's pool) live on EVERY card of the fabric too, because every card's embedding gather
 // reads them (a four-card model gathers on all four).
 //
@@ -42,6 +47,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "xenithium/kernels/encoder/vit_host.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/image.hpp"
@@ -66,7 +72,9 @@ inline constexpr size_t kTowerOps = static_cast<size_t>(TowerOp::gather) + 1;
 // encoded at once (on other cards) each count the wall time of the parts they ran in, so their totals overlap.
 struct EncodeTimes {
   double total_ms = 0;
-  int cards = 0;  // the cards the image's rows were split over (the most over a sum of encodes)
+  int cards = 0;  // the cards the image's rows were split over (the most over a sum of encodes); 0 for an encode on the host CPU
+  bool host = false;  // the encode ran on the host CPU (kernels/encoder/vit_host.hpp)
+  int threads = 0;    // its threads
   int parts = 0;  // the calls it ran in (1: whole)
   double exchange_ms = 0;
   double gather_ms = 0;
@@ -125,6 +133,17 @@ class VisionTower {
   // The parts run the kernels of one encode on the same rows (only the attention is launched per range of query rows,
   // which keeps each row's bits), so the rows do not depend on the cut nor on what ran beside them.
   [[nodiscard]] bool can_begin(int patches) const;
+  // The CPU placement. set_host_encode(true, threads): encodes that begin from now run on the host CPU with `threads` threads (needs
+  // keep_host: the weights come from the pinned host copy; "" or why not: no host copy, no oneDNN CPU engine in the process). The fp32
+  // weights (4 bytes per parameter) and the oneDNN primitives are made by the first encode, or now with build_now. (false): later encodes
+  // run on the cards again (the CPU copy of the weights is freed once the CPU encodes under way end). host_encode(): where the next one runs.
+  // host_probe(): "" when the process can run a CPU encode at all.
+  [[nodiscard]] std::string set_host_encode(bool on, int threads, bool build_now = false);
+  [[nodiscard]] bool host_encode() const { return host_encode_.load(std::memory_order_acquire); }
+  [[nodiscard]] int host_threads() const { return host_threads_.load(std::memory_order_acquire); }
+  [[nodiscard]] static std::string host_probe() { return kernels::VitHostTower::probe(); }
+  // host RAM the CPU encode's fp32 weights take now (0 when not built)
+  [[nodiscard]] size_t host_weight_bytes() const;
   void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag = 0);
   [[nodiscard]] bool encode_advance(double budget_ms);
   struct Finished {
@@ -133,7 +152,7 @@ class VisionTower {
   };
   [[nodiscard]] std::vector<Finished> take_finished();
   void encode_drop();
-  [[nodiscard]] bool encoding() const { return !jobs_.empty(); }
+  [[nodiscard]] bool encoding() const { return !jobs_.empty() || !host_jobs_.empty(); }
   // Placement (VisionTowerOptions::keep_host): whether the weights and scratch are on the cards. Not resident, an encode is a
   // logic_error (the engine uploads first: core::TowerPlacement). release_cards() frees every card allocation of the tower (the
   // cards' work ends first; refused with an encode under way); upload_cards() allocates and fills them again from the host
@@ -143,7 +162,7 @@ class VisionTower {
   void release_cards();
   void upload_cards();
   [[nodiscard]] size_t host_bytes() const { return host_bytes_; }
-  [[nodiscard]] int encodes_under_way() const { return static_cast<int>(jobs_.size()); }
+  [[nodiscard]] int encodes_under_way() const { return static_cast<int>(jobs_.size() + host_jobs_.size()); }
   double last_ms() const { return last_.total_ms; }
   const EncodeTimes &last_times() const { return last_; }  // the encode that ended last
 
@@ -156,6 +175,7 @@ class VisionTower {
   };
   struct QkvViews;
   struct Job;
+  struct HostJob;
   void load_weights(const model::Checkpoint *ck);  // ck null: from the host copy (every tensor was read by an earlier call)
   void reset_cards();                              // every card allocation freed, the card structs empty
   void alloc_scratch();
@@ -181,6 +201,11 @@ class VisionTower {
   // another this part. Called for every job in turn, so units of jobs on other cards are queued between its own.
   bool step_job(Job &j, double budget_ms);
   bool advance_parts(double budget_ms);  // encode_advance's work; encode_advance waits every queue when it throws
+  bool advance_all(double budget_ms);
+  void advance_host(double budget_ms, bool may_wait);
+  void begin_host(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag);
+  kernels::VitHostTower &host_tower();  // the CPU tower, made on first use (any thread; under host_mu_)
+  void drop_host_jobs();
   void finish_job(std::unique_ptr<Job> j);
 
   Fabric &fab_;
@@ -202,6 +227,12 @@ class VisionTower {
   std::atomic<bool> resident_{true};
   bool prepared_ = false;  // prepare_linears ran (the kernels live in oneDNN's per-engine cache, they outlive the tower's buffers)
   const HostTensor &host_tensor(const model::Checkpoint *ck, const std::string &name, int64_t n, bool widen);
+  std::vector<std::unique_ptr<HostJob>> host_jobs_;  // the encodes under way on the CPU (at most one)
+  std::atomic<bool> host_encode_{false};
+  std::atomic<int> host_threads_{1};
+  std::mutex host_mu_;
+  std::unique_ptr<kernels::VitHostTower> host_tower_;  // under host_mu_
+  std::atomic<size_t> host_weight_bytes_{0};
   std::vector<std::unique_ptr<Job>> jobs_;  // the encodes under way, in the order they began
   std::vector<Finished> finished_;          // ended since the last take_finished()
   EncodeTimes last_{};
@@ -236,6 +267,11 @@ class VisionStore {
   [[nodiscard]] bool needs_encode(const int32_t *tokens, int m) const;
   std::string release_tower();
   std::string upload_tower();
+  // The tower's CPU placement (VisionTower::set_host_encode): encodes that begin from now run on the host CPU.
+  std::string set_host_encode(bool on, int threads, bool build_now = false) { return tower_->set_host_encode(on, threads, build_now); }
+  [[nodiscard]] bool host_encode() const { return tower_->host_encode(); }
+  [[nodiscard]] int host_threads() const { return tower_->host_threads(); }
+  [[nodiscard]] size_t host_weight_bytes() const { return tower_->host_weight_bytes(); }
 
   // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
   // host: the time it took so far (fetch, decode, resize, patchify); add() times the hash and keeps the sum for the
@@ -273,6 +309,11 @@ class VisionStore {
     uint64_t images = 0, encoded = 0, hits = 0, evicted = 0;  // images: every add() (video frames and hits too)
     double encode_ms = 0;  // the tower's wall time over every encode
     double build_ms = 0;   // of which oneDNN building kernels for new image sizes
+    // by where the tower ran each image (its own time, the parts' wall time: images that ran at once overlap): [0] the cards, [1] the host CPU
+    struct Placed {
+      uint64_t encoded = 0;
+      double encode_ms = 0, build_ms = 0;
+    } placed[2];
     util::ImageHostMs host{};  // the host time of every add() before the tower (hits too: the hash finds them last)
   };
   Stats stats() const;

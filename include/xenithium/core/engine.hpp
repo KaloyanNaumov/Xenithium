@@ -388,13 +388,14 @@ class Engine {
   struct TowerAsk {
     enum class Op : uint8_t { set, promote, demote };
     Op op = Op::set;
-    std::optional<std::string> policy;       // set: dynamic | card
+    std::optional<std::string> policy;       // set: dynamic | card | host
     std::optional<double> demote_idle_s;     // set
     std::optional<int> card_reserve_mib;     // set
+    std::optional<int> host_threads;         // set: the CPU encode's threads
   };
   struct TowerResult {
     bool ok = false;
-    bool restart_required = false;  // refused: only a start with --vision-tower dynamic gets there
+    bool restart_required = false;  // refused: only a start with --vision-tower dynamic or host gets there
     std::string reason;
     std::map<std::string, std::pair<std::string, std::string>> changes;
   };
@@ -402,7 +403,7 @@ class Engine {
     (void)ask;
     TowerResult r;
     r.restart_required = true;
-    r.reason = "no dynamic vision tower in this engine: the tower's placement is chosen at start (--vision 1 --vision-tower dynamic)";
+    r.reason = "no movable vision tower in this engine: the tower's placement is chosen at start (--vision 1 --vision-tower dynamic or host)";
     return r;
   }
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).

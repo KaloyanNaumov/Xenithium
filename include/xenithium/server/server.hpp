@@ -82,6 +82,11 @@ class MediaHook {
   struct Stats {
     uint64_t images = 0, hits = 0, encoded = 0, evicted = 0;  // images: every image and video frame added, hits too
     double encode_ms = 0, build_ms = 0;  // the encoder's wall time; of it, building kernels for new image sizes
+    // by where the tower ran each image ([0] the cards, [1] the host CPU): images, the tower's own time, of it the kernel / primitive building
+    struct Placed {
+      uint64_t encoded = 0;
+      double encode_ms = 0, build_ms = 0;
+    } placed[2];
     util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
   };
   virtual std::optional<Stats> stats() const { return std::nullopt; }

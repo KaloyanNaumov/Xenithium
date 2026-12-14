@@ -195,6 +195,7 @@ class StepModelAdapter final : public core::StepModel {
   bool tower_busy() const override;
   bool prefill_inputs_need_tower(const int32_t *tokens, int n) override;
   std::string tower_upload() override;
+  std::string tower_set_host_encode(bool on, int threads) override;
   void tower_release() override;
   int64_t vram_free_bytes() override { return m_.vram_free_bytes(); }
   int64_t kv_page_bytes() const override { return m_.kv_extensible() ? m_.kv_page_bytes_of(0) : 0; }

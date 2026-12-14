@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -633,6 +634,19 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
     std::printf("  %s tower on %zu card(s): loaded in %.2f s; %.3f GiB per card\n", tag.c_str(), ncards,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tl).count(), tower.bytes(0) / 1073741824.0);
     xenithium::arch::VisionTower profiled(fab, ck, vc, max_patches, {.profile = true, .min_patches_per_card = kSplitAll.min_patches_per_card});
+    // the same tower with the CPU placement (one card's fabric only: the rows it writes go to every card)
+    std::unique_ptr<xenithium::arch::VisionTower> htower;
+    bool host_first = true;
+    if (ncards == 1) {
+      if (const std::string why = xenithium::arch::VisionTower::host_probe(); !why.empty()) {
+        std::printf("  [SKIP] the host CPU placement: %s\n", why.c_str());
+      } else {
+        htower = std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches, xenithium::arch::VisionTowerOptions{.min_patches_per_card = kSplitAll.min_patches_per_card, .keep_host = true});
+        const std::string err = htower->set_host_encode(true, static_cast<int>(std::max(1u, std::thread::hardware_concurrency())), true);
+        CHECK(err.empty(), "the host CPU placement: %s", err.c_str());
+        if (!err.empty()) htower.reset();
+      }
+    }
     for (const auto &kv : T.obj) {
       if (kv.first.rfind(tag + ".", 0) != 0) continue;
       const std::string key = kv.first.substr(tag.size() + 1);  // <image>.<cap>
@@ -707,6 +721,29 @@ void tower_cases(const std::string &gold, const std::string &model_dir, const st
                   "(the reference's bf16: %.4f, %.5f, %.4f)\n",
                   key.c_str(), in.gh, in.gw, in.patches_n(), toks, best, ro, om, oc, rh, hm, hc);
       CHECK(ro <= 1.25 * rh + 0.005 && om >= hm - 0.002, "%s: further from the fp32 tower than the reference's bf16 run", key.c_str());
+      // The same image on the host CPU (--vision-tower host: fp32 on oneDNN's CPU engine from the tower's pinned host copy), put where the card
+      // encode puts its rows: no further from the fp32 tower than the card's bf16 rows are, and the card's rows within their own error of it.
+      if (ncards == 1 && htower) {
+        const auto h0 = std::chrono::steady_clock::now();
+        htower->encode(in, dst);
+        const double host_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+        std::vector<uint16_t> hrows(got[0].size());
+        fab.compute(0).memcpy(hrows.data(), dst[0], hrows.size() * 2).wait();
+        double hcos, hmean;
+        const double rhost = score([&](size_t i) { return static_cast<double>(k::bf16_value(hrows[i])); }, hcos, hmean);
+        double num = 0, den = 0;
+        for (size_t i = 0; i < hrows.size(); ++i) {
+          const double a = k::bf16_value(hrows[i]), b = k::bf16_value(got[0][i]);
+          num += (a - b) * (a - b), den += b * b;
+        }
+        const double host_vs_card = std::sqrt(num / den);
+        std::printf("    %-26s on the host CPU (%d threads): %.0f ms (first call %s) | vs fp32: rel rms %.4f, cos mean %.5f min %.4f | vs the card's rows: rel rms %.4f\n", key.c_str(),
+                    htower->last_times().threads, host_ms, host_first ? "yes" : "no", rhost, hmean, hcos, host_vs_card);
+        host_first = false;
+        CHECK(htower->last_times().host && htower->last_times().cards == 0, "%s: the encode ran on the host CPU", key.c_str());
+        CHECK(rhost <= ro && hmean >= om - 0.0005, "%s: the host CPU's rows are no further from the fp32 tower (%.4f) than the card's (%.4f)", key.c_str(), rhost, ro);
+        CHECK(host_vs_card <= ro + rhost + 0.002, "%s: host vs card %.4f within the card's own error from the fp32 tower (%.4f + %.4f)", key.c_str(), host_vs_card, ro, rhost);
+      }
       // Split by rows, the linear layers run fewer rows per call and oneDNN sums them in another order: the rows move
       // by bf16 rounding, no further from the one-card rows than two bf16 towers' errors apart (each is ro from fp32).
       if (ncards == 1) one_card[key] = {got[0], ro};

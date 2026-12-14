@@ -273,19 +273,26 @@ end running requests: whoever drains it stops it (the console's launcher when id
   the start one is 409 with `reason` (and `restart_required`). The change lands at the next engine step. `GET /runtime_control/schema`
   lists the verbs, their parameters (`live`, `value`, `restart_reason`) and the per-request fields. `/xenithium/v1/stats` `spec`
   carries `enabled`, `tokens_now` and `tokens_max`.
-- The vision tower's placement (`--vision 1 --vision-tower dynamic`, qwen38; vLLM's names): `GET /runtime_control` `tower` reads it
-  (`dynamic` false on an engine whose tower is on the cards for good; else `policy`, `place` host or card, `phase` steady, uploading or
+- The vision tower's placement (`--vision 1 --vision-tower dynamic` or `host`, qwen38; vLLM's names): `GET /runtime_control` `tower` reads it
+  (`dynamic` false on an engine whose tower is on the cards for good; else `policy`, `place` host or card (where the tower's card copy
+  is), `encode` card or host (where the next image is encoded), `host_threads`, `host_weight_bytes`, `phase` steady, uploading or
   releasing, `bytes_per_card`, `host_bytes`, the promotion, demotion and failed-promotion counts, the last promotion's `last_room_ms`
   and `last_upload_ms`, `idle_s`, `last_error`). `POST /runtime_control/tower.set` takes `policy` (`dynamic`: host memory until an
-  image prompt needs it, `card`: on the cards for good; `host`, the CPU encode, is 409: not in this engine), `demote_idle_s` (>= 0,
-  default 1800, or `--vision-tower-idle-s`) and `card_reserve_mib` (>= 0, default 128: room asked of the KV pool on top of the
-  weights); `tower.promote` and `tower.demote` move it now (409 when it is already there, under policy card for the demote, or with
-  an image encode under way). An engine without a dynamic tower answers 409 with `restart_required`. An image prompt that arrives
-  while the tower is in host memory waits for the KV pool's room and the upload and is then served; it is never failed for it (a
-  pool held by running requests, or a fixed pool without the free VRAM, holds the prompt and the retry comes a second later). The
-  engine thread does the move between steps, so the streams pause for the upload. `/metrics`: `xenithium:vision_tower_resident`,
-  `..._bytes_per_card`, `..._promotions_total`, `..._demotions_total`, `..._failed_promotions_total`, `..._upload_seconds`,
-  `..._room_seconds`.
+  image prompt needs it, `card`: on the cards for good, `host`: the CPU encodes and the cards hold nothing of the tower), `demote_idle_s`
+  (>= 0, default 1800, or `--vision-tower-idle-s`), `card_reserve_mib` (>= 0, default 128: room asked of the KV pool on top of the
+  weights) and `host_threads` (1 to 4096, default `--vision-tower-threads`); `tower.promote` and `tower.demote` move it now (409 when it
+  is already there, under policy card for the demote, under policy host for the promote, or with an image encode under way). A start with
+  `dynamic` or `host` switches among all three policies while serving; one with `card` has no host copy of the weights and answers 409
+  with `restart_required`. `policy host` is 409 with the reason when the process has no oneDNN CPU engine (no SYCL CPU device: the OpenCL
+  CPU runtime, `libintelocl.so`, through an ICD file or `OCL_ICD_FILENAMES`) or no pinned host copy. An encode ends where it began: images
+  in flight when the policy changes finish on the old placement, and the cards' copy goes back to the KV pool (as `dynamic`'s idle
+  release does) once the last encode on it ends. An image prompt that arrives while the tower is in host memory under `dynamic` waits for
+  the KV pool's room and the upload and is then served; it is never failed for it (a pool held by running requests, or a fixed pool
+  without the free VRAM, holds the prompt and the retry comes a second later). The engine thread does the move between steps, so the
+  streams pause for the upload. Under `host` an image prompt waits for the CPU encode (seconds), which runs on a worker thread of its
+  own beside the decode steps; one image at a time. `/metrics`: `xenithium:vision_tower_resident`, `..._host_encode`, `..._host_threads`,
+  `..._host_weight_bytes`, `..._bytes_per_card`, `..._promotions_total`, `..._demotions_total`, `..._failed_promotions_total`,
+  `..._upload_seconds`, `..._room_seconds`.
 - Per request: `xen_speculative` (a boolean at the top level of a chat, completions or responses request, or inside `vllm_xargs`;
   anything else gets 400 with `param: xen_speculative`, both spellings 400): `false` = the request is not drafted for. vLLM has no
   per-request speculative setting (its `SamplingParams` and request schemas carry none), so this is Xenithium's own field. The request
@@ -325,7 +332,10 @@ keeps sequence-state snapshots), `--scheduling-policy` (`--queue-policy fifo|sjf
   `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,
   `xenithium:vision_evicted_total`, `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; beside
   decoding streams it runs in parts of about `--prefill-part-ms` with a decode step between them, else whole), `xenithium:vision_build_seconds_total` (of it, the
-  encoder's kernels built for an image size not seen before) and
+  encoder's kernels built for an image size not seen before), the same three split by where the tower ran each image
+  (`xenithium:vision_encoded_by_placement_total`, `xenithium:vision_encode_seconds_by_placement_total` and
+  `xenithium:vision_build_seconds_by_placement_total`, label `placement="card|host"`: the cards' or the host CPU's own time per image, summed; on the
+  host the build time is oneDNN's primitives for new image sizes and the first image's fp32 weights) and
   `xenithium:vision_host_seconds_total{part="fetch|decode|resize|patchify|hash"}` (host time before the encoder; it
   lengthens only its own request's time to first token). The server log has one line per prompt-processing call
   that encodes images: their size, patches and tokens, the encoder's time per card, and the host time by part.

@@ -12,7 +12,9 @@ constexpr Choice kChatTemplateChoices[] = {{"auto", "auto (checkpoint template)"
 constexpr Choice kHostChoices[] = {{"0.0.0.0", "0.0.0.0 (LAN)"}, {"127.0.0.1", "127.0.0.1 (this host)"}};
 constexpr Choice kVisionMaxPixelsChoices[] = {{"262144"}, {"1048576"}, {"4194304"}};
 constexpr Choice kVisionImagesChoices[] = {{"4"}, {"16"}, {"64"}};
-constexpr Choice kVisionTowerChoices[] = {{"card", "card (on the cards from the load)"}, {"dynamic", "dynamic (host memory until an image needs it)"}};
+constexpr Choice kVisionTowerChoices[] = {{"card", "card (on the cards from the load)"}, {"dynamic", "dynamic (host memory until an image needs it)"},
+    {"host", "host (the CPU encodes; experimental)"}};
+constexpr Choice kVisionTowerThreadsChoices[] = {{"0", "auto (the cores the engine does not use)"}};
 constexpr Choice kVisionTowerIdleChoices[] = {{"300"}, {"1800"}, {"7200"}};
 constexpr Choice kMediaDomainsNames[] = {{"", "any host"}};
 constexpr Choice kVisionFfmpegNames[] = {{"", "off (no video)"}};
@@ -103,7 +105,7 @@ constexpr Setting kEntries[] = {
          "Gives (more): + time to first token when images repeat across requests.\n"
          "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
     {.key = "XEN_VISION_TOWER", .flag = "--vision-tower", .label = "Image encoder placement", .group = Group::model_network, .kind = Kind::choice,
-     .bounds = {.choices = kVisionTowerChoices}, .bind = bind<&serve::Options::vision_tower>(), .value_hint = "card|dynamic",
+     .bounds = {.choices = kVisionTowerChoices}, .bind = bind<&serve::Options::vision_tower>(), .value_hint = "card|dynamic|host",
      .needs = {Capability::vision, Capability::tower_placement}, .unsupported = Unsupported::refused, .moves_memory = true, .file = FileScope::model,
      .brief = "With image input on: where the image encoder (the vision tower) lives while the server runs.\n"
          "\n"
@@ -111,14 +113,29 @@ constexpr Setting kEntries[] = {
          "`dynamic`  its weights wait in pinned host memory (about 0.9 GiB) and the cards hold nothing of it until a prompt brings an image; the KV pool "
          "gives the room, the weights go up, the image is encoded, and once no image came for `--vision-tower-idle-s` the card copy is freed and the KV pool "
          "grows back into it. A request with an image that arrives while the tower is off the cards waits for the upload; it never fails for it.\n"
+         "`host`  EXPERIMENTAL, off unless asked for: the cards never hold the tower: the CPU encodes every image (the same tower in fp32 on oneDNN's CPU engine, `--vision-tower-threads` "
+         "threads), on a worker thread beside the decode steps, and the merged rows go to the cards' image rows as a card encode's do. About 4-10 s for a "
+         "1 MP image on a 24-thread AVX2 EPYC (the cards take a second or less).\n"
          "\n"
-         "Gives (dynamic): + about 1 GiB per card of KV pool while no images arrive.\n"
+         "Gives (dynamic, host): + about 1 GiB per card of KV pool while no images arrive (host: always).\n"
          "Takes (dynamic): - the first image after an idle spell waits for the KV shrink, the upload and the kernel set-up (`xenithium:vision_tower_*`, "
          "`POST /runtime_control/tower.set` and the log say how long), - 0.9 GiB of pinned host RAM.\n"
+         "Takes (host): - seconds per image on the CPU (`xenithium:vision_encode_seconds_by_placement_total`), - the CPU's threads while an image encodes, "
+         "- 0.9 GiB of pinned host RAM and 1.8 GB of fp32 weights, - oneDNN's CPU engine: a SYCL CPU device (the oneAPI OpenCL CPU runtime, libintelocl.so, "
+         "through an ICD file or `OCL_ICD_FILENAMES`).\n"
          "\n"
-         "Needs: qwen38 with `--kv-pool-tokens auto` (an extensible pool; a pool given as a number holds its size, and the room comes from what is free).\n"
-         "`POST /runtime_control/tower.set` (policy `dynamic` or `card`, `demote_idle_s`, `card_reserve_mib`), `tower.promote` and `tower.demote` steer it while "
-         "serving (they need the routes: `--enable-runtime-control`). A CPU placement (vLLM's `host`) is not offered: one image takes seconds on the host's cores."},
+         "Needs: qwen38 with `--kv-pool-tokens auto` for `dynamic` (an extensible pool; a pool given as a number holds its size, and the room comes from what is free).\n"
+         "`POST /runtime_control/tower.set` (policy `dynamic`, `card` or `host`, `demote_idle_s`, `card_reserve_mib`, `host_threads`), `tower.promote` and `tower.demote` "
+         "steer it while serving (they need the routes: `--enable-runtime-control`). A start with `dynamic` or `host` can switch among all three; one with `card` "
+         "has no host copy of the weights and answers `restart_required`."},
+    {.key = "XEN_VISION_TOWER_THREADS", .flag = "--vision-tower-threads", .label = "Encoder threads on the CPU", .group = Group::model_network, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 4096, .choices = kVisionTowerThreadsChoices}, .bind = bind<&serve::Options::vision_tower_threads>(), .value_hint = "N",
+     .needs = {Capability::vision, Capability::tower_placement}, .file = FileScope::model,
+     .brief = "With `--vision-tower host` (or `dynamic`, once switched to `host` while serving): the CPU threads an image encodes on. `0` = the host's threads minus "
+         "the ones the engine already uses (the sampler's, one for the engine thread, and the MoE CPU path's per card when it is on).\n"
+         "\n"
+         "Gives (more): + a shorter encode (it scales close to linearly over the cores).\n"
+         "Takes (more): - the cores the sampler, the MoE CPU path and the HTTP threads use while an image encodes."},
     {.key = "XEN_VISION_TOWER_IDLE_S", .flag = "--vision-tower-idle-s", .label = "Encoder idle time on the cards", .group = Group::model_network, .kind = Kind::real,
      .bounds = {.lo = 0, .choices = kVisionTowerIdleChoices}, .bind = bind<&serve::Options::vision_tower_idle_s>(), .unit = "s", .value_hint = "S",
      .needs = {Capability::vision, Capability::tower_placement}, .file = FileScope::model,

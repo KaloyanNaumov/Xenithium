@@ -3647,6 +3647,8 @@ struct FakeMedia final : xenithium::server::MediaHook {
   std::optional<Stats> stats() const override {
     Stats s{.images = sizes.size(), .hits = 1, .encoded = sizes.size() - 1, .evicted = 0, .encode_ms = 1500, .build_ms = 250};
     for (const auto &h : host) s.host += h;
+    s.placed[0] = {.encoded = 1, .encode_ms = 400, .build_ms = 250};  // the cards
+    s.placed[1] = {.encoded = 2, .encode_ms = 9000, .build_ms = 1500};  // the host CPU
     return s;
   }
   int32_t image_token() const override { return pad; }
@@ -3799,6 +3801,13 @@ void test_images(const std::string &tokdir) {
     expect(timed && images == 2 && enc_s == 1.5 && build_s == 0.25 && decode_s > 0 && line("xenithium:vision_cache_hits_total") == 1,
            "server: images get their fetch / decode ms; /metrics has the xenithium:vision_* counters (" + std::to_string(images) + " images, " +
                std::to_string(enc_s) + " s encode, decode " + std::to_string(decode_s) + " s)");
+    expect(line("xenithium:vision_encoded_by_placement_total{model_name=\"test-model\",placement=\"host\"") == 2 &&
+               line("xenithium:vision_encoded_by_placement_total{model_name=\"test-model\",placement=\"card\"") == 1 &&
+               line("xenithium:vision_encode_seconds_by_placement_total{model_name=\"test-model\",placement=\"host\"") == 9.0 &&
+               line("xenithium:vision_encode_seconds_by_placement_total{model_name=\"test-model\",placement=\"card\"") == 0.4 &&
+               line("xenithium:vision_build_seconds_by_placement_total{model_name=\"test-model\",placement=\"host\"") == 1.5 &&
+               line("xenithium:vision_build_seconds_by_placement_total{model_name=\"test-model\",placement=\"card\"") == 0.25,
+           "server: /metrics splits the vision encoder's images, time and build time by placement (card / host)");
   }
   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);
@@ -6672,6 +6681,7 @@ struct ResizeEngine final : core::Engine {
     if (tower) {
       st.tower.present = true, st.tower.place = "host", st.tower.policy = "dynamic", st.tower.demote_idle_s = 1800, st.tower.card_reserve_mib = 128;
       st.tower.bytes_per_card = 1000ull << 20, st.tower.host_bytes = 900ull << 20, st.tower.promotions = 3, st.tower.demotions = 2, st.tower.failed_promotions = 1;
+      st.tower.encode = "host", st.tower.host_threads = 4, st.tower.host_weight_bytes = 1800ull << 20;
     }
     if (drafter) {
       st.spec_depth_max = 4, st.spec_tokens_now = 4;
@@ -6945,6 +6955,8 @@ void test_tower_routes(const std::string &tokdir) {
     expect(bool_at(g, {"tower", "dynamic"}) && str_at(g, {"tower", "policy"}) == "dynamic" && str_at(g, {"tower", "place"}) == "host" && num_at(g, {"tower", "demote_idle_s"}) == 1800 &&
                num_at(g, {"tower", "bytes_per_card"}) == 1000.0 * 1048576 && num_at(g, {"tower", "promotions"}) == 3 && num_at(g, {"tower", "failed_promotions"}) == 1,
            "tower routes: GET /runtime_control reads the tower (dynamic, in host memory, 1000 MiB a card, 3 promotions)");
+    expect(str_at(g, {"tower", "encode"}) == "host" && num_at(g, {"tower", "host_threads"}) == 4 && num_at(g, {"tower", "host_weight_bytes"}) == 1800.0 * 1048576,
+           "tower routes: GET /runtime_control reads where the images are encoded (host, 4 threads, the fp32 weights' bytes)");
     eng.tower_next.ok = true;
     eng.tower_next.changes["policy"] = {"dynamic", "card"};
     eng.tower_next.changes["demote_idle_s"] = {"1800", "60"};
@@ -6959,15 +6971,23 @@ void test_tower_routes(const std::string &tokdir) {
            "tower routes: tower.promote and tower.demote ask the engine (no body needed)");
     const size_t asked = eng.tower_asks.size();
     bool all400 = true;
-    for (const char *bad : {"{\"policy\":3}", "{\"demote_idle_s\":-1}", "{\"demote_idle_s\":\"5\"}", "{\"card_reserve_mib\":-2}", "{\"card_reserve_mib\":1.5}", "{\"bogus\":1}", "[1]"})
+    for (const char *bad : {"{\"policy\":3}", "{\"host_threads\":0}", "{\"host_threads\":\"4\"}", "{\"host_threads\":1.5}", "{\"demote_idle_s\":-1}", "{\"demote_idle_s\":\"5\"}", "{\"card_reserve_mib\":-2}", "{\"card_reserve_mib\":1.5}", "{\"bogus\":1}", "[1]"})
       all400 &= raw_call(port, "POST", "/runtime_control/tower.set", {}, bad).status == 400;
     all400 &= raw_call(port, "POST", "/runtime_control/tower.promote", {}, "{\"policy\":\"card\"}").status == 400;
     expect(all400 && eng.tower_asks.size() == asked, "tower routes: a wrong type, a negative number, an unknown key or a body on promote / demote is 400, the engine not asked");
     eng.tower_next = {};
-    eng.tower_next.reason = "policy host is not in this engine: the tower has no CPU encode path";
+    eng.tower_next.ok = true;
+    eng.tower_next.changes["policy"] = {"card", "host"};
+    eng.tower_next.changes["host_threads"] = {"1", "6"};
+    RawReply hostok = raw_call(port, "POST", "/runtime_control/tower.set", {}, "{\"policy\":\"host\",\"host_threads\":6}");
+    expect(hostok.status == 200 && eng.tower_asks.back().policy == "host" && eng.tower_asks.back().host_threads == 6 &&
+               json_of(hostok).get("changes") && json_of(hostok).get("changes")->get("host_threads"),
+           "tower routes: tower.set policy host with host_threads 6 is handed to the engine and answers the changes (200)");
+    eng.tower_next = {};
+    eng.tower_next.reason = "policy host refused: oneDNN has no CPU engine in this process";
     RawReply no = raw_call(port, "POST", "/runtime_control/tower.set", {}, "{\"policy\":\"host\"}");
     v = json_of(no);
-    expect(no.status == 409 && !bool_at(v, {"ok"}) && str_at(v, {"reason"}).find("policy host") != std::string::npos, "tower routes: a refusal is 409 with the reason");
+    expect(no.status == 409 && !bool_at(v, {"ok"}) && str_at(v, {"reason"}).find("policy host refused") != std::string::npos, "tower routes: a refusal is 409 with the reason");
     expect(raw_call(port, "GET", "/runtime_control/tower.set").status == 405 && raw_call(port, "GET", "/runtime_control/tower.promote").status == 405, "tower routes: the verbs are POST only");
     const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
     int verbs = 0;
@@ -6976,8 +6996,8 @@ void test_tower_routes(const std::string &tokdir) {
       for (const json::Value &x : vs->arr) verbs += str_at(x, {"name"}).rfind("tower.", 0) == 0;
     if (const json::Value *ps = sc.get("params"))
       for (const json::Value &x : ps->arr)
-        if (str_at(x, {"name"}) == "tower.policy") param = true, live = bool_at(x, {"live"}) && str_at(x, {"value"}) == "dynamic" && x.get("choices") && x.get("choices")->arr.size() == 2;
-    expect(verbs == 3 && param && live, "tower routes: the schema lists tower.set, tower.promote and tower.demote, with tower.policy live (dynamic, choices dynamic / card)");
+        if (str_at(x, {"name"}) == "tower.policy") param = true, live = bool_at(x, {"live"}) && str_at(x, {"value"}) == "dynamic" && x.get("choices") && x.get("choices")->arr.size() == 3;
+    expect(verbs == 3 && param && live, "tower routes: the schema lists tower.set, tower.promote and tower.demote, with tower.policy live (dynamic, choices dynamic / card / host)");
     const auto mt = xenithium::http::request("GET", "http://127.0.0.1:" + std::to_string(port) + "/metrics", "", 10);
     auto val = [&](const std::string &name) {
       const size_t at = mt.body.find("\n" + name + "{");
@@ -6988,6 +7008,8 @@ void test_tower_routes(const std::string &tokdir) {
     expect(val("xenithium:vision_tower_resident") == 0 && val("xenithium:vision_tower_promotions_total") == 3 && val("xenithium:vision_tower_demotions_total") == 2 &&
                val("xenithium:vision_tower_failed_promotions_total") == 1 && val("xenithium:vision_tower_bytes_per_card") == 1000.0 * 1048576,
            "tower routes: /metrics carries the tower's place and its counters");
+    expect(val("xenithium:vision_tower_host_encode") == 1 && val("xenithium:vision_tower_host_threads") == 4 && val("xenithium:vision_tower_host_weight_bytes") == 1800.0 * 1048576,
+           "tower routes: /metrics carries the CPU encode's switch, threads and weight bytes");
   }
   {  // an engine without a dynamic tower: the state says so, the verbs are refused (409, restart_required), the schema marks them not live
     core::StubEngine stub(console_stub(tok, 1, 2));
@@ -6998,8 +7020,8 @@ void test_tower_routes(const std::string &tokdir) {
     expect(!bool_at(json_of(raw_call(port, "GET", "/runtime_control")), {"tower", "dynamic"}), "tower routes: without a dynamic tower GET reports dynamic false");
     RawReply no = raw_call(port, "POST", "/runtime_control/tower.promote");
     const json::Value v = json_of(no);
-    expect(no.status == 409 && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("no dynamic vision tower") != std::string::npos && eng.tower_asks.empty(),
-           "tower routes: without a dynamic tower tower.promote is 409, 'no dynamic vision tower in this engine'");
+    expect(no.status == 409 && bool_at(v, {"restart_required"}) && str_at(v, {"reason"}).find("no movable vision tower") != std::string::npos && eng.tower_asks.empty(),
+           "tower routes: without a movable tower tower.promote is 409, 'no movable vision tower in this engine'");
     const json::Value sc = json_of(raw_call(port, "GET", "/runtime_control/schema"));
     bool dead = false;
     if (const json::Value *ps = sc.get("params"))

@@ -39,7 +39,7 @@ xenithium_kernel_family(comm
   SOURCES wire.cpp copy.cpp)
 xenithium_kernel_family(encoder
   SOURCES vit.cpp
-  XL      vit_onednn.cpp vit_attn_xmx.cpp
+  XL      vit_onednn.cpp vit_attn_xmx.cpp vit_host.cpp
   REF     vit_ref.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
@@ -81,5 +81,12 @@ find_library(XENITHIUM_DNNL dnnl HINTS /opt/intel/oneapi/dnnl/latest/lib REQUIRE
 get_filename_component(XENITHIUM_DNNL_DIR ${XENITHIUM_DNNL} DIRECTORY)
 find_path(XENITHIUM_DNNL_INCLUDE oneapi/dnnl/dnnl.hpp HINTS ${XENITHIUM_DNNL_DIR}/../include NO_DEFAULT_PATH REQUIRED)
 target_link_libraries(xenithium_kernels_xl PUBLIC ${XENITHIUM_DNNL})
+# the vision tower on the host CPU (encoder/vit_host.cpp): oneDNN's CPU primitives under a TBB arena of the tower's own thread count. oneDNN here
+# runs its CPU kernels on TBB; the arena and its loops need the headers and libtbb of the same oneAPI (unpacked component layout: tbb/<version>/)
+file(GLOB XENITHIUM_TBB_ROOTS $ENV{TBBROOT} ${XENITHIUM_DNNL_DIR}/../../../tbb/* /opt/intel/oneapi/tbb/*)
+find_library(XENITHIUM_TBB tbb HINTS ${XENITHIUM_TBB_ROOTS} PATH_SUFFIXES lib lib/intel64 REQUIRED)
+find_path(XENITHIUM_TBB_INCLUDE oneapi/tbb/task_arena.h HINTS ${XENITHIUM_TBB_ROOTS} PATH_SUFFIXES include REQUIRED)
+target_link_libraries(xenithium_kernels_xl PUBLIC ${XENITHIUM_TBB})
+target_include_directories(xenithium_kernels_xl PRIVATE ${XENITHIUM_TBB_INCLUDE})
 # BEFORE: the headers must match the linked lib, not the oneAPI copy on CPATH
 target_include_directories(xenithium_kernels_xl BEFORE PRIVATE ${XENITHIUM_DNNL_INCLUDE} ${XENITHIUM_DNNL_INCLUDE}/oneapi/dnnl)

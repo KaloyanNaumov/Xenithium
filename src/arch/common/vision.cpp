@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -200,7 +201,8 @@ void VisionStore::EncodeLog::print() const {
   else if (images > 0) what = std::format("{} images", images);
   if (frames > 0) what += std::format("{}{} video frames", what.empty() ? "" : " + ", frames);
   const EncodeTimes &t = times;
-  std::string where = t.cards == 1 ? "on 1 card" : std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
+  std::string where = t.host && t.cards == 0 ? std::format("on the host CPU ({} threads)", t.threads)
+                      : t.cards == 1 ? "on 1 card" : std::format("on {} cards (k / v rows between them {:.1f}, merged rows to every card {:.1f})", t.cards, t.exchange_ms, t.gather_ms);
   if (at_once > 1) where += std::format(", {} images at once", at_once);
   const std::string in_parts = parts > 1 ? std::format(" in {} parts", parts) : "";
   const util::ImageHostMs &h = host;
@@ -224,6 +226,8 @@ std::string_view tower_op_name(TowerOp op) {
 EncodeTimes &EncodeTimes::operator+=(const EncodeTimes &o) {
   total_ms += o.total_ms, exchange_ms += o.exchange_ms, gather_ms += o.gather_ms, build_ms += o.build_ms;
   cards = std::max(cards, o.cards);
+  host = host || o.host;
+  threads = std::max(threads, o.threads);
   parts += o.parts;
   if (o.op_ms) {
     if (!op_ms) op_ms.emplace();  // value-initialised: zeros
@@ -342,6 +346,7 @@ void VisionTower::prepare_linears() {
 }
 
 VisionTower::~VisionTower() {
+  drop_host_jobs();
   wait_cards(cards_.size());
   for (void *p : owned_) fab_.release(p);
   for (auto &kv : host_) fab_.release(kv.second.p);
@@ -760,14 +765,21 @@ void VisionTower::run_unit(Job &j, int attn_rows) {
   }
 }
 
-bool VisionTower::can_begin(int patches) const { return resident() && static_cast<int>(free_cards().size()) >= cards_for(patches); }
+bool VisionTower::can_begin(int patches) const {
+  if (host_encode()) return host_jobs_.empty();  // the CPU takes one image at a time
+  return resident() && static_cast<int>(free_cards().size()) >= cards_for(patches);
+}
 
 void VisionTower::encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) {
-  if (!resident()) throw std::logic_error("vision tower: an encode while the tower is off the cards (the engine uploads it first)");
   const int N = in.patches_n(), group = merge_group(vc_);
   if (N > max_patches_ || N % group) throw std::invalid_argument("vision tower: " + std::to_string(N) + " patches (at most " + std::to_string(max_patches_) + ")");
   if (dst.size() != fab_.size())
     throw std::invalid_argument("vision tower: rows on " + std::to_string(dst.size()) + " cards, the fabric has " + std::to_string(fab_.size()));
+  if (host_encode()) {
+    begin_host(in, dst, tag);
+    return;
+  }
+  if (!resident()) throw std::logic_error("vision tower: an encode while the tower is off the cards (the engine uploads it first)");
   const int used = cards_for(N), groups = N / group;
   const std::vector<size_t> free = free_cards();
   if (static_cast<int>(free.size()) < used)
@@ -827,7 +839,7 @@ void VisionTower::finish_job(std::unique_ptr<Job> j) {
 // swallowed (the drain the whole-image encode had).
 bool VisionTower::encode_advance(double budget_ms) {
   try {
-    return advance_parts(budget_ms);
+    return advance_all(budget_ms);
   } catch (...) {
     for (size_t c = 0; c < fab_.size(); ++c) {
       try {
@@ -837,6 +849,15 @@ bool VisionTower::encode_advance(double budget_ms) {
     }
     throw;
   }
+}
+
+// The encodes on the cards advance in parts; those on the CPU run on their worker thread and are collected here. With nothing on the cards
+// to run, a part waits on the CPU encode for up to its budget (whole: for its end), so the engine's loop between parts is a wait, not a spin.
+bool VisionTower::advance_all(double budget_ms) {
+  if (jobs_.empty() && host_jobs_.empty()) throw std::logic_error("vision tower: encode_advance without an encode under way");
+  if (!jobs_.empty()) advance_parts(budget_ms);
+  advance_host(budget_ms, jobs_.empty());
+  return jobs_.empty() && host_jobs_.empty();
 }
 
 bool VisionTower::advance_parts(double budget_ms) {
@@ -874,6 +895,7 @@ bool VisionTower::advance_parts(double budget_ms) {
 std::vector<VisionTower::Finished> VisionTower::take_finished() { return std::exchange(finished_, {}); }
 
 void VisionTower::encode_drop() {
+  drop_host_jobs();
   if (jobs_.empty()) return;
   wait_cards(cards_.size());  // the units already queued finish before the scratch is free
   jobs_.clear();
@@ -884,6 +906,165 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
   encode_begin(in, dst);
   if (!encode_advance(0)) throw std::logic_error("vision tower: an encode run whole stopped early");
   finished_.pop_back();  // its own: the caller reads last_times()
+}
+
+// ---- the host CPU placement ------------------------------------------------------------------------------------------
+
+// One image's encode on the CPU: a worker thread runs kernels::VitHostTower over the image's patches; encode_advance collects the rows.
+struct VisionTower::HostJob {
+  uint64_t tag = 0;
+  const model::VisionInput *in = nullptr;
+  std::vector<void *> dst;
+  int threads = 1;
+  std::thread worker;
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;  // under mu
+  std::atomic<bool> cancel{false};
+  std::exception_ptr err;
+  std::vector<uint16_t> rows;  // [tokens][out_hidden] bf16
+  double ms = 0, build_ms = 0;
+  ~HostJob() {
+    cancel.store(true);
+    if (worker.joinable()) worker.join();
+  }
+};
+
+kernels::VitHostTower &VisionTower::host_tower() {
+  std::lock_guard<std::mutex> lk(host_mu_);
+  if (!host_tower_) {
+    const kernels::VitHostShape shape{.depth = vc_.depth, .hidden = vc_.hidden, .heads = vc_.heads, .inter = vc_.inter, .out_hidden = vc_.out_hidden,
+                                      .patch_dim = vc_.patch_dim(), .merge = vc_.merge, .num_pos = vc_.num_pos};
+    const auto t0 = Clock::now();
+    host_tower_ = std::make_unique<kernels::VitHostTower>(shape, host_threads(), [this](const std::string &name, int64_t n) {
+      kernels::VitHostTensor r;
+      if (const auto f = host_.find("f32:" + name); f != host_.end()) r.f32 = static_cast<const float *>(f->second.p);
+      else if (const auto b = host_.find("bf16:" + name); b != host_.end()) r.bf16 = static_cast<const uint16_t *>(b->second.p);
+      (void)n;
+      return r;
+    });
+    host_weight_bytes_.store(host_tower_->weight_bytes());
+    std::fprintf(stderr, "%s\n",
+                 std::format("vision: tower on the host CPU: {:.2f} GB of fp32 weights made in {:.0f} ms (widened from the pinned host copy), {} threads", static_cast<double>(host_tower_->weight_bytes()) / 1e9,
+                             ms_between(t0, Clock::now()), host_tower_->threads())
+                     .c_str());
+  }
+  return *host_tower_;
+}
+
+size_t VisionTower::host_weight_bytes() const { return host_weight_bytes_.load(std::memory_order_acquire); }
+
+std::string VisionTower::set_host_encode(bool on, int threads, bool build_now) {
+  if (!on) {
+    host_encode_.store(false, std::memory_order_release);
+    if (host_jobs_.empty()) {  // none under way: the fp32 copy goes back; else the last one's end frees it (advance_host)
+      std::lock_guard<std::mutex> lk(host_mu_);
+      host_tower_.reset();
+      host_weight_bytes_.store(0);
+    }
+    return {};
+  }
+  if (!opts_.keep_host || host_.empty()) return "the tower has no pinned host copy of its weights (start with --vision-tower dynamic or host)";
+  if (std::string why = host_probe(); !why.empty()) return why;
+  threads = std::max(1, threads);
+  {
+    std::lock_guard<std::mutex> lk(host_mu_);
+    if (host_tower_ && host_tower_->threads() != threads) {
+      if (!host_jobs_.empty()) return "a CPU encode is under way: set the thread count when it ends";
+      host_tower_.reset();  // made again with the new count by the next encode
+      host_weight_bytes_.store(0);
+    }
+  }
+  host_threads_.store(threads, std::memory_order_release);
+  if (build_now) {
+    try {
+      (void)host_tower();
+    } catch (const std::exception &e) {
+      return e.what();
+    }
+  }
+  host_encode_.store(true, std::memory_order_release);
+  return {};
+}
+
+void VisionTower::begin_host(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) {
+  if (!host_jobs_.empty()) throw std::logic_error("vision tower: the CPU is encoding an image already (check can_begin first)");
+  auto j = std::make_unique<HostJob>();
+  j->tag = tag;
+  j->in = &in;
+  j->dst = dst;
+  j->threads = host_threads();
+  HostJob *jp = j.get();
+  const bool had_tower = [&] {
+    std::lock_guard<std::mutex> lk(host_mu_);
+    return host_tower_ != nullptr;
+  }();
+  jp->worker = std::thread([this, jp, had_tower] {
+    try {
+      const auto t0 = Clock::now();
+      kernels::VitHostTower &t = host_tower();
+      const double made_ms = had_tower ? 0.0 : ms_between(t0, Clock::now());  // the first CPU encode pays for the fp32 weights and the engine
+      const model::VisionInput &im = *jp->in;
+      const kernels::VitHostInput hi{.n = im.patches_n(), .patches = im.patches.data(), .pos_idx = im.pos_idx.data(), .pos_w = im.pos_w.data(),
+                                     .rope_cos = im.rope_cos.data(), .rope_sin = im.rope_sin.data()};
+      jp->rows.resize(static_cast<size_t>(im.tokens(vc_.merge)) * static_cast<size_t>(vc_.out_hidden));
+      t.encode(hi, jp->rows.data(), &jp->cancel);
+      jp->ms = t.last().total_ms + made_ms;
+      jp->build_ms = t.last().build_ms + made_ms;
+      jp->threads = t.last().threads;
+    } catch (...) {
+      jp->err = std::current_exception();
+    }
+    {
+      std::lock_guard<std::mutex> lk(jp->mu);
+      jp->done = true;
+    }
+    jp->cv.notify_all();
+  });
+  host_jobs_.push_back(std::move(j));
+}
+
+void VisionTower::advance_host(double budget_ms, bool may_wait) {
+  for (auto it = host_jobs_.begin(); it != host_jobs_.end();) {
+    HostJob &j = **it;
+    {
+      std::unique_lock<std::mutex> lk(j.mu);
+      if (!j.done && may_wait) {
+        if (budget_ms > 0) j.cv.wait_for(lk, std::chrono::duration<double, std::milli>(budget_ms), [&] { return j.done; });
+        else j.cv.wait(lk, [&] { return j.done; });
+      }
+      if (!j.done) {
+        ++it;
+        continue;
+      }
+    }
+    j.worker.join();
+    if (j.err) {
+      const std::exception_ptr e = j.err;
+      it = host_jobs_.erase(it);
+      std::rethrow_exception(e);
+    }
+    // the merged rows to every card's image rows, where a card encode's go
+    const size_t bytes = j.rows.size() * 2;
+    for (size_t c = 0; c < j.dst.size(); ++c) fab_.compute(c).memcpy(j.dst[c], j.rows.data(), bytes);
+    for (size_t c = 0; c < j.dst.size(); ++c) fab_.compute(c).wait();
+    EncodeTimes t;
+    t.host = true, t.threads = j.threads, t.cards = 0, t.parts = 1;
+    t.total_ms = j.ms, t.build_ms = j.build_ms;
+    last_ = t;
+    finished_.push_back({.tag = j.tag, .times = std::move(t)});
+    it = host_jobs_.erase(it);
+  }
+  if (host_jobs_.empty() && !host_encode()) {  // switched back to the cards while it ran: the fp32 copy goes back
+    std::lock_guard<std::mutex> lk(host_mu_);
+    host_tower_.reset();
+    host_weight_bytes_.store(0);
+  }
+}
+
+void VisionTower::drop_host_jobs() {
+  for (auto &j : host_jobs_) j->cancel.store(true);
+  host_jobs_.clear();  // each joins its worker
 }
 
 // ---- the store ----------------------------------------------------------------------------------------------------
@@ -1053,6 +1234,8 @@ void VisionStore::encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log
   e.input.reset();
   --e.refs;
   ++stats_.encoded;
+  VisionStore::Stats::Placed &pl = stats_.placed[times.host ? 1 : 0];
+  ++pl.encoded, pl.encode_ms += times.total_ms, pl.build_ms += times.build_ms;
 }
 
 void VisionStore::start_queued(std::vector<uint64_t> &queue, EncodeLog &log) {

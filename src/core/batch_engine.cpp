@@ -234,6 +234,8 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
                std::to_string(need >> 20) + " MiB the tower needs (running requests hold the rest)";
       }
       std::string upload() override { return e_.m_.tower_upload(); }
+      std::string set_host_encode(bool on, int threads) override { return e_.m_.tower_set_host_encode(on, threads); }
+      uint64_t host_weight_bytes() override { return e_.m_.tower_facts().host_weight_bytes; }
       void release() override { e_.m_.tower_release(); }
       void take_back() override {
         if (!e_.kv_shared_ || !e_.m_.kv_resizable()) return;
@@ -246,7 +248,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     };
     tower_port_ = std::make_unique<Port>(*this);
     tower_ = std::make_unique<TowerPlacement>(
-        *tower_port_, TowerOptions{.demote_idle_s = cfg_.tower_demote_idle_s}, [] { return std::chrono::duration<double>(clock::now().time_since_epoch()).count(); }, m_.tower_facts().resident);
+        *tower_port_, TowerOptions{.policy = cfg_.tower_policy, .host_threads = cfg_.tower_host_threads, .demote_idle_s = cfg_.tower_demote_idle_s}, [] { return std::chrono::duration<double>(clock::now().time_since_epoch()).count(); }, m_.tower_facts().resident);
   }
 }
 
@@ -450,6 +452,7 @@ Engine::TowerResult BatchEngine::tower_run(const TowerAsk &ask) {
       if (ask.policy) s.policy = *ask.policy;
       if (ask.demote_idle_s) s.demote_idle_s = *ask.demote_idle_s;
       if (ask.card_reserve_mib) s.card_reserve_mib = *ask.card_reserve_mib;
+      if (ask.host_threads) s.host_threads = *ask.host_threads;
       o = tower_->set(s);
       if (o.ok) tower_->advance();
       break;
