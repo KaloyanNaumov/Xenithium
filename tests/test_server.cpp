@@ -33,6 +33,7 @@
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/memory/kv_sizing.hpp"
+#include "xenithium/serve/backend.hpp"
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -1101,6 +1102,7 @@ class FakeModel final : public core::StepModel {
     }
     held_ = picks_;
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
+    batch_sizes.insert(static_cast<int>(slots.size()));
     ++steps;
     if (gap_track) {
       const auto now = std::chrono::steady_clock::now();
@@ -1306,6 +1308,7 @@ class FakeModel final : public core::StepModel {
     refused_ = false;
     if (any_tree) ++tree_verifies, multi_tree_verifies += segs.size() > 1;
     max_batch = std::max(max_batch, static_cast<int>(segs.size()));
+    batch_sizes.insert(static_cast<int>(segs.size()));
     held_ = picks_;
     max_spec_rows = std::max(max_spec_rows, rows);
     (void)one;
@@ -1364,6 +1367,7 @@ class FakeModel final : public core::StepModel {
   // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
   std::function<void()> on_accept, on_first_drafts;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
+  std::set<int> batch_sizes;  // every step's or verify's stream count, as it ran (the warm-up ladder's coverage)
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
   LoopHold step_hold;  // passed at the start of a decode step or verify
   std::atomic<int> pf_us_once{0};  // added to the next prefill call only (a first use)
@@ -5316,6 +5320,65 @@ void test_warm_up() {
   }
 }
 
+// serve::warm_plan's ladder (the qwen38 backend asks for it): every stream count the slots allow runs as a step, a prompt
+// longer than the chunk runs in parts beside decoding streams, nothing is left behind, and the greedy outputs after the
+// warm-up are the outputs of an engine that never had one (--warmup 0).
+void test_warm_ladder() {
+  text::Tokenizer tok;
+  const auto base = serve::warm_plan(tok, 64, 4096, false, 4, 0);
+  const auto lad = serve::warm_plan(tok, 64, 4096, false, 4, 8);
+  size_t base_n = 0, lad_n = 0;
+  for (const auto &w : base) base_n += w.size();
+  for (const auto &w : lad) lad_n += w.size();
+  expect(base.size() == 3 && lad.size() > base.size() && lad_n > base_n, "warm-up ladder: ladder 0 is the three waves, a ladder adds waves");
+  for (size_t i = 0; i < base.size(); ++i) expect(lad[i].size() == base[i].size(), "warm-up ladder: the three waves are the same ones");
+  expect(serve::warm_plan(tok, 64, 4096, false, 1, 8).size() > 3, "warm-up ladder: one slot still gets the mixed and short-prompt waves");
+  const int N = 4;
+  const int lens[N] = {2, 9, 33, 70};
+  for (int depth : {0, 3}) {
+    const std::string tag = depth ? " (drafter)" : "";
+    std::vector<std::vector<int32_t>> outs[2];
+    for (int warm = 0; warm < 2; ++warm) {
+      FakeModel fm(4, 4096, 16, kVocab);
+      fm.depth = depth;
+      fm.split_layers = 4;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.prefill_stall_ms = 100;
+      bc.prefill_part_ms = 1e-6;  // every single-call prompt beside decoding runs in parts
+      core::BatchEngine e(fm, bc);
+      if (warm) {
+        const double ms = e.warm_up(lad);
+        const auto st = e.stats();
+        expect(ms >= 0 && fm.errors == 0, "warm-up ladder" + tag + ": its waves ran without a slot misuse");
+        bool all = true;
+        for (int n = 1; n <= 4; ++n) all &= fm.batch_sizes.count(n) > 0;
+        expect(all, "warm-up ladder" + tag + ": a step ran at every stream count 1-4");
+        expect(fm.split_begins > 0, "warm-up ladder" + tag + ": a prompt ran in parts beside decoding streams");
+        expect(st.requests_finished == 0 && st.prompt_tokens == 0 && st.generation_tokens == 0 && st.steps == 0 && st.ttft.count == 0 && st.running == 0 &&
+                   st.waiting == 0 && st.slots == 4,
+               "warm-up ladder" + tag + ": the stats are cleared (slots kept)");
+        expect(e.pf_fit() == core::BatchEngine(fm, bc).pf_fit(), "warm-up ladder" + tag + ": the prefill cost model is back at its defaults");
+      }
+      Collect c;
+      e.start(&c);
+      for (int i = 0; i < N; ++i) {
+        core::SamplingParams p;
+        p.temperature = 0;
+        p.max_tokens = 15 + i;
+        e.submit(static_cast<uint64_t>(1 + i), prompt_of(i, lens[i]), p);
+      }
+      expect(c.wait(N), "warm-up ladder" + tag + ": the requests finish");
+      e.stop();
+      expect(fm.errors == 0, "warm-up ladder" + tag + ": no slot misuse serving after it");
+      for (int i = 0; i < N; ++i) outs[warm].push_back(c.toks[static_cast<uint64_t>(1 + i)]);
+      if (warm) expect(e.stats().requests_finished == N, "warm-up ladder" + tag + ": the stats count only the requests after it");
+    }
+    expect(outs[0] == outs[1], "warm-up ladder" + tag + ": greedy outputs with the warm-up == without it");
+  }
+}
+
 }  // namespace
 
 // YaRN tiers (FakeModel tier limits 128 / 256 / capacity 1,024). A request starts in the smallest
@@ -7650,6 +7713,7 @@ int main() {
   test_prefill_inputs();
   test_vision_stall();
   test_warm_up();
+  test_warm_ladder();
   test_constraint(dir);
   test_server(dir);
   test_health_readiness(dir);

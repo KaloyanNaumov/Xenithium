@@ -140,7 +140,11 @@ void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_p
 // drafter's pass graphs alternate parities per request); wave 3: four requests at once with staggered lengths (2-4-row
 // steps, MTP-1, a short prompt split in parts beside decoding, sampling, logprobs, prompt logprobs), plus one more
 // short request per slot past 4 (the 5-8-segment step graphs). Prompts are cut to fit `cap` tokens.
-std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots = 4);
+// `ladder_hold` > 0 adds the coverage waves (src/serve/backend.cpp): the stream-count ladder from `slots` down to 1, each
+// count held for that many generated tokens, run twice; decoding streams beside prompts longer than `chunk`; prompt calls
+// of 16-127 rows twice each. 0 = the three waves only.
+std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots = 4,
+                                                      int ladder_hold = 0);
 
 // --kv-pool-tokens auto for the MoE archs whose pool is booked before the hot-expert fit (qwen38): min(slots, 4)
 // contexts shared by the slots. `trained` > 0 (qwen38, YaRN past its trained positions): each of

@@ -19,7 +19,7 @@
 
 namespace xenithium::serve {
 
-std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots) {
+std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots, int ladder_hold) {
   const auto para = tok.encode(
       "The river runs past the old mill, where the miller kept a ledger of every sack of grain that came in from "
       "the farms. In the winter of the long frost the wheel froze solid, and the village ground its flour by hand "
@@ -56,6 +56,30 @@ std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok
   w[2].push_back(l);
   w[2].push_back(req(40, 12));
   for (int i = 4; i < slots; ++i) w[2].push_back(req(32 + 4 * i, 10 + i));
+  if (ladder_hold <= 0) return w;
+  // The ladder (ladder_hold > 0). A step graph's key is (rows, rows per segment, three parities, QSA bound bucket): the
+  // waves above reach a few stream counts for a step or two each. These hold every stream count from `slots` down to 1
+  // for at least `ladder_hold` generated tokens, so each row count (and with it either side of the by-owner threshold)
+  // runs several steps, at the parities the steps in between leave. The ladder runs twice, the second pass shifted by
+  // 5 tokens, so its steps start on the other parities. The bound buckets are recorded ahead by the backend, per key.
+  for (const int shift : {0, 5}) {
+    std::vector<core::WarmRequest> lad;
+    for (int i = 0; i < slots; ++i) lad.push_back(req(24, ladder_hold * (i + 1) + shift));
+    w.push_back(std::move(lad));
+  }
+  // The mixed path: decoding streams beside prompts longer than a prefill chunk, so a prompt runs in parts between
+  // decode steps (the prompt-call graphs of the parts, and the decode graphs between them).
+  {
+    std::vector<core::WarmRequest> mix;
+    for (int i = 0; i < std::max(1, slots - 1); ++i) mix.push_back(req(24, 3 * ladder_hold));
+    mix.push_back(req(2 * chunk + 37, 8));
+    mix.push_back(req(chunk + 5, 8));
+    w.push_back(std::move(mix));
+  }
+  // The short prompt calls: a prompt call of fewer than 128 rows is a recorded graph on its second run (the rows are in
+  // its key), so each size runs twice, alone.
+  for (const int rows : {16, 32, 64, 96, 127})
+    for (int pass = 0; pass < 2; ++pass) w.push_back({req(rows, 2)});
   return w;
 }
 

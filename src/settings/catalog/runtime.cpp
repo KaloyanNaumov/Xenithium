@@ -17,10 +17,10 @@ constexpr Setting kEntries[] = {
          "`1`  one stream at a time"},
     {.key = "XEN_WARMUP", .flag = "--warmup", .label = "Warm-up", .group = Group::runtime, .kind = Kind::toggle, .bind = bind<&serve::Options::warmup>(),
      .value_hint = "0|1", .moves_memory = true,
-     .brief = "Runs a few scratch requests after loading, before accepting traffic, so the first real request is not slower.\n"
+     .brief = "Runs scratch requests after loading, before accepting traffic, so the first real requests are not slower. On by default; `0` is the opt-out (this is Xenithium's own switch, vLLM has no equivalent).\n"
          "\n"
-         "Gives: + time to first token of the first real request.\n"
-         "Takes: - the server is ready a moment later. Leaves no trace in the stats.\n"
+         "Gives: + time to first token of the first real requests, and a decode speed that does not wait on graph recording (qwen38: every stream count up to the slots, a prompt beside decoding streams, short prompt calls).\n"
+         "Takes: - the server is ready later (the boot line `warm-up took` names the time and the graph shapes recorded). Leaves no trace in the stats.\n"
          "KV context (qwen35 / llama / flint): without it the auto pool keeps 1.5 GiB more per card free for the kernels' first use, so it holds "
          "fewer tokens."},
     {.key = "XEN_LOG_INTERVAL", .flag = "--log-interval", .label = "Status log interval", .group = Group::runtime, .kind = Kind::real,

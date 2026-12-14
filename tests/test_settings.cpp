@@ -596,6 +596,9 @@ void test_resolve_files() {
          "resolve: a hidden switch set in a file reaches the server's environment");
   const st::Resolved stub = s.resolve({}, {"--stub-step-ms", "5"});
   expect(st::command_line(stub, "x").find(" --stub-step-ms 5") != std::string::npos, "resolve: a hidden flag is on the command line");
+  expect(s.resolve({}).values.at("XEN_WARMUP") == "1", "resolve: the warm-up is on by default");
+  expect(s.resolve({}, {"--warmup", "0"}).values.at("XEN_WARMUP") == "0" && s.resolve({{"XEN_WARMUP", "0"}}).values.at("XEN_WARMUP") == "0",
+         "resolve: --warmup 0 and XEN_WARMUP=0 are the opt-out");
   const st::Resolved caller = s.resolve({{"XEN_MODEL_ENV", ""}});
   expect(caller.model_file.empty(), "resolve: the caller's XEN_MODEL_ENV wins over the settings file's");
   const auto moe = [](const std::string &) { return xenithium::model::arch_settings("qwen38"); };

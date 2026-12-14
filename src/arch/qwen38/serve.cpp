@@ -571,6 +571,8 @@ class Backend final : public serve::Backend {
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     be.prepin();  // every snapshot's host buffers pinned before the listener opens or a request runs
     if (warmup) warm_and_capture(be, tok);
+    else
+      std::fprintf(stderr, "server: warm-up skipped (--warmup 0): the first requests record their step and prompt-call graphs while they run\n");
     commit_kv(be, warmup);
   }
 
@@ -591,11 +593,14 @@ class Backend final : public serve::Backend {
 
   void warm_and_capture(core::BatchEngine &be, const text::Tokenizer &tok) {
     Model &m = *model_;
-    const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded();
+    const int g0 = m.graphs_recorded(), d0 = m.mtp_graphs_recorded(), p0 = m.pf_graphs_recorded();
     m.set_learning(false);  // synthetic warm-up traffic does not enter the recorded ranking
-    const double ms = be.warm_up(serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots()));
+    const auto plan = serve::warm_plan(tok, adapter_->prefill_chunk(), adapter_->capacity(), be.model().prompt_logprobs, m.slots(), kWarmLadderHold);
+    const double ms = be.warm_up(plan);
     m.set_learning(true);
-    std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
+    const int g = m.graphs_recorded() - g0, d = m.mtp_graphs_recorded() - d0, p = m.pf_graphs_recorded() - p0;
+    std::fprintf(stderr, "server: warm-up took %.0f ms: %zu waves, %d graph shapes recorded (step %d, drafter %d, prompt-call %d); --warmup 0 skips it\n", ms, plan.size(), g + d + p,
+                 g, d, p);
     serve::log_warm_up_wire_errors(m.wire_errors());
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. With --conf-rows the layout set comes between: first the buckets
@@ -613,6 +618,9 @@ class Backend final : public serve::Backend {
   }
 
  private:
+  // The warm-up's stream-count ladder holds each count for this many generated tokens (serve::warm_plan): at the deepest
+  // draft (8 tokens a step) still four steps of a row count, at the parities the steps before it leave.
+  static constexpr int kWarmLadderHold = 32;
   // The layouts' buckets: the first (2,048 tokens: rows that select every block) and the one up to 65,536 tokens
   // (Model::bound_bucket), which together hold every step whose rows sit within 64K tokens.
   static constexpr int64_t kLayoutBoundMax = 65536;
