@@ -372,7 +372,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   // (XEN_QSA_PF_TILES=1, 33 slots); xmx: q's codes for the batch
   z.qsa_part_rows = std::min(opt.qsa_prefill_rows, static_cast<int>((rows + B - 1) / B * B));
   z.qsa_part = std::max(k::qsa_part_floats_tiles(qsh, z.qsa_part_rows, k::kQsaPfTiles), k::qsa_part_floats_tiles(qsh, static_cast<int>(B), 1)) * 4;
-  if (opt.qsa_prefill == k::QsaPrefillAttn::xmx) z.qsa_xmx_qcodes = k::qsa_pf_xmx_qcode_bytes(qsh, z.qsa_part_rows);
+  if (k::qsa_pf_is_xmx(opt.qsa_prefill)) z.qsa_xmx_qcodes = k::qsa_pf_xmx_qcode_bytes(qsh, z.qsa_part_rows);
   if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
     z.qsa_pair_rows = static_cast<int>(rr);
     z.qsa_pend = k::qsa_pair_floats(z.qsa_pair_rows, qsh.hq()) * 4;

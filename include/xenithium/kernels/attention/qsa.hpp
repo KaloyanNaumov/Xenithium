@@ -175,7 +175,9 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
 //         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 6, 8 or 12 q heads per kv head without the split by
 //         tokens (qsa_shape.hpp qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
-enum class QsaPrefillAttn : uint8_t { simd, xmx };
+//   xmx16 the xmx kernel with 16-bit codes of q and P (two digits: q . k two s8 x s8 passes, P V two u8 x s4), at 12 q heads per kv head
+//   xmx16p8 16-bit q, 8-bit P (P V one u8 x s4 pass), 12 heads
+// (the enum is in qsa_shape.hpp, with its xmx helpers)
 
 struct QsaScratch {
   float *y = nullptr;        // [R][qkv_n] projections

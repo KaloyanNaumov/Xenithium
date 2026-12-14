@@ -403,6 +403,114 @@ void test_pf_xmx_lane_groups() {
   }
 }
 
+// ---- the lower-digit forms (--qsa-prefill xmx16, xmx16p8): the whole attention of one row at 12 heads, in plain C++ ----
+// A row's attention over 2,080 selected tokens (int8 K with a scale per token, int4 V with a scale per 32 dims), as the kernel runs it:
+// q as the QD top digits of its 24-bit code (one power-of-two scale per head), the integer chain over K with the token scales after,
+// steps of 64 tokens with an online softmax, P' = P x V's scale as a PD-digit code against a power of two S per (32 tokens, 32 dims),
+// the integer chain over V, o += code S / 2^(8 PD), o / l at the end. Against the same attention in double precision on the decoded
+// K and V (what the bf16 form computes, whose products are exact and sums fp32, to about 2^-16 through its P split). The bound is the
+// largest element's relative error; one digit of q is not a form (measured here: 5 % without outlier dims, 35 % with).
+double pf_form_error(int QD, int PD, int outlier, std::mt19937 &rng) {
+  constexpr int G = 12, N = 2080, D = 256;
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::uniform_int_distribution<int> v4(-8, 7);
+  std::uniform_real_distribution<float> ud(0.f, 1.f);
+  std::vector<float> q(G * D);
+  for (float &v : q) v = bfr(nd(rng));
+  for (int h = 0; h < G; ++h)
+    for (int i = 0; i < 3; ++i) q[h * D + static_cast<int>(rng() % D)] *= static_cast<float>(outlier);
+  for (float &v : q) v = bfr(v);
+  std::vector<int> kc(static_cast<size_t>(N) * D), vc(static_cast<size_t>(N) * D);
+  std::vector<float> ks(N), vs(static_cast<size_t>(N) * 8);
+  for (int &x : kc) x = std::clamp(static_cast<int>(std::lrint(nd(rng) * 30.f)), -127, 127);
+  for (float &x : ks) x = 0.08f * (0.5f + ud(rng));
+  for (int &x : vc) x = v4(rng);
+  for (float &x : vs) x = bfr(0.02f + 0.03f * ud(rng));
+  double worst = 0;
+  for (int h = 0; h < G; ++h) {
+    const float *qh = &q[h * D];
+    float am = 0.f;
+    for (int i = 0; i < D; ++i) am = std::max(am, std::fabs(qh[i]));
+    const float s = std::ldexp(1.f, static_cast<int>(std::ceil(std::log2(am / 127.f))));
+    std::vector<int64_t> qv(D);  // the kept digits' value on the 24-bit grid
+    for (int i = 0; i < D; ++i) {
+      const int32_t Q = static_cast<int32_t>(std::nearbyint(static_cast<double>(qh[i]) * (65536.0 / s)));
+      const int32_t lo = ((Q + 128) & 255) - 128, q1 = (Q - lo) >> 8, mid = ((q1 + 128) & 255) - 128, hi = (q1 - mid) >> 8;
+      qv[i] = QD == 3 ? Q : static_cast<int64_t>(hi * 256 + mid) * 256;
+    }
+    std::vector<double> sref(N), sk(N);
+    for (int t = 0; t < N; ++t) {
+      double a = 0, b = 0;
+      for (int i = 0; i < D; ++i) a += static_cast<double>(qh[i]) * kc[static_cast<size_t>(t) * D + i], b += static_cast<double>(qv[i]) * kc[static_cast<size_t>(t) * D + i];
+      sref[t] = a * ks[t] / 16.0;
+      sk[t] = b * ks[t] * (static_cast<double>(s) / 1048576.0);
+    }
+    const double mref = *std::max_element(sref.begin(), sref.end());
+    std::vector<double> oref(D, 0.0), o(D, 0.0);
+    double lref = 0, l = 0, m = -1e300;
+    for (int t = 0; t < N; ++t) {
+      const double p = std::exp(sref[t] - mref);
+      lref += p;
+      for (int d = 0; d < D; ++d) oref[d] += p * vc[static_cast<size_t>(t) * D + d] * vs[static_cast<size_t>(t) * 8 + d / 32];
+    }
+    for (int t0 = 0; t0 < N; t0 += 64) {
+      const int n = std::min(64, N - t0);
+      double mx = -1e300;
+      for (int t = 0; t < n; ++t) mx = std::max(mx, sk[t0 + t]);
+      const double mn = std::max(m, mx), al = m > -1e299 ? std::exp(m - mn) : 0.0;
+      std::vector<double> pe(n);
+      double sum = 0;
+      for (int t = 0; t < n; ++t) pe[t] = std::exp(sk[t0 + t] - mn), sum += pe[t];
+      l = l * al + sum, m = mn;
+      for (double &x : o) x *= al;
+      for (int c2 = 0; c2 < n; c2 += 32) {
+        const int nc = std::min(32, n - c2);
+        for (int g = 0; g < 8; ++g) {
+          double mp = 0;
+          for (int t = 0; t < nc; ++t) mp = std::max(mp, pe[c2 + t] * vs[static_cast<size_t>(t0 + c2 + t) * 8 + g]);
+          const double S = std::max(std::ldexp(1.0, static_cast<int>(std::ceil(std::log2(mp)))), std::ldexp(1.0, -100));
+          std::vector<int64_t> acc(32, 0);
+          for (int t = 0; t < nc; ++t) {
+            const int64_t Q = std::min<int64_t>(std::llround(pe[c2 + t] * vs[static_cast<size_t>(t0 + c2 + t) * 8 + g] * std::ldexp(1.0, 8 * PD) / S), (1 << (8 * PD)) - 1);
+            for (int d = 0; d < 32; ++d) acc[d] += Q * vc[static_cast<size_t>(t0 + c2 + t) * D + g * 32 + d];
+          }
+          for (int d = 0; d < 32; ++d) o[g * 32 + d] += static_cast<double>(acc[d]) * S / std::ldexp(1.0, 8 * PD);
+        }
+      }
+    }
+    double omax = 0, e = 0;
+    for (int d = 0; d < D; ++d) omax = std::max(omax, std::fabs(oref[d] / lref));
+    for (int d = 0; d < D; ++d) e = std::max(e, std::fabs(o[d] / l - oref[d] / lref));
+    worst = std::max(worst, e / omax);
+  }
+  return worst;
+}
+
+void test_pf_xmx_forms() {
+  std::mt19937 rng(77);
+  double e[3] = {0, 0, 0};
+  const int qd[3] = {3, 2, 2}, pd[3] = {3, 2, 1};
+  for (int trial = 0; trial < 2; ++trial)
+    for (int f = 0; f < 3; ++f) e[f] = std::max(e[f], pf_form_error(qd[f], pd[f], trial ? 16 : 1, rng));
+  expect(k::qsa_pf_xmx_form(k::QsaPrefillAttn::xmx) == 0 && k::qsa_pf_xmx_form(k::QsaPrefillAttn::xmx16) == 1 &&
+             k::qsa_pf_xmx_form(k::QsaPrefillAttn::xmx16p8) == 2 && !k::qsa_pf_is_xmx(k::QsaPrefillAttn::simd) && k::qsa_pf_is_xmx(k::QsaPrefillAttn::xmx16p8),
+         "xmx prefill forms: simd is not xmx; xmx, xmx16 and xmx16p8 are forms 0, 1 and 2 of the kernel");
+  expect(e[0] <= 2e-5 && e[1] <= 3e-3 && e[2] <= 1e-2,
+         "xmx prefill forms, one row of 12 heads over 2,080 tokens against double-precision attention on the decoded KV (largest element's relative error, "
+         "q with and without 16x outlier dims): 24-bit codes " + std::to_string(e[0]) + " (bound 2e-5), 16-bit " + std::to_string(e[1]) + " (3e-3), 16-bit q and 8-bit P " +
+             std::to_string(e[2]) + " (1e-2)");
+  const k::QsaShape q12 = [] {
+    k::QsaShape s;
+    s.q_heads = 24, s.kv_heads = 2, s.cards = 2, s.kv = k::QsaKv::i8v4;
+    return s;
+  }();
+  k::QsaShape q8 = q12;
+  q8.q_heads = 16, q8.kv_heads = 2, q8.cards = 1;
+  expect(k::qsa_pf_xmx_form_fits(q12, 1) && k::qsa_pf_xmx_form_fits(q12, 2) && k::qsa_pf_xmx_form_fits(q8, 0) && !k::qsa_pf_xmx_form_fits(q8, 1) &&
+             !k::qsa_pf_xmx_form_fits(q8, 2),
+         "xmx16 and xmx16p8 fit 12 q heads per kv head only (24 q / 2 kv at two cards); 8 heads take the 24-bit form");
+}
+
 // ---- --qsa-index-keys int8: the compressed keys as int8 codes with a scale per block (qsa_shape.hpp, qsa.hpp) ----
 float idx_gauss(std::mt19937 &r) {  // Box-Muller on the engine's integers: the same values in every build
   const double u1 = (static_cast<double>(r()) + 1.0) / 4294967297.0, u2 = static_cast<double>(r()) / 4294967296.0;
@@ -619,6 +727,7 @@ int main() {
   test_host();
   test_pf_xmx_shapes();
   test_pf_xmx_lane_groups();
+  test_pf_xmx_forms();
   test_rows_call_order();
   test_index_i8_codes();
   test_index_i8_overlap();

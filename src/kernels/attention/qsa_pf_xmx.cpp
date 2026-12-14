@@ -83,7 +83,7 @@ struct Slm {
 };
 
 // G: the q heads per kv head on the card (qsa_pf_xmx_heads)
-template <int G>
+template <int G, int QD, int PD>
 class QsaPfXmxK;
 template <int G>
 class QsaPfXmxQCodeK;
@@ -180,10 +180,15 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
   }
 }
 
-template <int G>
+// QD, PD: digits of q's code (phase A) and of P's code (phase C), 3 (the 24-bit codes above), 2 (16-bit) or 1 (8-bit: one pass). q keeps
+// the most significant digits of the three-digit code (a truncation of the 24-bit code, within half a step of the kept grid); P's code is
+// rounded to the digits kept. One digit of q is not offered: the head's scale is one power of two for 256 dims, so outlier dims leave the
+// rest on a grid of a few steps (the host model: 5 % to 35 % error of o).
+template <int G, int QD = 3, int PD = QD>
 sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows, const int32_t *sel,
                    const int32_t *sel_n, const uint8_t *codes, float *part) {
   static_assert(qsa_pf_xmx_heads(G), "6, 8 or 12 heads in lane groups of 8 DPAS lanes");
+  static_assert(QD >= 2 && QD <= 3 && PD >= 1 && PD <= 3, "q: 2 or 3 digits, P: 1 to 3");
   constexpr int NL = qsa_pf_xmx_groups(G);           // lane groups
   constexpr int GP = NL * kG;                        // heads padded to whole lane groups
   constexpr int HPI = qsa_pf_xmx_item_heads(G);      // softmax heads per item
@@ -195,7 +200,7 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
   const uint32_t *vsp = reinterpret_cast<const uint32_t *>(c.vs);
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
-  return q.parallel_for<QsaPfXmxK<G>>(
+  return q.parallel_for<QsaPfXmxK<G, QD, PD>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kDQ}, {1, 1, kDQ}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<Slm<G>::total>();
@@ -281,21 +286,32 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
 #pragma unroll
               for (int lg = 0; lg < NL; ++lg) {
                 esimd::simd<uint32_t, 64> a0 = qcode(lg, 0, g);
-                esimd::simd<uint32_t, 64> a1 = qcode(lg, 1, g);
-                esimd::simd<uint32_t, 64> a2 = qcode(lg, 2, g);
                 ah[lg] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
                     ah[lg], bb, esimd::simd<int8_t, 256>(a0.template bit_cast_view<int8_t>()));
-                amd[lg] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
-                    amd[lg], bb, esimd::simd<int8_t, 256>(a1.template bit_cast_view<int8_t>()));
-                alo[lg] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
-                    alo[lg], bb, esimd::simd<int8_t, 256>(a2.template bit_cast_view<int8_t>()));
+                {
+                  esimd::simd<uint32_t, 64> a1 = qcode(lg, 1, g);
+                  amd[lg] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
+                      amd[lg], bb, esimd::simd<int8_t, 256>(a1.template bit_cast_view<int8_t>()));
+                }
+                if constexpr (QD >= 3) {
+                  esimd::simd<uint32_t, 64> a2 = qcode(lg, 2, g);
+                  alo[lg] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
+                      alo[lg], bb, esimd::simd<int8_t, 256>(a2.template bit_cast_view<int8_t>()));
+                }
               }
             }
             const esimd::simd_mask<16> dead = (lane + my0) >= t_hi;
 #pragma unroll
             for (int lg = 0; lg < NL; ++lg) {
-              const esimd::simd<int32_t, 128> hm = (ah[lg] << 8) + amd[lg];
-              esimd::simd<float, 128> f = esimd::simd<float, 128>(hm) * 256.f + esimd::simd<float, 128>(alo[lg]);
+              // the code's kept digits as a float: QD = 3 hi 2^16 + mid 2^8 + lo; QD = 2 (hi 2^8 + mid) 2^8
+              esimd::simd<float, 128> f;
+              if constexpr (QD == 3) {
+                const esimd::simd<int32_t, 128> hm = (ah[lg] << 8) + amd[lg];
+                f = esimd::simd<float, 128>(hm) * 256.f + esimd::simd<float, 128>(alo[lg]);
+              } else {
+                const esimd::simd<int32_t, 128> hm = (ah[lg] << 8) + amd[lg];
+                f = esimd::simd<float, 128>(hm) * 256.f;
+              }
 #pragma unroll
               for (int hl = 0; hl < kG; ++hl) {
                 const int h = lg * kG + hl;
@@ -371,8 +387,8 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
                   if (lg * kG + hl < G) mx[hl] = esimd::hmax<float>(pw.template select<32, 1>((lg * kG + hl) * 32).read());
                 esimd::simd<uint32_t, kG> se = (mx.template bit_cast_view<uint32_t>() + 0x007FFFFFu) & 0x7F800000u;
                 se.merge(esimd::simd<uint32_t, kG>(27u << 23), se < (27u << 23));
-                esimd::simd<uint32_t, kG> ie = (esimd::simd<uint32_t, kG>(278u << 23) - se);  // 2^24 / S
-                esimd::simd<uint32_t, kG> oe = se - (24u << 23);                                // S / 2^24
+                esimd::simd<uint32_t, kG> ie = (esimd::simd<uint32_t, kG>((254u + 8u * PD) << 23) - se);  // 2^(8 PD) / S
+                esimd::simd<uint32_t, kG> oe = se - ((8u * PD) << 23);                                     // S / 2^(8 PD)
                 const esimd::simd<float, kG> inv = ie.template bit_cast_view<float>();
                 sh[lg] = oe.template bit_cast_view<float>();
                 esimd::simd<int32_t, kG * 32> Q(0);  // (a lane past G: zero codes)
@@ -382,8 +398,10 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
                     const esimd::simd<float, 32> qf = esimd::rnde<float>(pw.template select<32, 1>((lg * kG + hl) * 32) * static_cast<float>(inv[hl]));
                     Q.template select<32, 1>(hl * 32) = esimd::simd<int32_t, 32>(qf);
                   }
-                Q = esimd::min<int32_t>(Q, esimd::simd<int32_t, kG * 32>(16777215));
-                ahi[lg] = Q >> 16, amd[lg] = (Q >> 8) & 255, alo[lg] = Q & 255;
+                Q = esimd::min<int32_t>(Q, esimd::simd<int32_t, kG * 32>((1 << (8 * PD)) - 1));
+                ahi[lg] = Q >> (8 * (PD - 1));
+                if constexpr (PD == 3) amd[lg] = (Q >> 8) & 255, alo[lg] = Q & 255;
+                if constexpr (PD == 2) amd[lg] = Q & 255;
               }
 #pragma unroll
               for (int tt = 0; tt < 2; ++tt) {
@@ -399,10 +417,13 @@ sycl::event attend(sycl::queue &q, int rows, int hkv, const QsaCache &c, const i
                 for (int lg = 0; lg < NL; ++lg) {
                   esimd::simd<int32_t, 128> acc(0), acl(0);
                   acc = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acc, bb, ahi[lg]);
-                  acc = acc << 8;
-                  acc = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acc, bb, amd[lg]);
-                  acl = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acl, bb, alo[lg]);
-                  esimd::simd<float, 128> f = esimd::simd<float, 128>(acc) * 256.f + esimd::simd<float, 128>(acl);
+                  if constexpr (PD >= 2) {
+                    acc = acc << 8;
+                    acc = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acc, bb, amd[lg]);
+                  }
+                  if constexpr (PD >= 3)
+                    acl = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::u8, 128, 256, 256>(acl, bb, alo[lg]);
+                  esimd::simd<float, 128> f = PD == 3 ? esimd::simd<float, 128>(acc) * 256.f + esimd::simd<float, 128>(acl) : esimd::simd<float, 128>(acc);
 #pragma unroll
                   for (int hl = 0; hl < kG; ++hl)
                     if (lg * kG + hl < G) o.template select<16, 1>((nt * G + lg * kG + hl) * 16) += f.template select<16, 1>(hl * 16) * static_cast<float>(sh[lg][hl]);
@@ -689,7 +710,10 @@ sycl::event attend_row(sycl::queue &q, int rows, int hkv, const QsaCache &c, con
 }  // namespace
 
 sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes_buf, float *part) {
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, uint8_t *qcodes_buf, float *part, int form) {
+  if (form < 0 || form > 2 || (form != 0 && grp != 12))
+    throw std::invalid_argument("qsa_attn_pf_xmx: form " + std::to_string(form) + " at " + std::to_string(grp) +
+                                " q heads per kv head (0 = 24-bit codes everywhere; 1 (16-bit q and P) and 2 (16-bit q, 8-bit P) at 12)");
   if (rows < 1 || hkv < 1 || !qsa_pf_xmx_heads(grp) || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !qcodes_buf || !part)
     throw std::invalid_argument("qsa_attn_pf_xmx: rows, 6, 8 or 12 q heads per kv head (" + std::to_string(grp) + ", hkv " + std::to_string(hkv) +
                                 "), the int8-v4 cache with its scales, q, its codes' buffer and the partials");
@@ -697,6 +721,11 @@ sycl::event qsa_attn_pf_xmx(sycl::queue &q, int rows, int hkv, int grp, const Qs
     qcodes<G>(q, rows, hkv, qrows, qcodes_buf);  // (in order on q: the attention reads them; the next batch's waits for this one)
     return attend<G>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, part);
   };
+  if (form != 0) {  // the lower-digit forms: QFN at two cards
+    qcodes<12>(q, rows, hkv, qrows, qcodes_buf);
+    return form == 1 ? attend<12, 2, 2>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, part)
+                     : attend<12, 2, 1>(q, rows, hkv, c, rec, rstride, seg_rows, sel, sel_n, qcodes_buf, part);
+  }
   switch (grp) {
     case 6: return launch(std::integral_constant<int, 6>{});
     case 12: return launch(std::integral_constant<int, 12>{});

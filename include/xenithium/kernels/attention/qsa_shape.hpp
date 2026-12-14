@@ -90,6 +90,13 @@ inline std::vector<std::pair<void *, size_t>> qsa_page_buffers(const QsaPagePtrs
   return b;
 }
 
+// The prompt attention's kernel (qsa.hpp's QsaScratch / QsaRowsScratch::prefill_attn; server --qsa-prefill): simd, xmx (24-bit codes of q and P),
+// and at 12 q heads per kv head xmx16 (16-bit codes) and xmx16p8 (16-bit q, 8-bit P).
+enum class QsaPrefillAttn : uint8_t { simd, xmx, xmx16, xmx16p8 };
+inline constexpr bool qsa_pf_is_xmx(QsaPrefillAttn a) { return a != QsaPrefillAttn::simd; }
+// the xmx kernel's form: 0 the 24-bit codes, 1 xmx16, 2 xmx16p8 (qsa_pf_xmx.hpp)
+inline constexpr int qsa_pf_xmx_form(QsaPrefillAttn a) { return a == QsaPrefillAttn::xmx16p8 ? 2 : a == QsaPrefillAttn::xmx16 ? 1 : 0; }
+
 // ---- the prefill attention on integer XMX (qsa.hpp QsaPrefillAttn::xmx; src/kernels/attention/qsa_pf_xmx.cpp) ----
 // Its DPAS calls take q heads in lane groups of 8: head h is lane h % 8 of group h / 8, a group's unused lanes hold
 // zero codes. A card's 8 q heads per kv head (Qwen4-35B-A3B on one / two cards) are one group; its 6 (Flash-Next on four
@@ -114,6 +121,8 @@ inline constexpr int qsa_pf_xmx_lane_of(int h) { return h % kQsaPfXmxLanes; }
 inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxLanes + 64;  // 6,208
 // The xmx kernel serves this card's shape: int8-v4 KV, 6, 8 or 12 q heads per kv head, no split by tokens.
 inline bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && qsa_pf_xmx_heads(s.lgrp()) && s.kv_ways() == 1; }
+// The lower-digit forms (xmx16, xmx16p8: form 1 and 2) are built for 12 q heads per kv head only.
+inline bool qsa_pf_xmx_form_fits(const QsaShape &s, int form) { return form == 0 || (qsa_pf_xmx_fits(s) && s.lgrp() == 12); }
 // Bytes of xmx_qcodes for `rows` rows on this card.
 inline size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_groups(s.lgrp()) * kQsaPfXmxQcodeBytes;
