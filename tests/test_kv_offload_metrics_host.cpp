@@ -167,6 +167,9 @@ int main() {
   const Parsed p = parse(s);
   const std::map<std::string, std::string> want = {
       // vllm/distributed/kv_transfer/kv_connector/v1/offloading/metrics.py: GPU <-> offload storage
+      {"vllm:kv_offload_lookup_sync_delay_seconds", "histogram"},
+      {"vllm:kv_offload_lookup_async_delay_seconds", "histogram"},
+      {"vllm:kv_offload_allocation_failure_total", "counter"},
       {"vllm:kv_offload_load_bytes_total", "counter"},
       {"vllm:kv_offload_load_time_total", "counter"},
       {"vllm:kv_offload_load_size", "histogram"},

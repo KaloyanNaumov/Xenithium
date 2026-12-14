@@ -46,6 +46,7 @@
 #include "xenithium/server/expert_store_metrics.hpp"
 #include "xenithium/server/expert_plan_view.hpp"
 #include "xenithium/server/kv_offload_metrics.hpp"
+#include "xenithium/server/vllm_parity_metrics.hpp"
 #include "xenithium/server/spec_metrics.hpp"
 #include "xenithium/server/local_caller.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
@@ -2979,6 +2980,7 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.kv_state_retries));
     metric("xenithium:kv_capacity_errors_total", "counter", "Requests a prefill call refused because their position + rows passed the slot's KV (failed alone with a 400).",
            static_cast<double>(st.kv_capacity_errors));
+    append_vllm_parity_metrics(s, st, label);  // vllm:prompt_tokens_by_source_total, vllm:num_requests_waiting_by_reason, the request histograms, vllm:request_success_total, inter-token latency, iteration tokens
     append_kv_offload_metrics(s, st, label);  // vllm:external_prefix_cache_*, and with the tier on vllm:kv_offload_* / vllm:kv_offload_tiering_*
     append_expert_exchange_metrics(s, st, label);  // xenithium:expert_exchange_*, xenithium:experts_* with the exchange on
     append_graph_cache_metrics(s, st, label);  // xenithium:graph_{recorded,evicted,rerecorded}_total{kind}, xenithium:graphs_resident{kind}: always, zeros included

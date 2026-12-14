@@ -48,6 +48,7 @@ struct KvCpuTierStats {
   uint64_t read_pinned_chunks = 0;    // slots of the records being read now
   uint64_t evicted_used_chunks = 0;   // vllm:kv_offload_cpu_chunk_evictions{ever_used="true"}: slots a reload had asked for
   uint64_t evicted_unused_chunks = 0; // ... {ever_used="false"}
+  uint64_t allocation_failures = 0;   // vllm:kv_offload_allocation_failure: stores the arena could not take (the record cannot fit, nothing left to give up)
   uint64_t demoted_chunks = 0;        // slots whose record moved on to the file-system tier instead of going (a subset of the evictions)
   CpuHist<kCpuAllocationSizeBounds> allocation_size;       // slots asked per store
   CpuHist<kCpuChunkAgeBounds> lifetime_eviction;           // seconds a residency lasted, at its capacity eviction

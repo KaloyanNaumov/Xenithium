@@ -66,7 +66,7 @@ class StubEngine final : public Engine {
     int32_t generated = 0;
     int32_t slot = 0;
     bool prefilled = false;
-    std::chrono::steady_clock::time_point t_submit, t_admit;
+    std::chrono::steady_clock::time_point t_submit, t_admit, t_last;  // t_last: its previous token event
   };
   struct Submit {
     uint64_t id;

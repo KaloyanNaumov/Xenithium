@@ -14,7 +14,9 @@
 // seconds, sizes bytes. A record is one chunk of the tiering counters; a pool slot (core::kCpuSlotBytes, 2 MiB) is one
 // chunk of the CPU gauges and evictions, as vLLM's gauges divide by cpu_num_chunks. What vLLM has and this store does not:
 // retention leases (the retained gauge reads 0), lookup latency histograms, the promotion and cascade job metrics, the
-// chunk_lifetime reason "invalidation" (nothing invalidates a record here).
+// chunk_lifetime reason "invalidation" (nothing invalidates a record here). The lookup delays: the sync one is the time of the
+// placement's prefix lookup (RAM and tier), the async one the wait for a record's read-ahead; allocation failures are the CPU
+// tier's refused stores (ram_reserve).
 // Series with no vLLM counterpart keep `xenithium:` (decision D1): the pool's and the directory's bytes, the directory's
 // evictions, the index moves.
 #pragma once
@@ -137,6 +139,14 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
   if (!st.kv_offload.on) return;
 
   const core::KvOffloadIo &io = st.kv_offload_io;
+  // the connector's own series (offloading/metrics.py): lookups and failed store allocations
+  histogram("vllm:kv_offload_lookup_sync_delay_seconds", "Histogram of the time spent in a single offload lookup call, in seconds.", st.lookup_sync);
+  histogram("vllm:kv_offload_lookup_async_delay_seconds",
+            "Histogram of time between a request's offload lookup first deferring (its record still being read ahead) and the placement that "
+            "followed, in seconds.",
+            st.lookup_async);
+  metric("vllm:kv_offload_allocation_failure_total", "counter", "Number of KV offload store allocation attempts that failed (the CPU tier's arena could not take the record).",
+         static_cast<double>(st.kv_cpu.allocation_failures));
   metric("vllm:kv_offload_load_bytes_total", "counter", "Total bytes loaded from offload storage to GPU.", static_cast<double>(io.load_bytes));
   metric("vllm:kv_offload_load_time_total", "counter", "Total load time from offload storage to GPU, in seconds.", io.load_s);
   histogram("vllm:kv_offload_load_size", "Histogram of KV offload load operation size, in bytes.", st.kv_offload_load_size);

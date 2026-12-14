@@ -980,6 +980,12 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
+  if (r.itl_epoch != itl_epoch_) {  // the first token of a new event: the gap since the request's previous event is one sample
+    const auto t = clock::now();
+    if (r.t_last_tok != clock::time_point{}) itl_add_.observe(dsec(t - r.t_last_tok).count());
+    r.t_last_tok = t;
+    r.itl_epoch = itl_epoch_;
+  }
   ++r.generated;
   r.next = tok;
   // The reasoning block's own accounting (BatchConfig::thinking_budget): the model's tokens spend the budget, and the
@@ -1035,6 +1041,7 @@ void BatchEngine::think_cut(Req &r) {
 void BatchEngine::publish_early(std::vector<Event> &evs) {
   if (evs.empty()) return;
   if (sink_) sink_->on_events(evs.data(), evs.size());
+  ++itl_epoch_;
 }
 
 void BatchEngine::device_lps(const std::vector<const Req *> &reqs, const int32_t *toks, std::vector<TokenLogprob> &lps) {
@@ -2053,6 +2060,8 @@ void BatchEngine::retire(size_t i, Finish f) {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.finished_by[static_cast<int>(f)]++;
     stats_.e2e.observe(dsec(clock::now() - r.t_submit).count());
+    stats_.request_prompt_tokens.observe(static_cast<double>(r.prompt_len));
+    stats_.request_prefill_computed.observe(static_cast<double>(r.prompt_len - std::min(r.cached, r.prompt_len)));
     if (f != Finish::cancelled) stats_.requests_finished++;
     stats_.running = static_cast<uint32_t>(active_.size() - 1);
   }
@@ -2085,6 +2094,7 @@ void BatchEngine::fail_active(const std::string &what) {
   free_slots_.clear();  // also a slot that an admission took before the throw
   for (int s = slots - 1; s >= 0; --s) free_slots_.push_back(s);
   if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
+  ++itl_epoch_;
   events_.clear();
 }
 
@@ -2888,6 +2898,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   start = 0;
   place_fx_ = RequestFacts{};
   place_save_defer_ = false;
+  place_ext_ = false;
+  place_record_wait_ = false;
   if (free_slots_.empty()) return -1;
   if (!pc_on_) {  // the last free slot, a fresh sequence
     const int slot = free_slots_.back();
@@ -2900,12 +2912,15 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     return slot;
   }
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
+  const auto t_lookup = clock::now();
   PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
+  if (use_cache && spill_on_) lookup_sync_add_.observe(dsec(clock::now() - t_lookup).count());
   if (best.src == -2) {
     // The record's file is still being read ahead (or written back by the background writer): this request waits for its own
     // record and no one else's. The slots that run keep stepping; the engine thread never blocks on a file here.
     if (const model::KvSpillIndex::Entry *re = spill_idx_.get(best.snap); re && !m_.spill_ready(re->kv_key, re->snap_key)) {
       if (active_.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // nothing else to step: not a busy spin
+      place_record_wait_ = true;
       return -1;
     }
   }
@@ -3052,6 +3067,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     const PhaseScope restoring(*this, LoopClock::Phase::restore);
     if (!pc_tier2_in(best, dst, T, tier, start)) best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
+  place_ext_ = best.src == -2;
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.prefix_queries += static_cast<uint64_t>(TN);
@@ -3232,6 +3248,7 @@ void BatchEngine::loop() {
       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
       const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
       if (slot < 0) {
+        if (place_record_wait_ && r.lookup_wait == clock::time_point{}) r.lookup_wait = clock::now();
         if (place_save_defer_) ++r.fx.save_defers;
         kv_blocked = true;
         break;
@@ -3240,6 +3257,14 @@ void BatchEngine::loop() {
       r.fx.merge(place_fx_);
       m_.han_slot(slot, r.params.cjk_mask);
       r.tier = tier;
+      if (r.lookup_wait != clock::time_point{}) {
+        lookup_async_add_.observe(dsec(clock::now() - r.lookup_wait).count());
+        r.lookup_wait = {};
+      }
+      if (r.prompt_counted == 0) {  // none of its prompt is counted yet: this placement's hits are the ones its first count splits by
+        r.hit_ext = place_ext_ ? static_cast<size_t>(start) : 0;
+        r.hit_local = place_ext_ ? 0 : static_cast<size_t>(start);
+      }
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
@@ -3316,6 +3341,7 @@ void BatchEngine::loop() {
           }
           slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
           if (slot < 0) {  // waits for pages (the pick stays first)
+            if (place_record_wait_ && w.lookup_wait == clock::time_point{}) w.lookup_wait = clock::now();
             if (place_save_defer_) ++w.save_defers;
             break;
           }
@@ -3382,6 +3408,9 @@ void BatchEngine::loop() {
       r->fx.save_defers = s.save_defers;
       m_.han_slot(slot, r->params.cjk_mask);
       r->tier = tier;
+      if (s.lookup_wait != clock::time_point{}) lookup_async_add_.observe(dsec(clock::now() - s.lookup_wait).count());
+      r->hit_ext = place_ext_ ? static_cast<size_t>(start) : 0;
+      r->hit_local = place_ext_ ? 0 : static_cast<size_t>(start);
       r->prefilled = static_cast<size_t>(start);
       r->cached = static_cast<size_t>(start);
       r->pos = start;
@@ -3404,6 +3433,7 @@ void BatchEngine::loop() {
     Histogram ttft_add, prefill_add;
     StepHistogram step_add;
     uint64_t prompt_add = 0, gen_add = 0, computed_add = 0;
+    uint64_t src_compute_add = 0, src_local_add = 0, src_ext_add = 0;  // prompt_add by source (Stats::prompt_src_*)
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
 
     // The decode overlap's part in flight (step 3 submits it, the wait after step 4 ends it): when it was submitted, and the
@@ -3475,6 +3505,12 @@ void BatchEngine::loop() {
         // prompt tokens counted once (a recompute after a preemption is not new prompt input)
         if (const size_t hi = std::min(r.prefilled, r.prompt_len); hi > r.prompt_counted) {
           prompt_add += static_cast<uint64_t>(hi - r.prompt_counted);
+          // the tokens the placement continued come first in the prompt: of the newly counted ones, those below hit_local + hit_ext are
+          // cache hits (of the slot's own state or of an offload record), the others the model computed
+          const size_t cached_end = r.hit_local + r.hit_ext;
+          const uint64_t hits = cached_end > r.prompt_counted ? std::min(hi, cached_end) - r.prompt_counted : 0;
+          (r.hit_ext > 0 ? src_ext_add : src_local_add) += hits;
+          src_compute_add += static_cast<uint64_t>(hi - r.prompt_counted) - hits;
           r.prompt_counted = hi;
         }
         if (r.prefilled == r.prompt.size()) {  // the prompt's last row gives the first token
@@ -4125,6 +4161,17 @@ void BatchEngine::loop() {
       ++stats_.steps;
       stats_.prompt_tokens += prompt_add;
       stats_.prompt_tokens_computed += computed_add;
+      stats_.prompt_src_compute += src_compute_add;
+      stats_.prompt_src_local += src_local_add;
+      stats_.prompt_src_external += src_ext_add;
+      if (computed_add + gen_add > 0) stats_.iteration_tokens.observe(static_cast<double>(computed_add + gen_add));
+      stats_.waiting_deferred = static_cast<uint32_t>(std::count_if(waiting_.begin(), waiting_.end(), [](const Submit &w) { return w.held; }));
+      stats_.inter_token.merge(itl_add_);
+      itl_add_ = InterTokenHistogram{};
+      stats_.lookup_sync.merge(lookup_sync_add_);
+      lookup_sync_add_ = LookupSyncHistogram{};
+      stats_.lookup_async.merge(lookup_async_add_);
+      lookup_async_add_ = LookupAsyncHistogram{};
       stats_.generation_tokens += gen_add;
       merge(stats_.ttft, ttft_add);
       merge(stats_.prefill_time, prefill_add);
@@ -4135,6 +4182,7 @@ void BatchEngine::loop() {
     }
     log_gen_tokens_ += gen_add;
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
+  ++itl_epoch_;
 
     if (cfg_.log_interval_s > 0) {
       const auto now = clock::now();

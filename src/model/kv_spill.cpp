@@ -1511,7 +1511,10 @@ bool KvSpill::ram_reserve(size_t n, uint64_t keep_a, uint64_t keep_b, std::vecto
         uint64_t room = free_.size();
         for (const auto &[k, e] : cat_)
           if (e.ram && e.readers == 0 && !e.demoting && k != keep_a && k != keep_b) room += e.chunks.size();
-        if (room < n) return false;
+        if (room < n) {
+          ++cs_.allocation_failures;
+          return false;
+        }
       }
       if (free_.size() >= n) {
         for (size_t i = 0; i < n; ++i) {
@@ -1528,7 +1531,10 @@ bool KvSpill::ram_reserve(size_t n, uint64_t keep_a, uint64_t keep_b, std::vecto
         if (kept(it->first, it->second)) continue;
         if (victim == cat_.end() || it->second.seq < victim->second.seq) victim = it;
       }
-      if (victim == cat_.end()) return false;  // nothing left to give up: the record cannot fit
+      if (victim == cat_.end()) {  // nothing left to give up: the record cannot fit
+        ++cs_.allocation_failures;
+        return false;
+      }
       // a KV image and its snapshot are one resume: they go together
       std::vector<uint64_t> set{victim->first};
       const auto add = [&](uint64_t k) {

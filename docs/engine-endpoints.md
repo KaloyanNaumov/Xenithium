@@ -123,6 +123,10 @@ The cumulative counters and histograms; the events stream gives the same per int
 - `counters` holds every counter of `/metrics` under its metric name without the `vllm:` / `xenithium:` prefix.
   `prompt_tokens_total` = `prompt_tokens_computed_total` (prefilled by the model) + `prefix_cache_hits_total`
   (continued from the prefix cache); a recompute after a preemption counts as computed again.
+  `prompt_tokens_by_source_total` is vLLM's `vllm:prompt_tokens_by_source_total{source}` as an object: `local_compute` +
+  `local_cache_hit` (the prefix a parked slot's state or a snapshot continued) + `external_kv_transfer` (an offload record
+  reloaded, from the RAM or the file-system tier) = `prompt_tokens_total`; each prompt token is counted once, when its prefill
+  call ends, so a recompute after a preemption adds to `prompt_tokens_computed_total` only.
 - Histogram `counts` are per bucket, not cumulative; the overflow bucket is `count` minus their sum.
   `step_seconds` is the wall time of each decode step (a speculative verify with its accept, or a plain step);
   `drafter_step_seconds` the wall time of the drafted pass of each speculative step that drafted (the accept's pass).

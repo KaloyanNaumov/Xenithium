@@ -760,6 +760,7 @@ class BatchEngine final : public Engine {
     uint64_t hold_id = 0;
     int64_t hold_len = -1;
     uint32_t save_defers = 0;  // loops its placement was put off for pages a slot save still held (RequestFacts::save_defers)
+    clock::time_point lookup_wait{};  // when its placement first waited for its offload record's read-ahead (vllm:kv_offload_lookup_async_delay_seconds)
   };
   struct Req {
     uint64_t id = 0;
@@ -789,6 +790,12 @@ class BatchEngine final : public Engine {
     // for another) waits in resume_ and recomputes its KV: prompt = the submitted prompt + every emitted token
     std::vector<int32_t> out;
     size_t prompt_len = 0, prompt_counted = 0;  // prompt_counted: prompt tokens already in Stats::prompt_tokens
+    // The prompt tokens its first placement continued, by where from (Stats::prompt_src_*): a parked slot's live state or a snapshot,
+    // or an offload record. Tokens counted into prompt_tokens up to their sum are cache hits, the rest computed.
+    size_t hit_local = 0, hit_ext = 0;
+    clock::time_point lookup_wait{};  // as Submit::lookup_wait
+    clock::time_point t_last_tok{};   // its previous token event (vllm:inter_token_latency_seconds)
+    uint64_t itl_epoch = ~0ull;       // the itl_epoch_ of its last emitted token: one sample per event, however many tokens it carries
     bool resumed = false;  // re-prefilling after a preemption (no prompt logprobs, no TTFT sample)
     int64_t snap_armed = -1;  // the cut position its current prefill call captures a snapshot at (snap_arm)
     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
@@ -1089,6 +1096,12 @@ class BatchEngine final : public Engine {
   // reloaded onto the slot, or the reason it answered -1. Reset at each call.
   RequestFacts place_fx_;
   bool place_save_defer_ = false;  // -1 because pages a slot save holds are not back yet
+  bool place_ext_ = false;          // the placement continued from an offload record (not from a slot's own state)
+  bool place_record_wait_ = false;  // -1 because the record's file is still being read ahead
+  uint64_t itl_epoch_ = 0;          // bumped at every hand-off of events to the sink: tokens emitted between two bumps are one event
+  InterTokenHistogram itl_add_;     // the token events' gaps since the last stats publish (engine thread; merged under stats_mu_)
+  LookupSyncHistogram lookup_sync_add_;
+  LookupAsyncHistogram lookup_async_add_;
   ExpertExchangeInfo xchg_seen_;   // the exchange's counters at the last loop: the difference is what the running requests went through
   bool save_busy_ = false;  // a KV image is being copied off this thread (the model's worker): the loop watches it until it is done
   void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true, bool release_after = false);

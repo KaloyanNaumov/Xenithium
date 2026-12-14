@@ -192,6 +192,22 @@ inline constexpr double kStepSecondsBounds[] = {0.001, 0.002, 0.003, 0.004, 0.00
                                                 0.075, 0.100, 0.150, 0.250, 0.500, 1.0};
 using StepHistogram = BasicHistogram<kStepSecondsBounds>;
 
+// Histograms under vLLM's names and buckets (vllm/v1/metrics/buckets.py, Loom code-vllm-upstream): tokens per request
+// (build_1_2_5_buckets up to max_model_len; fixed here at 200000, what vLLM builds for a 262144-token window), tokens per
+// engine step (ITERATION_TOKENS_BUCKETS), seconds between a request's token events (INTER_TOKEN_LATENCY_BUCKETS), and the
+// offload connector's lookup delays (offloading/metrics.py).
+inline constexpr double kRequestTokensBounds[] = {1,    2,    5,    10,    20,    50,    100,   200,    500,
+                                                  1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000};
+using RequestTokensHistogram = BasicHistogram<kRequestTokensBounds>;
+inline constexpr double kIterationTokensBounds[] = {1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384};
+using IterationTokensHistogram = BasicHistogram<kIterationTokensBounds>;
+inline constexpr double kInterTokenSecondsBounds[] = {0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0};
+using InterTokenHistogram = BasicHistogram<kInterTokenSecondsBounds>;
+inline constexpr double kLookupSyncSecondsBounds[] = {0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1};
+using LookupSyncHistogram = BasicHistogram<kLookupSyncSecondsBounds>;
+inline constexpr double kLookupAsyncSecondsBounds[] = {0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10};
+using LookupAsyncHistogram = BasicHistogram<kLookupAsyncSecondsBounds>;
+
 // The step thread's wall time by what it did, in seconds: prefill calls, copying prefix-cache snapshots back into a
 // slot (restore), decode steps with the loop's own bookkeeping (decode), and waiting for requests (idle). Every moment
 // of the thread goes to exactly one of them, so they add up to its running time.
@@ -317,6 +333,22 @@ struct Stats {
   // Request timing, from submit(): time in the queue, admission to the first token
   // (prefill), submit to the first token (TTFT), submit to the last event.
   Histogram queue_time, prefill_time, ttft, e2e;
+  // vllm:prompt_tokens_by_source{source}: the prompt tokens counted into prompt_tokens, split by where they came from (vLLM's
+  // PromptTokenStats): computed by the model (local_compute), continued from the prefix cache (local_cache_hit: a parked
+  // slot's live state or a snapshot), reloaded from an offload record (external_kv_transfer: the RAM or file-system tier).
+  // The three add up to prompt_tokens at every publish.
+  uint64_t prompt_src_compute = 0, prompt_src_local = 0, prompt_src_external = 0;
+  // Of `waiting`, the requests held for a running request's prefill of their common prefix (vllm:num_requests_waiting_by_reason
+  // reason="deferred"); the rest wait for capacity.
+  uint32_t waiting_deferred = 0;
+  // Per finished request that held a slot: its prompt tokens, and the ones the model computed (prompt - prefix-cache hits).
+  RequestTokensHistogram request_prompt_tokens, request_prefill_computed;
+  InterTokenHistogram inter_token;            // seconds between one request's token events (a step that emitted tokens is one event)
+  IterationTokensHistogram iteration_tokens;  // prompt tokens computed + tokens generated, per engine step that did either
+  // The offload tier's lookup (BatchEngine::place): the call's time, and for a request that had to wait for its record's read-ahead,
+  // the time from the first wait to its placement.
+  LookupSyncHistogram lookup_sync;
+  LookupAsyncHistogram lookup_async;
   // Every submitted request's last event by reason, indexed by Finish (queue cancels and
   // queue-deadline expiries included, so the sum is all requests that ended).
   static constexpr int kFinishKinds = 6;

@@ -6935,6 +6935,33 @@ void test_console_status(const std::string &tokdir) {
            "console: GET /xenithium/v1/stats: prompt tokens = computed + cached (" + std::to_string(prompt) + " = " + std::to_string(computed) + " + " +
                std::to_string(cached) + "), loop phases " + std::to_string(phases) + " s, decode steps in the histogram; the floor and the snapshots' host RAM null (stub)");
   }
+  {  // vLLM's prompt_tokens_by_source over the live /metrics: the three sources add up to vllm:prompt_tokens_total (and the stats' counters)
+    const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 30);
+    const auto value_of = [&](const std::string &series) {
+      const size_t at = m.body.find("\n" + series + " ");
+      return at == std::string::npos ? -1.0 : std::stod(m.body.substr(at + series.size() + 2));
+    };
+    const std::string lab = "{model_name=\"test-model\"";
+    const double compute = value_of("vllm:prompt_tokens_by_source_total" + lab + ",source=\"local_compute\"}"),
+                 local = value_of("vllm:prompt_tokens_by_source_total" + lab + ",source=\"local_cache_hit\"}"),
+                 ext = value_of("vllm:prompt_tokens_by_source_total" + lab + ",source=\"external_kv_transfer\"}"),
+                 total = value_of("vllm:prompt_tokens_total" + lab + "}");
+    const json::Value sv = json_of(raw_call(port, "GET", "/xenithium/v1/stats"));
+    const double computed = value_of("xenithium:prompt_tokens_computed_total" + lab + "}");
+    expect(compute >= 0 && local >= 0 && ext >= 0 && total > 0 && compute + local + ext == total && compute == computed,
+           "console: vllm:prompt_tokens_by_source_total{source} sums to vllm:prompt_tokens_total (" + std::to_string(compute) + " + " + std::to_string(local) +
+               " + " + std::to_string(ext) + " = " + std::to_string(total) + "), local_compute = xenithium:prompt_tokens_computed_total");
+    const json::Value *by = sv.get_object("counters") ? sv.get_object("counters")->get_object("prompt_tokens_by_source_total") : nullptr;
+    expect(by && num_at(*by, {"local_compute"}) + num_at(*by, {"local_cache_hit"}) + num_at(*by, {"external_kv_transfer"}) == num_at(sv, {"counters", "prompt_tokens_total"}),
+           "console: GET /xenithium/v1/stats counters.prompt_tokens_by_source_total sums to prompt_tokens_total");
+    expect(m.body.find("vllm:request_prompt_tokens_count" + lab + "} 2\n") != std::string::npos &&
+               m.body.find("vllm:request_prefill_kv_computed_tokens_count" + lab + "} 2\n") != std::string::npos &&
+               m.body.find("vllm:request_success_total" + lab + ",finished_reason=\"abort\"}") != std::string::npos &&
+               m.body.find("# TYPE vllm:inter_token_latency_seconds histogram\n") != std::string::npos &&
+               m.body.find("# TYPE vllm:iteration_tokens_total histogram\n") != std::string::npos &&
+               m.body.find("vllm:num_requests_waiting_by_reason" + lab + ",reason=\"capacity\"}") != std::string::npos,
+           "console: /metrics carries the request histograms (2 finished requests), request_success_total, inter-token latency, iteration tokens and waiting_by_reason");
+  }
   {
     const auto m = xenithium::http::request("GET", r.base + "/metrics", "", 30);
     const bool phases = m.body.find("xenithium:loop_seconds_total{model_name=\"test-model\",phase=\"idle\"}") != std::string::npos &&

@@ -173,7 +173,7 @@ void StubEngine::loop() {
         stats_.finished_by[static_cast<int>(Finish::expired)]++;
       }
     }
-    size_t new_prompt = 0;
+    size_t new_prompt = 0, local_hit_add = 0;  // local_hit_add: the prompt tokens the prefix cache continued, of the ones just admitted
     while (!waiting_.empty() && (cfg_.slots <= 0 || active_.size() < static_cast<size_t>(cfg_.slots))) {
       const auto now = clock::now();
       const size_t k = admission_pick(
@@ -203,6 +203,7 @@ void StubEngine::loop() {
         std::lock_guard<std::mutex> sl(stats_mu_);
         stats_.prefix_queries += s.prompt_len;
         stats_.prefix_hits += r.cached;
+        local_hit_add += r.cached;
       }
       {
         std::lock_guard<std::mutex> sl(stats_mu_);
@@ -235,6 +236,8 @@ void StubEngine::loop() {
 
     uint64_t drafts = 0, accepted = 0, generated = 0, finished = 0;
     Histogram ttft_add, prefill_add, e2e_add;
+    RequestTokensHistogram req_prompt_add, req_computed_add;
+    InterTokenHistogram itl_add;
     uint64_t fin_by[Stats::kFinishKinds] = {};
     for (auto it = active_.begin(); it != active_.end();) {
       Req& r = it->second;
@@ -283,6 +286,11 @@ void StubEngine::loop() {
         ttft_add.observe(dsec(t - r.t_submit).count());
         prefill_add.observe(dsec(t - r.t_admit).count());
       }
+      if (e.n > 0) {
+        const auto t = clock::now();
+        if (r.t_last != clock::time_point{}) itl_add.observe(dsec(t - r.t_last).count());
+        r.t_last = t;
+      }
       r.prefilled = true;
       generated += e.n;
       if (e.finish == Finish::none && r.generated >= r.params.max_tokens) e.finish = Finish::length;
@@ -293,6 +301,8 @@ void StubEngine::loop() {
       if (done) {
         ++fin_by[static_cast<int>(fin)];
         e2e_add.observe(dsec(clock::now() - r.t_submit).count());
+        req_prompt_add.observe(static_cast<double>(r.prompt_len));
+        req_computed_add.observe(static_cast<double>(r.prompt_len - r.cached));
         ++finished;
         it = active_.erase(it);
       } else {
@@ -307,6 +317,13 @@ void StubEngine::loop() {
       stats_.spec_accepted_tokens += accepted;
       stats_.prompt_tokens += new_prompt;
       stats_.prompt_tokens_computed += computed;
+      stats_.prompt_src_local += local_hit_add;
+      stats_.prompt_src_compute += new_prompt - local_hit_add;
+      if (computed + generated > 0) stats_.iteration_tokens.observe(static_cast<double>(computed + generated));
+      stats_.request_prompt_tokens.merge(req_prompt_add);
+      stats_.request_prefill_computed.merge(req_computed_add);
+      stats_.inter_token.merge(itl_add);
+      stats_.waiting_deferred = 0;
       stats_.generation_tokens += generated;
       stats_.requests_finished += finished;
       stats_.running = static_cast<uint32_t>(active_.size());

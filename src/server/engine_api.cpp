@@ -149,6 +149,13 @@ Value counters(const core::Stats &st) {
   c.set("prompt_tokens_total", count(st.prompt_tokens));
   c.set("prompt_tokens_computed_total", count(st.prompt_tokens_computed));
   c.set("generation_tokens_total", count(st.generation_tokens));
+  {  // vllm:prompt_tokens_by_source_total: computed + local_cache_hit + external_kv_transfer = prompt_tokens_total
+    Value by = Value::object();
+    by.set("local_compute", count(st.prompt_src_compute));
+    by.set("local_cache_hit", count(st.prompt_src_local));
+    by.set("external_kv_transfer", count(st.prompt_src_external));
+    c.set("prompt_tokens_by_source_total", std::move(by));
+  }
   c.set("spec_decode_num_drafts_total", count(st.spec_drafts));
   c.set("spec_decode_num_accepted_tokens_total", count(st.spec_accepted_tokens));
   c.set("spec_decode_num_draft_tokens_total", count(st.spec_draft_tokens));
