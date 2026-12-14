@@ -26,6 +26,7 @@
 #include "xenithium/core/graph_cache.hpp"
 #include "xenithium/core/kv_offload.hpp"
 #include "xenithium/core/expert_exchange.hpp"
+#include "xenithium/core/runtime_control.hpp"
 #include "xenithium/core/ple_cache.hpp"
 #include "xenithium/core/request_facts.hpp"
 #include "xenithium/memory/kv_resize.hpp"
@@ -379,6 +380,15 @@ class Engine {
     r.reason = "no drafter in this engine: the drafter is loaded, and its buffers and graphs are sized, at start (--drafter)";
     return r;
   }
+  // The rest of the runtime control's settings (core/runtime_control.hpp): `verb` is one of sched.set, kv.set, defaults.set (the
+  // engine's part: the thinking budget), debug.set, eplb.set, eplb.pause, eplb.resume, eplb.rearrange, eplb.save, eplb.load. The
+  // step thread checks and applies it between two steps and answers; a refusal changes nothing. Default: this engine has none.
+  virtual CtlResult runtime_set(const std::string &verb, const CtlArgs &args) {
+    (void)args;
+    return CtlResult::refuse("this engine has no runtime `" + verb + "`");
+  }
+  // Every setting the engine's verbs take, with its value now, range and whether it can change while serving.
+  virtual std::vector<CtlParam> runtime_params() const { return {}; }
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
   virtual bool ready() const { return true; }
 };

@@ -38,6 +38,7 @@
 
 #include "xenithium/core/graph_cache.hpp"
 #include "xenithium/core/expert_exchange.hpp"
+#include "xenithium/core/runtime_control.hpp"
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/dec_profile.hpp"
@@ -716,6 +717,7 @@ class Model {
   core::ExpertExchangeInfo expert_exchange_info() const {  // the engine's Stats::expert_exchange (xenithium:expert_exchange_*)
     core::ExpertExchangeInfo i;
     i.on = x_st_.on;
+    i.paused = x_paused_;
     i.rounds = static_cast<uint64_t>(x_st_.rounds), i.swaps = static_cast<uint64_t>(x_st_.swaps), i.deferred = static_cast<uint64_t>(x_st_.deferred);
     i.bytes_in = static_cast<uint64_t>(x_st_.bytes_in), i.bytes_out = static_cast<uint64_t>(x_st_.bytes_out);
     i.hot_experts = static_cast<uint64_t>(x_st_.hot_experts), i.experts = static_cast<uint64_t>(x_st_.experts);
@@ -741,6 +743,10 @@ class Model {
   // cold blobs and fetches too. Empty when off or nothing ran.
   std::string expert_stats_note(double step_ms, uint64_t tokens);
   int prefill_fetch_bufs() const { return pf_bufs_; }
+  // The runtime control's model verbs (core/runtime_control.hpp; the engine thread, between two steps): eplb.set / pause / resume /
+  // rearrange / save / load for the expert planner, kv.set's grow_floor_mib, debug.set's pf_profile mode. runtime_params: their values now.
+  core::CtlResult runtime_set(const std::string &verb, const core::CtlArgs &args);
+  std::vector<core::CtlParam> runtime_params() const;
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only
   // ---- the prefix cache (ModelOptions:snap_gib) ----
   // A snapshot is what a slot's sequence holds outside its KV pages, at its position right after a prefill call: every
@@ -1512,6 +1518,10 @@ class Model {
   std::shared_ptr<const core::ExpertPlanInfo> plan_info() const;
   std::unique_ptr<model::ExpertLoad> load_;
   std::unique_ptr<model::ExpertPlanner> xpn_;
+  bool x_paused_ = false;      // eplb.pause: no round starts (the stages of one in flight finish)
+  bool x_rearrange_ = false;   // eplb.rearrange: a round at the next step boundary that may start one, whatever the period
+  double kv_grow_floor_mib_ = -1;  // kv.set grow_floor_mib: what a KV grow keeps free per card (< 0: the load's reserve)
+  core::CtlResult eplb_verb(const std::string &verb, const core::CtlArgs &args);
   std::vector<uint8_t> hot_flags() const;  // [layer][expert] now, from the store
   std::vector<int64_t> card_budgets_;      // blobs each card's VRAM plan could hold hot (set at load)
   int64_t ld_step_ = 0;

@@ -16,6 +16,7 @@
 #include <string>
 #include <tuple>
 
+#include "xenithium/util/debug_parts.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/fused.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
@@ -1092,6 +1093,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   load_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
   xstats_setup(opt);
+  plan_info_ = plan_info();  // the planner's view from the start: an engine that has not decoded yet reports its hot set, not "load not measured"
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
   dsel_ = {.layer = util::env_int_or("XEN_DEC_PROFILE_LAYER", -1), .rows = util::env_int_or("XEN_DEC_PROFILE_ROWS", 0)};
   if (dsprof_)
@@ -1715,7 +1717,8 @@ bool Model::kv_pool_commit(int pages) {
 // What a commit or a grow leaves free per card: the reserve (and `extra_gib`), at least the room a graph recording keeps
 // (kGraphRoomMiB) plus the margin the layout graphs keep over it (serve.cpp record_conf_layouts).
 int64_t Model::kv_graph_keep_bytes(double extra_gib) const {
-  return memory::kv_keep_free_bytes(opt_.reserve_gib, extra_gib, static_cast<int64_t>((kGraphRoomMiB + 32) * 1048576.0));
+  const double reserve_gib = kv_grow_floor_mib_ >= 0 ? kv_grow_floor_mib_ / 1024.0 : opt_.reserve_gib;
+  return memory::kv_keep_free_bytes(reserve_gib, extra_gib, static_cast<int64_t>((kGraphRoomMiB + 32) * 1048576.0));
 }
 
 // After the warm-up and the graph capture (the server calls it): the pool takes the memory the cards have free under
@@ -3604,13 +3607,15 @@ void Model::exchange_tick() {
     return copy_queues_idle();
   };
   if (xr_stage_ == 0) {
-    if (x_step_ % std::max(1, opt_.exchange_period) != 0) return;
+    if (x_paused_) return;  // eplb.pause: the load keeps being measured, no round starts
+    if (x_step_ % std::max(1, opt_.exchange_period) != 0 && !x_rearrange_) return;
     if (pf_run_slot() >= 0 || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
       return;
     }
     // the reads since the last round are in the load already (load_tick, this step)
     if (!learn_) return;  // the synthetic warm-up only refreshes the counters; never run live bcs/ccs swaps during warm-up
+    x_rearrange_ = false;  // eplb.rearrange: this is the round it asked for
     // a lent expert is in VRAM already: it does not enter
     std::vector<uint8_t> lent = lent_mask();
     if (xc_) {  // a cached expert (or one on its way in) is in VRAM already too
@@ -3622,7 +3627,7 @@ void Model::exchange_tick() {
     model::Plan pl = xpn_->plan(load_->loads(), xpn_->hot_count(), lent.empty() ? nullptr : &lent);
     while (pl.moves.size() > x_spare_[0].size()) xpn_->undo(pl.moves.back()), pl.moves.pop_back();
     if (!pl.moves.empty()) {
-      if (opt_.exchange_log)
+      if (opt_.exchange_log || util::dbg::take(util::dbg::eplb))
         std::fprintf(stderr, "qwen38: expert planner: round %lld: %zu swaps, %.1f MiB per card each way, hit ratio %.3f -> %.3f of the window's reads\n",
                      static_cast<long long>(xpn_->rounds()), pl.moves.size(), static_cast<double>(pl.moves.size() * S) / 1048576.0, pl.hit_before, pl.hit_after);
       std::vector<std::vector<l0::Queue::CopyOp>> ops(static_cast<size_t>(nc_));

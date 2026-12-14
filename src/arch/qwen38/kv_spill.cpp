@@ -78,6 +78,8 @@
 #include <cstring>
 #include <string>
 #include <utility>
+
+#include "xenithium/util/debug_parts.hpp"
 #include <vector>
 
 #include "model_internal.hpp"
@@ -104,10 +106,7 @@ constexpr size_t kSpillBounce = model::kKvSpillPageBounce;
 using clk = std::chrono::steady_clock;
 double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
 
-bool spill_log() {
-  static const bool on = util::env_flag("XEN_SPILL_LOG");
-  return on;
-}
+bool spill_log() { return util::dbg::take(util::dbg::spill_log); }
 
 // fab.alloc_host throws when the driver refuses (rt/l0.cpp); a spill buffer that cannot be pinned is a smaller
 // staging or a missed save here, not an exception out of the server's boot (spill_init) or the engine's loop.

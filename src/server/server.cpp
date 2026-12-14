@@ -53,6 +53,7 @@
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/vllm_compat.hpp"
 #include "xenithium/text/han_mask.hpp"
+#include "xenithium/util/debug_parts.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/failure_backoff.hpp"
@@ -596,6 +597,10 @@ struct Server::Impl final : core::EventSink {
 
   Config cfg;
   core::Engine& engine;
+  // the request defaults defaults.set changes: read where a request is parsed (prepare threads), under defaults_mu; base_* = the start values
+  std::mutex defaults_mu;
+  core::SamplingParams live_sampling, base_sampling;
+  text::han::Mode live_cjk = text::han::Mode::automatic, base_cjk = text::han::Mode::automatic;
   const text::Tokenizer& tok;
   const text::ChatFormat* chat_fmt;
   int listen_fd = -1;
@@ -682,6 +687,8 @@ struct Server::Impl final : core::EventSink {
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
+    live_sampling = base_sampling = engine.model().default_sampling;
+    live_cjk = base_cjk = cfg.cjk_mask_default;
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
     // special in Qwen4's vocabulary; Inkling 2's reply parts (Inkling2Parser splits reasoning from content on them)
@@ -1509,7 +1516,7 @@ struct Server::Impl final : core::EventSink {
   // ------------------------------------------------------------------ runtime control (--enable-runtime-control)
 
   // The pool as the control routes report it: blocks (64 tokens), held by requests, parked, free, the physical KV memory per card.
-  Value runtime_control_body(const core::Stats &st) {
+  Value kv_state_json(const core::Stats &st, const std::vector<core::CtlParam> &ps) {
     const int64_t bt = 64;
     Value kv = Value::object();
     kv.set("blocks", Value::integer(st.kv_pool_tokens / bt));
@@ -1525,10 +1532,28 @@ struct Server::Impl final : core::EventSink {
     kv.set("resizes_grown", Value::integer(static_cast<int64_t>(st.kv_resize_grows)));
     kv.set("resizes_shrunk", Value::integer(static_cast<int64_t>(st.kv_resize_shrinks)));
     kv.set("resizes_refused", Value::integer(static_cast<int64_t>(st.kv_resize_refusals)));
+    if (ctl_has_part(ps, "kv")) kv.set("settings", ctl_part_values(ps, "kv"));
+    return kv;
+  }
+
+  // GET /runtime_control[?only=kv,spec,sched,defaults,eplb,debug]: every part the engine has (a part it has none of is left out).
+  Value runtime_control_body(const core::Stats &st, const std::string &only = {}) {
+    const std::vector<core::CtlParam> ps = engine.runtime_params();
+    auto wanted = [&](const char *part) {
+      if (only.empty()) return true;
+      const size_t at = only.find("only=");
+      if (at == std::string::npos) return true;
+      const std::string list = "," + only.substr(at + 5, only.find('&', at) == std::string::npos ? std::string::npos : only.find('&', at) - at - 5) + ",";
+      return list.find(std::string(",") + part + ",") != std::string::npos;
+    };
     Value body = Value::object();
     body.set("schema", Value::string("xenithium.runtime_control/1"));
-    body.set("kv", std::move(kv));
-    body.set("spec", spec_state_json(st));
+    if (wanted("kv")) body.set("kv", kv_state_json(st, ps));
+    if (wanted("spec")) body.set("spec", spec_state_json(st));
+    if (wanted("sched") && ctl_has_part(ps, "sched")) body.set("sched", ctl_part_values(ps, "sched"));
+    if (wanted("defaults")) body.set("defaults", defaults_state_json());
+    if (wanted("eplb") && ctl_has_part(ps, "eplb")) body.set("eplb", eplb_state_json(st, ps));
+    if (wanted("debug") && ctl_has_part(ps, "debug")) body.set("debug", debug_state_json());
     return body;
   }
 
@@ -1569,6 +1594,390 @@ struct Server::Impl final : core::EventSink {
     return v;
   }
 
+  // ------------------------------------------------------------------ the engine's other runtime verbs (core/runtime_control.hpp)
+
+  // A request body as typed arguments: a JSON number with no fraction is an integer, a fraction a real; objects and arrays are no setting.
+  static bool ctl_args_of(const Value &body, core::CtlArgs &out, ApiError &err) {
+    for (const auto &kv : body.obj) {
+      const Value &v = kv.second;
+      if (v.is_null()) out.emplace_back(kv.first, core::CtlValue::none());
+      else if (v.is_bool()) out.emplace_back(kv.first, core::CtlValue::boolean(v.b));
+      else if (v.is_number()) out.emplace_back(kv.first, v.num == std::floor(v.num) && std::fabs(v.num) < 9.0e15 ? core::CtlValue::integer(static_cast<int64_t>(v.num)) : core::CtlValue::real(v.num));
+      else if (v.is_string()) out.emplace_back(kv.first, core::CtlValue::text(v.str));
+      else return err = {400, "`" + kv.first + "` must be a boolean, a number or a string", "BadRequestError", kv.first}, false;
+    }
+    return true;
+  }
+
+  static Value ctl_json(const core::CtlValue &v) {
+    switch (v.kind) {
+      case core::CtlValue::Kind::boolean: return Value::boolean(v.b);
+      case core::CtlValue::Kind::integer: return Value::integer(v.i);
+      case core::CtlValue::Kind::real: return Value::real(v.d);
+      case core::CtlValue::Kind::text: return Value::string(v.s);
+      case core::CtlValue::Kind::null: break;
+    }
+    return Value();
+  }
+
+  // The settings of one part as {key: value now}.
+  static Value ctl_part_values(const std::vector<core::CtlParam> &ps, const std::string &part) {
+    Value o = Value::object();
+    for (const core::CtlParam &p : ps)
+      if (p.part() == part) o.set(p.key(), ctl_json(p.value));
+    return o;
+  }
+
+  static bool ctl_has_part(const std::vector<core::CtlParam> &ps, const std::string &part) {
+    for (const core::CtlParam &p : ps)
+      if (p.part() == part) return true;
+    return false;
+  }
+
+  static Value ctl_schema_param(const core::CtlParam &p) {
+    Value v = Value::object();
+    v.set("name", Value::string(p.name));
+    v.set("type", Value::string(p.type));
+    v.set("description", Value::string(p.description));
+    v.set("verb", Value::string(p.verb));
+    v.set("key", Value::string(p.key()));
+    if (!p.unit.empty()) v.set("unit", Value::string(p.unit));
+    if (p.lo) v.set("min", Value::real(*p.lo));
+    if (p.hi) v.set("max", Value::real(*p.hi));
+    v.set("nullable", Value::boolean(p.nullable));
+    if (!p.restart_reason.empty()) v.set("restart_reason", Value::string(p.restart_reason));
+    if (!p.unavailable.empty()) v.set("unavailable", Value::string(p.unavailable));
+    v.set("live", Value::boolean(p.live && p.restart_reason.empty() && p.unavailable.empty()));
+    v.set("value", ctl_json(p.value));
+    if (!p.start.is_null()) v.set("start", ctl_json(p.start));
+    return v;
+  }
+
+  // ---- defaults.set: the request defaults every request without its own value reads (the model's generation config, the Han mask's
+  // default, the engine's thinking budget). `null` puts the start value back.
+  static constexpr const char* kSamplingKeys[] = {"temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty"};
+
+  static bool is_sampling_key(const std::string &k) {
+    for (const char *s : kSamplingKeys)
+      if (k == s) return true;
+    return false;
+  }
+
+  static core::CtlValue sampling_value(const core::SamplingParams &sp, const std::string &k) {
+    if (k == "temperature") return core::CtlValue::real(sp.temperature);
+    if (k == "top_p") return core::CtlValue::real(sp.top_p);
+    if (k == "top_k") return core::CtlValue::integer(sp.top_k);
+    if (k == "min_p") return core::CtlValue::real(sp.min_p);
+    if (k == "repetition_penalty") return core::CtlValue::real(sp.repetition_penalty);
+    if (k == "presence_penalty") return core::CtlValue::real(sp.presence_penalty);
+    return core::CtlValue::real(sp.frequency_penalty);
+  }
+
+  static void set_sampling(core::SamplingParams &sp, const std::string &k, const core::CtlValue &v) {
+    const float f = static_cast<float>(v.num());
+    if (k == "temperature") sp.temperature = f;
+    else if (k == "top_p") sp.top_p = f;
+    else if (k == "top_k") sp.top_k = static_cast<int32_t>(std::max<int64_t>(0, v.i));  // 0 and -1: off
+    else if (k == "min_p") sp.min_p = f;
+    else if (k == "repetition_penalty") sp.repetition_penalty = f;
+    else if (k == "presence_penalty") sp.presence_penalty = f;
+    else sp.frequency_penalty = f;
+  }
+
+  // The reason a value is not a valid default for `k`, or empty.
+  static std::string sampling_check(const std::string &k, const core::CtlValue &v) {
+    if (k == "top_k") {
+      if (!v.is_integer() || v.i < -1) return "top_k must be an integer >= -1 (0 or -1: off) or null";
+      return {};
+    }
+    if (!v.is_number() || !std::isfinite(v.num())) return k + " must be a number or null";
+    const double x = v.num();
+    if (k == "temperature" && !(x >= 0 && x <= 1000)) return "temperature must be a number in [0, 1000] or null";
+    if (k == "top_p" && !(x > 0 && x <= 1)) return "top_p must be a number in (0, 1] or null";
+    if (k == "min_p" && !(x >= 0 && x <= 1)) return "min_p must be a number in [0, 1] or null";
+    if (k == "repetition_penalty" && !(x > 0 && x <= 100)) return "repetition_penalty must be a number in (0, 100] or null";
+    if ((k == "presence_penalty" || k == "frequency_penalty") && !(x >= -2 && x <= 2)) return k + " must be a number in [-2, 2] or null";
+    return {};
+  }
+
+  core::SamplingParams sampling_defaults() {
+    std::lock_guard<std::mutex> lk(defaults_mu);
+    return live_sampling;
+  }
+  text::han::Mode cjk_default() {
+    std::lock_guard<std::mutex> lk(defaults_mu);
+    return live_cjk;
+  }
+
+  // The defaults as parameters (the schema's and the state's source): sampling and the Han mask are this server's, the thinking budget the
+  // engine's (it comes from engine.runtime_params()).
+  std::vector<core::CtlParam> defaults_params() {
+    using core::ctl_param;
+    using core::CtlValue;
+    std::vector<core::CtlParam> out;
+    std::lock_guard<std::mutex> lk(defaults_mu);
+    auto add = [&](const char *k, const char *type, const char *desc, const char *unit, double lo, double hi) {
+      core::CtlParam p = ctl_param((std::string("defaults.") + k).c_str(), type, "defaults.set", desc, sampling_value(live_sampling, k), unit, lo, hi);
+      p.start = sampling_value(base_sampling, k);
+      p.nullable = true;
+      out.push_back(std::move(p));
+    };
+    add("temperature", "float", "Sampling temperature of a request that sends none. 0 = greedy.", "", 0, 1000);
+    add("top_p", "float", "Nucleus sampling of a request that sends none.", "", 0, 1);
+    add("top_k", "int", "Top-k of a request that sends none (0 or -1: off).", "", -1, 1 << 20);
+    add("min_p", "float", "Min-p of a request that sends none.", "", 0, 1);
+    add("repetition_penalty", "float", "Repetition penalty of a request that sends none.", "", 0, 100);
+    add("presence_penalty", "float", "Presence penalty of a request that sends none.", "", -2, 2);
+    add("frequency_penalty", "float", "Frequency penalty of a request that sends none.", "", -2, 2);
+    core::CtlParam han = ctl_param("defaults.cjk_mask_default", "str", "defaults.set", "The Han mask of a request that names none: auto (the user's latest turn decides), on or off.",
+                                   CtlValue::text(std::string(text::han::mode_name(live_cjk))));
+    han.start = CtlValue::text(std::string(text::han::mode_name(base_cjk)));
+    han.nullable = true;
+    if (!cfg.cjk_mask) {
+      han.live = false;
+      han.restart_reason = "the Han mask is not in this server: its vocabulary mask is built at start (--cjk-mask 1)";
+    }
+    out.push_back(std::move(han));
+    return out;
+  }
+
+  Value defaults_state_json() {
+    std::vector<core::CtlParam> ps = defaults_params();
+    for (core::CtlParam &p : engine.runtime_params())
+      if (p.part() == "defaults") ps.push_back(std::move(p));
+    Value now = Value::object(), start = Value::object();
+    for (const core::CtlParam &p : ps) {
+      now.set(p.key(), ctl_json(p.value));
+      start.set(p.key(), ctl_json(p.start));
+    }
+    Value v = Value::object();
+    v.set("now", std::move(now));
+    v.set("start", std::move(start));
+    return v;
+  }
+
+  void handle_defaults(Conn *c, const http::Request &req, bool set) {
+    const bool ka = req.keep_alive;
+    if (!set) return send_json(c, 200, json::dump([&] {
+                                 Value v = Value::object();
+                                 v.set("schema", Value::string("xenithium.defaults/1"));
+                                 v.set("op", Value::string("defaults.state"));
+                                 v.set("defaults", defaults_state_json());
+                                 return v;
+                               }()),
+                               ka);
+    Value body = Value::object();
+    if (!req.body.empty() && (!json::parse(req.body, body) || !body.is_object())) return send_error(c, {400, "the body must be a JSON object", "BadRequestError"}, ka);
+    core::CtlArgs args;
+    ApiError err;
+    if (!ctl_args_of(body, args, err)) return send_error(c, err, ka);
+    if (args.empty()) return send_error(c, {400, "name at least one default to change", "BadRequestError"}, ka);
+    std::string known;
+    for (const char *k : kSamplingKeys) known += std::string(known.empty() ? "" : ", ") + k;
+    known += ", thinking_token_budget, cjk_mask_default";
+    for (const auto &kv : args)
+      if (!is_sampling_key(kv.first) && kv.first != "thinking_token_budget" && kv.first != "cjk_mask_default")
+        return send_error(c, {400, "unknown default `" + kv.first + "`; known: " + known, "BadRequestError", kv.first}, ka);
+    // check everything before anything changes
+    core::SamplingParams next;
+    text::han::Mode next_cjk;
+    {
+      std::lock_guard<std::mutex> lk(defaults_mu);
+      next = live_sampling;
+      next_cjk = live_cjk;
+    }
+    std::vector<std::pair<std::string, std::pair<core::CtlValue, core::CtlValue>>> changes;  // name -> before, after
+    std::optional<core::CtlValue> thinking;
+    for (const auto &kv : args) {
+      const std::string &k = kv.first;
+      const core::CtlValue &v = kv.second;
+      if (is_sampling_key(k)) {
+        const core::CtlValue now = sampling_value(next, k);
+        const core::CtlValue target = v.is_null() ? sampling_value(base_sampling, k) : v;
+        if (!v.is_null())
+          if (const std::string why = sampling_check(k, v); !why.empty()) return send_error(c, {400, why, "BadRequestError", k}, ka);
+        set_sampling(next, k, target);
+        const core::CtlValue after = sampling_value(next, k);
+        if (now != after) changes.push_back({k, {now, after}});
+      } else if (k == "cjk_mask_default") {
+        bool ok = true;
+        text::han::Mode m = base_cjk;
+        if (!v.is_null()) {
+          if (v.kind != core::CtlValue::Kind::text) return send_error(c, {400, "cjk_mask_default must be auto, on, off or null", "BadRequestError", k}, ka);
+          m = text::han::parse_mode(v.s, ok);
+        }
+        if (!ok) return send_error(c, {400, "cjk_mask_default must be auto, on, off or null, got `" + v.s + "`", "BadRequestError", k}, ka);
+        if (!cfg.cjk_mask) {
+          Value r = Value::object();
+          r.set("schema", Value::string("xenithium.runtime_verb/1"));
+          r.set("ok", Value::boolean(false));
+          r.set("reason", Value::string("the Han mask is not in this server: its vocabulary mask is built at start (--cjk-mask 1)"));
+          r.set("restart_required", Value::boolean(true));
+          return send_json(c, 409, json::dump(r), ka);
+        }
+        if (m != next_cjk) changes.push_back({k, {core::CtlValue::text(std::string(text::han::mode_name(next_cjk))), core::CtlValue::text(std::string(text::han::mode_name(m)))}});
+        next_cjk = m;
+      } else {  // thinking_token_budget: the engine's; null = its start value
+        if (!v.is_null() && !v.is_integer()) return send_error(c, {400, "thinking_token_budget must be an integer >= 0 or null", "BadRequestError", k}, ka);
+        thinking = v;
+        if (v.is_null())
+          for (const core::CtlParam &p : engine.runtime_params())
+            if (p.name == "defaults.thinking_token_budget") thinking = p.start;
+      }
+    }
+    core::CtlResult er;
+    er.ok = true;
+    if (thinking && !thinking->is_null()) {
+      core::CtlArgs ea;
+      ea.emplace_back("thinking_token_budget", *thinking);
+      er = engine.runtime_set("defaults.set", ea);
+      if (!er.ok) return send_ctl_refusal(c, ka, "defaults.set", er);
+    } else if (thinking) {
+      return send_error(c, {400, "this engine keeps no start value for thinking_token_budget: name a number", "BadRequestError", "thinking_token_budget"}, ka);
+    }
+    {
+      std::lock_guard<std::mutex> lk(defaults_mu);
+      live_sampling = next;
+      live_cjk = next_cjk;
+    }
+    for (const auto &ch : changes) std::fprintf(stderr, "server: runtime control defaults.set: %s -> %s\n", ch.first.c_str(), json::dump(ctl_json(ch.second.second)).c_str());
+    Value ch = Value::object();
+    for (const auto &x : changes) {
+      Value pair = Value::array();
+      pair.push(ctl_json(x.second.first));
+      pair.push(ctl_json(x.second.second));
+      ch.set(x.first, std::move(pair));
+    }
+    for (const core::CtlChange &x : er.changes) {
+      Value pair = Value::array();
+      pair.push(ctl_json(x.before));
+      pair.push(ctl_json(x.after));
+      ch.set(x.name, std::move(pair));
+    }
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.runtime_verb/1"));
+    v.set("ok", Value::boolean(true));
+    v.set("op", Value::string("defaults.set"));
+    v.set("changes", std::move(ch));
+    v.set("defaults", defaults_state_json());
+    send_json(c, 200, json::dump(v), ka);
+  }
+
+  // A refused verb: 409 with the reason (and restart_required); an ask that is itself wrong is 400.
+  void send_ctl_refusal(Conn *c, bool ka, const std::string &verb, const core::CtlResult &r) {
+    if (r.invalid) return send_error(c, {400, r.reason, "BadRequestError"}, ka);
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.runtime_verb/1"));
+    v.set("ok", Value::boolean(false));
+    v.set("op", Value::string(verb));
+    v.set("reason", Value::string(r.reason));
+    if (r.restart_required) v.set("restart_required", Value::boolean(true));
+    send_json(c, 409, json::dump(v), ka);
+  }
+
+  // ---- the parts of GET /runtime_control the verbs above read
+  Value eplb_state_json(const core::Stats &st, const std::vector<core::CtlParam> &ps) {
+    Value v = Value::object();
+    const core::ExpertExchangeInfo &x = st.expert_exchange;
+    v.set("enabled", Value::boolean(x.on));
+    if (!x.on) {
+      std::string why = "the expert exchange is off (--expert-exchange off, or this model has no cold experts to exchange)";
+      for (const core::CtlParam &p : ps)
+        if (p.part() == "eplb" && !p.unavailable.empty()) {
+          why = p.unavailable;
+          break;
+        }
+      v.set("reason", Value::string(why));
+      return v;
+    }
+    v.set("paused", Value::boolean(x.paused));
+    v.set("settings", ctl_part_values(ps, "eplb"));
+    Value pl = Value::object();
+    pl.set("rounds", Value::integer(static_cast<int64_t>(x.rounds)));
+    pl.set("swaps", Value::integer(static_cast<int64_t>(x.swaps)));
+    pl.set("deferred", Value::integer(static_cast<int64_t>(x.deferred)));
+    pl.set("bytes_in", Value::integer(static_cast<int64_t>(x.bytes_in)));
+    pl.set("bytes_out", Value::integer(static_cast<int64_t>(x.bytes_out)));
+    pl.set("host_seconds", Value::real(x.host_s));
+    pl.set("hot_experts", Value::integer(static_cast<int64_t>(x.hot_experts)));
+    pl.set("experts", Value::integer(static_cast<int64_t>(x.experts)));
+    if (const core::ExpertPlanInfo *p = x.plan.get()) {
+      pl.set("hit_ratio", Value::real(p->hit_ratio));
+      pl.set("hit_ratio_best", Value::real(p->hit_ratio_best));
+      pl.set("window_steps", Value::real(p->window_steps));
+      pl.set("last_round_moves", Value::integer(static_cast<int64_t>(p->round_moves)));
+      pl.set("last_round_bytes_per_card", Value::integer(static_cast<int64_t>(p->round_bytes)));
+      Value s = Value::object();
+      s.set("path", Value::string(p->state_path));
+      s.set("loaded_at_start", Value::boolean(p->state_loaded));
+      s.set("saves", Value::integer(static_cast<int64_t>(p->state_saves)));
+      s.set("age_s", p->state_age_s >= 0 ? Value::real(p->state_age_s) : Value());
+      v.set("ranking", std::move(s));
+    } else {
+      pl.set("hit_ratio", Value());
+    }
+    v.set("planner", std::move(pl));
+    return v;
+  }
+
+  static Value debug_state_json() {
+    Value parts = Value::object();
+    for (const util::dbg::PartState &p : util::dbg::state()) {
+      Value o = Value::object();
+      o.set("help", Value::string(p.help));
+      o.set("on", Value::boolean(p.on));
+      o.set("from_environment", Value::boolean(p.env));
+      if (p.on && !p.env) {
+        o.set("seconds_left", Value::real(p.seconds_left));
+        o.set("lines_left", Value::integer(p.lines_left));
+        o.set("emitted", Value::integer(p.emitted));
+      }
+      if (std::string(p.name) == "pf_profile") o.set("mode", Value::integer(p.mode));
+      parts.set(p.name, std::move(o));
+    }
+    Value v = Value::object();
+    v.set("parts", std::move(parts));
+    return v;
+  }
+
+  Value ctl_part_json(const std::string &part, const core::Stats &st, const std::vector<core::CtlParam> &ps) {
+    if (part == "sched") return ctl_part_values(ps, "sched");
+    if (part == "kv") return kv_state_json(st, ps);
+    if (part == "eplb") return eplb_state_json(st, ps);
+    if (part == "debug") return debug_state_json();
+    if (part == "defaults") return defaults_state_json();
+    return Value();
+  }
+
+  // POST /runtime_control/<sched.set|kv.set|debug.set|eplb.*>: the typed body goes to the engine, which applies it between two steps.
+  void handle_ctl_verb(Conn *c, const http::Request &req, const std::string &verb) {
+    const bool ka = req.keep_alive;
+    Value body = Value::object();
+    if (!req.body.empty() && (!json::parse(req.body, body) || !body.is_object())) return send_error(c, {400, "the body must be a JSON object", "BadRequestError"}, ka);
+    core::CtlArgs args;
+    ApiError err;
+    if (!ctl_args_of(body, args, err)) return send_error(c, err, ka);
+    const core::CtlResult r = engine.runtime_set(verb, args);
+    if (!r.ok) return send_ctl_refusal(c, ka, verb, r);
+    Value v = Value::object();
+    v.set("schema", Value::string("xenithium.runtime_verb/1"));
+    v.set("ok", Value::boolean(true));
+    v.set("op", Value::string(verb));
+    Value ch = Value::object();
+    for (const core::CtlChange &x : r.changes) {
+      Value pair = Value::array();
+      pair.push(ctl_json(x.before));
+      pair.push(ctl_json(x.after));
+      ch.set(x.name, std::move(pair));
+    }
+    v.set("changes", std::move(ch));
+    for (const auto &e : r.extra) v.set(e.first, ctl_json(e.second));
+    const std::string part = verb.substr(0, verb.find('.'));
+    const core::Stats st = engine.stats();
+    v.set(part, ctl_part_json(part, st, engine.runtime_params()));
+    send_json(c, 200, json::dump(v), ka);
+  }
+
   // GET /runtime_control/schema: every verb with its parameters, as vLLM's schema route lists them (`verbs`, `params`: name,
   // type, description, verb, key, unit, min, max, nullable, restart_reason, live, value now), plus `request_fields`: the request
   // fields that act per request (Xenithium's own, not vLLM's).
@@ -1603,7 +2012,7 @@ struct Server::Impl final : core::EventSink {
     return v;
   }
 
-  static Value runtime_schema_body(const core::Stats &st) {
+  Value runtime_schema_body(const core::Stats &st) {
     Value verbs = Value::array();
     verbs.push(schema_verb("kv.resize", "Grow or shrink the KV pool to a block count (64 tokens a block); a shrink gives back only free blocks.", {"kv.partial", "kv.evict_parked"}, "action"));
     verbs.push(schema_verb("kv.fit", "Grow the KV pool to everything the cards hold now.", {"kv.partial"}, "action"));
@@ -1626,6 +2035,58 @@ struct Server::Impl final : core::EventSink {
     params.push(std::move(reset));
     params.push(schema_param("kv.partial", "bool", "A shrink goes as far as the held blocks allow instead of refusing.", "kv.resize", "partial", Value()));
     params.push(schema_param("kv.evict_parked", "bool", "A shrink first drops the parked prefix-cache sequences that hold blocks above the target.", "kv.resize", "evict_parked", Value()));
+    // the engine's other verbs and the defaults (a verb is listed when its part is there)
+    std::vector<core::CtlParam> eps = engine.runtime_params();
+    std::vector<core::CtlParam> dps = defaults_params();
+    for (core::CtlParam &p : eps)
+      if (p.part() == "defaults") dps.push_back(p);
+    auto verb_params = [&](const char *verb) {
+      Value a = Value::array();
+      for (const core::CtlParam &p : eps)
+        if (p.verb == verb && p.part() != "defaults") a.push(Value::string(p.name));
+      return a;
+    };
+    auto ctl_verb = [&](const char *name, const char *desc, Value params, const char *kind, const char *args = nullptr) {
+      Value v = Value::object();
+      v.set("name", Value::string(name));
+      v.set("description", Value::string(desc));
+      v.set("params", std::move(params));
+      Value a = Value::object();
+      if (args) a.set("body", Value::string(args));
+      v.set("args", std::move(a));
+      v.set("side", Value::string("engine"));
+      v.set("kind", Value::string(kind));
+      return v;
+    };
+    if (ctl_has_part(eps, "sched"))
+      verbs.push(ctl_verb("sched.set", "How many requests run at once, how many tokens a loop schedules, the long-prompt threshold, and the prefill / decode balance (stall, part and decode-gap budgets, partial prefills, merge). A change lands between two steps.",
+                          verb_params("sched.set"), "set"));
+    if (ctl_has_part(eps, "kv"))
+      verbs.push(ctl_verb("kv.set", "What a KV grow keeps free per card, and the KV lending policy (park time, pressure, grace). The release chunk and the lend keep are not live: the reply says why.",
+                          verb_params("kv.set"), "set"));
+    {
+      Value ps = Value::array();
+      for (const core::CtlParam &p : dps) ps.push(Value::string(p.name));
+      verbs.push(ctl_verb("defaults.set", "The defaults of a request that sends none: sampling, the thinking budget, the Han mask. null puts the start value back.", std::move(ps), "set"));
+      verbs.push(ctl_verb("defaults.state", "The request defaults now and at start.", Value::array(), "read"));
+    }
+    if (ctl_has_part(eps, "debug")) {
+      verbs.push(ctl_verb("debug.set", "Bounded debug lines of one part (pf_log, req_log, spill_log, eplb) or a prefill profile mode: off by itself after duration_s seconds or count lines (calls).",
+                          verb_params("debug.set"), "set", "{\"part\": P, \"on\": bool, \"duration_s\": S, \"count\": N, \"mode\": 1|2|3 (pf_profile)}"));
+      verbs.push(ctl_verb("debug.state", "Which debug parts are on, with their time and lines left.", Value::array(), "read"));
+    }
+    if (ctl_has_part(eps, "eplb")) {
+      verbs.push(ctl_verb("eplb.set", "The expert planner's round interval, load window, moves per round, hit-ratio gain, hysteresis, byte cap, round log.", verb_params("eplb.set"), "set"));
+      verbs.push(ctl_verb("eplb.pause", "Hold the planner's rounds (the load keeps being measured).", verb_params("eplb.pause"), "action"));
+      verbs.push(ctl_verb("eplb.resume", "Release held rounds.", Value::array(), "action"));
+      verbs.push(ctl_verb("eplb.rearrange", "One round at the next step boundary, whatever the interval.", Value::array(), "action"));
+      verbs.push(ctl_verb("eplb.save", "Write the ranking file now.", Value::array(), "action"));
+      verbs.push(ctl_verb("eplb.load", "Restart the measured load from a ranking file (default: the recorded one; a file of its folder).", Value::array(), "action", "{\"path\": FILE, \"rearrange\": bool}"));
+      verbs.push(ctl_verb("eplb.state", "The planner's settings, counters, hit ratio and ranking file.", Value::array(), "read"));
+    }
+    for (const core::CtlParam &p : eps)
+      if (p.part() != "defaults") params.push(ctl_schema_param(p));
+    for (const core::CtlParam &p : dps) params.push(ctl_schema_param(p));
     Value fields = Value::array();
     Value f = Value::object();
     f.set("name", Value::string("xen_speculative"));
@@ -1723,7 +2184,31 @@ struct Server::Impl final : core::EventSink {
     if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
     if (p == "/runtime_control") {
       if (!get) return send_error(c, wrong_method, ka);
-      return send_json(c, 200, json::dump(runtime_control_body(engine.stats())), ka, head);
+      return send_json(c, 200, json::dump(runtime_control_body(engine.stats(), req.query)), ka, head);
+    }
+    {  // the engine's other verbs (core/runtime_control.hpp)
+      const std::string verb = p.substr(std::string("/runtime_control/").size());
+      static const std::unordered_set<std::string> kSet = {"sched.set", "kv.set", "debug.set", "eplb.set"};
+      static const std::unordered_set<std::string> kAct = {"eplb.pause", "eplb.resume", "eplb.rearrange", "eplb.save", "eplb.load"};
+      if (verb == "defaults.set" || verb == "defaults.state") {
+        if (verb == "defaults.set" ? !post : !(get || post)) return send_error(c, wrong_method, ka);
+        return handle_defaults(c, req, verb == "defaults.set");
+      }
+      if (verb == "debug.state" || verb == "eplb.state") {
+        if (!(get || post)) return send_error(c, wrong_method, ka);
+        const std::string part = verb.substr(0, verb.find('.'));
+        const std::vector<core::CtlParam> ps = engine.runtime_params();
+        if (!ctl_has_part(ps, part)) return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
+        Value v = Value::object();
+        v.set("schema", Value::string("xenithium.runtime_verb/1"));
+        v.set("op", Value::string(verb));
+        v.set(part, ctl_part_json(part, engine.stats(), ps));
+        return send_json(c, 200, json::dump(v), ka, head);
+      }
+      if (kSet.count(verb) || kAct.count(verb)) {
+        if (!post) return send_error(c, wrong_method, ka);
+        return handle_ctl_verb(c, req, verb);
+      }
     }
     if (p == "/runtime_control/schema") {
       if (!get) return send_error(c, wrong_method, ka);
@@ -2482,7 +2967,7 @@ struct Server::Impl final : core::EventSink {
   bool parse_sampling(const Value& r, bool chat, size_t prompt_len, core::SamplingParams& sp,
                       std::vector<std::string>& stops, ApiError& err) {
     const auto& model = engine.model();
-    sp = model.default_sampling;
+    sp = sampling_defaults();
     double d;
     d = sp.temperature;
     if (!read_number(r, "temperature", d, err)) return false;
@@ -2659,8 +3144,8 @@ struct Server::Impl final : core::EventSink {
     }
     if (!cfg.cjk_mask) return true;
     const text::han::Decision d =
-        chat ? text::han::decide_chat(cfg.cjk_mask_default, flag, r.get("messages"))
-             : text::han::decide_prompt(cfg.cjk_mask_default, flag,
+        chat ? text::han::decide_chat(cjk_default(), flag, r.get("messages"))
+             : text::han::decide_prompt(cjk_default(), flag,
                                         cfg.cjk_mask_set && cfg.cjk_mask_set->prompt_has_han(prompt.data(), prompt.size()));
     sp.cjk_mask = d.mask;
     if (d.mask) {

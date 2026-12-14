@@ -1,5 +1,6 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/prefill_plan.hpp"
+#include "xenithium/util/debug_parts.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -120,6 +121,7 @@ struct BatchEngine::Pool {
 };
 
 BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(cfg)) {
+  cfg0_thinking_budget_ = cfg_.thinking_budget;
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
@@ -230,6 +232,11 @@ void BatchEngine::start(EventSink *sink) {
     std::lock_guard<std::mutex> lk(mu_);
     stop_ = false;
   }
+  {  // what the model reports before its first step (the exchange's state and the planner's view), so an idle engine does not read as "off"
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.expert_exchange = m_.expert_exchange();
+  }
+  ctl_refresh();
   thread_ = std::thread([this] { loop(); });
 }
 
@@ -404,6 +411,280 @@ Engine::SpecResult BatchEngine::spec_set(const SpecAsk &ask) {
   return r;
 }
 
+// ---- the runtime control's other verbs (core/runtime_control.hpp): sched.set, kv.set (the lend policy; the model adds the grow floor),
+// defaults.set (the thinking budget; the server holds the sampling defaults), debug.set, and the model's eplb.*. A verb is posted to
+// the step thread and applied between two steps, like kv_resize: the fields it moves are the ones that thread reads every loop.
+
+CtlResult BatchEngine::runtime_set(const std::string &verb, const CtlArgs &args) {
+  if (!thread_.joinable()) return ctl_apply(verb, args);  // before start() / after stop(): nothing runs, the caller is the engine thread
+  auto job = std::make_shared<CtlJob>();
+  job->verb = verb;
+  job->args = args;
+  std::future<CtlResult> answer = job->done.get_future();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    ctls_.push_back(job);
+  }
+  cv_.notify_one();
+  if (answer.wait_for(std::chrono::seconds(kResizeWaitS)) != std::future_status::ready)
+    return CtlResult::refuse("the engine did not answer in " + std::to_string(kResizeWaitS) + " s; `" + verb + "` is still queued");
+  try {
+    return answer.get();
+  } catch (const std::future_error &) {  // the engine stopped with the verb still queued
+    return CtlResult::refuse("the engine stopped before `" + verb + "` ran");
+  }
+}
+
+std::vector<CtlParam> BatchEngine::runtime_params() const {
+  std::lock_guard<std::mutex> lk(ctl_mu_);
+  return ctl_params_;
+}
+
+void BatchEngine::ctl_refresh() {
+  std::vector<CtlParam> ps = ctl_build();
+  std::lock_guard<std::mutex> lk(ctl_mu_);
+  ctl_params_ = std::move(ps);
+}
+
+CtlResult BatchEngine::ctl_apply(const std::string &verb, const CtlArgs &args) {
+  CtlResult r;
+  try {
+    if (verb == "sched.set") r = ctl_sched(args);
+    else if (verb == "kv.set") r = ctl_kv(args);
+    else if (verb == "defaults.set") r = ctl_defaults(args);
+    else if (verb == "debug.set") r = ctl_debug(args);
+    else if (verb.rfind("eplb.", 0) == 0) r = m_.runtime_set(verb, args);
+    else r = CtlResult::bad("unknown runtime verb `" + verb + "`");
+  } catch (const std::exception &e) {
+    r = CtlResult::refuse(std::string(verb) + " failed: " + e.what());
+  }
+  if (r.ok) {
+    for (const auto &c : r.changes)
+      std::fprintf(stderr, "engine: runtime control %s: %s %s -> %s\n", verb.c_str(), c.name.c_str(),
+                   c.before.kind == CtlValue::Kind::text ? c.before.s.c_str() : c.before.is_null() ? "none" : std::to_string(c.before.num()).c_str(),
+                   c.after.kind == CtlValue::Kind::text ? c.after.s.c_str() : c.after.is_null() ? "none" : std::to_string(c.after.num()).c_str());
+    if (r.changes.empty()) std::fprintf(stderr, "engine: runtime control %s: unchanged\n", verb.c_str());
+  } else {
+    std::fprintf(stderr, "engine: runtime control %s: refused: %s\n", verb.c_str(), r.reason.c_str());
+  }
+  ctl_refresh();
+  return r;
+}
+
+namespace {
+CtlValue ci(int64_t v) { return CtlValue::integer(v); }
+CtlValue cr(double v) { return CtlValue::real(v); }
+void note(CtlResult &r, const char *name, CtlValue before, CtlValue after) {
+  if (before != after) r.changes.push_back({name, std::move(before), std::move(after)});
+}
+}  // namespace
+
+// sched.set (vLLM's names: max_num_active_seqs, max_num_scheduled_tokens, long_prefill_token_threshold; the engine's own prefill / decode
+// balance knobs beside them). Every number is a plain field the step thread reads in each loop; a cap above the slots the model was
+// loaded with is a restart.
+CtlResult BatchEngine::ctl_sched(const CtlArgs &args) {
+  static constexpr std::initializer_list<const char *> kKnown = {"max_num_active_seqs", "max_num_scheduled_tokens", "max_num_batched_tokens", "long_prefill_token_threshold",
+                                                                  "max_num_partial_prefills", "prefill_stall_ms", "prefill_part_ms", "max_decode_gap_ms", "prefill_merge"};
+  if (const std::string u = ctl_unknown(args, kKnown); !u.empty()) return CtlResult::bad(u);
+  const int nslots = std::min(m_.slots(), m_.max_rows());
+  std::string why;
+  std::optional<int64_t> active, sched, sched_alias, longp, partial, merge;
+  std::optional<double> stall, part, gap;
+  if (!ctl_int(args, "max_num_active_seqs", 1, 1 << 20, active, why) || !ctl_int(args, "max_num_scheduled_tokens", 0, 1 << 24, sched, why) ||
+      !ctl_int(args, "max_num_batched_tokens", 0, 1 << 24, sched_alias, why) || !ctl_int(args, "long_prefill_token_threshold", 0, std::max<int64_t>(m_.capacity(), 1), longp, why) ||
+      !ctl_int(args, "max_num_partial_prefills", 1, 64, partial, why) || !ctl_num(args, "prefill_stall_ms", 0, 60000, stall, why) || !ctl_num(args, "prefill_part_ms", 0, 60000, part, why) ||
+      !ctl_num(args, "max_decode_gap_ms", 0, 60000, gap, why) || !ctl_int(args, "prefill_merge", 0, 64, merge, why))
+    return CtlResult::bad(why);
+  if (sched && sched_alias && *sched != *sched_alias) return CtlResult::bad("max_num_scheduled_tokens and its alias max_num_batched_tokens name one setting and differ");
+  if (!sched) sched = sched_alias;
+  if (active && *active > nslots)
+    return CtlResult::refuse("max_num_active_seqs " + std::to_string(*active) + " is above the " + std::to_string(nslots) +
+                                 " request slots the model was loaded with (--slots); the cap moves below them while serving",
+                             true);
+  if (merge && *merge > std::max(1, m_.prefill_merge_max()))
+    return CtlResult::refuse("prefill_merge " + std::to_string(*merge) + " is above the " + std::to_string(std::max(1, m_.prefill_merge_max())) +
+                             " sequences one prefill call of this model carries");
+  CtlResult r;
+  r.ok = true;
+  if (active) {
+    const int64_t before = max_active_ > 0 ? max_active_ : nslots;
+    max_active_ = *active >= nslots ? 0 : static_cast<int>(*active);  // requests above a lower cap finish; new ones wait
+    note(r, "max_num_active_seqs", ci(before), ci(*active));
+  }
+  if (sched) {
+    note(r, "max_num_scheduled_tokens", ci(cfg_.max_num_batched_tokens), ci(*sched));
+    cfg_.max_num_batched_tokens = static_cast<int>(*sched);
+  }
+  if (longp) {
+    note(r, "long_prefill_token_threshold", ci(cfg_.long_prefill_token_threshold), ci(*longp));
+    cfg_.long_prefill_token_threshold = static_cast<int>(*longp);
+  }
+  if (partial) {
+    note(r, "max_num_partial_prefills", ci(cfg_.max_num_partial_prefills), ci(*partial));
+    cfg_.max_num_partial_prefills = static_cast<int>(*partial);
+  }
+  if (stall) {
+    note(r, "prefill_stall_ms", cr(cfg_.prefill_stall_ms), cr(*stall));
+    cfg_.prefill_stall_ms = *stall;
+  }
+  if (part) {
+    note(r, "prefill_part_ms", cr(cfg_.prefill_part_ms), cr(*part));
+    cfg_.prefill_part_ms = *part;
+  }
+  if (gap) {
+    note(r, "max_decode_gap_ms", cr(cfg_.max_decode_gap_ms), cr(*gap));
+    cfg_.max_decode_gap_ms = *gap;
+  }
+  if (merge) {
+    note(r, "prefill_merge", ci(cfg_.prefill_merge), ci(*merge));
+    cfg_.prefill_merge = static_cast<int>(*merge);
+  }
+  return r;
+}
+
+// kv.set: vLLM's names release_chunk_mib and grow_floor_mib, plus the engine's lend policy. The grow floor is the model's (the memory
+// a KV grow keeps free per card); the release chunk is the driver's physical granule here (a restart cannot move it either: it is
+// not a setting) and the lend keep is cut into the lend layout at load: both are refused with the reason.
+CtlResult BatchEngine::ctl_kv(const CtlArgs &args) {
+  static constexpr std::initializer_list<const char *> kKnown = {"grow_floor_mib", "release_chunk_mib", "lend_keep", "lend_park_s", "lend_pressure", "lend_grace_s"};
+  if (const std::string u = ctl_unknown(args, kKnown); !u.empty()) return CtlResult::bad(u);
+  std::string why;
+  std::optional<double> park, grace, floor_mib, chunk;
+  std::optional<int64_t> keep;
+  std::optional<std::string> pressure;
+  if (!ctl_num(args, "lend_park_s", 0, 30 * 86400.0, park, why) || !ctl_num(args, "lend_grace_s", 0, 30 * 86400.0, grace, why) || !ctl_text(args, "lend_pressure", {"kv", "lru", "idle"}, pressure, why) ||
+      !ctl_num(args, "grow_floor_mib", 0, 1 << 20, floor_mib, why) || !ctl_num(args, "release_chunk_mib", 0, 1 << 20, chunk, why) || !ctl_int(args, "lend_keep", 0, 1LL << 40, keep, why))
+    return CtlResult::bad(why);
+  if (chunk)
+    return CtlResult::refuse("release_chunk_mib: the pool gives physical memory back in the driver's own granules (rt/vmm.hpp); there is no chunk setting in this engine", true);
+  if (keep)
+    return CtlResult::refuse("lend_keep: the KV limit and the lent slots are cut at it when the engine loads (--kv-lend-keep); moving it while serving needs an eviction pass proven on cards", true);
+  CtlResult r;
+  if (floor_mib) {  // the model's: checked and applied whole or not at all, before this engine's own fields move
+    CtlArgs margs;
+    margs.emplace_back("grow_floor_mib", cr(*floor_mib));
+    r = m_.runtime_set("kv.set", margs);
+    if (!r.ok) return r;
+  }
+  r.ok = true;
+  if (park) {
+    note(r, "lend_park_s", cr(cfg_.lend_park_s), cr(*park));
+    cfg_.lend_park_s = *park;
+  }
+  if (grace) {
+    note(r, "lend_grace_s", cr(cfg_.lend_grace_s), cr(*grace));
+    cfg_.lend_grace_s = *grace;
+  }
+  if (pressure) {
+    note(r, "lend_pressure", CtlValue::text(cfg_.lend_pressure), CtlValue::text(*pressure));
+    cfg_.lend_pressure = *pressure;
+  }
+  return r;
+}
+
+// defaults.set, the engine's part: the reasoning-token budget a request without its own gets (0 = none). The sampling defaults and the
+// Han mask default are the server's (they are read where a request is parsed).
+CtlResult BatchEngine::ctl_defaults(const CtlArgs &args) {
+  if (const std::string u = ctl_unknown(args, {"thinking_token_budget"}); !u.empty()) return CtlResult::bad(u);
+  std::string why;
+  std::optional<int64_t> budget;
+  if (!ctl_int(args, "thinking_token_budget", 0, 1 << 24, budget, why)) return CtlResult::bad(why);
+  CtlResult r;
+  r.ok = true;
+  if (budget) {
+    note(r, "thinking_token_budget", ci(cfg_.thinking_budget), ci(*budget));
+    cfg_.thinking_budget = static_cast<int>(*budget);
+  }
+  return r;
+}
+
+// debug.set {part, on, duration_s, count}: bounded lines of one part, off by itself (util/debug_parts.hpp). The prefill profile is a
+// mode (count = prefill calls) and is the model's to check: modes 2 and 3 need profiling queues made at start.
+CtlResult BatchEngine::ctl_debug(const CtlArgs &args) {
+  namespace dbg = util::dbg;
+  if (const std::string u = ctl_unknown(args, {"part", "on", "duration_s", "count", "mode"}); !u.empty()) return CtlResult::bad(u);
+  std::string why;
+  std::optional<std::string> part;
+  std::optional<bool> on;
+  std::optional<double> duration;
+  std::optional<int64_t> count, mode;
+  if (!ctl_text(args, "part", {}, part, why) || !ctl_bool(args, "on", on, why) || !ctl_num(args, "duration_s", 1e-3, dbg::kMaxDurationS, duration, why) ||
+      !ctl_int(args, "count", 1, dbg::kMaxCount, count, why) || !ctl_int(args, "mode", 1, 3, mode, why))
+    return CtlResult::bad(why);
+  if (!part) return CtlResult::bad("part is required");
+  const int p = dbg::find_part(*part);
+  if (p < 0) {
+    std::string list;
+    for (int i = 0; i < dbg::kPartCount; ++i) list += (list.empty() ? "" : ", ") + std::string(dbg::kParts[i].name);
+    return CtlResult::bad("part must be one of " + list + ", got `" + *part + "`");
+  }
+  if (mode && p != dbg::pf_profile) return CtlResult::bad("mode belongs to part pf_profile only");
+  CtlResult r;
+  if (p == dbg::pf_profile && on.value_or(true)) {
+    CtlArgs margs;
+    margs.emplace_back("mode", ci(mode.value_or(1)));
+    r = m_.runtime_set("debug.set", margs);  // the model knows what its queues can profile
+    if (!r.ok) return r;
+  }
+  r.ok = true;
+  const bool was = dbg::armed(static_cast<dbg::Part>(p));
+  if (on.value_or(true)) dbg::arm(static_cast<dbg::Part>(p), duration.value_or(dbg::kDefaultDurationS), count.value_or(dbg::kDefaultCount), static_cast<int>(mode.value_or(1)));
+  else dbg::disarm(static_cast<dbg::Part>(p), "asked");
+  note(r, dbg::kParts[p].name, CtlValue::boolean(was), CtlValue::boolean(on.value_or(true)));
+  if (on.value_or(true) && was) r.changes.push_back({dbg::kParts[p].name, CtlValue::boolean(true), CtlValue::boolean(true)});  // re-armed: a new window
+  return r;
+}
+
+// The settings' values now, for the schema and the state readout: this engine's, then the model's (the expert planner's, the KV grow floor).
+std::vector<CtlParam> BatchEngine::ctl_build() const {
+  const int nslots = std::min(m_.slots(), m_.max_rows());
+  std::vector<CtlParam> out;
+  auto add = [&](CtlParam p) { out.push_back(std::move(p)); };
+  const char *sv = "sched.set";
+  add(ctl_param("sched.max_num_active_seqs", "int", sv, "Requests running at once, at most (new ones wait; running ones finish).", ci(max_active_ > 0 ? max_active_ : nslots), "seqs", 1, nslots));
+  {
+    CtlParam p = ctl_param("sched.max_num_scheduled_tokens", "int", sv,
+                           "Tokens one loop schedules: a prefill call beside decoding takes this less the decode rows (--max-num-batched-tokens; alias max_num_batched_tokens). 0 = off: "
+                           "prefill_stall_ms sizes the call.",
+                           ci(cfg_.max_num_batched_tokens), "tokens", 0, 1 << 24);
+    add(std::move(p));
+  }
+  add(ctl_param("sched.long_prefill_token_threshold", "int", sv, "A prompt longer than this takes at most this many rows per call beside decoding. 0 = off.", ci(cfg_.long_prefill_token_threshold),
+                "tokens", 0, std::max<int64_t>(m_.capacity(), 1)));
+  add(ctl_param("sched.max_num_partial_prefills", "int", sv, "Prompts in flight at once, taking the prefill calls in turn (1: the shortest runs to its end).", ci(cfg_.max_num_partial_prefills), "prompts", 1, 64));
+  add(ctl_param("sched.prefill_stall_ms", "float", sv, "While any request decodes a prefill call is sized to take about this long. 0 = off.", cr(cfg_.prefill_stall_ms), "ms", 0, 60000));
+  add(ctl_param("sched.prefill_part_ms", "float", sv, "A short prompt whose call is predicted longer than this runs in parts of whole layers with a decode step between. 0 = off.", cr(cfg_.prefill_part_ms), "ms", 0, 60000));
+  add(ctl_param("sched.max_decode_gap_ms", "float", sv,
+                "The streams' longest gap between decode steps while a prompt is read; replaces max_num_scheduled_tokens, prefill_stall_ms and prefill_part_ms while above 0.", cr(cfg_.max_decode_gap_ms),
+                "ms", 0, 60000));
+  add(ctl_param("sched.prefill_merge", "int", sv, "Waiting prompts one prefill call may carry (0 / 1: one).", ci(cfg_.prefill_merge), "prompts", 0, std::max(1, m_.prefill_merge_max())));
+  const char *kv = "kv.set";
+  add(ctl_param("kv.lend_park_s", "float", kv, "A parked sequence holding pages above the lend keep is dropped after this long (its experts are lent again). 0 = never.", cr(cfg_.lend_park_s), "s", 0, 30 * 86400.0));
+  add(ctl_param("kv.lend_pressure", "str", kv, "When a reservation would give lent experts back: kv = never drop parked sequences, lru = any above the keep, idle = those parked past lend_grace_s.",
+                CtlValue::text(cfg_.lend_pressure)));
+  add(ctl_param("kv.lend_grace_s", "float", kv, "lend_pressure idle: how long a sequence must have been parked before it may be dropped.", cr(cfg_.lend_grace_s), "s", 0, 30 * 86400.0));
+  {
+    CtlParam p = ctl_param("kv.release_chunk_mib", "float", kv, "vLLM's chunk the extensible KV cache commits and releases in.", CtlValue::none(), "MiB");
+    p.live = false;
+    p.restart_reason = "the pool moves physical memory in the driver's own granules (rt/vmm.hpp); this engine has no chunk setting";
+    add(std::move(p));
+  }
+  {
+    CtlParam p = ctl_param("kv.lend_keep", "int", kv, "Tokens of KV the lend layout always keeps (--kv-lend-keep).", CtlValue::none(), "tokens");
+    p.live = false;
+    p.restart_reason = "the KV limit and the lent slots are cut at it when the engine loads; restart with --kv-lend-keep";
+    add(std::move(p));
+  }
+  {
+    CtlParam p = ctl_param("defaults.thinking_token_budget", "int", "defaults.set", "Reasoning tokens a request without its own thinking_token_budget may emit before the engine closes the block. 0 = none.",
+                           ci(cfg_.thinking_budget), "tokens", 0, 1 << 24);
+    p.start = ci(cfg0_thinking_budget_);
+    add(std::move(p));
+  }
+  for (CtlParam &p : m_.runtime_params()) add(std::move(p));
+  return out;
+}
+
 Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   Stats s = stats_;
@@ -490,6 +771,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
     const uint32_t slots = stats_.slots;
     stats_ = Stats{};
     stats_.slots = slots;
+    stats_.expert_exchange = m_.expert_exchange();
     if (spill_on_) stats_.spill_bytes = m_.spill_disk_bytes();  // the disk keeps what the warm-up's reset does not see
     loop_clock_ = LoopClock{};  // the warm-up's time is not serving time
     slots_pub_.clear();
@@ -1633,7 +1915,7 @@ std::vector<int> BatchEngine::pick_layout(const std::vector<size_t> &going) {
 
 void BatchEngine::retire(size_t i, Finish f) {
   Req &r = *active_[i];
-  static const bool req_log = util::env_flag("XEN_REQ_LOG");
+  const bool req_log = util::dbg::take(util::dbg::req_log);
   if (req_log) {
     const auto now = clock::now();
     const bool any = r.generated > 0 && r.t_first != clock::time_point{};
@@ -1770,7 +2052,7 @@ void BatchEngine::inputs_part(double budget_ms) {
   const double ms = dsec(clock::now() - t0).count() * 1e3;
   in_pend_->ms += ms;
   ++in_pend_->parts;
-  static const bool part_log = util::env_flag("XEN_PF_LOG");  // each part of a prompt's input work
+  const bool part_log = util::dbg::take(util::dbg::pf_log);  // each part of a prompt's input work
   if (part_log)
     std::fprintf(stderr, "pf-inputs at %.1f took %.1f ms%s\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), ms,
                  done ? std::format(" (last; {} parts, {:.1f} ms)", in_pend_->parts, in_pend_->ms).c_str() : "");
@@ -2089,7 +2371,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
     // the time the scheduler spent on this save: with the image copied by the model's worker, the planning and the snapshot; the
     // copy's own wall time is the model's line ("off the engine thread") and KvOffloadIo::save_wall_s
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
-    static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
+    const bool sp_log = util::dbg::take(util::dbg::spill_log);
     if (sp_log || ms > 1000.0)
       std::fprintf(stderr, "engine: KV offload save of slot %d (%lld tokens) held the scheduler %.0f ms (%zu requests running)\n", slot,
                    static_cast<long long>(pos), ms, active_.size());
@@ -2180,7 +2462,7 @@ bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_
   stats_.spill_restores++;
   stats_.spill_hits++;
   stats_.external_prefix_hits += static_cast<uint64_t>(r);
-  static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
+  const bool sp_log = util::dbg::take(util::dbg::spill_log);
   const double ms = reload_s * 1e3;
   if (sp_log || ms > 1000.0)
     std::fprintf(stderr, "engine: KV offload: %lld prompt tokens from the file-system tier onto slot %d (the scheduler held %.0f ms)\n", static_cast<long long>(r), dst, ms);
@@ -2660,7 +2942,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     }
     if (best.src >= 0) (in_place ? (best.snap < 0 ? stats_.prefix_live : stats_.prefix_restores) : stats_.prefix_forks)++;
   }
-  static const bool pc_log = util::env_flag("XEN_PF_LOG");
+  const bool pc_log = util::dbg::take(util::dbg::pf_log);
   if (pc_log && best.src >= 0)
     std::fprintf(stderr, "prefix: %lld of %lld prompt tokens from slot %d (%s) into slot %d\n", static_cast<long long>(start),
                  static_cast<long long>(TN), best.src, in_place ? (best.snap < 0 ? "live state" : "snapshot, in place") : "snapshot, copied", dst);
@@ -2698,6 +2980,7 @@ void BatchEngine::loop() {
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
   std::vector<std::shared_ptr<KvResizeJob>> resizes;
+  std::vector<std::shared_ptr<CtlJob>> ctls;
   log_at_ = clock::now();
   xchg_seen_ = m_.expert_exchange();  // what ran before the first request is nobody's
   while (true) {
@@ -2716,11 +2999,11 @@ void BatchEngine::loop() {
           do {
             n = m_.idle_work(kIdleBudget);
             std::lock_guard<std::mutex> l2(mu_);
-            if (stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty()) break;
+            if (stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty() || !ctls_.empty()) break;
           } while (n > 0);
           const double w = lend_park_wait_s();
           lk.lock();
-          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty(); };
+          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !resizes_.empty() || !ctls_.empty(); };
           if (w < 0) {
             cv_.wait(lk, wake);
             more = false;
@@ -2733,11 +3016,14 @@ void BatchEngine::loop() {
       submits.swap(submits_);
       cancels.swap(cancels_);
       resizes.swap(resizes_);
+      ctls.swap(ctls_);
     }
     if (idle) switch_phase(LoopClock::Phase::decode);
     poll_saves();
     for (auto &job : resizes) job->done.set_value(kv_resize_now(job->ask));  // the pool's resizes, between steps
     resizes.clear();
+    for (auto &job : ctls) job->done.set_value(ctl_apply(job->verb, job->args));  // the runtime control's verbs, between steps
+    ctls.clear();
     events_.clear();
     try {  // a model error the model recovers from (StepModel::recover) ends the running requests; body not re-indented
     for (auto &s : submits) waiting_.push_back(std::move(s));
@@ -2812,7 +3098,7 @@ void BatchEngine::loop() {
     // continues a cached prefix of the prompt (prefilled = pos = the tokens already on the slot).
     auto pf_need = [&](size_t prompt) { return std::min<int64_t>(m_.capacity(), static_cast<int64_t>(prompt) + m_.max_rows()); };
     bool kv_blocked = false;
-    while (!resume_.empty() && !free_slots_.empty()) {
+    while (!resume_.empty() && !free_slots_.empty() && (max_active_ <= 0 || active_.size() < static_cast<size_t>(max_active_))) {
       Req &r = *resume_.front();
       int64_t start = 0;
       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
@@ -2861,7 +3147,7 @@ void BatchEngine::loop() {
     } elig{waiting_, {}};
     for (size_t i = 0; i < waiting_.size(); ++i)
       if (!waiting_[i].held) elig.idx.push_back(i);
-    while (!kv_blocked && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
+    while (!kv_blocked && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld && (max_active_ <= 0 || active_.size() < static_cast<size_t>(max_active_))) {
       const auto now = clock::now();
       const size_t ke = admission_pick(
           elig, cfg_.admission, [](const Submit &s) { return s.params.max_tokens; },
@@ -2884,7 +3170,7 @@ void BatchEngine::loop() {
             b->share_cut = b->share_cut < 0 ? cut : std::min(b->share_cut, cut);
             ++nheld;
             elig.idx.erase(elig.idx.begin() + static_cast<std::ptrdiff_t>(ke));
-            static const bool hold_log = util::env_flag("XEN_PF_LOG");
+            const bool hold_log = util::dbg::take(util::dbg::pf_log);
             if (hold_log)
               std::fprintf(stderr, "prefix: request %llu waits for request %llu's prefill to reach %lld of its %zu prompt tokens (at %zu)\n",
                            static_cast<unsigned long long>(w.id), static_cast<unsigned long long>(b->id), static_cast<long long>(cut), w.prompt.size(), b->prefilled);
@@ -3113,7 +3399,7 @@ void BatchEngine::loop() {
         }
         // XEN_PF_LOG=1 (diagnostic): every prefill call, its prediction, the decode gap and the call's tail (the
         // snapshots, the first token and the first drafts)
-        static const bool pf_log = util::env_flag("XEN_PF_LOG");
+        const bool pf_log = util::dbg::take(util::dbg::pf_log);
         if (pf_log)
           std::fprintf(stderr, "pf-call at %.1f rows %d depth %zu decoding %d predicted %.1f took %.1f ms in %d parts; since the last decode step %.1f ms; tail %.1f ms\n",
                        std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), n, depth, decoding ? 1 : 0, fit.first + fit.second * n, ms, parts,
@@ -3192,7 +3478,7 @@ void BatchEngine::loop() {
         const auto ta = clock::now();
         const bool fin = m_.prefill_advance(decoding ? pf_pend_.layers : m_.prefill_layers());
         pf_pend_.ms += dsec(clock::now() - ta).count() * 1e3;
-        static const bool part_log = util::env_flag("XEN_PF_LOG");  // each part of a split call
+        const bool part_log = util::dbg::take(util::dbg::pf_log);  // each part of a split call
         if (part_log)
           std::fprintf(stderr, "pf-part at %.1f took %.1f ms%s\n", std::chrono::duration<double, std::milli>(ta.time_since_epoch()).count(),
                        dsec(clock::now() - ta).count() * 1e3, fin ? " (last)" : "");
@@ -3359,7 +3645,7 @@ void BatchEngine::loop() {
           m_.prefill_begin(r.slot, r.prompt.data() + r.prefilled, n, next);
           const bool fin = m_.prefill_advance(pf_pend_.layers);
           pf_pend_.ms = dsec(clock::now() - t0).count() * 1e3;
-          if (util::env_flag("XEN_PF_LOG"))  // each part of a split call
+          if (util::dbg::take(util::dbg::pf_log))  // each part of a split call
             std::fprintf(stderr, "pf-part at %.1f took %.1f ms (first)\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), pf_pend_.ms);
           pf_pend_.parts = 1;
           if (fin) {
@@ -3491,7 +3777,7 @@ void BatchEngine::loop() {
         }
         std::vector<int32_t> dev(static_cast<size_t>(rows));
         m_.picks(rows, dev.data());
-        static const bool step_log = util::env_flag("XEN_PF_LOG");  // the steps beside the calls
+        const bool step_log = util::dbg::take(util::dbg::pf_log);  // the steps beside the calls
         if (step_log)
           std::fprintf(stderr, "step at %.1f rows %d took %.1f ms\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), rows,
                        dsec(clock::now() - t0).count() * 1e3);
