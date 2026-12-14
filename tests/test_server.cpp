@@ -5325,14 +5325,14 @@ void test_warm_up() {
 // warm-up are the outputs of an engine that never had one (--warmup 0).
 void test_warm_ladder() {
   text::Tokenizer tok;
-  const auto base = serve::warm_plan(tok, 64, 4096, false, 4, 0);
-  const auto lad = serve::warm_plan(tok, 64, 4096, false, 4, 8);
+  const auto base = xenithium::serve::warm_plan(tok, 64, 4096, false, 4, 0);
+  const auto lad = xenithium::serve::warm_plan(tok, 64, 4096, false, 4, 8);
   size_t base_n = 0, lad_n = 0;
   for (const auto &w : base) base_n += w.size();
   for (const auto &w : lad) lad_n += w.size();
   expect(base.size() == 3 && lad.size() > base.size() && lad_n > base_n, "warm-up ladder: ladder 0 is the three waves, a ladder adds waves");
   for (size_t i = 0; i < base.size(); ++i) expect(lad[i].size() == base[i].size(), "warm-up ladder: the three waves are the same ones");
-  expect(serve::warm_plan(tok, 64, 4096, false, 1, 8).size() > 3, "warm-up ladder: one slot still gets the mixed and short-prompt waves");
+  expect(xenithium::serve::warm_plan(tok, 64, 4096, false, 1, 8).size() > 3, "warm-up ladder: one slot still gets the mixed and short-prompt waves");
   const int N = 4;
   const int lens[N] = {2, 9, 33, 70};
   for (int depth : {0, 3}) {
