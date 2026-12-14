@@ -1568,6 +1568,9 @@ struct Server::Impl final : core::EventSink {
     v.set("policy", Value::string(t.policy));
     v.set("place", Value::string(t.place));
     v.set("phase", Value::string(t.phase));
+    v.set("encode", Value::string(t.encode));
+    v.set("host_threads", Value::integer(t.host_threads));
+    v.set("host_weight_bytes", Value::integer(static_cast<int64_t>(t.host_weight_bytes)));
     v.set("demote_idle_s", Value::real(t.demote_idle_s));
     v.set("card_reserve_mib", Value::integer(t.card_reserve_mib));
     v.set("bytes_per_card", Value::integer(static_cast<int64_t>(t.bytes_per_card)));
@@ -1583,10 +1586,10 @@ struct Server::Impl final : core::EventSink {
     return v;
   }
 
-  // POST /runtime_control/tower.set {"policy": "dynamic"|"card", "demote_idle_s": S, "card_reserve_mib": N}, /tower.promote, /tower.demote
-  // (vLLM's names). The engine thread does the move between steps (the KV pool gives the room, the weights go up); 400: a malformed body,
-  // nothing changed; 409 with the reason: refused (no dynamic tower in this engine: `restart_required`; policy host; a tower already where
-  // it was asked to go; the KV pool could not give the room).
+  // POST /runtime_control/tower.set {"policy": "dynamic"|"card"|"host", "demote_idle_s": S, "card_reserve_mib": N, "host_threads": N}, /tower.promote,
+  // /tower.demote (vLLM's names). The engine thread does the move between steps (the KV pool gives the room, the weights go up); 400: a malformed
+  // body, nothing changed; 409 with the reason: refused (no movable tower in this engine: `restart_required`; policy host without a CPU engine in the
+  // process; a tower already where it was asked to go; the KV pool could not give the room).
   void handle_tower_op(Conn* c, const http::Request& req, const std::string& op) {
     const bool ka = req.keep_alive;
     Value body = Value::object();
@@ -1596,10 +1599,10 @@ struct Server::Impl final : core::EventSink {
     if (op == "tower.set") {
       ask.op = core::Engine::TowerAsk::Op::set;
       for (const auto& kv : body.obj)
-        if (kv.first != "policy" && kv.first != "demote_idle_s" && kv.first != "card_reserve_mib")
-          return send_error(c, {400, "unknown tower settings [" + kv.first + "]; known: [card_reserve_mib, demote_idle_s, policy]", "BadRequestError", kv.first}, ka);
+        if (kv.first != "policy" && kv.first != "demote_idle_s" && kv.first != "card_reserve_mib" && kv.first != "host_threads")
+          return send_error(c, {400, "unknown tower settings [" + kv.first + "]; known: [card_reserve_mib, demote_idle_s, host_threads, policy]", "BadRequestError", kv.first}, ka);
       if (const Value* p = body.get("policy"); p && !p->is_null()) {
-        if (!p->is_string()) return send_error(c, {400, "policy must be a string: dynamic or card", "BadRequestError", "policy"}, ka);
+        if (!p->is_string()) return send_error(c, {400, "policy must be a string: dynamic, card or host", "BadRequestError", "policy"}, ka);
         ask.policy = p->str;
       }
       ApiError err;
@@ -1615,6 +1618,13 @@ struct Server::Impl final : core::EventSink {
       if (present) {
         if (mib < 0 || mib > 65536) return send_error(c, {400, "card_reserve_mib must be an integer >= 0", "BadRequestError", "card_reserve_mib"}, ka);
         ask.card_reserve_mib = static_cast<int>(mib);
+      }
+      long long threads = 0;
+      bool threads_present = false;
+      if (!read_int(body, "host_threads", threads, threads_present, err)) return send_error(c, err, ka);
+      if (threads_present) {
+        if (threads < 1 || threads > 4096) return send_error(c, {400, "host_threads must be an integer from 1 to 4096", "BadRequestError", "host_threads"}, ka);
+        ask.host_threads = static_cast<int>(threads);
       }
     } else {
       if (!body.obj.empty()) return send_error(c, {400, op + " takes no settings; unknown: " + body.obj.begin()->first, "BadRequestError", body.obj.begin()->first}, ka);
@@ -2104,8 +2114,8 @@ struct Server::Impl final : core::EventSink {
     verbs.push(schema_verb("kv.fit", "Grow the KV pool to everything the cards hold now.", {"kv.partial"}, "action"));
     verbs.push(schema_verb("spec.set", "The drafter's draft tokens per step (up to the start number), on or off, an acceptance-readout reset. A change lands at the next step.",
                            {"spec.num_speculative_tokens", "spec.enabled", "spec.reset_stats"}, "set"));
-    verbs.push(schema_verb("tower.set", "The vision tower's placement policy (dynamic: host memory until an image needs it; card: on the cards for good) and its thresholds.",
-                           {"tower.policy", "tower.demote_idle_s", "tower.card_reserve_mib"}, "set"));
+    verbs.push(schema_verb("tower.set", "The vision tower's placement policy (dynamic: host memory until an image needs it; card: on the cards for good; host: the CPU encodes) and its thresholds.",
+                           {"tower.policy", "tower.demote_idle_s", "tower.card_reserve_mib", "tower.host_threads"}, "set"));
     verbs.push(schema_verb("tower.promote", "Bring the dynamic vision tower to the cards now (the KV pool gives the room).", {}, "action"));
     verbs.push(schema_verb("tower.demote", "Send it back to host memory now (the KV pool grows into the room).", {}, "action"));
     Value params = Value::array();
@@ -2179,22 +2189,26 @@ struct Server::Impl final : core::EventSink {
     for (const core::CtlParam &p : dps) params.push(ctl_schema_param(p));
     {
       const core::TowerView& t = st.tower;
-      const char* none = "no dynamic vision tower in this engine: its placement is chosen at start (--vision 1 --vision-tower dynamic)";
-      Value policy = schema_param("tower.policy", "enum", "Placement: dynamic (by image prompts and idle time), card (always). host (the CPU encodes) is not in this engine.",
+      const char* none = "no movable vision tower in this engine: its placement is chosen at start (--vision 1 --vision-tower dynamic or host)";
+      Value policy = schema_param("tower.policy", "enum", "Placement: dynamic (by image prompts and idle time), card (always), host (the CPU encodes; the cards hold nothing of the tower).",
                                   "tower.set", "policy", t.present ? Value::string(t.policy) : Value());
       Value choices = Value::array();
       choices.push(Value::string("dynamic"));
       choices.push(Value::string("card"));
+      choices.push(Value::string("host"));
       policy.set("choices", std::move(choices));
       Value idle = schema_param("tower.demote_idle_s", "float", "Idle time on the cards before the tower goes back to host memory.", "tower.set", "demote_idle_s",
                                 t.present ? Value::real(t.demote_idle_s) : Value(), "s", 0);
       Value reserve = schema_param("tower.card_reserve_mib", "int", "Activation room asked of the KV pool on top of the tower's weights.", "tower.set", "card_reserve_mib",
                                    t.present ? Value::integer(t.card_reserve_mib) : Value(), "MiB", 0);
+      Value threads = schema_param("tower.host_threads", "int", "Threads of the CPU encode (policy host); applies to the next image.", "tower.set", "host_threads",
+                                   t.present ? Value::integer(t.host_threads) : Value(), "threads", 1, 4096);
       if (!t.present)
-        for (Value* p : {&policy, &idle, &reserve}) p->set("live", Value::boolean(false)), p->set("unavailable", Value::string(none));
+        for (Value* p : {&policy, &idle, &reserve, &threads}) p->set("live", Value::boolean(false)), p->set("unavailable", Value::string(none));
       params.push(std::move(policy));
       params.push(std::move(idle));
       params.push(std::move(reserve));
+      params.push(std::move(threads));
     }
     Value fields = Value::array();
     Value f = Value::object();
@@ -2818,6 +2832,15 @@ struct Server::Impl final : core::EventSink {
            "Vision encoder wall time. It runs inside prompt processing: no other request steps meanwhile.", v.encode_ms * 1e-3);
     metric("xenithium:vision_build_seconds_total", "counter", "Of the encoder's time: building its kernels for image sizes not seen before.",
            v.build_ms * 1e-3);
+    // the same, split by where the tower ran each image (the cards, or the host CPU: --vision-tower host). The tower's own time per image, summed:
+    // images that ran at once overlap; the CPU's build time is oneDNN's primitives for new image sizes and, once, the fp32 weights.
+    static constexpr const char* kPlace[2] = {"card", "host"};
+    labelled("xenithium:vision_encoded_by_placement_total", "Images and video frames the vision tower encoded, by placement.", "placement",
+             {{kPlace[0], static_cast<double>(v.placed[0].encoded)}, {kPlace[1], static_cast<double>(v.placed[1].encoded)}});
+    labelled("xenithium:vision_encode_seconds_by_placement_total", "The vision tower's time per image, summed, by placement (the cards, or the host CPU).", "placement",
+             {{kPlace[0], v.placed[0].encode_ms * 1e-3}, {kPlace[1], v.placed[1].encode_ms * 1e-3}});
+    labelled("xenithium:vision_build_seconds_by_placement_total", "Of it: building kernels (card) or oneDNN CPU primitives and the fp32 weights (host), by placement.", "placement",
+             {{kPlace[0], v.placed[0].build_ms * 1e-3}, {kPlace[1], v.placed[1].build_ms * 1e-3}});
     const util::ImageHostMs& h = v.host;
     labelled("xenithium:vision_host_seconds_total", "Host time of the images before the encoder, by part (it lengthens their own request's time to first token).", "part",
              {{"fetch", h.fetch_ms * 1e-3}, {"decode", h.decode_ms * 1e-3}, {"resize", h.resize_ms * 1e-3}, {"patchify", h.patchify_ms * 1e-3},
@@ -2864,6 +2887,10 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_resize_refusals_total", "counter", "Runtime resizes of the KV pool that were refused (held blocks, the cards' memory).", static_cast<double>(st.kv_resize_refusals));
       if (st.tower.present) {  // --vision-tower dynamic
         metric("xenithium:vision_tower_resident", "gauge", "1 while the vision tower is on the cards, 0 while it waits in host memory.", st.tower.place == "card" ? 1.0 : 0.0);
+        metric("xenithium:vision_tower_host_encode", "gauge", "1 while images are encoded on the host CPU (policy host), 0 on the cards.", st.tower.encode == "host" ? 1.0 : 0.0);
+        metric("xenithium:vision_tower_host_threads", "gauge", "Threads of the CPU encode.", static_cast<double>(st.tower.host_threads));
+        metric("xenithium:vision_tower_host_weight_bytes", "gauge", "Host RAM the CPU encode's fp32 weights take now (0 until the first CPU encode, and after the policy leaves host).",
+               static_cast<double>(st.tower.host_weight_bytes));
         metric("xenithium:vision_tower_bytes_per_card", "gauge", "What the vision tower takes on each card while it is there (weights and scratch).", static_cast<double>(st.tower.bytes_per_card));
         metric("xenithium:vision_tower_promotions_total", "counter", "Times the vision tower came up to the cards.", static_cast<double>(st.tower.promotions));
         metric("xenithium:vision_tower_demotions_total", "counter", "Times the vision tower went back to host memory.", static_cast<double>(st.tower.demotions));

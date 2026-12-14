@@ -2,7 +2,7 @@
 //   core::TowerPlacement over a port of counters and a scripted clock: the tower starts in host memory, an image prompt promotes it
 //     (the KV pool gives the bytes and the reserve, the weights go up), the idle time sends it back and the KV pool returns the VRAM,
 //     a busy tower is not released, a refused promotion holds off one second and tries again, a failed upload gives the room back,
-//     policy card brings the tower up and keeps it, the setters validate, host is refused, a request that arrives while an upload is
+//     policy card brings the tower up and keeps it, the setters validate, policy host (the CPU encodes: the cards hold nothing, the encode needs no promotion, switching live in both directions, in-flight work finishing where it began), a request that arrives while an upload is
 //     under way sees the phase and gets the tower;
 //   core::BatchEngine over a stub model with a real page pool and a VRAM ledger: an image prompt waits for the tower and is served
 //     (never failed), text-only prompts never touch it, the running streams' output is the same as without it, a promotion that
@@ -49,6 +49,10 @@ struct FakePort final : core::TowerPort {
   // the card's ledger: the KV pool takes pages of `page` bytes, the tower `tower` bytes while it is up, `fixed` is everything else
   int64_t total = 1000 * kMiB, fixed = 0, page = 10 * kMiB, tower = 100 * kMiB, pages = 0, held = 0;
   bool up = false, is_busy = false, fail_upload = false;
+  bool host_on = false;  // the CPU encode switched on
+  int host_threads = 0, host_calls = 0;
+  std::string host_refuse;  // non-empty: set_host_encode(true) refuses with it
+  uint64_t host_weight = 0;
   int room_calls = 0, upload_calls = 0, release_calls = 0, back_calls = 0;
   std::atomic<bool> gate{false};  // an upload waits for it while arm_gate is set
   std::atomic<bool> arm_gate{false}, in_upload{false};
@@ -86,7 +90,87 @@ struct FakePort final : core::TowerPort {
     ++back_calls;
     pages += free() / page;
   }
+  std::string set_host_encode(bool on, int threads) override {
+    ++host_calls;
+    if (on && !host_refuse.empty()) return host_refuse;
+    host_on = on;
+    if (on) host_threads = threads, host_weight = 1800;
+    else host_weight = 0;
+    return {};
+  }
+  uint64_t host_weight_bytes() override { return host_weight; }
 };
+
+void test_placement_host() {
+  FakePort port;
+  double now = 100;
+  auto clock = [&] { return now; };
+  const int64_t pages0 = port.pages;
+  core::TowerPlacement tp(port, core::TowerOptions{.demote_idle_s = 60, .card_reserve_mib = 20}, clock);
+  // a port that cannot encode on the CPU refuses the policy and nothing changes
+  port.host_refuse = "oneDNN has no CPU engine in this process";
+  core::TowerPlacement::Outcome o = tp.set({.policy = "host"});
+  expect(!o.ok && o.reason == "policy host refused: oneDNN has no CPU engine in this process" && tp.view().policy == "dynamic" && !port.host_on && o.changes.empty(),
+         "host: refused with the port's reason, the policy and the CPU switch unchanged");
+  port.host_refuse.clear();
+  o = tp.set({.policy = "host", .host_threads = 0});
+  expect(!o.ok && o.reason.find("host_threads") != std::string::npos && !port.host_on, "host: host_threads 0 is refused (1 to 4096)");
+
+  // on the cards (a promotion under dynamic), then the switch: the tower goes back when nothing runs on it
+  expect(tp.ensure() && tp.on_card() && port.up, "host: dynamic: an image prompt promotes");
+  port.is_busy = true;
+  o = tp.set({.policy = "host", .host_threads = 6});
+  core::TowerView v = tp.view();
+  expect(o.ok && o.changes.at("policy").second == "host" && o.changes.at("host_threads").second == "6" && port.host_on && port.host_threads == 6 && v.encode == "host" && v.host_threads == 6,
+         "host: tower.set policy host accepted live (6 threads), the encode now says host");
+  tp.advance();
+  expect(tp.on_card() && port.release_calls == 0, "host: an encode still under way on the cards: the cards' copy stays");
+  expect(tp.wait_s() > 0 && tp.wait_s() <= core::TowerPlacement::kRetryS, "host: and a retry is timed");
+  port.is_busy = false;
+  now += 2;
+  tp.advance();
+  expect(!tp.on_card() && !port.up && port.release_calls == 1 && port.pages == pages0 && port.free() == 0,
+         "host: once nothing runs on it the cards' copy is released and the KV pool is whole again (the VRAM went back)");
+  expect(tp.view().place == "host" && tp.view().demotions == 1 && tp.wait_s() < 0, "host: place host, nothing timed");
+  // an image prompt under policy host: no promotion, no room asked, no upload
+  const int room0 = port.room_calls, up0 = port.upload_calls;
+  now += 1000;
+  expect(tp.ensure() && !tp.on_card() && port.room_calls == room0 && port.upload_calls == up0, "host: ensure() is true at once: no KV room, no upload, the tower stays off the cards");
+  tp.advance();
+  expect(!port.up && port.room_calls == room0, "host: advance() never promotes (idle time or not)");
+  o = tp.promote();
+  expect(!o.ok && o.reason.find("policy host") != std::string::npos && !port.up, "host: tower.promote under policy host is refused");
+  o = tp.demote();
+  expect(!o.ok, "host: tower.demote has nothing to move (already off the cards)");
+  // threads
+  o = tp.set({.host_threads = 12});
+  expect(o.ok && o.changes.size() == 1 && o.changes.at("host_threads").second == "12" && port.host_threads == 12 && tp.view().policy == "host", "host: host_threads set live");
+  // back to card: the CPU encode off, the cards' copy comes up
+  o = tp.set({.policy = "card"});
+  expect(o.ok && !port.host_on && tp.view().encode == "card", "host: policy card switches the CPU encode off");
+  tp.advance();
+  expect(tp.on_card() && port.up, "host: and brings the tower to the cards");
+  // to host again, from the cards, and from dynamic to host with the tower off the cards
+  o = tp.set({.policy = "host"});
+  tp.advance();
+  expect(o.ok && !tp.on_card() && port.pages == pages0, "host: card -> host: released at once (nothing under way), the pool whole");
+  o = tp.set({.policy = "dynamic"});
+  expect(o.ok && !port.host_on && !tp.on_card(), "host: host -> dynamic: stays off the cards until an image prompt");
+  expect(tp.ensure() && tp.on_card(), "host: and the next image prompt promotes");
+  tp.set({.policy = "host"});
+  tp.advance();
+
+  // started with policy host
+  FakePort port2;
+  core::TowerPlacement tp2(port2, core::TowerOptions{.policy = "host", .host_threads = 5}, clock);
+  expect(port2.host_on && port2.host_threads == 5 && tp2.view().policy == "host" && tp2.view().encode == "host" && tp2.view().host_weight_bytes == 1800 && !tp2.on_card(),
+         "host: a start with policy host switches the CPU encode on (5 threads), the tower off the cards");
+  FakePort port3;
+  port3.host_refuse = "no pinned host copy";
+  core::TowerPlacement tp3(port3, core::TowerOptions{.policy = "host"}, clock);
+  expect(tp3.view().policy == "dynamic" && tp3.view().encode == "card" && tp3.view().last_error == "no pinned host copy" && !port3.host_on,
+         "host: a start with policy host that the model cannot do falls back to dynamic, the reason in last_error");
+}
 
 void test_placement() {
   FakePort port;
@@ -158,9 +242,11 @@ void test_placement() {
 
   // the setters
   core::TowerPlacement::Outcome o = tp.set({.policy = "host"});
-  expect(!o.ok && o.reason.find("policy host is not in this engine") != std::string::npos && tp.view().policy == "dynamic", "placement: policy host is refused with the reason, nothing changed");
+  expect(o.ok && port.host_on && tp.view().policy == "host", "placement: policy host is accepted when the model can encode on the CPU");
+  tp.set({.policy = "dynamic"});
+  expect(!port.host_on && tp.view().policy == "dynamic", "placement: and the CPU encode is switched off again with it");
   o = tp.set({.policy = "wherever"});
-  expect(!o.ok && o.reason.find("one of [dynamic, card]") != std::string::npos, "placement: an unknown policy is refused");
+  expect(!o.ok && o.reason.find("one of [dynamic, card, host]") != std::string::npos, "placement: an unknown policy is refused");
   o = tp.set({.policy = "dynamic", .demote_idle_s = 30, .card_reserve_mib = 40});
   expect(o.ok && o.changes.size() == 2 && o.changes.at("demote_idle_s").second == "30" && o.changes.at("card_reserve_mib").second == "40" && tp.view().demote_idle_s == 30,
          "placement: demote_idle_s and card_reserve_mib are set, the changes listed (the policy was already dynamic: not listed)");
@@ -293,12 +379,13 @@ class ImageModel final : public core::StepModel {
     if (todo_.empty()) return false;
     if (in_pend_) ++errors;
     in_pend_ = true;
+    pend_host_ = host_on_;  // where this encode runs is chosen when it begins
     left_ = img_units * static_cast<int>(todo_.size());
     return true;
   }
   bool prefill_inputs_advance(double budget_ms) override {
     if (!in_pend_) return ++errors, true;
-    if (!on_card_) ++errors;  // an encode with the tower off the cards: what the engine must never do
+    if (!pend_host_ && !on_card_) ++errors;  // a card encode with the tower off the cards: what the engine must never do
     ++parts;
     const int units = budget_ms <= 0 ? left_ : std::clamp(static_cast<int>(budget_ms * 1000 / std::max(img_unit_us, 1)), 1, left_);
     std::this_thread::sleep_for(std::chrono::microseconds(img_unit_us * units));
@@ -308,6 +395,7 @@ class ImageModel final : public core::StepModel {
     todo_.clear();
     in_pend_ = false;
     ++encodes;
+    ++(pend_host_ ? host_encodes : card_encodes);
     return true;
   }
   void prefill_inputs_abort() override {
@@ -319,7 +407,15 @@ class ImageModel final : public core::StepModel {
       if (t[j] >= kVocab && !encoded_.count(t[j])) return true;
     return false;
   }
-  TowerFacts tower_facts() const override { return {true, on_card_, static_cast<uint64_t>(tower_bytes), static_cast<uint64_t>(tower_bytes)}; }
+  TowerFacts tower_facts() const override {
+    return {true, on_card_, static_cast<uint64_t>(tower_bytes), static_cast<uint64_t>(tower_bytes), host_on_ ? uint64_t{1800} : uint64_t{0}};
+  }
+  std::string tower_set_host_encode(bool on, int threads) override {
+    if (on && !host_refuse.empty()) return host_refuse;
+    host_on_ = on;
+    if (on) host_threads = threads;
+    return {};
+  }
   bool tower_busy() const override { return in_pend_; }
   std::string tower_upload() override {
     if (on_card_) ++errors;
@@ -333,7 +429,7 @@ class ImageModel final : public core::StepModel {
     return {};
   }
   void tower_release() override {
-    if (!on_card_) ++errors;
+    if (!on_card_ || in_pend_) ++errors;  // released with an encode under way (a card encode begun before the switch must finish first)
     on_card_ = false;
     ++releases;
   }
@@ -341,7 +437,10 @@ class ImageModel final : public core::StepModel {
   KvPages kvp_;
   static constexpr int64_t page_bytes = 16 * kMiB, tower_bytes = 160 * kMiB;
   std::atomic<bool> on_card_{false};
-  std::atomic<int> errors{0}, uploads{0}, releases{0}, parts{0}, encodes{0};
+  std::atomic<int> errors{0}, uploads{0}, releases{0}, parts{0}, encodes{0}, host_encodes{0}, card_encodes{0};
+  std::atomic<bool> host_on_{false};
+  std::atomic<int> host_threads{0};
+  std::string host_refuse;
   int step_ms = 2, img_units = 4, img_unit_us = 1000;
   std::atomic<bool> upload_gate_armed{false}, upload_gate{false}, upload_in{false};
 
@@ -354,6 +453,7 @@ class ImageModel final : public core::StepModel {
   std::set<int32_t> encoded_;
   std::vector<int32_t> todo_;
   std::atomic<bool> in_pend_{false};
+  bool pend_host_ = false;
   int left_ = 0;
 };
 
@@ -475,12 +575,14 @@ void test_engine() {
   r = e.tower_op(ask);
   expect(!r.ok && r.reason.find("on the accelerators") != std::string::npos, "engine: tower.promote twice: refused");
 
-  // tower.set: policy card keeps it, host is refused
+  // tower.set: a model that cannot encode on the CPU refuses host with its reason; policy card keeps it
   core::Engine::TowerAsk set;
   set.op = core::Engine::TowerAsk::Op::set;
   set.policy = "host";
+  m.host_refuse = "oneDNN has no CPU engine in this process";
   r = e.tower_op(set);
-  expect(!r.ok && r.reason.find("policy host") != std::string::npos, "engine: tower.set policy host is refused");
+  expect(!r.ok && r.reason == "policy host refused: oneDNN has no CPU engine in this process" && e.stats().tower.policy == "dynamic", "engine: tower.set policy host is refused with the model's reason");
+  m.host_refuse.clear();
   set.policy = "card";
   r = e.tower_op(set);
   expect(r.ok && r.changes.count("policy") && e.stats().tower.policy == "card", "engine: tower.set policy card");
@@ -493,6 +595,85 @@ void test_engine() {
          "engine: policy dynamic with demote_idle_s 0.2: it goes back and the pool is whole again");
   e.stop();
   expect(m.errors == 0, "engine: no model error over the whole run (" + std::to_string(m.errors.load()) + ")");
+}
+
+// policy host over the engine: the CPU encodes, the cards hold nothing, the switches are live and in-flight work finishes where it began
+void test_engine_host() {
+  ImageModel m(56);
+  core::BatchConfig bc = bcfg(3600);
+  bc.tower_policy = "host";
+  bc.tower_host_threads = 3;
+  core::BatchEngine e(m, bc);
+  Collect sink;
+  core::Stats st = e.stats();
+  expect(st.tower.present && st.tower.policy == "host" && st.tower.encode == "host" && st.tower.place == "host" && st.tower.host_threads == 3 && m.host_on_ && m.host_threads == 3 && !m.on_card_,
+         "engine host: a start with policy host: the CPU encode on with 3 threads, the tower off the cards");
+  e.start(&sink);
+  e.submit(1, text_prompt(300), greedy(20));
+  expect(sink.wait({1}) && m.uploads == 0 && e.stats().kv_pool_tokens == 56 * kPage, "engine host: a text prompt: nothing moves");
+
+  // an image prompt: no promotion, no shrink of the KV pool, no upload; the encode runs on the CPU
+  e.submit(2, image_prompt(300, 0), greedy(20));
+  expect(sink.wait({2}) && sink.out[2].size() == 20, "engine host: an image prompt is served");
+  st = e.stats();
+  expect(m.host_encodes == 1 && m.card_encodes == 0 && m.uploads == 0 && st.tower.promotions == 0 && st.kv_pool_tokens == 56 * kPage && m.errors == 0,
+         "engine host: encoded on the CPU, no upload, no promotion, the KV pool still 56 pages (the tower's VRAM was never taken)");
+  expect(st.tower.host_weight_bytes == 1800, "engine host: the stats carry the CPU encode's weight bytes");
+
+  // switch to the cards live: the next image promotes (the pool gives its 18 pages) and is encoded there
+  core::Engine::TowerAsk set;
+  set.op = core::Engine::TowerAsk::Op::set;
+  set.policy = "card";
+  core::Engine::TowerResult r = e.tower_op(set);
+  expect(r.ok && !m.host_on_ && wait_for([&] { return m.on_card_.load(); }, 5), "engine host: tower.set policy card: the CPU encode off, the tower comes to the cards");
+  e.submit(3, image_prompt(300, 8), greedy(10));
+  expect(sink.wait({3}) && m.card_encodes == 1 && m.host_encodes == 1 && m.errors == 0, "engine host: the next image is encoded on the cards");
+  expect(e.stats().kv_pool_tokens == (56 - 18) * kPage, "engine host: with the tower on the cards the KV pool gave its 18 pages");
+
+  // and back to host while idle: the cards' copy goes back, the pool is whole
+  set.policy = "host";
+  r = e.tower_op(set);
+  expect(r.ok && r.changes.count("policy") && m.host_on_, "engine host: tower.set policy host from the cards");
+  expect(wait_for([&] { return !m.on_card_; }, 6) && wait_for([&] { return e.stats().kv_pool_tokens == 56 * kPage; }, 3) && m.vram_free_bytes() == 0,
+         "engine host: the cards' copy is released and the KV pool is back at 56 pages (free 0)");
+  e.submit(4, image_prompt(300, 16), greedy(10));
+  expect(sink.wait({4}) && m.host_encodes == 2 && m.uploads == 1 && m.errors == 0, "engine host: the next image is encoded on the CPU again, no second upload");
+  expect(e.stats().tower.promotions == 1 && e.stats().tower.demotions == 1, "engine host: one promotion and one demotion over the whole run");
+  // tower.promote is refused under host
+  core::Engine::TowerAsk pr;
+  pr.op = core::Engine::TowerAsk::Op::promote;
+  r = e.tower_op(pr);
+  expect(!r.ok && r.reason.find("policy host") != std::string::npos && !m.on_card_, "engine host: tower.promote under policy host is refused");
+  // threads live
+  set = {};
+  set.op = core::Engine::TowerAsk::Op::set;
+  set.host_threads = 7;
+  r = e.tower_op(set);
+  expect(r.ok && m.host_threads == 7 && e.stats().tower.host_threads == 7, "engine host: tower.set host_threads 7");
+  e.stop();
+  expect(m.errors == 0, "engine host: no model error over the whole run (" + std::to_string(m.errors.load()) + ")");
+}
+
+// an encode begun on the cards finishes on the cards when the policy is switched to host in the middle of it
+void test_engine_host_inflight() {
+  ImageModel m(56);
+  m.img_units = 60;  // a long encode: about 60 ms of parts
+  core::BatchEngine e(m, bcfg(3600));
+  Collect sink;
+  e.start(&sink);
+  e.submit(1, image_prompt(300, 0), greedy(10));
+  expect(wait_for([&] { return m.on_card_ && m.parts > 0; }, 5), "inflight: the image prompt promoted the tower and its encode is under way on the cards");
+  core::Engine::TowerAsk set;
+  set.op = core::Engine::TowerAsk::Op::set;
+  set.policy = "host";
+  const core::Engine::TowerResult r = e.tower_op(set);
+  expect(r.ok && m.host_on_, "inflight: tower.set policy host while it runs: accepted");
+  expect(sink.wait({1}) && m.card_encodes == 1 && m.host_encodes == 0 && m.errors == 0, "inflight: the encode finished on the cards, the prompt is served");
+  expect(wait_for([&] { return !m.on_card_; }, 6) && wait_for([&] { return e.stats().kv_pool_tokens == 56 * kPage; }, 3) && m.errors == 0,
+         "inflight: after it ended the cards' copy was released (never during it) and the pool is whole");
+  e.submit(2, image_prompt(300, 8), greedy(10));
+  expect(sink.wait({2}) && m.host_encodes == 1 && m.uploads == 1 && m.errors == 0, "inflight: the next image encodes on the CPU");
+  e.stop();
 }
 
 void test_engine_held() {
@@ -598,7 +779,10 @@ void test_engine_fixed() {
 
 int main() {
   test_placement();
+  test_placement_host();
   test_engine();
+  test_engine_host();
+  test_engine_host_inflight();
   test_engine_held();
   test_engine_stream_beside();
   test_engine_upload_gate();

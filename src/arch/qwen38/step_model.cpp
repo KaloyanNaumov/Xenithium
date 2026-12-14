@@ -79,7 +79,7 @@ bool StepModelAdapter::prefill_inputs_advance(double budget_ms) { return !m_.vis
 
 StepModelAdapter::TowerFacts StepModelAdapter::tower_facts() const {
   const VisionStore *v = m_.vision();
-  return v && v->tower_dynamic() ? TowerFacts{true, v->tower_resident(), v->tower_bytes(), v->tower_host_bytes()} : TowerFacts{};
+  return v && v->tower_dynamic() ? TowerFacts{true, v->tower_resident(), v->tower_bytes(), v->tower_host_bytes(), v->host_weight_bytes()} : TowerFacts{};
 }
 
 bool StepModelAdapter::tower_busy() const { return m_.vision() && m_.vision()->tower_busy(); }
@@ -87,6 +87,10 @@ bool StepModelAdapter::tower_busy() const { return m_.vision() && m_.vision()->t
 bool StepModelAdapter::prefill_inputs_need_tower(const int32_t *tokens, int n) { return m_.vision() && m_.vision()->needs_encode(tokens, n); }
 
 std::string StepModelAdapter::tower_upload() { return m_.vision() ? m_.vision()->upload_tower() : "no vision tower"; }
+
+std::string StepModelAdapter::tower_set_host_encode(bool on, int threads) {
+  return m_.vision() ? m_.vision()->set_host_encode(on, threads) : "no vision tower";
+}
 
 void StepModelAdapter::tower_release() {
   if (m_.vision()) (void)m_.vision()->release_tower();

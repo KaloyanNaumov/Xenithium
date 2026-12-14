@@ -4,7 +4,11 @@
 #include <chrono>
 #include <cmath>
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include <format>
 #include <stdexcept>
 
@@ -16,6 +20,7 @@
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/util/video.hpp"
 
 namespace xenithium::serve {
@@ -300,7 +305,9 @@ class VisionHook final : public server::MediaHook {
   int64_t max_pixels() const override { return st_.max_pixels; }
   std::optional<Stats> stats() const override {
     const arch::VisionStore::Stats s = st_.stats();
-    return Stats{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host};
+    Stats r{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host};
+    for (int i = 0; i < 2; ++i) r.placed[i] = {.encoded = s.placed[i].encoded, .encode_ms = s.placed[i].encode_ms, .build_ms = s.placed[i].build_ms};
+    return r;
   }
 
  private:
@@ -331,10 +338,45 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   return v;
 }
 
+int vision_tower_threads(const Options &o, int cards) {
+  if (o.vision_tower_threads > 0) return o.vision_tower_threads;
+  const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  const int moe = o.moe_cpu != "off" ? o.moe_cpu_threads * std::max(cards, 1) : 0;
+  return std::max(1, hw - moe - std::max(1, o.sample_threads) - 1);
+}
+
+std::string point_opencl_at_cpu_runtime() {
+  namespace fs = std::filesystem;
+  if (util::env_value("OCL_ICD_FILENAMES") || util::env_value("OCL_ICD_VENDORS")) return {};
+  std::error_code ec;
+  for (const auto &e : fs::directory_iterator("/etc/OpenCL/vendors", ec)) {  // a registered ICD for the CPU runtime: leave it
+    std::ifstream f(e.path());
+    std::string line;
+    while (std::getline(f, line))
+      if (line.find("intelocl") != std::string::npos) return {};
+  }
+  const char *ld = util::env_value("LD_LIBRARY_PATH");
+  std::string dirs = ld ? ld : "";
+  for (size_t at = 0; at <= dirs.size();) {
+    const size_t end = std::min(dirs.find(':', at), dirs.size());
+    const fs::path lib = fs::path(dirs.substr(at, end - at)) / "libintelocl.so";
+    if (end > at && fs::exists(lib, ec)) {
+      setenv("OCL_ICD_FILENAMES", lib.c_str(), 0);
+      return lib.string();
+    }
+    at = end + 1;
+  }
+  return {};
+}
+
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab) {
   const auto t0 = std::chrono::steady_clock::now();
   const auto ck = model::Checkpoint::open(o.model_dir);
-  const bool dynamic = o.vision_tower == "dynamic";
+  const bool host = o.vision_tower == "host";
+  const bool dynamic = o.vision_tower == "dynamic" || host;  // both keep the weights in pinned host memory and hold the cards' copy only while needed
+  if (host)
+    if (const std::string why = arch::VisionTower::host_probe(); !why.empty())
+      throw std::runtime_error("--vision-tower host: " + why);
   auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0, .keep_host = dynamic});
   auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
   store->max_pixels = o.vision_max_pixels;
@@ -345,8 +387,17 @@ std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, co
     // commit (which runs after this load).
     const size_t per_card = store->tower_bytes();
     if (const std::string err = store->release_tower(); !err.empty()) throw std::runtime_error("vision tower: --vision-tower dynamic could not release the load's copy: " + err);
-    std::fprintf(stderr, "server: vision tower dynamic: off the cards (%.3f GiB per card back to the KV pool), %.3f GiB in pinned host memory; an image prompt brings it up\n",
-                 static_cast<double>(per_card) / 1073741824.0, static_cast<double>(store->tower_host_bytes()) / 1073741824.0);
+    if (host) {
+      // --vision-tower host: the CPU tower is made now (the fp32 weights, oneDNN's engine), so a start that cannot encode on the CPU fails here and not at the first image.
+      const int threads = vision_tower_threads(o, static_cast<int>(fab.size()));
+      if (const std::string err = store->set_host_encode(true, threads, true); !err.empty()) throw std::runtime_error("--vision-tower host: " + err);
+      std::fprintf(stderr, "server: vision tower host: off the cards (%.3f GiB per card back to the KV pool), the CPU encodes on %d threads (%.3f GiB pinned + %.3f GiB fp32 in host memory)\n",
+                   static_cast<double>(per_card) / 1073741824.0, threads, static_cast<double>(store->tower_host_bytes()) / 1073741824.0,
+                   static_cast<double>(store->host_weight_bytes()) / 1073741824.0);
+    } else {
+      std::fprintf(stderr, "server: vision tower dynamic: off the cards (%.3f GiB per card back to the KV pool), %.3f GiB in pinned host memory; an image prompt brings it up\n",
+                   static_cast<double>(per_card) / 1073741824.0, static_cast<double>(store->tower_host_bytes()) / 1073741824.0);
+    }
   }
   return store;
 }

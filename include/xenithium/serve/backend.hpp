@@ -124,6 +124,13 @@ struct VisionPlan {
 VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards);
 // The tower + store of a plan on the fabric (after the model loaded), the store's cap set, the load line logged.
 std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab);
+// The CPU threads the vision tower encodes on (--vision-tower-threads; 0 = the host's threads minus the ones the engine uses: the sampler's, the
+// engine thread, and the MoE CPU path's `moe_cpu_threads` per card when it is on), at least 1.
+int vision_tower_threads(const Options &o, int cards);
+// --vision-tower host|dynamic: oneDNN's CPU engine is a SYCL CPU device, the OpenCL CPU runtime of the oneAPI compiler (libintelocl.so). When no
+// OpenCL ICD for it is registered (a file in /etc/OpenCL/vendors naming it, OCL_ICD_FILENAMES, OCL_ICD_VENDORS), name the copy beside the compiler's
+// libraries (the first directory of LD_LIBRARY_PATH that has it). Before any SYCL platform is listed; "" or what it set.
+std::string point_opencl_at_cpu_runtime();
 
 // The MediaHook over an arch's VisionStore: the image processor (model:preprocess at the store's max_pixels)
 // on the server's prepare thread, then the store's registration (400 for an image the rows can never hold, 503 while

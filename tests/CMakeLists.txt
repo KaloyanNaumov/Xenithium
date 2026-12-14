@@ -20,6 +20,16 @@ xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA 
 xenithium_test(ple-host LIBS xenithium_model)
 xenithium_test(kv-sizing LIBS xenithium_model xenithium_rt)  # the extensible KV pool: sizing under --gpu-memory-utilization from scripted free memory, the override, the usage accounting, vLLM's boot line and vllm:cache_config_info, the virtual memory region (host backend), the page pool growing in place
 xenithium_test(kv-resize-host TIMEOUT 120 LIBS xenithium_serve xenithium_model xenithium_rt)  # the extensible KV pool the vLLM way: util 1.0 sizing on a TP2 card (KV lending is not an input), the resize plan, KvPages::shrink, VmmRegion::release over whole chunks, the lend layout cut again for a moved pool, the grow / shrink protocol over the real pieces, BatchEngine::kv_resize between steps over a stub model with a real page pool
+# the vision tower on the host CPU (--vision-tower host): oneDNN's CPU engine, fp32, against the exact tower and the cards' bf16 pipeline. oneDNN here
+# runs its CPU engine on a SYCL CPU device, and its startup hangs without /proc and /sys (the build chroot has neither): the gate skips there, before the
+# binary starts.
+add_executable(xenithium-test-vision-tower-cpu test_vision_tower_cpu.cpp)
+xenithium_host(xenithium-test-vision-tower-cpu)
+target_link_libraries(xenithium-test-vision-tower-cpu PRIVATE xenithium_pack xenithium_kernels_xl)
+target_include_directories(xenithium-test-vision-tower-cpu PRIVATE ${XENITHIUM_DNNL_INCLUDE})
+add_test(NAME vision-tower-cpu COMMAND sh -c "if [ -e /proc/cpuinfo ] && [ -d /sys/devices/system/cpu/cpu0/topology ]; then exec $<TARGET_FILE:xenithium-test-vision-tower-cpu>; fi; echo '[SKIP] no /proc or /sys'"
+         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(vision-tower-cpu PROPERTIES LABELS host TIMEOUT 300)
 xenithium_test(vision-tower-host TIMEOUT 120 LIBS xenithium_serve xenithium_model xenithium_rt)  # the vision tower's placement (--vision-tower dynamic): core::TowerPlacement over counters (promote on an image prompt, the idle release, the KV pool's room taken and given back, the hold-off, a failed upload, the setters), BatchEngine over a stub model with a real page pool and a VRAM ledger (image prompts wait and are served, a pool held by running requests, the streams beside, a request during an upload, a fixed pool)
 xenithium_test(kv-spill-host LIBS xenithium_model)  # the KV offload store: save -> give up RAM -> byte-identical reload, the byte cap, the atomic .tmp + fsync + rename write, a restart over the directory
 xenithium_test(kv-spill-async-host LIBS xenithium_model Threads::Threads)  # the batched KV-image copy plan, the slice-by-8 CRC, the background record writer, the persisted index

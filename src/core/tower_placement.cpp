@@ -30,6 +30,15 @@ TowerPlacement::TowerPlacement(TowerPort &port, TowerOptions opts, std::function
   v_.host_bytes = port_.host_bytes();
   v_.place = on_card_ ? "card" : "host";
   last_use_ = clock_();
+  if (opts_.policy == "host") {  // started with --vision-tower host: the CPU encodes
+    const std::string err = port_.set_host_encode(true, opts_.host_threads);
+    if (!err.empty()) {
+      std::fprintf(stderr, "tower: policy host refused at start (%s): the tower is dynamic instead\n", err.c_str());
+      v_.last_error = err;
+      opts_.policy = "dynamic";
+    }
+  }
+  publish_locked();
 }
 
 void TowerPlacement::publish_locked() {
@@ -37,11 +46,14 @@ void TowerPlacement::publish_locked() {
   v_.policy = opts_.policy;
   v_.demote_idle_s = opts_.demote_idle_s;
   v_.card_reserve_mib = opts_.card_reserve_mib;
+  v_.encode = opts_.policy == "host" ? "host" : "card";
+  v_.host_threads = opts_.host_threads;
 }
 
 TowerView TowerPlacement::view() const {
   std::lock_guard<std::mutex> lk(mu_);
   TowerView v = v_;
+  v.host_weight_bytes = port_.host_weight_bytes();
   v.idle_s = on_card_ ? std::max(0.0, clock_() - last_use_) : 0.0;
   return v;
 }
@@ -119,6 +131,7 @@ bool TowerPlacement::ensure() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     last_use_ = clock_();
+    if (opts_.policy == "host") return true;  // the CPU encodes: nothing to bring up
     if (on_card_) return true;
     if (clock_() < hold_until_) return false;
   }
@@ -126,16 +139,21 @@ bool TowerPlacement::ensure() {
 }
 
 void TowerPlacement::advance() {
-  bool up = false, down = false;
+  bool up = false, down = false, host = false;
   double idle = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     const double now = clock_();
     if (!on_card_ && opts_.policy == "card" && now >= hold_until_) up = true;
     if (on_card_ && opts_.policy == "dynamic" && now - last_use_ >= opts_.demote_idle_s) down = true, idle = now - last_use_;
+    if (on_card_ && opts_.policy == "host" && now >= hold_until_) down = host = true;
   }
   if (up) promote_now("policy card");
-  else if (down && !port_.busy()) demote_now("no image for " + num(std::round(idle)) + " s");
+  else if (down && !port_.busy()) demote_now(host ? "policy host" : "no image for " + num(std::round(idle)) + " s");
+  else if (down && host) {  // an encode still runs on the cards: look again in a moment, not every loop
+    std::lock_guard<std::mutex> lk(mu_);
+    hold_until_ = clock_() + kRetryS;
+  }
 }
 
 double TowerPlacement::wait_s() const {
@@ -143,6 +161,7 @@ double TowerPlacement::wait_s() const {
   const double now = clock_();
   if (!on_card_ && opts_.policy == "card") return std::max(0.0, hold_until_ - now);
   if (on_card_ && opts_.policy == "dynamic") return std::max(0.0, last_use_ + opts_.demote_idle_s - now);
+  if (on_card_ && opts_.policy == "host") return kRetryS;  // the cards' copy goes back once the encodes begun on it end
   return -1;
 }
 
@@ -150,25 +169,36 @@ TowerPlacement::Outcome TowerPlacement::set(const Set &s) {
   Outcome o;
   std::lock_guard<std::mutex> lk(mu_);
   std::string policy = s.policy.empty() ? opts_.policy : s.policy;
-  if (policy == "host") {
-    o.reason = "policy host is not in this engine: the tower has no CPU encode path (an image takes seconds on the host's cores against about a second on the cards); "
-               "dynamic frees the cards' copy while no image arrives";
-    return o;
-  }
-  if (policy != "dynamic" && policy != "card") {
-    o.reason = "policy must be one of [dynamic, card], got '" + policy + "'";
+  if (policy != "dynamic" && policy != "card" && policy != "host") {
+    o.reason = "policy must be one of [dynamic, card, host], got '" + policy + "'";
     return o;
   }
   if (s.demote_idle_s >= 0 && !std::isfinite(s.demote_idle_s)) {
     o.reason = "demote_idle_s must be a number >= 0";
     return o;
   }
+  if (s.host_threads == 0 || s.host_threads > 4096) {
+    o.reason = "host_threads must be an integer from 1 to 4096";
+    return o;
+  }
   const double idle = s.demote_idle_s >= 0 ? s.demote_idle_s : opts_.demote_idle_s;
   const int reserve = s.card_reserve_mib >= 0 ? s.card_reserve_mib : opts_.card_reserve_mib;
+  const int threads = s.host_threads > 0 ? s.host_threads : opts_.host_threads;
+  // The CPU encode is switched on the model first: a refusal (no oneDNN CPU engine in the process, no pinned host copy) leaves everything as it was.
+  if (policy == "host") {
+    if (const std::string err = port_.set_host_encode(true, threads); !err.empty()) {
+      o.reason = "policy host refused: " + err;
+      return o;
+    }
+  } else if (opts_.policy == "host") {
+    (void)port_.set_host_encode(false, threads);  // later images encode on the cards (a promotion first); the CPU encodes under way finish
+  }
   if (policy != opts_.policy) o.changes["policy"] = {opts_.policy, policy};
   if (idle != opts_.demote_idle_s) o.changes["demote_idle_s"] = {num(opts_.demote_idle_s), num(idle)};
   if (reserve != opts_.card_reserve_mib) o.changes["card_reserve_mib"] = {std::to_string(opts_.card_reserve_mib), std::to_string(reserve)};
-  opts_.policy = policy, opts_.demote_idle_s = idle, opts_.card_reserve_mib = reserve;
+  if (threads != opts_.host_threads) o.changes["host_threads"] = {std::to_string(opts_.host_threads), std::to_string(threads)};
+  if (policy != "host" && policy != opts_.policy) hold_until_ = 0;  // a promotion refused earlier does not hold a new policy off
+  opts_.policy = policy, opts_.demote_idle_s = idle, opts_.card_reserve_mib = reserve, opts_.host_threads = threads;
   if (!o.changes.empty()) last_use_ = clock_();  // a new idle time counts from now, not from a use long past
   publish_locked();
   o.ok = true;
@@ -177,6 +207,13 @@ TowerPlacement::Outcome TowerPlacement::set(const Set &s) {
 
 TowerPlacement::Outcome TowerPlacement::promote() {
   Outcome o;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (opts_.policy == "host") {
+      o.reason = "the tower has policy host: the CPU encodes and nothing would use the cards' copy; set the policy dynamic or card first";
+      return o;
+    }
+  }
   if (on_card()) {
     o.reason = "the tower is on the accelerators";
     return o;
