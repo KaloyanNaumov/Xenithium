@@ -249,7 +249,7 @@ bool Model::pf_overlap_ok() const {
   if (!dec_overlap_ || !pf_run_) return false;
   const PfRun &R = *pf_run_;
   if (!ms_.shape.tp) return false;                                        // the EP2 path runs decode kernels on the step's scratch
-  if (pf_prof_env() != nullptr || pf_trace_ || calib_cap_ || calib_hook_) return false;  // the diagnostics wait and read between the layers
+  if (pf_mode_now() != 0 || pf_trace_ || calib_cap_ || calib_hook_) return false;  // the diagnostics wait and read between the layers
   if (R.fetch) return false;                                              // the layer-ahead fetch steers the side queue and the tables between parts
   if (opt_.prefill_graphs && R.m < kPfGraphMaxRows) return false;         // a prompt-call graph's replay keeps its own waits
   return true;
