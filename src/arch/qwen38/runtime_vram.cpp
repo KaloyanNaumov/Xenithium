@@ -180,7 +180,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
     z.moe_hq = k::moe_h_elems(msh);
     z.moe_hs = k::moe_hs_elems(msh) * 4;
   }
-  if (card == 0 && reads_counted(opt)) z.hits = L * static_cast<size_t>(cfg.experts) * 4;
+  if (card == 0 && reads_counted(opt)) z.hits = 2 * L * static_cast<size_t>(cfg.experts) * 4;  // decode picks, then prompt-call picks
   // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
   z.gdn_core = R8 * static_cast<size_t>(gsh.val_w()) * 2;
   z.gdn_partial = R8 * H * 4;

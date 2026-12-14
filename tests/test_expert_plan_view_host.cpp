@@ -77,6 +77,9 @@ int main() {
   p->curve = {{0, 0.0}, {4, 0.8}, {8, 1.0}};
   p->hot_for_95 = 6, p->hot_for_99 = 7;
   p->round_moves = 3, p->round_bytes = 3 * 786432, p->rounds = 41;
+  p->decode_weight = 1, p->prefill_weight = 0.01;
+  p->reads_decode = 400, p->reads_prefill = 834.5, p->hit_ratio_decode = 0.9, p->hit_ratio_prefill = 0.5;
+  p->decode_reads_total = 5000, p->prefill_reads_total = 900000, p->paused = true, p->deferred_prefill = 7;
   p->state_path = "/x/hot-rank.xrc", p->state_loaded = true, p->state_saves = 5, p->state_age_s = 12.5;
   p->loads = {5, 4, 3, 2, 1, 0, 0, 7};
   p->hot = {1, 1, 1, 0, 0, 0, 0, 1};
@@ -93,7 +96,14 @@ int main() {
                             "xenithium:expert_round_bytes", "xenithium:expert_state_age_seconds"};
     for (const char *g : gauges) CHECK(m.type.count(g) && m.type.at(g) == "gauge", "%s is a gauge", g);
     CHECK(m.type.count("xenithium:expert_state_saves_total") && m.type.at("xenithium:expert_state_saves_total") == "counter", "saves is a counter named _total");
-    CHECK(m.type.size() == 12, "exactly 12 series, got %zu", m.type.size());
+    CHECK(m.type.size() == 18, "exactly 18 series, got %zu", m.type.size());
+    CHECK(m.sample.at("xenithium:expert_phase_hot_hit_ratio{model_name=\"m\",phase=\"prefill\"}") == "0.5", "the prompt calls' hit ratio carries the phase label");
+    CHECK(m.sample.at("xenithium:expert_phase_hot_hit_ratio{model_name=\"m\",phase=\"decode\"}") == "0.9", "the decode hit ratio");
+    CHECK(m.sample.at("xenithium:expert_reads_total{model_name=\"m\",phase=\"prefill\"}") == "900000", "reads counted, whole");
+    CHECK(m.sample.at("xenithium:expert_load_weight{model_name=\"m\",phase=\"prefill\"}") == "0.01", "the prefill weight");
+    CHECK(m.sample.at("xenithium:expert_planner_paused{model_name=\"m\"}") == "1", "paused");
+    CHECK(m.sample.at("xenithium:expert_rounds_deferred_prefill_total{model_name=\"m\"}") == "7", "rounds put off for a prompt call");
+    CHECK(m.type.at("xenithium:expert_reads_total") == "counter" && m.type.at("xenithium:expert_planner_paused") == "gauge", "types of the new series");
     CHECK(m.sample.at("xenithium:expert_hot_hit_ratio{model_name=\"m\"}") == "0.75", "hit ratio value");
     CHECK(m.sample.at("xenithium:expert_hot_hit_ratio_best{model_name=\"m\"}") == "0.8", "best value");
     CHECK(m.sample.at("xenithium:expert_layer_hot_hit_ratio{model_name=\"m\",layer=\"1\"}") == "0.5", "a layer's hit ratio carries the layer label");
@@ -125,6 +135,10 @@ int main() {
     CHECK(o.get("curve") && o.get("curve")->arr.size() == 3, "the curve");
     CHECK(pl && pl->get("rounds")->num == 41 && pl->get("swaps_total")->num == 9 && pl->get("deferred_total")->num == 2, "planner block takes the exchange's totals");
     CHECK(st_ && st_->get("saves")->num == 5 && st_->get("seeded_from_file")->b && st_->get("age_s")->num == 12.5, "state block");
+    const json::Value *ph = o.get("phases");
+    CHECK(ph && ph->get("prefill_weight")->num == 0.01 && ph->get("hit_ratio_prefill")->num == 0.5 && ph->get("prefill_reads_total")->num == 900000, "phases block");
+    CHECK(pl->get("paused")->b && pl->get("deferred_prefill_total")->num == 7, "planner block: paused, rounds put off for a prompt call");
+    CHECK(o.get("window")->get("reads_prefill")->num == 834.5, "window reads per phase");
     CHECK(!o.get("detail"), "no detail unless asked");
     const std::string text = json::dump(o);
     json::Value back;

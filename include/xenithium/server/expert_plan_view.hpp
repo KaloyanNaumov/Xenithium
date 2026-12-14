@@ -13,6 +13,12 @@
 //   xenithium:expert_hot_for_hit_blobs{target} gauge  hot experts (per card) that would reach this hit ratio (0.95, 0.99)
 //   xenithium:expert_round_moves               gauge  swaps in the last round that moved experts
 //   xenithium:expert_round_bytes               gauge  bytes one card copied in one direction in that round
+//   xenithium:expert_phase_hot_hit_ratio{phase} gauge share of the decode steps' / the prompt calls' reads that hit VRAM now
+//   xenithium:expert_phase_window_reads{phase} gauge  reads of each phase in the window (unweighted, decayed)
+//   xenithium:expert_reads_total{phase}        counter reads counted since the start (decode: one per expert per step; prefill: one per routed pick)
+//   xenithium:expert_load_weight{phase}        gauge  what the planning load multiplies each phase by (decode_token_weight, prefill_token_weight)
+//   xenithium:expert_planner_paused            gauge  1 while no round runs and the ranking file is not rewritten
+//   xenithium:expert_rounds_deferred_prefill_total counter rounds put off because a prompt call was in flight
 //   xenithium:expert_state_saves_total         counter the ranking file's writes
 //   xenithium:expert_state_age_seconds         gauge  since the last write (absent before the first)
 // The series appear whenever the load is measured (also with the exchange off or every expert in VRAM). The movement
@@ -77,6 +83,20 @@ inline void append_expert_plan_metrics(std::string &s, const core::Stats &st, co
   line("xenithium:expert_hot_for_hit_blobs", base + "target=\"0.99\"}", num(static_cast<double>(p->hot_for_99)));
   one("xenithium:expert_round_moves", "gauge", "Swaps in the last planner round that moved experts.", static_cast<double>(p->round_moves));
   one("xenithium:expert_round_bytes", "gauge", "Bytes one card copied in one direction in the last round that moved experts.", static_cast<double>(p->round_bytes));
+  head("xenithium:expert_phase_hot_hit_ratio", "gauge", "Share of one phase's reads served by experts in VRAM now.");
+  line("xenithium:expert_phase_hot_hit_ratio", base + "phase=\"decode\"}", num(p->hit_ratio_decode));
+  line("xenithium:expert_phase_hot_hit_ratio", base + "phase=\"prefill\"}", num(p->hit_ratio_prefill));
+  head("xenithium:expert_phase_window_reads", "gauge", "Reads of one phase in the load window (unweighted, decayed).");
+  line("xenithium:expert_phase_window_reads", base + "phase=\"decode\"}", num(p->reads_decode));
+  line("xenithium:expert_phase_window_reads", base + "phase=\"prefill\"}", num(p->reads_prefill));
+  head("xenithium:expert_reads_total", "counter", "Expert reads counted since the start (decode: one per expert per step; prefill: one per routed pick of a prompt row).");
+  line("xenithium:expert_reads_total", base + "phase=\"decode\"}", num(static_cast<double>(p->decode_reads_total)));
+  line("xenithium:expert_reads_total", base + "phase=\"prefill\"}", num(static_cast<double>(p->prefill_reads_total)));
+  head("xenithium:expert_load_weight", "gauge", "What the planning load multiplies one phase's reads by.");
+  line("xenithium:expert_load_weight", base + "phase=\"decode\"}", num(p->decode_weight));
+  line("xenithium:expert_load_weight", base + "phase=\"prefill\"}", num(p->prefill_weight));
+  one("xenithium:expert_planner_paused", "gauge", "1 while the planner is paused: the load is measured, no round runs, the ranking file is kept.", p->paused ? 1 : 0);
+  one("xenithium:expert_rounds_deferred_prefill_total", "counter", "Planner rounds put off because a prompt call was in flight.", static_cast<double>(p->deferred_prefill));
   if (!p->state_path.empty()) {
     one("xenithium:expert_state_saves_total", "counter", "Writes of the ranking file (the load, for the next start).", static_cast<double>(p->state_saves));
     if (p->state_age_s >= 0) one("xenithium:expert_state_age_seconds", "gauge", "Seconds since the ranking file was last written.", p->state_age_s);
@@ -102,7 +122,17 @@ inline json::Value expert_plan_json(const core::Stats &st, bool detail) {
   w.set("steps", Value::real(p->window_steps));
   w.set("reads", Value::real(p->window_reads));
   w.set("half_life_steps", Value::real(p->half_life));
+  w.set("reads_decode", Value::real(p->reads_decode));
+  w.set("reads_prefill", Value::real(p->reads_prefill));
   o.set("window", std::move(w));
+  Value ph = Value::object();
+  ph.set("decode_weight", Value::real(p->decode_weight));
+  ph.set("prefill_weight", Value::real(p->prefill_weight));
+  ph.set("hit_ratio_decode", Value::real(p->hit_ratio_decode));
+  ph.set("hit_ratio_prefill", Value::real(p->hit_ratio_prefill));
+  ph.set("decode_reads_total", Value::integer(static_cast<int64_t>(p->decode_reads_total)));
+  ph.set("prefill_reads_total", Value::integer(static_cast<int64_t>(p->prefill_reads_total)));
+  o.set("phases", std::move(ph));
   Value hot = Value::object();
   hot.set("now", Value::integer(p->hot_now));
   hot.set("total", Value::integer(p->hot_total));
@@ -143,6 +173,8 @@ inline json::Value expert_plan_json(const core::Stats &st, bool detail) {
   r.set("last_bytes_per_card", Value::integer(static_cast<int64_t>(p->round_bytes)));
   r.set("swaps_total", Value::integer(static_cast<int64_t>(st.expert_exchange.swaps)));
   r.set("deferred_total", Value::integer(static_cast<int64_t>(st.expert_exchange.deferred)));
+  r.set("deferred_prefill_total", Value::integer(static_cast<int64_t>(p->deferred_prefill)));
+  r.set("paused", Value::boolean(p->paused));
   o.set("planner", std::move(r));
   Value sv = Value::object();
   sv.set("path", Value::string(p->state_path));

@@ -216,6 +216,37 @@ int main() {
     r.add_step(0, a, 1);
     CHECK(r.save() && near(r.scores()[0], 1), "an empty path keeps the scores in memory");
   }
+  {  // the planner's phases and a freeze: the file follows the weighted load, a restart reads it back, a frozen record stands still
+    const std::string f2 = (dir / "phases" / "hot-rank.xrc").string();
+    const size_t n = static_cast<size_t>(L) * E;
+    std::vector<double> dec(n, 0.0), pf(n, 0.0), mix(n, 0.0);
+    dec[3] = 50;                        // decode reads expert 3 of layer 0
+    pf[6] = 4096.0 * 8 / 4;             // a chunk's picks name expert 6 of layer 0
+    for (size_t i = 0; i < n; ++i) mix[i] = 1.0 * dec[i] + 0.01 * pf[i];  // the engine's combine_loads with the weights 1 / 0.01
+    std::vector<double> boot;
+    {
+      RouteRecord r(L, E, f2, 0);
+      r.add_counts(mix);
+      CHECK(r.save() && r.saves() == 1 && near(r.scores()[3], 50) && near(r.scores()[6], 0.01 * 4096 * 2), "the file follows the weighted load of both phases (%g / %g)", r.scores()[3], r.scores()[6]);
+      boot = r.scores();
+    }
+    const auto bytes = [&](const std::string &p) {
+      std::ifstream in(p, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string at_boot = bytes(f2);
+    {  // a restart: the file is read back as it was written, and the next run's placement ranks by it
+      RouteRecord r(L, E, f2, 0);
+      CHECK(r.loaded() && r.scores() == boot, "state round trip: the scores come back exactly");
+      r.set_frozen(true);  // a comparable run: pause from the start
+      r.add_counts(pf);
+      CHECK(r.save() && r.saves() == 0 && r.scores() == boot && r.pending() == 0, "frozen: counts dropped, nothing folded, nothing written");
+      CHECK(bytes(f2) == at_boot, "frozen: the file is the boot ranking, byte for byte");
+      r.set_frozen(false);
+      r.add_counts(pf);
+      CHECK(r.save() && r.saves() == 1 && r.scores()[6] > boot[6] + 100 && bytes(f2) != at_boot, "unfrozen: it records again from the scores held at the freeze");
+    }
+  }
   fs::remove_all(dir);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

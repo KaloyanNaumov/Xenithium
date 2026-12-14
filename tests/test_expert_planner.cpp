@@ -323,10 +323,78 @@ void per_card_cases() {
   CHECK(p2.card(0).flags() == p2.card(1).flags() && r2[0].moves.size() == r2[1].moves.size(), "TP2: both cards plan alike");
 }
 
+// Load from both phases, the pause, and the state across a restart: what the engine does with the two counter blocks.
+void parity_cases() {
+  EplbConfig c;
+  std::string err;
+  CHECK(parse_eplb_config("{\"decode_token_weight\":1,\"prefill_token_weight\":0.01,\"xen_pause\":true}", c, err) && c.decode_token_weight == 1 &&
+            c.prefill_token_weight == 0.01 && c.paused,
+        "the phase weights and the pause parse (%s)", err.c_str());
+  CHECK(parse_eplb_config("{}", c, err) && c.decode_token_weight < 0 && c.prefill_token_weight < 0 && !c.paused, "unset: the engine's own (decode only, as before)");
+  CHECK(!parse_eplb_config("{\"prefill_token_weight\":-1}", c, err) && has(err, "prefill_token_weight"), "a negative weight is refused");
+  CHECK(!parse_eplb_config("{\"xen_pause\":1}", c, err) && has(err, "xen_pause"), "xen_pause is a boolean");
+
+  const int L = 2, E = 8, hot_n = 3;
+  const size_t n = static_cast<size_t>(L) * E;
+  // decode reads concentrate on experts 0..2, the prompt calls' picks on 5..7 (a long document the traffic reads cold)
+  std::vector<double> dec(n, 0.0), pf(n, 0.0);
+  for (int l = 0; l < L; ++l) {
+    for (int e = 0; e < 3; ++e) dec[static_cast<size_t>(l) * E + e] = 100;
+    for (int e = 5; e < 8; ++e) pf[static_cast<size_t>(l) * E + e] = 4096.0 * 8 / 3;  // one chunk's picks
+  }
+  const std::vector<double> d_only = combine_loads(dec, 1.0, pf, 0.0);
+  CHECK(d_only == dec, "prefill weight 0: the planning load is the decode load (today's behaviour)");
+  const std::vector<double> mixed = combine_loads(dec, 1.0, pf, 0.01);
+  CHECK(std::fabs(mixed[5] - 4096.0 * 8 / 3 * 0.01) < 1e-9 && mixed[0] == 100, "weights scale each phase: decode %g, prefill %g", mixed[0], mixed[5]);
+  CHECK(combine_loads(dec, 0.0, pf, 1.0)[0] == 0.0, "a zero decode weight leaves decode out");
+
+  PlannerOptions o;
+  o.scope = PlanScope::layer;
+  o.max_per_layer = 8, o.max_moves = 16;
+  // hot set = experts 0..2 of each layer (placed from the decode ranking)
+  auto start = [&] { return ExpertPlanner(L, E, first_hot(L, E, hot_n), o); };
+  {  // decode only: nothing to move
+    ExpertPlanner p = start();
+    const Plan r = p.plan(d_only, hot_n * L);
+    CHECK(r.moves.empty() && layer_hot(p, 0, E) == 3 && p.hot(0, 0), "decode-only load keeps the decode ranking hot");
+  }
+  {  // a prompt-weighted load moves the experts the prompts read into the hot set, at the same hot count
+    ExpertPlanner p = start();
+    const std::vector<double> pf_heavy = combine_loads(dec, 1.0, pf, 1.0);  // 10922 per prompt expert against 100 per decode expert
+    const Plan r = p.plan(pf_heavy, hot_n * L);
+    CHECK(r.moves.size() == 6 && layer_hot(p, 0, E) == 3 && layer_hot(p, 1, E) == 3, "prompt-heavy: %zu swaps, each layer keeps its count", r.moves.size());
+    CHECK(p.hot(0, 5) && p.hot(1, 7) && !p.hot(0, 0), "the prompt experts are hot, the decode ones left");
+    CHECK(r.hit_after > r.hit_before, "hit ratio rises %.3f -> %.3f", r.hit_before, r.hit_after);
+  }
+  {  // the shared window: the same mix at a small weight keeps the decode set (hysteresis and the gain test hold it)
+    ExpertPlanner p = start();
+    const Plan r = p.plan(combine_loads(dec, 1.0, pf, 0.005), hot_n * L);  // 55 per prompt expert against 100
+    CHECK(r.moves.empty(), "a prompt weight too small to outweigh decode leaves the set (%zu moves)", r.moves.size());
+  }
+  {  // pause: no round, no moves, the flags stay; resume: the same plan as a fresh planner
+    ExpertPlanner p = start();
+    const std::vector<double> heavy = combine_loads(dec, 1.0, pf, 1.0);
+    p.set_paused(true);
+    const Plan r = p.plan(heavy, hot_n * L);
+    CHECK(r.moves.empty() && p.rounds() == 0 && p.paused_rounds() == 1 && p.flags() == first_hot(L, E, hot_n), "paused: no moves, no round counted, flags unchanged");
+    p.set_paused(false);
+    const Plan r2 = p.plan(heavy, hot_n * L);
+    CHECK(r2.moves.size() == 6 && p.rounds() == 1, "resumed: the round runs (%zu swaps)", r2.moves.size());
+  }
+  {  // the two phases' hit ratios against one placement (what the readout reports)
+    ExpertLoad ld(L, E, 0), lp(L, E, 0);
+    ld.add(dec, 1);
+    lp.add(pf, 1);
+    const std::vector<uint8_t> h = first_hot(L, E, hot_n);
+    CHECK(std::fabs(ld.hit_ratio(h) - 1.0) < 1e-9 && lp.hit_ratio(h) == 0.0, "decode hits the boot set, the prompt calls miss it (cold-staged): %.2f / %.2f", ld.hit_ratio(h), lp.hit_ratio(h));
+  }
+}
+
 }  // namespace
 
 int main() {
   config_cases();
+  parity_cases();
   load_cases();
   budget_cases();
   planner_cases();

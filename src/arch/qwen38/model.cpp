@@ -417,7 +417,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.msc.route = static_cast<k::MoeRoute *>(dev(z.moe_route));
     if (z.hits > 0) {  // the decode reads per (layer, expert), card 0 (both route alike)
       hits_ = static_cast<uint32_t *>(dev(z.hits));
-      hits_seen_.assign(static_cast<size_t>(L) * cfg_.experts, 0u);
+      pf_hits_ = hits_ + static_cast<size_t>(L) * cfg_.experts;
+      hits_seen_.assign(2 * static_cast<size_t>(L) * cfg_.experts, 0u);
     }
     K.msc.h = static_cast<bf16 *>(dev(z.moe_h));
     K.msc.partial = static_cast<float *>(dev(z.moe_partial));
@@ -920,7 +921,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run%s\n", opt.rank_file.c_str(), rec_->status().c_str(),
                    steers ? " (the decode's reads still steer the expert exchange, cache and read counters)" : "");
       rec_.reset();
-      if (!steers) hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
+      if (!steers) {  // (stays allocated, never read: the graphs are recorded after this, without it)
+        hits_ = nullptr;
+        pf_hits_ = nullptr;
+      }
     } else {
       if (rec_->damaged()) {  // empty or torn (a power loss): no state, not "off": record from here, seeded by the checkpoint's ranking when it has one
         std::vector<double> seed;
@@ -3343,8 +3347,11 @@ void Model::load_setup(const ModelOptions &opt, const std::vector<double> *rank)
   if (!hits_ || !experts_) return;  // no counters (no ranking, no exchange, or the ranking file is another model's)
   const int L = cfg_.layers, E = cfg_.experts;
   load_ = std::make_unique<model::ExpertLoad>(L, E, opt.exchange_half_life);
+  load_dec_ = std::make_unique<model::ExpertLoad>(L, E, opt.exchange_half_life);
+  load_pf_ = std::make_unique<model::ExpertLoad>(L, E, opt.exchange_half_life);
   if (rank && rank->size() == static_cast<size_t>(L) * E) load_->seed(*rank);  // the ranking starts the load; the traffic soon decides
-  ld_seen_.assign(static_cast<size_t>(L) * E, 0u);
+  x_paused_ = opt.exchange_paused;
+  ld_seen_.assign(hits_words(), 0u);
   fab_.compute(0).memcpy(ld_seen_.data(), hits_, ld_seen_.size() * 4).wait();
   ld_info_t_ = std::chrono::steady_clock::time_point{};
 }
@@ -3371,11 +3378,17 @@ void Model::load_tick() {
   const int64_t period = x_st_.on ? std::max(1, opt_.exchange_period) : 32;
   if (ld_step_ % period != 0) return;
   std::vector<uint32_t> now(ld_seen_.size());
-  fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();
+  fab_.compute(0).memcpy(now.data(), hits_, now.size() * 4).wait();  // both blocks: the decode steps' reads, the prompt calls' picks
   if (learn_) {
-    std::vector<double> delta(now.size());
-    for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - ld_seen_[i]);  // uint32 wrap-safe
-    load_->add(delta, period);
+    const size_t n = static_cast<size_t>(cfg_.layers) * cfg_.experts;
+    std::vector<double> dd(n), dp(n, 0.0);
+    for (size_t i = 0; i < n; ++i) dd[i] = static_cast<double>(now[i] - ld_seen_[i]);  // uint32 wrap-safe
+    if (now.size() >= 2 * n)
+      for (size_t i = 0; i < n; ++i) dp[i] = static_cast<double>(now[n + i] - ld_seen_[n + i]);
+    for (size_t i = 0; i < n; ++i) dec_reads_total_ += dd[i], pf_reads_total_ += dp[i];
+    load_->add(model::combine_loads(dd, opt_.exchange_decode_weight, dp, opt_.exchange_prefill_weight), period);
+    load_dec_->add(dd, period);
+    load_pf_->add(dp, period);
   }
   ld_seen_ = std::move(now);
   const auto t = std::chrono::steady_clock::now();
@@ -3398,6 +3411,12 @@ std::shared_ptr<const core::ExpertPlanInfo> Model::plan_info() const {
   i->hot_total = static_cast<int64_t>(i->hot.size());
   i->hot_now = std::count(i->hot.begin(), i->hot.end(), uint8_t{1});
   i->hit_ratio = load_->hit_ratio(i->hot), i->hit_ratio_best = load_->best_hit_ratio(i->hot_now);
+  i->decode_weight = opt_.exchange_decode_weight, i->prefill_weight = opt_.exchange_prefill_weight;
+  i->reads_decode = load_dec_->total(), i->reads_prefill = load_pf_->total();
+  i->hit_ratio_decode = load_dec_->hit_ratio(i->hot), i->hit_ratio_prefill = load_pf_->hit_ratio(i->hot);
+  i->decode_reads_total = static_cast<uint64_t>(dec_reads_total_), i->prefill_reads_total = static_cast<uint64_t>(pf_reads_total_);
+  i->paused = x_paused_;
+  i->deferred_prefill = x_deferred_pf_;
   i->budget_blobs = card_budgets_;
   i->shared_budget = model::shared_budget(card_budgets_, &i->unused_blobs);
   i->stride = experts_ ? experts_->stride() : 0;
@@ -3609,8 +3628,10 @@ void Model::exchange_tick() {
   if (xr_stage_ == 0) {
     if (x_paused_) return;  // eplb.pause: the load keeps being measured, no round starts
     if (x_step_ % std::max(1, opt_.exchange_period) != 0 && !x_rearrange_) return;
+    xpn_->set_paused(x_paused_);
     if (pf_run_slot() >= 0 || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
+      ++x_deferred_pf_;
       return;
     }
     // the reads since the last round are in the load already (load_tick, this step)
@@ -3696,10 +3717,21 @@ const std::vector<uint32_t> &Model::hits_now() {
 
 void Model::take_hits(bool keep) {
   if (!hits_) return;
-  const std::vector<double> delta = hits_since(hits_seen_);
-  if (keep && learn_) rec_->add_counts(delta);
+  const size_t n = hits_seen_.size();
+  std::vector<uint32_t> now(n);
+  fab_.compute(0).memcpy(now.data(), hits_, n * 4).wait();  // in order behind the steps already submitted
+  if (keep && learn_) {
+    const size_t m = static_cast<size_t>(cfg_.layers) * cfg_.experts;
+    std::vector<double> dd(m), dp(m, 0.0);
+    for (size_t i = 0; i < m; ++i) dd[i] = static_cast<double>(now[i] - hits_seen_[i]);  // uint32 wrap-safe
+    if (n >= 2 * m)
+      for (size_t i = 0; i < m; ++i) dp[i] = static_cast<double>(now[m + i] - hits_seen_[m + i]);
+    rec_->add_counts(model::combine_loads(dd, opt_.exchange_decode_weight, dp, opt_.exchange_prefill_weight));  // the file follows the planning load
+  }
+  hits_seen_ = std::move(now);
 }
 
+// The decode block's reads since `seen` (the cache's and the stats' own marks; the block is the first L*E words of the hits).
 std::vector<double> Model::hits_since(std::vector<uint32_t> &seen) {
   const std::vector<uint32_t> &now = hits_now();
   std::vector<double> delta(now.size());
@@ -3716,8 +3748,9 @@ void Model::set_learning(bool on) {
   learn_ = on;
 }
 
-void Model::save_ranking() {
+void Model::save_ranking(bool force) {
   if (!rec_) return;
+  rec_->set_frozen(x_paused_ && !force);  // paused: the file stays as it was (a comparable run starts from it again)
   take_hits(true);
   if (!rec_->save()) std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s\n", rec_->path().c_str(), rec_->status().c_str());
 }

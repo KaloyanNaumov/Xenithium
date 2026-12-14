@@ -53,6 +53,10 @@ class RouteRecord {
   // the new one, never an empty or a torn one). Returns false on a write error
   // (status has it; the scores are kept and the next save tries again).
   bool save();
+  // Frozen (eplb.pause): the record stands still. Counts added meanwhile are dropped, save() writes nothing and does not
+  // fold, so the file stays as it was and unfreezing resumes from the scores held at the freeze.
+  void set_frozen(bool f) { frozen_ = f; }
+  bool frozen() const { return frozen_; }
   int64_t periods() const { return periods_; }  // folds with reads since construction
   int64_t saves() const { return saves_; }       // files written
   double since_save_s() const;                   // seconds since the last file written; -1 none yet
@@ -62,6 +66,7 @@ class RouteRecord {
   int L_, E_;
   std::string path_;
   double every_s_, decay_;
+  bool frozen_ = false;
   bool ok_ = true, loaded_ = false, damaged_ = false, seeded_ = false;
   std::string status_, damage_;
   std::vector<double> score_, period_;
