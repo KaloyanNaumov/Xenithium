@@ -267,7 +267,7 @@ bool decode_png(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
     p += 12 + len;
   }
   if (w <= 0 || h <= 0 || ct < 0) return err = "PNG: no IHDR", false;
-  if (static_cast<int64_t>(w) * h > kImageMaxPixels) return err = "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels)", false;
+  if (static_cast<int64_t>(w) * h > kImageMaxPixels) return err = image_too_large(w, h), false;
   int samples;
   switch (ct) {
     case 0: samples = 1; break;

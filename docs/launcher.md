@@ -329,7 +329,8 @@ saved in `models/console/console.json`:
 | `XEN_ADMIN_TOKEN` | the engine's admin token. Empty (the usual case): the console makes its own at first start (32 random bytes in `console.json`), passes it to every server it launches and sends it with its own engine calls; the Keys screen shows its state and can regenerate it, never the token. Set: the console uses this one |
 
 A sign-in token set in the app without a file is kept as a salted SHA-256 in `models/console/console.json` (mode 0600).
-After 5 wrong tokens from one address each further try waits a second longer (up to 30 s). Every request that changes
+After 5 wrong tokens from one address each further try waits a second longer (up to 30 s); requests a proxy on this
+machine relays (they carry a forwarding header) wait apart from direct ones over loopback. Every request that changes
 something must carry the header `X-Xenithium-Console: 1` (the app sends it; another site's form cannot).
 
 Files under `models/console/` (git-ignored with the rest of `models/`): `console.json` (the console's admin token,

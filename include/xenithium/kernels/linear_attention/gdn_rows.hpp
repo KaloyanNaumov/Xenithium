@@ -15,10 +15,11 @@
 // With GdnRowsState:pos >= 0, full chunks of 64 rows at absolute positions
 // that are multiples of 64 run on the chunked DPAS scan (gdn_scan.hpp); the rows before
 // the first boundary and after the last full chunk stay on this row core.
-// 6 norm per (row, value head): gated RMSNorm -> y bf16 [m][val_w], inside step 5's launches: the
-// row core stages 32 rows' o in shared local memory and, after one barrier, each item norms
-// one of them; the scan norms its rows (gdn_scan.hpp). No o row reaches memory. Without
-// GdnRowsScratch:fused_norm the row core stores its rows' o and a launch of its own norms them.
+// 6 norm per (row, value head): gated RMSNorm -> y bf16 [m][val_w]
+// (on the chunked scan the scan's rows are normed inside the scan, gdn_scan.hpp;
+// this step then covers only the row core's lead / trail rows. One card with the int8 out
+// projection on W8A8 per row: the scan stores o and one launch norms every row straight
+// into the out GEMM's int8 codes, the bits pf_dense's quantiser makes of y; y is not written)
 // 7 out pf_dense (int8 [hidden][val_w]) -> fp32 partials, then the two-card sum
 // Afterwards the state is committed through the last row: the next decode step must replay
 // nothing (accept 0) and read the window from win_out.

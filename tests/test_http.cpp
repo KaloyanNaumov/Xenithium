@@ -66,6 +66,24 @@ void chunk_size_limit_cases() {
          "chunk size past 64 bits: 400");
 }
 
+// cap_body lowers the limit for one request once its head is read (the web console: 1 MiB on most paths); reset()
+// gives the next request the limit the parser was made with.
+void cap_body_cases() {
+  constexpr size_t kCapBytes = 4;
+  http::RequestParser p(http::Limits{.max_body_bytes = kTestBodyLimitBytes});
+  const std::string sized = "POST /v1/x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n";
+  expect(p.feed(sized) == http::RequestParser::Status::need_more && p.head_done() && p.cap_body(kCapBytes) == http::RequestParser::Status::error &&
+             p.error_status() == 413,
+         "cap_body: a Content-Length past the lowered limit: 413 before the body");
+  p.reset();
+  expect(p.feed(sized + "abcde") == http::RequestParser::Status::done, "cap_body: reset() restores the limit given at construction");
+  p.reset();
+  const std::string head(kChunkedHead);
+  expect(p.feed(head) == http::RequestParser::Status::need_more && p.cap_body(kCapBytes) == http::RequestParser::Status::need_more &&
+             p.feed(head + "3\r\nabc\r\n2\r\nde\r\n") == http::RequestParser::Status::error && p.error_status() == 413,
+         "cap_body: chunks past the lowered limit: 413");
+}
+
 // RFC 9112 6.1: a message with both Content-Length and Transfer-Encoding is the usual request-smuggling probe; a proxy
 // in front may frame it by the length while the server frames it by the chunks.
 void length_with_chunked_cases() {
@@ -95,6 +113,7 @@ void host_without_dns_cases() {
 int main() {
   body_framing_cases();
   chunk_size_limit_cases();
+  cap_body_cases();
   length_with_chunked_cases();
   host_without_dns_cases();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

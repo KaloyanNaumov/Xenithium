@@ -478,6 +478,13 @@ class StepModel {
   // slot's sequence have their denied ids taken out of every pick (the target's; a drafter proposing one is rejected).
   virtual bool han_mask(const std::vector<uint64_t> &bits) { (void)bits; return false; }
   virtual void han_slot(int slot, bool on) { (void)slot, (void)on; }
+  // A line for the engine's periodic log (BatchConfig::log_interval_s), printed after it: the model's own counters over
+  // the same interval (qwen38: XEN_EXPERT_STATS). step_ms: the interval's median decode step; tokens: generated in it.
+  // Empty = nothing to print.
+  virtual std::string status_note(double step_ms, uint64_t tokens) {
+    (void)step_ms, (void)tokens;
+    return {};
+  }
 };
 
 struct BatchConfig {
@@ -1069,6 +1076,7 @@ class BatchEngine final : public Engine {
   StepHistogram draft_add_;  // the drafting passes since the last stats publish (engine thread; merged under stats_mu_ with the step's)
   double dec_step_ms_ = 25;           // the decode step's time, smoothed (max_decode_gap_ms sizes the parts from it)
   uint64_t log_prefill_tokens_ = 0;
+  uint64_t log_gen_tokens_ = 0;  // generated in the log interval (StepModel::status_note)
   double log_prefill_s_ = 0;
   uint64_t log_prefill_calls_ = 0;
   std::atomic<bool> ready_{true};

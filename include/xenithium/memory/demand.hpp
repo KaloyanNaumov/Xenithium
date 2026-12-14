@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -51,8 +52,9 @@ struct ExpertDemand {
   double host_bytes_each = 0;  // one cold expert's pinned host bytes (every card's share)
   std::optional<int64_t> pinned_hot{};  // --hot N; nullopt = as many as fit
   // Blobs the load sets aside out of the hot experts' VRAM once some experts stay cold (the prompt reads' cold-expert
-  // stage, the live exchange's spares, the fetch buffers); none while every expert is hot.
-  int64_t cold_set_aside = 0;
+  // stage, the live exchange's spares, the fetch buffers), for this many experts cold before the set-aside (an auto
+  // fetch sizes itself from them); empty: none.
+  std::function<int64_t(int64_t cold)> cold_set_aside{};
   // VRAM the hot experts leave free for graphs recorded after the load (a drafter's warm-up), unless the pool already
   // keeps it in the step graphs' room (Plan::pool_keeps_graph_room)
   double keep_gib = 0;

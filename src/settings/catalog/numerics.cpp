@@ -248,7 +248,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_W4", .flag = "--prefill-w4", .label = "Prefill int4 GEMMs", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillW4Choices}, .bind = bind<&serve::Options::prefill_w4>(), .value_hint = "exact|dequant|a8",
      .needs = {Capability::int4_prefill_numerics}, .output = Output::numerics, .moves_memory = true,
-     .brief = "qwen35 / flint: numerics of the int4 matrices while reading the prompt.\n"
+     .brief = "qwen35 / flint / qwen38: numerics of the int4 matrices while reading the prompt (qwen38: the int4 GDN projections of "
+         "`--gdn-w4`).\n"
          "\n"
          "`a8`  int8 activations: the fastest\n"
          "`dequant`  bf16 activations, a little faster than exact\n"
@@ -257,7 +258,8 @@ constexpr Setting kEntries[] = {
          "Gives (a8): + prompt reading speed (the largest single gain for prompts).\n"
          "Takes (a8): - exactness: a small numerics change. - KV pool on the 27B: 0.18 GiB of VRAM per card for its buffers, which `exact` leaves "
          "to the auto KV pool.\n"
-         "Note: flint takes exact or dequant; a8 runs as dequant there."},
+         "Note: flint takes exact or dequant; a8 runs as dequant there. qwen38: exact and dequant both keep W4A16.\n"
+         "Gives (a8, qwen38 on one Arc Pro B65): Qwen4-35B-A3B prompt reading +8 %."},
     {.key = "XEN_ATTN_DEC_FA", .flag = "--attn-dec-fa", .label = "Decode attention: fa body", .group = Group::numerics, .kind = Kind::toggle,
      .bind = bind<&serve::Options::attn_dec_fa>(), .value_hint = "0|1", .needs = {Capability::dense_step}, .output = Output::numerics,
      .brief = "qwen35: a decode step with one long chain of guesses (9 or more rows from 1,024 tokens of context, 5 or more from 4,096) or "
@@ -509,6 +511,19 @@ constexpr Setting kEntries[] = {
          "Note: the start refuses a cache below 65,536 rows, or one that does not fit the RAM available less 2 GiB, and names the largest size "
          "that fits. With 32 GB of RAM use 2 to 4; with 64 GB and two cards 8 to 16.\n"
          "Output: the same. Counters: `xenithium:ple_cache_hits_total`, `_misses_total`, `_evictions_total`, `_bytes`."},
+    {.key = "XEN_PLE_RAM", .flag = "--ple-ram", .label = "N-gram table in host RAM", .group = Group::numerics, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::ple_ram>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
+     .brief = "qwen38: the model's whole n-gram table is read into host RAM at load; every prompt and decode step copies its rows from "
+         "memory instead of reading them from the drive.\n"
+         "\n"
+         "`1`  in RAM (the read-ahead is then off: nothing to read ahead)\n"
+         "`0`  read from the drive as needed\n"
+         "\n"
+         "Gives: + prompt reading and decode speed when the table does not stay in the page cache (Qwen4-35B-A3B on one Arc Pro "
+         "B65, int8 table in RAM vs BF16 on NVMe: prefill +71 %, decode +7 %).\n"
+         "Takes: - host RAM for the whole table (int8: ~20 GiB for Qwen4-35B-A3B), held for the server's life. - load time to "
+         "read it.\n"
+         "Output: identical."},
     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,

@@ -126,6 +126,77 @@ void inflate_cap_cases() {
         out.size());
 }
 
+// A JPEG written by hand: SOI, one quantiser table of ones, a frame of one gray component, one-symbol Huffman tables,
+// then the scans a case wants (their entropy data may be empty: the reader then decodes zeros).
+struct JpegWriter {
+  std::vector<uint8_t> bytes{0xFF, 0xD8};
+  void segment(uint8_t marker, const std::vector<uint8_t> &body) {
+    bytes.insert(bytes.end(), {0xFF, marker, static_cast<uint8_t>((body.size() + 2) >> 8), static_cast<uint8_t>(body.size() + 2)});
+    bytes.insert(bytes.end(), body.begin(), body.end());
+  }
+  void quantiser() {
+    std::vector<uint8_t> b{0x00};
+    b.resize(65, 1);
+    segment(0xDB, b);
+  }
+  void frame(uint8_t sof, int w, int h) {
+    segment(sof, {8, static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w), 1, 1, 0x11, 0});
+  }
+  // a table whose one code ("0", one bit) decodes to `symbol`: class 0 DC, 1 AC
+  void table(int cls, uint8_t symbol) {
+    std::vector<uint8_t> b{static_cast<uint8_t>(cls << 4), 1};
+    b.resize(17, 0);
+    b.push_back(symbol);
+    segment(0xC4, b);
+  }
+  void scan(int ss, int se, const std::vector<uint8_t> &data = {}) {
+    segment(0xDA, {1, 1, 0x00, static_cast<uint8_t>(ss), static_cast<uint8_t>(se), 0x00});
+    bytes.insert(bytes.end(), data.begin(), data.end());
+  }
+  std::vector<uint8_t> end() {
+    bytes.insert(bytes.end(), {0xFF, 0xD9});
+    return bytes;
+  }
+};
+
+// The decode work a JPEG may buy: the pixel cap (8192 x 8192) refused from the frame header, before any allocation;
+// at most 64 passes of scans over the frame's blocks (a scan without data still costs a pass); a DC difference
+// category past 16 (which would shift by more than an int holds) refused.
+void jpeg_work_cases() {
+  std::string err;
+  u::RawImage raw;
+  auto frame_only = [](int w, int h) {
+    JpegWriter j;
+    j.quantiser();
+    j.frame(0xC0, w, h);
+    return j.end();
+  };
+  const auto edge = frame_only(8192, 8192), past = frame_only(8193, 8192);
+  CHECK(u::decode_jpeg(edge.data(), edge.size(), raw, err) && raw.w == 8192, "jpeg: 8192 x 8192 decodes (%s)", err.c_str());
+  CHECK(!u::decode_jpeg(past.data(), past.size(), raw, err) && err.find("image too large") != std::string::npos, "jpeg: 8193 x 8192 refused: %s",
+        err.c_str());
+  auto progressive = [](int scans) {
+    JpegWriter j;
+    j.quantiser();
+    j.frame(0xC2, 1024, 1024);
+    j.table(0, 0);
+    for (int i = 0; i < scans; ++i) j.scan(0, 0);
+    return j.end();
+  };
+  const auto most = progressive(64), over = progressive(65);
+  CHECK(u::decode_jpeg(most.data(), most.size(), raw, err), "jpeg: 64 scans over every block decode (%s)", err.c_str());
+  CHECK(!u::decode_jpeg(over.data(), over.size(), raw, err) && err.find("more scans") != std::string::npos, "jpeg: a 65th pass refused: %s", err.c_str());
+  JpegWriter j;
+  j.quantiser();
+  j.frame(0xC0, 8, 8);
+  j.table(0, 32);  // DC category 32
+  j.table(1, 0x00);  // AC end of block
+  j.scan(0, 63, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  const auto bad_dc = j.end();
+  CHECK(!u::decode_jpeg(bad_dc.data(), bad_dc.size(), raw, err) && err.find("DC") != std::string::npos, "jpeg: a DC category of 32 refused: %s",
+        err.c_str());
+}
+
 void golden_cases(const std::string &dir) {
   const std::string idx_text = read_all(dir + "/index.json");
   if (idx_text.empty()) {
@@ -168,6 +239,7 @@ int main(int argc, char **argv) {
   base64_cases();
   exif_cases();
   inflate_cap_cases();
+  jpeg_work_cases();
   golden_cases(argc > 1 ? argv[1] : XENITHIUM_SOURCE_DIR "/tests/data/vision");
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
   return g_failures ? 1 : 0;

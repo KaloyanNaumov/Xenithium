@@ -254,6 +254,7 @@ class StepModelAdapter final : public core::StepModel {
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }
+  std::string status_note(double step_ms, uint64_t tokens) override { return m_.expert_stats_note(step_ms, tokens); }  // XEN_EXPERT_STATS
 
  private:
   Model &m_;

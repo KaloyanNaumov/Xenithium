@@ -9,8 +9,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xenithium/rt/launch_profile.hpp"
@@ -275,6 +277,28 @@ int main() {
     CHECK(p.key == "device" && p.xe_cores == 24 && p.thread_slots == 24 * 64 && p.timestamp_cycles_per_ms == 2'000'000 && p.read_floor_gbs == 0 &&
               fp.warnings.size() == 1 && has(fp.describe(), "read floor unknown"),
           "an unlisted card: its own cores and clock, Xe2's 8 threads per XVE with a warning, no floor (%s)", fp.describe().c_str());
+  }
+  {
+    // XEN_LAUNCH_FORMS: rule=form entries, every card of the fabric forced alike, named on the profile line
+    const rt::LaunchForms none = rt::parse_launch_forms(""), spaced = rt::parse_launch_forms(" gdn-scan-stage = slm64 ,");
+    CHECK(!none.any() && none.describe().empty() && spaced.forced(rt::LaunchRule::gdn_scan_stage) == std::optional<uint8_t>{1} &&
+              spaced.describe() == "gdn-scan-stage=slm64",
+          "XEN_LAUNCH_FORMS: empty forces nothing; spaces and a trailing comma are read (%s)", spaced.describe().c_str());
+    auto refusal = [](std::string_view text) {
+      try {
+        (void)rt::parse_launch_forms(text);
+      } catch (const std::invalid_argument &e) {
+        return std::string(e.what());
+      }
+      return std::string();
+    };
+    CHECK(has(refusal("gdn-scan-stage=slm96"), "has no form 'slm96' (slm80|slm64)") && has(refusal("gdn-scan=slm64"), "rules: gdn-scan-stage") &&
+              has(refusal("slm64"), "is not rule=form"),
+          "XEN_LAUNCH_FORMS refusals name the bad entry and what it could be");
+    const std::vector<rt::FabricCard> two{b70_card(), b70_card()};
+    const rt::FabricProfile fp = rt::resolve_fabric_profile(two, "", "gdn-scan-stage=slm64");
+    CHECK(fp.per_card[0].forced == spaced && fp.per_card[1].forced == spaced && has(fp.describe(), "read floor 604 GB/s, forced launch forms gdn-scan-stage=slm64"),
+          "a fabric with forced forms: every card, and the profile line says so (%s)", fp.describe().c_str());
   }
   {
     // memory::largest_fitting, the search a refused --plan names its fitting values with, on each card's free memory:

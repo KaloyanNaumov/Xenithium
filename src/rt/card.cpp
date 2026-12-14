@@ -34,7 +34,7 @@ std::vector<LaunchProfile> resolve_launch_profiles(std::span<const l0::DeviceInf
   cards.reserve(infos.size());
   for (const l0::DeviceInfo &info : infos)
     cards.push_back({.view = card_view(info), .threads_per_xve = static_cast<int>(info.threads_per_eu), .clock_mhz = static_cast<int>(info.clock_mhz)});
-  FabricProfile fp = resolve_fabric_profile(cards, launch_profile_value());
+  FabricProfile fp = resolve_fabric_profile(cards, launch_profile_value(), launch_forms_value());
   static std::mutex mu;
   static std::set<std::string> said;  // a process that opens several fabrics of the same cards logs the line once
   std::lock_guard<std::mutex> lk(mu);

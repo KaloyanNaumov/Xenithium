@@ -63,4 +63,10 @@ std::optional<std::string> loopback_doubt(const http::Request& req) {
   return std::nullopt;
 }
 
+std::string backoff_client(std::string_view address, bool loopback, const http::Request& req) {
+  std::string client(address);
+  if (loopback && proxy_header(req)) client += " relayed";
+  return client;
+}
+
 }  // namespace xenithium::server

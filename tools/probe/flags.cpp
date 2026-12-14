@@ -82,6 +82,7 @@ std::string g_q38_qsa_prefill = "simd";
 int g_q38_qsa_prefill_rows = 64;
 bool g_q38_prefill_owner_rows = false;
 bool g_q38_ple_read_ahead = true;
+bool g_q38_ple_ram = false;  // --ple-ram 0|1
 int g_q38_moe_dn_ks = 0;
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).
@@ -107,8 +108,8 @@ int g_gdn_cap_rows = 4096, g_gdn_cap_every = 4;  // model --w4 PAT.., int8 plan 
 bool g_gdn_scan = true;
 // --pf-cold-stage N: ModelOptions:prefill_cold_stage for every model command (default: the engine's, 128).
 int g_pf_cold_stage = 128;
-// --pf-fetch N: ModelOptions:prefill_fetch for every model command.
-int g_pf_fetch = 0;
+// --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command.
+int g_pf_fetch = kPfFetchAuto;
 // --pf-graphs 0|1, --pf-graph-gate N, --pf-graph-sizes N,N (probe.hpp)
 bool g_pf_graphs = false;
 int g_pf_graph_gate = 0;

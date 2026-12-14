@@ -40,4 +40,11 @@ sycl::event moe_fp8_down(sycl::queue &q, const MoeShape &s, int shape, int live,
 sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 
+// moe_rows with the block list (MoeRowsScratch::blk): the same outputs with the same bits, a work-group per block of
+// <= kMoeBlkRows list rows of one expert, each FP8 tile loaded and widened once per block (moe_rows_fp8_blk.cpp).
+// moe_rows_fp8_blk_shape: this card's columns are 16 or 32 tiles in whole 128-k scale groups, hidden a multiple of 256.
+[[nodiscard]] bool moe_rows_fp8_blk_shape(const MoeShape &s);
+sycl::event moe_rows_fp8_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
+sycl::event moe_rows_fp8_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
+
 }  // namespace xenithium::kernels

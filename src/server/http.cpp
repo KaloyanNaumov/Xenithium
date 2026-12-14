@@ -1,5 +1,6 @@
 #include "xenithium/server/http.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 
@@ -57,6 +58,14 @@ void RequestParser::reset() {
   expect_continue_ = false;
   err_status_ = 0;
   err_msg_.clear();
+  body_cap_ = lim_.max_body_bytes;
+}
+
+RequestParser::Status RequestParser::cap_body(size_t max_body_bytes) {
+  body_cap_ = std::min(body_cap_, max_body_bytes);
+  if (phase_ == Phase::body && content_length_ > body_cap_) return fail(413, "request body too large");
+  if (req_.body.size() > body_cap_) return fail(413, "request body too large");  // chunks already in
+  return Status::need_more;
 }
 
 RequestParser::Status RequestParser::fail(int status, const char* msg) {
@@ -142,7 +151,7 @@ RequestParser::Status RequestParser::parse_head(std::string_view head) {
   if (chunked) {
     phase_ = Phase::chunk_size;
   } else {
-    if (cl > lim_.max_body_bytes) return fail(413, "request body too large");
+    if (cl > body_cap_) return fail(413, "request body too large");
     content_length_ = cl;
     phase_ = Phase::body;
   }
@@ -192,7 +201,7 @@ RequestParser::Status RequestParser::feed(std::string_view buf) {
         phase_ = Phase::trailers;
       } else {
         // n comes from the client: compare it against the room left, so a size near 2^64 cannot wrap the sum.
-        if (n > lim_.max_body_bytes - req_.body.size()) return fail(413, "request body too large");
+        if (n > body_cap_ - req_.body.size()) return fail(413, "request body too large");
         chunk_left_ = n;
         phase_ = Phase::chunk_data;
       }

@@ -53,6 +53,7 @@ struct Options {
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
   bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
   bool decode_owner_rows = false;   // qwen38, two cards: decode steps of 6+ rows by owner rows (--decode-owner-rows)
+  bool ple_ram = false;  // qwen38: the whole n-gram table read into host RAM at load (--ple-ram)
   bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
 
   // ---- prefill ----
@@ -83,7 +84,7 @@ struct Options {
   // qwen38: bf16 | int8, how the indexer's compressed keys are stored and scored (ModelOptions::qsa_index_keys)
   std::string qsa_index_keys = "bf16";
   int prefill_cold_stage = 128;  // qwen38
-  int prefill_fetch = 0;        // qwen38 (two cards)
+  int prefill_fetch = -1;       // qwen38: -1 = auto (one card with cold experts), 0 = off, N blobs per layer
   std::string kv_lend = "on";  // qwen38: the KV pool's free pages hold cold experts (on|off)
   int64_t kv_lend_keep = 32768;  // qwen38: KV tokens kept free below the lent pages
   double kv_lend_park_s = 3600;  // qwen38: a parked prefix above the keep is dropped after this long (0 = never)
@@ -93,6 +94,8 @@ struct Options {
   bool enable_eplb = false;  // qwen38: vLLM's --enable-eplb (given = the expert planner on; refused beside --expert-exchange off)
   std::string expert_store_config;  // glm53, deepseek41: vLLM's --expert-store-config JSON, a subset (arch/common/iq_stripe.hpp): the experts on several drives
   std::string eplb_config;  // qwen38: vLLM's --eplb-config JSON, a subset (model/expert_planner.hpp parse_eplb_config)
+  int expert_cache = -1;               // qwen38: the decode expert cache in the VRAM left after the warm-up: -1 auto, 0 off, N blobs
+  double expert_cache_keep_gib = 1.0;  // qwen38: VRAM per card the expert cache leaves free
 
   // ---- weights ----
   std::string lm_head = "auto";  // auto | int8 | int4 | int4-rescore
@@ -246,7 +249,7 @@ struct Options {
   // ---- serving loop ----
   bool warmup = true;
   int sample_threads = 4;
-  int max_queue = 0;
+  int max_queue = -1;  // server::kMaxQueueAuto: 8 waiting requests per slot
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;

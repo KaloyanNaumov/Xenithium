@@ -30,4 +30,11 @@ namespace xenithium::server {
 // so ("it carries X-Forwarded-For, which a proxy adds"); nullopt = nothing says so.
 [[nodiscard]] std::optional<std::string> loopback_doubt(const http::Request& req);
 
+// Who a wrong-token backoff (util/failure_backoff.hpp) counts a request against: its peer's address; on loopback, a
+// request a proxy relayed (proxy_header) apart from a direct one. Every client of a proxy on this machine shares its
+// address, so without the split one of them sending wrong tokens makes this machine's own programs (the console with
+// the right token) wait too. A direct caller that adds a forwarding header only moves itself among the relayed ones; a
+// bare proxy adds none and its clients count as direct.
+[[nodiscard]] std::string backoff_client(std::string_view address, bool loopback, const http::Request& req);
+
 }  // namespace xenithium::server

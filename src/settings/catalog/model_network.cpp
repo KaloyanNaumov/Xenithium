@@ -111,11 +111,12 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MEDIA_DOMAINS", .flag = "--media-domains", .label = "Image link hosts", .group = Group::model_network, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .names = kMediaDomainsNames, .bind = bind<&serve::Options::media_domains>(), .value_hint = "LIST",
      .needs = {Capability::vision}, .file = FileScope::model,
-     .brief = "Host names the server may download images from, comma-separated: `upload.wikimedia.org,example.com`. Checked on every redirect too.\n"
+     .brief = "Host names the server may download images from, comma-separated: `upload.wikimedia.org,example.com`. Checked on every redirect too. "
+         "A listed host may be on this machine or the private network (`192.168.0.5`, `camera.lan`).\n"
          "\n"
-         "`empty`  any host\n"
+         "`empty`  any host on the public internet: addresses of this machine, the private network, link-local and multicast are refused\n"
          "\n"
-         "Careful: with any host, anyone who can reach the server can make it fetch any URL."},
+         "Careful: with any host, anyone who can reach the server can make it fetch any public URL."},
     {.key = "XEN_VISION_FFMPEG", .flag = "--vision-ffmpeg", .label = "Video decoder (ffmpeg)", .group = Group::model_network, .kind = Kind::path,
      .bounds = {.empty_ok = true}, .names = kVisionFfmpegNames, .bind = bind<&serve::Options::vision_ffmpeg>(), .value_hint = "PATH",
      .needs = {Capability::vision}, .file = FileScope::model, .path = PathRole::program,
@@ -126,7 +127,11 @@ constexpr Setting kEntries[] = {
          "~/.hermes/tools/*/bin\n"
          "`empty`  videos are refused; so is a program that is not found (the log says why)\n"
          "\n"
-         "Needs: `ffprobe` beside it or on PATH."},
+         "Needs: `ffprobe` beside it or on PATH.\n"
+         "Note: a video is read only from mp4 / mov, webm / mkv, avi, MPEG-TS / PS, flv and ogg files with common codecs. ffmpeg "
+         "gets only PATH and LD_LIBRARY_PATH of the server's environment, at most 4 GiB of data and 600 s of CPU per run, and no "
+         "network where `unshare --map-root-user --net` runs (else the start log says so). A request's images and videos get five "
+         "minutes together; past that the next one is refused (400)."},
     {.key = "XEN_VIDEO_MAX_PIXELS", .flag = "--video-max-pixels", .label = "Video pixel budget", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 268435456, .choices = kVideoMaxPixelsChoices}, .bind = bind<&serve::Options::video_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .file = FileScope::model,
@@ -146,7 +151,9 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_MEDIA_TIMEOUT", .flag = "--media-timeout", .label = "Image download timeout", .group = Group::model_network, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 600, .choices = kMediaTimeoutChoices, .lo_open = true}, .bind = bind<&serve::Options::media_timeout_s>(), .unit = "s",
      .value_hint = "S", .needs = {Capability::vision}, .file = FileScope::model,
-     .brief = "Seconds one image download may take: connect, redirects and body. A slower link gets HTTP 400."},
+     .brief = "Seconds all of a request's downloads may take together: connect, redirects and bodies. A slower link gets HTTP 400.\n"
+         "\n"
+         "Note: a request's downloads also share one size cap of 256 MiB."},
 };
 
 }  // namespace

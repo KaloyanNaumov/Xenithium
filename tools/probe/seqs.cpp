@@ -475,6 +475,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   mo.prefill_fetch = g_pf_fetch;
   mo.prefill_graphs = g_pf_graphs;  // --pf-graphs 1: prompt calls under kPfGraphMaxRows rows replay recorded graphs
   mo.gdn_scan = g_gdn_scan;
+  mo.gdn_w4 = g_gdn_w4;  // --gdn-w4: the GDN projections from the directory's int4 tensors, as model takes it
   if (!g_dflash.empty()) {  // --dflash: the drafter loaded as served (a sequence's segment then up to 8 rows)
     mo.dflash_dir = g_dflash;
     mo.mtp_vocab = g_q38_mtp_vocab;

@@ -10,7 +10,6 @@ namespace {
 constexpr Choice kPfProfileChoices[] = {{"", "off"}, {"1", "1 (host wall per phase)"}, {"2", "2 (device time, barriers)"}, {"3", "3 (GT stamps)"}};
 constexpr Choice kUncompressedChoices[] = {{"", "off (the driver decides)"}, {"peer", "peer (the cards' mailboxes)"}, {"all", "all (every allocation)"}};
 constexpr Choice kOnOffDefaultOn[] = {{"", "on (default)"}, {"1", "on"}, {"0", "off"}};
-constexpr Choice kGdnSlm80Choices[] = {{"", "by the card (default)"}, {"1", "80 KB staging on every card"}};
 constexpr Choice kQsaPfTilesChoices[] = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
 constexpr Choice kIqRowsChoices[] = {{"", "DPAS (default)"}, {"dp4a", "dp4a (the decode kernels' int8 form)"}};
 
@@ -88,22 +87,6 @@ constexpr Setting kEntries[] = {
          "`0`  the 8-tile groups with partials and the merge launch\n"
          "\n"
          "Takes (0): - prompt reading speed. The two forms differ in the last bits of the softmax sums."},
-    {.key = "XEN_GDN_SCAN_PF", .label = "GDN scan prefetch", .group = Group::diagnostics, .kind = Kind::choice,
-     .bounds = {.choices = kOnOffDefaultOn, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
-     .brief = "qwen38 switch for the GDN prompt scan's L1 prefetches (the fused norm's z rows, the next chunk's staged blocks).\n"
-         "\n"
-         "`empty`  on (the default)\n"
-         "`0`  off\n"
-         "\n"
-         "Note: prefetches only, the same bits."},
-    {.key = "XEN_GDN_SCAN_SLM80", .label = "GDN scan staging", .group = Group::diagnostics, .kind = Kind::choice,
-     .bounds = {.choices = kGdnSlm80Choices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
-     .brief = "qwen38 switch for the GDN prompt scan's staging form.\n"
-         "\n"
-         "`empty`  the 64 KB form where it saves a wave (more value heads than the card's cores), else 80 KB (the default)\n"
-         "`1`  the 80 KB form on every card\n"
-         "\n"
-         "Note: the same bits either way."},
     {.key = "XEN_UNCOMPRESSED", .label = "Uncompressed card memory", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kUncompressedChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for a driver that corrupts compressed card memory: asks Level Zero for memory that is not compressible "
@@ -156,6 +139,40 @@ constexpr Setting kEntries[] = {
          "router's launch (set: its own launch), 256 the same gate_up's work-group shared local memory (set: up to 40 KiB, not 128), 512 the same gate_up's and down's row tiers (set: every slot on the 8-row chain).\n"
          "\n"
          "Use it to time a fused launch against the launches it replaced, and to find the fused launch that a GPU gate fails on."},
+    {.key = "XEN_MOE_DEC_KS", .label = "Decode MoE k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's MoE k splits as `gate_up,down` (0 = the kernel's own: 8 and 2), each 0, 1, 2, 4, 8 "
+         "or 16.\n"
+         "\n"
+         "`empty`  the kernel's splits (the default)\n"
+         "`8,1`  one Arc Pro B65 with Qwen4-35B-A3B: MoE 3.56 -> 3.32 ms per 9-row verify step\n"
+         "\n"
+         "Output: a down split of 1 sums in another fp32 order; gate_up splits keep the bits."},
+    {.key = "XEN_HC_DEC_KS", .label = "Decode HC mixer k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's HC mixer k splits as `down,up` (0 = the mixer's own), each 0, 1, 2, 4, 8 or 16.\n"
+         "\n"
+         "`empty`  the mixer's splits (the default)\n"
+         "`0,1`  one Arc Pro B65 with Qwen4-35B-A3B: HC 1.215 -> 1.178 ms per 9-row verify step\n"
+         "\n"
+         "Output: identical."},
+    {.key = "XEN_GDN_DEC_KS", .label = "Decode GDN k splits", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 tuning switch: the generation step's GDN projection k splits as `qkvz,out` (0 = the automatic split), each 0, 1, 2, 4, 8 "
+         "or 16.\n"
+         "\n"
+         "`empty`  the automatic splits (the default)\n"
+         "`8,0`  one Arc Pro B65 with Qwen4-35B-A3B, int4 GDN: GDN 1.894 -> 1.786 ms per 9-row verify step\n"
+         "\n"
+         "Output: another fp32 summation order per split."},
+    {.key = "XEN_EXPERT_STATS", .label = "Expert read counters", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .needs = {Capability::expert_tiering}, .hidden = true,
+     .brief = "qwen38 diagnostic: counts where the decode steps read each routed expert from (hot, lent or cached in VRAM, or host memory over "
+         "PCIe) and what the prompt calls fetch. The log gets one `engine: experts:` line with every periodic `engine:` line: blob reads per step "
+         "and per token by place, the MB read from host memory per step, and the share of the median step those reads take at the host-read "
+         "rate measured at load. `XEN_DEC_PROFILE` turns it on too.\n"
+         "\n"
+         "Takes: - a little decode speed (a 40 KB copy every four steps)."},
     {.key = "XEN_DRAFT_GRAPHS", .label = "Drafter pass graphs kept", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 4, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Block drafter (DFlash 2 / DSpine): the most recorded drafter-pass graphs kept on the cards (a number, at least 4; default `96`, `72` "
@@ -387,6 +404,22 @@ constexpr Setting kEntries[] = {
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "GLM-5.3-Flash with the full slab of cold experts (XEN_DIRECT_FULL): each expert's down rows are stored per card, so a card's CPU pool "
          "reads its rows next to each other. The same bytes. On by default; `0` keeps the GGUF order."},
+    {.key = "XEN_LAUNCH_FORMS", .label = "Forced launch forms", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the card's Xe cores, as "
+         "`rule=form` entries separated by commas. The load log's `profile:` line names what is forced.\n"
+         "\n"
+         "`empty`  every rule decides (the default)\n"
+         "`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core\n"
+         "`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core\n"
+         "`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group\n"
+         "`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block\n"
+         "`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core\n"
+         "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
+         "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
+         "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
+         "\n"
+         "Output: identical (every form gives the same bits)."},
 };
 
 }  // namespace

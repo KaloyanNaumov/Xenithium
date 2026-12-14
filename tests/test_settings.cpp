@@ -521,6 +521,19 @@ void test_env_file() {
   g.erase("XEN_PORT");
   expect(g.text() == "# note\nXEN_SLOTS=4\nXEN_HOST='a b'\nXEN_CORS_ORIGIN='it'\\''s'\nXEN_TP=1\n", "env file: a rewrite keeps the other lines in place");
   expect(st::env_unquote("~/m") == st::expand_home("$HOME/m") && st::env_unquote("'~/m'") == "~/m", "env file: ~ expands unquoted, not in single quotes");
+  // A line break in a value would write a second setting the reader takes as the file's own.
+  const auto refused = [](const std::string &value) {
+    st::EnvFile h;
+    try {
+      h.set("XEN_CHAT_TEMPLATE", value);
+    } catch (const std::invalid_argument &e) {
+      return std::string(e.what()).find("XEN_CHAT_TEMPLATE") != std::string::npos && h.text().empty();
+    }
+    return false;
+  };
+  expect(refused("a.jinja\nXEN_ADMIN_TOKEN=x") && refused("a\rb") && refused(std::string("a\0b", 3)) && !refused("a\tb"),
+         "env file: a value with a line break or a NUL is refused naming its key, nothing written; a tab is kept (quoted)");
+  expect(st::env_line("XEN_HOST", "a b") == "XEN_HOST='a b'", "env file: env_line is the line set() writes");
 }
 
 // A scratch project folder: models/m.env for checkpoint ckpt, its two-card setup file, a settings file.

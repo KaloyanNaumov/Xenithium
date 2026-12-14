@@ -22,7 +22,8 @@ What the engine adds for it:
   [128, 128], e4m3), the per-expert FP8 tensors (`weight` + F32 `weight_scale_inv` per 128 x 128 block) and the
   `mtp.*` layer in the validator.
 - **FP8 routed experts** (`kernels/moe/moe_fp8.hpp`): the e4m3 codes widened in the DPAS tile with their block scales
-  (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). The trunk
+  (W8A16), for `moe_decode` and `moe_rows`, one card or expert TP (each card holds half of every expert). A prompt's
+  experts run a work-group per block of up to 32 rows of one expert, each tile widened once per block. The trunk
   and the MTP layer's experts load from the same FP8 checkpoint. FP8 experts run without W4A8, without the rotated
   basis, without the CPU expert path and in steps of at most 64 rows (33-64 rows: on two cards, with `--step-rows 64`):
   the server refuses `--prefill-moe w4a8` / `w4a16-fast`, `--decode-moe w4a8` and wider steps with them, naming the
@@ -130,6 +131,14 @@ On one card every expert fits in VRAM (15.5 GiB of int4 blobs); the one-card pre
 RAM (`XEN_HOT` sets the count by hand). Until the pool fills they are lent back into its free pages. Once the pool is
 full a cold expert is read over PCIe in place: decode then pays about 0.12 ms per cold expert a step needs.
 
+The published FP8 checkpoint has its own presets: `models/presets/qwen4-35b-a3b-fp8.env` (the checkpoint at
+`~/models/Qwen4-35B-A3B-FP8`) and `qwen4-35b-a3b-fp8.tp2.env` (two cards, every expert in VRAM). They take the two-card
+int4 preset's prompt settings that FP8 experts accept: 8-bit K with rotated 4-bit V (`XEN_KV=int8-v4`), a long prompt's
+rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX, 256 rows per launch
+(`XEN_QSA_PREFILL=xmx`, `XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
+are refused. For the checkpoint's numbers at their highest precision set `XEN_KV=bf16`, `XEN_QSA_PREFILL=simd` and
+`XEN_PREFILL_DENSE=w8a16`.
+
 ```
 ./build/xenithium-server --model ~/models/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound --tp 2 --mtp self --kv int8-v4 ...
 ./build/xenithium-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
@@ -149,6 +158,44 @@ The GDN state adds about 32 MB per slot per card.
 The n-gram table is read in place, 16 random rows per token. On a drive that is slow at random reads, keep a copy of
 the safetensors files that hold it (`model-00001` .. `model-00011-of-00033` in the FP8 checkpoint, 21 GB) on an SSD
 and pass that folder as `--ple-dir`.
+
+### One card (Arc Pro B65, 32 GB)
+
+All 10,240 experts fit on one 32 GB card next to an int8-v4 KV pool. This launch is what the numbers below were
+measured with. It uses `--ple-ram` (needs the PR that adds it) and `--lm-head int4-rescore` (qwen38 support needs
+the decode PR). The decode k splits are tuning switches from the environment.
+
+```sh
+XEN_PF_ONEDNN=2048 XEN_PF_ONEDNN_SLOTS=160 \
+XEN_MOE_DEC_KS=8,1 XEN_HC_DEC_KS=0,1 XEN_GDN_DEC_KS=8,0 \
+./build/xenithium-server --model ~/models/qwen4-35b-a3b-w4a16 --tp 1 --card 0 --slots 4 \
+  --context 524288 --kv int8-v4 --kv-pool-tokens 786432 --prefill-chunk 8192 \
+  --prefill-moe w4a8 --qsa-prefill xmx --qsa-prefill-rows 4096 \
+  --ple-ram 1 --lm-head int4-rescore \
+  --drafter 1 --drafter-model ~/models/Qwen4-35B-A3B-Dflash2 --drafter-feature attention-input
+```
+
+| Setting | Why |
+|---|---|
+| `--kv-pool-tokens 786432` | With 8K prompt chunks a 1M pool pushes ~1,300 experts to host RAM; at 786K every expert stays on the card. |
+| `--prefill-chunk 8192` | +2 % prefill over 4096 at 32K and 64K. 16384 spills experts and is 3 % slower at 64K. |
+| `XEN_PF_ONEDNN=2048 XEN_PF_ONEDNN_SLOTS=160` | Prompt GEMMs 2,048+ columns wide on oneDNN. Keep at least 160 repack slots: 64 thrash and halve 2K prefill. |
+| `--ple-ram 1` | The int8 n-gram table (~20 GiB) in host RAM: no drive reads while serving. |
+| `--lm-head int4-rescore` | An int4 copy ranks the vocabulary and the top 16 tiles are rescored in int8: the int8 head's picks, LM head 0.81 -> 0.51 ms a step. |
+| `XEN_*_DEC_KS` | Decode k splits for one card: step time -2 to -7 %. |
+| `--gdn-w4 int4` | Only with GDN int4 GPTQ tensors (`xenithium-bake gdn4-calib`); `--prefill-w4 a8` (the default) then runs their prompt reads on W4A8. |
+
+xenithium-bench `run --suite quick` (method v1), Wrapzii's Qwen4-35B-A3B-Abliterated-W4A16-AutoRound (int8 GDN), one
+B65, DFlash 2 drafter. The same launch on upstream dev/rc `2b82972` without `--ple-ram`, `--lm-head` and the
+`XEN_*_DEC_KS` switches, then with
+everything:
+
+| | Decode, benchmark mix | Agentic mix | 4 streams total | Prefill 2K | 8K | 32K |
+|---|---|---|---|---|---|---|
+| dev/rc | 253 | 248 | 409 | 4,510 | 5,326 | 4,755 |
+| + the one-card PRs | 277 | 256 | 446 | 4,686 | 5,642 | 5,546 |
+
+The prompt path's held-out perplexity is the same in both (2.7977).
 
 ## Gates
 

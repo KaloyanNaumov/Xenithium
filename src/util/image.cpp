@@ -143,6 +143,11 @@ int exif_orientation(const uint8_t *t, size_t n) {
   return 1;
 }
 
+std::string image_too_large(int64_t w, int64_t h) {
+  return "image too large (" + std::to_string(w) + " x " + std::to_string(h) + " pixels; at most " + std::to_string(kImageMaxPixels) +
+         ", 8192 x 8192): scale it down before sending it";
+}
+
 bool decode_image(const uint8_t *data, size_t n, Image &out, std::string &err) {
   RawImage raw;
   static const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};

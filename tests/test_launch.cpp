@@ -461,8 +461,8 @@ void test_catalog(const std::string &root) {
          "prefill attention numerics: a qwen35 choice (auto / exact / fast / int8 / int8-fast / onednn, rounds 34 / 36 / 41), default auto, flag from the docs");
   const Spec *pw4 = cat.find("XEN_PREFILL_W4");
   expect(pw4 && pw4->def == "a8" && pw4->flag == "--prefill-w4" && pw4->choices.size() == 3 && unused_reason(*pw4, "qwen35", dv).empty() &&
-             !unused_reason(*pw4, "qwen38", dv).empty(),
-         "prefill W4 numerics: a qwen35 choice (exact / dequant / a8), default a8 (qwen38-27b round 33), flag from the docs");
+             unused_reason(*pw4, "qwen38", dv).empty(),
+         "prefill W4 numerics: a qwen35 / qwen38 choice (exact / dequant / a8; qwen38: its int4 GDN), default a8 (qwen38-27b round 33), flag from the docs");
   const Spec *pfd = cat.find("XEN_PREFILL_DENSE");  // w8a8-row
   expect(pfd && pfd->def == "w8a8-row" && pfd->flag == "--prefill-dense" && pfd->choices.size() == 3 && pfd->choices[2] == "w8a8-row" &&
              unused_reason(*pfd, "qwen38", dv).empty() && !unused_reason(*pfd, "qwen35", dv).empty(),
@@ -954,6 +954,63 @@ void test_serving_command() {
     expect(!serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", mode}),
            std::string("servers: a command line with ") + mode + " prints and exits, so find_servers leaves it out");
   expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
+}
+
+// The console adopts only servers of its own account: it sends them its admin token.
+void test_owned_by_this_user() {
+  expect(owned_by_this_user(getpid()) && !owned_by_this_user(0) && !owned_by_this_user(-1), "servers: this process is ours; no pid is not");
+  if (geteuid() != 0) expect(!owned_by_this_user(1), "servers: init (root's) is not ours");
+}
+
+// listens_on: this process listening on a port it bound says yes; another port, another process (the parent) and no
+// pid say no; after the socket closes, no.
+void test_listens_on() {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof a;
+  const bool bound = fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof a) == 0 && ::listen(fd, 1) == 0 &&
+                     ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) == 0;
+  const int port = ntohs(a.sin_port);
+  expect(bound && listens_on(getpid(), port), "listener: this process listening on its port is seen (" + std::to_string(port) + ")");
+  expect(!listens_on(getppid(), port) && !listens_on(getpid(), port == 1 ? 2 : port - 1) && !listens_on(0, port),
+         "listener: another process, another port, no pid: not seen");
+  if (fd >= 0) ::close(fd);
+  expect(!listens_on(getpid(), port), "listener: a closed socket is not seen");
+}
+
+// ensure_private_dir: a new folder is made 0700; an existing one of this account is narrowed to 0700; a folder whose
+// parent is missing is refused naming it.
+void test_private_dir() {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("xen-private-dir-" + std::to_string(getpid()));
+  fs::create_directories(root);
+  const auto mode_of = [](const fs::path &p) {
+    struct stat st{};
+    return ::stat(p.c_str(), &st) == 0 ? (st.st_mode & 07777) : 0u;
+  };
+  const fs::path fresh = root / "fresh", open = root / "open";
+  fs::create_directory(open);
+  ::chmod(open.c_str(), 0755);
+  std::string err;
+  const bool made = ensure_private_dir(fresh.string(), &err), narrowed = ensure_private_dir(open.string(), &err);
+  expect(made && mode_of(fresh) == 0700 && narrowed && mode_of(open) == 0700,
+         "state folder: a new one is 0700, an existing 0755 one becomes 0700 (" + err + ")");
+  const fs::path orphan = root / "missing" / "state";
+  expect(!ensure_private_dir(orphan.string(), &err) && err.find(orphan.string()) != std::string::npos,
+         "state folder: a missing parent is refused naming the folder (" + err + ")");
+  fs::remove_all(root);
+}
+
+// A child gets the environment it is given over the parent's (built before fork, so the parent's threads cannot hold
+// a lock the child would wait on); the parent's own environment is left as it was.
+void test_child_environment() {
+  setenv("XEN_CHILD_PROBE", "parent", 1);
+  const RunResult r = run_capture({"sh", "-c", "printf '%s|%s' \"$XEN_CHILD_PROBE\" \"$XEN_CHILD_OTHER\""}, {{"XEN_CHILD_PROBE", "child"}, {"XEN_CHILD_OTHER", "x"}}, {}, 5000);
+  expect(r.out == "child|x" && std::string(std::getenv("XEN_CHILD_PROBE")) == "parent" && !std::getenv("XEN_CHILD_OTHER"),
+         "child: given variables win over the parent's, and the parent keeps its own (" + r.out + ")");
+  unsetenv("XEN_CHILD_PROBE");
 }
 
 void test_app(const std::string &root) {
@@ -1812,6 +1869,10 @@ int main() {
   test_text();
   test_exit_reason();
   test_serving_command();
+  test_owned_by_this_user();
+  test_listens_on();
+  test_private_dir();
+  test_child_environment();
   test_cards_summary();
   test_app(root);
   test_experts(root);

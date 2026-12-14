@@ -10,13 +10,16 @@ Common rules:
   (`_ms`, `_s`, `_tokens`, `_gib`); times are Unix milliseconds. A value the server does not know is `null`.
 - Every `GET` also answers `HEAD` (the head alone). A wrong method gets 405, an unknown path under `/xenithium/v1/` 404.
 - Errors have the OpenAI API's error body: `{"error": {"message", "type", "param", "code"}}`.
-- Who may call what: `status`, `config`, `stats` and `events` answer anyone who reaches the port, like `/metrics`.
+- Who may call what: `status`, `config`, `stats` and `events` answer anyone who reaches the port, like `/metrics`;
+  with API keys required (`XEN_API_KEYS_FILE`, `"require": true`) they and `/metrics` take a key, the admin token or
+  a program on this machine.
   `requests` and `drain` answer admins only: a program on this machine (a loopback connection whose request carries
   no proxy forwarding header and no `Origin`, with an address or `localhost` as its `Host`; off with
   `XEN_LOOPBACK_ADMIN=0`), or a client that sends `Authorization: Bearer` with the value of `XEN_ADMIN_TOKEN`; any
-  other gets 401 (`AuthenticationError`). In
-  `events`, request ids, client names and `request` events also go to admins only. See `docs/server-env.md` for the
-  admin token and the API keys file.
+  other gets 401 (`AuthenticationError`). In `events`, request ids, client names and `request` events also go to
+  admins only; a wrong admin token from a client that is not an admin without it gets 401 there too (no token: the
+  stream without them). After 5 wrong tokens from one address, its tries wait (429 with `Retry-After`, up to 30 s).
+  See `docs/server-env.md` for the admin token, the API keys file and the wait.
 
 The server starts to listen once the model is loaded and warmed up, so it always reports `serving` or `draining`
 (never `loading` or `warming`: until it listens, nothing answers).

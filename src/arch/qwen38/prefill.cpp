@@ -349,7 +349,13 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       w[k::kSegSlot] = R.slot;
     }
   R.cs.resize(static_cast<size_t>(nc_));  // the chunk's HC state per card, indices as the head's
-  R.fetch = pf_fetch_cap_ > 0 && nc_ > 1 && R.lanes.empty() && ms_.shape.tp && m >= kPfFetchMinRows && ls_.cold[0] > 0 && !calib_cap_ && !calib_hook_;
+  R.fetch = pf_fetch_cap_ > 0 && R.lanes.empty() && ms_.shape.tp && m >= (nc_ == 1 ? kPfFetchMinRowsOne : kPfFetchMinRows) && ls_.cold[0] > 0 && !calib_cap_ &&
+            !calib_hook_;
+  if (xs_on_) {  // XEN_EXPERT_STATS: the prompt calls (without the fetch: every blob in host memory, per layer)
+    ++xs_.pf_calls;
+    xs_.pf_rows += static_cast<uint64_t>(m);
+    if (!R.fetch) xs_.pf_cold += static_cast<uint64_t>(xs_host_blobs());
+  }
   const int32_t *dev_ids = tk;
   if (vis_) {  // image ids -> image rows (the images this chunk or the drafter's next token names encoded first)
     if (next_after >= cfg_.vocab) vis_map(&next_after, 1, vis_tmp_);
@@ -471,21 +477,14 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
   // the event profiles keep cards 0 and 1's mixer launches (pf_finish prints their kernel ms)
   std::vector<k::HcEvents> *hev = (pf_eprof() && fab_.profiling() && c < 2) ? &R.hc_ev[c] : nullptr;
   if (!R.pend_seq || !block) {
-    if (!hev) {
-      k::hc_mixer_rows(q, hs_.shape, R.m, st, block, w, K.pf.hc, out);
-      return;
-    }
-    hev->push_back(k::hc_mixer_rows_part(q, hs_.shape, 0, R.m, st, block, w, K.pf.hc, out));
+    k::hc_mixer_rows_passes(q, hs_.shape, 0, R.m, st, block, w, K.pf.hc, out, hev);
     k::hc_mixer_rows_flip(st, w);
     return;
   }
   // block's own rows are this card's sum (ordered on q); the peer's arrive by its back copy
   int lo = 0, hi = 0;
   k::pair_split_owner_rows(c, R.m, &lo, &hi, nc_);
-  auto part = [&](int r0, int r1) {
-    const k::HcEvents he = k::hc_mixer_rows_part(q, hs_.shape, r0, r1, st, block, w, K.pf.hc, out);
-    if (hev) hev->push_back(he);
-  };
+  auto part = [&](int r0, int r1) { k::hc_mixer_rows_passes(q, hs_.shape, r0, r1, st, block, w, K.pf.hc, out, hev); };
   part(lo, hi);
   const sycl::event e = k::pair_split_wait(q, K.pf.split, R.pend_seq);
   if (R.pend_rec >= 0) R.split_ev[static_cast<size_t>(R.pend_rec)].ev.done[c] = e;
@@ -703,9 +702,10 @@ void Model::pf_lane_mixers(int layer, PfMixer which) {
       const RowRange own = lane_own_rows(c, nc_, ln.r0, ln.m);
       const k::HcState &st = R.cs[static_cast<size_t>(c)];
       const bf16 *block = has_block ? (attention ? K.pf.ym : K.pf.ya) : nullptr;
-      written[c] = k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, attention ? K.pf.xa : K.pf.xm,
-                                         sum_taken ? &block_sum[c] : nullptr)
-                       .up;
+      // a mixer whose first launch makes the block's four-card sum runs the lane's own rows as one part (the sum is one launch)
+      bf16 *out = attention ? K.pf.xa : K.pf.xm;
+      written[c] = sum_taken ? k::hc_mixer_rows_part(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, out, &block_sum[c]).up
+                             : k::hc_mixer_rows_passes(fab_.compute(c), hs_.shape, own.lo, own.hi, st, block, weights_of(c), K.pf.hc, out).up;
       // a streams'-mean feature: the card's own rows of the whole mean into pf.ya (free until this layer's GDN / QSA
       // sum), shared below; pf_lane_attention then takes each card's columns of it
       if (feature >= 0 && !df_feature_xa())
@@ -1063,7 +1063,8 @@ void Model::pf_layers_owner(int count) {
 void Model::pf_fetch_lists(int m) {
   const int L = cfg_.layers, per = ms_.shape.per_card();
   const size_t stride = experts_->stride(), n = static_cast<size_t>(L) * per;
-  const int cap = std::min<int>(pf_fetch_cap_, static_cast<int>(static_cast<int64_t>(kPfFetchPer4K) * m / 4096));
+  // one card: every blob the buffers hold (a layer computes long enough for them; nothing else uses the copy engine)
+  const int cap = nc_ == 1 ? pf_fetch_cap_ : std::min<int>(pf_fetch_cap_, static_cast<int>(static_cast<int64_t>(kPfFetchPer4K) * m / 4096));
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab_.compute(c);
@@ -1081,7 +1082,7 @@ void Model::pf_fetch_lists(int m) {
       for (int k = 0; k < per && static_cast<int>(src.size()) < cap; ++k)
         if (const size_t e = e0 + static_cast<size_t>(order[k]); K.pf.hflag[e] == 1) {
           src.push_back(K.pf.htab[e]);
-          K.pf.htab[e] = K.pf.fbuf[l % kPfFetchBufs] + (src.size() - 1) * stride;
+          K.pf.htab[e] = K.pf.fbuf[l % pf_bufs_] + (src.size() - 1) * stride;
           K.pf.hflag[e] = 0;
         }
     }
@@ -1093,6 +1094,7 @@ void Model::pf_fetch_lists(int m) {
 // 8,192 rows on two cards (ms; measured on a probe timeline), for fewer rows the same (a 4,096-row call is link bound:
 // every gap filled), for more in proportion; at the host link's rate per card while both cards fetch.
 size_t Model::pf_fetch_gap(int l, int gap) const {
+  if (nc_ == 1) return SIZE_MAX / 2;  // one card: no sums wait behind the copies
   constexpr double kGdnGapMs = 14, kQsaGapMs = 38, kMoeGapMs = 10, kGbPerS = 7.0;
   const double ms = gap == 2 ? kMoeGapMs : cfg_.full_attention[l] ? kQsaGapMs : kGdnGapMs;
   return static_cast<size_t>(ms * std::max(1.0, pf_run_->m / 8192.0) * kGbPerS * 1e6);
@@ -1100,8 +1102,10 @@ size_t Model::pf_fetch_gap(int l, int gap) const {
 
 // The fetch's copies on every card's side queue, in the gaps between the two-card sums' copies: the card has one copy
 // engine, and a send queued behind a fetch waits for it, so each gap gets as many bytes as it hides (`bytes` per card).
-// Layer x's copies go to buffer x % kPfFetchBufs, whose last reader (layer x - 3's MoE) the queue's earlier copies
-// already follow; the layers through `must` are queued whole (their MoE is next), none past `last`.
+// Layer x's copies go to buffer x % pf_bufs_, whose last reader (layer x - 3's MoE) the queue's earlier copies
+// already follow on two and four cards (the sums' sends behind it); one card sends nothing, so the layer's first copy
+// waits for that MoE's event (Model::pf_freed_: layer x - 2's with two buffers, the previous call's for a call's first
+// layers). The layers through `must` are queued whole (their MoE is next), none past `last`.
 void Model::pf_fetch_some(size_t bytes, int must, int last) {
   PfRun &R = *pf_run_;
   const int per = ms_.shape.per_card();
@@ -1111,12 +1115,15 @@ void Model::pf_fetch_some(size_t bytes, int must, int last) {
     auto &q = *K.pf.side;
     size_t left = bytes;
     while (R.fq_l[c] <= last) {
-      const int l = R.fq_l[c], b = l % kPfFetchBufs;
+      const int l = R.fq_l[c], b = l % pf_bufs_;
       const auto &src = K.pf.hsrc[static_cast<size_t>(l)];
       size_t &j = R.fq_j[c];
       if (j == 0) {  // the layer's tables (no barrier on the side queue: behind one the compute queue stalls, 2.4x)
         const size_t e0 = static_cast<size_t>(l) * per;
-        q.memcpy(K.pf.ftab[b], K.pf.htab + e0, static_cast<size_t>(per) * sizeof(const uint8_t *));
+        if (nc_ == 1)  // the buffer's last reader first (an event dependency, not a barrier)
+          q.memcpy(K.pf.ftab[b], K.pf.htab + e0, static_cast<size_t>(per) * sizeof(const uint8_t *), pf_freed_[c][b]);
+        else
+          q.memcpy(K.pf.ftab[b], K.pf.htab + e0, static_cast<size_t>(per) * sizeof(const uint8_t *));
         R.fq_ev[c] = q.memcpy(K.pf.fflag[b], K.pf.hflag + e0, static_cast<size_t>(per));
       }
       const size_t take = l <= must ? src.size() - j : std::min(src.size() - j, left / stride);
@@ -1125,6 +1132,10 @@ void Model::pf_fetch_some(size_t bytes, int must, int last) {
       left -= std::min(left, take * stride);
       if (j < src.size()) break;  // the gap is full
       R.fetched[c][b] = R.fq_ev[c];  // the layer's last copy (in order on the side queue)
+      if (xs_on_ && c == 0) {  // XEN_EXPERT_STATS: what the layer fetched and what it still reads in host memory
+        xs_.pf_fetched += src.size();
+        for (int k = 0; k < per; ++k) xs_.pf_cold += K.pf.hflag[static_cast<size_t>(l) * per + k] == 1 ? 1 : 0;
+      }
       ++R.fq_l[c];
       j = 0;
     }
@@ -1156,11 +1167,11 @@ void Model::pf_layers(int count) {
   if (R.fetch) {
     pf_fetch_lists(m);
     for (int c = 0; c < nc_; ++c) R.fq_l[c] = R.l, R.fq_j[c] = 0;
-    pf_fetch_some(pf_fetch_gap(R.l, 1), R.l, std::min(l_end - 1, R.l + 2));
+    pf_fetch_some(pf_fetch_gap(R.l, 1), R.l, std::min(l_end - 1, R.l + pf_bufs_ - 1));
   }
   for (; R.l < l_end; ++R.l) {
     const int l = R.l;
-    const int fetch_last = std::min(l_end - 1, l + 2);  // the fetch runs up to two layers ahead (kPfFetchBufs)
+    const int fetch_last = std::min(l_end - 1, l + pf_bufs_ - 1);  // the fetch runs up to pf_bufs_ - 1 layers ahead
     // attention mixer over the chunk (PLE first on its layer: the pending combine, then the block per slice)
     if (l == ps_.layer) pf_ple_rows();
     for (int c = 0; c < nc_; ++c) {
@@ -1273,7 +1284,7 @@ void Model::pf_layers(int count) {
         w.blobs = K.tab + static_cast<size_t>(l) * per;
         if (K.cold) w.cold = K.cold + static_cast<size_t>(l) * per;  // cold-expert staging
         if (R.fetch) {  // the layer's fetched blobs (what was not fetched: its cold flag, for the in-call staging)
-          const int b = l % kPfFetchBufs;
+          const int b = l % pf_bufs_;
           fab_.compute(c).ext_oneapi_submit_barrier({R.fetched[c][b]});
           w.blobs = K.pf.ftab[b];
           w.cold = K.pf.fflag[b];
@@ -1287,6 +1298,7 @@ void Model::pf_layers(int count) {
           mw.send = &send[c];
         }
         const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
+        if (R.fetch && nc_ == 1) pf_freed_[c][l % pf_bufs_] = fab_.compute(c).ext_oneapi_submit_barrier();  // the buffer's reads end here
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }

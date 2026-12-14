@@ -26,10 +26,13 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/attention/qsa_score_form.hpp"
+#include "xenithium/rt/card.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
 namespace k = xenithium::kernels;
+namespace rt = xenithium::rt;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 int g_failures = 0;
@@ -1157,6 +1160,19 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   const Got a = path(false), b = path(true), b2 = path(true);
   unsetenv("XEN_QSA_PF_TILES");
   const Got b8 = path(true);
+  // Each prompt score form (qsa_score_form.hpp) forced on the card: the same bits as the rule's pick.
+  std::vector<Got> by_score_form;
+  {
+    const sycl::device dev = d.q->get_device();
+    const rt::LaunchProfile engine = rt::launch_profile(dev);
+    for (const k::QsaScoreForm form : k::kQsaScoreForms) {
+      rt::LaunchProfile forced = engine;
+      forced.forced.by_rule[static_cast<size_t>(rt::LaunchRule::qsa_score)] = static_cast<uint8_t>(form);
+      rt::install_launch_profile(dev, forced);
+      by_score_form.push_back(path(true));
+      rt::install_launch_profile(dev, engine);
+    }
+  }
   // The prefill attention by batches of kRowsWide rows (QsaRowsScratch::part_rows): the same bits as by 64. The
   // integer-XMX form where it is built (QsaPrefillAttn::xmx: int8-v4 KV at 6, 8 or 12 q heads per kv head): its own
   // rounding, held to the 8-tile bound, run to run and at any batch bit-identical.
@@ -1215,6 +1231,12 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, 8-tile prefill attention by %d-row launches: bit-identical to 64-row launches", tag, M, p0,
                 kRowsWide);
   expect(b8w.attn == b8.attn && b8w.out == b8.out && b8w.next == b8.next, what);
+  for (size_t i = 0; i < by_score_form.size(); ++i) {
+    const Got &g = by_score_form[i];
+    std::snprintf(what, sizeof what, "%s qsa_rows %d rows at %d, prompt score form %s forced: bit-identical to the rule's picks", tag, M, p0,
+                  rt::kQsaScoreFormNames[i].data());
+    expect(g.attn == b8.attn && g.out == b8.out && g.next == b8.next, what);
+  }
   if (xmx) {
     BoundCmp acx, ocx, axs;
     const size_t K = static_cast<size_t>(s.o_k());

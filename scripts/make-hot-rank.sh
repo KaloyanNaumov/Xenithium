@@ -29,7 +29,8 @@ while [[ $# -gt 0 ]]; do
 done
 if [[ -z "$model" ]]; then
   env_file=${SERVE_ENV:-server.env}
-  [[ -f "$env_file" ]] && model=$(set +u; set -a; source "$env_file" >/dev/null 2>&1; echo "${XEN_MODEL:-}")
+  source scripts/env-file.sh
+  model=$(env_file_value XEN_MODEL "$env_file")
   model=${model:-$HOME/models/qwen38-w4a16}
 fi
 model=${model/#\~/$HOME}

@@ -37,21 +37,13 @@
 #include "model_internal.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 
 namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-namespace {
-double since_s(std::chrono::steady_clock::time_point t0) {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
-double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) * 1e3; }
-
-constexpr double kGiB = 1073741824.0;
-
-// Free VRAM per card (sysman, bytes); empty when any card does not report it.
 std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &fab, int cards) {
   std::vector<double> free;
   for (size_t c = 0; c < static_cast<size_t>(cards); ++c) {
@@ -62,6 +54,7 @@ std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &f
   return free;
 }
 
+namespace {
 // The oneDNN prefill route's repack slots, sized at the largest trunk matrix (the PLE kv; the lm_head never
 // takes the route: its many-row calls are < 1,024 rows), capped there; the GiB per card it keeps (0 = route off).
 double onednn_cap_gib(const load::DenseStore &dense, int cards) {
@@ -337,7 +330,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
-  PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead};
+  PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead && !opt.ple_ram, .ram = opt.ple_ram};
   if (!model::residency_of(opt.ple_resident, ple_opt.resident))
     throw std::invalid_argument("qwen38 model: ple_resident \"" + opt.ple_resident + "\" is not off, map or lock");
   ple_opt.cache_bytes = opt.ple_cache_gib > 0 ? static_cast<uint64_t>(opt.ple_cache_gib * 1073741824.0) : 0;
@@ -351,6 +344,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   std::memset(seg_pin_, 0, sizeof(seg_words_));
   if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen38 model: prefill_chunk must be a positive multiple of 4");
   if (opt.prefill_dense_onednn >= 0) k::pf_dense_set_onednn(opt.prefill_dense_onednn);  // (process-wide)
+  // int4 GDN projections (--gdn-w4) in prompt reads: on int8 activations per (row, 128-k group), s8 x s4 DPAS (the
+  // W4A8 many-row GEMM, qwen35's served default) instead of W4A16; the int8 GDN's prefill also runs on int8
+  // activations. Process-wide (qwen38's only W4A16 many-row GEMMs are these). A numerics change of prompt reads.
+  if (opt.gdn_w4 & 3) {
+    k::w4a16_pf_set_a8(opt.gdn_pf_a8);
+    if (opt.gdn_pf_a8)
+      for (int c = 0; c < nc_; ++c)
+        k::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, std::max(cfg_.hidden, cfg_.lin_v_heads * cfg_.lin_v_dim));
+  }
   pf_ple_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2));
   std::memset(pf_ple_, 0, static_cast<size_t>(opt.prefill_chunk + 4) * ps_.shape.emb * 2);
 
@@ -542,7 +544,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         mr.row = static_cast<int32_t *>(dev(pz.moe_row));
         mr.seg = static_cast<int32_t *>(dev(pz.moe_seg));
         mr.seg_n = static_cast<int32_t *>(dev(pz.moe_seg_n));
-        // the W4A16 routed experts by 32-row block (moe_rows_gu.cpp)
+        // the W4A16 and FP8 routed experts by 32-row block (moe_rows_gu.cpp, moe_rows_fp8_blk.cpp)
         mr.blk = static_cast<int32_t *>(dev(pz.moe_blk));
         mr.blk_n = static_cast<int32_t *>(dev(pz.moe_blk_n));
         mr.h = static_cast<bf16 *>(dev(pz.moe_h));
@@ -645,6 +647,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.sel = static_cast<int32_t *>(dev(pz.qsa_sel));
         r.sel_n = static_cast<int32_t *>(dev(pz.qsa_sel_n));
         r.score = static_cast<uint32_t *>(dev(pz.qsa_score));
+        r.score_words = pz.qsa_score / 4;
         // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): its partials at the
         // 8-tile tiling and 64 rows' at the decode's tiling; xmx: q's codes for the batch
         constexpr int B = k::kQsaRowsBatch;
@@ -911,9 +914,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
     if (!rec_->ok()) {
-      std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run\n", opt.rank_file.c_str(), rec_->status().c_str());
+      const bool steers = reads_steer_serving(opt);
+      std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run%s\n", opt.rank_file.c_str(), rec_->status().c_str(),
+                   steers ? " (the decode's reads still steer the expert exchange, cache and read counters)" : "");
       rec_.reset();
-      hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
+      if (!steers) hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
     } else {
       if (rec_->damaged()) {  // empty or torn (a power loss): no state, not "off": record from here, seeded by the checkpoint's ranking when it has one
         std::vector<double> seed;
@@ -944,9 +949,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
     // layer-ahead fetch buffers, out of the hot experts (allocated now, so the count below sees them). The exchange and
     // the fetch run only without the MoE CPU path.
-    if ((opt.hot >= 0 ? std::min(opt.hot, fit) : fit) < per_total && opt.moe_tp) {
+    const int64_t hot_before = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
+    if (hot_before < per_total && opt.moe_tp) {
       const int per = cfg_.experts;
-      const ColdBytes cz = cold_bytes(cfg_, opt, nc_);  // the cold experts' set-aside (cold_vram counts the same)
+      // --prefill-fetch auto: sized by the experts left cold before the set-aside (one card; prefill_fetch_blobs)
+      ModelOptions fo = opt;
+      fo.prefill_fetch = prefill_fetch_blobs(cfg_, opt, nc_, per_total - hot_before);
+      const ColdBytes cz = cold_bytes(cfg_, fo, nc_);  // the cold experts' set-aside (cold_vram counts the same from the plan's cold count)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         if (cz.stage_blobs > 0) pf_stage_alloc(c, cz);
@@ -961,7 +970,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             K.mem.push_back(p);
             return p;
           };
-          for (int b = 0; b < kPfFetchBufs; ++b) {
+          for (int b = 0; b < cz.fetch_bufs; ++b) {
             K.pf.fbuf[b] = static_cast<uint8_t *>(dev(cz.blob * static_cast<size_t>(cz.fetch_blobs)));
             K.pf.ftab[b] = static_cast<const uint8_t **>(dev(cz.fetch_table));
             K.pf.fflag[b] = static_cast<uint8_t *>(dev(cz.fetch_flags));
@@ -972,7 +981,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.mem.push_back(K.pf.hflag);
           K.pf.hsrc.assign(static_cast<size_t>(L), {});
           pf_fetch_cap_ = cz.fetch_blobs;
+          pf_bufs_ = cz.fetch_bufs;
           ls_.prefill_fetch = pf_fetch_cap_;
+          ls_.prefill_fetch_bufs = pf_bufs_;
           if (c == 0) {  // the fetch order: per layer by ranking (no ranking: by id)
             pf_fetch_order_.resize(static_cast<size_t>(L) * per);
             const bool ranked = so.rank && so.rank->size() == static_cast<size_t>(L) * cfg_.experts;
@@ -1079,6 +1090,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   lend_setup(opt, so.rank);
   load_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
+  xstats_setup(opt);
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
   dsel_ = {.layer = util::env_int_or("XEN_DEC_PROFILE_LAYER", -1), .rows = util::env_int_or("XEN_DEC_PROFILE_ROWS", 0)};
   if (dsprof_)
@@ -1108,9 +1120,17 @@ Model::~Model() {
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
                  static_cast<long long>(x_st_.swaps), static_cast<long long>(x_st_.rounds), static_cast<long long>(x_st_.deferred), x_st_.host_ms);
   }
+  if (xc_) {
+    for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
+    std::fprintf(stderr, "qwen38: expert cache: %d of %d slots held, %lld experts moved in %lld rounds (%lld put off), %lld let go to lending, %.1f ms of host time\n",
+                 xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves), static_cast<long long>(xc_st_.rounds), static_cast<long long>(xc_st_.deferred),
+                 static_cast<long long>(xc_st_.released), xc_st_.host_ms);
+  }
   for (int c = 0; c < kMaxCards; ++c) {
     for (void *p : x_spare_mem_[c]) fab_.release(p);
     if (x_upd_[c]) fab_.release(x_upd_[c]);
+    for (void *p : xc_mem_[c]) fab_.release(p);
+    if (xc_upd_[c]) fab_.release(xc_upd_[c]);
   }
   if (cpu_on_) {
     const auto st = moe_cpu_stats();
@@ -1377,6 +1397,7 @@ void Model::lend_copy(int from, int to) {
       tab_host_[c][e] = dst;
       if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
     }
+    cache_release(e);
     if (++queued >= kChunkBlobs) {
       for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
       queued = 0;
@@ -2180,11 +2201,19 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
       throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
+  if (gdn_cap_rows_ > 0) gdn_cap_deliver();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
+  const HitsShare share(*this);  // one copy of the reads histogram for every tick below
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   load_tick();  // the cards' expert reads into the measured load (once a period)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
+  cache_tick();     // the decode expert cache's next stage (the same boundary)
+  if (xs_on_) {     // XEN_EXPERT_STATS: the reads histogram classed every few steps
+    ++xs_pending_steps_;
+    xs_pending_rows_ += static_cast<uint64_t>(rows);
+    if (xs_pending_steps_ >= kXsTakeSteps) xstats_take();
+  }
   if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
       if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u && !cpu_timeout_seen_) {
@@ -2344,7 +2373,8 @@ void Model::dec_owner_init() {
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
   if (!dec_by_owner(rows))
-    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pending);
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, opt_.hc_dec_down_ksplit,
+                       opt_.hc_dec_up_ksplit, m.pending);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, dec_own_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
@@ -2399,6 +2429,36 @@ void Model::dec_final_mix(int rows) {
     const int cur = head_->state(c).cur;  // every card's final mixer is submitted: the same residual buffer on all
     k::owner_share(q, rows, cfg_.hidden, head_->card(c).out, share_into(K.own.out, nc_, [&](int d) { return head_->card(d).out; }), 0);
     k::owner_share(q, rows, hs_.shape.width(), head_->residual(c), share_into(K.own.res, nc_, [&](int d) { return head_->state(d).res[cur]; }), kDecResParityEnd);
+  }
+}
+
+size_t Model::gdn_cap_layer_elems() const {
+  return static_cast<size_t>(kGdnCapRowsMax) * (static_cast<size_t>(cfg_.hidden) + static_cast<size_t>(nc_) * static_cast<size_t>(gs_.shape_of(0).val_w()));
+}
+
+void Model::gdn_cap_stage(int layer, int rows) {
+  if (rows > kGdnCapRowsMax) throw std::invalid_argument("qwen38 model: the GDN capture takes steps of up to " + std::to_string(kGdnCapRowsMax) + " rows, not " + std::to_string(rows));
+  if (!gdn_cap_host_) gdn_cap_host_ = static_cast<uint16_t *>(fab_.alloc_host(static_cast<size_t>(cfg_.layers) * gdn_cap_layer_elems() * 2));
+  const size_t H = static_cast<size_t>(cfg_.hidden), VWc = static_cast<size_t>(gs_.shape_of(0).val_w()), R = static_cast<size_t>(rows);
+  uint16_t *dst = gdn_cap_host_ + static_cast<size_t>(layer) * gdn_cap_layer_elems();
+  fab_.compute(0).memcpy(dst, cards_[0]->xa, R * H * 2);
+  for (int c = 0; c < nc_; ++c)
+    fab_.compute(c).memcpy(dst + kGdnCapRowsMax * H + static_cast<size_t>(c) * kGdnCapRowsMax * VWc, cards_[static_cast<size_t>(c)]->gsc.core, R * VWc * 2);
+  gdn_cap_rows_ = rows;
+}
+
+void Model::gdn_cap_deliver() {
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  const size_t H = static_cast<size_t>(cfg_.hidden), VWc = static_cast<size_t>(gs_.shape_of(0).val_w()), R = static_cast<size_t>(gdn_cap_rows_);
+  gdn_cap_rows_ = 0;
+  std::vector<uint16_t> core(R * static_cast<size_t>(nc_) * VWc);  // [row][card][value width]
+  for (int l = 0; l < cfg_.layers && gdn_cap_; ++l) {
+    if (cfg_.full_attention[l]) continue;
+    const uint16_t *src = gdn_cap_host_ + static_cast<size_t>(l) * gdn_cap_layer_elems();
+    for (int c = 0; c < nc_; ++c)
+      for (size_t r = 0; r < R; ++r)
+        std::memcpy(&core[(r * static_cast<size_t>(nc_) + static_cast<size_t>(c)) * VWc], src + kGdnCapRowsMax * H + (static_cast<size_t>(c) * kGdnCapRowsMax + r) * VWc, VWc * 2);
+    if (!gdn_cap_(l, static_cast<int>(R), src, core.data())) gdn_cap_ = nullptr;
   }
 }
 
@@ -2496,21 +2556,13 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.tree = gdn_tree, g.tree_S = K.tree_S;
         k::GdnScratch gsc = K.gsc;
         if (attn_hc) gsc.pending = &attn_sum[c];
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya);
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, gsc, pair_wire, pair_parity_, K.ya,
+                                     opt_.gdn_dec_qkvz_ksplit, opt_.gdn_dec_out_ksplit);
         mark(c, StepProfile::gdn, e.qkvz, attn_hc ? e.out : e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }
     }
-    if (gdn_cap_ && !cfg_.full_attention[l]) {  // calibration inputs (both cards submitted: safe to wait)
-      const size_t H = static_cast<size_t>(cfg_.hidden), VWc = static_cast<size_t>(gs_.shape_of(0).val_w()), R = static_cast<size_t>(rows);
-      std::vector<uint16_t> x(R * H), core(R * static_cast<size_t>(nc_) * VWc), part(R * VWc);
-      fab_.compute(0).memcpy(x.data(), cards_[0]->xa, x.size() * 2).wait();
-      for (int c = 0; c < nc_; ++c) {
-        fab_.compute(c).memcpy(part.data(), cards_[static_cast<size_t>(c)]->gsc.core, part.size() * 2).wait();
-        for (size_t r = 0; r < R; ++r) std::memcpy(&core[r * static_cast<size_t>(nc_) * VWc + static_cast<size_t>(c) * VWc], &part[r * VWc], VWc * 2);
-      }
-      if (!gdn_cap_(l, rows, x.data(), core.data())) gdn_cap_ = nullptr;
-    }
+    if (gdn_cap_ && !cfg_.full_attention[l]) gdn_cap_stage(l, rows);  // calibration inputs (delivered after the step)
     pair_parity_ ^= 1;
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
@@ -3387,7 +3439,8 @@ void Model::exchange_setup(const ModelOptions &opt, const std::vector<double> *)
   // the CPU path that runs, not the one asked for: a refused one (W4A8 experts, an unfit layout, no ISA) leaves the exchange on
   if (cpu_on_) return refuse("the MoE CPU path is on (--moe-cpu " + opt.moe_cpu.mode + ")");
   if (ls_.cold[0] == 0) return refuse("every expert is in VRAM");
-  if (!hits_ || !load_ || x_spare_[0].empty()) return refuse("no spare VRAM blobs");
+  if (!hits_ || !load_) return refuse("no reads histogram");
+  if (x_spare_[0].empty()) return refuse("no spare VRAM blobs");
   const int L = cfg_.layers, E = cfg_.experts, per = experts_->per_card();
   if (per != E) return refuse("needs every expert on every card");
   std::vector<uint8_t> hot = hot_flags();
@@ -3546,24 +3599,23 @@ void Model::exchange_tick() {
   ++x_step_;
   const int per = experts_->per_card();
   const size_t S = experts_->stride();
-  auto copies_done = [&] {
-    for (int c = 0; c < nc_; ++c)
-      if (!fab_.copy(static_cast<size_t>(c)).done()) return false;
-    return true;
+  [[maybe_unused]] auto copies_done = [&] {
+    return copy_queues_idle();
   };
   if (xr_stage_ == 0) {
     if (x_step_ % std::max(1, opt_.exchange_period) != 0) return;
-    if (pf_run_slot() >= 0) {
+    if (pf_run_slot() >= 0 || (xc_ && !copy_queues_idle())) {  // (the copy queue takes one batch at a time: the cache's may run)
       ++x_st_.deferred;
       return;
     }
     // the reads since the last round are in the load already (load_tick, this step)
     if (!learn_) return;  // the synthetic warm-up only refreshes the counters; never run live bcs/ccs swaps during warm-up
     // a lent expert is in VRAM already: it does not enter
-    std::vector<uint8_t> lent;
-    if (lend_n_ > 0) {
-      lent.assign(static_cast<size_t>(cfg_.layers) * static_cast<size_t>(per), 0);
-      for (int k = 0; k < lend_n_; ++k) lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
+    std::vector<uint8_t> lent = lent_mask();
+    if (xc_) {  // a cached expert (or one on its way in) is in VRAM already too
+      if (lent.empty()) lent.assign(static_cast<size_t>(cfg_.layers) * static_cast<size_t>(per), 0);
+      for (int s = 0; s < xc_->slots(); ++s)
+        if (const auto k = xc_->resident(s)) lent[static_cast<size_t>(*k)] = 1;
     }
     // the swaps keep the hot count: the budget is what is hot now (a card's VRAM that grew or shrank shows in the stats)
     model::Plan pl = xpn_->plan(load_->loads(), xpn_->hot_count(), lent.empty() ? nullptr : &lent);
@@ -3589,13 +3641,13 @@ void Model::exchange_tick() {
       xr_stage_ = 1;
     }
   } else if (xr_stage_ == 1) {
-    if (pf_run_slot() >= 0 || !copies_done()) {
+    if (pf_run_slot() >= 0 || !copy_queues_idle()) {
       ++x_st_.deferred;
       return;
     }
     exchange_step_stage1();
   } else {
-    if (pf_run_slot() >= 0 || !copies_done()) {
+    if (pf_run_slot() >= 0 || !copy_queues_idle()) {
       ++x_st_.deferred;
       return;
     }
@@ -3604,18 +3656,50 @@ void Model::exchange_tick() {
   x_st_.host_ms += since_ms(t0);
 }
 
+bool Model::copy_queues_idle() {
+  for (int c = 0; c < nc_; ++c)
+    if (!fab_.copy(static_cast<size_t>(c)).done()) return false;
+  return true;
+}
+
+std::vector<uint8_t> Model::lent_mask() const {
+  if (lend_n_ <= 0) return {};
+  const int per = experts_->per_card();
+  std::vector<uint8_t> lent(static_cast<size_t>(cfg_.layers) * per, 0);
+  for (int k = 0; k < lend_n_ && k < static_cast<int>(lend_cand_.size()); ++k)
+    lent[static_cast<size_t>(lend_cand_[static_cast<size_t>(k)].first) * per + lend_cand_[static_cast<size_t>(k)].second] = 1;
+  return lent;
+}
+
+// The host mirrors exist while lending is on (lend_setup): lending uploads them whole, so every entry another place
+// writes on the cards goes into them too.
+void Model::mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold) {
+  if (!tab_host_[c].empty()) tab_host_[c][e] = at;
+  if (!cold_host_[c].empty()) cold_host_[c][e] = cold;
+}
+
 // ---- the hot-expert ranking recorded while serving ---------------------------------------------------------------
+const std::vector<uint32_t> &Model::hits_now() {
+  if (!hits_shared_ || !hits_now_fresh_) {
+    hits_now_.resize(static_cast<size_t>(cfg_.layers) * cfg_.experts);
+    fab_.compute(0).memcpy(hits_now_.data(), hits_, hits_now_.size() * 4).wait();  // in order behind the steps submitted
+    hits_now_fresh_ = hits_shared_;
+  }
+  return hits_now_;
+}
+
 void Model::take_hits(bool keep) {
   if (!hits_) return;
-  const size_t n = hits_seen_.size();
-  std::vector<uint32_t> now(n);
-  fab_.compute(0).memcpy(now.data(), hits_, n * 4).wait();  // in order behind the steps already submitted
-  if (keep && learn_) {
-    std::vector<double> delta(n);
-    for (size_t i = 0; i < n; ++i) delta[i] = static_cast<double>(now[i] - hits_seen_[i]);  // uint32 wrap-safe
-    rec_->add_counts(delta);
-  }
-  hits_seen_ = std::move(now);
+  const std::vector<double> delta = hits_since(hits_seen_);
+  if (keep && learn_) rec_->add_counts(delta);
+}
+
+std::vector<double> Model::hits_since(std::vector<uint32_t> &seen) {
+  const std::vector<uint32_t> &now = hits_now();
+  std::vector<double> delta(now.size());
+  for (size_t i = 0; i < now.size(); ++i) delta[i] = static_cast<double>(now[i] - seen[i]);  // uint32 wrap-safe
+  seen = now;
+  return delta;
 }
 
 void Model::set_learning(bool on) {

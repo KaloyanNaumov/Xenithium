@@ -561,8 +561,8 @@ int server_main(int argc, char **argv) {
     const bool https = xenithium::util::tls::available(&why);
     if (!scfg.fetch.enabled) std::fprintf(stderr, "server: media URLs: data: only (--media-urls 0)\n");
     else
-      std::fprintf(stderr, "server: media URLs: data:, http://%s (timeout %.0f s, %s)\n", https ? ", https://" : "", scfg.fetch.timeout_s,
-                   o.media_domains.empty() ? "any host" : ("hosts " + o.media_domains).c_str());
+      std::fprintf(stderr, "server: media URLs: data:, http://%s (timeout %.0f s per request, %s)\n", https ? ", https://" : "", scfg.fetch.timeout_s,
+                   o.media_domains.empty() ? "any public host" : ("hosts " + o.media_domains).c_str());
     if (scfg.fetch.enabled && !https) std::fprintf(stderr, "server: %s\n", why.c_str());
   }
   if (g_stop_signal != 0) {

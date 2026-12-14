@@ -40,8 +40,6 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
 
-double since_s(std::chrono::steady_clock::time_point t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
-
 std::vector<uint8_t> read_tensor(const model::Checkpoint &ck, const model::TensorInfo &t) {
   std::vector<uint8_t> out(t.bytes);
   const int fd = ::open(ck.shards()[t.shard].path.c_str(), O_RDONLY);

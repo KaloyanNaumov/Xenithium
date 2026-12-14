@@ -141,7 +141,7 @@ bool fit_pool_after_experts(const Demand &d, double card_gib, Plan &p) {
 
 // The hot experts: what the card holds after everything else (their keep too, unless the pool's graph room holds it),
 // at most every expert; a pinned count is cut to it. Once some stay cold the load sets blobs aside for them first, out
-// of the same room.
+// of the same room, sized by how many stay cold before it (ExpertDemand::cold_set_aside).
 void fit_experts(const Demand &d, double card_gib, Plan &p) {
   if (!d.experts) return;
   const ExpertDemand &e = *d.experts;
@@ -149,8 +149,9 @@ void fit_experts(const Demand &d, double card_gib, Plan &p) {
   const double room = (card_gib - d.card.weights_gib - p.kv_gib - d.card.state_gib - p.runtime_gib) * kGiB;
   const auto fit_in = [&](double bytes) { return std::clamp<int64_t>(static_cast<int64_t>(std::max(0.0, bytes) / e.card_bytes_each), 0, e.total); };
   int64_t fit = fit_in(room);
-  if ((e.pinned_hot ? std::min(*e.pinned_hot, fit) : fit) < e.total && e.cold_set_aside > 0) {
-    const double aside = static_cast<double>(e.cold_set_aside) * e.card_bytes_each;
+  const int64_t hot_before = e.pinned_hot ? std::min(*e.pinned_hot, fit) : fit;
+  if (hot_before < e.total && e.cold_set_aside) {
+    const double aside = static_cast<double>(e.cold_set_aside(e.total - hot_before)) * e.card_bytes_each;
     fit = fit_in(room - aside);
     p.runtime_gib += aside / kGiB;  // (it shows in the VRAM total)
   }

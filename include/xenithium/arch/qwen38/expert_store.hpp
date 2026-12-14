@@ -95,6 +95,12 @@ class ExpertStore {
   // hot count stays as it was: the caller swaps a hot and a cold expert of one layer. verify() refuses after a move.
   void relocate(int card, int layer, int expert, uint8_t *to, bool hot);
   uint8_t *where(int layer, int expert, int card) { return loc_[loc_idx(card, layer, expert)]; }
+  // The pinned host region of (card, layer)'s cold blobs (bytes: its size; null when the layer has none). The live
+  // exchange moves blobs within it, never out of it.
+  const uint8_t *cold_region(int card, int layer, size_t *bytes) const {
+    if (bytes) *bytes = cold_[idx(card, layer)] ? static_cast<size_t>(per_card_ - hot_[idx(card, layer)]) * stride_ : 0;
+    return cold_[idx(card, layer)];
+  }
   const ExpertStoreStats &stats() const { return stats_; }
 
   // Reads every hot blob back from the cards and compares its hash with the one taken at pack
