@@ -166,9 +166,19 @@ void ladder() {
   }
 }
 
+// The by-owner threshold: 6 unless the card-window knob asks (TP2 and every default stay as they were).
+void dec_owner_min() {
+  CHECK(q::dec_owner_min_rows(0, 6) == 6 && q::dec_owner_min_rows(-1, 6) == 6, "owner min rows: unset keeps the model's default (6)");
+  CHECK(q::dec_owner_min_rows(16, 6) == 16 && q::dec_owner_min_rows(24, 6) == 24, "owner min rows: asked rows are taken");
+  CHECK(q::dec_owner_min_rows(1, 6) == 4 && q::dec_owner_min_rows(3, 6) == 4, "owner min rows: never under a row for every card");
+  CHECK(q::dec_owner_min_rows(1000, 6) == 129 && q::dec_owner_min_rows(129, 6) == 129, "owner min rows: one past the widest shape = never by owner");
+  static_assert(q::dec_owner_min_rows(0, 6) == 6);
+}
+
 }  // namespace
 
 int main() {
+  dec_owner_min();
   budget_table();
   memory_leg();
   refusal_words();

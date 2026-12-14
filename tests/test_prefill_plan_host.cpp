@@ -261,7 +261,9 @@ int main() {
     expect(g50.tok_s > w512.tok_s * 0.95 && g50.share > 2.0 * w512.share, "gap 50: the prefill rate of the 512 budget (3,358) with over 2x its decode share: the gap does not repay the fixed cost");
     expect(g50.worst_gap_ms <= 52 && w1k.worst_gap_ms > 4 * g50.worst_gap_ms, "gap 50: the decoders' worst pause is about 50 ms (the 1024 budget: over 200 ms)");
     expect(g50s.tok_s > 3100 && g50s.share > 0.40, "gap 50 with 2 ms of host sync per part: still over 3.1K tok/s and 40 %");
-    expect(pf::kQwen38DefaultGapMs == 40, "qwen38 one / two cards default to a gap of 40 ms (serve.cpp reads this constant)");
+    expect(pf::kQwen38DefaultGapMs == 40, "qwen38 takes a gap of 40 ms on every card count, four included (serve.cpp reads this constant)");
+    expect(pf::part_ms(pf::kQwen38DefaultGapMs, 21.3) > 18.6 && pf::part_ms(pf::kQwen38DefaultGapMs, 21.3) < 18.8,
+           "four cards' measured decode step (21.3 ms) gives parts of about 18.7 ms, not the 90 ms the gap-off default took");
     expect(g40.share >= 0.50 && g40.worst_gap_ms <= 42 && g40.tok_s > 2500, "gap 40 (the default): the decoders at over half their idle rate in the model (44 % measured), worst pause about 40 ms");
     expect(g40.share > g50.share && g50.share > g60.share && g60.share > g100.share && g100.share > g200.share, "the share of decode rises as the gap tightens");
     expect(g40.tok_s < g50.tok_s && g50.tok_s < g60.tok_s && g60.tok_s < g100.tok_s && g100.tok_s < g200.tok_s, "the prefill rate rises as the gap loosens");
