@@ -203,6 +203,7 @@
 {"key":"XEN_PREFILL_GRAPHS","flag":"--prefill-graphs","group":"numerics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false},
 {"key":"XEN_PREFILL_OWNER_ROWS","flag":"--prefill-owner-rows","group":"numerics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false},
 {"key":"XEN_DEC_OWNER_ROWS","flag":"--decode-owner-rows","group":"numerics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false},
+{"key":"XEN_DECODE_OVERLAP","flag":"--decode-overlap","group":"numerics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false},
 {"key":"XEN_PLE_READ_AHEAD","flag":"--ple-read-ahead","group":"numerics","kind":"toggle","default":"1","bounds":{},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false},
 {"key":"XEN_PLE_DIR","flag":"--ple-dir","group":"numerics","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false,"path":"directory"},
 {"key":"XEN_PLE_RESIDENT","flag":"--ple-resident","group":"numerics","kind":"choice","default":"off","bounds":{"choices":["off","map","lock"]},"delivery":"flag","needs":["layer_pipeline"],"output":"same","hidden":false},

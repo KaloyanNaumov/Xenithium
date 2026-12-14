@@ -54,6 +54,7 @@ struct Options {
   bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
   bool decode_owner_rows = false;   // qwen38, two cards: decode steps of 6+ rows by owner rows (--decode-owner-rows)
   bool ple_ram = false;  // qwen38: the whole n-gram table read into host RAM at load (--ple-ram)
+  bool decode_overlap = false;      // qwen38: the decode step runs on a second queue beside a prompt part (--decode-overlap)
   bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
 
   // ---- prefill ----

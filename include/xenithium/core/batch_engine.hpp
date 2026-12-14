@@ -243,6 +243,18 @@ class StepModel {
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
+  // The decode overlap (BatchConfig / --decode-overlap; off in every model that does not answer decode_overlap()).
+  // prefill_advance_async is prefill_advance except that a part that does not end the call is only submitted: it returns
+  // false at once, and the part runs on the model's first queues while the caller runs the decode step between
+  // decode_stream_begin() and decode_stream_end() (every model call of that step: its KV pages, verify, picks, accept; the
+  // model sends them to its second queues). prefill_part_wait() ends the pending part. The caller waits it before any
+  // other model call outside the step, and before the next prefill_advance. prefill_part_pending(): a part is in flight.
+  virtual bool decode_overlap() const { return false; }
+  virtual bool prefill_advance_async(int layers) { return prefill_advance(layers); }
+  virtual bool prefill_part_pending() const { return false; }
+  virtual void prefill_part_wait() {}
+  virtual void decode_stream_begin() {}
+  virtual void decode_stream_end() {}
   // Work a prompt's inputs need before its prefill calls can use them (the images its tokens name, encoded). The
   // engine asks once per request, over the rest of its prompt, before its next call:
   //   prefill_inputs_begin: whether such work is left (true: the model holds it pending, nothing ran yet);

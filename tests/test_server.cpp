@@ -862,6 +862,7 @@ class FakeModel final : public core::StepModel {
   LoopHold part_hold;  // passed at the start of a part that does not end its call
   int prefill_layers() const override { return split_layers; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
+    if (part_open_) ++errors;
     if (pend_ || split_layers <= 0 || in_pend_) ++errors;
     pend_ = true;
     pend_slot_ = s;
@@ -872,6 +873,7 @@ class FakeModel final : public core::StepModel {
     ++split_begins;
   }
   bool prefill_advance(int layers) override {
+    if (part_open_) ++errors;  // the parts run one after the other
     if (pend_done_ + layers < split_layers) part_hold.pass();
     if (!pend_ || layers < 1) ++errors;
     ++split_parts;
@@ -899,7 +901,65 @@ class FakeModel final : public core::StepModel {
     prefill(pend_slot_, pend_tok_.data(), static_cast<int>(pend_tok_.size()), pend_next_);
     return true;
   }
+  // The decode overlap (StepModel::decode_overlap). prefill_advance_async submits a part that does not end its call and
+  // returns; the part's time (part_us) is paid at prefill_part_wait, less what the decode step between decode_stream_begin /
+  // _end took meanwhile (the two run at once). Every decode-path call (step, verify, picks, logits, accept, first_drafts)
+  // beside an open part must come between the stream's begin and end, else it is an error; so is any other prefill call, or a
+  // step on the call's slot, while a part is open. ovl_log: "P" a part submitted, "S" a decode-path call beside it, "W" the part waited.
+  bool overlap = false;
+  std::vector<char> ovl_log;
+  int ovl_parts = 0, ovl_beside = 0, ovl_outside = 0, ovl_aborts_open = 0;
+  bool part_open_ = false, stream_open_ = false;
+  std::chrono::steady_clock::time_point part_due_{};
+  int ovl_part_us_ = 0;
+  double ovl_part_total_us = 0, ovl_covered_us = 0;  // the parts' time, and the share of it the step ran through
+  void ovl_check() {
+    if (part_open_ && !stream_open_) ++ovl_outside, ++errors;
+    if (part_open_ && stream_open_) {
+      ++ovl_beside;
+      if (ovl_log.empty() || ovl_log.back() != 'S') ovl_log.push_back('S');
+    }
+  }
+  bool decode_overlap() const override { return overlap; }
+  bool prefill_part_pending() const override { return part_open_; }
+  void decode_stream_begin() override {
+    if (stream_open_) ++errors;
+    stream_open_ = true;
+  }
+  void decode_stream_end() override {
+    if (!stream_open_) ++errors;
+    stream_open_ = false;
+  }
+  bool prefill_advance_async(int layers) override {
+    if (part_open_ || stream_open_) ++errors;  // the last part was not waited
+    if (!overlap || !pend_ || pend_done_ + layers >= split_layers) return prefill_advance(layers);  // a call's last part runs alone
+    const int us = part_us;
+    part_us = 0;  // the part's time is paid at the wait
+    const bool fin = prefill_advance(layers);
+    part_us = us;
+    if (fin) return true;
+    part_open_ = true;
+    ovl_part_us_ = us;
+    part_due_ = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+    ++ovl_parts;
+    ovl_log.push_back('P');
+    return false;
+  }
+  void prefill_part_wait() override {
+    if (!part_open_) return;
+    if (stream_open_) ++errors;
+    // how much of the part's time the host spent on the step before it came to wait (the part and the step at once)
+    const auto here = std::chrono::steady_clock::now();
+    const double part_us = static_cast<double>(ovl_part_us_);
+    ovl_part_total_us += part_us;
+    ovl_covered_us += std::min(part_us, std::chrono::duration<double, std::micro>(here - (part_due_ - std::chrono::microseconds(ovl_part_us_))).count());
+    std::this_thread::sleep_until(part_due_);
+    part_open_ = false;
+    ovl_log.push_back('W');
+  }
   void prefill_abort() override {
+    if (part_open_) ++ovl_aborts_open;
+    part_open_ = false;  // the real model drains both queues
     if (!pend_) ++errors;
     pend_ = false;
     ++split_aborts;
@@ -1110,6 +1170,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void step(const std::vector<int> &slots, const int32_t *t) override {
+    ovl_check();
     step_hold.pass();
     std::set<int> u(slots.begin(), slots.end());
     if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
@@ -1136,9 +1197,11 @@ class FakeModel final : public core::StepModel {
     if (step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
   }
   void picks(int rows, int32_t *out) override {
+    ovl_check();
     for (int i = 0; i < rows; ++i) out[i] = picks_.at(static_cast<size_t>(i));
   }
   void logits(int rows, std::vector<float> &out) override {
+    ovl_check();
     ++logits_calls;
     out.assign(static_cast<size_t>(rows) * static_cast<size_t>(vocab_), 0.0f);
     if (rich) {
@@ -1200,6 +1263,7 @@ class FakeModel final : public core::StepModel {
   int plain_from = 0, lay_depth = -1, max_het_b = 0;  // StepModel:layout_depth (-1 = the default)
   int layout_depth(int n) const override { return lay_depth >= 0 ? lay_depth : core::StepModel::layout_depth(n); }
   std::vector<int32_t> first_drafts(int s, int32_t first, int d, int n) override {
+    ovl_check();
     (void)n;
     if (on_first_drafts) on_first_drafts();
     many_pick_.clear();  // the drafter reuses the head
@@ -1271,6 +1335,7 @@ class FakeModel final : public core::StepModel {
     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
   }
   void verify(const std::vector<SpecSeg> &segs) override {
+    ovl_check();
     step_hold.pass();
     many_pick_.clear();  // the head is the step's now
     const int sr = segs.empty() ? 0 : segs[0].rows;
@@ -1344,6 +1409,7 @@ class FakeModel final : public core::StepModel {
     ++steps;
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
+    ovl_check();
     if (on_accept) on_accept();
     std::vector<std::vector<int32_t>> out;
     if (a.size() != pending_.size()) ++errors;
@@ -8598,6 +8664,116 @@ void test_vision_stall() {
   expect(inside.errors == 0 && timed.errors == 0 && budget.errors == 0, "batch engine: no slot misuse while images encode beside a decoding stream");
 }
 
+// The decode overlap (StepModel::decode_overlap, --decode-overlap): while a prompt is read in parts the decode step is run
+// beside the part. The scripted model keeps what the cards must: a part that does not end its call is only submitted, the
+// step's model calls come between decode_stream_begin and _end, the part is waited after the step and before any other
+// prefill call, a call's last part runs alone, and nothing but the step's calls goes in between. Off, the model is as before.
+// (Scripted: it proves the engine's order and that its tokens do not depend on it; that two queues run it at once, and
+// that the kernels on them do not touch the same bytes, are the cards' and the code's, tests/test_decode_overlap_host.cpp.)
+void test_decode_overlap() {
+  const int V = kVocab;
+  struct Out {
+    std::vector<int32_t> t2, t3;
+    std::vector<char> log;
+    int errors = 0, parts = 0, begins = 0, beside = 0, outside = 0, aborts_open = 0, steps = 0, split_parts = 0;
+    double wall_ms = 0, covered = 0;  // covered: the share of the submitted parts' time the host spent on the step beside them
+  };
+  auto run = [&](bool overlap, int depth) {
+    FakeModel fm(3, 8192, 256, V);
+    fm.pf_us_fixed = 4000;
+    fm.pf_us_row = 10;
+    fm.split_layers = 8;
+    fm.step_us = 8000;
+    fm.part_us = 8000;
+    fm.verify_us = 8000;  // a speculative step costs as a plain one
+    fm.depth = depth;
+    fm.overlap = overlap;
+    core::BatchConfig bc;
+    bc.max_decode_gap_ms = 20;
+    bc.log_interval_s = 0;
+    bc.prefill_stall_ms = 10;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 10;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t0 = std::chrono::steady_clock::now();
+    e.submit(2, prompt_of(9, 500), p);
+    e.submit(3, prompt_of(10, 500), p);
+    while (true) {  // both prompts read: each one's first token is out (the wall of the reading, the stream decoding all along)
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[2].empty() && !c.toks[3].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    c.wait(2);
+    c.wait(3);
+    e.cancel(1);
+    e.stop();
+    Out o;
+    o.parts = fm.ovl_parts;
+    o.begins = fm.split_begins;
+    o.steps = fm.steps;
+    o.split_parts = fm.split_parts;
+    o.beside = fm.ovl_beside;
+    o.outside = fm.ovl_outside;
+    o.aborts_open = fm.ovl_aborts_open;
+    o.log = fm.ovl_log;
+    o.t2 = c.toks[2];
+    o.t3 = c.toks[3];
+    o.errors = fm.errors;
+    o.wall_ms = wall;
+    o.covered = fm.ovl_part_total_us > 0 ? fm.ovl_covered_us / fm.ovl_part_total_us : 0.0;
+    return o;
+  };
+  // the order: every submitted part is followed by its step calls, then its wait, before the next part
+  auto ordered = [](const Out &o) {
+    bool open = false;
+    for (char ch : o.log) {
+      if (ch == 'P') {
+        if (open) return false;
+        open = true;
+      } else if (ch == 'S') {
+        if (!open) return false;
+      } else if (ch == 'W') {
+        if (!open) return false;
+        open = false;
+      }
+    }
+    return !open;
+  };
+  for (int depth : {0, 3}) {
+    const std::string what = depth ? "speculative steps" : "plain steps";
+    const Out off = run(false, depth);
+    const Out on = run(true, depth);
+    std::printf("  decode overlap (%s): off: %.0f ms (%d steps, %d parts in %d calls) to read two 500-token prompts beside a stream; on: %.0f ms (%d steps, %d parts in %d calls), %d parts submitted, %d step calls beside a part, %.0f %% of their time under a step\n",
+                what.c_str(), off.wall_ms, off.steps, off.split_parts, off.begins, on.wall_ms, on.steps, on.split_parts, on.begins, on.parts, on.beside, on.covered * 100);
+    expect(off.parts == 0 && off.beside == 0 && off.log.empty(), "decode overlap (" + what + "): off, no part is submitted without its wait");
+    expect(on.parts >= 6 && on.beside >= on.parts, "decode overlap (" + what + "): on, the calls' parts are submitted and a step runs beside each (" + std::to_string(on.parts) + " parts)");
+    expect(ordered(on), "decode overlap (" + what + "): part, then its step calls, then its wait, before the next part");
+    expect(on.outside == 0 && on.aborts_open == 0, "decode overlap (" + what + "): no model call beside an open part outside the step's stream");
+    expect(on.t2 == off.t2 && on.t3 == off.t3 && on.t2.size() == 10 && on.t3.size() == 10, "decode overlap (" + what + "): the prompts' tokens are the same with the overlap on and off");
+    expect(on.errors == 0 && off.errors == 0, "decode overlap (" + what + "): no slot misuse");
+    expect(on.covered > 0.6, "decode overlap (" + what + "): the host runs the step while the part runs: " + std::to_string(static_cast<int>(on.covered * 100)) +
+                                 " % of the submitted parts' time is under a step, not waited");
+  }
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -8610,6 +8786,7 @@ int main() {
   test_join_step();
   test_prefill_merge();
   test_prefill_interleave();
+  test_decode_overlap();
   test_kv_pool();
   test_kv_lend_park();
   test_kv_cached_free();
