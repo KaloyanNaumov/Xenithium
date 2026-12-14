@@ -1059,6 +1059,21 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
       });
 }
 
+// The x scales of a block's N rows for group g (xs[row * G + g]): one gather of N dwords (gather = true), or N scalar loads.
+// The same values.
+template <int N, int kN>
+inline esimd::simd<float, N> xs_rows(const float *xs, esimd::simd<int32_t, kN> pack, int base, int G, int g, bool gather) SYCL_ESIMD_FUNCTION {
+  esimd::simd<int32_t, N> rows = pack.template select<N, 1>(base);
+  if (gather) {
+    const esimd::simd<uint32_t, N> off = esimd::simd<uint32_t, N>((rows * G + g) * 4);
+    return esimd::gather<float, N>(xs, off);
+  }
+  esimd::simd<float, N> v;
+#pragma unroll
+  for (int r = 0; r < N; ++r) v[r] = xs[rows[r] * G + g];
+  return v;
+}
+
 // Gate_up on W4A8 with h's rotate + quantise in its epilogue. A work-group covers
 // one 64-column group (4 tiles x gate|up x KS parts), so after the parts are summed the group's h is whole
 // in SLM and kM items rotate (under rot) + quantise its rows straight into sc.hq / sc.hs (rot_quant.hpp:
@@ -1084,7 +1099,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
   bf16 *hbuf = sc.h;
   int8_t *hq = sc.hq;
   float *hs = sc.hs;
-  const bool rot = s.rot, tiers = s.a8_tiers;
+  const bool rot = s.rot, tiers = s.a8_tiers, xsg = s.a8_xs_gather;
   const float clamp = s.act_clamp;
   const MoeBlobLayout lay = w.blob;
   const int8_t *sgu = static_cast<const int8_t *>(w.shared_gu.w);
@@ -1131,8 +1146,9 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
                   ah.template select<kGroup, 1>(r * kGroup) = esimd::block_load<uint8_t, kGroup>(xq + static_cast<size_t>(pk.row[r]) * H + g * kGroup);
                 esimd::simd<int32_t, kAccT> gs = w4a8::dot_s8<KR, 4>(raw, ah);
                 esimd::simd<float, kAccT> gf;
+                const esimd::simd<float, KR> xsv = xs_rows<KR>(xs, pk.row, 0, G, g, xsg);
 #pragma unroll
-                for (int r = 0; r < KR; ++r) gf.template select<kW, 1>(r * kW) = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * xs[pk.row[r] * G + g];
+                for (int r = 0; r < KR; ++r) gf.template select<kW, 1>(r * kW) = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * xsv.template replicate_w<kW, 1>(r);
                 w4::apply_scale<KR>(acc_t, gf, scale);
               }
             }
@@ -1199,8 +1215,9 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
                   ah.template select<kGroup, 1>(r * kGroup) = esimd::block_load<uint8_t, kGroup>(xq + static_cast<size_t>(pk.row[hh * kR + r]) * H + g * kGroup);
                 esimd::simd<int32_t, kAcc> gs = w4a8::dot_s8<kR, 4>(b4, ah);
                 esimd::simd<float, kAcc> gf;
+                const esimd::simd<float, kR> xsv = xs_rows<kR>(xs, pk.row, hh * kR, G, g, xsg);
 #pragma unroll
-                for (int r = 0; r < kR; ++r) gf.template select<kW, 1>(r * kW) = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * xs[pk.row[hh * kR + r] * G + g];
+                for (int r = 0; r < kR; ++r) gf.template select<kW, 1>(r * kW) = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * xsv.template replicate_w<kW, 1>(r);
                 esimd::simd<float, kAcc> a = acc.template select<kAcc, 1>(hh * kAcc);
                 w4::apply_scale<kR>(a, gf, scale);
                 acc.template select<kAcc, 1>(hh * kAcc) = a;

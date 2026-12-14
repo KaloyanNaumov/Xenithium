@@ -102,6 +102,9 @@ struct MoeShape {
   // A routed slot of at most 2 (4) rows runs the s8 x s4 DPAS chain of 2 (4) rows, not 8, in gate_up (both forms) and down: the same
   // bits (test-moe). false = always the 8-row chain. A diagnostic, XEN_UNFUSED bit 512 (arch layer).
   bool a8_tiers = true;
+  // gate_up (h-in-gate_up form): a block's x scales are read by one gather of its rows' dwords, not one scalar load per row:
+  // the same values. false = scalar loads. A diagnostic, XEN_UNFUSED bit 1024 (arch layer).
+  bool a8_xs_gather = true;
   // moe_rows' W4A16 work-group-per-block gate_up (prefill) widens the int4 codes as 128 + q in two bitwise ops and starts
   // each group's chain from -136 x the row's sum of x over the group, instead of widening q - 8 exactly. Fewer
   // instructions; not the same bits as the segment kernels (fp32 sums of larger terms): a numerics choice.

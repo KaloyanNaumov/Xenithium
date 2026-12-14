@@ -18,6 +18,7 @@ enum class Fused : int {
   a8_h_gate_up = 64,   // the W4A8 decode experts' h quantiser in gate_up's epilogue (kernels/moe; set: in down, or its own launch above 16 rows)
   a8_slm_small = 256,  // the W4A8 decode gate_up work-group takes up to 40 KiB of shared local memory, not up to 128 (kernels/moe; set: 40)
   a8_tiers = 512,      // the W4A8 decode gate_up and down row tiers: a slot of 1-4 rows on the 2- / 4-row s8 x s4 chain (kernels/moe; set: always the 8-row chain)
+  a8_xs_gather = 1024, // the W4A8 decode gate_up reads a block's x scales with one gather (kernels/moe; set: one scalar load per row)
   a8_x_router = 128,   // the W4A8 decode experts' x quantiser in the router's launch (kernels/moe; set: its own launch)
 };
 
