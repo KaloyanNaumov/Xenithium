@@ -16,13 +16,6 @@ namespace xenithium::memory {
 
 namespace {
 
-// One Battlemage device as sysman reports it.
-struct SysmanCard {
-  uint32_t domain = 0, bus = 0, device = 0, function = 0;
-  uint32_t pci_id = 0;
-  double size_gib = 0, free_gib = 0;
-};
-
 // The sysman entry points this reader calls, resolved from the loader library; empty when it cannot be opened.
 struct Sysman {
   decltype(&zesInit) init = nullptr;
@@ -58,7 +51,7 @@ const Sysman &sysman() {
 }
 
 // The device memory of one sysman device (its device-local modules summed); false when none reads.
-bool read_device_memory(const Sysman &s, zes_device_handle_t d, SysmanCard &card) {
+bool read_device_memory(const Sysman &s, zes_device_handle_t d, DeviceReading &card) {
   uint32_t n = 0;
   if (s.memories(d, &n, nullptr) != ZE_RESULT_SUCCESS) return false;
   std::vector<zes_mem_handle_t> mems(n);
@@ -80,9 +73,9 @@ bool read_device_memory(const Sysman &s, zes_device_handle_t d, SysmanCard &card
 
 // Every Battlemage card sysman lists, in PCI address order: the order the Level Zero loader gives the server its
 // devices (card 0 = the lowest address; the server's "card N:" lines name each address).
-std::vector<SysmanCard> sysman_cards() {
+std::vector<DeviceReading> sysman_cards() {
   const Sysman &s = sysman();
-  std::vector<SysmanCard> out;
+  std::vector<DeviceReading> out;
   if (!s.ok()) return out;
   uint32_t nd = 0;
   if (s.drivers(&nd, nullptr) != ZE_RESULT_SUCCESS) return out;
@@ -100,16 +93,16 @@ std::vector<SysmanCard> sysman_cards() {
       pci.stype = ZES_STRUCTURE_TYPE_PCI_PROPERTIES;
       if (s.properties(d, &props) != ZE_RESULT_SUCCESS || s.pci(d, &pci) != ZE_RESULT_SUCCESS) continue;
       if (!util::is_battlemage(props.core.deviceId)) continue;
-      SysmanCard c{.domain = pci.address.domain, .bus = pci.address.bus, .device = pci.address.device, .function = pci.address.function,
+      DeviceReading c{.domain = pci.address.domain, .bus = pci.address.bus, .device = pci.address.device, .function = pci.address.function,
                    .pci_id = props.core.deviceId};
       if (read_device_memory(s, d, c)) out.push_back(c);
     }
   }
-  std::ranges::sort(out, {}, [](const SysmanCard &c) { return std::tie(c.domain, c.bus, c.device, c.function); });
+  std::ranges::sort(out, {}, [](const DeviceReading &c) { return std::tie(c.domain, c.bus, c.device, c.function); });
   return out;
 }
 
-std::string pci_text(const SysmanCard &c) {
+std::string pci_text(const DeviceReading &c) {
   char b[32];
   std::snprintf(b, sizeof b, "%04x:%02x:%02x.%x", c.domain, c.bus, c.device, c.function);
   return b;
@@ -125,7 +118,7 @@ std::vector<int> setup_cards(const ReadOptions &opt) {
 
 // A measured card as the setup sees it: an emulated card keeps the device's free memory less what the emulation hides
 // (util::card_view: the nominal GB difference), and an idle card of its kind has the emulated card's free memory.
-CardMemory measured_card(const SysmanCard &c, const util::CardSpec *emu) {
+CardMemory measured_card(const DeviceReading &c, const util::CardSpec *emu) {
   const util::CardSpec *phys = util::card_by_pci(c.pci_id);
   CardMemory m{.pci = pci_text(c), .free_gib = c.free_gib, .idle_free_gib = phys ? phys->free_gib : c.size_gib, .source = Source::measured};
   if (emu && emu != phys) {
@@ -149,17 +142,29 @@ HostMemory read_host() {
   return {.total_gib = static_cast<double>(m.total) / kGiB, .available_gib = static_cast<double>(m.available) / kGiB, .ok = m.ok};
 }
 
-Available read_available(const ReadOptions &opt) {
+Available available_from(const std::vector<DeviceReading> &found, const ReadOptions &opt) {
   Available a{.host = read_host()};
   const util::CardSpec *emu = util::emu_card_off(opt.emu_card) ? nullptr : util::card_by_key(opt.emu_card);
   // the card table's idle figure: the emulated card, else the first Battlemage card in sysfs (util::plan_card)
   const double table_gib = emu ? emu->free_gib : util::plan_card().free_gib;
-  const std::vector<SysmanCard> found = opt.figures == CardFigures::measured ? sysman_cards() : std::vector<SysmanCard>{};
-  for (const int index : setup_cards(opt)) {
-    if (index >= 0 && static_cast<size_t>(index) < found.size()) a.cards.push_back(measured_card(found[static_cast<size_t>(index)], emu));
+  const std::vector<int> index = setup_cards(opt);
+  for (size_t k = 0; k < index.size(); ++k) {
+    const DeviceReading *d = nullptr;
+    if (!opt.pci.empty()) {  // the device the setup opens (the loader's list is ZE_AFFINITY_MASK-filtered, sysman's is not)
+      if (k < opt.pci.size())
+        for (const DeviceReading &c : found)
+          if (pci_text(c) == opt.pci[k]) d = &c;
+    } else if (index[k] >= 0 && static_cast<size_t>(index[k]) < found.size()) {
+      d = &found[static_cast<size_t>(index[k])];
+    }
+    if (d) a.cards.push_back(measured_card(*d, emu));
     else a.cards.push_back({.free_gib = table_gib, .idle_free_gib = table_gib, .source = Source::card_table});
   }
   return a;
+}
+
+Available read_available(const ReadOptions &opt) {
+  return available_from(opt.figures == CardFigures::measured ? sysman_cards() : std::vector<DeviceReading>{}, opt);
 }
 
 }  // namespace xenithium::memory

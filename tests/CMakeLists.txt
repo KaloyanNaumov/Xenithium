@@ -101,6 +101,7 @@ xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the co
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
+xenithium_test(available-pick-host LIBS xenithium_memory)  # the free-VRAM read picks the devices the load opens by PCI address (ZE_AFFINITY_MASK), not sysman's first cards by index
 xenithium_test(step-rows-fit-host LIBS xenithium_memory)  # qwen38's default step rows after the plan's fit: the climb over the shapes' scratch against the free memory and the KV floor, which leg decided, the plan agreeing with the rows chosen
 xenithium_test(step-budget-host LIBS xenithium_util)  # qwen38's step budget: the gates by name, the memory leg, the refusal words, the TP4-measured ladder
 xenithium_test(owner-rows-host LIBS xenithium_util)  # a decode step's rows by owner over two or four cards: the partition, the inverse, the owner sums' slots, the two-card sum order

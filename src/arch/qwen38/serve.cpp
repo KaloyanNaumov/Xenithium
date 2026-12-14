@@ -436,8 +436,13 @@ class Backend final : public serve::Backend {
       }
     }
     if (o_.step_rows == 0) {  // the default step rows: the plan's fit to the cards' free memory (read without opening them), as --plan does
-      const memory::Available free_now =
-          memory::read_available({.cards = o_.tp, .first_card = o_.card, .emu_card = o_.emu_card, .figures = memory::CardFigures::measured});
+      // the devices the load opens, by address: the loader's list is ZE_AFFINITY_MASK-filtered and sysman's is not, so reading
+      // sysman's first cards by index read the cards another engine on the machine holds (0.08 GiB on a pair beside a serving pair)
+      loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+      std::vector<std::string> pci;
+      for (const size_t c : serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true)) pci.push_back(loader_->info(c).pci_bdf());
+      const memory::Available free_now = memory::read_available(
+          {.cards = o_.tp, .first_card = o_.card, .emu_card = o_.emu_card, .figures = memory::CardFigures::measured, .pci = std::move(pci)});
       step_choice_ = resolve_step_rows_of(o_, cfg, free_now);
       o_.step_rows = step_choice_->budget.rows;
       if (step_choice_->memory_unread)
@@ -446,7 +451,7 @@ class Backend final : public serve::Backend {
                      "not by memory (the cards are held by another process, or a previous run is still releasing them)\n",
                      step_choice_->free_gib, o_.step_rows);
     }
-    loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+    if (!loader_) loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)

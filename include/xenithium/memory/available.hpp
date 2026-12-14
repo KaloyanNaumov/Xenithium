@@ -48,7 +48,22 @@ struct ReadOptions {
   int first_card = 0;  // TP1: the card it runs on (--card)
   std::string_view emu_card{};  // XEN_EMU_CARD's value: the memory an emulated card has
   CardFigures figures = CardFigures::measured;
+  // The PCI addresses ("0000:0a:00.0") of the devices the setup opens, in the server's order: the Level Zero loader's list
+  // after ZE_AFFINITY_MASK, which is NOT sysman's (sysman lists every card of the machine). With them each card reads its
+  // own device; without them (--plan, which opens nothing) the setup's cards are taken as sysman's first `cards` in PCI order.
+  std::vector<std::string> pci{};
 };
+
+// One Battlemage device as sysman reports it.
+struct DeviceReading {
+  uint32_t domain = 0, bus = 0, device = 0, function = 0;
+  uint32_t pci_id = 0;
+  double size_gib = 0, free_gib = 0;
+};
+
+// The setup's cards out of the devices sysman read (read_available's second half, apart from the driver so a host test can
+// feed it): a card named by address takes that device (none found: the card table's figure), else the device at its index.
+[[nodiscard]] Available available_from(const std::vector<DeviceReading> &found, const ReadOptions &opt);
 
 // The setup's cards and the host RAM. A card sysman cannot read (no driver stack, fewer cards visible than the setup
 // names) takes the card table's idle figure, marked so.
