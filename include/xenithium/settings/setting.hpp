@@ -72,8 +72,9 @@ enum class Capability : uint8_t {
   step_graphs,
   han_mask,
   expert_store,  // glm53, deepseek41: the routed experts are read through the IQ expert store (--expert-store-config)
+  tower_placement,  // qwen38: the vision tower can wait in host memory and come up on need (--vision-tower dynamic; needs an extensible KV pool)
 };
-inline constexpr int kCapabilityCount = 31;
+inline constexpr int kCapabilityCount = 32;
 
 class Capabilities {
  public:

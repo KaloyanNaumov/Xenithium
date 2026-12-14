@@ -12,6 +12,8 @@ constexpr Choice kChatTemplateChoices[] = {{"auto", "auto (checkpoint template)"
 constexpr Choice kHostChoices[] = {{"0.0.0.0", "0.0.0.0 (LAN)"}, {"127.0.0.1", "127.0.0.1 (this host)"}};
 constexpr Choice kVisionMaxPixelsChoices[] = {{"262144"}, {"1048576"}, {"4194304"}};
 constexpr Choice kVisionImagesChoices[] = {{"4"}, {"16"}, {"64"}};
+constexpr Choice kVisionTowerChoices[] = {{"card", "card (on the cards from the load)"}, {"dynamic", "dynamic (host memory until an image needs it)"}};
+constexpr Choice kVisionTowerIdleChoices[] = {{"300"}, {"1800"}, {"7200"}};
 constexpr Choice kMediaDomainsNames[] = {{"", "any host"}};
 constexpr Choice kVisionFfmpegNames[] = {{"", "off (no video)"}};
 constexpr Choice kVideoMaxPixelsChoices[] = {{"6291456"}, {"25165824"}, {"50331648"}};
@@ -100,6 +102,33 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (more): + time to first token when images repeat across requests.\n"
          "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
+    {.key = "XEN_VISION_TOWER", .flag = "--vision-tower", .label = "Image encoder placement", .group = Group::model_network, .kind = Kind::choice,
+     .bounds = {.choices = kVisionTowerChoices}, .bind = bind<&serve::Options::vision_tower>(), .value_hint = "card|dynamic",
+     .needs = {Capability::vision, Capability::tower_placement}, .unsupported = Unsupported::refused, .moves_memory = true, .file = FileScope::model,
+     .brief = "With image input on: where the image encoder (the vision tower) lives while the server runs.\n"
+         "\n"
+         "`card`  on every card from the load, for good\n"
+         "`dynamic`  its weights wait in pinned host memory (about 0.9 GiB) and the cards hold nothing of it until a prompt brings an image; the KV pool "
+         "gives the room, the weights go up, the image is encoded, and once no image came for `--vision-tower-idle-s` the card copy is freed and the KV pool "
+         "grows back into it. A request with an image that arrives while the tower is off the cards waits for the upload; it never fails for it.\n"
+         "\n"
+         "Gives (dynamic): + about 1 GiB per card of KV pool while no images arrive.\n"
+         "Takes (dynamic): - the first image after an idle spell waits for the KV shrink, the upload and the kernel set-up (`xenithium:vision_tower_*`, "
+         "`POST /runtime_control/tower.set` and the log say how long), - 0.9 GiB of pinned host RAM.\n"
+         "\n"
+         "Needs: qwen38 with `--kv-pool-tokens auto` (an extensible pool; a pool given as a number holds its size, and the room comes from what is free).\n"
+         "`POST /runtime_control/tower.set` (policy `dynamic` or `card`, `demote_idle_s`, `card_reserve_mib`), `tower.promote` and `tower.demote` steer it while "
+         "serving (they need the routes: `--enable-runtime-control`). A CPU placement (vLLM's `host`) is not offered: one image takes seconds on the host's cores."},
+    {.key = "XEN_VISION_TOWER_IDLE_S", .flag = "--vision-tower-idle-s", .label = "Encoder idle time on the cards", .group = Group::model_network, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kVisionTowerIdleChoices}, .bind = bind<&serve::Options::vision_tower_idle_s>(), .unit = "s", .value_hint = "S",
+     .needs = {Capability::vision, Capability::tower_placement}, .file = FileScope::model,
+     .brief = "With `--vision-tower dynamic`: seconds without an image before the encoder's card copy is freed and the KV pool grows back into the room "
+         "(vLLM's `demote_idle_s`). `POST /runtime_control/tower.set` changes it while serving.\n"
+         "\n"
+         "`1800`  half an hour\n"
+         "\n"
+         "Gives (shorter): + KV pool sooner after the last image.\n"
+         "Takes (shorter): - the next image pays the upload again."},
     {.key = "XEN_MEDIA_URLS", .flag = "--media-urls", .label = "Images by http(s) link", .group = Group::model_network, .kind = Kind::toggle,
      .bind = bind<&serve::Options::media_urls>(), .value_hint = "0|1", .needs = {Capability::vision}, .file = FileScope::model,
      .brief = "With image input on: requests may link images by `http://` or `https://` URL, and the server downloads them.\n"

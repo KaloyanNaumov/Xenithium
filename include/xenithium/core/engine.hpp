@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@
 #include "xenithium/core/runtime_control.hpp"
 #include "xenithium/core/ple_cache.hpp"
 #include "xenithium/core/request_facts.hpp"
+#include "xenithium/core/tower_placement.hpp"
 #include "xenithium/memory/kv_resize.hpp"
 
 namespace xenithium::core {
@@ -251,6 +253,8 @@ struct Stats {
     uint64_t accepted_at[kSpecPositions] = {};
     uint64_t drafted_at[kSpecPositions] = {};
   } spec_mark;
+  // The vision tower's placement (--vision-tower dynamic; core/tower_placement.hpp): present = false on an engine without one.
+  TowerView tower;
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
@@ -389,6 +393,28 @@ class Engine {
   }
   // Every setting the engine's verbs take, with its value now, range and whether it can change while serving.
   virtual std::vector<CtlParam> runtime_params() const { return {}; }
+  // The vision tower's placement while serving (vLLM's runtime control tower.set, tower.promote, tower.demote; core/tower_placement.hpp).
+  // The engine thread does the move between steps (the KV pool gives or takes the room); the answer says what changed or why not.
+  struct TowerAsk {
+    enum class Op : uint8_t { set, promote, demote };
+    Op op = Op::set;
+    std::optional<std::string> policy;       // set: dynamic | card
+    std::optional<double> demote_idle_s;     // set
+    std::optional<int> card_reserve_mib;     // set
+  };
+  struct TowerResult {
+    bool ok = false;
+    bool restart_required = false;  // refused: only a start with --vision-tower dynamic gets there
+    std::string reason;
+    std::map<std::string, std::pair<std::string, std::string>> changes;
+  };
+  virtual TowerResult tower_op(const TowerAsk &ask) {
+    (void)ask;
+    TowerResult r;
+    r.restart_required = true;
+    r.reason = "no dynamic vision tower in this engine: the tower's placement is chosen at start (--vision 1 --vision-tower dynamic)";
+    return r;
+  }
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
   virtual bool ready() const { return true; }
 };

@@ -30,6 +30,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -84,6 +85,9 @@ struct VisionTowerOptions {
   // take 14.6 ms on one card, 17.9 ms on two; 4,096 patches 67.0 ms on one, 42.5 ms on four). Tests lower it to split
   // small images.
   int min_patches_per_card = 1024;
+  // --vision-tower dynamic: the weights are also kept in pinned host memory (read from the checkpoint once, at the first
+  // upload), so the cards' copy can be released (release_cards) and uploaded again (upload_cards) without the checkpoint.
+  bool keep_host = false;
 };
 
 class VisionTower {
@@ -130,6 +134,15 @@ class VisionTower {
   [[nodiscard]] std::vector<Finished> take_finished();
   void encode_drop();
   [[nodiscard]] bool encoding() const { return !jobs_.empty(); }
+  // Placement (VisionTowerOptions::keep_host): whether the weights and scratch are on the cards. Not resident, an encode is a
+  // logic_error (the engine uploads first: core::TowerPlacement). release_cards() frees every card allocation of the tower (the
+  // cards' work ends first; refused with an encode under way); upload_cards() allocates and fills them again from the host
+  // copy (the oneDNN kernels of the linears were made at the load and stay in oneDNN's per-engine cache). Both on the engine thread.
+  // A failed upload leaves the tower released. host_bytes(): the pinned host copy (0 without keep_host).
+  [[nodiscard]] bool resident() const { return resident_.load(std::memory_order_acquire); }
+  void release_cards();
+  void upload_cards();
+  [[nodiscard]] size_t host_bytes() const { return host_bytes_; }
   [[nodiscard]] int encodes_under_way() const { return static_cast<int>(jobs_.size()); }
   double last_ms() const { return last_.total_ms; }
   const EncodeTimes &last_times() const { return last_; }  // the encode that ended last
@@ -143,7 +156,8 @@ class VisionTower {
   };
   struct QkvViews;
   struct Job;
-  void load_weights(const model::Checkpoint &ck);
+  void load_weights(const model::Checkpoint *ck);  // ck null: from the host copy (every tensor was read by an earlier call)
+  void reset_cards();                              // every card allocation freed, the card structs empty
   void alloc_scratch();
   void prepare_linears();
   void *device_alloc(int c, size_t bytes);
@@ -179,6 +193,15 @@ class VisionTower {
   bool xmx_attention_ = false;
   std::vector<std::unique_ptr<Card>> cards_;  // the cards the tower runs on: the fabric's first ones
   std::vector<void *> owned_;  // device allocations (released in the destructor)
+  struct HostTensor {  // keep_host: one checkpoint tensor in pinned host memory (bf16 as stored; the norms widened to fp32)
+    void *p = nullptr;
+    size_t bytes = 0;
+  };
+  std::map<std::string, HostTensor> host_;
+  size_t host_bytes_ = 0;
+  std::atomic<bool> resident_{true};
+  bool prepared_ = false;  // prepare_linears ran (the kernels live in oneDNN's per-engine cache, they outlive the tower's buffers)
+  const HostTensor &host_tensor(const model::Checkpoint *ck, const std::string &name, int64_t n, bool widen);
   std::vector<std::unique_ptr<Job>> jobs_;  // the encodes under way, in the order they began
   std::vector<Finished> finished_;          // ended since the last take_finished()
   EncodeTimes last_{};
@@ -201,6 +224,19 @@ class VisionStore {
     uint64_t key = 0;
     ~Lease();
   };
+  // Tower placement (--vision-tower dynamic; core::TowerPlacement drives it on the engine thread; VisionTowerOptions::keep_host).
+  //   tower_resident: the tower is on the cards (any thread); tower_bytes: what an upload takes on each card;
+  //   tower_busy: an encode under way or waiting; needs_encode: whether tokens[0, m) name an image not encoded yet (it needs the
+  //   tower); release_tower / upload_tower: "" or why not (an upload that fails leaves the tower off the cards).
+  [[nodiscard]] bool tower_dynamic() const { return tower_->host_bytes() > 0; }
+  [[nodiscard]] bool tower_resident() const { return tower_->resident(); }
+  [[nodiscard]] size_t tower_bytes() const { return tower_->bytes(0); }
+  [[nodiscard]] size_t tower_host_bytes() const { return tower_->host_bytes(); }
+  [[nodiscard]] bool tower_busy() const;
+  [[nodiscard]] bool needs_encode(const int32_t *tokens, int m) const;
+  std::string release_tower();
+  std::string upload_tower();
+
   // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
   // host: the time it took so far (fetch, decode, resize, patchify); add() times the hash and keeps the sum for the
   // encode's log line and stats().

@@ -261,6 +261,26 @@ class StepModel {
     return true;
   }
   virtual void prefill_inputs_abort() {}
+  // The vision tower's placement (--vision-tower dynamic; core/tower_placement.hpp). A model with a dynamic tower answers
+  // tower_facts().dynamic; the engine then keeps the tower in host memory until a prompt names an image not encoded yet
+  // (prefill_inputs_need_tower over the rest of the prompt), uploads it (tower_upload: "" or why not) after the KV pool
+  // gave the room, and sends it back (tower_release) after the idle time. vram_free_bytes: the tightest card's free VRAM now
+  // (-1: not known); kv_page_bytes: the physical bytes of one KV page on a card (0: not known).
+  struct TowerFacts {
+    bool dynamic = false;
+    bool resident = true;  // on the cards now
+    uint64_t bytes_per_card = 0, host_bytes = 0;
+  };
+  virtual TowerFacts tower_facts() const { return {}; }
+  virtual bool tower_busy() const { return false; }  // an image encode under way or waiting
+  virtual bool prefill_inputs_need_tower(const int32_t *tokens, int n) {
+    (void)tokens, (void)n;
+    return false;
+  }
+  virtual std::string tower_upload() { return "this model has no dynamic vision tower"; }
+  virtual void tower_release() {}
+  virtual int64_t vram_free_bytes() { return -1; }
+  virtual int64_t kv_page_bytes() const { return 0; }
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -504,6 +524,7 @@ struct BatchConfig {
   // (ms), from a cost model (fixed + per row) fitted to the engine's own recent prefill calls.
   // 0 = off: full prefill_chunk calls always.
   double prefill_stall_ms = 0;
+  double tower_demote_idle_s = 1800;  // --vision-tower dynamic: idle seconds on the cards before the tower goes back to host memory (tower.set demote_idle_s)
   // vLLM's chunked-prefill knobs, over the same loop (core/prefill_plan.hpp). While any request decodes, a prefill call
   // takes max_num_batched_tokens less the rows of the loop's decode step (a token and its drafts per stream), whole
   // quanta, and replaces the stall budget's time sizing. 0 = off: prefill_stall_ms sizes the call.
@@ -679,6 +700,9 @@ class BatchEngine final : public Engine {
   // job like kv_resize's), answered; waits at most kResizeWaitS. Without a running thread the caller's, at once.
   CtlResult runtime_set(const std::string &verb, const CtlArgs &args) override;
   std::vector<CtlParam> runtime_params() const override;
+  // The vision tower's placement (core/tower_placement.hpp): the step thread does it between steps (queued like kv_resize; run on
+  // the caller's thread before start() / after stop()). Without a dynamic tower: Engine's answer.
+  TowerResult tower_op(const TowerAsk &ask) override;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
   const ModelInfo &model() const override { return cfg_.model; }
@@ -967,6 +991,9 @@ class BatchEngine final : public Engine {
   static int spec_allow(const Req &r, int cap);
   std::atomic<int> spec_cap_{-1};  // spec_set: the cap on draft tokens per step (-1: none, 0: off)
   std::mutex spec_mu_;             // one spec_set at a time
+  TowerResult tower_run(const TowerAsk &ask);  // engine thread, between steps
+  std::unique_ptr<TowerPort> tower_port_;      // over m_ and the KV pool (built with the engine when the model has a dynamic tower)
+  std::unique_ptr<TowerPlacement> tower_;
   void pc_stats();
 
   StepModel &m_;
@@ -989,6 +1016,11 @@ class BatchEngine final : public Engine {
     std::promise<CtlResult> done;
   };
   std::vector<std::shared_ptr<CtlJob>> ctls_;  // runtime_set's verbs, drained between steps
+  struct TowerJob {
+    TowerAsk ask;
+    std::promise<TowerResult> done;
+  };
+  std::vector<std::shared_ptr<TowerJob>> towers_;  // asked of the tower's placement, drained between steps
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;

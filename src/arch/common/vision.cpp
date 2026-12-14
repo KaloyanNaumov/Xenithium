@@ -297,9 +297,17 @@ VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::
     cards_.push_back(std::make_unique<Card>());
     cards_.back()->c = c;
   }
-  load_weights(ck);
-  alloc_scratch();
-  prepare_linears();
+  try {
+    load_weights(&ck);
+    alloc_scratch();
+    prepare_linears();
+    prepared_ = true;
+  } catch (...) {  // the destructor does not run for a constructor that throws
+    wait_cards(cards_.size());
+    for (void *p : owned_) fab_.release(p);
+    for (auto &kv : host_) fab_.release(kv.second.p);
+    throw;
+  }
 }
 
 // oneDNN generates a GPU kernel the first time a linear meets a range of row counts. Generated inside an encode, they
@@ -336,6 +344,62 @@ void VisionTower::prepare_linears() {
 VisionTower::~VisionTower() {
   wait_cards(cards_.size());
   for (void *p : owned_) fab_.release(p);
+  for (auto &kv : host_) fab_.release(kv.second.p);
+}
+
+// The tower's allocations on the cards go back; the host copy stays. The cards' queues end first (nothing of the tower runs).
+void VisionTower::reset_cards() {
+  wait_cards(cards_.size());
+  for (void *p : owned_) fab_.release(p);
+  owned_.clear();
+  for (auto &C : cards_) {
+    const int c = C->c;
+    *C = Card{};
+    C->c = c;
+  }
+}
+
+void VisionTower::release_cards() {
+  if (!resident()) return;
+  if (!opts_.keep_host) throw std::logic_error("vision tower: release_cards without keep_host (no host copy to upload from)");
+  if (!jobs_.empty()) throw std::logic_error("vision tower: release_cards with an encode under way");
+  reset_cards();
+  resident_.store(false, std::memory_order_release);
+}
+
+void VisionTower::upload_cards() {
+  if (resident()) return;
+  try {
+    load_weights(nullptr);
+    alloc_scratch();
+    if (!prepared_) prepare_linears();  // oneDNN keeps the generated kernels per engine, not per buffer: the load's set-up stands
+    prepared_ = true;
+  } catch (...) {
+    reset_cards();  // nothing half-loaded stays on the cards
+    throw;
+  }
+  resident_.store(true, std::memory_order_release);
+}
+
+// One checkpoint tensor in pinned host memory (keep_host): read once, at the first load; later loads (ck null) find it.
+const VisionTower::HostTensor &VisionTower::host_tensor(const model::Checkpoint *ck, const std::string &name, int64_t n, bool widen) {
+  const std::string key = (widen ? "f32:" : "bf16:") + name;
+  if (const auto it = host_.find(key); it != host_.end()) return it->second;
+  if (!ck) throw std::logic_error("vision tower: " + name + " is not in the host copy");
+  std::vector<uint16_t> raw;
+  read_tensor(*ck, "model.visual." + name, raw, n);
+  HostTensor t;
+  t.bytes = raw.size() * (widen ? 4 : 2);
+  t.p = fab_.alloc_host(std::max<size_t>(t.bytes, 64));
+  if (!t.p) throw std::runtime_error("vision tower: out of pinned host memory for " + name);
+  if (widen) {
+    auto *f = static_cast<float *>(t.p);
+    for (size_t i = 0; i < raw.size(); ++i) f[i] = k::bf16_value(raw[i]);
+  } else {
+    std::memcpy(t.p, raw.data(), t.bytes);
+  }
+  host_bytes_ += t.bytes;
+  return host_.emplace(key, t).first->second;
 }
 
 void *VisionTower::device_alloc(int c, size_t bytes) {
@@ -349,30 +413,49 @@ void VisionTower::wait_cards(size_t used) {
   for (size_t i = 0; i < used; ++i) fab_.compute(static_cast<size_t>(cards_[i]->c)).wait();
 }
 
-void VisionTower::load_weights(const model::Checkpoint &ck) {
+void VisionTower::load_weights(const model::Checkpoint *ck) {
   const int64_t H = vc_.hidden, I = vc_.inter, M = vc_.merged_dim(), O = vc_.out_hidden;
   std::vector<uint16_t> buf;
-  // One tensor read once and copied to every tower card: [card] -> its copy.
+  const bool keep = opts_.keep_host;
+  // One tensor read once and copied to every tower card: [card] -> its copy. With keep_host the source is the pinned host copy (read from
+  // the checkpoint at the first load) and the copies of a tower are queued without a wait between tensors.
   auto bf16_on_cards = [&](const std::string &name, int64_t n) {
-    read_tensor(ck, "model.visual." + name, buf, n);
+    const void *src;
+    size_t bytes;
+    if (keep) {
+      const HostTensor &t = host_tensor(ck, name, n, false);
+      src = t.p, bytes = t.bytes;
+    } else {
+      read_tensor(*ck, "model.visual." + name, buf, n);
+      src = buf.data(), bytes = buf.size() * 2;
+    }
     std::vector<bf16 *> out;
     for (const auto &C : cards_) {
-      out.push_back(static_cast<bf16 *>(device_alloc(C->c, buf.size() * 2)));
-      fab_.compute(static_cast<size_t>(C->c)).memcpy(out.back(), buf.data(), buf.size() * 2);
+      out.push_back(static_cast<bf16 *>(device_alloc(C->c, bytes)));
+      fab_.compute(static_cast<size_t>(C->c)).memcpy(out.back(), src, bytes);
     }
-    wait_cards(cards_.size());  // buf takes the next tensor
+    if (!keep) wait_cards(cards_.size());  // buf takes the next tensor
     return out;
   };
   auto f32_on_cards = [&](const std::string &name, int64_t n) {  // the norms' gamma and beta, widened for the norm kernel
-    read_tensor(ck, "model.visual." + name, buf, n);
-    std::vector<float> f(buf.size());
-    for (size_t i = 0; i < buf.size(); ++i) f[i] = k::bf16_value(buf[i]);
+    std::vector<float> f;
+    const void *src;
+    size_t bytes;
+    if (keep) {
+      const HostTensor &t = host_tensor(ck, name, n, true);
+      src = t.p, bytes = t.bytes;
+    } else {
+      read_tensor(*ck, "model.visual." + name, buf, n);
+      f.resize(buf.size());
+      for (size_t i = 0; i < buf.size(); ++i) f[i] = k::bf16_value(buf[i]);
+      src = f.data(), bytes = f.size() * 4;
+    }
     std::vector<float *> out;
     for (const auto &C : cards_) {
-      out.push_back(static_cast<float *>(device_alloc(C->c, f.size() * 4)));
-      fab_.compute(static_cast<size_t>(C->c)).memcpy(out.back(), f.data(), f.size() * 4);
+      out.push_back(static_cast<float *>(device_alloc(C->c, bytes)));
+      fab_.compute(static_cast<size_t>(C->c)).memcpy(out.back(), src, bytes);
     }
-    wait_cards(cards_.size());
+    if (!keep) wait_cards(cards_.size());
     return out;
   };
   const auto patch_w = bf16_on_cards("patch_embed.proj.weight", H * vc_.patch_dim()), patch_b = bf16_on_cards("patch_embed.proj.bias", H);
@@ -398,6 +481,7 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
     C.mn_g = mn_g[i], C.mn_b = mn_b[i];
     C.m1_w = m1_w[i], C.m1_b = m1_b[i], C.m2_w = m2_w[i], C.m2_b = m2_b[i];
   }
+  wait_cards(cards_.size());
 }
 
 void VisionTower::alloc_scratch() {
@@ -676,9 +760,10 @@ void VisionTower::run_unit(Job &j, int attn_rows) {
   }
 }
 
-bool VisionTower::can_begin(int patches) const { return static_cast<int>(free_cards().size()) >= cards_for(patches); }
+bool VisionTower::can_begin(int patches) const { return resident() && static_cast<int>(free_cards().size()) >= cards_for(patches); }
 
 void VisionTower::encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) {
+  if (!resident()) throw std::logic_error("vision tower: an encode while the tower is off the cards (the engine uploads it first)");
   const int N = in.patches_n(), group = merge_group(vc_);
   if (N > max_patches_ || N % group) throw std::invalid_argument("vision tower: " + std::to_string(N) + " patches (at most " + std::to_string(max_patches_) + ")");
   if (dst.size() != fab_.size())
@@ -1062,6 +1147,41 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
     }
     out[i] = static_cast<int32_t>(vocab_ + e->row + (t - e->base));
   }
+}
+
+bool VisionStore::tower_busy() const { return !ahead_.empty() || !in_tower_.empty() || tower_->encoding(); }
+
+// Whether tokens[0, m) name an image that is not encoded yet and not on its way into the tower: the prompt needs the tower.
+bool VisionStore::needs_encode(const int32_t *tokens, int m) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (int i = 0; i < m; ++i) {
+    if (tokens[i] < vocab_) continue;
+    auto b = by_base_.upper_bound(tokens[i]);
+    if (b == by_base_.begin()) continue;
+    --b;
+    const Entry &e = by_key_.at(b->second);
+    if (tokens[i] < e.base + e.tokens && !e.encoded) return true;
+  }
+  return false;
+}
+
+std::string VisionStore::release_tower() {
+  if (tower_busy()) return "an image encode is under way";
+  try {
+    tower_->release_cards();
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  return {};
+}
+
+std::string VisionStore::upload_tower() {
+  try {
+    tower_->upload_cards();
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  return {};
 }
 
 VisionStore::Stats VisionStore::stats() const {

@@ -202,6 +202,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
+  bc.tower_demote_idle_s = o.vision_tower_idle_s;
   bc.max_num_batched_tokens = o.max_num_batched_tokens;
   bc.max_num_partial_prefills = o.max_num_partial_prefills;
   bc.long_prefill_token_threshold = o.long_prefill_token_threshold;
