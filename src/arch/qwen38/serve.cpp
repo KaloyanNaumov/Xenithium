@@ -568,14 +568,14 @@ class Backend final : public serve::Backend {
     return serve::drafter_name(block ? o_.drafter_model : std::string(), !o_.mtp.empty() && (!block || o_.drafter_mtp_from > 0));
   }
   int64_t vocab() const override { return model_->config().vocab; }
-  // the part length when the decode gap is off (--max-decode-gap-ms 0): four cards 90 ms with whole-chunk prompt calls
-  // (step_model.hpp prefill_long_parts); one / two cards 12 ms with the stall budget's calls
+  // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards keep
+  // 12 ms with the stall budget's calls
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
-  // every card count: a decode gap of 40 ms with whole-chunk prompt calls in parts of whole layers beside decoding streams
-  // (core/prefill_plan.hpp part_ms). Four cards kept 90 ms parts with the gap off until the four-card round measured their
-  // decoders at 16 % of their idle speed through a prompt burst (two cards 41 %): the gap is the same knob there, the decode
-  // step is the same ~21 ms, and the prompt rate still doubles. --max-decode-gap-ms 0 returns to the 90 ms parts.
-  double max_decode_gap_ms() const override { return core::pfplan::kQwen38DefaultGapMs; }
+  // two cards (and one): a decode gap of 40 ms with whole-chunk prompt calls in parts of whole layers beside decoding streams
+  // (core/prefill_plan.hpp part_ms); four cards keep their 90 ms parts above, the gap off. --max-decode-gap-ms 40 turns the gap on
+  // at four cards (a four-card burst of prompts took the two decoders to 16 % of their idle speed with the 90 ms parts, n=1;
+  // not measured with the gap on).
+  double max_decode_gap_ms() const override { return model_->cards() == 4 ? 0 : core::pfplan::kQwen38DefaultGapMs; }
   void drain() override { model_->drain(); }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
