@@ -124,7 +124,7 @@ std::string Model::expert_stats_note(double step_ms, uint64_t tokens) {
   if (a.steps > 0) out += xs_decode_note(a, step_ms, tokens, dt);
   if (a.pf_calls > 0) out += xs_prompt_note(a);
   if (xc_) out += std::format("; cache {} / {}, {} moved, {} let go to lending", xc_->used(), xc_->slots(), xc_st_.moves, xc_st_.released);
-  if (xpl_) out += std::format("; exchange {} moved", x_st_.swaps);
+  if (xpn_) out += std::format("; exchange {} moved", x_st_.swaps);
   return out;
 }
 

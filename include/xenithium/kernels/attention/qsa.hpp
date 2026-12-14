@@ -213,6 +213,10 @@ struct QsaScratch {
   float *pend = nullptr;
   QsaPairMail pair{};
   int pair_parity = 0;
+  // The prefill's 8-tile attention (qsa_rows sets both from QsaRowsScratch): xmx reads q's codes from xmx_qcodes
+  // ([rows][hkv][kQsaPfXmxQcodeBytes]); the decode and simd never read it.
+  QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
+  uint8_t *xmx_qcodes = nullptr;
 };
 // The stages of a QSA decode layer in launch order (QsaScratch::stamps).
 enum class QsaStage : int { projections, prep, score, select, attention, out, kCount };

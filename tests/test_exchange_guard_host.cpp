@@ -67,7 +67,7 @@ void w4a8_keeps_the_exchange() {
   const q::ColdBytes off = q::cold_bytes(cfg, opts("off", true, -1), 2), req = q::cold_bytes(cfg, opts("auto", true, -1), 2);
   CHECK(off.spare_blobs == req.spare_blobs && off.cpu_state == req.cpu_state && off.fetch_blobs == req.fetch_blobs,
         "W4A8: --moe-cpu auto plans the same set-aside as --moe-cpu off");
-  const q::ColdVram vo = q::cold_vram(cfg, opts("off", true, -1), 2), vr = q::cold_vram(cfg, opts("auto", true, -1), 2);
+  const q::ColdVram vo = q::cold_vram(cfg, opts("off", true, -1), 2, 1000), vr = q::cold_vram(cfg, opts("auto", true, -1), 2, 1000);
   CHECK(vo.blobs == vr.blobs && vo.table_bytes == vr.table_bytes, "W4A8: the VRAM set-aside of --moe-cpu auto equals that of off (%lld / %zu vs %lld / %zu)",
         static_cast<long long>(vr.blobs), vr.table_bytes, static_cast<long long>(vo.blobs), vo.table_bytes);
   // an explicit --decode-moe w4a8 on a W4A16-tuned checkpoint is the same case
