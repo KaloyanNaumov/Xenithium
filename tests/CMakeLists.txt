@@ -81,6 +81,7 @@ xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call 
 xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
+xenithium_test(moe-a8-group-host)  # the W4A8 decode h scale group (64 columns; 32 at TP4's 160 a card): moe_decode's shape rules, the epilogue plan at two tiles, the quantise rule over an int4 down projection (exact at lossless h, error bound and finer-is-no-worse against the exact sum)
 xenithium_test(moe-a8-split-host)  # the W4A8 decode gate_up epilogue's blocks through shared local memory in passes (the 32-row shape: two passes of two): plan, layout, and a work-group's phases == the one-pass sum bit for bit
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare

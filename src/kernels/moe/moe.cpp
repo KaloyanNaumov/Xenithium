@@ -1066,20 +1066,23 @@ sycl::event gate_up(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const b
 // as in gate_up (bf16 h, its own scales). Per tile the sums are formed as in gate_up: the same bits.
 // The 32-row shape's four 8-row blocks of part sums (128 KiB) and h do not fit a work-group's shared local memory: the
 // blocks go through it two at a time (a8_gate_up_split.hpp), each block's parts still added in part order.
-template <int M, int KS, int MC, int LIM>
+template <int M, int KS, int MC, int LIM, int GH>
 class MoeGateUp8GK;
 // MC: rows computed (1 for a 1-row step; the buffers keep the kM layout, rows >= MC untouched)
 // LIM: the most shared local memory a work-group takes, in KiB (a8split::plan: fewer blocks through it at a time, more
 // passes, the same bits; a smaller group leaves room for more of them on a core).
-template <int kM, int KS, int MC = kM, int LIM = 128>
+// GH: h's scale group in columns, moe_tp_piece(inter_local): 64 (4 tiles a work-group; TP2's 320 columns, the one-card
+// shapes) or 32 (2 tiles a work-group; TP4's 160 columns = 5 groups). GH = 64 is the body as it was.
+template <int kM, int KS, int MC = kM, int LIM = 128, int GH = kHalf>
 sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const MoeWeights &w, const MoeScratch &sc) {
+  static_assert(GH == kHalf || GH == kQuarter, "gate_up8g: h's scale group is 64 or 32 columns");
   constexpr int kHS = kHalvesOf<MC>, kR = MC / kHS;  // 16 rows = two 8-row halves per item (gate_up); 32: four
-  constexpr int kAcc = kR * kW, kT = kHalf / kW, kItems = kT * 2 * KS;  // 4 tiles per 64-group
+  constexpr int kAcc = kR * kW, kT = GH / kW, kItems = kT * 2 * KS;  // 4 tiles per 64-group, 2 per 32-group
   const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk;
   const int tps_max = SI / kW / s.cards;
   const int tiles_i = I / kW, tiles = std::max(tiles_i, tps_max), groups = (tiles + kT - 1) / kT;
   const int SW = s.shared_w(), w0 = s.shared_w0();  // shared tile jt is tile jt - w0 of the weights
-  const int HW = std::max(s.inter, SI), G = H / kGroup, sgu_tiles = 2 * SW / kW, NH = I / kHalf;
+  const int HW = std::max(s.inter, SI), G = H / kGroup, sgu_tiles = 2 * SW / kW, NH = I / GH;
   const MoeRoute *rt = sc.route;
   bf16 *hbuf = sc.h;
   int8_t *hq = sc.hq;
@@ -1092,9 +1095,9 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
   const uint8_t *xq = reinterpret_cast<const uint8_t *>(sc.xq);
   const float *xs = sc.xs;
   const float r127 = xenithium::kernels::a8_scale_recip();  // 1/127 as a runtime value: amax / 127 by an exact fma-corrected product (a8_scale.hpp)
-  return q.parallel_for<MoeGateUp8GK<kM, KS, MC, LIM>>(
+  return q.parallel_for<MoeGateUp8GK<kM, KS, MC, LIM, GH>>(
       sycl::nd_range<1>(static_cast<size_t>(slots + 1) * groups * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        constexpr a8split::Plan kPlan = a8split::plan(kHS, KS, kR, static_cast<uint32_t>(LIM) * 1024u);
+        constexpr a8split::Plan kPlan = a8split::plan(kHS, KS, kR, static_cast<uint32_t>(LIM) * 1024u, kT);
         static_assert(kPlan.items() == kItems && kPlan.total_bytes() <= static_cast<uint32_t>(LIM) * 1024u, "gate_up8g: the part sums and h fit one work-group's SLM");
         constexpr int kPer = kPlan.per_pass;
         constexpr uint32_t kPassMask = kPlan.pass_mask();
@@ -1153,17 +1156,17 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
             }
             esimd::barrier();
 #pragma unroll
-            for (int r = 0; r < KR; ++r) {  // one item per stored pack entry: the group's 64 h values of its row
+            for (int r = 0; r < KR; ++r) {  // one item per stored pack entry: the group's GH h values of its row
               if (r != lid || r >= pk.n) continue;
-              esimd::simd<float, kHalf> v;
+              esimd::simd<float, GH> v;
 #pragma unroll
               for (int t4 = 0; t4 < kT; ++t4)
                 v.template select<kW, 1>(t4 * kW) = esimd::slm_block_load<float, kW>(kPlan.h_at(t4, 0) + static_cast<uint32_t>(r * kW * sizeof(float)));
-              if (rot) rot_block<kHalf>(v);
+              if (rot) rot_block<GH>(v);
               float sv;
-              const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, r127);
+              const esimd::simd<int8_t, GH> qb = quant_block<GH>(v, sv, r127);
               const size_t row = static_cast<size_t>(u) * kM + pk.row[r];
-              esimd::block_store<int8_t, kHalf>(hq + row * HW + jg * kHalf, qb);
+              esimd::block_store<int8_t, GH>(hq + row * HW + jg * GH, qb);
               hs[row * NH + jg] = sv;
             }
           };
@@ -1271,18 +1274,18 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
         if (shared) return;  // uniform per work-group
         esimd::barrier();
 #pragma unroll
-        for (int r = 0; r < MC; ++r) {  // one item per stored pack entry: the group's 64 h values of its row
+        for (int r = 0; r < MC; ++r) {  // one item per stored pack entry: the group's GH h values of its row
           if (r % kItems != lid || r >= pk.n) continue;
           const int hh = r / kR, rr = r % kR;
-          esimd::simd<float, kHalf> v;
+          esimd::simd<float, GH> v;
 #pragma unroll
           for (int t4 = 0; t4 < kT; ++t4)
             v.template select<kW, 1>(t4 * kW) = esimd::slm_block_load<float, kW>(kPlan.h_at(t4, hh) + static_cast<uint32_t>(rr * kW * sizeof(float)));
-          if (rot) rot_block<kHalf>(v);
+          if (rot) rot_block<GH>(v);
           float sv;
-          const esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, r127);
+          const esimd::simd<int8_t, GH> qb = quant_block<GH>(v, sv, r127);
           const size_t row = static_cast<size_t>(u) * kM + pk.row[r];
-          esimd::block_store<int8_t, kHalf>(hq + row * HW + jg * kHalf, qb);
+          esimd::block_store<int8_t, GH>(hq + row * HW + jg * GH, qb);
           hs[row * NH + jg] = sv;
         }
       });
@@ -1304,7 +1307,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
 // OV: the overflow launch (gate_up).
 template <int kM, int KS, bool A8, bool FH = false, int MC = kM, int PK = kHalf, int TW = 1, bool OV = false>
 sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const MoeScratch &sc, int live = -1, int first = 0) {  // live, first: as gate_up
-  static_assert(PK == kHalf || !A8, "W4A8 down runs on 64-k half blocks");
+  static_assert(PK == kHalf || PK == kQuarter, "down: the tp blob's pieces are 64-k halves or 32-k quarters");  // A8: h's scale group is the piece (moe_tp_piece)
   static_assert(TW == 1 || (TW == 2 && !A8 && KS == 1), "tile pairs: bf16 h, one k part");
   if (TW > 1 && (!s.tp || (s.hidden / kW) % 16 != 0))
     throw std::invalid_argument("moe down: tile pairs need the tp piece layout and a tile count that 16-tile work-groups divide");
@@ -1312,11 +1315,11 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
   constexpr int kWords = kMaskWordsOf<MC>;
   constexpr int kAcc = kR * kW;
   const int H = s.hidden, I = s.inter_local(), SI = s.shared_inter, slots = kM * s.topk, topk = s.topk;
-  const int tiles = H / kW, HW = std::max(s.inter, SI), G = I / kGroup, NH = I / kHalf;
+  const int tiles = H / kW, HW = std::max(s.inter, SI), G = I / kGroup, NH = I / (A8 ? PK : kHalf);  // A8: h scale groups of PK columns
   static_assert(!A8 || !kRankedScratch<kM>, "W4A8 down reads the [slot][row] h");
   const int w0 = s.shared_w0();  // the shared weights' first 16-column call
   const bool tp = s.tp;
-  const int hg0 = s.card * NH;  // tp: this card's first global half block (A8)
+  const int hg0 = s.card * NH;  // tp: this card's first global h group (A8)
   const int NP = I / PK, PG = kGroup / PK, pg0 = s.card * NP;  // tp: pieces per card, per 128-k group, this card's first
   const MoeRoute *rt = sc.route;
   const bf16 *hbuf = sc.h;
@@ -1409,18 +1412,18 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
               const uint8_t *hqp = hq + static_cast<size_t>(u) * kM * HW;
               const float *hsp = hs + static_cast<size_t>(u) * kM * NH;
               for (int g = pt * NH / KS; g < (pt + 1) * NH / KS; ++g) {
-                const esimd::simd<uint8_t, kHalfBytes> raw = esimd::block_load<uint8_t, kHalfBytes>(codes + (static_cast<size_t>(g) * tiles + t) * kHalfBytes);
-                const int row = (hg0 + g) / 2 - hg0 / 2;
+                const esimd::simd<uint8_t, kPieceBytes<PK>> raw = esimd::block_load<uint8_t, kPieceBytes<PK>>(codes + (static_cast<size_t>(g) * tiles + t) * kPieceBytes<PK>);
+                const int row = (hg0 + g) / PG - hg0 / PG;  // the piece's 128-k group, from this card's first
                 const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(row) * H + t * kW);
-                const auto b2 = w4a8::to_s4<2>(raw);
-                esimd::simd<uint8_t, KR * kHalf> ah;
+                const auto b2 = w4a8::to_s4<PK / w4a8::kK8>(raw);
+                esimd::simd<uint8_t, KR * PK> ah;
                 esimd::simd<float, KR> sa;
 #pragma unroll
                 for (int r = 0; r < KR; ++r) {
-                  ah.template select<kHalf, 1>(r * kHalf) = esimd::block_load<uint8_t, kHalf>(hqp + static_cast<size_t>(pk.row[r]) * HW + g * kHalf);
+                  ah.template select<PK, 1>(r * PK) = esimd::block_load<uint8_t, PK>(hqp + static_cast<size_t>(pk.row[r]) * HW + g * PK);
                   sa[r] = hsp[pk.row[r] * NH + g];
                 }
-                esimd::simd<int32_t, kAccT> gs = w4a8::dot_s8<KR, 2>(b2, ah);
+                esimd::simd<int32_t, kAccT> gs = w4a8::dot_s8<KR, PK / w4a8::kK8>(b2, ah);
                 esimd::simd<float, kAccT> gf;
 #pragma unroll
                 for (int r = 0; r < KR; ++r) gf.template select<kW, 1>(r * kW) = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * static_cast<float>(sa[r]);
@@ -1459,37 +1462,37 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
         if (!shared) {
           const uint8_t *codes = blob + lay.dn_codes;
           const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
-          if constexpr (A8) {  // tp: 64-k half blocks, h as int8 per (slot row, half)
+          if constexpr (A8) {  // tp: PK-k pieces (64-k halves, TP4's 32-k quarters), h as int8 per (slot row, piece)
             const uint8_t *hqp = hq + static_cast<size_t>(u) * kM * HW;
             const float *hsp = hs + static_cast<size_t>(u) * kM * NH;
             for (int g = pt * NH / KS; g < (pt + 1) * NH / KS; ++g) {
-              const esimd::simd<uint8_t, kHalfBytes> raw = esimd::block_load<uint8_t, kHalfBytes>(codes + (static_cast<size_t>(g) * tiles + t) * kHalfBytes);
-              const int row = (hg0 + g) / 2 - hg0 / 2;
+              const esimd::simd<uint8_t, kPieceBytes<PK>> raw = esimd::block_load<uint8_t, kPieceBytes<PK>>(codes + (static_cast<size_t>(g) * tiles + t) * kPieceBytes<PK>);
+              const int row = (hg0 + g) / PG - hg0 / PG;  // the piece's 128-k group, from this card's first
               const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(row) * H + t * kW);
-              const auto b2 = w4a8::to_s4<2>(raw);
+              const auto b2 = w4a8::to_s4<PK / w4a8::kK8>(raw);
 #pragma unroll
               for (int hh = 0; hh < NB; ++hh) {
                 if (!((hm >> hh) & 1u)) continue;
-                esimd::simd<uint8_t, kR * kHalf> ah;
+                esimd::simd<uint8_t, kR * PK> ah;
                 esimd::simd<float, kR> sa;
                 if constexpr (FH) {  // h's rotate + quantise here, on the bf16 h (rot_quant.hpp: the launch's bits)
 #pragma unroll
                   for (int r = 0; r < kR; ++r) {
-                    esimd::simd<float, kHalf> v = esimd::block_load<bf16, kHalf>(hp + static_cast<size_t>(pk.row[hh * kR + r]) * HW + g * kHalf);
-                    if (rot) rot_block<kHalf>(v);
+                    esimd::simd<float, PK> v = esimd::block_load<bf16, PK>(hp + static_cast<size_t>(pk.row[hh * kR + r]) * HW + g * PK);
+                    if (rot) rot_block<PK>(v);
                     float sv;
-                    esimd::simd<int8_t, kHalf> qb = quant_block<kHalf>(v, sv, r127);
-                    ah.template select<kHalf, 1>(r * kHalf) = qb.template bit_cast_view<uint8_t>();
+                    esimd::simd<int8_t, PK> qb = quant_block<PK>(v, sv, r127);
+                    ah.template select<PK, 1>(r * PK) = qb.template bit_cast_view<uint8_t>();
                     sa[r] = sv;
                   }
                 } else {
 #pragma unroll
                   for (int r = 0; r < kR; ++r) {
-                    ah.template select<kHalf, 1>(r * kHalf) = esimd::block_load<uint8_t, kHalf>(hqp + static_cast<size_t>(pk.row[hh * kR + r]) * HW + g * kHalf);
+                    ah.template select<PK, 1>(r * PK) = esimd::block_load<uint8_t, PK>(hqp + static_cast<size_t>(pk.row[hh * kR + r]) * HW + g * PK);
                     sa[r] = hsp[pk.row[hh * kR + r] * NH + g];
                   }
                 }
-                esimd::simd<int32_t, kAcc> gs = w4a8::dot_s8<kR, 2>(b2, ah);
+                esimd::simd<int32_t, kAcc> gs = w4a8::dot_s8<kR, PK / w4a8::kK8>(b2, ah);
                 esimd::simd<float, kAcc> gf;
 #pragma unroll
                 for (int r = 0; r < kR; ++r) gf.template select<kW, 1>(r * kW) = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * static_cast<float>(sa[r]);
@@ -2118,7 +2121,7 @@ size_t moe_scratch_entries(const MoeShape &s) {
 }
 }  // namespace
 size_t moe_h_elems(const MoeShape &s) { return moe_scratch_entries(s) * static_cast<size_t>(std::max(s.inter, s.shared_inter)); }
-size_t moe_hs_elems(const MoeShape &s) { return static_cast<size_t>(s.slots()) * s.rows_cap * std::max(1, s.inter_local() / kHalf); }
+size_t moe_hs_elems(const MoeShape &s) { return static_cast<size_t>(s.slots()) * s.rows_cap * moe_a8_groups(s.inter_local()); }
 size_t moe_partial_elems(const MoeShape &s) { return moe_scratch_entries(s) * static_cast<size_t>(s.hidden); }
 size_t moe_wire_words(const MoeShape &s) { return 2ull * kMoeRows * s.hidden * wire_hops(s.cards); }
 
@@ -2194,6 +2197,11 @@ sycl::event moe_rot_quant_rows(sycl::queue &q, int rows, int cols, int ld, const
   throw std::invalid_argument("moe_rot_quant_rows: n must be 64 or 128");
 }
 namespace {
+// The routed slots' h as int8 by its own launch: scale groups of the tp piece (64 columns; 32 at TP4's 160 per card).
+sycl::event rot_quant_h(sycl::queue &q, const MoeShape &s, int rows, int ld, const bf16 *src, int8_t *dst, float *scl) {
+  return moe_tp_piece(s.inter_local()) == kQuarter ? rot_quant<kQuarter>(q, s.rot, rows, s.inter_local(), ld, src, dst, scl)
+                                                   : rot_quant<kHalf>(q, s.rot, rows, s.inter_local(), ld, src, dst, scl);
+}
 template <int kM, bool A8, int MC = kM, bool OV = false>
 sycl::event gate_up_ks(sycl::queue &q, const MoeShape &s, const bf16 *x, const bf16 *xr, const MoeWeights &w, const MoeScratch &sc, int ks, int live = -1,
                        int first = 0) {
@@ -2203,13 +2211,18 @@ sycl::event gate_up_ks(sycl::queue &q, const MoeShape &s, const bf16 *x, const b
          : ks >= 2 ? gate_up<kM, 2, A8, MC, OV>(q, s, x, xr, w, sc, live, first)
                    : gate_up<kM, 1, A8, MC, OV>(q, s, x, xr, w, sc, live, first);
 }
+template <int kM, int MC, int GH>
+sycl::event gate_up8g_ks_g(sycl::queue &q, const MoeShape &s, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ks) {
+  if (ks >= 8 && s.a8_slm_kib > 0 && s.a8_slm_kib < 128) return gate_up8g<kM, 8, MC, 40, GH>(q, s, x, w, sc);  // (the work-group's SLM: moe.hpp a8_slm_kib)
+  return ks >= 8   ? gate_up8g<kM, 8, MC, 128, GH>(q, s, x, w, sc)
+         : ks >= 4 ? gate_up8g<kM, 4, MC, 128, GH>(q, s, x, w, sc)
+         : ks >= 2 ? gate_up8g<kM, 2, MC, 128, GH>(q, s, x, w, sc)
+                   : gate_up8g<kM, 1, MC, 128, GH>(q, s, x, w, sc);
+}
+// h's scale group follows the tp blob's piece: 64 columns (TP2, one card) or 32 (TP4's 160 columns a card).
 template <int kM, int MC = kM>
 sycl::event gate_up8g_ks(sycl::queue &q, const MoeShape &s, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ks) {
-  if (ks >= 8 && s.a8_slm_kib > 0 && s.a8_slm_kib < 128) return gate_up8g<kM, 8, MC, 40>(q, s, x, w, sc);  // (the work-group's SLM: moe.hpp a8_slm_kib)
-  return ks >= 8   ? gate_up8g<kM, 8, MC>(q, s, x, w, sc)
-         : ks >= 4 ? gate_up8g<kM, 4, MC>(q, s, x, w, sc)
-         : ks >= 2 ? gate_up8g<kM, 2, MC>(q, s, x, w, sc)
-                   : gate_up8g<kM, 1, MC>(q, s, x, w, sc);
+  return moe_tp_piece(s.inter_local()) == kQuarter ? gate_up8g_ks_g<kM, MC, kQuarter>(q, s, x, w, sc, ks) : gate_up8g_ks_g<kM, MC, kHalf>(q, s, x, w, sc, ks);
 }
 // A step of this many rows or more runs the quarter-piece down in tile pairs (down, TW = 2): the 16- and 32-row
 // shapes. From 5 rows the 8-row shape reads the same as without this split, and a 1-row step loses.
@@ -2223,11 +2236,11 @@ sycl::event down_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, cons
            : dks >= 2 ? down<kM, 2, A8, FH, MC, PK, 1, OV>(q, s, w, sc, live, first)
                       : down<kM, 1, A8, FH, MC, PK, 1, OV>(q, s, w, sc, live, first);
   };
-  if constexpr (!A8) {  // TP4's 160 columns per card come in 32-k quarter blocks
-    if (s.tp && moe_tp_piece(s.inter_local()) == kQuarter) {
+  if (s.tp && moe_tp_piece(s.inter_local()) == kQuarter) {  // TP4's 160 columns per card come in 32-k quarter blocks (W4A8: h's scale group is the quarter)
+    if constexpr (!A8) {
       if (dks < 2 && rows >= kDownPairMinRows) return down<kM, 1, A8, FH, MC, kQuarter, 2, OV>(q, s, w, sc, live, first);
-      return by_ks(std::integral_constant<int, kQuarter>{});
     }
+    return by_ks(std::integral_constant<int, kQuarter>{});
   }
   return by_ks(std::integral_constant<int, kHalf>{});
 }
@@ -2393,14 +2406,14 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
       stamp_part(q, sc, 2);
       e.down = down_ks<kM, true, true>(q, s, w, sc, dks);
     } else {
-      rot_quant<kHalf>(q, s.rot, hrows, s.inter_local(), HW, sc.h, sc.hq, sc.hs);
+      rot_quant_h(q, s, hrows, HW, sc.h, sc.hq, sc.hs);
       stamp_part(q, sc, 2);
       e.down = down_ks<kM, true>(q, s, w, sc, dks);
     }
-  } else if (s.a8) {  // x (rotated under rot) -> int8 per 128-group, all kM rows; h likewise per 64-group
+  } else if (s.a8) {  // x (rotated under rot) -> int8 per 128-group, all kM rows; h likewise per 64-group (32 at TP4)
     rot_quant<kGroup>(q, s.rot, kM, s.hidden, s.hidden, x, sc.xq, sc.xs);
     e.gate_up = gate_up_ks<kM, true>(q, s, x, x, w, sc, ks);
-    rot_quant<kHalf>(q, s.rot, hrows, s.inter_local(), HW, sc.h, sc.hq, sc.hs);
+    rot_quant_h(q, s, hrows, HW, sc.h, sc.hq, sc.hs);
     stamp_part(q, sc, 2);
     e.down = down_ks<kM, true>(q, s, w, sc, dks);
   } else if (s.w8()) {  // 8-bit experts: their own stamps
@@ -2488,14 +2501,17 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (rows < 1 || rows > kMoeRows || rows > s.rows_cap)
     throw std::invalid_argument("moe_decode: " + std::to_string(rows) + " rows, the scratch holds steps of 1.." + std::to_string(std::min(s.rows_cap, kMoeRows)) +
                                 " (MoeShape::rows_cap)");
-  if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail)))
+  if ((rows > kStepRows32 && (s.rot || (cpu && cpu->mail))) || (s.a8 && !moe_a8_rows_ok(rows)))
     throw std::invalid_argument("moe_decode: a step above 32 rows runs bf16 x only (no rot, no a8) and without the CPU path");
   if (s.iq && (!s.tp || s.rot || s.a8 || s.down_bf16 || rows > kStepRows32 || w.iq.gu == IqType::none || w.iq.dn == IqType::none ||
                w.iq.hidden != s.hidden || w.iq.inter != s.inter || w.iq.cards != s.cards))
     throw std::invalid_argument("moe_decode: iq needs tp, no rot / a8 / down_bf16, steps of up to 32 rows and MoeWeights::iq of this shape");
   if (s.rot && !s.a8 && (!sc.xr || s.hidden % kGroup || s.inter_local() % kHalf)) throw std::invalid_argument("moe_decode: rot needs sc.xr and 128 / 64-aligned shapes");
-  if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup || s.inter_local() % kHalf))
-    throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs and 128 / 64-aligned shapes");
+  // W4A8: h's scale group is the tp blob's piece (moe_tp_piece: 64 columns, 32 where inter_local is a multiple of 32 only: TP4's 160).
+  if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup || !moe_a8_inter_ok(s.inter_local())))
+    throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs, hidden a multiple of 128 and inter_local of 32");
+  if (s.a8 && s.rot && !moe_a8_rot_ok(s.inter_local()))
+    throw std::invalid_argument("moe_decode: a8 with rot needs 64-column h groups (inter_local a multiple of 64; the 32-column group has no Hadamard block)");
   if ((s.cards != 1 && s.cards != 2 && s.cards != kWireCardsMax) || s.card < 0 || s.card >= s.cards || s.experts % s.cards ||
       s.experts > kMoeMaxExperts || s.topk < 1 || s.topk > kMoeMaxTopk || s.experts % 4)
     throw std::invalid_argument("moe_decode: shape");

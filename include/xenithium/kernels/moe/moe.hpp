@@ -43,6 +43,7 @@
 #include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/comm/wire.hpp"  // WireQuad
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/moe/a8_group.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_iq.hpp"
 
@@ -82,9 +83,11 @@ struct MoeShape {
   bool rot = false;
   // Decode W4A8 (moe_decode only; moe_rows takes its own a8 argument). The routed experts'
   // input x (bf16(H x) under rot) is quantised to int8 per (row, 128-group) and h (bf16(H h) under rot)
-  // per (slot row, 64-group), with row_quant.hpp's rule, into MoeScratch xq / xs / hq / hs; gate_up and
+  // per (slot row, h group), with row_quant.hpp's rule, into MoeScratch xq / xs / hq / hs; gate_up and
   // down then run s8 x s4 DPAS on the same int4 bytes: acc += (float(int32 sum) * s_a) * s_w. The
-  // router and the shared expert keep bf16. Needs tp (64-k half blocks = the h groups).
+  // router and the shared expert keep bf16. Needs tp. The h group is the tp blob's down piece (moe_tp_piece):
+  // 64 columns where inter_local is a multiple of 64 (TP2's 320, one card), 32 where only of 32 (TP4's 160), so the
+  // two forms differ in numerics (a finer h scale at 32), each deterministic. A step above 32 rows runs bf16 x only.
   bool a8 = false;
   // With a8, x's rotate + quantise runs in the router's launch (extra work-groups); false = its
   // own rot_quant launch. The same bits (test-moe).
@@ -255,7 +258,7 @@ struct MoeScratch {
   float *acc = nullptr;  // [kMoeRows][hidden]: the combine's rows as fp32, for the owner sum by copies (MoeWire::copy); null = none
   moe_bf16 *xr = nullptr;  // [8][hidden]: the rotated x (MoeShape:rot only)
   // MoeShape:a8 only: int8 x [8][hidden] + scales [8][hidden / 128]; int8 h laid out as h
-  // (moe_h_elems bytes) + scales [shape x topk x shape][inter_local / 64] (moe_hs_elems).
+  // (moe_h_elems bytes) + scales [shape x topk x shape][inter_local / moe_tp_piece(inter_local)] (moe_hs_elems).
   int8_t *xq = nullptr;
   float *xs = nullptr;
   int8_t *hq = nullptr;
@@ -360,9 +363,7 @@ sycl::event moe_combine_norm(sycl::queue &q, const MoeCombine &mc, const HcShape
 // down scales fp16 [moe_tp_scale_rows][hidden] (the 128-k groups the card's pieces touch)
 // inter_c = inter / cards must be a multiple of 32. stride: bytes rounded up to 1 KiB (every block stays 1024-aligned).
 MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride);
-// The down codes' k piece: 64-k half blocks while inter_c is a multiple of 64 (TP1 / TP2), 32-k quarter blocks
-// otherwise (TP4's 640 / 4 = 160 columns per card).
-inline constexpr int moe_tp_piece(int inter_c) { return inter_c % 64 == 0 ? 64 : 32; }
+// The down codes' k piece (moe_tp_piece) and the decode W4A8 shape rules: moe/a8_group.hpp.
 // 128-k groups a card's pieces touch (the most over the cards): ceil(nh / 2) for halves.
 inline int moe_tp_scale_rows(int inter, int cards) {
   const int ic = inter / cards, pk = moe_tp_piece(ic), np = ic / pk, pg = 128 / pk;

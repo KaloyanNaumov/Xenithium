@@ -48,8 +48,8 @@ Run run_model(const s::Plan &p, const std::vector<float> &parts, uint32_t hm) {
   const int items = p.items(), blocks = p.blocks, ks = p.ks, acc = static_cast<int>(p.acc);
   std::vector<float> slm(p.total_bytes() / 4, poison());
   Run r;
-  r.h.assign(static_cast<size_t>(s::kTiles) * blocks * acc, poison());
-  r.h_written.assign(static_cast<size_t>(s::kTiles) * blocks, 0);
+  r.h.assign(static_cast<size_t>(p.tiles) * blocks * acc, poison());
+  r.h_written.assign(static_cast<size_t>(p.tiles) * blocks, 0);
   auto slm_at = [&](uint32_t byte) -> float * { return &slm[byte / 4]; };
   bool sums_used = false;
   for (int p0 = 0; p0 < blocks; p0 += p.per_pass) {
@@ -62,7 +62,7 @@ Run run_model(const s::Plan &p, const std::vector<float> &parts, uint32_t hm) {
         std::memcpy(slm_at(p.sum_at(lid, b)), &parts[(static_cast<size_t>(lid) * blocks + p0 + b) * acc], acc * sizeof(float));
       }
     ++r.barriers;
-    for (int tt = 0; tt < s::kTiles; ++tt)  // item 0 of each tile: gate and up parts added in part order
+    for (int tt = 0; tt < p.tiles; ++tt)  // item 0 of each tile: gate and up parts added in part order
       for (int b = 0; b < p.per_pass; ++b) {
         const int hh = p0 + b;
         if (!((hm >> hh) & 1u)) continue;
@@ -82,7 +82,7 @@ Run run_model(const s::Plan &p, const std::vector<float> &parts, uint32_t hm) {
       }
   }
   ++r.barriers;  // before the quantiser reads h
-  for (int tt = 0; tt < s::kTiles; ++tt)
+  for (int tt = 0; tt < p.tiles; ++tt)
     for (int hh = 0; hh < blocks; ++hh)
       if (r.h_written[static_cast<size_t>(tt) * blocks + hh]) {
         const float *hs = slm_at(p.h_at(tt, hh));
@@ -95,9 +95,9 @@ Run run_model(const s::Plan &p, const std::vector<float> &parts, uint32_t hm) {
 }
 
 // The one-pass sum (the form up to the 16-row shape): the same adds in the same order.
-std::vector<float> reference_h(int blocks, int ks, int acc, const std::vector<float> &parts, uint32_t hm) {
-  std::vector<float> h(static_cast<size_t>(s::kTiles) * blocks * acc, poison());
-  for (int tt = 0; tt < s::kTiles; ++tt)
+std::vector<float> reference_h(int tiles, int blocks, int ks, int acc, const std::vector<float> &parts, uint32_t hm) {
+  std::vector<float> h(static_cast<size_t>(tiles) * blocks * acc, poison());
+  for (int tt = 0; tt < tiles; ++tt)
     for (int hh = 0; hh < blocks; ++hh) {
       if (!((hm >> hh) & 1u)) continue;
       for (int i = 0; i < acc; ++i) {
@@ -154,10 +154,11 @@ int main() {
     std::uniform_int_distribution<int> ex(-12, 12);
     bool bits = true, untouched = true, clean = true, overlap = true;
     int cases = 0;
+    for (const int tiles : {s::kTiles, s::kTilesQuarter})  // 64- and 32-column groups
     for (const uint32_t limit : {s::kSlmMax, 40u * 1024u})
     for (int blocks : {1, 2, 4})
       for (int ks : {1, 2, 4, 8}) {
-        const s::Plan p = s::plan(blocks, ks, 8, limit);
+        const s::Plan p = s::plan(blocks, ks, 8, limit, tiles);
         const int acc = static_cast<int>(p.acc);
         for (uint32_t hm = 1; hm < (1u << blocks); ++hm)
           for (int rep = 0; rep < 6; ++rep) {
@@ -165,9 +166,9 @@ int main() {
             std::vector<float> parts(static_cast<size_t>(p.items()) * blocks * acc);
             for (auto &v : parts) v = std::ldexp(nd(rng), ex(rng));
             const Run r = run_model(p, parts, hm);
-            const std::vector<float> ref = reference_h(blocks, ks, acc, parts, hm);
+            const std::vector<float> ref = reference_h(tiles, blocks, ks, acc, parts, hm);
             for (size_t i = 0; i < ref.size(); ++i) bits &= std::bit_cast<uint32_t>(ref[i]) == std::bit_cast<uint32_t>(r.h[i]);
-            for (int tt = 0; tt < s::kTiles; ++tt)
+            for (int tt = 0; tt < p.tiles; ++tt)
               for (int hh = 0; hh < blocks; ++hh) untouched &= (r.h_written[static_cast<size_t>(tt) * blocks + hh] != 0) == (((hm >> hh) & 1u) != 0);
             clean &= !r.read_unwritten;
             ++cases;
@@ -176,7 +177,7 @@ int main() {
         for (int lid = 0; lid < p.items(); ++lid)
           for (int b = 0; b < p.per_pass; ++b) overlap &= p.sum_at(lid, b) + p.acc * 4u <= p.sums_bytes();
       }
-    expect(bits, "split passes == the one-pass sum, every h word bit for bit (" + std::to_string(cases) + " cases: SLM limit 128 / 40 KiB x blocks 1/2/4 x k split 1-8 x every packed-block mask)");
+    expect(bits, "split passes == the one-pass sum, every h word bit for bit (" + std::to_string(cases) + " cases: 64- and 32-column groups x SLM limit 128 / 40 KiB x blocks 1/2/4 x k split 1-8 x every packed-block mask)");
     expect(untouched, "a block without packed rows is never computed or stored");
     expect(clean, "no item reads a word that no item wrote");
     expect(overlap, "every sum offset lies in the sums' region");
