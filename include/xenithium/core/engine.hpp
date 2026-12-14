@@ -80,6 +80,10 @@ struct SamplingParams {
   // request (the flag, the default, the auto rule) and the model applies it on the device (StepModel::han_slot): the
   // device pick stays the device pick (greedy() is unchanged). A model without the mask ignores it.
   bool cjk_mask = false;
+  // Whether this request may be drafted for (Xenithium's own request field `xen_speculative`, not a vLLM one: vLLM has no
+  // per-request speculative setting). false: its decode steps carry one row, no drafts, whatever the drafter's global state;
+  // true (the default) follows the drafter's runtime state (Engine::spec_set). An engine without a drafter ignores it.
+  bool speculative = true;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -237,6 +241,15 @@ struct Stats {
   // The deepest draft the drafter is set up to make (0: none); filled when the stats are read, for the exports to list
   // every position up to it.
   int spec_depth_max = 0;
+  // The drafter's runtime state (Engine::spec_set; vLLM's spec.set): the draft tokens per step now (0 = off; at most
+  // spec_depth_max), filled when the stats are read. spec_mark: the counters above at the last `reset_stats`, so the runtime
+  // control's acceptance readout counts since it while the monotonic exports above stay monotonic.
+  int spec_tokens_now = 0;
+  struct SpecMark {
+    uint64_t drafts = 0, draft_tokens = 0, accepted_tokens = 0;
+    uint64_t accepted_at[kSpecPositions] = {};
+    uint64_t drafted_at[kSpecPositions] = {};
+  } spec_mark;
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
@@ -342,6 +355,28 @@ class Engine {
     memory::KvResizeResult r;
     r.blocks_asked = ask.blocks;
     r.reason = "this engine's KV pool cannot be resized";
+    return r;
+  }
+  // Steer the drafter while serving (vLLM's runtime control spec.set: `num_speculative_tokens` up to the start number, `enabled`,
+  // `reset_stats`). Takes effect at the next step; off = no drafts, the drafter stays loaded (on again is instant). The default:
+  // this engine has no drafter.
+  struct SpecAsk {
+    std::optional<int> tokens;
+    std::optional<bool> enabled;
+    bool reset_stats = false;
+  };
+  struct SpecResult {
+    bool ok = false;
+    bool restart_required = false;  // refused: only a restart with other flags gets there (the reason names it)
+    std::string reason;
+    int tokens_before = 0, tokens_after = 0, tokens_max = 0;  // draft tokens per step (0: off) and the start number
+    bool stats_reset = false;
+  };
+  virtual SpecResult spec_set(const SpecAsk &ask) {
+    (void)ask;
+    SpecResult r;
+    r.restart_required = true;
+    r.reason = "no drafter in this engine: the drafter is loaded, and its buffers and graphs are sized, at start (--drafter)";
     return r;
   }
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).

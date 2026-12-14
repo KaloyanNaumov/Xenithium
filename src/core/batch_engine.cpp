@@ -353,10 +353,65 @@ memory::KvResizeResult BatchEngine::kv_resize_now(const memory::KvResizeAsk &ask
   }
 }
 
+int BatchEngine::spec_allow(const Req &r, int cap) {
+  if (!r.params.speculative) return 0;
+  return cap < 0 ? std::numeric_limits<int>::max() : cap;
+}
+
+// The drafter's runtime state (vLLM's spec.set). Same rules: the draft tokens per step move within the start number (above it
+// the drafter's buffers and graphs are too small: a restart), off is a cap of 0 (the drafter stays loaded and keeps following
+// the requests' tokens, so on again drafts at once), on restores the cap that was before the off, `reset_stats` zeroes the
+// acceptance readout. The step thread reads the cap at the start of each speculative step.
+Engine::SpecResult BatchEngine::spec_set(const SpecAsk &ask) {
+  SpecResult r;
+  const int k_max = std::max(m_.draft_depth(1), m_.wide_depth());
+  r.tokens_max = k_max;
+  if (k_max <= 0) {
+    r.restart_required = true;
+    r.reason = "no drafter in this engine: the drafter is loaded, and its buffers and graphs are sized, at start (--drafter)";
+    return r;
+  }
+  if (ask.tokens && *ask.tokens < 0) {
+    r.reason = "tokens must be an integer >= 0";
+    return r;
+  }
+  if (ask.tokens && *ask.tokens > k_max) {
+    r.restart_required = true;
+    r.reason = "tokens " + std::to_string(*ask.tokens) + " is above " + std::to_string(k_max) +
+               ", the number the drafter's buffers and graphs were sized for at start; restart with a deeper drafter setting";
+    return r;
+  }
+  std::lock_guard<std::mutex> lk(spec_mu_);
+  const int old_cap = spec_cap_.load(std::memory_order_relaxed);
+  int cap = old_cap;
+  if (ask.enabled && !*ask.enabled) cap = 0;
+  else if (ask.tokens) cap = *ask.tokens;
+  else if (ask.enabled && *ask.enabled) cap = old_cap == 0 ? -1 : old_cap;
+  if (cap == k_max) cap = -1;
+  r.tokens_before = old_cap < 0 ? k_max : std::min(old_cap, k_max);
+  spec_cap_.store(cap, std::memory_order_relaxed);
+  r.tokens_after = cap < 0 ? k_max : std::min(cap, k_max);
+  if (ask.reset_stats) {
+    std::lock_guard<std::mutex> sl(stats_mu_);
+    Stats::SpecMark &m = stats_.spec_mark;
+    m.drafts = stats_.spec_drafts, m.draft_tokens = stats_.spec_draft_tokens, m.accepted_tokens = stats_.spec_accepted_tokens;
+    for (int i = 0; i < Stats::kSpecPositions; ++i) m.accepted_at[i] = stats_.spec_accepted_at[i], m.drafted_at[i] = stats_.spec_drafted_at[i];
+    r.stats_reset = true;
+  }
+  std::fprintf(stderr, "engine: runtime control spec.set: draft tokens per step %d -> %d (start number %d)%s\n", r.tokens_before, r.tokens_after, k_max,
+               r.stats_reset ? ", acceptance readout reset" : "");
+  r.ok = true;
+  return r;
+}
+
 Stats BatchEngine::stats() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   Stats s = stats_;
   s.spec_depth_max = std::max(m_.draft_depth(1), m_.wide_depth());
+  {
+    const int cap = spec_cap_.load(std::memory_order_relaxed);
+    s.spec_tokens_now = cap < 0 ? s.spec_depth_max : std::min(cap, s.spec_depth_max);
+  }
   s.loop_s = loop_clock_.read();
   s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
   if (cfg_.kv_cpu_tier) {   // the pool's gauges are read live (a scrape between two saves still sees the occupancy)
@@ -638,6 +693,19 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   const int N = static_cast<int>(dec_in.size());
   const auto t_step = clock::now();  // the step's time per (sequences, rows per sequence)
   for (size_t i : dec_in) ++active_[i]->dec_steps, active_[i]->dec_peers += static_cast<uint64_t>(N - 1);
+  // the drafter's runtime state (spec_set), read once for the step; drafts held from before it (or by a request that opted
+  // out) are cut to what is allowed now: the verify runs the prefix as a shorter segment, the way a layout that gives a request
+  // fewer rows does. A tree's rows are 1 + its drafts, any prefix is a tree.
+  const int spec_cap = spec_cap_.load(std::memory_order_relaxed);
+  for (size_t i : dec_in) {
+    Req &r = *active_[i];
+    const size_t allow = static_cast<size_t>(spec_allow(r, spec_cap));
+    if (r.drafts.size() <= allow) continue;
+    r.drafts.resize(allow);
+    if (!r.tree.empty()) r.tree.resize(allow + 1);
+    if (r.conf.size() > allow) r.conf.resize(allow);
+    if (allow == 0) r.tree.clear(), r.conf.clear();
+  }
   std::vector<size_t> dec = dec_in;
   std::vector<int> rr(static_cast<size_t>(N)), off(static_cast<size_t>(N));  // rows and first row of each segment
   int sr = 1;
@@ -1033,6 +1101,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // proposals are still scored against the tokens that came (lk_yield) and the step's layout still fits the rows.
   if (cfg_.lookup_deep && cfg_.lookup > 0 && going > 0)
     lk_depth = std::max(lk_depth, std::min({kDepthMax, m_.step_rows_at(going) - 1, m_.seg_rows_max() - 1}));
+  if (spec_cap >= 0) lk_depth = std::min(lk_depth, spec_cap);  // the lookup's drafts follow the runtime cap too
   bool lk_step = cfg_.lookup > 0 && lk_depth > 0 && going > 0;
   std::vector<std::vector<int32_t>> lk_props(static_cast<size_t>(N));
   if (cfg_.lookup > 0)
@@ -1040,7 +1109,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       Req &r = *active_[dec[static_cast<size_t>(k)]];
       if (fin[static_cast<size_t>(k)] != Finish::none) continue;
       lk_score(r);
-      if (lk_depth > 0) lk_props[static_cast<size_t>(k)] = lk_propose(r, lk_depth);
+      if (lk_depth > 0 && spec_allow(r, spec_cap) > 0) lk_props[static_cast<size_t>(k)] = lk_propose(r, lk_depth);
       lk_step = lk_step && !lk_props[static_cast<size_t>(k)].empty() && r.lk_yield > r.df_yield;
     }
   size_t gi = 0;  // the going requests in order (req_depth)
@@ -1052,6 +1121,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     a.depth = goes && !lk_step && !think_pending(*active_[dec[static_cast<size_t>(k)]]) && !active_[dec[static_cast<size_t>(k)]]->think_forced_tail
                   ? (uneq ? req_depth[gi] : depth)
                   : 0;
+    a.depth = std::min(a.depth, spec_allow(*active_[dec[static_cast<size_t>(k)]], spec_cap));  // off, a request that opted out, a lower cap
     gi += goes;
     gen_add += static_cast<uint64_t>(a.n);
     const int rk = rv[static_cast<size_t>(k)];
@@ -3027,7 +3097,9 @@ void BatchEngine::loop() {
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
             const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
-            r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
+            // (the drafter's runtime cap, a request's opt-out: depth 0 still runs the drafter's own prompt pass, nothing is drafted)
+            const int first_depth = std::min(m_.draft_depth(std::max(1, dec_n)), spec_allow(r, spec_cap_.load(std::memory_order_relaxed)));
+            r.drafts = m_.first_drafts(r.slot, pk[0].tok, first_depth, std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
           }
