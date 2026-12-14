@@ -8000,6 +8000,7 @@ void test_runtime_control_verbs(const std::string &tokdir) {
         const std::string name = str_at(x, {"name"}), kind = str_at(x, {"kind"});
         listed.insert(name);
         if (name == "kv.resize" || name == "kv.fit" || name == "spec.set") continue;  // (their own tests)
+        if (name.rfind("tower.", 0) == 0) continue;  // (the vision tower's own tests: this engine has none, the verbs answer 409)
         const bool read = kind == "read";
         const RawReply a = raw_call(port, read ? "GET" : "POST", "/runtime_control/" + name, {}, read ? "" : "{}");
         const bool fine = a.status == 200 || (name == "defaults.set" && a.status == 400 /* names at least one */);

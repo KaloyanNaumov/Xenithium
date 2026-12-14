@@ -130,6 +130,14 @@ constexpr Setting kEntries[] = {
          "`0`  every step (the default)\n"
          "\n"
          "Use it where the steps' row counts vary: the times of one row shape stay apart from the others."},
+    {.key = "XEN_DEC_OWNER_MIN_ROWS", .label = "Decode by owner: from rows", .group = Group::diagnostics, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38 card-window knob: the rows from which a decode step runs each row's mixers on one card (by owner rows) where the model does "
+         "(four cards; two on request with `--decode-owner-rows`). The value is clamped between a row per card and one past the widest shape (never by owner).\n"
+         "\n"
+         "`0`  the model's default (6 rows)\n"
+         "\n"
+         "The mode stays a function of the step's rows alone; the output is identical."},
     {.key = "XEN_UNFUSED", .label = "Unfused launches", .group = Group::diagnostics, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 1023, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38 diagnostic: runs a fused launch as the launches it replaced. A sum of: 1 the 8-bit experts' shared slot in the routed "
