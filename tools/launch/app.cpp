@@ -1015,7 +1015,7 @@ struct App::Impl {
   std::string plan_dir() const {  // the plans' env files (the launcher's state dir; tests keep theirs apart)
     const std::string dir = cfg.live ? cfg.state_dir : join_path(cfg.state_dir, "test");
     mkdir(join_path(cfg.root, "build").c_str(), 0755);
-    mkdir(cfg.state_dir.c_str(), 0755);
+    static_cast<void>(ensure_private_dir(cfg.state_dir));  // a failure shows when the plan's file is written
     mkdir(dir.c_str(), 0755);
     return dir;
   }
@@ -1117,7 +1117,7 @@ struct App::Impl {
     preview_for = v;
     const std::string dir = cfg.live ? cfg.state_dir : join_path(cfg.state_dir, "test");
     mkdir(join_path(cfg.root, "build").c_str(), 0755);
-    mkdir(cfg.state_dir.c_str(), 0755);
+    static_cast<void>(ensure_private_dir(cfg.state_dir));  // a failure shows when the preview's file is written
     mkdir(dir.c_str(), 0755);
     const std::string f = join_path(dir, "preview.env");
     std::string err;

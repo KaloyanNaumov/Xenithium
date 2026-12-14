@@ -57,7 +57,7 @@
 // per card against the raw-tensor reference
 // rank --model DIR --prompts F.jsonl --out F.xrc [--gen N] [--context N] a hot-expert ranking (XRC1) for a MoE
 // checkpoint (qwen38) from the decode routes of chat prompts (rank.cpp; scripts/make-hot-rank.sh)
-// tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next] [--fields w4-body,hc-up-mix,gdn-ab,pf-tiles,w4-ksplit]
+// tune [--device N] [--budget-s S] [--rounds R] [--shapes 27b,flash-next,qwen4] [--fields w4-body,hc-up-mix,gdn-ab,gdn-scan-stage,gdn-tree8-save,pf-tiles,w4-ksplit]
 // the launch-shape sweep of one card, no checkpoint (tune.cpp): the card as identified, its read floor and GPU
 // timestamp clock idle / loaded, then per core-count-dependent launch choice and shape every candidate form timed
 // in one interleaved run, the form the engine picks here against the fastest (AGREES / DIFFERS by x %), the
@@ -67,7 +67,7 @@
 // model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
 // [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
-// [--qsa-prefill simd|xmx] [--qsa-prefill-rows N] [--prefill-owner-rows 0|1] [--ple-read-ahead 0|1] (the server's prompt flags)
+// [--qsa-prefill simd|xmx] [--qsa-prefill-rows N] [--prefill-owner-rows 0|1] [--ple-read-ahead 0|1] [--ple-ram 0|1] (the server's prompt flags)
 // the whole model on both cards (model.cpp): teacher-forced perplexity on a token file at
 // each row count, then greedy decode timing; one load for everything
 // Every timed loop warms the card by wall time first (warmup.hpp), uses full-entropy data and
@@ -1901,6 +1901,7 @@ int main(int argc, char **argv) {
     else if (a == "--qsa-prefill-rows") g_q38_qsa_prefill_rows = static_cast<int>(v);
     else if (a == "--prefill-owner-rows") g_q38_prefill_owner_rows = v != 0;
     else if (a == "--ple-read-ahead") g_q38_ple_read_ahead = v != 0;
+    else if (a == "--ple-ram") g_q38_ple_ram = v != 0;
     else if (a == "--dec-moe-a8") g_dec_moe_a8 = v != 0 ? 1 : 0;
     else if (a == "--kv-lend") g_kv_lend = std::atoi(val) != 0;
     else if (a == "--kv-lend-keep") g_kv_lend_keep = std::atoll(val);
@@ -1914,7 +1915,7 @@ int main(int argc, char **argv) {
     else if (a == "--gdn-cap-every") g_gdn_cap_every = v;
     else if (a == "--gdn-scan") g_gdn_scan = v != 0;
     else if (a == "--pf-cold-stage") g_pf_cold_stage = static_cast<int>(v);
-    else if (a == "--pf-fetch") g_pf_fetch = static_cast<int>(v);
+    else if (a == "--pf-fetch") g_pf_fetch = std::string_view(val) == "auto" ? kPfFetchAuto : static_cast<int>(v);
     else if (a == "--pf-graphs") g_pf_graphs = v != 0;
     else if (a == "--pf-graph-gate") g_pf_graph_gate = static_cast<int>(v);
     else if (a == "--pf-graph-sizes") g_pf_graph_sizes = val;

@@ -5,7 +5,7 @@
     <img src="media/logo.svg" alt="Xenithium" width="420" />
 </h1>
 
-<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
+<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, B60 and B50 GPUs</strong><br>
 Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
 
 <p align="center">
@@ -370,8 +370,11 @@ docker compose up -d console
 docker compose stop console
 ```
 
-The containers get the host's process table, network and home folder (`compose.yaml` lists what and why), but not
-the host's Docker socket: holding it is root on the host, and the server and the console are network services.
+The containers get the host's network and home folder, and all but `server` its process table (`compose.yaml` lists
+what and why). The `server` service, a network service, reads the checkpoints and the project's settings and writes
+only `.cache/` and `build/launch/`: set `XEN_CHECKPOINTS` to the folder that holds your checkpoints to keep the rest of
+your home folder out of it (by default it reads the whole home folder). None gets the host's Docker socket: holding it
+is root on the host, and the server and the console are network services.
 Without it, the checks
 for other containers holding the cards cannot see them: the server starts anyway (as on a host without Docker), and
 `scripts/bench.sh` in the `tools` container refuses. Run those on the host, or give the socket to `launch` and `tools`

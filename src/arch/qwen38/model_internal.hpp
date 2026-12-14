@@ -29,6 +29,15 @@
 
 namespace xenithium::arch::qwen38 {
 
+// Host wall time since t0: the load's and the step boundaries' tallies.
+inline double since_s(std::chrono::steady_clock::time_point t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+inline double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) * 1e3; }
+
+inline constexpr double kGiB = 1073741824.0;
+
+// Free VRAM per card (sysman, bytes); empty when any card does not report it.
+[[nodiscard]] std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &fab, int cards);
+
 // A graph's finalize failed (device memory); the host state is the recording's start again.
 struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -91,7 +100,7 @@ struct Model::Card {
     uint32_t *flag_lines[1 + kPfGraphsMax] = {};
     std::optional<sycl::queue> side;     // the split's copies, beside the compute queue
     // The layer-ahead fetch (ModelOptions::prefill_fetch): the side queue copies a layer's cold experts into a VRAM
-    // buffer (layer l: buffer l % kPfFetchBufs) while the layers before it compute; the MoE reads ftab (its blob table:
+    // buffer (layer l: buffer l % Model::pf_bufs_) while the layers before it compute; the MoE reads ftab (its blob table:
     // the buffer's slot or the expert's own blob) and fflag (the cold flags of what was not fetched, for the staging).
     uint8_t *fbuf[kPfFetchBufs] = {};
     const uint8_t **ftab[kPfFetchBufs] = {};  // [per_card]

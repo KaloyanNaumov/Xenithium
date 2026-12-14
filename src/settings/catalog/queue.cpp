@@ -8,17 +8,20 @@ namespace xenithium::settings::entries {
 namespace {
 
 constexpr Choice kMaxQueueNames[] = {{"0", "unlimited"}};
+constexpr std::string_view kMaxQueueWords[] = {"auto"};
 constexpr Choice kQueuePolicyChoices[] = {{"fifo", "fifo (arrival order)"}, {"sjf", "sjf (smallest max_tokens)"}};
 constexpr Choice kQueueTimeoutNames[] = {{"0", "forever"}};
 constexpr Choice kIdleTimeoutNames[] = {{"0", "never"}};
 constexpr Choice kSseKeepaliveNames[] = {{"0", "off"}};
 
 constexpr Setting kEntries[] = {
-    {.key = "XEN_MAX_QUEUE", .flag = "--max-queue", .label = "Max queued requests", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
-     .names = kMaxQueueNames, .bind = bind<&serve::Options::max_queue>(), .value_hint = "N", .stub_reads = true,
-     .brief = "How many requests may wait for a free slot. One more gets HTTP 429 (busy).\n"
+    {.key = "XEN_MAX_QUEUE", .flag = "--max-queue", .label = "Max queued requests", .group = Group::queue, .kind = Kind::integer,
+     .bounds = {.lo = 0, .words = kMaxQueueWords}, .names = kMaxQueueNames, .bind = bind_auto<&serve::Options::max_queue, -1>(), .value_hint = "auto|N",
+     .stub_reads = true,
+     .brief = "How many requests may wait for a free slot. One more gets HTTP 429 (busy) with Retry-After.\n"
          "\n"
-         "`0`  no limit"},
+         "`auto`  8 per slot, at least 32 (`XEN_SLOTS` 16: 128 may wait)\n"
+         "`0`  no limit: a flood of requests waits, prepared, in host memory"},
     {.key = "XEN_QUEUE_POLICY", .flag = "--queue-policy", .label = "Queue policy", .group = Group::queue, .kind = Kind::choice,
      .bounds = {.choices = kQueuePolicyChoices}, .bind = bind<&serve::Options::queue_policy>(), .value_hint = "fifo|sjf", .stub_reads = true,
      .brief = "Which waiting request gets the next free slot.\n"
@@ -37,7 +40,11 @@ constexpr Setting kEntries[] = {
      .names = kIdleTimeoutNames, .bind = bind<&serve::Options::idle_timeout_s>(), .unit = "s", .value_hint = "S", .stub_reads = true,
      .brief = "Seconds before an idle keep-alive connection is closed.\n"
          "\n"
-         "`0`  never"},
+         "`0`  never\n"
+         "\n"
+         "Note: a request itself must arrive within 30 s plus a second per 16 KiB of it (HTTP 408 otherwise); its body may be "
+         "64 MiB, 16 MiB on a server without image or video input (HTTP 413). The server keeps "
+         "as many connections as its descriptor limit allows less 64, one address other than this machine at most half of them."},
     {.key = "XEN_SSE_KEEPALIVE_MS", .flag = "--sse-keepalive-ms", .label = "SSE keep-alive", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
      .names = kSseKeepaliveNames, .bind = bind<&serve::Options::sse_keepalive_ms>(), .unit = "ms", .value_hint = "MS", .stub_reads = true,
      .brief = "Milliseconds a streaming response (chat, completions, responses) may stay silent before the server sends an SSE "
@@ -53,7 +60,10 @@ constexpr Setting kEntries[] = {
          "\n"
          "`*`  any origin\n"
          "\n"
-         "Note: a browser front end on another host or port needs it; API clients do not read it."},
+         "Note: a browser front end on another host or port needs it; API clients do not read it.\n"
+         "Note: with `*`, any web page open in a browser that reaches the server can call `/v1/...` and read the answers "
+         "while API keys are off (as any program on the network can); admin rights never follow a page's request. Set "
+         "your front end's origin, or empty, to keep pages of other sites out."},
     {.key = "XEN_ADMIN_TOKEN", .flag = "--admin-token", .label = "Admin token", .group = Group::queue, .kind = Kind::text, .bounds = {.empty_ok = true},
      .bind = bind<&serve::Options::admin_token>(), .value_hint = "TOKEN", .stub_reads = true,
      .brief = "The bearer token of the server's admin endpoints: the finished-requests log and drain. A request that sends "

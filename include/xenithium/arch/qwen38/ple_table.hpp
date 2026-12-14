@@ -36,6 +36,9 @@ struct PleTableOptions {
   uint64_t cache_bytes = 0;
   double keep_gib = util::kHostKeepGib;
   const util::HostMem *host = nullptr;  // the RAM figures to judge by (tests); null = the host's
+  // ram: the whole table read into host memory at load; gathers are memory copies, the read-ahead is off and the
+  // table's files leave the page cache.
+  bool ram = false;
 };
 
 class PleTable {

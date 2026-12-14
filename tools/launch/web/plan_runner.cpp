@@ -154,6 +154,7 @@ PlanRunner::PlanRunner(std::string root, std::string state_dir, const Catalog &c
 std::string PlanRunner::next_env_file() const {
   std::error_code ec;
   std::filesystem::create_directories(state_dir_, ec);
+  static_cast<void>(ensure_private_dir(state_dir_));  // a failure shows when the plan's file is written
   return join_path(state_dir_, "web-plan-" + std::to_string(getpid()) + "-" + std::to_string(serial_.fetch_add(1)) + ".env");
 }
 

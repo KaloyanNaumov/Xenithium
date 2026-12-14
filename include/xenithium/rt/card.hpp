@@ -92,9 +92,9 @@ inline LaunchProfile device_launch_profile(const sycl::device &d) {
   return derive(as ? std::string_view(as->key) : std::string_view("device"), g);
 }
 
-// The launch profiles the fabrics installed, by device. Header-inline: the kernels' static library and the 256-GRF
-// shared library (libxenithium_kernels_xl.so) must read one table, and an inline function's static is one object per
-// process (a weak symbol of default visibility, bound to the first definition).
+// The launch profiles the fabrics installed, by device. Header-inline: the executable and the two shared kernel
+// libraries (libxenithium_kernels.so, the 256-GRF libxenithium_kernels_xl.so) must read one table, and an inline
+// function's static is one object per process (a weak symbol of default visibility, bound to the first definition).
 struct InstalledProfiles {
   std::mutex mu;
   std::vector<std::pair<sycl::device, LaunchProfile>> by_device;

@@ -12,7 +12,6 @@
 #include "xenithium/kernels/linear_attention/gdn_scan_stage.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/rt/card.hpp"
-#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -22,12 +21,12 @@ namespace xmx = esimd::xmx;
 using bf16 = gdn_bf16;
 
 class GsPre;
-template <bool KLO>
+template <GdnScanStage Stage>
 class GsScan;
 
 constexpr int kD = kGdnDim;  // 128
 constexpr int kC = kGdnChunk;  // 64 rows per chunk
-constexpr int kItems = 16;  // items per work-group (both kernels)
+constexpr int kItems = kGdnScanItems;  // items per work-group (both kernels)
 constexpr int kRows = 8;  // value rows of S per scan item (kItems x kRows = 128)
 // Per (chunk, value head), elements. B blocks are 256 bf16 (16 k x 16 n, VNNI: element
 // ((k % 16) / 2) * 32 + (n % 16) * 2 + (k & 1)).
@@ -378,25 +377,22 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
   const bf16 *nw = nm.w;
   const bool nswish = nm.swish;
   bf16 *ny = nm.y;
-  // XEN_GDN_SCAN_PF (on by default; =0 off): prefetch into L1 each chunk's z rows of the fused norm (read after a barrier) and the next chunk's
-  // staged blocks and U rows during this chunk. Prefetches only: the same bits.
-  static const bool spf_env = util::env_int_or("XEN_GDN_SCAN_PF", 1) != 0;
-  const bool spf = spf_env;
-  // The staging form: 64 KB only where it saves a wave (gdn_scan_stage.hpp: 32 value heads on 20 cores, not on 32);
-  // XEN_GDN_SCAN_SLM80=1 forces the 80 KB form on any card.
-  static const bool slm80_env = util::env_int_or("XEN_GDN_SCAN_SLM80", 0) == 1;
-  const bool slm80 = slm80_env || gdn_scan_stage(rt::launch_profile(q.get_device()), vh) == GdnScanStage::slm80;
-  auto launch = [&](auto klo_t) {
-  constexpr bool KLO = decltype(klo_t)::value;
-  return q.parallel_for<GsScan<KLO>>(sycl::nd_range<1>(static_cast<size_t>(vh) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+  // Every chunk prefetches into L1 its z rows of the fused norm (read after a barrier) and the next chunk's staged
+  // blocks and U rows (and in the 64 KB form its Kt lo blocks). Prefetches only: the same bits. Measured on a B70
+  // (xenithium-probe tune, 1,024- and 4,096-row calls at 12-48 value heads): 0.95-1.01x the time without them in the
+  // form gdn_scan_stage picks (the two above 1 inside the rounds' spread), the 64 KB form 0.84-0.96x.
+  auto launch = [&](auto stage_t) {
+  constexpr GdnScanStage kStage = decltype(stage_t)::value;
+  constexpr bool KLO = kStage == GdnScanStage::slm80;  // Kt lo staged in SLM (else read through L1)
+  return q.parallel_for<GsScan<kStage>>(sycl::nd_range<1>(static_cast<size_t>(vh) * kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
     constexpr uint32_t kSW = 0, kSQ = 16384, kSK = 32768, kSM = 49152, kSKL = 57344;  // Wk^T, Qg^T, Kt hi, M^T, Kt lo
-    // staged 512-byte blocks: Wk^T, Qg^T, Kt hi, M^T (112 = 56 KB); Kt lo is read from global memory (L1) in the state
-    // update, so the work-group's SLM is 64 KB and two work-groups share an Xe-core (at 144 blocks, 80 KB: one, and 32
-    // value heads ran in two waves over 20 cores). XEN_GDN_SCAN_SLM80=1: the old staging. Same values, same bits.
-    constexpr int kBlk = KLO ? 144 : 112;
-    constexpr uint32_t kSO = kBlk * 512;  // 2 x [16 rows][128] bf16 output tiles
+    // staged 512-byte blocks: Wk^T, Qg^T, Kt hi, M^T (112 = 56 KB) and in the 80 KB form Kt lo; the 64 KB form reads Kt
+    // lo from global memory (L1) in the state update (gdn_scan_stage.hpp chooses). Same values, same bits.
+    constexpr int kBlk = gdn_scan_staged_blocks(kStage);
+    constexpr uint32_t kSO = kBlk * kGdnScanBlockBytes;  // 2 x [16 rows][128] bf16 output tiles
     constexpr int kPer = kBlk / kItems;  // blocks staged per item
-    esimd::slm_init<kSO + 2 * 16 * kD * 2>();
+    static_assert(kSO + 2 * 16 * kD * 2 == gdn_scan_slm_bytes(kStage));
+    esimd::slm_init<gdn_scan_slm_bytes(kStage)>();
     const int hv = static_cast<int>(it.get_group(0)), li = static_cast<int>(it.get_local_id(0)), r0 = li * kRows;
     const int A = clamp_accept(accept[0]), T = A + m;
     int lead, full;
@@ -439,7 +435,7 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
 #pragma unroll
         for (int k = 0; k < kPer; ++k) sst<bf16, 256>(static_cast<uint32_t>((li * kPer + k) * 512), blk.template select<256, 1>(k * 256));
       }
-      if (spf) {
+      {  // L1 prefetches: this chunk's z rows, the next chunk's blocks (why: the comment above `launch`)
         constexpr auto l1 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
         if (fold && !nz16 && nz) {  // the fp32 z rows this item's four tiles read
 #pragma unroll
@@ -571,7 +567,11 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
     }
   });
   };
-  return slm80 ? launch(std::true_type{}) : launch(std::false_type{});
+  switch (gdn_scan_stage(rt::launch_profile(q.get_device()), vh)) {
+    case GdnScanStage::slm80: return launch(std::integral_constant<GdnScanStage, GdnScanStage::slm80>{});
+    case GdnScanStage::slm64: return launch(std::integral_constant<GdnScanStage, GdnScanStage::slm64>{});
+  }
+  throw std::logic_error("gdn_scan: a staging form without a kernel");
 }
 
 }  // namespace xenithium:kernels

@@ -62,6 +62,7 @@
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/core/kv_offload.hpp"
+#include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/model/kv_async_save.hpp"
 #include "xenithium/model/kv_spill.hpp"
@@ -115,6 +116,20 @@ inline constexpr int kPfFetchPer4K = 96;
 // The fetch's buffers per card, layer l's in buffer l % kPfFetchBufs: with three, layer l + 2's fetch starts behind
 // layer l's MoE (its buffer's last reader was layer l - 1's), two layers of compute before its own MoE.
 inline constexpr int kPfFetchBufs = 3;
+// One card: no two-card sums share the copy engine and a layer computes about twice as long as on two, so the fetch
+// moves every blob its buffers hold whatever the call's rows (prefill_fetch caps it), and two buffers suffice: layer
+// l + 1's copies run behind layer l - 1's MoE, beside all of layer l. It starts from kPfFetchMinRowsOne rows. Measured
+// on one B70 limited to a B50's 16 GB (Qwen4-35B-A3B, 152 blobs x 2), first-token time off -> on: 1,087-1,327 rows
+// 0.68-0.73 -> 0.77 s, 1,643 rows 0.776 -> 0.776 s, 1,800 rows 0.79-0.81 -> 0.78 s, 2,325-2,587 rows 0.88-0.94 ->
+// 0.78-0.79 s, 4,754-4,973 rows 1.75-1.80 -> 1.43-1.47 s. (Not measured on a real B50: it computes slower, which may
+// hide more of the copies and move the tie lower.)
+inline constexpr int kPfFetchMinRowsOne = 1792;
+inline constexpr int pf_fetch_bufs_of(int cards) { return cards == 1 ? 2 : kPfFetchBufs; }
+// --prefill-fetch auto (prefill_fetch -1) on one card: the blobs per layer that, with the cold-expert stage, cover a
+// layer's cold experts (their mean x kPfFetchAutoMargin, a multiple of 8), between kPfFetchAutoMin (below: off) and
+// kPfFetchAutoMax. Two and four cards: off (the two-card fetch's trade-offs were measured per launch).
+inline constexpr double kPfFetchAutoMargin = 1.1;
+inline constexpr int kPfFetchAutoMin = 16, kPfFetchAutoMax = 160;
 // Lane thresholds by a sweep of one call from position 0 (W4A8 experts, the MoE and GDN inputs by owner): one lane
 // up to 639 rows (384 / 448 / 576 rows 78 / 91 / 94 -> 68 / 75 / 89 ms against two lanes; 640 rows: 95 against 87),
 // two up to 2,047 (1,536 rows 172 -> 161 ms against four; 1,024 rows on four 153-155 against 114-116).
@@ -180,6 +195,7 @@ struct ModelOptions {
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
   int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
+  bool ple_ram = false;  // the PLE table read into host RAM at load (server --ple-ram; the read-ahead is then off)
   // The PLE read-ahead (PleReadAhead; server --ple-read-ahead): a prompt call queues its own n-gram table rows when it
   // starts and the engine's hint queues the next call's (StepModel::prefill_ahead), read on a second reader while the
   // cards compute. The table's bytes either way.
@@ -222,6 +238,7 @@ struct ModelOptions {
   // `xenithium-bake gdn4-calib`) instead of int8 from BF16: bit 1 = in_proj_qkv | z, bit 2 = out_proj (0 = none). A
   // numerics switch, off by default (server --gdn-w4).
   int gdn_w4 = 0;
+  bool gdn_pf_a8 = true;  // with gdn_w4: prompt reads run the int4 GDN projections W4A8 (server --prefill-w4 a8)
   bool moe_down_bf16 = false;             // routed experts' down outputs rounded to bf16 (MoeShape::down_bf16)
   // Step graphs: each step shape is recorded once per card as a SYCL graph and replayed
   // (one submission per card instead of ~800 launches). Keys: rows, the parities, and the QSA grid
@@ -241,6 +258,10 @@ struct ModelOptions {
   int moe_gu_ksplit = 0;                // MoE gate_up k split (0 = the kernel default 8; probe --moe-gu-ks)
   int moe_dn_ksplit = 0;                // MoE down k split (0 = the kernel default 2); 1 = a null variant:
                                           // same precision, another fp32 summation order
+  // The decode HC mixers' and GDN projections' k splits (XEN_HC_DEC_KS / XEN_GDN_DEC_KS, parsed in serve.cpp's
+  // model_options by parse_decode_ksplits); 0 = the kernels' own. HC splits keep the bits; GDN splits move the fp32 order.
+  int hc_dec_down_ksplit = 0, hc_dec_up_ksplit = 0;
+  int gdn_dec_qkvz_ksplit = 0, gdn_dec_out_ksplit = 0;
   // Card balance of the MoE: expert TP, each card 1/2 of every routed expert (a load-time
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
@@ -355,7 +376,23 @@ struct ModelOptions {
   // first this many by id; the rest stay as they were) into a buffer on the copy engine while the layers before it
   // compute, and the MoE reads them there: the host link's bytes overlap the compute instead of stalling the MoE. 0 =
   // off. Taken from the hot experts (only when some are cold, with expert TP, without the MoE CPU path); the same bits.
+  // One card: from kPfFetchMinRowsOne rows, pf_fetch_bufs_of(1) buffers. -1 = auto (kPfFetchAutoMargin: one card only).
   int prefill_fetch = 0;
+  // The decode expert cache (model/expert_cache.hpp, model.cpp cache_*): once the warm-up's buffers and graphs are in,
+  // the VRAM still free beyond expert_cache_keep_gib holds copies of cold experts, the most-read ones of the last rounds.
+  // A cold expert keeps its host copy, so leaving the cache costs no copy; entering costs one host-to-card copy on the
+  // copy engine, switched in at a later step boundary. -1 = auto (on while some experts stay cold, with expert TP,
+  // without the MoE CPU path), 0 = off, N = at most N blobs. Outputs are bit-identical to off (the same blobs).
+  int expert_cache = 0;
+  double expert_cache_keep_gib = 1.0;  // VRAM per card the cache leaves free (graphs recorded later, the driver)
+  // The round's period and copy budget: the cache's first values, not swept (a round's copies share the copy queue with
+  // the exchange's; 32 blobs of a Qwen4-35B-A3B expert are ~52 MB, ~4 ms over a 14 GB/s link).
+  int expert_cache_period = 2;         // decode steps between rounds
+  int expert_cache_budget = 32;        // copies per round
+  // The expert-read counters (XEN_EXPERT_STATS, or XEN_DEC_PROFILE): reads per step from VRAM (hot, lent, cached) and
+  // from host memory, bytes over PCIe, the host-read rate measured at load; Model::expert_stats_note. Needs the reads
+  // histogram (card 0), which it turns on.
+  bool expert_stats = false;
   // The PLE n-gram table from another checkpoint directory (the bake's int8 rows, or a BF16
   // source's table); empty = the model directory.
   std::string ple_dir;
@@ -433,6 +470,13 @@ struct ModelOptions {
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards);
 
+// The decode's reads per (layer, expert) on card 0, the reads histogram: the exchange, the expert cache and the read
+// counters steer by it while serving, and the recorded ranking saves it. A ranking file that fails to open drops the
+// recording only, never what the serving features read.
+[[nodiscard]] inline bool reads_steer_serving(const ModelOptions &opt) { return opt.exchange || opt.expert_cache != 0 || opt.expert_stats; }
+// The histogram is allocated (runtime_vram.cpp decode_bytes) for the ranking or the serving features.
+[[nodiscard]] inline bool reads_counted(const ModelOptions &opt) { return !opt.rank_file.empty() || reads_steer_serving(opt); }
+
 // Routing counts file (XRC1, model/route_counts.hpp).
 using ::xenithium::model::read_route_counts;
 using ::xenithium::model::write_route_counts;
@@ -448,6 +492,7 @@ struct ModelLoadStats {
   std::string kv_lend;  // "off", "off (why)" or the lend state at load
   std::string exchange;  // the live expert exchange: "off", "off (why)" or its setup
   int prefill_fetch = 0;  // the layer-ahead fetch's blobs per layer (0: off)
+  int prefill_fetch_bufs = 0;  // its buffers per card
   int64_t lent = 0;  // cold experts lent into the KV pool at load (per card)
   int64_t blob_mismatches = -1;       // -1 = not verified
   int bf16_overrides = 0;             // plan matrices switched int8 -> bf16 by ModelOptions::bf16_tensors
@@ -532,16 +577,17 @@ struct ModelVram {
 };
 [[nodiscard]] ModelVram model_vram(const Config &cfg, const ModelOptions &opt, int cards);
 
-// What a load with these options sets aside per card out of the hot experts' VRAM once some experts stay cold
-// (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads' cold-expert stage, the live
-// exchange's spares, the layer-ahead fetch's buffers) and table_bytes of their tables, the cold flags (when only the
-// cold experts bring them: model_vram counts them with the MoE CPU path) and the CPU path's state.
+// What a load with these options sets aside per card out of the hot experts' VRAM when cold_total experts stay cold
+// before the set-aside (runtime_vram.hpp ColdBytes): `blobs` expert blobs of blob_bytes each (the prompt reads'
+// cold-expert stage, the live exchange's spares, the layer-ahead fetch's buffers: an auto fetch sizes itself from
+// cold_total, prefill_fetch_blobs) and table_bytes of their tables, the cold flags (when only the cold experts bring
+// them: model_vram counts them with the MoE CPU path) and the CPU path's state.
 struct ColdVram {
   size_t blob_bytes{};
   int64_t blobs{};
   size_t table_bytes{};
 };
-[[nodiscard]] ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards);
+[[nodiscard]] ColdVram cold_vram(const Config &cfg, const ModelOptions &opt, int cards, int64_t cold_total);
 
 struct ModelDims;
 struct MtpPassBytes;
@@ -677,6 +723,24 @@ class Model {
     i.host_s = x_st_.host_ms * 1e-3;
     return i;
   }
+  // The decode expert cache (ModelOptions::expert_cache): sized from the free VRAM of the tighter card once the warm-up
+  // and the graphs recorded ahead hold theirs (the server calls it then), filled with the cold experts read most so far;
+  // returns its state line ("off (why)" or its size).
+  std::string expert_cache_start();
+  struct CacheStats {
+    bool on = false;
+    int slots = 0, used = 0;
+    int64_t rounds = 0, moves = 0, deferred = 0;
+    int64_t released = 0;  // copies the cache let go of because lending took their expert (cache_release)
+    double host_ms = 0;
+  };
+  CacheStats cache_stats() const;
+  // XEN_EXPERT_STATS (ModelOptions::expert_stats): the expert reads of the decode steps since the last call, per step and
+  // per generated token, by where the blob was (hot / lent / cached in VRAM, host), the bytes read over PCIe, and with
+  // step_ms (the steps' median) the share of a step the host reads take at the rate measured at load; the prompt calls'
+  // cold blobs and fetches too. Empty when off or nothing ran.
+  std::string expert_stats_note(double step_ms, uint64_t tokens);
+  int prefill_fetch_bufs() const { return pf_bufs_; }
   void kv_trim(int slot, int64_t tokens);  // keep the pages of positions [0, tokens) only
   // ---- the prefix cache (ModelOptions:snap_gib) ----
   // A snapshot is what a slot's sequence holds outside its KV pages, at its position right after a prefill call: every
@@ -986,7 +1050,8 @@ class Model {
   // The GDN trunk's GPTQ calibration inputs. While set, every EAGER decode step (set_graphs(false) first: replayed
   // graphs never call it) calls fn after each linear-attention layer with that layer's input rows x bf16 [rows][hidden]
   // (card 0's copy; the cards agree) and out_proj's input core bf16 [rows][value width] (both cards' halves joined,
-  // card 0 first); fn returns false to stop. It waits on both cards per layer: calibration only.
+  // card 0 first); fn returns false to stop. The rows are copied into pinned host memory by the step's own queues and fn
+  // runs after the step ends: calibration only.
   using GdnCapture = std::function<bool(int layer, int rows, const uint16_t *x, const uint16_t *core)>;
   void set_gdn_capture(GdnCapture fn) { gdn_cap_ = std::move(fn); }
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
@@ -1319,6 +1384,14 @@ class Model {
   std::unique_ptr<ExpertStore> experts_;
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
+  // The capture's pinned staging, per layer [x rows][card 0's core rows][card 1's]..., kGdnCapRowsMax rows each: a
+  // wait inside the submission would hold the cards at the step's PLE wait, which the host releases only after it.
+  static constexpr int kGdnCapRowsMax = kernels::kStepRows64;
+  uint16_t *gdn_cap_host_ = nullptr;
+  int gdn_cap_rows_ = 0;  // the rows of the step whose copies are pending (0: none)
+  size_t gdn_cap_layer_elems() const;
+  void gdn_cap_stage(int layer, int rows);  // queues layer's copies (the step's submission)
+  void gdn_cap_deliver();                   // after the step: fn per linear layer, in order
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
   std::unique_ptr<PleTable> ple_tab_;
   HcSet hs_;
@@ -1446,6 +1519,10 @@ class Model {
   std::chrono::steady_clock::time_point ld_info_t_{};
   std::shared_ptr<const core::ExpertPlanInfo> plan_info_;
   uint64_t xp_round_moves_ = 0, xp_round_bytes_ = 0;
+  // Shared by the exchange, the cache and the read counters:
+  [[nodiscard]] bool copy_queues_idle();  // every card's copy queue done (the exchange and the cache take turns on it)
+  [[nodiscard]] std::vector<uint8_t> lent_mask() const;  // [layer][blob]: lent now; empty while nothing is
+  void mirror_entry(int c, size_t e, const uint8_t *at, uint8_t cold);  // blob e's entry in card c's host mirrors
   std::vector<XSwap> xr_;
   int xr_stage_ = 0;
   int64_t x_step_ = 0;
@@ -1454,6 +1531,59 @@ class Model {
   XUpd *x_upd_[kMaxCards] = {};  // pinned [2][spares]: stage 2's and stage 3's entries
   std::vector<int> lend_pos_;
   ExchangeStats x_st_;
+  // The decode expert cache (expert_cache.cpp). A round goes through two step boundaries: 1 the leaving experts'
+  // entries back to their host copies (an update launch on the compute queue, before the next step) and the entering
+  // blobs host -> their slots on the copy queue (no step reads those slots now: the steps before are done, the next
+  // ones read the host copies); 2 once the copies are done, the entering experts' entries to their slots.
+  void cache_tick();
+  void cache_round_begin();   // stage 1 (a round every expert_cache_period steps)
+  void cache_round_finish();  // stage 2
+  [[nodiscard]] std::optional<std::string> cache_refusal() const;  // why the cache cannot run on this load
+  [[nodiscard]] int64_t cache_room_blobs(double free_bytes) const;  // blobs the free VRAM holds beyond the keep
+  void cache_alloc(int slots);                                      // the slots' buffers and pinned entries
+  size_t cache_first_fill(const std::vector<uint8_t> &elig);        // fills every slot at once; the blobs filled
+  [[nodiscard]] std::vector<uint8_t> cache_eligible() const;        // [layer][blob]: may enter (cold, nowhere else in VRAM)
+  void cache_release(size_t e);  // lending took blob e: the cache lets go of its copy (one VRAM place per expert)
+  std::unique_ptr<model::ExpertCache> xc_;
+  std::vector<uint8_t *> xc_slot_[kMaxCards];  // [slot] each card's blob in the cache's buffers
+  std::vector<void *> xc_mem_[kMaxCards];     // the buffers (released at exit)
+  std::vector<model::ExpertCache::Move> xc_pend_;  // stage 2's entering experts
+  XUpd *xc_upd_[kMaxCards] = {};  // pinned [2][budget]: stage 1's and stage 2's entries
+  std::vector<uint32_t> xc_seen_;
+  std::vector<uint8_t> xc_in_;     // [layer][blob]: in the cache's VRAM now (its entry points at the slot)
+  int xc_stage_ = 0;
+  int64_t xc_step_ = 0;
+  CacheStats xc_st_;
+  // XEN_EXPERT_STATS (expert_stats.cpp): the reads histogram's deltas classed by where each blob is when read.
+  void xstats_setup(const ModelOptions &opt);  // on with opt.expert_stats and the histogram; measures xs_link_gbps_
+  void xstats_take();  // at a step boundary: card 0's histogram since the last take, classed now
+  static constexpr uint64_t kXsTakeSteps = 4;  // decode steps between takes (the exchange and the cache move blobs between)
+  static constexpr size_t kXsProbeBytes = size_t{256} << 20;  // the host-read probe's sweep at most
+  // fewer blobs of room: the cache stays off (its rounds' host pass over every expert would cost more than so few
+  // copies save; not measured)
+  static constexpr int kCacheMinSlots = 16;
+  // blobs per cache allocation: buffers of ~0.4 GB at Qwen4-35B-A3B's 1.62 MB blob, so a cache of thousands of slots
+  // takes a few allocations rather than one per slot or one block the driver must find whole
+  static constexpr int kCacheBufBlobs = 256;
+  enum class ExpertPlace { hot, lent, cached, host };  // where a blob is read from
+  ExpertPlace xs_where(int layer, int i, const std::vector<uint8_t> &lent) const;  // blob (layer, i) now
+  int64_t xs_host_blobs() const;  // blobs read from host memory now (every layer)
+  bool xs_on_ = false;
+  std::vector<uint32_t> xs_seen_;
+  struct XStatsAcc {
+    uint64_t steps = 0, rows = 0, hot = 0, lent = 0, cached = 0, host = 0;
+    uint64_t pf_calls = 0, pf_rows = 0, pf_cold = 0, pf_fetched = 0;
+    double t0 = 0;  // steady clock seconds at the last note
+  } xs_;
+  [[nodiscard]] std::string xs_decode_note(const XStatsAcc &a, double step_ms, uint64_t tokens, double dt_s) const;  // the reads by place
+  [[nodiscard]] std::string xs_prompt_note(const XStatsAcc &a) const;  // the prompt calls' fetched and host blobs
+  uint64_t xs_pending_steps_ = 0, xs_pending_rows_ = 0;  // steps since the last take (counted at the take)
+  double xs_link_gbps_ = 0;  // a kernel's reads of pinned host memory, measured at load (0: not measured)
+  int pf_bufs_ = kPfFetchBufs;
+  // One card: per fetch buffer, the barrier after the last MoE that read it (pf_fetch_some's first copy into the buffer
+  // waits for it). Kept across prompt calls, so a call's first copies follow the previous call's last reads even when
+  // that call ended without a host wait (an exception, an abort between parts).
+  sycl::event pf_freed_[kMaxCards][kPfFetchBufs];
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.
   struct SnapRec {
@@ -1653,6 +1783,28 @@ class Model {
   std::vector<uint32_t> hits_seen_;
   bool learn_ = true;
   void take_hits(bool keep);
+  // The reads histogram on the host (L x experts counts). Every consumer (the ranking, the exchange, the expert cache,
+  // the read counters) takes it here; inside a step boundary (HitsShare) the first take copies it and the rest reuse
+  // that copy, since no step runs between them. Outside one every take copies anew.
+  [[nodiscard]] const std::vector<uint32_t> &hits_now();
+  // the reads per (layer, expert) since `seen` (uint32 wrap-safe), `seen` moved up to now
+  [[nodiscard]] std::vector<double> hits_since(std::vector<uint32_t> &seen);
+  std::vector<uint32_t> hits_now_;
+  bool hits_shared_ = false, hits_now_fresh_ = false;
+  // A step boundary's scope for hits_now (verify_batch's ticks).
+  class HitsShare {
+   public:
+    explicit HitsShare(Model &m) : m_(m) {
+      m_.hits_shared_ = true;
+      m_.hits_now_fresh_ = false;
+    }
+    ~HitsShare() { m_.hits_shared_ = false; }
+    HitsShare(const HitsShare &) = delete;
+    HitsShare &operator=(const HitsShare &) = delete;
+
+   private:
+    Model &m_;
+  };
   int graphs_n_ = 0;
   double graphs_ms_ = 0;
   core::GraphTrail<std::tuple<int, int, int, int, int, int64_t>> step_trail_;  // the step graphs' events (kind: seg_rows > 1 = verify)

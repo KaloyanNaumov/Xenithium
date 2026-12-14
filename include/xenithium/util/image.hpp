@@ -37,8 +37,12 @@ struct ImageHostMs {
   }
 };
 
-// The most pixels a decoded image may have (a decompression-bomb limit).
-inline constexpr int64_t kImageMaxPixels = 178956970;
+// The most pixels a decoded image may have, a decompression-bomb limit: 8192 x 8192. That is past the 48-61 MP of
+// today's cameras and 4x the largest XEN_VISION_MAX_PIXELS (16 MP) the server scales an image down to; a JPEG this
+// size takes about 1.2 GB of host memory while it decodes (coefficients, planes and RGB at 18 bytes a pixel).
+inline constexpr int64_t kImageMaxPixels = int64_t{1} << 26;
+// The message for an image past it.
+[[nodiscard]] std::string image_too_large(int64_t w, int64_t h);
 
 // Standard base64 (RFC 4648 alphabet, '=' padding); false on any other character (strict decoding).
 bool base64_decode(std::string_view in, std::string &out);

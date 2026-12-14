@@ -2,6 +2,7 @@
 #include "settings.hpp"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -585,24 +586,64 @@ bool is_pointer_env(const std::string &path) {
   return read_text(path, text) && EnvFile::parse(text).has("XEN_MODEL_ENV");
 }
 
-bool write_text_atomic(const std::string &path, const std::string &text, std::string *err) {
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) {
-      if (err) *err = "cannot write " + tmp + ": " + std::strerror(errno);
-      return false;
-    }
-    f << text;
-    if (!f) {
-      if (err) *err = "write failed: " + tmp;
-      return false;
-    }
+namespace {
+
+// The process's umask, read without changing it: umask(2) sets as it reads, a race with the other threads.
+mode_t current_umask() {
+  constexpr mode_t kUsualUmask = 022;
+  std::ifstream status("/proc/self/status");
+  for (std::string line; std::getline(status, line);)
+    if (line.starts_with("Umask:")) return static_cast<mode_t>(std::strtoul(line.c_str() + 6, nullptr, 8));
+  return kUsualUmask;
+}
+
+}  // namespace
+
+bool write_text_atomic(const std::string &path, const std::string &text, std::string *err, std::optional<mode_t> mode) {
+  const auto fail = [&](const std::string &why) {
+    if (err) *err = why;
+    return false;
+  };
+  // A temporary of its own (mkostemp: a new random name, created with O_EXCL): two writers of one file never share it,
+  // and a symlink planted at a name known in advance is never followed.
+  std::string tmp = path + ".XXXXXX";
+  const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
+  if (fd < 0) return fail("cannot write next to " + path + ": " + std::strerror(errno));
+  constexpr mode_t kNewFileMode = 0666;  // what open(2) gives a new file before the umask
+  bool ok = ::fchmod(fd, mode.value_or(kNewFileMode & ~current_umask())) == 0;
+  for (size_t off = 0; ok && off < text.size();) {
+    const ssize_t w = ::write(fd, text.data() + off, text.size() - off);
+    if (w < 0 && errno == EINTR) continue;
+    ok = w > 0;
+    if (ok) off += static_cast<size_t>(w);
+  }
+  const int write_errno = errno;
+  ok = ::close(fd) == 0 && ok;
+  if (!ok) {
+    ::unlink(tmp.c_str());
+    return fail("cannot write " + tmp + ": " + std::strerror(write_errno));
   }
   if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-    if (err) *err = "rename to " + path + ": " + std::strerror(errno);
-    return false;
+    const std::string why = std::strerror(errno);
+    ::unlink(tmp.c_str());
+    return fail("rename to " + path + ": " + why);
   }
+  return true;
+}
+
+bool ensure_private_dir(const std::string &path, std::string *err) {
+  constexpr mode_t kPrivateDirMode = 0700;
+  const auto fail = [&](const std::string &why) {
+    if (err) *err = why;
+    return false;
+  };
+  if (::mkdir(path.c_str(), kPrivateDirMode) == 0) return true;
+  if (errno != EEXIST) return fail("cannot make the folder " + path + ": " + std::strerror(errno));
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail(path + " is not a folder");
+  if (st.st_uid != ::geteuid()) return fail(path + " belongs to another account; the launcher keeps its state in a folder of its own");
+  if ((st.st_mode & 07777) != kPrivateDirMode && ::chmod(path.c_str(), kPrivateDirMode) != 0)
+    return fail("cannot make " + path + " private: " + std::strerror(errno));
   return true;
 }
 

@@ -418,6 +418,11 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
     } else if (mode == 1) {
       k::hc_mixer_rows(q, s, m, st, blk, hw1, rsc, out1);
       k::hc_mixer_rows(q, s, m, st, out1, hw2, rsc, out2);
+    } else if (mode == 9) {
+      k::hc_mixer_rows_part(q, s, 0, m, st, blk, hw1, rsc, out1);
+      k::hc_mixer_rows_flip(st, hw1);
+      k::hc_mixer_rows_part(q, s, 0, m, st, out1, hw2, rsc, out2);
+      k::hc_mixer_rows_flip(st, hw2);
     } else {
       const int SL = mode == 5 ? 32 : mode == 4 ? 16 : mode == 3 ? 8 : 4;
       for (int sl = 0; sl * SL < m; ++sl) {
@@ -451,6 +456,11 @@ void test_hc_rows(xenithium::Device &dev, const k::HcShape &s, int m, unsigned s
   expect(cmp_ok(cr), std::string(tag) + ": residual after both vs slices " + cmp_text(cr));
   expect(b.out2 == b2.out2 && b.res == b2.res, std::string(tag) + ": run-to-run bit-identical");
   expect(pt.out1 == b.out1 && pt.out2 == b.out2 && pt.res == b.res, std::string(tag) + ": in row parts (any order) == one call, bit for bit");
+  if (m > k::kHcRowsPass) {
+    const Got one = path(9);
+    expect(one.out1 == b.out1 && one.out2 == b.out2 && one.res == b.res,
+           std::string(tag) + ": in passes of " + std::to_string(k::kHcRowsPass) + " rows == one part over every row, bit for bit");
+  }
   expect(a8.out1 == a.out1 && a8.out2 == a.out2 && a8.res == a.res, std::string(tag) + ": hc_mixer on 8-row slices (8-row shape) == on 4-row slices, bit for bit");
   expect(a16.out1 == a.out1 && a16.out2 == a.out2 && a16.res == a.res, std::string(tag) + ": hc_mixer on 16-row slices (16-row shape) == on 4-row slices, bit for bit");
   expect(a32.out1 == a.out1 && a32.out2 == a.out2 && a32.res == a.res, std::string(tag) + ": hc_mixer on 32-row slices (32-row shape) == on 4-row slices, bit for bit");
@@ -1033,7 +1043,7 @@ int main() {
       test_hc(dev, qwen4, rows, false, 110u + rows);
       test_hc(dev, qwen4, rows, true, 120u + rows);
     }
-    for (int m : {1, 16, 17, 37, 100, 128, 300}) test_hc_rows(dev, qwen4, m, 150u + m);
+    for (int m : {1, 16, 17, 37, 100, 128, 300, 1100}) test_hc_rows(dev, qwen4, m, 150u + m);
     test_embed(dev);
     for (int rows : {1, 4, 8}) test_rms_norm(dev, 5120, rows, 60u + rows);
     test_rms_norm(dev, 256, 3, 70u);

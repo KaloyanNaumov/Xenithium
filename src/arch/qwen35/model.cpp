@@ -2523,13 +2523,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
       } else qsa_dense_rows_|=mask;
     }
   if(!qsa_step_sparse_) qsa_dense_rows_=0;
-  static const bool qsa_log=util::env_flag("XEN_QSA_TRIAL_ROUTE_LOG");
-  if(qsa_log && trained_qsa3_) for(const auto &g:segs) {
-    const auto pos=seqs_[g.slot].pos, covered=qsa_covered_[g.slot];
-    std::fprintf(stderr,"QSA_TRIAL_ROUTE slot=%d pos=%lld rows=%d covered=%lld route=%s reason=%s\n",g.slot,
-      static_cast<long long>(pos),g.rows,static_cast<long long>(covered),((qsa_sparse_slots_>>g.slot)&1)?"sparse":"dense",
-      ((qsa_sparse_slots_>>g.slot)&1)?(tree_attn_?"covered-tree":"covered"):pos<kTrainedQsaShort?"short":covered!=pos?"incomplete":tree_attn_?"tree":"mixed");
-  }
+  note_qsa_route(segs);
   run_layers(rows, code, static_cast<int>(pos_bound));
   if (sel_pages > 0 && selects_pages(pos_bound)) self_measure(segs, pos_before, sel_pages);
   gdn_accept_max_ = rows_max_;
@@ -3001,6 +2995,32 @@ void Model::pf_rope_rows(const int32_t *ids, int m) {
     for (int i = 0; i < 3; ++i) pf_thw_host_[static_cast<size_t>(r) * 3 + i] = static_cast<int32_t>(thw[i]);
   }
   sq.rope_delta = d;
+}
+
+void Model::note_qsa_route(const std::vector<SeqRows> &segs) {
+  qsa_route_ = {};
+  if (!trained_qsa3_) return;
+  static const bool log = util::env_flag("XEN_QSA_TRIAL_ROUTE_LOG");
+  for (const auto &g : segs) {
+    const int64_t pos = seqs_[static_cast<size_t>(g.slot)].pos, covered = qsa_covered_[g.slot];
+    const bool sparse = (qsa_sparse_slots_ >> g.slot) & 1;
+    // in the order the route decides: short first, so an untracked segment is one the sparse walk would take had its
+    // index reached its position
+    const bool short_pos = pos < kTrainedQsaShort;
+    const bool untracked = !sparse && !short_pos && covered != pos;
+    if (sparse) ++qsa_route_.sparse;
+    else if (untracked) ++qsa_route_.untracked;
+    else ++qsa_route_.dense;
+    if (log) {
+      const char *reason = sparse      ? (tree_attn_ ? "covered-tree" : "covered")
+                           : short_pos ? "short"
+                           : untracked ? "incomplete"
+                           : tree_attn_ ? "tree"
+                                        : "mixed";
+      std::fprintf(stderr, "QSA_TRIAL_ROUTE slot=%d pos=%lld rows=%d covered=%lld route=%s reason=%s\n", g.slot, static_cast<long long>(pos), g.rows,
+                   static_cast<long long>(covered), sparse ? "sparse" : "dense", reason);
+    }
+  }
 }
 
 void Model::qsa_sync_delta(int slot, int64_t delta) {

@@ -1,44 +1,54 @@
-// Xenithium · the GDN scan's staging form, as a pure function of the launch profile and the call. The scan stages its
-// blocks in SLM at 80 KB (Kt lo staged: one work-group an Xe core) or at 64 KB (Kt lo read through L1: two work-groups
-// a core). The forms compute every value the same way (same bits); they differ in waves: one work-group per value
-// head, so 32 value heads run in two waves over 20 cores at 80 KB and in one at 64 KB, while on 32 cores both are one
-// wave. The 64 KB form is taken only where it saves a wave (a tie keeps the 80 KB form the kernel was tuned with).
-// Host-only (no SYCL). Ported from the one-card rule of Niluthon/Xenithium 6185afc6 (gdn_scan_stage), reduced to what
-// this tree's launch profile carries.
+// Xenithium · how the GDN prompt scan's state kernel (gdn_scan) stages a chunk's blocks in shared local memory, as a
+// pure function of the launch profile and the call's value heads. Both forms compute every value the same way: the
+// 64 KB form reads Kt's lo half through L1 where the 80 KB form stages it, so the choice moves no bit, only how many
+// work-groups (one per value head) a core holds. gdn_scan launches by it; the host tests and the sweep tool
+// (xenithium-probe tune) read the same rule. Host-only (no SYCL).
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <span>
 
 #include "xenithium/rt/launch_profile.hpp"
+#include "xenithium/rt/occupancy.hpp"
 
 namespace xenithium::kernels {
 
-enum class GdnScanStage {
-  slm80,  // 144 staged blocks, Kt lo in SLM: 80 KB, one work-group a core
-  slm64,  // 112 staged blocks, Kt lo from L1: 64 KB, two work-groups a core
+enum class GdnScanStage : uint8_t {
+  slm80,  // Wk^T, Qg^T, Kt hi and lo, M^T staged: 80 KB, one work-group a core (the form the kernel was tuned with)
+  slm64,  // Kt lo read through L1 instead: 64 KB, two work-groups a core
 };
 
-inline constexpr int64_t kGdnScanSlmBytesPerCore = 128 * 1024;  // an Xe2 core's SLM, the same on every Battlemage card
-inline constexpr int kGdnScanBlockBytes = 512;
-inline constexpr int kGdnScanOutBytes = 2 * 16 * 128 * 2;  // two [16 rows][128] bf16 output tiles
+inline constexpr int kGdnScanItems = 16;  // ESIMD work-items (hardware threads) per work-group: one per 8 value rows
+inline constexpr int kGdnScanBlockBytes = 512;  // one staged bf16 DPAS B block
+inline constexpr int kGdnScanOutBytes = 2 * 16 * 128 * 2;  // two [16 rows][128] bf16 output tiles after the blocks
+inline constexpr rt::Grf kGdnScanGrf = rt::Grf::k256;  // the state kernel runs in the 256-GRF library
 
-constexpr int gdn_scan_staged_blocks(GdnScanStage s) { return s == GdnScanStage::slm80 ? 144 : 112; }
-constexpr int64_t gdn_scan_slm_bytes(GdnScanStage s) { return int64_t{gdn_scan_staged_blocks(s)} * kGdnScanBlockBytes + kGdnScanOutBytes; }
+// Blocks a work-group stages per chunk: Wk^T, Qg^T, Kt hi, M^T (112), plus Kt lo (32) in the 80 KB form.
+[[nodiscard]] constexpr int gdn_scan_staged_blocks(GdnScanStage stage) { return stage == GdnScanStage::slm80 ? 144 : 112; }
 
-// Work-groups of form `s` that share one core's SLM.
-constexpr int gdn_scan_groups_per_core(GdnScanStage s) { return static_cast<int>(kGdnScanSlmBytesPerCore / gdn_scan_slm_bytes(s)); }
-
-// Waves of a scan of `v_heads` work-groups on `xe_cores` cores in form `s`.
-constexpr int gdn_scan_waves(GdnScanStage s, int xe_cores, int v_heads) {
-  const int64_t slots = int64_t{xe_cores} * gdn_scan_groups_per_core(s);
-  return static_cast<int>((v_heads + slots - 1) / slots);
-}
-
-[[nodiscard]] constexpr GdnScanStage gdn_scan_stage(const rt::LaunchProfile &p, int v_heads) {
-  return gdn_scan_waves(GdnScanStage::slm64, p.xe_cores, v_heads) < gdn_scan_waves(GdnScanStage::slm80, p.xe_cores, v_heads) ? GdnScanStage::slm64
-                                                                                                                               : GdnScanStage::slm80;
-}
-
+// The work-group's shared local memory: the staged blocks, then the output tiles.
+[[nodiscard]] constexpr int gdn_scan_slm_bytes(GdnScanStage stage) { return gdn_scan_staged_blocks(stage) * kGdnScanBlockBytes + kGdnScanOutBytes; }
 static_assert(gdn_scan_slm_bytes(GdnScanStage::slm80) == 80 * 1024 && gdn_scan_slm_bytes(GdnScanStage::slm64) == 64 * 1024);
+
+// The state kernel's launch with `stage` for `v_heads` value heads a card: a work-group per head.
+[[nodiscard]] constexpr rt::LaunchShape gdn_scan_launch(GdnScanStage stage, int v_heads) {
+  return {.group = {.threads = kGdnScanItems, .slm_bytes = gdn_scan_slm_bytes(stage), .grf = kGdnScanGrf}, .groups = v_heads};
+}
+
+// The forms, the one the kernel was tuned with first (a tie of waves keeps it), in the order of the form names
+// XEN_LAUNCH_FORMS takes (rt::kGdnScanStageFormNames).
+inline constexpr std::array kGdnScanStages = {GdnScanStage::slm80, GdnScanStage::slm64};
+static_assert(kGdnScanStages.size() == rt::launch_rule_info(rt::LaunchRule::gdn_scan_stage).forms.size());
+
+// The staging gdn_scan takes for `v_heads` value heads a card on a card of profile `p`: the 80 KB form unless the
+// 64 KB form, two work-groups a core, runs the heads in fewer waves. On a B70 (32 cores) that is 33 heads or more: the
+// one-card dense 27B and Flash-Next (48 heads); Qwen4-35B-A3B's 32 heads and every two- and four-card setup keep
+// 80 KB. On 20 cores (B65, B60) from 21 heads: Qwen4-35B-A3B at one card, 32 heads in one wave instead of two.
+// XEN_LAUNCH_FORMS=gdn-scan-stage=<form> forces a form (p.forced).
+[[nodiscard]] constexpr GdnScanStage gdn_scan_stage(const rt::LaunchProfile &p, int v_heads) {
+  if (const auto f = p.forced.forced(rt::LaunchRule::gdn_scan_stage)) return kGdnScanStages[*f];
+  return rt::fewest_waves<GdnScanStage>(p, std::span{kGdnScanStages}, [v_heads](GdnScanStage s) { return gdn_scan_launch(s, v_heads); });
+}
 
 }  // namespace xenithium::kernels

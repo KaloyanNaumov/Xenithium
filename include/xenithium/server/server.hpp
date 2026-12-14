@@ -22,6 +22,8 @@
 // on this loop from the engine's published snapshot), /requests (admin), POST /xenithium/v1/drain (admin).
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -64,11 +66,12 @@ class MediaHook {
   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
   // each ("<1.5 seconds>"); the template prints one video placeholder token (video_token) per video, which the server
-  // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>.
+  // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>. `deadline`: the
+  // end of the request's media work (Config::media_work); the hook's tools stop there.
   // false + err as add_image; a hook without video support answers 400 with its reason.
-  virtual bool add_video(const std::string &bytes, std::vector<Tokens> &frames, std::vector<std::string> &stamps, int &status,
-                         std::string &err) {
-    (void)bytes, (void)frames, (void)stamps;
+  virtual bool add_video(const std::string &bytes, std::chrono::steady_clock::time_point deadline, std::vector<Tokens> &frames,
+                         std::vector<std::string> &stamps, int &status, std::string &err) {
+    (void)bytes, (void)deadline, (void)frames, (void)stamps;
     status = 400;
     err = "video input is not supported by this server";
     return false;
@@ -121,6 +124,19 @@ struct DecodeFloor {
 // The floor of `step_bytes` read at `bandwidth_gbs` (GB/s, 1e9 bytes); nullopt unless both are positive.
 [[nodiscard]] std::optional<DecodeFloor> decode_floor_of(double step_bytes, double bandwidth_gbs, BandwidthSource source);
 
+// Config::max_queue's auto (XEN_MAX_QUEUE=auto, the shipped default): this many waiting requests per slot, and never
+// fewer than kMinQueueAuto (a one- or two-slot server still takes a benchmark's 16 streams). Enough for bursts of
+// several clients' requests; a flood past it gets 429 at once instead of holding prepared prompts (their tokens,
+// their media leases) in memory without end.
+inline constexpr int kMaxQueueAuto = -1;
+inline constexpr int kQueuedPerSlot = 8;
+inline constexpr int kMinQueueAuto = 32;
+// The queue limit for `max_queue` (kMaxQueueAuto, 0 = unlimited, or N) on an engine of `slots` slots.
+[[nodiscard]] constexpr int queue_limit_of(int max_queue, int slots) {
+  if (max_queue != kMaxQueueAuto) return max_queue;
+  return slots > 0 ? std::max(kQueuedPerSlot * slots, kMinQueueAuto) : 0;
+}
+
 struct Config {
   // Extra names a request's "model" may carry and GET /v1/models/{id} answers to, besides the engine's model name; each
   // is listed in GET /v1/models. Empty = only the engine's name.
@@ -131,12 +147,22 @@ struct Config {
   http::Limits limits;
   size_t max_output_buffer = 64ull * 1024 * 1024;  // per connection; a slower reader is dropped
   int idle_timeout_s = 300;  // close a connection with no traffic and no request; 0 = never
+  // Connections at once; 0 = the process's descriptor limit less what the server keeps for its own files. At the cap
+  // the listening socket is left unread (new clients wait in the kernel's accept queue) until one closes. One address other
+  // than loopback may hold half of them (a reverse proxy on this machine relays everyone from loopback).
+  int max_connections = 0;
+  // How long a request's head and body may take to arrive: request_receive_s, plus a second for each
+  // min_receive_bytes_per_s of it received. A client that trickles bytes gets 408 and the connection closes, so it
+  // cannot hold a connection with a request that never ends. 0 = no limit.
+  int request_receive_s = 30;
+  size_t min_receive_bytes_per_s = 16 * 1024;
   // A streaming response silent this long (a long prefill, a queue wait) gets an SSE comment line
   // (": keep-alive") so a client with a read timeout keeps waiting; 0 = never.
   int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
-  // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
+  // Retry-After instead of queueing. 0 = unlimited; kMaxQueueAuto = kQueuedPerSlot per slot the engine reports, set
+  // at listen (an engine without slots: unlimited). Needs an engine that reports its slots.
   int max_queue = 0;
   // Whether a chat request that sends neither enable_thinking nor reasoning_effort (absent or null, top level or in
   // chat_template_kwargs) thinks: the launch's default as enable_thinking. nullopt = the chat format's own default. A
@@ -150,10 +176,16 @@ struct Config {
   int64_t vocab = 0;
   std::vector<int32_t> eos_ids;
   // Threads that parse, render and tokenize generation requests, so a long prompt or a
-  // first grammar compile does not stall the loop's streams. 0 = on the loop thread.
+  // first grammar compile does not stall the loop's streams. 0 = on the loop thread. Requests with image or video
+  // parts run on all of them but one (at least one), so slow media work leaves a thread to text requests.
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
+  // How long one request's media work may take together: every image's decode and the video tools' runs (downloads
+  // draw on their own budget, fetch.timeout_s). Each part bounds its own work, but a body may carry many parts; past
+  // this the request gets 400 before its next part and the video tools stop, so one request cannot hold a media lane
+  // for hours. Five minutes: the deadline one video's probe or frame decode had on its own.
+  std::chrono::seconds media_work{std::chrono::minutes(5)};
   // How media URLs are loaded (data: always; http(s) fetched unless fetch.enabled is false).
   util::FetchOptions fetch;
   // The cards the model runs on, in rank order, and its tensor-parallel width (GET /v1/models; empty / 0 = not

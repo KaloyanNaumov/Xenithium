@@ -37,6 +37,21 @@ constexpr int kHalf = 64, kHalfBytes = kW4BlockBytes / 2;
 constexpr int kLanes = 16;  // top-k sub-group
 constexpr int kGroupItems = 1024;
 constexpr int kCombineCols = 64;
+// The combine's work-group: 8 items where a row's chunk count is a multiple of 8, else 1-item groups.
+constexpr int kCombineGroupItems = 8;
+// The most 64-column chunks one combine item takes on the one-card path.
+constexpr int kCombineMaxChunksPerItem = 4;
+
+// 64-column chunks per one-card combine item for `hidden` columns: the most of 4, 2, 1 that keeps a row's item count a
+// multiple of kCombineGroupItems (a count that is not runs 1-item work-groups). Measured on a B70 (Qwen4-35B-A3B on one
+// card, hidden 2,048, a 32K prompt, the combine kernels summed over its chunks): 4 chunks 128.8 ms, 2 129.7, 8 (1-item
+// groups) 131.1, 1 143.8. Flash-Next's hidden 2,560 keeps 1 (40 items a row; 4 chunks would leave 10).
+constexpr int combine_chunks_per_item(int hidden) {
+  for (int ci = kCombineMaxChunksPerItem; ci > 1; ci /= 2)
+    if (hidden % (kCombineCols * ci) == 0 && (hidden / (kCombineCols * ci)) % kCombineGroupItems == 0) return ci;
+  return 1;
+}
+static_assert(combine_chunks_per_item(2048) == 4 && combine_chunks_per_item(2560) == 1, "Qwen4-35B-A3B and Flash-Next hidden sizes");
 
 class MrTopk;
 class MrTopkSwiglu;
@@ -44,7 +59,7 @@ class MrGroup;
 template <int PK>
 class MrDown;
 class MrSwiglu;
-template <bool WIRE, bool PART, bool QUAD>
+template <bool WIRE, bool PART, bool QUAD, int CI>
 class MrCombine;
 class MrCombinePicks;
 class MrSwigluPicks;
@@ -639,10 +654,12 @@ sycl::event down8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
 // ---- 6: combine (+ the two-card exchange) -----------------------------------------------------------
 // PART (split mode): no exchange and no shared term; the card's fp32 expert sum goes to sc.part.
 // QUAD (TP4): the four-card exchange (MoeRowsWire:quad), ((e0 + e1) + (e2 + e3)) on every card.
-template <bool WIRE, bool PART = false, bool QUAD = false>
+// CI: 64-column chunks per work-item (one sort of the row's experts for all; the one-card path only). The same bits.
+template <bool WIRE, bool PART = false, bool QUAD = false, int CI = 1>
 // base / rows: the launch's rows [base, base + rows) (split mode finishes the peer's rows first).
 sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r0, int r1, const MoeRowsScratch &sc, MoeRowsWire wire, int parity, bf16 *out) {
-  const int H = s.hidden, K = s.topk, chunks = H / kCombineCols;
+  static_assert(CI == 1 || (!WIRE && !QUAD), "CI > 1 on the one-card path");
+  const int H = s.hidden, K = s.topk, chunks = H / (kCombineCols * CI);
   const int32_t *ids = sc.ids, *slot = sc.slot;
   const float *topw = sc.topw, *sgv = sc.sg, *sy = sc.sy;
   const bf16 *y = sc.y;
@@ -650,9 +667,9 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
   const mail::QuadPeers qp = QUAD ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = 2ull * wire.rows_max * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
   const uint32_t opaque0 = static_cast<uint32_t>(wire.rows_max < 0);  // (quad) 0, a kernel argument (mail:opaque)
-  return q.parallel_for<MrCombine<WIRE, PART, QUAD>>(
-      sycl::nd_range<1>(static_cast<size_t>(rows) * chunks, chunks % 8 == 0 ? 8 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int id = static_cast<int>(it.get_global_id(0)), r = base + id / chunks, c0 = (id % chunks) * kCombineCols;
+  return q.parallel_for<MrCombine<WIRE, PART, QUAD, CI>>(
+      sycl::nd_range<1>(static_cast<size_t>(rows) * chunks, chunks % kCombineGroupItems == 0 ? kCombineGroupItems : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        const int id = static_cast<int>(it.get_global_id(0)), r = base + id / chunks, cb0 = (id % chunks) * kCombineCols * CI;
         // The row's experts in ascending id (decode's slot order), insertion sort of <= 16.
         int ei[kMoeMaxTopk], pi[kMoeMaxTopk];
         float wi[kMoeMaxTopk];
@@ -671,6 +688,8 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
           pi[x] = p;
           wi[x] = wv;
         }
+        for (int ci = 0; ci < CI; ++ci) {
+        const int c0 = cb0 + ci * kCombineCols;
         esimd::simd<float, kCombineCols> acc(0.f);
         for (int j = 0; j < K; ++j) {
           const esimd::simd<float, kCombineCols> v = esimd::block_load<bf16, kCombineCols>(y + static_cast<size_t>(pi[j]) * H + c0);
@@ -678,7 +697,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
         }
         if constexpr (PART) {
           acc.copy_to(part + static_cast<size_t>(r) * H + c0);
-          return;
+          continue;
         }
         // The shared expert is added after the two cards' expert partials meet (e0 + e1 is the same float on both
         // cards), and every card has it for every row, so a row's sum does not depend on the call's row count.
@@ -692,7 +711,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
           }
           const esimd::simd<bf16, kCombineCols> o = acc;
           o.copy_to(out + static_cast<size_t>(r) * H + c0);
-          return;
+          continue;
         } else if constexpr (WIRE) {
           constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                 esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<256>};
@@ -724,6 +743,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
         }
         const esimd::simd<bf16, kCombineCols> o = acc;
         o.copy_to(out + static_cast<size_t>(r) * H + c0);
+        }
       });
 }
 
@@ -824,6 +844,20 @@ sycl::event route_picks(sycl::queue &q, int rows, int K, const MoeRoute *rt, int
 }
 
 }  // namespace
+
+sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
+                             int32_t *rows, int32_t *slots, int32_t *blocks, int32_t *count) {
+  MoeShape shape;
+  shape.experts = experts;
+  shape.topk = topk;
+  MoeRowsScratch sc;
+  sc.ids = const_cast<int32_t *>(ids);  // group reads ids
+  sc.slot = slots;
+  sc.row = rows;
+  sc.blk = blocks;
+  sc.blk_n = count;
+  return group(q, shape, T, sc, nullptr, block_rows);
+}
 
 int moe_rows_max_segs(const MoeShape &s, int rows_max) { return s.experts + rows_max * s.topk / kSeg + 1; }
 int moe_rows_max_blks(const MoeShape &s, int rows_max) { return s.experts + rows_max * s.topk / kMoeBlkRows + 1; }
@@ -962,8 +996,14 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       ev.down = down8(q, s, max_segs, ws, sc);
     }
   } else if (s.fp8()) {
-    ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
-    ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
+    if (sc.blk && sc.blk_n && moe_rows_fp8_blk_shape(s)) {  // a work-group per block of the list (moe_rows_fp8_blk.cpp)
+      const int max_blks = moe_rows_max_blks(s, m);
+      ev.gate_up = moe_rows_fp8_gate_up_blk(q, s, max_blks, x, ws, sc);
+      ev.down = moe_rows_fp8_down_blk(q, s, max_blks, ws, sc);
+    } else {
+      ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
+      ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
+    }
   } else if (s.i8()) {
     ev.gate_up = moe_rows_i8_gate_up(q, s, max_segs, x, ws, sc);
     ev.down = moe_rows_i8_down(q, s, max_segs, ws, sc);
@@ -1035,7 +1075,13 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   } else if (wire && wire->split) {
     ev.combine = combine<false, true>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out);
   } else {
-    if (!wire) ev.combine = combine<false>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out);
+    if (!wire) {
+      switch (combine_chunks_per_item(s.hidden)) {
+        case 4: ev.combine = combine<false, false, false, 4>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out); break;
+        case 2: ev.combine = combine<false, false, false, 2>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out); break;
+        default: ev.combine = combine<false>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out); break;
+      }
+    }
     else if (wire->quad.on()) ev.combine = combine<true, false, true>(q, s, 0, m, r0, r1, sc, *wire, parity & 1, out);
     else ev.combine = combine<true>(q, s, 0, m, r0, r1, sc, *wire, parity & 1, out);
   }

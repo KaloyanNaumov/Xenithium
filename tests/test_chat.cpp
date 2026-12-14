@@ -332,11 +332,9 @@ void recovery_cases(const text::ChatFormat &fmt) {
                 "Checking.\n<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>", ls);
 }
 
-std::string default_golden(const char *file) {
-  std::string f = __FILE__;
-  const size_t slash = f.find_last_of('/');
-  return (slash == std::string::npos ? std::string(".") : f.substr(0, slash)) + "/data/" + file;
-}
+// The goldens by the source tree's path (a compile definition): __FILE__ can be relative to the build dir (ccache's
+// base_dir rewrites it), which ctest's working directory does not match.
+std::string default_golden(const char *file) { return std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/" + file; }
 
 bool load_golden(const std::string &path, json::Value &golden) {
   std::ifstream in(path, std::ios::binary);
@@ -553,6 +551,21 @@ int main(int argc, char **argv) {
     check(d.size() == 3 && d[1].kind == text::Delta::tool_start && d[1].text == "f" &&
               d[2].text == "{\"n\": \"5\"}" && p->tool_calls() == 1,
           "parser(thinking, bool): untyped arguments");
+  }
+
+  // Inkling 2: the reply's thinking and text parts, the markers dropped, the same parse at every cut of the stream.
+  {
+    const auto ink = text::open_chat_format("inkling2");
+    if (check(ink != nullptr, "open_chat_format(inkling2)")) {
+      const std::string out =
+          "<|message_model|><|content_thinking|>plan a<b<|end_message|><|message_model|><|content_text|>Hello <world><|end_message|>";
+      bool same = true;
+      for (size_t cut = 1; cut < out.size(); ++cut) {
+        const Parsed r = run_parser(*ink, false, nullptr, out, {cut});
+        same = same && r.reasoning == "plan a<b" && r.content == "Hello <world>";
+      }
+      check(same, "inkling2 parser: thinking and text parts at every cut");
+    }
   }
 
   // Nanbeige4.3 (arch llama): its template's renders (the parser is the same as above).

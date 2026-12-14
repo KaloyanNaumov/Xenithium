@@ -499,8 +499,9 @@ T *up(xenithium::Fabric &f, const std::vector<T> &v, std::vector<void *> &mem) {
   return p;
 }
 // cards / card: whose blobs (card 0's or card 1's half under TP2); every expert the bank holds, the rest of the table at
-// the first blob (never read: not routed). x: rows [R][H].
-Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std::vector<uint16_t> &xb, int R, int rows_cap = k::kStepRows32) {
+// the first blob (never read: not routed). x: rows [R][H]. blocks: moe_rows gets the block list (MoeRowsScratch::blk), so
+// it runs the block kernels (moe_rows_fp8_gate_up_blk / _down_blk) instead of the segment ones.
+Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std::vector<uint16_t> &xb, int R, int rows_cap = k::kStepRows32, bool blocks = false) {
   Dev d;
   d.q = &f.compute(0);
   k::MoeShape &s = d.s;
@@ -547,6 +548,10 @@ Dev make_dev(xenithium::Fabric &f, const Bank &b, int cards, int card, const std
   rs.row = static_cast<int32_t *>(dev(z.row * 4));
   rs.seg = static_cast<int32_t *>(dev(z.seg * 4));
   rs.seg_n = static_cast<int32_t *>(dev(64));
+  if (blocks) {
+    rs.blk = static_cast<int32_t *>(dev(z.blk * 4));
+    rs.blk_n = static_cast<int32_t *>(dev(64));
+  }
   rs.h = static_cast<bf16 *>(dev(z.h * 2));
   rs.y = static_cast<bf16 *>(dev(z.y * 2));
   rs.sgu = static_cast<float *>(dev(z.sgu * 4));
@@ -848,7 +853,7 @@ void exact_rows(Dev &d, const Bank &b, ExactRefs &refs, int R, const std::vector
   sycl::queue &q = *d.q;
   const k::MoeShape &s = d.s;
   const int H = b.H, IC = s.inter_local();
-  const std::string tag = b.name + " rows " + (s.cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(s.card));
+  const std::string tag = b.name + (d.rs.blk ? " rows (blocks) " : " rows ") + (s.cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(s.card));
   for (const int M : m_list) {
     k::MoeRowsWire rw;
     rw.split = true, rw.rows_max = R;
@@ -880,7 +885,8 @@ void exact_rows(Dev &d, const Bank &b, ExactRefs &refs, int R, const std::vector
     });
     q.memcpy(d.rs.h, teach.data(), teach.size() * 2).wait();
     q.memset(d.rs.y, kPoison, d.h_rows * H * 2).wait();
-    dev_rows_down(d, s, k::moe_rows_max_segs(s, M));
+    if (d.rs.blk) k::moe_rows_fp8_down_blk(q, s, k::moe_rows_max_blks(s, M), d.w, d.rs);  // the blocks moe_rows listed
+    else dev_rows_down(d, s, k::moe_rows_max_segs(s, M));
     q.wait_and_throw();
     const auto y = read16(q, d.rs.y, d.h_rows * H);
     BitCount c;
@@ -902,6 +908,9 @@ void exact_kernel_gates(xenithium::Fabric &f, Bank &b, DownData down, bool gate_
     exact_decode(d, b, refs, {1, 2, 3, 5, 8, 13, 32, 33, 63, 64}, gate_up);
     exact_rows(d, b, refs, R, {1, 16, R}, gate_up);
     free_dev(f, d);
+    Dev db = make_dev(f, b, cards, card, xb, R, true);
+    exact_rows(db, b, refs, R, {1, 16, R}, gate_up);
+    free_dev(f, db);
     const std::string tag = b.name + " " + (cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(card));
     expect(refs.premise(), tag + ": the inputs make every compared value unique (" + refs.premise_text() + ")");
     if (down == DownData::all_codes_one_hot)
@@ -1040,20 +1049,31 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
     std::snprintf(what, sizeof what, "%s rows TP1 m %d: run-to-run bit-identical%s", b.name.c_str(), M, b.i8 ? "" : ", a8 refused");
     expect(again == got && a8_refused, what);
     free_dev(f, d);
+    Dev db = make_dev(f, b, 1, 0, xb, R, true);
+    k::moe_rows(*db.q, db.s, M, db.x, db.w, db.rs, nullptr, 0, db.out, false);
+    db.q->wait_and_throw();
+    std::snprintf(what, sizeof what, "%s rows TP1 m %d: the block kernels' out == the segment kernels' bit for bit", b.name.c_str(), M);
+    expect(read16(*db.q, db.out, static_cast<size_t>(M) * H) == got, what);
+    free_dev(f, db);
   }
   // TP2 halves: each card's fp32 sum of w x bf16(y_c) in split mode
   std::vector<float> part[2];
-  bool ids_ok = true;
-  for (int c = 0; c < 2; ++c) {
-    Dev d = make_dev(f, b, 2, c, xb, R);
-    k::MoeRowsWire rw;
-    rw.split = true, rw.rows_max = R;
-    k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, &rw, 0, d.out, false);
-    d.q->wait_and_throw();
-    part[c] = read_back<float>(*d.q, d.rs.part, static_cast<size_t>(M) * H);
-    ids_ok &= ids_equal(read_back<int32_t>(*d.q, d.rs.ids, static_cast<size_t>(M) * K), o.ids, M, K);
-    free_dev(f, d);
-  }
+  bool ids_ok = true, blocks_equal = true;
+  for (int c = 0; c < 2; ++c)
+    for (const bool blocks : {false, true}) {
+      Dev d = make_dev(f, b, 2, c, xb, R, blocks);
+      k::MoeRowsWire rw;
+      rw.split = true, rw.rows_max = R;
+      k::moe_rows(*d.q, d.s, M, d.x, d.w, d.rs, &rw, 0, d.out, false);
+      d.q->wait_and_throw();
+      const auto p = read_back<float>(*d.q, d.rs.part, static_cast<size_t>(M) * H);
+      if (blocks) blocks_equal &= std::memcmp(p.data(), part[c].data(), p.size() * sizeof(float)) == 0;
+      else part[c] = p;
+      ids_ok &= ids_equal(read_back<int32_t>(*d.q, d.rs.ids, static_cast<size_t>(M) * K), o.ids, M, K);
+      free_dev(f, d);
+    }
+  std::snprintf(what, sizeof what, "%s rows TP2 m %d: each card's block-kernel sum == its segment-kernel sum bit for bit", b.name.c_str(), M);
+  expect(blocks_equal, what);
   // The TP2 reference rounds each card's y_e half to bf16, as moe_rows does
   std::vector<double> pref(static_cast<size_t>(M) * H, 0.0);
   for (int r = 0; r < M; ++r)

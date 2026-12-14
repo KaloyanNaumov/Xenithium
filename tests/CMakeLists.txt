@@ -31,8 +31,10 @@ xenithium_test(engram-host LIBS xenithium_model)  # DeepSeek-V4.1 n-gram table: 
 target_compile_definitions(xenithium-test-engram-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
+target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(chat LIBS xenithium_text)
 xenithium_test(han-mask LIBS xenithium_text)  # the Han mask's host half: the set (synthetic vocabulary, the real tokenizer when XEN_HAN_TOKENIZER_DIR names a folder), the gate, the auto rule over the user's own words
+target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
@@ -43,6 +45,7 @@ target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="$
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(console TIMEOUT 180 LIBS xenithium_console)  # the web console: router, access, embedded app, engine proxy, event relay, server lifecycle (a stub engine)
+target_compile_definitions(xenithium-test-console PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # config/console.example.env
 xenithium_test(console-power TIMEOUT 120 LIBS xenithium_console)  # the console's power and cost: counters (wraparound), split by loop phase, quarter hours, day rollover, energy log, tariff, budget alert (a fake hwmon / RAPL tree)
 xenithium_test(console-keys TIMEOUT 120 LIBS xenithium_console)  # the console's API keys: keys.json the server parses and accepts, names, require / last-key rules, the admin token
 xenithium_test(console-settings TIMEOUT 120 LIBS xenithium_console)  # the console's catalogue, settings files with versions and undo, plan, presets (a stub plan)
@@ -75,11 +78,13 @@ xenithium_test(kv-offload-config-host LIBS xenithium_model)  # --kv-offloading-s
 xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
 xenithium_test(prefill-plan-host LIBS xenithium_util)  # the prefill interleaving policy (--max-num-batched-tokens, --max-num-partial-prefills, --long-prefill-token-threshold): the budget arithmetic, a time budget under a call's fixed cost against the token budget, one-at-a-time against in-turn first tokens, the threshold, decode rows protected
 xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call (XEN_QWEN38_PF_MERGE): the lane planner, its budget sweep, its refusals, and a toy hybrid model run merged vs solo bit for bit
+xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(moe-a8-split-host)  # the W4A8 decode gate_up epilogue's blocks through shared local memory in passes (the 32-row shape: two passes of two): plan, layout, and a work-group's phases == the one-pass sum bit for bit
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
+xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
@@ -113,6 +118,14 @@ target_compile_definitions(xenithium-test-deepseek41-arch PRIVATE XENITHIUM_SOUR
 xenithium_test(glm53-serve LIBS xenithium_serve xenithium_model)  # the glm53 serving adapter over a fake model, alone and behind the batch engine
 xenithium_test(deepseek41-serve LIBS xenithium_serve xenithium_model)  # the deepseek41 serving adapter over a fake model, the option checks, the exchange switches
 xenithium_test(glm53-mtp-host LIBS xenithium_model)  # GLM-5.3 MTP block 45: the expert repack (Q2_K / Q3_K / Q4_K -> the types of the iq4 / iq3 / iq2 sidecar formats), the reference pass and its rollback
+xenithium_test(inkling2-host LIBS xenithium_model xenithium_eval)  # Inkling 2: the .basalt container (a synthetic pack, each refusal), the _logits_ base reader and Basalt's KLD row score
+xenithium_test(inkling2-kernels TIMEOUT 600 LIBS xenithium_pack)  # Inkling 2 host reference: NVFP4 / Q8_0 blocks by hand, SiTU, clip, shortconv, relative attention with a sink, the 48-visit walk, T = 1 vs windows vs rollback on a tiny model
+xenithium_test(inkling2-tp2 TIMEOUT 600 LIBS xenithium_pack)  # Inkling 2 TP2 shards: attention heads and O columns, NVFP4 / Q8_0 expert channels (row and DPAS packs), LM head rows and the pick merge vs one card
+xenithium_test(inkling2-pack LIBS xenithium_pack)
+# Inkling 2 DSpark drafter, host reference only: fuse + RoPE, the block mask, the Markov recurrence, exhaustive vs screen head, prefix acceptance, Q8_0 vs BF16 block weights
+xenithium_test(dspark-host TIMEOUT 600)
+target_sources(xenithium-test-dspark-host PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels/drafter/dspark.cpp ${PROJECT_SOURCE_DIR}/src/arch/inkling2/dspark.cpp)
+target_include_directories(xenithium-test-dspark-host PRIVATE ${PROJECT_SOURCE_DIR}/src)  # Inkling 2 device tile layouts: pack then unpack == the native decode, the half split, the host twin of the expert kernels
 
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
@@ -172,6 +185,7 @@ xenithium_test(ple GPU LIBS xenithium_kernels)
 xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the host reference through the loaded adapter, zero-adapter invariance, the guards
 xenithium_test(engram GPU LIBS xenithium_kernels)  # DeepSeek-V4.1 n-gram table block vs the host reference, and its time
 xenithium_test(engram-golden GPU LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 n-gram table block on the card with the real weights vs the golden llama.cpp states (skips without them)
+xenithium_test(qwen38-vram GPU LIBS xenithium_arch)  # the one-card fetch's sizing and buffers, the reads histogram's readers (no card needed; the arch library's SYCL headers)
 xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
 xenithium_test(mhc GPU LIBS xenithium_kernels)  # GLM-5.3 mHC pre / post vs the host reference
 # The mHC pair's launch times on one card (GLM shape, 1 row). Not a ctest.

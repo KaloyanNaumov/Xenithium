@@ -543,6 +543,22 @@ class Model {
   void kv_release(int slot);
   int64_t kv_pool_tokens() const { return kvp_.pool_tokens(); }
   bool trained_qsa() const { return trained_qsa3_ != nullptr; }  // a trained page selection bank is loaded
+  // The trained-QSA route of the last verify step, one count per segment (0 without a bank): the sparse walk; dense
+  // because the slot's selector index does not reach its position past kTrainedQsaShort (a prompt started without
+  // note_prompt, or a broken call), the one case that is not the served route; dense by the route's rules (short, a
+  // tree without the opt-in, below the decode minimum, a step that mixes them).
+  struct QsaStepRoute {
+    int sparse = 0;
+    int untracked = 0;
+    int dense = 0;
+    QsaStepRoute &operator+=(const QsaStepRoute &o) {
+      sparse += o.sparse;
+      untracked += o.untracked;
+      dense += o.dense;
+      return *this;
+    }
+  };
+  QsaStepRoute qsa_step_route() const { return qsa_route_; }
   int64_t kv_free_tokens() const { return kvp_.free_tokens(); }
   int64_t kv_used_tokens() const { return kvp_.used_tokens(); }
   size_t kv_bytes(int c) const { return kv_bytes_.at(static_cast<size_t>(c)); }  // KV of the target + drafter on card c
@@ -985,6 +1001,10 @@ class Model {
   bool qsa_step_sparse_=false;      // some segment of the step runs the trained sparse walk
   uint32_t qsa_dense_rows_=0;       // rows of the step kept on the dense walk (plan count 0)
   uint64_t qsa_sparse_slots_=0;     // slots whose segment is sparse this step (route log)
+  QsaStepRoute qsa_route_{};        // the step's segments by route (qsa_step_route)
+  // after a verify step's route is chosen: counts its segments by route (qsa_route_); XEN_QSA_TRIAL_ROUTE_LOG=1 also
+  // prints one QSA_TRIAL_ROUTE line per segment with its reason
+  void note_qsa_route(const std::vector<SeqRows> &segs);
   std::unique_ptr<Head> head_;
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
   std::unique_ptr<Mlp> mlp_;

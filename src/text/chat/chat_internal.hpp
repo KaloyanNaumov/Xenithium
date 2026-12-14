@@ -234,4 +234,7 @@ std::unique_ptr<ChatFormat> make_glm53_chat_format();
 // DeepSeek-V4.1-Flash's format (parser_deepseek41.cpp): DSML tool calls + <think> reasoning; the prompt comes from the
 // checkpoint's chat_template.jinja (no built-in renderer).
 std::unique_ptr<ChatFormat> make_deepseek41_chat_format();
+// Inkling 2 Mini's format (template_inkling2.cpp): the prompt comes from the pack's chat_template.jinja (no built-in
+// renderer); the qwen3 reasoning + XML tool-call parser.
+std::unique_ptr<ChatFormat> make_inkling2_chat_format();
 }  // namespace xenithium:text

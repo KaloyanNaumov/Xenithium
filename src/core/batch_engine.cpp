@@ -3600,6 +3600,7 @@ void BatchEngine::loop() {
       draft_add_ = StepHistogram{};
       publish_slots();
     }
+    log_gen_tokens_ += gen_add;
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
 
     if (cfg_.log_interval_s > 0) {
@@ -3632,8 +3633,11 @@ void BatchEngine::loop() {
                      v.empty() ? 0.0 : v[std::min(v.size() - 1, v.size() * 9 / 10)],
                      static_cast<unsigned long long>(log_prefill_tokens_), static_cast<unsigned long long>(log_prefill_calls_),
                      log_prefill_s_ > 0 ? static_cast<double>(log_prefill_tokens_) / log_prefill_s_ : 0.0, kvs, pcs, hms);
+        if (const std::string note = m_.status_note(v.empty() ? 0.0 : v[v.size() / 2], log_gen_tokens_); !note.empty())
+          std::fprintf(stderr, "engine: %s\n", note.c_str());
         step_ms_.clear();
         log_prefill_tokens_ = 0;
+        log_gen_tokens_ = 0;
         log_prefill_s_ = 0;
         log_prefill_calls_ = 0;
         log_at_ = now;

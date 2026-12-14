@@ -234,7 +234,7 @@ size_t match_punct_space(const char32_t *c, size_t hi, size_t i) {
 // End of kFlintWords' match at c[i] inside the piece [i, hi) (the regex sees only the piece), or 0 when nothing matches
 // there (every alternative consumes at least one code point, so 0 is never a real end). Alternatives in order, each with
 // the backtracking its quantifiers imply (leftmost-first, as a backtracking regex engine matches).
-size_t match_flint(const char32_t *c, size_t hi, size_t i) {
+size_t match_cased_words(const char32_t *c, size_t hi, size_t i) {
   auto A = [&](size_t k) { return k < hi && uni::is_case_lead(c[k]); };
   auto B = [&](size_t k) { return k < hi && uni::is_case_tail(c[k]); };
   // (?i:'s|'t|'re|'ve|'m|'ll|'d)? after a word ending at e
@@ -280,7 +280,43 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
   if (lead && i + 1 < hi)
     if (size_t e = word2(i + 1)) return e;
   if (size_t e = word2(i)) return e;
+  return 0;
+}
+size_t match_flint(const char32_t *c, size_t hi, size_t i) {
+  if (const size_t e = match_cased_words(c, hi, i)) return e;
   return match_punct_space(c, hi, i);
+}
+
+// ---- the inkling2 pre-tokenizer (Inkling 2 Mini; llama.cpp pre-type GPT4O): OpenAI's o200k expression, its alternatives
+// tried in order at each position:
+//   the two cased-word alternatives of kFlintWords (match_cased_words)
+//   \p{N}{1,3}
+//    ?[^\s\p{L}\p{N}]+[\r\n/]*
+//   \s*[\r\n]+ | \s+(?!\S) | \s+
+// End of the match at c[i] in c[0, n). A code point that no alternative takes is a piece of its own.
+size_t match_o200k(const char32_t *c, size_t n, size_t i) {
+  if (const size_t e = match_cased_words(c, n, i)) return e;
+  const char32_t x = c[i];
+  if (uni::is_number(x)) {
+    size_t e = i + 1;
+    while (e < n && e < i + 3 && uni::is_number(c[e])) ++e;
+    return e;
+  }
+  auto other = [&](size_t k) { return k < n && !uni::is_space(c[k]) && !uni::is_letter(c[k]) && !uni::is_number(c[k]); };
+  const size_t lead = x == U' ' && other(i + 1) ? 1 : 0;
+  if (other(i + lead)) {
+    size_t e = i + lead;
+    while (other(e)) ++e;
+    while (e < n && (is_nl(c[e]) || c[e] == U'/')) ++e;
+    return e;
+  }
+  if (!uni::is_space(x)) return i + 1;
+  size_t k = i;
+  while (k < n && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == n || k - 1 == i) return k;
+  return k - 1;
 }
 
 // ---- the joyai-llm pre-tokenizer (DeepSeek-V3 / V4.1; llama.cpp pre-tokenizer "joyai-llm"): the Flint sequence with
@@ -427,6 +463,7 @@ struct Tokenizer::Impl {
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
   bool joyai = false;  // with flint: the joyai-llm sequence (split 3 is kJoyaiWords)
+  bool o200k = false;  // the pre-tokenizer is the inkling2 (o200k) expression (match_o200k)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
@@ -453,6 +490,7 @@ struct Tokenizer::Impl {
 
   bool load(const std::string &dir, std::string &err);
   bool load_sp(const json::Value &root, const std::string &path, std::string &err);
+  bool load_gpt2(const json::Value &root, const std::string &dir, const std::string &path, std::string &err);
   bool load_added(const json::Value &root, const std::string &path, std::string &err, std::vector<std::pair<int32_t, std::string>> &entries);
   void bpe(std::string_view bytes, std::vector<int32_t> &out) const;
   void merge(std::vector<int32_t> &ids) const;  // rank-ordered merges over the initial symbols
@@ -484,6 +522,9 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
     err = path + ": " + m;
     return false;
   };
+  // A .basalt pack's tokenizer (arch inkling2): tokenizer.json is a small description ("model": "gpt2", "pre": the
+  // pre-tokenizer's name) beside vocab.json, merges.txt and token_type.json.
+  if (const std::string *m = root.get_string("model"); m && root.get_string("pre")) return load_gpt2(root, dir, path, err);
   const json::Value *trunc = root.get("truncation");
   if (trunc && !trunc->is_null()) return fail("truncation is not supported");
   // normalizer: NFC or none
@@ -595,6 +636,86 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   }
   if (!load_added(root, path, err, entries)) return false;
   return true;
+}
+
+// The tokenizer of a .basalt pack as its sections give it (GGUF's gpt2 form): vocab.json {token: id} in the byte-level
+// alphabet, merges.txt one "a b" per line in rank order, token_type.json the GGUF type of every id (1 normal, 3 control,
+// 4 user-defined, 5 unused, 6 byte). A control or user-defined token is matched whole on the raw text (control = special).
+// An unused id ([PADn]) is never produced by encode. No normaliser. Only the inkling2 pre-tokenizer is implemented.
+bool Tokenizer::Impl::load_gpt2(const json::Value &root, const std::string &dir, const std::string &path, std::string &err) {
+  auto fail = [&](const std::string &m) {
+    err = path + ": " + m;
+    return false;
+  };
+  if (*root.get_string("model") != "gpt2") return fail("model: only gpt2 (byte-level BPE) is supported");
+  if (*root.get_string("pre") != "inkling2") return fail("pre: only the inkling2 pre-tokenizer is implemented for a vocab.json + merges.txt tokenizer");
+  o200k = true;
+  nfc = false;
+  std::string vtext, mtext, ttext, perr;
+  if (!read_file(dir + "/vocab.json", vtext) || !read_file(dir + "/merges.txt", mtext) || !read_file(dir + "/token_type.json", ttext))
+    return fail("vocab.json, merges.txt or token_type.json is not beside it");
+  json::Value vocab, types;
+  if (!json::parse(vtext, vocab, &perr) || !vocab.is_object()) return fail("vocab.json: " + (perr.empty() ? std::string("not an object") : perr));
+  if (!json::parse(ttext, types, &perr) || !types.is_array()) return fail("token_type.json: " + (perr.empty() ? std::string("not an array") : perr));
+  if (types.arr.size() != vocab.obj.size()) return fail("token_type.json has " + std::to_string(types.arr.size()) + " entries, vocab.json " + std::to_string(vocab.obj.size()));
+
+  const ByteLevel &blv = byte_level();
+  by_bytes.reserve(vocab.obj.size() * 2);
+  std::vector<std::pair<int32_t, std::string>> entries;
+  entries.reserve(vocab.obj.size());
+  json::Value synth = json::Value::object(), added_list = json::Value::array();
+  for (const json::Member &m : vocab.obj) {
+    if (!m.second.is_int()) return fail("vocab.json: non-integer id");
+    const long long id = std::stoll(m.second.str);
+    if (id < 0 || id >= static_cast<long long>(types.arr.size())) return fail("vocab.json: id out of range");
+    const json::Value &tv = types.arr[static_cast<size_t>(id)];
+    if (!tv.is_int()) return fail("token_type.json: non-integer type");
+    const long long type = std::stoll(tv.str);
+    n_ids = std::max(n_ids, static_cast<int32_t>(id) + 1);
+    if (type == 3 || type == 4) {  // control / user-defined: its text as written
+      if (m.first.empty()) return fail("vocab.json: an empty control token");
+      json::Value t = json::Value::object();
+      t.set("content", json::Value::string(m.first));
+      t.set("id", json::Value::integer(id));
+      t.set("special", json::Value::boolean(type == 3));
+      added_list.arr.push_back(std::move(t));
+      continue;
+    }
+    if (type == 5) {  // unused: decodes to its text, never encoded
+      entries.emplace_back(static_cast<int32_t>(id), m.first);
+      continue;
+    }
+    std::string b;
+    if (!blv.unmap(m.first, b)) return fail("vocab.json: entry outside the byte-level alphabet: " + m.first);
+    if (!by_bytes.emplace(b, static_cast<int32_t>(id)).second) return fail("vocab.json: duplicate entry");
+    entries.emplace_back(static_cast<int32_t>(id), std::move(b));
+  }
+  for (int b = 0; b < 256; ++b) {
+    auto it = by_bytes.find(std::string(1, static_cast<char>(b)));
+    if (it == by_bytes.end()) return fail("vocab.json: a byte has no token");
+    byte_id[b] = it->second;
+  }
+  merges.init(static_cast<size_t>(std::count(mtext.begin(), mtext.end(), '\n')) + 1);
+  std::string a, b;
+  uint32_t rank = 0;
+  for (size_t at = 0; at < mtext.size();) {
+    size_t nl = mtext.find('\n', at);
+    if (nl == std::string::npos) nl = mtext.size();
+    const std::string_view line = std::string_view(mtext).substr(at, nl - at);
+    at = nl + 1;
+    if (line.empty()) continue;
+    const size_t sp = line.find(' ');
+    if (sp == std::string_view::npos || sp == 0 || sp + 1 >= line.size()) return fail("merges.txt: malformed line " + std::to_string(rank));
+    a.clear(), b.clear();
+    if (!blv.unmap(line.substr(0, sp), a) || !blv.unmap(line.substr(sp + 1), b)) return fail("merges.txt: entry outside the byte-level alphabet");
+    auto ia = by_bytes.find(a), ib = by_bytes.find(b), ic = by_bytes.find(a + b);
+    if (ia == by_bytes.end() || ib == by_bytes.end() || ic == by_bytes.end())
+      return fail("merges.txt: line " + std::to_string(rank) + " refers to a token not in the vocab");
+    merges.insert(ia->second, ib->second, rank, ic->second);  // first rank wins
+    ++rank;
+  }
+  synth.set("added_tokens", std::move(added_list));
+  return load_added(synth, path, err, entries);
 }
 
 // Added tokens: matched on the raw text first (a normalised one only when there is no normaliser: then the two match
@@ -893,7 +1014,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     return;
   }
   for (size_t i = 0; i < cps.size();) {
-    size_t j = match_at(cps.data(), cps.size(), i, split_marks, split_digits);
+    size_t j = o200k ? match_o200k(cps.data(), cps.size(), i) : match_at(cps.data(), cps.size(), i, split_marks, split_digits);
     if (ascii) {
       bpe(text.substr(i, j - i), out);  // code points are bytes
     } else {

@@ -154,6 +154,17 @@ void test_moe() {
   const mem::Plan kept_grown = mem::fit(keep, roomy);
   CHECK(kept_grown.pool_keeps_graph_room && kept_grown.hot_experts == 24576 && std::fabs(kept_grown.runtime_gib - 5.0) < 1e-12,
         "every expert hot: the keep is in the graphs' room, counted once (%.3f GiB runtime)", kept_grown.runtime_gib);
+  // the cold experts' set-aside follows how many stay cold before it (an auto fetch sizes itself from them): 3,482 cold
+  // before it, one blob each per 10 of them = 349 blobs (1 MiB) out of the hot experts; none while every expert is hot
+  mem::Demand aside = moe();
+  int64_t asked_cold = -1;
+  aside.experts->cold_set_aside = [&asked_cold](int64_t cold) { return asked_cold = cold, (cold + 9) / 10; };
+  const mem::Plan set_aside = mem::fit(aside, idle_cards(2));
+  CHECK(asked_cold == 3482 && set_aside.hot_experts == 21094 - 349 && std::fabs(set_aside.runtime_gib - (4.25 + 349 / 1024.0)) < 1e-12,
+        "experts cold: the set-aside is sized from the experts cold before it (%lld cold asked, %lld hot)", static_cast<long long>(asked_cold),
+        static_cast<long long>(set_aside.hot_experts));
+  asked_cold = -1;
+  CHECK(mem::fit(aside, roomy).hot_experts == 24576 && asked_cold == -1, "every expert hot: no set-aside asked for");
   // the rule itself: cold experts keep the least; never under one context, and then no graph room is counted
   constexpr mem::PoolAfterExpertsRoom kRoom{.least_pages = 100, .one_context_pages = 25, .all_pages = 400, .beside_experts_pages = 90, .beside_graphs_pages = 80};
   CHECK(mem::pool_after_experts(kRoom).pages == 100 && !mem::pool_after_experts(kRoom).keeps_graph_room, "experts cold beside the least: the least");

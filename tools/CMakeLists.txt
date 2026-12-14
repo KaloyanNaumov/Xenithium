@@ -115,7 +115,7 @@ add_library(xenithium_console STATIC
   launch/web/routes_lab.cpp launch/web/run.cpp
   launch/web/secrets.cpp launch/web/local_day.cpp launch/web/tariff.cpp launch/web/energy_meter.cpp launch/web/energy_log.cpp launch/web/energy_account.cpp
   launch/web/power_report.cpp launch/web/power_alerts.cpp launch/web/power_monitor.cpp launch/web/keys_file.cpp
-  launch/web/catalogue.cpp launch/web/settings_files.cpp launch/web/shipped_presets.cpp launch/web/plan_runner.cpp launch/web/preset_shelf.cpp launch/web/settings_status.cpp
+  launch/web/catalogue.cpp launch/web/browser_values.cpp launch/web/settings_files.cpp launch/web/shipped_presets.cpp launch/web/plan_runner.cpp launch/web/preset_shelf.cpp launch/web/settings_status.cpp
   launch/web/engine_facts.cpp launch/web/job_runner.cpp launch/web/job_server.cpp launch/web/bench_endpoint.cpp launch/web/bench_spec.cpp launch/web/bench_steps.cpp
   launch/web/bench_presets.cpp launch/web/bench_record.cpp launch/web/bench_runs.cpp launch/web/bench_bands.cpp launch/web/bench_job.cpp
   launch/web/lab_store.cpp launch/web/lab_experiment.cpp
@@ -131,6 +131,11 @@ xenithium_tool(xenithium-evalrun HOST SOURCES evalrun/main.cpp LIBS xenithium_qu
 
 # The host side of the KL gate: the reference dumps, dump vs dump comparison.
 xenithium_tool(xenithium-kl HOST SOURCES kl/main.cpp LIBS xenithium_eval)
+
+# Inkling 2 Mini on one card: the full-vocabulary KLD against llama.cpp's BF16 base by Basalt's rule, the verify-window
+# parity, the card-vs-host-reference diff and pp / tg timing (tools/inkling2_quality/main.cpp).
+xenithium_tool(xenithium-inkling2-quality SOURCES inkling2_quality/main.cpp LIBS xenithium_gpu_engine xenithium_eval)
+target_include_directories(xenithium-inkling2-quality PRIVATE ${PROJECT_SOURCE_DIR}/src)  # arch/inkling2/dspark_hook.hpp
 
 xenithium_tool(xenithium-quant HOST SOURCES quant/main.cpp LIBS xenithium_model)
 
