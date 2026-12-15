@@ -439,6 +439,11 @@ void Model::spill_close() {
     fab_.release(spill_bounce_);
     spill_bounce_ = nullptr;
   }
+  for (int c = 0; c < kMaxCards; ++c)
+    if (spill_snap_host_[c]) {
+      fab_.release(spill_snap_host_[c]);
+      spill_snap_host_[c] = nullptr;
+    }
 }
 
 void Model::spill_wait(uint64_t key) const {
@@ -617,13 +622,12 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     return false;
   }
   SnapRec r;  // a record of its own: the live snapshot ids are the prefix cache's, and this state comes from disk
+  // r.host[c] are the model's persistent staging buffers (spill_snap_host_): a pinned host allocation and its release are a
+  // VM_BIND and an unbind, which need page-table memory on a card the KV pool filled and must not run beside kernels of
+  // either compute queue; a reload used to do both for every record.
   ScopeExit release_snap{[&] {
-    snap_wait(r, false);  // every queued copy out of r.host[i] completes before unpinning/releasing, even on unwind
-    for (int i = 0; i < nc_; ++i)
-      if (r.host[i]) {
-        fab_.release(r.host[i]);
-        r.host[i] = nullptr;
-      }
+    snap_wait(r, false);  // every queued copy out of r.host[i] completes before the buffer is read or reused, even on unwind
+    for (int i = 0; i < nc_; ++i) r.host[i] = nullptr;
   }};
   r.pos = m.pos;
   r.rope_delta = static_cast<int64_t>(m.aux[0]);
@@ -632,12 +636,25 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     in.close();
     return false;
   }
-  // Drain compute queues before transient zeMemAllocHost / VM_BIND so host pinning cannot race active GPU work.
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+  if (!spill_snap_host_[0]) {  // the first reload of the run: every queue idle (both compute queues, the side and copy queues) before the pinning
+    quiesce_for_kv();
+    for (int c = 0; c < nc_; ++c) {
+      spill_snap_bytes_[c] = std::max<size_t>(snap_bytes(c), 4096);
+      spill_snap_host_[c] = try_alloc_host(fab_, spill_snap_bytes_[c]);
+      if (!spill_snap_host_[c]) {
+        for (int i = 0; i < c; ++i) {
+          fab_.release(spill_snap_host_[i]);
+          spill_snap_host_[i] = nullptr;
+        }
+        in.close();
+        return false;
+      }
+    }
+  }
   for (int c = 0; c < nc_; ++c) {
     const size_t n = snap_bytes(c);
-    r.host[c] = try_alloc_host(fab_, std::max<size_t>(n, 4096));
-    if (!r.host[c] || in.read(r.host[c], n) != n) {
+    r.host[c] = spill_snap_host_[c];  // the previous reload's copies out of it were waited on (snap_wait above)
+    if (!r.host[c] || n > spill_snap_bytes_[c] || in.read(r.host[c], n) != n) {
       in.close();
       return false;
     }
@@ -667,7 +684,7 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
   if (n <= 0) return 0;
   const bool async = spill_writer_.running();
   if (!spill_bounce_) {
-    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait_and_throw();
+    quiesce_for_kv();  // every queue idle before the pinning (see spill_load_snapshot)
     if (!(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) {
       ++spill_io_.stores_dropped;
       return 0;
@@ -997,7 +1014,10 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
     in.close();
     return false;
   }
-  if (!spill_bounce_ && !(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) return false;
+  if (!spill_bounce_) {
+    quiesce_for_kv();  // every queue idle before the pinning (see spill_load_snapshot)
+    if (!(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) return false;
+  }
   const auto t0 = clk::now();
   double read_ms = 0, dev_ms = 0;  // the file's reads / the device copies and their waits (KvOffloadIo)
   uint64_t got = 0;                // the payload bytes read

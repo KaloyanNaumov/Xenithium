@@ -1686,6 +1686,9 @@ class Model {
   void save_reap(bool all);  // spill_poll's body: unhold what the jobs have copied; `all` waits for every job (spill_close)
   std::vector<void *> ram_arena_;  // the pool's pinned blocks (ram_tier_init); released after the store lets go of them (spill_close)
   void *spill_bounce_ = nullptr;
+  // the reload of a snapshot record reads into these, one per card, pinned once (spill_load_snapshot)
+  void *spill_snap_host_[kMaxCards] = {};
+  size_t spill_snap_bytes_[kMaxCards] = {};
   // the batched copies' bounce size (XEN_SPILL_BOUNCE_MIB, 64; the page-by-page path's 4 MiB with XEN_SPILL_BATCH=0), and the
   // background writer with its pinned staging chunks (--kv-offloading-size; XEN_SPILL_ASYNC=1 / XEN_SPILL_STAGE_MIB without
   // it). Declared after spill_: the writer's thread uses the store, so it stops (its destructor) before the store goes.
