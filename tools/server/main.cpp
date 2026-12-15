@@ -251,6 +251,8 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
                             .min_tokens = kp.min_tokens};
     }
   }
+  bc.store_policy = o.kv_store_policy;  // when a sequence is copied to the offload tier (kv.set store_policy / store_after_requests move them live)
+  bc.store_after_requests = static_cast<int>(o.kv_store_after_requests);
   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;

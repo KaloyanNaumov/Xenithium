@@ -1235,6 +1235,7 @@ void Model::begin_sequence() {
   sq = Seq{};
   sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
+  if (!saves_.empty()) save_unkeep(slot_);
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
 }
 
@@ -1589,6 +1590,7 @@ Model::LendStats Model::lend_stats() const {
 
 void Model::kv_release(int slot) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  if (!saves_.empty()) save_unkeep(slot);
   kvp_.release(slot);
 }
 

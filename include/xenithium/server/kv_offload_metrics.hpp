@@ -254,6 +254,30 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
   metric("xenithium:kv_offload_index_moved_total", "counter",
          "Reloads whose record had moved in the index between its choice and its reload (found again by its id).",
          static_cast<double>(st.spill_index_moved));
+  // the store policy (kv.set store_policy / store_after_requests): what it is, what it copied, what it left alone, what eviction found
+  {
+    const char *name = "xenithium:kv_store_policy_info";
+    head(name, "gauge", "The KV store policy now (fast, ahead or evict) and the request count at which ahead first copies a sequence; value 1.");
+    num(name, with("policy=\"" + st.store_policy + "\",after_requests=\"" + std::to_string(st.store_after_requests) + "\""), 1);
+  }
+  {
+    const char *name = "xenithium:kv_offload_store_copies_total";
+    head(name, "counter", "Sequences copied into the offload tier: when=ahead, a write-ahead copy of a parked sequence; when=evict, a copy made at eviction or preemption.");
+    num(name, with("when=\"ahead\""), static_cast<double>(st.store_copies_ahead));
+    num(name, with("when=\"evict\""), static_cast<double>(st.store_copies_evict));
+  }
+  metric("xenithium:kv_offload_store_skipped_total", "counter",
+         "Parked sequences store_policy ahead left uncopied because they had served fewer than store_after_requests requests (one-shot prompts).",
+         static_cast<double>(st.store_skipped_one_shot));
+  {
+    const char *name = "xenithium:kv_offload_evictions_total";
+    head(name, "counter",
+         "Sequences whose GPU state was dropped (an eviction for pages or a slot, a preemption), by whether the offload tier held a copy of that state: copy=held, copy=none.");
+    num(name, with("copy=\"held\""), static_cast<double>(st.evictions_with_copy));
+    num(name, with("copy=\"none\""), static_cast<double>(st.evictions_without_copy));
+  }
+  metric("xenithium:kv_offload_reloads_total", "counter", "Sequences reloaded from the offload tier onto a slot (a request that continued one).",
+         static_cast<double>(st.spill_restores));
 }
 
 }  // namespace xenithium::server

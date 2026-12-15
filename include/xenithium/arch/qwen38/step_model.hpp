@@ -241,7 +241,7 @@ class StepModelAdapter final : public core::StepModel {
   }
   uint64_t kv_spill(int slot, int64_t tokens) override { return m_.spill_kv(slot, tokens); }
   uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) override { return m_.spill_kv(slot, tokens, snap_key); }
-  uint64_t kv_spill_async(int slot, int64_t tokens, uint64_t snap_key) override { return m_.spill_kv_async(slot, tokens, snap_key); }
+  uint64_t kv_spill_async(int slot, int64_t tokens, uint64_t snap_key, bool keep) override { return m_.spill_kv_async(slot, tokens, snap_key, keep); }
   bool kv_save_pending() const override { return m_.kv_save_pending(); }
   bool kv_save_wait() override { return m_.kv_save_wait(); }
   void spill_poll() override { m_.spill_poll(); }

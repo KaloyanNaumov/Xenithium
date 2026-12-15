@@ -431,7 +431,13 @@ class StepModel {
   // copy still reads) and hands them back as the copy goes. Until the record commits, spill_has(key) is true and
   // spill_ready says false (a request that wants it waits for it; no one reads half of it); a spill_drop cancels it.
   // The default is the synchronous kv_spill_for.
-  virtual uint64_t kv_spill_async(int slot, int64_t tokens, uint64_t snap_key) { return kv_spill_for(slot, tokens, snap_key); }
+  // keep: the slot keeps its pages (a write-ahead copy of a parked sequence, BatchConfig::store_policy ahead): the copy still reads them in
+  // blocks, but none come back to the pool, so the saves-in-flight accounting below (kv_save_pending, kv_save_wait) leaves it out until the
+  // slot's pages are released (kv_release / kv_trim), when it counts as any other save.
+  virtual uint64_t kv_spill_async(int slot, int64_t tokens, uint64_t snap_key, bool keep = false) {
+    (void)keep;
+    return kv_spill_for(slot, tokens, snap_key);
+  }
   // Pages held back for saves in flight (kv_spill_async): true while any are. The engine does not evict another
   // sequence for pages that are on their way back.
   virtual bool kv_save_pending() const { return false; }
@@ -602,6 +608,15 @@ struct BatchConfig {
   double kv_spill_gib = 0;    // the cap over the directory (the tier entry's xen_max_bytes); 0 = uncapped
   int kv_spill_records = 64;  // at most this many sequences held on disk (xen_max_records; least recently used first; 0 = no bound)
   int64_t kv_spill_min_tokens = 1024;  // a sequence shorter than this is not worth a write (xen_min_tokens)
+  // When a sequence's state goes to the RAM / file-system tier (kv_store_policy; kv.set store_policy, store_after_requests):
+  //   "fast"  eviction and preemption drop a sequence at once and never copy it; one whose state is already in the tier comes back from
+  //           there on its next request, one that is not is prefilled again.
+  //   "ahead" fast, plus a write-ahead copy of a parked sequence (its newest snapshot and the KV image below it, copied off the engine
+  //           thread, the pages kept) once it has served store_after_requests requests that each continued the one before.
+  //   "evict" the copy is made at eviction or preemption (the scheduler waits for pages the copy holds).
+  // The BatchConfig default is the previous behaviour; the server's default is "fast" (serve::Options::kv_store_policy).
+  std::string store_policy = "evict";
+  int store_after_requests = 2;  // ahead: the Nth request of a sequence (a request that continues the previous one's state) is the first copied
   KvOffloadInfo kv_offload_info;       // what vllm:kv_offload_config_info reports (filled by the server's options)
   // With a model that snapshots inside a prefill call (StepModel:snap_inside), the cut's
   // snapshot is taken inside the call that spans it instead of ending a call there (the same state bits, no extra call).
@@ -971,6 +986,12 @@ class BatchEngine final : public Engine {
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
+    // kv store policy (BatchConfig::store_policy): requests this sequence has served, each continuing the state the one before left
+    // (1 = the first; a request that only shares a prefix with another sequence starts at 1); the record its write-ahead copy made
+    // (KvSpillIndex::Entry::id, 0: none) and the position that copy stands at.
+    int chain = 0;
+    uint64_t ahead_rec = 0;
+    int64_t ahead_pos = 0;
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
@@ -1012,6 +1033,8 @@ class BatchEngine final : public Engine {
   mutable std::mutex ctl_mu_;
   std::vector<CtlParam> ctl_params_;  // under ctl_mu_
   int cfg0_thinking_budget_ = 0;      // the thinking budget at start (defaults.set none)
+  std::string cfg0_store_policy_;     // the store policy and its request count at start (kv.set store_policy / store_after_requests)
+  int cfg0_store_after_ = 2;
   int max_active_ = 0;                // sched.set max_num_active_seqs: requests running at once; 0 = every slot (engine thread)
   // The most draft tokens request r may be given now: 0 for a request that opted out (SamplingParams::speculative) and while the
   // drafter is off, else the runtime cap (INT_MAX: none).
@@ -1104,7 +1127,15 @@ class BatchEngine final : public Engine {
   LookupAsyncHistogram lookup_async_add_;
   ExpertExchangeInfo xchg_seen_;   // the exchange's counters at the last loop: the difference is what the running requests went through
   bool save_busy_ = false;  // a KV image is being copied off this thread (the model's worker): the loop watches it until it is done
-  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true, bool release_after = false);
+  // why a state goes to the tier: an eviction or preemption (done only under store_policy evict) or a write-ahead copy of a parked sequence
+  // (store_policy ahead: the pages stay, the copy is off the engine thread)
+  enum class Tier2Why { evict, ahead };
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true, bool release_after = false, Tier2Why why = Tier2Why::evict);
+  void pc_store_ahead(int slot);  // pc_park's hook: the write-ahead copy of the slot's parked sequence when the policy and its request count ask for it
+  void note_eviction(const std::vector<int32_t> &hist);  // a sequence's GPU state was dropped: with or without its copy in the tier (stats)
+  enum StoreMode : int { kStoreFast = 0, kStoreAhead = 1, kStoreEvict = 2 };
+  std::atomic<int> store_mode_{kStoreEvict};  // BatchConfig::store_policy as a number; the engine thread writes it (kv.set), stats() reads it
+  std::atomic<int> store_after_{2};
   // The record c names comes back onto dst: its KV image into the pages place() reserved, its snapshot as snap_restore
   // would; found by its id (place()'s own evictions write and trim records, so the index's places move) and checked to
   // continue the prompt T. false = the cold prefill runs; start = the position the prompt continues from.

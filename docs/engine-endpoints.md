@@ -294,6 +294,12 @@ end running requests: whoever drains it stops it (the console's launcher when id
     `--cjk-mask` answers 409 restart_required). `null` returns a setting to its start value; the whole body is checked before anything changes.
   - `kv.set`: `grow_floor_mib` (what a KV grow keeps free per card, never below the step graphs' room), `lend_park_s`, `lend_pressure`
     (`kv`, `lru`, `idle`), `lend_grace_s`. `release_chunk_mib` and `lend_keep` are not live (409, restart_required, with the reason).
+    `store_policy` (`fast`, `ahead`, `evict`) and `store_after_requests` (1 or more) steer the KV offload tier (`--kv-store-policy`, `--kv-store-after-requests`):
+    `fast` copies nothing at eviction or preemption (a sequence already in the tier reloads, any other is prefilled again); `ahead` also copies a parked
+    sequence in the background from its Nth request on (a request that continues the state the one before left; a one-shot prompt is never copied);
+    `evict` copies at eviction and preemption and waits for the pages the copy holds. A switch applies to the next park, eviction or preemption; copies
+    already made or in flight stay. Counters: `xenithium:kv_offload_store_copies_total{when}`, `xenithium:kv_offload_store_skipped_total`,
+    `xenithium:kv_offload_evictions_total{copy}`, `xenithium:kv_offload_reloads_total`, `xenithium:kv_store_policy_info`.
   - `debug.set` / `debug.state`: `{"part": P, "on": true, "duration_s": S, "count": N}` for `pf_log` (prefill calls), `req_log`, `spill_log`,
     `eplb` (one line per round that moves experts), and `pf_profile` with `"mode"` 1, 2 or 3 (count = prefill calls; the mode is latched at the
     start of each call, so it changes between calls; modes 2 and 3 need an engine started with `XEN_PF_PROFILE` set, else 409 restart_required).

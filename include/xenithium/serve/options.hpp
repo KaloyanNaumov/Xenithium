@@ -208,6 +208,10 @@ struct Options {
   long long kv_fs_read_threads = 16;
   long long kv_fs_stage_mib = 4096;
   long long kv_fs_queue_depth = 16;
+  // when a sequence's state is copied to the offload tier (core::BatchConfig::store_policy; kv.set store_policy / store_after_requests change them live):
+  // fast = at eviction nothing is copied; ahead = fast plus a background copy of a parked sequence from its Nth request; evict = copy at eviction
+  std::string kv_store_policy = "fast";
+  long long kv_store_after_requests = 2;
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

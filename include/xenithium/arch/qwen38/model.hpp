@@ -840,7 +840,8 @@ class Model {
   // commits: spill_has(key) is true meanwhile (it is on its way), spill_ready false, spill_drop cancels it. Anything the
   // async path cannot do (no CPU tier, the directory tier's writer, a fixed KV layout, XEN_SPILL_SAVE_ASYNC=0, no side
   // bounce or copy queue) is the synchronous spill_kv. 0 = nothing written.
-  uint64_t spill_kv_async(int slot, int64_t tokens, uint64_t snap_key = 0);
+  uint64_t spill_kv_async(int slot, int64_t tokens, uint64_t snap_key = 0, bool keep = false);
+  void save_unkeep(int slot);  // the slot's pages are released or trimmed: a write-ahead copy (keep) of it counts as a save from here on
   bool kv_save_pending() const;  // pages are still held back for a save in flight
   bool kv_save_wait();           // waits (a few ms) for such a save's next block; false = none in flight. Counts the wait.
   void spill_poll();             // engine thread: finished blocks' pages go back to the pool, finished saves are folded in
@@ -1670,6 +1671,10 @@ class Model {
     int slot = -1;
     int64_t tokens = 0;
     bool dropped = false;       // the engine dropped it (spill_drop): a commit that raced the cancel is erased at the reap
+    // A write-ahead copy of a parked sequence (store policy ahead): the slot keeps its pages, so none come back to the pool and the save is
+    // left out of kv_save_pending / kv_save_wait. Cleared when the slot's pages are released or trimmed (kv_release, kv_trim): from then
+    // on the hold is what keeps pages out of the pool and it counts as any save.
+    bool keep = false;
     std::chrono::steady_clock::time_point t0;
   };
   std::map<uint64_t, SaveRec> saves_;

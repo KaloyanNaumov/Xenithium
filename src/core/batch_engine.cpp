@@ -122,6 +122,13 @@ struct BatchEngine::Pool {
 
 BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(cfg)) {
   cfg0_thinking_budget_ = cfg_.thinking_budget;
+  if (cfg_.store_policy != "fast" && cfg_.store_policy != "ahead" && cfg_.store_policy != "evict")
+    throw std::invalid_argument("batch engine: store_policy `" + cfg_.store_policy + "` is not fast, ahead or evict");
+  if (cfg_.store_after_requests < 1) throw std::invalid_argument("batch engine: store_after_requests must be at least 1");
+  store_mode_.store(cfg_.store_policy == "fast" ? kStoreFast : cfg_.store_policy == "ahead" ? kStoreAhead : kStoreEvict, std::memory_order_relaxed);
+  store_after_.store(cfg_.store_after_requests, std::memory_order_relaxed);
+  cfg0_store_policy_ = cfg_.store_policy;
+  cfg0_store_after_ = cfg_.store_after_requests;
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
@@ -657,14 +664,16 @@ CtlResult BatchEngine::ctl_sched(const CtlArgs &args) {
 // a KV grow keeps free per card); the release chunk is the driver's physical granule here (a restart cannot move it either: it is
 // not a setting) and the lend keep is cut into the lend layout at load: both are refused with the reason.
 CtlResult BatchEngine::ctl_kv(const CtlArgs &args) {
-  static constexpr std::initializer_list<const char *> kKnown = {"grow_floor_mib", "release_chunk_mib", "lend_keep", "lend_park_s", "lend_pressure", "lend_grace_s"};
+  static constexpr std::initializer_list<const char *> kKnown = {"grow_floor_mib", "release_chunk_mib", "lend_keep", "lend_park_s", "lend_pressure", "lend_grace_s",
+                                                                  "store_policy", "store_after_requests"};
   if (const std::string u = ctl_unknown(args, kKnown); !u.empty()) return CtlResult::bad(u);
   std::string why;
   std::optional<double> park, grace, floor_mib, chunk;
-  std::optional<int64_t> keep;
-  std::optional<std::string> pressure;
+  std::optional<int64_t> keep, store_after;
+  std::optional<std::string> pressure, store_policy;
   if (!ctl_num(args, "lend_park_s", 0, 30 * 86400.0, park, why) || !ctl_num(args, "lend_grace_s", 0, 30 * 86400.0, grace, why) || !ctl_text(args, "lend_pressure", {"kv", "lru", "idle"}, pressure, why) ||
-      !ctl_num(args, "grow_floor_mib", 0, 1 << 20, floor_mib, why) || !ctl_num(args, "release_chunk_mib", 0, 1 << 20, chunk, why) || !ctl_int(args, "lend_keep", 0, 1LL << 40, keep, why))
+      !ctl_num(args, "grow_floor_mib", 0, 1 << 20, floor_mib, why) || !ctl_num(args, "release_chunk_mib", 0, 1 << 20, chunk, why) || !ctl_int(args, "lend_keep", 0, 1LL << 40, keep, why) ||
+      !ctl_text(args, "store_policy", {"fast", "ahead", "evict"}, store_policy, why) || !ctl_int(args, "store_after_requests", 1, 1 << 20, store_after, why))
     return CtlResult::bad(why);
   if (chunk)
     return CtlResult::refuse("release_chunk_mib: the pool gives physical memory back in the driver's own granules (rt/vmm.hpp); there is no chunk setting in this engine", true);
@@ -689,6 +698,16 @@ CtlResult BatchEngine::ctl_kv(const CtlArgs &args) {
   if (pressure) {
     note(r, "lend_pressure", CtlValue::text(cfg_.lend_pressure), CtlValue::text(*pressure));
     cfg_.lend_pressure = *pressure;
+  }
+  if (store_policy) {  // live: the next eviction, preemption or park follows it; copies already made or in flight stay
+    note(r, "store_policy", CtlValue::text(cfg_.store_policy), CtlValue::text(*store_policy));
+    cfg_.store_policy = *store_policy;
+    store_mode_.store(*store_policy == "fast" ? kStoreFast : *store_policy == "ahead" ? kStoreAhead : kStoreEvict, std::memory_order_relaxed);
+  }
+  if (store_after) {
+    note(r, "store_after_requests", ci(cfg_.store_after_requests), ci(*store_after));
+    cfg_.store_after_requests = static_cast<int>(*store_after);
+    store_after_.store(cfg_.store_after_requests, std::memory_order_relaxed);
   }
   return r;
 }
@@ -775,6 +794,22 @@ std::vector<CtlParam> BatchEngine::ctl_build() const {
                 CtlValue::text(cfg_.lend_pressure)));
   add(ctl_param("kv.lend_grace_s", "float", kv, "lend_pressure idle: how long a sequence must have been parked before it may be dropped.", cr(cfg_.lend_grace_s), "s", 0, 30 * 86400.0));
   {
+    CtlParam p = ctl_param("kv.store_policy", "str", kv,
+                           "When a sequence's state is copied to the KV offload tier: fast = never at eviction or preemption (a sequence already in the tier reloads, any other is prefilled "
+                           "again), ahead = fast plus a copy of a parked sequence in the background once it has served store_after_requests requests, evict = a copy at eviction and preemption.",
+                           CtlValue::text(cfg_.store_policy));
+    p.start = CtlValue::text(cfg0_store_policy_);
+    add(std::move(p));
+  }
+  {
+    CtlParam p = ctl_param("kv.store_after_requests", "int", kv,
+                           "store_policy ahead: the request of a sequence (each continuing the state of the one before) at which its parked state is first copied; 1 copies after every request, "
+                           "2 never copies a one-shot prompt.",
+                           ci(cfg_.store_after_requests), "requests", 1, 1 << 20);
+    p.start = ci(cfg0_store_after_);
+    add(std::move(p));
+  }
+  {
     CtlParam p = ctl_param("kv.release_chunk_mib", "float", kv, "vLLM's chunk the extensible KV cache commits and releases in.", CtlValue::none(), "MiB");
     p.live = false;
     p.restart_reason = "the pool moves physical memory in the driver's own granules (rt/vmm.hpp); this engine has no chunk setting";
@@ -807,6 +842,11 @@ Stats BatchEngine::stats() const {
   s.loop_s = loop_clock_.read();
   if (tower_) s.tower = tower_->view();
   s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
+  {
+    const int mode = store_mode_.load(std::memory_order_relaxed);
+    s.store_policy = mode == kStoreFast ? "fast" : mode == kStoreAhead ? "ahead" : "evict";
+    s.store_after_requests = store_after_.load(std::memory_order_relaxed);
+  }
   if (cfg_.kv_cpu_tier) {   // the pool's gauges are read live (a scrape between two saves still sees the occupancy)
     s.kv_cpu = m_.cpu_tier_stats();
     s.cpu_bytes = m_.spill_ram_bytes();
@@ -2211,7 +2251,8 @@ void BatchEngine::preempt_now(size_t i) {
     hist.reserve(static_cast<size_t>(r.prompt_len) + r.out.size());
     hist.insert(hist.end(), r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     hist.insert(hist.end(), r.out.begin(), r.out.end());
-    pc_tier2_write(r.slot, hist, true, /*release_after=*/true);  // its KV pages and its newest snapshot go to the tier before the pages go back
+    pc_tier2_write(r.slot, hist, true, /*release_after=*/true);  // its KV pages and its newest snapshot go to the tier before the pages go back (store_policy evict)
+    note_eviction(hist);
   }
   m_.kv_release(r.slot);
   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
@@ -2408,13 +2449,20 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 }
 
 void BatchEngine::pc_evict(int slot) {
-  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist, true, /*release_after=*/true);  // what the RAM tier gives up goes to the file-system tier first
+  SlotCache &c0 = pc_[static_cast<size_t>(slot)];
+  // a parked sequence with something to continue from is a real eviction; a slot that kept nothing (pc_park's "nothing to continue from") is not
+  const bool real = spill_on_ && !c0.hist.empty() && (c0.live >= 0 || !c0.snaps.empty());
+  pc_tier2_write(slot, c0.hist, true, /*release_after=*/true);  // store_policy evict: what the RAM tier gives up goes to the tier first
+  if (real) note_eviction(c0.hist);
   pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   c.hist.clear();
   c.hist.shrink_to_fit();
   c.live = -1;
   c.pend = -1;
+  c.chain = 0;
+  c.ahead_rec = 0;
+  c.ahead_pos = 0;
   if (kv_shared_) m_.kv_release(slot);
 }
 
@@ -2459,8 +2507,39 @@ void BatchEngine::tier2_prune_gone() {
   });
 }
 
-void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx, bool release_after) {
+// A sequence's GPU state was dropped (an eviction, a preemption, a snapshot given up): whether the tier holds its state, for the stats.
+void BatchEngine::note_eviction(const std::vector<int32_t> &hist) {
   if (!spill_on_ || hist.empty()) return;
+  const bool held = spill_idx_.holds_any(hist);
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  (held ? stats_.evictions_with_copy : stats_.evictions_without_copy)++;
+}
+
+// The write-ahead copy (store_policy ahead): pc_park calls it for a sequence that stays parked with its snapshot, once it has served
+// store_after_requests requests that each continued the one before. A parked sequence that served fewer (a one-shot prompt) is counted and
+// left alone. The copy is the eviction's, made earlier and off the engine thread: the pages stay, the record joins the index at once and is
+// ready when the model's worker commits it; eviction then only drops the pages (pc_tier2_write finds the record held).
+void BatchEngine::pc_store_ahead(int slot) {
+  if (!spill_on_ || store_mode_.load(std::memory_order_relaxed) != kStoreAhead) return;
+  SlotCache &c = pc_[static_cast<size_t>(slot)];
+  if (c.snaps.empty() || c.hist.empty()) return;
+  const int64_t pos = c.snaps.back().pos;
+  if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens) || pos >= static_cast<int64_t>(c.hist.size())) return;
+  if (spill_idx_.holds(c.hist, pos)) return;
+  if (c.ahead_rec != 0)  // the copy this sequence already has stands at the same position: its tokens up to there are the same, nothing to add
+    if (const model::KvSpillIndex::Entry *e = spill_idx_.get(spill_idx_.find(c.ahead_rec)); e && e->pos == pos) return;
+  if (c.chain < store_after_.load(std::memory_order_relaxed)) {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.store_skipped_one_shot++;
+    return;
+  }
+  pc_tier2_write(slot, c.hist, true, /*release_after=*/false, Tier2Why::ahead);
+}
+
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx, bool release_after, Tier2Why why) {
+  if (!spill_on_ || hist.empty()) return;
+  // fast and ahead: an eviction or a preemption copies nothing and waits for nothing; a sequence whose state is in the tier already reloads from it
+  if (why == Tier2Why::evict && store_mode_.load(std::memory_order_relaxed) != kStoreEvict) return;
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
   const int64_t pos = c.snaps.back().pos;
@@ -2479,8 +2558,11 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   // paired with its snapshot record. A slot whose pages go back right after (release_after) is copied off this thread: the key is
   // returned with the record still being written (spill_has true, spill_ready false until it commits), the pages come back to the
   // pool as the copy covers them, and the index entry below is published now, so a request that wants it waits for it alone
-  const uint64_t kv_key = !kv_shared_ ? 0 : release_after ? m_.kv_spill_async(slot, pos, snap_key) : m_.kv_spill_for(slot, pos, snap_key);
-  if (kv_key != 0 && release_after) save_busy_ = true;
+  // a write-ahead copy keeps the slot's pages: the model copies them off this thread and none come back to the pool (keep)
+  const bool ahead = why == Tier2Why::ahead;
+  const uint64_t kv_key = !kv_shared_ ? 0 : ahead ? m_.kv_spill_async(slot, pos, snap_key, /*keep=*/true)
+                                         : release_after ? m_.kv_spill_async(slot, pos, snap_key) : m_.kv_spill_for(slot, pos, snap_key);
+  if (kv_key != 0 && (release_after || ahead)) save_busy_ = true;
   if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
     m_.spill_drop(0, snap_key);
     tier2_publish_io(io0, true);
@@ -2493,7 +2575,17 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.snap_key = snap_key;
   e.kv_key = kv_key;
   e.kv_tokens = kv_key != 0 ? pos : 0;
-  spill_idx_.add(std::move(e));
+  e.chain = c.chain;
+  const uint64_t rec = spill_idx_.add(std::move(e));
+  if (ahead) {  // this sequence's copy is the newest one: the one it made before is a shorter state of the same sequence
+    if (const int old = spill_idx_.find(c.ahead_rec); old >= 0 && c.ahead_rec != rec) {
+      const model::KvSpillIndex::Entry *oe = spill_idx_.get(old);
+      m_.spill_drop(oe->kv_key, oe->snap_key);
+      spill_idx_.erase(old);
+    }
+    c.ahead_rec = rec;
+    c.ahead_pos = pos;
+  }
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
   if (cfg_.kv_cpu_tier) tier2_prune_gone();
   if (save_idx) spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
@@ -2509,6 +2601,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   tier2_publish_io(io0, true);
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.spill_saves++;
+  (ahead ? stats_.store_copies_ahead : stats_.store_copies_evict)++;
 }
 
 bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start) {
@@ -2627,7 +2720,11 @@ void BatchEngine::pc_park(Req &r, Finish f) {
   // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always
   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
   c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (cfg_.prefix_live || exact) && m_.snap_live(r.slot) ? r.pos : -1;
-  if (c.live < 0 && c.snaps.empty()) pc_evict(r.slot);  // nothing to continue from: the pages go back
+  if (c.live < 0 && c.snaps.empty()) {
+    pc_evict(r.slot);  // nothing to continue from: the pages go back
+    return;
+  }
+  pc_store_ahead(r.slot);  // store_policy ahead: a sequence that has served enough requests is copied to the tier now, while it is parked
 }
 
 // The snapshot of slot c the store gives up first: not the newest one and not the newest two marks; of the rest, the one
@@ -2685,7 +2782,10 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     if (vs >= 0) {
       SlotCache &c = pc_[static_cast<size_t>(vs)];
       // the slot's last snapshot is its resume point; written to the tier before it goes (pc_evict below finds none left)
-      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist);
+      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) {
+        pc_tier2_write(vs, c.hist);
+        if (spill_on_ && !c.hist.empty()) note_eviction(c.hist);  // its last snapshot goes: the sequence is gone from the GPU
+      }
       m_.snap_free(c.snaps[vk].id);
       c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(vk));
       --pc_count_;
@@ -2715,7 +2815,10 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
   if (victim < 0) return false;
   SlotCache &c = pc_[static_cast<size_t>(victim)];
   const size_t k = pick(victim);
-  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist);  // as above
+  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) {  // as above
+    pc_tier2_write(victim, c.hist);
+    if (spill_on_ && !c.hist.empty()) note_eviction(c.hist);
+  }
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;
@@ -2984,6 +3087,19 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     best = PcCand{};
     dst = pick_free(-1);
   }
+  // kv store policy: a request that continues the sequence the source's last request left (its live state, or its last prompt's snapshot)
+  // is that sequence's next request; one that only shares a prefix other sequences have (a system prompt) starts a sequence of its own.
+  // Read before the evictions below clear the source's entry.
+  int src_chain = 0;
+  bool same_seq = false;
+  if (best.src >= 0) {
+    const SlotCache &sc = pc_[static_cast<size_t>(best.src)];
+    src_chain = sc.chain;
+    same_seq = !busy(best.src) && sc.pend > 0 && (best.snap < 0 || best.R + std::max(1, m_.snap_align()) >= sc.pend);
+  } else if (best.src == -2) {
+    if (const model::KvSpillIndex::Entry *re = spill_idx_.get(spill_idx_.find(best.rec))) src_chain = std::max(1, re->chain);
+    same_seq = true;
+  }
   // 3. pages: positions [0, need) on dst, evicting other parked sequences while the pool is short (the source's too, when
   //    it is not dst); first check that it can work at all, so nothing is evicted for a request that waits anyway. A fork
   //    keeps its source's pages: when that is what the pool lacks, the request runs in place on a parked source or from
@@ -3016,6 +3132,18 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     } else {
       return -1;
     }
+  }
+  // A request that continues a parked sequence in place from a position below where its write-ahead copy stands would write into pages the
+  // copy is still reading (the copy covers [0, ahead_pos)); it waits for that copy alone. From the live state or a later position it writes
+  // past what the copy covers and does not wait.
+  if (in_place && best.src >= 0) {
+    const SlotCache &sc = pc_[static_cast<size_t>(dst)];
+    if (sc.ahead_rec != 0 && best.R < sc.ahead_pos)
+      if (const model::KvSpillIndex::Entry *ae = spill_idx_.get(spill_idx_.find(sc.ahead_rec)); ae && !m_.spill_ready(ae->kv_key, ae->snap_key)) {
+        if (active_.empty()) std::this_thread::sleep_for(std::chrono::microseconds(200));  // nothing else to step: not a busy spin
+        place_save_defer_ = true;
+        return -1;
+      }
   }
   const int keep_src = fork ? best.src : -1;
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
@@ -3068,6 +3196,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     if (!pc_tier2_in(best, dst, T, tier, start)) best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   place_ext_ = best.src == -2;
+  dc.chain = best.src != -1 && same_seq ? src_chain + 1 : 1;  // (a reload that failed left no source: a sequence of its own)
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.prefix_queries += static_cast<uint64_t>(TN);

@@ -227,6 +227,7 @@ bool Model::live_ok(int slot) const {
 
 void Model::kv_trim(int slot, int64_t tokens) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  if (!saves_.empty()) save_unkeep(slot);
   kvp_.trim(slot, tokens);
   kv_upload();
 }

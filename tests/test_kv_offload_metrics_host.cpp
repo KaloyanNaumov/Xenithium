@@ -141,6 +141,14 @@ core::Stats sample_stats() {
   st.spill_bytes = 123456;
   st.spill_evictions = 5;
   st.spill_index_moved = 1;
+  st.store_policy = "ahead";  // the store policy: what it is, what it copied, what it left alone, what eviction found
+  st.store_after_requests = 2;
+  st.store_copies_ahead = 5;
+  st.store_copies_evict = 2;
+  st.store_skipped_one_shot = 3;
+  st.evictions_with_copy = 4;
+  st.evictions_without_copy = 6;
+  st.spill_restores = 7;
   return st;
 }
 
@@ -213,6 +221,11 @@ int main() {
       {"xenithium:kv_offload_fs_read_queue_records", "gauge"},
       {"xenithium:kv_offload_fs_read_staged_bytes", "gauge"},
       {"xenithium:kv_offload_index_moved_total", "counter"},
+      {"xenithium:kv_store_policy_info", "gauge"},
+      {"xenithium:kv_offload_store_copies_total", "counter"},
+      {"xenithium:kv_offload_store_skipped_total", "counter"},
+      {"xenithium:kv_offload_evictions_total", "counter"},
+      {"xenithium:kv_offload_reloads_total", "counter"},
   };
   expect(p.type == want, "both tiers on: exactly the vLLM series and the xenithium: ones, with their types (" + std::to_string(p.type.size()) + " of " +
                              std::to_string(want.size()) + ")");
@@ -268,6 +281,12 @@ int main() {
          "chunk age uses vLLM's buckets (1, 5, 15, 30, ... 86400): 10 s lands in 15");
   expect(val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_bucket", "le=\"0.5\"") == 1 && val("vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds_bucket", "le=\"0.1\"") == 0,
          "time to first demand uses vLLM's buckets (0.1, 0.5, 1, 5, ...): 0.2 s lands in 0.5");
+  expect(val("xenithium:kv_offload_store_copies_total", "when=\"ahead\"") == 5 && val("xenithium:kv_offload_store_copies_total", "when=\"evict\"") == 2 &&
+             val("xenithium:kv_offload_store_skipped_total") == 3 && val("xenithium:kv_offload_reloads_total") == 7,
+         "the store policy's copies by when, the one-shot skips and the reloads");
+  expect(val("xenithium:kv_offload_evictions_total", "copy=\"held\"") == 4 && val("xenithium:kv_offload_evictions_total", "copy=\"none\"") == 6,
+         "evictions by whether the tier held a copy");
+  expect(val("xenithium:kv_store_policy_info", "policy=\"ahead\",after_requests=\"2\"") == 1, "the policy and its request count as labels of an info gauge");
   expect(val("xenithium:kv_offload_cpu_bytes") == 777, "the pool's payload bytes");
   expect(val("xenithium:kv_offload_saves_async_total") == 4 && val("xenithium:kv_offload_save_wall_seconds_total") == 2.5 &&
              val("xenithium:kv_offload_save_wait_seconds_total") == 0.0 && val("xenithium:kv_offload_saves_inflight") == 1,

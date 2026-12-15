@@ -880,7 +880,7 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
 // (save_reap); a request that needs pages waits for the next block (kv_save_wait), not for the whole image, and the
 // engine does not evict another sequence for pages that are on their way back. The record is in the catalog only when it
 // commits.
-uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key) {
+uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key, bool keep) {
   if (!spill_save_async_ || !spill_.is_open() || !spill_.ram() || !kvp_.shared() || spill_writer_.running() || !spill_save_bounce_ || !save_pool_ ||
       save_q_.size() != static_cast<size_t>(nc_) || slot < 0 || slot >= slots() || tokens <= 0)
     return spill_kv(slot, tokens, snap_key);
@@ -931,6 +931,7 @@ uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key) {
   SaveRec rec;
   rec.job = job;
   rec.hold = kvp_.hold(slot, n);
+  rec.keep = keep;
   rec.slot = slot;
   rec.tokens = tokens;
   rec.t0 = t0;
@@ -944,8 +945,14 @@ uint64_t Model::spill_kv_async(int slot, int64_t tokens, uint64_t snap_key) {
 
 bool Model::kv_save_pending() const {
   for (const auto &[k, r] : saves_)
-    if (r.released < static_cast<int>(r.hold.size())) return true;
+    if (!r.keep && r.released < static_cast<int>(r.hold.size())) return true;  // (a write-ahead copy hands no pages back: nothing to wait for)
   return false;
+}
+
+// The slot's pages are being released or trimmed: a write-ahead copy of it still reading them is a save like any other from here on.
+void Model::save_unkeep(int slot) {
+  for (auto &[k, r] : saves_)
+    if (r.slot == slot) r.keep = false;
 }
 
 // Pages the copies have covered go back to the pool; a finished save is folded into the counters (and a commit that raced a drop is erased).
@@ -990,7 +997,7 @@ void Model::spill_poll() {
 bool Model::kv_save_wait() {
   save_reap(false);
   for (auto &[k, r] : saves_) {
-    if (r.released >= static_cast<int>(r.hold.size())) continue;
+    if (r.keep || r.released >= static_cast<int>(r.hold.size())) continue;
     const auto t0 = clk::now();
     r.job->wait_progress(r.job->pages_done(), std::chrono::milliseconds(20));
     save_wait_s_ += ms_since(t0) / 1000.0;

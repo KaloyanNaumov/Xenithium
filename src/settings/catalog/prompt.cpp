@@ -29,6 +29,8 @@ constexpr Choice kKvFsMinTokensChoices[] = {{"1024"}, {"4096"}};
 constexpr Choice kKvFsThreadsChoices[] = {{"4"}, {"8"}, {"16"}, {"32"}};
 constexpr Choice kKvFsStageChoices[] = {{"1024"}, {"4096"}, {"16384"}};
 constexpr Choice kKvFsQueueChoices[] = {{"4"}, {"16"}, {"64"}};
+constexpr Choice kKvStorePolicyChoices[] = {{"fast"}, {"ahead"}, {"evict"}};
+constexpr Choice kKvStoreAfterChoices[] = {{"1"}, {"2"}, {"3"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -391,6 +393,33 @@ constexpr Setting kEntries[] = {
      .brief = "Records in flight to the NVMe tier's writers at most (staged or being written). Past it a write is dropped and counted, as when staging "
          "is full. Default 16.\n"
          "Needs: `XEN_KV_FS_DIR`."},
+    {.key = "XEN_KV_STORE_POLICY", .flag = "--kv-store-policy", .label = "KV offloading: when a sequence is copied", .group = Group::prompt, .kind = Kind::choice,
+     .bounds = {.choices = kKvStorePolicyChoices}, .bind = bind<&serve::Options::kv_store_policy>(), .value_hint = "fast|ahead|evict",
+     .needs = {Capability::kv_offload},
+     .brief = "KV offloading: when what the cards hold of a conversation is copied into the offload tier (the CPU pool and the NVMe tier). vLLM's `store_trigger` "
+         "(`on_compute`, `on_preemption`) and `store_threshold` do not map onto it: they act per block, and a conversation here is one record at one position.\n"
+         "\n"
+         "`fast`  an eviction or a preemption drops the conversation at once and copies nothing, so the scheduler never waits for a copy while the pool is short. One whose state is already in the tier "
+         "comes back from there on its next request; any other is prefilled again\n"
+         "`ahead`  `fast`, plus a copy made in the background while the conversation is parked between two requests, from its `XEN_KV_STORE_AFTER_REQUESTS`th request on\n"
+         "`evict`  the copy is made at eviction or preemption, and the scheduler waits for the pages it holds\n"
+         "\n"
+         "Gives (ahead): + an evicted agent conversation reloads over PCIe instead of being prefilled again, with no copy at eviction.\n"
+         "Takes (ahead): - pinned host RAM and PCIe time for conversations that may never return; a one-shot prompt is never copied.\n"
+         "Changes while serving: `POST /runtime_control/kv.set` `store_policy`.\n"
+         "Metrics: `xenithium:kv_store_policy_info`, `xenithium:kv_offload_store_copies_total`, `xenithium:kv_offload_store_skipped_total`, `xenithium:kv_offload_evictions_total`, `xenithium:kv_offload_reloads_total`.\n"
+         "Needs: the prefix cache and KV offloading. Output: the same as without the tier."},
+    {.key = "XEN_KV_STORE_AFTER_REQUESTS", .flag = "--kv-store-after-requests", .label = "KV offloading: requests before the copy", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 1048576, .choices = kKvStoreAfterChoices}, .bind = bind<&serve::Options::kv_store_after_requests>(), .unit = "requests", .value_hint = "N",
+     .needs = {Capability::kv_offload},
+     .brief = "With `XEN_KV_STORE_POLICY` `ahead`: the request of a conversation at which its parked state is first copied. A request counts when it continues the state the one "
+         "before it left (a tool round, a follow-up message); a request that only shares a prompt prefix with another conversation starts a count of its own.\n"
+         "\n"
+         "`1`  copy after every request, a one-shot prompt too\n"
+         "`2`  the second request of a conversation (the default): a prompt that gets no follow-up is never copied\n"
+         "\n"
+         "Changes while serving: `POST /runtime_control/kv.set` `store_after_requests`.\n"
+         "Needs: `XEN_KV_STORE_POLICY` `ahead`."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
      .brief = "Prefix cache policy. A snapshot that continues in another slot of a model that shares the pages below the snapshot (Qwen3.8-27B) "

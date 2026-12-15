@@ -770,6 +770,7 @@ class KvSpillIndex {
     uint64_t snap_key = 0;      // the snapshot's bytes on disk (0: a live-state record with no snapshot)
     uint64_t bytes = 0;         // what it costs on disk
     uint64_t tick = 0;          // last use: the index's own bound drops the least recently used first
+    int chain = 0;              // requests that had continued this sequence when it was written (kv store policy; memory only, not persisted)
     // The index's own name for the record, set by add() (and at load): unique while the index lives. A position in the
     // index is not a name: add() appends and its trim (the record bound) erases from the middle, so every record behind
     // the trimmed one moves down by one. Code that picks a record and uses it after something may have been added
@@ -852,6 +853,13 @@ class KvSpillIndex {
   bool holds(const std::vector<int32_t> &hist, int64_t pos) const {
     for (const Entry &e : ent_)
       if (e.pos == pos && e.hist == hist) return true;
+    return false;
+  }
+
+  // The index holds a record of this sequence's tokens at some position (an eviction's question: is its state in the tier).
+  bool holds_any(const std::vector<int32_t> &hist) const {
+    for (const Entry &e : ent_)
+      if (e.hist == hist) return true;
     return false;
   }
 

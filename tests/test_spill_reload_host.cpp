@@ -27,6 +27,10 @@
 //      from memory is told by the tier's read counter, with its bytes and wait; the prefill rows are the rows the prefix cache did not
 //      serve; the decode steps and their rows; and, over the soak, the requests' preemptions, reloads and save waits add up to the
 //      engine's totals.
+//   4. the store policy (BatchConfig::store_policy fast | ahead | evict, store_after_requests; kv.set): a one-shot prompt is never copied under
+//      ahead; the 2nd request of a sequence is copied while parked, off the engine thread with its pages kept, and the copy never races a
+//      write (a request that continues below it waits for it); fast copies nothing and never waits; a reload of a write-ahead copy gives the
+//      same snapshot, KV positions and answer as a reload of a copy made at eviction; the keys switch live; a soak under fast and under ahead.
 // No GPU, no checkpoint, no network.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <unistd.h>
@@ -99,11 +103,13 @@ class SpillModel final : public core::StepModel {
     std::lock_guard<std::mutex> lk(mu_);
     hist_.at(static_cast<size_t>(s)).clear();
     held_.at(static_cast<size_t>(s)) = 0;
+    release_saves_locked(s, true);
   }
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
     (void)next;
     std::lock_guard<std::mutex> lk(mu_);
     auto &h = hist_.at(static_cast<size_t>(s));
+    note_write_locked(s, static_cast<int64_t>(h.size()));
     if (n < 1) throw std::invalid_argument("spill model: prefill of no tokens");
     if (static_cast<int64_t>(h.size()) + n > cap_) throw xenithium::util::KvCapacityError(static_cast<int64_t>(h.size()), n, cap_);
     // the real model's kv_need: the call's pages, from the pool (a runtime_error when it is out ends the server)
@@ -129,6 +135,7 @@ class SpillModel final : public core::StepModel {
     picks_.clear();
     for (size_t i = 0; i < sl.size(); ++i) {
       auto &h = hist_.at(static_cast<size_t>(sl[i]));
+      note_write_locked(sl[i], static_cast<int64_t>(h.size()));
       h.push_back(t[i]);
       if (pool_ > 0 && static_cast<int64_t>(h.size()) > held_.at(static_cast<size_t>(sl[i]))) ++unreserved_writes_;
       picks_.push_back(pick_of(h));
@@ -157,6 +164,7 @@ class SpillModel final : public core::StepModel {
   void kv_release(int s) override {
     std::lock_guard<std::mutex> lk(mu_);
     held_.at(static_cast<size_t>(s)) = 0;
+    release_saves_locked(s, true);
   }
   int64_t kv_held_tokens(int s) const override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -166,6 +174,7 @@ class SpillModel final : public core::StepModel {
     std::lock_guard<std::mutex> lk(mu_);
     int64_t &h = held_.at(static_cast<size_t>(s));
     h = std::min(h, up(tokens));
+    release_saves_locked(s, false, tokens);
   }
 
   // the prefix cache: a snapshot is a copy of the slot's history
@@ -205,7 +214,9 @@ class SpillModel final : public core::StepModel {
   }
   // the copy off the engine thread: the record is in flight for `delay` polls; the slot's pages stay held (pinned) and go back
   // 128 tokens (two pages) per poll, as the real worker's blocks cover them; it commits when both are done
-  uint64_t kv_spill_async(int s, int64_t tokens, uint64_t snap_key) override {
+  // keep: a write-ahead copy of a parked sequence: the slot keeps its pages, so nothing is pinned away from the pool until the slot lets them
+  // go (release_saves_locked); it commits after `delay` polls like the others. Every write into pages a copy still reads is counted.
+  uint64_t kv_spill_async(int s, int64_t tokens, uint64_t snap_key, bool keep) override {
     (void)snap_key;
     std::lock_guard<std::mutex> lk(mu_);
     if (!async_) return spill_kv_locked(s, tokens);
@@ -213,11 +224,15 @@ class SpillModel final : public core::StepModel {
     const uint64_t key = ++next_key_;
     Save sv;
     sv.tokens = tokens;
-    sv.pinned = pool_ > 0 ? up(tokens) : 0;
+    sv.keep = keep;
+    sv.slot = s;
+    sv.safe_from = tokens;
+    sv.pinned = pool_ > 0 && !keep ? up(tokens) : 0;
     sv.delay = delay_polls_;
     saves_[key] = sv;
     pinned_total_ += sv.pinned;
     ++async_saves_;
+    if (keep) ++keep_saves_;
     return key;
   }
   bool kv_save_pending() const override {
@@ -295,6 +310,7 @@ class SpillModel final : public core::StepModel {
     }
     const auto it = disk_kv_.find(key);
     if (it == disk_kv_.end() || it->second != tokens) return false;
+    restored_kv_tokens_ = tokens;
     if (pool_ > 0 && held_.at(static_cast<size_t>(s)) < up(tokens)) ++unreserved_writes_;  // the caller reserves them first
     io_.load_bytes += static_cast<uint64_t>(tokens) * 512;
     if (!ram_) io_.tier_read_bytes += static_cast<uint64_t>(tokens) * 512;  // the CPU tier's reload is a copy out of memory: no file read
@@ -305,6 +321,7 @@ class SpillModel final : public core::StepModel {
     const auto it = disk_snap_.find(key);
     if (it == disk_snap_.end()) return false;
     hist_.at(static_cast<size_t>(s)) = it->second;
+    restored_snap_ = it->second;  // what came back, for a comparison between two ways of writing the same state
     if (!ram_) io_.tier_read_bytes += it->second.size() * 512;  // ... and its read as a tier read plus a host-to-device load
     io_.load_bytes += it->second.size() * 512;
     ++disk_reloads_;
@@ -373,6 +390,27 @@ class SpillModel final : public core::StepModel {
     std::lock_guard<std::mutex> lk(mu_);
     return disk_reloads_;
   }
+  // writes into pages a copy still read (a write-ahead copy of the slot's pages must not see its slot's pages change under it)
+  int copy_races() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return copy_races_;
+  }
+  int keep_saves() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return keep_saves_;
+  }
+  int records() const {  // the snapshot records the tier holds now, in flight ones too
+    std::lock_guard<std::mutex> lk(mu_);
+    return static_cast<int>(disk_snap_.size());
+  }
+  std::vector<int32_t> restored_snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return restored_snap_;
+  }
+  int64_t restored_kv_tokens() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return restored_kv_tokens_;
+  }
 
  private:
   static int64_t up(int64_t t) { return (t + 63) / 64 * 64; }
@@ -385,7 +423,32 @@ class SpillModel final : public core::StepModel {
     int64_t tokens = 0, pinned = 0;
     int delay = 0;
     bool dropped = false;
+    bool keep = false;       // a write-ahead copy: its slot keeps the pages
+    int slot = -1;           // the slot whose pages it reads (-1: they are held by the copy alone)
+    int64_t safe_from = 0;   // positions from here on are in pages the slot no longer shares with the copy
   };
+  // The slot lets its pages go (release, a fresh sequence) or gives back the ones past `from` (trim): a write-ahead copy that still reads them
+  // holds them back from now on, as any save does (the real model's hold). A trim leaves the page the cut falls in shared.
+  void release_saves_locked(int s, bool all, int64_t from = 0) {
+    for (auto &[k, sv] : saves_) {
+      if (sv.slot != s) continue;
+      if (all) {
+        if (sv.keep) {
+          sv.keep = false;
+          sv.pinned = pool_ > 0 ? up(sv.tokens) : 0;
+          pinned_total_ += sv.pinned;
+        }
+        sv.slot = -1;
+      } else {
+        sv.safe_from = std::min(sv.safe_from, up(from));
+      }
+    }
+  }
+  // a row is written at position `at` of slot s: into a page a copy of the slot still reads?
+  void note_write_locked(int s, int64_t at) {
+    for (const auto &[k, sv] : saves_)
+      if (sv.slot == s && !sv.dropped && at < std::min(sv.tokens, sv.safe_from)) ++copy_races_;
+  }
   void poll_locked() {
     for (auto it = saves_.begin(); it != saves_.end();) {
       Save &sv = it->second;
@@ -435,7 +498,9 @@ class SpillModel final : public core::StepModel {
   mutable int not_ready_ = 0, ready_asks_ = 0;
   bool async_ = false, ram_ = false, xchg_ = false;
   mutable core::ExpertExchangeInfo xr_;
-  int delay_polls_ = 0, async_saves_ = 0, bad_reads_ = 0;
+  int delay_polls_ = 0, async_saves_ = 0, bad_reads_ = 0, copy_races_ = 0, keep_saves_ = 0;
+  std::vector<int32_t> restored_snap_;
+  int64_t restored_kv_tokens_ = -1;
   int64_t pinned_total_ = 0;
   std::map<uint64_t, Save> saves_;
 };
@@ -713,12 +778,14 @@ void test_async_inflight() {
 // requests' worth, 3 Tier-2 records. Every answer must be the reference answer.
 // Returns whether the run covered what it is for (preemptions and Tier-2 reloads both happened): the schedule depends on
 // thread timing, so main() runs it again (another seed, up to 3 times) when it did not; every run's answers are checked.
-bool test_soak(int attempt, bool async = false) {
+bool test_soak(int attempt, bool async = false, const char *policy = "evict") {
+  const std::string pol = policy;
   TmpDir dir;
   const int slots = 4;
   SpillModel fm(slots, 4096, 1536);
   if (async) fm.set_async(true, 3);  // every image in flight for 3 loops, its pages held back and returned 128 tokens a loop
   core::BatchConfig bc = cfg(dir.path, 3);
+  bc.store_policy = pol;  // evict: today's copy at eviction and preemption; fast: none; ahead: a copy of a parked sequence from its 2nd request
   core::BatchEngine e(fm, bc);
   Collect sink;
   e.start(&sink);
@@ -843,20 +910,265 @@ bool test_soak(int attempt, bool async = false) {
                                                                     std::to_string(st.kv_capacity_errors) + " failures)");
   expect(fm.bad_tokens() == 0, "soak: every prefilled row was a prompt token (" + std::to_string(fm.bad_tokens()) + " were not)");
   expect(fm.unreserved_writes() == 0, "soak: nothing was written past a slot's reserved pages (" + std::to_string(fm.unreserved_writes()) + ")");
-  expect(st.kv_offload_store_size.count > 0 && st.kv_offload_load_size.count > 0 && st.kv_offload_io.store_bytes > 0 && st.kv_offload_io.load_bytes > 0 &&
-             st.kv_offload_io.tier_write_bytes >= st.kv_offload_io.store_bytes,
-         "soak: KV page images moved the store and load histograms and the transfer counters");
+  if (pol == "fast") {  // nothing is ever copied, so nothing is waited for or reloaded
+    expect(st.spill_saves == 0 && st.spill_restores == 0 && st.store_copies_ahead == 0 && st.store_copies_evict == 0 && st.kv_offload_io.save_wait_s == 0.0,
+           "soak fast: no copy, no reload and no wait for a save (" + std::to_string(st.spill_saves) + " saves, " + std::to_string(st.spill_restores) + " reloads)");
+    expect(st.evictions_without_copy > 0 && st.evictions_with_copy == 0, "soak fast: every eviction dropped its sequence with no copy (" +
+                                                                              std::to_string(st.evictions_without_copy) + " evictions)");
+  } else if (pol == "ahead") {  // the copies are few and a run may reload none: the load side is checked when a reload happened
+    expect(st.kv_offload_store_size.count > 0 && st.kv_offload_io.store_bytes > 0 && st.kv_offload_io.tier_write_bytes >= st.kv_offload_io.store_bytes &&
+               (st.spill_restores == 0 || (st.kv_offload_load_size.count > 0 && st.kv_offload_io.load_bytes > 0)),
+           "soak ahead: KV page images moved the store histogram and the transfer counters, and a reload the load side");
+  } else {
+    expect(st.kv_offload_store_size.count > 0 && st.kv_offload_load_size.count > 0 && st.kv_offload_io.store_bytes > 0 && st.kv_offload_io.load_bytes > 0 &&
+               st.kv_offload_io.tier_write_bytes >= st.kv_offload_io.store_bytes,
+           "soak: KV page images moved the store and load histograms and the transfer counters");
+  }
+  if (pol == "ahead") {
+    expect(st.store_copies_ahead > 0 && st.store_copies_evict == 0 && st.store_copies_ahead == st.spill_saves,
+           "soak ahead: every copy was a write-ahead copy of a parked sequence, none at eviction (" + std::to_string(st.store_copies_ahead) + " copies)");
+    expect(fm.copy_races() == 0, "soak ahead: nothing was written into pages a write-ahead copy still read (" + std::to_string(fm.copy_races()) + ")");
+  }
   if (async) {
     expect(fm.async_saves() > 0, "async soak: the evictions and preemptions went through kv_spill_async (" + std::to_string(fm.async_saves()) + ")");
     expect(fm.bad_reads() == 0, "async soak: no record was read while it was in flight (" + std::to_string(fm.bad_reads()) + ")");
     std::printf("[INFO] async soak: %d images copied in the background, the scheduler waited %.4f s for pages a save held\n", fm.async_saves(),
                 st.kv_offload_io.save_wait_s);
   }
-  const bool covered = st.preemptions > 0&& st.spill_saves > 3 && st.spill_restores > 0 && st.prefix_hits + st.external_prefix_hits > 0;
-  std::printf("[%s] soak%s (run %d): %llu preemptions, %llu Tier-2 saves, %llu reloads, %llu RAM prefix-cache tokens\n", covered ? "PASS" : "INFO", async ? " (async saves)" : "",
-              attempt + 1, static_cast<unsigned long long>(st.preemptions), static_cast<unsigned long long>(st.spill_saves),
+  const bool covered = pol == "fast" ? st.preemptions > 0 && st.evictions_without_copy > 3 && st.prefix_hits > 0
+                                      : st.preemptions > 0 && st.spill_saves > 3 && st.spill_restores > 0 && st.prefix_hits + st.external_prefix_hits > 0;
+  std::printf("[%s] soak %s%s (run %d): %llu preemptions, %llu Tier-2 saves, %llu reloads, %llu RAM prefix-cache tokens\n", covered ? "PASS" : "INFO", policy,
+              async ? " (async saves)" : "", attempt + 1, static_cast<unsigned long long>(st.preemptions), static_cast<unsigned long long>(st.spill_saves),
               static_cast<unsigned long long>(st.spill_restores), static_cast<unsigned long long>(st.prefix_hits));
   return covered;
+}
+
+// ---- the store policy (BatchConfig::store_policy / store_after_requests; kv.set store_policy, store_after_requests) ----
+
+core::BatchConfig cfg_store(const std::string &dir, int records, const char *policy, int after = 2) {
+  core::BatchConfig bc = cfg(dir, records);
+  bc.store_policy = policy;
+  bc.store_after_requests = after;
+  return bc;
+}
+
+// a conversation's next request: its prompt, the reply it got, five new tokens
+std::vector<int32_t> turn_of(const std::vector<int32_t> &prompt, const Got &g) {
+  std::vector<int32_t> t = prompt;
+  t.insert(t.end(), g.toks.begin(), g.toks.end());
+  for (int k = 0; k < 5; ++k) t.push_back(static_cast<int32_t>(20 + k));
+  return t;
+}
+
+core::CtlResult kv_set(core::BatchEngine &e, const char *key, core::CtlValue v) {
+  core::CtlArgs a;
+  a.emplace_back(key, std::move(v));
+  return e.runtime_set("kv.set", a);
+}
+
+// K1. A one-shot prompt is never copied: under ahead with N = 2 the first request of a sequence parks without a write, and when it is
+// evicted later the tier holds nothing of it (counted as an eviction without a copy).
+void test_store_one_shot() {
+  TmpDir dir;
+  SpillModel fm(2, 4096, 0);
+  fm.set_async(true, 2);
+  core::BatchEngine e(fm, cfg_store(dir.path, 8, "ahead"));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto PA = prompt_of(100, 1, 61), PB = prompt_of(100, 2, 62), PC = prompt_of(100, 3, 63);
+  const Got a = run_one(e, sink, 1, PA, out_n);
+  run_one(e, sink, 2, PB, out_n);
+  run_one(e, sink, 3, PC, out_n);  // 2 slots: A's slot is evicted for C
+  const auto s1 = e.stats();
+  e.stop();
+  expect(a.toks == reference(PA, out_n), "store one-shot: A answers as the reference");
+  expect(s1.spill_saves == 0 && fm.async_saves() == 0 && fm.records() == 0, "store one-shot: nothing was copied (" + std::to_string(s1.spill_saves) + " saves, " +
+                                                                                 std::to_string(fm.records()) + " records)");
+  expect(s1.store_skipped_one_shot >= 2, "store one-shot: the parked one-shot sequences were counted as skipped (" + std::to_string(s1.store_skipped_one_shot) + ")");
+  expect(s1.evictions_without_copy >= 1 && s1.evictions_with_copy == 0, "store one-shot: A's eviction found no copy (" + std::to_string(s1.evictions_without_copy) + " without, " +
+                                                                           std::to_string(s1.evictions_with_copy) + " with)");
+  expect(s1.store_policy == "ahead" && s1.store_after_requests == 2, "store one-shot: the stats name the policy");
+}
+
+// K2. The 2nd request of a sequence triggers the write-ahead copy, the 3rd replaces it, and the copy is made off the engine thread with the
+// slot's pages kept: the next request continues from the slot as before and never waits for it.
+void test_store_ahead_second_request() {
+  TmpDir dir;
+  SpillModel fm(3, 4096, 3 * 4096);
+  fm.set_async(true, 3);
+  core::BatchEngine e(fm, cfg_store(dir.path, 8, "ahead"));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto P1 = prompt_of(100, 1, 71);
+  const Got g1 = run_one(e, sink, 1, P1, out_n);
+  const auto s1 = e.stats();
+  const auto P2 = turn_of(P1, g1);
+  const Got g2 = run_one(e, sink, 2, P2, out_n);
+  const auto s2 = e.stats();
+  const int kept2 = fm.keep_saves();
+  const auto P3 = turn_of(P2, g2);
+  const Got g3 = run_one(e, sink, 3, P3, out_n);  // its loops drive the 2nd copy's commit
+  const auto s3 = e.stats();
+  const Got g4 = run_one(e, sink, 4, turn_of(P3, g3), out_n);  // ... and the 3rd's
+  const auto s4 = e.stats();
+  e.stop();
+  expect(g1.toks == reference(P1, out_n) && g2.toks == reference(P2, out_n) && g3.toks == reference(P3, out_n), "store ahead: every request answers as a cold prefill would");
+  expect(s1.spill_saves == 0 && s1.store_skipped_one_shot == 1, "store ahead: the 1st request is not copied (skipped " + std::to_string(s1.store_skipped_one_shot) + ")");
+  expect(g2.cached == static_cast<int32_t>(P1.size()), "store ahead: the 2nd request continued from the 1st's state (cached " + std::to_string(g2.cached) + ")");
+  expect(s2.spill_saves == 1 && s2.store_copies_ahead == 1 && s2.store_copies_evict == 0 && kept2 == 1,
+         "store ahead: the 2nd request's park made one write-ahead copy, the pages kept (" + std::to_string(s2.spill_saves) + " saves, " + std::to_string(kept2) + " kept)");
+  expect(s3.store_copies_ahead == 2 && s4.store_copies_ahead == 3 && s4.store_copies_evict == 0, "store ahead: the 3rd and 4th requests were copied too (" +
+                                                                                                     std::to_string(s4.store_copies_ahead) + " copies)");
+  expect(g3.cached == static_cast<int32_t>(P2.size()) && g4.cached > g3.cached, "store ahead: later requests continue from the slot, not from the copy (cached " + std::to_string(g3.cached) +
+                                                                                    ", " + std::to_string(g4.cached) + ")");
+  expect(s4.kv_offload_io.save_wait_s == 0.0 && s4.spill_restores == 0, "store ahead: no request waited for a copy and none reloaded one (the slot still held its state)");
+  expect(fm.records() <= 2 && fm.copy_races() == 0 && fm.bad_reads() == 0, "store ahead: a sequence's newer copy replaced its older one (" + std::to_string(fm.records()) +
+                                                                          " records), no write into pages a copy read (" + std::to_string(fm.copy_races()) + ")");
+}
+
+// K2b. A request that continues in place from a snapshot below where the copy stands writes into pages the copy still reads: it waits for that
+// copy alone (the other request keeps stepping) and its answer is a cold prefill's.
+void test_store_ahead_rollback_waits() {
+  TmpDir dir;
+  SpillModel fm(3, 4096, 3 * 4096);
+  fm.set_async(true, 40);  // the copy is in flight for 40 loops
+  core::BatchEngine e(fm, cfg_store(dir.path, 8, "ahead"));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto P1 = prompt_of(100, 1, 81), PF = prompt_of(60, 5, 85);
+  const Got g1 = run_one(e, sink, 1, P1, out_n);
+  const auto P2 = turn_of(P1, g1);
+  run_one(e, sink, 2, P2, out_n);  // the 2nd request: a copy at 100 + out + 5 tokens, in flight
+  auto P3 = P1;  // an edit of the conversation: P1's tokens, then others: it continues from the snapshot at 100, below the copy
+  for (int k = 0; k < 20; ++k) P3.push_back(static_cast<int32_t>(30 + (k + g1.toks[0]) % 7));
+  if (P3.size() > P1.size() && !g1.toks.empty() && P3[P1.size()] == g1.toks[0]) P3[P1.size()] = static_cast<int32_t>(g1.toks[0] == 40 ? 41 : 40);
+  e.submit(6, PF, greedy(300));  // keeps the engine stepping while the edit waits
+  e.submit(3, P3, greedy(out_n));
+  const bool done = sink.wait_all({3, 6}, 30);
+  const auto s = e.stats();
+  e.stop();
+  Got g3, f;
+  {
+    std::lock_guard<std::mutex> lk(sink.mu);
+    g3 = sink.by[3];
+    f = sink.by[6];
+  }
+  expect(done, "store ahead rollback: both requests finish");
+  expect(g3.toks == reference(P3, out_n) && f.toks == reference(PF, 300), "store ahead rollback: both answer as a cold prefill would");
+  expect(fm.copy_races() == 0, "store ahead rollback: the edit wrote into no page the copy still read (" + std::to_string(fm.copy_races()) + ")");
+  expect(g3.facts && g3.facts->save_defers >= 1, "store ahead rollback: the edit waited for the copy of its own slot (" + std::to_string(g3.facts ? g3.facts->save_defers : 0) + " deferrals)");
+  expect(s.kv_state_retries == 0 && fm.bad_tokens() == 0, "store ahead rollback: the model never refused a call");
+}
+
+// K3. fast never copies at eviction and never waits: the evicted sequence is prefilled again on its next request; its eviction counts without a copy.
+void test_store_fast() {
+  TmpDir dir;
+  SpillModel fm(3, 4096, 3 * 4096);
+  fm.set_async(true, 150);
+  core::BatchEngine e(fm, cfg_store(dir.path, 8, "fast"));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto PA = prompt_of(100, 1, 91), PB = prompt_of(100, 2, 92), PC = prompt_of(100, 3, 93), PD = prompt_of(100, 4, 94);
+  const Got a = run_one(e, sink, 1, PA, out_n);
+  const Got a2 = run_one(e, sink, 5, turn_of(PA, a), out_n);  // a 2nd request: fast copies nothing at any request count
+  run_one(e, sink, 2, PB, out_n);
+  run_one(e, sink, 3, PC, out_n);
+  run_one(e, sink, 4, PD, out_n);  // 3 slots: A's slot is evicted for D
+  const auto PE = turn_of(turn_of(PA, a), a2);
+  const auto s0 = e.stats();
+  const Got g = run_one(e, sink, 6, PE, out_n);
+  const auto s1 = e.stats();
+  e.stop();
+  expect(fm.async_saves() == 0 && s1.spill_saves == 0 && fm.records() == 0, "store fast: nothing was copied at any point (" + std::to_string(s1.spill_saves) + " saves)");
+  expect(s1.evictions_without_copy >= 1 && s1.evictions_with_copy == 0, "store fast: A's eviction dropped it with no copy (" + std::to_string(s1.evictions_without_copy) + ")");
+  expect(s1.kv_offload_io.save_wait_s == 0.0 && g.facts && g.facts->save_waits == 0 && s1.store_policy == "fast", "store fast: the scheduler never waited for a save");
+  expect(g.toks == reference(PE, out_n) && g.cached == 0 && s1.spill_restores == s0.spill_restores, "store fast: A's next request is a whole prefill and answers as the reference (cached " +
+                                                                                                       std::to_string(g.cached) + ")");
+}
+
+// K4. A reload of an ahead copy gives the state an eviction-time copy gives: the same snapshot, the same KV positions, the same continuation
+// point and answer. The same conversation runs under evict (copy at eviction) and under ahead (copy at the 2nd request's park, then fast at
+// eviction, switched live), and both reload on A's 3rd request.
+struct Reload {
+  Got g;
+  std::vector<int32_t> snap;
+  int64_t kv_tokens = -1;
+  core::Stats st;
+  std::vector<int32_t> prompt;
+};
+Reload run_reload(const char *policy) {
+  TmpDir dir;
+  SpillModel fm(2, 4096, 2 * 4096);  // a shared pool: the records carry a KV image as well as a snapshot
+  fm.set_ram(true);
+  fm.set_async(true, 2);
+  core::BatchEngine e(fm, cfg_store(dir.path, 8, policy));
+  Collect sink;
+  e.start(&sink);
+  const int out_n = 20;
+  const auto P1 = prompt_of(100, 1, 101), PB = prompt_of(100, 2, 102), PC = prompt_of(100, 3, 103);
+  const Got g1 = run_one(e, sink, 1, P1, out_n);
+  const auto P2 = turn_of(P1, g1);
+  const Got g2 = run_one(e, sink, 2, P2, out_n);
+  run_one(e, sink, 5, prompt_of(60, 6, 104), 4);  // its loops commit the copy in flight
+  if (std::string(policy) == "ahead") {
+    const core::CtlResult r = kv_set(e, "store_policy", core::CtlValue::text("fast"));  // from here on an eviction copies nothing
+    expect(r.ok && e.stats().store_policy == "fast", "store reload: kv.set store_policy fast while serving");
+  }
+  run_one(e, sink, 3, PB, out_n);
+  run_one(e, sink, 4, PC, out_n);  // 2 slots: A's slot is evicted
+  Reload out;
+  out.prompt = turn_of(P2, g2);
+  out.g = run_one(e, sink, 6, out.prompt, out_n);
+  out.st = e.stats();
+  e.stop();
+  out.snap = fm.restored_snapshot();
+  out.kv_tokens = fm.restored_kv_tokens();
+  return out;
+}
+
+void test_store_reload_identical() {
+  const Reload ev = run_reload("evict"), ah = run_reload("ahead");
+  for (const Reload *r : {&ev, &ah}) {
+    const char *w = r == &ev ? "evict" : "ahead";
+    expect(r->g.toks == reference(r->prompt, 20), std::string("store reload (") + w + "): A's 3rd request answers as a cold prefill would");
+    expect(r->st.spill_restores == 1 && r->g.cached > 0, std::string("store reload (") + w + "): it reloaded A's copy (cached " + std::to_string(r->g.cached) + ")");
+  }
+  expect(ev.g.cached == ah.g.cached, "store reload: the same continuation point under both (" + std::to_string(ev.g.cached) + ", " + std::to_string(ah.g.cached) + ")");
+  expect(!ev.snap.empty() && ev.snap == ah.snap && ev.kv_tokens == ah.kv_tokens && ev.kv_tokens > 0,
+         "store reload: the restored snapshot and the KV positions read back are the same as under an eviction-time copy (" + std::to_string(ev.snap.size()) + " tokens, " +
+             std::to_string(ev.kv_tokens) + " KV positions)");
+  expect(ev.g.toks == ah.g.toks, "store reload: the same answer");
+  expect(ev.st.store_copies_evict >= 1 && ev.st.store_copies_ahead == 0, "store reload: the eviction-time run copied at eviction (" + std::to_string(ev.st.store_copies_evict) + ")");
+  expect(ah.st.store_copies_ahead >= 1 && ah.st.store_copies_evict == 0 && ah.st.evictions_with_copy >= 1,
+         "store reload: the ahead run copied while parked, and A's eviction found the copy in the tier (" + std::to_string(ah.st.evictions_with_copy) + " evictions with a copy)");
+}
+
+// K5. The runtime switch: store_policy and store_after_requests move live, are listed in the schema, and refuse a bad value.
+void test_store_runtime_keys() {
+  TmpDir dir;
+  SpillModel fm(2, 4096, 0);
+  core::BatchEngine e(fm, cfg_store(dir.path, 8, "fast"));
+  Collect sink;
+  e.start(&sink);
+  bool schema_policy = false, schema_after = false;
+  for (const auto &p : e.runtime_params()) {
+    if (p.name == "kv.store_policy") schema_policy = p.live && p.value.s == "fast";
+    if (p.name == "kv.store_after_requests") schema_after = p.live && p.value.num() == 2;
+  }
+  expect(schema_policy && schema_after, "store keys: both are in the schema, live, at their boot values");
+  for (const char *pol : {"ahead", "evict", "fast"}) {
+    const core::CtlResult r = kv_set(e, "store_policy", core::CtlValue::text(pol));
+    expect(r.ok && e.stats().store_policy == pol, std::string("store keys: store_policy ") + pol);
+  }
+  const core::CtlResult r3 = kv_set(e, "store_after_requests", core::CtlValue::integer(3));
+  expect(r3.ok && e.stats().store_after_requests == 3, "store keys: store_after_requests 3");
+  expect(kv_set(e, "store_policy", core::CtlValue::text("always")).invalid && kv_set(e, "store_after_requests", core::CtlValue::integer(0)).invalid,
+         "store keys: an unknown policy and a count below 1 are invalid");
+  e.stop();
 }
 
 }  // namespace
@@ -874,6 +1186,18 @@ int main() {
     bool covered_async = false;
     for (int attempt = 0; attempt < 3 && !covered_async; ++attempt) covered_async = test_soak(attempt, true);
     expect(covered_async, "async soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened with the saves off the engine thread (up to 3 runs)");
+    // the store policy
+    test_store_one_shot();
+    test_store_ahead_second_request();
+    test_store_ahead_rollback_waits();
+    test_store_fast();
+    test_store_reload_identical();
+    test_store_runtime_keys();
+    bool covered_fast = false, covered_ahead = false;
+    for (int attempt = 0; attempt < 3 && !covered_fast; ++attempt) covered_fast = test_soak(attempt, false, "fast");
+    expect(covered_fast, "soak fast: preemptions and evictions happened with no copy at all (up to 3 runs)");
+    for (int attempt = 0; attempt < 3 && !covered_ahead; ++attempt) covered_ahead = test_soak(attempt, true, "ahead");
+    expect(covered_ahead, "soak ahead: preemptions, write-ahead copies and reloads happened with the copies off the engine thread (up to 3 runs)");
   } catch (const std::exception &ex) {
     std::printf("[FAIL] exception: %s\n", ex.what());
     ++g_failures;

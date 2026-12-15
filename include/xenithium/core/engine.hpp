@@ -320,6 +320,13 @@ struct Stats {
   BasicHistogram<kOffloadSizeBounds> kv_offload_store_size, kv_offload_load_size;  // bytes per save / per reload
   uint64_t spill_saves = 0, spill_restores = 0;  // records written / reloaded onto a slot (a reload that continues a request)
   uint64_t spill_queries = 0, spill_hits = 0;    // placements that consulted the tier (chunk queries) / that it served (chunk hits)
+  // The kv store policy (BatchConfig::store_policy, kv.set store_policy / store_after_requests): what it is now, the copies it made by when
+  // (a write-ahead copy of a parked sequence / a copy at eviction or preemption), the parked sequences it left uncopied because they had
+  // served fewer than store_after_requests requests, and the sequences whose GPU state was dropped with / without a copy in the tier.
+  std::string store_policy;
+  int store_after_requests = 0;
+  uint64_t store_copies_ahead = 0, store_copies_evict = 0, store_skipped_one_shot = 0;
+  uint64_t evictions_with_copy = 0, evictions_without_copy = 0;
   uint64_t external_prefix_queries = 0, external_prefix_hits = 0;  // prompt tokens the tier was asked about / continued from it
   uint64_t spill_evictions = 0;  // records the store's byte cap or record bound removed
   uint64_t spill_bytes = 0;      // payload bytes the directory holds now (the file-system tier)
