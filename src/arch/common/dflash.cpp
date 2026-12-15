@@ -1030,6 +1030,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     // per-pass input is in the pinned words / device records.
     const GraphKey key{ns, ctx_rows, block_rows, ctx_row0, par_, tree};
     auto it = graphs_.find(key);
+    bool eager = false;
     if (it == graphs_.end()) {
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
       // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass waits for
@@ -1039,47 +1040,89 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
         return util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
       }();
-      while (graphs_.size() >= cap) {
+      const auto evict_lru = [&] {
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
           if (g->second.used < lru->second.used) lru = g;
         trail_.evicted(core::GraphKind::drafter, lru->first);
         graphs_.erase(lru);
-        if (graphs_evicted_++ == 0)
+        ++graphs_evicted_;
+      };
+      while (graphs_.size() >= cap) {
+        evict_lru();
+        if (graphs_evicted_ == 1)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
+      }
+      // Room: on a card with no VRAM left (a TP2 pool at --gpu-memory-utilization 1.0 leaves ~0.09 GiB) a recording that
+      // finds none fails with UR_RESULT_ERROR_OUT_OF_RESOURCES. A destroyed graph's memory goes back to the driver's pool,
+      // which the next recording reuses, so below the room the new graph replaces the least recently used one.
+      if (room_probe_ && !graphs_.empty()) {
+        const double f = room_probe_();
+        if (core::graphs_to_drop_for_room(f, kRoomMiB, graphs_.size()) > 0) {
+          evict_lru();
+          if (!room_logged_++)
+            std::fprintf(stderr, "dflash: below %.0f MiB of free VRAM on the tighter card (%.0f) with %zu pass graphs: new graphs now replace the least recently used\n",
+                         kRoomMiB, f, graphs_.size() + 1);
+        }
       }
       namespace sx = sycl::ext::oneapi::experimental;
       const auto tr = std::chrono::steady_clock::now();
-      std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
-      for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
-      const int p0 = par_;
-      for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
-      try {
-        submit(ns, ctx_rows, block_rows, ctx_row0, tree);
-      } catch (...) {
+      const auto record = [&]() -> Graph {
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+        for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
+        const int p0 = par_;
+        for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
+        try {
+          submit(ns, ctx_rows, block_rows, ctx_row0, tree);
+        } catch (...) {
+          for (size_t c = 0; c < C; ++c) {
+            try { g[c].end_recording(); } catch (...) {}
+          }
+          par_ = p0;
+          throw;
+        }
         for (size_t c = 0; c < C; ++c) g[c].end_recording();
+        Graph e;
+        e.end_par = par_;
         par_ = p0;
-        throw;
+        for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
+        return e;
+      };
+      // A failed recording (the driver out of resources) drops every pass graph and tries once more; a second failure
+      // runs this pass without a graph, as the model's own step graphs do (Model::run_graph).
+      auto rec = core::record_with_room<Graph>(record, [&] {
+        for (const auto &kv : graphs_) trail_.evicted(core::GraphKind::drafter, kv.first);
+        graphs_evicted_ += static_cast<int>(graphs_.size());
+        graphs_.clear();
+      }, [&](const char *what) {
+        if (graphs_eager_++ == 0) std::fprintf(stderr, "dflash: a pass graph recording failed twice (%s); this pass runs without a graph\n", what);
+      });
+      if (rec) {
+        it = graphs_.emplace(key, std::move(*rec)).first;
+        trail_.recorded(core::GraphKind::drafter, key);
+        ++graphs_n_;
+        graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+      } else {
+        eager = true;
       }
-      for (size_t c = 0; c < C; ++c) g[c].end_recording();
-      Graph e;
-      e.end_par = par_;
-      par_ = p0;
-      for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
-      it = graphs_.emplace(key, std::move(e)).first;
-      trail_.recorded(core::GraphKind::drafter, key);
-      ++graphs_n_;
-      graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
     }
-    it->second.used = ++graph_tick_;
-    // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
-    pass_ev_.resize(C);
-    for (size_t c = 0; c < C; ++c) pass_ev_[c] = fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
-    par_ = it->second.end_par;
-    // The graphs' ends, not the queues': card 0's graph ends with the copies of the drafts and their keys into the
-    // pinned words (read below), and every card's graph holds its readers of the pinned words.
-    for (sycl::event &e : pass_ev_) e.wait_and_throw();
-    for (size_t c = 0; c < C && drain; ++c) fab_.compute(c).wait_and_throw();
+    if (eager) {
+      // the same launches on the queues, in the order a graph holds them; the pass ends with both queues drained
+      for (sycl::event &e : pass_ev_) e.wait();
+      pass_ev_.clear();
+      submit(ns, ctx_rows, block_rows, ctx_row0, tree);
+      for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
+    } else {
+      it->second.used = ++graph_tick_;
+      // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
+      pass_ev_.resize(C);
+      for (size_t c = 0; c < C; ++c) pass_ev_[c] = fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
+      par_ = it->second.end_par;
+      // The graphs' ends, not the queues': card 0's graph ends with the copies of the drafts and their keys into the
+      // pinned words (read below), and every card's graph holds its readers of the pinned words.
+      for (sycl::event &e : pass_ev_) e.wait_and_throw();
+      for (size_t c = 0; c < C && drain; ++c) fab_.compute(c).wait_and_throw();
+    }
   }
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));

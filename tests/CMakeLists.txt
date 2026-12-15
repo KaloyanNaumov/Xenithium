@@ -18,6 +18,7 @@ xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
 xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(graph-room-host)  # the graph cache room policy and the recording fallback (a failed recording drops all, retries once, then the pass runs without a graph), no card
 xenithium_test(kv-sizing LIBS xenithium_model xenithium_rt)  # the extensible KV pool: sizing under --gpu-memory-utilization from scripted free memory, the override, the usage accounting, vLLM's boot line and vllm:cache_config_info, the virtual memory region (host backend), the page pool growing in place
 xenithium_test(kv-resize-host TIMEOUT 120 LIBS xenithium_serve xenithium_model xenithium_rt)  # the extensible KV pool the vLLM way: util 1.0 sizing on a TP2 card (KV lending is not an input), the resize plan, KvPages::shrink, VmmRegion::release over whole chunks, the lend layout cut again for a moved pool, the grow / shrink protocol over the real pieces, BatchEngine::kv_resize between steps over a stub model with a real page pool
 # the vision tower on the host CPU (--vision-tower host): oneDNN's CPU engine, fp32, against the exact tower and the cards' bf16 pipeline. oneDNN here

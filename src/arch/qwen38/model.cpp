@@ -849,6 +849,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       tg.lm.push_back(lm);
     }
     dflash_ = std::make_unique<arch::DFlash>(fab, opt.dflash_dir, dir, tg, cap_, dop);
+    dflash_->set_room_probe([this] { return vram_free_mib(); });  // the pass graphs give way below the room, as the step graphs do
     // a feature of target layer t is captured after the attention mixer of layer t + 1 - shift (the mixer combines the
     // pending MoE block of the layer before it into the multi-stream residual: the completed output of that layer)
     df_feat_at_.assign(static_cast<size_t>(L), -1);
