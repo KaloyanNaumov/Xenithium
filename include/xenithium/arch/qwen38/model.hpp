@@ -91,6 +91,9 @@ inline constexpr int kDenseReadAhead = 16;
 inline constexpr int kExpertPackThreads = 8;
 // The VRAM a first-use graph recording keeps free on the tighter card (graph_room)
 inline constexpr double kGraphRoomMiB = 64;
+// The free VRAM the tighter card keeps while serving (Kal, 2026-12-15: 96 MiB): below it a new graph, the model's or the
+// drafter's, replaces the least recently used one instead of growing the set. At the boot the same floor is kGraphRoomMiB + 32.
+inline constexpr double kRunFreeFloorMiB = 96;
 // Below the room a new graph first costs kGraphRoomEvict others, so the driver's pool gains a graph's memory of slack
 // per recording, until the population is kGraphKeepNum / kGraphKeepDen of what it was when the room ran out (at least
 // kGraphKeepMin); from there it is held: one out per new graph.

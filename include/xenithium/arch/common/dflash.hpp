@@ -287,7 +287,7 @@ class DFlash {
   // The free VRAM of the tighter card in MiB (< 0 unknown). Below kRoomMiB a new pass graph replaces the least recently
   // used one instead of growing the set, so a card the KV pool filled still has what a recording needs.
   void set_room_probe(std::function<double()> f) { room_probe_ = std::move(f); }
-  static constexpr double kRoomMiB = 64;
+  static constexpr double kRoomMiB = 96;  // kRunFreeFloorMiB (qwen38/model.hpp)
   void clear_stages() {
     for (double &x : stage_ms_) x = 0;
     stage_passes_ = 0;

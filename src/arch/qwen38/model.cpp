@@ -2708,7 +2708,7 @@ int Model::graphs_alive() const {
 }
 
 int Model::graph_room(bool all) {
-  constexpr double kRoom = kGraphRoomMiB;
+  constexpr double kRoom = kRunFreeFloorMiB;
   const double f0 = vram_free_mib();
   if (!all && (f0 < 0 || f0 >= kRoom)) return 0;
   // A destroyed graph's memory goes back to the driver's pool, which the next recording reuses, not to what sysman
