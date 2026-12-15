@@ -283,6 +283,11 @@ class DFlash {
   int graphs_evicted() const { return graphs_evicted_; }                // the least recently used, dropped at the cap
   const core::GraphCounts &graph_counts() const { return trail_.counts(core::GraphKind::drafter); }  // recorded / evicted / re-recorded / held
   double graphs_ms() const { return graphs_ms_; }                     // their recording time in all
+  int graphs_eager() const { return graphs_eager_; }                  // passes run without a graph (two recordings failed)
+  // The free VRAM of the tighter card in MiB (< 0 unknown). Below kRoomMiB a new pass graph replaces the least recently
+  // used one instead of growing the set, so a card the KV pool filled still has what a recording needs.
+  void set_room_probe(std::function<double()> f) { room_probe_ = std::move(f); }
+  static constexpr double kRoomMiB = 64;
   void clear_stages() {
     for (double &x : stage_ms_) x = 0;
     stage_passes_ = 0;
@@ -401,7 +406,8 @@ class DFlash {
   // with DFlashOptions::profile, whose passes end with the queues drained.
   std::vector<sycl::event> pass_ev_;
   uint64_t graph_tick_ = 0;
-  int graphs_n_ = 0, graphs_evicted_ = 0;
+  int graphs_n_ = 0, graphs_evicted_ = 0, graphs_eager_ = 0, room_logged_ = 0;
+  std::function<double()> room_probe_;
   double graphs_ms_ = 0;
   void submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree = 0);
   double stage_ms_[kStages] = {};

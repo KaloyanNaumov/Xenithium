@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <optional>
 #include <set>
 
 namespace xenithium::core {
@@ -61,5 +63,31 @@ class GraphTrail {
   GraphCounts n_[kGraphKinds];
   std::set<Key> gone_[kGraphKinds];
 };
+
+// A card the KV pool filled has no VRAM for a recording: one that finds none fails (level_zero
+// UR_RESULT_ERROR_OUT_OF_RESOURCES) and, uncaught, ends the engine. Below `room_mib` of free VRAM on the tighter card
+// (free_mib < 0: unknown, nothing to judge) a new graph replaces one held: a destroyed graph's memory goes back to the
+// driver's pool, which the next recording reuses. Returns how many to drop first (0 or 1; never the last one's absence).
+inline size_t graphs_to_drop_for_room(double free_mib, double room_mib, size_t held) {
+  return free_mib >= 0 && free_mib < room_mib && held > 0 ? 1 : 0;
+}
+
+// Record a graph; when the recording fails, drop every held graph (`drop_all`) and try once more; when that fails too,
+// `on_fail(what)` and an empty result: the caller runs the work without a graph. Only std::exception is caught (a
+// sycl::exception is one); the retry has the whole pool the dropped graphs held.
+template <class Entry, class Record, class DropAll, class OnFail>
+std::optional<Entry> record_with_room(Record &&record, DropAll &&drop_all, OnFail &&on_fail) {
+  try {
+    return record();
+  } catch (const std::exception &) {
+    drop_all();
+  }
+  try {
+    return record();
+  } catch (const std::exception &y) {
+    on_fail(y.what());
+    return std::nullopt;
+  }
+}
 
 }  // namespace xenithium::core
