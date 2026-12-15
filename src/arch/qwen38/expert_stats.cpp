@@ -123,6 +123,15 @@ std::string Model::expert_stats_note(double step_ms, uint64_t tokens) {
   std::string out = "experts:";
   if (a.steps > 0) out += xs_decode_note(a, step_ms, tokens, dt);
   if (a.pf_calls > 0) out += xs_prompt_note(a);
+  if (host_acc_.steps > 0) {  // where the host side of a decode step goes (ms a step); the step minus these is the engine loop
+    const HostAcc h = host_acc_;
+    host_acc_ = {};
+    const double n = static_cast<double>(h.steps);
+    const double sum = (h.prep + h.submit + h.wait + h.tick_ranking + h.tick_exchange + h.tick_cache) / n;  // ple is inside wait
+    out += std::format("; host a step ({} steps): prep {:.3f}, submit {:.3f}, ple read {:.3f} (inside wait), wait {:.3f}, ticks: ranking {:.3f}, "
+                       "exchange {:.3f}, cache {:.3f}; model call {:.3f} of the {:.2f} ms median step",
+                       h.steps, h.prep / n, h.submit / n, h.ple / n, h.wait / n, h.tick_ranking / n, h.tick_exchange / n, h.tick_cache / n, sum, step_ms);
+  }
   if (xc_) out += std::format("; cache {} / {}, {} moved, {} let go to lending", xc_->used(), xc_->slots(), xc_st_.moves, xc_st_.released);
   if (xpn_) out += std::format("; exchange {} moved", x_st_.swaps);
   return out;

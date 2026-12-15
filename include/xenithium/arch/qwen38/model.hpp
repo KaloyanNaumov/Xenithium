@@ -526,6 +526,14 @@ struct StepTimes {
   double record = 0;    // recording + finalizing a new graph (first use of a shape), ms
 };
 
+// The host side of verify_batch summed over the log interval (ms; XEN_EXPERT_STATS prints the per-step means): the
+// work before the submission (ids, records), the submission, the PLE read, the wait after the submission, and the three
+// between-step ticks (ranking save + load measure, expert exchange, decode expert cache).
+struct HostAcc {
+  uint64_t steps = 0;
+  double prep = 0, submit = 0, ple = 0, wait = 0, tick_ranking = 0, tick_exchange = 0, tick_cache = 0;
+};
+
 // Card 0's kernel time of the last step per module (ms): each block = its first launch's start
 // to its last launch's end; gaps = the GPU span minus the sum (launch gaps, host-bound waits).
 struct StepProfile {
@@ -1415,6 +1423,7 @@ class Model {
   ModelOptions opt_;
   ModelLoadStats ls_;
   StepTimes t_;
+  HostAcc host_acc_;
   model::Checkpoint ck_;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<ExpertStore> experts_;

@@ -2101,6 +2101,7 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
 }
 
 void Model::verify_batch(const std::vector<SeqRows> &segs) {
+  const auto tv0 = std::chrono::steady_clock::now();  // the host-side attribution (HostAcc): this step's start
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs) throw std::invalid_argument("qwen38 model: 1..64 segments per step");
   const int sr = segs[0].rows;
@@ -2261,11 +2262,21 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (gdn_cap_rows_ > 0) gdn_cap_deliver();
   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
   t_.wait = since_ms(t2);
+  const auto tk0 = std::chrono::steady_clock::now();
   const HitsShare share(*this);  // one copy of the reads histogram for every tick below
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   load_tick();  // the cards' expert reads into the measured load (once a period)
+  const auto tk1 = std::chrono::steady_clock::now();
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
+  const auto tk2 = std::chrono::steady_clock::now();
   cache_tick();     // the decode expert cache's next stage (the same boundary)
+  {                 // the host-side attribution (expert_stats_note prints it)
+    const auto tk3 = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    ++host_acc_.steps;
+    host_acc_.prep += ms(tv0, t1), host_acc_.submit += t_.submit, host_acc_.ple += t_.ple_read, host_acc_.wait += t_.wait;
+    host_acc_.tick_ranking += ms(tk0, tk1), host_acc_.tick_exchange += ms(tk1, tk2), host_acc_.tick_cache += ms(tk2, tk3);
+  }
   if (xs_on_) {     // XEN_EXPERT_STATS: the reads histogram classed every few steps
     ++xs_pending_steps_;
     xs_pending_rows_ += static_cast<uint64_t>(rows);
