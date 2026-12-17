@@ -1451,6 +1451,7 @@ class FakeModel final : public core::StepModel {
   int max_spec_rows = 0, two_by_two = 0, full_verifies = 0;
   // drafts never right; a verify sleeps verify_us + verify_us_row per row; spec_cost the same shape
   bool all_wrong = false;
+  bool foreign_drafts = false;  // every other draft is an id outside the vocabulary (a broken drafter)
   int oov_rows = 0;  // verify rows outside the vocabulary (an image id drafted: the real embedding reads past its table)
   int copy_period = 0;  // > 0: the pick repeats the token copy_period back (output that copies its prompt: lookup drafting)
   int verify_us = 0, verify_us_row = 0, one_row_verifies = 0, verifies = 0;
@@ -1539,6 +1540,7 @@ class FakeModel final : public core::StepModel {
     for (int k = 0; k < n; ++k) {
       int32_t x = pick_of(h);
       if (all_wrong || (h.size() * 7 + static_cast<size_t>(k)) % 5 == 0) x = 1 + (x % (vocab_ - 1));  // a wrong draft
+      if (foreign_drafts && k % 2 == 1) x = vocab_ + k;
       d.push_back(x);
       h.push_back(x);
     }
@@ -2564,9 +2566,39 @@ void test_batch_engine() {
     c.wait(1);
     const core::Stats st = e.stats();
     e.stop();
-    expect(fm.errors == 0 && fm.oov_rows == 0 && st.lookup_steps > 0 && c.toks[1].size() == 120,
+    expect(fm.errors == 0 && fm.oov_rows == 0 && st.lookup_steps > 0 && st.lookup_image_stops > 0 && c.toks[1].size() == 120,
            "batch engine: lookup drafting before a prompt's image: " + std::to_string(fm.oov_rows) + " verify rows outside the vocabulary, " +
                std::to_string(st.lookup_steps) + " lookup steps");
+  }
+  {
+    // a drafter that drafts ids outside the vocabulary (every other draft): none reaches a verify row, they are
+    // counted, and the output is plain greedy decoding's
+    std::vector<int32_t> out[2];
+    bool ok = true;
+    uint64_t dropped = 0;
+    for (int broken = 0; broken < 2; ++broken) {
+      FakeModel fm(1, 4096, 64, V);
+      fm.depth = broken ? 3 : 0;
+      fm.foreign_drafts = broken;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 100;
+      p.ignore_eos = true;
+      e.submit(1, prompt_of(7, 30), p);
+      c.wait(1);
+      if (broken) dropped = e.stats().drafts_out_of_vocab;
+      e.stop();
+      ok &= fm.errors == 0 && fm.oov_rows == 0 && c.toks[1].size() == 100;
+      out[broken] = c.toks[1];
+    }
+    expect(ok && out[0] == out[1] && dropped > 0,
+           "batch engine: drafts outside the vocabulary never reach a verify row (" + std::to_string(dropped) + " dropped), output identical");
   }
   {
     // adaptive depth up to a whole 8-row verify (depth 7, the DFlash drafter's block). Drafts right except where
