@@ -3015,6 +3015,10 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lookup_steps));
     metric("xenithium:lookup_accepted_tokens_total", "counter", "Accepted lookup draft tokens.",
            static_cast<double>(st.lookup_accepted_tokens));
+    metric("xenithium:lookup_image_stops_total", "counter", "Lookup proposals that stopped before a prompt's image.",
+           static_cast<double>(st.lookup_image_stops));
+    metric("xenithium:drafts_out_of_vocab_total", "counter", "Drafts outside the vocabulary dropped before a step (a drafter's bug; logged).",
+           static_cast<double>(st.drafts_out_of_vocab));
     {  // per draft position, every one up to the configured depth (zeros where no draft reached it); [i] / drafted[i] is position i's acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";

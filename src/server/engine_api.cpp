@@ -161,6 +161,8 @@ Value counters(const core::Stats &st) {
   c.set("spec_decode_num_draft_tokens_total", count(st.spec_draft_tokens));
   c.set("lookup_steps_total", count(st.lookup_steps));
   c.set("lookup_accepted_tokens_total", count(st.lookup_accepted_tokens));
+  c.set("lookup_image_stops_total", count(st.lookup_image_stops));
+  c.set("drafts_out_of_vocab_total", count(st.drafts_out_of_vocab));
   c.set("engine_steps_total", count(st.steps));
   c.set("requests_finished_total", count(st.requests_finished));
   Value ended = Value::object();

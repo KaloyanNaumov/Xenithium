@@ -286,6 +286,8 @@ struct Stats {
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
+  uint64_t lookup_image_stops = 0;   // lookup proposals that stopped before a prompt's image
+  uint64_t drafts_out_of_vocab = 0;  // drafts outside the vocabulary dropped before a step (a drafter's bug; logged)
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
   uint64_t requests_finished = 0;

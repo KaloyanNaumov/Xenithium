@@ -1637,6 +1637,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       r.tree.clear();
     }
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+    drafts_in_vocab(r);
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
       e.finish = fin[static_cast<size_t>(k)];
@@ -1752,12 +1753,47 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
   // proposal stops before the image and before the marker token that opens it (the model writes neither).
   const auto in_vocab = [&](int32_t t) { return t >= 0 && t < m_.vocab(); };
   for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) {
-    if (!in_vocab(r.lk_hist[q]) || (q + 1 < L && !in_vocab(r.lk_hist[q + 1]))) break;
+    if (!in_vocab(r.lk_hist[q]) || (q + 1 < L && !in_vocab(r.lk_hist[q + 1]))) {
+      std::lock_guard<std::mutex> lk(stats_mu_);
+      stats_.lookup_image_stops++;
+      break;
+    }
     prop.push_back(r.lk_hist[q]);
   }
   if (prop.empty()) return prop;
   if (r.lk_pend.size() < 64) r.lk_pend.emplace_back(L, prop);
   return prop;
+}
+
+// A draft is a verify row's input: a token outside the vocabulary has no row in the embedding table (on a GPU, a read
+// past the table: a page fault on every card). A chain's drafts end before it; in a tree it becomes token 0 (exact
+// either way: a verify keeps only the drafts the model itself picks). No drafter should make one: counted and logged
+// (the first 10, then every 1000th).
+void BatchEngine::drafts_in_vocab(Req &r) {
+  const int64_t V = m_.vocab();
+  size_t bad = 0, at = 0;
+  int32_t tok = 0;
+  for (size_t j = 0; j < r.drafts.size(); ++j) {
+    const int32_t t = r.drafts[j];
+    if (t >= 0 && t < V) continue;
+    if (bad++ == 0) at = j, tok = t;
+    if (r.tree.empty()) {
+      r.drafts.resize(j);
+      if (r.conf.size() > j) r.conf.resize(j);
+      break;
+    }
+    r.drafts[j] = 0;
+  }
+  if (bad == 0) return;
+  uint64_t n;
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    n = stats_.drafts_out_of_vocab += bad;
+  }
+  if (n <= 10 || n / 1000 != (n - bad) / 1000)
+    std::fprintf(stderr, "engine: request %llu drafted token %d outside the vocabulary (%lld) at draft %zu (%s): dropped; %llu so far\n",
+                 static_cast<unsigned long long>(r.id), tok, static_cast<long long>(V), at, r.lk_used ? "lookup" : "drafter",
+                 static_cast<unsigned long long>(n));
 }
 
 // The step's depth: the one in [0, depth_max] with the most expected tokens per ms over the going requests. Expected tokens
@@ -3728,6 +3764,7 @@ void BatchEngine::loop() {
             r.drafts = m_.first_drafts(r.slot, pk[0].tok, first_depth, std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
+            drafts_in_vocab(r);
           }
           r.resumed = false;
           ++gen_add;

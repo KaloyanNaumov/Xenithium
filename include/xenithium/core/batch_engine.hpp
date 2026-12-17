@@ -969,6 +969,7 @@ class BatchEngine final : public Engine {
   void lk_index(Req &r);
   void lk_score(Req &r);
   std::vector<int32_t> lk_propose(Req &r, int k);
+  void drafts_in_vocab(Req &r);
   double spec_ms_[kSeqMax + 1][kDepthMax + 2] = {};  // EMA of a spec step's ms per (sequences, rows per sequence)
   static constexpr int kWarmSteps = 2;
   int step_n_[kSeqMax + 1][kDepthMax + 2];  // timed steps per shape; < 0: warm-up steps still to skip (constructor)
