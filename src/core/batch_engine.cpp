@@ -1748,7 +1748,14 @@ std::vector<int32_t> BatchEngine::lk_propose(Req &r, int k) {
   if (j < n || !std::equal(r.lk_hist.begin() + static_cast<std::ptrdiff_t>(j - n), r.lk_hist.begin() + static_cast<std::ptrdiff_t>(j),
                            r.lk_hist.begin() + static_cast<std::ptrdiff_t>(L - n)))
     return prop;  // a hash collision
-  for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) prop.push_back(r.lk_hist[q]);
+  // The history holds the prompt, whose image rows are ids >= the vocabulary (the vision input's virtual ids): a
+  // proposal stops before the image and before the marker token that opens it (the model writes neither).
+  const auto in_vocab = [&](int32_t t) { return t >= 0 && t < m_.vocab(); };
+  for (size_t q = j; q < L && prop.size() < static_cast<size_t>(k); ++q) {
+    if (!in_vocab(r.lk_hist[q]) || (q + 1 < L && !in_vocab(r.lk_hist[q + 1]))) break;
+    prop.push_back(r.lk_hist[q]);
+  }
+  if (prop.empty()) return prop;
   if (r.lk_pend.size() < 64) r.lk_pend.emplace_back(L, prop);
   return prop;
 }
