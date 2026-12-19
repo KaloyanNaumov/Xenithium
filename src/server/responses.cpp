@@ -186,8 +186,9 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
     Value out = Value::array();
     for (const Value &t : tools->arr) {
       const std::string *type = t.is_object() ? t.get_string("type") : nullptr;
-      if (!type || *type != "function")
-        return fail(err, param, "only function tools are supported (tool type '" + (type ? *type : std::string("?")) + "')", "tools");
+      // hosted tools (web_search) and grouped ones (namespace, custom) are not ours to run: left out of the prompt, not an error,
+      // so clients that always send them (Codex) still work with the function tools they also send
+      if (!type || *type != "function") continue;
       const std::string *name = t.get_string("name");
       if (!name) return fail(err, param, "a function tool needs a name", "tools");
       Value fn = Value::object();
