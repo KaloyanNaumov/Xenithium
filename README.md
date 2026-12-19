@@ -1,3 +1,72 @@
+# Xenithium, Lumnus fork: Qwen3.8 and Qwen4 serving options on Intel Arc Pro
+
+> **Unofficial modified fork.** This is [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0),
+> based on release v0.2.0, with changes made in 2026 by Lumnus and by the other authors credited below. It is not
+> endorsed by Niluthon, and we have not submitted our changes upstream. If Xenithium is useful to you, please support
+> its author: [upstream's donation section](https://github.com/Niluthon/Xenithium#-support--donations).
+> The title and this block are ours. From the Xenithium logo down it is upstream's README, with only the GLM-5.3-Flash
+> and DeepSeek-V4.1-Flash entries and the `/health` description changed.
+> Licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). Settings reference for every flag named here: [docs/server-env.md](docs/server-env.md).
+
+## What this fork adds
+
+We run and test on Intel Arc Pro B70 only; upstream also lists the B65, B60 and B50. Where a feature has a flag or setting, it is named here. Some of it
+builds on other people's work, credited in the next section.
+
+1. **KV cache that spills out of VRAM.** A pinned host-memory tier (`--kv-offloading-size`) and a file-system tier
+   (`--kv-transfer-config`), under vLLM's flag and metric names; `--kv-store-policy fast|ahead|evict` decides when a
+   conversation is copied out. The KV pool can be resized while the server runs, and `--gpu-memory-utilization`
+   sizes it as in vLLM.
+2. **Prompts read beside running streams.** `--max-decode-gap-ms` bounds the time between two decode steps while a
+   long prompt is read in parts, `--decode-overlap` runs the decode step on a second queue, `--prefill-merge` reads
+   several prompts in one call, and slots and step rows go past 16 and 32 on one and two cards.
+3. **Expert placement.** An expert planner that measures load and moves hot experts within a VRAM budget
+   (`--enable-eplb`, `--eplb-config`, `GET /xenithium/v1/experts`), and routed experts read from several drives
+   (`--expert-store-config`).
+4. **Kernels for the Qwen3.8 / Qwen4 family.** Integer matrix-unit prompt attention (`--qsa-index-keys int8`),
+   W4A8 decode experts, a W8A8 DFlash 2 drafter (`--drafter-int8`), an int8 or int4-rescored `--lm-head`, and a
+   faster gated-DeltaNet scan.
+5. **Server and control.** One OpenTelemetry span per request (`--otlp-traces-endpoint`), vLLM-named `/metrics`
+   series, runtime control routes (`--enable-runtime-control`), `--model-alias`, a per-request
+   `thinking_token_budget`, an optional Han-character mask (`--cjk-mask`), the vision tower placed on a card, on
+   demand or on the host CPU (`--vision-tower`), and admin-token rules for non-loopback callers.
+6. **Hardening.** Queues are drained before scratch is regrown or a failed call returns, the KV offload directory
+   is refused unless owned by the server, and JSON-schema `anyOf` alternatives are no longer cut silently.
+
+## Credit for work that is not ours
+
+1. **Niluthon:** the engine, the base this fork builds on, and every commit of Niluthon's in
+   this tree.
+2. **khr0za** ([khr0za/Xenithium](https://github.com/khr0za/Xenithium)): the GGUF expert path and the two models
+   built on it, GLM-5.3-Flash and DeepSeek-V4.1-Flash (rows in the Supported Models table below), plus the
+   Inkling 2 code under `src/arch/inkling2`. Their commits are merged here as written.
+3. **nxtlvltech** ([b-line](https://github.com/nxtlvlyt/b-line)): the KV offload record store and index, the
+   thinking-token budget, and hardening hunks that we ported; the files keep their headers and
+   [NOTICE](NOTICE) lists them. Commits by other contributors (for example mikean501 and Nick Farrell) keep their authors in the history.
+4. **ggml / llama.cpp, DDTree:** see [NOTICE](NOTICE).
+
+## Models and cards we run
+
+1. **Qwen3.8-Flash-Next** on 4 cards or 2, checkpoint
+   [Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound](https://huggingface.co/Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound).
+2. **Qwen4-35B-A3B** on 2 cards, checkpoint
+   [Lumnus/Qwen4-35B-A3B-W4A8-AutoRound](https://huggingface.co/Lumnus/Qwen4-35B-A3B-W4A8-AutoRound).
+
+Those two checkpoints are W4A8 compressed-tensors exports and must be converted before this engine reads them.
+**The converter is not published yet.** Until it is, use the checkpoints listed in upstream's Supported Models table
+below. We publish no speed numbers for this fork, and make no comparison with upstream.
+
+## Branches, reports, licence
+
+1. `main` is ours. `master` and `dev/rc` are copies of Niluthon's branches and are never committed to here.
+2. Problems with something this block lists: open an issue on this repository. A problem in the engine itself:
+   check it against [upstream](https://github.com/Niluthon/Xenithium/issues) first, and please do not report our
+   changes there.
+3. Apache License 2.0, the same as upstream; see [LICENSE](LICENSE). Model weights keep their own licences
+   ([NOTICE](NOTICE)).
+
+---
+
 <div align="center">
 
 
