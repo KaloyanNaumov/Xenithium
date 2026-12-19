@@ -4580,16 +4580,29 @@ void test_responses(const std::string &tokdir) {
                std::to_string(st) + std::string(tools ? "" : " no-tools") + (call ? "" : " no-call") + (result ? "" : " no-result") + (order ? "" : " order") + ")");
   }
   {  // refusals
-    int s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+    int s1 = 0, s3 = 0, s4 = 0, s5 = 0;
     post(r.base + "/v1/responses", "{\"input\":\"x\",\"previous_response_id\":\"resp_1\"}", &s1);
-    post(r.base + "/v1/responses", "{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"}]}", &s2);
     post(r.base + "/v1/responses", "{\"input\":[{\"type\":\"item_reference\",\"id\":\"x\"}]}", &s3);
     post(r.base + "/v1/responses", "{\"instructions\":\"x\"}", &s4);
     const auto g = xenithium::http::request("GET", r.base + "/v1/responses/resp_123", "", 10);
     s5 = g.status;
-    expect(s1 == 400 && s2 == 400 && s3 == 400 && s4 == 400 && s5 == 404,
-           "server: /v1/responses refuses previous_response_id, non-function tools, item references, a missing input (400) and retrieval (404) (" +
-               std::to_string(s1) + " " + std::to_string(s2) + " " + std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(s5) + ")");
+    expect(s1 == 400 && s3 == 400 && s4 == 400 && s5 == 404,
+           "server: /v1/responses refuses previous_response_id, item references, a missing input (400) and retrieval (404) (" +
+               std::to_string(s1) + " " + std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(s5) + ")");
+  }
+  {  // hosted and grouped tools are left out of the prompt, the function tool beside them is kept
+    int st = 0;
+    post(r.base + "/v1/responses",
+         "{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},"
+         "{\"type\":\"namespace\",\"name\":\"goals\",\"tools\":[{\"type\":\"function\",\"name\":\"create_goal\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}]},"
+         "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}],\"max_output_tokens\":4}",
+         &st);
+    const std::string prompt = last_prompt();
+    const bool kept = prompt.find("\"name\": \"get_weather\"") != std::string::npos;
+    const bool left_out = prompt.find("create_goal") == std::string::npos && prompt.find("web_search") == std::string::npos;
+    expect(st == 200 && kept && left_out,
+           "server: /v1/responses leaves web_search and namespace tools out of the prompt and keeps the function tool (" + std::to_string(st) +
+               std::string(kept ? "" : " no-function-tool") + (left_out ? "" : " not-left-out") + ")");
   }
   {  // streaming: the event sequence
     const auto res = xenithium::http::request("POST", r.base + "/v1/responses",
