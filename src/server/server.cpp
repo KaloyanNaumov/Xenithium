@@ -727,6 +727,8 @@ struct Server::Impl final : core::EventSink {
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
+  std::mutex left_out_mu;  // left_out_seen: the prepare threads share it
+  std::unordered_set<std::string> left_out_seen;  // the tool types log_left_out_tools has named
   // cvocab, specs, spec_errs and spec_inflight: the prepare threads share them. A compile runs outside the lock; a
   // request whose schema is already compiling waits for that compile instead of repeating it.
   std::mutex spec_mu;
@@ -3358,6 +3360,20 @@ struct Server::Impl final : core::EventSink {
     return *cfg.thinking ? &kOn : &kOff;
   }
 
+  // One line per tool type a Responses request had left out of its prompt, the first time the type is seen: a client
+  // sends the same tools with every request. The types are the client's text: escaped, cut, and only so many kept.
+  void log_left_out_tools(const std::vector<std::string>& types) {
+    constexpr size_t kMaxTypes = 32, kMaxTypeBytes = 64;
+    std::lock_guard<std::mutex> lk(left_out_mu);
+    for (const std::string& type : types) {
+      if (left_out_seen.size() >= kMaxTypes) return;
+      const std::string cut = type.substr(0, kMaxTypeBytes);
+      if (!left_out_seen.insert(cut).second) continue;
+      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function tools are served (logged once per type)\n",
+                   json::dump(Value::string(cut)).c_str());
+    }
+  }
+
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
   // inline with prepare_threads 0. False: p.err is the answer.
@@ -3433,7 +3449,9 @@ struct Server::Impl final : core::EventSink {
     if (p.responses) {  // the chat request the Responses request means
       Value chat_req;
       std::string rerr, rparam;
-      if (!responses::to_chat(r, chat_req, rerr, rparam)) return send_error({400, rerr, "BadRequestError", rparam});
+      std::vector<std::string> left_out;
+      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out)) return send_error({400, rerr, "BadRequestError", rparam});
+      log_left_out_tools(left_out);
       p.resp_request = std::move(r);
       r = std::move(chat_req);
     }

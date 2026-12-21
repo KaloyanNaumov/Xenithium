@@ -34,6 +34,7 @@
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/memory/kv_sizing.hpp"
 #include "xenithium/serve/stop.hpp"
+#include "xenithium/server/responses.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
@@ -4589,6 +4590,14 @@ void test_responses(const std::string &tokdir) {
     expect(s1 == 400 && s3 == 400 && s4 == 400 && s5 == 404,
            "server: /v1/responses refuses previous_response_id, item references, a missing input (400) and retrieval (404) (" +
                std::to_string(s1) + " " + std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(s5) + ")");
+  }
+  {  // to_chat names the types it left out, in the request's order
+    json::Value req, chat_req;
+    std::string e, param;
+    std::vector<std::string> left_out;
+    const bool parsed = json::parse("{\"input\":\"x\",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"namespace\"}]}", req, &e);
+    const bool ok = parsed && xenithium::server::responses::to_chat(req, chat_req, e, param, &left_out);
+    expect(ok && left_out == std::vector<std::string>{"web_search", "namespace"}, "responses: to_chat names the tool types it left out");
   }
   {  // a malformed tool is refused, not left out; so is a forced call when no function tool is left
     const std::string fn = "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}";

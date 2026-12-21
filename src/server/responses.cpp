@@ -40,7 +40,7 @@ const std::string *first_text(const Value &content) {
 
 }  // namespace
 
-bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) {
+bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, std::vector<std::string> *left_out) {
   chat = Value::object();
   if (const Value *v = r.get("previous_response_id"); v && !v->is_null())
     return fail(err, param, "previous_response_id is not supported: this server stores no responses; send the whole conversation in input",
@@ -194,7 +194,10 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
       // Left out of the prompt, not refused: some clients (Codex) send such tools with every request, beside the function
       // tools they work with. This server has no hosted tools (web_search) to run, and the chat format has no form for
       // the other kinds a client runs itself (namespace, custom).
-      if (*type != "function") continue;
+      if (*type != "function") {
+        if (left_out) left_out->push_back(*type);
+        continue;
+      }
       const std::string *name = t.get_string("name");
       if (!name) return fail(err, param, "a function tool needs a name", "tools");
       Value fn = Value::object();
