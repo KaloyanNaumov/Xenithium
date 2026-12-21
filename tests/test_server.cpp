@@ -4590,6 +4590,28 @@ void test_responses(const std::string &tokdir) {
            "server: /v1/responses refuses previous_response_id, item references, a missing input (400) and retrieval (404) (" +
                std::to_string(s1) + " " + std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(s5) + ")");
   }
+  {  // a malformed tool is refused, not left out; so is a forced call when no function tool is left
+    const std::string fn = "{\"type\":\"function\",\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
+    const std::string search = "\"tools\":[{\"type\":\"web_search\"}]";
+    const struct {
+      const char *what;
+      std::string fields;
+      int status;
+    } cases[] = {
+        {"a tool without a type", "\"tools\":[" + fn + ",{\"name\":\"lost\"}]", 400},
+        {"a tool with an empty type", "\"tools\":[{\"type\":\"\",\"name\":\"lost\"}]", 400},
+        {"a tool that is a string", "\"tools\":[\"get_weather\"]", 400},
+        {"only web_search, a call required", search + ",\"tool_choice\":\"required\"", 400},
+        {"only web_search, a function named", search + ",\"tool_choice\":{\"type\":\"function\",\"name\":\"get_weather\"}", 400},
+        {"only web_search, tool_choice auto", search + ",\"tool_choice\":\"auto\"", 200},
+        {"only web_search, tool_choice none", search + ",\"tool_choice\":\"none\"", 200},
+    };
+    for (const auto &c : cases) {
+      int st = 0;
+      post(r.base + "/v1/responses", "{\"input\":\"x\"," + c.fields + ",\"max_output_tokens\":4}", &st);
+      expect(st == c.status, "server: /v1/responses: " + std::string(c.what) + " -> " + std::to_string(c.status) + " (" + std::to_string(st) + ")");
+    }
+  }
   {  // hosted and grouped tools are left out of the prompt, the function tool beside them is kept
     int st = 0;
     post(r.base + "/v1/responses",

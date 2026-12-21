@@ -181,14 +181,20 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
   }
   chat.set("messages", std::move(messages));
 
+  bool no_tool_left = false;  // the request sent tools, none of them a function tool
   if (const Value *tools = r.get("tools"); tools && !tools->is_null()) {
     if (!tools->is_array()) return fail(err, param, "tools must be a list", "tools");
     Value out = Value::array();
-    for (const Value &t : tools->arr) {
-      const std::string *type = t.is_object() ? t.get_string("type") : nullptr;
-      // hosted tools (web_search) and grouped ones (namespace, custom) are not ours to run: left out of the prompt, not an error,
-      // so clients that always send them (Codex) still work with the function tools they also send
-      if (!type || *type != "function") continue;
+    for (size_t i = 0; i < tools->arr.size(); ++i) {
+      const Value &t = tools->arr[i];
+      const std::string where = "tools[" + std::to_string(i) + "]";
+      if (!t.is_object()) return fail(err, param, where + ": a tool must be an object", "tools");
+      const std::string *type = t.get_string("type");
+      if (!type || type->empty()) return fail(err, param, where + ": a tool needs a type", "tools");
+      // Left out of the prompt, not refused: some clients (Codex) send such tools with every request, beside the function
+      // tools they work with. This server has no hosted tools (web_search) to run, and the chat format has no form for
+      // the other kinds a client runs itself (namespace, custom).
+      if (*type != "function") continue;
       const std::string *name = t.get_string("name");
       if (!name) return fail(err, param, "a function tool needs a name", "tools");
       Value fn = Value::object();
@@ -199,9 +205,13 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
       ct.set("function", std::move(fn));
       out.push(std::move(ct));
     }
+    no_tool_left = out.arr.empty() && !tools->arr.empty();
     if (!out.arr.empty()) chat.set("tools", std::move(out));
   }
   if (const Value *tc = r.get("tool_choice"); tc && !tc->is_null()) {
+    // the chat path takes a forced call without tools as a plain answer: the client would wait for a call in vain
+    if (no_tool_left && (tc->is_object() || (tc->is_string() && tc->str == "required")))
+      return fail(err, param, "tool_choice asks for a tool call, but none of the request's tools is a function tool", "tool_choice");
     if (tc->is_string()) {
       chat.set("tool_choice", *tc);
     } else if (tc->is_object()) {
