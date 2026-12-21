@@ -2571,15 +2571,17 @@ void test_batch_engine() {
                std::to_string(st.lookup_steps) + " lookup steps");
   }
   {
-    // a drafter that drafts ids outside the vocabulary (every other draft): none reaches a verify row, they are
-    // counted, and the output is plain greedy decoding's
-    std::vector<int32_t> out[2];
+    // a drafter that drafts ids outside the vocabulary (every other draft), as a chain and as a tree: none reaches
+    // a verify row, they are counted, and the output is plain greedy decoding's
+    std::vector<int32_t> out[3];
     bool ok = true;
-    uint64_t dropped = 0;
-    for (int broken = 0; broken < 2; ++broken) {
+    uint64_t dropped[3] = {};
+    int tree_verifies = 0;
+    for (int run = 0; run < 3; ++run) {  // no drafter, chains, trees
       FakeModel fm(1, 4096, 64, V);
-      fm.depth = broken ? 3 : 0;
-      fm.foreign_drafts = broken;
+      fm.depth = run > 0 ? 3 : 0;
+      fm.foreign_drafts = run > 0;
+      fm.tree = run == 2;
       core::BatchConfig bc;
       bc.eos_ids = {0};
       bc.log_interval_s = 0;
@@ -2592,13 +2594,14 @@ void test_batch_engine() {
       p.ignore_eos = true;
       e.submit(1, prompt_of(7, 30), p);
       c.wait(1);
-      if (broken) dropped = e.stats().drafts_out_of_vocab;
+      dropped[run] = e.stats().drafts_out_of_vocab;
       e.stop();
       ok &= fm.errors == 0 && fm.oov_rows == 0 && c.toks[1].size() == 100;
-      out[broken] = c.toks[1];
+      out[run] = c.toks[1];
+      tree_verifies += fm.tree_verifies;
     }
-    expect(ok && out[0] == out[1] && dropped > 0,
-           "batch engine: drafts outside the vocabulary never reach a verify row (" + std::to_string(dropped) + " dropped), output identical");
+    expect(ok && out[0] == out[1] && out[0] == out[2] && dropped[0] == 0 && dropped[1] > 0 && dropped[2] > 0 && tree_verifies > 0,
+           "batch engine: drafts outside the vocabulary never reach a verify row (" + std::to_string(dropped[1]) + " in chains, " + std::to_string(dropped[2]) + " in trees dropped), output identical");
   }
   {
     // adaptive depth up to a whole 8-row verify (depth 7, the DFlash drafter's block). Drafts right except where
