@@ -220,15 +220,15 @@ void test_pf_xmx_shapes() {
   };
   const k::QsaKv v4 = k::QsaKv::i8v4;
   const k::QsaShape q4_1 = shape(16, 2, 1, v4), q4_2 = shape(16, 2, 2, v4), fn_4 = shape(24, 2, 4, v4);
-  expect(k::qsa_pf_xmx_fits(q4_1) && q4_1.lgrp() == 8 && q4_1.hkv() == 2 && k::qsa_pf_xmx_fits(q4_2) && q4_2.lgrp() == 8 && q4_2.hkv() == 1 &&
-             !k::qsa_pf_xmx_fits(shape(16, 2, 4, v4)),
+  expect(k::qsa_pf_xmx_tiles_fits(q4_1) && q4_1.lgrp() == 8 && q4_1.hkv() == 2 && k::qsa_pf_xmx_tiles_fits(q4_2) && q4_2.lgrp() == 8 && q4_2.hkv() == 1 &&
+             !k::qsa_pf_xmx_tiles_fits(shape(16, 2, 4, v4)),
          "xmx prefill shapes, 16 q / 2 kv heads (Qwen4-35B-A3B), int8-v4 KV: one card (2 kv heads x 8) and two cards (1 x 8) fit, four cards (1 x 4) do not");
   {
     bool ok = true;
     for (int card = 0; card < 4; ++card) {
       const k::QsaShape s = shape(24, 2, 4, v4, k::QsaKvSplit::heads, card);
-      ok &= k::qsa_pf_xmx_fits(s) && s.lgrp() == 6 && s.hkv() == 1 && s.attn_grp() == 6 && s.attn_hq() == 6;
-      ok &= !k::qsa_pf_xmx_fits(shape(24, 2, 4, v4, k::QsaKvSplit::tokens, card));
+      ok &= k::qsa_pf_xmx_tiles_fits(s) && s.lgrp() == 6 && s.hkv() == 1 && s.attn_grp() == 6 && s.attn_hq() == 6;
+      ok &= !k::qsa_pf_xmx_tiles_fits(shape(24, 2, 4, v4, k::QsaKvSplit::tokens, card));
     }
     expect(ok, "xmx prefill shapes, 24 q / 2 kv heads (Flash-Next), int8-v4 KV: each of four cards fits at 6 q heads of one kv head "
                "(6 partials per tile group); the split by tokens does not");
@@ -237,23 +237,23 @@ void test_pf_xmx_shapes() {
     bool ok = true;
     for (const int cards : {1, 2}) {
       const k::QsaShape s = shape(24, 2, cards, v4);
-      ok &= k::qsa_pf_xmx_fits(s) && s.lgrp() == 12 && s.hkv() == 2 / cards && k::qsa_pf_xmx_groups(s.lgrp()) == 2;
+      ok &= k::qsa_pf_xmx_tiles_fits(s) && s.lgrp() == 12 && s.hkv() == 2 / cards && k::qsa_pf_xmx_groups(s.lgrp()) == 2;
     }
-    ok &= !k::qsa_pf_xmx_fits(shape(24, 2, 1, k::QsaKv::i8)) && !k::qsa_pf_xmx_fits(shape(24, 2, 2, k::QsaKv::bf16));
+    ok &= !k::qsa_pf_xmx_tiles_fits(shape(24, 2, 1, k::QsaKv::i8)) && !k::qsa_pf_xmx_tiles_fits(shape(24, 2, 2, k::QsaKv::bf16));
     expect(ok, "xmx prefill shapes, 24 q / 2 kv heads (Flash-Next) on one or two cards, int8-v4 KV: 12 q heads per kv head fit (two lane groups); "
                "int8 and bf16 KV do not");
     bool bad = true;
     for (const int g : {1, 2, 3, 4, 5, 7, 9, 10, 11, 13, 16, 24}) bad &= !k::qsa_pf_xmx_heads(g);
     expect(bad, "xmx prefill shapes: no instance for 1 to 5, 7, 9 to 11, 13, 16 or 24 q heads per kv head (refused, not rounded)");
   }
-  expect(k::qsa_pf_xmx_fits(shape(12, 2, 1, v4)), "xmx prefill shapes, 12 q / 2 kv heads on one card (2 kv heads x 6: the GPU gate's g6), int8-v4 KV: fits");
+  expect(k::qsa_pf_xmx_tiles_fits(shape(12, 2, 1, v4)), "xmx prefill shapes, 12 q / 2 kv heads on one card (2 kv heads x 6: the GPU gate's g6), int8-v4 KV: fits");
   {
     bool ok = true;
-    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16}) ok &= !k::qsa_pf_xmx_fits(shape(16, 2, 1, kv)) && !k::qsa_pf_xmx_fits(shape(24, 2, 4, kv));
+    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16}) ok &= !k::qsa_pf_xmx_tiles_fits(shape(16, 2, 1, kv)) && !k::qsa_pf_xmx_tiles_fits(shape(24, 2, 4, kv));
     expect(ok, "xmx prefill shapes: int8 and bf16 KV do not fit at 8 or at 6 q heads per kv head");
   }
-  expect(k::kQsaPfXmxQcodeBytes == 6208 && k::qsa_pf_xmx_qcode_bytes(fn_4, 192) == 1191936u && k::qsa_pf_xmx_qcode_bytes(q4_1, 192) == 2383872u &&
-             k::qsa_pf_xmx_qcode_bytes(shape(24, 2, 1, v4), 192) == 4767744u && k::qsa_pf_xmx_qcode_bytes(shape(24, 2, 2, v4), 192) == 2383872u &&
+  expect(k::kQsaPfXmxQcodeBytes == 6208 && k::qsa_pf_xmx_tiles_qcode_bytes(fn_4, 192) == 1191936u && k::qsa_pf_xmx_tiles_qcode_bytes(q4_1, 192) == 2383872u &&
+             k::qsa_pf_xmx_tiles_qcode_bytes(shape(24, 2, 1, v4), 192) == 4767744u && k::qsa_pf_xmx_tiles_qcode_bytes(shape(24, 2, 2, v4), 192) == 2383872u &&
              k::qsa_part_slots(k::kQsaPfTiles) == 5,
          "xmx prefill q codes: 6,208 bytes per (row, kv head, lane group): 6 heads as 8 (192 rows: 1,191,936 on a four-card Flash-Next card, "
          "2,383,872 on one Qwen4 card), 12 heads two groups (4,767,744 for two kv heads on one Flash-Next card, 2,383,872 for one on two cards); "
@@ -323,7 +323,7 @@ void test_pf_xmx_lane_groups() {
       // the code records: (row, kv head, group) records back to back, the last ending at qsa_pf_xmx_qcode_bytes
       k::QsaShape s;
       s.q_heads = 2 * G, s.kv_heads = 2, s.cards = 1, s.kv = k::QsaKv::i8v4;
-      const size_t total_bytes = k::qsa_pf_xmx_qcode_bytes(s, 5);
+      const size_t total_bytes = k::qsa_pf_xmx_tiles_qcode_bytes(s, 5);
       ok &= total_bytes == static_cast<size_t>(5) * 2 * NL * k::kQsaPfXmxQcodeBytes;
       const size_t last = ((static_cast<size_t>(4) * 2 + 1) * NL + (NL - 1)) * k::kQsaPfXmxQcodeBytes;
       ok &= last + k::kQsaPfXmxQcodeBytes == total_bytes;

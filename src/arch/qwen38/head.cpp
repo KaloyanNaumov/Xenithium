@@ -7,6 +7,7 @@
 
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
+#include "xenithium/kernels/residual/hc_steer.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -207,7 +208,7 @@ void Head::set_han_rows(const uint8_t *flags, int rows) {
   std::memcpy(han_shadow_.data(), flags, static_cast<size_t>(rows));
 }
 
-void Head::lm_pick(int rows) {
+void Head::lm_pick(int rows, const kernels::SteerRowBias *bias) {
   const size_t C = cards_.size();
   const bool han = han_host_ != nullptr;
   auto mask_card = [&](size_t c) {
@@ -227,6 +228,7 @@ void Head::lm_pick(int rows) {
     kernels::head_select_tiles(q, k.logits, vpc_, rows, vpc_, rescore_, k.sel_scratch, k.tiles);
     ev_[c].lm = kernels::dense_gemm_tiles(q, rows, k.out, lm_[c], k.logits, k.tiles, rescore_ * kernels::head_select_parts(vpc_));
   }
+  if (bias) kernels::hc_steer_bias(fab_.compute(0), rows, bias, vpc_, cards_[0].logits, vpc_);
   if (han)
     for (size_t c = 0; c < C; ++c) mask_card(c);
   for (size_t c = 0; c < C; ++c)

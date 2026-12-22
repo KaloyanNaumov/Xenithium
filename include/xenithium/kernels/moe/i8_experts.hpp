@@ -38,6 +38,10 @@ inline constexpr int kI8Parts = 8;
 inline constexpr int kI8XGroup = 128, kI8HGroup = 64;
 
 using I8ExpertLayout = Fp8ExpertLayout;  // the same sections; the scale sections are per output row
+// An int8 layout is the equal split's, one for every card: its span is card 0's ([0, inter / cards)); a card's
+// columns follow from the card index the packer and the references take.
+[[nodiscard]] inline int i8_inter_c(const I8ExpertLayout &l) { return l.span.len; }
+[[nodiscard]] inline int i8_cards(const I8ExpertLayout &l) { return l.span.len > 0 ? l.inter / l.span.len : 1; }
 // Throws unless hidden and inter / cards are multiples of 128.
 I8ExpertLayout i8_expert_layout(int hidden, int inter, int cards);
 

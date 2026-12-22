@@ -70,12 +70,12 @@ json::Value experts_of(const memory::Plan &p) {
                {"hot", jint(p.hot_experts)},
                {"hot_most", jint(p.hot_fit)},
                {"hot_asked", jint_or_null(e.pinned_hot)},
-               {"card_mib_each", jround(e.card_bytes_each / kBytesPerMib, kMibDigits)},
+               {"card_mib_each", jround(p.expert_card_bytes() / kBytesPerMib, kMibDigits)},
                {"host_mib_each", jround(e.host_bytes_each / kBytesPerMib, kMibDigits)},
                {"hot_gib", jround(p.hot_gib, kGibDigits)},
                {"cold_gib", jround(p.cold_gib, kGibDigits)},
                {"cold_most", p.available.host.ok ? jint(pieces_in(host_room_gib, e.host_bytes_each, e.total)) : jnull()},
-               {"pool_holds", jint(pieces_in(p.kv_gib, e.card_bytes_each, cold))}});
+               {"pool_holds", jint(pieces_in(p.kv_gib, p.expert_card_bytes(), cold))}});
 }
 
 json::Value problems_of(const memory::Plan &p, bool server_running) {

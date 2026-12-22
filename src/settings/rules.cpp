@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "paths.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/util/token_rules.hpp"
 
@@ -137,6 +138,9 @@ bool pool_below_context(const View &v) {
 }
 std::string pool_text(const View &v) { return "must hold at least one context (" + with_commas(v.integer("XEN_CONTEXT").value_or(0)) + " tokens)"; }
 
+// A text that is none of the split's forms (the one parser of the value: serve/tp_split.hpp).
+bool tp_split_malformed(const View &v) { return !serve::parse_tp_split(v.get("XEN_TP_SPLIT")); }
+
 bool hot_past_experts(const View &v) {
   const auto hot = v.integer("XEN_HOT");
   return v.profile().max_hot > 0 && hot && *hot > v.profile().max_hot;
@@ -206,6 +210,7 @@ std::vector<Rule> make_generic_rules() {
       // ---- refuses / warns ----
       {.id = "kv-pool.holds-a-context", .kind = RuleKind::refuses, .keys = {"XEN_KV_POOL_TOKENS", "XEN_CONTEXT"}, .custom = pool_below_context,
        .message = pool_text, .fix = "raise XEN_KV_POOL_TOKENS to the max context or more, or lower XEN_CONTEXT"},
+      {.id = "tp-split.form", .kind = RuleKind::refuses, .keys = {"XEN_TP_SPLIT"}, .custom = tp_split_malformed, .why = serve::kTpSplitForms},
       {.id = "context.kernel-limit", .kind = RuleKind::refuses, .keys = {"XEN_CONTEXT"}, .custom = past_kernel_limit, .message = kernel_limit_text,
        .stage = Stage::model},
       {.id = "context.past-trained", .kind = RuleKind::warns, .keys = {"XEN_CONTEXT"}, .custom = past_trained, .message = yarn_note, .stage = Stage::model},
@@ -268,6 +273,8 @@ std::span<const Rule> engine_rules() {
        .stage = Stage::plan, .backend_checked = true},
       {.id = "memory.cards-busy", .kind = RuleKind::warns, .keys = {}, .why = "other processes hold VRAM on the setup's cards", .stage = Stage::plan,
        .backend_checked = true},
+      {.id = "memory.cards-unlike", .kind = RuleKind::warns, .keys = {}, .why = "the setup's cards differ in memory; every card is sized as the smallest",
+       .stage = Stage::plan, .backend_checked = true},
   };
   return rules;
 }

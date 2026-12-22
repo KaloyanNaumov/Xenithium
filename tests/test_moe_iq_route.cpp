@@ -817,10 +817,10 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards) {
   size_t stride = m.stride;
   k::MoeBlobLayout lay = m.lay;
   if (s.tp) {
-    lay = k::moe_tp_layout(s.hidden, s.inter, cards, &stride);
+    lay = k::moe_tp_layout(s.hidden, s.inter, s.span(), &stride);
     for (const auto &e : m.ex) {
       std::vector<uint8_t> cut(stride, 0);
-      k::moe_split_tp(m.lay, s.hidden, s.inter, cards, c, e.blob.data(), lay, cut.data());
+      k::moe_split_tp(m.lay, s.hidden, s.inter, s.span(), e.blob.data(), lay, cut.data());
       all.insert(all.end(), cut.begin(), cut.end());
     }
   } else {

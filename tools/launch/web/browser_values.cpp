@@ -56,7 +56,8 @@ std::optional<std::string> ffmpeg_refusal(std::string_view value, const BrowserS
          "shows). Set another path in the settings file by hand";
 }
 
-// The repository's folder the server keeps its own files in (the hot-expert rankings under .cache/experts/).
+// The repository's folder the server kept its own files in (the hot-expert rankings before they moved to the experts
+// folder, settings::experts_root).
 constexpr std::string_view kCacheDir = ".cache";
 
 bool at_or_inside(const fs::path &path, const fs::path &dir) { return !dir.empty() && (path == dir || inside(path, dir)); }
@@ -70,11 +71,12 @@ std::optional<std::string> data_path_refusal(const xenithium::settings::Setting 
     // The console's own folder holds its admin token: nothing else in it, whatever folder the models share it with.
     if (inside(path, keys.parent_path())) return "the console's own files are not settings values; leave it empty or name its keys file";
   }
-  for (const std::string &dir : {scope.model_dir, scope.models_dir, (fs::path(scope.root) / kCacheDir).string()})
+  const std::string experts = default_experts_root(scope.root);
+  for (const std::string &dir : {scope.model_dir, scope.models_dir, (fs::path(scope.root) / kCacheDir).string(), experts})
     if (!dir.empty() && at_or_inside(path, resolved(dir, scope.root))) return std::nullopt;
   const bool writes = s.path == xenithium::settings::PathRole::ranking;
   return std::string("the server ") + (writes ? "reads and writes" : "reads") + " this path as the console's account, so from the console it must lie in the " +
-         "model's folder, the models folder (" + scope.models_dir + ") or the project's " + std::string(kCacheDir) +
+         "model's folder, the models folder (" + scope.models_dir + "), the experts folder (" + experts + ") or the project's " + std::string(kCacheDir) +
          "/. Move it there, or set the path in the settings file by hand";
 }
 

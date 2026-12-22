@@ -1333,12 +1333,10 @@ GqaEvents gqa_rows_o(sycl::queue &q, const GqaShape &s, int m, const GqaWeights 
                          w.o.n, w.o.k);
   };
   if (wire && wire->split && wire->send && !o_lora) {  // the peer's rows first, their copy beside the own rows (a LoRA o: the plain sum)
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(1 - s.card, m, &lo, &hi);
-    if (hi > lo) o_gemm(lo, hi - lo);
+    const RowRange peer = pair_split_owner_rows(*wire->send->sp, 1 - s.card, m), own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    if (peer.rows() > 0) o_gemm(peer.lo, peer.rows());
     e.send = pair_split_send(q, wire->send->side, s.card, m, s.hidden, sc.partial, *wire->send->sp, wire->send->seq);
-    pair_split_owner_rows(s.card, m, &lo, &hi);
-    if (hi > lo) e.o = o_gemm(lo, hi - lo);
+    if (own.rows() > 0) e.o = o_gemm(own.lo, own.rows());
   } else {
     e.o = o_gemm(0, m);
   }

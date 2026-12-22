@@ -10,6 +10,9 @@ namespace {
 constexpr Choice kPfProfileChoices[] = {{"", "off"}, {"1", "1 (host wall per phase)"}, {"2", "2 (device time, barriers)"}, {"3", "3 (GT stamps)"}};
 constexpr Choice kUncompressedChoices[] = {{"", "off (the driver decides)"}, {"peer", "peer (the cards' mailboxes)"}, {"all", "all (every allocation)"}};
 constexpr Choice kOnOffDefaultOn[] = {{"", "on (default)"}, {"1", "on"}, {"0", "off"}};
+constexpr Choice kOnOffDefaultOff[] = {{"", "off (default)"}, {"0", "off"}, {"1", "on"}};
+constexpr Choice kQsaPfRowChoices[] = {{"", "the row form at 8 heads (default)"}, {"1", "the row form at 8 heads"}, {"0", "the tile form"},
+                                       {"2", "the row form everywhere"}};
 constexpr Choice kQsaPfTilesChoices[] = {{"", "8 tiles (default)"}, {"1", "1 (bits of the generation step)"}};
 constexpr Choice kIqRowsChoices[] = {{"", "DPAS (default)"}, {"dp4a", "dp4a (the decode kernels' int8 form)"}};
 
@@ -80,13 +83,25 @@ constexpr Setting kEntries[] = {
          "Gives (1): + bit-equality of prompt reading with generation.\n"
          "Takes (1): - a little prompt reading speed."},
     {.key = "XEN_QSA_PF_ROW", .label = "Prompt attention row form", .group = Group::diagnostics, .kind = Kind::choice,
-     .bounds = {.choices = kOnOffDefaultOn, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
-     .brief = "qwen38 switch for the integer-XMX prompt attention (--qsa-prefill xmx) at 8 q heads per kv head.\n"
+     .bounds = {.choices = kQsaPfRowChoices, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::qsa_prompt}, .hidden = true,
+     .brief = "qwen38 switch between the two integer-XMX prompt attention kernels (--qsa-prefill xmx) where both serve the card's shape.\n"
          "\n"
-         "`empty`  one work-group per row ends the row itself, no partials and no merge launch (the default, read as 1)\n"
-         "`0`  the 8-tile groups with partials and the merge launch\n"
+         "`empty`  the row form at 8 q heads per kv head, the tile form at 6 and 12 (the default, read as 1)\n"
+         "`0`  the tile form (8-tile groups with partials and the merge launch) wherever it serves\n"
+         "`2`  the row form (one work-group per row ends the row itself, no partials, no merge launch) wherever it serves\n"
          "\n"
-         "Takes (0): - prompt reading speed. The two forms differ in the last bits of the softmax sums."},
+         "Where only the row form serves (int8 KV, the KV split by tokens) it runs at any value.\n"
+         "Takes (0): - prompt reading speed at 8 heads. The forms differ in the last bits of the softmax sums."},
+    {.key = "XEN_Q38_MROPE", .label = "Image rows: M-RoPE positions", .group = Group::diagnostics, .kind = Kind::choice,
+     .bounds = {.choices = kOnOffDefaultOff, .empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::vision}, .output = Output::numerics,
+     .hidden = true,
+     .brief = "qwen38 image input: rope the image and video rows at their (t, h, w) positions (interleaved M-RoPE), where the checkpoint's "
+         "config declares mrope_section and mrope_interleaved, as upstream does.\n"
+         "\n"
+         "`empty`  image rows rope by their sequence position (the default, read as 0)\n"
+         "`1`  M-RoPE positions\n"
+         "\n"
+         "Takes (1): - a numerics change of every image prompt and of the text after it."},
     {.key = "XEN_UNCOMPRESSED", .label = "Uncompressed card memory", .group = Group::diagnostics, .kind = Kind::choice,
      .bounds = {.choices = kUncompressedChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for a driver that corrupts compressed card memory: asks Level Zero for memory that is not compressible "
@@ -414,8 +429,9 @@ constexpr Setting kEntries[] = {
          "reads its rows next to each other. The same bytes. On by default; `0` keeps the GGUF order."},
     {.key = "XEN_LAUNCH_FORMS", .label = "Forced launch forms", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
-     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the card's Xe cores, as "
-         "`rule=form` entries separated by commas. The load log's `profile:` line names what is forced.\n"
+     .brief = "Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; "
+         "for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is "
+         "forced.\n"
          "\n"
          "`empty`  every rule decides (the default)\n"
          "`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core\n"
@@ -426,6 +442,8 @@ constexpr Setting kEntries[] = {
          "`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core\n"
          "`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core\n"
          "`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core\n"
+         "`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do\n"
+         "`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards\n"
          "\n"
          "Output: identical (every form gives the same bits)."},
 };

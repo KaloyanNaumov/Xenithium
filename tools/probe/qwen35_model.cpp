@@ -52,10 +52,14 @@
 #include <vector>
 
 #include "xenithium/arch/qwen35/dflash.hpp"
+#include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/eval/logprobs.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"  // w4a16_pf_set_a8_shape (--pf-ab key a8s)
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/config.hpp"
 #include "xenithium/rt/fabric.hpp"
+#include "xenithium/serve/tp_split.hpp"
 #include "xenithium/text/tokenizer.hpp"
 
 #include "kv.hpp"
@@ -75,6 +79,27 @@ void q35_apply_r26_options(xenithium::arch::qwen35::ModelOptions &mo) {
     std::printf("model35: round-26 switches: lm_head %s, prefill activations %s%s%s\n", mo.head_w4 ? "int4 (lm_head.qweight)" : "as served",
                 mo.prefill_w4_a8 ? "int8 (W4A8)" : "bf16 (W4A16)", mo.prefill_a8_keep.empty() ? "" : ", W4A16 kept: ",
                 mo.prefill_a8_keep.c_str());
+}
+
+// The dense MLP's table of a probe load on `cards` cards from --tp-split (ModelOptions::mlp_columns): `even`, the
+// default, leaves the load its equal split; A:B is the table nearest those card weights by the server's rule
+// (mlp_columns_by_weights), on two cards of the dense 27B. `auto` is the server's alone (it reads the cards' kinds), so
+// a probe run names its split. model35 and prefix35 call it on the options they hand the load; the other qwen35 model
+// commands run the equal split.
+void q35_set_mlp_columns(xenithium::arch::qwen35::ModelOptions &mo, const std::string &model_dir, int cards) {
+  namespace q35 = xenithium::arch::qwen35;
+  using xenithium::serve::TpSplit;
+  const std::optional<TpSplit> split = xenithium::serve::parse_tp_split(g_tp_split);
+  if (!split || split->mode == TpSplit::Mode::by_part)
+    throw std::invalid_argument("--tp-split " + g_tp_split + ": even or A:B (two whole card weights, card 0's first; the server resolves auto from the cards' kinds)");
+  if (split->mode == TpSplit::Mode::even) return;
+  const xenithium::model::ModelConfig mc = xenithium::model::ModelConfig::load(model_dir);
+  if (cards != xenithium::serve::kTpSplitCards || xenithium::model::open_arch(mc)->id() != "qwen35")
+    throw std::invalid_argument("--tp-split " + g_tp_split + ": a split other than even is the dense 27B's (arch qwen35) on two cards (--tp 2)");
+  const q35::Config cfg = q35::Config::parse(mc);
+  mo.mlp_columns = q35::mlp_columns_by_weights(cfg, split->weights);
+  std::printf("--tp-split %s: the MLP's columns per card %s (%s)\n", g_tp_split.c_str(), q35::mlp_columns_text(mo.mlp_columns).c_str(),
+              q35::mlp_split_text(cfg, mo.mlp_columns).c_str());
 }
 void dflash_check(xenithium::arch::qwen35::Model &m, const std::string &target_dir, const std::vector<int32_t> &prompt, int n, int dense_bytes,
                   const std::function<void(bool, const std::string &)> &check);  // qwen35_dflash.cpp
@@ -397,6 +422,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   xenithium::Fabric fab(loader, tp_devices("model35", false), g_queue_prof);
   if (!g_queue_prof) std::printf("model35: --queue-prof 0: no event profiling on the queues (walls as served; profiled lines read 0)\n");
   mo.loader = &loader;
+  q35_set_mlp_columns(mo, model, static_cast<int>(fab.size()));
   q35::Model m(fab, model, mo);
   const int C = m.cards();
   // "a / b" per card (TP2) or "a" (TP1), GiB

@@ -26,6 +26,7 @@
 #include "launching.hpp"
 #include "plan_runner.hpp"
 #include "router.hpp"
+#include "settings.hpp"
 #include "settings_status.hpp"
 #include "upstream.hpp"
 #include "xenithium/memory/plan.hpp"
@@ -137,7 +138,7 @@ std::string plan_text(double host_free_gib) {
                       .context = 262144,
                       .card = {.weights_gib = 4.961, .state_gib = 0.2, .runtime_gib = 3.61, .reserve_gib = 0.25},
                       .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
-                      .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600},
+                      .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = {1228800, 1228800}, .host_bytes_each = 2457600},
                       .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
   const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
                          .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};
@@ -373,8 +374,8 @@ void test_settings(Console &c, const Rig &rig, int port) {
 }
 
 // browser_value_refusal over the path settings: empty, the setting's words, the console's keys file and paths in the
-// model's folder, the models folder or the project's .cache/ pass; other places, a climb out with `..` and the
-// console's own files do not.
+// model's folder, the models folder, the experts folder or the project's .cache/ pass; other places, a climb out with
+// `..` and the console's own files do not.
 void test_browser_paths(const Rig &rig) {
   const ConsoleOptions o = rig.options();
   const std::string keys = (rig.envs / "console/keys.json").string();
@@ -384,8 +385,9 @@ void test_browser_paths(const Rig &rig) {
   expect(taken("XEN_DRAFTER_MODEL", "") && taken("XEN_MTP", "self") && taken("XEN_HOT_RANK", "auto") &&
              taken("XEN_DRAFTER_MODEL", (rig.dir / "models/q38-dflash2").string()) && taken("XEN_MODEL", (rig.dir / "models/q38").string()) &&
              taken("XEN_HOT_RANK", (rig.dir / "root/.cache/experts/q38/hot-rank.xrc").string()) && taken("XEN_API_KEYS_FILE", keys) &&
+             taken("XEN_HOT_RANK", default_experts_root(o.paths.root) + "/q38/hot-rank.xrc") &&
              taken("XEN_PLE_DIR", (rig.dir / "models/q38/ple").string()),
-         "browser paths: empty, a setting's word, the keys file, the model folders and .cache/ are taken");
+         "browser paths: empty, a setting's word, the keys file, the model folders, the experts folder and .cache/ are taken");
   expect(!taken("XEN_DRAFTER_MODEL", outside) && !taken("XEN_LORA_ADAPTER", outside) && !taken("XEN_TRAINED_QSA_DELTA_DIR", outside) &&
              !taken("XEN_MTP", (rig.dir / "models/q38/../../outside").string()) && !taken("XEN_HOT_RANK", "/etc/passwd") &&
              !taken("XEN_API_KEYS_FILE", (rig.envs / "console/console.json").string()) && !taken("XEN_API_KEYS_FILE", outside),

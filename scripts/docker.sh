@@ -26,7 +26,7 @@ case ${XEN_DOCKER_SOCKET:-0} in
   *) echo "docker.sh: XEN_DOCKER_SOCKET=$XEN_DOCKER_SOCKET: use 1 (the host's Docker socket for launch and tools) or 0" >&2; exit 1 ;;
 esac
 # folders the containers write to: created here, so Docker does not create them owned by root
-mkdir -p .cache build/launch
+mkdir -p .cache build/launch "${XDG_STATE_HOME:-$HOME/.local/state}/xenithium"
 chmod 700 build/launch  # launch settings, plans and logs: this account's alone (the containers run as it)
 
 settings=server.env

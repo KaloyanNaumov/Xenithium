@@ -244,6 +244,26 @@ end running requests: whoever drains it stops it (the console's launcher when id
   (the body, and the final chunk of a stream with `stream_options.include_usage`), and
   `usage.input_tokens_details.cached_tokens` on `/v1/responses`: the request's own prompt tokens continued from the
   prefix cache.
+- Request timings: a top-level `timings` object beside `usage` (the shape llama-swap's activity table reads) on
+  `/v1/chat/completions` and `/v1/completions` (the body; streamed, the last chunk before `[DONE]`: the usage chunk
+  with `stream_options.include_usage`, else the last choice's finishing chunk) and on `/v1/responses` (in the response
+  object; streamed, also at the top of the `response.completed` event). Absent when the request produced no token.
+  One object per request: with `n` > 1 the counts sum over the choices and the times run from the earliest first
+  token to the latest last one.
+
+  - `cache_n`: prompt tokens continued from the prefix cache (the usage's `cached_tokens`); `prompt_n`: the prompt
+    tokens computed (`prompt_tokens - cache_n`).
+  - `ttft_ms`: from the request's hand-over to the engine (once it is parsed and tokenized, its images fetched and
+    decoded) to its first token. `prompt_ms`: the same less the wait for a slot, i.e. from admission to the first
+    token; with image input on, the image encoder runs in it. A request preempted and recomputed keeps the recompute
+    in `prompt_ms`.
+  - `predicted_n`: the usage's `completion_tokens`; `predicted_ms`: from the first token to the last.
+    `predicted_per_second` counts the tokens after each choice's first (the first belongs to the prompt).
+  - A rate is `0` when its time or its token count is 0 (no prompt token computed, a single token generated).
+  - `draft_n` / `draft_n_accepted`, only when speculative steps checked drafts: the draft tokens checked and accepted
+    (drafter and lookup together, as `vllm:spec_decode_num_draft_tokens_total` and
+    `vllm:spec_decode_num_accepted_tokens_total` count them).
+  - Times are milliseconds on the server's clock, taken when the engine's tokens reach the server's thread.
 - `GET /v1/models/{id}` carries `arch` and `weights_id`: the SHA-256 over the model folder's `config.json` and each
   `*.safetensors` file's name, size and header, so the same files give the same id whatever their modification time
   (`null` behind `--stub`).

@@ -23,15 +23,16 @@ endforeach()
 
 # ---- host libraries --------------------------------------------------------------------------------------------------
 add_library(xenithium_util STATIC util/json.cpp util/http.cpp util/image.cpp util/image_png.cpp util/image_jpeg.cpp
-            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/sha256.cpp)  # media URLs (https by the system's OpenSSL, loaded with dlopen)
+            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/sha256.cpp  # media URLs (https by the system's OpenSSL, loaded with dlopen)
+            util/workers.cpp)  # host threads for the media path's rows
 xenithium_host(xenithium_util)
-target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
 
 # The settings catalog (every server setting as data), its rules and checks, the settings-file resolver and what is
 # generated from them (flags, help, docs tables, schema). Host only, std + JSON only: what it needs from the archs arrives
 # as data (settings::Profile) through the arch registry.
 add_library(xenithium_settings STATIC
-  settings/catalog.cpp settings/names.cpp settings/check.cpp settings/profile.cpp settings/rules.cpp settings/env_file.cpp settings/resolve.cpp settings/render.cpp settings/docs.cpp
+  settings/catalog.cpp settings/names.cpp settings/check.cpp settings/profile.cpp settings/rules.cpp settings/env_file.cpp settings/resolve.cpp settings/render.cpp settings/docs.cpp settings/state_dir.cpp
   settings/catalog/model_network.cpp settings/catalog/capacity.cpp settings/catalog/speculative.cpp settings/catalog/prompt.cpp
   settings/catalog/numerics.cpp settings/catalog/trained_select.cpp settings/catalog/sampling.cpp settings/catalog/queue.cpp
   settings/catalog/runtime.cpp settings/catalog/diagnostics.cpp settings/catalog/adapters.cpp)
@@ -51,6 +52,7 @@ add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_en
             server/placeholder_literals.cpp server/responses.cpp  # /v1/responses
             server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp
             server/otel.cpp  # the console's /xenithium/v1 endpoints; request tracing over OTLP/HTTP (--otlp-traces-endpoint)
+            server/request_timings.cpp  # per-request times: the requests log and the answers' `timings`
             server/local_caller.cpp)  # who on loopback is this machine's own program
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
@@ -61,6 +63,7 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/row_cache.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/expert_planner.cpp model/expert_cache.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
+  model/ocast.cpp  # activation-steering bundles (--steering)
   model/weights_id.cpp  # GET /v1/models/{id} weights_id
   model/kv_offload_plan.cpp  # --kv-offloading-size / --kv-transfer-config, vLLM's shape
   model/kv_spill.cpp  # the KV offload store (plain file I/O; include/xenithium/model/kv_spill.hpp), b-line's

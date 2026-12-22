@@ -1157,7 +1157,7 @@ int cmd_tune(int argc, char **argv) {
   const auto t0 = Clock::now();
   const auto loader = xenithium::l0::Loader::open();
   auto dev = xenithium::Device::open(loader, static_cast<size_t>(o.device));
-  const rt::LaunchProfile engine = rt::resolve_launch_profiles(std::span(&dev.info(), 1)).front();
+  const rt::LaunchProfile engine = rt::resolve_fabric(std::span(&dev.info(), 1)).per_card.front();
   rt::install_launch_profile(dev.sycl_device(), engine);
   const CardFacts facts = print_card(dev, engine);
   double submit_us_per_call = kFirstSubmitUsPerCall;

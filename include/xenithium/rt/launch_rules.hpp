@@ -1,6 +1,7 @@
 // Xenithium · the launch rules by name, and a form forced on one of them for a measurement (XEN_LAUNCH_FORMS).
 // A launch rule picks one of a kernel's bit-neutral forms from the launch profile and the call (the GDN scan's
-// staging: kernels/linear_attention/gdn_scan_stage.hpp). This table names each rule and its forms in the order of the
+// staging: kernels/linear_attention/gdn_scan_stage.hpp), or from the fabric's cards (a two-card call's rows:
+// rt/pair_rows.hpp). This table names each rule and its forms in the order of the
 // rule's enum, so one setting can force a form for an A/B on any card and the load log can say what is forced. A new
 // rule is a LaunchRule value, a row here, and a `forced` check at the top of its rule function.
 // Host-only (no SYCL): rt resolves the forced forms with the launch profile when a fabric opens.
@@ -22,6 +23,7 @@ enum class LaunchRule : uint8_t {
   qsa_score,  // kernels::QsaScoreForm
   gdn_core16,  // kernels::GdnCore16Form
   gdn_tree8_save,  // kernels::GdnTree8Save
+  pair_rows,  // rt::PairRowsForm
 };
 
 struct LaunchRuleInfo {
@@ -34,12 +36,14 @@ inline constexpr std::string_view kGdnScanStageFormNames[] = {"slm80", "slm64"};
 inline constexpr std::string_view kQsaScoreFormNames[] = {"group", "quad"};
 inline constexpr std::string_view kGdnCore16FormNames[] = {"wide", "rows8x2"};
 inline constexpr std::string_view kGdnTree8SaveFormNames[] = {"slm", "tree-s"};
+inline constexpr std::string_view kPairRowsFormNames[] = {"even", "by-card"};
 
 inline constexpr std::array kLaunchRules = {
     LaunchRuleInfo{.rule = LaunchRule::gdn_scan_stage, .name = "gdn-scan-stage", .forms = kGdnScanStageFormNames},
     LaunchRuleInfo{.rule = LaunchRule::qsa_score, .name = "qsa-score", .forms = kQsaScoreFormNames},
     LaunchRuleInfo{.rule = LaunchRule::gdn_core16, .name = "gdn-core16", .forms = kGdnCore16FormNames},
     LaunchRuleInfo{.rule = LaunchRule::gdn_tree8_save, .name = "gdn-tree8-save", .forms = kGdnTree8SaveFormNames},
+    LaunchRuleInfo{.rule = LaunchRule::pair_rows, .name = "pair-rows", .forms = kPairRowsFormNames},
 };
 
 // kLaunchRules is indexed by the enum: row i is rule i.

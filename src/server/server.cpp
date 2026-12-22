@@ -52,6 +52,7 @@
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/otel.hpp"
 #include "xenithium/server/request_log.hpp"
+#include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/server/vllm_compat.hpp"
 #include "xenithium/text/han_mask.hpp"
@@ -483,10 +484,11 @@ struct Server::Impl final : core::EventSink {
     bool echo_sent = false;
     int32_t completion_tokens = 0;
     int32_t cached_tokens = -1;  // prompt tokens the engine continued from its prefix cache (-1: not known yet)
-    // For the requests log and the events stream: engine steps that gave it tokens, when the first came, the seconds
-    // it waited for a slot (negative: not known yet).
+    // For the requests log, the events stream and the answer's timings: engine steps that gave it tokens, when the
+    // first and the latest came, the seconds it waited for a slot (negative: not known yet), and the draft tokens its
+    // speculative steps checked and accepted.
     int32_t steps = 0;
-    std::optional<std::chrono::steady_clock::time_point> t_first;
+    std::optional<std::chrono::steady_clock::time_point> t_first, t_last;
     float queue_s = -1.0f;
     // For the request's span (OTLP): the speculative steps that gave it tokens, and their drafts proposed / accepted.
     int32_t spec_steps = 0;
@@ -494,6 +496,7 @@ struct Server::Impl final : core::EventSink {
     int32_t draft_depth_max = 0;                      // the most drafts one of its steps carried
     std::shared_ptr<const core::RequestFacts> facts;  // what the engine counted for it alone (its last event; null until then)
     bool engine_cancelled = false;                    // the server ended it (a stop string) and cancelled the engine request: its last event comes later
+    int64_t drafted_tokens = 0, accepted_tokens = 0;
     const char* finish = "stop";
     text::Detokenizer detok;
     text::StopMatcher stop;
@@ -693,6 +696,7 @@ struct Server::Impl final : core::EventSink {
     live_cjk = base_cjk = cfg.cjk_mask_default;
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    think_begin = tok.token_id("<think>");
     // special in Qwen4's vocabulary; Inkling 2's reply parts (Inkling2Parser splits reasoning from content on them)
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
                           "<|end_message|>"})
@@ -718,7 +722,7 @@ struct Server::Impl final : core::EventSink {
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   std::unordered_map<std::string, std::string> spec_errs;
-  int32_t think_end = -1;
+  int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
@@ -2647,23 +2651,20 @@ struct Server::Impl final : core::EventSink {
   void record_finished(const Gen& g) {
     using ms = std::chrono::duration<double, std::milli>;
     const auto now = clock::now();
+    const RequestClock rc = request_clock(g);
     RequestRecord r;
     r.id = g.rid;
     r.finished_at_ms = api::unix_ms();
     r.client = g.client;
-    r.prompt_tokens = g.prompt_tokens;
-    r.cached_tokens = cached_tokens(g);
-    std::optional<clock::time_point> first;
-    for (const auto& ch : g.choices) {
-      r.completion_tokens += ch->completion_tokens;
-      r.steps += ch->steps;
-      if (ch->t_first && (!first || *ch->t_first < *first)) first = ch->t_first;
-    }
-    const Choice& ch0 = *g.choices.front();
-    if (ch0.queue_s >= 0) r.queue_ms = std::llround(static_cast<double>(ch0.queue_s) * 1000.0);
-    if (first) r.ttft_ms = std::llround(ms(*first - g.t_submit).count());
+    r.prompt_tokens = rc.prompt_tokens;
+    r.cached_tokens = rc.cached_tokens;
+    r.completion_tokens = rc.completion_tokens;
+    r.steps = rc.steps;
+    if (rc.queue_s) r.queue_ms = std::llround(*rc.queue_s * 1000.0);
+    if (const std::optional<RequestTimings> t = timings_of(rc)) r.ttft_ms = std::llround(t->ttft_ms);
     r.e2e_ms = std::llround(ms(now - g.t_submit).count());
     // the first choice's reason in the log's four words (tool calls end like a stop)
+    const Choice& ch0 = *g.choices.front();
     const std::string_view f = ch0.finish;
     r.finish = f == "length" || f == "abort" || f == "error" ? std::string(f) : std::string("stop");
     if (g.expired) r.finish = "error";
@@ -3162,6 +3163,49 @@ struct Server::Impl final : core::EventSink {
   }
 
   // ------------------------------------------------------------------ generation
+
+  // Activation steering (a server with --steering): on unless the request says `"steering": false`; a string names one of
+  // the bundle's profiles. The prompt's own end says whether the reply starts inside a thinking block.
+  bool read_steering(const Value& r, const std::vector<int32_t>& prompt, bool chat, core::SteerParams& out, ApiError& err) const {
+    const auto& model = engine.model();
+    const Value* v = r.get("steering");
+    if (v && v->is_null()) v = nullptr;
+    if (v && !v->is_bool() && !v->is_string()) return err = {400, "steering must be a boolean or a profile's name", "BadRequestError", "steering"}, false;
+    if (!model.steering) {
+      if (v && (v->is_string() || v->b)) return err = {400, "this server has no steering bundle (--steering)", "BadRequestError", "steering"}, false;
+      return true;
+    }
+    out.on = !v || v->is_string() || v->b;
+    if (v && v->is_string()) {
+      // the bundle's profile names are lower case (model/ocast reads them so): a request's name matches in any case
+      const auto same_name = [&](const std::string& n) {
+        const auto folded = [](char c) { return std::tolower(static_cast<unsigned char>(c)); };
+        return std::ranges::equal(n, v->str, {}, folded, folded);
+      };
+      const auto& names = *model.steering;
+      if (std::ranges::none_of(names, same_name)) {
+        std::string have;
+        for (const auto& n : names) have += (have.empty() ? "" : ", ") + n;
+        return err = {400, "no steering profile \"" + v->str + "\" (the bundle's: " + have + ")", "BadRequestError", "steering"}, false;
+      }
+      out.profile = v->str;
+    }
+    const Value* kw = r.get_object("chat_template_kwargs");
+    const Value* effort = r.get("reasoning_effort");
+    if ((!effort || !effort->is_string()) && kw) effort = kw->get("reasoning_effort");
+    if (effort && effort->is_string() && effort->str != "auto") out.effort = effort->str;
+    const auto known = [](int32_t token) { return token >= 0 ? std::optional<int32_t>(token) : std::nullopt; };
+    out.think_open = known(think_begin);
+    out.think_close = known(think_end);
+    for (size_t i = prompt.size(); i-- > 0;) {
+      if (prompt[i] == think_end || (chat && prompt[i] == im_start)) break;
+      if (prompt[i] == think_begin) {
+        out.in_think = true;
+        break;
+      }
+    }
+    return true;
+  }
 
   bool parse_sampling(const Value& r, bool chat, size_t prompt_len, core::SamplingParams& sp,
                       std::vector<std::string>& stops, ApiError& err) {
@@ -3732,6 +3776,8 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
+    sp.steer.tools = tools_on;
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
@@ -3888,8 +3934,9 @@ struct Server::Impl final : core::EventSink {
 
   // ---- streaming pieces (per choice)
 
+  // `top_members`: `,"key":value` members after `choices` (the stream's last choice chunk: the request's timings).
   void choice_chunk(const Gen& g, size_t idx, std::string& sse, std::string_view delta_json, const char* finish,
-                    std::string_view lp_json = "null") {
+                    std::string_view lp_json = "null", std::string_view top_members = {}) {
     sse += g.chunk_head;
     append_int(sse, static_cast<long long>(idx));
     sse += ",\"delta\":";
@@ -3906,11 +3953,12 @@ struct Server::Impl final : core::EventSink {
     }
     sse += "}]";
     if (!finish) sse += trace_json;  // a traced stream's tokens: how they were made (empty otherwise)
+    sse += top_members;
     sse += "}\n\n";
   }
 
   void text_chunk(const Gen& g, size_t idx, std::string& sse, std::string_view text, const char* finish,
-                  std::string_view lp_json = "null") {
+                  std::string_view lp_json = "null", std::string_view top_members = {}) {
     sse += g.chunk_head;
     append_int(sse, static_cast<long long>(idx));
     sse += ",\"text\":";
@@ -3925,13 +3973,50 @@ struct Server::Impl final : core::EventSink {
     } else {
       sse += "null";
     }
-    sse += ",\"stop_reason\":null}]}\n\n";
+    sse += ",\"stop_reason\":null}]";
+    sse += top_members;
+    sse += "}\n\n";
   }
 
   // The prompt tokens the request's prefix cache served: the first choice's (the prompt is counted once in the
   // usage); 0 where the engine never ran it.
   static int32_t cached_tokens(const Gen& g) {
     return g.choices.empty() ? 0 : std::clamp(g.choices[0]->cached_tokens, 0, g.prompt_tokens);
+  }
+
+  // What the server saw of the request over its choices; the requests log and the answer's timings both read it. The
+  // slot wait is the first choice's, as the prompt's cached tokens are.
+  static RequestClock request_clock(const Gen& g) {
+    RequestClock rc;
+    rc.submitted = g.t_submit;
+    rc.prompt_tokens = g.prompt_tokens;
+    rc.cached_tokens = cached_tokens(g);
+    if (!g.choices.empty() && g.choices.front()->queue_s >= 0) rc.queue_s = static_cast<double>(g.choices.front()->queue_s);
+    for (const auto& ch : g.choices) {
+      rc.completion_tokens += ch->completion_tokens;
+      rc.steps += ch->steps;
+      rc.drafted_tokens += ch->drafted_tokens;
+      rc.accepted_tokens += ch->accepted_tokens;
+      if (!ch->t_first || !ch->t_last) continue;
+      ++rc.choices_with_tokens;
+      if (!rc.first_token || *ch->t_first < *rc.first_token) rc.first_token = ch->t_first;
+      if (!rc.last_token || *ch->t_last > *rc.last_token) rc.last_token = ch->t_last;
+    }
+    return rc;
+  }
+
+  // The request's `timings` object (an extension beside `usage`) once it has a first token; nothing before it.
+  static std::optional<json::Value> timings_value(const Gen& g) {
+    const std::optional<RequestTimings> t = timings_of(request_clock(g));
+    return t ? std::optional<json::Value>(to_json(*t)) : std::nullopt;
+  }
+
+  // `,"timings":{...}` when timings_value has one.
+  static void append_timings(const Gen& g, std::string& s) {
+    const std::optional<json::Value> t = timings_value(g);
+    if (!t) return;
+    s += ",\"timings\":";
+    json::write(*t, s);
   }
 
   void usage_json(const Gen& g, std::string& s) {
@@ -4283,6 +4368,7 @@ struct Server::Impl final : core::EventSink {
     if (g.chat && g.prompt_lp >= 0) s += ",\"prompt_logprobs\":" + (g.prompt_lp_json.empty() ? std::string("null") : g.prompt_lp_json);
     s += ",\"usage\":";
     usage_json(g, s);
+    append_timings(g, s);
     s += "}";
     return s;
   }
@@ -4317,6 +4403,8 @@ struct Server::Impl final : core::EventSink {
     ch.completion_tokens += ev.n;
     if (ev.queue_s >= 0) ch.queue_s = ev.queue_s;
     if (ev.facts) ch.facts = ev.facts;
+    ch.drafted_tokens += ev.drafted;
+    ch.accepted_tokens += ev.accepted;
     if (ev.n == 0) return;
     ++ch.steps;
     if (ev.drafted > 0) {
@@ -4325,7 +4413,9 @@ struct Server::Impl final : core::EventSink {
       ch.drafted += ev.drafted;
       ch.accepted += ev.accepted;
     }
-    if (!ch.t_first) ch.t_first = clock::now();
+    const auto now = clock::now();
+    if (!ch.t_first) ch.t_first = now;
+    ch.t_last = now;
   }
 
   // The tokens [from, to) of an event as an event of their own: the first part keeps what the engine sends once (the
@@ -4552,10 +4642,12 @@ struct Server::Impl final : core::EventSink {
                        : ev.error_status == 400 ? error_body({400, ev.error, "BadRequestError"})
                        : error_body({500, ev.error.empty() ? "engine error" : ev.error, "InternalServerError"});
             sse += "\n\n";
-          } else if (g.chat) {
-            choice_chunk(g, idx, sse, "{}", ch.finish);
           } else {
-            text_chunk(g, idx, sse, "", ch.finish);
+            // The stream's last choice chunk carries the request's timings, unless the usage chunk follows (it does then).
+            std::string timings;
+            if (g.remaining == 1 && !g.include_usage) append_timings(g, timings);
+            if (g.chat) choice_chunk(g, idx, sse, "{}", ch.finish, "null", timings);
+            else text_chunk(g, idx, sse, "", ch.finish, "null", timings);
           }
         }
         if (!sse.empty()) {
@@ -4593,6 +4685,8 @@ struct Server::Impl final : core::EventSink {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
                                          : g.err_status != 0 ? g.err_msg : ev.error.empty() ? std::string("engine error") : ev.error;
+      const std::optional<json::Value> timings = err ? std::nullopt : timings_value(g);
+      const json::Value* timings_or_null = timings ? &*timings : nullptr;
       if (g.stream) {
         std::string sse;
         if (err) {
@@ -4600,7 +4694,7 @@ struct Server::Impl final : core::EventSink {
         } else {
           json::Value output, use;
           const char* status = responses_result(g, output, use);
-          g.rstream.completed(g.meta, status, output, use, sse);
+          g.rstream.completed(g.meta, status, output, use, timings_or_null, sse);
         }
         http::write_chunk(c->out, sse);
         http::write_last_chunk(c->out);
@@ -4612,7 +4706,7 @@ struct Server::Impl final : core::EventSink {
       } else {
         json::Value output, use;
         const char* status = responses_result(g, output, use);
-        send_json(c, 200, responses::response_json(g.meta, status, &output, &use), g.keep_alive);
+        send_json(c, 200, responses::response_json(g.meta, status, &output, &use, timings_or_null), g.keep_alive);
       }
       c->gen = nullptr;
     } else if (c) {
@@ -4622,6 +4716,7 @@ struct Server::Impl final : core::EventSink {
           sse += g.chunk_head.substr(0, g.chunk_head.size() - std::strlen("[{\"index\":")) + "[]";
           sse += ",\"usage\":";
           usage_json(g, sse);
+          append_timings(g, sse);
           sse += "}\n\n";
         }
         sse += "data: [DONE]\n\n";

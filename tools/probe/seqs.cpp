@@ -512,6 +512,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   // eager profile.
   const char *queue_prof_env = std::getenv("XEN_PROBE_PROFILING");
   xenithium::Fabric fab(loader, tp_devices("seqs", true), !(queue_prof_env && std::string_view(queue_prof_env) == "0"));  // --tp 1 (device 0)
+  set_q38_expert_spans(mo, model, fab.size());
   q38::Model m(loader, fab, model, mo);
   const auto &ls = m.load_stats();
   std::string hot_cards;  // Every card

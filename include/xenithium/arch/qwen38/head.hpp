@@ -14,6 +14,7 @@
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
+#include "xenithium/kernels/residual/hc_steer_data.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -90,7 +91,8 @@ class Head {
   void final_mix_own(int rows, const std::vector<bf16 *> &block);
   kernels::HcState &state(int c) { return cards_[static_cast<size_t>(c)].st; }
   bf16 *residual(int c) const { return cards_[static_cast<size_t>(c)].st.residual(); }
-  void lm_pick(int rows);
+  // bias: null, or each row's addition to one token's logit before the pick (device memory, one card; steering).
+  void lm_pick(int rows, const kernels::SteerRowBias *bias = nullptr);
   // The Han mask (text/han_mask). set_han_mask: the denied ids' bits (bit t of word t / 64, the whole vocabulary: cards x
   // vocab_per_card ids) go to every card; from then lm_pick(rows) sets the denied ids of every flagged row to -inf in place on
   // the card's logits, between the lm_head and the pick (kernels::han_mask), so the pick, the host's copy of the rows, the

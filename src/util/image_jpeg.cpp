@@ -137,7 +137,7 @@ struct Comp {
   int td = 0, ta = 0;  // the current scan's tables
   int dc_pred = 0;
   std::vector<int16_t> coef;  // bw x bh blocks of 64 (natural order)
-  std::vector<uint8_t> pix;  // after the IDCT: (bw x 8) x (bh x 8)
+  UninitVector<uint8_t> pix;  // after the IDCT: (bw x 8) x (bh x 8), every sample written by it
 };
 
 inline uint8_t clamp8(int64_t v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); }
@@ -205,21 +205,21 @@ void idct_islow(const int16_t *in, const uint16_t *q, uint8_t *out, int stride) 
   }
 }
 
-// One component plane upsampled to the image's size (W x H) by (fh, fv) (the max factors over this one's).
-void upsample(const Comp &c, int fh, int fv, int W, int H, std::vector<uint8_t> &out) {
-  out.assign(static_cast<size_t>(W) * H, 0);
+// Rows [y0, y1) of one component plane upsampled to the image's size (W x H, `out` already that size) by (fh, fv) (the
+// max factors over this one's). Each output row reads the component's rows only, so rows can run in any order.
+void upsample_rows(const Comp &c, int fh, int fv, int W, UninitVector<uint8_t> &out, int64_t y0, int64_t y1) {
   const int stride = c.bw * 8, cw = c.w, ch = c.hgt;
   auto at = [&](int y, int x) -> int { return c.pix[static_cast<size_t>(std::clamp(y, 0, ch - 1)) * stride + std::clamp(x, 0, cw - 1)]; };
   const bool fancy = cw > 2;
   if (fh == 1 && fv == 1) {
-    for (int y = 0; y < H; ++y)
+    for (int y = static_cast<int>(y0); y < y1; ++y)
       for (int x = 0; x < W; ++x) out[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(at(y, x));
     return;
   }
   // a row of the horizontally-upsampled plane at component row `y` (h2v1 fancy or replication), width 2 x cw
   std::vector<int> row(static_cast<size_t>(cw) * 2 + 2);
   if (fancy && fh == 2 && fv == 1) {
-    for (int y = 0; y < H; ++y) {
+    for (int y = static_cast<int>(y0); y < y1; ++y) {
       const int sy = y;
       int *o = row.data();
       o[0] = at(sy, 0);
@@ -236,7 +236,7 @@ void upsample(const Comp &c, int fh, int fv, int W, int H, std::vector<uint8_t> 
     return;
   }
   if (fancy && fh == 2 && fv == 2) {
-    for (int y = 0; y < H; ++y) {
+    for (int y = static_cast<int>(y0); y < y1; ++y) {
       const int sy = y >> 1, other = (y & 1) ? sy + 1 : sy - 1;  // nearer row, further row
       auto col = [&](int x) { return at(sy, x) * 3 + at(other, x); };
       int *o = row.data();
@@ -257,16 +257,79 @@ void upsample(const Comp &c, int fh, int fv, int W, int H, std::vector<uint8_t> 
     return;
   }
   if (fh == 1 && fv == 2) {  // h1v2: the vertical triangle filter
-    for (int y = 0; y < H; ++y) {
+    for (int y = static_cast<int>(y0); y < y1; ++y) {
       const int sy = y >> 1, other = (y & 1) ? sy + 1 : sy - 1, bias = (y & 1) ? 2 : 1;
       for (int x = 0; x < W; ++x)
         out[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(fancy ? (at(sy, x) * 3 + at(other, x) + bias) >> 2 : at(sy, x));
     }
     return;
   }
-  for (int y = 0; y < H; ++y)  // replication (any other ratio, or a plane too narrow for the filter)
+  for (int y = static_cast<int>(y0); y < y1; ++y)  // replication (any other ratio, or a plane too narrow for the filter)
     for (int x = 0; x < W; ++x) out[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(at(y / fv, x / fh));
 }
+
+// Block rows [by0, by1) of one component: dequantised and inverse-transformed into its sample plane.
+void idct_block_rows(Comp &k, const uint16_t *q, int64_t by0, int64_t by1) {
+  for (int64_t by = by0; by < by1; ++by)
+    for (int bx = 0; bx < k.bw; ++bx)
+      idct_islow(k.coef.data() + (static_cast<size_t>(by) * k.bw + bx) * 64, q, k.pix.data() + static_cast<size_t>(by) * 8 * k.bw * 8 + bx * 8, k.bw * 8);
+}
+
+// YCbCr -> RGB tables (16-bit fixed point).
+struct YccTables {
+  int cr_r[256] = {}, cb_b[256] = {}, cr_g[256] = {}, cb_g[256] = {};
+  YccTables() {
+    auto FIX = [](double x) { return static_cast<int>(x * 65536 + 0.5); };
+    for (int i = 0; i < 256; ++i) {
+      const int x = i - 128;
+      cr_r[i] = (FIX(1.40200) * x + 32768) >> 16;
+      cb_b[i] = (FIX(1.77200) * x + 32768) >> 16;
+      cr_g[i] = -FIX(0.71414) * x;
+      cb_g[i] = -FIX(0.34414) * x + 32768;
+    }
+  }
+};
+const YccTables &ycc_tables() {
+  static const YccTables t;
+  return t;
+}
+
+// How a 3- or 4-component frame's planes become RGB.
+struct ColourForm {
+  bool ycc = false;  // the first three planes are YCbCr (else RGB / CMY as stored)
+  bool cmyk = false;  // a fourth plane: K
+  bool adobe_inverted = false;  // an Adobe file's CMYK, stored inverted
+};
+
+// Pixels [i0, i1) of the upsampled planes to RGB.
+void planes_to_rgb(const std::vector<UninitVector<uint8_t>> &pl, const ColourForm &form, uint8_t *rgb, size_t i0, size_t i1) {
+  const YccTables &t = ycc_tables();
+  for (size_t i = i0; i < i1; ++i) {
+    int r, g, b;
+    if (form.ycc) {
+      const int y = pl[0][i], cb = pl[1][i], cr = pl[2][i];
+      r = clamp8(y + t.cr_r[cr]), g = clamp8(y + ((t.cb_g[cb] + t.cr_g[cr]) >> 16)), b = clamp8(y + t.cb_b[cb]);
+    } else {
+      r = pl[0][i], g = pl[1][i], b = pl[2][i];
+    }
+    if (form.cmyk) {
+      // CMYK (YCCK converted to CMY: 255 - RGB): Adobe files store inverted values; they are read as
+      // C = 255 - stored, then RGB = (255 - K') - C x (255 - K') / 255 with K' = 255 - stored K (DIV255 rounding)
+      int c, mm, yy;
+      if (form.ycc) c = 255 - r, mm = 255 - g, yy = 255 - b;
+      else c = r, mm = g, yy = b;
+      int k = pl[3][i];
+      if (form.adobe_inverted) c = 255 - c, mm = 255 - mm, yy = 255 - yy, k = 255 - k;
+      const int nk = 255 - k;
+      auto md = [](int a, int bb) { const int t2 = a * bb + 128; return ((t2 >> 8) + t2) >> 8; };
+      r = clamp8(nk - md(c, nk)), g = clamp8(nk - md(mm, nk)), b = clamp8(nk - md(yy, nk));
+    }
+    rgb[3 * i] = static_cast<uint8_t>(r), rgb[3 * i + 1] = static_cast<uint8_t>(g), rgb[3 * i + 2] = static_cast<uint8_t>(b);
+  }
+}
+
+// A block row is 8 pixel rows.
+constexpr int64_t kBlockRowsPerRangeMin = kImageRowsPerRangeMin / 8;
 
 uint16_t be16(const uint8_t *p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
 
@@ -289,7 +352,7 @@ constexpr int kMaxDcCategory = 16;
 
 }  // namespace
 
-bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
+bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err, Workers &workers) {
   uint16_t qt[4][64] = {};
   HuffTable dc[4], ac[4];
   std::vector<Comp> comps;
@@ -524,62 +587,32 @@ bool decode_jpeg(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
   }
   if (!frame) return fail("no frame");
   for (auto &k : comps) {
-    k.pix.assign(static_cast<size_t>(k.bw) * 8 * k.bh * 8, 0);
-    for (int by = 0; by < k.bh; ++by)
-      for (int bx = 0; bx < k.bw; ++bx)
-        idct_islow(k.coef.data() + (static_cast<size_t>(by) * k.bw + bx) * 64, qt[k.tq], k.pix.data() + static_cast<size_t>(by) * 8 * k.bw * 8 + bx * 8, k.bw * 8);
+    k.pix.clear(), k.pix.resize(static_cast<size_t>(k.bw) * 8 * k.bh * 8);
+    workers.for_ranges(k.bh, kBlockRowsPerRangeMin, [&](int64_t by0, int64_t by1) { idct_block_rows(k, qt[k.tq], by0, by1); });
   }
   const int nc = static_cast<int>(comps.size());
-  std::vector<std::vector<uint8_t>> pl(static_cast<size_t>(nc));
-  for (int c = 0; c < nc; ++c) upsample(comps[static_cast<size_t>(c)], hmax / comps[static_cast<size_t>(c)].h, vmax / comps[static_cast<size_t>(c)].v, W, H, pl[static_cast<size_t>(c)]);
+  std::vector<UninitVector<uint8_t>> pl(static_cast<size_t>(nc));  // every sample written by upsample_rows
+  for (int c = 0; c < nc; ++c) {
+    const Comp &k = comps[static_cast<size_t>(c)];
+    UninitVector<uint8_t> &plane = pl[static_cast<size_t>(c)];
+    plane.resize(static_cast<size_t>(W) * H);
+    workers.for_ranges(H, kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) { upsample_rows(k, hmax / k.h, vmax / k.v, W, plane, y0, y1); });
+  }
   out.w = W, out.h = H, out.orientation = orientation;
-  const size_t px = static_cast<size_t>(W) * H;
   if (nc == 1) {
     out.channels = 1;
     out.px = std::move(pl[0]);
     return true;
   }
-  // YCbCr -> RGB tables (16-bit fixed point)
-  static int cr_r[256], cb_b[256], cr_g[256], cb_g[256];
-  static bool tables = [] {
-    auto FIX = [](double x) { return static_cast<int>(x * 65536 + 0.5); };
-    for (int i = 0; i < 256; ++i) {
-      const int x = i - 128;
-      cr_r[i] = (FIX(1.40200) * x + 32768) >> 16;
-      cb_b[i] = (FIX(1.77200) * x + 32768) >> 16;
-      cr_g[i] = -FIX(0.71414) * x;
-      cb_g[i] = -FIX(0.34414) * x + 32768;
-    }
-    return true;
-  }();
-  (void)tables;
   // RGB by the Adobe marker (transform 0) or the component ids 'R' 'G' 'B'; otherwise YCbCr (YCCK for 4 with transform 2)
   const bool rgb = nc == 3 && (adobe == 0 || (comps[0].id == 'R' && comps[1].id == 'G' && comps[2].id == 'B'));
-  const bool ycc = nc == 3 ? !rgb : adobe == 2;
+  const ColourForm form{.ycc = nc == 3 ? !rgb : adobe == 2, .cmyk = nc == 4, .adobe_inverted = adobe >= 0};
   out.channels = 3;
-  out.px.resize(px * 3);
-  for (size_t i = 0; i < px; ++i) {
-    int r, g, b;
-    if (ycc) {
-      const int y = pl[0][i], cb = pl[1][i], cr = pl[2][i];
-      r = clamp8(y + cr_r[cr]), g = clamp8(y + ((cb_g[cb] + cr_g[cr]) >> 16)), b = clamp8(y + cb_b[cb]);
-    } else {
-      r = pl[0][i], g = pl[1][i], b = pl[2][i];
-    }
-    if (nc == 4) {
-      // CMYK (YCCK converted to CMY: 255 - RGB): Adobe files store inverted values; they are read as
-      // C = 255 - stored, then RGB = (255 - K') - C x (255 - K') / 255 with K' = 255 - stored K (DIV255 rounding)
-      int c, mm, yy;
-      if (ycc) c = 255 - r, mm = 255 - g, yy = 255 - b;
-      else c = r, mm = g, yy = b;
-      int k = pl[3][i];
-      if (adobe >= 0) c = 255 - c, mm = 255 - mm, yy = 255 - yy, k = 255 - k;
-      const int nk = 255 - k;
-      auto md = [](int a, int bb) { const int t = a * bb + 128; return ((t >> 8) + t) >> 8; };
-      r = clamp8(nk - md(c, nk)), g = clamp8(nk - md(mm, nk)), b = clamp8(nk - md(yy, nk));
-    }
-    out.px[3 * i] = static_cast<uint8_t>(r), out.px[3 * i + 1] = static_cast<uint8_t>(g), out.px[3 * i + 2] = static_cast<uint8_t>(b);
-  }
+  out.px.resize(static_cast<size_t>(W) * H * 3);
+  const auto row_px = static_cast<size_t>(W);
+  workers.for_ranges(H, kImageRowsPerRangeMin, [&](int64_t y0, int64_t y1) {
+    planes_to_rgb(pl, form, out.px.data(), static_cast<size_t>(y0) * row_px, static_cast<size_t>(y1) * row_px);
+  });
   return true;
 }
 

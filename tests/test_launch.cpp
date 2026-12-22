@@ -167,13 +167,13 @@ void test_catalog(const std::string &root) {
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
-  {  // the launcher offers every card of the table a B70 can run as (util/cards.hpp), and nothing else
+  {  // the launcher offers off and every card of the table (util/cards.hpp) as suggestions; a value is one of them for
+     // every card or a list of them, one per card
     const Spec *emu = cat.find("XEN_EMU_CARD");
     std::vector<std::string> cards = {"off"};
-    for (const auto &c : xenithium::util::kCards)
-      if (std::string_view(c.key) != "b70") cards.emplace_back(c.key);
-    expect(emu && emu->kind == Kind::Choice && emu->choices == cards && emu->flag == "--emu-card",
-           "XEN_EMU_CARD: off and every smaller card of the card table (" + std::to_string(cards.size()) + " choices)");
+    for (const auto &c : xenithium::util::kCards) cards.emplace_back(c.key);
+    expect(emu && emu->kind == Kind::Text && emu->choices == cards && emu->flag == "--emu-card",
+           "XEN_EMU_CARD: off and every card of the card table (" + std::to_string(cards.size()) + " suggestions)");
   }
   {  // the launch profile: auto and every card of the table (rt/launch_profile.hpp), passed as --launch-profile
     const Spec *lp = cat.find("XEN_LAUNCH_PROFILE");
@@ -831,7 +831,11 @@ void test_validate(const std::string &root) {
                           .context = 262144,
                           .card = {.weights_gib = weights_gib, .runtime_gib = 3.61, .reserve_gib = 0.25},
                           .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 6960, .least_tokens = 1048576, .first_check_keep_gib = 0.25},
-                          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = 1228800, .host_bytes_each = 2457600, .pinned_hot = hot},
+                          .experts = mem::ExpertDemand{.total = 24576,
+                                                       .moe_layers = 48,
+                                                       .card_bytes_each = {1228800, 1228800},
+                                                       .host_bytes_each = 2457600,
+                                                       .pinned_hot = hot},
                           .host = {.embed_gib = 1.182, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
       const mem::Available a{.cards = {{.free_gib = 31.85, .idle_free_gib = 31.85}, {.free_gib = 31.85, .idle_free_gib = 31.85}},
                              .host = {.total_gib = 61.3, .available_gib = host_free_gib, .ok = true}};
@@ -1625,8 +1629,9 @@ void test_experts(const std::string &root) {
   std::string s = run({});
   expect(has(s, "recorded from this run on") && has(s, "server creates"), "experts: a MoE model without a ranking yet: the card and the list say the server records it");
   expect(!has(s, "invalid") && !has(s, "no hot-expert ranking"), "experts: a ranking that does not exist yet is not a problem (the server records it)");
-  expect(has(app.preview(), "--hot-rank") && has(app.preview(), ".cache/experts/moe-n/hot-rank.xrc"),
-         "experts: the script resolves auto to the model's ranking file even before it exists (the server creates it)");
+  // (the preview shows the home folder as ~, so the folder's tail: settings::experts_root's own test is test_settings)
+  expect(has(app.preview(), "--hot-rank") && has(app.preview(), "xenithium/experts/moe-n/hot-rank.xrc"),
+         "experts: the script resolves auto to the model's ranking file in the experts folder even before it exists (the server creates it)");
   // The launch checks mention the ranking.
   s = run({ch('1'), ch('r')});
   expect(app.popup_open() && has(s, "hot-expert ranking"), "launch checks: the MoE ranking line");
@@ -1834,6 +1839,14 @@ void test_cards_summary() {
   const CardsSummary emu = cards_summary({kB70, kB70}, "b50", "auto");
   expect(emu.ok && has(emu, "card 0: emulating Arc Pro B50") && has(emu, "profile: b50 derived, emulated card (XEN_EMU_CARD): 16 Xe cores, 1,024 thread slots"),
          "cards: XEN_EMU_CARD b50 on B70s");
+  const CardsSummary pair = cards_summary({kB70, kB70}, "off,b60", "auto");
+  expect(pair.ok && pair.lines.size() == 4 && pair.lines[0] == four.lines[0] && has(pair, "card 1: emulating Arc Pro B60") &&
+             has(pair, "profile: b60 derived, emulated card (XEN_EMU_CARD): 20 Xe cores") &&
+             has(pair, "every card runs the launch profile of its smallest (20 Xe cores)"),
+         "cards: XEN_EMU_CARD off,b60 on B70s is a B70 beside a B60, at the B60's profile with the warning line");
+  const CardsSummary second = cards_summary({kB70}, "off,b60", "auto", 1);
+  expect(second.ok && has(second, "card 1: emulating Arc Pro B60") && !has(second, "card 0:"),
+         "cards: a one-card setup on card 1 is named card 1 and takes card 1's key");
   const CardsSummary lp = cards_summary({kB70}, "off", "b65");
   expect(lp.ok && has(lp, "profile: b65 derived, XEN_LAUNCH_PROFILE (the card's memory unchanged): 20 Xe cores"), "cards: XEN_LAUNCH_PROFILE b65 on a B70");
   const CardsSummary refused = cards_summary({kB50}, "off", "b70");

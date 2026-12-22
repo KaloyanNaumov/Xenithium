@@ -57,7 +57,7 @@ mem::Demand moe_at(int rows) {
           .card = {.weights_gib = 3, .runtime_gib = 4 + scratch_gib(rows), .reserve_gib = 0.25},
           .kv = {.sizing = mem::PoolSizing::after_experts, .bytes_per_token = 8192, .page_tokens = 64, .least_tokens = 524288, .first_check_keep_gib = 0.25,
                  .grown_keep_gib = 0.5},
-          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = kMiB, .host_bytes_each = kMiB},
+          .experts = mem::ExpertDemand{.total = 24576, .moe_layers = 48, .card_bytes_each = std::vector<double>(4, kMiB), .host_bytes_each = kMiB},
           .host = {.embed_gib = 1, .prefix_gib = 8, .process_gib = 2.5, .keep_gib = 2}};
 }
 

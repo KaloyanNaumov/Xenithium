@@ -162,6 +162,6 @@ xenithium_tool(xenithium-xchg-replay HOST SOURCES probe/xchg_replay.cpp LIBS xen
 # Benchmarks and gates on the cards: one subcommand per op / model (tools/probe/main.cpp lists them).
 xenithium_tool(xenithium-probe
   SOURCES probe/main.cpp probe/flags.cpp probe/moe.cpp probe/wirelat.cpp probe/launch.cpp probe/gdn.cpp probe/qsa.cpp probe/ple.cpp probe/model.cpp probe/pf_graphs.cpp probe/mtp.cpp probe/seqs.cpp probe/serve.cpp
-          probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
+          probe/prefix.cpp probe/qwen35.cpp probe/qwen35_mlp_split.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp probe/tune.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp probe/glm53.cpp probe/deepseek41.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)

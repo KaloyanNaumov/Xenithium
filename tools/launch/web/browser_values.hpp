@@ -24,7 +24,8 @@ struct BrowserScope {
 //  - XEN_VISION_FFMPEG: the server starts it; empty, the default name, or a program the install places hold.
 //  - every other path setting (the model, an adapter, a drafter, a table, the hot-expert ranking the server writes,
 //    the API keys file): empty, a word the setting takes ("auto", "self"), the console's own keys file, or a path
-//    in the model's folder, the models folder or the repository's .cache/ (symlinks and `..` resolved first).
+//    in the model's folder, the models folder, the experts folder (settings::experts_root) or the repository's .cache/
+//    (symlinks and `..` resolved first).
 [[nodiscard]] std::optional<std::string> browser_value_refusal(std::string_view key, std::string_view value, const BrowserScope &scope);
 
 }  // namespace xenithium::launch::web

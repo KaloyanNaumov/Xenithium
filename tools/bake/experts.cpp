@@ -129,6 +129,21 @@ int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int
   return 0;
 }
 
+// The routed experts' shape and the layer count, from the checkpoint's own fused tensors
+// (gate_up [E][2I][H]), so no model's dimensions are baked into the tool.
+std::pair<q::ArShape, int> shape_of(const m::Checkpoint &ck) {
+  int layers = 0;
+  while (ck.find(kPrefix + "layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  if (layers == 0) throw std::runtime_error("no fused routed experts (layers.N.mlp.experts.gate_up_proj) in the checkpoint");
+  const auto &t = ck.at(kPrefix + "layers.0.mlp.experts.gate_up_proj");
+  if (t.shape.size() != 3 || t.shape[1] % 2 != 0) throw std::runtime_error("layer 0 gate_up_proj is not [experts][2 x inter][hidden]");
+  q::ArShape s;
+  s.experts = static_cast<int>(t.shape[0]);
+  s.inter = static_cast<int>(t.shape[1] / 2);
+  s.hidden = static_cast<int>(t.shape[2]);
+  return {s, layers};
+}
+
 }  // namespace
 
 // The layer's fused BF16 experts: gate_up [E][2I][H], down [E][H][I].
@@ -186,8 +201,9 @@ int cmd_rtn(const Args &a) {
   const long bits = a.num("bits", 4);
   if (bits == 8) return rtn_int8(a, ck, out, threads);
   if (bits != 4) throw std::runtime_error("--bits 4 (int4 g128, the default) or 8 (int8 rows)");
-  q::ArShape s;
-  const auto [l0, l1] = layer_range(a, 48);
+  const auto shape = shape_of(ck);
+  const q::ArShape s = shape.first;
+  const auto [l0, l1] = layer_range(a, shape.second);
   std::vector<uint16_t> gu, dn;
   for (int l = l0; l < l1; ++l) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -212,7 +228,7 @@ int cmd_check_layout(const Args &a) {
   const auto src = m::Checkpoint::open(a.str("src", home() + "/models/Qwen3.8-Flash-Next"));
   const auto ref = m::Checkpoint::open(a.str("ref", home() + "/models/qwen38-w4a16"));
   const int layer = static_cast<int>(a.num("layer", 0)), n_ex = static_cast<int>(a.num("experts", 8));
-  q::ArShape s;
+  const q::ArShape s = shape_of(src).first;
   const int H = s.hidden, I = s.inter;
   std::vector<uint16_t> gu, dn;
   read_layer_experts(src, layer, s, gu, dn);

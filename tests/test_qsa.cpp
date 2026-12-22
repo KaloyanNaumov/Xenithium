@@ -20,6 +20,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -128,8 +129,9 @@ struct Fnv {
   }
 };
 void digest(const std::string &key, const Fnv &f) { std::printf("[DIGEST] %s %016llx\n", key.c_str(), static_cast<unsigned long long>(f.h)); }
+std::string g_dkey_form;  // the KV form's suffix in digest keys ("+mean": the centred int8-v4), so sections keep apart keys
 std::string dkey(const k::QsaShape &s, const char *kvn, const char *what) {
-  return "G" + std::to_string(s.lgrp()) + "/q" + std::to_string(s.q_heads) + "/" + kvn + "/" + what;
+  return "G" + std::to_string(s.lgrp()) + "/q" + std::to_string(s.q_heads) + "/" + kvn + g_dkey_form + "/" + what;
 }
 
 // ---------------------------------------------------------------- select
@@ -220,7 +222,21 @@ struct Model {
   std::vector<float> idx;  // [640][H]
   std::vector<float> o;  // [H][24 x 256]
   std::vector<float> qn, kn, iqn, ikn;
+  std::vector<float> vmean;  // int8-v4 V centring (QsaWeights::v_mean): [kv heads][256]; empty = off
 };
+// The model with a V mean per kv head (bf16 values, about V's spread), for the int8-v4 centred form.
+Model with_v_means(Model m, uint32_t seed) {
+  std::mt19937 rng(seed);
+  m.vmean.resize(static_cast<size_t>(m.s.kv_heads) * 256);
+  for (auto &x : m.vmean) x = bfr(test_gauss(rng) * 0.5f);
+  return m;
+}
+// Card c's kv heads' rows of the model's V means (empty without means).
+std::vector<float> card_v_means(const Model &m, const k::QsaShape &s) {
+  if (m.vmean.empty()) return {};
+  const auto first = m.vmean.begin() + static_cast<ptrdiff_t>(s.kv0()) * 256;
+  return {first, first + static_cast<ptrdiff_t>(s.hkv()) * 256};
+}
 Model make_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
   m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
@@ -320,6 +336,7 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   d.w.k_norm = reinterpret_cast<const bf16 *>(up(f, c, bits(m.kn), d.mem));
   d.w.iq_norm = reinterpret_cast<const bf16 *>(up(f, c, bits(m.iqn), d.mem));
   d.w.ik_norm = reinterpret_cast<const bf16 *>(up(f, c, bits(m.ikn), d.mem));
+  if (!m.vmean.empty() && k::qsa_kv_v4(kv)) d.w.v_mean = up(f, c, card_v_means(m, s), d.mem);
   // cache: logical pages -> physical pages of a pool
   const int lp = cap / k::kQsaPage;
   d.pool_pages = lp * pool_mul;
@@ -465,6 +482,7 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
   const auto &s = d.s;
   const int H = s.hidden, hq = s.hq(), hkv = s.hkv(), D = 256, ldy = d.w.qkv.n, ldi = d.w.idx.n;
   const bool i8 = k::qsa_kv_scaled(s.kv), v4 = k::qsa_kv_v4(s.kv);  // int8 K (and V, or int4 V)
+  const std::vector<float> vmean = v4 ? card_v_means(m, s) : std::vector<float>{};  // [hkv][256] (centred int8-v4)
   std::vector<std::vector<float>> raw(kCap, std::vector<float>(128));  // latest raw index key per position
   const auto rope = k::qsa_rope_table(kCap, 64, 1e7, k::QsaYarn{});
   std::vector<float> qnw(m.qn), knw(m.kn), iqw(m.iqn), ikw(m.ikn);
@@ -538,7 +556,7 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
           for (int j = 0; j < D; ++j) kref[j] = static_cast<float>(cd[j]) * sc;
           if (v4) {
             uint16_t gs[k::kQsaV4Scales];
-            k::qsa_ref_v4(vv.data(), cd.data(), gs);
+            k::qsa_ref_v4(vv.data(), cd.data(), gs, vmean.empty() ? nullptr : vmean.data() + static_cast<size_t>(kh) * D);
             for (int j = 0; j < D; ++j) vref[j] = static_cast<float>(cd[j]) * k::bf16_value(gs[j / k::kQsaV4Group]);
           } else {
             k::qsa_ref_i8(vv.data(), D, cd.data(), &sc);
@@ -588,6 +606,9 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
           }
         if (v4)  // the stored rows back in the original basis (int8-v4 stores V rotated; the transform is its own inverse)
           for (size_t t2 = 0; t2 < toks.size(); ++t2) k::qsa_ref_vrot(V.data() + t2 * D, D);
+        if (v4 && !vmean.empty())  // centred: the stored rows are v - mean
+          for (size_t t2 = 0; t2 < toks.size(); ++t2)
+            for (int j = 0; j < D; ++j) V[t2 * D + j] += vmean[static_cast<size_t>(kh) * D + j];
         for (int hh = 0; hh < s.grp(); ++hh) {
           const int h = kh * s.grp() + hh;
           std::vector<double> oo(D);
@@ -1191,6 +1212,29 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   }
   rs.part_rows = B;
   if (pf_env) setenv("XEN_QSA_PF_TILES", pf_keep.c_str(), 1);
+  if (d.w.v_mean) {  // the calibration sink: the V rows' bf16 values summed per (kv head, dim), rows in order
+    const size_t n = static_cast<size_t>(s.hkv()) * 256;
+    rs.v_sum = static_cast<float *>(dev(n * 4));
+    d.q->memset(rs.v_sum, 0, n * 4).wait();
+    path(true);
+    const auto got = rd(*d.q, rs.v_sum, n);
+    const auto y = rd(*d.q, rs.y, static_cast<size_t>(M) * d.w.qkv.n);
+    const size_t vcol = static_cast<size_t>(s.q_n() + s.peer_q_n() + s.hkv() * 256);
+    std::vector<double> want(n, 0.0), mag(n, 0.0);
+    for (int r = 0; r < M; ++r)
+      for (size_t i = 0; i < n; ++i) {
+        const double v = bfr(y[static_cast<size_t>(r) * d.w.qkv.n + vcol + i]);
+        want[i] += v;
+        mag[i] += std::fabs(v);
+      }
+    double worst = 0;  // fp32 sum error relative to the sum of |v| (the device compiler may reorder the fp32 adds)
+    for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(got[i] - want[i]) / (mag[i] + 1e-30));
+    char what[300];
+    std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d: the V sums (QsaRowsScratch::v_sum) vs the host's: worst %.2e of sum |v|", tag,
+                  kv_name(kv), M, p0, worst);
+    expect(worst < 1e-5, what);
+    rs.v_sum = nullptr;
+  }
   {
     const std::string at = "rows " + std::to_string(M) + " at " + std::to_string(p0) + " ";
     digest(dkey(s, kv_name(kv), (at + "decode-path attn").c_str()), Fnv().add(a.attn).add(a.out).add(a.next));
@@ -1272,8 +1316,12 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // split: the KV split by tokens (the two-level merge: attn held to a bound; each card's half pages == one card's rows at
 // the positions it owns); its prefill instance walks a row's whole half and sends the states itself (p0 0: a row
 // without a token on one side).
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false) {
-  const Model m = make_int_model(2560, 29);
+// xmx: every run's prompt attention on the integer-XMX kernel (QsaPrefillAttn::xmx; one card's at 12 q heads per kv
+// head): the heads split (6 of a kv head's 12 per card) == the one-card rows bit for bit (a head's arithmetic does not
+// depend on the other heads of its work-group), the split by tokens within the same bound.
+// means: the int8-v4 centred form (with_v_means; the pair of a kv head holds the same means)
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, bool xmx = false, bool means = false) {
+  const Model m = means ? with_v_means(make_int_model(2560, 29), 61) : make_int_model(2560, 29);
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
   std::uniform_int_distribution<int> xi(-4, 4);
@@ -1323,6 +1371,11 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
       rs.pair.error = r.d.wire.error;
       rs.pair.rows_max = M;
       k::qsa_pair_init(*r.d.q, rs.pair.inbox, M, s.hq()).wait();
+    }
+    if (xmx) {
+      if (!k::qsa_pf_xmx_fits(s)) throw std::runtime_error("test_rows_cards: the xmx kernel has no instance for this card's shape");
+      rs.xmx_qcodes = static_cast<uint8_t *>(dev(k::qsa_pf_xmx_qcode_bytes(s, B)));
+      rs.prefill_attn = k::QsaPrefillAttn::xmx;
     }
     return r;
   };
@@ -1439,17 +1492,18 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
     err |= e;
   }
   char what[480];
+  const char *form = xmx ? ", the xmx prompt attention" : "";
   if (split) {
     std::snprintf(what, sizeof what,
-                  "integer data, %s KV, four cards, KV split by tokens, qsa_rows %d rows at %d (decode tiling and the whole-half prefill instance): each card's o_proj input vs the "
+                  "integer data, %s KV, four cards, KV split by tokens%s, qsa_rows %d rows at %d (decode tiling and the whole-half prefill instance): each card's o_proj input vs the "
                   "one-card rows of its heads: %s; every card's out identical; each card's half pages == one card's K / V at its positions; no mailbox timeout",
-                  kv_name(kv), M, p0, split_cmp.text().c_str());
+                  kv_name(kv), form, M, p0, split_cmp.text().c_str());
     expect(split_cmp.ok(1.0 / 64, 0.02) && out_eq && kv_eq && err == 0, what);
   } else {
     std::snprintf(what, sizeof what,
-                  "integer data, %s KV, four cards, qsa_rows %d rows at %d (decode tiling and 8-tile): each card's o_proj input == the one-card rows of its "
+                  "integer data, %s KV, four cards%s, qsa_rows %d rows at %d (decode tiling and 8-tile): each card's o_proj input == the one-card rows of its "
                   "heads, bit for bit; every card's out identical; a kv head's two cards the same K / V; no mailbox timeout",
-                  kv_name(kv), M, p0);
+                  kv_name(kv), form, M, p0);
     expect(attn_eq && out_eq && kv_eq && err == 0, what);
   }
   for (auto &r : d) free_card(f, r.d);
@@ -2122,6 +2176,115 @@ bool section(const char *name) {
   return list.find(std::string(",") + name + ",") != std::string::npos;
 }
 
+// M-RoPE rows (QsaRowsScratch::rope_rows, image input): the call's rows rope by their own rows there, a block's
+// compressed key by its first token's, rope_rows[4b - p0] (up to three rows before p0 when p0 % 4 != 0). Rows that
+// are the table's own rows at position + D give, bit for bit, what records with kSegRope D give (D 0: the table path
+// unchanged), whatever the records say: K / V / scales / compressed keys / ring, the o_proj input, out and the next
+// decode step. A sanity check that the shift is seen: D != 0 differs from 0.
+void test_rows_mrope(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M, int D, const char *tag) {
+  Card d = make_card(f, 0, m, 1, kv, 1, false, 0);
+  const auto &s = d.s;
+  const int H = s.hidden, hq = s.hq(), B = k::kQsaRowsBatch, R4 = M + 4;
+  if (p0 + M + D + 4 > kCap) throw std::invalid_argument("test_rows_mrope: past the test table");
+  std::mt19937 rng(9300u + p0 + M);
+  std::uniform_int_distribution<int> xi(-4, 4);
+  std::vector<uint16_t> X(static_cast<size_t>(p0 + M + 8) * H);
+  for (auto &v : X) v = k::bf16_bits(static_cast<float>(xi(rng)));
+  auto dev = [&](size_t bytes) { return d.dev(f, 0, bytes); };
+  k::QsaRowsScratch rs;
+  rs.y = static_cast<float *>(dev(static_cast<size_t>(R4) * d.w.qkv.n * 4));
+  rs.yi = static_cast<float *>(dev(static_cast<size_t>(R4) * d.w.idx.n * 4));
+  rs.attn = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * s.o_k() * 2));
+  rs.partial = static_cast<float *>(dev(static_cast<size_t>(M) * H * 4));
+  rs.q = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * hq * 256 * 2));
+  rs.iq = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * 4 * 128 * 2));
+  rs.nblk = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
+  rs.sel = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 512 * 4));
+  rs.sel_n = static_cast<int32_t *>(dev(static_cast<size_t>(R4) * 4));
+  rs.score = static_cast<uint32_t *>(dev(k::qsa_score_words(kCap) / 4 * B * 4));
+  rs.part = static_cast<float *>(dev(k::qsa_part_floats(s) / 4 * B * 4));
+  auto *xc = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
+  auto *out = static_cast<bf16 *>(dev(static_cast<size_t>(R4) * H * 2));
+  const int slices = (M + 3) / 4;
+  auto words_of = [&](int delta) {
+    std::vector<int32_t> w(static_cast<size_t>(slices) * k::kSegRec, 0);
+    for (int sl = 0; sl < slices; ++sl) {
+      w[static_cast<size_t>(sl) * k::kSegRec + k::kSegPos] = p0 + 4 * sl;
+      w[static_cast<size_t>(sl) * k::kSegRec + k::kSegRope] = delta;
+    }
+    return up(f, 0, w, d.mem);
+  };
+  int32_t *w0 = words_of(0), *wD = words_of(D);
+  const auto table = k::qsa_rope_table(kCap, 64, 1e7, k::QsaYarn{});
+  const int lead = p0 % 4;
+  auto rows_of_table = [&](int delta) {  // rows [p0 - lead, p0 + M) at position + delta; the pointer at p0's
+    std::vector<uint16_t> h(static_cast<size_t>(lead + M) * k::kQsaRopeRow);
+    for (int j = -lead; j < M; ++j)
+      std::copy_n(table.begin() + static_cast<ptrdiff_t>(p0 + j + delta) * k::kQsaRopeRow, k::kQsaRopeRow,
+                  h.begin() + static_cast<ptrdiff_t>(j + lead) * k::kQsaRopeRow);
+    return reinterpret_cast<const bf16 *>(up(f, 0, h, d.mem)) + static_cast<size_t>(lead) * k::kQsaRopeRow;
+  };
+  const bf16 *r0 = rows_of_table(0), *rD = rows_of_table(D);
+  const size_t P = d.pool_pages;
+  auto poison = [&] {
+    d.q->memset(d.c.k, 0xA5, P * k::qsa_page_kv_bytes(s));
+    d.q->memset(d.c.v, 0xA5, P * k::qsa_page_v_bytes(s));
+    d.q->memset(d.c.ks, 0xA5, P * k::qsa_page_scale_floats(s) * 4);
+    d.q->memset(d.c.vs, 0xA5, P * k::qsa_page_vscale_floats(s) * 4);
+    d.q->memset(d.c.kc, 0xA5, P * k::qsa_page_kc_elems() * 2);
+    d.q->memset(d.c.ring, 0xA5, k::kQsaRing * 128 * 2).wait();
+  };
+  auto rows_x = [&](int p, int n) { return std::vector<uint16_t>(X.begin() + static_cast<size_t>(p) * H, X.begin() + static_cast<size_t>(p + n) * H); };
+  auto step = [&](int pos, int rows) {
+    std::vector<uint16_t> xb(4ull * H, 0);
+    const auto r = rows_x(pos, rows);
+    std::copy(r.begin(), r.end(), xb.begin());
+    run_step(d, Step{pos, rows, 0}, xb, nullptr, 0, 0);
+  };
+  struct Got {
+    std::vector<uint8_t> k, v, kc, ring;
+    std::vector<float> ks, vs, out;
+    std::vector<uint16_t> attn, next;
+    bool operator==(const Got &o) const {
+      return k == o.k && v == o.v && kc == o.kc && ring == o.ring && ks == o.ks && vs == o.vs && out == o.out && attn == o.attn && next == o.next;
+    }
+  };
+  auto path = [&](const int32_t *words, const bf16 *rope_rows) {
+    poison();
+    for (int p = 0; p < p0; p += 4) step(p, std::min(4, p0 - p));  // history (table rows by position)
+    const auto xr = rows_x(p0, M);
+    d.q->memcpy(xc, xr.data(), xr.size() * 2).wait();
+    k::QsaRowsScratch r = rs;
+    r.rope_rows = rope_rows;
+    k::qsa_rows(*d.q, s, M, xc, d.w, d.c, d.rope, words, k::kSegRec, p0, d.sc, r, nullptr, 0, out);
+    d.q->wait_and_throw();
+    Got g;
+    g.attn = rd(*d.q, reinterpret_cast<const uint16_t *>(rs.attn), static_cast<size_t>(M) * s.o_k());
+    g.out = rd16(*d.q, out, static_cast<size_t>(M) * H);
+    g.k = rd(*d.q, d.c.k, P * k::qsa_page_kv_bytes(s));
+    g.v = rd(*d.q, d.c.v, P * k::qsa_page_v_bytes(s));
+    g.ks = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s));
+    g.vs = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s));
+    g.kc = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.kc), P * k::qsa_page_kc_elems() * 2);
+    g.ring = rd(*d.q, reinterpret_cast<const uint8_t *>(d.c.ring), k::kQsaRing * 128 * 2);
+    step(p0 + M, 4);  // the next decode step reads what the call left
+    d.q->wait_and_throw();
+    g.next = rd(*d.q, reinterpret_cast<const uint16_t *>(d.out), 4ull * H);
+    return g;
+  };
+  const Got a = path(w0, nullptr), b = path(w0, r0), ad = path(wD, nullptr), c = path(w0, rD), c2 = path(wD, rD);
+  char what[400];
+  std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d, M-RoPE rows = the table's rows (lead %d): bit-identical to the table path", tag,
+                kv_name(kv), M, p0, lead);
+  expect(b == a, what);
+  std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d, M-RoPE rows = the table at position + %d: bit-identical to kSegRope %d (records 0 or %d)",
+                tag, kv_name(kv), M, p0, D, D, D);
+  expect(c == ad && c2 == ad, what);
+  std::snprintf(what, sizeof what, "%s %s KV, qsa_rows %d rows at %d: kSegRope %d changes the bits (the shift is seen)", tag, kv_name(kv), M, p0, D);
+  expect(!(ad == a), what);
+  free_card(f, d);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -2181,6 +2344,14 @@ int main() {
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
     }
+    if (loader.size() >= 4 && section("xmx-cards")) {  // the xmx prompt attention on four cards: heads split, split by tokens
+      xenithium::Fabric f4(loader, {0, 1, 2, 3});
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+        test_rows_cards(f4, kv, 2000, 300, false, true);
+        test_rows_cards(f4, kv, 2000, 300, true, true);
+      }
+      test_rows_cards(f4, k::QsaKv::i8v4, 0, 300, true, true);
+    }
     if (section("rows")) {
       const Model im = make_int_model(2560, 23);
       test_rows(f, im, k::QsaKv::i8, 6, 37, "integer data,");
@@ -2219,7 +2390,41 @@ int main() {
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_rows(f, im8, kv, 6, 37, "group 8, integer data,");  // (int8-v4: g6's short xmx rows at 8 heads)
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
       }
+      if (section("g8-mrope")) {  // M-RoPE rows at block-aligned and unaligned starts, short and long calls
+        const Model im8 = make_int_model(2048, 33, 16);
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) {
+          test_rows_mrope(f, im8, kv, 2000, 300, 37, "group 8, integer data,");
+          test_rows_mrope(f, im8, kv, 2002, 301, -41, "group 8, integer data,");
+          test_rows_mrope(f, im8, kv, 7, 3, 5, "group 8, integer data,");
+        }
+      }
     }
+    // The centred int8-v4 form (QsaWeights::v_mean): every writer and finish with a mean per kv head, against the
+    // reference (decode) and across the paths (rows == decode, 8-tile and xmx in their bounds, cards == one card).
+    g_dkey_form = "+mean";
+    if (section("vmean")) {
+      const k::QsaKv v4 = k::QsaKv::i8v4;
+      const Model mm = with_v_means(model, 41);
+      test_decode(f, mm, v4, "V means, model dims");
+      test_segments(f, mm, v4, "V means, int8-v4 KV:");
+      test_every(f, mm, v4, "V means");
+      test_trees(f, 1, mm, v4, {1500, 9000}, "V means, trees");
+      test_rows(f, with_v_means(make_int_model(2560, 23), 43), v4, 2000, 300, "V means, integer data,");
+      test_rows(f, with_v_means(make_int_model(2560, 23, 12), 45), v4, 2000, 300, "V means, group 6, integer data,");
+      test_decode(f, with_v_means(make_model(2048, 31, 16), 47), v4, "V means, group 8");
+      test_rows(f, with_v_means(make_int_model(2048, 33, 16), 49), v4, 2000, 300, "V means, group 8, integer data,");
+    }
+    if (loader.size() >= 4 && section("vmean-cards")) {  // four cards: heads split, the split by tokens, xmx on both
+      xenithium::Fabric f4(loader, {0, 1, 2, 3});
+      const k::QsaKv v4 = k::QsaKv::i8v4;
+      const Model mm = with_v_means(model, 41);
+      test_cards(f4, mm, v4, "V means, int8-v4 KV");
+      test_cards_split(f4, mm, v4, "V means, int8-v4");
+      for (const bool split : {false, true})
+        for (const bool xmx : {false, true}) test_rows_cards(f4, v4, 2000, 300, split, xmx, true);
+      test_trees(f4, 4, mm, v4, {3000}, "V means, trees, KV split by tokens", true);
+    }
+    g_dkey_form.clear();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

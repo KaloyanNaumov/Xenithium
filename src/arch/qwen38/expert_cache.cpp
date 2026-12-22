@@ -5,10 +5,14 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
+#include <limits>
+#include <ranges>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "model_internal.hpp"
+#include "xenithium/memory/card_fit.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -54,14 +58,20 @@ std::optional<std::string> Model::cache_refusal() const {
   return std::nullopt;
 }
 
-int64_t Model::cache_room_blobs(double free_bytes) const {
-  const auto room = static_cast<int64_t>((free_bytes - opt_.expert_cache_keep_gib * kGiB) / static_cast<double>(experts_->stride()));
-  return opt_.expert_cache > 0 ? std::min<int64_t>(room, opt_.expert_cache) : room;
+// The slots are one count for every card (an expert is cached on every card or on none), each card's slot its own
+// blob stride: the least over the cards of what each card's free VRAM holds beyond the keep
+// (memory::pieces_every_card_holds), at most the count asked for.
+int64_t Model::cache_room_blobs(std::span<const double> vram_free) const {
+  std::vector<memory::CardRoom> rooms;
+  for (int c = 0; c < nc_; ++c)
+    rooms.push_back({.room_bytes = vram_free[static_cast<size_t>(c)] - opt_.expert_cache_keep_gib * kGiB,
+                     .bytes_each = static_cast<double>(experts_->stride(c))});
+  return memory::pieces_every_card_holds(rooms, opt_.expert_cache > 0 ? int64_t{opt_.expert_cache} : std::numeric_limits<int64_t>::max());
 }
 
 void Model::cache_alloc(int slots) {
-  const size_t S = experts_->stride();
   for (int c = 0; c < nc_; ++c) {  // the slots in buffers of up to kCacheBufBlobs blobs
+    const size_t S = experts_->stride(c);
     for (int s0 = 0; s0 < slots; s0 += kCacheBufBlobs) {
       const int m = std::min(kCacheBufBlobs, slots - s0);
       auto *p = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(m) * S));
@@ -79,14 +89,14 @@ void Model::cache_alloc(int slots) {
 // card's table and cold flags.
 size_t Model::cache_first_fill(const std::vector<uint8_t> &elig) {
   const int per = experts_->per_card();
-  const size_t S = experts_->stride(), n = static_cast<size_t>(cfg_.layers) * per;
+  const size_t n = static_cast<size_t>(cfg_.layers) * per;
   xc_seen_ = hits_now();
   xc_->set_scores(std::vector<double>(xc_seen_.begin(), xc_seen_.end()));
   xc_in_.assign(n, 0);
   const auto mv = xc_->round(elig, xc_->slots());
   for (int c = 0; c < nc_; ++c) {
     std::vector<l0::Queue::CopyOp> ops;
-    for (const auto &v : mv) ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), S});
+    for (const auto &v : mv) ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), experts_->stride(c)});
     if (!ops.empty()) fab_.copy(static_cast<size_t>(c)).copy_batch(ops, true);
     Card &K = *cards_[static_cast<size_t>(c)];
     std::vector<const uint8_t *> tab(n);
@@ -113,10 +123,12 @@ std::string Model::expert_cache_start() {
   if (const auto why = cache_refusal()) return "off (" + *why + ")";
   const std::vector<double> vf = vram_free_per_card(*loader_, fab_, nc_);
   if (vf.empty()) return "off (sysman free VRAM unavailable)";
-  const double free_b = *std::min_element(vf.begin(), vf.end());
+  // the line's GiB figures are the tighter card's (the least free VRAM); the slot count is the least over the cards
+  const auto tight = std::ranges::min_element(vf);
+  const double free_b = *tight;
   const std::vector<uint8_t> elig = cache_eligible();
   const auto can = static_cast<int64_t>(std::ranges::count(elig, uint8_t{1}));
-  const int64_t room = cache_room_blobs(free_b), n = std::min(room, can);
+  const int64_t room = cache_room_blobs(vf), n = std::min(room, can);
   if (n < kCacheMinSlots)
     return std::format("off ({:.2f} GiB free on the tighter card, {:.2f} GiB kept: room for {} blobs, {} eligible)", free_b / kGiB, opt_.expert_cache_keep_gib,
                        std::max<int64_t>(room, 0), can);
@@ -126,9 +138,13 @@ std::string Model::expert_cache_start() {
   xc_st_.on = true;
   xc_st_.slots = slots;
   xc_st_.moves += static_cast<int64_t>(filled);
-  const double slot_bytes = static_cast<double>(slots) * static_cast<double>(experts_->stride());
-  return std::format("on: {} blobs ({:.2f} GiB per card, {:.2f} GiB left free), {} filled from the reads so far; a round every {} decode steps, up to {} copies",
-                     slots, slot_bytes / kGiB, (free_b - slot_bytes) / kGiB, filled, std::max(1, opt_.expert_cache_period), xc_->options().budget);
+  // the cards' slots differ in bytes once their blobs do: the line then says which card its GiB figures are for
+  const int tight_card = static_cast<int>(tight - vf.begin());
+  const bool one_slot_size = std::ranges::all_of(std::views::iota(0, nc_), [this](int c) { return experts_->stride(c) == experts_->stride(0); });
+  const std::string where = one_slot_size ? "per card" : std::format("on card {}, the tighter one", tight_card);
+  const double slot_bytes = static_cast<double>(slots) * static_cast<double>(experts_->stride(tight_card));
+  return std::format("on: {} blobs ({:.2f} GiB {}, {:.2f} GiB left free), {} filled from the reads so far; a round every {} decode steps, up to {} copies",
+                     slots, slot_bytes / kGiB, where, (free_b - slot_bytes) / kGiB, filled, std::max(1, opt_.expert_cache_period), xc_->options().budget);
 }
 
 Model::CacheStats Model::cache_stats() const {
@@ -148,11 +164,11 @@ void Model::cache_tick() {
 
 // Stage 1: the leaving experts' entries back to their host copies (an update launch before the next step; a cached
 // expert is never lent, cache_release), the entering blobs to their slots on the copy queue (the slots' old entries are
-// gone from every later step; no earlier one runs). Put off while a split prompt call reads the tables or the copy queue
-// is busy.
+// gone from every later step; no earlier one runs). Put off while the copy queue is busy (a prompt call split in parts
+// does not hold it off: see the exchange's boundaries in model.hpp).
 void Model::cache_round_begin() {
   if (xc_step_ % std::max(1, opt_.expert_cache_period) != 0) return;
-  if (pf_run_slot() >= 0 || !copy_queues_idle()) {
+  if (!copy_queues_idle()) {
     ++xc_st_.deferred;
     return;
   }
@@ -161,7 +177,6 @@ void Model::cache_round_begin() {
   ++xc_st_.rounds;
   if (mv.empty()) return;
   const int per = experts_->per_card();
-  const size_t S = experts_->stride();
   for (int c = 0; c < nc_; ++c) {
     XUpd *u = xc_upd_[c];
     int m = 0;
@@ -173,7 +188,7 @@ void Model::cache_round_begin() {
         u[m++] = {at, static_cast<uint32_t>(out), 1u};
         mirror_entry(c, out, at, 1);
       }
-      ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), S});
+      ops.push_back({xc_slot_[c][static_cast<size_t>(v.slot)], experts_->where(v.in / per, v.in % per, c), experts_->stride(c)});
     }
     exchange_apply(c, u, m);
     fab_.copy(static_cast<size_t>(c)).copy_batch(ops, false);
@@ -186,7 +201,7 @@ void Model::cache_round_begin() {
 
 // Stage 2, once the copies are done: the entering experts' entries to their slots.
 void Model::cache_round_finish() {
-  if (pf_run_slot() >= 0 || !copy_queues_idle()) {
+  if (!copy_queues_idle()) {
     ++xc_st_.deferred;
     return;
   }

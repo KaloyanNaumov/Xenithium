@@ -24,7 +24,7 @@ inline size_t in_block(int kk, int lane) {
 float bf16_round(float v) { return bf16_value(bf16_bits(v)); }
 
 void check_card(const I8ExpertLayout &lay, int card, const char *who) {
-  if (card < 0 || card >= lay.cards) throw std::invalid_argument(std::string(who) + ": card " + std::to_string(card) + " of " + std::to_string(lay.cards));
+  if (card < 0 || card >= i8_cards(lay)) throw std::invalid_argument(std::string(who) + ": card " + std::to_string(card) + " of " + std::to_string(i8_cards(lay)));
 }
 
 // Lowest set bits of a row of activations (0 for zeros, which add nothing).
@@ -78,8 +78,8 @@ I8ExpertLayout i8_expert_layout(int hidden, int inter, int cards) {
     throw std::invalid_argument("i8_expert_layout: hidden and inter / cards must be multiples of 128 (hidden " + std::to_string(hidden) + ", inter " +
                                 std::to_string(inter) + ", cards " + std::to_string(cards) + ")");
   I8ExpertLayout l;
-  l.hidden = hidden, l.inter = inter, l.cards = cards, l.inter_c = inter / cards;
-  const size_t H = static_cast<size_t>(hidden), IC = static_cast<size_t>(l.inter_c);
+  l.hidden = hidden, l.inter = inter, l.span = {0, inter / cards};
+  const size_t H = static_cast<size_t>(hidden), IC = static_cast<size_t>(l.span.len);
   l.gu_codes = 0;
   l.dn_codes = H * 2 * IC;
   l.gu_scales = l.dn_codes + IC * H;
@@ -112,7 +112,7 @@ double i8_quantize_rows(const float *w, int rows, int cols, int8_t *codes, float
 
 void i8_pack_expert(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, uint8_t *out) {
   check_card(lay, card, "i8_pack_expert");
-  const int H = lay.hidden, I = lay.inter, IC = lay.inter_c, TI = IC / kW, T = H / kW, HB = H / kI8Block, CB = IC / kI8Block, c0 = card * IC;
+  const int H = lay.hidden, I = lay.inter, IC = lay.span.len, TI = IC / kW, T = H / kW, HB = H / kI8Block, CB = IC / kI8Block, c0 = card * IC;
   // gate|up: tile t (proj p) lane l = checkpoint row c0 + 16 t + l; its k = hidden.
   for (int p = 0; p < 2; ++p) {
     const int8_t *w = p == 0 ? src.gate : src.up;
@@ -157,7 +157,7 @@ void i8_dequant_expert(int hidden, int inter, const I8ExpertSrc &src, std::vecto
 
 I8GateUpRef i8_gate_up_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *x, int rows) {
   check_card(lay, card, "i8_gate_up_ref");
-  const int H = lay.hidden, IC = lay.inter_c, G = H / kI8Block, c0 = card * IC;
+  const int H = lay.hidden, IC = lay.span.len, G = H / kI8Block, c0 = card * IC;
   I8GateUpRef r;
   const size_t n_out = static_cast<size_t>(rows) * IC;
   r.g.resize(n_out), r.u.resize(n_out), r.h.resize(n_out);
@@ -177,7 +177,7 @@ I8GateUpRef i8_gate_up_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, in
 
 I8DownRef i8_down_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *h, int rows, bool round_y) {
   check_card(lay, card, "i8_down_ref");
-  const int H = lay.hidden, I = lay.inter, IC = lay.inter_c, c0 = card * IC;
+  const int H = lay.hidden, I = lay.inter, IC = lay.span.len, c0 = card * IC;
   I8DownRef r;
   r.y.resize(static_cast<size_t>(rows) * H);
   for (int row = 0; row < rows; ++row) {
@@ -213,7 +213,7 @@ void i8_quantize_act(const float *v, int rows, int cols, int group, int8_t *q, f
 
 I8GateUpRef i8_gate_up_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *x, int rows) {
   check_card(lay, card, "i8_gate_up_a8_ref");
-  const int H = lay.hidden, IC = lay.inter_c, G = H / kI8XGroup, c0 = card * IC;
+  const int H = lay.hidden, IC = lay.span.len, G = H / kI8XGroup, c0 = card * IC;
   I8GateUpRef r;
   const size_t n_out = static_cast<size_t>(rows) * IC;
   r.g.resize(n_out), r.u.resize(n_out), r.h.resize(n_out);
@@ -235,7 +235,7 @@ I8GateUpRef i8_gate_up_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src,
 
 I8DownRef i8_down_a8_ref(const I8ExpertLayout &lay, const I8ExpertSrc &src, int card, const float *h, int rows) {
   check_card(lay, card, "i8_down_a8_ref");
-  const int H = lay.hidden, I = lay.inter, IC = lay.inter_c, NG = IC / kI8HGroup, c0 = card * IC;
+  const int H = lay.hidden, I = lay.inter, IC = lay.span.len, NG = IC / kI8HGroup, c0 = card * IC;
   I8DownRef r;
   r.y.resize(static_cast<size_t>(rows) * H);
   std::vector<int8_t> hq(static_cast<size_t>(rows) * IC);

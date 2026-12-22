@@ -132,6 +132,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   if (cfg_.model.max_model_len <= 0 || cfg_.model.max_model_len > m_.capacity())
     cfg_.model.max_model_len = static_cast<int32_t>(m_.capacity());
   cfg_.model.prompt_logprobs = m_.prompt_logprobs();
+  cfg_.model.steering = m_.steering_profiles();
   for (auto &row : step_n_)  // each shape's first steps record its graphs, untimed
     for (int &n : row) n = -kWarmSteps;
   for (auto &a : ver_n_)
@@ -933,6 +934,7 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   pf_samples_.clear();
   pf_skipped_ = false;
   step_ms_.clear();
+  recent_steps_ = 0;
   log_prefill_tokens_ = 0;
   log_prefill_s_ = 0;
   log_prefill_calls_ = 0;
@@ -972,6 +974,24 @@ int BatchEngine::budget_rows() const {
   const double rows = (cfg_.prefill_stall_ms - a) / b;
   int r = static_cast<int>(rows) / kPfQuantum * kPfQuantum;
   return std::clamp(r, std::min(kPfQuantum, chunk), chunk);
+}
+
+void BatchEngine::note_step_ms(double ms) {
+  recent_step_ms_[recent_steps_ % kRecentSteps] = ms;
+  ++recent_steps_;
+}
+
+double BatchEngine::recent_step_ms() const {
+  const size_t n = std::min(recent_steps_, kRecentSteps);
+  if (n == 0) return 0;
+  std::array<double, kRecentSteps> v = recent_step_ms_;
+  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n / 2), v.begin() + static_cast<std::ptrdiff_t>(n));
+  return v[n / 2];
+}
+
+double BatchEngine::prefill_part_budget_ms() const {
+  if (cfg_.prefill_part_ms <= 0) return 0;
+  return std::max(cfg_.prefill_part_ms, recent_step_ms());
 }
 
 std::pair<double, double> BatchEngine::pf_fit() const {
@@ -2092,6 +2112,7 @@ void BatchEngine::retire(size_t i, Finish f) {
       break;
     }
   if (r.slot >= 0) {
+    m_.steer_end(r.slot, false);
     if (pc_on_) pc_park(r, f);           // the slot keeps its sequence (pages, live state, snapshots)
     else if (kv_shared_) m_.kv_release(r.slot);  // the pages back to the pool
     free_slots_.push_back(r.slot);
@@ -2717,9 +2738,12 @@ void BatchEngine::pc_park(Req &r, Finish f) {
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(std::min(r.prompt.size(), r.prefilled + 1)));
   }
   // a live state whose rows past the prompt came from decode steps continues only with prefix_live: the cold run would
-  // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always
+  // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always. Decode rows written
+  // under activation steering continue nothing: a prompt is read unsteered, so no request's cold run gives those rows
   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
-  c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (cfg_.prefix_live || exact) && m_.snap_live(r.slot) ? r.pos : -1;
+  // a steered reply's live state is not continued (its rows were written under steering): its snapshots stay
+  const bool decode_rows_continue = cfg_.prefix_live && !r.params.steer.on;
+  c.live = !r.aborted && r.pos >= cfg_.prefix_min_tokens && (exact || decode_rows_continue) && m_.snap_live(r.slot) ? r.pos : -1;
   if (c.live < 0 && c.snaps.empty()) {
     pc_evict(r.slot);  // nothing to continue from: the pages go back
     return;
@@ -3396,6 +3420,7 @@ void BatchEngine::loop() {
       }
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
+      m_.steer_begin(slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
       active_.push_back(std::move(resume_.front()));
       resume_.pop_front();
@@ -3536,6 +3561,7 @@ void BatchEngine::loop() {
       r->fx.merge(place_fx_);
       r->fx.save_defers = s.save_defers;
       m_.han_slot(slot, r->params.cjk_mask);
+      m_.steer_begin(slot, r->id, r->params, {});
       r->tier = tier;
       if (s.lookup_wait != clock::time_point{}) lookup_async_add_.observe(dsec(clock::now() - s.lookup_wait).count());
       r->hit_ext = place_ext_ ? static_cast<size_t>(start) : 0;
@@ -3604,6 +3630,7 @@ void BatchEngine::loop() {
         }
         best = at[static_cast<size_t>(pfplan::pick(pfp, ws))];
       }
+      if (!decoding) recent_steps_ = 0;  // the part length follows the steps of the current decoding streams only
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
       // ms: the model's call alone (the parts' sum of a split call). The first token's sampling and the first drafts
       // below are not prefill rows, so they stay out of the fit.
@@ -3752,7 +3779,8 @@ void BatchEngine::loop() {
       };
       // --max-decode-gap-ms: whole-chunk calls in parts of G less the decode step (pfplan::part_ms); else the model's part length
       const bool gap_on = cfg_.max_decode_gap_ms > 0;
-      const double part_target = gap_on ? pfplan::part_ms(cfg_.max_decode_gap_ms, dec_step_ms_) : cfg_.prefill_part_ms;
+      // (without it: prefill_part_budget_ms, prefill_part_ms or the recent decode step when that is longer)
+      const double part_target = gap_on ? pfplan::part_ms(cfg_.max_decode_gap_ms, dec_step_ms_) : prefill_part_budget_ms();
       // A prompt's input work (its images' encode) runs beside decoding streams in parts, else whole. A part is about
       // prefill_part_ms; where the loop's prefill is sized by --max-num-batched-tokens (not the TP4 whole-call parts) it
       // is at least the time of the call that budget gives that prompt, so an image takes the loop's share a text call
@@ -3918,7 +3946,7 @@ void BatchEngine::loop() {
           m_.prefill_ahead(r.slot, r.prompt.data() + r.prefilled, n, r.prompt.data() + end,
                            static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, m_.prefill_chunk())), r.prompt.size() - end)));
         // while others decode, a prompt prefilled in this one call (a short prompt) whose call
-        // is predicted longer than prefill_part_ms runs in parts of whole layers, a decode step between
+        // is predicted longer than part_ms runs in parts of whole layers, a decode step between
         // them (bit-identical to one call). Longer prompts keep their stall-budget calls whole.
         int parts = 1;
         if (decoding && !rows_lp && part_target > 0 && L > 1 && (long_parts || (r.prefilled == 0 && end == r.prompt.size())))
@@ -4085,6 +4113,7 @@ void BatchEngine::loop() {
         const auto t0 = clock::now();
         spec_step(dec, done, gen_add);
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
+        note_step_ms(step_ms_.back());
         step_add.observe(step_ms_.back() * 1e-3);
         if (cfg_.max_decode_gap_ms > 0) dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
         last_step_end_ = clock::now();
@@ -4174,6 +4203,7 @@ void BatchEngine::loop() {
           }
         }
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
+        note_step_ms(step_ms_.back());
         step_add.observe(step_ms_.back() * 1e-3);
         if (cfg_.max_decode_gap_ms > 0) dec_step_ms_ += 0.2 * (step_ms_.back() - dec_step_ms_);
         last_step_end_ = clock::now();
@@ -4247,6 +4277,7 @@ void BatchEngine::loop() {
         active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
         ++r->fx.preemptions;
         free_slots_.push_back(r->slot);  // its pages went back in kv_ensure
+        m_.steer_end(r->slot, true);
         r->slot = -1;
         r->preempt = false;
         if (r->generated > 0) {  // recompute the prompt + every emitted token; the next token then comes from that prefill

@@ -97,13 +97,14 @@ inline constexpr bool qsa_pf_is_xmx(QsaPrefillAttn a) { return a != QsaPrefillAt
 // the xmx kernel's form: 0 the 24-bit codes, 1 xmx16, 2 xmx16p8 (qsa_pf_xmx.hpp)
 inline constexpr int qsa_pf_xmx_form(QsaPrefillAttn a) { return a == QsaPrefillAttn::xmx16p8 ? 2 : a == QsaPrefillAttn::xmx16 ? 1 : 0; }
 
-// ---- the prefill attention on integer XMX (qsa.hpp QsaPrefillAttn::xmx; src/kernels/attention/qsa_pf_xmx.cpp) ----
+// ---- the tile form of the prefill attention on integer XMX (qsa.hpp QsaPrefillAttn::xmx;
+// src/kernels/attention/qsa_pf_xmx_tiles.cpp; the row form, qsa_pf_xmx.cpp, has its own layout: qsa.hpp) ----
 // Its DPAS calls take q heads in lane groups of 8: head h is lane h % 8 of group h / 8, a group's unused lanes hold
 // zero codes. A card's 8 q heads per kv head (Qwen4-35B-A3B on one / two cards) are one group; its 6 (Flash-Next on four
 // cards) one group with lanes 6 and 7 zero; its 12 (Flash-Next on one / two cards) two groups, the second with 4 heads
 // (lanes 4 to 7 zero). Each group has its own q-code record and its own DPAS chain; the K codes are gathered once and
 // feed every group. The softmax state of head h lives with the work-group's item qsa_pf_xmx_owner (of four).
-// A new group size is one more entry of qsa_pf_xmx_heads and one more instance in qsa_attn_pf_xmx.
+// A new group size is one more entry of qsa_pf_xmx_heads and one more instance in qsa_attn_pf_xmx_tiles.
 inline constexpr int kQsaPfXmxLanes = 8;
 inline constexpr int kQsaPfXmxItems = 4;  // work-items per work-group (they split the 256 dims of o and the heads' softmax)
 inline constexpr bool qsa_pf_xmx_heads(int lgrp) { return lgrp == 6 || lgrp == kQsaPfXmxLanes || lgrp == 12; }
@@ -119,12 +120,12 @@ inline constexpr int qsa_pf_xmx_lane_of(int h) { return h % kQsaPfXmxLanes; }
 // 8 lanes, then the lanes' 8 fp32 scales in a 64-byte slot. The same record at 6 heads (their q rows and partials stay 6
 // wide); a (row, kv head) has qsa_pf_xmx_groups(lgrp) of them, group-major.
 inline constexpr int kQsaPfXmxQcodeBytes = 3 * kQsaDim * kQsaPfXmxLanes + 64;  // 6,208
-// The xmx kernel serves this card's shape: int8-v4 KV, 6, 8 or 12 q heads per kv head, no split by tokens.
-inline bool qsa_pf_xmx_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && qsa_pf_xmx_heads(s.lgrp()) && s.kv_ways() == 1; }
-// The lower-digit forms (xmx16, xmx16p8: form 1 and 2) are built for 12 q heads per kv head only.
-inline bool qsa_pf_xmx_form_fits(const QsaShape &s, int form) { return form == 0 || (qsa_pf_xmx_fits(s) && s.lgrp() == 12); }
-// Bytes of xmx_qcodes for `rows` rows on this card.
-inline size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) {
+// The tile form serves this card's shape: int8-v4 KV, 6, 8 or 12 q heads per kv head, no split by tokens.
+inline bool qsa_pf_xmx_tiles_fits(const QsaShape &s) { return s.kv == QsaKv::i8v4 && qsa_pf_xmx_heads(s.lgrp()) && s.kv_ways() == 1; }
+// The lower-digit forms (xmx16, xmx16p8: form 1 and 2) are the tile form's, built for 12 q heads per kv head only.
+inline bool qsa_pf_xmx_form_fits(const QsaShape &s, int form) { return form == 0 || (qsa_pf_xmx_tiles_fits(s) && s.lgrp() == 12); }
+// Bytes of the tile form's xmx_qcodes for `rows` rows on this card.
+inline size_t qsa_pf_xmx_tiles_qcode_bytes(const QsaShape &s, int rows) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_groups(s.lgrp()) * kQsaPfXmxQcodeBytes;
 }
 

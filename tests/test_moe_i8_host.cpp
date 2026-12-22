@@ -156,7 +156,7 @@ void test_references() {
   const int H = 512, I = 256, rows = 8;
   const Expert e = make_expert(H, I, 11u);
   const k::I8ExpertLayout l = k::i8_expert_layout(H, I, 2);
-  const int IC = l.inter_c;
+  const int IC = l.span.len;
   const std::vector<float> x = bf16_rows(rows, H, 12u);
   double worst_h = 0, worst_y = 0, worst_h8 = 0, worst_y8 = 0;
   for (int c = 0; c < 2; ++c) {

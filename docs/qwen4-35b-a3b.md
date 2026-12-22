@@ -134,8 +134,8 @@ full a cold expert is read over PCIe in place: decode then pays about 0.12 ms pe
 The published FP8 checkpoint has its own presets: `models/presets/qwen4-35b-a3b-fp8.env` (the checkpoint at
 `~/models/Qwen4-35B-A3B-FP8`) and `qwen4-35b-a3b-fp8.tp2.env` (two cards, every expert in VRAM). They take the two-card
 int4 preset's prompt settings that FP8 experts accept: 8-bit K with rotated 4-bit V (`XEN_KV=int8-v4`), a long prompt's
-rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX, 256 rows per launch
-(`XEN_QSA_PREFILL=xmx`, `XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
+rows split between the cards (`XEN_PREFILL_OWNER_ROWS=1`) and its attention on integer XMX (the default), 256 rows per
+launch (`XEN_QSA_PREFILL_ROWS=256`). The experts stay W8A16 (`XEN_PREFILL_MOE=auto`); the int4 forms
 are refused. For the checkpoint's numbers at their highest precision set `XEN_KV=bf16`, `XEN_QSA_PREFILL=simd` and
 `XEN_PREFILL_DENSE=w8a16`.
 
@@ -158,6 +158,10 @@ The GDN state adds about 32 MB per slot per card.
 The n-gram table is read in place, 16 random rows per token. On a drive that is slow at random reads, keep a copy of
 the safetensors files that hold it (`model-00001` .. `model-00011-of-00033` in the FP8 checkpoint, 21 GB) on an SSD
 and pass that folder as `--ple-dir`.
+
+`xenithium-bake ple --bits 4` writes the table as int4 rows instead of int8 (groups of 32 with an fp16 scale each): 72
+bytes a row instead of 132, 10.7 GiB for the whole table instead of 19.7. `xenithium-bake assemble` takes either kind,
+and the server recognises the format from the files. With `--ple-ram 1` that is also what the table takes in host RAM.
 
 ### One card (Arc Pro B65, 32 GB)
 
@@ -196,6 +200,31 @@ everything:
 | + the one-card PRs | 277 | 256 | 446 | 4,686 | 5,642 | 5,546 |
 
 The prompt path's held-out perplexity is the same in both (2.7977).
+
+## Activation steering
+
+`--steering FILE` (`XEN_STEERING`) loads an OpenCAST bundle (`.ocast`, versions as `src/model/ocast.cpp` reads them): a set
+of directions that nudge the residual streams after some layers while a reply is written. The weights stay as they are.
+The format and the method are by Code000: [RadianceOpenCast](https://github.com/Code000-211/RadianceOpenCast) (see NOTICE).
+
+- **What runs.** The last prompt row picks a route (the kind of task). On every generated row the route's experts and the
+  token gates then move the four streams (`hc_steer`, up to three launches per steered layer, inside the recorded step
+  graph). A bundle with a think exit also raises the logit of `</think>` when a thinking block runs in circles.
+- **Per request.** `"steering": false` switches it off, `"steering": "NAME"` picks a profile of the bundle, `true` or
+  nothing lets the request's tools and `reasoning_effort` pick it. The thinking budget comes from the profile when the
+  request names one or brings tools, else from a `reasoning_effort` other than `medium`, else from the route (a short
+  question gets less than a proof), each where the bundle sets one. A server without a bundle answers 400 to a request
+  that asks for steering.
+- **Speculation.** Draft rows are steered along their own branch of the tree, and the gates' state moves on only with the
+  rows that were accepted. The drafter itself is not steered, so it may guess less well.
+- **Limits.** One card only. Prompts are read unsteered, and so are the tokens of a preempted reply when it resumes.
+  Not supported from the reference plugin: several streams with a vote, temperature scaling, entropy back-off.
+- **Fit.** The loader checks the bundle's layers and sizes against the checkpoint, not whether its directions suit it. A
+  bundle made for one fine-tune may not help another: measure it.
+- **Cost.** The directions sit on the card in fp16, about half the file: the public v6.2 bundle (17.2 MB) takes 9.5 MiB.
+  On one B70 with that bundle, a decode step took up to 4 % longer with steering on (median 10.9 ms without a bundle,
+  11.0-11.3 ms in windows with steered replies); a request with `"steering": false` writes the same replies as a server
+  without a bundle.
 
 ## Gates
 

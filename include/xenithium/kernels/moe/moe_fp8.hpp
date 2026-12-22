@@ -20,8 +20,8 @@
 
 namespace xenithium::kernels {
 
-// fp8_expert_layout's sections as the MoeWeights::blob offsets (stride: its blob stride, optional).
-MoeBlobLayout moe_fp8_blob(int hidden, int inter, int cards, size_t *stride = nullptr);
+// fp8_expert_layout's sections for a card's span as the MoeWeights::blob offsets (stride: its blob stride, optional).
+MoeBlobLayout moe_fp8_blob(int hidden, int inter, util::CardSpan span, size_t *stride = nullptr);
 
 // Decode: gate_up of routed slots [0, live) of the route record -> sc.h (moe.cpp's entries: [slot x shape + row] up to
 // the 32-row shape, by (row, rank) on the 64-row shape; max(inter, shared_inter) columns), h = bf16(silu(bf16 g) bf16 u);

@@ -219,8 +219,9 @@ clears the line), `↑` `↓` PgUp PgDn / `End` scroll the transcript, `F4` star
   `server.log` (its output; the previous launch's is kept as `server.prev.log`), `server.pid`, `preview.env`,
   `bench.log` (the Benchmark tab's run output, tailed in its log panel), `rank.log` / `rank.pid` (a
   make-hot-rank.sh run).
-- `.cache/experts/<model folder>/`: `hot-rank.xrc` (the ranking, recorded by the server while it serves);
-  `--experts DIR` points the launcher elsewhere (the script always uses the repo's).
+- `~/.local/state/xenithium/experts/<model folder>/` (`$XDG_STATE_HOME/xenithium/experts/` when set; outside the
+  checkout, so a new checkout or release keeps it): `hot-rank.xrc` (the ranking, recorded by the server while it
+  serves); `--experts DIR` points the launcher elsewhere (the server's `auto` always uses this folder).
 
 `server.env`, `profiles/` and `.cache/` are local files (`.gitignore`).
 
@@ -245,7 +246,8 @@ card 1: Arc Pro B70 (BMG-G31, by pci id): 32 Xe cores, 30.3 GiB, 608 GB/s, 2,800
 profile: b70 derived, from the card: 32 Xe cores, 2,048 thread slots at 128 GRF, GPU timestamps 2,800 MHz, read floor 604 GB/s
 ```
 
-A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`;
+A set of unlike cards adds the line `the fabric's cards differ: every card runs the launch profile of its smallest`
+(a per-card `XEN_EMU_CARD` such as `off,b60` makes one of two B70s);
 an emulated or profile card larger than the cards shows the server's refusal instead ("Cards: detection and
 emulation" in `docs/server-env.md`).
 

@@ -98,7 +98,8 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_PART_MS", .flag = "--prefill-part-ms", .label = "Prefill part length", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = -1, .choices = kPrefillPartMsChoices}, .bind = bind<&serve::Options::prefill_part_ms>(), .unit = "ms", .value_hint = "MS",
      .brief = "Splits a long prompt's processing, and the encoding of its images, into parts of about this many ms, with a generation step for the "
-         "other streams in between, so running streams stay smooth.\n"
+         "other streams in between, so running streams stay smooth. When the generation steps take longer than this (many streams, or experts "
+         "read from host memory), a part takes about one step instead.\n"
          "\n"
          "`-1`  the model's default (12-90 ms)\n"
          "`0`  no parts\n"

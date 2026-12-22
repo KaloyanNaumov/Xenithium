@@ -88,7 +88,7 @@ void Model::xstats_take() {
 }
 
 std::string Model::xs_decode_note(const XStatsAcc &a, double step_ms, uint64_t tokens, double dt_s) const {
-  const double S = static_cast<double>(experts_->stride());
+  const double S = static_cast<double>(experts_->stride_max());  // a counted read moves a blob on every card: the largest card blob's bytes (the read a step waits for)
   const double reads = static_cast<double>(a.hot + a.lent + a.cached + a.host), st = static_cast<double>(a.steps);
   auto pct = [&](uint64_t x) { return reads > 0 ? 100.0 * static_cast<double>(x) / reads : 0.0; };
   const double host_mb = static_cast<double>(a.host) * S / 1e6 / st;  // per step
@@ -106,7 +106,7 @@ std::string Model::xs_decode_note(const XStatsAcc &a, double step_ms, uint64_t t
 }
 
 std::string Model::xs_prompt_note(const XStatsAcc &a) const {
-  const double S = static_cast<double>(experts_->stride());
+  const double S = static_cast<double>(experts_->stride_max());  // a counted read moves a blob on every card: the largest card blob's bytes (the read a step waits for)
   return std::format("{} prompt calls {} ({} rows): {} blobs fetched ahead, {} left in host memory ({:.0f} MB if each is read once)", a.steps ? ";" : "",
                      a.pf_calls, a.pf_rows, a.pf_fetched, a.pf_cold, static_cast<double>(a.pf_cold) * S / 1e6);
 }

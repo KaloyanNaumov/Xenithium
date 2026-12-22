@@ -323,8 +323,10 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   const bool w4q = w.qkvz4.w != nullptr;
   // The int8 qkvz GEMM stores yq as bf16 (half its bytes, written and read). Every reader rounds yq to bf16 on load
   // (round_bf16), so a bf16 store (the GEMM's own round to nearest even) gives the same bits. The W4 GEMM and a qkvz
-  // computed before the call (qkvz_ready) leave it fp32.
-  const bool y16 = !w4q && !sc.qkvz_ready;
+  // computed before the call (qkvz_ready) leave it fp32, and so does an in_proj_qkv adapter delta: gdn_lora_qkv adds
+  // an fp32 delta into yq after the GEMM.
+  const bool qkv_lora = w.lora && w.lora->qkv();
+  const bool y16 = !w4q && !sc.qkvz_ready && !qkv_lora;
   const bf16 *yh = reinterpret_cast<const bf16 *>(sc.yq);
   const int H = s.hidden, vh = s.vh(), kh = s.kh(), KW = s.key_w(), VW = s.val_w(), CC = s.conv_ch(), ldy = w.qkvz.n,
             ldab = s.ab_n();
@@ -344,6 +346,7 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
     ev.qkvz = traced(GdnStage::projections, w4q ? w4a16_gemm_pf(q, m, x, H, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, H)
                                                 : pf_dense(q, m, w.qkvz, x, H, y16 ? PfOut{nullptr, reinterpret_cast<bf16 *>(sc.yq), ldy} : PfOut{sc.yq, nullptr, ldy},
                                                            sc.x8.ready ? &sc.x8 : sc.a8.on()));
+  if (!sc.qkvz_ready && qkv_lora) ev.qkvz = traced(GdnStage::projections, gdn_lora_qkv(q, m, x, w, sc.yq));  // (qkvz_ready: the caller's)
 
   // 2 a | b dots (gdn_rows_ab), unless the rows' owners made them
   if (!sc.ab_in) traced(GdnStage::projections, gdn_rows_ab(q, s, m, x, w, sc.ab, ldab));
@@ -641,11 +644,12 @@ GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &
     const PfA8 *a8_rows = a8 && a8->ready ? &at : a8;
     return traced(w4o ? w4a16_gemm_pf(q, rows, ya, VW, w.out4.w, w.out4.scales, pp, H, H, VW) : pf_dense(q, rows, w.out, ya, VW, PfOut{pp, nullptr, H}, a8_rows));
   };
-  if (wire && wire->split && wire->send) {
+  const bool out_lora = w.lora && w.lora->out.present();
+  if (wire && wire->split && wire->send && !out_lora) {  // (a LoRA out_proj: the plain sum)
     // the peer's rows first, their copy beside the own rows
     // (four cards = every other card's rows, [0, lo) and [hi, m); two: the peer's, the same launch)
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(s.card, m, &lo, &hi, wire->send->sp->cards);
+    const RowRange own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    const int lo = own.lo, hi = own.hi;
     if (lo > 0) out_gemm(0, lo);
     if (hi < m) out_gemm(hi, m - hi);
     ev.send = traced(pair_split_send(q, wire->send->side, s.card, m, H, sc.partial, *wire->send->sp, wire->send->seq));
@@ -653,6 +657,7 @@ GdnEvents out_stage(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &
   } else {
     ev.out = out_gemm(0, m);
   }
+  if (out_lora) ev.out = traced(lora_apply(q, m, sc.y, w.lora->out, sc.partial, H, *w.lora->scratch));  // the out delta before the sum
   if (!wire || !wire->split) ev.reduce = traced(pair_reduce_rows(q, m, H, sc.partial, wire, wire_parity, out));
   return ev;
 }

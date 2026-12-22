@@ -2,6 +2,8 @@
 // (xenithium/util/image.hpp). Output: 8-bit gray / gray + alpha / RGB / RGBA; palette images expand to RGB, or RGBA
 // when a tRNS chunk gives the palette alphas; 1-, 2- and 4-bit gray scale to 0..255 (x 255, 85, 17); 16-bit samples
 // keep their high byte; a gray / RGB tRNS colour key is kept for the RGB conversion.
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "xenithium/util/image.hpp"
@@ -199,29 +201,87 @@ int paeth(int a, int b, int c) {
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
-// Undo the row filters of one (sub)image of w x h pixels; bpp = bytes per pixel (>= 1), stride = bytes per row.
+// Undo the row filters of one (sub)image of w x h pixels; bpp = bytes per pixel (>= 1), stride = bytes per row. Serial:
+// each row's filter reads the row above. The filter type is the row's, so each type runs its own loop; the first bpp
+// bytes have no left neighbour (a = c = 0), where Paeth picks b.
 bool unfilter(uint8_t *data, const uint8_t *src, int h, size_t stride, int bpp, std::string &err) {
   std::vector<uint8_t> zero(stride, 0);
   const uint8_t *prev = zero.data();
+  const size_t lead = std::min(static_cast<size_t>(bpp), stride);
   for (int y = 0; y < h; ++y) {
     const int f = src[0];
     const uint8_t *in = src + 1;
     uint8_t *o = data + static_cast<size_t>(y) * stride;
-    for (size_t i = 0; i < stride; ++i) {
-      const int a = i >= static_cast<size_t>(bpp) ? o[i - bpp] : 0, b = prev[i], c = i >= static_cast<size_t>(bpp) ? prev[i - bpp] : 0;
-      int v = in[i];
-      switch (f) {
-        case 0: break;
-        case 1: v += a; break;
-        case 2: v += b; break;
-        case 3: v += (a + b) >> 1; break;
-        case 4: v += paeth(a, b, c); break;
-        default: return err = "PNG: bad filter type", false;
-      }
-      o[i] = static_cast<uint8_t>(v);
+    switch (f) {
+      case 0:
+        std::memcpy(o, in, stride);
+        break;
+      case 1:
+        std::memcpy(o, in, lead);
+        for (size_t i = lead; i < stride; ++i) o[i] = static_cast<uint8_t>(in[i] + o[i - bpp]);
+        break;
+      case 2:
+        for (size_t i = 0; i < stride; ++i) o[i] = static_cast<uint8_t>(in[i] + prev[i]);
+        break;
+      case 3:
+        for (size_t i = 0; i < lead; ++i) o[i] = static_cast<uint8_t>(in[i] + (prev[i] >> 1));
+        for (size_t i = lead; i < stride; ++i) o[i] = static_cast<uint8_t>(in[i] + ((o[i - bpp] + prev[i]) >> 1));
+        break;
+      case 4:
+        for (size_t i = 0; i < lead; ++i) o[i] = static_cast<uint8_t>(in[i] + prev[i]);
+        for (size_t i = lead; i < stride; ++i) o[i] = static_cast<uint8_t>(in[i] + paeth(o[i - bpp], prev[i], prev[i - bpp]));
+        break;
+      default:
+        return err = "PNG: bad filter type", false;
     }
     prev = o;
     src += 1 + stride;
+  }
+  return true;
+}
+
+// One (sub)image of the file: every pixel (x0 + x dx, y0 + y dy) for x < w, y < h (Adam7 has seven, others one).
+struct Pass {
+  int x0 = 0, y0 = 0, dx = 1, dy = 1, w = 0, h = 0;
+};
+
+// What the samples of an unfiltered row are and how they become output channels.
+struct SampleForm {
+  int ct = 0, depth = 0, samples = 0;
+  bool pal_alpha = false;  // a palette with tRNS: a fourth channel
+  const std::vector<uint8_t> *pal = nullptr, *trns = nullptr;
+};
+
+// Rows [r0, r1) of pass q's unfiltered samples (`img`, `stride` bytes a row) into out's 8-bit channels. False on a
+// palette index past the palette. Each row writes its own pixels, so rows can run in any order.
+bool expand_rows(const Pass &q, const uint8_t *img, size_t stride, const SampleForm &f, RawImage &out, int64_t r0, int64_t r1) {
+  const int depth = f.depth, ct = f.ct, samples = f.samples;
+  const std::vector<uint8_t> &pal = *f.pal, &trns = *f.trns;
+  for (int64_t y = r0; y < r1; ++y) {
+    const uint8_t *row = img + static_cast<size_t>(y) * stride;
+    for (int x = 0; x < q.w; ++x) {
+      uint8_t *o = out.px.data() + (static_cast<size_t>(q.y0 + y * q.dy) * out.w + (q.x0 + x * q.dx)) * out.channels;
+      if (depth < 8) {
+        const int bit = x * depth, v = (row[bit >> 3] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+        if (ct == 3) {
+          const size_t e = static_cast<size_t>(v) * 3;
+          if (e + 3 > pal.size()) return false;
+          o[0] = pal[e], o[1] = pal[e + 1], o[2] = pal[e + 2];
+          if (f.pal_alpha) o[3] = static_cast<size_t>(v) < trns.size() ? trns[v] : 255;
+        } else {
+          o[0] = static_cast<uint8_t>(v * (depth == 1 ? 255 : depth == 2 ? 85 : 17));
+        }
+      } else if (ct == 3) {
+        const int v = row[x];
+        const size_t e = static_cast<size_t>(v) * 3;
+        if (e + 3 > pal.size()) return false;
+        o[0] = pal[e], o[1] = pal[e + 1], o[2] = pal[e + 2];
+        if (f.pal_alpha) o[3] = static_cast<size_t>(v) < trns.size() ? trns[v] : 255;
+      } else {
+        const int step = depth / 8;
+        for (int s = 0; s < samples; ++s) o[s] = row[(static_cast<size_t>(x) * samples + s) * step];  // 16-bit: the high byte
+      }
+    }
   }
   return true;
 }
@@ -238,7 +298,7 @@ bool zlib_inflate(const uint8_t *data, size_t n, std::vector<uint8_t> &out, size
   return inflate_raw(b, out, expect ? expect + 1 : SIZE_MAX, err);
 }
 
-bool decode_png(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
+bool decode_png(const uint8_t *d, size_t n, RawImage &out, std::string &err, Workers &workers) {
   size_t p = 8;
   int w = 0, h = 0, depth = 0, ct = -1, interlace = 0;
   std::vector<uint8_t> idat, pal, trns;
@@ -285,9 +345,6 @@ bool decode_png(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
   const int bits_px = samples * depth;
   const int bpp = bits_px >= 8 ? bits_px / 8 : 1;
   // the (sub)images and their decoded size
-  struct Pass {
-    int x0, y0, dx, dy, w, h;
-  };
   std::vector<Pass> passes;
   if (interlace) {
     const int P[7][4] = {{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}};
@@ -306,7 +363,7 @@ bool decode_png(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
   const bool pal_alpha = ct == 3 && have_trns;
   out.w = w, out.h = h;
   out.channels = ct == 3 ? (pal_alpha ? 4 : 3) : samples;
-  out.px.assign(static_cast<size_t>(w) * h * out.channels, 0);
+  out.px.clear(), out.px.resize(static_cast<size_t>(w) * h * out.channels);  // every pixel is written by its pass
   out.orientation = orientation;
   if (have_trns && (ct == 0 || ct == 2)) {
     // the key compares at the file's bit depth; at 16 bits a sample is kept by its high byte, so compare that
@@ -320,39 +377,19 @@ bool decode_png(const uint8_t *d, size_t n, RawImage &out, std::string &err) {
     for (int c = 0; c < (ct == 0 ? 1 : 3); ++c) out.key_rgb[c] = key_at(c);
   }
   size_t off = 0;
-  std::vector<uint8_t> img;
+  UninitVector<uint8_t> img;  // one pass's unfiltered rows, every byte written by unfilter
+  const SampleForm form{.ct = ct, .depth = depth, .samples = samples, .pal_alpha = pal_alpha, .pal = &pal, .trns = &trns};
   for (const auto &q : passes) {
     if (q.w <= 0 || q.h <= 0) continue;
     const size_t stride = (static_cast<size_t>(q.w) * bits_px + 7) / 8;
-    img.assign(stride * q.h, 0);
+    img.clear(), img.resize(stride * q.h);
     if (!unfilter(img.data(), raw.data() + off, q.h, stride, bpp, err)) return false;
     off += static_cast<size_t>(q.h) * (1 + stride);
-    for (int y = 0; y < q.h; ++y) {
-      const uint8_t *row = img.data() + static_cast<size_t>(y) * stride;
-      for (int x = 0; x < q.w; ++x) {
-        uint8_t *o = out.px.data() + (static_cast<size_t>(q.y0 + y * q.dy) * w + (q.x0 + x * q.dx)) * out.channels;
-        if (depth < 8) {
-          const int bit = x * depth, v = (row[bit >> 3] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
-          if (ct == 3) {
-            const size_t e = static_cast<size_t>(v) * 3;
-            if (e + 3 > pal.size()) return err = "PNG: palette index out of range", false;
-            o[0] = pal[e], o[1] = pal[e + 1], o[2] = pal[e + 2];
-            if (pal_alpha) o[3] = static_cast<size_t>(v) < trns.size() ? trns[v] : 255;
-          } else {
-            o[0] = static_cast<uint8_t>(v * (depth == 1 ? 255 : depth == 2 ? 85 : 17));
-          }
-        } else if (ct == 3) {
-          const int v = row[x];
-          const size_t e = static_cast<size_t>(v) * 3;
-          if (e + 3 > pal.size()) return err = "PNG: palette index out of range", false;
-          o[0] = pal[e], o[1] = pal[e + 1], o[2] = pal[e + 2];
-          if (pal_alpha) o[3] = static_cast<size_t>(v) < trns.size() ? trns[v] : 255;
-        } else {
-          const int step = depth / 8;
-          for (int s = 0; s < samples; ++s) o[s] = row[(static_cast<size_t>(x) * samples + s) * step];  // 16-bit: the high byte
-        }
-      }
-    }
+    std::atomic<bool> bad_index{false};
+    workers.for_ranges(q.h, kImageRowsPerRangeMin, [&](int64_t r0, int64_t r1) {
+      if (!expand_rows(q, img.data(), stride, form, out, r0, r1)) bad_index.store(true, std::memory_order_relaxed);
+    });
+    if (bad_index.load(std::memory_order_relaxed)) return err = "PNG: palette index out of range", false;
   }
   return true;
 }

@@ -152,12 +152,6 @@ void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vect
   ::close(fd);
 }
 
-uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
-  const auto *b = static_cast<const uint8_t *>(p);
-  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-  return h;
-}
-
 using Clock = std::chrono::steady_clock;
 double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 
@@ -1110,10 +1104,7 @@ int64_t VisionStore::alloc_rows(int tokens) {
 std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host) {
   const int tokens = in.tokens(vc_.merge);
   const auto hash_t0 = Clock::now();
-  uint64_t key = fnv1a(&in.gh, sizeof(in.gh), 1469598103934665603ull);
-  key = fnv1a(&in.gw, sizeof(in.gw), key);
-  key = fnv1a(&in.video, sizeof(in.video), key);
-  key = fnv1a(in.patches.data(), in.patches.size() * 2, key);
+  const uint64_t key = model::content_hash(in);
   util::ImageHostMs spent = host;
   spent.hash_ms = ms_between(hash_t0, Clock::now());
   std::lock_guard<std::mutex> lk(mu_);

@@ -251,7 +251,7 @@ void tp4_synthetic(k::MoeCpuIsa simd) {
   for (int pin = 0; pin < 4; ++pin)
   for (int card : {1, 3}) {
     k::MoeCpuShape s;
-    s.hidden = H, s.inter_c = I / 4, s.card = card, s.cards = 4;
+    s.hidden = H, s.span = {(card) * (I / 4), I / 4}, s.card = card, s.cards = 4;
     s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
     if (pin > 0) s.pin = fake_pin, s.unpin = fake_unpin;
     if (pin == 2) setenv("XEN_MOE_CPU_STEAL", "1", 1);
@@ -367,7 +367,7 @@ void tp4_q4k(k::MoeCpuIsa simd) {
   std::vector<float> ypool(static_cast<size_t>(k::kMoeCpuMax) * 32 * H, 0.f);
   const uint32_t masks[2] = {0x1u, 0xa7u};
   k::MoeCpuShape s;
-  s.hidden = H, s.inter_c = I / 4, s.card = 2, s.cards = 4;
+  s.hidden = H, s.span = {(2) * (I / 4), I / 4}, s.card = 2, s.cards = 4;
   s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
   k::MoeCpuOptions o;
   o.isa = simd, o.threads = 3;
@@ -474,7 +474,7 @@ int main() {
       if (mode > 0) setenv("XEN_MOE_CPU_STEAL", "1", 1);
       if (mode == 2) setenv("XEN_MOE_CPU_STEAL_US", "0", 1);
       k::MoeCpuShape s;
-      s.hidden = H, s.inter_c = Ic, s.card = card, s.cards = C;
+      s.hidden = H, s.span = {(card) * (Ic), Ic}, s.card = card, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 3;
@@ -504,7 +504,7 @@ int main() {
     // A stalled pool (5 ms for each request): slow() counts each one, take_step_max_us gives the longest and resets
     {
       k::MoeCpuShape s;
-      s.hidden = H, s.inter_c = Ic, s.card = 1, s.cards = C;
+      s.hidden = H, s.span = {(1) * (Ic), Ic}, s.card = 1, s.cards = C;
       s.iq = lays.data(), s.resolve = fake_resolve, s.resolve_ctx = &fs, s.act_clamp = clamp;
       k::MoeCpuOptions o;
       o.isa = simd, o.threads = 3, o.stall_us = 5000;

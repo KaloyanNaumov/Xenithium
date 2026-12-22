@@ -12,6 +12,9 @@
 
 namespace xenithium::serve {
 
+// Options::qsa_prefill_rows's `auto` (the catalog's word for it): the runtime picks the rows per launch.
+inline constexpr int kQsaPrefillRowsAuto = -1;
+
 struct Options {
   // ---- what and where ----
   std::string model_dir;
@@ -38,13 +41,23 @@ struct Options {
   // after the weights, experts, warm-up and graph capture; a pool size given as a number ignores it.
   double gpu_memory_utilization = 1.0;
   std::string kv = "int8";  // int8 | bf16 | int8-v4
+  // qwen38 int8-v4: V centred on per-layer, per-kv-head means taken from a fixed prompt at start (XEN_KV_V4_CENTRE);
+  // another KV has nothing to centre and ignores it. Off by default on our line: it changes what the serving engine
+  // computes (upstream's default is on, 97c17cc1); 1 turns it on.
+  bool kv_v4_centre = false;
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;
   int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
-  std::string emu_card = "off";  // off | b65 | b60 | b50: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
+  // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
+  std::string emu_card = "off";
   // auto | b70 | b65 | b60 | b50: the launch shapes of that card's Xe cores on this card's memory (XEN_LAUNCH_PROFILE,
   // rt/launch_profile.hpp); auto = from the card (or the emulated card)
   std::string launch_profile = "auto";
+  // even | auto | A:B: how two cards share the parts that can follow unequal card weights (XEN_TP_SPLIT,
+  // serve/tp_split.hpp parses it; the arch's backend resolves each part's split). even = equal shares, the split
+  // every part had before the setting
+  std::string tp_split = "even";
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
@@ -78,10 +91,13 @@ struct Options {
   std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on two and four cards and on one card where the W4A8 block kernels serve its expert columns, else w4a16)
   std::string w8_expert_act = "bf16";  // qwen38 int8 experts: bf16 | int8, their activations while reading the prompt
   std::string prefill_dense = "w8a8-row";  // qwen38
-  // qwen38: simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8-v4 KV at 6, 8 or 12 q heads per
-  // kv head on a card), and its rows per launch (a multiple of 64)
+  // qwen38: simd | xmx | xmx16 | xmx16p8 | auto, the prompt attention's kernel (ModelOptions::qsa_prefill; xmx: int8 /
+  // int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, or the split by tokens at one kv head and its 12; xmx16 /
+  // xmx16p8: int8-v4 at 12; auto = xmx where it is built, else simd). simd stays the default: the line's serving
+  // numerics (upstream's default is auto). Its rows per launch: kQsaPrefillRowsAuto = 256 on xmx, 64 on simd; else a
+  // multiple of 64 (the same bits at any value).
   std::string qsa_prefill = "simd";
-  int qsa_prefill_rows = 64;
+  int qsa_prefill_rows = kQsaPrefillRowsAuto;
   // qwen38: bf16 | int8, how the indexer's compressed keys are stored and scored (ModelOptions::qsa_index_keys)
   std::string qsa_index_keys = "bf16";
   int prefill_cold_stage = 128;  // qwen38
@@ -177,6 +193,7 @@ struct Options {
 
   // ---- adapters ----
   std::string lora;  // a PEFT LoRA adapter directory (adapter_model.safetensors + adapter_config.json); qwen35 / llama only
+  std::string steering;  // an OpenCAST activation-steering bundle (.ocast); qwen38 on one card only
 
   // ---- prefix cache ----
   int prefix_cache = 1;

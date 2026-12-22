@@ -1,6 +1,6 @@
 # Xenithium with Docker Compose (README.md, "Run with Docker Compose"):
 #
-#   mkdir -p .cache build/launch                # once: folders the containers write to
+#   mkdir -p .cache build/launch ~/.local/state/xenithium   # once: folders the containers write to
 #   chmod 700 build/launch                      # the launch settings, plans and logs: yours alone
 #   docker compose build                        # the image (first build ~6 min on 32 cores)
 #   docker compose up -d server                 # the OpenAI-compatible server, settings from ./server.env
@@ -16,14 +16,16 @@
 # - your home folder at the same path and HOME = yours: every ~/... path (checkpoints, XEN_MODELS_DIR, drafters) works;
 #   scripts/docker.sh adds XEN_MODELS_DIR / XEN_MODEL folders outside it (compose.mounts.yaml in .cache/);
 # - the project's server.env, models/ (your settings files and the presets), .cache/, build/launch/ (the launcher's state)
-#   and config/ (the console's settings) are the host's files;
+#   and config/ (the console's settings) are the host's files, and so is $XDG_STATE_HOME/xenithium (default
+#   ~/.local/state/xenithium: the learned hot-expert rankings, kept outside the checkout);
 # - the host's process table (pid: host): the launcher sees, stops and restarts any xenithium-server, native or in a
 #   container, and start-server.sh refuses while one runs, as on the host;
 # - the host's network (no port mapping): XEN_HOST / XEN_PORT in server.env apply as they do natively.
 # The `server` service gets less, since it is a network service: what takes over its process holds what it holds. It
 # reads the checkpoints (XEN_CHECKPOINTS, default your home folder: set it to the folder that holds them to leave the
-# rest out) and the project's settings, writes only .cache/ and build/launch/, and sees its own processes alone (a
-# server started on the host is not seen before the load; the cards' memory then refuses the second one).
+# rest out) and the project's settings, writes only .cache/, build/launch/ and $XDG_STATE_HOME/xenithium, and sees its
+# own processes alone (a server started on the host is not seen before the load; the cards' memory then refuses the
+# second one).
 # Not the host's Docker socket: a process holding it can start a privileged container and so is root on the host, and
 # the server is a long-lived network service. Without it the "containers hold the cards" checks cannot see other
 # containers: start-server.sh and make-hot-rank.sh say so and go on (as on a host without Docker), bench.sh and the
@@ -54,13 +56,16 @@ x-xenithium: &xenithium
     memlock: -1
   environment: &xenithium-environment
     HOME: ${HOME}
+    # learned hot-expert rankings live in $XDG_STATE_HOME/xenithium/experts, the same folder as on the host
+    XDG_STATE_HOME: ${XDG_STATE_HOME:-${HOME}/.local/state}
     XEN_SETTINGS: ${XEN_SETTINGS:-}
     ZE_AFFINITY_MASK: ${ZE_AFFINITY_MASK:-}
   volumes:
     - ${HOME}:${HOME}                                      # checkpoints, models folder, drafters: ~/... as on the host
     - .:/work                                              # server.env (the launcher rewrites it in place)
     - ./models:/opt/xenithium/models                       # per-model settings files
-    - ./.cache:/opt/xenithium/.cache                       # learned hot-expert rankings (MoE models)
+    - ./.cache:/opt/xenithium/.cache                       # rankings of older versions (copied out at start)
+    - ${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium:${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium  # learned hot-expert rankings
     - ./build/launch:/opt/xenithium/build/launch           # the launcher's state, shared with the host's launcher
     - ./config:/opt/xenithium/config                       # the console's settings (console.env), as on the host
 
@@ -80,7 +85,8 @@ services:
           create_host_path: false
       - .:/work:ro                                         # the settings file
       - ./models:/opt/xenithium/models:ro                  # per-model settings files, the API keys file
-      - ./.cache:/opt/xenithium/.cache                     # learned hot-expert rankings, the kernel caches
+      - ./.cache:/opt/xenithium/.cache                     # the kernel caches, rankings of older versions (copied out at start)
+      - ${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium:${XDG_STATE_HOME:-${HOME}/.local/state}/xenithium  # learned hot-expert rankings (written)
       - ./build/launch:/opt/xenithium/build/launch         # the launcher's state, shared with the host's launcher
     command: ["scripts/start-server.sh"]
     stop_grace_period: 30s

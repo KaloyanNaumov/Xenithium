@@ -22,6 +22,7 @@ enum class BackendRule : uint8_t {
   experts,  // the expert options against the cards
   mtp_depth,  // the MTP depth past the adapter's
   kv_offload_directory,  // the file-system tier's directory refused by the store
+  tp_split,  // an uneven split of the routed experts with a checkpoint or options it does not run with
 };
 [[nodiscard]] const settings::Rule &backend_rule(BackendRule r);
 

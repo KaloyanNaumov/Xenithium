@@ -28,6 +28,8 @@
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/check.hpp"
 #include "xenithium/settings/docs.hpp"
+#include "xenithium/settings/resolve.hpp"
+#include "xenithium/settings/state_dir.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -88,7 +90,8 @@ Kind launcher_kind(settings::Kind k) {
     case settings::Kind::choice: return Kind::Choice;
     case settings::Kind::path: return Kind::Path;
     case settings::Kind::text:
-    case settings::Kind::int_list: return Kind::Text;
+    case settings::Kind::int_list:
+    case settings::Kind::choice_list: return Kind::Text;
   }
   return Kind::Text;
 }
@@ -275,23 +278,24 @@ std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards
   return {ids.begin(), ids.begin() + std::min<ptrdiff_t>(std::max(cards, 0), static_cast<ptrdiff_t>(ids.size()))};
 }
 
-CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile) {
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile, size_t first_card) {
   namespace u = xenithium::util;
   namespace rt = xenithium::rt;
   CardsSummary out;
   std::vector<rt::FabricCard> fabric;
   try {
     for (size_t i = 0; i < ids.size(); ++i) {
+      const size_t card = first_card + i;
       const u::CardSpec *spec = u::card_by_pci(ids[i]);
       if (!spec) {  // an unlisted Battlemage id: the server identifies it by its cores and memory at start
         char b[96];
-        std::snprintf(b, sizeof b, "card %zu: Battlemage pci id %04x, not in the card table (identified at start)", i, ids[i]);
+        std::snprintf(b, sizeof b, "card %zu: Battlemage pci id %04x, not in the card table (identified at start)", card, ids[i]);
         out.lines.push_back(b);
         continue;
       }
       const auto vram = static_cast<uint64_t>(spec->l0_gib * 1073741824.0);  // what the device reports (rt::card_view's input)
-      const u::CardView v = u::card_view(ids[i], spec->name, spec->xe_cores, vram, emu_card);
-      out.lines.push_back("card " + std::to_string(i) + ": " + v.describe());
+      const u::CardView v = u::card_view(ids[i], spec->name, spec->xe_cores, vram, u::emu_card_key(emu_card, card));
+      out.lines.push_back("card " + std::to_string(card) + ": " + v.describe());
       fabric.push_back({.view = v, .threads_per_xve = rt::kXe2ThreadsPerXve, .clock_mhz = spec->max_mhz});
     }
     if (fabric.empty()) {
@@ -479,6 +483,8 @@ bool reads_mtp(std::string_view arch) {
 }
 
 bool is_moe_arch(std::string_view arch) { return model::arch_settings(arch).has.has(settings::Capability::expert_tiering); }
+
+std::string default_experts_root(const std::string &root) { return settings::experts_root(settings::process_environment(), root); }
 
 std::string experts_dir_of(const std::string &experts_root, const ModelInfo &m) { return m.name.empty() ? "" : join_path(experts_root, m.name); }
 

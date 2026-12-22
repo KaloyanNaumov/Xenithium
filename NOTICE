@@ -83,3 +83,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+OpenCAST — the activation steering of `--steering` (src/model/ocast.cpp, src/kernels/residual/hc_steer*).
+The `.ocast` format, the steering's arithmetic and the rules of its routes, profiles and thinking budgets are the work
+of Code000 and follow the RadianceOpenCast plugin, https://github.com/Code000-211/RadianceOpenCast (Apache License 2.0);
+the phases of a reply and the think exit follow the Radiance engine it was made for (Apache License 2.0). No steering
+bundle is distributed with Xenithium; a bundle carries the licence of the repository it comes from.

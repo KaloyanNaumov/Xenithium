@@ -64,6 +64,9 @@ struct Model::Card {
   kernels::QsaScratch qsc_dec;
   const kernels::QsaScratch &qsc_decode() const { return qsc_dec.y ? qsc_dec : qsc; }
   std::vector<kernels::QsaCache> qc;                                // [layer] (full layers)
+  // int8-v4 V centring (ModelOptions::kv_v_mean): [qsa layers][hkv][256] fp32. v_mean: the layers' means
+  // (kernels::QsaWeights::v_mean points into it once calibrate_v_means set them); v_sum: the calibration's sums.
+  float *v_mean = nullptr, *v_sum = nullptr;
   float *lp = nullptr;                                              // logprob records [kLpMaxRows][kLpRec]
   float *lp_xt = nullptr;                                           // the rows' target logits [buf_rows] (logprob_stats, on first use)
   kernels::PleState ple_st;
@@ -89,6 +92,7 @@ struct Model::Card {
     int32_t *ids = nullptr;              // [rows] token ids
     int32_t *words = nullptr;            // [slices][kSegRec]: a segment record per 4-row slice (rows.hpp)
     int32_t *lane_words = nullptr;  // the same per lane, each lane's slices from its own first row
+    bf16 *mrope_rows = nullptr;     // M-RoPE: [Model::kMrLead + rows][64] composed rope rows (set_vision)
     kernels::HcRowsScratch hc;           // the many-row HC mixers' scratch
     kernels::MoeRowsScratch moe;         // the many-row MoE (expert TP only)
     kernels::MoeRowsWire mw;             // its chunk-sized two-card exchange
@@ -280,9 +284,19 @@ struct Model::Mtp {
 // relative to their value at the start, so steps between the parts keep their own sequence.
 struct Model::PfRun {
   std::vector<int32_t> tokens;
+  // M-RoPE (pf_mrope_rows): each row's delta (empty: every row has the slot's), whether the call ropes by its composed
+  // rows (Card::Pf::mrope_rows) and how many rows before pos0 they hold, and the slot's positions after the call
+  // (committed with its position)
+  std::vector<int64_t> mr_delta;
+  bool mr_rows = false;
+  int mr_lead = 0;
+  MropeState mr_after;
+  // row r's M-RoPE delta (its records' kSegRope = the tier's + this)
+  [[nodiscard]] int64_t mr_delta_at(int r, int64_t slot_delta) const { return mr_delta.empty() ? slot_delta : mr_delta[static_cast<size_t>(r)]; }
   int m = 0, row_base = 0, slices = 0;
   int32_t next_after = -1;
   std::function<void(int, int)> on_rows;
+  bool last_slice_only = false;  // nobody reads the final state of the rows before the last slice (pf_owner_state)
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
@@ -349,15 +363,16 @@ struct Model::PfRun {
   uint32_t pend_seq = 0;
   int pend_rec = -1;  // its split_ev record (profile), or -1
   // XEN_PF_PROFILE=3: word indices into Model:pf_stamps_[card]. smarks: card 0's phase
-  // stamps (phase, word); cal: each card's first and last stamp (events, words) for cycles -> ns;
+  // stamps (phase, word); clock: each card's two clock stamps (the call's start and end) for cycles -> ns;
   // split_span: per split sum the 4 wait-span words per card; pend_span: the deferred sum's.
   std::vector<std::pair<int, int>> smarks;
   std::vector<sycl::event> smark_ev;  // card 0's stamp launches, by smarks (their event times: one clock for every core)
   int stamp_n[kMaxCards] = {};
-  sycl::event cal[kMaxCards][2];
-  int cal_at[kMaxCards][2] = {};
+  sycl::event clock[kMaxCards][2];
   struct SplitSpan {
     int kind = 0;
+    PfReader reader = PfReader::kCount;  // a shared rows' wait: its reader and lane (kCount: a module sum)
+    int lane = 0;
     int at[kMaxCards] = {};
   };
   std::vector<SplitSpan> split_span;

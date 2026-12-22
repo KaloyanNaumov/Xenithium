@@ -37,6 +37,7 @@ int g_dflash_wide = 0;  // --dflash-wide N: ModelOptions:dflash_wide
 int g_dflash_tree_wide = 15;  // --dflash-tree-wide N: ModelOptions:dflash_tree_wide
 double g_dflash_cut = -1;  // --dflash-cut X: DFlashOptions:conf_cut (0 = every draft; -1 = the default)
 bool g_kv_v4 = false;  // --kv-v4 0|1: qwen38 / qsa / model35: --kv-bytes 1 runs int8 K + int4 V
+bool g_kv_v4_centre = false;  // --kv-v4-centre 0|1: qwen38 model: ModelOptions::kv_v_mean, the server's calibration text
 bool g_kv_tokens = false;  // --kv-split heads|tokens: qwen38 TP4 ModelOptions::kv_split
 int g_mtp_defer = -1;  // --mtp-defer N: ModelOptions:mtp_kv_defer (0 = every KV-only pass runs; -1 = the default)
 bool g_pf_checks = true;  // --pf-checks 0|1: model35 --rows pf timing + continuation check
@@ -49,6 +50,7 @@ bool g_snap_prepin = false;  // --snap-prepin 0|1: prefix35: every snapshot id p
 std::string g_lp_ab;  // --lp-ab "name:key=v....": the --ppl section once per case, one load
 int g_mtp_from = 0;  // --mtp-from N: with --dflash, the MTP layer too, drafting for N+ sequences (0 = DFlash alone)
 int g_tp = 2;  // --tp 1|2|4: model35 on one card (TP1, device 0: pick it with ZE_AFFINITY_MASK) or two (TP2)
+std::string g_tp_split = "even";  // --tp-split even|A:B: qwen38 on two cards, the routed experts' columns by card weights (q38_flags.hpp)
 std::vector<size_t> tp_devices(const char *tool, bool four) {
   if (g_tp == 1) return {0};
   if (g_tp == 2) return {0, 1};
@@ -110,6 +112,8 @@ bool g_gdn_scan = true;
 int g_pf_cold_stage = 128;
 // --pf-fetch N|auto: ModelOptions:prefill_fetch for every model command.
 int g_pf_fetch = kPfFetchAuto;
+// --expert-cache N: probe model --verify 1 with ModelOptions:expert_cache N (-1 auto), the cache filled before the relocated-blob check.
+int g_expert_cache = 0;
 // --pf-graphs 0|1, --pf-graph-gate N, --pf-graph-sizes N,N (probe.hpp)
 bool g_pf_graphs = false;
 int g_pf_graph_gate = 0;

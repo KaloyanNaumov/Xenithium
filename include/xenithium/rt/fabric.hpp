@@ -15,6 +15,7 @@
 
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/rt/stream.hpp"
+#include "xenithium/rt/pair_rows.hpp"
 
 namespace xenithium {
 
@@ -30,6 +31,10 @@ class Fabric {
   static sycl::property_list queue_props(bool profiling);
 
   size_t size() const { return ranks_.size(); }
+  // Two cards: how a call's rows divide between them (rt/pair_rows.hpp: the halves for cards that are alike, by
+  // compute weight for unlike ones, or the form XEN_LAUNCH_FORMS forces); the halves for any other card count. A model
+  // whose row split moves no bit copies it into its split sums (kernels::PairSplit::rows).
+  const rt::PairRows &pair_rows() const { return pair_rows_; }
   size_t rank_index(size_t r) const { return ranks_.at(r); }
   ze_device_handle_t ze_device(size_t r) const { return devs_.at(r); }
   ze_context_handle_t ze_context() const { return ctx_.handle(); }
@@ -62,7 +67,10 @@ class Fabric {
   // has no copy family.
   l0::Queue make_copy_queue(size_t r, const char *label);
 
-  void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
+  // Device memory on rank r, resident at once: the free-VRAM query (l0::vram_state) counts a buffer only once it is
+  // resident, and the driver may leave that to the first kernel or copy that reads it. A load that sized the hot
+  // experts or a KV pool by the free VRAM would hand out the memory of the buffers no kernel had touched yet.
+  void *alloc(size_t r, size_t bytes);
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a
@@ -100,6 +108,7 @@ class Fabric {
  private:
   std::vector<size_t> ranks_;
   bool profiling_ = true;
+  rt::PairRows pair_rows_;
   std::vector<ze_device_handle_t> devs_;
   std::vector<sycl::device> sdevs_;
   std::unique_ptr<sycl::context> sctx_;

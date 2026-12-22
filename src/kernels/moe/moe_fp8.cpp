@@ -48,8 +48,8 @@ inline esimd::simd<float, N> fma_acc(esimd::simd<float, N> acc, esimd::simd<floa
   return esimd::simd<float, N>(__builtin_elementwise_fma(a.data(), esimd::simd<float, N>(b).data(), acc.data()));
 }
 void check(const MoeShape &s, const char *who) {
-  if (!s.tp || s.hidden % kGroup || s.inter_local() % kGroup || s.rot || s.a8)
-    throw std::invalid_argument(std::string(who) + ": FP8 experts need the TP layout, 128-multiple hidden and per-card inter, no rot / a8");
+  if (!s.tp || s.hidden % kGroup || s.rot || s.a8) throw std::invalid_argument(std::string(who) + ": FP8 experts need the TP layout, a 128-multiple hidden, no rot / a8");
+  moe_check_columns(s, kMoeSpanGroup, who);  // no card's span cuts a 128 x 128 scale block
 }
 
 // ---- decode gate_up: a work-group per (slot, 8-row block, tile), KS items over the k groups -------------------
@@ -199,8 +199,8 @@ StepGrid dec_grid(const char *who, int shape, int &step_rows, int live, bool sha
 
 }  // namespace
 
-MoeBlobLayout moe_fp8_blob(int hidden, int inter, int cards, size_t *stride) {
-  const Fp8ExpertLayout l = fp8_expert_layout(hidden, inter, cards);
+MoeBlobLayout moe_fp8_blob(int hidden, int inter, util::CardSpan span, size_t *stride) {
+  const Fp8ExpertLayout l = fp8_expert_layout(hidden, inter, span);
   MoeBlobLayout b;
   b.gu_codes = l.gu_codes, b.dn_codes = l.dn_codes, b.gu_scales = l.gu_scales, b.dn_scales = l.dn_scales;
   if (stride) *stride = l.stride;

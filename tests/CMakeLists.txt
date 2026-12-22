@@ -14,10 +14,12 @@ set_tests_properties(settings-check-unknown-key PROPERTIES LABELS host TIMEOUT 6
                      PASS_REGULAR_EXPRESSION "settings_unknown_key.env:2: XEN_NOT_A_SETTING is not a setting of this build")
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
+xenithium_test(dense-layout LIBS xenithium_model)  # a dense plan's slices per card on a synthetic checkpoint: the equal split, span tables, the MLP's columns and their guard
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(mla-host LIBS xenithium_pack xenithium_util)
 xenithium_test(csa-host TIMEOUT 1800 LIBS xenithium_model)  # DeepSeek-V4.1 CSA reference (+ llama.cpp dumps of a 6-layer test model when present)
-xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(ple-host LIBS xenithium_model xenithium_quant)
+xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bundle file, routes, profiles, think exit, loops, the state over drafts and trees
 xenithium_test(graph-room-host)  # the graph cache room policy and the recording fallback (a failed recording drops all, retries once, then the pass runs without a graph), no card
 xenithium_test(kv-sizing LIBS xenithium_model xenithium_rt)  # the extensible KV pool: sizing under --gpu-memory-utilization from scripted free memory, the override, the usage accounting, vLLM's boot line and vllm:cache_config_info, the virtual memory region (host backend), the page pool growing in place
 xenithium_test(kv-resize-host TIMEOUT 120 LIBS xenithium_serve xenithium_model xenithium_rt)  # the extensible KV pool the vLLM way: util 1.0 sizing on a TP2 card (KV lending is not an input), the resize plan, KvPages::shrink, VmmRegion::release over whole chunks, the lend layout cut again for a moved pool, the grow / shrink protocol over the real pieces, BatchEngine::kv_resize between steps over a stub model with a real page pool
@@ -94,12 +96,15 @@ target_compile_definitions(xenithium-test-decode-overlap-host PRIVATE XENITHIUM_
 xenithium_test(prefill-plan-host LIBS xenithium_util)  # the prefill interleaving policy (--max-num-batched-tokens, --max-num-partial-prefills, --long-prefill-token-threshold): the budget arithmetic, a time budget under a call's fixed cost against the token budget, one-at-a-time against in-turn first tokens, the threshold, decode rows protected
 xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call (XEN_QWEN38_PF_MERGE): the lane planner, its budget sweep, its refusals, and a toy hybrid model run merged vs solo bit for bit
 xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's policy
-xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
+xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool; the two halves and uneven spans)
+xenithium_test(tp-blob LIBS xenithium_pack)  # a card's span of the expert columns: legality, scale rows, the int4 and FP8 per-card blobs tile the expert
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(moe-a8-split-host)  # the W4A8 decode gate_up epilogue's blocks through shared local memory in passes (the 32-row shape: two passes of two): plan, layout, and a work-group's phases == the one-pass sum bit for bit
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
+xenithium_test(card-spans LIBS xenithium_util)  # one span per card from the cards' weights; the rows of a two-card call
 xenithium_test(sha256 LIBS xenithium_util)  # SHA-256: the FIPS example digests, split feeds, the constant-time compare
 xenithium_test(backoff LIBS xenithium_util)  # the wrong-token backoff of the console and the server: free tries, growth, cap, memory, client cap
+xenithium_test(workers LIBS xenithium_util)  # host worker threads: every item once, shared callers, a throwing range, start / stop
 xenithium_test(memory LIBS xenithium_memory)  # the memory calculator: pools, hot experts, host RAM, findings, JSON, words
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(dec-profile-host LIBS xenithium_util)  # qwen38's decode profile: the stamps' marks, the layer and row-shape selection
@@ -118,14 +123,14 @@ xenithium_test(moe-shared-split-host LIBS xenithium_pack)  # glm53's shared expe
 xenithium_test(lm-head-i8-host LIBS xenithium_pack)  # the int8 lm_head (qwen38's output layer): per-row int8 + scales, the round trip, the logits' error bound, argmax agreement with the bf16 head
 xenithium_test(drafter-w8a8-host LIBS xenithium_model)  # a compressed-tensors W8A8 drafter on the drafter loader: the quantization_config refusals, the plan, the slices byte for byte over two cards (codes + widened scales, -128 included), the engine's own rounding moving codes, the s8 x s8 reference vs bf16 within the activation bound
 xenithium_test(div-host)  # reciprocal vs true division: the a8 group scale amax / 127 against amax x (1 / 127) (the quantisers of W4A8 / W8A8 activations), and the GDN gated norm product regrouped by the fast floating point (one bf16 ulp)
-xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels, EXIF offsets, the inflate output cap
+xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels (one thread and several), every PNG row filter, EXIF offsets, the inflate output cap
 target_compile_definitions(xenithium-test-image PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(http LIBS xenithium_serve)  # the HTTP request parser: body framing, the body limit near 2^64, Content-Length with chunked
 xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, https via dlopen'd OpenSSL)
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
+xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference; one thread == several
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(glm53-arch LIBS xenithium_model)  # GLM-5.3-Flash arch module: config, tensor roles, validate / dense plan / budget on a synthetic pack
 target_compile_definitions(xenithium-test-glm53-arch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -155,9 +160,10 @@ xenithium_test(moe-iq-ds GPU TIMEOUT 600 LIBS xenithium_kernels)  # DeepSeek IQ 
 xenithium_test(moe-cpu-iq GPU TIMEOUT 900 LIBS xenithium_kernels)  # GLM cold IQ experts on the CPU pool in moe_decode: vs all hot, 10k steps, stall
 xenithium_test(moe-cpu-iq-ds GPU TIMEOUT 1200 LIBS xenithium_kernels)  # DeepSeek cold IQ experts (layers 0, 10) on the CPU pool in moe_decode: vs all hot, 10k steps, stall
 xenithium_test(moe-iq-route GPU TIMEOUT 600 LIBS xenithium_kernels xenithium_model)  # GLM-5.3 route (sigmoid_norm), no shared gate, act_clamp; `--host`: host part only
+xenithium_test(hc-steer GPU LIBS xenithium_kernels)  # activation steering of the streams against a double reference; unsteered rows bit for bit
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(kda GPU LIBS xenithium_kernels)  # the KDA decode block on real GLM layer 0 weights (skips without the weight dump)
-xenithium_test(qsa GPU LIBS xenithium_kernels)
+xenithium_test(qsa GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(mla GPU TIMEOUT 900 LIBS xenithium_kernels)  # MLA + DSA decode vs mla_ref (XEN_MLA_CARDS, XEN_MLA_WTS)
 xenithium_test(csa GPU TIMEOUT 900 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA decode vs csa_ref on the 6-layer test model (XEN_CSA_CARDS)
 xenithium_test(csa-index GPU TIMEOUT 1800 LIBS xenithium_kernels xenithium_model)  # DeepSeek-V4.1 CSA compressor, indexer and selection vs csa_ref (XEN_CSA_CARDS, XEN_CSA_GGUF, XEN_CSA_GOLDEN)

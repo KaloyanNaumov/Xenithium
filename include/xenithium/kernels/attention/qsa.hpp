@@ -8,7 +8,8 @@
 //   rope      NeoX halves over the first 64 dims, cos | sin from the host table (bf16 values,
 //             fp32 math, one bf16 rounding); text positions: M-RoPE sections collapse to 1-D. A position p
 //             reads table row p + delta: delta = the segment record's word kSegRope (rows.hpp; a YaRN
-//             tier's first row), 0 with a bare position word
+//             tier's first row), 0 with a bare position word. qsa_rows with QsaRowsScratch::rope_rows: row r ropes
+//             with its own row there instead (image input: per-axis (t, h, w) positions, M-RoPE interleaved)
 //   index     [iq_0..3 | ik] = bf16(x . Widx^T)                               dim 128
 //             iq = bf16(rope(bf16(gemma_rmsnorm(iq))))  (q_layernorm), position p
 //             every 4th token (p % 4 == 3) closes block b = p / 4:
@@ -40,6 +41,7 @@
 // bf16(amax / 7), code = rne(x (1 / s)) clamped to +-7 (IEEE divisions), two codes per byte (dim 2j in the low nibble,
 // 2j + 1 in the high one): a V row is 128 bytes + 16 bytes of scales (int8: 256 + 4). The codes widen to bf16 exactly;
 // each attention item's 16 dims share one scale per token, folded into its P (fp32) before P's hi / lo split.
+// Centred (QsaWeights::v_mean set): the row rotated and coded is v - mean (fp32), and the finish adds the mean back.
 //
 // The KV split by tokens (QsaShape::split = tokens; four cards over two kv heads): the two cards that hold a kv head
 // (cards 2k and 2k + 1, kv_ways() 2) split its tokens instead of both storing all of them. The card with kv_side() s
@@ -74,6 +76,7 @@
 // partial), pair_reduce (unless the caller's next launch runs the sum: QsaScratch::pending).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -102,6 +105,11 @@ struct QsaWeights {
   DenseWeights o;    // int8 [hidden][hq x 256]: this card's k slice of o_proj
   const qsa_bf16 *q_norm = nullptr, *k_norm = nullptr;    // [256]
   const qsa_bf16 *iq_norm = nullptr, *ik_norm = nullptr;  // [128]
+  // int8-v4 V centring: fp32 [hkv][256], a fixed mean V row of each of this card's kv heads (null = off). The writer
+  // stores the codes of v - mean (then rotated, as above); every attention finish adds the mean back after the rotation
+  // back, before the bf16 rounding: the softmax weights sum to 1, so the output is the attention over v. The mean takes
+  // the heads' common offset out of the int4 grid. The cards that hold one kv head carry the same bits.
+  const float *v_mean = nullptr;
 };
 
 // ---- cache --------------------------------------------------------------------------------------
@@ -158,6 +166,10 @@ std::vector<std::pair<void *, size_t>> qsa_cache_buffers(const QsaCache &c, cons
 // The pair's mailbox of the split by tokens: one slot of kQsaPairWords words per (parity, row, q head of the receiver)
 // (o[256] | max, sum | padding: 128-byte aligned messages), every word its own flag (comm/wire.hpp's protocol).
 inline constexpr int kQsaPairWords = 288;
+// The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words.
+constexpr size_t qsa_pair_slot(int parity, int rows_max, int row, int hq, int h) {
+  return ((static_cast<size_t>(parity) * rows_max + row) * hq + h) * kQsaPairWords;
+}
 struct QsaPairMail {
   uint32_t *inbox = nullptr;       // this card's (the partner writes it), qsa_pair_words(rows_max, hq) words
   uint32_t *peer_inbox = nullptr;  // the partner's (card ^ 1)
@@ -173,11 +185,31 @@ sycl::event qsa_pair_init(sycl::queue &q, uint32_t *inbox, int rows_max, int hq)
 // --qsa-prefill).
 //   simd  K and V codes widened to bf16 before the multiplies: every KV format and head group
 //   xmx   integer XMX (src/kernels/attention/qsa_pf_xmx.cpp): q and P as 24-bit codes against the stored int8 K and
-//         int4 V codes on s8 x s8 and u8 x s4 DPAS. int8-v4 KV at 6, 8 or 12 q heads per kv head without the split by
-//         tokens (qsa_shape.hpp qsa_pf_xmx_fits); another rounding path than simd, not the same bits.
-//   xmx16 the xmx kernel with 16-bit codes of q and P (two digits: q . k two s8 x s8 passes, P V two u8 x s4), at 12 q heads per kv head
+//         int8 / int4 V codes on s8 x s8 and u8 x s8 / u8 x s4 DPAS; another rounding path than simd, not the same bits.
+//         Two kernels serve it (qsa.cpp qsa_rows picks): the row form (qsa_pf_xmx.cpp: a work-group per (row, kv head)
+//         ends the row; int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or the split by tokens at one kv head and
+//         its 12) and the tile form (qsa_pf_xmx_tiles.cpp: tile groups with partials, int8-v4 KV at 6, 8 or 12 q heads
+//         per kv head without the split; qsa_shape.hpp qsa_pf_xmx_tiles_fits).
+//   xmx16 the tile form with 16-bit codes of q and P (two digits: q . k two s8 x s8 passes, P V two u8 x s4), at 12 q heads per kv head
 //   xmx16p8 16-bit q, 8-bit P (P V one u8 x s4 pass), 12 heads
-// (the enum is in qsa_shape.hpp, with its xmx helpers)
+// (the enum is in qsa_shape.hpp, with the tile form's helpers)
+// The q heads per kv head on a card the row form has instances for: Qwen4-35B-A3B's 8 (one or two cards), Flash-Next's
+// 12 (one or two cards) and 6 (a kv head's q heads over two cards with the heads split).
+inline constexpr std::array<int, 3> kQsaPfXmxGroups{6, 8, 12};
+// The group of its instance for the KV split by tokens (Flash-Next on four cards: one kv head per card, its 12 q heads
+// in the work-group over the card's half of the tokens).
+inline constexpr int kQsaPfXmxSplitGroup = 12;
+// q's codes per (row, kv head) the row form reads (QsaRowsScratch::xmx_qcodes) at `group` q heads per kv head: three
+// int8 digits of 256 dims per head, then the heads' fp32 scales in a 64-byte slot (6,208 bytes at 8 heads).
+constexpr int qsa_pf_xmx_qcode_row_bytes(int group) { return 3 * kQsaDim * group + 64; }
+// The row form serves this card's shape: int8 or int8-v4 KV, and the heads split (a group of kQsaPfXmxGroups) or
+// the split by tokens at kQsaPfXmxSplitGroup.
+bool qsa_pf_xmx_row_fits(const QsaShape &s);
+// The xmx prompt attention serves this card's shape: the row form or the tile form does.
+bool qsa_pf_xmx_fits(const QsaShape &s);
+// Bytes of xmx_qcodes for `rows` rows on this card: the larger of the two forms' records where both serve the shape
+// (the row form's at the attention's group, QsaShape::attn_grp(); the tile form's per lane group).
+size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows);
 
 struct QsaScratch {
   float *y = nullptr;        // [R][qkv_n] projections
@@ -321,7 +353,7 @@ struct QsaRowsScratch {
   // tail. The same bits.
   int part_rows = kQsaRowsBatch;
   // The 8-tile attention's kernel (xmx: one work-group per row ends the row, `part` unused); xmx: q's codes for
-  // part_rows rows ([part_rows][hkv][kQsaPfXmxQcodeBytes]).
+  // part_rows rows ([part_rows][hkv][qsa_pf_xmx_qcode_row_bytes(lgrp)]).
   QsaPrefillAttn prefill_attn = QsaPrefillAttn::simd;
   uint8_t *xmx_qcodes = nullptr;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
@@ -336,11 +368,19 @@ struct QsaRowsScratch {
   // The owner indexer in two calls per card (needs `between`): select, then rest (qsa_parts.hpp, with the order of the
   // calls over the cards).
   QsaRowsPart call_part = QsaRowsPart::all;
+  // M-RoPE rows (image input): null = every row reads the table at position + kSegRope. Set: bf16 [m][64], row r's
+  // own rope row (cos | sin) for its q, k and index query, composed by the caller from the table's rows at the row's
+  // (t, h, w) positions; a block's compressed key ropes at its first token's row, rope_rows[4b - pos0], so the
+  // pointer is readable from rope_rows[-(pos0 % 4)] (the rows before pos0 that open the call's first block).
+  const qsa_bf16 *rope_rows = nullptr;
   // The split by tokens: as QsaScratch's, for the call's m rows (the attention sends every row's states, then one
   // combine); the mailbox's rows_max >= m.
   float *pend = nullptr;  // [rows_max][hq][kQsaPairWords]
   QsaPairMail pair{};
   int pair_parity = 0;
+  // Calibration of QsaWeights::v_mean: set = fp32 [hkv][256] += the call's V rows as prep reads them (bf16 values),
+  // rows in order (one launch after the projections); null = nothing launched.
+  float *v_sum = nullptr;
 };
 // PF_FUSED: one member of a fused group: its rows [rel, rel + m) of the call, its first slice record (words, word_stride
 // as qsa_rows') and its first position. A group's members are contiguous, in the cache, and each ends within kQsaTopBlocks

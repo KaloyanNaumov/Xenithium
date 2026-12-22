@@ -11,7 +11,7 @@ constexpr Choice kSlotsChoices[] = {{"1"}, {"2"}, {"4"}, {"8"}, {"16"}, {"32"}, 
 constexpr Choice kContextChoices[] = {{"8192"}, {"32768"}, {"65536"}, {"131072"}, {"262144"}, {"524288"}, {"1048576"}};
 constexpr Choice kTpChoices[] = {{"2", "TP2 (both cards)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kCardChoices[] = {{"0"}, {"1"}};
-constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
+constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "Arc Pro B70 (32 cores, 32 GB)"}, {"b65", "Arc Pro B65 (20 cores, 32 GB)"},
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
@@ -105,17 +105,22 @@ constexpr Setting kEntries[] = {
          "\n"
          "Tip: two servers on different cards and ports serve two copies of the model.\n"
          "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
-    {.key = "XEN_EMU_CARD", .flag = "--emu-card", .label = "Emulate card", .group = Group::capacity, .kind = Kind::choice,
-     .bounds = {.choices = kEmuCardChoices}, .bind = bind<&serve::Options::emu_card>(), .value_hint = "off|b65|b60|b50", .moves_memory = true,
+    {.key = "XEN_EMU_CARD", .flag = "--emu-card", .label = "Emulate card", .group = Group::capacity, .kind = Kind::choice_list,
+     .bounds = {.choices = kEmuCardChoices}, .bind = bind<&serve::Options::emu_card>(), .value_hint = "off|b70|b65|b60|b50[,...]",
+     .moves_memory = true,
      .brief = "Runs as another card on these B70s, for testing without it.\n"
          "\n"
          "`off`  the real cards\n"
+         "`b70`  Arc Pro B70: 32 Xe cores, 32 GB (a B70 as itself, for a list)\n"
          "`b65`  Arc Pro B65: 20 Xe cores, 32 GB\n"
          "`b60`  Arc Pro B60: 20 Xe cores, 24 GB\n"
          "`b50`  Arc Pro B50: 16 Xe cores, 16 GB\n"
+         "`off,b60`  one value per card, in the order of the load log's `card N:` lines: card 0 as it is, card 1 as a B60 (a pair of unlike "
+         "cards). A card past the list's end runs as it is.\n"
          "\n"
          "What changes: the kernels plan for its cores, and every budget (KV pool, hot experts, context fit) sees its memory.\n"
-         "What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation."},
+         "What does not: the speed stays the B70's. A card cannot hand cores, bandwidth or clock to an emulation.\n"
+         "Note: unlike cards all run the launch shapes of the smallest, and each holds what the one with the least memory can."},
     {.key = "XEN_LAUNCH_PROFILE", .flag = "--launch-profile", .label = "Launch profile", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kLaunchProfileChoices}, .bind = bind<&serve::Options::launch_profile>(), .value_hint = "auto|b70|b65|b60|b50",
      .brief = "The kernels' launch shapes for another card's Xe cores, on this card's memory (for testing).\n"
@@ -204,6 +209,19 @@ constexpr Setting kEntries[] = {
          "VRAM goes to hot experts.\n"
          "Takes (int8-v4): - prompt reading speed on the 27B, - a small numerics change, - on the 27B no decode page selection "
          "(`XEN_ATTN_SELECT`); the trained page selection and the long-prompt page selection run on it."},
+    {.key = "XEN_KV_V4_CENTRE", .flag = "--kv-v4-centre", .label = "int8-v4: centred values", .group = Group::capacity, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::kv_v4_centre>(), .value_hint = "0|1", .needs = {Capability::arch_listed}, .output = Output::numerics,
+     .brief = "int8-v4 KV: store each value row minus a fixed mean row of its layer and KV head, and add the mean back after attention. The int4 "
+         "codes then cover the rows' spread around the mean instead of the mean itself. The means are taken once at start from a fixed prompt "
+         "of the server's own (a few hundred milliseconds), before any request.\n"
+         "\n"
+         "`0`  values coded as they are\n"
+         "`1`  values centred\n"
+         "\n"
+         "Gives: + accuracy of the int8-v4 KV, at the same memory and the same speed (upstream, four B70, KV split by heads: KL against "
+         "bf16 KV 0.02419 -> 0.01931).\n"
+         "Takes: - a numerics change; the start reads one short prompt more. Off by default on this line (upstream's default is on).\n"
+         "Needs: XEN_KV int8-v4 on qwen38; not used with another KV."},
     {.key = "XEN_KV_SPLIT", .flag = "--kv-split", .label = "KV split on four cards", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kKvSplitChoices}, .bind = bind<&serve::Options::kv_split>(), .value_hint = "heads|tokens",
      .needs = {Capability::moe_runtime_cards}, .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
@@ -252,7 +270,8 @@ constexpr Setting kEntries[] = {
          "The server records it while it serves. It counts the experts your requests use, saves the file every 60 s of decoding and at exit, and "
          "the next start puts the most used experts in GPU memory.\n"
          "\n"
-         "`auto`  this model's file in `.cache/experts/`\n"
+         "`auto`  this model's file in `~/.local/state/xenithium/experts/` (`$XDG_STATE_HOME/xenithium/experts/` when set), outside the "
+         "checkout: a new checkout or release keeps it\n"
          "`a path`  that file (also recorded)\n"
          "`empty`  the default placement, nothing recorded\n"
          "\n"

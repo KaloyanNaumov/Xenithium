@@ -18,6 +18,7 @@
 #include "xenithium/kernels/attention/qsa_score_form.hpp"
 #include "xenithium/kernels/attention/vrot.hpp"
 #include "attention/qsa_pf_xmx.hpp"
+#include "attention/qsa_pf_xmx_tiles.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "xenithium/rt/card.hpp"
@@ -78,7 +79,7 @@ inline int anc_row(uint64_t anc, int t) { return static_cast<int>((anc >> (4 * t
 // The split by tokens (kv_ways() 2): q head u of the kv head is one of the card's own (u / hq == kv_side(): its q | gate
 // rows) or the partner's (its q rows after the own heads'); a row's K / V go to this card's cache only when it owns the
 // position, and a tree row's to the step area on every card (qsa.hpp).
-template <QsaKv KV, bool TREE>
+template <QsaKv KV, bool TREE, bool MEAN>
 class QsaPrepK;
 
 // int8 KV code of v for a row with amax > 0 (qsa.hpp): rne(v (127 / amax)) clamped to +-127, IEEE
@@ -94,9 +95,11 @@ inline int i4_enc(float v, float inv) {
 }
 
 // ring_from: rows >= it write the raw index key into the ring (decode: 0; many rows: none, see ring_tail).
-template <QsaKv KV, bool TREE>
+// MEAN (int8-v4 only): the V row is centred on w.v_mean before its rotation (QsaWeights::v_mean).
+template <QsaKv KV, bool TREE, bool MEAN = false>
 sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
-                 const QsaScratch &sc, int ring_from = 0) {
+                 const QsaScratch &sc, int ring_from = 0, const bf16 *rope_rows = nullptr) {
+  static_assert(!MEAN || KV == QsaKv::i8v4, "V centring is an int8-v4 form");
   const int hq = s.hq(), aq = s.attn_hq(), hkv = s.hkv(), units = aq + hkv + 1, ldy = w.qkv.n, ldi = w.idx.n, qn = s.q_n();
   const int kvq = qn + s.peer_q_n();  // k's first column
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens(), tree_row0 = c.tree_row0;
@@ -111,12 +114,14 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   const int32_t *pages0 = c.pages, *rec = sw.rec;
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qnw = w.q_norm, *knw = w.k_norm, *iqw = w.iq_norm, *ikw = w.ik_norm;
+  const bf16 *rrows = rope_rows;  // M-RoPE: the rows' own rope rows (QsaRowsScratch::rope_rows); null = the table
+  const float *vmean = w.v_mean;  // MEAN: [hkv][256]
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> buf(sycl::range<1>(kD), h);
     sycl::local_accessor<float, 1> qd(sycl::range<1>(4), h);  // int8 KV: the K / V reciprocals and scales
     sycl::local_accessor<float, 1> vg(sycl::range<1>(KV == QsaKv::i8v4 ? kD : 1), h);  // int8-v4: |v| per dim
     sycl::local_accessor<float, 1> qv(sycl::range<1>(KV == QsaKv::i8v4 ? kQsaV4Scales : 1), h);  // int8-v4: 1 / s per group
-    h.parallel_for<QsaPrepK<KV, TREE>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(units) * kD}, {1, kD}), [=](sycl::nd_item<2> it) {
+    h.parallel_for<QsaPrepK<KV, TREE, MEAN>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(units) * kD}, {1, kD}), [=](sycl::nd_item<2> it) {
       // a (row, unit) grid: the ids come from the launch, not from a division by the run-time unit count in every item
       const int r = static_cast<int>(it.get_group(0)), u = static_cast<int>(it.get_group(1)), d = static_cast<int>(it.get_local_id(1));
       // the row's segment: its first position pos0 and first row rbase; the slot's page table / ring
@@ -131,7 +136,11 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
       // the segment's rope delta (records: word kSegRope, a YaRN tier's first table row; a bare position word: 0)
       const int rdelta = rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : 0;
       const auto grp = it.get_group();
-      auto norm_rope = [&](float v, int L, const bf16 *nw, int rp) {
+      // the rope row of the row's position rp (table: rp + delta), or of launch row rr with M-RoPE rows
+      auto rope_at = [&](int rp, int rr) {
+        return rrows ? rrows + static_cast<ptrdiff_t>(rr) * kQsaRopeRow : rope + static_cast<size_t>(rp + rdelta) * kQsaRopeRow;
+      };
+      auto norm_rope = [&](float v, int L, const bf16 *nw, const bf16 *rrow) {
         const float ss = sycl::reduce_over_group(grp, d < L ? v * v : 0.f, sycl::plus<float>());
         const float wv = d < L ? static_cast<float>(nw[d]) : 0.f;
         const float n = bfr(v * sycl::rsqrt(ss / static_cast<float>(L) + eps) * (1.f + wv));
@@ -141,9 +150,8 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         float o = n;
         if (d < kQsaRot) {
           const int i = d & 31;
-          const size_t row = static_cast<size_t>(rp + rdelta) * kQsaRopeRow;
-          const float cs = static_cast<float>(rope[row + i]);
-          const float sn = static_cast<float>(rope[row + 32 + i]);
+          const float cs = static_cast<float>(rrow[i]);
+          const float sn = static_cast<float>(rrow[32 + i]);
           o = d < 32 ? bfr(n * cs - buf[d + 32] * sn) : bfr(n * cs + buf[d - 32] * sn);
         }
         return o;
@@ -153,7 +161,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         // (one kv head per card with the split: its own heads are [side hq, side hq + hq) of the kv head's)
         const bool own = ways == 1 || u / hq == side;
         const int col = own ? (u % hq) * 2 * kD : qn + (u % hq) * kD;
-        const float o = norm_rope(bfr(yr[col + d]), kD, qnw, vpos);
+        const float o = norm_rope(bfr(yr[col + d]), kD, qnw, rope_at(vpos, r));
         qo[(static_cast<size_t>(r) * aq + u) * kD + d] = bf16(o);
       } else if (u < aq + hkv) {
         const int kh = u - aq;
@@ -167,7 +175,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         } else {
           return;  // the partner's position (the whole work-group: no barrier is left behind)
         }
-        const float kn = norm_rope(bfr(yr[kvq + kh * kD + d]), kD, knw, vpos);
+        const float kn = norm_rope(bfr(yr[kvq + kh * kD + d]), kD, knw, rope_at(vpos, r));
         const float vv = bfr(yr[kvq + (hkv + kh) * kD + d]);
         if constexpr (KV != QsaKv::bf16) {
           // The four IEEE divisions (a software sequence, fdiv_rn) once per work-group, each in its own
@@ -191,7 +199,8 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
             // 128), not one after another in sub-group 0
             const auto sg = it.get_sub_group();
             const int S = static_cast<int>(sg.get_max_local_range()[0]);  // 8 / 16 / 32: divides the group
-            const float vr = vrot_lane(grp, sg, vg, d, vv);
+            const float vc = MEAN ? vv - vmean[kh * kD + d] : vv;  // centred: v - mean in fp32 (QsaWeights::v_mean)
+            const float vr = vrot_lane(grp, sg, vg, d, vc);
             const float sm = sycl::reduce_over_group(sg, sycl::fabs(vr), sycl::maximum<float>());
             if (sg.get_local_linear_id() == 0) vg[d / S] = sm;
             sycl::group_barrier(grp);
@@ -222,7 +231,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
       } else {
         const float *yir = yi + static_cast<size_t>(r) * ldi;
         for (int hh = 0; hh < kQsaIdxHeads; ++hh) {
-          const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, vpos);
+          const float o = norm_rope(d < kID ? bfr(yir[hh * kID + d]) : 0.f, kID, iqw, rope_at(vpos, r));
           if (d < kID) iqo[(static_cast<size_t>(r) * kQsaIdxHeads + hh) * kID + d] = bf16(o);
         }
         if (d < kID && r >= ring_from) ring[(p % kQsaRing) * kID + d] = bf16(bfr(yir[kQsaIdxHeads * kID + d]));
@@ -241,7 +250,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
               sum = j == 0 ? v : sum + v;
             }
           }
-          const float o = norm_rope(bfr(sum / static_cast<float>(kQsaCompress)), kID, ikw, b * kQsaCompress);
+          const float o = norm_rope(bfr(sum / static_cast<float>(kQsaCompress)), kID, ikw, rope_at(b * kQsaCompress, rbase + b * kQsaCompress - pos0));
           // the pool's key where a chain puts it: every chain row and a tree's main-chain rows (one per block: their
           // virtual positions differ); a tree row's own key in tkc (its descendants' scores, qsa_kv_move)
           const size_t kblk = static_cast<size_t>(pages[b / kQsaPageBlocks]) * kQsaPageBlocks + (b % kQsaPageBlocks);
@@ -894,11 +903,6 @@ namespace {
 template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT>
 class QsaAttnK;
 
-// The pair's mailbox slot of (parity, row, q head h of the receiver's hq own heads), in words (qsa.hpp, QsaPairMail).
-inline size_t pair_slot(int parity, int rows_max, int row, int hq, int h) {
-  return ((static_cast<size_t>(parity) * rows_max + row) * hq + h) * kQsaPairWords;
-}
-
 // TPW tiles per work-group, walked in order with an online softmax (one partial per TPW tiles:
 // the merge reads ceil(tiles / TPW) partials). TPW 1 is the decode's shape and its bits (alpha = 0, beta = 1 exactly).
 // TREE: a tree row's counts from its virtual position, its path's tokens >= p0 at its ancestors'
@@ -1287,7 +1291,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
               esimd::block_store<float, 16>(own + i * 16, oh);
               if (i == h) esimd::block_store<float, 16>(own + kD, ml);
             } else {
-              uint32_t *slot = peer_inbox + pair_slot(pair_parity, pair_rows, r, kOwn, h % kOwn);
+              uint32_t *slot = peer_inbox + qsa_pair_slot(pair_parity, pair_rows, r, kOwn, h % kOwn);
               mail::mail_send<16>(slot + i * 16, oh.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
               if (i == h) mail::mail_send<16>(slot + kD, ml.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
             }
@@ -1309,21 +1313,21 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
 
 // ---- merge: LSE over the tiles, bf16, output gate (SIMT, one work-group per (row, q head)) ----
 // TREE: a tree row's token count from its virtual position. VROT (int8-v4): o / l rotated back per 32-dim block
-// (vrot.hpp) before its bf16 rounding.
-template <bool TREE, bool VROT>
+// (vrot.hpp) before its bf16 rounding; MEAN: then the kv head's v_mean added (QsaWeights::v_mean).
+template <bool TREE, bool VROT, bool MEAN>
 class QsaMergeK;
 template <bool TREE = false>
-sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
+sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const SegW &sw, const QsaScratch &sc, const float *v_mean, int tpw = 1) {
   const int hq = s.hq(), hkv = s.hkv(), G = s.lgrp();  // this card's q heads per kv head (6 at TP4)
   const float *part = sc.part, *y = sc.y;
   const int32_t *sel_n = sc.sel_n, *rec = sw.rec;
   const int rstride = sw.stride, seg_rows = sw.seg_rows, slots = qsa_part_slots(tpw);
   bf16 *out = sc.attn;
   const sycl::nd_range<3> grid({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(G) * kD}, {1, 1, kD});
-  auto launch = [&]<bool VROT>(std::bool_constant<VROT>) {
+  auto launch = [&]<bool VROT, bool MEAN>(std::bool_constant<VROT>, std::bool_constant<MEAN>) {
     return q.submit([&](sycl::handler &h) {
       sycl::local_accessor<float, 1> slm(sycl::range<1>(VROT ? kD : 1), h);  // the rotation's stages past a sub-group
-      h.parallel_for<QsaMergeK<TREE, VROT>>(grid, [=](sycl::nd_item<3> it) {
+      h.parallel_for<QsaMergeK<TREE, VROT, MEAN>>(grid, [=](sycl::nd_item<3> it) {
         // a (row, kv head, q head of it) grid: the ids come from the launch, not from divisions by run-time head counts in every item
         const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), hh = static_cast<int>(it.get_group(2));
         const int d = static_cast<int>(it.get_local_id(2)), h = kvh * G + hh;
@@ -1359,6 +1363,7 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
         }
         float x = O / L;
         if constexpr (VROT) x = vrot_lane(it.get_group(), it.get_sub_group(), slm, d, x);
+        if constexpr (MEAN) x += v_mean[kvh * kD + d];
         const float a = bfr(x);
         const float gt = bfr(y[static_cast<size_t>(r) * ldy + h * 2 * kD + kD + d]);
         const float sg = bfr(1.f / (1.f + sycl::exp(-gt)));
@@ -1366,7 +1371,8 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
       });
     });
   };
-  return qsa_kv_v4(s.kv) ? launch(std::true_type{}) : launch(std::false_type{});
+  if (!qsa_kv_v4(s.kv)) return launch(std::false_type{}, std::false_type{});
+  return v_mean ? launch(std::true_type{}, std::true_type{}) : launch(std::true_type{}, std::false_type{});
 }
 
 // ---- the split by tokens: the pair's merge (qsa.hpp). One work-item per (row, q head of the kv head): ----
@@ -1379,7 +1385,7 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
 // prefill's own instance sends its states itself, attn's kWhole).
 template <bool TREE>
 class QsaMergeSendK;
-template <bool VROT>
+template <bool VROT, bool MEAN>
 class QsaPairCombineK;
 template <bool TREE = false>
 sycl::event merge_send(sycl::queue &q, const QsaShape &s, int rows, const SegW &sw, const float *part, const int32_t *sel_n, float *pend,
@@ -1443,23 +1449,24 @@ sycl::event merge_send(sycl::queue &q, const QsaShape &s, int rows, const SegW &
       esimd::block_store<float, kMD>(pd + i * kMD, o);
       if (i == 0) esimd::block_store<float, 16>(pd + kD, ml);
     } else {
-      uint32_t *slot = peer + pair_slot(parity, rmax, row0 + r, hq, hh);
+      uint32_t *slot = peer + qsa_pair_slot(parity, rmax, row0 + r, hq, hh);
       mail::mail_send<kMD>(slot + i * kMD, o.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
       if (i == 0) mail::mail_send<16>(slot + kD, ml.template bit_cast_view<uint32_t>().read(), kPairMailEmpty, mail::kNanWord);
     }
   });
 }
-// VROT (int8-v4): the combined row rotated back per 32-dim block (vrot.hpp) before its bf16 rounding
-template <bool VROT>
+// VROT (int8-v4): the combined row rotated back per 32-dim block (vrot.hpp) before its bf16 rounding; MEAN: then the kv
+// head's v_mean added (QsaWeights::v_mean; one kv head per card with the split)
+template <bool VROT, bool MEAN>
 sycl::event pair_combine_k(sycl::queue &q, const QsaShape &s, int rows, int ldy, const float *y, const float *pend, const QsaPairMail &pm,
-                           int parity, bf16 *out) {
+                           int parity, const float *v_mean, bf16 *out) {
   const int hq = s.hq(), side = s.kv_side(), rmax = pm.rows_max;
   uint32_t *inbox = pm.inbox, *error = pm.error;
   const uint64_t wait = pm.wait_cycles;
-  return q.parallel_for<QsaPairCombineK<VROT>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(hq)}, {1, static_cast<size_t>(hq)}),
-                                               [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+  return q.parallel_for<QsaPairCombineK<VROT, MEAN>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(hq)}, {1, static_cast<size_t>(hq)}),
+                                                     [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_group(0)), h = static_cast<int>(it.get_local_id(1));
-    uint32_t *slot = inbox + pair_slot(parity, rmax, r, hq, h);
+    uint32_t *slot = inbox + qsa_pair_slot(parity, rmax, r, hq, h);
     esimd::simd<uint32_t, kD> po = mail::mail_take_words<kD>(slot, kPairMailEmpty, wait, error, mail::kNanWord);
     esimd::simd<uint32_t, 16> pml = mail::mail_take<16>(slot + kD, kPairMailEmpty, wait, error, mail::kNanWord);
     const float *pd = pend + (static_cast<size_t>(r) * hq + h) * kQsaPairWords;
@@ -1479,6 +1486,7 @@ sycl::event pair_combine_k(sycl::queue &q, const QsaShape &s, int rows, int ldy,
       vrot_fwht<kD, kVRotBlock>(a);
       a *= kVRotNorm;
     }
+    if constexpr (MEAN) a += esimd::block_load<float, kD>(v_mean);
     const esimd::simd<float, kD> ab = esimd::simd<bf16, kD>(a);
     const esimd::simd<float, kD> gt = esimd::simd<bf16, kD>(esimd::block_load<float, kD>(y + static_cast<size_t>(r) * ldy + h * 2 * kD + kD));
     const esimd::simd<float, kD> sg = esimd::simd<bf16, kD>(1.f / (1.f + esimd::exp(-gt)));
@@ -1486,9 +1494,24 @@ sycl::event pair_combine_k(sycl::queue &q, const QsaShape &s, int rows, int ldy,
   });
 }
 sycl::event pair_combine(sycl::queue &q, const QsaShape &s, int rows, int ldy, const float *y, const float *pend, const QsaPairMail &pm, int parity,
-                         bf16 *out) {
-  return qsa_kv_v4(s.kv) ? pair_combine_k<true>(q, s, rows, ldy, y, pend, pm, parity, out)
-                         : pair_combine_k<false>(q, s, rows, ldy, y, pend, pm, parity, out);
+                         const float *v_mean, bf16 *out) {
+  if (!qsa_kv_v4(s.kv)) return pair_combine_k<false, false>(q, s, rows, ldy, y, pend, pm, parity, nullptr, out);
+  return v_mean ? pair_combine_k<true, true>(q, s, rows, ldy, y, pend, pm, parity, v_mean, out)
+                : pair_combine_k<true, false>(q, s, rows, ldy, y, pend, pm, parity, nullptr, out);
+}
+
+// ---- calibration of QsaWeights::v_mean: the call's V rows summed per (kv head, dim) ----
+// One item per (kv head, dim) adds its column's bf16 values (as prep reads them) over the rows in order: the same sums
+// whichever card or launch shape runs it.
+class QsaVSumK;
+sycl::event v_sum_rows(sycl::queue &q, const QsaShape &s, int m, const float *y, int ldy, float *sums) {
+  const int hkv = s.hkv(), vcol = s.q_n() + s.peer_q_n() + hkv * kD;  // v's first column (after k)
+  return q.parallel_for<QsaVSumK>(sycl::range<1>(static_cast<size_t>(hkv) * kD), [=](sycl::id<1> i) {
+    const int col = vcol + static_cast<int>(i[0]);
+    float acc = sums[i];
+    for (int r = 0; r < m; ++r) acc += bfr(y[static_cast<size_t>(r) * ldy + col]);
+    sums[i] = acc;
+  });
 }
 
 // ---- the raw-key ring after a many-row prep: the chunk's last min(m, 16) rows ----
@@ -1515,11 +1538,13 @@ int pf_tiles() {
 // The KV dtype's prep / attention instances (TREE: decode steps with tree segments).
 template <bool TREE = false>
 sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &w, const QsaCache &c, const bf16 *rope, const SegW &sw,
-                    const QsaScratch &sc, int ring_from = 0) {
+                    const QsaScratch &sc, int ring_from = 0, const bf16 *rope_rows = nullptr) {
   switch (s.kv) {
-    case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
-    case QsaKv::i8v4: return prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
-    default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
+    case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+    case QsaKv::i8v4:
+      return w.v_mean ? prep<QsaKv::i8v4, TREE, true>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows)
+                      : prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
+    default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from, rope_rows);
   }
 }
 // One KV dtype's instance for a tiling: kQsaPfTiles per work-group (the prefill's; the split by tokens: a row's whole
@@ -1528,10 +1553,10 @@ template <QsaKv KV, int G, bool TREE, bool SPLIT>
 sycl::event attn_tpw(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw) {
   if constexpr (!TREE) {
     constexpr int kPf = SPLIT ? kQsaSplitPfTiles : kQsaPfTiles;
-    if constexpr (KV == QsaKv::i8v4 && qsa_pf_xmx_heads(G) && !SPLIT)  // the prefill on integer XMX (qsa_pf_xmx.cpp)
+    if constexpr (KV == QsaKv::i8v4 && qsa_pf_xmx_heads(G) && !SPLIT)  // the prefill on integer XMX, its tile form (qsa_pf_xmx_tiles.cpp)
       if (tpw == kPf && qsa_pf_is_xmx(sc.prefill_attn))
-        return qsa_attn_pf_xmx(q, rows, s.hkv(), G, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.xmx_qcodes, sc.part,
-                               qsa_pf_xmx_form(sc.prefill_attn));
+        return qsa_attn_pf_xmx_tiles(q, rows, s.hkv(), G, c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.xmx_qcodes, sc.part,
+                                     qsa_pf_xmx_form(sc.prefill_attn));
     if (tpw == kPf) return attn<KV, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
   }
   if (tpw != 1) throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(tpw) + " tiles per work-group here");
@@ -1600,9 +1625,9 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
   e.attn = attn_kv<TREE>(q, s, rows, c, sw, sc);
   if (s.kv_ways() > 1) {
     merge_send<TREE>(q, s, rows, sw, sc.part, sc.sel_n, sc.pend, sc.pair, sc.pair_parity, 0);
-    e.merge = pair_combine(q, s, rows, w.qkv.n, sc.y, sc.pend, sc.pair, sc.pair_parity, sc.attn);
+    e.merge = pair_combine(q, s, rows, w.qkv.n, sc.y, sc.pend, sc.pair, sc.pair_parity, w.v_mean, sc.attn);
   } else {
-    e.merge = merge<TREE>(q, s, rows, w.qkv.n, sw, sc);
+    e.merge = merge<TREE>(q, s, rows, w.qkv.n, sw, sc, w.v_mean);
   }
   stamp_stage(q, sc, QsaStage::attention);
 }
@@ -1621,6 +1646,11 @@ void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int
   if (s.hkv() != 1 || !pend || !pm.inbox || !pm.peer_inbox || !pm.error || pm.rows_max < rows)
     throw std::invalid_argument(std::string(who) + ": the KV split by tokens needs one kv head per card, the pending states and the pair's mailbox for " +
                                 std::to_string(rows) + " rows (rows_max " + std::to_string(pm.rows_max) + ")");
+}
+// V centring (QsaWeights::v_mean) is a form of the int8-v4 KV: no other dtype's writer or finish reads the means.
+void check_v_mean(const QsaShape &s, const QsaWeights &w, const char *who) {
+  if (w.v_mean && !qsa_kv_v4(s.kv))
+    throw std::invalid_argument(std::string(who) + ": V means (QsaWeights::v_mean) centre the int8-v4 KV only; this cache is not int8-v4");
 }
 
 }  // namespace
@@ -1658,6 +1688,17 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
+bool qsa_pf_xmx_row_fits(const QsaShape &s) {
+  if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;
+  if (s.kv_ways() > 1) return s.hkv() == 1 && s.attn_grp() == kQsaPfXmxSplitGroup;
+  return std::ranges::find(kQsaPfXmxGroups, s.lgrp()) != kQsaPfXmxGroups.end();
+}
+bool qsa_pf_xmx_fits(const QsaShape &s) { return qsa_pf_xmx_row_fits(s) || qsa_pf_xmx_tiles_fits(s); }
+size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) {
+  const size_t row = qsa_pf_xmx_row_fits(s) ? static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_qcode_row_bytes(s.attn_grp()) : 0;
+  const size_t tiles = qsa_pf_xmx_tiles_fits(s) ? qsa_pf_xmx_tiles_qcode_bytes(s, rows) : 0;
+  return std::max(row, tiles);
+}
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
@@ -1680,6 +1721,7 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
   if (step.every && step.pos_bound > kQsaTopBlocks * kQsaCompress)
     throw std::invalid_argument("qsa_decode: a step without a select holds rows of at most kQsaTopBlocks complete blocks (pos_bound <= 2,048)");
   check_pair(s, sc.pend, sc.pair, rows, "qsa_decode");
+  check_v_mean(s, w, "qsa_decode");
   if (s.kv_ways() > 1 && step.tree && c.tree_row0 < 0)
     throw std::invalid_argument("qsa_decode: a tree step with the KV split by tokens needs the step area (cache.tree_row0)");
   const int stride = static_cast<int>(qsa_score_words(c.max_tokens) / kM), blk_bound = step.pos_bound / kQsaCompress;
@@ -1707,6 +1749,7 @@ QsaEvents qsa_store(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, 
   if (!seg_rows_ok(rows, step.seg_rows, step.stride) || (step.seg_rows > 0 && step.stride < kSegRec))
     throw std::invalid_argument("qsa_store: segments need records (stride >= kSegRec) and 1..rows rows each");
   if (step.tree) throw std::invalid_argument("qsa_store: tree steps are not stored without attention (the drafter's passes are chains)");
+  check_v_mean(s, w, "qsa_store");
   const SegW sw{step.pos, step.stride, step.seg_rows};
   QsaEvents e;
   // the same launches qsa_decode starts with, on the same inputs: the same stored bits
@@ -1847,6 +1890,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     throw std::invalid_argument("qsa_rows: the stage-B scratch is not allocated");
   static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
+  check_v_mean(s, w, "qsa_rows");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
   // the owner selection's part of a call split in two (QsaRowsScratch::call_part)
   const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
@@ -1864,7 +1908,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
                           rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
     e.qkv = e.idx;
     traced(QsaStage::projections, e.idx);
+    if (rs.v_sum) traced(QsaStage::projections, v_sum_rows(q, s, m, rs.y, w.qkv.n, rs.v_sum));  // (the call's rows: every member)
   }
+  if (group && rs.rope_rows) throw std::invalid_argument("qsa_rows: M-RoPE rows (rope_rows) are one prompt's; a fused group takes none");
   const QsaMember one{0, m, words, pos0};
   const std::span<const QsaMember> members = group ? mem : std::span<const QsaMember>(&one, 1);
   const std::optional<int64_t> bound0 = bound;
@@ -1901,7 +1947,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int rec_stride = word_stride >= kSegRec ? word_stride : 0;
   const SegW all{words, rec_stride, 0};
   if (first_part) {
-    e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m));
+    e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m, rs.rope_rows));
     traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
   }
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
@@ -1946,18 +1992,26 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // (attn's kWhole): one launch over the call's rows after every select, no partials and no fold. With the decode's
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
-  const bool whole = split && tpw != 1;
   if (qsa_pf_is_xmx(rs.prefill_attn) && (!qsa_pf_xmx_fits(s) || !qsa_pf_xmx_form_fits(s, qsa_pf_xmx_form(rs.prefill_attn)) || !rs.xmx_qcodes))
-    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8-v4 KV at 6, 8 or 12 q heads per kv head without the split by tokens (this card: " +
-                                std::to_string(s.lgrp()) + " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways) and its q codes' buffer");
-  // The integer-XMX form at 8 q heads per kv head (the prompt reads of Qwen4-35B-A3B at one and two cards) is the row form: a
-  // work-group per (row, kv head) walks the row's whole selection and ends it as merge does, so the 8-tile partials (87 KB
-  // of fp32 a row) and their merge launch go (Niluthon/Xenithium 27a73a62: one B70, 32K, -16 % with the W4A8 experts; two,
-  // -4 %). 6 and 12 heads (Flash-Next) keep the tile groups with partials. XEN_QSA_PF_ROW=0: the tile groups at 8 heads too.
-  static const bool row_env = util::env_int_or("XEN_QSA_PF_ROW", 1) != 0;
-  const bool row_xmx = row_env && rs.prefill_attn == QsaPrefillAttn::xmx && tpw != 1 && !split && s.lgrp() == kQsaPfXmxLanes;
-  // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
-  const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
+    throw std::invalid_argument("qsa_rows: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head, or with the split by "
+                                "tokens one kv head and its 12 (xmx16 / xmx16p8: int8-v4 at 12 without the split; this card: " + std::to_string(s.lgrp()) +
+                                " q heads per kv head, " + std::to_string(s.kv_ways()) + " KV ways), and its q codes' buffer");
+  // Two integer-XMX kernels. The row form (qsa_pf_xmx.cpp): a work-group per (row, kv head) walks the row's whole
+  // selection and ends it as merge does, so the 8-tile partials (87 KB of fp32 a row) and their merge launch go
+  // (Niluthon/Xenithium 27a73a62: one B70, 32K, -16 % with the W4A8 experts; two, -4 %); with the split by tokens it
+  // sends the row's states to the pair. The tile form (qsa_pf_xmx_tiles.cpp, inside attn_kv): tile groups with partials,
+  // int8-v4 without the split, and the only one with the lower-digit forms. XEN_QSA_PF_ROW picks where both serve:
+  // 1 (the default) the row form at 8 q heads per kv head (the prompt reads of Qwen4-35B-A3B at one and two cards) and
+  // the tile form at 6 and 12 (Flash-Next); 0 the tile form at 8 too; 2 the row form at every group. Where only the row
+  // form serves (int8 KV, the split by tokens) it runs.
+  static const int row_env = util::env_int_or("XEN_QSA_PF_ROW", 1);
+  const bool xmx_on = qsa_pf_is_xmx(rs.prefill_attn) && tpw != 1;
+  const bool row_xmx = xmx_on && qsa_pf_xmx_form(rs.prefill_attn) == 0 && qsa_pf_xmx_row_fits(s) &&
+                       (!qsa_pf_xmx_tiles_fits(s) || row_env >= 2 || (row_env == 1 && s.lgrp() == kQsaPfXmxLanes));
+  const bool whole = split && tpw != 1 && !row_xmx;
+  // (attention batch: rs.part_rows rows at the 8-tile tiling without the SIMD split's whole launch, the selects of its
+  // 64-row batches first)
+  const int ba = tpw != 1 && !whole && (!split || row_xmx) && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
   // score / select rows per launch: as many 64-row batches as the score buffer holds at this call's stride (words per
   // row). Measured on a B70 (Qwen4-35B-A3B on one card, a 32K prompt, kernels summed over its chunks): score 91.1 and
   // select 82.8 ms against 99.8 and 87.1 at one 64-row batch a launch.
@@ -1973,9 +2027,13 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
       for (int sb = b; sb < b + rows; sb += sel_batch) select_rows(sb, std::min(sel_batch, b + rows - sb));
     if (whole) continue;
     const QsaScratch u = batch_of(b);
-    if (row_xmx) {  // one work-group a (row, kv head) ends the row itself: no partials, no merge launch
-      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx_row(q, rows, s.hkv(), s.attn_hq(), c, pos.rec, pos.stride, pos.seg_rows, u.q, u.sel, u.sel_n,
-                                                               u.xmx_qcodes, u.y, w.qkv.n, u.attn));
+    if (row_xmx) {  // the row form: one work-group a (row, kv head) ends the row itself (or, split, sends it to the pair): no partials, no merge launch
+      std::optional<QsaPfXmxSplit> to_pair;
+      if (split)
+        to_pair = QsaPfXmxSplit{.side = s.kv_side(), .pend = rs.pend, .peer_inbox = rs.pair.peer_inbox, .rows_max = rs.pair.rows_max,
+                                .parity = rs.pair_parity, .row0 = b};
+      e.attn = traced(QsaStage::attention, qsa_attn_pf_xmx(q, rows, s.hkv(), s.attn_hq(), s.kv, c, pos.rec, pos.stride, pos.seg_rows, u.q, u.sel, u.sel_n,
+                                                           u.xmx_qcodes, u.y, w.qkv.n, u.attn, to_pair, w.v_mean));
       e.merge = e.attn;
       continue;
     }
@@ -1983,7 +2041,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     if (split)  // the batch's states to the partner / pend
       e.merge = traced(QsaStage::attention, merge_send(q, s, rows, pos, u.part, u.sel_n, rs.pend, rs.pair, rs.pair_parity, b));
     else
-      e.merge = traced(QsaStage::attention, merge(q, s, rows, w.qkv.n, pos, u, tpw));
+      e.merge = traced(QsaStage::attention, merge(q, s, rows, w.qkv.n, pos, u, w.v_mean, tpw));
   }
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
@@ -1992,7 +2050,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   }
   }  // the member loop
   // the split: one combine of the pair's states over the call's rows
-  if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, rs.attn));
+  if (split) e.merge = traced(QsaStage::attention, pair_combine(q, s, m, w.qkv.n, rs.y, rs.pend, rs.pair, rs.pair_parity, w.v_mean, rs.attn));
   if (wire && wire->split && wire->send) {
     // the peer's rows first, their copy beside the own rows
     const int H = s.hidden, K = s.o_k();
@@ -2000,8 +2058,8 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     auto o_rows = [&](int r0, int rn) {
       return traced(QsaStage::out, pf_dense(q, rn, w.o, rs.attn + static_cast<size_t>(r0) * K, K, PfOut{rs.partial + static_cast<size_t>(r0) * H, nullptr, H}, rs.a8.on()));
     };
-    int lo = 0, hi = 0;
-    pair_split_owner_rows(s.card, m, &lo, &hi, wire->send->sp->cards);
+    const RowRange own = pair_split_owner_rows(*wire->send->sp, s.card, m);
+    const int lo = own.lo, hi = own.hi;
     if (lo > 0) o_rows(0, lo);
     if (hi < m) o_rows(hi, m - hi);
     e.send = traced(QsaStage::out, pair_split_send(q, wire->send->side, s.card, m, H, rs.partial, *wire->send->sp, wire->send->seq));

@@ -99,7 +99,7 @@ int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt) {
 }
 
 kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, int cards) {
-  kernels::MoeShape s = moe_shape(cfg, cards, opt.moe_tp);
+  kernels::MoeShape s = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
   s.down_bf16 = opt.moe_down_bf16;
   s.rot = cfg.w_rotate || opt.moe_rotate;  // experts baked in a block-Hadamard basis
   s.w4_bias = opt.prefill_moe_bias;        // read only by the prefill W4A16 block gate_up
@@ -124,7 +124,7 @@ bool pf_gdn_owner_on(const Config &cfg, const ModelOptions &opt, int cards) {
   return prefill_owner_rows(opt, cards) && opt.moe_tp && opt.prefill_dense_a8 && opt.prefill_dense_a8_row && !opt.calib && gdn_qkvz_int8(cfg, opt);
 }
 
-ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards) {
+ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, const rt::PairRows &pair_rows) {
   int qsa_layers = 0;
   for (int l = 0; l < cfg.layers; ++l) qsa_layers += cfg.full_attention[static_cast<size_t>(l)] ? 1 : 0;
   const kernels::MoeShape moe = model_moe_shape(cfg, opt, cards);
@@ -148,7 +148,8 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards) {
                    .qsa = qsa_shape(cfg, cards, opt.kv, opt.kv_split),
                    .ple = ple_shape(cfg),
                    .ple_kv_n = ple_kv_n(cfg),
-                   .expert_table_entries = moe.per_card()};
+                   .expert_table_entries = moe.per_card(),
+                   .pair_rows = cards == 2 ? pair_rows : rt::PairRows{}};
 }
 
 // ---- the decode step ---------------------------------------------------------------------------------------------
@@ -227,6 +228,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
     z.qsa_pend = k::qsa_pair_floats(d.buf_rows, qsh.hq()) * 4;
     z.qsa_pair_inbox = z.kv_pair_region_words * static_cast<size_t>(z.kv_pair_regions) * 4;
   }
+  if (opt.kv_v_mean) z.qsa_v_mean = static_cast<size_t>(d.qsa_layers) * static_cast<size_t>(qsh.hkv()) * k::kQsaDim * 4;
   // PLE
   z.rope = static_cast<size_t>(d.rope_rows) * k::kQsaRopeRow * 2;
   z.ple_slot_elems = k::ple_ring_elems(d.ple);
@@ -259,6 +261,7 @@ size_t DecodeBytes::scratch_bytes() const {
   sum += buf(qsa_y) + buf(qsa_yi) + buf(qsa_q) + buf(qsa_iq) + buf(qsa_nblk) + buf(qsa_cand_key) + buf(qsa_cand_id) + buf(qsa_cand_n) + buf(qsa_sel) +
          buf(qsa_sel_n) + buf(qsa_part) + buf(qsa_attn) + buf(qsa_partial);
   if (kv_pair_regions > 0) sum += buf(qsa_pend) + qsa_pair_inbox;
+  if (qsa_v_mean > 0) sum += kVMeanBuffers * buf(qsa_v_mean);
   sum += buf(ple_emb) + buf(ple_kv) + buf(ple_gated);
   return sum + expert_table;
 }
@@ -354,12 +357,12 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
     z.pair_inbox = k::pair_rows_wire_words(R, cfg.hidden, d.cards) * 4;
     z.lanes = prefill_merge_lanes(opt, d.cards) ? kPfLaneBufs : kPfLanesMax;
     if (z.lanes > kPfLanesMax) {  // a merged call's lane carries one short prompt: a smaller recv / stage
-      z.merge_recv = k::pair_split_recv_elems(pfm::kSegMax, cfg.hidden, d.cards) * sizeof(float);
-      if (opt.prefill_wire_bf16) z.merge_stage = k::pair_split_stage_elems(pfm::kSegMax, cfg.hidden, d.cards) * 2;
+      z.merge_recv = k::pair_split_recv_elems(pfm::kSegMax, cfg.hidden, d.cards, card, d.pair_rows) * sizeof(float);
+      if (opt.prefill_wire_bf16) z.merge_stage = k::pair_split_stage_elems(pfm::kSegMax, cfg.hidden, d.cards, card, d.pair_rows) * 2;
     }
-    z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards) * sizeof(float);
+    z.split_recv = k::pair_split_recv_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * sizeof(float);
     z.split_flags = k::kPairSplitFlagBytes;
-    if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards) * 2;  // the peer's rows as bf16
+    if (opt.prefill_wire_bf16) z.split_stage = k::pair_split_stage_elems(R, cfg.hidden, d.cards, card, d.pair_rows) * 2;  // the peer's rows as bf16
     z.split_seq_tab = k::kPairSplitSeqTabBytes;
     if (opt.prefill_graphs) z.graph_flag_sets = kPfFlagSetStride * kPfGraphsMax;
     if (prefill_owner_rows(opt, d.cards)) z.sel_lanes = z.lanes, z.sel_flags = k::kPairSplitFlagBytes;  // the selection by owner rows
@@ -376,10 +379,12 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   z.qsa_sel = rr * k::kQsaTopBlocks * 4;
   z.qsa_sel_n = rr * 4;
   z.qsa_score = k::qsa_score_words(static_cast<int>(d.capacity)) / k::kQsaRows * B * 4;
-  // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): its partials at the
-  // 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and 64 rows' at the decode's tiling
-  // (XEN_QSA_PF_TILES=1, 33 slots); xmx: q's codes for the batch
+  // the prefill attention's batch (ModelOptions::qsa_prefill_rows, at most the chunk's rows): simd, its partials at the
+  // 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head); xmx ends a row in its work-group (no
+  // partials at that tiling), q's codes for the batch instead; both, 64 rows' at the decode's tiling
+  // (XEN_QSA_PF_TILES=1, 33 slots)
   z.qsa_part_rows = std::min(opt.qsa_prefill_rows, static_cast<int>((rows + B - 1) / B * B));
+  // (the tiled partials stay allocated with xmx too: its tile form writes them; the row form, qsa.cpp qsa_rows, does not)
   z.qsa_part = std::max(k::qsa_part_floats_tiles(qsh, z.qsa_part_rows, k::kQsaPfTiles), k::qsa_part_floats_tiles(qsh, static_cast<int>(B), 1)) * 4;
   if (k::qsa_pf_is_xmx(opt.qsa_prefill)) z.qsa_xmx_qcodes = k::qsa_pf_xmx_qcode_bytes(qsh, z.qsa_part_rows);
   if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
@@ -471,7 +476,9 @@ std::string moe_cpu_static_refusal(const Config &cfg, const ModelOptions &opt, i
   if (s.w8()) return "its kernels read int4 experts, not FP8 or int8";
   // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
   // experts then stream over PCIe as at moe_cpu off)
-  if (k::moe_tp_piece(cfg.moe_inter / cards) != 64) return "its kernels read 64-column halves; TP4's experts are in 32-column quarters";
+  for (int c = 0; c < cards; ++c)
+    if (k::moe_tp_piece(k::moe_even_spans(cfg.moe_inter, cards)[c]) != k::kMoeSpanHalf)
+      return "its kernels read 64-column halves; TP4's experts are in 32-column quarters";
   if (k::kMoeCpuRows * cfg.topk > k::kMoeCpuMax) return "top-k past the pool's request size";
   if (k::moe_cpu_detect(opt.moe_cpu.mode) == k::MoeCpuIsa::none)
     return opt.moe_cpu.mode == "auto" ? "this CPU has neither AVX-512 BF16 nor AVX2 + FMA" : "this CPU has no " + opt.moe_cpu.mode;
@@ -488,7 +495,8 @@ bool cold_flags_on(const Config &cfg, const ModelOptions &opt, int cards, bool s
 
 ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   ColdBytes z;
-  expert_card_layout(cfg, cards, opt.moe_tp, &z.blob);
+  const kernels::MoeShape moe = moe_shape(cfg, cards, opt.moe_tp, opt.expert_spans);
+  z.blob = expert_card_strides(cfg, moe);
   // the exchange and the fetch run only without the MoE CPU path: the one that runs, not the one asked for (a refused CPU path leaves them on)
   const bool cpu_off = !moe_cpu_wanted(cfg, opt, cards);
   const size_t experts = static_cast<size_t>(cfg.experts);
@@ -504,7 +512,7 @@ ColdBytes cold_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
     z.fetch_table = experts * sizeof(const uint8_t *);
     z.fetch_flags = experts;
   }
-  z.cold_flags = static_cast<size_t>(cfg.layers) * static_cast<size_t>(moe_shape(cfg, cards, opt.moe_tp).per_card());
+  z.cold_flags = static_cast<size_t>(cfg.layers) * static_cast<size_t>(moe.per_card());
   if (!cpu_off) z.cpu_state = kMoeCpuStateBytes;
   return z;
 }

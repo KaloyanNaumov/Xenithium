@@ -157,7 +157,7 @@ The image (`scripts/docker.sh build`) has the console built in. Start it instead
 of the `server` service, from the project folder:
 
 ```bash
-mkdir -p .cache build/launch                 # once: folders the container writes to
+mkdir -p .cache build/launch ~/.local/state/xenithium   # once: folders the container writes to
 scripts/docker.sh up -d console              # or plain `docker compose up -d console`
 docker compose logs console                  # the addresses to open; at the first start, the new sign-in token
 docker compose exec console scripts/console.sh token    # the sign-in token, whenever you need it

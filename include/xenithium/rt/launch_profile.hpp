@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "xenithium/rt/launch_rules.hpp"
+#include "xenithium/rt/pair_rows.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 
@@ -138,6 +139,7 @@ struct FabricCard {
 // A fabric's resolved profile: what every card's kernels read, and the load log's "profile:" line.
 struct FabricProfile {
   std::vector<LaunchProfile> per_card;  // the launch fields are the fabric's; clock and floor each card's own
+  PairRows pair_rows;  // two cards: how a call's rows divide between them (rt/pair_rows.hpp); even otherwise
   std::string source;  // where the launch shapes come from
   std::vector<std::string> warnings;  // unlike cards, fallbacks: one log line each
   std::string describe() const;  // the "profile: ..." line's text (after the colon)
@@ -153,6 +155,13 @@ inline std::string commas(int64_t v) {
 
 inline const util::CardSpec *runs_as(const util::CardView &v) { return v.emu ? v.emu : v.phys; }
 
+// The compute weight a card runs with (util::compute_weight): the table's for the card it runs as (the emulated card
+// under XEN_EMU_CARD), else its effective cores times the clock the device reports; 0 = unknown.
+inline uint32_t compute_weight_of(const FabricCard &c) {
+  if (const util::CardSpec *as = runs_as(c.view)) return util::compute_weight(*as);
+  return c.view.cores > 0 && c.clock_mhz > 0 ? static_cast<uint32_t>(c.view.cores) * static_cast<uint32_t>(c.clock_mhz) : 0;
+}
+
 // The physical card's timestamp clock: the table's for a known card, else the device's report, else the B70's (logged).
 inline int timestamp_mhz_of(const FabricCard &c, std::vector<std::string> &warnings) {
   if (c.view.phys) return c.view.phys->max_mhz;
@@ -166,9 +175,10 @@ inline int timestamp_mhz_of(const FabricCard &c, std::vector<std::string> &warni
 
 // The profile of a fabric of `cards` under XEN_LAUNCH_PROFILE = `override_value`: the smallest card's (fewest
 // effective cores; every rank must run the same k splits and split sums), or the override card's, with the launch
-// forms XEN_LAUNCH_FORMS = `forms_value` forces. Throws std::runtime_error for an unknown override or one with more
-// cores than the smallest card runs with (a profile can only take cores away, as XEN_EMU_CARD), and
-// std::invalid_argument for a forms text parse_launch_forms refuses.
+// forms XEN_LAUNCH_FORMS = `forms_value` forces; and, for two cards, how a call's rows divide between them (by their
+// compute weights: an override changes the launch shapes, not the cards). Throws std::runtime_error for an unknown
+// override or one with more cores than the smallest card runs with (a profile can only take cores away, as
+// XEN_EMU_CARD), and std::invalid_argument for a forms text parse_launch_forms refuses.
 [[nodiscard]] inline FabricProfile resolve_fabric_profile(std::span<const FabricCard> cards, std::string_view override_value,
                                                           std::string_view forms_value = {}) {
   namespace d = launch_profile_detail;
@@ -212,6 +222,12 @@ inline int timestamp_mhz_of(const FabricCard &c, std::vector<std::string> &warni
   const int threads = least->threads_per_xve > 0 ? least->threads_per_xve : kXe2ThreadsPerXve;
   if (least->threads_per_xve <= 0)
     out.warnings.push_back("the device reports no threads per XVE: thread slots taken at Xe2's " + std::to_string(kXe2ThreadsPerXve));
+
+  if (cards.size() == 2) {
+    const uint32_t weight0 = d::compute_weight_of(cards[0]), weight1 = d::compute_weight_of(cards[1]);
+    if (weight0 == 0 || weight1 == 0) out.warnings.push_back("a card reports no Xe cores or clock: a two-card call's rows are halved");
+    out.pair_rows = pair_rows(forced, weight0, weight1);
+  }
 
   for (const FabricCard &c : cards) {
     const CardGeometry g{.xe_cores = cores,

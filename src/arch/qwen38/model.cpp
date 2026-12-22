@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,7 @@
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/memory/card_fit.hpp"
 #include "xenithium/memory/pool_after_experts.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/qwen38/mtp.hpp"
@@ -36,6 +38,7 @@
 #include "xenithium/memory/kv_sizing.hpp"  // the extensible pool's measured size
 #include "xenithium/util/host_mem.hpp"
 #include "model_internal.hpp"
+#include "steer.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -99,14 +102,41 @@ struct Model::Graphs {
 
 static_assert(kOwnerRowsCards == kMaxCards && kOwnerRowsCards == kernels::kWireCardsMax, "the layout that runs rows by owner by default is the wire's card count");
 
+namespace {
+
+// The W4A8 and offset prompt forms of the int4 experts are block kernels with one instance per column count, and
+// where a card's span has no instance that card runs the segment kernels: other int8 groups (W4A8), other bits (the
+// offset form). A call's cards must run one form, so spans that give the cards different answers are refused.
+std::optional<std::string> prompt_form_conflict(const Config &cfg, const ModelOptions &opt) {
+  if (!opt.moe_tp || !(opt.prefill_moe_a8 || opt.prefill_moe_bias)) return std::nullopt;
+  k::MoeShape shape = moe_shape(cfg, opt.expert_spans.cards, true, opt.expert_spans);
+  shape.rot = cfg.w_rotate;
+  const auto has_blocks = [&](int card) {
+    shape.card = card;
+    return opt.prefill_moe_a8 ? k::moe_rows_blk8_shape(shape) : k::moe_rows_blk_shape(shape);
+  };
+  for (int card = 1; card < shape.cards; ++card)
+    if (has_blocks(card) != has_blocks(0))
+      return std::string(opt.prefill_moe_a8 ? "the W4A8 prompt experts (--prefill-moe w4a8)" : "the prompt experts' offset form (--prefill-moe w4a16-fast)") +
+             " need every card on one kernel form, and cards 0 and " + std::to_string(card) + " take " + std::to_string(opt.expert_spans[0].len) + " and " +
+             std::to_string(opt.expert_spans[card].len) + " of the " + std::to_string(cfg.moe_inter) +
+             " expert columns, of which only one has a block kernel: take --prefill-moe w4a16, or equal spans (--tp-split even)";
+  return std::nullopt;
+}
+
+}  // namespace
+
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
-  if (!cfg.w8_experts()) return std::nullopt;
+  if (!cfg.w8_experts()) return prompt_form_conflict(cfg, opt);
   const bool i8 = cfg.int8_experts();  // its prompt reads also run W8A8 (prefill_moe_a8; the server's XEN_W8_EXPERT_ACT=int8)
   const std::string fp8 = i8 ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)" : "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
-  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % kernels::kFp8Block || cfg.hidden % kernels::kFp8Block)
-    return fp8 + ": hidden_size and each card's moe_intermediate_size slice must be whole " + std::to_string(kernels::kFp8Block) + "-column blocks (" +
-           std::to_string(cfg.moe_inter) + " over " + std::to_string(cards) + " cards)";
+  if (cfg.hidden % kernels::kFp8Block)
+    return fp8 + ": hidden_size must be whole " + std::to_string(kernels::kFp8Block) + "-column blocks";
+  if (cards < 1 || cards != opt.expert_spans.cards)
+    return fp8 + ": the expert table holds " + std::to_string(opt.expert_spans.cards) + " cards' spans for " + std::to_string(cards) + " cards";
+  if (const auto fault = kernels::moe_spans_fault(opt.expert_spans, cfg.moe_inter, kernels::kFp8Block))
+    return fp8 + ", whose 128 x 128 scale blocks no card's share may cut: " + *fault;
   if (opt.prefill_moe_a8 && !i8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
   if (opt.decode_moe_a8 > 0) return fp8 + ", not the W4A8 decode experts (--decode-moe w4a8; take auto or w4a16)";
@@ -115,6 +145,10 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   if (const Budget b = explicit_budget(wide_layout_of(cards), ExpertForm::w8); opt.step_rows_cap > b.rows)
     return fp8 + ": " + exceeds_budget_text(opt.step_rows_cap, b) + " (" + std::to_string(cards) + " cards)";
   return std::nullopt;
+}
+
+std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt) {
+  return experts_option_conflict(cfg, opt, opt.expert_spans.cards);
 }
 
 int64_t slot_capacity(const ModelOptions &opt) { return std::max<int64_t>(64, (opt.context + 63) / 64 * 64); }
@@ -292,15 +326,16 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // memory is allocated: up to kExpertReadAhead layers (~1.3 GB each), at most a quarter of the available host
   // memory. The dense reads run ahead of their packing (kDenseReadAhead groups) so the drive stays busy from the
   // first read to the last.
-  // (the baked native blobs are TP2's halves: TP1 / TP4 pack from the checkpoint)
-  const bool early_reads = !opt.calib && reads_experts_ahead(dir, opt.moe_tp, static_cast<int>(fab.size()), cfg_.int8_experts());
+  // (the baked native blobs are two cards' equal halves: every other load packs from the checkpoint)
+  const bool early_reads = !opt.calib && reads_experts_ahead(dir, cfg_, opt.moe_tp, opt.expert_spans, cfg_.int8_experts());
   std::promise<void> dense_read;  // set by the dense reader after its last read
   dense_ = std::make_unique<load::DenseStore>(fab);
+  const k::MoeShape moe_sh = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step, the cards' expert spans
   if (early_reads) {
     const util::HostMem hm = util::host_mem();
     const double layer_bytes = expert_read_bytes_per_layer(cfg_);
     const int ahead = hm.ok ? std::clamp(static_cast<int>(static_cast<double>(hm.available) / 4 / layer_bytes), 1, kExpertReadAhead) : 2;
-    experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
+    experts_ = std::make_unique<ExpertStore>(fab, cfg_, moe_sh);
     experts_->start_reads(ck_, model::BulkOptions{}, ahead, dense_read.get_future().share());
     dense_->set_reads(kDenseReadAhead, [&dense_read] { dense_read.set_value(); });
   }
@@ -309,8 +344,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows(), opt.head_rescore);
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows());  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
-  ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
-  ms_.shape = model_moe_shape(cfg_, opt, nc_);  // the options' numerics, the scratch by the largest step
+  ms_ = MoeSet::from(*dense_, cfg_, moe_sh);  // moe_sh: model_moe_shape, the options' numerics, the scratch by the largest step
   // (the CPU path reads int4 experts only: setup_moe_cpu turns it off for the 8-bit formats, whatever moe_cpu asks)
   // Steps above 32 rows run the experts on bf16 activations, tensor-parallel, without rotation and without the CPU path
   // that runs: a CPU path that refused itself (W4A8 and W4A16 alike, see moe_cpu_static_refusal) does not stop them.
@@ -327,6 +361,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   qs_ = QsaSet::from(*dense_, cfg_, nc_, opt.kv, opt_.kv_split);
+  if (opt.kv_v_mean && opt.kv != k::QsaKv::i8v4)
+    throw std::invalid_argument("qwen38 model: V centring (kv_v_mean) is a form of the int8-v4 KV; load with that KV or without the centring");
+  // the MTP layer's prompt rows run on the target's kernel: its own KV dtype must have that form too
+  if (!opt.mtp_dir.empty() && k::qsa_pf_is_xmx(opt.qsa_prefill) && !k::qsa_pf_xmx_fits(mtp_shape(qs_, opt.mtp_kv, 0)))
+    throw std::invalid_argument("qwen38 model: the xmx prefill attention runs the MTP layer's rows too: mtp_kv must be int8 or int8-v4, as the target's KV");
   qsa_ord_.assign(static_cast<size_t>(cfg_.layers), -1);
   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
   ps_ = PleSet::from(*dense_, cfg_, nc_);
@@ -343,6 +382,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
   std::memset(seg_pin_, 0, sizeof(seg_words_));
+  if (!opt.steering.empty()) {  // before the placement: the experts and the KV pool get what is left
+    if (opt.calib) throw std::invalid_argument("qwen38 model: no steering while calibrating");
+    steer_ = std::make_unique<Steer>(fab, opt.steering, cfg_, hs_.shape, nc_, opt.slots, buf_rows());
+  }
   if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen38 model: prefill_chunk must be a positive multiple of 4");
   if (opt.prefill_dense_onednn >= 0) k::pf_dense_set_onednn(opt.prefill_dense_onednn);  // (process-wide)
   // int4 GDN projections (--gdn-w4) in prompt reads: on int8 activations per (row, 128-k group), s8 x s4 DPAS (the
@@ -359,7 +402,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
   // ---- states, caches, scratch, wires ----
   const int H = cfg_.hidden, L = cfg_.layers;
-  const ModelDims dims = model_dims(cfg_, opt, nc_);  // every buffer's size (runtime_vram.hpp; the memory plan's too)
+  // every buffer's size (runtime_vram.hpp; the memory plan's too), the split sums' by the fabric's rows of a pair
+  const ModelDims dims = model_dims(cfg_, opt, nc_, fab.pair_rows());
+  if (nc_ == 2 && !dims.pair_rows.even()) rt::log_pair_rows(dims.pair_rows);
   // past the trained positions: static YaRN at the smallest factor (steps of 0.01) reaching the context; whole factors
   // give the tables of the integer rule (ceil(context / trained)) bit for bit
   const k::QsaYarn yarn = k::qsa_yarn_for(cap_, cfg_.max_positions);
@@ -379,6 +424,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (static_cast<int64_t>(rope_h.size() / k::kQsaRopeRow) != dims.rope_rows)
     throw std::logic_error("qwen38 model: the rope table holds " + std::to_string(rope_h.size() / k::kQsaRopeRow) + " rows, rope_table_rows " +
                            std::to_string(dims.rope_rows));
+  rope_rows_ = static_cast<int64_t>(rope_h.size() / k::kQsaRopeRow);
   tier_base_.push_back(0);
   tier_limit_.push_back(cap_);
   tier_factor_.push_back(yarn.factor);
@@ -530,6 +576,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         sd.pair.rows_max = dims.buf_rows;
       }
     }
+    if (z.qsa_v_mean > 0) {  // int8-v4 V centring: the means (set by calibrate_v_means) and the calibration's sums
+      K.v_mean = static_cast<float *>(dev(z.qsa_v_mean));
+      K.v_sum = static_cast<float *>(dev(z.qsa_v_mean));
+    }
     // PLE
     K.ple_st.slot_elems = z.ple_slot_elems;
     K.ple_st.ring = static_cast<bf16 *>(dev(z.ple_ring));
@@ -540,6 +590,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     {
       const PrefillBytes pz = prefill_bytes(cfg_, opt, dims, c);
       const int R = pz.rows;
+      pf_rows_ = R;
       for (int i = 0; i < PrefillBytes::kStateBuffers; ++i) {
         K.pf.res[i] = static_cast<bf16 *>(dev(pz.res));
         K.pf.lora[i] = static_cast<float *>(dev(pz.lora));
@@ -642,6 +693,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.pf.split.n_max = H;
           K.pf.split.cards = nc_;
           K.pf.split.card = c;
+          // A row's sums and mixers are the same on either card, so a pair's rows follow the fabric's cards; every lane
+          // and selection split below is a copy of this one.
+          K.pf.split.rows = dims.pair_rows;
           K.pf.split.recv = static_cast<float *>(dev(pz.split_recv));
           K.pf.split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.split_flags));
           K.mem.push_back(K.pf.split.flags);
@@ -689,8 +743,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.part_rows = pz.qsa_part_rows;
         if (k::qsa_pf_is_xmx(opt.qsa_prefill)) {
           if (!k::qsa_pf_xmx_fits(qsh) || !k::qsa_pf_xmx_form_fits(qsh, k::qsa_pf_xmx_form(opt.qsa_prefill)))
-            throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8-v4 KV at 6, 8 or 12 q heads per kv head on a card without the "
-                                        "split by tokens (" + std::to_string(qsh.lgrp()) + " here)");
+            throw std::invalid_argument("qwen38 model: the xmx prefill attention takes int8 or int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, "
+                                        "or with the split by tokens one kv head and its 12 (xmx16 / xmx16p8: int8-v4 at 12 without the split; " +
+                                        std::to_string(qsh.lgrp()) + " here)");
           r.prefill_attn = opt.qsa_prefill;
           r.xmx_qcodes = static_cast<uint8_t *>(dev(pz.qsa_xmx_qcodes));
         }
@@ -886,10 +941,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
   // every expert leaves ----
-  // Blobs per card: EP = the card's experts; TP = its 1/2 of every expert (half the bytes each).
+  // Blobs per card: EP = the card's experts; TP = its span of every expert (the card's stride each).
   const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
-  size_t stride = 0;
-  expert_card_layout(cfg_, nc_, opt.moe_tp, &stride);
+  const std::vector<size_t> strides = expert_card_strides(cfg_, ms_.shape);
   // the drafters' warm-up graphs: in the room a pool that keeps the step graphs' room leaves, else out of the hot experts
   double warm_up_keep_gib = drafter_warm_up_gib(opt);
   {
@@ -902,18 +956,22 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // least (memory::extensible_load_pages), so that room is free when the commit measures; the commit grows the pool
     // from there. With some experts cold the floor is the least and the warm-up is booked out of the hot experts.
     const bool extensible = opt.kv_pool_fill && kvp_.shared() && !opt.kv_pool_scramble;
-    const memory::PoolAfterExpertsPages pool =
-        kv_pool_pages_for(vram_free, static_cast<double>(per_total) * static_cast<double>(stride), extensible);
+    std::vector<double> expert_bytes;  // every routed expert blob of each card
+    for (const size_t stride : strides) expert_bytes.push_back(static_cast<double>(per_total) * static_cast<double>(stride));
+    const memory::PoolAfterExpertsPages pool = kv_pool_pages_for(vram_free, expert_bytes, extensible);
     kv_pool_alloc(static_cast<int>(pool.pages));
     if (pool.keeps_graph_room) warm_up_keep_gib = 0;
   }
 
   // ---- calibration mode: one layer's TP blobs per card, filled by the caller ----
   if (opt.calib) {
-    if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: calib needs moe_tp");
+    // The caller's regions are the bake's: two cards' equal halves of every expert, one blob size for both cards.
+    if (!prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans))
+      throw std::invalid_argument(opt.moe_tp ? "qwen38 model: calib runs two cards' equal halves of every expert (the bake's blob layout); "
+                                               "ModelOptions::expert_spans holds other spans: set expert_spans(cfg, 2)"
+                                             : "qwen38 model: calib needs moe_tp");
     // a drafter may load (calib_mtp); its own experts stay where load_mtp put them
-    size_t st = ExpertLayout::of(cfg_).stride;
-    k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, &st);
+    const size_t st = k::moe_tp_stride(cfg_.hidden, cfg_.moe_inter, ms_.shape.span());  // (either card's: the halves are one size)
     calib_stride_ = st;
     const int per = cfg_.experts;
     for (int c = 0; c < nc_; ++c) {
@@ -942,9 +1000,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // the packing is memory-bound beside the drive's DMA: more threads pack no faster and slow the reads
   so.pack_threads = std::min(opt.threads, kExpertPackThreads);
   so.hash = opt.verify_experts;
-  // A baked model's prepacked TP blobs (native_blob_dir), when they match
-  // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
-  if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir, cfg_.int8_experts()).value_or("");  // TP2's halves only
+  // A baked model's prepacked TP blobs (native_blob_dir), when they match this load (two cards' equal halves:
+  // prepacked_experts_fit); otherwise the GPTQ tensors are read and packed.
+  if (prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans)) so.native_dir = native_blob_dir(dir, cfg_.int8_experts()).value_or("");
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
@@ -972,18 +1030,21 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   {
     // The VRAM left after everything else, minus the reserve: the auto count, and the cap of a pinned one. A pinned count
     // past it does not fail an allocation: the driver evicts and pages, and every step runs far slower.
+    // An expert is hot on every card or on none, each card holding its own span's blob: the count is the least over
+    // the cards of what each card's room holds in its own stride (memory::pieces_every_card_holds, the plan's rule).
     const std::vector<double> vram_free = vram_free_per_card(loader, fab, nc_);
     const bool known = !vram_free.empty();
-    const double free_now = known ? *std::min_element(vram_free.begin(), vram_free.end()) : 0.0;
     if (!known && opt.hot < 0) throw std::runtime_error("qwen38 model: sysman free VRAM unavailable; pass a hot count");
-    int64_t fit = per_total;
-    double room = 0, extra_cold = 0;
+    std::vector<memory::CardRoom> rooms;  // empty when the free VRAM is unknown: every expert fits
+    std::vector<double> extra_cold(static_cast<size_t>(nc_), 0.0);  // each card's cold-expert set-aside (the planner's view below)
     if (known) {
-      ls_.free_after_dense_gib = free_now / 1073741824.0;
+      ls_.free_after_dense_gib = *std::min_element(vram_free.begin(), vram_free.end()) / 1073741824.0;
       ls_.warm_up_keep_gib = warm_up_keep_gib;
-      room = free_now - (opt.reserve_gib + ls_.onednn_gib + warm_up_keep_gib) * 1073741824.0;
-      fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)), 0, per_total);
+      for (int c = 0; c < nc_; ++c)
+        rooms.push_back({.room_bytes = vram_free[static_cast<size_t>(c)] - (opt.reserve_gib + ls_.onednn_gib + warm_up_keep_gib) * 1073741824.0,
+                         .bytes_each = static_cast<double>(strides[static_cast<size_t>(c)])});
     }
+    int64_t fit = memory::pieces_every_card_holds(rooms, per_total);
     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
     // layer-ahead fetch buffers, out of the hot experts (allocated now, so the count below sees them). The exchange and
     // the fetch run only without the MoE CPU path.
@@ -996,9 +1057,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const ColdBytes cz = cold_bytes(cfg_, fo, nc_);  // the cold experts' set-aside (cold_vram counts the same from the plan's cold count)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
+        const size_t blob = cz.blob[static_cast<size_t>(c)];
         if (cz.stage_blobs > 0) pf_stage_alloc(c, cz);
         for (int i = 0; i < cz.spare_blobs; ++i) {
-          auto *p = static_cast<uint8_t *>(fab.alloc(c, cz.blob));
+          auto *p = static_cast<uint8_t *>(fab.alloc(c, blob));
           x_spare_mem_[c].push_back(p);
           x_spare_[c].push_back(p);
         }
@@ -1009,7 +1071,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
             return p;
           };
           for (int b = 0; b < cz.fetch_bufs; ++b) {
-            K.pf.fbuf[b] = static_cast<uint8_t *>(dev(cz.blob * static_cast<size_t>(cz.fetch_blobs)));
+            K.pf.fbuf[b] = static_cast<uint8_t *>(dev(blob * static_cast<size_t>(cz.fetch_blobs)));
             K.pf.ftab[b] = static_cast<const uint8_t **>(dev(cz.fetch_table));
             K.pf.fflag[b] = static_cast<uint8_t *>(dev(cz.fetch_flags));
           }
@@ -1036,9 +1098,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           }
         }
       }
-      const double extra = static_cast<double>(static_cast<size_t>(cz.blobs()) * cz.blob);
-      extra_cold = extra;
-      if (known) fit = std::clamp<int64_t>(static_cast<int64_t>((room - extra) / static_cast<double>(stride)), 0, per_total);
+      for (int c = 0; c < nc_; ++c) extra_cold[static_cast<size_t>(c)] = static_cast<double>(static_cast<size_t>(cz.blobs()) * cz.blob[static_cast<size_t>(c)]);
+      if (known) {  // the set-aside's blobs out of each card's room, in the card's own stride
+        for (int c = 0; c < nc_; ++c) rooms[static_cast<size_t>(c)].room_bytes -= extra_cold[static_cast<size_t>(c)];
+        fit = memory::pieces_every_card_holds(rooms, per_total);
+      }
     }
     so.hot_per_card = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
     if (opt.hot >= 0 && so.hot_per_card < std::min(opt.hot, per_total)) ls_.hot_asked = opt.hot;
@@ -1046,21 +1110,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     // smallest card's (one set for all cards)
     card_budgets_.clear();
     if (known)
-      for (const double f : vram_free) {
+      for (int c = 0; c < nc_; ++c) {
         model::HotBudget hb;
-        hb.free_bytes = f, hb.reserve_bytes = (opt.reserve_gib + ls_.onednn_gib) * 1073741824.0, hb.cold_bytes = extra_cold;
-        hb.stride = stride, hb.total = per_total, hb.asked = opt.hot >= 0 ? opt.hot : -1;
+        hb.free_bytes = vram_free[static_cast<size_t>(c)], hb.reserve_bytes = (opt.reserve_gib + ls_.onednn_gib) * 1073741824.0;
+        hb.cold_bytes = extra_cold[static_cast<size_t>(c)];
+        hb.stride = strides[static_cast<size_t>(c)], hb.total = per_total, hb.asked = opt.hot >= 0 ? opt.hot : -1;
         card_budgets_.push_back(model::hot_blobs_for(hb));
       }
   }
-  if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
+  if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, ms_.shape);
   {  // the cold experts are pinned (never swapped): a plan past the host's RAM gets the process OOM-killed mid-load
     const util::HostMem hm = util::host_mem();
-    const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(stride) * nc_;  // a blob per card
+    // a cold expert pins a blob per card, each in its card's stride
+    const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(std::reduce(strides.begin(), strides.end()));
     // (the early reader's buffers are out of `available` already and stay held while the cold experts are pinned: the
     // reader frees them only after its last layer, so they count against the room, not beside it)
     const double avail = static_cast<double>(hm.available) - (util::kHostKeepGib + util::kLoadHostOverheadGib) * 1073741824.0;
-    if (hm.ok && need > avail) {
+    if (hm.ok && need > 0 && need > avail) {  // no cold expert: nothing is pinned here
       char m[400];
       std::snprintf(m, sizeof m,
                     "qwen38 model: the cold experts need %.1f GiB of pinned host memory (%lld of %lld experts hot), but %.1f GiB are available (%.1f GiB "
@@ -1190,6 +1256,7 @@ Model::~Model() {
     for (void *ptr : mtp_->mem) fab_.release(ptr);
     mtp_.reset();
   }
+  steer_.reset();
   dflash_.reset();  // (its graphs and buffers; it reads the head's tables, kept below)
   for (auto &card : cards_)
     for (void *ptr : card->mem) fab_.release(ptr);
@@ -1239,9 +1306,9 @@ void Model::begin_sequence() {
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
 }
 
-// The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of z.blob, the call's blob table
-// and the staged list. Called only when some experts stay in host RAM: with every expert in VRAM the stage would hold
-// VRAM that the KV pool or the experts could use.
+// The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of the card's z.blob, the
+// call's blob table and the staged list. Called only when some experts stay in host RAM: with every expert in VRAM the
+// stage would hold VRAM that the KV pool or the experts could use.
 void Model::pf_stage_alloc(int c, const ColdBytes &z) {
   Card &K = *cards_[static_cast<size_t>(c)];
   auto dev = [&](size_t b) {  // zeroed, as the rest of the prefill scratch
@@ -1251,9 +1318,10 @@ void Model::pf_stage_alloc(int c, const ColdBytes &z) {
     return p;
   };
   auto &mr = K.pf.moe;
+  const size_t blob = z.blob[static_cast<size_t>(c)];
   mr.stage_cap = z.stage_blobs;
-  mr.stage_stride = z.blob;
-  mr.stage = static_cast<uint8_t *>(dev(z.blob * static_cast<size_t>(z.stage_blobs)));
+  mr.stage_stride = blob;
+  mr.stage = static_cast<uint8_t *>(dev(blob * static_cast<size_t>(z.stage_blobs)));
   mr.tab2 = static_cast<const uint8_t **>(dev(z.stage_table));
   mr.stage_list = static_cast<int32_t *>(dev(z.stage_list));
 }
@@ -1392,8 +1460,10 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   else
     std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
   if (cand.empty()) return refuse("every expert is in VRAM");
-  // Align lent blob offsets to 4 KiB (ESIMD / l0::kAllocAlign requirement, even when PP % 8 != 0 on small scale BOs).
-  lend_ = model::KvLend(pb, PP, experts_->stride(), 4096, cand.size());
+  // One slot grid for every card (a lent slot is the same page range of both cards' pools), so a slot holds the
+  // largest card blob; each card copies its own blob's bytes into it (lend_copy). Lent blob offsets aligned to 4 KiB
+  // (ESIMD / l0::kAllocAlign requirement, even when PP % 8 != 0 on small scale BOs).
+  lend_ = model::KvLend(pb, PP, experts_->stride_max(), 4096, cand.size());
   cand.resize(std::min(cand.size(), lend_.size()));
   lend_cand_ = std::move(cand);
   for (int c = 0; c < nc_; ++c) {
@@ -1424,7 +1494,6 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
 
 void Model::lend_copy(int from, int to) {
   const int per = experts_->per_card();
-  const size_t stride = experts_->stride();
   constexpr int kChunkBlobs = 256;  // ~415 MiB per ccs flush so load never queues 6+ GiB unwaited
   int queued = 0;
   for (int k = from; k < to; ++k) {
@@ -1433,7 +1502,7 @@ void Model::lend_copy(int from, int to) {
     const size_t e = static_cast<size_t>(l) * per + i;
     for (int c = 0; c < nc_; ++c) {
       uint8_t *dst = lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
-      fab_.compute(c).memcpy(dst, experts_->blob(l, i, nullptr, c), stride);  // pinned host copy -> the free pages
+      fab_.compute(c).memcpy(dst, experts_->blob(l, i, nullptr, c), experts_->stride(c));  // pinned host copy -> the free pages
       tab_host_[c][e] = dst;
       if (!cold_host_[c].empty()) cold_host_[c][e] = 0;
     }
@@ -1616,10 +1685,10 @@ size_t Model::kv_page_bytes(int c) const {
 }
 
 // The auto pool's rule (memory::pool_after_experts, the plan's too): the pool asked for (kv_pool_tokens); with
-// kv_pool_fill, from the tightest card's free VRAM once every routed expert blob, the reserve and the oneDNN repack slots
-// are set aside: the least while experts stay cold, else what pool_fill_keep_gib (the step graphs) and the drafters'
-// warm-up graphs leave too, at most slots x context, at least one context.
-memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes, bool extensible) const {
+// kv_pool_fill, from each card's free VRAM once its routed expert blobs (expert_bytes[card]), the reserve and the oneDNN
+// repack slots are set aside, the least over the cards: the least while experts stay cold, else what pool_fill_keep_gib
+// (the step graphs) and the drafters' warm-up graphs leave too, at most slots x context, at least one context.
+memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double> &vram_free, std::span<const double> expert_bytes, bool extensible) const {
   const int asked = kvp_.pool_pages();
   if (!opt_.kv_pool_fill || !kvp_.shared() || vram_free.empty()) return {.pages = asked, .keeps_graph_room = false};
   const int64_t one_context = cap_ / k::kQsaPage, all = static_cast<int64_t>(opt_.slots) * one_context;
@@ -1628,7 +1697,7 @@ memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double>
   int64_t beside_experts = all, beside_graphs = all;
   for (int c = 0; c < nc_; ++c) {
     const double page = static_cast<double>(kv_page_bytes(c));
-    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib) * kGiB - expert_bytes;
+    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib) * kGiB - expert_bytes[static_cast<size_t>(c)];
     beside_experts = std::min<int64_t>(beside_experts, left > 0 ? static_cast<int64_t>(left / page) : 0);
     beside_graphs = std::min<int64_t>(beside_graphs, left > graphs_bytes ? static_cast<int64_t>((left - graphs_bytes) / page) : 0);
   }
@@ -2010,6 +2079,11 @@ void Model::step_batch(const std::vector<SeqRows> &segs) {
 }
 
 void Model::commit_batch(const std::vector<int> &n) {
+  commit_rows(n);
+  if (steer_) steer_commit(n, nullptr);
+}
+
+void Model::commit_rows(const std::vector<int> &n) {
   if (batch_slots_.empty() || n.size() != batch_slots_.size()) throw std::logic_error("qwen38 model: commit_batch takes one count per segment of the last verify");
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
@@ -2065,7 +2139,8 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
     std::copy_n(t, n[i], sq.run_tokens);  // the committed tokens in path order (the n-gram context)
     sq.run_tree = false;
   }
-  commit_batch(n);
+  commit_rows(n);
+  if (steer_) steer_commit(n, &paths);
   bool any_off_chain = false;  // a path that leaves the leading chain: the GDN replays it, the features are re-laid
   for (size_t i = 0; i < ns; ++i) {
     seqs_[static_cast<size_t>(run_slots_[i])].path = words[i];
@@ -2193,7 +2268,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     const Seq &sq = seqs_[static_cast<size_t>(segs[static_cast<size_t>(i)].slot)];
     int32_t *w = seg_words_ + i * k::kSegRec;
     w[k::kSegPos] = static_cast<int32_t>(sq.pos);
-    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta);  // its YaRN tier's table rows (qsa.hpp)
+    w[k::kSegRope] = seg_rope(sq);  // its YaRN tier's table rows + its M-RoPE delta (qsa.hpp)
     w[k::kSegAccept] = sq.last_rows;
     amax = std::max(amax, sq.last_rows);
     w[k::kSegParity] = sq.gdn_par;
@@ -2213,6 +2288,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // The records go to pinned memory; the step's first command (inside the graph) copies them
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
+  if (steer_) steer_plan(segs);
   // the Han flags are pinned writes: this block must stay after head_->set_ids (it waits the cards' queues)
   if (head_->han_mask_on()) {  // each row carries its slot's Han flag (the pick's rows are the segments' rows in order)
     uint8_t han_rows[Head::kRows];
@@ -2551,6 +2627,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   dec_step_ = dsprof_ && dsel_.step(rows), dec_layer_ = -1;  // XEN_DEC_PROFILE_ROWS: the stamps of the other steps are off
   for (auto &v : moe_ev_) v.assign(profiling_ ? static_cast<size_t>(L) : 0, {});
   for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, sizeof(seg_words_));  // recorded in the graph
+  if (steer_) steer_->submit_records(fab_.compute(0));
   auto mark = [&](int c, StepProfile::Part part, const sycl::event &first, const sycl::event &last) {
     if (profiling_ && c == 0) marks_.push_back({part, first, last});
   };
@@ -2565,6 +2642,12 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       auto &st = head_->state(c);
       Card &K = *cards_[static_cast<size_t>(c)];
       const bf16 *blk = l > 0 ? K.ym : nullptr;
+      if (steer_ && steer_->after(l - 1)) {  // the streams after layer l - 1, its block added
+        const auto e = steer_->submit(q, l - 1, rows, st, blk);
+        mark(c, StepProfile::hc, e, e);
+        dec_stamp(c, StepProfile::hc);
+        blk = nullptr;
+      }
       if (l == ps_.layer) {
         if (blk) {  // the PLE block adds to the multi-stream state itself: combine first
           const auto e = dec_ple_combine(c, rows, blk);
@@ -2653,7 +2736,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   dec_final_mix(rows);
   mark(0, StepProfile::hc, head_->events(0).norm, head_->events(0).mix);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::hc);
-  head_->lm_pick(rows);
+  if (steer_) steer_->submit_readback(fab_.compute(0));
+  head_->lm_pick(rows, steer_ ? steer_->dev->bias : nullptr);
   mark(0, StepProfile::head, head_->events(0).lm, head_->events(0).pick);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::head);
   step_parity_ ^= 1;
@@ -3331,11 +3415,13 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
   auto refuse = [&](const std::string &why) { ls_.moe_cpu = "off (" + why + ")"; };
   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
   if (const std::string why = moe_cpu_static_refusal(cfg_, opt, nc_); !why.empty()) return refuse(why);  // the checks the VRAM plan shares
+  // (and each card's own span: the CPU kernels read 64-k half blocks)
+  for (int c = 0; c < nc_; ++c)
+    if (k::moe_tp_piece(ms_.shape_of(c).span()) != k::kMoeSpanHalf) return refuse("its kernels read 64-column halves; this card's experts are in 32-column quarters");
   if (!experts_ || ls_.cold[0] == 0) return refuse("every expert is in VRAM");
   const k::MoeCpuIsa isa = k::moe_cpu_detect(o.mode);
   const int threads = std::clamp(o.threads, 1, 64);
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-  const auto lay = k::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, nc_, nullptr);
   // the CPU path's wait bound: timeout_ms in GPU timestamp cycles (rt::kWaitBoundCyclesPerMs: at least that long on every card)
   const uint64_t cycles = static_cast<uint64_t>(std::max(1, o.timeout_ms)) * rt::kWaitBoundCyclesPerMs;
   std::string cores;
@@ -3349,9 +3435,10 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     K.mem.push_back(mail), K.mem.push_back(xh), K.mem.push_back(yh), K.mem.push_back(state);
     k::moe_cpu_state_init(fab_.compute(c), state).wait();
     k::MoeCpuShape cs;
-    cs.hidden = cfg_.hidden, cs.inter_c = cfg_.moe_inter / nc_, cs.card = c, cs.cards = nc_;  // TP1 = whole experts
+    cs.hidden = cfg_.hidden, cs.span = ms_.shape_of(c).span();  // one card = whole experts
     cs.gu_ks = opt.moe_gu_ksplit > 0 ? opt.moe_gu_ksplit : 8;
     cs.dn_ks = opt.moe_dn_ksplit > 0 ? opt.moe_dn_ksplit : 2;
+    const k::MoeBlobLayout &lay = ms_.w[static_cast<size_t>(c)].front().blob;  // the card's blob layout (its span's)
     cs.gu_codes = lay.gu_codes, cs.dn_codes = lay.dn_codes, cs.gu_scales = lay.gu_scales, cs.dn_scales = lay.dn_scales;
     k::MoeCpuOptions po;
     po.isa = isa, po.threads = threads, po.pct = o.pct, po.min_rows = o.min_rows, po.timeout_ms = o.timeout_ms, po.spin_us = o.spin_us;
@@ -3556,9 +3643,9 @@ void Model::exchange_apply(int c, const XUpd *u, int n) {
 
 void Model::exchange_step_stage1() {
   const int per = experts_->per_card();
-  const size_t S = experts_->stride();
   const size_t spares = x_spare_mem_[0].size();
   if (xr_.size() > spares) throw std::logic_error("qwen38 exchange: batch exceeds spare capacity");
+  auto blob_bytes = [&](int c) { return experts_->stride(c); };  // every copy of a card's blob moves that card's stride
   auto lent_at = [&](int k, int c) -> uint8_t * {
     const auto &sl = lend_.slots()[static_cast<size_t>(k)];
     return lend_buf_[c][static_cast<size_t>(sl.buf)] + sl.off;
@@ -3594,8 +3681,8 @@ void Model::exchange_step_stage1() {
       lend_pos_[ec] = -1;
     }
     for (int c = 0; c < nc_; ++c) {
-      if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], S);
-      back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], S});
+      if (k >= 0 && k < lend_n_) fab_.compute(static_cast<size_t>(c)).memcpy(lent_at(k, c), x.vram[c], blob_bytes(c));
+      back[static_cast<size_t>(c)].push_back({x.host[c], x.vram[c], blob_bytes(c)});
     }
   }
   // Fence ccs -> bcs: exchange_apply (switching K.tab[ec] away from x.host[c]) and any ccs lent_at copy reading
@@ -3672,7 +3759,7 @@ void Model::exchange_tick() {
   const auto t0 = std::chrono::steady_clock::now();
   ++x_step_;
   const int per = experts_->per_card();
-  const size_t S = experts_->stride();
+  const size_t S = experts_->stride_max();  // (the round's log: MiB moved per card at most)
   [[maybe_unused]] auto copies_done = [&] {
     return copy_queues_idle();
   };
@@ -3711,7 +3798,7 @@ void Model::exchange_tick() {
           x_spare_[c].pop_back();
           x.host[c] = experts_->where(x.layer, x.cold, c);
           x.vram[c] = experts_->where(x.hlayer, x.hot, c);
-          ops[static_cast<size_t>(c)].push_back({x.spare[c], x.host[c], S});
+          ops[static_cast<size_t>(c)].push_back({x.spare[c], x.host[c], experts_->stride(c)});
         }
         xr_.push_back(x);
       }
@@ -3719,13 +3806,13 @@ void Model::exchange_tick() {
       xr_stage_ = 1;
     }
   } else if (xr_stage_ == 1) {
-    if (pf_run_slot() >= 0 || !copy_queues_idle()) {
+    if (!copy_queues_idle()) {
       ++x_st_.deferred;
       return;
     }
     exchange_step_stage1();
   } else {
-    if (pf_run_slot() >= 0 || !copy_queues_idle()) {
+    if (!copy_queues_idle()) {
       ++x_st_.deferred;
       return;
     }
