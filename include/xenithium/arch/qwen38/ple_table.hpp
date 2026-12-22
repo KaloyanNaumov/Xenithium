@@ -57,6 +57,7 @@ class PleTable {
   uint16_t scale_bits() const { return scale_; }
   const std::array<uint16_t, 256> &lut() const { return lut_; }
   model::RowReader &reader() { return *reader_; }
+  bool resident() const { return reader_ && reader_->resident(); }  // the table is in memory (a read is a copy, no drive)
 
   // ids [n][heads] of n consecutive tokens of one sequence; ctx is advanced past them.
   void ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const;

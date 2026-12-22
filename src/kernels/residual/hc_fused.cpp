@@ -34,7 +34,7 @@ constexpr int kUpMixKSplit = kHcUpMixKSplit;  // hc_up_mix_body.hpp: one k split
 
 template <bool COMBINE>
 class HcNormFast;
-template <bool COMBINE, int PER>
+template <bool COMBINE, int PER, int CHUNK>
 class HcNormReg;
 template <int M, DenseKind KIND, int KS, int MC, bool SHARED_A>
 class HcUpMix;
@@ -46,8 +46,9 @@ class HcUpMix;
 // them and the normalised stream. Nothing is read back after being written.
 // For hidden 2560 (PER = 320 values per item) norm_reg keeps the combined values in registers
 // between the passes and loads the norm weights before the barrier: the same arithmetic in the same order
-// (bit-identical), one load round less.
-template <bool COMBINE, int PER>
+// (bit-identical), one load round less. CHUNK: bf16 per load and lanes of the sum of squares (kNormChunk; 128 with
+// XEN_QWEN4_HC_ESIMD=1 at hidden 2048: 256-byte loads, the squares summed in another order).
+template <bool COMBINE, int PER, int CHUNK = kNormChunk>
 sycl::event norm_reg(sycl::queue &q, const HcShape &s, int rows, bf16 *res, const bf16 *block, const float *inj, int inj_ld, int inj_col,
                      const bf16 *w, bf16 *xn);
 template <bool COMBINE>
@@ -100,12 +101,12 @@ sycl::event norm_fast(sycl::queue &q, const HcShape &s, int rows, bf16 *res, con
       });
 }
 
-template <bool COMBINE, int PER>
+template <bool COMBINE, int PER, int CHUNK>
 sycl::event norm_reg(sycl::queue &q, const HcShape &s, int rows, bf16 *res, const bf16 *block, const float *inj, int inj_ld, int inj_col,
                      const bf16 *w, bf16 *xn) {
   const int S = s.streams, H = s.hidden;
   const float eps = s.eps;
-  return q.parallel_for<HcNormReg<COMBINE, PER>>(
+  return q.parallel_for<HcNormReg<COMBINE, PER, CHUNK>>(
       sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(S) * kNormParts}, {1, kNormParts}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kNormParts * sizeof(float)>();
         // a (row, stream) grid: the ids come from the launch, not from a division by the run-time stream count in every item
@@ -113,8 +114,8 @@ sycl::event norm_reg(sycl::queue &q, const HcShape &s, int rows, bf16 *res, cons
         const size_t base = (static_cast<size_t>(row) * S + st) * H + static_cast<size_t>(p) * PER;
         const size_t bbase = static_cast<size_t>(row) * H + static_cast<size_t>(p) * PER;
         const float m = COMBINE ? combine_scale(inj + static_cast<size_t>(row) * inj_ld, inj_col, st, S) : 0.f;
-        auto block_chunk = [&](int j) SYCL_ESIMD_FUNCTION { return esimd::simd<float, kNormChunk>(esimd::block_load<bf16, kNormChunk>(block + bbase + j * kNormChunk)); };
-        norm_part<COMBINE, PER>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H, 0, p, H, eps, xn);
+        auto block_chunk = [&](int j) SYCL_ESIMD_FUNCTION { return esimd::simd<float, CHUNK>(esimd::block_load<bf16, CHUNK>(block + bbase + j * CHUNK)); };
+        norm_part<COMBINE, PER, CHUNK>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H, 0, p, H, eps, xn);
       });
 }
 
@@ -640,6 +641,8 @@ sycl::event up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeig
 
 }  // namespace
 
+bool hc_esimd_on();  // hc.cpp: XEN_QWEN4_HC_ESIMD=1
+
 sycl::event hc_up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeights &up, const hc_bf16 *sv, const hc_bf16 *xn,
                            hc_bf16 *out) {
   if (!hc_fast_supported(s) || !up.valid() || up.n != s.width() || up.k != s.lowrank || m < 1 ||
@@ -660,9 +663,13 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
   if (s.hidden == 2560)  // 320 values per item in registers (Flash-Next)
     return block ? norm_reg<true, 320>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 320>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
-  if (s.hidden == 2048)  // 256 values per item in registers (Qwen4-35B-A3B)
+  if (s.hidden == 2048) {  // 256 values per item in registers (Qwen4-35B-A3B)
+    if (hc_esimd_on())  // XEN_QWEN4_HC_ESIMD=1: 256-byte loads (b-line f7577af5; the squares summed in 128 lanes, not 64)
+      return block ? norm_reg<true, 256, 128>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
+                   : norm_reg<false, 256, 128>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
     return block ? norm_reg<true, 256>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 256>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
+  }
   return block ? norm_fast<true>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                : norm_fast<false>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
 }
@@ -703,6 +710,33 @@ sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *l
     throw std::invalid_argument("hc_up_mix: unsupported shape");  // 32 rows at most
   return up.kind == DenseKind::i8 ? up_mix_shape<DenseKind::i8>(q, s, rows, lora, lora_ld, up, xn, out, ksplit)
                                   : up_mix_shape<DenseKind::bf16>(q, s, rows, lora, lora_ld, up, xn, out, ksplit);
+}
+
+// hc.cpp's hc_sum_silu (pf_splitk_sum + hc_silu) in ESIMD, 16 columns an item (XEN_QWEN4_HC_ESIMD=1; b-line f7577af5): the
+// partials summed in k-split order, the int8 column scale, lora in fp32, then x = bf16(v) / 4 and x sigmoid(x) on the
+// SYCL function's bits (sigmoid_sycl_bits; the four streams make / S a multiply by 0.25, exact).
+class HcSumSiluEsimdK;
+sycl::event hc_sum_silu_esimd(sycl::queue &q, const HcShape &s, int m, int n, int ks, const float *partials, const float *scale, float *lora,
+                              hc_bf16 *out) {
+  if (s.streams != kStreams || n % 16 || s.lowrank % 16) throw std::invalid_argument("hc_sum_silu_esimd: 4 streams, 16-column multiples");
+  const int R = s.lowrank;
+  const float inv_s = 1.f / static_cast<float>(kStreams);
+  const size_t pstride = static_cast<size_t>(m) * n;
+  const int c16 = n / 16;
+  return q.parallel_for<HcSumSiluEsimdK>(
+      sycl::nd_range<2>({static_cast<size_t>(m), static_cast<size_t>(c16)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_group(0));
+        const int c = static_cast<int>(it.get_group(1)) * 16;
+        const size_t at = static_cast<size_t>(r) * n + c;
+        esimd::simd<float, 16> v = esimd::block_load<float, 16>(partials + at);
+        for (int p = 1; p < ks; ++p) v += esimd::block_load<float, 16>(partials + p * pstride + at);
+        if (scale) v *= esimd::block_load<float, 16>(scale + c);
+        esimd::block_store<float, 16>(lora + at, v);
+        if (c < R) {
+          const esimd::simd<float, 16> x = esimd::simd<float, 16>(esimd::simd<bf16, 16>(v)) * inv_s;
+          esimd::block_store<bf16, 16>(out + static_cast<size_t>(r) * R + c, esimd::simd<bf16, 16>(x * sigmoid_sycl_bits<16>(x)));
+        }
+      });
 }
 
 }  // namespace xenithium:kernels

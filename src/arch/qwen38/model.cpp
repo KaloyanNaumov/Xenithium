@@ -630,6 +630,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // the W4A16 and FP8 routed experts by 32-row block (moe_rows_gu.cpp, moe_rows_fp8_blk.cpp)
         mr.blk = static_cast<int32_t *>(dev(pz.moe_blk));
         mr.blk_n = static_cast<int32_t *>(dev(pz.moe_blk_n));
+        // the block gate_up at 512 columns per card: the pair kernel unless XEN_MOE_GU_SPLIT=1 (b-line 024988eb; the same bits)
+        mr.gu_pair = !util::env_starts_with_one("XEN_MOE_GU_SPLIT");
         mr.h = static_cast<bf16 *>(dev(pz.moe_h));
         mr.y = static_cast<k::moe_bf16 *>(dev(pz.moe_y));
         mr.sgu = static_cast<float *>(dev(pz.moe_sgu));
@@ -2258,6 +2260,32 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   head_->set_ids(tokens, rows);
   const uint32_t ple_n = ++ple_seq_;
   __atomic_store_n(&ple_words_[0], ple_n, __ATOMIC_RELEASE);  // the step's number, before the submission
+  // From b-line dd31f6b4 (warm-up DEVICE_LOST hardening). A RAM-resident PLE table (a ~20 us copy and dequant, nothing
+  // to overlap) and the warm-up (!learn_: first-time graph recording runs inside run_graph(), long before the read
+  // below) publish the rows before the submission, so ple_wait_rows finds them on its first load instead of spinning
+  // the card. And the rows are published on any unwind out of the submission, so a host exception never leaves a card
+  // spinning on a step number that will not come.
+  bool ple_published = false;
+  if (ple_tab_->resident() || !learn_) {
+    const auto t_ple0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
+    ple_tab_->read(ple_ids.data(), rows, codes.data());
+    ple_tab_->dequant(codes.data(), rows, ple_pinned_);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
+    ple_published = true;
+    t_.ple_read = since_ms(t_ple0);
+  }
+  struct PlePublishGuard {
+    uint32_t *words;
+    uint32_t seq;
+    const bool &done;
+    ~PlePublishGuard() {
+      if (done) return;
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      __atomic_store_n(&words[16], seq, __ATOMIC_RELEASE);
+    }
+  } ple_guard{ple_words_, ple_n, ple_published};
   const auto t1 = std::chrono::steady_clock::now();
   // Segment records (rows.hpp): position, accept, GDN parity, slot.
   int64_t need = 0;
@@ -2314,7 +2342,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   else
     submit_step(rows, sk, static_cast<int>(need));
   const auto t2 = std::chrono::steady_clock::now();
-  {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
+  if (!ple_published) {  // the rows while the step runs (the drive's read overlaps the first layers); published even when the read fails (the step then ends, the error follows)
     std::exception_ptr err;
     try {
       std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
@@ -2325,6 +2353,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
+    ple_published = true;
     t_.ple_read = since_ms(t2);
     if (err) {
       head_->wait();
@@ -3360,8 +3389,9 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
       K.mem.push_back(K.lp_xt);
     }
   }
+  const int64_t vocab_total = static_cast<int64_t>(nc_) * V;  // in 64 bits, as prefill's bound (b-line e598d5e2)
   for (int r = 0; r < rows; ++r) {
-    if (targets[r] >= nc_ * V) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
+    if (static_cast<int64_t>(targets[r]) >= vocab_total) throw std::invalid_argument("qwen38 model: logprob target outside the vocabulary");
     lp_tgt_[r] = targets[r];
   }
   // the targets' logits from their owning cards, rounded to bf16 as the logits are reported: a card gathers its rows'

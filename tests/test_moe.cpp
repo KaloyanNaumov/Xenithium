@@ -2345,6 +2345,49 @@ void test_uneven_spans(xenithium::Fabric &two, xenithium::Fabric &one, int H, in
 
 }  // namespace
 
+// The block gate_up at 512 columns per card: the split kernel (gate and up tiles on separate threads, XEN_MOE_GU_SPLIT=1)
+// and the pair kernel (MoeRowsScratch:gu_pair, the default) give the same output bits through moe_rows, one card
+// (b-line 024988eb).
+void test_gu_split(xenithium::Fabric &f, const Model &m0, int M) {
+  Model m = m0;
+  m.s.tp = true;
+  k::MoeShape s = m.s;
+  s.cards = 1;
+  s.card = 0;
+  char tag[96];
+  std::snprintf(tag, sizeof tag, "qwen4 dims, gate_up split == pair, %d rows", M);
+  if (!k::moe_rows_gate_up_split_shape(s)) {
+    expect(false, std::string(tag) + ": the split shape is not taken at 512 columns");
+    return;
+  }
+  Card d = make_card(f, 0, m, 1);
+  std::vector<void *> mem;
+  k::MoeRowsScratch rs = rows_scratch(f, 0, s, M, m.router_n, mem);
+  rows_blocks(f, 0, s, M, m.router_n, mem, rs);
+  std::mt19937 rng(777u + M);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  const int Mp = (M + 63) / 64 * 64;
+  std::vector<float> xv(static_cast<size_t>(Mp) * s.hidden);
+  for (auto &v : xv) v = k::bf16_value(k::bf16_bits(nd(rng)));
+  const auto xb = bits_of(xv);
+  auto &q = f.compute(0);
+  auto *x = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  auto *out = static_cast<bf16 *>(f.alloc(0, xb.size() * 2));
+  q.memcpy(x, xb.data(), xb.size() * 2).wait();
+  auto run = [&](bool pair) {
+    rs.gu_pair = pair;
+    k::moe_rows(q, s, M, x, d.w, rs, nullptr, 0, out, false, true);
+    q.wait_and_throw();
+    return read16(q, out, static_cast<size_t>(M) * s.hidden);
+  };
+  const auto a = run(false), b = run(true), c = run(false);
+  expect(a == b && a == c, tag);
+  f.release(x);
+  f.release(out);
+  for (void *p : mem) f.release(p);
+  free_card(f, d);
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -2421,6 +2464,7 @@ int main() {
       if (two) {  // one card's 512 columns (its own block kernels) beside the two cards' 256
         xenithium::Fabric f1(loader, {0});
         test_rows(f1, q4, "qwen4 dims, moe_rows, one card", 37);
+        for (int M : {1, 37, 300, 2100}) test_gu_split(f1, q4, M);  // the split gate_up == the pair kernel
       }
       test_a8(f, tp, "qwen4 dims, TP");
       tp.s.rot = true;

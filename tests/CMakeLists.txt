@@ -81,6 +81,7 @@ xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking reco
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
 xenithium_test(expert-planner LIBS xenithium_model)  # the expert planner: --eplb-config, the measured load, the VRAM budget (TP1/TP2/TP4), bounded swaps, per-card sets
 xenithium_test(kernel-guard-host)  # bodogfoo's kernel < 7.2 guard for XEN_UNCOMPRESSED=all (issue #15): the release parse, the threshold, the override
+xenithium_test(gumbel-host)  # util::gumbel: the top 24-bit code gives finite noise (b-line c72bcca8), every other code finite and below it
 xenithium_test(exchange-score LIBS xenithium_model Threads::Threads)  # its scorer off the step path: sync == thread, placement generations, exact hit counts
 xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a KV offload reload from the fs tier restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt; a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer; the offloading counters
 xenithium_test(spec-metrics-host LIBS xenithium_serve)  # /metrics per draft position: every position up to the configured depth (zeros where no draft reached it) under vLLM's name, the drafted-by-position series a rate divides by

@@ -159,7 +159,8 @@ bool fail(std::string &err, std::string msg) {
 
 
 // Content -> text parts. A string is one text part and a list's parts stay in
-// order (refusal / thinking parts become text). Media is a 400, except image_url parts when the server has image input
+// order (refusal / thinking parts become text; the Responses API's input_text / output_text are text parts too).
+// Media is a 400, except image_url parts when the server has image input
 // (images): they become image parts (kImagePart; the server decodes the URLs in the same order).
 bool content_parts(const Value &m, const std::string &role, const std::string &where, Message &out, bool images,
                    std::string &err) {
@@ -218,10 +219,11 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
         if (p.get(media)) return fail(err, pw + ": " + media + " content is not supported by this server (text only)");
       return fail(err, pw + ": Missing 'type' field in multimodal part.");
     }
-    const char *field = *type == "text"       ? "text"
-                        : *type == "refusal"  ? "refusal"
-                        : *type == "thinking" ? "thinking"
-                                              : nullptr;
+    // input_text / output_text: the Responses API's names for a text part (the payload field is "text" for all three)
+    const char *field = *type == "text" || *type == "input_text" || *type == "output_text" ? "text"
+                        : *type == "refusal"                                                ? "refusal"
+                        : *type == "thinking"                                               ? "thinking"
+                                                                                            : nullptr;
     if (field) {
       const Value *t = p.get(field);
       if (!t || t->is_null()) {

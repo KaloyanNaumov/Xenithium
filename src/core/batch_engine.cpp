@@ -173,6 +173,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
       std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
                    cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
     const std::string idx_path = spill_idx_path();  // "": the CPU tier alone keeps nothing across a restart
+    if (!idx_path.empty()) idx_flush_.start(idx_path);  // index.bin is written on its own thread, never on the scheduler's
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
     if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
       std::fprintf(stderr, "engine: KV offload index %s belongs to another model or configuration; dropping the index and sweeping the old records\n",
@@ -284,7 +285,19 @@ BatchEngine::~BatchEngine() {
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
-    spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
+    // the final index (with the slots just flushed): written here, on this thread, with no time cap; the scheduler has
+    // stopped, so nobody waits for it. A write the flusher thread still has in flight is older and is never renamed over
+    // this one (b-line d7b34aa1: abandoning it after a few seconds of a busy disk lost the flushed slots on restart).
+    if (idx_flush_.started()) {
+      const auto ti = clock::now();
+      std::string idx_err;
+      const bool idx_ok = idx_flush_.finish(spill_idx_.serialize_index(m_.spill_model_tag()), &idx_err);
+      const double idx_s = dsec(clock::now() - ti).count();
+      if (!idx_ok)
+        std::fprintf(stderr, "engine: KV offload index at shutdown: write failed (%s); index.bin keeps the last index written\n", idx_err.c_str());
+      else if (idx_s >= 1.0)
+        std::fprintf(stderr, "engine: KV offload index written at shutdown in %.1f s\n", idx_s);
+    }
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: KV offload shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed, dsec(clock::now() - t0).count(),
                    timed_out ? " (20 s cap reached)" : "");
@@ -843,6 +856,7 @@ Stats BatchEngine::stats() const {
   s.loop_s = loop_clock_.read();
   if (tower_) s.tower = tower_->view();
   s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
+  s.spill_index_write_failures = idx_flush_.failures();  // counted on the index writer's thread
   {
     const int mode = store_mode_.load(std::memory_order_relaxed);
     s.store_policy = mode == kStoreFast ? "fast" : mode == kStoreAhead ? "ahead" : "evict";
@@ -1028,7 +1042,7 @@ bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tok) != cfg_.eos_ids.end();
 }
 
-Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced) {
+Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced, double *itl_out) {
   // A forced token (the thinking close) is not the model's pick: its logprob would be another token's, so an empty one
   // goes out in its place to keep `logprobs` aligned with `tokens`.
   if (lp) ev.logprobs.push_back(forced ? TokenLogprob{} : std::move(*lp));
@@ -1042,7 +1056,12 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (r.generated == 0) r.t_first = clock::now();
   if (r.itl_epoch != itl_epoch_) {  // the first token of a new event: the gap since the request's previous event is one sample
     const auto t = clock::now();
-    if (r.t_last_tok != clock::time_point{}) itl_add_.observe(dsec(t - r.t_last_tok).count());
+    // a sampling worker of spec_step hands the gap back in its own slot (itl_out): only the engine thread touches itl_add_
+    if (r.t_last_tok != clock::time_point{}) {
+      const double dt = dsec(t - r.t_last_tok).count();
+      if (itl_out) *itl_out = dt;
+      else itl_add_.observe(dt);
+    }
     r.t_last_tok = t;
     r.itl_epoch = itl_epoch_;
   }
@@ -1404,6 +1423,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     int32_t tok;
   };
   std::vector<std::vector<LpLater>> lp_later(static_cast<size_t>(N));
+  // this step's inter-token gaps, one slot per request: the walks run on the sampling pool and emit() writes only its own
+  // slot (b-line 27789900: an unsynchronised itl_add_ lost samples, +Inf bucket != _count); merged on the engine thread
+  // after the walks. -1 = no gap this step.
+  std::vector<double> itl_s(static_cast<size_t>(N), -1.0);
   // the requests' rows: independent of each other (own sampler / constraint), so in parallel
   parallel(static_cast<size_t>(N), [&](size_t k) {
     Req &r = *active_[dec[k]];
@@ -1437,7 +1460,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         path[keep] = j;
         nx[keep++] = tok;
         r.pos += 1;
-        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced, &itl_s[k]);
         if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
           think_cut(r);
           cut[static_cast<size_t>(k)] = 1;
@@ -1476,7 +1499,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       }
       nx[keep++] = tok;
       r.pos += 1;
-      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced, &itl_s[k]);
       if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
         think_cut(r);
         cut[static_cast<size_t>(k)] = 1;
@@ -1488,6 +1511,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     acc[k].n = keep;
     acc[k].next = nx;
   });
+  for (double dt : itl_s)  // engine thread: every walk is back
+    if (dt >= 0.0) itl_add_.observe(dt);
   if (std::any_of(lp_later.begin(), lp_later.end(), [](const auto &v) { return !v.empty(); })) {
     std::vector<const Req *> lr(static_cast<size_t>(rows), nullptr);
     std::vector<int32_t> lt(static_cast<size_t>(rows), -1);
@@ -2652,7 +2677,9 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   }
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
   if (cfg_.kv_cpu_tier) tier2_prune_gone();
-  if (save_idx) spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
+  // written by the flusher thread, not here: the scheduler only copies the index (b-line 4d9607b2: the fsync on this
+  // thread held every user 1-9 s on a busy disk)
+  if (save_idx && idx_flush_.started()) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));
   {
     // the time the scheduler spent on this save: with the image copied by the model's worker, the planning and the snapshot; the
     // copy's own wall time is the model's line ("off the engine thread") and KvOffloadIo::save_wall_s

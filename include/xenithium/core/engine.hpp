@@ -213,7 +213,14 @@ inline constexpr double kRequestTokensBounds[] = {1,    2,    5,    10,    20,  
 using RequestTokensHistogram = BasicHistogram<kRequestTokensBounds>;
 inline constexpr double kIterationTokensBounds[] = {1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384};
 using IterationTokensHistogram = BasicHistogram<kIterationTokensBounds>;
-inline constexpr double kInterTokenSecondsBounds[] = {0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0};
+// inter-token latency: every ms from 1 to 50, then vLLM's INTER_TOKEN_LATENCY_BUCKETS (every vLLM le is kept: 0.01, 0.025 and
+// 0.05 are among the ms steps). A decode ITL sits in 10-50 ms, where vLLM's three bounds made histogram_quantile's linear
+// interpolation err by several percent (b-line 27789900: +4.8 % at p50, +6.7 % at p99 with 2-10 ms steps).
+inline constexpr double kInterTokenSecondsBounds[] = {
+    0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.01,  0.011, 0.012, 0.013, 0.014, 0.015, 0.016, 0.017,
+    0.018, 0.019, 0.02,  0.021, 0.022, 0.023, 0.024, 0.025, 0.026, 0.027, 0.028, 0.029, 0.03,  0.031, 0.032, 0.033, 0.034,
+    0.035, 0.036, 0.037, 0.038, 0.039, 0.04,  0.041, 0.042, 0.043, 0.044, 0.045, 0.046, 0.047, 0.048, 0.049, 0.05,  0.075,
+    0.1,   0.15,  0.2,   0.3,   0.4,   0.5,   0.75,  1.0,   2.5,   5.0,   7.5,   10.0,  20.0,  40.0,  80.0};
 using InterTokenHistogram = BasicHistogram<kInterTokenSecondsBounds>;
 inline constexpr double kLookupSyncSecondsBounds[] = {0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1};
 using LookupSyncHistogram = BasicHistogram<kLookupSyncSecondsBounds>;
@@ -348,6 +355,8 @@ struct Stats {
   // reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote and
   // trimmed records: the index's places move; the reload goes by the record's id, so this is a diagnostic, not an error)
   uint64_t spill_index_moved = 0;
+  // writes of the file-system tier's index (index.bin, on its own thread) that failed: the file kept the last index written
+  uint64_t spill_index_write_failures = 0;
   // Thinking budget: reasoning blocks the engine closed early (a request's budget ran out, or its max_tokens left no room
   // for the close and an answer); each forced its closing string into the request's output.
   uint64_t thinking_cuts = 0;

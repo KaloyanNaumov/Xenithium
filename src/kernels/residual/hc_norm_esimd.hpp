@@ -36,31 +36,32 @@ inline float combine_scale(const float *inj_row, int inj_col, int st, int S) SYC
 }
 
 // norm_reg's body for one item: PER values of one (row, stream) at res + base (and xn + base), the stream's norm
-// weights at w_st. block_chunk(j) gives the block's j-th kNormChunk values of the item's part (COMBINE only). The
+// weights at w_st. block_chunk(j) gives the block's j-th CHUNK values of the item's part (COMBINE only). The
 // kNormParts items of the stream store their partial sums of squares at SLM byte slm_parts + 4 p and every item adds
-// them in part order after a barrier of the whole work-group (all its items must call this).
-template <bool COMBINE, int PER, class BlockChunk>
+// them in part order after a barrier of the whole work-group (all its items must call this). CHUNK: bf16 per load and
+// the lanes the squares are summed in (kNormChunk; another value sums them in another order).
+template <bool COMBINE, int PER, int CHUNK = kNormChunk, class BlockChunk>
 inline void norm_part(bf16 *res, size_t base, BlockChunk block_chunk, float m, const bf16 *w_st, uint32_t slm_parts, int p, int H, float eps,
                       bf16 *xn) SYCL_ESIMD_FUNCTION {
-  static_assert(PER % kNormChunk == 0, "whole chunks per item");
-  constexpr int kCh = PER / kNormChunk;
+  static_assert(PER % CHUNK == 0, "whole chunks per item");
+  constexpr int kCh = PER / CHUNK;
   esimd::simd<float, PER> vals;
-  esimd::simd<float, kNormChunk> acc(0.f);
+  esimd::simd<float, CHUNK> acc(0.f);
 #pragma unroll
   for (int j = 0; j < kCh; ++j) {
-    esimd::simd<float, kNormChunk> v = esimd::block_load<bf16, kNormChunk>(res + base + j * kNormChunk);
+    esimd::simd<float, CHUNK> v = esimd::block_load<bf16, CHUNK>(res + base + j * CHUNK);
     if constexpr (COMBINE) {
-      const esimd::simd<float, kNormChunk> b = block_chunk(j);
-      const esimd::simd<bf16, kNormChunk> r = b * m + v;  // one mad per element, as norm_fast
+      const esimd::simd<float, CHUNK> b = block_chunk(j);
+      const esimd::simd<bf16, CHUNK> r = b * m + v;  // one mad per element, as norm_fast
       v = r;
     }
-    vals.template select<kNormChunk, 1>(j * kNormChunk) = v;
+    vals.template select<CHUNK, 1>(j * CHUNK) = v;
     acc += v * v;
   }
   esimd::simd<bf16, PER> wv;
 #pragma unroll
   for (int j = 0; j < kCh; ++j)
-    wv.template select<kNormChunk, 1>(j * kNormChunk) = esimd::block_load<bf16, kNormChunk>(w_st + p * PER + j * kNormChunk);
+    wv.template select<CHUNK, 1>(j * CHUNK) = esimd::block_load<bf16, CHUNK>(w_st + p * PER + j * CHUNK);
   esimd::slm_block_store<float, 1>(slm_parts + static_cast<uint32_t>(p * sizeof(float)), esimd::simd<float, 1>(esimd::reduce<float>(acc, std::plus<>())));
   esimd::barrier();
   const esimd::simd<float, kNormParts> parts = esimd::slm_block_load<float, kNormParts>(slm_parts);
@@ -71,11 +72,11 @@ inline void norm_part(bf16 *res, size_t base, BlockChunk block_chunk, float m, c
   const float rr = esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(mean))[0];
 #pragma unroll
   for (int j = 0; j < kCh; ++j) {
-    const esimd::simd<float, kNormChunk> v = vals.template select<kNormChunk, 1>(j * kNormChunk);
-    if constexpr (COMBINE) esimd::block_store<bf16, kNormChunk>(res + base + j * kNormChunk, esimd::simd<bf16, kNormChunk>(v));
-    const esimd::simd<float, kNormChunk> y = v * rr;
-    const esimd::simd<float, kNormChunk> wf = wv.template select<kNormChunk, 1>(j * kNormChunk);
-    esimd::block_store<bf16, kNormChunk>(xn + base + j * kNormChunk, esimd::simd<bf16, kNormChunk>(y * wf + y));  // Gemma (1 + w)
+    const esimd::simd<float, CHUNK> v = vals.template select<CHUNK, 1>(j * CHUNK);
+    if constexpr (COMBINE) esimd::block_store<bf16, CHUNK>(res + base + j * CHUNK, esimd::simd<bf16, CHUNK>(v));
+    const esimd::simd<float, CHUNK> y = v * rr;
+    const esimd::simd<float, CHUNK> wf = wv.template select<CHUNK, 1>(j * CHUNK);
+    esimd::block_store<bf16, CHUNK>(xn + base + j * CHUNK, esimd::simd<bf16, CHUNK>(y * wf + y));  // Gemma (1 + w)
   }
 }
 

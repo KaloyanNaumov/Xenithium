@@ -148,7 +148,15 @@ int main() {
   expect(s.find("vllm:inter_token_latency_seconds_bucket{model_name=\"m\",le=\"0.025\"} 0\n") != std::string::npos &&
              s.find("vllm:inter_token_latency_seconds_bucket{model_name=\"m\",le=\"0.05\"} 2\n") != std::string::npos &&
              s.find("vllm:inter_token_latency_seconds_bucket{model_name=\"m\",le=\"80.0\"} 2\n") != std::string::npos && val(p, "vllm:inter_token_latency_seconds_count") == 2,
-         "inter_token_latency_seconds: vLLM's INTER_TOKEN_LATENCY_BUCKETS (0.01 ... 80), two 30 ms events in le=0.05");
+         "inter_token_latency_seconds: vLLM's INTER_TOKEN_LATENCY_BUCKETS (0.01 ... 80) kept, two 30 ms events in le=0.05");
+  {  // every ms from 1 to 50 besides vLLM's bounds (b-line 27789900): the 30 ms events land in le=0.03, not before
+    const std::string b = "vllm:inter_token_latency_seconds_bucket{model_name=\"m\",le=\"";
+    size_t n_le = 0;
+    for (const Sample &x : p.samples) n_le += x.name == "vllm:inter_token_latency_seconds_bucket";
+    expect(s.find(b + "0.001\"} 0\n") != std::string::npos && s.find(b + "0.029\"} 0\n") != std::string::npos &&
+               s.find(b + "0.03\"} 2\n") != std::string::npos && s.find(b + "0.049\"} 2\n") != std::string::npos && n_le == 66 + 1,
+           "inter_token_latency_seconds: 1 ms bounds from 1 to 50 ms, 66 bounds + Inf (" + std::to_string(n_le) + " buckets)");
+  }
   expect(s.find("vllm:iteration_tokens_total_bucket{model_name=\"m\",le=\"1.0\"} 1\n") != std::string::npos &&
              s.find("vllm:iteration_tokens_total_bucket{model_name=\"m\",le=\"64.0\"} 2\n") != std::string::npos &&
              s.find("vllm:iteration_tokens_total_bucket{model_name=\"m\",le=\"16384.0\"} 2\n") != std::string::npos && val(p, "vllm:iteration_tokens_total_sum") == 41,

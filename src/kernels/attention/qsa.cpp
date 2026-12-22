@@ -8,8 +8,11 @@
 #include <cstdlib>
 #include <cmath>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/math.hpp>
@@ -19,6 +22,7 @@
 #include "xenithium/kernels/attention/vrot.hpp"
 #include "attention/qsa_pf_xmx.hpp"
 #include "attention/qsa_pf_xmx_tiles.hpp"
+#include "attention/qsa_score_xl.hpp"
 #include "attention/topk_wg.hpp"
 #include "comm/mailbox_esimd.hpp"
 #include "xenithium/rt/card.hpp"
@@ -877,7 +881,181 @@ sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int
   });
 }
 
+// ---- the prompt's tile-pruned exact select (XEN_QSA_PF_SCORE_XL, off by default; from b-line nxtlvlyt f7577af5) ----
+// qsa_score_rows_xl (the 256-GRF library) writes the rows' keys and each 16-key tile's largest key. The K-th largest of
+// the tile maxima is a provable floor of the K-th largest key (K tiles each hold a key at or above it), found by an exact
+// 3-pass radix descent over up to 16,384 tile maxima; then every item scans only its tiles whose maximum reaches the
+// floor, the keys at or above it go to SLM in index order, and topk_wg picks the K from them: the same set, ties to the
+// lowest index, ascending, as qsa_select_rows (any floor at or below the K-th key gives that). Rows outside 768-16,384
+// full tiles, or with more candidates than SLM holds, take topk_long_wg over the whole row.
 namespace {
+
+class QsaSelRowsFastK;
+
+// the tile maxima's buffer per queue, grown on demand (in-order queues: a growth waits for the queue first)
+struct QsaTmBuf {
+  sycl::queue q;
+  std::mutex mu;
+  uint32_t *ptr = nullptr;
+  size_t cap = 0;
+  explicit QsaTmBuf(const sycl::queue &qq) : q(qq) {}
+};
+std::mutex g_qsa_tm_mu;
+// (never destroyed: at exit the SYCL runtime may already be gone)
+std::vector<std::unique_ptr<QsaTmBuf>> &g_qsa_tm = *new std::vector<std::unique_ptr<QsaTmBuf>>;
+
+struct QsaTmLease {
+  uint32_t *ptr = nullptr;
+  std::unique_lock<std::mutex> lock;
+};
+
+QsaTmLease qsa_tm_acquire(sycl::queue &q, size_t need) {
+  QsaTmBuf *b = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_qsa_tm_mu);
+    for (auto &x : g_qsa_tm)
+      if (x->q == q) {
+        b = x.get();
+        break;
+      }
+    if (!b) {
+      g_qsa_tm.push_back(std::make_unique<QsaTmBuf>(q));
+      b = g_qsa_tm.back().get();
+    }
+  }
+  std::unique_lock<std::mutex> qlk(b->mu);  // per queue: never blocks another card's queue
+  if (b->cap < need) {
+    if (b->ptr) {
+      q.wait();
+      sycl::free(b->ptr, q.get_context());
+      b->ptr = nullptr;
+      b->cap = 0;
+    }
+    b->ptr = sycl::malloc_device<uint32_t>(need, q);
+    if (!b->ptr) throw std::bad_alloc();
+    b->cap = need;
+  }
+  return QsaTmLease{b->ptr, std::move(qlk)};
+}
+
+bool qsa_pf_score_xl_on() {
+  static const bool on = util::env_starts_with_one("XEN_QSA_PF_SCORE_XL");
+  return on;
+}
+
+// the K-th largest of the row's tile maxima (an exact 3-pass 8-bit radix descent; more than 16,384 tiles are taken in
+// groups of their maxima): a lower bound of the row's K-th largest key. Every item returns the same floor.
+inline uint32_t qsa_tile_floor(sycl::nd_item<1> it, const SelSlm &m, const uint32_t *tmr, int nt_full, int K) {
+  const auto grp = it.get_group();
+  const auto sg = it.get_sub_group();
+  const int li = static_cast<int>(it.get_local_id(0)), L = kSelItems;
+  const int ng = nt_full <= 16384 ? nt_full : 16384;
+  const int n = (ng + L - 1) / L;
+  static_assert(16384 / kSelItems <= 16, "qsa_tile_floor's v[16] holds up to 16,384 tile maxima");
+  uint32_t v[16];
+  uint32_t mx = 0, mn = 0xFFFFFFFFu;
+  int nv = 0;
+  for (int j = 0; j < n; ++j) {
+    const int g = li + j * L;
+    if (g < ng) {
+      uint32_t mv = 0;
+      if (nt_full <= 16384) {
+        mv = tmr[g];
+      } else {
+        const int a = static_cast<int>((static_cast<int64_t>(g) * nt_full) / ng);
+        const int b = static_cast<int>((static_cast<int64_t>(g + 1) * nt_full) / ng);
+        for (int t = a; t < b; ++t) mv = tmr[t] > mv ? tmr[t] : mv;
+      }
+      v[nv++] = mv;
+      mx = mv > mx ? mv : mx;
+      mn = mv < mn ? mv : mn;
+    }
+  }
+  const uint32_t hi = sycl::reduce_over_group(grp, mx, sycl::maximum<uint32_t>());
+  const uint32_t lo = sycl::reduce_over_group(grp, mn, sycl::minimum<uint32_t>());
+  if (hi == lo) return hi;
+  int left = 32 - sycl::clz(hi ^ lo);
+  uint32_t prefix = left == 32 ? 0u : (hi >> left) << left;
+  int need = K;
+  uint32_t *H = m.hist + 256;
+  int32_t *S = m.sh + 4;
+  for (int p = 0; p < 3 && left > 0; ++p) {
+    const int wdt = left < 8 ? left : 8, shift = left - wdt;
+    const uint32_t dmask = (1u << wdt) - 1u, himask = left == 32 ? 0u : ~((1u << left) - 1u);
+    for (int i = li; i < 256; i += L) H[i] = 0;
+    sycl::group_barrier(grp);
+    for (int j = 0; j < nv; ++j)
+      if ((v[j] & himask) == prefix)
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
+            H[(v[j] >> shift) & dmask])
+            .fetch_add(1u);
+    sycl::group_barrier(grp);
+    if (sg.get_group_linear_id() == 0) topk::digit_from_top(sg, H, dmask, need, S);
+    sycl::group_barrier(grp);
+    need -= S[1];
+    prefix |= static_cast<uint32_t>(S[0]) << shift;
+    left = shift;
+  }
+  sycl::group_barrier(grp);
+  return prefix;
+}
+
+// qsa_select_rows' output (bit for bit) from the keys and their tile maxima tm[rows][tm_stride]
+sycl::event qsa_select_rows_fast(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
+                                 const uint32_t *tm, int tm_stride) {
+  if (!tm || bound < 12288) return qsa_select_rows(q, rows, score, stride, nblk, bound, sc);
+  int32_t *sel = sc.sel, *sel_n = sc.sel_n;
+  constexpr int K = kQsaTopBlocks;
+  return q.submit([&](sycl::handler &h) {
+    const SelLocal loc(h);
+    h.parallel_for<QsaSelRowsFastK>(sycl::nd_range<1>(static_cast<size_t>(rows) * kSelItems, kSelItems), [=](sycl::nd_item<1> it) {
+      const int r = static_cast<int>(it.get_group(0));
+      const int N = sycl::clamp(nblk[r], 0, bound);
+      const uint32_t *keys = score + static_cast<size_t>(r) * stride;
+      const int nt_full = N / 16;
+      if (nt_full < 768 || nt_full > 16384) {
+        topk_long_wg(it, loc.slm(), loc.cand(), N, [=](int i) { return keys[i]; }, [](int i) { return i; }, K, sel + r * K, sel_n + r);
+        return;
+      }
+      const uint32_t *tmr = tm + static_cast<size_t>(r) * tm_stride;
+      const uint32_t kfloor = qsa_tile_floor(it, loc.slm(), tmr, nt_full, K);
+      const int li = static_cast<int>(it.get_local_id(0));
+      const int nt = (N + 15) / 16;
+      const int g0 = static_cast<int>((static_cast<int64_t>(li) * nt) / kSelItems);
+      const int g1 = static_cast<int>((static_cast<int64_t>(li + 1) * nt) / kSelItems);
+      const auto grp = it.get_group();
+      int cnt = 0;
+      for (int tl = g0; tl < g1; ++tl) {
+        if (tl < nt_full && tmr[tl] < kfloor) continue;
+        const int r1 = sycl::min(N, (tl + 1) * 16);
+        for (int i = tl * 16; i < r1; ++i) cnt += keys[i] >= kfloor;
+      }
+      const int at = sycl::exclusive_scan_over_group(grp, cnt, sycl::plus<int>());
+      const int nc = sycl::reduce_over_group(grp, cnt, sycl::plus<int>());
+      const auto cand = loc.cand();
+      if (nc >= K && nc <= cand.cap) {
+        int o = at;
+        for (int tl = g0; tl < g1; ++tl) {
+          if (tl < nt_full && tmr[tl] < kfloor) continue;
+          const int r1 = sycl::min(N, (tl + 1) * 16);
+          for (int i = tl * 16; i < r1; ++i) {
+            const uint32_t kv = keys[i];
+            if (kv >= kfloor) {
+              cand.key[o] = kv;
+              cand.idx[o] = i;
+              ++o;
+            }
+          }
+        }
+        sycl::group_barrier(grp);
+        topk::topk_wg(it, loc.slm(), nc, [](int) { return true; }, [&](int j) { return cand.key[j]; }, [&](int j) { return cand.idx[j]; }, K,
+                      sel + r * K, sel_n + r);
+      } else {
+        topk_long_wg(it, loc.slm(), loc.cand(), N, [=](int i) { return keys[i]; }, [](int i) { return i; }, K, sel + r * K, sel_n + r);
+      }
+    });
+  });
+}
 
 // ---- attention: one work-group per (row, kv head, 64-token tile of the row's selection).
 // 16 items x 16 dims: each K / V byte is read once; partial q.k per item, summed in SLM in item
@@ -1972,6 +2150,17 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     const QsaScratch u = batch_of(b);
     const int blk_bound = static_cast<int>((bound ? *bound : pos0 + b + rows) / kQsaCompress);  // >= the batch's largest nblk
     if (blk_bound <= kQsaTopBlocks) return false;
+    // XEN_QSA_PF_SCORE_XL=1: the 2-D tiled score with its tile maxima and the tile-pruned select (bf16 indexer keys, 8 or
+    // more rows, 8,192 blocks or more; the maxima from 12,288). The tile maxima's buffer is held until both are queued.
+    if (qsa_pf_score_xl_on() && !c.index_i8() && rows >= 8 && blk_bound >= 8192) {
+      const int tm_stride = (blk_bound + 15) / 16;
+      QsaTmLease tm_lease = blk_bound >= 12288 ? qsa_tm_acquire(q, static_cast<size_t>(rows) * tm_stride) : QsaTmLease{};
+      uint32_t *tm = tm_lease.ptr;
+      e.score = traced(QsaStage::score, qsa_score_rows_xl(q, rows, c, pos.rec, pos.stride, pos.seg_rows, blk_bound, u.iq, stride, u.score, tm, tm_stride));
+      e.select = traced(QsaStage::select, qsa_select_rows_fast(q, rows, u.score, stride, u.nblk, blk_bound, u, tm, tm_stride));
+      e.merge_sel = e.select;
+      return true;
+    }
     const bool quads = qsa_score_form(profile, score_call(rows, pos, blk_bound)) == QsaScoreForm::quad;
     e.score = traced(QsaStage::score, quads ? score_quad(q, rows, c, pos, blk_bound, u, stride) : score<false>(q, rows, c, pos, blk_bound, u, stride));
     // one select launch at any depth, a work-group per row (an exact top-k: the same bits as qsa_select)

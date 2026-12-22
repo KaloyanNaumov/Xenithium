@@ -4205,6 +4205,11 @@ void test_images(const std::string &tokdir) {
     for (size_t i = 0; i + 1 < g.size(); ++i) has |= g[i] == vs && g[i + 1] >= 300000;
     expect(rs == 200 && media.sizes.size() == n0 + 1 && has, "server: /v1/responses takes input_image parts (" + std::to_string(rs) + ")");
   }
+  {  // the chat route takes the Responses API's part names too (a bridge that passes them through)
+    int st = 0;
+    post(r.base + "/v1/chat/completions", body("{\"type\":\"input_text\",\"text\":\"What is it?\"},{\"type\":\"text\",\"text\":\"?\"}"), &st);
+    expect(st == 200, "server: /v1/chat/completions takes input_text parts (" + std::to_string(st) + ")");
+  }
   {  // a video_url part -> per frame: timestamp tokens, <|vision_start|>, its ids, <|vision_end|>, inside the template's markers
     media.vpad = tok.token_id("<|video_pad|>"), media.vs = vs, media.ve = ve;
     int st2 = 0;
