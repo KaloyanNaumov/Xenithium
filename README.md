@@ -47,14 +47,17 @@ builds on other people's work, credited in the next section.
 
 ## Models and cards we run
 
-1. **Qwen3.8-Flash-Next** on 4 cards or 2, checkpoint
-   [Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound](https://huggingface.co/Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound).
+1. **Qwen3.8-Flash-Next** on 4 cards or 2, checkpoint in Xenithium's format, ready to serve:
+   [Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound-Xenithium](https://huggingface.co/Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound-Xenithium).
 2. **Qwen4-35B-A3B** on 2 cards, checkpoint
-   [Lumnus/Qwen4-35B-A3B-W4A8-AutoRound](https://huggingface.co/Lumnus/Qwen4-35B-A3B-W4A8-AutoRound).
+   [Lumnus/Qwen4-35B-A3B-W4A8-AutoRound](https://huggingface.co/Lumnus/Qwen4-35B-A3B-W4A8-AutoRound);
+   the Xenithium-format checkpoint is coming.
 
-Those two checkpoints are W4A8 compressed-tensors exports and must be converted before this engine reads them.
-**The converter is not published yet.** Until it is, use the checkpoints listed in upstream's Supported Models table
-below. We publish no speed numbers for this fork, and make no comparison with upstream.
+Our vLLM checkpoints ([Qwen3.8-Flash-Next](https://huggingface.co/Lumnus/Qwen3.8-Flash-Next-W4A8-AutoRound),
+[Qwen4-35B-A3B](https://huggingface.co/Lumnus/Qwen4-35B-A3B-W4A8-AutoRound)) are W4A8 compressed-tensors exports that this engine
+does not read; the Xenithium-format checkpoint is the same weights converted. The converter itself is not published. For other
+models use the checkpoints listed in upstream's Supported Models table below.
+We publish no speed numbers for this fork, and make no comparison with upstream.
 
 ## Branches, reports, licence
 
