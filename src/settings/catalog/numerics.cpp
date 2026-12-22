@@ -592,6 +592,14 @@ constexpr Setting kEntries[] = {
          "Gives: + long-context prompt speed in the indexer (b-line's measure on its tree, not ours).\n"
          "Output: meant to be identical (the same keys from the same DPAS steps, an exact select); a card window compares it before it is "
          "turned on."},
+    {.key = "XEN_QWEN4_HC_ESIMD", .label = "Mixer: ESIMD silu and wide norm loads", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38's hyper-connection mixer: the prompt's split-k sum + silu as one ESIMD launch (16 columns an item), and at hidden 2048 "
+         "(Qwen4-35B-A3B) the combine + norm with 256-byte loads. On only with the value `1`; off by default. From b-line (nxtlvlyt, f7577af5).\n"
+         "\n"
+         "Gives: + prompt speed in the mixer (b-line's measure, not ours).\n"
+         "Output: the silu launch keeps the SYCL kernel's bits; at hidden 2048 the norm sums its squares in 128 lanes instead of 64, so a "
+         "small numerics change there (hidden 2560, Flash-Next, runs as without)."},
     {.key = "XEN_MOE_GU_SPLIT", .label = "Expert gate_up: split threads at 512 columns", .group = Group::numerics, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
      .brief = "qwen38, W4A16 routed experts at 512 columns per card (Qwen4-35B-A3B on one card): the prompt's block gate_up runs the gate "

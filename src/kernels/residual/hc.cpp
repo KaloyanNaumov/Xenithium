@@ -9,6 +9,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -242,9 +243,19 @@ HcEvents hc_mixer_rows(sycl::queue &q, const HcShape &s, int m, HcState &st, con
   return e;
 }
 
+// hc_fused.cpp: the same launch in ESIMD, 16 columns an item (XEN_QWEN4_HC_ESIMD=1; b-line f7577af5)
+sycl::event hc_sum_silu_esimd(sycl::queue &q, const HcShape &s, int m, int n, int ks, const float *partials, const float *scale, float *lora,
+                              hc_bf16 *out);
+bool hc_esimd_on() {
+  static const bool on = util::env_starts_with_one("XEN_QWEN4_HC_ESIMD");
+  return on;
+}
+
 // pf_splitk_sum + hc_silu in one launch (the same operations per element: bit-identical).
 sycl::event hc_sum_silu(sycl::queue &q, const HcShape &s, int m, int n, int ks, const float *partials, const float *scale, float *lora,
                         hc_bf16 *out) {
+  if (hc_esimd_on() && n % 16 == 0 && s.lowrank % 16 == 0 && s.streams == 4)
+    return hc_sum_silu_esimd(q, s, m, n, ks, partials, scale, lora, out);
   const int R = s.lowrank, S = s.streams;
   const size_t pstride = static_cast<size_t>(m) * n;
   return q.parallel_for<HcSumSilu>(sycl::range<1>(static_cast<size_t>(m) * n), [=](sycl::id<1> id) {
