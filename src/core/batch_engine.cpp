@@ -172,6 +172,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
       std::fprintf(stderr, "engine: KV offloading to the file-system tier on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
                    cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records, static_cast<long long>(cfg_.kv_spill_min_tokens));
     const std::string idx_path = spill_idx_path();  // "": the CPU tier alone keeps nothing across a restart
+    if (!idx_path.empty()) idx_flush_.start(idx_path);  // index.bin is written on its own thread, never on the scheduler's
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
     if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
       std::fprintf(stderr, "engine: KV offload index %s belongs to another model or configuration; dropping the index and sweeping the old records\n",
@@ -283,7 +284,19 @@ BatchEngine::~BatchEngine() {
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
-    spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
+    // the final index (with the slots just flushed): written here, on this thread, with no time cap; the scheduler has
+    // stopped, so nobody waits for it. A write the flusher thread still has in flight is older and is never renamed over
+    // this one (b-line d7b34aa1: abandoning it after a few seconds of a busy disk lost the flushed slots on restart).
+    if (idx_flush_.started()) {
+      const auto ti = clock::now();
+      std::string idx_err;
+      const bool idx_ok = idx_flush_.finish(spill_idx_.serialize_index(m_.spill_model_tag()), &idx_err);
+      const double idx_s = dsec(clock::now() - ti).count();
+      if (!idx_ok)
+        std::fprintf(stderr, "engine: KV offload index at shutdown: write failed (%s); index.bin keeps the last index written\n", idx_err.c_str());
+      else if (idx_s >= 1.0)
+        std::fprintf(stderr, "engine: KV offload index written at shutdown in %.1f s\n", idx_s);
+    }
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: KV offload shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed, dsec(clock::now() - t0).count(),
                    timed_out ? " (20 s cap reached)" : "");
@@ -842,6 +855,7 @@ Stats BatchEngine::stats() const {
   s.loop_s = loop_clock_.read();
   if (tower_) s.tower = tower_->view();
   s.kv_offload = kv_info_;  // static; the warm-up's reset of stats_ does not touch it
+  s.spill_index_write_failures = idx_flush_.failures();  // counted on the index writer's thread
   {
     const int mode = store_mode_.load(std::memory_order_relaxed);
     s.store_policy = mode == kStoreFast ? "fast" : mode == kStoreAhead ? "ahead" : "evict";
@@ -2599,7 +2613,9 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   }
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
   if (cfg_.kv_cpu_tier) tier2_prune_gone();
-  if (save_idx) spill_idx_.save_index(spill_idx_path(), m_.spill_model_tag());
+  // written by the flusher thread, not here: the scheduler only copies the index (b-line 4d9607b2: the fsync on this
+  // thread held every user 1-9 s on a busy disk)
+  if (save_idx && idx_flush_.started()) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));
   {
     // the time the scheduler spent on this save: with the image copied by the model's worker, the planning and the snapshot; the
     // copy's own wall time is the model's line ("off the engine thread") and KvOffloadIo::save_wall_s

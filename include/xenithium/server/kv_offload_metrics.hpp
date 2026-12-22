@@ -250,6 +250,9 @@ inline void append_kv_offload_metrics(std::string &s, const core::Stats &st, con
     metric("xenithium:kv_offload_fs_read_queue_records", "gauge", "Records being read ahead, or read ahead and not yet used, by the file-system tier now.",
            static_cast<double>(io.read_queue_records));
     metric("xenithium:kv_offload_fs_read_staged_bytes", "gauge", "Staging bytes the read-ahead holds now.", static_cast<double>(io.read_staged_bytes));
+    metric("xenithium:kv_offload_fs_index_write_failures_total", "counter",
+           "Writes of the file-system tier's index (index.bin, on its own thread) that failed; the file keeps the last index written.",
+           static_cast<double>(st.spill_index_write_failures));
   }
   metric("xenithium:kv_offload_index_moved_total", "counter",
          "Reloads whose record had moved in the index between its choice and its reload (found again by its id).",

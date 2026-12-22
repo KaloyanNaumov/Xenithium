@@ -141,6 +141,7 @@ core::Stats sample_stats() {
   st.spill_bytes = 123456;
   st.spill_evictions = 5;
   st.spill_index_moved = 1;
+  st.spill_index_write_failures = 2;
   st.store_policy = "ahead";  // the store policy: what it is, what it copied, what it left alone, what eviction found
   st.store_after_requests = 2;
   st.store_copies_ahead = 5;
@@ -220,6 +221,7 @@ int main() {
       {"xenithium:kv_offload_fs_write_staged_bytes", "gauge"},
       {"xenithium:kv_offload_fs_read_queue_records", "gauge"},
       {"xenithium:kv_offload_fs_read_staged_bytes", "gauge"},
+      {"xenithium:kv_offload_fs_index_write_failures_total", "counter"},
       {"xenithium:kv_offload_index_moved_total", "counter"},
       {"xenithium:kv_store_policy_info", "gauge"},
       {"xenithium:kv_offload_store_copies_total", "counter"},
@@ -261,7 +263,8 @@ int main() {
              val("xenithium:kv_offload_fs_read_queue_records") == 2 && val("xenithium:kv_offload_fs_read_staged_bytes") == 2000000,
          "the writers' and readers' queue gauges");
   expect(val("vllm:external_prefix_cache_queries_total") == 9000 && val("vllm:external_prefix_cache_hits_total") == 4096, "external prefix cache tokens");
-  expect(val("xenithium:kv_offload_fs_bytes") == 123456 && val("xenithium:kv_offload_fs_evictions_total") == 5 && val("xenithium:kv_offload_index_moved_total") == 1,
+  expect(val("xenithium:kv_offload_fs_bytes") == 123456 && val("xenithium:kv_offload_fs_evictions_total") == 5 && val("xenithium:kv_offload_index_moved_total") == 1 &&
+             val("xenithium:kv_offload_fs_index_write_failures_total") == 2,
          "the engine's own series");
 
   // the CPU tier's gauges divide by the pool's slots (4096): usage = (64 + 32) / 4096, resident = 1024 / 4096

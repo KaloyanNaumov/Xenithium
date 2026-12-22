@@ -341,6 +341,8 @@ struct Stats {
   // reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote and
   // trimmed records: the index's places move; the reload goes by the record's id, so this is a diagnostic, not an error)
   uint64_t spill_index_moved = 0;
+  // writes of the file-system tier's index (index.bin, on its own thread) that failed: the file kept the last index written
+  uint64_t spill_index_write_failures = 0;
   // Thinking budget: reasoning blocks the engine closed early (a request's budget ran out, or its max_tokens left no room
   // for the close and an answer); each forced its closing string into the request's output.
   uint64_t thinking_cuts = 0;

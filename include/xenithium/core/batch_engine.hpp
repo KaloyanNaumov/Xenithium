@@ -1111,6 +1111,7 @@ class BatchEngine final : public Engine {
   bool spill_on_ = false;
   KvOffloadInfo kv_info_;  // BatchConfig::kv_offload_info once the tier is on (Stats::kv_offload)
   model::KvSpillIndex spill_idx_;
+  model::KvSpillIndexFlusher idx_flush_;  // index.bin is written on this thread, never fsynced on the scheduler's (file-system tier only)
   // The state a slot gives up goes to the tier: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and output).
