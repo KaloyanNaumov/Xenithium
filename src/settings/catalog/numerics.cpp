@@ -582,6 +582,14 @@ constexpr Setting kEntries[] = {
          "Gives (more): + prompt reading speed.\n"
          "Takes (more): - VRAM for the attention's partial results of that many rows (allocated before the KV pool).\n"
          "Output: identical at any value."},
+    {.key = "XEN_MOE_GU_SPLIT", .label = "Expert gate_up: split threads at 512 columns", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
+     .brief = "qwen38, W4A16 routed experts at 512 columns per card (Qwen4-35B-A3B on one card): the prompt's block gate_up runs the gate "
+         "tile and the up tile on their own threads (128 GRF, twice the threads) instead of one thread per tile pair. On only with the "
+         "value `1`; off by default. From b-line (glorysdj, 024988eb).\n"
+         "\n"
+         "Gives: + prompt speed of the experts on one card (b-line's measure, not ours). Two and four cards (256 and 160 columns) run as without.\n"
+         "Output: the same bits as the pair kernel (each column's DPAS chain, scale and rounding kept; `xenithium-test-moe` compares them)."},
 };
 
 }  // namespace

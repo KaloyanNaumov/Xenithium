@@ -1016,7 +1016,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     // the work-group-per-block kernels when the caller gave the block list
     const bool blocks = sc.blk && sc.blk_n && moe_rows_blk_shape(s);
     const int max_blks = moe_rows_max_blks(s, m);
-    ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
+    const bool split = blocks && !sc.gu_pair && moe_rows_gate_up_split_shape(s);  // XEN_MOE_GU_SPLIT (b-line 024988eb)
+    ev.gate_up = split    ? moe_rows_gate_up_blk_split(q, s, max_blks, xe, ws, sc)
+                 : blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc)
+                          : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
     if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
     const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
     ev.down = blocks                ? moe_rows_down_blk(q, s, max_blks, ws, sc)

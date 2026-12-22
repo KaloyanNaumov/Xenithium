@@ -579,6 +579,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // the W4A16 and FP8 routed experts by 32-row block (moe_rows_gu.cpp, moe_rows_fp8_blk.cpp)
         mr.blk = static_cast<int32_t *>(dev(pz.moe_blk));
         mr.blk_n = static_cast<int32_t *>(dev(pz.moe_blk_n));
+        // the block gate_up at 512 columns per card: the pair kernel unless XEN_MOE_GU_SPLIT=1 (b-line 024988eb; the same bits)
+        mr.gu_pair = !util::env_starts_with_one("XEN_MOE_GU_SPLIT");
         mr.h = static_cast<bf16 *>(dev(pz.moe_h));
         mr.y = static_cast<k::moe_bf16 *>(dev(pz.moe_y));
         mr.sgu = static_cast<float *>(dev(pz.moe_sgu));
