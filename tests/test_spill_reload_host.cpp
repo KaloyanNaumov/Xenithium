@@ -778,7 +778,7 @@ void test_async_inflight() {
 // requests' worth, 3 Tier-2 records. Every answer must be the reference answer.
 // Returns whether the run covered what it is for (preemptions and Tier-2 reloads both happened): the schedule depends on
 // thread timing, so main() runs it again (another seed, up to 3 times) when it did not; every run's answers are checked.
-bool test_soak(int attempt, bool async = false, const char *policy = "evict") {
+bool test_soak(int attempt, bool async = false, const char *policy = "evict", int after = 2) {
   const std::string pol = policy;
   TmpDir dir;
   const int slots = 4;
@@ -786,6 +786,7 @@ bool test_soak(int attempt, bool async = false, const char *policy = "evict") {
   if (async) fm.set_async(true, 3);  // every image in flight for 3 loops, its pages held back and returned 128 tokens a loop
   core::BatchConfig bc = cfg(dir.path, 3);
   bc.store_policy = pol;  // evict: today's copy at eviction and preemption; fast: none; ahead: a copy of a parked sequence from its 2nd request
+  bc.store_after_requests = after;  // (ahead) from its `after`-th request
   core::BatchEngine e(fm, bc);
   Collect sink;
   e.start(&sink);
@@ -937,8 +938,8 @@ bool test_soak(int attempt, bool async = false, const char *policy = "evict") {
   }
   const bool covered = pol == "fast" ? st.preemptions > 0 && st.evictions_without_copy > 3 && st.prefix_hits > 0
                                       : st.preemptions > 0 && st.spill_saves > 3 && st.spill_restores > 0 && st.prefix_hits + st.external_prefix_hits > 0;
-  std::printf("[%s] soak %s%s (run %d): %llu preemptions, %llu Tier-2 saves, %llu reloads, %llu RAM prefix-cache tokens\n", covered ? "PASS" : "INFO", policy,
-              async ? " (async saves)" : "", attempt + 1, static_cast<unsigned long long>(st.preemptions), static_cast<unsigned long long>(st.spill_saves),
+  std::printf("[%s] soak %s%s%s (run %d): %llu preemptions, %llu Tier-2 saves, %llu reloads, %llu RAM prefix-cache tokens\n", covered ? "PASS" : "INFO", policy,
+              pol == "ahead" ? (" N=" + std::to_string(after)).c_str() : "", async ? " (async saves)" : "", attempt + 1, static_cast<unsigned long long>(st.preemptions), static_cast<unsigned long long>(st.spill_saves),
               static_cast<unsigned long long>(st.spill_restores), static_cast<unsigned long long>(st.prefix_hits));
   return covered;
 }
@@ -1196,7 +1197,11 @@ int main() {
     bool covered_fast = false, covered_ahead = false;
     for (int attempt = 0; attempt < 3 && !covered_fast; ++attempt) covered_fast = test_soak(attempt, false, "fast");
     expect(covered_fast, "soak fast: preemptions and evictions happened with no copy at all (up to 3 runs)");
-    for (int attempt = 0; attempt < 3 && !covered_ahead; ++attempt) covered_ahead = test_soak(attempt, true, "ahead");
+    // ahead with N = 1: every parked sequence is copied, so evictions under pressure leave records the next turn reloads.
+    // With N = 2 the soak's 2 to 5 turn conversations make 1 to 3 copies a run, and a reload needs one of those few
+    // sequences evicted before its next turn: it rarely happens (0 of 60 runs on the line), so the coverage could not hold.
+    // N = 2 itself is covered by store one-shot / store ahead second request above.
+    for (int attempt = 0; attempt < 3 && !covered_ahead; ++attempt) covered_ahead = test_soak(attempt, true, "ahead", 1);
     expect(covered_ahead, "soak ahead: preemptions, write-ahead copies and reloads happened with the copies off the engine thread (up to 3 runs)");
   } catch (const std::exception &ex) {
     std::printf("[FAIL] exception: %s\n", ex.what());
