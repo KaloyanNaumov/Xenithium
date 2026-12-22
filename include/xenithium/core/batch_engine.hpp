@@ -858,8 +858,10 @@ class BatchEngine final : public Engine {
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues). `forced`: the engine's own
-  // token (a thinking close) rather than the model's pick, so the request's stop tokens do not end it.
-  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false);
+  // token (a thinking close) rather than the model's pick, so the request's stop tokens do not end it. `itl_out`: when
+  // set, the request's inter-token gap goes there instead of into itl_add_ (spec_step's walks run on the sampling pool;
+  // the engine thread merges their slots after the walks). The engine thread's own callers leave it null.
+  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false, double *itl_out = nullptr);
   // ---- the thinking budget (BatchConfig::thinking_budget) ----
   // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
   // nothing to inject, so every request runs as if it had no budget.
