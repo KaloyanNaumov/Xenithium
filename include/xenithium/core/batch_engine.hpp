@@ -61,6 +61,7 @@
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
+#include "xenithium/core/constraint_budget.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
 
@@ -512,6 +513,10 @@ struct BatchConfig {
   // there that the grammar allows takes its place (StepModel::draft_cands, best first) and the drafts after it are
   // checked as before. Lossless: they are drafts, checked like any other.
   bool grammar_draft_pick = true;
+  // The time a request's output constraint may take to match (core/constraint_budget.hpp): past it the request ends with
+  // an error (an optional constraint, the server's tool-call grammar, stops constraining and the request goes on), so one
+  // slow grammar cannot hold every step of the batch. Off by default (per_token 0).
+  MatchBudget grammar_match{};
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's

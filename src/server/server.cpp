@@ -828,7 +828,8 @@ struct Server::Impl final : core::EventSink {
         const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
         xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
         if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
-        if (xvocab && !cfg.grammar_check.empty()) checker = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{});
+        if (xvocab && !cfg.grammar_check.empty())
+          checker = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{.mask = cfg.grammar_match});
       }
       if (!xvocab) return {.spec = nullptr, .err = xvocab_err};
       xv = xvocab;

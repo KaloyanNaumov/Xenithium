@@ -31,6 +31,7 @@
 #include "socket_probe.hpp"
 #include "xenithium/util/image.hpp"
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/constraint_budget.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/server/messages.hpp"
@@ -2117,6 +2118,178 @@ void test_constraint_failure() {
   }
 }
 
+// A constraint whose calls take a set time: allowed() sleeps mask_ms and allows tokens 10, 20 and 30 (vocab 64), accept()
+// sleeps accept_ms. With wait_left it first waits (as for a thinking chat's </think>) through that many tokens, at once.
+// Calls and accepted tokens are counted in a shared record, copies included.
+struct SlowConstraint final : core::TokenConstraint {
+  struct Record {
+    std::atomic<int> calls{0};
+    std::vector<int32_t> accepted;
+  };
+  SlowConstraint(std::chrono::milliseconds mask, std::chrono::milliseconds acc, std::shared_ptr<Record> rec) : mask_ms(mask), accept_ms(acc), rec(std::move(rec)) {
+    bits[0] = (uint64_t{1} << 10) | (uint64_t{1} << 20) | (uint64_t{1} << 30);
+  }
+  const uint64_t *allowed() override {
+    ++rec->calls;
+    std::this_thread::sleep_for(mask_ms);
+    return bits.data();
+  }
+  void accept(int32_t t) override {
+    ++rec->calls;
+    rec->accepted.push_back(t);
+    if (wait_left > 0) {
+      --wait_left;
+      return;
+    }
+    std::this_thread::sleep_for(accept_ms);
+  }
+  int32_t waiting_for() const override { return wait_left > 0 ? kAwaited : -1; }
+  std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<SlowConstraint>(*this); }
+  static constexpr int32_t kAwaited = 63;  // any token id: the engine is not involved where it waits
+  std::chrono::milliseconds mask_ms, accept_ms;
+  std::shared_ptr<Record> rec;
+  std::array<uint64_t, 1> bits{};
+  int wait_left = 0;
+};
+struct SlowSpec final : core::ConstraintSpec {
+  std::chrono::milliseconds mask_ms{0}, accept_ms{0};
+  int wait_tokens = 0;
+  std::shared_ptr<SlowConstraint::Record> rec = std::make_shared<SlowConstraint::Record>();
+  std::unique_ptr<core::TokenConstraint> start() const override {
+    auto c = std::make_unique<SlowConstraint>(mask_ms, accept_ms, rec);
+    c->wait_left = wait_tokens;
+    return c;
+  }
+};
+
+// core::budget_constraint on its own: under the bound it passes every call through; past it it fails with the time,
+// the tokens and the bound, and calls the inner constraint no more; copies charge the request's account; off = inner.
+void test_match_budget() {
+  using namespace std::chrono_literals;
+  const core::MatchBudget budget{.per_token = 2ms, .allowance = 20ms};
+  {
+    SlowSpec fast;
+    auto c = core::budget_constraint(fast.start(), budget);
+    for (int i = 0; i < 50; ++i) c->accept(10);
+    const uint64_t *m = c->allowed();
+    expect(!c->failed() && m && (m[0] >> 20 & 1) && fast.rec->accepted.size() == 50, "match budget: a fast constraint passes every call through");
+  }
+  {
+    SlowSpec slow;
+    slow.accept_ms = 8ms;
+    auto c = core::budget_constraint(slow.start(), budget);
+    int accepted = 0;
+    for (; accepted < 50 && !c->failed(); ++accepted) c->accept(10);
+    const int calls = slow.rec->calls.load();
+    const uint64_t *m = c->allowed();
+    c->accept(20);
+    std::vector<int32_t> forced{1};
+    c->forced(forced, 4);
+    const std::string why = c->failure();
+    expect(c->failed() && accepted >= 1 && accepted <= 6 && slow.rec->calls.load() == calls && !m && !c->clone() && forced.empty() &&
+               c->waiting_for() == -1 && c->try_accept(3) && why.find("tokens, more than this server allows (20 ms + 2 ms per token") != std::string::npos,
+           "match budget: past allowance + per token it fails after " + std::to_string(accepted) + " tokens and calls the grammar no more (" + why + ")");
+  }
+  {
+    SlowSpec thinking;  // 100 tokens of reasoning first, then a slow grammar: the reasoning earns it no time
+    thinking.wait_tokens = 100;
+    thinking.accept_ms = 8ms;
+    auto c = core::budget_constraint(thinking.start(), budget);
+    int accepted = 0;
+    for (; accepted < 200 && !c->failed(); ++accepted) c->accept(10);
+    expect(c->failed() && accepted > 100 && accepted <= 106,
+           "match budget: tokens before the constraint starts earn no time (failed at token " + std::to_string(accepted) + " of which 100 waited)");
+  }
+  {
+    SlowSpec slow;
+    slow.mask_ms = 8ms;
+    auto c = core::budget_constraint(slow.start(), budget);
+    for (int i = 0; i < 6 && !c->failed(); ++i) {
+      auto copy = c->clone();  // the drafts' rows: masks on copies
+      if (copy) (void)copy->allowed();
+    }
+    expect(c->failed(), "match budget: the time its copies take counts against the request");
+  }
+  {
+    SlowSpec any;
+    auto inner = any.start();
+    const core::TokenConstraint *raw = inner.get();
+    expect(core::budget_constraint(std::move(inner), core::MatchBudget{}).get() == raw, "match budget: off, the constraint is returned as it was");
+  }
+}
+
+// core::probe_match walks the middle allowed token, times each mask, stops at its step count, its time or a walk's end.
+void test_probe_match() {
+  using namespace std::chrono_literals;
+  SlowSpec spec;
+  spec.mask_ms = 3ms;
+  const core::MatchProbe p = core::probe_match(spec, 64, 5, 2000ms);
+  const bool middle = spec.rec->accepted.size() == 5 && std::all_of(spec.rec->accepted.begin(), spec.rec->accepted.end(), [](int32_t t) { return t == 20; });
+  expect(p.masks == 5 && p.median_mask >= 3ms && p.median_mask < 100ms && middle,
+         "match probe: 5 masks of 3 ms, the middle allowed token each step (median " + std::to_string(p.median_mask.count()) + " us)");
+  SlowSpec slow;
+  slow.mask_ms = 50ms;
+  const core::MatchProbe q = core::probe_match(slow, 64, 100, 120ms);
+  expect(q.masks >= 2 && q.masks <= 4 && q.median_mask >= 50ms, "match probe: the walk stops at its time (" + std::to_string(q.masks) + " masks)");
+  const core::MatchProbe none = core::probe_match(FailingSpec{}, 64, 5, 2000ms);  // no mask: one call, the walk ends
+  expect(none.masks == 1, "match probe: a constraint with no mask ends the walk after one call");
+}
+
+// A request whose grammar takes long to match ends with the bound's error after a few tokens; one beside it with a fast
+// grammar, and one whose slow grammar is optional (the server's tool-call grammar), run to max_tokens.
+void test_match_budget_engine() {
+  using namespace std::chrono_literals;
+  struct Sink final : core::EventSink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<uint64_t, int> n;
+    std::map<uint64_t, core::Finish> fin;
+    std::map<uint64_t, std::string> err;
+    void on_events(const core::Event *evs, size_t count) override {
+      std::lock_guard<std::mutex> lk(mu);
+      for (size_t i = 0; i < count; ++i) {
+        n[evs[i].id] += evs[i].n;
+        if (evs[i].finish != core::Finish::none) fin[evs[i].id] = evs[i].finish, err[evs[i].id] = evs[i].error;
+      }
+      cv.notify_all();
+    }
+  };
+  for (const int depth : {0, 3}) {
+    FakeModel fm(4, 4096, 16, 4096);
+    fm.rows_max = 16;
+    fm.rich = true;
+    fm.depth = depth;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.grammar_match = {.per_token = 2ms, .allowance = 30ms};
+    core::BatchEngine e(fm, bc);
+    Sink c;
+    e.start(&c);
+    // 1: a client's slow grammar; 2: the same, optional; 3: a client's fast one (a spec each: their records are their own)
+    std::array<std::shared_ptr<SlowSpec>, 3> specs{std::make_shared<SlowSpec>(), std::make_shared<SlowSpec>(), std::make_shared<SlowSpec>()};
+    specs[0]->accept_ms = specs[1]->accept_ms = 10ms;
+    for (uint64_t id = 1; id <= 3; ++id) {
+      core::SamplingParams p;
+      p.temperature = 0.0f;
+      p.max_tokens = 30;
+      p.ignore_eos = true;
+      p.constraint = specs[id - 1];
+      p.constraint_optional = id == 2;
+      e.submit(id, prompt_of(40 + static_cast<int>(id), 12), p);
+    }
+    {
+      std::unique_lock<std::mutex> lk(c.mu);
+      c.cv.wait_for(lk, std::chrono::seconds(30), [&] { return c.fin.size() == 3; });
+    }
+    e.stop();
+    const bool cut = c.fin[1] == core::Finish::error && c.n[1] >= 2 && c.n[1] < 30 && c.err[1].find("structured output: matching the requested format took") == 0;
+    const bool rest = c.fin[2] == core::Finish::length && c.n[2] == 30 && c.fin[3] == core::Finish::length && c.n[3] == 30 && c.err[3].empty();
+    expect(c.fin.size() == 3 && cut && rest, "match budget in the engine: a slow grammar ends after " + std::to_string(c.n[1]) +
+                                                 " tokens with the bound's error, an optional one and a fast one run on (depth " + std::to_string(depth) + "; " + c.err[1] + ")");
+  }
+}
+
 void test_jump_forward() {
   const int V = 4096;
   auto run = [&](int depth, bool tree, int cand_T, bool jf) {
@@ -2281,7 +2454,8 @@ void test_spec_cache() {
          "spec cache: once it is done the others compile, and it is cached");
 }
 
-// The grammar checker's child, played by a shell: answers, the time limit, the memory limit, a child that dies or cannot start.
+// The grammar checker's child, played by a shell: answers, the time limit, the memory limit, the mask time limit, a child that
+// dies or cannot start.
 void test_grammar_checker() {
   using xenithium::server::GrammarChecker;
   using Outcome = GrammarChecker::Outcome;
@@ -2290,6 +2464,7 @@ void test_grammar_checker() {
   const std::string child =
       "echo ready; while read kind n; do s=$(head -c $n); case $s in "
       "good) echo '{\"ok\":true}';; pid) echo \"{\\\"ok\\\":false,\\\"err\\\":\\\"$$\\\"}\";; slow) exec sleep 60;; "
+      "slowmatch) echo '{\"ok\":true,\"mask_us\":50000}';; fastmatch) echo '{\"ok\":true,\"mask_us\":1000}';; "
       "big) head -c 300000000 /dev/zero | tail -c 300000000 >/dev/null && echo '{\"ok\":true}' || exit 1;; die) exit 1;; "
       "*) echo \"{\\\"ok\\\":false,\\\"err\\\":\\\"$kind $n\\\"}\";; esac; done";
   GrammarChecker c({"/bin/sh", "-c", child}, {.compile = 2s, .start = 5s, .memory_bytes = uint64_t{100} << 20});
@@ -2306,6 +2481,13 @@ void test_grammar_checker() {
   const auto big = c.check("regex", "big"), die = c.check("regex", "die"), then = c.check("regex", "good");
   expect(big.outcome == Outcome::refused && die.outcome == Outcome::refused && then.outcome == Outcome::ok,
          "grammar checker: one past the memory limit or that ends the child is refused, the next is served (" + big.err + ")");
+  // the child's median mask time against Limits::mask (0: not checked)
+  GrammarChecker timed({"/bin/sh", "-c", child}, {.compile = 2s, .start = 5s, .mask = 20ms});
+  const auto slow_match = timed.check("regex", "slowmatch"), fast_match = timed.check("regex", "fastmatch"), unchecked = c.check("regex", "slowmatch");
+  expect(slow_match.outcome == Outcome::refused && slow_match.err.find("takes 50 ms per token") != std::string::npos &&
+             slow_match.err.find("(20 ms, XEN_GRAMMAR_MATCH_MS)") != std::string::npos && fast_match.outcome == Outcome::ok &&
+             unchecked.outcome == Outcome::ok,
+         "grammar checker: a source whose masks take longer than the limit is refused (" + slow_match.err + "), a faster one and an unchecked limit pass");
   GrammarChecker none({"/nonexistent/checker"}, {}), mute({"/bin/sh", "-c", "echo no tokenizer; exit 1"}, {.compile = 1s, .start = 5s});
   const auto n = none.check("regex", "a"), m = mute.check("regex", "a");
   expect(n.outcome == Outcome::unavailable && m.outcome == Outcome::unavailable && m.err.find("no tokenizer") != std::string::npos,
@@ -9225,6 +9407,9 @@ int main() {
   test_masked_cands();
   test_masked_trees();
   test_constraint_failure();
+  test_match_budget();
+  test_probe_match();
+  test_match_budget_engine();
   test_jump_forward();
   test_grammar_checker();
   test_spec_cache();

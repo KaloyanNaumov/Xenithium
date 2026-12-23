@@ -65,7 +65,8 @@ if(XENITHIUM_XGRAMMAR)
   set_source_files_properties(text/xgrammar_constraint.cpp PROPERTIES COMPILE_DEFINITIONS XENITHIUM_HAVE_XGRAMMAR=1)
 endif()
 
-add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
+add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp
+            core/constraint_budget.cpp server/http.cpp server/server.cpp
             server/placeholder_literals.cpp server/responses.cpp server/messages.cpp  # /v1/responses, /v1/messages
             server/spec_cache.cpp server/grammar_checker.cpp
             server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp  # the console's /xenithium/v1 endpoints

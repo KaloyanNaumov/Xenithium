@@ -15,7 +15,7 @@ add_dependencies(xenithium-server xenithium-build-rev)
 
 # Compiles a client's grammar in a process the server can stop (server/grammar_checker.hpp); the server runs it from
 # its own directory.
-xenithium_tool(xenithium-grammar-check HOST SOURCES grammar_check/main.cpp LIBS xenithium_text)
+xenithium_tool(xenithium-grammar-check HOST SOURCES grammar_check/main.cpp LIBS xenithium_serve)
 add_dependencies(xenithium-server xenithium-grammar-check)
 
 # Checkpoint catalog, arch validation and the byte budget.

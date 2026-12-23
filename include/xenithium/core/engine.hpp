@@ -53,6 +53,8 @@ class TokenConstraint {
   // The constraint stopped constraining (its grammar library failed, or a token it does not allow was accepted): the
   // rest of the output may not follow the format. The engine ends the request with an error (SamplingParams::constraint_optional).
   virtual bool failed() const { return false; }
+  // Why it failed, in words for the client's error (failed() true); empty = no reason beyond the failure itself.
+  virtual std::string failure() const { return {}; }
   // The tokens the grammar forces next (jump-forward), at most max, without changing the state: a continuation no
   // other output may take before it, split into the longest allowed tokens. Empty = none (or not known). The engine
   // only proposes them as drafts: a different tokenization of the same text by the model is a rejected draft.

@@ -178,6 +178,9 @@ struct Config {
   // The program that compiles a client's grammar before the server does (server/grammar_checker.hpp), with its model
   // arguments; the server adds the vocabulary's. Empty: not checked.
   std::vector<std::string> grammar_check;
+  // The grammar check refuses a source whose masks take longer than this to match (GrammarChecker::Limits::mask);
+  // 0 = not checked. The engine bounds the matching of the requests it serves by the same time per token.
+  std::chrono::milliseconds grammar_match{0};
   std::vector<int32_t> eos_ids;
   // Threads that parse, render and tokenize generation requests, so a long prompt or a
   // first grammar compile does not stall the loop's streams. 0 = on the loop thread. Requests with image or video

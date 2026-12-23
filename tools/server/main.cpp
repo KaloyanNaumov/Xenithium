@@ -198,6 +198,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lookup_deep = o.lookup_deep != 0;
   bc.jump_forward = o.jump_forward != 0;
   bc.grammar_draft_pick = o.grammar_draft_pick != 0;
+  bc.grammar_match.per_token = std::chrono::milliseconds(o.grammar_match_ms);
   bc.conf_rows = o.conf_rows != 0;
   return bc;
 }
@@ -372,6 +373,7 @@ int server_main(int argc, char **argv) {
                  *scfg.thinking ? "on" : "off");
   scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
   scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
+  scfg.grammar_match = std::chrono::milliseconds(o.grammar_match_ms);
   scfg.eos_ids = eos;
   if (text::xgrammar_available()) {
     std::error_code ec;

@@ -23,6 +23,25 @@ namespace {
 
 constexpr size_t kMaxLine = 1 << 16;  // an answer: a verdict and one error message
 
+using Outcome = GrammarChecker::Outcome;
+using Verdict = GrammarChecker::Verdict;
+
+// The child's answer, {"ok":true,"mask_us":N} or {"ok":false,"err":"..."}: a compiled source whose median mask
+// (core::probe_match) is past mask_limit is refused as well. An answer without mask_us (no mask taken) passes.
+Verdict verdict_of(const json::Value &answer, std::chrono::milliseconds mask_limit) {
+  const json::Value *ok = answer.get("ok");
+  if (!ok || !ok->is_bool() || !ok->b) {
+    const std::string *err = answer.get_string("err");
+    return {Outcome::refused, err ? *err : std::string("invalid")};
+  }
+  const json::Value *us = answer.get("mask_us");
+  const auto mask = std::chrono::microseconds(us && us->is_int() && us->num > 0 ? static_cast<int64_t>(us->num) : 0);
+  if (mask_limit.count() > 0 && mask > mask_limit)
+    return {Outcome::refused, "matching it takes " + std::to_string(mask.count() / 1000) + " ms per token, more than this server allows (" +
+                                  std::to_string(mask_limit.count()) + " ms, XEN_GRAMMAR_MATCH_MS); a simpler pattern or grammar matches faster"};
+  return {Outcome::ok, {}};
+}
+
 // What the child needs to load its libraries; the server's own environment may hold tokens.
 std::vector<std::string> child_environment() {
   std::vector<std::string> env;
@@ -135,7 +154,7 @@ GrammarChecker::Verdict GrammarChecker::check(const std::string &kind, const std
   }
   if (io != Io::done) {
     stop();
-    if (io == Io::timeout) return {Outcome::refused, "takes longer than " + std::to_string(limits_.compile.count()) + " ms to compile"};
+    if (io == Io::timeout) return {Outcome::refused, "takes longer than " + std::to_string(limits_.compile.count()) + " ms to compile and try"};
     return {Outcome::refused, "the grammar compiler stopped on it (it may need more than " + std::to_string(limits_.memory_bytes >> 20) + " MiB)"};
   }
   json::Value v;
@@ -143,10 +162,7 @@ GrammarChecker::Verdict GrammarChecker::check(const std::string &kind, const std
     stop();
     return {Outcome::unavailable, "the grammar checker's answer cannot be read"};
   }
-  const json::Value *ok = v.get("ok");
-  if (ok && ok->is_bool() && ok->b) return {Outcome::ok, {}};
-  const std::string *err = v.get_string("err");
-  return {Outcome::refused, err ? *err : std::string("invalid")};
+  return verdict_of(v, limits_.mask);
 }
 
 }  // namespace xenithium::server

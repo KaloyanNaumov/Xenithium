@@ -183,6 +183,11 @@ struct Options {
   int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
   int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
   std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
+  // The most ms a request's grammar may take to match per generated token (core::BatchConfig::grammar_match) and per mask
+  // in the grammar check (server::Config::grammar_match); 0 = no bound. The default is of the order of a decode step on
+  // the cards (13-17 ms measured on Qwen3.8 Flash-Next, four B70, 1-4 streams), which a grammar past it adds again to
+  // every step of the batch.
+  int grammar_match_ms = 20;
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

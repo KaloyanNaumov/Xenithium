@@ -1,8 +1,10 @@
 // Compiles grammars for the server, one after the other, in a process the server can kill (server/grammar_checker.hpp).
 //   xenithium-grammar-check --model DIR --vocab N --eos ID,ID --markup ID,ID
 // stdin: "KIND BYTES\n" and that many bytes of source; stdout: "ready" once set up, then one JSON line per source,
-// {"ok":true} or {"ok":false,"err":"..."}. Ends when stdin does.
+// {"ok":true,"mask_us":N} (N: the median time of a few of its masks, core::probe_match; absent when none was taken) or
+// {"ok":false,"err":"..."}. Ends when stdin does.
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
@@ -13,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/core/constraint_budget.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/json.hpp"
@@ -36,15 +39,25 @@ std::optional<text::XgrammarKind> kind_of(std::string_view name) {
   return std::nullopt;
 }
 
-std::string answer(const text::XgrammarVocab &vocab, const std::string &kind, const std::string &source) {
+// The masks the matching probe times (core::probe_match): a median of 8 is not one slow first mask (a cache filling),
+// and the walk stops after 2 s, well inside the server's compile limit (GrammarChecker::Limits::compile, 5 s).
+constexpr int kProbeMasks = 8;
+constexpr std::chrono::milliseconds kProbeWalk{2000};
+
+std::string answer(const text::XgrammarVocab &vocab, int64_t vocab_size, const std::string &kind, const std::string &source) {
   std::string err;
   const auto k = kind_of(kind);
-  const bool ok = k && text::compile_xgrammar_constraint(vocab, *k, source, -1, err);
+  const auto spec = k ? text::compile_xgrammar_constraint(vocab, *k, source, -1, err) : nullptr;
   if (!k) err = "unknown kind " + kind;
   if (err.find("bad_alloc") != std::string::npos) err = "needs more memory than a grammar may take";
   json::Value v = json::Value::object();
-  v.set("ok", json::Value::boolean(ok));
-  if (!ok) v.set("err", json::Value::string(err));
+  v.set("ok", json::Value::boolean(spec != nullptr));
+  if (spec) {
+    const core::MatchProbe p = core::probe_match(*spec, vocab_size, kProbeMasks, kProbeWalk);
+    if (p.masks > 0) v.set("mask_us", json::Value::integer(p.median_mask.count()));
+  } else {
+    v.set("err", json::Value::string(err));
+  }
   return json::dump(v);
 }
 
@@ -64,14 +77,15 @@ int main(int argc, char **argv) {
   text::Tokenizer tok;
   std::string err;
   if (!tok.load(model, err)) return std::cout << "tokenizer: " << err << std::endl, 1;
-  const auto vocab = text::XgrammarVocab::build(tok, vocab_size > 0 ? vocab_size : tok.vocab_size(), ids_of(eos), ids_of(markup), err);
+  const int64_t model_vocab = vocab_size > 0 ? vocab_size : tok.vocab_size();
+  const auto vocab = text::XgrammarVocab::build(tok, model_vocab, ids_of(eos), ids_of(markup), err);
   if (!vocab) return std::cout << err << std::endl, 1;
   std::cout << "ready" << std::endl;
   std::string kind, source;
   for (size_t bytes = 0; std::cin >> kind >> bytes && std::cin.get() == '\n';) {
     source.resize(bytes);
     if (!std::cin.read(source.data(), static_cast<std::streamsize>(bytes))) return 1;
-    std::cout << answer(*vocab, kind, source) << std::endl;
+    std::cout << answer(*vocab, model_vocab, kind, source) << std::endl;
   }
   return 0;
 }

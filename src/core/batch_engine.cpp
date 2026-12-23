@@ -544,7 +544,9 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
   ++r.generated;
   r.next = tok;
   if (r.constraint && !r.params.constraint_optional && r.constraint->failed()) {
-    ev.error = "structured output: the constraint failed during the request; the output may not follow the requested format";
+    const std::string why = r.constraint->failure();
+    ev.error = why.empty() ? "structured output: the constraint failed during the request; the output may not follow the requested format"
+                           : "structured output: " + why;
     return Finish::error;
   }
   if (is_stop(r, tok)) {
@@ -2797,7 +2799,7 @@ void BatchEngine::loop() {
           r->sampler = std::make_unique<Sampler>(r->params, r->prompt, m_.couples_filtered());
         }
       }
-      if (r->params.constraint) r->constraint = r->params.constraint->start();
+      if (r->params.constraint) r->constraint = budget_constraint(r->params.constraint->start(), cfg_.grammar_match);
       if (r->params.prompt_logprobs >= 0) {
         r->prompt_lps.resize(r->prompt.size());
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
