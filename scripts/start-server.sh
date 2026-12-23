@@ -14,9 +14,10 @@ if [[ -n "${SERVE_ENV:-}" && ! -f "$env_file" ]]; then
 fi
 [[ -f "$env_file" ]] || env_file=""
 [[ -x build/xenithium-server ]] || { echo "start-server: build/xenithium-server missing; run scripts/build-host.sh xenithium-server" >&2; exit 1; }
-# the server resolves the settings, also for a dry run, so it needs its libraries (oneAPI's runtime, oneDNN) from a
-# caller without the toolchain environment too (the container's health check, a plain shell)
-[[ ":${LD_LIBRARY_PATH:-}:" == *oneapi* ]] || source scripts/oneapi-env.sh
+# the server resolves the settings, also for a dry run, so it needs its libraries (oneAPI's runtime, oneDNN) from any
+# caller (the container's health check, a plain shell); set up every time, so a caller with another oneAPI in its
+# environment still runs the server on the one it is built and tested with (~0.2 s)
+source scripts/oneapi-env.sh
 server=(./build/xenithium-server --settings "$env_file")
 if [[ "${SERVE_DRY_RUN:-0}" == 1 ]]; then exec "${server[@]}" --print-command "$@"; fi
 # SERVE_PLAN=1: the load's memory plan as JSON (VRAM per card, pinned host RAM, KV tokens, hot experts, what will not
