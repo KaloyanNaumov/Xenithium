@@ -11,6 +11,7 @@
 
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 
@@ -40,8 +41,11 @@ q::Config flash_next(int act_bits) {
   return c;
 }
 
-q::ModelOptions opts(const std::string &cpu, bool exchange, int a8) {
+// The options for a load on `cards` cards: the routed experts' spans are the equal split (what serving takes without
+// --tp-split), as ModelOptions::expert_spans asks of whoever builds the options.
+q::ModelOptions opts(const std::string &cpu, bool exchange, int a8, int cards = 2) {
   q::ModelOptions o;
+  o.expert_spans = q::expert_spans(flash_next(16), cards);
   o.moe_cpu.mode = cpu;
   o.exchange = exchange;
   o.decode_moe_a8 = a8;  // -1 = by the checkpoint's act_bits
@@ -100,9 +104,10 @@ void w4a16_still_exclusive() {
 
 void refusals_name_themselves() {
   // TP4: 160 columns per card come in 32-column quarters
-  const std::string tp4 = q::moe_cpu_static_refusal(flash_next(16), opts("auto", true, 0), 4);
+  const q::ModelOptions four = opts("auto", true, 0, 4);
+  const std::string tp4 = q::moe_cpu_static_refusal(flash_next(16), four, 4);
   CHECK(has(tp4, "TP4") && has(tp4, "32-column"), "TP4: \"%s\"", tp4.c_str());
-  CHECK(!q::moe_cpu_wanted(flash_next(16), opts("auto", true, 0), 4) && q::cold_bytes(flash_next(16), opts("auto", true, 0), 4).spare_blobs > 0,
+  CHECK(!q::moe_cpu_wanted(flash_next(16), four, 4) && q::cold_bytes(flash_next(16), four, 4).spare_blobs > 0,
         "TP4: a refused CPU path keeps the exchange's spares");
   // 8-bit experts
   q::Config i8 = flash_next(16);

@@ -1237,7 +1237,12 @@ void test_app(const std::string &root) {
   }
   expect(app.values().at("XEN_PORT") == "8000" && app.values().at("XEN_SLOTS") == "4", "a model without a settings file starts from the defaults (moe-a's port and slots stay in its file)");
   expect(app.values().at("XEN_SERVED_NAME") == "dense-b", "switching the model retakes the served name from its folder name");
-  expect(has(s, "KV pool") && has(s, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+  // The settings list is longer than the screen, so the first page shows the capacity rows; the drafter row sits further
+  // down and is found by the filter (cleared again by Esc, as above).
+  expect(has(s, "KV pool"), "qwen35 settings shown after the switch");
+  s = run({ch('/'), ch('d'), ch('r'), ch('a'), ch('f'), ch('t'), ch('e'), ch('r'), Key::of(Key::Enter)});
+  expect(has(s, "Checkpoint drafter"), "qwen35 settings shown after the switch: the checkpoint drafter row");
+  s = run({Key::of(Key::Esc)});
   expect(!has(app.preview(), "--hot-rank"), "a qwen38-only setting is left at its default (no --hot-rank) for qwen35");
   // The DFlash drafter is picked, not typed: Enter lists the DFlash 2 checkpoints under the models directory.
   s = run({ch('/'), ch('f'), ch('l'), ch('a'), Key::of(Key::Enter), Key::of(Key::Enter)});
