@@ -600,10 +600,11 @@ class Backend final : public serve::Backend {
 
   // The step and drafter graphs of these bound buckets for every key recorded so far, recorded ahead without running.
   // Bucket by bucket, ascending, while the tighter card keeps kGraphVramFloorGiB free: the graphs hold VRAM outside the
-  // placement budget. Buckets past the floor record on first use.
+  // placement budget. Buckets past the floor record on first use. The floor is checked before a bucket, whose graphs
+  // took up to 0.12 GiB (Qwen4-35B-A3B, one card): twice the graph room, so the room is still free after the last one.
   void record_buckets_ahead(std::span<const int64_t> buckets) {
     if (buckets.empty()) return;
-    constexpr double kGraphVramFloorGiB = 0.125;
+    constexpr double kGraphVramFloorGiB = 2 * kGraphRoomMiB / 1024;
     Model &m = *model_;
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);

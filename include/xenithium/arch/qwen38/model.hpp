@@ -75,8 +75,10 @@ inline constexpr int kPfLpRows = 512;
 inline constexpr int kExpertReadAhead = 8;
 inline constexpr int kDenseReadAhead = 16;
 inline constexpr int kExpertPackThreads = 8;
-// The VRAM a first-use graph recording keeps free on the tighter card (graph_room)
-inline constexpr double kGraphRoomMiB = 64;
+// The VRAM a first-use graph recording keeps free on the tighter card (graph_room). Serving takes VRAM beside the graphs
+// too (66-74 MiB measured on one card with image requests, graphs off), and a graph allocates again at its first replay,
+// where a refusal ends the server: the room holds both.
+inline constexpr double kGraphRoomMiB = 128;
 // Below the room a new graph first costs kGraphRoomEvict others, so the driver's pool gains a graph's memory of slack
 // per recording, until the population is kGraphKeepNum / kGraphKeepDen of what it was when the room ran out (at least
 // kGraphKeepMin); from there it is held: one out per new graph.
