@@ -17,6 +17,8 @@
 //     stream), and every token the model is fed that is not its own pick is one of the injected closing tokens;
 //   a stop token inside the closing string does not end the request (the engine's own token is not the model's pick);
 //   a request's own budget (vLLM's `thinking_token_budget`) acts with no engine-wide budget set, and 0 is a budget;
+//   a constrained request (json_object, a schema, a forced tool call's array; the real grammar over a byte vocabulary) is cut
+//     too, with and without drafts: its close ends at the block's end token and the document that follows is whole;
 //   the settings: the catalog's entries (--thinking-budget, --thinking-budget-table, --thinking-end-str) default off,
 //     bind their fields and refuse a negative budget.
 // No GPU, no checkpoint, no network: everything runs on a scripted model in memory.
@@ -36,6 +38,10 @@
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/check.hpp"
+#include "xenithium/server/thinking_budget.hpp"
+#include "xenithium/text/json_constraint.hpp"
+#include "xenithium/text/tokenizer.hpp"
+#include "byte_tokenizer.hpp"
 
 namespace core = xenithium::core;
 
@@ -461,6 +467,157 @@ void test_own_budget_without_engine_default() {
   expect(unset.out == repeated(kReason, 20) && unset.cuts == 0, "no own budget, engine budget 0: untouched");
 }
 
+// ---- a constrained request ----------------------------------------------------------------------------------------------
+
+namespace bt = byte_tokenizer;
+namespace text = xenithium::text;
+
+// Speaks bytes: it reasons ('r') for `reason` tokens (never closing its block when that is out of reach), and after the block's end
+// token it writes `doc`, then the EOS. What follows the end token moves it along the document, so a stray token there shows.
+class SpeakModel final : public core::StepModel {
+ public:
+  SpeakModel(std::string doc, int reason, int depth) : doc_(std::move(doc)), reason_(reason), depth_(depth) {}
+  int slots() const override { return 1; }
+  int64_t capacity() const override { return 4096; }
+  int64_t vocab() const override { return bt::kVocab; }
+  int max_rows() const override { return 8; }
+  int prefill_chunk() const override { return 512; }
+  int draft_depth(int) const override { return depth_; }
+  void begin(int) override { hist_.clear(); }
+  void prefill(int, const int32_t *t, int n, int32_t) override {
+    hist_.insert(hist_.end(), t, t + n);
+    plen_ = hist_.size();
+  }
+  int32_t prefill_pick() override { return pick(hist_); }
+  void prefill_logits(std::vector<float> &row) override { rows_ = {pick(hist_)}, logits(1, row); }
+  void step(const std::vector<int> &, const int32_t *t) override {
+    hist_.push_back(t[0]);
+    rows_ = {pick(hist_)};
+  }
+  void picks(int rows, int32_t *out) override { std::copy_n(rows_.begin(), rows, out); }
+  void logits(int rows, std::vector<float> &out) override {
+    out.assign(static_cast<size_t>(rows) * bt::kVocab, 0.0f);
+    for (size_t i = 0; i < static_cast<size_t>(rows); ++i) out[i * bt::kVocab + static_cast<size_t>(rows_.at(i))] = 30.0f;
+  }
+  std::vector<int32_t> first_drafts(int, int32_t first, int d, int) override { return chain(first, d); }
+  void verify(const std::vector<core::StepModel::SpecSeg> &segs) override {
+    seg_.assign(segs.at(0).tokens, segs.at(0).tokens + segs.at(0).rows);
+    max_rows_ = std::max(max_rows_, segs.at(0).rows);
+    rows_.clear();
+    auto h = hist_;
+    for (int32_t t : seg_) h.push_back(t), rows_.push_back(pick(h));
+  }
+  std::vector<std::vector<int32_t>> accept(const std::vector<core::StepModel::SpecAccept> &a) override {
+    hist_.insert(hist_.end(), seg_.begin(), seg_.begin() + a.at(0).n);
+    return {a[0].depth > 0 ? chain(a[0].next[a[0].n - 1], a[0].depth) : std::vector<int32_t>{}};
+  }
+  int max_rows_ = 0;  // the most rows a verify carried
+
+ private:
+  int32_t pick(const std::vector<int32_t> &h) const {
+    const auto end = std::find(h.begin() + static_cast<std::ptrdiff_t>(plen_), h.end(), bt::kThinkEnd);
+    if (end == h.end()) return static_cast<int>(h.size() - plen_) < reason_ ? 'r' : bt::kThinkEnd;
+    const size_t at = static_cast<size_t>(h.end() - end) - 1;
+    return at < doc_.size() ? static_cast<unsigned char>(doc_[at]) : bt::kEos;
+  }
+  std::vector<int32_t> chain(int32_t last, int d) const {
+    std::vector<int32_t> out;
+    auto h = hist_;
+    h.push_back(last);
+    for (int i = 0; i < d; ++i) out.push_back(pick(h)), h.push_back(out.back());
+    return out;
+  }
+  std::string doc_;
+  int reason_, depth_;
+  size_t plen_ = 0;
+  std::vector<int32_t> hist_, rows_, seg_;
+};
+
+void test_constrained() {
+  const std::string dir = bt::write_tokenizer_dir("thinking-budget");
+  text::Tokenizer tok;
+  std::string err;
+  const bool loaded = tok.load(dir, err);
+  std::filesystem::remove_all(dir);
+  expect(loaded, "constrained: the byte tokenizer loads " + err);
+  if (!loaded) return;
+  const auto vocab = text::ConstraintVocab::build(tok, bt::kVocab, {bt::kEos});
+  const std::vector<int32_t> close = tok.encode(xenithium::server::kDefaultThinkingEnd);
+  const std::string sentence = "\n\nI have thought enough; time to answer.\n";
+  const struct {
+    const char *name, *schema, *doc;
+  } kinds[] = {
+      {"json_object", R"({"type":"object"})", R"({"n": 32})"},
+      {"json_schema", R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})", R"({"city": "Paris"})"},
+      // tool_choice "required" / a named function: the array of calls the server compiles from the request's tools
+      {"forced tool call", R"({"type":"array","minItems":1,"items":{"type":"object","anyOf":[{"properties":{"name":{"type":"string","enum":["find"]},"parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}},"required":["name","parameters"]}]}})",
+       R"([{"name": "find", "parameters": {"q": "x"}}])"},
+  };
+  const struct {
+    const char *name;
+    int budget, max_tokens, reason, reasoned;  // reasoned: the reasoning tokens before the close
+    bool cut;
+  } cases[] = {
+      {"budget 5", 5, 200, 1 << 20, 5, true},
+      {"budget 0", 0, 200, 1 << 20, 0, true},
+      // the close (the sentence and the end token) and kThinkingHeadroom tokens are kept of max_tokens
+      {"budget 500, max_tokens 100", 500, 100, 1 << 20, -1, true},
+      {"budget 9, the model closes at 3", 9, 200, 3, 3, false},
+      {"no budget, the model closes at 3", -1, 200, 3, 3, false},
+  };
+  for (const auto &k : kinds) {
+    xenithium::json::Value schema;
+    xenithium::json::parse(k.schema, schema);
+    const auto spec = text::compile_json_constraint(schema, false, vocab, bt::kThinkEnd, err);
+    expect(spec != nullptr, std::string("constrained, ") + k.name + ": the schema compiles " + err);
+    if (!spec) continue;
+    for (const auto &c : cases)
+      for (int depth : {0, 3})
+        for (float temperature : {0.0f, 0.7f}) {
+          SpeakModel m(k.doc, c.reason, depth);
+          core::BatchConfig bc;
+          bc.eos_ids = {bt::kEos};
+          bc.log_interval_s = 0;
+          bc.adaptive_depth = false;
+          bc.thinking_close = close;
+          bc.thinking_end = bt::kThinkEnd;
+          core::BatchEngine e(m, bc);
+          Collect sink;
+          e.start(&sink);
+          core::SamplingParams p;
+          p.temperature = temperature;
+          p.has_seed = true;
+          p.seed = 1;
+          p.max_tokens = c.max_tokens;
+          p.reasoning_open = true;
+          p.thinking_budget = c.budget;
+          p.constraint = spec;
+          e.submit(1, gate_prompt(9), p);
+          const bool ran = sink.wait();
+          e.stop();
+          std::string out;
+          for (int32_t t : sink.toks) out += t == bt::kThinkEnd ? "</think>" : t < 256 ? std::string(1, static_cast<char>(t)) : "";
+          std::string shown;
+          xenithium::json::write_string(out, shown);
+          const size_t doc_len = std::string(k.doc).size();
+          const std::string label = std::string("constrained, ") + k.name + ", " + c.name + (depth ? ", drafts" : "") + (temperature > 0 ? ", sampled" : "");
+          const auto w = text::walk_constraint(*spec, sink.toks);
+          expect(w.first_rejected < 0, label + ": every token is one the grammar offered (first refused " + std::to_string(w.first_rejected) + ")");
+          expect(e.stats().thinking_cuts == (c.cut ? 1u : 0u), label + ": " + (c.cut ? "one cut" : "no cut"));
+          expect(depth == 0 || m.max_rows_ > 1, label + ": drafts ran (" + std::to_string(m.max_rows_) + " rows)");
+          if (c.reasoned >= 0) {
+            const std::string want = std::string(static_cast<size_t>(c.reasoned), 'r') + (c.cut ? sentence : "") + "</think>" + k.doc;
+            expect(ran && sink.fin == core::Finish::stop && out == want, label + ": the close ends at </think> and the document is whole (" + shown + ")");
+          } else {  // max_tokens keeps kThinkingHeadroom tokens for the answer: a document that fits is whole, a longer one is begun
+            const std::string answer = out.substr(std::min(out.size(), out.find("</think>") + 8));
+            expect(ran && out.find(sentence + "</think>") != std::string::npos && answer.size() >= std::min<size_t>(doc_len, core::BatchConfig::kThinkingHeadroom) &&
+                       std::string(k.doc).compare(0, answer.size(), answer) == 0,
+                   label + ": the block closes in time for an answer (" + answer + ")");
+          }
+        }
+  }
+}
+
 // ---- the settings ---------------------------------------------------------------------------------------------------------
 
 namespace st = xenithium::settings;
@@ -517,6 +674,7 @@ int main() {
     test_drafts_clear_on_cut();
     test_kv_state_consistent();
     test_forced_close_is_not_a_stop();
+    test_constrained();
     test_options();
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

@@ -96,7 +96,8 @@ constexpr Setting kEntries[] = {
          "leave the answer empty. A request that closes its own block first is never touched. `xenithium:thinking_cuts_total` counts the cuts.\n"
          "Gives: + a reasoning loop cannot eat `max_tokens` and leave an empty answer.\n"
          "Takes: - a cut reasoning block: the answer follows from what was thought so far.\n"
-         "Note: requests with structured output (`response_format`, `guided_choice`) are not cut."},
+         "Note: requests with structured output (`response_format`, `guided_choice`, a forced tool call) are cut too; their close ends at `</think>`, "
+         "where the grammar starts."},
     {.key = "XEN_THINKING_BUDGET_TABLE", .flag = "--thinking-budget-table", .label = "Thinking budget per effort", .group = Group::sampling,
      .kind = Kind::text, .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::thinking_budget_table>(), .value_hint = "EFFORT=N,...",
      .brief = "Reasoning-token budgets by the `reasoning_effort` a request sends, as `effort=tokens` pairs: `minimal=512,low=1024,medium=4096,high=8192,"

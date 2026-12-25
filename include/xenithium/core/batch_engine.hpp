@@ -679,8 +679,9 @@ struct BatchConfig {
   // inside the close and leave the answer empty: fewer than thinking_close.size() + kThinkingHeadroom tokens of `max_tokens`
   // left. A request that closes its own block first (it emits thinking_end) is never touched. thinking_budget is the budget
   // of a request that names none (0 = none: such a request is not touched and the engine decodes exactly as before). With
-  // neither a closing string nor the block's end token there is nothing to inject and no request is cut. Not implemented
-  // yet: a request with a structured-output constraint should close with the bare thinking_end token only (it is left alone).
+  // neither a closing string nor the block's end token there is nothing to inject and no request is cut. A
+  // request with a structured-output constraint (response_format, a guided_* field, a forced tool call) is cut the same way, and
+  // its close ends at thinking_end: its grammar starts right after that token and takes no whitespace first.
   int thinking_budget = 0;
   std::vector<int32_t> thinking_close;  // --thinking-end-str encoded with the checkpoint's tokenizer (empty = no cut)
   int32_t thinking_end = -1;            // the id of "</think>" (the block's own end; -1: the tokenizer has no such token)
@@ -876,10 +877,10 @@ class BatchEngine final : public Engine {
   // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
   // nothing to inject, so every request runs as if it had no budget.
   bool think_on() const { return cfg_.thinking_end >= 0 || !cfg_.thinking_close.empty(); }
-  // The request's reasoning block is still the engine's to close (a thinking request with a budget, no close armed,
-  // no constraint that would have to swallow the injected tokens).
+  // The request's reasoning block is still the engine's to close (a thinking request with a budget, no close armed;
+  // a constrained one needs the block's end token, where its grammar starts).
   bool think_open(const Req &r) const {
-    return think_on() && r.params.reasoning_open && r.think_left >= 0 && r.think_force.empty() && !r.constraint;
+    return think_on() && r.params.reasoning_open && r.think_left >= 0 && r.think_force.empty() && (!r.constraint || cfg_.thinking_end >= 0);
   }
   // The close is armed: its tokens go out one per step in place of the model's picks.
   bool think_pending(const Req &r) const { return !r.think_force.empty(); }
