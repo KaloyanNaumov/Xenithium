@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/math.hpp>
@@ -1215,24 +1218,28 @@ sycl::event sdpa_gather(sycl::queue &q, const GqaShape &s, const GqaCache &c, in
 
 class SdpaGateK;
 // attn_fa's finish on o (f16): attn = bf16(bf16(o) x bf16(1 / (1 + exp(-bf16(gate))))); two (row, head) blocks of 256 per
-// item, every load of a block first
+// item, every load of a block first. The block indices are 32-bit: with 64-bit ones IGC 2.44.5 turned the unrolled
+// loop's bound test into a saturating 64-bit add, which the GPU ISA does not have, and the device link failed.
 sycl::event sdpa_gate(sycl::queue &q, int m, int hq, const half *o, const float *y, int ldy, bf16 *attn) {
   constexpr int NB = 2;
   const size_t blocks = static_cast<size_t>(m) * hq, items = (blocks + NB - 1) / NB;
+  if (blocks + NB > std::numeric_limits<uint32_t>::max())
+    throw std::invalid_argument("sdpa_gate: " + std::to_string(blocks) + " (row, head) blocks, past the kernel's 32-bit block index");
+  const auto blocks32 = static_cast<uint32_t>(blocks), hq32 = static_cast<uint32_t>(hq);
   return q.parallel_for<SdpaGateK>(sycl::nd_range<1>((items + 15) / 16 * 16, 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const size_t id = it.get_global_id(0);
+    const auto id = static_cast<uint32_t>(it.get_global_id(0));
 #pragma unroll
     for (int b = 0; b < NB; ++b) {
-      const size_t rh = id * NB + b;
-      if (rh >= blocks) return;
-      const size_t row = rh / hq;
-      const int hh = static_cast<int>(rh % hq);
-      const esimd::simd<half, kD> ov = esimd::block_load<half, kD>(o + rh * kD);
-      const esimd::simd<float, kD> gv = esimd::block_load<float, kD>(y + row * ldy + static_cast<size_t>(hh) * 2 * kD + kD);
+      const uint32_t rh = id * NB + b;
+      if (rh >= blocks32) return;
+      const uint32_t row = rh / hq32;
+      const int hh = static_cast<int>(rh % hq32);
+      const esimd::simd<half, kD> ov = esimd::block_load<half, kD>(o + static_cast<size_t>(rh) * kD);
+      const esimd::simd<float, kD> gv = esimd::block_load<float, kD>(y + static_cast<size_t>(row) * ldy + static_cast<size_t>(hh) * 2 * kD + kD);
       const esimd::simd<float, kD> a = esimd::simd<bf16, kD>(esimd::simd<float, kD>(ov));
       const esimd::simd<float, kD> gt = esimd::simd<bf16, kD>(gv);
       const esimd::simd<float, kD> sg = esimd::simd<bf16, kD>(esimd::simd<float, kD>(1.f) / (esimd::simd<float, kD>(1.f) + esimd::exp(-gt)));
-      esimd::block_store<bf16, kD>(attn + rh * kD, esimd::simd<bf16, kD>(a * sg));
+      esimd::block_store<bf16, kD>(attn + static_cast<size_t>(rh) * kD, esimd::simd<bf16, kD>(a * sg));
     }
   });
 }
