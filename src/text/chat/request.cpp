@@ -162,14 +162,14 @@ bool fail(std::string &err, std::string msg) {
 // order (refusal / thinking parts become text). Media is a 400, except image_url parts when the server has image input
 // (images): they become image parts (kImagePart; the server decodes the URLs in the same order).
 bool content_parts(const Value &m, const std::string &role, const std::string &where, Message &out, bool images,
-                   std::string &err) {
+                   std::string &err, bool muse_media) {
   auto add_image = [&](const Value &p, const std::string &pw) {
     const Value *iu = p.get("image_url");
     const std::string *url = iu && iu->is_string() ? &iu->str : iu && iu->is_object() ? iu->get_string("url") : nullptr;
     if (!url) return fail(err, pw + ".image_url: Field required (an object with a url)");
     if (role == "system") return fail(err, "System message cannot contain images.");
     out.image.resize(out.parts.size(), 0);
-    out.parts.emplace_back(kImagePart);
+    out.parts.emplace_back(muse_media ? kMuseImagePart : kImagePart);
     out.image.push_back(1);
     return true;
   };
@@ -179,7 +179,7 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
     if (!url) return fail(err, pw + ".video_url: Field required (an object with a url)");
     if (role == "system") return fail(err, "System message cannot contain videos.");
     out.image.resize(out.parts.size(), 0);
-    out.parts.emplace_back(kVideoPart);
+    out.parts.emplace_back(muse_media ? kMuseVideoPart : kVideoPart);
     out.image.push_back(2);
     return true;
   };
@@ -344,7 +344,7 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
     if (!role) return fail(err, where + ".role: Field required (string)");
     Message msg;
     msg.role = *role;
-    if (!content_parts(m, *role, where, msg, o.images, err)) return false;
+    if (!content_parts(m, *role, where, msg, o.images, err, o.muse_media)) return false;
     if (!msg.image.empty()) msg.image.resize(msg.parts.size(), 0);
     if (*role == "assistant") {
       if (!tool_calls(m, where, msg, err)) return false;
@@ -355,7 +355,8 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
       if (r && !r->is_null()) msg.reasoning = r;
     } else if (*role == "tool") {
       // Tool results sent as text parts are joined with '\n' into one string (unless the format renders parts).
-      if (o.join_tool_parts) msg.parts.assign(1, msg.joined("\n"));
+      // Muse Jinja needs each media marker aligned with its original tool-result part.
+      if (o.join_tool_parts && !(o.muse_media && !msg.image.empty())) msg.parts.assign(1, msg.joined("\n"));
       if (const Value *id = m.get("tool_call_id"); id && !id->is_null()) msg.tool_call_id = id;
     }
     developer |= *role == "developer";

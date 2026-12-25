@@ -126,6 +126,20 @@ inline esimd::simd<float, N> opaque(esimd::simd<float, N> v, uint32_t zero) SYCL
   return b.template bit_cast_view<float>();
 }
 
+// The four cards' fp32 partials summed in the mailbox's order, (p0 + p1) + (p2 + p3), operands by card index, each
+// pair's sum opaque; part(s) gives card s's partial and is called for s = 0, 1, 2, 3 in turn. The partials are four
+// named values, never an array written under a runtime `s == card` test in an unrolled loop: IGC 2.40.14 built that
+// form into wrong owner sums (the moe gate's owner-sum checks failed with it, and pass with this one).
+template <int N, class Part>
+inline esimd::simd<float, N> sum_by_card(Part part, uint32_t zero) SYCL_ESIMD_FUNCTION {
+  static_assert(kWireCardsMax == 4, "sum_by_card adds exactly four cards' partials");
+  const esimd::simd<float, N> p0 = part(0);
+  const esimd::simd<float, N> p1 = part(1);
+  const esimd::simd<float, N> p2 = part(2);
+  const esimd::simd<float, N> p3 = part(3);
+  return opaque<N>(p0 + p1, zero) + opaque<N>(p2 + p3, zero);
+}
+
 // ---- a decode step's rows by owner (comm/wire.hpp) --------------------------------------------------------------------
 // Every card's inbox of one use and this card's index, resolved on the host.
 struct OwnerBoxes {
@@ -154,17 +168,12 @@ inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, in
     mail_send_words<N>(b.of[owner] + owner_sum_at(parity, b.card, own_row, n) + c0, acc.template bit_cast_view<uint32_t>().read(), empty, kNanWord);
     return false;
   }
-  esimd::simd<float, N> p[kWireCardsMax];
-#pragma unroll
-  for (int s = 0; s < kWireCardsMax; ++s) {
-    if (s == b.card) {
-      p[s] = acc;
-    } else {
-      esimd::simd<uint32_t, N> got = mail_take_words<N>(b.of[b.card] + owner_sum_at(parity, s, own_row, n) + c0, empty, wait_cycles, error, kNanWord);
-      p[s] = got.template bit_cast_view<float>().read();
-    }
-  }
-  acc = opaque<N>(p[0] + p[1], zero) + opaque<N>(p[2] + p[3], zero);
+  auto part = [&](int s) SYCL_ESIMD_FUNCTION {
+    if (s == b.card) return acc;
+    esimd::simd<uint32_t, N> got = mail_take_words<N>(b.of[b.card] + owner_sum_at(parity, s, own_row, n) + c0, empty, wait_cycles, error, kNanWord);
+    return esimd::simd<float, N>(got.template bit_cast_view<float>().read());
+  };
+  acc = sum_by_card<N>(part, zero);
   return true;
 }
 

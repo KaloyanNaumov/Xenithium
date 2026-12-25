@@ -2,26 +2,14 @@
 // items, the streaming state machine.
 #include "xenithium/server/responses.hpp"
 
-#include <random>
+#include "xenithium/util/random_hex.hpp"
+
 
 namespace xenithium::server::responses {
 
 namespace {
 
 using json::Value;
-
-std::string uuid_hex() {
-  thread_local std::mt19937_64 rng{std::random_device{}()};
-  static const char *hex = "0123456789abcdef";
-  std::string s(32, '0');
-  uint64_t bits = 0;
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (i % 16 == 0) bits = rng();
-    s[i] = hex[bits & 15];
-    bits >>= 4;
-  }
-  return s;
-}
 
 bool fail(std::string &err, std::string &param, std::string m, std::string p) {
   err = std::move(m);
@@ -40,7 +28,7 @@ const std::string *first_text(const Value &content) {
 
 }  // namespace
 
-bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) {
+bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param, std::vector<std::string> *left_out) {
   chat = Value::object();
   if (const Value *v = r.get("previous_response_id"); v && !v->is_null())
     return fail(err, param, "previous_response_id is not supported: this server stores no responses; send the whole conversation in input",
@@ -181,13 +169,23 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
   }
   chat.set("messages", std::move(messages));
 
+  bool no_tool_left = false;  // the request sent tools, none of them a function tool
   if (const Value *tools = r.get("tools"); tools && !tools->is_null()) {
     if (!tools->is_array()) return fail(err, param, "tools must be a list", "tools");
     Value out = Value::array();
-    for (const Value &t : tools->arr) {
-      const std::string *type = t.is_object() ? t.get_string("type") : nullptr;
-      if (!type || *type != "function")
-        return fail(err, param, "only function tools are supported (tool type '" + (type ? *type : std::string("?")) + "')", "tools");
+    for (size_t i = 0; i < tools->arr.size(); ++i) {
+      const Value &t = tools->arr[i];
+      const std::string where = "tools[" + std::to_string(i) + "]";
+      if (!t.is_object()) return fail(err, param, where + ": a tool must be an object", "tools");
+      const std::string *type = t.get_string("type");
+      if (!type || type->empty()) return fail(err, param, where + ": a tool needs a type", "tools");
+      // Left out of the prompt, not refused: some clients (Codex) send such tools with every request, beside the function
+      // tools they work with. This server has no hosted tools (web_search) to run, and the chat format has no form for
+      // the other kinds a client runs itself (namespace, custom).
+      if (*type != "function") {
+        if (left_out) left_out->push_back(*type);
+        continue;
+      }
       const std::string *name = t.get_string("name");
       if (!name) return fail(err, param, "a function tool needs a name", "tools");
       Value fn = Value::object();
@@ -198,9 +196,13 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
       ct.set("function", std::move(fn));
       out.push(std::move(ct));
     }
+    no_tool_left = out.arr.empty() && !tools->arr.empty();
     if (!out.arr.empty()) chat.set("tools", std::move(out));
   }
   if (const Value *tc = r.get("tool_choice"); tc && !tc->is_null()) {
+    // the chat path takes a forced call without tools as a plain answer: the client would wait for a call in vain
+    if (no_tool_left && (tc->is_object() || (tc->is_string() && tc->str == "required")))
+      return fail(err, param, "tool_choice asks for a tool call, but none of the request's tools is a function tool", "tool_choice");
     if (tc->is_string()) {
       chat.set("tool_choice", *tc);
     } else if (tc->is_object()) {
@@ -256,7 +258,8 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
   }
   for (const char *k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                         "repetition_penalty", "seed", "stop", "ignore_eos", "logit_bias", "parallel_tool_calls",
-                        "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens"})
+                        "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens",
+                        "tool_grammar", "constraint_in_prompt"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
 }
@@ -271,7 +274,7 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     Value parts = Value::array();
     parts.push(std::move(part));
     Value it = Value::object();
-    it.set("id", Value::string("rs_" + uuid_hex()));
+    it.set("id", Value::string("rs_" + util::random_hex(32)));
     it.set("summary", Value::array());
     it.set("type", Value::string("reasoning"));
     it.set("content", std::move(parts));
@@ -294,7 +297,7 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     Value parts = Value::array();
     parts.push(std::move(part));
     Value it = Value::object();
-    it.set("id", Value::string("msg_" + uuid_hex()));
+    it.set("id", Value::string("msg_" + util::random_hex(32)));
     it.set("content", std::move(parts));
     it.set("role", Value::string("assistant"));
     it.set("status", Value::string("completed"));
@@ -307,7 +310,7 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
     it.set("call_id", Value::string(c.call_id));
     it.set("name", Value::string(c.name));
     it.set("type", Value::string("function_call"));
-    it.set("id", Value::string("fc_" + uuid_hex()));
+    it.set("id", Value::string("fc_" + util::random_hex(32)));
     it.set("status", Value::string("completed"));
     out.push(std::move(it));
   }
@@ -399,7 +402,7 @@ void Stream::created(const Meta &m, std::string &sse) {
 
 void Stream::open(State s, std::string &sse) {
   st_ = s;
-  item_id_ = uuid_hex();
+  item_id_ = util::random_hex(32);
   text_.clear();
   Value ev = Value::object();
   ev.set("output_index", Value::integer(output_index_));
@@ -569,7 +572,7 @@ void Stream::content(std::string_view text, std::string_view lp_items, std::stri
 
 void Stream::tool_start(std::string_view name, int index, std::string &sse) {
   close(sse);
-  call_id_ = "call_" + uuid_hex();
+  call_id_ = "call_" + util::random_hex(32);
   name_ = std::string(name);
   tool_index_ = index;
   tool_delta_ = false;

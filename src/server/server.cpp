@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -39,25 +40,102 @@
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
+#include "xenithium/server/grammar_checker.hpp"
 #include "xenithium/server/local_caller.hpp"
+#include "xenithium/server/messages.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
+#include "xenithium/server/spec_cache.hpp"
 #include "xenithium/text/json_constraint.hpp"
+#include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/failure_backoff.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/random_hex.hpp"
 #include "xenithium/util/sha256.hpp"
 
 namespace xenithium::server {
 
 using json::Value;
 
+namespace detail {
+// The request's output constraint told to the model (XEN_CONSTRAINT_IN_PROMPT, or the request's constraint_in_prompt):
+// one line at the end of the last user message naming the schema / pattern / grammar / choices, as OpenAI's structured outputs show the model the
+// schema. Without it the model writes blind and the grammar corrects it token by token (field order, types, formats the
+// prompt never named). Empty: nothing to tell (no constraint, a structural tag).
+std::string constraint_note(const json::Value& schema, bool constrained, bool raw_choice, bool xg_on, int xg_kind, const std::string& xg_source) {
+  using Value = json::Value;
+  if (xg_on) {
+    switch (static_cast<text::XgrammarKind>(xg_kind)) {
+      case text::XgrammarKind::regex:
+        return "Answer with text that matches this regular expression exactly, and nothing else:\n" + xg_source;
+      case text::XgrammarKind::grammar:
+        return "Answer with text that follows this grammar exactly, and nothing else:\n" + xg_source;
+      case text::XgrammarKind::json_schema:
+        return "Answer with JSON that matches this JSON schema:\n" + xg_source;
+      case text::XgrammarKind::structural_tag:
+        return {};
+    }
+    return {};
+  }
+  if (!constrained) return {};
+  if (raw_choice) {
+    const Value* e = schema.get("enum");
+    if (!e || !e->is_array()) return {};
+    std::string s = "Answer with exactly one of these, and nothing else:";
+    for (const Value& v : e->arr) s += "\n" + (v.is_string() ? v.str : json::dump(v));
+    return s;
+  }
+  if (schema.obj.size() == 1 && schema.get_string("type") && *schema.get_string("type") == "object") return "Answer with a JSON object.";
+  return "Answer with JSON that matches this JSON schema:\n" + json::dump(schema);
+}
+
+// `messages` with the note added to the last user message (a string or text parts): everything before that message
+// renders as without the note, so a conversation's cached prefix survives a constrained turn (the note in the system
+// block changed the prompt from its first token). No user message: the system message, or a new one first.
+json::Value with_constraint_note(const json::Value& messages, const std::string& note) {
+  using Value = json::Value;
+  Value out = messages;
+  if (!out.is_array()) return out;
+  auto add = [&](Value& m) {
+    Value* c = m.get("content");
+    if (c && c->is_string()) {
+      c->str += (c->str.empty() ? "" : "\n\n") + note;
+      return true;
+    }
+    if (c && c->is_array()) {
+      Value part = Value::object();
+      part.set("type", Value::string("text"));
+      part.set("text", Value::string("\n\n" + note));
+      c->push(std::move(part));
+      return true;
+    }
+    return false;
+  };
+  for (size_t i = out.arr.size(); i-- > 0;)
+    if (out.arr[i].is_object())
+      if (const std::string* role = out.arr[i].get_string("role"); role && *role == "user") {
+        if (add(out.arr[i])) return out;
+        break;
+      }
+  if (!out.arr.empty() && out.arr[0].is_object())
+    if (const std::string* role = out.arr[0].get_string("role"); role && (*role == "system" || *role == "developer") && add(out.arr[0])) return out;
+  Value sys = Value::object();
+  sys.set("role", Value::string("system"));
+  sys.set("content", Value::string(note));
+  out.arr.insert(out.arr.begin(), std::move(sys));
+  return out;
+}
+
+}  // namespace detail
+
 namespace {
 
 constexpr size_t kMaxChoices = 128;  // OpenAI's `n` bound
+constexpr size_t kMaxGrammarBytes = 256 * 1024;  // a client's regex, grammar, structural tag or schema for xgrammar
 
 // The console's endpoints (docs/engine-endpoints.md): the events stream's tick interval (asked values are clamped),
 // its heartbeat, how many streams one server feeds; drain's deadline; a client name's length.
@@ -119,10 +197,14 @@ Peer peer_of(const sockaddr_storage &ss) {
   return {};
 }
 
-// The token of `Authorization: Bearer TOKEN`; empty without one.
+// The Anthropic Messages routes (their answers use the API's error envelope).
+bool messages_route(std::string_view path) { return path == "/v1/messages" || path == "/v1/messages/count_tokens"; }
+
+// The token of `Authorization: Bearer TOKEN` (or the Anthropic clients' `x-api-key: TOKEN`); empty without one.
 std::string_view bearer_of(const http::Request &req) {
   const std::string *h = req.header("authorization");
-  if (!h || !std::string_view(*h).starts_with(kBearer)) return {};
+  if (!h) return req.header("x-api-key") ? std::string_view(*req.header("x-api-key")) : std::string_view{};
+  if (!std::string_view(*h).starts_with(kBearer)) return {};
   return std::string_view(*h).substr(kBearer.size());
 }
 
@@ -155,21 +237,7 @@ std::optional<long long> query_int(std::string_view query, std::string_view key,
   return std::nullopt;
 }
 
-// `n` random hex digits from the kernel (getrandom). The ids name requests and tool calls; a seeded mt19937_64 can be
-// reconstructed from 312 of its outputs, so ids drawn from one would let a client predict the next ones.
-std::string random_hex(size_t n) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  std::string bytes((n + 1) / 2, '\0');
-  for (size_t got = 0; got < bytes.size();) {
-    const ssize_t r = ::getrandom(bytes.data() + got, bytes.size() - got, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r < 0) throw std::runtime_error(std::string("getrandom failed: ") + std::strerror(errno));
-    got += static_cast<size_t>(r);
-  }
-  std::string s(n, '0');
-  for (size_t i = 0; i < n; ++i) s[i] = kHex[(static_cast<unsigned char>(bytes[i / 2]) >> (i % 2 ? 4 : 0)) & 15];
-  return s;
-}
+using util::random_hex;
 
 void append_int(std::string& out, long long v) {
   char b[24];
@@ -184,11 +252,13 @@ struct ApiError {
   std::string type;
   std::string param;
   std::optional<long long> retry_after_s{};  // sent as Retry-After (a 429 or 503 that says when to come back)
+  bool anthropic = false;  // the answer to a /v1/messages request: the API's own error envelope
   ApiError(int s = 400, std::string m = {}, std::string t = "BadRequestError", std::string p = {})
       : status(s), message(std::move(m)), type(std::move(t)), param(std::move(p)) {}
 };
 
 std::string error_body(const ApiError& e) {
+  if (e.anthropic) return messages::error_body(e.status, e.message);
   std::string s = "{\"error\":{\"message\":";
   json::write_string(e.message, s);
   s += ",\"type\":";
@@ -271,11 +341,63 @@ bool read_logit_bias(const Value& r, int32_t vocab, std::unordered_map<int32_t, 
   return true;
 }
 
+// A structured output request xgrammar serves (xgrammar_constraint.hpp): its kind, its source text and the request
+// field it came from (for a 400).
+struct XgRequest {
+  bool on = false;
+  text::XgrammarKind kind = text::XgrammarKind::regex;
+  std::string source, param;
+  bool server_chosen = false;  // the server's own grammar (tool calls): one it cannot compile runs unconstrained
+  bool client_text = true;     // the source holds text a client wrote (SpecCache::Lane::single)
+};
+
 // `response_format` (OpenAI) and the guided_json / guided_choice extensions become a JSON schema
-// the decoded text must follow.
-bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw, ApiError& err) {
+// the decoded text must follow; guided_regex / guided_grammar, structured_outputs regex / grammar / structural_tag
+// and response_format structural_tag become an xgrammar request (`xg`).
+bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw, XgRequest& xg, ApiError& err) {
   have = false;
   raw = false;
+  xg = {};
+  // A schema or a choice list wins over every other field, as it did when it was the only kind served; two of the
+  // other kinds without one are refused, since one of them would be dropped silently.
+  const Value* so_kinds = r.get_object("structured_outputs");
+  const auto given = [](const Value* o, const char* k) {
+    const Value* v = o ? o->get(k) : nullptr;
+    return v && !v->is_null() && !(v->is_bool() && !v->b);
+  };
+  if (!given(&r, "guided_json") && !r.get_array("guided_choice") && !given(so_kinds, "json") && !given(so_kinds, "choice")) {
+    std::vector<std::string> kinds;
+    for (const char* k : {"guided_regex", "guided_grammar"})
+      if (given(&r, k)) kinds.push_back(k);
+    for (const char* k : {"regex", "grammar", "structural_tag", "json_object"})
+      if (given(so_kinds, k)) kinds.push_back(std::string("structured_outputs.") + k);
+    if (kinds.size() > 1) {
+      std::string list;
+      for (const auto& k : kinds) list += (list.empty() ? "" : ", ") + k;
+      err = {400, "only one kind of structured output per request (given: " + list + ")", "BadRequestError", kinds[1]};
+      return false;
+    }
+  }
+  auto take = [&](text::XgrammarKind kind, const Value& v, const char* param) {
+    if (v.is_string())
+      xg.source = v.str;
+    else if (kind == text::XgrammarKind::structural_tag && v.is_object())
+      xg.source = json::dump(v);
+    else {
+      err = {400, std::string(param) + (kind == text::XgrammarKind::structural_tag ? " must be an object or its JSON text" : " must be a string"),
+             "BadRequestError", param};
+      return false;
+    }
+    if (xg.source.empty()) {
+      err = {400, std::string(param) + " is empty", "BadRequestError", param};
+      return false;
+    }
+    xg.on = true;
+    xg.kind = kind;
+    xg.param = param;
+    have = true;
+    return true;
+  };
   if (const Value* g = r.get("guided_json"); g && !g->is_null()) {
     if (g->is_object()) {
       schema = *g;
@@ -310,25 +432,33 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     raw = true;  // guided_choice emits the choice text itself
     return true;
   }
-  if (const Value* so = r.get_object("structured_outputs")) {
+  if (const Value* so = so_kinds; so && (given(so, "json") || given(so, "choice") || (!given(&r, "guided_regex") && !given(&r, "guided_grammar")))) {
     if (const Value* j = so->get("json"); j && !j->is_null()) {
       Value pick = Value::object();
       pick.set("guided_json", *j);
-      return parse_response_format(pick, schema, have, raw, err);
+      return parse_response_format(pick, schema, have, raw, xg, err);
     }
     if (const Value* ch = so->get("choice"); ch && !ch->is_null()) {
       Value pick = Value::object();
       pick.set("guided_choice", *ch);
-      return parse_response_format(pick, schema, have, raw, err);
+      return parse_response_format(pick, schema, have, raw, xg, err);
     }
-    err = {400, "structured_outputs supports json and choice only", "BadRequestError", "structured_outputs"};
+    if (const Value* x = so->get("regex"); x && !x->is_null()) return take(text::XgrammarKind::regex, *x, "structured_outputs.regex");
+    if (const Value* x = so->get("grammar"); x && !x->is_null()) return take(text::XgrammarKind::grammar, *x, "structured_outputs.grammar");
+    if (const Value* x = so->get("structural_tag"); x && !x->is_null())
+      return take(text::XgrammarKind::structural_tag, *x, "structured_outputs.structural_tag");
+    if (const Value* x = so->get("json_object"); x && x->is_bool() && x->b) {
+      Value s = Value::object();
+      s.set("type", Value::string("object"));
+      schema = s;
+      have = true;
+      return true;
+    }
+    err = {400, "structured_outputs supports json, regex, choice, grammar, json_object and structural_tag", "BadRequestError", "structured_outputs"};
     return false;
   }
-  for (const char* k : {"guided_regex", "guided_grammar"})
-    if (const Value* v = r.get(k); v && !v->is_null()) {
-      err = {400, std::string(k) + " is not supported; use response_format or guided_json", "BadRequestError", k};
-      return false;
-    }
+  if (const Value* g = r.get("guided_regex"); g && !g->is_null()) return take(text::XgrammarKind::regex, *g, "guided_regex");
+  if (const Value* g = r.get("guided_grammar"); g && !g->is_null()) return take(text::XgrammarKind::grammar, *g, "guided_grammar");
   const Value* rf = r.get("response_format");
   if (!rf || rf->is_null()) return true;
   if (!rf->is_object()) {
@@ -364,7 +494,8 @@ bool parse_response_format(const Value& r, Value& schema, bool& have, bool& raw,
     have = true;
     return true;
   }
-  err = {400, "response_format.type must be text, json_object or json_schema", "BadRequestError", "response_format"};
+  if (*t == "structural_tag") return take(text::XgrammarKind::structural_tag, *rf, "response_format");
+  err = {400, "response_format.type must be text, json_object, json_schema or structural_tag", "BadRequestError", "response_format"};
   return false;
 }
 
@@ -515,6 +646,7 @@ struct Server::Impl final : core::EventSink {
     bool tool_parse_log = false;  // XEN_TOOL_PARSE_LOG=1 and the request has tools the parser returns
     size_t remaining = 0;
     bool expired = false;  // a choice waited past the queue deadline: the answer is a 503
+    std::string error;     // the first choice's engine error (a non-streamed answer's 500)
     // prompt_logprobs (an extension parameter): top alternatives per prompt
     // token (-1 = not asked), and its JSON list once the engine sent it (first choice's first event)
     int prompt_lp = -1;
@@ -529,7 +661,11 @@ struct Server::Impl final : core::EventSink {
     bool responses = false;
     responses::Meta meta;
     responses::Stream rstream;
-    std::string pending_lp;  // streaming: logprob entries not yet attached to an output_text delta
+    // A /v1/messages request (served as chat, written back as Anthropic content blocks / events)
+    bool anthropic = false;
+    messages::Stream mstream;
+    bool mstarted = false;  // message_start sent: on the first event, which brings the prompt's cache share
+    std::string pending_lp; // streaming: logprob entries not yet attached to an output_text delta
     // The console's views: who sent it (requests log), when (submit), the most context it may use, and whether its
     // streamed chunks say how each token was made ("xenithium": {"trace": true}).
     std::string client;
@@ -564,6 +700,8 @@ struct Server::Impl final : core::EventSink {
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
+    bool anthropic = false;   // POST /v1/messages (or /v1/messages/count_tokens)
+    bool count_only = false;  // /v1/messages/count_tokens: the prompt's token count, no generation
     std::string client;  // who sent it (Impl::client_of)
     bool trace = false;  // "xenithium": {"trace": true}
     // The body names an image or video part (mentions_media): the job takes a media lane (prepare_loop).
@@ -577,6 +715,9 @@ struct Server::Impl final : core::EventSink {
   core::Engine& engine;
   const text::Tokenizer& tok;
   const text::ChatFormat* chat_fmt;
+  // Muse's Jinja template can leave `content` empty while the final answer is the tail of the
+  // reasoning trace. Clients that only render `content` then look silent; lift the answer out.
+  bool muse_answer_fallback = false;
   int listen_fd = -1;
   int epfd = -1;
   int wake_fd = -1;
@@ -638,39 +779,97 @@ struct Server::Impl final : core::EventSink {
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
+    if (cfg.arch == "muse_glimmer") {
+      // The native parser needs the boundaries even when each delimiter is a special token.
+      // Never infer an answer from prose in a framed self message.
+      for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
+        if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+      muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
+    }
     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
     think_begin = tok.token_id("<think>");
-    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})  // special in Qwen4's vocabulary
+    if (think_begin < 0) think_begin = tok.token_id("[THINK]");
+    if (think_end < 0) think_end = tok.token_id("[/THINK]");
+    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>",
+                          "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
   // shared by schema text (and the token they start after), up to 64.
   std::shared_ptr<const text::ConstraintVocab> cvocab;
-  std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
+  SpecCache specs;  // the compiled constraints by kind, start and source
+  std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
   int32_t think_end = -1, think_begin = -1;
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
-  std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
-  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
-    std::lock_guard<std::mutex> lk(spec_mu);
-    if (!cvocab) {
-      const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
-      cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
+  std::mutex left_out_mu;  // left_out_seen: the prepare threads share it
+  std::unordered_set<std::string> left_out_seen;  // the tool types log_left_out_tools has named
+  std::mutex spec_mu;  // cvocab and xvocab: the prepare threads share them
+  std::shared_ptr<const text::XgrammarVocab> xvocab;  // xgrammar's view of the vocabulary, built on first use
+  std::string xvocab_err;  // why it could not be (built without xgrammar, ...): every such request answers it
+  // An xgrammar constraint (regex, grammar, structural tag, or a JSON schema the native grammar refuses), shared as
+  // the native ones by its source text. lane: single for a source a client wrote.
+  SpecCache::Result constraint_xg(text::XgrammarKind kind, const std::string& source, int32_t start_after, SpecCache::Lane lane,
+                                  text::StartWith start_with = {}) {
+    if (lane == SpecCache::Lane::single && source.size() > kMaxGrammarBytes)
+      return {.spec = nullptr, .err = "longer than " + std::to_string(kMaxGrammarBytes) + " bytes (" + std::to_string(source.size()) + ")"};
+    std::shared_ptr<const text::XgrammarVocab> xv;
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      if (!xvocab && xvocab_err.empty()) {
+        const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
+        xvocab = text::XgrammarVocab::build(tok, v, cfg.eos_ids, parser_markup, xvocab_err);
+        if (!xvocab && xvocab_err.empty()) xvocab_err = "xgrammar could not be set up";
+        if (xvocab && !cfg.grammar_check.empty())
+          checker = std::make_unique<GrammarChecker>(checker_command(v), GrammarChecker::Limits{.mask = cfg.grammar_match});
+      }
+      if (!xvocab) return {.spec = nullptr, .err = xvocab_err};
+      xv = xvocab;
     }
-    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
-    if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err);
-    if (!spec) return nullptr;
-    if (specs.size() >= 64) specs.clear();
-    specs.emplace(std::move(key), spec);
-    return spec;
+    return specs.get(std::string("x") + text::xgrammar_kind_name(kind) + std::to_string(start_after) + "," + std::to_string(start_with.token) + ":" + source,
+                     lane, [&](std::string& e) -> SpecCache::Spec {
+                       if (lane == SpecCache::Lane::single && checker) {
+                         const GrammarChecker::Verdict v = checker->check(text::xgrammar_kind_name(kind), source);
+                         if (v.outcome == GrammarChecker::Outcome::unavailable) throw SpecCache::Retry(v.err);
+                         if (v.outcome == GrammarChecker::Outcome::refused) return e = v.err, nullptr;
+                       }
+                       return text::compile_xgrammar_constraint(*xv, kind, source, start_after, e, start_with);
+                     });
+  }
+
+  // cfg.grammar_check with the vocabulary xvocab was built with
+  std::vector<std::string> checker_command(int64_t vocab) const {
+    auto list = [](const std::vector<int32_t>& ids) {
+      std::string s;
+      for (const int32_t id : ids) s += (s.empty() ? "" : ",") + std::to_string(id);
+      return s;
+    };
+    std::vector<std::string> c = cfg.grammar_check;
+    for (std::string a : {std::string("--vocab"), std::to_string(vocab), std::string("--eos"), list(cfg.eos_ids), std::string("--markup"), list(parser_markup)})
+      c.push_back(std::move(a));
+    return c;
+  }
+
+  SpecCache::Result constraint_for(const Value& schema, bool raw, int32_t start_after) {
+    std::shared_ptr<const text::ConstraintVocab> cv;
+    {
+      std::lock_guard<std::mutex> lk(spec_mu);
+      if (!cvocab) {
+        const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
+        cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
+      }
+      cv = cvocab;
+    }
+    return specs.get((raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema), SpecCache::Lane::open,
+                     [&](std::string& e) { return text::compile_json_constraint(schema, raw, cv, start_after, e); });
   }
 
   ~Impl() override {
@@ -888,14 +1087,17 @@ struct Server::Impl final : core::EventSink {
     return body.find("image_url") != std::string_view::npos || body.find("video_url") != std::string_view::npos;
   }
 
-  void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false) {
+  void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false, bool anthropic = false, bool count_only = false) {
     auto p = std::make_unique<Prepared>();
     p->conn = c;
     p->chat = chat;
     p->responses = responses;
+    p->anthropic = anthropic;
+    p->count_only = count_only;
     p->ka = req.keep_alive;
     p->client = client_of(*c, req);
-    p->media_lane = mentions_media(req.body);
+    // Anthropic image blocks carry no image_url key: the block's own "image" type names them
+    p->media_lane = mentions_media(req.body) || (anthropic && req.body.find("\"image\"") != std::string::npos);
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
@@ -1108,7 +1310,8 @@ struct Server::Impl final : core::EventSink {
       if (st == http::RequestParser::Status::need_more) {
         if (c->parser.head_done() && !c->head_checked) {
           c->head_checked = true;
-          if (const std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+          if (std::optional<ApiError> refusal = refused_from_head(*c, c->parser.request())) {
+            refusal->anthropic = messages_route(c->parser.request().path);
             send_error(c, *refusal, false);  // the body is never read: the connection closes after the answer
             c->close_after_flush = true;
             return;
@@ -1123,6 +1326,7 @@ struct Server::Impl final : core::EventSink {
       }
       if (st == http::RequestParser::Status::error) {
         ApiError e{c->parser.error_status(), c->parser.error_message()};
+        e.anthropic = c->parser.head_done() && messages_route(c->parser.request().path);
         send_json(c, e.status, error_body(e), false);
         c->close_after_flush = true;
         return;
@@ -1246,7 +1450,7 @@ struct Server::Impl final : core::EventSink {
     if (cfg.cors_origin.empty()) return {};
     return "Access-Control-Allow-Origin: " + cfg.cors_origin +
            "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-           "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta\r\n"
+           "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta, x-api-key, anthropic-version\r\n"
            "Access-Control-Max-Age: 86400\r\n";
   }
 
@@ -1277,14 +1481,32 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    const bool anthropic = messages_route(p);  // the Messages routes answer in the API's own error envelope
     if (!c->bearer_judged)
-      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) return send_error(c, *refused, ka);
-    if (!keys_admit(*c, req)) return send_error(c, key_refusal(), ka);
+      if (std::optional<ApiError> refused = bearer_backoff(*c, req)) {
+        refused->anthropic = anthropic;
+        return send_error(c, *refused, ka);
+      }
+    if (!keys_admit(*c, req)) {
+      ApiError e = key_refusal();
+      e.anthropic = anthropic;
+      return send_error(c, e, ka);
+    }
     if (p.starts_with(kConsolePrefix)) return handle_console(c, req);
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
       if (refused_while_draining(c, ka)) return;
       return start_generation(c, req, p == "/v1/chat/completions");
+    }
+    if (anthropic) {  // the Anthropic Messages API over the chat path
+      const bool count = p != "/v1/messages";
+      if (!post) {
+        ApiError e{405, "Method Not Allowed", "MethodNotAllowed"};
+        e.anthropic = true;
+        return send_error(c, e, ka);
+      }
+      if (!count && refused_while_draining(c, ka, true)) return;
+      return start_generation(c, req, true, false, true, count);
     }
     if (p == "/v1/responses") {  // stateless Responses API over the chat path
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
@@ -1502,10 +1724,12 @@ struct Server::Impl final : core::EventSink {
   }
 
   // A generation request while draining: 503 with Retry-After (the seconds left of the drain, at least 1).
-  bool refused_while_draining(Conn* c, bool ka) {
+  bool refused_while_draining(Conn* c, bool ka, bool anthropic = false) {
     if (state != api::ServerState::draining) return false;
     const long long left_s = std::max<long long>(1, (drain_deadline_ms - api::unix_ms() + 999) / 1000);
-    const std::string body = error_body({503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"});
+    ApiError e{503, "The server is draining for a restart and takes no new requests; retry after it is back.", "ServiceUnavailableError"};
+    e.anthropic = anthropic;
+    const std::string body = error_body(e);
     http::write_head(c->out, 503, "application/json", body.size(), ka, cors() + "Retry-After: " + std::to_string(left_s) + "\r\n");
     c->out += body;
     mark_dirty(c);
@@ -1869,6 +2093,21 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lookup_steps));
     metric("xenithium:lookup_accepted_tokens_total", "counter", "Accepted lookup draft tokens.",
            static_cast<double>(st.lookup_accepted_tokens));
+    metric("xenithium:lookup_image_stops_total", "counter", "Lookup proposals that stopped before a prompt's image.",
+           static_cast<double>(st.lookup_image_stops));
+    metric("xenithium:drafts_out_of_vocab_total", "counter", "Drafts outside the vocabulary dropped before a step (a drafter's bug; logged).",
+           static_cast<double>(st.drafts_out_of_vocab));
+    metric("xenithium:jump_forward_steps_total", "counter", "Steps whose drafts were a grammar's forced tokens.", static_cast<double>(st.jf_steps));
+    metric("xenithium:jump_forward_accepted_tokens_total", "counter", "Accepted forced (jump-forward) draft tokens.",
+           static_cast<double>(st.jf_accepted_tokens));
+    metric("xenithium:grammar_rejected_draft_steps_total", "counter", "Steps with a draft the request's grammar rules out.",
+           static_cast<double>(st.grammar_rejected_steps));
+    metric("xenithium:grammar_rejected_drafts_total", "counter", "Drafts a grammar rules out: from the first to the end of its chain (a tree: the nodes dropped).",
+           static_cast<double>(st.grammar_rejected_drafts));
+    metric("xenithium:grammar_picked_drafts_total", "counter", "Ruled-out drafts replaced by the drafter's best candidate the grammar allows.",
+           static_cast<double>(st.grammar_picked_drafts));
+    metric("xenithium:grammar_trimmed_drafts_total", "counter", "Draft rows not verified because the grammar rules them out.",
+           static_cast<double>(st.grammar_trimmed_drafts));
     {  // per draft position: [i] / [i - 1] is position i's conditional acceptance
       const char* name = "vllm:spec_decode_num_accepted_tokens_per_pos_total";
       s += "# HELP ";
@@ -2193,6 +2432,20 @@ struct Server::Impl final : core::EventSink {
     return *cfg.thinking ? &kOn : &kOff;
   }
 
+  // One line per tool type a Responses request had left out of its prompt, the first time the type is seen: a client
+  // sends the same tools with every request. The types are the client's text: escaped, cut, and only so many kept.
+  void log_left_out_tools(const std::vector<std::string>& types) {
+    constexpr size_t kMaxTypes = 32, kMaxTypeBytes = 64;
+    std::lock_guard<std::mutex> lk(left_out_mu);
+    for (const std::string& type : types) {
+      if (left_out_seen.size() >= kMaxTypes) return;
+      const std::string cut = type.substr(0, kMaxTypeBytes);
+      if (!left_out_seen.insert(cut).second) continue;
+      std::fprintf(stderr, "server: /v1/responses: tools of type %s are left out of the prompt, only function tools are served (logged once per type)\n",
+                   json::dump(Value::string(cut)).c_str());
+    }
+  }
+
   // Everything about a request that needs neither the connection nor the loop's state: JSON parse,
   // checks, chat template, tokenizer, grammar. Runs on a prepare thread, or
   // inline with prepare_threads 0. False: p.err is the answer.
@@ -2201,6 +2454,7 @@ struct Server::Impl final : core::EventSink {
     const bool chat = p.chat;
     auto send_error = [&p](const ApiError& e) {
       p.err = e;
+      p.err.anthropic = p.anthropic;
       return false;
     };
     Value r;
@@ -2212,8 +2466,18 @@ struct Server::Impl final : core::EventSink {
     if (p.responses) {  // the chat request the Responses request means
       Value chat_req;
       std::string rerr, rparam;
-      if (!responses::to_chat(r, chat_req, rerr, rparam)) return send_error({400, rerr, "BadRequestError", rparam});
+      std::vector<std::string> left_out;
+      if (!responses::to_chat(r, chat_req, rerr, rparam, &left_out)) return send_error({400, rerr, "BadRequestError", rparam});
+      log_left_out_tools(left_out);
       p.resp_request = std::move(r);
+      r = std::move(chat_req);
+    }
+    const char* anthropic_effort = nullptr;  // output_config.effort as a reasoning level
+    if (p.anthropic) {  // the chat request the Messages request means
+      anthropic_effort = messages::effort_level(r);
+      Value chat_req;
+      std::string rerr, rparam;
+      if (!messages::to_chat(r, chat_req, rerr, rparam, chat_fmt && chat_fmt->system_turns_anywhere())) return send_error({400, rerr, "BadRequestError", rparam});
       r = std::move(chat_req);
     }
 
@@ -2237,7 +2501,8 @@ struct Server::Impl final : core::EventSink {
     // requests; each choice gets its own walk through it.
     Value constraint_schema;
     bool constrained = false, raw_choice = false;
-    if (!parse_response_format(r, constraint_schema, constrained, raw_choice, err)) return send_error(err);
+    XgRequest xg;
+    if (!parse_response_format(r, constraint_schema, constrained, raw_choice, xg, err)) return send_error(err);
 
     auto& prompt = p.prompt;
     auto& prompt_text = p.prompt_text;
@@ -2260,12 +2525,34 @@ struct Server::Impl final : core::EventSink {
       const Value* et = kw ? kw->get("enable_thinking") : nullptr;
       opt.reasoning_effort = kw ? kw->get("reasoning_effort") : nullptr;
       static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
+      // Clients that do not know about chat_template_kwargs send the same switch at the top level
+      // (enable_thinking) or as Anthropic-style thinking.type. Honour both when the kwargs did not
+      // set it, so Muse's answer lands in content instead of the reasoning channel.
+      if (!et || et->is_null()) {
+        if (const Value* top = r.get("enable_thinking"); top && !top->is_null()) et = top;
+        else if (const Value* thinking = r.get_object("thinking")) {
+          if (const Value* type = thinking->get("type"); type && type->is_string()) {
+            if (type->str == "disabled") et = &kFalse;
+            else if (type->str == "enabled") et = &kTrue;
+          }
+        }
+      }
       if (const Value* top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
         opt.reasoning_effort = top;
         const bool off = top->is_string() && (top->str == "none" || (top->str == "off" && chat_fmt->effort_off_disables_thinking()));
         if (!et) et = off ? &kFalse : &kTrue;
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
+      // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
+      // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
+      // irrelevant, so drop it before rendering instead of failing the request.
+      if (et && et->type == json::Type::boolean && !et->b) opt.reasoning_effort = nullptr;
+      // A Messages effort sets the level of a format that has levels, only where thinking stays on: Claude Code sends one
+      // with every request, and it must not turn on thinking that the request or the server left off.
+      static const Value kLevels[] = {Value::string("low"), Value::string("high"), Value::string("xhigh")};
+      if (anthropic_effort && !opt.reasoning_effort && chat_fmt->effort_levels() && chat_fmt->thinking_with_effort(et, nullptr))
+        for (const Value& l : kLevels)
+          if (l.str == anthropic_effort) opt.reasoning_effort = &l;
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -2323,9 +2610,29 @@ struct Server::Impl final : core::EventSink {
       if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
         return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
+      opt.muse_media = cfg.arch == "muse_glimmer";  // Muse parts carry only the pad token; wrappers are added below by id
+      Value noted;  // the messages with the constraint told (constraint_note)
+      {
+        bool tell = cfg.constraint_in_prompt;
+        if (!read_bool(r, "constraint_in_prompt", tell, err)) return send_error(err);
+        if (tell)
+          if (const std::string note = detail::constraint_note(constraint_schema, constrained, raw_choice, xg.on, static_cast<int>(xg.kind), xg.source); !note.empty()) {
+            noted = detail::with_constraint_note(*messages, note);
+            messages = &noted;
+          }
+      }
       std::vector<text::PromptSegment> segments;
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
+      // Muse's bundled template leaves the recipient open even with thinking disabled: the model then writes a message to
+      // itself first (its reasoning), hidden from the reply but still spending the request's tokens. A direct answer (no
+      // tools, or tool_choice "none") gets its header before tokenization. With tools the model must pick the recipient, so its message to itself is there
+      // already, empty, and it goes on with a tool, a commentary or the user.
+      if (opt.muse_media && opt.enable_thinking == text::Flag::no && opt.add_generation_prompt && !segments.empty() &&
+          segments.back().special && segments.back().text.ends_with("<|start|>assistant")) {
+        const bool no_tools = choice_mode == "none" || !tools || tools->is_null() || (tools->is_array() && tools->arr.empty());
+        segments.back().text += no_tools ? " to=user<|message|>" : " to=self<|message|><|eom|><|start|>assistant";
+      }
       prompt.clear();
       std::string rendered;  // the whole prompt text (the placeholder-literal path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
@@ -2398,14 +2705,20 @@ struct Server::Impl final : core::EventSink {
           for (const server::MediaHook::Tokens& f : frames) frame_tokens += f.count;
           if (past_context(frame_tokens)) return context_refusal("video " + std::to_string(k + 1));
           std::vector<int32_t> ids;
+          // Muse wraps the whole video once (200082 ... 200083) and separates its temporal patches with 200087;
+          // every other arch keeps its per-frame <|vision_start|> ... <|vision_end|> expansion unchanged.
+          const int32_t sep = cfg.media->frame_separator();
+          if (sep >= 0) ids.push_back(cfg.media->video_vision_start());
           for (size_t f = 0; f < frames.size(); ++f) {
             if (f < stamps.size())
               for (int32_t t : tok.encode(stamps[f])) ids.push_back(t);
-            ids.push_back(cfg.media->vision_start());
+            if (sep < 0) ids.push_back(cfg.media->vision_start());
             for (int i = 0; i < frames[f].count; ++i) ids.push_back(static_cast<int32_t>(frames[f].base + i));
-            ids.push_back(cfg.media->vision_end());
+            if (sep < 0) ids.push_back(cfg.media->vision_end());
+            else if (f + 1 < frames.size()) ids.push_back(sep);
             p.media.push_back(std::move(frames[f].lease));
           }
+          if (sep >= 0) ids.push_back(cfg.media->video_vision_end());
           vids.push_back(std::move(ids));
         }
         const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
@@ -2433,7 +2746,10 @@ struct Server::Impl final : core::EventSink {
         size_t k = 0, j = 0;
         for (int32_t t : prompt) {
           if (t == pad) {
+            // Muse's rendered part is pad-only; the arch's own image wrapper ids are inserted here numerically.
+            if (opt.muse_media) expanded.push_back(cfg.media->vision_start());
             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+            if (opt.muse_media) expanded.push_back(cfg.media->vision_end());
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {
@@ -2455,15 +2771,7 @@ struct Server::Impl final : core::EventSink {
       if (tools_on && (choice_mode == "function" || choice_mode == "required")) {
         if (constrained)
           return send_error({400, "tool_choice \"" + choice_mode + "\" cannot be combined with response_format / guided decoding", "BadRequestError", "tool_choice"});
-        auto params_of = [](const Value& t) {
-          const Value* f = t.get_object("function");
-          const Value* ps = f ? f->get("parameters") : nullptr;
-          if (ps && ps->is_object()) return *ps;
-          Value o = Value::object();
-          o.set("type", Value::string("object"));
-          o.set("properties", Value::object());
-          return o;
-        };
+        const auto params_of = text::tool_arguments_schema;
         if (choice_mode == "function") {
           forced = 1;
           forced_name = choice_name;
@@ -2508,6 +2816,27 @@ struct Server::Impl final : core::EventSink {
         }
         constrained = true;
         raw_choice = false;
+      } else if (tools_on && (choice_mode.empty() || choice_mode == "auto") && !constrained && !xg.on && text::xgrammar_available()) {
+        // tool_choice auto (XEN_TOOL_GRAMMAR, or the request's tool_grammar): a call the model starts is well-formed
+        // (syntax), or also one of the offered tools with its parameters' names and types (strict)
+        // (ChatFormat::tool_call_grammar); text and reasoning stay free
+        int level = cfg.tool_grammar;
+        if (const Value *tg = r.get("tool_grammar"); tg && !tg->is_null()) {
+          if (tg->is_bool()) level = tg->b ? 2 : 0;
+          else if (tg->is_string() && (tg->str == "off" || tg->str == "syntax" || tg->str == "strict"))
+            level = tg->str == "off" ? 0 : tg->str == "syntax" ? 1 : 2;
+          else return send_error({400, "tool_grammar is \"off\", \"syntax\", \"strict\", true (strict) or false (off)", "BadRequestError", "tool_grammar"});
+        }
+        if (level > 0)
+          if (const Value tag = chat_fmt->tool_call_grammar(*tools, parallel_calls, level == 2); tag.is_object()) {
+            xg.on = true;
+            xg.kind = text::XgrammarKind::structural_tag;
+            xg.source = json::dump(tag);
+            xg.param = "tools";
+            xg.server_chosen = true;
+            xg.client_text = level == 2;  // the offered tools' schemas; syntax is one fixed text
+            constrained = true;
+          }
       }
     } else {
       const Value* pv = r.get("prompt");
@@ -2531,6 +2860,11 @@ struct Server::Impl final : core::EventSink {
     }
     if (prompt.empty()) return send_error({400, "the prompt is empty", "BadRequestError", "prompt"});
 
+    if (p.anthropic)  // Messages clients send their own model's output limit (Claude Code: 128000): cut to the room left
+      if (const Value* mt = r.get("max_tokens"); mt && mt->is_int())
+        if (const long long room = static_cast<long long>(model.max_model_len) - static_cast<long long>(prompt.size()); room > 0 && mt->num > room)
+          r.set("max_tokens", Value::integer(room));
+
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
@@ -2545,12 +2879,57 @@ struct Server::Impl final : core::EventSink {
         }
     if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
     sp.steer.tools = tools_on;
+    // the prefix cache's head mark = where the leading system turns end: the first message header that is not a system
+    // turn. Qwen4 renders the reasoning-effort line and the tools as a system turn of their own and the request's system
+    // message as a second one; new conversations with the same system prompt and tools render the same tokens up to here.
+    if (chat && im_start >= 0 && prompt.size() > 2 && prompt[0] == im_start) {
+      auto role_at = [&](size_t h) {  // the role after a header (a tokenizer may split it into several pieces)
+        std::string role;
+        for (size_t k = h + 1; k < prompt.size() && k < h + 9 && role.size() < 6; ++k) tok.decode_piece(prompt[k], role, false);
+        return role;
+      };
+      if (role_at(0).rfind("system", 0) == 0)
+        for (size_t i = 1; i < prompt.size() && static_cast<int64_t>(i) < sp.prefix_mark; ++i)
+          if (prompt[i] == im_start && role_at(i).rfind("system", 0) != 0) {
+            sp.prefix_head = static_cast<int32_t>(i);
+            break;
+          }
+    }
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
-      std::string cerr;
-      const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-      sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
-      if (!sp.constraint)
-        return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+      const int32_t after = chat && thinking ? think_end : -1;
+      auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
+        ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
+        if (c.busy) e.retry_after_s = 1;
+        return send_error(e);
+      };
+      if (xg.on) {
+        // the output parser also reads a call opened inside the reasoning: the tool grammar starts there once the model has
+        // written <tool_call> and <function= itself (a <tool_call> alone may be a mention, and is never made into a call)
+        text::StartWith with;
+        if (xg.server_chosen && after >= 0) with = {tok.token_id("<tool_call>"), static_cast<int>(std::string_view("\n<function=").size())};
+        const SpecCache::Result c = constraint_xg(xg.kind, xg.source, after, xg.client_text ? SpecCache::Lane::single : SpecCache::Lane::open, with);
+        sp.constraint = c.spec;
+        sp.constraint_optional = xg.server_chosen;
+        // the tool-call grammar is the server's own choice, not the client's: a tool list it cannot compile runs the
+        // request unconstrained (reported once) instead of failing it
+        if (!sp.constraint && xg.server_chosen) {
+          static std::once_flag told;
+          std::call_once(told, [&] { std::fprintf(stderr, "server: tool-call grammar not compiled (%s); such requests run unconstrained\n", c.err.c_str()); });
+        } else if (!sp.constraint) {
+          return refuse(c, xg.param);
+        }
+      } else {
+        const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+        SpecCache::Result c = constraint_for(s, raw_choice, after);
+        // A schema the native grammar cannot express (pattern, if/then/else, ...): xgrammar, when it is built in.
+        if (!c.spec && !raw_choice && text::xgrammar_available()) {
+          SpecCache::Result x = constraint_xg(text::XgrammarKind::json_schema, json::dump(s), after, SpecCache::Lane::single);
+          if (!x.spec) x.err = c.err + " (xgrammar: " + x.err + ")";
+          c = std::move(x);
+        }
+        sp.constraint = c.spec;
+        if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
+      }
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
@@ -2578,15 +2957,20 @@ struct Server::Impl final : core::EventSink {
     const auto& prompt = p.prompt;
     const auto& model = engine.model();
     const core::SamplingParams& sp = p.sp;
+    if (p.count_only) {  // /v1/messages/count_tokens: the prompt's size, nothing generated
+      send_json(c, 200, "{\"input_tokens\":" + std::to_string(prompt.size()) + "}", ka);
+      return;
+    }
     if (cfg.max_queue > 0) {  // the request would have to queue behind more than the cap
       const core::Stats st = engine.stats();
       const long wait_after = static_cast<long>(st.waiting) + st.running + n - st.slots;
       if (st.slots > 0 && wait_after > cfg.max_queue) {
         rejected.fetch_add(1, std::memory_order_relaxed);
-        const std::string body =
-            error_body({429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " +
-                                 std::to_string(cfg.max_queue) + "); retry later.",
-                        "TooManyRequestsError"});
+        ApiError full{429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " + std::to_string(cfg.max_queue) +
+                               "); retry later.",
+                      "TooManyRequestsError"};
+        full.anthropic = p.anthropic;
+        const std::string body = error_body(full);
         http::write_head(c->out, 429, "application/json", body.size(), ka, cors() + "Retry-After: 1\r\n");
         c->out += body;
         mark_dirty(c);
@@ -2621,7 +3005,16 @@ struct Server::Impl final : core::EventSink {
     g->client = std::move(p.client);
     g->t_submit = clock::now();
     g->context_limit_tokens = std::min<int64_t>(model.max_model_len, static_cast<int64_t>(prompt.size()) + sp.max_tokens);
-    g->trace = p.trace && chat && stream && !p.responses;  // the trace rides on chat chunks
+    g->trace = p.trace && chat && stream && !p.responses && !p.anthropic;  // the trace rides on chat chunks
+    if (p.anthropic) {
+      g->anthropic = true;
+      g->rid = "msg_" + random_hex(24);
+      if (stream) {
+        http::write_chunked_head(c->out, 200, "text/event-stream", ka, (cors() + "Cache-Control: no-cache\r\n").c_str());
+        g->last_write = std::chrono::steady_clock::now();  // message_start waits for the first event; keep-alives fill the wait
+        mark_dirty(c);
+      }
+    }
     if (p.responses) {
       g->responses = true;
       g->rid = "resp_" + random_hex(32);
@@ -2643,7 +3036,7 @@ struct Server::Impl final : core::EventSink {
       }
     }
 
-    if (stream && !g->responses) {
+    if (stream && !g->responses && !g->anthropic) {
       std::string& h = g->chunk_head;
       h = "data: {\"id\":";
       json::write_string(g->rid, h);
@@ -3069,10 +3462,32 @@ struct Server::Impl final : core::EventSink {
                  ch.completion_tokens, raw.size(), tail.c_str());
   }
 
+  // Muse's Jinja template ends its thinking trace with `assistant to=<recipient><answer>`.
+  // When the parser produced no content, that tail is the actual reply; lift it into content.
+  static std::string muse_answer_from_reasoning(const std::string& r) {
+    static constexpr std::string_view marker = "assistant to=";
+    size_t p = r.rfind(marker);
+    if (p == std::string::npos) return {};
+    p += marker.size();
+    for (const char* who : {"user", "self", "tool", "assistant"}) {
+      const size_t n = std::strlen(who);
+      if (r.compare(p, n, who) == 0) { p += n; break; }
+    }
+    if (p < r.size() && r[p] == ':') ++p;
+    while (p < r.size() && (r[p] == ' ' || r[p] == '\t' || r[p] == '\n' || r[p] == '\r')) ++p;
+    return r.substr(p);
+  }
+
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {
+    std::string content = ch.content;
+    // A turn that issued tool calls has no answer yet: the client will call them and ask again.
+    if (content.empty() && muse_answer_fallback && ch.calls.empty() && !ch.reasoning.empty()) {
+      std::string answer = muse_answer_from_reasoning(ch.reasoning);
+      if (!answer.empty()) content = std::move(answer);
+    }
     s += "\"message\":{\"role\":\"assistant\",\"content\":";
-    if (ch.content.empty() && !ch.calls.empty() && !forced) s += "null";
-    else json::write_string(ch.content, s);
+    if (content.empty() && !ch.calls.empty() && !forced) s += "null";
+    else json::write_string(content, s);
     s += ",\"reasoning\":";
     if (ch.reasoning.empty()) s += "null";
     else json::write_string(ch.reasoning, s);
@@ -3144,6 +3559,17 @@ struct Server::Impl final : core::EventSink {
     const long long reasoning = ch.reasoning.empty() ? 0 : static_cast<long long>(tok.encode(ch.reasoning).size());
     use = responses::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens, reasoning);
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
+  }
+
+  // A finished Messages request's content blocks, usage, stop reason and the stop sequence that ended it (one choice).
+  const char* messages_result(const Gen& g, json::Value& content, json::Value& use, const std::string*& stop_sequence) const {
+    const Choice& ch = *g.choices[0];
+    std::vector<messages::Call> calls;
+    for (const auto& k : ch.calls) calls.push_back({k.name, k.arguments});
+    content = messages::content_blocks(ch.reasoning, ch.content, calls);
+    use = messages::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens);
+    stop_sequence = ch.stop.stopped() ? &ch.stop.matched() : nullptr;
+    return messages::stop_reason(ch.finish, !calls.empty(), stop_sequence != nullptr);
   }
 
   // The engine's event for one choice: the progress the console's views read, then its chunks / text. A traced chat
@@ -3288,6 +3714,7 @@ struct Server::Impl final : core::EventSink {
     if (ch.parser) {
       if (g.tool_parse_log) ch.raw += out_text;
       ch.parser->feed(out_text, deltas);
+      if (finishing && !stopped && ev.finish == core::Finish::length) ch.parser->cut();
       if (finishing) ch.parser->finish(deltas);
     }
     if (g.forced) {  // the content is the call(s): collected, never sent as content
@@ -3327,11 +3754,16 @@ struct Server::Impl final : core::EventSink {
     }
     const bool engine_error =
         finishing && !stopped && (ev.finish == core::Finish::error || ev.finish == core::Finish::expired);
+    if (engine_error && g.error.empty()) g.error = ev.error;
 
     Conn* c = g.conn;
-    if (c && g.responses) {  // Responses events / items
+    if (c && (g.responses || g.anthropic)) {  // Responses / Messages events / items
       if (g.stream) {
         std::string sse;
+        if (g.anthropic && !g.mstarted) {  // the first event: the cache share is known now
+          g.mstream.start(g.rid, engine.model().name, g.prompt_tokens, cached_tokens(g), sse);
+          g.mstarted = true;
+        }
         if (g.top_n >= 0 && ch.lp_content.size() != c0) {
           std::string_view v(ch.lp_content);
           v.remove_prefix(c0);
@@ -3341,6 +3773,15 @@ struct Server::Impl final : core::EventSink {
         }
         for (const text::Delta& x : deltas) {
           if (!g.parallel_calls && (x.kind == text::Delta::tool_start || x.kind == text::Delta::tool_args) && x.index > 0) continue;
+          if (g.anthropic) {
+            switch (x.kind) {
+              case text::Delta::reasoning: g.mstream.reasoning(x.text, sse); break;
+              case text::Delta::content: g.mstream.content(x.text, sse); break;
+              case text::Delta::tool_start: g.mstream.tool_start(x.text, sse); break;
+              case text::Delta::tool_args: g.mstream.tool_args(x.text, sse); break;
+            }
+            continue;
+          }
           switch (x.kind) {
             case text::Delta::reasoning: g.rstream.reasoning(x.text, sse); break;
             case text::Delta::content:
@@ -3368,6 +3809,8 @@ struct Server::Impl final : core::EventSink {
         std::string sse;
         const bool new_lp = g.chat ? ch.lp_content.size() != c0 : ch.lp_tokens.size() != t0;
         if (g.chat) {
+          // The stream path still needs the accumulators: the finishing fallback and usage read them.
+          if (!g.forced) accumulate(ch, deltas);
           stream_deltas(g, ch, idx, deltas, sse);
           if (new_lp) {
             std::string_view v(ch.lp_content);
@@ -3394,8 +3837,18 @@ struct Server::Impl final : core::EventSink {
             // The stream's last choice chunk carries the request's timings, unless the usage chunk follows (it does then).
             std::string timings;
             if (g.remaining == 1 && !g.include_usage) append_timings(g, timings);
-            if (g.chat) choice_chunk(g, idx, sse, "{}", ch.finish, "null", timings);
-            else text_chunk(g, idx, sse, "", ch.finish, "null", timings);
+            if (g.chat) {
+              // Mirror the non-stream fallback: clients that render only content need Muse's
+              // final answer even when thinking was enabled and every delta was reasoning.
+              if (muse_answer_fallback && ch.content.empty() && ch.calls.empty() && !ch.reasoning.empty()) {
+                const std::string answer = muse_answer_from_reasoning(ch.reasoning);
+                if (!answer.empty())
+                  stream_deltas(g, ch, idx, {{text::Delta::content, answer, 0}}, sse);
+              }
+              choice_chunk(g, idx, sse, "{}", ch.finish, "null", timings);
+            } else {
+              text_chunk(g, idx, sse, "", ch.finish, "null", timings);
+            }
           }
         }
         if (!sse.empty()) {
@@ -3426,7 +3879,36 @@ struct Server::Impl final : core::EventSink {
     if (--g.remaining > 0) return;
 
     // Last choice: finish the response.
-    if (c && g.responses) {
+    if (c && g.anthropic) {
+      const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
+      const int status = g.expired ? 503 : 500;
+      const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
+                                         : ev.error.empty() ? std::string("engine error") : ev.error;
+      if (g.stream) {
+        std::string sse;
+        if (err) {
+          g.mstream.error(status, emsg, sse);
+        } else {
+          json::Value content, use;
+          const std::string* seq = nullptr;
+          const char* stop = messages_result(g, content, use, seq);
+          g.mstream.finish(stop, seq, use, sse);
+        }
+        http::write_chunk(c->out, sse);
+        http::write_last_chunk(c->out);
+        mark_dirty(c);
+      } else if (err) {
+        ApiError e{status, emsg, g.expired ? "ServiceUnavailableError" : "InternalServerError"};
+        e.anthropic = true;
+        send_error(c, e, g.keep_alive);
+      } else {
+        json::Value content, use;
+        const std::string* seq = nullptr;
+        const char* stop = messages_result(g, content, use, seq);
+        send_json(c, 200, messages::message_json(g.rid, engine.model().name, &content, stop, &use, seq), g.keep_alive);
+      }
+      c->gen = nullptr;
+    } else if (c && g.responses) {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
                                          : ev.error.empty() ? std::string("engine error") : ev.error;
@@ -3475,7 +3957,7 @@ struct Server::Impl final : core::EventSink {
           http::write_head(c->out, 503, "application/json", body.size(), g.keep_alive, cors() + "Retry-After: 1\r\n");
           c->out += body;
           mark_dirty(c);
-        } else if (any_error) send_error(c, {500, "engine error", "InternalServerError"}, g.keep_alive);
+        } else if (any_error) send_error(c, {500, g.error.empty() ? "engine error" : g.error, "InternalServerError"}, g.keep_alive);
         else send_json(c, 200, final_body(g), g.keep_alive);
       }
       c->gen = nullptr;

@@ -646,10 +646,10 @@ static void test_owner(const xenithium::l0::Loader &loader) {
 // card's rows of out untouched), then the owners' share. recv and stage are allocated at the sizes the split gives.
 static void test_pair_split_by_card(const xenithium::l0::Loader &loader) {
   namespace rt = xenithium::rt;
-  constexpr int kC = 2, kRowsMax = 1040, kNMax = 2560, kCalls = 2, kSplits = 4;
+  constexpr int kC = 2, kRowsMax = 1040, kNMax = 2560, kCalls = 2, kSplits = 5;
   // the halves first (the reference), then the divisions by weight
   const rt::PairRows splits[kSplits] = {rt::PairRows{}, rt::PairRows{.weight = {89600, 48000}}, rt::PairRows{.weight = {48000, 89600}},
-                                        rt::PairRows{.weight = {9, 1}}};
+                                        rt::PairRows{.weight = {9, 1}}, rt::PairRows{.step = 4}};
   xenithium::Fabric f(loader, {0, 1}, false);
   float *part[kC], *addp[kC], *adds[kC];
   bf16 *out[kC];

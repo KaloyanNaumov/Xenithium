@@ -88,13 +88,16 @@ struct Rig {
 };
 
 // sliding: window 513 + rope + a ring of `ring` pages; else full (no rope, linear pages over cap)
-Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t seed, bool sinks = true) {
+Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t seed, bool sinks = true, bool muse = false) {
   Rig r;
   r.s = k::GqaShape{512, 32, 4, 1, 0, 1e-6f, kv};
   r.s.head_dim = 128, r.s.gate = false, r.s.qk_norm = true, r.s.norm_plus1 = false;
+  if (muse) {  // arch muse_glimmer: 16 q heads per kv head, weightless norms with a query scale, a gate of its own
+    r.s.kv_heads = 2, r.s.gate = true, r.s.muse = true, r.s.norm_weighted = false, r.s.q_scale = 1.5f;
+  }
   r.s.rot = sliding ? 128 : 0;
   r.s.window = sliding ? 513 : 0;
-  r.s.split_merge = std::getenv("XEN_T_WALK_MERGE") == nullptr;
+  r.s.split_merge = !muse && std::getenv("XEN_T_WALK_MERGE") == nullptr;
   r.cap = cap;
   std::mt19937 rng(seed);
   // x / 8 below keeps q.k / sqrt(128) of order +-8 after the norms
@@ -109,7 +112,7 @@ Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t see
     cx.q.memcpy(p, v.data(), v.size() * 2).wait();
     return p;
   };
-  r.w.q_norm = up16(r.qn_h), r.w.k_norm = up16(r.kn_h);
+  if (!muse) r.w.q_norm = up16(r.qn_h), r.w.k_norm = up16(r.kn_h);
   if (sinks) r.w.sinks = up16(r.sink_h);
   r.phys = sliding ? ring : cap / 64;
   r.c.max_tokens = cap;
@@ -433,6 +436,65 @@ void run_rows(Ctx &cx, k::QsaKv kv, bool sliding, int m, int pos0) {
   cx.clear();
 }
 
+// Arch muse_glimmer (group 16 at head_dim 128): a row's bits are its own, whatever rows it runs with. Many rows: the same
+// rows cut into groups 4 rows later (a tile one group reads whole, another masks); decode: 8 rows == 8 one-row steps.
+void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
+  Rig r = make_rig(cx, k::QsaKv::i8, 4352, sliding, (513 + m - 2) / 64 + 2, 500 + pos0, false, true);
+  const int H = r.s.hidden;
+  std::mt19937 rng(17 + m);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<bf16> xh(static_cast<size_t>(m) * H);
+  for (auto &v : xh) v = bf16(nd(rng));
+  auto *x = cx.alloc<bf16>(xh.size());
+  cx.q.memcpy(x, xh.data(), xh.size() * 2).wait();
+  auto *dp4 = cx.alloc<int32_t>((m + 3) / 4);
+  k::GqaRowsScratch sc;
+  sc.y = cx.alloc<float>(static_cast<size_t>(m) * r.s.qkv_n());
+  sc.q = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
+  sc.part = cx.alloc<float>(k::gqa_part_floats(r.s, k::kGqaRowsBatch));
+  sc.attn = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
+  sc.partial = cx.alloc<float>(static_cast<size_t>(m) * H);
+  auto *out = cx.alloc<bf16>(static_cast<size_t>(m) * H);
+  const int slot_pages = r.c.slot_pages;
+  auto rows = [&](int skip, bool p_lo, int qk) {
+    std::vector<int32_t> p4((m - skip + 3) / 4);
+    for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + skip + 4 * static_cast<int>(i);
+    cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+    r.c.slot_pages = 0;
+    k::gqa_rows(cx.q, r.s, m - skip, x + static_cast<size_t>(skip) * H, r.w, r.c, r.rope, dp4, pos0 + skip, sc, nullptr, 0, out, k::kGqaAttnFa, 0, p_lo, qk);
+    cx.q.wait_and_throw();
+    r.c.slot_pages = slot_pages;
+    std::vector<uint16_t> a(static_cast<size_t>(m - skip) * r.s.o_k());
+    cx.q.memcpy(a.data(), sc.attn, a.size() * 2).wait();
+    return a;
+  };
+  for (const auto &[p_lo, qk] : {std::pair{true, 0}, std::pair{false, 1}}) {
+    const auto a = rows(0, p_lo, qk), b = rows(4, p_lo, qk);
+    size_t differ = 0, nan = 0;
+    for (size_t i = 0; i < b.size(); ++i) {
+      differ += b[i] != a[i + 4 * static_cast<size_t>(r.s.o_k())];
+      nan += !std::isfinite(k::bf16_value(b[i]));
+    }
+    char lab[200];
+    std::snprintf(lab, sizeof lab, "group 16 %s fa body (q.k %d): %d rows at %d == the same rows grouped 4 later, bit for bit (%zu differ, %zu non-finite)",
+                  sliding ? "sliding" : "full", qk, m, pos0, differ, nan);
+    expect(differ == 0 && nan == 0, lab);
+  }
+  const int p = pos0 + m;
+  for (const bool fast : {false, true}) {
+    r.s.dec_qk = fast ? 1 : 0, r.s.dec_p_lo = !fast;
+    const auto a = step(cx, r, 8, p);
+    bool same = true;
+    for (int i = 0; i < 8; ++i) {
+      const auto one = step(cx, r, 1, p + i, 0, 0, r.x + static_cast<size_t>(i) * H);
+      same &= std::equal(one.begin(), one.end(), a.begin() + static_cast<size_t>(i) * r.s.o_k());
+    }
+    expect(same, std::string("group 16 ") + (sliding ? "sliding" : "full") + " decode (" + (fast ? "int8-fast" : "exact") + "): 8 rows at " + std::to_string(p) +
+                     " == 8 one-row steps bit for bit");
+  }
+  cx.clear();
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +506,8 @@ int main() {
     }
     xenithium::Device dev = xenithium::Device::open(loader, 0);
     Ctx cx{dev, dev.compute(), {}};
+    for (const bool sl : {true, false})
+      for (const auto &[m, pos0] : std::vector<std::pair<int, int>>{{300, 0}, {300, 1000}, {700, 300}}) run_muse(cx, sl, m, pos0);
     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})
       for (const bool sl : {true, false}) run(cx, kv, sl);
     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})

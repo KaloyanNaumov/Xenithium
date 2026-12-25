@@ -88,6 +88,15 @@ struct Config {
   // the sigmoid top-k MoE (experts x moe_inter, an ungated shared expert of shared_inter), the others the dense SwiGLU of
   // `inter`; affine int4 g64 Linears (`.weight` U8 codes, `.scales` / `.biases` BF16), an 8-bit embedding.
   bool flint = false;
+  // Arch muse_glimmer: dense GQA group 16 at head_dim 128, weightless per-head q/k norms with a
+  // query-only scale, a separate sigmoid gate projection, sliding rings + full NoPE layers and a
+  // soft-capped head. Uses the same sliding-ring plumbing as flint but none of its MoE / affine W4
+  // / drafter semantics — keep this flag independent of `flint`.
+  bool muse = false;
+  float muse_q_scale = 1.f;  // query-only prescale for Muse's weightless per-head q norm
+  float muse_logit_cap = 0.f;  // 20 * tanh(logits / 20) after the Muse lm_head
+  float muse_out_mult = 1.f;   // logit multiplier before the cap (0.196116...)
+  float muse_final_eps = 0.f;  // the plain final norm's eps (1e-8)
   std::vector<bool> sliding, moe;
   int window = 0;
   int experts = 0, topk = 0, moe_inter = 0, shared_inter = 0;

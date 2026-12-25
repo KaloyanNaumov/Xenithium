@@ -162,6 +162,8 @@ struct Options {
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
+  int jump_forward = 1;  // a constrained request verifies its grammar's forced tokens as drafts (0 = off)
+  int grammar_draft_pick = 1;  // a ruled-out draft is replaced by the drafter's best candidate the grammar allows (0 = off)
   int lookup_deep = 1;  // a copying request's lookup proposes as many tokens as one sequence's rows carry (0 = the drafter's depth)
   int conf_rows = 1;  // rows by the drafts' confidence (0 = off, 1 = on, the default; qwen38 with the DFlash drafter)
 
@@ -178,6 +180,14 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  int pc_mark_head = 1;  // core::BatchConfig::prefix_mark_head: a snapshot where a chat's system message and tools end
+  int constraint_in_prompt = 1;  // server::Config::constraint_in_prompt
+  std::string tool_grammar = "syntax";  // server::Config::tool_grammar: off | syntax | strict
+  // The most ms a request's grammar may take to match per generated token (core::BatchConfig::grammar_match) and per mask
+  // in the grammar check (server::Config::grammar_match); 0 = no bound. The default is of the order of a decode step on
+  // the cards (13-17 ms measured on Qwen3.8 Flash-Next, four B70, 1-4 streams), which a grammar past it adds again to
+  // every step of the batch.
+  int grammar_match_ms = 20;
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

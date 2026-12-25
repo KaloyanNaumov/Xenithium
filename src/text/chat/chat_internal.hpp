@@ -36,6 +36,10 @@ struct ToolCall {
 inline constexpr std::string_view kImagePart = "<|vision_start|><|image_pad|><|vision_end|>";
 // A video content part's text (the server expands the pad token into the frames' timestamps and tokens).
 inline constexpr std::string_view kVideoPart = "<|vision_start|><|video_pad|><|vision_end|>";
+// Muse Glimmer's parts carry only the pad token: the server inserts the arch's own start / end / separator ids
+// numerically when it expands the placeholders, so no Qwen literal ever reaches a Muse prompt.
+inline constexpr std::string_view kMuseImagePart = "<|image_pad|>";
+inline constexpr std::string_view kMuseVideoPart = "<|video_pad|>";
 
 struct Message {
   std::string role;
@@ -75,13 +79,14 @@ void py_str(const Value &v, std::string &out, bool top);
 bool lax_bool(const Value &v, bool &b);
 bool fail(std::string &err, std::string msg);
 bool content_parts(const Value &m, const std::string &role, const std::string &where, Message &out, bool images,
-                   std::string &err);
+                   std::string &err, bool muse_media = false);
 void restore_nonfinite(Value &v);
 bool py_json_loads(std::string_view s, Value &out);
 bool tool_calls(const Value &m, const std::string &where0, Message &out, std::string &err);
 struct NormaliseOptions {
   bool keep_developer = false;   // the template has a 'developer' role of its own (Flint, Qwen4), so it is kept
   bool images = false;           // image_url parts become image parts (the server has image input); false = a 400
+  bool muse_media = false;       // Muse renders its own pad-only parts (the server adds start / end / separators)
   bool join_tool_parts = true;   // a tool message's text parts joined with "\n" into one; false keeps them (Qwen4)
 };
 bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, const NormaliseOptions &o = {});
@@ -221,6 +226,8 @@ struct Qwen3ParserOptions {
 };
 // The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama, qwen4).
 std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o = {});
+// Muse Glimmer: the qwen3 parser behind a translator for the checkpoint's native <atem:function_calls> markup.
+std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas);
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 

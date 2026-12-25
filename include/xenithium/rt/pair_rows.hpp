@@ -33,14 +33,24 @@ static_assert(kPairRowsForms.size() == launch_rule_info(LaunchRule::pair_rows).f
 // assumption the rows-by-owner paths make for four cards (a card's rows hold a neighbour's window) then holds for a
 // pair of any weights.
 inline constexpr int kPairRowsLeastPart = 4;
+inline constexpr int kPairRowsStepMin = 64;  // PairRows::step: shorter calls keep m / 2
 
 // The rows of a two-card call by card: the cards' weights, equal for the halves.
 struct PairRows {
   std::array<uint32_t, 2> weight{1, 1};
+  // The halves' boundary rounded up to whole steps (a power of two), for calls of kPairRowsStepMin rows or more: a W4A8
+  // GEMM finds its input's codes from a row that is a multiple of 4. 1 = m / 2 as it is.
+  int step = 1;
 
   [[nodiscard]] constexpr bool even() const { return weight[0] == weight[1]; }
   // Card `card`'s rows of an m-row call. The two spans cover the call; equal weights give card 0 [0, m / 2).
-  [[nodiscard]] constexpr util::CardSpan of(int card, int m) const { return util::card_spans(m, 1, m / kPairRowsLeastPart, weight)[card]; }
+  [[nodiscard]] constexpr util::CardSpan of(int card, int m) const {
+    if (step > 1 && even() && m >= kPairRowsStepMin) {
+      const int cut = (m / 2 + step - 1) / step * step;
+      return card == 0 ? util::CardSpan{0, cut} : util::CardSpan{cut, m - cut};
+    }
+    return util::card_spans(m, 1, m / kPairRowsLeastPart, weight)[card];
+  }
   // The most rows `card` owns of a call of up to rows_max rows: what a buffer of its own rows holds (a card's rows
   // never shrink when the call grows: tests/test_card_spans.cpp).
   [[nodiscard]] constexpr int most(int card, int rows_max) const { return of(card, rows_max).len; }
@@ -81,6 +91,8 @@ constexpr LaunchForms forced_form(PairRowsForm form) {
 }
 inline constexpr LaunchForms kForcedEven = forced_form(PairRowsForm::even), kForcedByCard = forced_form(PairRowsForm::by_card);
 
+static_assert(PairRows{.step = 4}.of(0, 3981) == util::CardSpan{0, 1992} && PairRows{.step = 4}.of(1, 3981) == util::CardSpan{1992, 1989} &&
+              PairRows{.step = 4}.of(0, 4094) == util::CardSpan{0, 2048} && PairRows{.step = 4}.of(0, 63) == PairRows{}.of(0, 63));
 // Cards that are alike keep the halves, forced or not: card 0 owns m / 2 rows of an odd call too.
 static_assert(pair_rows({}, kB70, kB70) == PairRows{} && pair_rows(kForcedByCard, kB70, kB70).of(0, 4095) == util::CardSpan{0, 2047} &&
               pair_rows({}, kB70, kB70).of(1, 4095) == util::CardSpan{2047, 2048});

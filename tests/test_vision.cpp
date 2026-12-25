@@ -554,6 +554,42 @@ void linear_prepare_cases(sycl::queue &q) {
               static_cast<unsigned long long>(builds), ms_per_build);
 }
 
+// Primitives of old row counts are dropped (each holds an output-sized buffer where k is wide), and one made again gives
+// the same rows: more row counts than are kept, twice over, build every time.
+void linear_kept_cases(sycl::queue &q) {
+  constexpr int kCounts = 20, kFirst = 100, kStep = 12, kMaxRows = kFirst + kStep * kCounts;
+  const k::VitLinearShape sh{.n = 1536, .k = 8960, .lda = 8960, .ldo = 1536, .bias = true, .residual = true};
+  std::mt19937 rng(13);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  const auto filled = [&](size_t n, float scale) {
+    std::vector<uint16_t> host(n);
+    for (auto &v : host) v = k::bf16_bits(nd(rng) * scale);
+    auto *p = sycl::malloc_device<bf16>(n, q);
+    q.memcpy(p, host.data(), n * 2).wait();
+    return p;
+  };
+  const size_t out_words = static_cast<size_t>(kMaxRows) * sh.n;
+  bf16 *a = filled(static_cast<size_t>(kMaxRows) * sh.k, 1.f), *w = filled(static_cast<size_t>(sh.n) * sh.k, 0.03f), *b = filled(sh.n, 0.1f), *r = filled(out_words, 1.f);
+  auto *out = sycl::malloc_device<bf16>(out_words, q);
+  std::vector<std::vector<uint16_t>> first(kCounts);
+  const uint64_t before = k::vit_build_totals().builds;
+  int differ = 0;
+  for (int pass = 0; pass < 2; ++pass)
+    for (int i = 0; i < kCounts; ++i) {
+      const int m = kFirst + kStep * i;
+      std::vector<uint16_t> got(static_cast<size_t>(m) * sh.n);
+      k::vit_linear(q, m, sh, a, w, b, r, out).wait();
+      q.memcpy(got.data(), out, got.size() * 2).wait();
+      if (pass == 0) first[static_cast<size_t>(i)] = std::move(got);
+      else differ += got != first[static_cast<size_t>(i)];
+    }
+  const uint64_t builds = k::vit_build_totals().builds - before;
+  CHECK(builds == 2 * kCounts, "vit_linear: %llu builds for %d row counts twice over (old primitives kept)", static_cast<unsigned long long>(builds), kCounts);
+  CHECK(differ == 0, "vit_linear: %d of %d row counts differ once their primitive is made again", differ, kCounts);
+  for (bf16 *p : {a, w, b, r, out}) sycl::free(p, q);
+  std::printf("  vit_linear: %d row counts twice over, old primitives dropped, the same rows\n", kCounts);
+}
+
 // An encode in parts (VisionTower::encode_advance) gives the whole encode's rows on every card at any cut, and a
 // dropped one leaves the next encode's rows unchanged. The rows are poisoned before each encode, so every one of them
 // is written by it.
@@ -1052,6 +1088,7 @@ int main(int argc, char **argv) {
     layer_norm_cases(q);
     attention_cases(q);
     linear_cases(q);
+    linear_kept_cases(q);
     linear_prepare_cases(q);
   }
   if (std::filesystem::exists(model_dir + "/config.json")) {

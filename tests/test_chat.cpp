@@ -251,6 +251,51 @@ Parsed want_of(std::string reasoning, std::string content, std::vector<std::pair
   return p;
 }
 
+void muse_cases() {
+  auto fmt = text::open_chat_format("muse_glimmer");
+  if (!check(fmt != nullptr, "open_chat_format(muse_glimmer)")) return;
+  json::Value tools;
+  check(json::parse(R"([{"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"n":{"type":"integer"}}}}}])",
+                    tools), "Muse tools");
+  const std::string call = "<atem:function_calls>\n<atem:invoke name=\"shell\">\n"
+                           "<atem:parameter name=\"cmd\">echo assistant to=self</atem:parameter>\n"
+                           "<atem:parameter name=\"n\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+  const std::string shell = "<|start|>assistant to=shell<|message|>" + call;
+  const std::string args = R"({"cmd": "echo assistant to=self", "n": 3})";
+  const std::string plan = " to=self<|message|>Check.<|eom|>";
+  const std::string answer = "<|start|>assistant to=user<|message|>Done.<|eot|>";
+  recovery_case(*fmt, "muse/answer", true, nullptr, plan + answer, want_of("Check.", "Done.", {}));
+  recovery_case(*fmt, "muse/disabled", false, nullptr, plan + answer, want_of("", "Done.", {}));
+  recovery_case(*fmt, "muse/direct", false, nullptr, "391", want_of("", "391", {}));
+  recovery_case(*fmt, "muse/user", true, nullptr, "to=user<|message|>assistant to=shell is text",
+                want_of("", "assistant to=shell is text", {}));
+  recovery_case(*fmt, "muse/commentary", true, &tools,
+                plan + "<|start|>assistant to=commentary<|message|>Checking.<|eom|>" + shell,
+                want_of("Check.", "Checking.", {{"shell", args}}));
+  recovery_case(*fmt, "muse/parallel", true, &tools, plan + shell + "<|eom|>" + shell,
+                want_of("Check.", "", {{"shell", args}, {"shell", args}}));
+  recovery_case(*fmt, "muse/self_literal", true, &tools, " to=self<|message|>assistant to=user: " + call + "<|eom|>",
+                want_of("assistant to=user: " + call, "", {}));
+  recovery_case(*fmt, "muse/tool_example", true, &tools, " to=user<|message|>" + call, want_of("", call, {}));
+  recovery_case(*fmt, "muse/legacy", true, &tools, "plan" + call, want_of("plan\n", "", {{"shell", args}}));
+  recovery_case(*fmt, "muse/truncated", true, &tools, plan + "<|start|>assistant to=she", want_of("Check.", "", {}));
+
+  recovery_case(*fmt, "muse/cutoff", true, &tools, " to=self", want_of("", "", {}));
+  recovery_case(*fmt, "muse/no_tools", true, nullptr, shell + "<|eom|>" + answer, want_of("", "Done.", {}));
+  recovery_case(*fmt, "muse/incomplete_call", true, &tools,
+                shell.substr(0, shell.find("</atem:invoke>")) + "<|eom|>" + answer, want_of("", "Done.", {}));
+  recovery_case(*fmt, "muse/continued", true, nullptr, plan + "<|start|>assistant" + plan + answer,
+                want_of("Check.\nCheck.", "Done.", {}));
+
+  auto parser = fmt->parser(true, &tools);
+  std::vector<text::Delta> d;
+  parser->feed(" to=self<|mess", d);
+  check(d.empty(), "Muse buffers a split header");
+  parser->feed("age|>Plan<|eom|><|start|>assistant to=user<|message|>Hello", d);
+  check(d.size() == 2 && d[0].kind == text::Delta::reasoning && d[0].text == "Plan" &&
+        d[1].kind == text::Delta::content && d[1].text == "Hello", "Muse streams both bodies before finish");
+}
+
 void recovery_cases(const text::ChatFormat &fmt) {
   json::Value tools;
   check(json::parse(R"([{"type":"function","function":{"name":"execute_code","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}},
@@ -480,6 +525,80 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
           "qwen4 reasoning_effort off alone");
   }
   // A segmented format: "auto" keeps the built-in renderer (a flat Jinja string cannot tokenize message data apart).
+  {  // a value that quotes the call markup: a </parameter> inside a line ends nothing, so a </tool_call> after it is text too
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"content":{"type":"string"}}}}}])", tools);
+    const std::string value = "Use:\n<tool_call>\n  <parameter name=\"a\">1</parameter>\n</tool_call>\nDone.";
+    const std::string reply = "<tool_call>\n<function=w>\n<parameter=content>\n" + value + "\n</parameter>\n</function>\n</tool_call>";
+    for (const size_t step : {size_t{1}, size_t{7}, reply.size()}) {  // streamed in pieces and whole
+      auto parser = text::open_chat_format("qwen4")->parser(false, &tools);
+      std::vector<text::Delta> d;
+      for (size_t i = 0; i < reply.size(); i += step) parser->feed(std::string_view(reply).substr(i, step), d);
+      parser->finish(d);
+      std::string args;
+      for (const auto &x : d)
+        if (x.kind == text::Delta::tool_args) args += x.text;
+      json::Value v;
+      const std::string *got = json::parse(args, v) ? v.get_string("content") : nullptr;
+      check(parser->tool_calls() == 1 && got && *got == value, "qwen4 parser: a value that quotes the markup is kept whole (pieces of " + std::to_string(step) + "): " + args);
+    }
+  }
+  {  // a call in the reasoning: a mention or an example when a </think> follows, a call when the reply ends with it
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}])", tools);
+    const std::string call = "<tool_call>\n<function=w>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>";
+    struct Case { const char *what; std::string reply, reasoning, content; int calls; };
+    const Case cases[] = {
+        {"a mention", "Use <tool_call> and </tool_call>.\n</think>\n\n" + call, "Use <tool_call> and </tool_call>.\n", "", 1},
+        {"mentions side by side", "<tool_call> <tool_call><b></think>Hi", "<tool_call> <tool_call><b>", "Hi", 0},
+        {"an example, then the call", "Draft:\n" + call + "\nGood.</think>\n\n" + call, "Draft:\n" + call + "\nGood.", "", 1},
+        {"an example without <tool_call>", "Draft: <function=w>\n</function> ok</think>Done", "Draft: <function=w>\n</function> ok", "Done", 0},
+        {"a call that ends the reply", "Now.\n" + call, "Now.\n", "", 1},
+        {"a JSON call that ends the reply", "Now.\n<tool_call>\n{\"name\": \"w\", \"arguments\": {\"a\": \"1\"}}\n</tool_call>", "Now.\n", "", 1},
+        {"a mention cut by the end", "Use <tool_call>", "Use <tool_call>", "", 0},
+        {"an argument with </think>", "Now.\n<tool_call>\n<function=w>\n<parameter=a>\nx</think>y\n</parameter>\n</function>\n</tool_call>", "Now.\n", "", 1}};
+    for (const char *format : {"qwen4", "qwen38"})
+      for (const Case &c : cases)
+        for (const size_t step : {size_t{1}, size_t{5}, c.reply.size()}) {
+          auto parser = text::open_chat_format(format)->parser(true, &tools);
+          std::vector<text::Delta> d;
+          for (size_t i = 0; i < c.reply.size(); i += step) parser->feed(std::string_view(c.reply).substr(i, step), d);
+          parser->finish(d);
+          std::string reasoning, content;
+          for (const auto &x : d)
+            if (x.kind == text::Delta::reasoning) reasoning += x.text;
+            else if (x.kind == text::Delta::content) content += x.text;
+          check(parser->tool_calls() == c.calls && reasoning == c.reasoning && content == c.content,
+                std::string(format) + " parser, in the reasoning: " + c.what + " (pieces of " + std::to_string(step) + "): " + std::to_string(parser->tool_calls()) + " calls [" + reasoning + "] [" + content + "]");
+        }
+  }
+  {  // an argument that quotes whole calls, laid out as the format writes them; a reply cut at its limit
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}}}])", tools);
+    auto call = [](const std::string &a) { return "<tool_call>\n<function=w>\n<parameter=a>\n" + a + "\n</parameter>\n</function>\n</tool_call>"; };
+    const std::string plain = call("1"), odd = "<tool_call>\n<function name=\"N\">\n<parameter name=\"P\">\n</parameter>\n</function>\n</tool_call>";
+    const std::string text = "Use `<tool_call>`:\n```\n" + plain + "\n```\nor\n" + odd + "\nand " + plain + ". End `</tool_call>`.", deep = "x\n" + call("y\n" + plain + "\nz") + "\nw",
+                      open = "Starts with\n<tool_call>\n<function=NAME>\nand so on.";
+    struct Case { const char *what; std::string reply; bool cut; std::vector<std::string> a; };
+    const Case cases[] = {{"quotes", call(text), false, {text}}, {"quotes, then a second call", call(text) + "\n" + plain, false, {text, "1"}}, {"a quote in a quote", call(deep), false, {deep}},
+                          {"a quote left open", call(open), false, {open}}, {"a quote left open, then a second call", call(open) + "\n" + call(text), false, {open, text}},
+                          {"two plain calls", plain + "\n" + plain, false, {"1", "1"}}, {"cut in a draft", "Try\n" + plain + "\nor maybe", true, {}}};
+    for (const char *format : {"qwen4", "qwen38"})
+      for (const Case &c : cases)
+        for (const size_t step : {size_t{1}, size_t{9}, c.reply.size()}) {
+          auto parser = text::open_chat_format(format)->parser(c.cut, &tools);  // the cut one is in its reasoning
+          std::vector<text::Delta> d;
+          for (size_t i = 0; i < c.reply.size(); i += step) parser->feed(std::string_view(c.reply).substr(i, step), d);
+          if (c.cut) parser->cut();
+          parser->finish(d);
+          std::vector<std::string> got;
+          for (const auto &x : d)
+            if (json::Value v; x.kind == text::Delta::tool_args && json::parse(x.text, v)) got.push_back(v.get_string("a") ? *v.get_string("a") : "?");
+          std::string all;
+          for (const auto &g : got) all += "[" + g + "]";
+          check(got == c.a && parser->tool_calls() == static_cast<int>(c.a.size()), std::string(format) + " parser: " + c.what + " (pieces of " + std::to_string(step) + "): " + all);
+        }
+  }
   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
   {
     const char *tmp = std::getenv("TMPDIR");
@@ -534,6 +653,22 @@ int main(int argc, char **argv) {
   if (!load_golden(path, golden)) return 2;
   auto fmt = text::open_chat_format("qwen38");
   if (!check(fmt != nullptr, "open_chat_format(qwen38)")) return 1;
+  {
+    std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") + "/muse-tool-XXXXXX";
+    if (check(::mkdtemp(dir.data()) != nullptr, "Muse tool template directory")) {
+      std::ofstream(dir + "/chat_template.jinja")
+          << "{% for message in messages %}{% for part in message.content %}{{ part.type }};{% endfor %}{% endfor %}";
+      std::string note, out, err;
+      auto f = text::open_chat_format("muse_glimmer", dir, "jinja", &note);
+      json::Value msgs;
+      json::parse(R"([{"role":"tool","tool_call_id":"test","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"b"},{"type":"image_url","image_url":{"url":"b"}}]}])", msgs);
+      text::ChatOptions opt;
+      opt.images = opt.muse_media = true;
+      check(f && f->render(msgs, nullptr, opt, out, err) && out == "text;image;text;image;", "Muse tool image order: " + note);
+      std::remove((dir + "/chat_template.jinja").c_str());
+      ::rmdir(dir.c_str());
+    }
+  }
 
   const auto &render = golden.get_array("render")->arr;
   const auto &parser = golden.get_array("parser")->arr;
@@ -541,6 +676,7 @@ int main(int argc, char **argv) {
   for (const auto &c : parser) parser_case(*fmt, c);
   g_no_tool_calls = false;
   recovery_cases(*fmt);
+  muse_cases();
 
   // The bool overload is the schema-less form: same parse, arguments left as strings.
   {
@@ -631,6 +767,74 @@ int main(int argc, char **argv) {
     }
     if (load_golden(default_golden("chat_golden_qwen4.json"), g)) q4 = test_qwen4(g, model);
     else check(false, "chat_golden_qwen4.json");
+  }
+
+  // Mistral v15 (nemochonk) reasoning + parallel tool-call parser and multi-turn rendering.
+  {
+    auto mf = text::make_chat_format(text::ChatTemplate::mistral_v15);
+    json::Value tools;
+    json::parse(R"([{"type":"function","function":{"name":"web_search","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}}}}}])", tools);
+
+    auto run_parse = [&](const std::string &raw, bool byte_by_byte, bool suppress, std::string &reas, std::string &cont,
+                         std::vector<std::pair<std::string, std::string>> &calls) {
+      reas.clear();
+      cont.clear();
+      calls.clear();
+      auto p = suppress ? mf->parser_no_tool_calls(false) : mf->parser(false, &tools);
+      std::vector<text::Delta> ds;
+      if (byte_by_byte) {
+        for (size_t i = 0; i < raw.size(); ++i) p->feed(std::string_view(raw).substr(i, 1), ds);
+      } else {
+        p->feed(raw, ds);
+      }
+      p->finish(ds);
+      for (const auto &d : ds) {
+        if (d.kind == text::Delta::reasoning) reas += d.text;
+        else if (d.kind == text::Delta::content) cont += d.text;
+        else if (d.kind == text::Delta::tool_start) calls.push_back({d.text, ""});
+        else if (d.kind == text::Delta::tool_args && !calls.empty()) calls.back().second = d.text;
+      }
+    };
+
+    const std::string multi =
+        "[THINK]Need to search.[/THINK]"
+        "[TOOL_CALLS]web_search[ARGS]{\"query\": \"q1\", \"limit\": 6}"
+        "[TOOL_CALLS]web_search[ARGS]{\"query\": \"q2\", \"limit\": 6}";
+    std::string r1, c1, r2, c2;
+    std::vector<std::pair<std::string, std::string>> tc1, tc2;
+    run_parse(multi, false, false, r1, c1, tc1);
+    run_parse(multi, true, false, r2, c2, tc2);
+    check(r1 == "Need to search." && c1.empty() && tc1.size() == 2 && tc1[0].first == "web_search" &&
+              tc1[0].second == "{\"query\": \"q1\", \"limit\": 6}" && tc1[1].second == "{\"query\": \"q2\", \"limit\": 6}",
+          "mistral_v15: parallel [TOOL_CALLS]name[ARGS]json");
+    check(r1 == r2 && c1 == c2 && tc1 == tc2, "mistral_v15: streaming byte-by-byte == whole");
+
+    // With [CALL_ID]
+    run_parse("[TOOL_CALLS]web_search[CALL_ID]abc123[ARGS]{\"query\": \"id_test\", \"limit\": \"5\"}", true, false, r1, c1, tc1);
+    check(tc1.size() == 1 && tc1[0].first == "web_search" && tc1[0].second == "{\"query\": \"id_test\", \"limit\": 5}",
+          "mistral_v15: [CALL_ID] + schema int coercion");
+
+    // Legacy JSON array format
+    run_parse("[TOOL_CALLS][{\"name\": \"web_search\", \"arguments\": {\"query\": \"legacy\"}}]", true, false, r1, c1, tc1);
+    check(tc1.size() == 1 && tc1[0].first == "web_search" && tc1[0].second == "{\"query\": \"legacy\"}",
+          "mistral_v15: legacy JSON array fallback");
+
+    // Suppressed (tool_choice none)
+    run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
+    check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
+
+    // Multi-turn render with assistant tool_calls + tool result
+    json::Value msgs;
+    json::parse(R"([
+      {"role":"user","content":"Search news"},
+      {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"news\"}"}}]},
+      {"role":"tool","tool_call_id":"c1","content":"{\"hits\":[]}"}
+    ])", msgs);
+    std::string rendered, rerr;
+    text::ChatOptions opt;
+    check(mf->render(msgs, &tools, opt, rendered, rerr) &&
+              rendered.find("[TOOL_CALLS]web_search[ARGS]{\"query\":\"news\"}</s>[TOOL_RESULTS]{\"hits\":[]}[/TOOL_RESULTS]") != std::string::npos,
+          "mistral_v15: multi-turn assistant tool_calls + tool result render");
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "

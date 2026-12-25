@@ -15,6 +15,8 @@ constexpr Choice kMinPChoices[] = {{"", "the checkpoint's"}, {"0", "off"}, {"0.0
 constexpr Choice kPresencePenaltyChoices[] = {{"", "off"}, {"0", "off"}, {"0.5"}, {"1.0"}, {"1.5"}};
 constexpr Choice kRepetitionPenaltyChoices[] = {{"", "the checkpoint's"}, {"1", "off"}, {"1.05"}, {"1.1"}};
 constexpr Choice kThinkingChoices[] = {{"auto", "auto (the model's)"}, {"on"}, {"off"}};
+constexpr Choice kToolGrammarChoices[] = {{"off"}, {"syntax"}, {"strict"}};
+constexpr Choice kGrammarMatchChoices[] = {{"0", "no limit"}, {"20"}, {"100"}};
 // XEN_THINKING_DEFAULT, a name settings files already use for this setting: read as XEN_THINKING, with a notice
 // naming it.
 constexpr std::string_view kThinkingFormerKeys[] = {"XEN_THINKING_DEFAULT"};
@@ -67,6 +69,51 @@ constexpr Setting kEntries[] = {
          "\n"
          "Takes: - decode speed: penalised requests leave the cards' token pick and sample from the whole vocabulary on the CPU, and with "
          "a drafter fewer drafted tokens are accepted."},
+    {.key = "XEN_CONSTRAINT_IN_PROMPT", .flag = "--constraint-in-prompt", .label = "Tell the model the output format", .group = Group::sampling,
+     .kind = Kind::toggle, .bind = bind<&serve::Options::constraint_in_prompt>(), .value_hint = "0|1", .stub_reads = true,
+     .brief = "Structured output (response_format, guided_json / regex / grammar / choice): one line naming the schema, pattern, grammar or "
+         "choices at the end of the last user message, as OpenAI's structured outputs show the model its schema. The grammar still enforces "
+         "the format; the model knows it in advance, so it writes the fields in the schema's order, with its types and formats, instead of "
+         "being corrected token by token. A request's constraint_in_prompt (true / false) overrides it.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  the prompt as sent\n"
+         "\n"
+         "Gives: + field accuracy (JSON-schema extraction 94-97% -> 99.6-100% on Qwen4), shorter answers. Takes: - the line's prompt tokens "
+         "(a schema's size); the line moves to each turn's last user message, so the prefix cache reuses a constrained conversation "
+         "only up to the previous user message.\n"
+         "Output: changes for constrained requests (a different prompt), in builds without xgrammar too."},
+    {.key = "XEN_TOOL_GRAMMAR", .flag = "--tool-grammar", .label = "Constrain tool calls", .group = Group::sampling, .kind = Kind::choice,
+     .bounds = {.choices = kToolGrammarChoices}, .bind = bind<&serve::Options::tool_grammar>(), .value_hint = "off|syntax|strict",
+     .stub_reads = true,
+     .brief = "Tool calls with tool_choice auto on a chat format that has a tool-call grammar (Qwen4, Qwen3.8; a build with xgrammar): a "
+         "call is constrained once the model starts one. Text and reasoning stay free. A request's tool_grammar (\"off\" / \"syntax\" / "
+         "\"strict\", or true = strict / false = off) overrides it.\n"
+         "\n"
+         "`syntax`  the default: a call that opens with <tool_call> is well-formed (its markup closes, one function line, "
+         "parameter blocks), so it parses unless max_tokens cuts it; the tool name and the values are the model's, so a client still sees an unknown tool or a wrong value\n"
+         "`strict`  also one of the offered tools' names, then that tool's parameters with their names, types and required set\n"
+         "`off`  calls as the model writes them\n"
+         "\n"
+         "Not covered: a call written without <tool_call>, or one inside the reasoning that does not go on with <function=. The parser still reads those.\n"
+         "Gives: + no malformed markup in the calls it covers (syntax); + no unknown tool, misnamed or missing parameter or wrong type (strict). Takes: - a "
+         "grammar compile per distinct tool list (cached).\n"
+         "Output: changes for tool calls the model would have written malformed."},
+    {.key = "XEN_GRAMMAR_MATCH_MS", .flag = "--grammar-match-ms", .label = "Grammar matching limit", .group = Group::sampling,
+     .kind = Kind::integer, .bounds = {.lo = 0, .choices = kGrammarMatchChoices}, .bind = bind<&serve::Options::grammar_match_ms>(),
+     .unit = "ms", .value_hint = "N", .stub_reads = true,
+     .brief = "Structured output: the most time a request's grammar may take to match, per generated token. Each step waits for every "
+         "request's token mask, so one slow grammar (a client's pattern of thousands of alternatives) slows every request beside it. "
+         "A client's regex or grammar whose masks take longer than this is refused when it arrives (400); a request that runs past it "
+         "after its first second ends with an error. The server's own tool-call grammar stops constraining instead, and the "
+         "request goes on.\n"
+         "\n"
+         "`20`  the default\n"
+         "`0`  no limit\n"
+         "\n"
+         "Gives: + the other requests keep their speed beside a client's slow grammar.\n"
+         "Takes: - a legitimate grammar slower than this is refused or cut: raise it for such clients.\n"
+         "Output: the same for every grammar under the limit."},
     {.key = "XEN_THINKING", .flag = "--thinking", .label = "Thinking", .group = Group::sampling, .kind = Kind::choice,
      .bounds = {.choices = kThinkingChoices}, .bind = bind<&serve::Options::thinking>(), .value_hint = "auto|on|off", .stub_reads = true,
      .brief = "Whether chat requests that send neither `enable_thinking` (in `chat_template_kwargs`) nor `reasoning_effort` reason before "

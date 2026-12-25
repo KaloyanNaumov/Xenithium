@@ -15,8 +15,9 @@
 
 namespace xenithium::server::responses {
 
-// The Responses request -> the chat completions request it means. false + err / param (a 400).
-bool to_chat(const json::Value &req, json::Value &chat, std::string &err, std::string &param);
+// The Responses request -> the chat completions request it means. false + err / param (a 400). Tools that are not
+// function tools are left out of it; left_out (optional) gets the type of each.
+bool to_chat(const json::Value &req, json::Value &chat, std::string &err, std::string &param, std::vector<std::string> *left_out = nullptr);
 
 struct Call {
   std::string call_id, name, arguments;

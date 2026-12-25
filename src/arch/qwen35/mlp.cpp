@@ -212,9 +212,9 @@ void Mlp::run_rows(int m, const std::vector<const bf16 *> &x, const std::vector<
     if (gu_ready) {
       // h filled by gate_up_rows (its gate | up deltas applied there)
     } else if (fused && !gu_lora) {
-      // h's only reader is down below; on W4A8 it takes the codes (a split down starts at row m / 2: codes are found
+      // h's only reader is down below; on W4A8 it takes the codes (a split down starts at the cards' boundary: codes are found
       // from a row that is a multiple of 4). A down delta reads the bf16 h: written in full then.
-      const bool codes_only = (!send || (m / 2) % 4 == 0) && !dn_lora;
+      const bool codes_only = (!send || (send[c] ? kernels::pair_split_owner_rows(*send[c]->sp, 0, m).hi : m / 2) % 4 == 0) && !dn_lora;
       kernels::w4a16_pf_set_h_codes_only(codes_only);
       ev_[c].gu = ev_[c].silu = kernels::w4a16_gemm_pf_swiglu(q, m, x[c], hidden_, w[c].gate_up.w, w[c].gate_up.scales, r.h, ipc, ipc, hidden_, kPfShapeByRows,
                                                               gate_up_step_ksplit(static_cast<int>(c)));

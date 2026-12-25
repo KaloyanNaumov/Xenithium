@@ -276,14 +276,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DRAFT_HEAD", .flag = "--draft-head", .label = "Draft head rows", .group = Group::speculative, .kind = Kind::choice,
      .bounds = {.choices = kDraftHeadChoices}, .bind = bind<&serve::Options::draft_head>(), .value_hint = "auto|int8|int4",
      .needs = {Capability::two_stage_head},
-     .brief = "qwen35: format of the drafter's output rows.\n"
+     .brief = "Output row format for the qwen35 and nemochonk drafters.\n"
          "\n"
          "`auto`  like the main output layer (`XEN_LM_HEAD`)\n"
          "`int8`  8-bit rows\n"
          "`int4`  4-bit rows\n"
          "\n"
          "Gives (int4): + decode speed at one stream.\n"
-         "Takes (int4): - nothing in the output: it only affects guesses.\n"
+         "NemoChonk builds a separate INT4 draft head at load time (198 MiB per card on TP2). Draft acceptance may change.\n"
          "Output: the same."},
     {.key = "XEN_ADAPTIVE_DEPTH", .flag = "--adaptive-depth", .label = "Adaptive draft depth", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::adaptive_depth>(), .value_hint = "0|1", .needs = {Capability::block_drafter},
@@ -331,6 +331,29 @@ constexpr Setting kEntries[] = {
          "Gives: + decode speed with 2-4 streams that copy from their prompts (rewriting a file, quoting).\n"
          "Takes: - nothing on other text. With 1 stream the step's rows and the drafter's depth cap the guesses either way.\n"
          "Note: one stream that does not copy keeps the whole step on the drafter. Needs `XEN_LOOKUP` above 0.\n"
+         "Output: the same."},
+    {.key = "XEN_JUMP_FORWARD", .flag = "--jump-forward", .label = "Jump-forward", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::jump_forward>(), .value_hint = "0|1", .needs = {Capability::draft_scheduling},
+     .brief = "Structured output: where the request's grammar or schema allows only one continuation (a key, a closing bracket, a fixed "
+         "value), the step checks those tokens as its guesses instead of the drafter's, when the drafter's guess is not allowed there.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  the drafter's guesses only\n"
+         "\n"
+         "Gives: + a little decode speed on structured output where the drafter guesses wrong (a fixed key it has not seen).\n"
+         "Takes: - nothing on other requests.\n"
+         "Output: the same."},
+    {.key = "XEN_GRAMMAR_DRAFT_PICK", .flag = "--grammar-draft-pick", .label = "Grammar draft pick", .group = Group::speculative, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::grammar_draft_pick>(), .value_hint = "0|1", .needs = {Capability::arch_listed},
+     .brief = "Structured output: where the drafter's guess is not allowed by the request's grammar or schema, the step guesses the "
+         "drafter's best candidate there that is allowed (of its top 16) instead, and checks the guesses after it as before.\n"
+         "\n"
+         "`on`  the default\n"
+         "`off`  a guess the grammar rules out ends the guesses there (jump-forward may fill them)\n"
+         "\n"
+         "Gives: + decode speed on structured output where the drafter's first choice breaks the format.\n"
+         "Takes: - nothing on other requests.\n"
+         "Applies: qwen38 with the DFlash drafter.\n"
          "Output: the same."},
     {.key = "XEN_CONF_ROWS", .flag = "--conf-rows", .label = "Rows by draft confidence", .group = Group::speculative, .kind = Kind::toggle,
      .bind = bind<&serve::Options::conf_rows>(), .value_hint = "0|1", .needs = {Capability::arch_listed},

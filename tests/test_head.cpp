@@ -562,6 +562,24 @@ void test_rms_norm(xenithium::Device &dev, int H, int rows, unsigned seed) {
                   cmp_text(c).c_str());
     expect(got_res == res_ref && cmp_ok(c), line);
   }
+  {  // the add's own norm folded in (arch muse_glimmer) == a launch of its own over the add, then the add: bit for bit
+    std::vector<uint16_t> want_res(res0.size()), want_xn(res0.size()), got_res(res0.size()), got_xn(res0.size()), add_after(res0.size());
+    q.memcpy(d_res, res0.data(), res0.size() * 2);
+    q.memset(d_xn, 0xFF, res0.size() * 2).wait();
+    k::rms_norm(q, rows, H, d_res, d_addb, nullptr, d_w, 1e-6f, d_xn, 0, k::RmsPostNorm{d_w, 1e-8f}).wait_and_throw();
+    q.memcpy(got_res.data(), d_res, res0.size() * 2);
+    q.memcpy(got_xn.data(), d_xn, res0.size() * 2);
+    q.memcpy(add_after.data(), d_addb, res0.size() * 2).wait();
+    q.memcpy(d_res, res0.data(), res0.size() * 2);
+    q.memset(d_xn, 0xFF, res0.size() * 2).wait();
+    k::rms_norm(q, rows, H, d_addb, nullptr, nullptr, d_w, 1e-8f, d_addb).wait_and_throw();
+    k::rms_norm(q, rows, H, d_res, d_addb, nullptr, d_w, 1e-6f, d_xn).wait_and_throw();
+    q.memcpy(want_res.data(), d_res, res0.size() * 2);
+    q.memcpy(want_xn.data(), d_xn, res0.size() * 2).wait();
+    char line[160];
+    std::snprintf(line, sizeof line, "rms_norm H=%d rows=%d: the add's folded norm == its own launch (residual, xn), the add untouched", H, rows);
+    expect(got_res == want_res && got_xn == want_xn && std::equal(addb.begin(), addb.end(), add_after.begin()), line);
+  }
   for (void *p : {(void *)d_res, (void *)d_addb, (void *)d_addf, (void *)d_w, (void *)d_xn}) dev.release(p);
 }
 

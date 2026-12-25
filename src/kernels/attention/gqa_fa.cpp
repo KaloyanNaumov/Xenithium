@@ -111,7 +111,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   static_assert(D == 256 || D == 128, "head_dim 256 (gated) or 128");
   static_assert(!SEL || (D == 256 && !FL), "page sets: head_dim 256, no window / ring");
   constexpr int kD = D;
-  constexpr bool kGate = D == 256;                    // qwen35's sigmoid output gate; llama has none
+  constexpr bool kGate = D == 256 || G == 16;         // qwen35's gate (256); Muse's gate at head_dim 128 (G 16)
   constexpr int kDc = kD / 16;                        // 16-dim chunks per head
   constexpr int kVOff = kDc * kSubs * kOpBytes;       // V operands [sub][dc]
   constexpr int kSlm = 2 * kDc * kSubs * kOpBytes;    // 64 KB (D 256), 32 KB (D 128)
@@ -240,6 +240,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           }
         }
         esimd::simd<float, kDc * 128> oa(0.f);  // [dc][row][16 dims]
+        const int rlow = esimd::hmin<int32_t>(rpos), rhigh = esimd::hmax<int32_t>(rpos);
         esimd::simd<float, 8> m_run(-INFINITY), l_run(0.f);
         const esimd::simd<int32_t, kTile> ti(0, 1);
         const esimd::simd<int32_t, kOp> rowi = esimd::simd<int32_t, kOp>(0, 1) >> 4;
@@ -384,6 +385,11 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           }
           // ---- online softmax per row; P (x the V scale) back into S ----
           esimd::simd<float, 8> alv;
+          // WHOLE: every token of the tile is live for every row of the item (history, most tiles of a long context): the
+          // same expressions without the later masks. The first merge stays (it takes no lane): without it the compiler fuses the
+          // scale's product into sv - mn, one rounding less, other bits
+          auto softmax_rows = [&](auto WHOLE) SYCL_ESIMD_FUNCTION {
+          constexpr bool kWhole = decltype(WHOLE)::value;
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
             esimd::simd<float, kTile> sv;
@@ -393,8 +399,9 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             else sv = sv * kmul;
             if constexpr (I8) sv *= ks;
             const int rp = rpos[r];
-            esimd::simd_mask<kTile> dead = (ti + t0 > rp) | (ti >= nt);
-            if (treeg) {  // a block slot that is not this row's ancestor or itself
+            esimd::simd_mask<kTile> dead = ti + t0 > rp;
+            if constexpr (!kWhole) dead |= ti >= nt;
+            if (!kWhole && treeg) {  // a block slot that is not this row's ancestor or itself
               const esimd::simd<int32_t, kTile> rel = ti + (t0 - p0);
               esimd::simd<int32_t, kTile> rc = rel;
               rc.merge(esimd::simd<int32_t, kTile>(0), rel < 0);
@@ -409,7 +416,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               const esimd::simd<uint32_t, kTile> block = esimd::simd<uint32_t, kTile>(0, 1) >> 2;
               dead |= ((esimd::simd<uint32_t, kTile>(bits) >> block) & 1u) == 0u;
             }
-            if constexpr (FL) {
+            if constexpr (FL && !kWhole) {
               if (win > 0) dead |= ti + t0 <= rp - win;  // before the row's window
             }
             sv.merge(esimd::simd<float, kTile>(-INFINITY), dead);
@@ -420,17 +427,24 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             else if (part) mn = mn == -INFINITY ? 0.f : mn;     // a tail unit's range may hold none of a row's tokens
             const esimd::simd<float, 1> al = esimd::exp(esimd::simd<float, 1>(mo - mn));  // 0 on the first tile
             esimd::simd<float, kTile> pe = esimd::exp(sv - mn);
-            pe.merge(esimd::simd<float, kTile>(0.f), dead);
+            if constexpr (!kWhole) pe.merge(esimd::simd<float, kTile>(0.f), dead);
             l_run[r] = l_run[r] * static_cast<float>(al[0]) + esimd::reduce<float>(pe, std::plus<>());
             if constexpr (FL || TRAINED) m_run[r] = mo > mt ? mo : mt;
             else m_run[r] = part ? (mo > mt ? mo : mt) : mn;
             if constexpr (I8 && !V4) {
               pe *= vs;
-              pe.merge(esimd::simd<float, kTile>(0.f), dead);  // an unwritten slot's scale may be anything
+              if constexpr (!kWhole) pe.merge(esimd::simd<float, kTile>(0.f), dead);  // an unwritten slot's scale may be anything
             }
 #pragma unroll
             for (int sub = 0; sub < kSubs; ++sub) S.template select<16, 1>(sub * 128 + r * 16) = pe.template select<16, 1>(sub * 16);
             alv[r] = al[0];
+          }
+          };
+          if constexpr (FL && G == 16) {
+            if (nt == kTile && t0 + kTile - 1 <= rlow && (win == 0 || t0 > rhigh - win)) softmax_rows(std::true_type{});
+            else softmax_rows(std::false_type{});
+          } else {
+            softmax_rows(std::false_type{});
           }
           if ((alv != 1.f).any()) {  // o rescaled only when a running max moved (x 1 changes no bits)
             esimd::simd<float, 128> ar;
@@ -528,7 +542,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
             if constexpr (FL) a = esimd::simd<bf16, 16>(ov * E / L);
             else a = esimd::simd<bf16, 16>(ov / L);
             if constexpr (kGate) {
-              const float *gp = y + static_cast<size_t>(row) * ldy + hh * 2 * kD + kD;
+              const int gate_stride = s.muse ? kD : 2 * kD, gate_base = s.muse ? s.gate_off() : kD;
+              const float *gp = y + static_cast<size_t>(row) * ldy + gate_base + hh * gate_stride;
               const esimd::simd<float, 16> gt = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(gp + dc * 16));
               const esimd::simd<float, 16> sg = esimd::simd<bf16, 16>(esimd::simd<float, 16>(1.f) / (esimd::simd<float, 16>(1.f) + esimd::exp(-gt)));
               esimd::block_store<bf16, 16>(op + dc * 16, esimd::simd<bf16, 16>(a * sg));
@@ -547,8 +562,9 @@ class GqaFaMergeK;
 template <int G, int QB, int D>
 sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_t *pos_word, const float *y, int ldy, bf16 *attn, FaTail tp) {
   constexpr int NI = (QB / 8) * G, kDc = D / 16, kPart = 8 * D + 16;
-  constexpr bool kGate = D == 256;
+  constexpr bool kGate = D == 256 || G == 16;
   const int hq = s.hq(), hkv = s.hkv(), blocks = (m + QB - 1) / QB, W = blocks * hkv, whole = W - tp.tail, split = tp.split;
+  const int gate_stride = s.muse ? D : 2 * D, gate_base = s.muse ? s.gate_off() : D;
   const float *tbuf = tp.buf;
   const bool vrot = s.kv == QsaKv::i8v4;  // int8-v4 (head_dim 256): o rotated back per 32-dim block before the gate (vrot.hpp)
   const size_t items = static_cast<size_t>(tp.tail) * NI * 8;
@@ -575,7 +591,7 @@ sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_
     bf16 *op = attn + (static_cast<size_t>(row) * hq + hh) * D;
     if constexpr (kGate) {
       if (vrot) {
-        const float *gp = y + static_cast<size_t>(row) * ldy + hh * 2 * D + D;
+        const float *gp = y + static_cast<size_t>(row) * ldy + gate_base + hh * gate_stride;
 #pragma unroll 1
         for (int dp = 0; dp < kDc; dp += 2) {
           esimd::simd<float, 32> x(0.f);
@@ -598,7 +614,7 @@ sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_
       }
       const esimd::simd<float, 16> a = esimd::simd<bf16, 16>(ov / L);
       if constexpr (kGate) {
-        const float *gp = y + static_cast<size_t>(row) * ldy + hh * 2 * D + D;
+        const float *gp = y + static_cast<size_t>(row) * ldy + gate_base + hh * gate_stride;
         const esimd::simd<float, 16> gt = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(gp + dc * 16));
         const esimd::simd<float, 16> sg = esimd::simd<bf16, 16>(esimd::simd<float, 16>(1.f) / (esimd::simd<float, 16>(1.f) + esimd::exp(-gt)));
         esimd::block_store<bf16, 16>(op + dc * 16, esimd::simd<bf16, 16>(a * sg));
@@ -671,6 +687,22 @@ sycl::event fa_flint(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c
   }
   return p_lo ? attn_fa<QsaKv::bf16, 8, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks)
               : attn_fa<QsaKv::bf16, 8, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, sinks);
+}
+
+// arch muse_glimmer (grp 16, D 128, FL): the sliding window / ring (FL), the Muse sigmoid gate (at G 16) and the int8
+// KV; P hi + lo or hi only, and int8 q.k on the int8 KV (QK 1: one int8 code per element, the auto's int8-fast).
+// No sinks: the FL branch's sink term is skipped when sinks is null.
+template <int QB>
+sycl::event fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy, const bf16 *qb,
+                    bf16 *attn, bool p_lo, int qk) {
+  if (s.kv == QsaKv::i8) {
+    if (qk == 1) return p_lo ? attn_fa<QsaKv::i8, 16, QB, true, 1, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr)
+                             : attn_fa<QsaKv::i8, 16, QB, false, 1, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr);
+    return p_lo ? attn_fa<QsaKv::i8, 16, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr)
+                : attn_fa<QsaKv::i8, 16, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr);
+  }
+  return p_lo ? attn_fa<QsaKv::bf16, 16, QB, true, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr)
+              : attn_fa<QsaKv::bf16, 16, QB, false, 0, 128, true>(q, s, m, c, pos_word, y, ldy, qb, attn, nullptr);
 }
 
 // The page-selected instances, in the numerics page selection is built for: exact (bf16 q.k, P hi + lo) on
@@ -770,7 +802,7 @@ int gqa_attn_fa_tail() { return g_tail_on; }
 
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
   if (rows_per_group > 0) return rows_per_group;
-  if (s.head_dim == 128) return 32;  // llama (grp 7) and flint (grp 8)
+  if (s.head_dim == 128) return s.grp() == 16 ? 16 : 32;  // llama (grp 7), flint (grp 8); Muse (grp 16): 2 x 16 items
   return s.grp() == 6 ? 40 : 16;
 }
 
@@ -793,6 +825,17 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
     if (rows_per_group == 16) return fa_flint<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks);
     if (rows_per_group == 24) return fa_flint<24>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk, sinks);
     throw std::invalid_argument("gqa_attn_fa: grp 8 runs 16 / 24 / 32 rows per group");
+  }
+  if (s.head_dim == 128 && s.grp() == 16) {  // arch muse_glimmer: window, ring, gate; 1 / 2 x 16 = 16 / 32 items
+    if (!s.muse) throw std::invalid_argument("gqa_attn_fa: grp 16 at head_dim 128 is the Muse shape (s.muse)");
+    if (sinks) throw std::invalid_argument("gqa_attn_fa: grp 16 (Muse) runs without sinks");
+    if (qk != 0 && qk != 1) throw std::invalid_argument("gqa_attn_fa: grp 16 (Muse): qk 0, or 1 (int8 q) on the int8 KV");
+    if (qk && !qsa_kv_scaled(s.kv)) throw std::invalid_argument("gqa_attn_fa: int8 q.k needs the int8 KV");
+    if (c.ring_pages > 0 && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
+      throw std::invalid_argument("gqa_attn_fa: the KV ring must hold the window and the call's rows");
+    if (rows_per_group == 0 || rows_per_group == 16) return fa_muse<16>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
+    if (rows_per_group == 8) return fa_muse<8>(q, s, m, c, pos_word, y, ldy, qb, attn, p_lo, qk);
+    throw std::invalid_argument("gqa_attn_fa: grp 16 runs 8 / 16 rows per group");
   }
   if (s.window > 0 || sinks || c.ring_pages > 0) throw std::invalid_argument("gqa_attn_fa: windows / sinks / rings are built for grp 8 at head_dim 128");
   if (qk < 0 || qk > 2) throw std::invalid_argument("gqa_attn_fa: qk 0 (bf16), 1 (int8 q), 2 (int8 hi + lo q)");

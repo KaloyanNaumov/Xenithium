@@ -528,6 +528,8 @@ class Backend final : public serve::Backend {
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
+    // the drafter's top-16 per position: the engine's grammar draft pick (--grammar-draft-pick) and its log
+    if (m.has_dflash() && (o_.grammar_draft_pick != 0 || util::env_set("XEN_GRAMMAR_DRAFT_LOG"))) model_->dflash()->keep_draft_cands(true);
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
@@ -598,10 +600,11 @@ class Backend final : public serve::Backend {
 
   // The step and drafter graphs of these bound buckets for every key recorded so far, recorded ahead without running.
   // Bucket by bucket, ascending, while the tighter card keeps kGraphVramFloorGiB free: the graphs hold VRAM outside the
-  // placement budget. Buckets past the floor record on first use.
+  // placement budget. Buckets past the floor record on first use. The floor is checked before a bucket, whose graphs
+  // took up to 0.12 GiB (Qwen4-35B-A3B, one card): twice the graph room, so the room is still free after the last one.
   void record_buckets_ahead(std::span<const int64_t> buckets) {
     if (buckets.empty()) return;
-    constexpr double kGraphVramFloorGiB = 0.125;
+    constexpr double kGraphVramFloorGiB = 2 * kGraphRoomMiB / 1024;
     Model &m = *model_;
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);

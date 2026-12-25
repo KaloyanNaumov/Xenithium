@@ -228,9 +228,11 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Swift-1.5)** | `qwen35` | 2 / 1 | [`ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound/tree/main) | [`tencent/Qwen3.8-27B-DSpine-b16`](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)<br>[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)<br>[`Launch80/Qwen3.8-27B-DFlash2-Int4`](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | **Qwen3.8-27B (AutoRound)** | `qwen35` | 2 / 1 | [`dbirks/Qwen3.8-27B-W4A16-AutoRound`](https://huggingface.co/dbirks/Qwen3.8-27B-W4A16-AutoRound)<br>*(LoRA adapter: [muni501/hermes-r32](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora))* | Same drafters as Swift-1.5 |
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
+| **Muse-Glimmer-1.5-30B** | `muse_glimmer` | 2 / 1 | [`muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128`](https://huggingface.co/muni501/Muse-Glimmer-1.5-30B-GPTQ-Int4-G128) *(plain GPTQ int4 g128 sym; [details](docs/muse-glimmer.md))* | [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) *(DFlash 2)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
 | **Qwen4-35B-A3B** | `qwen38` | 2 / 1 | [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound)<br>*(FP8 as published: [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8); [details](docs/qwen4-35b-a3b.md))* | `self` *(the checkpoint's own MTP layer)*<br>[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) *(DFlash 2 block drafter)* |
+| **Mistral 5 NemoChonk Nano 95B-A7B** | `nemochonk` | 4 / 2 | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | *built in (the checkpoint's MTP layer)* |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -241,6 +243,7 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
 - **Qwen4-35B-A3B** *(the Flash-Next network at hidden 2048, 256 experts top-8)*: two drafters. Its own MTP layer (`XEN_MTP=self`), or the DFlash 2 block drafter [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`XEN_DRAFTER_MODEL`, on by default; 8-token blocks, which the engine runs as 8-row segments on its own). The DFlash 2 drafter was trained against the NVFP4 build of this network, so its acceptance on other quantisations is not verified here. Every expert stays in VRAM on two cards; the published FP8 checkpoint loads as it is (W8A16 experts, the quality reference).
+- **Mistral 5 NemoChonk Nano 95B-A7B** *(MoE, 512 experts top-10, recurrent GDP layers + sparse attention)*: two or four cards; MTP drafter of depth 3, step graphs, prefix cache, up to 1M tokens of context (fewer slots, or some experts in host RAM). Preset: `models/presets/nemochonk-nano-95b-a7b.env` (four cards: `XEN_TP=4`).
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
 
@@ -255,7 +258,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **GPU Hardware** | 1, 2, or 4 **Intel® Arc™ Pro B-series** GPUs | Developed and optimized on Arc Pro B70 (Xe2 Battlemage) |
 | **VRAM Footprint** | ~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint) | Weights per card at TP2. Remaining VRAM allocated to KV cache pool. |
 | **Operating System** | Linux with `xe` kernel driver | Ubuntu 26.04 LTS (Kernel 7.0+) |
-| **GPU Driver & Runtime**| Level Zero loader `libze1` / `libze-dev` 1.32+ | `libze-intel-gpu1` 26.35+, `libigc2` 2.41+ |
+| **GPU Driver & Runtime**| Level Zero loader `libze1` / `libze-dev` 1.32+ | `libze-intel-gpu1` 26.35+; device compiler `libigc2` 2.41.15 (tested; [other versions](#device-compiler-versions)) |
 | **Compiler Toolchain** | **Intel oneAPI 2026.2** (`icpx`) | Native DPC++/C++ with SYCL runtime |
 | **Compute Libraries** | **oneDNN 3.13.2** | W4A8 prefill GEMMs and opt-in prefill attention |
 | **Build Tools** | CMake $\ge$ 3.28, Ninja, C++20 standard library | Zero external runtime dependencies |
@@ -273,6 +276,27 @@ Dense attention scales quadratically with context length by reading the entire K
 Pins are written to `/etc/apt/preferences.d/xenithium-deps.pref` to guarantee reproducible, rock-solid builds across updates.
 
 </details>
+
+### Device compiler versions
+
+The kernels are compiled at build time by `ocloc` with IGC (`libigc.so.2`), the GPU compiler of your driver
+packages, not by oneAPI. The engine is tested with IGC 2.41.15, the version `scripts/install-deps.sh` installs on
+Ubuntu. Other distributions ship their own IGC, and other versions have miscompiled kernels here:
+
+| IGC | Shipped by | Effect on v0.3.1 and earlier | Current `dev/rc` |
+| :--- | :--- | :--- | :--- |
+| 2.40.14 | Debian sid (with compute runtime 26.27) | four-card owner sums wrong: on four cards, a reply decoded with a drafter or batched with other streams differs from the same reply decoded alone without one (`moe` gate fails) | fixed: `moe`, `wire` and the model's drafter and batch checks pass |
+| 2.44.5 | Arch Linux | the build stops at the device link: `add does not support saturation with a Q/UQ destination` in `SdpaGateK` | fixed: the tree builds; `moe`, `wire` and `gqa` gates pass |
+
+`cmake` warns at configure time when the IGC it finds is not the tested version. With any IGC other than the tested
+one, run the gates that catch a bad build of the kernels once after building (needs the cards free):
+
+```bash
+ctest --test-dir build -L gpu -R '^(moe|wire|gqa)$' --output-on-failure
+```
+
+A failure there with a new IGC version is worth an issue with the version (`ocloc --version`, and the `libigc.so.2`
+file name the configure line prints).
 
 ---
 
@@ -392,8 +416,21 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/chat/completions` | `POST` | Multi-turn chat, SSE streaming, reasoning output (`reasoning`), tool calling |
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
+| `/v1/messages` | `POST` | The Anthropic Messages API: system, text, image, tool_use, tool_result and thinking blocks, tools, SSE streaming |
+| `/v1/messages/count_tokens` | `POST` | The token count of a Messages request's prompt |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Health status probe, the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
+
+`/v1/messages` runs on the chat path, so Anthropic clients (Claude Code with `ANTHROPIC_BASE_URL` set to the server) work without a translating
+proxy. Stateless. `x-api-key` is accepted wherever `Authorization: Bearer` is. A model name starting with `claude-` runs on the served model, any
+other name has to be the served one (404 otherwise). Errors use the API's envelope (`{"type":"error","error":{"type":...,"message":...}}`).
+`usage.input_tokens` leaves out the prefix cache's share, which is `cache_read_input_tokens`. A `role: "system"` entry inside `messages` is a
+system turn on qwen4 and flint, and a user turn marked `<system-reminder>` on the other formats. An image inside a `tool_result` follows the
+tool turns in a user turn. `output_config.format` (a JSON schema) guides the answer as `guided_json` does; `output_config.effort` sets qwen4's reasoning level (low; medium and high: high;
+xhigh and max: xhigh) where thinking is on, and never turns thinking on.
+`max_tokens` past the context's room is cut to the room. Not supported (400): server tools (web search, code execution), tool search
+(`defer_loading`, `tool_reference`), document and redacted_thinking blocks; `cache_control` is accepted and ignored. Claude Code works around
+the tool search refusal by itself; set its context window to the server's (`/v1/models` shows `max_model_len`), as it assumes 1M tokens.
 
 ### Example: Tool Calling & Reasoning
 
@@ -431,6 +468,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 | Guide | Description |
 | :--- | :--- |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
+| 🧠 [Muse-Glimmer-1.5-30B](docs/muse-glimmer.md) | GPTQ int4 recipe, vision + DFlash 2 setup, and measured benchmarks |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
 | 🧭 [Web Console Guide](docs/console.md) | Build, start / stop / restart, access from the network, API keys, every screen |
 | 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |
@@ -450,7 +488,7 @@ curl -s http://localhost:8000/v1/chat/completions \
 xenithium-repo/
 ├── include/xenithium/       # Public C++ headers
 ├── src/
-│   ├── arch/                # Architecture definitions (qwen35, qwen38, flint, llama)
+│   ├── arch/                # Architecture definitions (qwen35, qwen38, flint, llama, nemochonk)
 │   ├── kernels/             # SYCL & ESIMD kernels (gemm, attention, moe, comm, drafter)
 │   ├── model/               # Model weights loaders, safetensors, placement
 │   ├── rt/                  # Level Zero hardware runtime & multi-GPU TP fabric

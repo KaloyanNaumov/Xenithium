@@ -26,6 +26,9 @@
 
 namespace xenithium::core {
 
+// Whether bitset m (bit t of word t / 64) allows token t; null = any token.
+inline bool mask_allows(const uint64_t* m, int32_t t) { return !m || ((m[static_cast<size_t>(t) >> 6] >> (t & 63)) & 1); }
+
 // A token-level constraint on a request's output (structured output). The engine starts
 // one per request from SamplingParams::constraint, asks it for the allowed tokens before every pick
 // and feeds it every emitted token.
@@ -35,6 +38,33 @@ class TokenConstraint {
   // Bitset over the vocabulary (bit t of word t / 64) of the tokens allowed next; null = any token.
   virtual const uint64_t* allowed() = 0;
   virtual void accept(int32_t token) = 0;
+  // Accepts the token when the constraint allows it (true); else the state stays as it was (false). The engine walks
+  // drafts with it: a constraint that can check one token without its whole mask overrides it.
+  virtual bool try_accept(int32_t token) {
+    if (!mask_allows(allowed(), token)) return false;
+    accept(token);
+    return true;
+  }
+  // The token the constraint waits for before it constrains anything (a thinking chat's </think>), -1 = constraining
+  // now. While it waits allowed() is null and the request decodes as an unconstrained one (the engine's fast paths).
+  virtual int32_t waiting_for() const { return -1; }
+  // Whether this token ends the wait (waiting_for() >= 0): the awaited one, or another that opens the constrained part.
+  virtual bool starts_at(int32_t token) const { return token == waiting_for(); }
+  // The constraint stopped constraining (its grammar library failed, or a token it does not allow was accepted): the
+  // rest of the output may not follow the format. The engine ends the request with an error (SamplingParams::constraint_optional).
+  virtual bool failed() const { return false; }
+  // Why it failed, in words for the client's error (failed() true); empty = no reason beyond the failure itself.
+  virtual std::string failure() const { return {}; }
+  // The tokens the grammar forces next (jump-forward), at most max, without changing the state: a continuation no
+  // other output may take before it, split into the longest allowed tokens. Empty = none (or not known). The engine
+  // only proposes them as drafts: a different tokenization of the same text by the model is a rejected draft.
+  virtual void forced(std::vector<int32_t>& out, int max) {
+    (void)max;
+    out.clear();
+  }
+  // An independent copy of the state (the engine steps it along a step's drafts for their rows' masks); null = the
+  // constraint cannot copy itself (those rows are then selected without their masks).
+  virtual std::unique_ptr<TokenConstraint> clone() const { return nullptr; }
 };
 
 // Immutable and shared by every request that uses it (the server caches compiled grammars).
@@ -72,10 +102,15 @@ struct SamplingParams {
   int32_t prompt_logprobs = -1;  // >= 0: the prompt's logprobs (echo) + this many top alternatives
   std::unordered_map<int32_t, float> logit_bias;  // added to the logits before sampling (OpenAI logit_bias)
   std::shared_ptr<const ConstraintSpec> constraint;  // structured output: only allowed tokens are picked
+  bool constraint_optional = false;  // the constraint fails mid-request: true = go on without it, false = Finish::error
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
   SteerParams steer;
+  // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
+  // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
+  // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
+  int32_t prefix_head = -1;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -224,6 +259,16 @@ struct Stats {
   // Lookup drafting (BatchConfig::lookup): speculative steps whose drafts came from the requests' own tokens, and the
   // tokens of those drafts accepted (included in the spec_* counters above).
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
+  uint64_t lookup_image_stops = 0;   // lookup proposals that stopped before a prompt's image
+  uint64_t drafts_out_of_vocab = 0;  // drafts outside the vocabulary dropped before a step (a drafter's bug; logged)
+  // Jump-forward (BatchConfig::jump_forward): steps whose drafts were a grammar's forced tokens, and those accepted.
+  uint64_t jf_steps = 0, jf_accepted_tokens = 0;
+  // Drafts the request's grammar rules out (BatchEngine::jump_forward): steps with one, and the drafts from the first
+  // such one to the end of the chain (a tree: the nodes it drops). Of those, the drafts replaced by the drafter's best
+  // candidate the grammar allows (BatchConfig::grammar_draft_pick), and the rows the step no longer verifies (a chain
+  // cut short, a tree's dropped nodes, less what jump-forward put in).
+  uint64_t grammar_rejected_steps = 0, grammar_rejected_drafts = 0;
+  uint64_t grammar_picked_drafts = 0, grammar_trimmed_drafts = 0;
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
   uint64_t requests_finished = 0;

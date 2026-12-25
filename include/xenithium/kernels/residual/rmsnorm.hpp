@@ -22,12 +22,20 @@ using rn_bf16 = sycl::ext::oneapi::bfloat16;
 
 inline constexpr int kRmsNormCols = 128;  // columns per item; hidden % 128 == 0, hidden <= 64 x 128
 
+// A norm of the pending add itself, folded into the launch that adds it (arch muse_glimmer's sandwich: the mixer's and the
+// MLP's outputs are normed before they join the residual): add' = bf16((1 + w) x norm(add_bf16)), then res' = bf16(res +
+// add'), the same rounding points as a launch of its own over the add's rows. add_bf16 itself is not written.
+struct RmsPostNorm {
+  const rn_bf16 *w = nullptr;  // [hidden]; null = the add as it is
+  float eps = 0.f;
+};
+
 // res bf16 [rows][hidden], updated in place when add_bf16 or add_f32 is set (at most one); w [hidden];
 // xn bf16 [rows][hidden]. Rows past `rows` are not touched.
 // plain (arch llama, LlamaRMSNorm): xn = bf16(w x bf16(y)) (rms_norm_plain's two roundings) in place of the (1 + w) affine;
 // plain 2 (arch flint, FlintRMSNorm): xn = bf16(w x y), one rounding. 0 / false = the (1 + w) affine.
 sycl::event rms_norm(sycl::queue &q, int rows, int hidden, rn_bf16 *res, const rn_bf16 *add_bf16, const float *add_f32, const rn_bf16 *w,
-                     float eps, rn_bf16 *xn, int plain = 0);
+                     float eps, rn_bf16 *xn, int plain = 0, const RmsPostNorm &post = {});  // post: plain 0 with add_bf16
 
 // The same norm also writing xn as the W4A8 prefill's activation codes - int8 [rows][hidden]
 // (pitch hidden) + fp32 scales group-major s[g x lds + row], per (row, 128-k group) by the W4A8 quantiser's rule on the bf16 xn
@@ -41,7 +49,7 @@ struct RmsNormQ8 {
   bool codes_only = false;  // the codes and scales only: xn is not written (its only readers take the codes)
 };
 sycl::event rms_norm_q8(sycl::queue &q, int rows, int hidden, rn_bf16 *res, const rn_bf16 *add_bf16, const float *add_f32, const rn_bf16 *w,
-                        float eps, rn_bf16 *xn, const RmsNormQ8 &q8, int plain = 0);
+                        float eps, rn_bf16 *xn, const RmsNormQ8 &q8, int plain = 0, const RmsPostNorm &post = {});
 // s[g x lds + r] = s_rows[r x groups + g] for rows [0, rows): the group-major scales of rows whose row-major scales came
 // from another card (the prefill norm on its owner's rows); pass s_rows and s offset to the first row.
 sycl::event rms_q8_scales_cols(sycl::queue &q, int rows, int groups, const float *s_rows, float *s, int lds);

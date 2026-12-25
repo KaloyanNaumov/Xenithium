@@ -163,7 +163,7 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38 only" && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn).find("qwen38") != std::string::npos && scope_name(*hotn).find("nemochonk") != std::string::npos && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
@@ -468,9 +468,9 @@ void test_catalog(const std::string &root) {
              unused_reason(*pfd, "qwen38", dv).empty() && !unused_reason(*pfd, "qwen35", dv).empty(),
          "prefill dense trunk: a qwen38 choice (w8a16 / w8a8 / w8a8-row), default w8a8-row (round 36), flag from the docs");
   const Spec *gw4 = cat.find("XEN_GDN_W4");
-  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 3 && gw4->choices[2] == "int4-qkvz" &&
-             unused_reason(*gw4, "qwen38", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
-         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz), default int8, flag from the docs");
+  expect(gw4 && gw4->def == "int8" && gw4->flag == "--gdn-w4" && gw4->choices.size() == 4 && gw4->choices[2] == "int4-qkvz" && gw4->choices[3] == "bf16" &&
+             unused_reason(*gw4, "qwen38", dv).empty() && unused_reason(*gw4, "nemochonk", dv).empty() && !unused_reason(*gw4, "qwen35", dv).empty(),
+         "GDN projections: a qwen38 choice (int8 / int4 / int4-qkvz) and nemochonk's trunk (int8 / bf16), default int8, flag from the docs");
   const Spec *a8k = cat.find("XEN_PREFILL_A8_KEEP");
   {
     Values on = dv, off = dv;  // a8 is the default, so the default shows it and exact hides it
@@ -492,9 +492,9 @@ void test_catalog(const std::string &root) {
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
-    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 2 && unused_reason(*tp, "qwen35", dv).empty() &&
+    expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 3 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
-           "TP: a qwen35 choice (2 / 1), default 2, flag from the docs");
+           "TP: a qwen35 choice (2 / 4 / 1), default 2, flag from the docs");
     expect(cd && cd->def == "0" && cd->flag == "--card" && !unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
            "TP1 card: default 0, flag from the docs, shown only with XEN_TP=1");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");

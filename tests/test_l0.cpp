@@ -1,9 +1,11 @@
 // Level Zero gate, every card: host -> device -> device -> host bit-exact, pinned H2D rate,
 // a device allocation that really is device memory, and a free-VRAM query that counts a buffer from its allocation to
 // its release (Fabric::alloc).
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "xenithium/rt/device.hpp"
@@ -69,7 +71,8 @@ int main() {
       dev.release(b);
     }
     // Loads size the hot experts and the KV pool by the free VRAM: a buffer no kernel has touched yet counts at once, and
-    // one past the driver's reuse size (256 MiB) is back at once when it is freed. No other program may use the cards.
+    // one past the driver's reuse size (256 MiB) is back when it is freed: the driver's figure follows the free by up to
+    // 0.3 ms (measured), so the test gives it 100 ms. No other program may use the cards.
     for (size_t d = 0; d < loader.size(); ++d) {
       xenithium::Fabric fab(loader, {d});
       auto free_gib = [&] { return static_cast<double>(xenithium::l0::vram_state(loader.info(d)).free) / 1073741824.0; };
@@ -84,7 +87,12 @@ int main() {
       for (size_t i = 0; i < kBuffers; ++i) bufs.push_back(fab.alloc(0, kBytes));
       const double held = free_gib();
       for (void *p : bufs) fab.release(p);
-      const double after = free_gib();
+      const auto freed = std::chrono::steady_clock::now();
+      double after = free_gib();
+      while (before - after >= kSlack && std::chrono::steady_clock::now() - freed < std::chrono::milliseconds(100)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        after = free_gib();
+      }
       char what[160];
       std::snprintf(what, sizeof what, "device %zu: %.1f GiB allocated and not written: %.2f GiB counted as used", d, kGib, before - held);
       expect(before - held > kGib - kSlack && before - held < kGib + kSlack, what);

@@ -3,6 +3,7 @@
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/muse_glimmer/vision_device.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -25,6 +26,7 @@
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/flint/moe.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -49,6 +51,7 @@ namespace k = kernels;
 
 struct Model::Card {
   std::vector<const bf16 *> in_norm, post_norm;  // [layer]
+  std::vector<const bf16 *> post_att_norm, post_ff_norm;  // Muse: the sandwich's two eps-1e-8 norms [layer]
   std::vector<k::GdnState> gdn;                  // [layer] (GDN layers)
   std::vector<k::GqaCache> kv;                   // [layer] (attention layers)
   k::GdnScratch gsc;
@@ -122,6 +125,10 @@ double ev_us(const sycl::event &e) {
   const auto b = e.get_profiling_info<sycl::info::event_profiling::command_end>();
   return static_cast<double>(b - a) * 1e-3;
 }
+// How a prompt call's rows divide between two cards: the halves; arch muse_glimmer rounds the boundary to 4 rows, so the
+// norms hand over codes only and run on the owner's rows at every call length (the other archs keep m / 2, their numerics).
+rt::PairRows pf_pair_rows(const Config &cfg) { return cfg.muse ? rt::PairRows{.step = 4} : rt::PairRows{}; }
+
 }  // namespace
 
 // Arch llama's many-row prefill: the attention bodies built at head_dim 128 are the decode group kernel per 64-row batch
@@ -132,7 +139,7 @@ double ev_us(const sycl::event &e) {
 // (kernels::moe_aff_rows) and the fa attention body with the window, the KV ring and the sinks (prefill_attn 0 = the
 // decode attention per 64-row batch); int8 q.k as hi + lo codes with P hi only (qk 1 -> 2), no W4A8 (the checkpoint is
 // affine W4A16). Applied over whatever the caller asked; prefill_slices stays the caller's (the bit-identical scaffold).
-ModelOptions arch_options(ModelOptions o, bool llama, bool flint) {
+ModelOptions arch_options(ModelOptions o, bool llama, bool flint, bool muse) {
   if (llama) {
     if (o.prefill_attn != k::kGqaAttnBatch) o.prefill_attn = k::kGqaAttnFa;
     if (o.prefill_attn_qk == 1) o.prefill_attn_qk = 2;
@@ -146,11 +153,18 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) {
     if (o.prefill_attn_qk == 2) o.prefill_attn_p_lo = false;  // qk 2 runs with P hi only (gqa_attn_fa)
     o.prefill_w4_a8 = false;
   }
+  if (muse) {
+    // group 16 at head_dim 128: the fa body takes the window / ring and the Muse gate (gqa_fa.cpp, fa_muse), so the
+    // many-row prefill runs on the fa body with the caller's prefill_attn numerics (the KV cache still holds the
+    // sliding window / full-NoPE pattern).
+  }
   return o;
 }
 
+ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_options(o, llama, flint, false); }
+
 void Model::apply_arch_options(bool llama, bool flint) {
-  opt_ = arch_options(opt_, llama, flint);
+  opt_ = arch_options(opt_, llama, flint, cfg_.muse);
   if (llama || flint) k::w4a16_pf_set_a8(false);  // (process-wide)
 }
 
@@ -227,7 +241,7 @@ int segment_rows_of(const ModelOptions &opt) {
 int ring_rows_of(const Config &cfg, const ModelOptions &opt, int rows_cap) {
   // a step writes up to rows_cap rows of a sequence into a ring, a many-row prefill chunk prefill_chunk rows (its
   // attention reads the window before the chunk after the chunk's rows are written)
-  return cfg.flint && !opt.prefill_slices ? std::max(rows_cap, opt.prefill_chunk) : rows_cap;
+  return (cfg.flint || cfg.muse) && !opt.prefill_slices ? std::max(rows_cap, opt.prefill_chunk) : rows_cap;
 }
 
 int prefill_chunk_rows(const ModelOptions &opt) { return opt.prefill_chunk_run > 0 ? opt.prefill_chunk_run : opt.prefill_chunk; }
@@ -405,8 +419,8 @@ ModelPrefillBytes model_prefill_bytes(const Config &cfg, const ModelOptions &opt
         .q = static_cast<size_t>(R) * static_cast<size_t>(as.hq()) * k::kQsaDim * 2,
         .sdpa = bytes_if(opt.prefill_attn == k::kGqaAttnSdpa, [&] { return k::gqa_sdpa_scratch_bytes(as, R, cap); }),  // oneDNN's attention
         .page_sets = bytes_if(opt.prefill_select > 0, [&] { return k::gqa_page_sets_bytes(as, R, kPfSelectBlockRows, cap); }),  // the smallest row block's
-        .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden) * 4; }),
-        .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden) * 2; }),
+        .split_recv = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 4; }),
+        .split_stage = bytes_if(split, [&] { return k::pair_split_recv_elems(R, cfg.hidden, 2, 0, pf_pair_rows(cfg)) * 2; }),
         .split_seq_tab = bytes_if(split, [] { return k::kPairSplitSeqTabBytes; }),
         .split_flags = bytes_if(split, [] { return k::kPairSplitFlagBytes; }),
         .wire_inbox = bytes_if(split, [&] { return k::pair_rows_wire_words(R, cfg.hidden) * 4; })};
@@ -482,15 +496,22 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const auto arch = model::open_arch(mc);
   // arch llama (Nanbeige4.3): the same dense decoder with Llama semantics (Config flags: every layer full attention,
   // head_dim 128 without gate or q / k norms, plain RMSNorm, int4 g32 with zero points)
-  const bool llama = arch->id() == "llama", flint = arch->id() == "flint";
-  if (arch->id() != "qwen35" && !llama && !flint) throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
-  cfg_ = llama ? arch::llama::parse_config(mc) : flint ? arch::flint::runtime_config(mc) : Config::parse(mc);
+  const bool llama = arch->id() == "llama", flint = arch->id() == "flint", muse = arch->id() == "muse_glimmer";
+  if (arch->id() != "qwen35" && !llama && !flint && !muse)
+    throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
+  cfg_ = llama ? arch::llama::parse_config(mc)
+               : flint ? arch::flint::runtime_config(mc)
+               : muse ? arch::muse_glimmer::Config::parse(mc).runtime
+               : Config::parse(mc);
   // arch flint takes a DFlash 2 drafter (Flint-DFlash2); neither arch has an MTP layer
   if (llama && (opt.mtp || !opt.dflash_dir.empty())) throw std::invalid_argument("qwen35 model: arch llama has no drafter");
   if (flint && loads_mtp(opt))
     throw std::invalid_argument("qwen35 model: arch flint has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
-  if (flint && opt.dflash_tree > 0)  // the tree verify needs the GDN tree core's scratch and a KV move the rings lack
-    throw std::invalid_argument("qwen35 model: arch flint drafts chains (draft trees: dflash_tree 0)");
+  if (muse && loads_mtp(opt))
+    throw std::invalid_argument("qwen35 model: arch muse_glimmer has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
+  // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
+  if ((flint || muse) && opt.dflash_tree > 0)
+    throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
   apply_arch_options(llama, flint);
   const int C = static_cast<int>(fab.size());
   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
@@ -656,7 +677,13 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     for (int l = 0; l < L; ++l) {
       const std::string Lp = P + "layers." + std::to_string(l) + ".";
       cd->in_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "input_layernorm.weight").ptr));
-      cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+      if (cfg_.muse) {  // the four-norm sandwich: the qwen35 second norm slot becomes pre-FFN
+        cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "pre_feedforward_layernorm.weight").ptr));
+        cd->post_att_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+        cd->post_ff_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_feedforward_layernorm.weight").ptr));
+      } else {
+        cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+      }
     }
     const auto gs = gdn_.shape_of(c);
     const auto as = attn_.shape_of(c);
@@ -785,9 +812,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         if (pr.page_sets)  // the row blocks' page sets, sized for the smallest row block
           k::gqa_page_sets_bind(as, R, kPfSelectBlockRows, static_cast<int>(cap_), dev(*pr.page_sets), a.sel);
         if (pr.split_recv) {  // the two-card sums: split sum (recv, flags, side queue) and the chunk mailbox
-          // pf_split.rows stays the halves on every pair of cards: a GEMM's route goes by the rows of its call (the
+          // pf_split.rows stays the halves on every pair of cards (pf_pair_rows): a GEMM's route goes by the rows of its call (the
           // short-call and oneDNN row thresholds), and the producers and consumers run a card's own rows as one call,
           // so here the boundary is part of the numerics.
+          cd->pf_split.rows = pf_pair_rows(cfg_);
           cd->pf_split.recv = static_cast<float *>(dev(*pr.split_recv));
           cd->pf_split.stage = static_cast<bf16 *>(dev(*pr.split_stage));  // the bf16 wire's stage
           cd->pf_split.bf16 = opt_.prefill_wire_bf16;
@@ -1407,7 +1435,7 @@ size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int car
 
 size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.flint);
+  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.flint, cfg.muse);
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
   size_t most = 0;
@@ -2204,6 +2232,9 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
   const size_t C = cards_.size();
   const int H = cfg_.hidden;
   const float eps = static_cast<float>(cfg_.rms_eps);
+  const float eps_post = cfg_.muse ? static_cast<float>(cfg_.muse_final_eps) : eps;
+  // arch muse_glimmer norms the mixer's and the MLP's outputs before they join the residual: folded into the norm that adds them
+  auto post_of = [&](const std::vector<const bf16 *> &w, int l) { return cfg_.muse ? k::RmsPostNorm{w[static_cast<size_t>(l)], eps_post} : k::RmsPostNorm{}; };
   std::vector<const bf16 *> xn(C), mlp_out(C);  // mlp_out: the last layer's MLP (or MoE) output per card
   for (size_t c = 0; c < C; ++c) {
     xn[c] = head_->card(static_cast<int>(c)).xn;
@@ -2227,7 +2258,8 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
       const k::PairWire *wire = C > 1 ? &cd.wire : nullptr;  // TP1: no two-card sum
       const bool pc = pr && static_cast<int>(c) == opt_.profile_card;
       {
-        auto e = k::rms_norm(q, rows, H, res, l > 0 ? mlp_out[c] : nullptr, nullptr, cd.in_norm[l], eps, x, plain_norm());
+        auto e = k::rms_norm(q, rows, H, res, l > 0 ? mlp_out[c] : nullptr, nullptr, cd.in_norm[l], eps, x, plain_norm(),
+                             l > 0 ? post_of(cd.post_ff_norm, l - 1) : k::RmsPostNorm{});
         if (pc) sev->norms.push_back(e);
       }
       // res now holds layer l - 1's output; DFlash reads some of them (its features of the step's rows)
@@ -2261,7 +2293,7 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
         if (pc) sev->gev.push_back(ev);
       }
       {
-        auto e = k::rms_norm(q, rows, H, res, cd.mix, nullptr, cd.post_norm[l], eps, x, plain_norm());
+        auto e = k::rms_norm(q, rows, H, res, cd.mix, nullptr, cd.post_norm[l], eps, x, plain_norm(), post_of(cd.post_att_norm, l));
         if (pc) sev->norms.push_back(e);
       }
     }
@@ -2285,6 +2317,10 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
     for (size_t c = 0; c < C; ++c) mw[c] = mlp_weights(static_cast<int>(c), l);
     mlp_->run(rows, xn, mw, gu_ks);
     for (size_t c = 0; c < C; ++c) mlp_out[c] = mlp_->card(static_cast<int>(c)).out;
+    if (cfg_.muse && l + 1 == cfg_.layers)  // the last MLP's output is normed here for the final norm; the others in the next layer's input norm
+      for (size_t c = 0; c < C; ++c)
+        k::rms_norm(fab_.compute(c), rows, H, const_cast<bf16 *>(mlp_out[c]), nullptr, nullptr, cards_[c]->post_ff_norm[l], eps_post,
+                    const_cast<bf16 *>(mlp_out[c]), plain_norm());
     if (pr) sev->mev.push_back(mlp_->events(opt_.profile_card));
   }
   head_->final_norm(rows, mlp_out);
@@ -2868,6 +2904,13 @@ void Model::prefill(const int32_t *ids, int n, const std::function<void(int64_t,
     pf_chunk(ids + r0, m, static_cast<bool>(on_rows), on_rows, r0 + m == n, r0 + m < n ? ids[r0 + m] : next);
   }
   pf_prof_.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  static const bool pf_prof_log = util::env_flag("XEN_PF_PROFILE");
+  if (pf_prof_log)
+    std::fprintf(stderr,
+                 "pf-profile rows %d total %.1f: embed %.1f norms %.1f attn %.1f mlp %.1f head %.1f split %.1f | attn parts %.1f %.1f %.1f %.1f %.1f | mlp parts %.1f %.1f %.1f %.1f\n",
+                 n, pf_prof_.total, pf_prof_.embed, pf_prof_.norms, pf_prof_.attn, pf_prof_.mlp, pf_prof_.head, pf_prof_.split,
+                 pf_prof_.attn_parts[0], pf_prof_.attn_parts[1], pf_prof_.attn_parts[2], pf_prof_.attn_parts[3], pf_prof_.attn_parts[4],
+                 pf_prof_.mlp_parts[0], pf_prof_.mlp_parts[1], pf_prof_.mlp_parts[2], pf_prof_.mlp_parts[3]);
 }
 
 // A norm whose xn feeds only W4A8 GEMMs may skip the bf16 xn: W4A8 on, every matrix on it (no keep list), every call
@@ -2880,12 +2923,14 @@ MlpWeights Model::mlp_weights(int c, int l) const {
 }
 
 bool Model::pf_codes_only(int m) const {
-  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || (m / 2) % 4 == 0);
+  const int cut = cards() == 2 ? k::pair_split_owner_rows(cards_[0]->pf_split, 0, m).hi : m / 2;  // where a split GEMM's second part starts
+  return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || cut % 4 == 0);
 }
 
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
 
-void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode) {
+void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj, bool codes_only, PfNorm mode,
+                    const k::RmsPostNorm &post) {
   Card &cd = *cards_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
   const int H = cfg_.hidden;
@@ -2897,10 +2942,11 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
     throw std::logic_error("qwen35 model: pf_norm on the owner's rows without a pending two-card sum, or owner without codes only");
   const size_t H_ = static_cast<size_t>(H);
   auto norm = [&](int r0, int r1, const bf16 *ad) {
+    const k::RmsPostNorm pn = ad ? post : k::RmsPostNorm{};  // (restore: the peer's residual rows hold their normed add)
     if (q8)
       return k::rms_norm_q8(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_,
-                            k::RmsNormQ8{cd.pf_xq + r0 * H_, cd.pf_xs + r0, cd.pf_xq_ld, cd.pf_xs_rows + r0 * (H_ / 128), codes_only}, plain_norm());
-    return k::rms_norm(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_, plain_norm());
+                            k::RmsNormQ8{cd.pf_xq + r0 * H_, cd.pf_xs + r0, cd.pf_xq_ld, cd.pf_xs_rows + r0 * (H_ / 128), codes_only}, plain_norm(), pn);
+    return k::rms_norm(q, r1 - r0, H, cd.pf_res + r0 * H_, ad ? ad + r0 * H_ : nullptr, nullptr, w, eps, cd.pf_xn + r0 * H_, plain_norm(), pn);
   };
   if (q8) k::w4a16_pf_a8_input(q, cd.pf_xn, H, m, H, cd.pf_xq, cd.pf_xs, cd.pf_xq_ld, cd.pf_xs_rows, codes_only);
   else k::w4a16_pf_a8_input_clear(q);
@@ -2994,6 +3040,11 @@ void Model::pf_start(const int32_t *ids, int m, bool head_all, const std::functi
     vis_->prepare(ids, m, vis_ids_.data());
     pf_.ids.assign(vis_ids_.begin(), vis_ids_.end());
     if (next_tok >= cfg_.vocab) vis_->prepare(&pf_.next, 1, &pf_.next);
+  } else if (muse_vis_) {  // Muse: same id mapping, but no M-RoPE rows (pf_rope_rows above only runs for vis_)
+    vis_ids_.resize(static_cast<size_t>(m));
+    muse_vis_->prepare(ids, m, vis_ids_.data());
+    pf_.ids.assign(vis_ids_.begin(), vis_ids_.end());
+    if (next_tok >= cfg_.vocab) muse_vis_->prepare(&pf_.next, 1, &pf_.next);
   }
 }
 
@@ -3085,6 +3136,23 @@ void Model::set_vision(VisionStore *store) {
   head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
   attn_.shape.mrope = true;
   if (mtp_) mtp_->set_mrope(true);
+}
+
+void Model::set_muse_vision(muse_glimmer::MuseVisionStore *store) {
+  if (!store) return;
+  if (opt_.prefill_slices || opt_.prefill_attn_slices)
+    throw std::invalid_argument("qwen35 model: Muse image input runs the many-row prefill only");
+  if (store->vocab() != cfg_.vocab) throw std::invalid_argument("qwen35 model: the Muse image store's vocabulary differs");
+  if (store->cards() < static_cast<int>(cards_.size()))
+    throw std::invalid_argument("qwen35 model: the Muse image store holds rows on " + std::to_string(store->cards()) +
+                                " cards, the model gathers on " + std::to_string(cards_.size()));
+  muse_vis_ = store;
+  // No M-RoPE: the trunk's rotary rows come from position alone (attn_.shape.mrope stays false) and no delta is
+  // tracked for image rows. Only the embedding gather is extended with the store's pool on each card.
+  std::vector<const bf16 *> pools;
+  for (size_t c = 0; c < cards_.size(); ++c)
+    pools.push_back(static_cast<const bf16 *>(store->pool(static_cast<int>(c))));
+  head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
 }
 
 size_t Model::cap_gdn_off(int c, int l) const {
@@ -3262,6 +3330,7 @@ bool Model::pf_step(int layers) {
   const int l0 = pf_.l, l1 = std::min(cfg_.layers, l0 + std::max(layers, 1));
   const size_t C = cards_.size();
   const int H = cfg_.hidden, S = (m + 3) / 4;
+  const float eps_post = cfg_.muse ? static_cast<float>(cfg_.muse_final_eps) : static_cast<float>(cfg_.rms_eps);
   const size_t sl = static_cast<size_t>(4) * H;  // elements per slice
   std::vector<int32_t> pos(static_cast<size_t>(S)), acc(static_cast<size_t>(S));
   std::vector<int> par(static_cast<size_t>(S)), rows(static_cast<size_t>(S));
@@ -3448,6 +3517,9 @@ bool Model::pf_step(int layers) {
     return own_ok && rows_mode && (!cfg_.full_attention[l] || !opt_.prefill_attn_slices) && !(moe_ && moe_->has(l)) && mlp_ && pf_codes_only(m) && l + 1 < l1;
   };
   auto mode_of = [&](bool owner, bool stale) { return owner ? PfNorm::owner : stale ? PfNorm::restore : PfNorm::both; };
+  // arch muse_glimmer norms the mixer's and the MLP's outputs before they join the residual: folded into the norm that adds
+  // them, which already takes a pending sum's rows in the order they arrive
+  auto post_of = [&](const std::vector<const bf16 *> &w, int l) { return cfg_.muse ? k::RmsPostNorm{w[static_cast<size_t>(l)], eps_post} : k::RmsPostNorm{}; };
   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
   for (int l = l0; l < l1; ++l) {
     const bool full = cfg_.full_attention[l];
@@ -3478,7 +3550,8 @@ bool Model::pf_step(int layers) {
       }
       // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
       pf_norm(static_cast<int>(c), m, l > 0 ? cd.pf_mlp : nullptr, cd.in_norm[l], pend_in, proj,
-              full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode);
+              full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode,
+              l > l0 ? post_of(cd.post_ff_norm, l - 1) : k::RmsPostNorm{});  // (a part's first add: normed at the end of the last part)
       if (trained_qsa3_ && trained_qsa_layer_[l]>=0) {
         if(multi) {
           for(const auto &sg:pf_.segs) if(qsa_covered_[sg.slot]>=0 && !(full && use_merged_plan(sg)))
@@ -3703,7 +3776,8 @@ bool Model::pf_step(int layers) {
       if (pre_mid) proj = [&, c](int lo, int hi) { mlp_->gate_up_rows(static_cast<int>(c), lo, hi - lo, cards_[c]->pf_xn, mw[c]); };
       // the dense MLP's xn feeds only its gate|up GEMM
       pf_norm(static_cast<int>(c), m, cards_[c]->pf_mix, cards_[c]->post_norm[l], pend_mid, proj,
-              !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both);
+              !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both,
+              post_of(cards_[c]->post_att_norm, l));
     }
     if (!pend_mid && post_mode != PfNorm::both) throw std::logic_error("qwen35 model: an owner's-rows norm without its pending sum");
     stale = post_mode == PfNorm::owner;
@@ -3714,6 +3788,8 @@ bool Model::pf_step(int layers) {
       }
     // the next layer's input norm (this call) takes the MLP sum on the owner's rows when it runs there or restores
     const bool next_own = l + 1 < l1 && (stale || in_owner(l + 1));
+    // the call's last MLP output has its own norm (arch muse_glimmer): each card norms the rows it summed, then shares them
+    const bool last_owner = cfg_.muse && own_ok && l + 1 == l1;
     pend_seq_ = 0;
     mark(pf_prof_.norms);
     if (!opt_.prefill_slices && moe_l) {  // arch flint: the many-row MoE block
@@ -3751,7 +3827,7 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < (split ? 3 : 4); ++i) pf_prof_.mlp_parts[i] += ev_us(ev[i]) / 1e3;
         if (opt_.prefill_fused_swiglu) pf_prof_.mlp_parts[1] = 0;  // gate|up carries it
       }
-      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own);
+      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own || last_owner);
     } else {
       for (int s = 0; s < S; ++s) {
         for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn + s * sl;
@@ -3762,6 +3838,20 @@ bool Model::pf_step(int layers) {
                                  static_cast<size_t>(rows[s]) * H * 2);
       }
     }
+    if (cfg_.muse && l + 1 == l1)  // this call's last MLP output is normed here (the next call or the final norm adds it)
+      for (size_t c = 0; c < C; ++c) {
+        Card &cd = *cards_[c];
+        auto &q = fab_.compute(c);
+        const bool shared = last_owner && pend_seq_ != 0;  // else every row is here already
+        const k::RowRange r = shared ? k::pair_split_owner_rows(cd.pf_split, static_cast<int>(c), m) : k::RowRange{0, m};
+        bf16 *y = cd.pf_mlp + static_cast<size_t>(r.lo) * H;
+        sycl::event e;
+        if (r.rows() > 0) e = k::rms_norm(q, r.rows(), H, y, nullptr, nullptr, cd.post_ff_norm[l], eps_post, y, plain_norm());
+        if (!shared) continue;
+        void *const mlp[2] = {cards_[0]->pf_mlp, cards_[1]->pf_mlp};
+        const k::SplitShare rows[1] = {{mlp, static_cast<size_t>(H) * sizeof(bf16)}};
+        k::pair_split_share(q, cd.side ? &*cd.side : nullptr, static_cast<int>(c), m, rows, cd.pf_split, pend_seq_, r.rows() > 0 ? &e : nullptr);
+      }
     if (lh)
       for (size_t c = 0; c < C; ++c) {
         if (lh == 1 && split && !opt_.prefill_slices)
@@ -4499,11 +4589,11 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
   for (auto &e : cp) e.wait_and_throw();
 }
 
-int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) {
   if (rows < 1 || rows > head_->rows()) throw std::invalid_argument("model logits_cands: rows 1..rows_cap");
   std::vector<const float *> lg;
   for (size_t c = 0; c < cards_.size(); ++c) lg.push_back(head_->card(static_cast<int>(c)).logits);
-  return cands_->run(lg, rows, T, ids, vals);
+  return cands_->run(lg, rows, T, ids, vals, masks, config().vocab);
 }
 
 std::vector<uint16_t> Model::residual(int card, int rows) {

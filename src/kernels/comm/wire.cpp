@@ -243,7 +243,9 @@ sycl::event stamp(sycl::queue &q, uint64_t *at) {
 namespace {
 // The most rows of a two-card split sum of up to rows_max rows that `card` owns. The halves hold the larger half on
 // either card (an odd call's last row is card 1's), as these buffers always did.
-int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) { return rows.even() ? (rows_max + 1) / 2 : rows.most(card, rows_max); }
+int pair_owner_rows_max(int rows_max, int card, const rt::PairRows &rows) {
+  return rows.even() ? ((rows_max + 1) / 2 + rows.step - 1) / rows.step * rows.step : rows.most(card, rows_max);
+}
 }  // namespace
 
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards, int card, const rt::PairRows &rows) {
@@ -871,14 +873,11 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
     wait_copy_sources(lines, others, esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);  // every source's rows
 #pragma unroll
     for (int c = 0; c < COLS / kCols; ++c) {
-      esimd::simd<float, kCols> p[kWireCardsMax];
-#pragma unroll
-      for (int s = 0; s < kWireCardsMax; ++s) {
-        if (s == card) p[s] = esimd::block_load<float, kCols>(mine + at + c * kCols);
-        else p[s] = esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
-      }
-      // (p0 + p1) + (p2 + p3), operands by card index: the mailbox owner sum's order (mail::owner_sum)
-      const esimd::simd<bf16, kCols> v = mail::opaque<kCols>(p[0] + p[1], zero) + mail::opaque<kCols>(p[2] + p[3], zero);
+      auto part = [&](int s) SYCL_ESIMD_FUNCTION {
+        if (s == card) return esimd::block_load<float, kCols>(mine + at + c * kCols);
+        return esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
+      };
+      const esimd::simd<bf16, kCols> v = mail::sum_by_card<kCols>(part, zero);
       v.copy_to(o + at + c * kCols);
     }
   });

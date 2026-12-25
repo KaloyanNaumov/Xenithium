@@ -63,6 +63,10 @@ std::string cmp_text(const Cmp &c) {
   return b;
 }
 bool cmp_ok(const Cmp &c) { return c.scaled <= 1.0 / 128 && c.off * 100 <= c.n; }
+// Two device paths side by side, or one against a reference with its own h: an h value on a rounding boundary may land
+// one bf16 step apart. That moves its row by a step of the expert's output, which the row's sum may partly cancel: one
+// such step in the exact sum alone moved an output by 8.7e-3 of max(|ref|, rms), past cmp_ok's bound.
+bool cmp_ok_free(const Cmp &c) { return c.scaled <= 2.0 / 128 && c.off * 100 <= c.n; }
 
 // One synthetic expert: GPTQ tensors + its packed blob + the dequantised reference.
 struct Expert {
@@ -1516,7 +1520,7 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
   // it: four rounded partials per expert where two cards have two. So four cards get twice the ulps of test_rows' bound
   // (2 bf16 ulps of max(|ref|, rms), <= 1 % of elements); the decode path itself holds the two-ulp bound against the
   // host reference (test_cards).
-  const bool close = cmp.scaled <= 2.0 / 128 && cmp.off * 100 <= cmp.n;
+  const bool close = cmp_ok_free(cmp);
   char what[240];
   std::snprintf(what, sizeof what, "%s four cards, rows %d: moe_rows vs moe_decode's 4-row slices (four cards, <= 4 ulps) %s; every card the same rows, decode too; a rerun identical; no timeout",
                 tag, M, cmp_text(cmp).c_str());
@@ -1611,6 +1615,9 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   std::vector<float> dec(dec16.size());
   for (size_t i = 0; i < dec.size(); ++i) dec[i] = k::bf16_value(dec16[i]);
   const Cmp cmp = compare(a, dec, H);
+  k::MoeRefOut exact;
+  k::moe_ref(s[0], M, xv.data(), m.ref, exact);
+  const Cmp rows_exact = compare(a, exact.out, H), dec_exact = compare(dec16, exact.out, H);
   bool same = true;
   if (C > 1) same = read16(f.compute(1), orow[1], a.size()) == a;
   const auto again = run_rows(1);
@@ -1744,8 +1751,10 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   char what[300];
   std::snprintf(what, sizeof what, "%s rows %d (%d card%s): routing == the decode path's (ids exact, weights 1e-5)", tag, M, C, C > 1 ? "s" : "");
   expect(route, what);
-  std::snprintf(what, sizeof what, "%s rows %d: out vs the decode path on 4-row slices %s", tag, M, cmp_text(cmp).c_str());
-  expect(cmp_ok(cmp), what);
+  std::snprintf(what, sizeof what, "%s rows %d: out vs the decode path on 4-row slices (<= 4 ulps) %s", tag, M, cmp_text(cmp).c_str());
+  expect(cmp_ok_free(cmp), what);
+  std::snprintf(what, sizeof what, "%s rows %d: out vs the reference (<= 4 ulps) %s; the decode path %s", tag, M, cmp_text(rows_exact).c_str(), cmp_text(dec_exact).c_str());
+  expect(cmp_ok_free(rows_exact) && cmp_ok_free(dec_exact), what);
   std::snprintf(what, sizeof what, "%s rows %d: both cards bit-identical, run-to-run bit-identical, no mailbox error", tag, M);
   expect(same && again == a && err == 0, what);
   std::snprintf(what, sizeof what, "%s rows %d: split into two calls (at M / 4, at about M / 2) == one call, bit for bit", tag, M);

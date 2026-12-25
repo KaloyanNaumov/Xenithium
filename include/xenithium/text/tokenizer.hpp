@@ -113,10 +113,11 @@ class StopMatcher {
   bool feed(std::string_view piece, std::string &out);
   void flush(std::string &out);  // the held-back tail (no match came)
   bool stopped() const { return stopped_; }
+  const std::string &matched() const { return matched_; }  // the stop string that matched (empty before)
 
  private:
   std::vector<std::string> stops_;
-  std::string held_;
+  std::string held_, matched_;
   bool stopped_ = false;
   size_t max_len_ = 0;
 };

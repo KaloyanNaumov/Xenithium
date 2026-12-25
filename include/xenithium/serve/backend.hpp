@@ -21,6 +21,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/route_record.hpp"
 #include "xenithium/model/vision.hpp"
+#include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/serve/options.hpp"
 #include "xenithium/settings/finding.hpp"
 #include "xenithium/settings/rule.hpp"
@@ -34,7 +35,11 @@ class Loader;
 }
 namespace arch {
 class VisionStore;
-}
+namespace muse_glimmer {
+struct MuseVisionConfig;
+class MuseVisionStore;
+}  // namespace muse_glimmer
+}  // namespace arch
 }  // namespace xenithium
 
 namespace xenithium::serve {
@@ -114,6 +119,23 @@ std::unique_ptr<server::MediaHook> make_vision_hook(arch::VisionStore &store, co
 // "server: vision..." the load line of an arch that loaded its tower.
 void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_per_card, double load_s);
 
+// Muse Glimmer's own tower. Kept as a parallel set of functions (rather than widening the Qwen VisionPlan /
+// VisionStore) so every existing Qwen35 / Qwen38 / Flint / Llama vision path stays byte-for-byte untouched.
+struct MuseVisionPlan {
+  bool on = false;
+  arch::muse_glimmer::MuseVisionConfig vc;
+  int max_patches = 0;
+  int64_t rows = 0;
+  std::vector<double> gib;
+  std::vector<size_t> bytes;
+  double max_gib() const { return gib.empty() ? 0.0 : *std::max_element(gib.begin(), gib.end()); }
+};
+MuseVisionPlan muse_vision_plan(const Options &o, const model::ModelConfig &cfg, int cards);
+std::unique_ptr<arch::muse_glimmer::MuseVisionStore> load_muse_vision(Fabric &fab, const Options &o, const MuseVisionPlan &vp,
+                                                                     int64_t vocab);
+std::unique_ptr<server::MediaHook> make_muse_vision_hook(arch::muse_glimmer::MuseVisionStore &store, const Options &o);
+void log_muse_vision(const arch::muse_glimmer::MuseVisionStore &store, const std::vector<double> &gib_per_card, double load_s);
+
 // ---- helpers shared by the backends (src/serve/backend.cpp) ----------------------------------------------------------
 
 // The warm-up: scratch requests run through the engine before the server listens, so the first user
@@ -154,7 +176,7 @@ void log_warm_up_wire_errors(uint32_t bits);
 double vram_free_gib(const l0::Loader &loader, const Fabric &fab);
 
 // The cards of the deployment checked against the visible devices; throws OptionError. tp1_ok: the arch runs TP1 too
-// (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38).
+// (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38, nemochonk).
 std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok = false);
 // The fabric's cards in rank order, as the server reports them (Backend:devices).
 std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &fab);

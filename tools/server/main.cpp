@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,7 @@
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
+#include "xenithium/text/xgrammar_constraint.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
@@ -164,7 +166,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
       }
   }
   if (out.empty())
-    for (const char *t : {"<|im_end|>", "<|endoftext|>"})
+    for (const char *t : {"<|im_end|>", "<|endoftext|>", "</s>"})
       if (int32_t id = tok.token_id(t); id >= 0) out.push_back(id);
   return out;
 }
@@ -185,6 +187,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_live = o.prefix_live != 0;
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
+  bc.prefix_mark_head = o.pc_mark_head != 0;  // the shared head's snapshot (system message + tools)
   bc.prefix_fork_unshared = xenithium::util::env_flag("XEN_PC_FORK_UNSHARED");  // a switch the server reads (unset = off)
   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
   bc.lend_pressure = o.kv_lend_pressure;
@@ -193,6 +196,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
+  bc.jump_forward = o.jump_forward != 0;
+  bc.grammar_draft_pick = o.grammar_draft_pick != 0;
+  bc.grammar_match.per_token = std::chrono::milliseconds(o.grammar_match_ms);
   bc.conf_rows = o.conf_rows != 0;
   return bc;
 }
@@ -365,7 +371,15 @@ int server_main(int argc, char **argv) {
   if (scfg.thinking)
     std::fprintf(stderr, "server: thinking %s for chat requests without enable_thinking / reasoning_effort (--thinking)\n",
                  *scfg.thinking ? "on" : "off");
+  scfg.constraint_in_prompt = o.constraint_in_prompt != 0;
+  scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
+  scfg.grammar_match = std::chrono::milliseconds(o.grammar_match_ms);
   scfg.eos_ids = eos;
+  if (text::xgrammar_available()) {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    scfg.grammar_check = {(self.parent_path() / "xenithium-grammar-check").string(), "--model", o.model_dir};
+  }
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
   if (backend) {  // What the model runs on (GET /v1/models): its cards, their count the TP width

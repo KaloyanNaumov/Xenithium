@@ -413,8 +413,12 @@ uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
 }  // namespace
 
 uint64_t content_hash(const VisionInput &in, util::Workers &workers) {
-  const auto *bytes = reinterpret_cast<const uint8_t *>(in.patches.data());
-  const size_t total = in.patches.size() * sizeof(uint16_t);
+  return content_hash(std::span<const uint16_t>(in.patches.data(), in.patches.size()), in.gh, in.gw, in.video, workers);
+}
+
+uint64_t content_hash(std::span<const uint16_t> patches, int gh, int gw, bool video, util::Workers &workers) {
+  const auto *bytes = reinterpret_cast<const uint8_t *>(patches.data());
+  const size_t total = patches.size_bytes();
   const size_t chunks = (total + kContentHashChunkBytes - 1) / kContentHashChunkBytes;
   std::vector<uint64_t> digests(chunks);
   workers.for_ranges(static_cast<int64_t>(chunks), 1, [&](int64_t c0, int64_t c1) {
@@ -423,9 +427,9 @@ uint64_t content_hash(const VisionInput &in, util::Workers &workers) {
       digests[c] = fnv1a(bytes + at, std::min(kContentHashChunkBytes, total - at), kFnvOffset);
     }
   });
-  uint64_t key = fnv1a(&in.gh, sizeof(in.gh), kFnvOffset);
-  key = fnv1a(&in.gw, sizeof(in.gw), key);
-  key = fnv1a(&in.video, sizeof(in.video), key);
+  uint64_t key = fnv1a(&gh, sizeof(gh), kFnvOffset);
+  key = fnv1a(&gw, sizeof(gw), key);
+  key = fnv1a(&video, sizeof(video), key);
   return fnv1a(digests.data(), digests.size() * sizeof(uint64_t), key);
 }
 

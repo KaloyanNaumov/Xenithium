@@ -13,6 +13,11 @@ add_custom_target(xenithium-build-rev
 xenithium_tool(xenithium-server SOURCES server/main.cpp server/options.cpp ${XENITHIUM_BUILD_REV_CPP} LIBS xenithium_gpu_engine)
 add_dependencies(xenithium-server xenithium-build-rev)
 
+# Compiles a client's grammar in a process the server can stop (server/grammar_checker.hpp); the server runs it from
+# its own directory.
+xenithium_tool(xenithium-grammar-check HOST SOURCES grammar_check/main.cpp LIBS xenithium_serve)
+add_dependencies(xenithium-server xenithium-grammar-check)
+
 # Checkpoint catalog, arch validation and the byte budget.
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
 

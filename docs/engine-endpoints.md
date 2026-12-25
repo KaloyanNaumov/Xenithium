@@ -217,7 +217,7 @@ The last 1,000 finished requests, oldest first.
 
 ## POST /xenithium/v1/drain (admin)
 
-Before a restart: from now on new generation requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) get
+Before a restart: from now on new generation requests (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`) get
 503 with `Retry-After` (the seconds left until the deadline); running and waiting ones finish. Body (optional):
 `{"timeout_s": 120}`, 1 to 3600, default 120; anything else gets 400. Answer 202:
 

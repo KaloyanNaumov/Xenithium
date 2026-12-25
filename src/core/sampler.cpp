@@ -57,7 +57,7 @@ void select_top(const float *x, int64_t vocab, size_t n, Keep keep, std::vector<
 
 }  // namespace
 
-Sampler::Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt) : p_(p) {
+Sampler::Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt, bool couple_filtered) : p_(p), couple_filtered_(couple_filtered) {
   if (p.has_seed) key_ = static_cast<uint64_t>(p.seed);
   else key_ = std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32);
   if (p_.repetition_penalty != 1.0f)
@@ -184,15 +184,39 @@ void Sampler::full_path(const float *logits, int64_t vocab, const uint64_t *allo
     for (int64_t i = 0; i < vocab; ++i)
       if (!bit(allowed, i)) x[i] = kNegInf;
   const float inv_t = 1.0f / p_.temperature;
+  // Independent maxima let the compiler vectorize temperature scaling. With
+  // min_p most vocabulary blocks need no second pass. Keep original id order.
+  constexpr int64_t block = 256;
+  constexpr int lanes = 16;
+  row.block_max.resize(static_cast<size_t>((vocab + block - 1) / block));
   float m = kNegInf;
-  for (int64_t i = 0; i < vocab; ++i) {
-    x[i] *= inv_t;
-    m = std::max(m, x[i]);
+  for (int64_t base = 0; base < vocab; base += block) {
+    float peaks[lanes];
+    std::fill_n(peaks, lanes, kNegInf);
+    const int64_t end = std::min(base + block, vocab);
+    int64_t i = base;
+    for (; i + lanes <= end; i += lanes) {
+      for (int j = 0; j < lanes; ++j) {
+        x[i + j] *= inv_t;
+        peaks[j] = std::max(peaks[j], x[i + j]);
+      }
+    }
+    float peak = *std::max_element(peaks, peaks + lanes);
+    for (; i < end; ++i) {
+      x[i] *= inv_t;
+      peak = std::max(peak, x[i]);
+    }
+    row.block_max[static_cast<size_t>(base / block)] = peak;
+    m = std::max(m, peak);
   }
   const float floor_x = p_.min_p > 0.0f ? m + std::log(p_.min_p) : kNegInf;
   idx.clear();
-  for (int64_t i = 0; i < vocab; ++i)
-    if (x[i] >= floor_x && x[i] > kNegInf) idx.push_back(static_cast<int32_t>(i));
+  for (int64_t base = 0; base < vocab; base += block) {
+    if (row.block_max[static_cast<size_t>(base / block)] < floor_x) continue;
+    const int64_t end = std::min(base + block, vocab);
+    for (int64_t i = base; i < end; ++i)
+      if (x[i] >= floor_x && x[i] > kNegInf) idx.push_back(static_cast<int32_t>(i));
+  }
   auto better = [&](int32_t a, int32_t b) { return x[a] > x[b] || (x[a] == x[b] && a < b); };
   if (p_.top_k > 0 && static_cast<size_t>(p_.top_k) < idx.size()) {
     std::nth_element(idx.begin(), idx.begin() + p_.top_k, idx.end(), better);
@@ -296,7 +320,22 @@ bool Sampler::cands_ok(int T) const {
          p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
 }
 
+bool Sampler::cands_ok_masked(int T) const {
+  if (p_.temperature > 0.0f) return cands_ok(T);
+  return T >= 1 && p_.logit_bias.empty() && p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
+}
+
 void Sampler::prepare_cands(const int32_t *ids, const float *vals, int n, Row &row) const {
+  if (p_.temperature <= 0.0f) {  // == prepare()'s greedy branch with no touched token: the best value, ties to the lowest id
+    row.mods.clear();
+    row.idx.clear();
+    row.w.clear();
+    row.pick = -1;
+    float best = kNegInf;
+    for (int i = 0; i < n; ++i)
+      if (row.pick < 0 || vals[i] > best || (vals[i] == best && ids[i] < row.pick)) row.pick = ids[i], best = vals[i];
+    return;
+  }
   // == prepare()'s candidate branch with no touched token: its select_top keeps the k best raw values (value
   // descending, lower id first), which the candidates hold (cands_ok); keep_top then sorts the same pairs the same way.
   row.mods.clear();
@@ -314,7 +353,9 @@ double Sampler::uniform() const {
   return (static_cast<double>(h >> 11) + 0.5) * 0x1p-53;  // (0, 1), 53 bits
 }
 
-bool Sampler::coupled() const { return p_.temperature > 0.0f && p_.top_k > 0 && p_.top_k <= kMaxCandidates; }
+bool Sampler::coupled() const {
+  return p_.temperature > 0.0f && ((p_.top_k > 0 && p_.top_k <= kMaxCandidates) || (couple_filtered_ && (p_.min_p > 0.0f || p_.top_p < 1.0f)));
+}
 
 Sampler::DraftNoise Sampler::draft_noise() const {
   DraftNoise d;
@@ -351,6 +392,7 @@ int32_t Sampler::walk(const Row &row) const {
 
 int32_t Sampler::sample_cands(const int32_t *ids, const float *vals, int n) {
   prepare_cands(ids, vals, n, cur_);
+  if (cur_.pick >= 0) return cur_.pick;  // greedy (a masked request: cands_ok_masked)
   if (cur_.idx.empty()) return -1;  // the full row decides (sample())
   return walk(cur_);
 }
@@ -385,7 +427,9 @@ int32_t Sampler::sample(const float *logits, int64_t vocab, TokenLogprob *lp, in
   if (pick < 0) {
     if (cur_.idx.empty()) {  // nothing finite is left (every allowed logit -inf): the first allowed / raw argmax
       std::vector<int32_t> one;
-      top_ids(logits, vocab, 1, nullptr, one);
+      // the best allowed token (the lowest id among equals): a mask is never left for the raw argmax
+      if (allowed) select_top(logits, vocab, 1, [&](int64_t i) { return bit(allowed, i); }, one);
+      if (one.empty()) top_ids(logits, vocab, 1, nullptr, one);  // no mask, or an all-zero one (ignored, as prepare())
       pick = one.empty() ? 0 : one[0];
     } else {
       pick = walk(cur_);

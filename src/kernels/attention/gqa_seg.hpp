@@ -280,15 +280,16 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     const int tps0 = (Blocks && pick) ? sel_tps(nsel) : cut_tps(pick ? nsel : (vpos[0] + 1 + kTile - 1) / kTile);
     int tps = 0, ntok_max = 0, ntl_max = 0;
     bool any = false;
-    // windowed (arch flint): split sp = the one tile wt of the group with wt % kGqaWinSplits == sp (the group's tiles
-    // run from its first row's lowest to its last row's last: <= kGqaWinSplits); a row is active on wt inside its window
+    // windowed (arch flint): split sp = the one tile wt of the group with wt % gqa_win_splits(win) == sp (the group's tiles
+    // run from its first row's lowest to its last row's last: <= gqa_win_splits(win)); a row is active on wt inside its window
     const bool winl = win > 0;
     if (winl && cls) return;
     int lot[RM];  // a row's lowest token (windowed; 0 otherwise)
     int wt = 0;
     if (winl) {
       const int lo0 = (s0.pos + 1 > win ? s0.pos + 1 - win : 0) / kTile;
-      wt = lo0 + ((sp - lo0 % kGqaWinSplits) % kGqaWinSplits + kGqaWinSplits) % kGqaWinSplits;
+      const int wsp = gqa_win_splits(win);
+      wt = lo0 + ((sp - lo0 % wsp) % wsp + wsp) % wsp;
       tps = 1;
     }
 #pragma unroll

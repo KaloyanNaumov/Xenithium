@@ -231,6 +231,20 @@ class DFlash {
     return slot >= 0 && static_cast<size_t>(slot) < probs_.size() ? probs_[static_cast<size_t>(slot)] : none;
   }
   void keep_draft_probs(bool on) { keep_probs_ = on; }
+  // After a pass (grammar draft pick, XEN_GRAMMAR_DRAFT_LOG): each of the slot's block rows' kDfTopK candidates (best first; draft
+  // row j's at [16 j, 16 j + 16), chains and trees alike: a tree node at depth d drew from row d). Kept only after
+  // keep_draft_cands(true).
+  const std::vector<int32_t> &draft_cands(int slot) const {
+    static const std::vector<int32_t> none;
+    return slot >= 0 && static_cast<size_t>(slot) < cands_.size() ? cands_[static_cast<size_t>(slot)] : none;
+  }
+  void keep_draft_cands(bool on) { keep_cands_ = on; }
+  // per slot, set before each pass: only the slots that want them decode their candidates (the rest keep none)
+  void want_draft_cands(int slot, bool on) {
+    if (slot < 0) return;
+    if (want_cands_.size() <= static_cast<size_t>(slot)) want_cands_.resize(static_cast<size_t>(slot) + 1, 0);
+    want_cands_[static_cast<size_t>(slot)] = on;
+  }
   void set_tree(int budget, double cut, int seqs = 1) {
     opt_.tree = budget;
     opt_.tree_cut = cut;
@@ -352,6 +366,9 @@ class DFlash {
   void probs_of(const std::vector<int32_t> &drafts, int row0, std::vector<double> &out) const;  // (draft_probs)
   std::vector<std::vector<float>> probs_;  // per slot (draft_probs)
   bool keep_probs_ = false;                // (keep_draft_probs)
+  std::vector<std::vector<int32_t>> cands_;  // per slot (draft_cands)
+  bool keep_cands_ = false;
+  std::vector<char> want_cands_;  // per slot (want_draft_cands)
   Fabric &fab_;
   std::string dir_;
   DFlashConfig cfg_;

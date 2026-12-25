@@ -24,14 +24,14 @@ constexpr Setting kEntries[] = {
      .value_hint = "N", .moves_memory = true,
      .brief = "How many prompt tokens are processed in one go.\n"
          "\n"
-         "`0`  the model's default: qwen38 4,096, qwen35 2,048\n"
+         "`0`  the model's default: qwen38 and nemochonk 4,096, qwen35 2,048\n"
          "\n"
          "Gives (bigger): + prompt reading speed on long prompts.\n"
          "Takes (bigger): - VRAM for the prompt buffers.\n"
          "KV context (qwen35): the buffers come out of the auto KV pool: against 2,048, a chunk of 4,096 holds a few percent fewer tokens, 8,192 "
          "about a tenth fewer, 16,384 over a quarter fewer.",
-     .docs = "How many prompt tokens are processed in one go.<br><br>`0`  the model's default: qwen38 4,096, qwen35 / llama / flint "
-        "2,048<br><br>Gives (bigger): + prompt reading speed on long prompts.<br>Takes (bigger): - VRAM for the prompt buffers.<br>KV context "
+     .docs = "How many prompt tokens are processed in one go.<br><br>`0`  the model's default: qwen38 / nemochonk 4,096, qwen35 / llama / "
+        "flint 2,048<br><br>Gives (bigger): + prompt reading speed on long prompts.<br>Takes (bigger): - VRAM for the prompt buffers.<br>KV context "
         "(qwen35): the buffers come out of the auto KV pool: against 2,048, a chunk of 4,096 holds a few percent fewer tokens, 8,192 about a "
         "tenth fewer, 16,384 over a quarter fewer."},
     {.key = "XEN_PREFILL_STALL_MS", .flag = "--prefill-stall-ms", .label = "Prefill stall budget", .group = Group::prompt, .kind = Kind::real,
@@ -177,6 +177,20 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (1): + time to first token of the next turns when several conversations share a small store.\n"
          "Takes (1): - a slot that finds the store full of other slots' kept snapshots saves none.\n"
+         "Needs: the prefix cache. Output: the same as without the cache."},
+    {.key = "XEN_PC_MARK_HEAD", .flag = "--pc-mark-head", .label = "Prefix cache mark the shared head", .group = Group::prompt, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::pc_mark_head>(), .value_hint = "0|1", .hidden = true,
+     .brief = "Prefix cache policy. Where a chat prompt's system message (with its tools) ends becomes a protected snapshot too, so a new "
+         "conversation with the same system prompt and tools, or the next step of an agent that sends only its newest turn, continues from "
+         "there instead of reading the head again.\n"
+         "\n"
+         "`1`  mark it (the default)\n"
+         "`0`  off\n"
+         "\n"
+         "Gives (1): + time to first token of every request that shares a long system prompt with an earlier one.\n"
+         "Takes (1): - one extra prompt call per prompt read cold (Qwen4-35B-A3B on one card: about 20 ms), and a snapshot of host RAM per "
+         "distinct head.\n"
+         "Note: heads from 256 tokens on; `XEN_PREFIX_MARK_MIN` does not apply to them.\n"
          "Needs: the prefix cache. Output: the same as without the cache."},
     {.key = "XEN_PC_FORK_UNSHARED", .label = "Prefix cache reserve after a fork", .group = Group::prompt, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment,

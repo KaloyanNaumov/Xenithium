@@ -4,6 +4,8 @@
 
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/arch/muse_glimmer/arch.hpp"
+#include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/model/arch.hpp"
@@ -70,6 +72,8 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::qwen35::entry(),
       arch::llama::entry(),
       arch::flint::entry(),
+      arch::muse_glimmer::entry(),
+      arch::nemochonk::entry(),
   };
   return entries;
 }

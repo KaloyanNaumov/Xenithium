@@ -49,6 +49,7 @@
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -60,6 +61,9 @@
 
 namespace xenithium::arch {
 class VisionStore;
+namespace muse_glimmer {
+class MuseVisionStore;
+}
 }
 
 namespace xenithium::arch::flint {
@@ -351,7 +355,8 @@ namespace trained_qsa { class Device; }
 // one factor for every request. The rotary table holds the context's rows, then each tier's.
 [[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
+// The options a load runs with: arch llama / flint / Muse's prefill routes over whatever was asked (their kernels' builds).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint, bool muse);
 [[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
@@ -522,6 +527,10 @@ class Model {
   // sequence at position + its delta (segment records' kSegRope, snapshots keep it). Before the first request.
   void set_vision(VisionStore *store);
   VisionStore *vision() const { return vis_; }
+  // Muse Glimmer: image rows without M-RoPE (its trunk uses plain 1-D rotary). Only the embedding gather is
+  // extended; no rope rows / deltas are introduced, so a text-only Muse server keeps its exact text path.
+  void set_muse_vision(muse_glimmer::MuseVisionStore *store);
+  muse_glimmer::MuseVisionStore *muse_vision() const { return muse_vis_; }
   int64_t rope_delta(int slot) const { return seqs_.at(static_cast<size_t>(slot)).rope_delta; }
   // the static YaRN factor of the rotary table (1 = none; qsa_yarn_for). Arch flint keeps 1 at any context: its rotary
   // layers attend within a 513-token window and its full-attention layers have no rotary
@@ -709,7 +718,7 @@ class Model {
   void logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt);
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = cards x T x 16 returned; vals rounded as logits().
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
   // The residual after the step on card c (bf16 bits [rows][hidden]): both cards must agree.
   std::vector<uint16_t> residual(int card, int rows);
   std::vector<uint16_t> final_hidden(int card, int rows);
@@ -904,8 +913,9 @@ class Model {
   // and shares their codes (the peer's arrive the same way; needs codes_only), so the residual's peer rows go stale on
   // this card; restore = the card norms its own rows, shares their residual, then norms the peer's rows from theirs.
   enum class PfNorm : uint8_t { both, owner, restore };
+  // post: the add's own norm (arch muse_glimmer), run with the add on whichever rows it is final (after pend for the peer's)
   void pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend, const std::function<void(int, int)> &proj = {}, bool codes_only = false,
-               PfNorm mode = PfNorm::both);
+               PfNorm mode = PfNorm::both, const kernels::RmsPostNorm &post = {});
   bool pf_codes_only(int m) const;
   void pf_wait_pending();  // both cards wait for a pending split sum's peer rows
   void pf_ready_peer_targets();  // the prefill's peer copy targets mapped on the other card (two cards)
@@ -1097,6 +1107,7 @@ class Model {
   // set_vision: the image store, the M-RoPE sections, the 1-D rope table on the host (the rope rows of a call are
   // composed from it), a chunk's rope rows and its device ids
   VisionStore *vis_ = nullptr;
+  muse_glimmer::MuseVisionStore *muse_vis_ = nullptr;
   model::Mrope mrope_;
   std::vector<uint16_t> rope_host_;
   std::vector<uint16_t> pf_rope_host_;

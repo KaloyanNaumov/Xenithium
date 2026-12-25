@@ -31,6 +31,9 @@ struct ChatOptions {
   // The server has image input: image_url content parts render as the template's image placeholder (one per
   // image, in message order); false = they are refused (400).
   bool images = false;
+  // Muse Glimmer numbers its media wrapper / pad tokens itself; render its own image / video parts instead of
+  // Qwen's <|vision_start|>... literals (the server inserts the wrappers by id when it expands the placeholders).
+  bool muse_media = false;
 };
 
 // A piece of a rendered prompt. special: template scaffolding, tokenized with special / added-token matching
@@ -43,6 +46,11 @@ struct PromptSegment {
 };
 
 class Tokenizer;  // xenithium/text/tokenizer.hpp
+
+// A tool's (an OpenAI tools item) arguments schema for a grammar, from its function.parameters: arguments are a JSON
+// object, so a missing, non-object or empty schema is any object with no named parameters, and one without a top-level
+// type gets "object". The tool-call grammar and tool_choice named / required use it.
+json::Value tool_arguments_schema(const json::Value &tool);
 
 // A rendered prompt's ids: each segment tokenized on its own (special: Tokenizer::encode, else encode_data), the ids
 // concatenated. The server, the bake's calibration and the chat test read render_segments through it.
@@ -66,6 +74,7 @@ class OutputParser {
   virtual ~OutputParser() = default;
   virtual void feed(std::string_view text, std::vector<Delta> &out) = 0;
   virtual void finish(std::vector<Delta> &out) = 0;  // end of generation: release everything held back
+  virtual void cut() {}  // before finish: the reply stopped at its token limit, not at an end the model chose
   virtual int tool_calls() const = 0;  // tool calls emitted so far
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
@@ -126,6 +135,18 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
+  // Whether a system turn may come after other turns (the Messages API's system entries inside messages): false = the
+  // template refuses one there (qwen38, nanbeige) or is not known to take one (a model's own Jinja template).
+  virtual bool system_turns_anywhere() const { return false; }
+  // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
+  virtual bool effort_levels() const { return false; }
+  // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
+  // stays free. strict: one of `tools` (an OpenAI tools array) with its parameters' names and types; else the call's
+  // markup only (any name, any values). Null: the format has none.
+  virtual json::Value tool_call_grammar(const json::Value &tools, bool parallel_calls, bool strict = true) const {
+    (void)tools, (void)parallel_calls, (void)strict;
+    return {};
+  }
 };
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when

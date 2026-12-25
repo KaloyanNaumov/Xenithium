@@ -26,3 +26,9 @@ The `.ocast` format, the steering's arithmetic and the rules of its routes, prof
 of Code000 and follow the RadianceOpenCast plugin, https://github.com/Code000-211/RadianceOpenCast (Apache License 2.0);
 the phases of a reply and the think exit follow the Radiance engine it was made for (Apache License 2.0). No steering
 bundle is distributed with Xenithium; a bundle carries the licence of the repository it comes from.
+
+xgrammar — structured output through regular expressions, grammars and structural tags (src/text/xgrammar_constraint.cpp).
+https://github.com/mlc-ai/xgrammar (Apache License 2.0), an optional library: no source of it is in this repository, and
+only a build configured with XENITHIUM_XGRAMMAR=ON links it, from a checkout the builder provides. A binary built that
+way carries xgrammar and must ship its licence and notices, and those of its dlpack and picojson submodules. The tool-call
+structural tag in src/text/chat/formats.cpp follows the form of xgrammar's own tag for Qwen XML calls.
