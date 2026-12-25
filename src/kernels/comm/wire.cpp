@@ -873,14 +873,11 @@ sycl::event owner_reduce_copy(sycl::queue &q, int rows, int n, const float *part
     wait_copy_sources(lines, others, esimd::block_load<uint32_t, 16>(sent)[0], wait_cycles, error);  // every source's rows
 #pragma unroll
     for (int c = 0; c < COLS / kCols; ++c) {
-      esimd::simd<float, kCols> p[kWireCardsMax];
-#pragma unroll
-      for (int s = 0; s < kWireCardsMax; ++s) {
-        if (s == card) p[s] = esimd::block_load<float, kCols>(mine + at + c * kCols);
-        else p[s] = esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
-      }
-      // (p0 + p1) + (p2 + p3), operands by card index: the mailbox owner sum's order (mail::owner_sum)
-      const esimd::simd<bf16, kCols> v = mail::opaque<kCols>(p[0] + p[1], zero) + mail::opaque<kCols>(p[2] + p[3], zero);
+      auto part = [&](int s) SYCL_ESIMD_FUNCTION {
+        if (s == card) return esimd::block_load<float, kCols>(mine + at + c * kCols);
+        return esimd::block_load<float, kCols>(rv + static_cast<size_t>(s) * src_stride + at + c * kCols, kPeerLd);
+      };
+      const esimd::simd<bf16, kCols> v = mail::sum_by_card<kCols>(part, zero);
       v.copy_to(o + at + c * kCols);
     }
   });
