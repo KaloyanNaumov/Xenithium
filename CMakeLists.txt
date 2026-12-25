@@ -51,6 +51,8 @@ find_package(Threads REQUIRED)
 find_package(LevelZero CONFIG QUIET)
 
 include(cmake/Xenithium.cmake)
+include(cmake/DeviceCompiler.cmake)
+xenithium_check_device_compiler()
 
 add_subdirectory(src)
 add_subdirectory(tools)

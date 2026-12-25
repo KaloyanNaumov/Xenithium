@@ -258,7 +258,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **GPU Hardware** | 1, 2, or 4 **Intel® Arc™ Pro B-series** GPUs | Developed and optimized on Arc Pro B70 (Xe2 Battlemage) |
 | **VRAM Footprint** | ~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint) | Weights per card at TP2. Remaining VRAM allocated to KV cache pool. |
 | **Operating System** | Linux with `xe` kernel driver | Ubuntu 26.04 LTS (Kernel 7.0+) |
-| **GPU Driver & Runtime**| Level Zero loader `libze1` / `libze-dev` 1.32+ | `libze-intel-gpu1` 26.35+, `libigc2` 2.41+ |
+| **GPU Driver & Runtime**| Level Zero loader `libze1` / `libze-dev` 1.32+ | `libze-intel-gpu1` 26.35+; device compiler `libigc2` 2.41.15 (tested; [other versions](#device-compiler-versions)) |
 | **Compiler Toolchain** | **Intel oneAPI 2026.2** (`icpx`) | Native DPC++/C++ with SYCL runtime |
 | **Compute Libraries** | **oneDNN 3.13.2** | W4A8 prefill GEMMs and opt-in prefill attention |
 | **Build Tools** | CMake $\ge$ 3.28, Ninja, C++20 standard library | Zero external runtime dependencies |
@@ -276,6 +276,27 @@ Dense attention scales quadratically with context length by reading the entire K
 Pins are written to `/etc/apt/preferences.d/xenithium-deps.pref` to guarantee reproducible, rock-solid builds across updates.
 
 </details>
+
+### Device compiler versions
+
+The kernels are compiled at build time by `ocloc` with IGC (`libigc.so.2`), the GPU compiler of your driver
+packages, not by oneAPI. The engine is tested with IGC 2.41.15, the version `scripts/install-deps.sh` installs on
+Ubuntu. Other distributions ship their own IGC, and other versions have miscompiled kernels here:
+
+| IGC | Shipped by | Effect on v0.3.1 and earlier | Current `dev/rc` |
+| :--- | :--- | :--- | :--- |
+| 2.40.14 | Debian sid (with compute runtime 26.27) | four-card owner sums wrong: on four cards, a reply decoded with a drafter or batched with other streams differs from the same reply decoded alone without one (`moe` gate fails) | fixed: `moe`, `wire` and the model's drafter and batch checks pass |
+| 2.44.5 | Arch Linux | the build stops at the device link: `add does not support saturation with a Q/UQ destination` in `SdpaGateK` | fixed: the tree builds; `moe`, `wire` and `gqa` gates pass |
+
+`cmake` warns at configure time when the IGC it finds is not the tested version. With any IGC other than the tested
+one, run the gates that catch a bad build of the kernels once after building (needs the cards free):
+
+```bash
+ctest --test-dir build -L gpu -R '^(moe|wire|gqa)$' --output-on-failure
+```
+
+A failure there with a new IGC version is worth an issue with the version (`ocloc --version`, and the `libigc.so.2`
+file name the configure line prints).
 
 ---
 
