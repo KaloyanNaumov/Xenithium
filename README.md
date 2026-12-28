@@ -132,6 +132,8 @@ Both rows predate the integer-XMX prompt attention, now the default (`XEN_QSA_PR
 
 The W4A16 AutoRound checkpoint with every expert in VRAM, a 524,288-token context on a 4,161,472-token KV pool, the DFlash 2 drafter reading the attention's input, 32-row steps, prompt rows split between the cards, and the integer-XMX prompt attention (`XEN_QSA_PREFILL=xmx`, now the default; a numerics change). The shipped two-card preset sets the same drafter, step and prompt settings, with 262,144 tokens per request on a 655,360-token pool.
 
+An additional one-slot run on two 12 GB Arc B580s is documented in the [Qwen4 W4A16 B580 Run 4 report](docs/benchmarks/qwen4-b580-run-4.md). It uses the console benchmark and has no concurrency scenario, so read it as a standalone single-user result rather than a direct comparison with the multi-slot B70 numbers above.
+
 </details>
 
 <details>
