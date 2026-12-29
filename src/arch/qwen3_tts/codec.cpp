@@ -92,7 +92,8 @@ struct CodecDecoder::Impl {
   float *b_wav = nullptr;
   std::vector<std::tuple<std::string, int, int, std::vector<float>>> stage_log;  // the gate's stage report
 
-  Impl(Fabric &f, const std::string &dir, const CodecDecoderConfig &cfg, const CodecOptions &o) : fab(f), q(f.compute(0)), c(cfg), opt(o) {
+  Impl(Fabric &f, sycl::queue &queue, const std::string &dir, const CodecDecoderConfig &cfg, const CodecOptions &o)
+      : fab(f), q(queue), c(cfg), opt(o) {
     if (fab.size() != 1) throw std::invalid_argument("codec decoder: one card (" + std::to_string(fab.size()) + " given)");
     if (opt.chunk_frames < 1 || opt.sub_chunk_frames < 1)
       throw std::invalid_argument("codec decoder: a chunk of " + std::to_string(opt.chunk_frames) + " and a sub-chunk of " +
@@ -412,15 +413,18 @@ struct CodecDecoder::Impl {
     if (stage_cb) report(name, channels, time, dev);
   }
 
-  // The whole decode: one pass per chunk of frames, each pass the convolutional part in sub-chunks.
-  std::vector<float> decode(std::span<const int32_t> codes, int frames, int chunk_frames, int sub_frames,
+  // The decode of frames [first, frames): one pass per chunk of frames, each pass the convolutional part in sub-chunks.
+  std::vector<float> decode(std::span<const int32_t> codes, int frames, int first, int chunk_frames, int sub_frames,
                             const CodecDecoderRef::StageFn &on_stage) {
     if (frames <= 0) throw std::invalid_argument("codec decoder: " + std::to_string(frames) + " frames");
+    if (first < 0 || first >= frames)
+      throw std::invalid_argument("codec decoder: first frame " + std::to_string(first) + " outside the " + std::to_string(frames) + " frames given");
     if (codes.size() != static_cast<size_t>(frames) * c.quantizers)
       throw std::invalid_argument("codec decoder: " + std::to_string(codes.size()) + " codes for " + std::to_string(frames) + " frames of " +
                                   std::to_string(c.quantizers) + " codebooks");
     const int left = codec_left_context(c), deep = codec_deep_context(c);
-    const int chunk = chunk_frames > 0 ? std::min(chunk_frames, frames) : frames;
+    const int kept = frames - first;
+    const int chunk = chunk_frames > 0 ? std::min(chunk_frames, kept) : kept;
     const int sub = sub_frames > 0 ? sub_frames : opt.sub_chunk_frames;
     if (frames > opt.max_positions)
       throw std::invalid_argument("codec decoder: " + std::to_string(frames) + " frames of positions past a rope table of " +
@@ -433,33 +437,34 @@ struct CodecDecoder::Impl {
                                   std::to_string(opt.sub_chunk_frames) + " the buffers were sized for");
     stage_cb = on_stage;  // report() consults it: one source of truth for whether this decode reports stages
     stage_log.clear();
-    if (stage_cb && (chunk != frames || frames > sub))
-      throw std::invalid_argument("codec decoder: a stage report needs one pass and one sub-chunk (" + std::to_string(frames) +
-                                  " frames, pass " + std::to_string(chunk) + ", sub-chunk " + std::to_string(sub) + ")");
-    std::vector<float> out(static_cast<size_t>(frames) * c.samples_per_frame, 0.f);
+    if (stage_cb && (first != 0 || chunk != frames || frames > sub))
+      throw std::invalid_argument("codec decoder: a stage report needs one pass and one sub-chunk from frame 0 (" + std::to_string(frames) +
+                                  " frames from " + std::to_string(first) + ", pass " + std::to_string(chunk) + ", sub-chunk " + std::to_string(sub) +
+                                  ")");
+    std::vector<float> out(static_cast<size_t>(kept) * c.samples_per_frame, 0.f);
     const std::vector<int32_t> all(codes.begin(), codes.end());
-    for (int f0 = 0; f0 < frames; f0 += chunk) {
+    for (int f0 = first; f0 < frames; f0 += chunk) {
       const int count = std::min(chunk, frames - f0);
-      const int first = std::max(0, f0 - left);  // the pass starts at the kept frames' own history
-      const int n = count + (f0 - first);
-      q.memcpy(b_codes, all.data() + static_cast<size_t>(first) * c.quantizers, static_cast<size_t>(n) * c.quantizers * sizeof(int32_t))
+      const int start = std::max(0, f0 - left);  // the pass starts at the kept frames' own history
+      const int n = count + (f0 - start);
+      q.memcpy(b_codes, all.data() + static_cast<size_t>(start) * c.quantizers, static_cast<size_t>(n) * c.quantizers * sizeof(int32_t))
           .wait();
       quantize(n);
       report_if("quantized", c.codebook_dim, n, b_cb);
       report_if("pre_conv", c.latent_dim, n, b_lat);  // before the transformer overwrites the block
-      transformer(n, first);
+      transformer(n, start);
       report_if("pre_transformer", c.latent_dim, n, b_lat);
       upsample(n);
       const int ld_wav = codec_pitch(1);
       for (int g = 0; g < count; g += sub) {
         const int s_count = std::min(sub, count - g);
-        const int at = g + (f0 - first);  // the first kept frame, in pass positions
+        const int at = g + (f0 - start);  // the first kept frame, in pass positions
         const int ctx = std::min(deep, at);
         convolutional(at, s_count, ctx);
         std::vector<float> wav(static_cast<size_t>(s_count) * c.samples_per_frame * ld_wav);
         q.memcpy(wav.data(), b_wav + static_cast<size_t>(ctx) * c.samples_per_frame * ld_wav, wav.size() * sizeof(float)).wait();
         for (int t = 0; t < s_count * c.samples_per_frame; ++t)
-          out[static_cast<size_t>(f0 + g) * c.samples_per_frame + t] = wav[static_cast<size_t>(t) * ld_wav];
+          out[static_cast<size_t>(f0 + g - first) * c.samples_per_frame + t] = wav[static_cast<size_t>(t) * ld_wav];
       }
     }
     stage_cb = nullptr;
@@ -467,8 +472,8 @@ struct CodecDecoder::Impl {
   }
 };
 
-CodecDecoder::CodecDecoder(Fabric &fab, const std::string &dir, const CodecDecoderConfig &c, const CodecOptions &opt)
-    : impl_(std::make_unique<Impl>(fab, dir, c, opt)) {}
+CodecDecoder::CodecDecoder(Fabric &fab, sycl::queue &q, const std::string &dir, const CodecDecoderConfig &c, const CodecOptions &opt)
+    : impl_(std::make_unique<Impl>(fab, q, dir, c, opt)) {}
 CodecDecoder::~CodecDecoder() = default;
 const CodecDecoderConfig &CodecDecoder::config() const { return impl_->c; }
 const CodecOptions &CodecDecoder::options() const { return impl_->opt; }
@@ -476,7 +481,10 @@ int CodecDecoder::left_context() const { return codec_left_context(impl_->c); }
 int CodecDecoder::deep_context() const { return codec_deep_context(impl_->c); }
 std::vector<float> CodecDecoder::decode(std::span<const int32_t> codes, int frames, int chunk_frames, int sub_chunk_frames,
                                         const CodecDecoderRef::StageFn &on_stage) {
-  return impl_->decode(codes, frames, chunk_frames, sub_chunk_frames, on_stage);
+  return impl_->decode(codes, frames, 0, chunk_frames, sub_chunk_frames, on_stage);
+}
+std::vector<float> CodecDecoder::decode_from(std::span<const int32_t> codes, int frames, int first, int chunk_frames, int sub_chunk_frames) {
+  return impl_->decode(codes, frames, first, chunk_frames, sub_chunk_frames, {});
 }
 const std::vector<std::tuple<std::string, int, int, std::vector<float>>> &CodecDecoder::stages() const { return impl_->stage_log; }
 

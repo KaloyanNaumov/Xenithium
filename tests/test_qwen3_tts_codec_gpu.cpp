@@ -65,6 +65,7 @@ uint64_t samples_hash(const std::vector<float> &samples) {
 }
 
 const float kPoison = -777.5f;  // a lane the op never stored reads as this, so an unread output is never accidentally right
+constexpr int kStreamFirstRun = 16, kStreamLastRun = 128;  // the stream case's runs of frames (a server's pattern)
 
 // A device block a codec op can run over: at least 64-byte aligned, with the slack the ops' tile tails read.
 class Dev {
@@ -448,7 +449,7 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
   // chunk_frames above the longest decode the gate runs, so "one pass" is one pass; sub_chunk_frames above the
   // golden's 89 frames, so a stage report (which needs one sub-chunk) covers it.
   const tts::CodecOptions opt{.chunk_frames = 800, .sub_chunk_frames = 96, .threads = 8, .max_positions = 8000};
-  tts::CodecDecoder codec(fab, cfg.codec_dir, c, opt);
+  tts::CodecDecoder codec(fab, fab.compute(0), cfg.codec_dir, c, opt);
   std::printf("codec decoder loaded in %.1f s (left context %d frames, deep context %d)\n", seconds_since(t0),
               tts::codec_left_context(c), tts::codec_deep_context(c));
 
@@ -523,6 +524,19 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
          "card: " + std::to_string(long_frames) + " frames in passes of 96 == the same in one pass, bit for bit (the reach is enough)");
   const std::vector<float> short_cut = codec.decode(long_codes, long_frames, 96, 40);
   expect(short_cut == cut, "card: the same chunked decode twice in a row gives the same samples");
+
+  // A stream: the frames arrive in growing runs (a server's 16, 32, ... 128) and each run is decoded from the codes
+  // seen so far, which end at that run: the runs' samples put together are the whole decode's.
+  std::vector<float> streamed;
+  for (int done = 0, run = kStreamFirstRun; done < long_frames; run = std::min(2 * run, kStreamLastRun)) {
+    const int upto = std::min(long_frames, done + run);
+    const std::vector<float> part =
+        codec.decode_from(std::span<const int32_t>(long_codes).first(static_cast<size_t>(upto) * c.quantizers), upto, done);
+    streamed.insert(streamed.end(), part.begin(), part.end());
+    done = upto;
+  }
+  expect(streamed == whole, "card: " + std::to_string(long_frames) + " frames streamed in runs of " + std::to_string(kStreamFirstRun) + " doubling to " +
+                                std::to_string(kStreamLastRun) + ", each decoded from the codes so far == the whole decode, bit for bit");
   std::printf("card: samples hash %016llx (the golden's %d frames), %016llx (%d random frames)\n",
               static_cast<unsigned long long>(samples_hash(wav)), gold.frames, static_cast<unsigned long long>(samples_hash(whole)), long_frames);
 

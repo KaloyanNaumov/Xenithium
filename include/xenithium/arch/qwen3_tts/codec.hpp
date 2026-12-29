@@ -41,8 +41,10 @@ struct CodecOptions {
 class CodecDecoder {
  public:
   // Loads the speech tokenizer's decoder onto card 0 of `fab` and keeps the host reference (its tensors and its
-  // codebooks) for the weights. Throws naming the tensor or the setting at fault.
-  CodecDecoder(Fabric &fab, const std::string &codec_dir, const CodecDecoderConfig &c, const CodecOptions &opt);
+  // codebooks) for the weights. Every op runs on `q`, an in-order queue of card 0 (a server gives the decoder its own,
+  // so a decode never waits behind a step or a step behind a decode's waits). Throws naming the tensor or the setting
+  // at fault.
+  CodecDecoder(Fabric &fab, sycl::queue &q, const std::string &codec_dir, const CodecDecoderConfig &c, const CodecOptions &opt);
   ~CodecDecoder();
   CodecDecoder(const CodecDecoder &) = delete;
   CodecDecoder &operator=(const CodecDecoder &) = delete;
@@ -62,6 +64,10 @@ class CodecDecoder {
   // form, in the reference's names, as the decode produces it.
   [[nodiscard]] std::vector<float> decode(std::span<const int32_t> codes, int frames, int chunk_frames = 0, int sub_chunk_frames = 0,
                                          const CodecDecoderRef::StageFn &on_stage = {});
+  // The samples of frames [first, frames) of `codes` (the frames before `first` are their history): what a stream
+  // that already holds the samples before `first` needs next. Bit for bit the same samples as the whole decode's,
+  // for the reason above.
+  [[nodiscard]] std::vector<float> decode_from(std::span<const int32_t> codes, int frames, int first, int chunk_frames = 0, int sub_chunk_frames = 0);
 
   // Every stage of the last `decode`: its name and the channel-major values as read back (the gate's comparator).
   // Only when the decode ran in one pass.
