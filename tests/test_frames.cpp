@@ -3,8 +3,11 @@
 // Checks: every event after a request's first carries the frame its fed token completed (code 0 = that token, the rest
 // the model's for that history), a request's first event none; batched requests (9 on 4 slots, greedy and seeded
 // sampled) equal each alone, frames included; frame_begin hands the model each request's sampling parameters; prompt
-// ids past the vocabulary (the model's own prompt rows) are taken;
-// the engine refuses a frame model with a drafter, a shared KV pool, the prefix cache or a media token by name.
+// ids past the vocabulary (the model's own prompt rows) are taken; and the engine refuses, by capability name, every
+// StepModel answer the plain step path cannot run (the table in core/frame_caps.cpp: a drafter, a shared KV pool,
+// snapshots, rope tiers, merged prefill calls, recorded steps, part calls, segmented steps, sampling candidates) plus
+// the configuration's lookup drafts and media token. Each table row is also checked breakable by the fake, so a row
+// cannot sit in the guard unexercised.
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
@@ -16,6 +19,7 @@
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/frame_caps.hpp"
 
 namespace core = xenithium::core;
 
@@ -63,9 +67,21 @@ class FrameFake final : public core::StepModel {
   int depth = 0;
   int64_t pool = 0;
   int snaps = 0;
+  int tier_count = 1;
+  int merge_max = 1, seg_rows = 0, step_rows = 0, tiles = 0, cards = 0;
+  bool mergeable = false, recorded = false, long_parts = false;
   int draft_depth(int) const override { return depth; }
   int64_t kv_pool_tokens() const override { return pool; }
   int snap_capacity() const override { return snaps; }
+  int rope_tiers() const override { return tier_count; }
+  int prefill_merge_max() const override { return merge_max; }
+  bool prefill_mergeable(int, const int32_t *, int) const override { return mergeable; }
+  bool step_recorded() const override { return recorded; }
+  bool prefill_long_parts() const override { return long_parts; }
+  int seg_rows_max() const override { return seg_rows > 0 ? seg_rows : max_rows(); }
+  int step_rows_at(int) const override { return step_rows > 0 ? step_rows : max_rows(); }
+  int cand_tiles() const override { return tiles; }
+  int cand_cards() const override { return cards; }
 
   void begin(int slot) override { hist_.at(static_cast<size_t>(slot)).clear(); }
   void frame_begin(int slot, const core::SamplingParams &p) override {
@@ -239,13 +255,55 @@ void test_frames_refused() {
   const std::string drafts = refusal([](FrameFake &m, core::BatchConfig &) { m.depth = 3; });
   const std::string pool = refusal([](FrameFake &m, core::BatchConfig &) { m.pool = 4096; });
   const std::string cache = refusal([](FrameFake &m, core::BatchConfig &bc) { m.snaps = 4, bc.prefix_cache = true; });
+  const std::string cache_off = refusal([](FrameFake &m, core::BatchConfig &bc) { m.snaps = 4, bc.prefix_cache = false; });
+  const std::string tiers = refusal([](FrameFake &m, core::BatchConfig &) { m.tier_count = 2; });
   const std::string media = refusal([](FrameFake &, core::BatchConfig &bc) { bc.media_token = 5; });
-  const std::string plain = refusal([](FrameFake &m, core::BatchConfig &bc) { m.snaps = 4, bc.prefix_cache = false; });
-  expect(drafts.find("drafts (draft depth 3)") != std::string::npos, "frames: a drafting model is refused: " + drafts);
-  expect(pool.find("shared KV pool") != std::string::npos, "frames: a shared KV pool is refused: " + pool);
-  expect(cache.find("prefix cache") != std::string::npos, "frames: the prefix cache is refused: " + cache);
+  const std::string merge_asked = refusal([](FrameFake &m, core::BatchConfig &bc) { m.merge_max = 2, bc.prefill_merge = 2; });
+  const std::string merge_only = refusal([](FrameFake &m, core::BatchConfig &) { m.merge_max = 2; });
+  const std::string mergeable_alone = refusal([](FrameFake &m, core::BatchConfig &) { m.mergeable = true; });
+  const std::string graphs = refusal([](FrameFake &m, core::BatchConfig &) { m.recorded = true; });
+  const std::string parts = refusal([](FrameFake &m, core::BatchConfig &) { m.long_parts = true; });
+  const std::string segments = refusal([](FrameFake &m, core::BatchConfig &) { m.seg_rows = 2; });
+  const std::string step_rows = refusal([](FrameFake &m, core::BatchConfig &) { m.step_rows = 2; });
+  const std::string candidates = refusal([](FrameFake &m, core::BatchConfig &) { m.tiles = 16; });
+  expect(drafts.find("it drafts (draft depth 3) (StepModel::draft_depth read at") != std::string::npos, "frames: a drafting model is refused: " + drafts);
+  expect(pool.find("it keeps a shared KV pool (StepModel::kv_pool_tokens read at") != std::string::npos, "frames: a shared KV pool is refused: " + pool);
+  expect(cache.find("the prefix cache is on (StepModel::snap_capacity read at") != std::string::npos, "frames: the prefix cache is refused: " + cache);
+  expect(cache_off == "(accepted)", "frames: snapshots with the prefix cache off are accepted (only the cache being asked is a refusal): " + cache_off);
+  expect(tiers.find("more than one rope tier (StepModel::rope_tiers read at") != std::string::npos, "frames: rope tiers are refused: " + tiers);
   expect(media.find("media token") != std::string::npos, "frames: a media token is refused: " + media);
-  expect(plain == "(accepted)", "frames: snapshots with the prefix cache off are accepted");
+  expect(merge_asked.find("it merges prefill calls (StepModel::prefill_merge_max read at") != std::string::npos, "frames: merged prefill calls are refused: " + merge_asked);
+  expect(merge_only.find("StepModel::prefill_merge_max") != std::string::npos, "frames: the merge capability is refused though the batch does not ask: " + merge_only);
+  expect(mergeable_alone == "(accepted)", "frames: a mergeable prompt with the cap at one is accepted (the engine never forms a group there): " + mergeable_alone);
+  expect(graphs.find("StepModel::step_recorded") != std::string::npos, "frames: a model that records its steps is refused: " + graphs);
+  expect(parts.find("StepModel::prefill_long_parts") != std::string::npos, "frames: a model that parts its prefill calls is refused: " + parts);
+  expect(segments.find("StepModel::seg_rows_max / step_rows_at") != std::string::npos, "frames: shorter segments are refused: " + segments);
+  expect(step_rows.find("StepModel::seg_rows_max / step_rows_at") != std::string::npos, "frames: a step of fewer rows than the call is refused: " + step_rows);
+  expect(candidates.find("StepModel::cand_tiles") != std::string::npos, "frames: a model with sampling candidates is refused: " + candidates);
+  expect(refusal([](FrameFake &, core::BatchConfig &) {}) == "(accepted)", "frames: the plain frame model is accepted (no capability of the table broken)");
+  // every row of the table is answered by the fake (a row the fake cannot break is a bug in one of the two: the
+  // refusal's wording, or the fake's field). The table is the guard, the fake is the model under guard. The
+  // prefix cache is asked on so the snapshot row can be broken; the config's own rows (lookup, media) are the
+  // engine's, not the table's, and are covered by the refusal checks above.
+  core::BatchConfig on = config();
+  on.prefix_cache = true;
+  for (const core::FrameCapability &c : core::frame_capabilities()) {
+    FrameFake ok(2);
+    const bool broken = [&] {
+      if (c.capability == std::string("StepModel::draft_depth")) ok.depth = 3;
+      else if (c.capability == std::string("StepModel::kv_pool_tokens")) ok.pool = 4096;
+      else if (c.capability == std::string("StepModel::snap_capacity")) ok.snaps = 4;
+      else if (c.capability == std::string("StepModel::rope_tiers")) ok.tier_count = 2;
+      else if (c.capability == std::string("StepModel::prefill_merge_max")) ok.merge_max = 2;
+      else if (c.capability == std::string("StepModel::step_recorded")) ok.recorded = true;
+      else if (c.capability == std::string("StepModel::prefill_long_parts")) ok.long_parts = true;
+      else if (c.capability == std::string("StepModel::seg_rows_max / step_rows_at")) ok.seg_rows = 2;
+      else if (c.capability == std::string("StepModel::cand_tiles")) ok.tiles = 16;
+      else return false;
+      return !c.allowed(ok, on);
+    }();
+    expect(broken, "frames: the guard's row " + std::string(c.capability) + " is exercised by the fake");
+  }
 }
 
 }  // namespace

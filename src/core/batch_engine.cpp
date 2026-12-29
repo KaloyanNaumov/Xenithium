@@ -1,4 +1,5 @@
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/frame_caps.hpp"  // the frame model's capability table
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 
@@ -156,15 +157,14 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
 
 void BatchEngine::check_frame_model() const {
   if (m_.frame_width() <= 0) return;
+  // what the batch's configuration asks of the model; the model's own capabilities are the table in
+  // core/frame_caps.cpp, which is what makes a capability's inherited default a stated answer rather than an accident
   auto refuse = [](const std::string &what) {
     throw std::invalid_argument("batch engine: a model of frames (speech) runs plain steps on its own per-slot state; " + what);
   };
-  if (m_.draft_depth(1) > 0) refuse("it drafts (draft depth " + std::to_string(m_.draft_depth(1)) + ")");
   if (cfg_.lookup > 0) refuse("the lookup drafts are on (lookup " + std::to_string(cfg_.lookup) + ")");
-  if (kv_shared_) refuse("it keeps a shared KV pool (a preempted request would be re-prefilled from its tokens)");
-  if (pc_on_) refuse("the prefix cache is on (turn BatchConfig::prefix_cache off or give the model no snapshots)");
-  if (tiers_ > 1) refuse("it has " + std::to_string(tiers_) + " rope tiers");
   if (cfg_.media_token >= 0 || cfg_.media_token_of) refuse("a media token is set (its prompt ids past the vocabulary are its own rows)");
+  frame_check(m_, cfg_);
 }
 
 BatchEngine::~BatchEngine() {
