@@ -1,6 +1,6 @@
-// Xenithium · the qwen3_tts arch's settings profile. The arch has no serving runtime yet (its server opens no backend
-// and says so), so the profile claims no capability: every setting is reported as not read. Its limit is the talker's
-// trained positions.
+// Xenithium · the qwen3_tts arch's settings profile. The runtime (serve.cpp) runs on card 0 alone and reads the
+// generic capacity settings: the slots (at most kMaxSlots) and the max context, which the talker's trained positions
+// bound. It claims no capability, so the multi-card, KV, graph and drafter settings are reported as not read.
 #include "xenithium/arch/qwen3_tts/settings.hpp"
 
 #include "xenithium/arch/qwen3_tts/arch.hpp"
@@ -10,6 +10,7 @@ namespace xenithium::arch::qwen3_tts {
 settings::Profile settings_profile(const model::ModelConfig *cfg) {
   settings::Profile p;
   p.arch = "qwen3_tts";
+  p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots}};
   if (cfg) {
     const int64_t positions = Config::parse(*cfg).talker.max_positions;
     p.max_context = positions;

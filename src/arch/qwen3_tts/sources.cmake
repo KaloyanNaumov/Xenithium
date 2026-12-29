@@ -3,11 +3,12 @@
 # references of the talker + code predictor (speech_ref.cpp) and of the codec decoder (codec_ref.cpp), the frame's
 # code rules and sampler (sampling.cpp). DEVICE: the talker + code predictor on one card (model.cpp), the codec decoder
 # on one card (codec.cpp) and the arch's own card ops with their host references (device_ops.cpp, codec_ops.cpp).
-# SERVE: the batch engine's frame model (step_model.cpp).
+# SERVE: the batch engine's frame model (step_model.cpp), the speech hook (speech_hook.cpp: the prompt and the decoder's
+# thread) and the backend (serve.cpp).
 xenithium_arch_sources(
   HOST   config.cpp arch.cpp settings.cpp prompt.cpp sampling.cpp speech_ref.cpp codec_ref.cpp
   DEVICE model.cpp device_ops.cpp codec_ops.cpp codec.cpp
-  SERVE  step_model.cpp)
+  SERVE  step_model.cpp speech_hook.cpp serve.cpp)
 # device_ops.cpp and codec_ops.cpp hold the ops' host references beside the kernels: IEEE fp32 on both sides (no
 # contraction, no reassociation), so an op's bits are its reference's. Each also turns contraction off in its source
 # (`#pragma clang fp contract(off)`): -fp-model=precise alone lets the front end fuse `a * b + c`.

@@ -419,6 +419,7 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
 | `/v1/messages` | `POST` | The Anthropic Messages API: system, text, image, tool_use, tool_result and thinking blocks, tools, SSE streaming |
 | `/v1/messages/count_tokens` | `POST` | The token count of a Messages request's prompt |
+| `/v1/audio/speech` | `POST` | Speech from a speech model (Qwen3-TTS VoiceDesign): `input`, the voice described in `instructions`, `language`; WAV, or 16-bit PCM streamed as it is decoded |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Health status probe, the version (`v0.2.0` for a release, `v0.2.0-5-gabc1234` five commits past it), real-time Level Zero metrics |
 
@@ -432,6 +433,11 @@ xhigh and max: xhigh) where thinking is on, and never turns thinking on.
 `max_tokens` past the context's room is cut to the room. Not supported (400): server tools (web search, code execution), tool search
 (`defer_loading`, `tool_reference`), document and redacted_thinking blocks; `cache_control` is accepted and ignored. Claude Code works around
 the tool search refusal by itself; set its context window to the server's (`/v1/models` shows `max_model_len`), as it assumes 1M tokens.
+
+`/v1/audio/speech` is served for a speech model only (404 on a text model; a speech model answers its text routes with 400). `voice` is
+accepted and has no effect: a VoiceDesign checkpoint takes the voice as a description in `instructions`. `response_format` `wav` (the whole
+file once the utterance is decoded) or `pcm` (24 kHz mono 16-bit little-endian, sent in chunks as it is decoded); `speed` 1 only.
+`temperature`, `top_p`, `top_k` and `seed` work as on the text routes (defaults from `generation_config.json`). The model runs on card 0.
 
 ### Example: Tool Calling & Reasoning
 

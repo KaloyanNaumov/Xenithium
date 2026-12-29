@@ -6,6 +6,7 @@
 #include "xenithium/arch/nemochonk/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/arch/qwen38/serve.hpp"
+#include "xenithium/arch/qwen3_tts/serve.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/settings/check.hpp"
@@ -17,6 +18,7 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::qwen38::serve_entry(),
       arch::qwen35::serve_entry(),  // also the llama and flint archs
       arch::nemochonk::serve_entry(),
+      arch::qwen3_tts::serve_entry(),
   };
   return entries;
 }

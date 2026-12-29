@@ -31,6 +31,7 @@
 namespace xenithium::arch::qwen3_tts {
 
 inline constexpr int kMaxCallRows = 128;  // rows of one talker call (dense_gemm's largest)
+static_assert(2 * kMaxSlots <= kMaxCallRows, "a talker call carries two rows a slot");
 
 struct ModelOptions {
   int slots = 1;              // sequences held at once

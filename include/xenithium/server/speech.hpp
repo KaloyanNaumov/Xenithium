@@ -24,8 +24,8 @@ enum class AudioFormat : uint8_t { wav, pcm };
 // POST /v1/audio/speech, checked. The request's sampling fields are the extension the text routes take (the API itself
 // has none); absent = the model's generation_config.json defaults.
 struct SpeechRequest {
-  std::string input;         // the text to speak, 1 .. kMaxSpeechInputChars bytes
-  std::string instructions;  // the voice, described in words; empty = the model's own choice
+  std::string input{};         // the text to speak, 1 .. kMaxSpeechInputChars bytes
+  std::string instructions{};  // the voice, described in words; empty = the model's own choice
   std::string language = "auto";
   AudioFormat format = AudioFormat::wav;
   std::optional<float> temperature{}, top_p{};

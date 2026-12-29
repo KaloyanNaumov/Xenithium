@@ -301,7 +301,7 @@ int server_main(int argc, char **argv) {
                      ? " (generation_config.json)"
                      : " (launch settings over generation_config.json)");
   }
-  const auto eos = eos_ids(o.model_dir, tok);
+  auto eos = eos_ids(o.model_dir, tok);
 
   std::unique_ptr<serve::Backend> backend;  // owns the model the engine steps (declared first: destroyed last)
   std::unique_ptr<core::Engine> engine;
@@ -327,7 +327,11 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
+    if (std::vector<int32_t> own = backend->eos_ids(); !own.empty()) eos = std::move(own);  // a speech model's end of speech
     core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    // A model of frames (speech) samples audio codes, which the text's lookup drafts cannot guess (the engine refuses
+    // them on it); the setting is not one such an arch reads, so its default is left out here rather than refused.
+    if (backend->step_model().frame_width() > 0) bc.lookup = 0;
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
@@ -359,6 +363,7 @@ int server_main(int argc, char **argv) {
   }
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
+  scfg.speech = backend ? backend->speech() : nullptr;  // Speech output (a speech model: POST /v1/audio/speech)
   if (backend) {  // What the model runs on (GET /v1/models): its cards, their count the TP width
     scfg.devices = backend->devices();
     scfg.tensor_parallel = static_cast<int>(scfg.devices.size());

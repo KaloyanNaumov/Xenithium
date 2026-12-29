@@ -69,6 +69,12 @@ class Backend {
   // Image input (--vision 1 on a checkpoint with a vision tower): the hook the server hands decoded images to;
   // nullptr = text only (image parts answer 400).
   virtual server::MediaHook *media() { return nullptr; }
+  // Speech output (a model whose steps make frames of audio codes): the hook POST /v1/audio/speech runs on, made by
+  // start(); nullptr = a text model.
+  virtual server::SpeechHook *speech() { return nullptr; }
+  // The ids the engine ends a request at when they are not the tokenizer's (a speech model ends on its end-of-speech
+  // code); empty = generation_config.json's eos_token_id, else the tokenizer's end tokens.
+  virtual std::vector<int32_t> eos_ids() const { return {}; }
   // The cards the model runs on, in rank order (GET /v1/models reports them, and their count as the TP width).
   virtual std::vector<server::Device> devices() const { return {}; }
   // The drafter it runs, for GET /v1/models: "none", "mtp", "dflash2", "dspine" (with "+mtp" when both draft)

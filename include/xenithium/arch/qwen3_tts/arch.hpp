@@ -97,6 +97,10 @@ inline constexpr const char *kTalker = "talker.";
 inline constexpr const char *kPredictor = "talker.code_predictor.";
 inline constexpr const char *kCodecDir = "speech_tokenizer";  // the speech tokenizer's folder inside the checkpoint's
 
+// The most sequences the card model holds at once: a talker call carries two rows a slot, and its largest call is
+// model.hpp's kMaxCallRows (128), which static_asserts this.
+inline constexpr int kMaxSlots = 64;
+
 // The codec decoder's fixed layout: set by the speech tokenizer's module definitions, not by config.json.
 inline constexpr int kPreConvKernel = 3;   // codebook_dim -> latent_dim causal conv
 inline constexpr int kWaveConvKernel = 7;  // latent -> decoder_dim, the last conv to one channel, a residual unit's first conv
