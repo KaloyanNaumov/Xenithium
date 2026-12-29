@@ -67,6 +67,15 @@ struct CodecDecoderConfig {
   [[nodiscard]] int block_out(int b) const { return decoder_dim >> (b + 1); }
 };
 
+// How many frames of history a chunk needs so that every sample it keeps is produced from the same inputs a whole
+// decode would give it: every causal reach on the path, walked back op by op from a frame's first sample in whole
+// positions at each op's rate. `codec_deep_context` is the part of that below the latent stages (what the
+// convolutional blocks need on their own), `codec_left_context` the whole path.
+// Both are the chunking's safety condition, not a tuning knob: one frame short and the first samples of a chunk are
+// computed from a truncated history.
+[[nodiscard]] int codec_left_context(const CodecDecoderConfig &c);
+[[nodiscard]] int codec_deep_context(const CodecDecoderConfig &c);
+
 struct Config {
   DecoderConfig talker, predictor;
   int code_groups = 0;  // codes per frame: code 0 from the talker, the rest from the code predictor

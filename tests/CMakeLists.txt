@@ -21,6 +21,10 @@ xenithium_test(qwen3-tts-sampling LIBS xenithium_model)  # Qwen3-TTS prompt-row 
 # Qwen3-TTS on the card: the arch's ops vs their host references, the talker + code predictor teacher-forced vs the host reference, batched == alone, the batch engine through the adapter
 xenithium_test(qwen3-tts-model GPU TIMEOUT 600 LIBS xenithium_gpu_engine)
 target_compile_definitions(xenithium-test-qwen3-tts-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data golden
+# The codec decoder on the card: its ops against their host references, its stages against the reference's decode, the
+# chunked waveform against the whole one bit for bit, and the bound
+xenithium_test(qwen3-tts-codec-gpu GPU TIMEOUT 900 LIBS xenithium_gpu_engine)
+target_compile_definitions(xenithium-test-qwen3-tts-codec-gpu PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data golden
 xenithium_test(muse_glimmer LIBS xenithium_model)  # muse_glimmer: config parse, layer pattern, arch selection, tensor roles
 xenithium_test(muse-math)  # host contract for the Muse math: norms, weightless q/k scale, NEOX RoPE, gate, softcap
 xenithium_test(muse-vision LIBS xenithium_model)  # Muse vision config + preprocessing tables (resize, grid embed, windows, rope, merge)

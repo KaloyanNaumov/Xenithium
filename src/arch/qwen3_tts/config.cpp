@@ -187,6 +187,58 @@ Config Config::parse(const ModelConfig &mc) {
   return c;
 }
 
+namespace {
+
+// The reach is walked back from a frame's first sample one op at a time, in whole positions at each op's own rate.
+// A stride-s transposed conv's output n reads inputs floor(n / s) - (taps - 1) .. floor(n / s); a frame's first sample
+// sits at a multiple of every stride above it, so `behind` output positions need ceil(behind / s) + taps - 1 input
+// positions. (Summing frame fractions instead drops those ceilings and comes out short.)
+[[nodiscard]] constexpr int behind_through_stride(int behind, int stride, int kernel) {
+  const int taps = (kernel - 1) / stride + 1;  // the taps one output phase reads
+  return (behind + stride - 1) / stride + taps - 1;
+}
+
+// Positions behind a frame's first latent position (at the last upsampling stage's rate, where decoder.0 reads) that
+// the convolutional part reads.
+[[nodiscard]] int deep_reach_positions(const CodecDecoderConfig &c) {
+  int dilations = 0;
+  for (const int d : kResidualDilations) dilations += d;
+  const int units = (kWaveConvKernel - 1) * dilations;  // a block's residual units run one after another: their reaches add
+  int behind = kWaveConvKernel - 1;                     // the last conv, at the waveform's rate
+  for (size_t b = c.upsample_rates.size(); b-- > 0;) {
+    behind += units;
+    behind = behind_through_stride(behind, c.upsample_rates[b], kBlockKernelPerStride * c.upsample_rates[b]);
+  }
+  return behind + (kWaveConvKernel - 1);  // decoder.0
+}
+
+[[nodiscard]] int latent_rate(const CodecDecoderConfig &c) {
+  int rate = 1;
+  for (const int r : c.upsampling_ratios) rate *= r;
+  return rate;
+}
+
+}  // namespace
+
+int codec_deep_context(const CodecDecoderConfig &c) {
+  const int rate = latent_rate(c);
+  return (deep_reach_positions(c) + rate - 1) / rate;
+}
+
+int codec_left_context(const CodecDecoderConfig &c) {
+  // The convolutional part's reach, then back through the upsampling stages (a ConvNeXt depthwise conv at the stage's
+  // output rate, then its transposed conv, kernel = stride) to the frame rate, then the transformer and the
+  // pre-convolution. Every transformer layer widens the reach by its whole window (each one attends the last `window`
+  // positions of what the layer before it already mixed), so the layers' share is layers x (window - 1) - by far the
+  // largest term. The host gate measures the reach on the network, not just on this walk.
+  int behind = deep_reach_positions(c);
+  for (size_t s = c.upsampling_ratios.size(); s-- > 0;) {
+    behind += kConvNextKernel - 1;
+    behind = behind_through_stride(behind, c.upsampling_ratios[s], c.upsampling_ratios[s]);
+  }
+  return behind + c.layers * (c.sliding_window - 1) + (kPreConvKernel - 1);
+}
+
 std::vector<CodecTensor> codec_decoder_tensors(const CodecDecoderConfig &c) {
   std::vector<CodecTensor> out;
   auto add = [&](std::string name, std::vector<int64_t> shape) { out.push_back({std::move(name), std::move(shape)}); };

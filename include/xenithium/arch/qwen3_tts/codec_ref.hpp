@@ -38,6 +38,12 @@ class CodecDecoderRef {
   // "decoder<i>", "wav") and its values channel-major [channels][time].
   using StageFn = std::function<void(std::string_view stage, int channels, int time, std::span<const float> values)>;
 
+  // The tensors this read of the checkpoint holds (F32, the shapes codec_decoder_tensors expects) and the codebook
+  // entries it built from them: the card's decoder loads the same bytes through these, so one file read, one
+  // validation and one reading of the quantizer's normalisation serve both sides.
+  [[nodiscard]] std::span<const float> weight(const std::string &name) const { return at(name).v; }
+  [[nodiscard]] const std::vector<std::vector<float>> &codebooks() const { return codebooks_; }
+
   // codes [frames][quantizers] (every code in [0, codebook_size)) -> samples [frames x samples_per_frame], whole (no
   // chunking). `threads` splits channels over host threads; the result does not depend on it. on_stage (optional)
   // sees every stage.

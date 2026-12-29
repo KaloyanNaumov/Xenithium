@@ -5,6 +5,9 @@
 #include <bit>
 #include <cstring>
 
+// No contraction on either side: a plain `a * b + c` rounds twice on the card as on the host.
+#pragma clang fp contract(off)
+
 namespace xenithium::arch::qwen3_tts {
 
 namespace {

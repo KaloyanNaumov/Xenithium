@@ -105,7 +105,31 @@ int main() {
   // The same decode on one thread gives the same bits (on the first frames: a whole one-thread decode takes a minute).
   constexpr int kThreadCheckFrames = 12;
   const std::span<const int32_t> head(codes.data(), static_cast<size_t>(kThreadCheckFrames) * cfg.codec_decoder.quantizers);
-  expect(codec.decode(head, kThreadCheckFrames, 1) == codec.decode(head, kThreadCheckFrames, kThreads), "codec: one thread and 16 threads give the same samples");
+  expect(codec.decode(head, kThreadCheckFrames, 1) == codec.decode(head, kThreadCheckFrames, kThreads),
+         "codec: one thread and 16 threads give the same samples");
+
+  // The chunking's safety condition, measured on the network rather than derived: change one code of the first frame
+  // and see how far into the waveform the change reaches. A chunk that keeps frames from `first` on must carry at
+  // least that many frames of history, or its first samples are computed without inputs they depend on. The golden's
+  // 89 frames cannot show the whole reach (the transformer's eight layers give ~580), so this proves the lower bound
+  // and the arch's walk over the ops (codec_left_context) the rest.
+  std::vector<int32_t> perturbed = codes;
+  perturbed[0] = perturbed[0] == 7 ? 8 : 7;  // a different code in the same book
+  const std::vector<float> other = codec.decode(perturbed, frames, kThreads);
+  size_t last_diff = 0;
+  for (size_t i = 0; i < wav.size(); ++i)
+    if (std::memcmp(&wav[i], &other[i], sizeof(float)) != 0) last_diff = i;
+  const int measured = static_cast<int>(last_diff / cfg.codec_decoder.samples_per_frame) + 1;  // frames a change reached
+  const int given = tts::codec_left_context(cfg.codec_decoder);
+  const auto &d = cfg.codec_decoder;
+  const int layers_only = d.layers * (d.sliding_window - 1);  // the reach of the stacked windows alone
+  const int generous = layers_only + (tts::kPreConvKernel - 1) + 2 * (tts::kConvNextKernel - 1) + 5 * (tts::kWaveConvKernel - 1) * 9 + 8;
+  char line[256];
+  std::snprintf(line, sizeof line,
+                "codec: a frame-0 code changed samples up to frame %d (the decode's horizon), and the window alone needs "
+                "%d; the arch gives %d frames of history (the convolutional part alone %d, under %d)",
+                measured - 1, layers_only, given, tts::codec_deep_context(cfg.codec_decoder), generous);
+  expect(measured <= given && layers_only <= given && given <= generous, line);
 
   std::printf("%s: %d passed, %d failed\n", g_fail ? "FAILED" : "OK", g_pass, g_fail);
   return g_fail ? 1 : 0;
