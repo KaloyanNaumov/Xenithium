@@ -154,6 +154,8 @@ int cmd_w4load(const std::string &model, const std::string &layers, int iters, i
 int cmd_w4load_llama(const std::string &model, const std::string &layers, int iters, int threads, int tp);  // llama.cpp
 int cmd_w4load_flint(const std::string &model, const std::string &layers, int iters, int threads, int tp);  // flint.cpp
 int cmd_gqa_flint(int iters, int context);
+int cmd_slot_attn(int iters, int context);  // slot_attn.cpp
+int cmd_qwen3_tts(const std::string &model, int iters);  // qwen3_tts.cpp
 int cmd_moe_flint(const std::string &model, int layer, int iters);  // flint.cpp
 int cmd_w4pf_llama(const std::string &model, const std::string &layers, const std::string &rows, int iters, int threads, int tp);  // llama.cpp
 int cmd_head35(const std::string &model, int iters, int threads);  // qwen35.cpp

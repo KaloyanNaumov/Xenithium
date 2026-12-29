@@ -169,6 +169,9 @@ struct Event {
   uint8_t drafted = 0;
   uint8_t accepted = 0;
   DraftSource draft_source = DraftSource::drafter;
+  // A speech model's step (StepModel::frame_width > 0): the frame its fed token completed, frame_width codes, code 0
+  // first. Empty on a text model's events and on a speech request's first event (its prompt completes no frame).
+  std::vector<int32_t> frame;
 };
 
 class EventSink {

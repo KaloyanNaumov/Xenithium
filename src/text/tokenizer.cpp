@@ -7,12 +7,14 @@
 #include <array>
 #include <climits>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
 
+#include "bpe_files.hpp"
 #include "xenithium/text/unicode.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -532,7 +534,7 @@ struct Tokenizer::Impl {
 bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   std::string text;
   std::string dir = model_dir, path = dir + "/tokenizer.json";
-  bool is_tekken_file = false;
+  bool is_tekken_file = false, from_slow_files = false;
   if (!read_file(path, text)) {
     // Qwen4 checkpoints ship tiktoken.model at the top and the same vocabulary as a conventional tokenizer.json (with
     // its tokenizer_config.json) under tokenizer-compat/.
@@ -542,14 +544,19 @@ bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
     } else if (read_file(model_dir + "/tekken.json", text)) {
       path = model_dir + "/tekken.json";
       is_tekken_file = true;
+    } else if (std::filesystem::exists(model_dir + "/vocab.json") && std::filesystem::exists(model_dir + "/merges.txt")) {
+      // a Qwen2Tokenizer's slow files only (Qwen3-TTS): the tokenizer.json they describe
+      path = model_dir + "/vocab.json";
+      from_slow_files = true;
     } else {
       err = "cannot read " + path;
       return false;
     }
   }
   json::Value root;
-  std::string perr;
-  if (!json::parse(text, root, &perr)) {
+  if (from_slow_files) {
+    if (!qwen2_files_as_tokenizer_json(model_dir, kSplitPattern, root, err)) return false;
+  } else if (std::string perr; !json::parse(text, root, &perr)) {
     err = path + ": " + perr;
     return false;
   }

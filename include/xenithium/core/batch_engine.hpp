@@ -296,6 +296,17 @@ class StepModel {
   virtual void step(const std::vector<int> &slots, const int32_t *tokens) = 0;
   virtual void picks(int rows, int32_t *out) = 0;                 // greedy picks of the last step
   virtual void logits(int rows, std::vector<float> &out) = 0;     // [rows][vocab]
+  // A model whose output is frames of codes (speech): a token is the first code of a frame, and a step that feeds one
+  // completes its frame (the other codes are drawn inside the step). frame_width(): codes per frame, 0 = a text model.
+  // step_frames(): after step(), the frames its rows completed, [rows][frame_width], code 0 = the row's fed token. Such a
+  // model runs plain steps only (no drafter), holds its own per-slot state (no shared KV pool, no prefix cache: a
+  // sequence is never re-prefilled from its tokens), and its prompt ids may lie past the vocabulary (the model's own
+  // encoding of a prompt row; left out of the penalties like image ids, BatchConfig::media_token -1).
+  virtual int frame_width() const { return 0; }
+  virtual void step_frames(int rows, int32_t *out) { (void)rows, (void)out; }
+  // The request on a slot, before its prompt's calls (where steer_begin is called): its sampling parameters, which a
+  // frame model applies to the codes it draws inside the step (a seeded request seeds them).
+  virtual void frame_begin(int slot, const SamplingParams &p) { (void)slot, (void)p; }
   // The rows' sampling candidates instead of logits(): ids / vals [rows][n] (n returned),
   // each row's k best (value descending, lower id first, values rounded as logits()) for every k <= T. cand_tiles() = the
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
@@ -659,6 +670,9 @@ class BatchEngine final : public Engine {
 
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
+  // A frame model (StepModel::frame_width > 0) with something it cannot run (a drafter, the lookup, a shared KV pool,
+  // the prefix cache, rope tiers, a media token): std::invalid_argument naming it.
+  void check_frame_model() const;
   bool jump_forward(Req &r);
   // One request's drafts against its grammar (jump_forward).
   struct DraftWalk {

@@ -28,6 +28,7 @@
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
+#include "xenithium/arch/qwen3_tts/arch.hpp"
 #include "xenithium/arch/qwen38/decode_ksplits.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
@@ -660,6 +661,79 @@ void real_model_llama() {
       if (!ck.find(a)) ++w4_bad;
   }
   expect(w4 == 52 * 4 && w4_bad == 0, "llama: dense plan has 208 w4 matrices (q|k|v, o, gate|up, down per layer), all ct_zp g32");
+}
+
+// The Qwen3-TTS voice-design checkpoint (arch qwen3_tts): config.json + speech_tokenizer/config.json select the module,
+// both checkpoints validate, every tensor is classified, and the budget's KV and codec rows match the headers.
+void real_model_qwen3_tts() {
+  namespace tts = xenithium::arch::qwen3_tts;
+  const char *env = std::getenv("XEN_TEST_MODEL_QWEN3_TTS");
+  const char *home = std::getenv("HOME");
+  const std::string dir = env ? env : std::string(home ? home : "") + "/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign";
+  if (!fs::exists(dir + "/config.json")) {
+    std::printf("[SKIP] real qwen3_tts model: %s not present\n", dir.c_str());
+    return;
+  }
+  const auto cfg = m::ModelConfig::load(dir);
+  const auto arch = m::open_arch(cfg);
+  expect(arch->id() == "qwen3_tts", "qwen3_tts: config.json (model_type qwen3_tts) selects arch qwen3_tts");
+  const auto c = tts::Config::parse(cfg);
+  expect(c.talker.layers == 28 && c.talker.hidden == 2048 && c.talker.q_heads == 16 && c.talker.kv_heads == 8 && c.talker.head_dim == 128 &&
+             c.talker.inter == 6144 && c.talker.vocab == 3072 && c.text_vocab == 151936 && c.code_groups == 16,
+         "qwen3_tts: the talker (28 x 2048, 16 / 8 heads x 128, SwiGLU 6144, codec vocab 3072, 16 codes per frame)");
+  expect(c.predictor.layers == 5 && c.predictor.hidden == 1024 && c.predictor.vocab == 2048 && c.codec.eos == 2150 && c.codec.languages.size() == 10,
+         "qwen3_tts: the code predictor (5 x 1024, 2048 codes) and the control ids (eos 2150, 10 languages)");
+  const auto &d = c.codec_decoder;
+  expect(d.quantizers == 16 && d.codebook_size == 2048 && d.vq_dim() == 256 && d.layers == 8 && d.sliding_window == 72 && d.samples_per_frame == 1920 &&
+             d.sample_rate == 24000 && d.block_out(3) == 96,
+         "qwen3_tts: the codec decoder (16 codebooks of 2048 x 256, 8-layer window-72 transformer, 1920 samples per frame at 24 kHz)");
+  const auto ck = m::Checkpoint::open(dir);
+  expect(ck.size() == 404, "qwen3_tts: 404 tensors in model.safetensors (got " + std::to_string(ck.size()) + ")");
+  std::vector<std::string> warn;
+  const auto problems = arch->validate(ck, &warn);
+  expect(problems.empty(), "qwen3_tts: validate() finds no problems in either checkpoint (" + std::to_string(problems.size()) + ")");
+  for (size_t i = 0; i < problems.size() && i < 5; ++i) std::printf("    %s\n", problems[i].c_str());
+  expect(std::ranges::any_of(warn, [](const std::string &w) { return w.find("227 encoder tensors") != std::string::npos; }),
+         "qwen3_tts: the speech encoder's 225 tensors and the 2 quantizer input projections are reported as not loaded");
+  size_t other = 0, attn = 0, mtp = 0;
+  for (const auto &t : ck.tensors()) {
+    const auto r = arch->classify(t.name);
+    other += r.comp == m::Component::other;
+    attn += r.comp == m::Component::attention;
+    mtp += r.comp == m::Component::mtp;
+  }
+  expect(other == 0 && attn == 28 * 6 && mtp == 88,
+         "qwen3_tts: every tensor classified; 168 talker attention tensors, 88 code predictor tensors (" + std::to_string(attn) + ", " + std::to_string(mtp) + ")");
+  expect(tts::codec_decoder_tensors(d).size() == 269, "qwen3_tts: the codec decoder loads 269 tensors");
+  m::DeployParams p;
+  p.cards = 1;
+  p.dense_bytes = 2;
+  const auto b = arch->budget(ck, p);
+  expect(b.kv_bytes_per_token == 28.0 * 2 * 8 * 128 * 2, "qwen3_tts: talker KV bf16 = 114,688 B/token (" + std::to_string(b.kv_bytes_per_token) + ")");
+  double codec = -1;
+  for (const auto &r : b.rows)
+    if (r.name == "codec decoder") codec = r.resident_bytes;
+  expect(codec == 456243972.0, "qwen3_tts: the codec decoder row holds its 269 F32 tensors' 456,243,972 bytes");
+  bool two_cards_refused = false;
+  try {
+    m::DeployParams two = p;
+    two.cards = 2;
+    (void)arch->budget(ck, two);
+  } catch (const std::runtime_error &) {
+    two_cards_refused = true;
+  }
+  expect(two_cards_refused, "qwen3_tts: a two-card budget is refused (one card holds the model)");
+  const auto plan = arch->dense_plan(ck, p);
+  size_t specs = 0, appended = 0, bf16_mats = 0;
+  for (const auto &sp : plan) {
+    ++specs;
+    appended += sp.append.size();
+    bf16_mats += sp.store == m::DenseSpec::Store::bf16;
+  }
+  // every tensor once: 404 names, 3 appended per layer (k, v, up) over 33 layers
+  expect(specs + appended == 404 && appended == 33 * 3 && bf16_mats == 33 * 4 + 2 + 1 + 1 + 15,
+         "qwen3_tts: the dense plan stores every tensor once (q|k|v and gate|up appended), 151 bf16 matrices (" + std::to_string(specs) + " specs, " +
+             std::to_string(bf16_mats) + " bf16)");
 }
 
 // The dense Qwen3.8-27B (arch qwen35, compressed-tensors int4): config selects the module, the
@@ -1811,6 +1885,7 @@ int main() {
     real_model_qwen35();
     real_model_llama();
     real_model_flint();
+    real_model_qwen3_tts();
     decode_floor_bytes();
     real_model_qwen35_gptq();
     dflash_gptq_dequant();

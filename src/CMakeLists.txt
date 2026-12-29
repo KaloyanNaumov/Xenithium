@@ -16,7 +16,7 @@
 #
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint muse_glimmer nemochonk CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint muse_glimmer nemochonk qwen3_tts CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()
@@ -25,6 +25,7 @@ endforeach()
 add_library(xenithium_util STATIC util/json.cpp util/http.cpp util/image.cpp util/image_png.cpp util/image_jpeg.cpp
             util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/sha256.cpp util/random_hex.cpp  # media URLs (https by the system's OpenSSL, loaded with dlopen)
             util/workers.cpp  # host threads for the media path's rows
+            util/wav.cpp  # speech output (WAV / PCM)
             util/elf_file.cpp util/dwarf_lines.cpp util/stack_trace.cpp util/crash_report.cpp)  # the fatal-error reports
 xenithium_host(xenithium_util)
 target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
@@ -41,7 +42,7 @@ xenithium_host(xenithium_settings)
 target_link_libraries(xenithium_settings PUBLIC xenithium_util)
 
 add_library(xenithium_text STATIC
-  text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/framed_constraint.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
+  text/tokenizer.cpp text/bpe_files.cpp text/unicode.cpp text/json_constraint.cpp text/framed_constraint.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_muse.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)

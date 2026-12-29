@@ -23,6 +23,10 @@
 // dequantised reference, then launch timings vs the byte floor of the step's unique experts
 // gqaflint [--iters I] [--context N] arch flint: the attention decode at one card's TP2 share (synthetic weights),
 // sliding (window 513, KV ring) and full layers, contexts 8K-262K, 1 / 4 / 8 rows, int8 / bf16 KV vs the KV byte floor
+// slotattn [--iters I] [--context N] the per-slot KV attention (slot_attn) at the Qwen3-TTS talker's shape: bit-exact
+// vs the host references, then prep + attention per call at 1 / 4 / 8 rows, contexts 256-4,096, vs the KV byte floor
+// qwen3tts --model DIR [--iters I]  the Qwen3-TTS talker + code predictor on card 0: ms per frame at 1 / 4 / 8
+// sequences, the code predictor's share, x real time
 // w4load --model DIR [--layers 0,3] [--iters I] qwen35 (Qwen3.8-27B): one layer's pack-quantized Linears through
 // DenseStore (Store:w4) on both cards, w4a16_gemm_m4 vs w4a16_ref on independent host slices, then timing
 // head35 --model DIR [--iters I] qwen35: the step's ends on real weights, both cards: embedding gather -> final
@@ -2019,6 +2023,8 @@ int main(int argc, char **argv) {
     if (cmd == "moe") return cmd_moe_run(o.model, o.layers, o.iters, o.threads);
     if (cmd == "w4pf") return cmd_w4pf_llama(o.model, o.layers, o.rows, o.iters, o.threads, g_tp);
     if (cmd == "gqaflint") return cmd_gqa_flint(o.iters, o.context_set ? static_cast<int>(o.context) : 0);
+    if (cmd == "slotattn") return cmd_slot_attn(o.iters, o.context_set ? static_cast<int>(o.context) : 0);
+    if (cmd == "qwen3tts") return cmd_qwen3_tts(o.model, o.iters);
     if (cmd == "moeflint") return cmd_moe_flint(o.model, o.layers == "0,24,47" ? 24 : std::atoi(o.layers.c_str()), o.iters);
     if (cmd == "w4load") {
       const auto aid = xenithium::model::open_arch(xenithium::model::ModelConfig::load(o.model))->id();

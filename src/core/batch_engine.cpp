@@ -150,7 +150,21 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
   tiers_ = std::max(1, m_.rope_tiers());
+  check_frame_model();
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
+}
+
+void BatchEngine::check_frame_model() const {
+  if (m_.frame_width() <= 0) return;
+  auto refuse = [](const std::string &what) {
+    throw std::invalid_argument("batch engine: a model of frames (speech) runs plain steps on its own per-slot state; " + what);
+  };
+  if (m_.draft_depth(1) > 0) refuse("it drafts (draft depth " + std::to_string(m_.draft_depth(1)) + ")");
+  if (cfg_.lookup > 0) refuse("the lookup drafts are on (lookup " + std::to_string(cfg_.lookup) + ")");
+  if (kv_shared_) refuse("it keeps a shared KV pool (a preempted request would be re-prefilled from its tokens)");
+  if (pc_on_) refuse("the prefix cache is on (turn BatchConfig::prefix_cache off or give the model no snapshots)");
+  if (tiers_ > 1) refuse("it has " + std::to_string(tiers_) + " rope tiers");
+  if (cfg_.media_token >= 0 || cfg_.media_token_of) refuse("a media token is set (its prompt ids past the vocabulary are its own rows)");
 }
 
 BatchEngine::~BatchEngine() {
@@ -2741,6 +2755,7 @@ void BatchEngine::loop() {
       r.prefilled = static_cast<size_t>(start);
       r.pos = start;
       m_.steer_begin(slot, r.id, r.params, r.resumed ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
+      m_.frame_begin(slot, r.params);
       if (!r.resumed) r.cached = static_cast<size_t>(start);  // preempted inside its prompt: its first token comes from this prefill
       active_.push_back(std::move(resume_.front()));
       resume_.pop_front();
@@ -2855,6 +2870,7 @@ void BatchEngine::loop() {
       }
       r->slot = slot;
       m_.steer_begin(slot, r->id, r->params, {});
+      m_.frame_begin(slot, r->params);
       r->tier = tier;
       r->prefilled = static_cast<size_t>(start);
       r->cached = static_cast<size_t>(start);
@@ -3306,6 +3322,9 @@ void BatchEngine::loop() {
         }
         std::vector<int32_t> dev(static_cast<size_t>(rows));
         m_.picks(rows, dev.data());
+        const int frame_width = m_.frame_width();
+        std::vector<int32_t> frames(static_cast<size_t>(rows) * static_cast<size_t>(std::max(0, frame_width)));
+        if (frame_width > 0) m_.step_frames(rows, frames.data());
         static const bool step_log = util::env_flag("XEN_PF_LOG");  // the steps beside the calls
         if (step_log)
           std::fprintf(stderr, "step at %.1f rows %d took %.1f ms\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), rows,
@@ -3381,6 +3400,10 @@ void BatchEngine::loop() {
           r.pos += 1;
           Event e;
           e.id = r.id;
+          if (frame_width > 0) {
+            const auto first = frames.begin() + static_cast<std::ptrdiff_t>(k) * frame_width;
+            e.frame.assign(first, first + frame_width);
+          }
           const Finish f = emit(r, p.tok, p.has_lp ? &p.lp : nullptr, e);
           ++gen_add;
           e.finish = f;
