@@ -74,7 +74,8 @@ add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_en
             server/spec_cache.cpp server/grammar_checker.cpp
             server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp  # the console's /xenithium/v1 endpoints
             server/request_timings.cpp  # per-request times: the requests log and the answers' `timings`
-            server/local_caller.cpp)  # who on loopback is this machine's own program
+            server/local_caller.cpp  # who on loopback is this machine's own program
+            server/speech.cpp)  # POST /v1/audio/speech's request
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 

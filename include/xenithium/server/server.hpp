@@ -7,7 +7,8 @@
 // step is written once (one HTTP chunk per step), with TCP_NODELAY so a streamed
 // step leaves the host as soon as it is decoded.
 // Endpoints: POST /v1/completions, POST /v1/chat/completions (both with SSE streaming,
-// `n` choices, logprobs/echo), GET /v1/models and /v1/models/{id}, /health, /version,
+// `n` choices, logprobs/echo), POST /v1/audio/speech (a speech model: server/speech.hpp), GET /v1/models and
+// /v1/models/{id}, /health, /version,
 // /metrics (Prometheus, including the speculative-decoding counters), CORS preflight.
 // Request surface: sampling parameters (temperature, top_p,
 // top_k, min_p, seed, penalties, logit_bias, stop/stop_token_ids), max_tokens /
@@ -36,6 +37,7 @@
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/speech.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
@@ -191,6 +193,9 @@ struct Config {
   int prepare_threads = 2;
   // Image input (nullptr = text only: image parts answer 400).
   MediaHook* media = nullptr;
+  // Speech output (nullptr = a text model: POST /v1/audio/speech answers 404). With it, the model speaks: the text
+  // routes answer 400, since its prompts are the hook's own encoding, not a chat.
+  SpeechHook* speech = nullptr;
   // How long one request's media work may take together: every image's decode and the video tools' runs (downloads
   // draw on their own budget, fetch.timeout_s). Each part bounds its own work, but a body may carry many parts; past
   // this the request gets 400 before its next part and the video tools stop, so one request cannot hold a media lane
