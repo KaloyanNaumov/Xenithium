@@ -4617,6 +4617,27 @@ ANSWER: "yes" | "no")", {"yes", "no"}, {"maybe", "yesno"}},
         }
       expect(right == 28, label + ": tool-call grammar: quoted calls and further names, " + std::to_string(right) + "/28 judged right" + qwhy);
     }
+    {  // a "</parameter>" line in a value: Qwen4's parser keeps one that text follows; a '<' there stays the call's
+      auto made = [](const std::string &v) { return "<tool_call>\n<function=type_text>\n<parameter=text>\n" + v + "\n</parameter>\n</function>\n</tool_call>"; };
+      const std::tuple<std::string, bool, bool> cases[] = {{made("one\n</parameter>\ntwo"), true, false},  // (text, qwen4, qwen38)
+                                                           {made("one\n</parameter>\ntwo\n</parameter>\n```\n" + made("x") + "\nend"), true, false},
+                                                           {made("one\n</parameter>\n</tool_call>"), false, false},
+                                                           {made("one\n</parameter>\n\ntwo"), false, false},
+                                                           {made("one\n</parameter>\n<b>"), false, false}};
+      int right = 0;
+      std::string lwhy;
+      for (const char *format : {"qwen4", "qwen38"})
+        for (const bool strict : {false, true}) {
+          const auto spec = text::compile_xgrammar_constraint(*xv, K::structural_tag, json::dump(text::open_chat_format(format)->tool_call_grammar(tools, true, strict)), -1, terr);
+          if (!spec) lwhy += " [" + terr + "]";
+          for (const auto &[d, qwen4_ok, qwen38_ok] : cases) {
+            const bool walks = spec && text::walk_xgrammar(*spec, tok.encode(d)).first_rejected < 0;
+            if (walks == (std::string_view(format) == "qwen4" ? qwen4_ok : qwen38_ok)) ++right;
+            else lwhy += std::string(" [") + format + (strict ? " strict" : " syntax") + (walks ? " accepted: " : " refused: ") + d.substr(46, 60) + "]";
+          }
+        }
+      expect(right == 20, label + ": tool-call grammar: a </parameter> line in a value, " + std::to_string(right) + "/20 judged right" + lwhy);
+    }
     {  // strict: a schema in variants (anyOf / oneOf / allOf / $ref at its top level): each keeps its own required set
       json::Value v;
       json::parse(R"([{"type":"function","function":{"name":"either","parameters":{"type":"object","properties":{"path":{"type":"string"},"url":{"type":"string"},"n":{"type":"integer"}},"anyOf":[{"required":["path"]},{"required":["url"]}]}}},
