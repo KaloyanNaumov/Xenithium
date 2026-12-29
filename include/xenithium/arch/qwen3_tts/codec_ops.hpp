@@ -80,7 +80,10 @@ struct CodecConv {
 // out[n][o] = bias[o] + sum over the taps j ascending and the input channels i ascending of
 //   tap[phase + j x tap_step][i][o] x in[n / phases - j x dilation][i],
 // the input read as zero before position 0 (every op of the decoder is causal in time). `bias` may be null (zeros).
-// One work-group per (input-position block, output-channel block, phase); each item four positions x eight channels.
+// Three forms with the same sum order, so the same bits: a thread holding 16 positions x 32 output channels in
+// registers where the channels fill whole tiles (out % 32, in % 16) and every row starts on a 64-byte line; a thread
+// holding 16 positions of a one-channel output under the same row rule; and one item per four positions x eight
+// channels for any other shape.
 sycl::event codec_conv(sycl::queue &q, const CodecConv &c, const float *w, const float *bias, const float *in, float *out);
 void codec_conv_ref(const CodecConv &c, const float *w, const float *bias, const float *in, float *out);
 

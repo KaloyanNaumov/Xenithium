@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include <sycl/ext/intel/esimd.hpp>
 
 // No contraction on either side: a plain `a * b + c` rounds twice on the card as on the host, and every fused one is
 // spelled devmath::fma. Before codec_math.hpp, whose inline forms are compiled under it too.
@@ -84,20 +87,18 @@ bool CodecConv::valid() const {
 }
 
 // ---- the convolutions -------------------------------------------------------------------------------------------------
+// Three forms of one op. All sum each output as bias, then taps in weight order, then input channels ascending, one
+// fma a term, and skip a tap whose input lies before position 0; so their bits are equal and equal the reference's,
+// and which form ran is not observable.
 
 namespace {
 
-// The conv's register tile: four positions x eight channels an item holds, sixteen by eight items per work-group.
+// The general form: an item holds four positions x eight channels, sixteen by eight items per work-group. It takes
+// any shape (one output channel, a width that does not fill a tile), and is the tiled form's fallback.
 constexpr int kConvPosItem = 4, kConvChanItem = 8;
 constexpr int kConvPosItems = 16, kConvChanItems = 8;
 
-}  // namespace
-
-sycl::event codec_conv(sycl::queue &q, const CodecConv &c, const float *w, const float *bias, const float *in, float *out) {
-  if (!c.valid()) throw std::invalid_argument("codec conv: shape " + std::to_string(c.time) + " x " + std::to_string(c.out_channels) + " x " +
-                                              std::to_string(c.in_channels) + ", phases " + std::to_string(c.phases) + ", taps " +
-                                              std::to_string(c.taps) + " step " + std::to_string(c.tap_step) + " dilation " +
-                                              std::to_string(c.dilation) + ", rows " + std::to_string(c.ld_in) + " / " + std::to_string(c.ld_out));
+sycl::event conv_general(sycl::queue &q, const CodecConv &c, const float *w, const float *bias, const float *in, float *out) {
   const int in_time = c.input_time(), pitch = codec_pitch(c.out_channels);
   const size_t time_groups = (static_cast<size_t>(in_time) + kConvPosItem * kConvPosItems - 1) / (kConvPosItem * kConvPosItems);
   const size_t chan_groups = (static_cast<size_t>(c.out_channels) + kConvChanItem * kConvChanItems - 1) / (kConvChanItem * kConvChanItems);
@@ -139,6 +140,151 @@ sycl::event codec_conv(sycl::queue &q, const CodecConv &c, const float *w, const
         if (o0 + o < out_channels) dst[o0 + o] = acc[t][o];
     }
   });
+}
+
+// The tiled form: one hardware thread holds 16 positions x 32 output channels of one phase in registers (32 GRF of
+// sums) and walks the input channels 16 at a time: 16 block loads of a position's channels and 16 of a weight row
+// feed 512 vector fmas, the weight row's 32 channels against each position's value as a scalar operand. One tile
+// shape: a wider channel tile won some of the decoder's shapes and lost others. Every block it loads or stores is a
+// whole 64-byte-aligned run inside a row.
+namespace esimd = sycl::ext::intel::esimd;
+constexpr int kTilePositions = 16, kTileChannels = 32, kTileInputs = 16;
+constexpr uintptr_t kTileAlign = 64;  // bytes: every row start, so every block of the tile is aligned too
+
+template <int N>
+[[nodiscard]] inline esimd::simd<float, N> tile_fma(esimd::simd<float, N> a, esimd::simd<float, N> b, esimd::simd<float, N> acc) {
+  return esimd::simd<float, N>(__builtin_elementwise_fma(a.data(), b.data(), acc.data()));
+}
+
+[[nodiscard]] bool aligned_rows(const float *p) { return reinterpret_cast<uintptr_t>(p) % kTileAlign == 0; }
+
+// What both register forms need of the rows: input channels in whole 16-float blocks, every row starting on a 64-byte
+// line (the strides and every pointer), so each block they load or store is one aligned run.
+[[nodiscard]] bool rows_fit_blocks(const CodecConv &c, const float *w, const float *bias, const float *in, const float *out) {
+  constexpr int kLineFloats = static_cast<int>(kTileAlign / sizeof(float));
+  return c.in_channels % kTileInputs == 0 && c.ld_in % kLineFloats == 0 && c.ld_out % kLineFloats == 0 && aligned_rows(w) && aligned_rows(in) &&
+         aligned_rows(out) && (!bias || aligned_rows(bias));
+}
+
+// The tiled form covers a shape whose output channels fill whole tiles.
+[[nodiscard]] bool conv_fits_tile(const CodecConv &c, const float *w, const float *bias, const float *in, const float *out) {
+  return c.out_channels % kTileChannels == 0 && rows_fit_blocks(c, w, bias, in, out);
+}
+
+sycl::event conv_tiled(sycl::queue &q, const CodecConv &c, const float *w, const float *bias, const float *in, float *out) {
+  constexpr int P = kTilePositions, C = kTileChannels, KI = kTileInputs;
+  const int in_time = c.input_time(), pitch = codec_pitch(c.out_channels);
+  const int time_tiles = (in_time + P - 1) / P, chan_tiles = c.out_channels / C;
+  const size_t tap_floats = static_cast<size_t>(c.in_channels) * pitch;
+  const int reach = (c.taps - 1) * c.dilation;  // the largest shift any tap reads back
+  const size_t threads = static_cast<size_t>(time_tiles) * chan_tiles * c.phases;
+  // positions fastest, so neighbouring threads read the same weight rows
+  return q.parallel_for(sycl::nd_range<1>(threads, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int g = static_cast<int>(it.get_global_id(0));
+    const int m0 = (g % time_tiles) * P, o0 = (g / time_tiles % chan_tiles) * C, phase = g / time_tiles / chan_tiles;
+    const esimd::simd<float, C> b = bias ? esimd::block_load<float, C>(bias + o0) : esimd::simd<float, C>(0.f);
+    esimd::simd<float, P * C> acc;
+#pragma unroll
+    for (int p = 0; p < P; ++p) acc.template select<C, 1>(p * C) = b;
+    // An interior tile reads only positions [0, in_time) for every tap; an edge tile checks each row, skipping a tap
+    // before position 0 (as the reference does) and the rows past the input, which it does not store either.
+    const bool interior = m0 >= reach && m0 + P <= in_time;
+    for (int j = 0; j < c.taps; ++j) {
+      const float *wtap = w + static_cast<size_t>(c.tap_slice(phase, j)) * tap_floats + o0;
+      const int first = m0 - c.tap_shift(j);  // the input position row 0 of the tile reads for this tap
+      for (int i0 = 0; i0 < c.in_channels; i0 += KI) {
+        esimd::simd<float, P * KI> x;
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+          if (interior || (first + p >= 0 && m0 + p < in_time))
+            x.template select<KI, 1>(p * KI) = esimd::block_load<float, KI>(in + static_cast<size_t>(first + p) * c.ld_in + i0);
+          else
+            x.template select<KI, 1>(p * KI) = 0.f;
+        }
+#pragma unroll
+        for (int ii = 0; ii < KI; ++ii) {
+          const esimd::simd<float, C> wv = esimd::block_load<float, C>(wtap + static_cast<size_t>(i0 + ii) * pitch);
+#pragma unroll
+          for (int p = 0; p < P; ++p)
+            if (interior || first + p >= 0)
+              acc.template select<C, 1>(p * C) = tile_fma<C>(wv, esimd::simd<float, C>(x[p * KI + ii]), acc.template select<C, 1>(p * C));
+        }
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+      const int n = (m0 + p) * c.phases + phase;
+      if (m0 + p < in_time && n < c.time) esimd::block_store<float, C>(out + static_cast<size_t>(n) * c.ld_out + o0, acc.template select<C, 1>(p * C));
+    }
+  });
+}
+
+// The one-channel form (the decoder's last conv, 96 channels to the waveform): a thread's 16 lanes are 16 positions,
+// each summing its own channels, so no lane idles the way the tiled and general forms' channel lanes would. A tap's
+// 16-channel block of each position's row is loaded whole and read a column (one channel, 16 positions) at a time.
+[[nodiscard]] bool conv_fits_one_channel(const CodecConv &c, const float *w, const float *bias, const float *in, const float *out) {
+  return c.out_channels == 1 && rows_fit_blocks(c, w, bias, in, out);
+}
+
+sycl::event conv_one_channel(sycl::queue &q, const CodecConv &c, const float *w, const float *bias, const float *in, float *out) {
+  constexpr int P = kTilePositions, KI = kTileInputs;
+  static_assert(codec_pitch(1) == kCodecLane, "a one-channel row is one lane line: channel i's weight is at i x kCodecLane");
+  const int in_time = c.input_time();
+  const int time_tiles = (in_time + P - 1) / P;
+  const size_t tap_floats = static_cast<size_t>(c.in_channels) * kCodecLane;
+  const int reach = (c.taps - 1) * c.dilation;
+  const size_t threads = static_cast<size_t>(time_tiles) * c.phases;
+  return q.parallel_for(sycl::nd_range<1>(threads, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int g = static_cast<int>(it.get_global_id(0));
+    const int m0 = (g % time_tiles) * P, phase = g / time_tiles;
+    const esimd::simd<int, P> lane(0, 1);  // the tile's positions, one a lane
+    esimd::simd<float, P> acc = 0.f;
+    if (bias) {
+      const esimd::simd<float, P> table = esimd::block_load<float, P>(bias);
+      acc = table[0];
+    }
+    const bool interior = m0 >= reach && m0 + P <= in_time;
+    for (int j = 0; j < c.taps; ++j) {
+      const float *wtap = w + static_cast<size_t>(c.tap_slice(phase, j)) * tap_floats;
+      const int first = m0 - c.tap_shift(j);
+      const esimd::simd_mask<P> live = (lane + first >= 0) & (lane + m0 < in_time);
+      for (int i0 = 0; i0 < c.in_channels; i0 += KI) {
+        esimd::simd<float, P * KI> x;  // [position][channel]
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+          if (interior || (first + p >= 0 && m0 + p < in_time))
+            x.template select<KI, 1>(p * KI) = esimd::block_load<float, KI>(in + static_cast<size_t>(first + p) * c.ld_in + i0);
+          else
+            x.template select<KI, 1>(p * KI) = 0.f;
+        }
+        // channel i0 + ii's weight sits at the start of its pitch-wide row
+        const esimd::simd<float, KI * kCodecLane> wrows = esimd::block_load<float, KI * kCodecLane>(wtap + static_cast<size_t>(i0) * kCodecLane);
+#pragma unroll
+        for (int ii = 0; ii < KI; ++ii) {
+          const esimd::simd<float, P> sum = tile_fma<P>(esimd::simd<float, P>(wrows[ii * kCodecLane]), x.template select<P, KI>(ii), acc);
+          if (interior)
+            acc = sum;
+          else
+            acc.merge(sum, live);  // a position whose tap reads before position 0 skips it, as the reference does
+        }
+      }
+    }
+    const esimd::simd<uint32_t, P> rows = (esimd::simd<uint32_t, P>(lane) + m0) * c.phases + phase;
+    const esimd::simd_mask<P> keep = (lane + m0 < in_time) & (rows < static_cast<uint32_t>(c.time));
+    esimd::scatter<float, P>(out, rows * static_cast<uint32_t>(c.ld_out * sizeof(float)), acc, keep);
+  });
+}
+
+}  // namespace
+
+sycl::event codec_conv(sycl::queue &q, const CodecConv &c, const float *w, const float *bias, const float *in, float *out) {
+  if (!c.valid()) throw std::invalid_argument("codec conv: shape " + std::to_string(c.time) + " x " + std::to_string(c.out_channels) + " x " +
+                                              std::to_string(c.in_channels) + ", phases " + std::to_string(c.phases) + ", taps " +
+                                              std::to_string(c.taps) + " step " + std::to_string(c.tap_step) + " dilation " +
+                                              std::to_string(c.dilation) + ", rows " + std::to_string(c.ld_in) + " / " + std::to_string(c.ld_out));
+  if (conv_fits_tile(c, w, bias, in, out)) return conv_tiled(q, c, w, bias, in, out);
+  if (conv_fits_one_channel(c, w, bias, in, out)) return conv_one_channel(q, c, w, bias, in, out);
+  return conv_general(q, c, w, bias, in, out);
 }
 
 void codec_conv_ref(const CodecConv &c, const float *w, const float *bias, const float *in, float *out) {

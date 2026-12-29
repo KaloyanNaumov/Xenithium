@@ -55,6 +55,15 @@ void expect(bool ok, const std::string &what) {
 
 double seconds_since(std::chrono::steady_clock::time_point t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
 
+// FNV-1a over a decode's sample bytes: two builds whose lines print the same hash gave the same waveform bit for bit.
+uint64_t samples_hash(const std::vector<float> &samples) {
+  constexpr uint64_t kFnvOffset = 0xcbf29ce484222325ull, kFnvPrime = 0x100000001b3ull;
+  uint64_t h = kFnvOffset;
+  const auto *bytes = reinterpret_cast<const unsigned char *>(samples.data());
+  for (size_t i = 0; i < samples.size() * sizeof(float); ++i) h = (h ^ bytes[i]) * kFnvPrime;
+  return h;
+}
+
 const float kPoison = -777.5f;  // a lane the op never stored reads as this, so an unread output is never accidentally right
 
 // A device block a codec op can run over: at least 64-byte aligned, with the slack the ops' tile tails read.
@@ -161,11 +170,14 @@ void test_conv(sycl::queue &q) {
        .what = "transposed conv, kernel = stride = 2 (an upsampling stage)"},
       {.time = 96, .out = 768, .in = 1536, .phases = 8, .taps = 2, .tap_step = 8, .oldest_first = false,
        .what = "transposed conv, kernel 16 stride 8 (a block's)"},
+      {.time = 45, .out = 96, .in = 192, .phases = 3, .taps = 2, .tap_step = 3, .oldest_first = false,
+       .what = "transposed conv, kernel 6 stride 3 (the last block's, 96 channels)"},
       {.time = 24, .out = 768, .in = 768, .taps = 7, .dilation = 9, .what = "causal conv, kernel 7 dilation 9 (a residual unit)"},
-      {.time = 12, .out = 1, .in = 96, .taps = 7, .what = "causal conv to one channel (the last)"},
+      {.time = 70, .out = 1, .in = 96, .taps = 7, .what = "causal conv to one channel (the last; edge and interior tiles)"},
       {.time = 16, .out = 100, .in = 64, .what = "channels that do not fill a tile (the masked tail)"},
       {.time = 16, .out = 64, .in = 64, .what = "all-zero weights (the degenerate input)"},
   };
+  constexpr int kConvCases = static_cast<int>(std::size(cases));
   int exact = 0;
   for (const ConvCase &k : cases) {
     const tts::CodecConv c{.time = k.time,
@@ -195,8 +207,9 @@ void test_conv(sycl::queue &q) {
     if (!same) std::printf("       conv %s: bits differ\n", k.what);
     same ? ++exact : ++g_fail;
   }
-  expect(exact == 9, "conv: all 9 shapes bit-exact vs the host reference (projections, k3, k7, dilation 9, both transposed forms, one channel, "
-                     "masked tail, zero weights)");
+  expect(exact == kConvCases, "conv: all " + std::to_string(kConvCases) +
+                                  " shapes bit-exact vs the host reference (projections, k3, k7, dilation 9, three transposed forms, one "
+                                  "channel, masked tail, zero weights)");
   const tts::CodecConv c{.time = 8, .out_channels = 64, .in_channels = 32, .phases = 1, .taps = 2, .tap_step = 1, .dilation = 2,
                          .ld_in = tts::codec_pitch(32), .ld_out = tts::codec_pitch(64)};
   const std::vector<float> w = randoms(tts::codec_conv_weight_floats(2, 32, 64), rng), in = randoms(8 * c.ld_in, rng);
@@ -510,6 +523,8 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
          "card: " + std::to_string(long_frames) + " frames in passes of 96 == the same in one pass, bit for bit (the reach is enough)");
   const std::vector<float> short_cut = codec.decode(long_codes, long_frames, 96, 40);
   expect(short_cut == cut, "card: the same chunked decode twice in a row gives the same samples");
+  std::printf("card: samples hash %016llx (the golden's %d frames), %016llx (%d random frames)\n",
+              static_cast<unsigned long long>(samples_hash(wav)), gold.frames, static_cast<unsigned long long>(samples_hash(whole)), long_frames);
 
   // The bound, both ways: one pass (the pure per-frame cost) and the shipped streaming pattern (which pays for the
   // reach's recompute). The FLOPs are the ops' own walk.
