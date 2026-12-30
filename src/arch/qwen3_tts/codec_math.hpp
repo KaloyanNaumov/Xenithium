@@ -1,8 +1,8 @@
-// Xenithium · the arithmetic the Qwen3-TTS codec decoder's card ops and their host references share, written once so
-// both sides run the same IEEE fp32 operations (fused multiply-adds spelled out, no library call whose result the two
-// sides could round differently). The reciprocal, reciprocal square root and exponential are the engine's fixed forms
-// (the same Newton and Taylor sequences kernels/attention/slot_attn_math.hpp uses); erf is the Abramowitz-Stegun 7.1.26
-// rational form. Private to src/arch/qwen3_tts.
+// Xenithium · the arithmetic the Qwen3-TTS card ops (the codec decoder's, the code picks') and their host references
+// share, written once so both sides run the same IEEE fp32 operations (fused multiply-adds spelled out, no library
+// call whose result the two sides could round differently). The reciprocal, reciprocal square root and exponential are
+// the engine's fixed forms (the same Newton and Taylor sequences kernels/attention/slot_attn_math.hpp uses); erf is the
+// Abramowitz-Stegun 7.1.26 rational form; log is an atanh series. Private to src/arch/qwen3_tts.
 //
 // A codec op is bit-exact against its reference when it is made of these and of plain adds, multiplies and compares,
 // and its translation unit turns contraction off (codec_ops.cpp's pragma): a plain `a * b + c` then rounds twice on
@@ -61,6 +61,29 @@ inline float recip(float x) {
   float y = std::bit_cast<float>(kRecipSeed - std::bit_cast<uint32_t>(x));
   for (int i = 0; i < kRecipSteps; ++i) y = fma(y, fma(-x, y, 1.f), y);
   return y;
+}
+
+// ln x for normal positive x: x = m 2^e with m in [sqrt 1/2, sqrt 2], ln m = 2 atanh s with s = (m - 1) / (m + 1),
+// |s| <= 0.1716, by its series to s^9 (the next term is under 3e-9 of ln m), plus e ln 2.
+inline constexpr float kLn2 = 0.693147180559945309417f;
+inline constexpr uint32_t kSqrt2Bits = 0x3fb504f3u;     // sqrt 2 in fp32
+inline constexpr uint32_t kExponentOne = 0x00800000u;  // one step of the exponent field
+inline float log(float x) {
+  const uint32_t bits = std::bit_cast<uint32_t>(x);
+  int e = static_cast<int>(bits >> 23) - 127;
+  uint32_t mbits = (bits & (kExponentOne - 1)) | 0x3f800000u;  // m in [1, 2)
+  if (mbits > kSqrt2Bits) {  // halve it (exactly) into (sqrt 1/2, 1)
+    mbits -= kExponentOne;
+    ++e;
+  }
+  const float m = std::bit_cast<float>(mbits);
+  const float s = (m - 1.f) * recip(m + 1.f), s2 = s * s;
+  float p = 1.f / 9.f;
+  p = fma(p, s2, 1.f / 7.f);
+  p = fma(p, s2, 1.f / 5.f);
+  p = fma(p, s2, 1.f / 3.f);
+  p = fma(p, s2, 1.f);
+  return fma(2.f * s, p, static_cast<float>(e) * kLn2);
 }
 
 // sigmoid(x) = 1 / (1 + e^-x) and silu(x) = x sigmoid(x) (the transformer's SwiGLU) with the forms above.

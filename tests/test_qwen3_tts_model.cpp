@@ -1,7 +1,7 @@
 // GPU gate of the Qwen3-TTS talker and code predictor on the card (arch qwen3_tts, SpeechModel) and of the arch's own
 // card ops (device_ops.hpp).
 //   ops: bias_round (with and without SiLU), gather_rows, frame_input and prompt_input against their host references,
-//        bit for bit, on random inputs;
+//        bit for bit, on random inputs; pick_codes (the code predictor's picks on the card) against pick_code_ref;
 //   model: the golden's three cases (tests/data/qwen3_tts_speech_golden.json: the reference's float32 greedy
 //        generation) prefilled into three slots and stepped together, every frame teacher-forced on the reference's
 //        codes. Each talker call's code-0 logits against the host reference's (SpeechRef, float32 activations: within
@@ -9,8 +9,8 @@
 //        (the reference's rules) equal to the reference's in every frame; a greedy code 1-15 may differ only where the
 //        host's own top-2 margin is small (the predictor's near-ties: bounds below); eos after the last frame;
 //   batched == alone: the first case re-run alone in its slot gives the same logits, bit for bit;
-//   engine: the batch engine through the adapter (SpeechStepModel): 3 greedy requests batched == each run directly on
-//        the model; a seeded sampled request beside two others == alone.
+//   engine: the batch engine through the adapter (SpeechStepModel, codes 1 .. picked on the card): 3 greedy requests
+//        batched == each run directly on the model with host picks; a seeded sampled request beside two others == alone.
 // Skipped without the checkpoint (XEN_TEST_MODEL_QWEN3_TTS overrides the folder).
 #include <algorithm>
 #include <chrono>
@@ -29,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/arch/qwen3_tts/code_pick.hpp"
 #include "xenithium/arch/qwen3_tts/device_ops.hpp"
 #include "xenithium/arch/qwen3_tts/model.hpp"
 #include "xenithium/arch/qwen3_tts/prompt.hpp"
@@ -94,6 +95,51 @@ struct DeviceCopy {
   }
 };
 
+// pick_codes against pick_code_ref on random logits: every draw form (greedy, top-k, every id, top-p with and without
+// top-k, a high temperature), two row widths (the codebook's 2,048 and 1,000, which pads the sort), logits rounded to
+// bf16 so equal values (ties) are common; each row's draw at its own frame. The pick lands in its group's column only.
+void test_pick_codes(sycl::queue &q, std::mt19937 &rng) {
+  constexpr int kRows = 24, kGroups = 16, kGroup = 5, kRounds = 20;
+  const std::vector<tts::CodeSampling> forms = {{.temperature = 0, .top_k = 0, .top_p = 1, .seed = 0},      {.temperature = 0.9f, .top_k = 50, .top_p = 1, .seed = 11},
+                                                {.temperature = 0.9f, .top_k = 0, .top_p = 1, .seed = 12},  {.temperature = 1.f, .top_k = 0, .top_p = 0.8f, .seed = 13},
+                                                {.temperature = 0.7f, .top_k = 50, .top_p = 0.9f, .seed = 14}, {.temperature = 4.f, .top_k = 3, .top_p = 1, .seed = 15}};
+  std::normal_distribution<float> logit(0.f, 3.f);
+  int picks = 0, differ = 0, sampled_moves = 0;
+  bool columns_kept = true;
+  for (const int n : {2048, 1000})
+    for (int round = 0; round < kRounds; ++round) {
+      std::vector<float> l(static_cast<size_t>(kRows) * n);
+      for (float &v : l) {
+        const uint16_t b = bf16_of(logit(rng));
+        uint32_t w = static_cast<uint32_t>(b) << 16;
+        std::memcpy(&v, &w, 4);
+      }
+      std::vector<tts::CodeDraw> draws;
+      for (int r = 0; r < kRows; ++r) {
+        tts::CodeDraw d = tts::code_draw(forms[static_cast<size_t>(r) % forms.size()]);
+        d.draw = static_cast<uint64_t>(round * kRows + r) * kGroups;
+        draws.push_back(d);
+      }
+      const std::vector<int32_t> marker(static_cast<size_t>(kRows) * kGroups, -7);
+      DeviceCopy<float> dl(q, l);
+      DeviceCopy<tts::CodeDraw> dd(q, draws);
+      DeviceCopy<int32_t> dc(q, marker);
+      tts::pick_codes(q, kRows, n, dl.p, dd.p, kGroup, dc.p, kGroups).wait();
+      const std::vector<int32_t> got = dc.read(marker.size());
+      for (int r = 0; r < kRows; ++r) {
+        const std::span<const float> row(l.data() + static_cast<size_t>(r) * n, static_cast<size_t>(n));
+        const int32_t want = tts::pick_code_ref(draws[static_cast<size_t>(r)], kGroup, row);
+        differ += got[static_cast<size_t>(r) * kGroups + kGroup] != want;
+        sampled_moves += draws[static_cast<size_t>(r)].inv_t > 0 && want != tts::argmax(row);
+        ++picks;
+        for (int g = 0; g < kGroups; ++g) columns_kept = columns_kept && (g == kGroup || got[static_cast<size_t>(r) * kGroups + g] == -7);
+      }
+    }
+  expect(differ == 0 && columns_kept && sampled_moves > 0,
+         "ops: pick_codes == host pick_code_ref in " + std::to_string(picks - differ) + " of " + std::to_string(picks) +
+             " picks (6 draw forms, rows of 2,048 and 1,000 bf16 logits; " + std::to_string(sampled_moves) + " sampled picks off the argmax), other columns untouched");
+}
+
 void test_ops(sycl::queue &q) {
   std::mt19937 rng(5);
   std::uniform_real_distribution<float> u(-3.f, 3.f);
@@ -142,19 +188,17 @@ void test_ops(sycl::queue &q) {
     std::vector<uint16_t> want(static_cast<size_t>(kRows) * kN);
     tts::frame_input_ref(kRows, kN, host_tables, codes.data(), pad.data(), want.data());
     expect(dout.read(want.size()) == want, "ops: frame_input (16 tables) == host, bit for bit");
-    // gather: rows of table 3 by codes[r x 16] at odd output rows
-    std::vector<int32_t> ids(kRows);
-    for (int r = 0; r < kRows; ++r) ids[static_cast<size_t>(r)] = codes[static_cast<size_t>(r) * kGroups];
-    DeviceCopy<int32_t> dids(q, ids);
+    // gather: rows of table 3 by codes[r x 16 + 2] (a frame's column) at odd output rows
+    DeviceCopy<int32_t> dids(q, codes);
     q.fill(dgather.p, uint16_t{0}, static_cast<size_t>(2 * kRows) * kN);
-    tts::gather_rows(q, kRows, kN, ft.table[3], dids.p, 2, 1, dgather.as<tts::tts_bf16>()).wait();
+    tts::gather_rows(q, kRows, kN, ft.table[3], dids.p + 2, {.id_stride = kGroups, .out_stride = 2, .out_offset = 1}, dgather.as<tts::tts_bf16>()).wait();
     const std::vector<uint16_t> got = dgather.read(static_cast<size_t>(2 * kRows) * kN);
     bool ok = true;
     for (int r = 0; r < kRows && ok; ++r)
       ok = std::equal(got.begin() + static_cast<long>(2 * r + 1) * kN, got.begin() + static_cast<long>(2 * r + 2) * kN,
-                      tables[3].begin() + static_cast<long>(ids[static_cast<size_t>(r)]) * kN) &&
+                      tables[3].begin() + static_cast<long>(codes[static_cast<size_t>(r) * kGroups + 2]) * kN) &&
            std::all_of(got.begin() + static_cast<long>(2 * r) * kN, got.begin() + static_cast<long>(2 * r + 1) * kN, [](uint16_t v) { return v == 0; });
-    expect(ok, "ops: gather_rows (stride 2, offset 1) copies the rows and leaves the others");
+    expect(ok, "ops: gather_rows (ids a frame's column, output stride 2, offset 1) copies the rows and leaves the others");
   }
   {  // prompt_input: text only, codec only, both
     const std::vector<uint16_t> text = bf16_vec(static_cast<size_t>(kRows) * kN), codec = bf16_vec(static_cast<size_t>(kIds) * kN);
@@ -170,6 +214,7 @@ void test_ops(sycl::queue &q) {
     tts::prompt_input_ref(kRows, kN, text.data(), text_row.data(), codec.data(), codec_id.data(), want.data());
     expect(dout.read(want.size()) == want, "ops: prompt_input (text, codec, both) == host, bit for bit");
   }
+  test_pick_codes(q, rng);
 }
 
 // ---- the model ----

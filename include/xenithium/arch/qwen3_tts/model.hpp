@@ -3,10 +3,9 @@
 //
 // A sequence lives in a slot. begin(slot) starts it; prefill(slot, rows) runs the talker over prompt rows after what
 // the slot holds (calls of at most kMaxCallRows rows) and leaves the code-0 logits after the last. step(slots,
-// code0s) completes each row's frame: the
-// code predictor's 15 passes run every row together (pass g scores code g + 1; `pick` chooses it from the logits,
-// on the host), then the talker runs the frames' inputs and leaves the next code-0 logits. logits() reads the last
-// call's code-0 logits.
+// code0s) completes each row's frame: the code predictor's 15 passes run every row together (pass g scores code
+// g + 1, picked on the card by each row's draw, or on the host by a `pick` from the logits), then the talker runs the
+// frames' inputs and leaves the next code-0 logits. logits() reads the last call's code-0 logits.
 //
 // Rounding points (the bf16 model's): every Linear's output bf16 (with its bias: one rounding of the sum), the
 // residual stream bf16 (one rounding of residual + the block's fp32 output: rms_norm's fp32 add), the norms'
@@ -26,6 +25,7 @@
 
 #include "xenithium/arch/qwen3_tts/arch.hpp"
 #include "xenithium/arch/qwen3_tts/prompt.hpp"
+#include "xenithium/arch/qwen3_tts/sampling.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::qwen3_tts {
@@ -64,6 +64,10 @@ class SpeechModel {
   using CodePick = std::function<void(int group, int rows, std::span<const float> logits, std::span<int32_t> codes)>;
   // Completes the frames of slots[r] whose code 0 is code0[r] (a codebook entry) and runs the talker on them: frames
   // [rows][code_groups] gets every row's codes (code 0 first); logits() then holds the rows' next code-0 logits.
+  // Codes 1 .. are drawn on the card by draws[r] (sampling.hpp), with no host round trip between the passes.
+  void step(std::span<const int> slots, std::span<const int32_t> code0, std::span<const CodeDraw> draws, std::span<int32_t> frames);
+  // The same with codes 1 .. chosen on the host by `pick` from each pass's logits (teacher forcing, the gates): each
+  // pass waits for its logits.
   void step(std::span<const int> slots, std::span<const int32_t> code0, const CodePick &pick, std::span<int32_t> frames);
 
   // The last call's code-0 logits [rows][talker vocab] (fp32).

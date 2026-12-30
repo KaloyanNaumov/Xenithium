@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
+#include "xenithium/arch/qwen3_tts/code_pick.hpp"
 #include "xenithium/arch/qwen3_tts/device_ops.hpp"
 #include "xenithium/kernels/attention/slot_attn.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
@@ -98,12 +100,18 @@ struct SpeechModel::Impl {
   float *logits_dev = nullptr;   // [kMaxCallRows][talker vocab]
   float *pred_logits = nullptr;  // [kMaxCallRows][codebook size]
   int32_t *ids_dev = nullptr, *slot_dev = nullptr, *pos_dev = nullptr, *ids2_dev = nullptr;  // [kMaxCallRows] each
-  int32_t *codes_dev = nullptr;  // [kMaxCallRows][code_groups]
+  int32_t *codes_dev = nullptr;  // [kMaxCallRows][code_groups] a call's frames: code 0, then the passes' picks
+  // the code predictor's row tables: a step's slot pairs (pass 0 runs two rows a sequence) [kMaxCallRows]; the passes'
+  // positions [code_groups][kMaxCallRows] (pass 0: 0, 1 a sequence; pass g: g + 1) and pass 0's second rows
+  // (1, 3, ..) [kMaxCallRows / 2], both written at load
+  int32_t *pair_slot_dev = nullptr, *pass_pos_dev = nullptr, *second_rows_dev = nullptr;
+  CodeDraw *draws_dev = nullptr;  // [slots] a step's draws, row by row
   Scratch s;
   std::vector<int64_t> positions;  // per slot
   int logit_rows = 0;
   // host copies the calls upload from (alive until the call's wait)
-  std::vector<int32_t> ids_host, ids2_host, slot_host, pos_host, codes_host;
+  std::vector<int32_t> ids_host, ids2_host, slot_host, pos_host, codes_host, pair_slot_host;
+  std::vector<CodeDraw> draws_host;
   std::vector<float> pred_logits_host;
 
   template <class T>
@@ -152,6 +160,7 @@ struct SpeechModel::Impl {
       frame_tables.table[g + 1] = raw(predictor_name("model.codec_embedding." + std::to_string(g) + ".weight"));
     }
     allocate();
+    write_pass_tables();
     k::swiglu_table(q, silu_tab);
     const std::vector<int32_t> pad = {static_cast<int32_t>(c.tts_pad)};
     project_text(pad, pad_row);
@@ -211,6 +220,21 @@ struct SpeechModel::Impl {
     slot_dev = alloc<int32_t>(R);
     pos_dev = alloc<int32_t>(R);
     codes_dev = alloc<int32_t>(R * static_cast<size_t>(c.code_groups));
+    pair_slot_dev = alloc<int32_t>(R);
+    pass_pos_dev = alloc<int32_t>(R * static_cast<size_t>(c.code_groups));
+    second_rows_dev = alloc<int32_t>(R / 2);
+    draws_dev = alloc<CodeDraw>(static_cast<size_t>(opt.slots));
+  }
+
+  // The code predictor's constant row tables (pass_pos_dev, second_rows_dev).
+  void write_pass_tables() {
+    constexpr size_t R = kMaxCallRows;
+    std::vector<int32_t> pos(R * static_cast<size_t>(c.code_groups)), second(R / 2);
+    for (size_t r = 0; r < R; ++r) pos[r] = static_cast<int32_t>(r % 2);
+    for (int g = 1; g < c.code_groups; ++g) std::fill_n(pos.begin() + static_cast<long>(g * R), R, g + 1);
+    for (size_t r = 0; r < R / 2; ++r) second[r] = static_cast<int32_t>(2 * r + 1);
+    q.memcpy(pass_pos_dev, pos.data(), pos.size() * sizeof(int32_t));
+    q.memcpy(second_rows_dev, second.data(), second.size() * sizeof(int32_t)).wait();
   }
 
   // Uploads `v` (kept alive in `host` until the queue's next wait) to `dev`.
@@ -224,7 +248,7 @@ struct SpeechModel::Impl {
     for (size_t first = 0; first < ids.size(); first += kMaxCallRows) {
       const int rows = static_cast<int>(std::min<size_t>(kMaxCallRows, ids.size() - first));
       upload(ids_host, std::vector<int32_t>(ids.begin() + static_cast<long>(first), ids.begin() + static_cast<long>(first) + rows), ids_dev);
-      gather_rows(q, rows, c.text_hidden, text_embedding, ids_dev, 1, 0, gathered);
+      gather_rows(q, rows, c.text_hidden, text_embedding, ids_dev, {}, gathered);
       k::dense_gemm(q, rows, gathered, fc1, s.y);
       bias_round(q, rows, c.text_hidden, s.y, fc1_bias, silu_tab, s.h);
       k::dense_gemm(q, rows, s.h, fc2, s.y);
@@ -284,76 +308,77 @@ struct SpeechModel::Impl {
     bf16 *last = last_hidden + static_cast<size_t>(slot) * H;
     q.memcpy(last, s.xn + static_cast<size_t>(rows - 1) * H, static_cast<size_t>(H) * sizeof(bf16));
     upload(ids_host, {slot}, ids_dev);
-    gather_rows(q, 1, H, last_hidden, ids_dev, 1, 0, gathered);
+    gather_rows(q, 1, H, last_hidden, ids_dev, {}, gathered);
     head(1, gathered);
     q.wait();
   }
 
-  // The code predictor's passes for `rows` sequences: frames[r][1 ..] picked; frames[r][0] holds code 0.
-  void predict(int rows, std::span<int32_t> frames, const CodePick &pick) {
-    const DecoderConfig &pr = c.predictor;
+  // How a step's codes 1 .. are chosen: on the card by each row's draw, or on the host by the caller's pick.
+  using CodeChoice = std::variant<std::span<const CodeDraw>, const CodePick *>;
+
+  // The code predictor's passes for the step's `rows` sequences (slot_dev and pair_slot_dev hold their slots):
+  // codes_dev [rows][code_groups] holds each row's code 0 and gets codes 1 .. from the passes' picks. Pass 0 runs
+  // [talker hidden, codec_embedding(code 0)] at positions 0, 1; pass g > 0 runs predictor_embedding_{g - 1}(code g)
+  // at position g + 1, its id read from codes_dev where the previous pass's pick put it.
+  void predict(int rows, const CodeChoice &choice, std::span<int32_t> frames) {
     const int H = c.talker.hidden, G = c.code_groups;
-    const int64_t codebook = pr.vocab;
-    std::vector<int32_t> codes(static_cast<size_t>(rows));
     for (int g = 0; g + 1 < G; ++g) {
-      // pass g: the first runs [talker hidden, codec_embedding(code 0)] at positions 0, 1; pass g > 0 runs
-      // predictor_embedding_{g - 1}(code g) at position g + 1
-      const int call_rows = g == 0 ? 2 * rows : rows;
-      std::vector<int32_t> slot, pos;
-      for (int r = 0; r < rows; ++r) {
-        const int32_t sl = slot_host[static_cast<size_t>(r)];
-        if (g == 0) {
-          slot.insert(slot.end(), {sl, sl});
-          pos.insert(pos.end(), {0, 1});
-        } else {
-          slot.push_back(sl);
-          pos.push_back(g + 1);
-        }
-      }
-      upload(ids2_host, std::move(slot), ids2_dev);
-      upload(pos_host, std::move(pos), pos_dev);
-      if (g == 0) {
-        std::vector<int32_t> code0(static_cast<size_t>(rows));
-        for (int r = 0; r < rows; ++r) code0[static_cast<size_t>(r)] = frames[static_cast<size_t>(r) * G];
-        upload(codes_host, std::move(code0), codes_dev);
-        gather_rows(q, rows, H, last_hidden, slot_dev, 2, 0, gathered);
-        gather_rows(q, rows, H, codec_embedding, codes_dev, 2, 1, gathered);
-      } else {
-        upload(codes_host, codes, codes_dev);
-        gather_rows(q, rows, H, frame_tables.table[g], codes_dev, 1, 0, gathered);
-      }
-      k::dense_gemm(q, call_rows, gathered, to_predictor, s.y);
-      bias_round(q, call_rows, pr.hidden, s.y, to_predictor_bias, nullptr, s.res);
-      predictor.forward(q, call_rows, k::SlotRows{.slot = ids2_dev, .pos = pos_dev}, s);
+      const int32_t *pos = pass_pos_dev + static_cast<size_t>(g) * kMaxCallRows;
       const bf16 *last = s.xn;
-      if (g == 0) {  // the head reads each sequence's second row
-        std::vector<int32_t> second(static_cast<size_t>(rows));
-        for (int r = 0; r < rows; ++r) second[static_cast<size_t>(r)] = 2 * r + 1;
-        upload(ids_host, std::move(second), ids_dev);
-        gather_rows(q, rows, pr.hidden, s.xn, ids_dev, 1, 0, gathered);
+      if (g == 0) {
+        gather_rows(q, rows, H, last_hidden, slot_dev, {.out_stride = 2}, gathered);
+        gather_rows(q, rows, H, codec_embedding, codes_dev, {.id_stride = G, .out_stride = 2, .out_offset = 1}, gathered);
+        predictor_call(2 * rows, pair_slot_dev, pos);
+        gather_rows(q, rows, c.predictor.hidden, s.xn, second_rows_dev, {}, gathered);  // the head reads each sequence's second row
         last = gathered;
+      } else {
+        gather_rows(q, rows, H, frame_tables.table[g], codes_dev + g, {.id_stride = G}, gathered);
+        predictor_call(rows, slot_dev, pos);
       }
       k::dense_gemm(q, rows, last, predictor_head[static_cast<size_t>(g)], pred_logits);
-      pred_logits_host.resize(static_cast<size_t>(rows) * codebook);
-      q.memcpy(pred_logits_host.data(), pred_logits, pred_logits_host.size() * sizeof(float)).wait();
-      pick(g + 1, rows, pred_logits_host, codes);
-      for (int r = 0; r < rows; ++r) {
-        const int32_t code = codes[static_cast<size_t>(r)];
-        if (code < 0 || code >= codebook)
-          throw std::invalid_argument("qwen3_tts model: code " + std::to_string(code) + " of group " + std::to_string(g + 1) + " outside the codebook");
-        frames[static_cast<size_t>(r) * G + g + 1] = code;
-      }
+      if (const auto *pick = std::get_if<const CodePick *>(&choice))
+        pick_on_host(rows, g + 1, **pick, frames);
+      else
+        pick_codes(q, rows, static_cast<int>(c.predictor.vocab), pred_logits, draws_dev, g + 1, codes_dev, G);
     }
   }
 
-  void step(std::span<const int> slots, std::span<const int32_t> code0, const CodePick &pick, std::span<int32_t> frames) {
+  // One code predictor call over the inputs in `gathered`: the projection to its width, its layers, its final norm.
+  void predictor_call(int rows, const int32_t *slots, const int32_t *pos) {
+    k::dense_gemm(q, rows, gathered, to_predictor, s.y);
+    bias_round(q, rows, c.predictor.hidden, s.y, to_predictor_bias, nullptr, s.res);
+    predictor.forward(q, rows, k::SlotRows{.slot = slots, .pos = pos}, s);
+  }
+
+  // Code `group` of every row chosen by `pick` from the pass's logits (the call waits for them), into frames and
+  // codes_dev (frames is the caller's and stays alive through the step's wait).
+  void pick_on_host(int rows, int group, const CodePick &pick, std::span<int32_t> frames) {
+    const int G = c.code_groups;
+    const int64_t codebook = c.predictor.vocab;
+    pred_logits_host.resize(static_cast<size_t>(rows) * codebook);
+    q.memcpy(pred_logits_host.data(), pred_logits, pred_logits_host.size() * sizeof(float)).wait();
+    std::vector<int32_t> codes(static_cast<size_t>(rows));
+    pick(group, rows, pred_logits_host, codes);
+    for (int r = 0; r < rows; ++r) {
+      const int32_t code = codes[static_cast<size_t>(r)];
+      if (code < 0 || code >= codebook)
+        throw std::invalid_argument("qwen3_tts model: code " + std::to_string(code) + " of group " + std::to_string(group) + " outside the codebook");
+      frames[static_cast<size_t>(r) * G + group] = code;
+    }
+    q.memcpy(codes_dev, frames.data(), frames.size() * sizeof(int32_t));
+  }
+
+  void step(std::span<const int> slots, std::span<const int32_t> code0, const CodeChoice &choice, std::span<int32_t> frames) {
     const int rows = static_cast<int>(slots.size());
     const int H = c.talker.hidden, G = c.code_groups;
     if (rows < 1 || rows > opt.slots) throw std::invalid_argument("qwen3_tts model: a step of " + std::to_string(rows) + " rows (1.." + std::to_string(opt.slots) + ")");
     if (code0.size() != slots.size() || frames.size() != slots.size() * static_cast<size_t>(G))
       throw std::invalid_argument("qwen3_tts model: step: " + std::to_string(code0.size()) + " codes and " + std::to_string(frames.size()) + " frame codes for " +
                                   std::to_string(rows) + " rows");
-    std::vector<int32_t> slot(slots.begin(), slots.end()), pos;
+    const auto *draws = std::get_if<std::span<const CodeDraw>>(&choice);
+    if (draws && draws->size() != slots.size())
+      throw std::invalid_argument("qwen3_tts model: step: " + std::to_string(draws->size()) + " draws for " + std::to_string(rows) + " rows");
+    std::vector<int32_t> slot(slots.begin(), slots.end()), pair_slot, pos;
     for (int r = 0; r < rows; ++r) {
       const int sl = slot[static_cast<size_t>(r)];
       check_slot(sl);
@@ -364,13 +389,20 @@ struct SpeechModel::Impl {
       if (code0[static_cast<size_t>(r)] < 0 || code0[static_cast<size_t>(r)] >= c.predictor.vocab)
         throw std::invalid_argument("qwen3_tts model: code 0 " + std::to_string(code0[static_cast<size_t>(r)]) + " is not a codebook entry");
       frames[static_cast<size_t>(r) * G] = code0[static_cast<size_t>(r)];
+      pair_slot.insert(pair_slot.end(), {sl, sl});
       pos.push_back(static_cast<int32_t>(positions[static_cast<size_t>(sl)]));
     }
+    // every upload once, before the passes: the host copies stay untouched until the step's wait
     upload(slot_host, std::move(slot), slot_dev);
-    predict(rows, frames, pick);
-    // the talker on the frames' inputs
+    upload(pair_slot_host, std::move(pair_slot), pair_slot_dev);
     upload(codes_host, std::vector<int32_t>(frames.begin(), frames.end()), codes_dev);
     upload(pos_host, std::move(pos), pos_dev);
+    if (draws) {
+      draws_host.assign(draws->begin(), draws->end());
+      q.memcpy(draws_dev, draws_host.data(), draws_host.size() * sizeof(CodeDraw));
+    }
+    predict(rows, choice, frames);
+    // the talker on the frames' inputs
     frame_input(q, rows, H, frame_tables, codes_dev, pad_row, s.res);
     talker.forward(q, rows, k::SlotRows{.slot = slot_dev, .pos = pos_dev}, s);
     for (int r = 0; r < rows; ++r) {
@@ -379,6 +411,7 @@ struct SpeechModel::Impl {
       positions[static_cast<size_t>(sl)] += 1;
     }
     head(rows, s.xn);
+    if (draws) q.memcpy(frames.data(), codes_dev, frames.size() * sizeof(int32_t));  // the codes the card picked
     q.wait();
   }
 };
@@ -389,8 +422,11 @@ const Config &SpeechModel::config() const { return impl_->c; }
 const ModelOptions &SpeechModel::options() const { return impl_->opt; }
 void SpeechModel::begin(int slot) { impl_->begin(slot); }
 void SpeechModel::prefill(int slot, std::span<const PromptRow> prompt) { impl_->prefill(slot, prompt); }
+void SpeechModel::step(std::span<const int> slots, std::span<const int32_t> code0, std::span<const CodeDraw> draws, std::span<int32_t> frames) {
+  impl_->step(slots, code0, draws, frames);
+}
 void SpeechModel::step(std::span<const int> slots, std::span<const int32_t> code0, const CodePick &pick, std::span<int32_t> frames) {
-  impl_->step(slots, code0, pick, frames);
+  impl_->step(slots, code0, &pick, frames);
 }
 void SpeechModel::logits(std::vector<float> &out) {
   out.resize(static_cast<size_t>(impl_->logit_rows) * static_cast<size_t>(impl_->c.talker.vocab));

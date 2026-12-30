@@ -16,8 +16,14 @@ using tts_bf16 = sycl::ext::oneapi::bfloat16;
 sycl::event bias_round(sycl::queue &q, int rows, int n, const float *y, const tts_bf16 *bias, const float *silu_tab, tts_bf16 *out);
 void bias_round_ref(int rows, int n, const float *y, const uint16_t *bias, const float *silu_tab, uint16_t *out);
 
-// out[r x stride + offset][:] = table[ids[r]][:], `width` bf16 values a row (stride 1, offset 0: a plain gather).
-sycl::event gather_rows(sycl::queue &q, int rows, int width, const tts_bf16 *table, const int32_t *ids, int stride, int offset, tts_bf16 *out);
+// Where a gather reads its ids and puts its rows: ids[r x id_stride], output row r x out_stride + out_offset.
+struct GatherLayout {
+  int id_stride = 1;
+  int out_stride = 1;
+  int out_offset = 0;
+};
+// out[r x out_stride + out_offset][:] = table[ids[r x id_stride]][:], `width` bf16 values a row.
+sycl::event gather_rows(sycl::queue &q, int rows, int width, const tts_bf16 *table, const int32_t *ids, GatherLayout at, tts_bf16 *out);
 
 // The tables a frame's codes read: code 0 the talker's codec embedding, code g (1 ..) the code predictor's embedding
 // g - 1; each [ids][hidden] bf16.

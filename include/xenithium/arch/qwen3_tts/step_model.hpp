@@ -2,8 +2,8 @@
 //   prompt: each prompt token is a prompt row (prompt.hpp: prompt_token), prefilled in calls of kMaxCallRows rows;
 //   code 0: a step's token, drawn by the engine from logits() with the request's sampling and penalty; picks() and
 //     logits() carry the code-0 rules (sampling.hpp: refuse_code0) for each row's frame count;
-//   codes 1 ..: drawn inside the step from the code predictor's logits with the request's sampling (frame_begin), one
-//     CodeSampler per slot; step_frames() hands the step's frames to the engine.
+//   codes 1 ..: drawn inside the step on the card from the code predictor's logits with the request's sampling
+//     (frame_begin), one CodeDraw per slot; step_frames() hands the step's frames to the engine.
 #pragma once
 
 #include <cstdint>
@@ -43,10 +43,11 @@ class SpeechStepModel final : public core::StepModel {
 
   SpeechModel &m_;
   const Config &c_;
-  std::vector<int64_t> frames_fed_;                // per slot: frames stepped since begin
-  std::vector<std::optional<CodeSampler>> codes_;  // per slot: codes 1 .. of its frames
-  std::vector<float> logits_;                      // the last call's rows, rules applied
-  std::vector<int32_t> frames_;                    // the last step's [rows][code groups]
+  std::vector<int64_t> frames_fed_;              // per slot: frames stepped since begin
+  std::vector<std::optional<CodeDraw>> draws_;   // per slot: its request's draw of codes 1 .. (at its first frame)
+  std::vector<CodeDraw> step_draws_;             // the step's rows' draws, at their frames
+  std::vector<float> logits_;                    // the last call's rows, rules applied
+  std::vector<int32_t> frames_;                  // the last step's [rows][code groups]
   int rows_ = 0;
 };
 

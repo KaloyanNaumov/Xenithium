@@ -11,7 +11,7 @@
 namespace xenithium::arch::qwen3_tts {
 
 SpeechStepModel::SpeechStepModel(SpeechModel &m)
-    : m_(m), c_(m.config()), frames_fed_(static_cast<size_t>(m.options().slots), 0), codes_(static_cast<size_t>(m.options().slots)) {}
+    : m_(m), c_(m.config()), frames_fed_(static_cast<size_t>(m.options().slots), 0), draws_(static_cast<size_t>(m.options().slots)) {}
 
 int SpeechStepModel::slots() const { return m_.options().slots; }
 int64_t SpeechStepModel::capacity() const { return m_.options().context; }
@@ -28,7 +28,7 @@ void SpeechStepModel::begin(int slot) {
 void SpeechStepModel::frame_begin(int slot, const core::SamplingParams &p) {
   // an unseeded request draws its own seed, as the engine's sampler does for code 0
   const uint64_t seed = p.has_seed ? p.seed : std::random_device{}();
-  codes_.at(static_cast<size_t>(slot)).emplace(CodeSampling{.temperature = p.temperature, .top_k = p.top_k, .top_p = p.top_p, .seed = seed});
+  draws_.at(static_cast<size_t>(slot)) = code_draw(CodeSampling{.temperature = p.temperature, .top_k = p.top_k, .top_p = p.top_p, .seed = seed});
 }
 
 void SpeechStepModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
@@ -53,18 +53,16 @@ void SpeechStepModel::prefill_logits(std::vector<float> &row) { row.assign(logit
 
 void SpeechStepModel::step(const std::vector<int> &slots, const int32_t *tokens) {
   const size_t rows = slots.size();
-  std::vector<CodeSampler *> samplers;
+  step_draws_.clear();
   for (const int slot : slots) {
-    std::optional<CodeSampler> &s = codes_.at(static_cast<size_t>(slot));
-    if (!s) throw std::logic_error("qwen3_tts: a step on slot " + std::to_string(slot) + " before its request's frame_begin");
-    samplers.push_back(&*s);
+    const std::optional<CodeDraw> &d = draws_.at(static_cast<size_t>(slot));
+    if (!d) throw std::logic_error("qwen3_tts: a step on slot " + std::to_string(slot) + " before its request's frame_begin");
+    CodeDraw at = *d;  // this frame's draws follow the slot's earlier frames'
+    at.draw = static_cast<uint64_t>(frames_fed_.at(static_cast<size_t>(slot))) * static_cast<uint64_t>(c_.code_groups);
+    step_draws_.push_back(at);
   }
   frames_.assign(rows * static_cast<size_t>(c_.code_groups), 0);
-  m_.step(slots, std::span<const int32_t>(tokens, rows), [&](int group, int n, std::span<const float> l, std::span<int32_t> codes) {
-    (void)group;
-    const size_t width = l.size() / static_cast<size_t>(n);
-    for (int r = 0; r < n; ++r) codes[static_cast<size_t>(r)] = samplers[static_cast<size_t>(r)]->pick(l.subspan(static_cast<size_t>(r) * width, width));
-  }, frames_);
+  m_.step(slots, std::span<const int32_t>(tokens, rows), step_draws_, frames_);
   for (const int slot : slots) ++frames_fed_.at(static_cast<size_t>(slot));
   read_logits(slots);
 }

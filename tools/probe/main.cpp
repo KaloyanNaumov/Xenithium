@@ -26,7 +26,7 @@
 // slotattn [--iters I] [--context N] the per-slot KV attention (slot_attn) at the Qwen3-TTS talker's shape: bit-exact
 // vs the host references, then prep + attention per call at 1 / 4 / 8 rows, contexts 256-4,096, vs the KV byte floor
 // qwen3tts --model DIR [--iters I]  the Qwen3-TTS talker + code predictor on card 0: ms per frame at 1 / 4 / 8
-// sequences, the code predictor's share, x real time
+// sequences with codes 1 .. picked on the card and on the host, x real time
 // w4load --model DIR [--layers 0,3] [--iters I] qwen35 (Qwen3.8-27B): one layer's pack-quantized Linears through
 // DenseStore (Store:w4) on both cards, w4a16_gemm_m4 vs w4a16_ref on independent host slices, then timing
 // head35 --model DIR [--iters I] qwen35: the step's ends on real weights, both cards: embedding gather -> final

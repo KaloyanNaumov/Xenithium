@@ -1,11 +1,17 @@
-// Xenithium · the Qwen3-TTS code rules and the code predictor's sampler (sampling.hpp).
+// Xenithium · the Qwen3-TTS code rules and the host reference of the card's code pick (sampling.hpp).
+// No contraction, before the shared pick arithmetic: `(v - top) * inv_t + g` rounds twice here as on the card.
+#pragma clang fp contract(off)
+
 #include "xenithium/arch/qwen3_tts/sampling.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#include "pick_math.hpp"
 
 namespace xenithium::arch::qwen3_tts {
 
@@ -18,41 +24,29 @@ void refuse_code0(const Config &c, std::span<float> logits, int64_t frames, int 
   if (frames < min_frames) logits[static_cast<size_t>(c.codec.eos)] = kRefused;
 }
 
-CodeSampler::CodeSampler(const CodeSampling &s) : s_(s), rng_(s.seed) {
-  if (!(s.top_p > 0 && s.top_p <= 1)) throw std::invalid_argument("code sampler: top_p " + std::to_string(s.top_p) + " outside (0, 1]");
-  if (s.top_k < 0) throw std::invalid_argument("code sampler: top_k " + std::to_string(s.top_k) + " below 0");
+CodeDraw code_draw(const CodeSampling &s) {
+  if (!(s.top_p > 0 && s.top_p <= 1)) throw std::invalid_argument("code sampling: top_p " + std::to_string(s.top_p) + " outside (0, 1]");
+  if (s.top_k < 0) throw std::invalid_argument("code sampling: top_k " + std::to_string(s.top_k) + " below 0");
+  return CodeDraw{.key = util::mix64(s.seed), .draw = 0, .inv_t = s.temperature > 0 ? 1.f / s.temperature : 0.f, .top_k = s.top_k, .top_p = s.top_p};
 }
 
-int32_t CodeSampler::pick(std::span<const float> logits) {
-  if (logits.empty()) throw std::invalid_argument("code sampler: an empty logits row");
-  if (s_.temperature <= 0) return static_cast<int32_t>(std::ranges::max_element(logits, std::ranges::less{}) - logits.begin());
-  order_.clear();
-  for (size_t i = 0; i < logits.size(); ++i) order_.emplace_back(logits[i], static_cast<int32_t>(i));
-  // the most likely first, the lower id first among equals (a fixed order: the draw below walks it)
-  const auto better = [](const std::pair<float, int32_t> &a, const std::pair<float, int32_t> &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
-  const size_t keep = s_.top_k > 0 ? std::min(order_.size(), static_cast<size_t>(s_.top_k)) : order_.size();
-  std::partial_sort(order_.begin(), order_.begin() + static_cast<long>(keep), order_.end(), better);
-  order_.resize(keep);
-  const double top = order_.front().first, inv_t = 1.0 / s_.temperature;
-  prob_.resize(keep);
-  double total = 0;
-  for (size_t i = 0; i < keep; ++i) total += prob_[i] = std::exp((order_[i].first - top) * inv_t);
-  size_t kept = keep;
-  if (s_.top_p < 1) {  // the shortest prefix whose share reaches top_p
-    double cum = 0;
-    for (size_t i = 0; i < keep; ++i)
-      if ((cum += prob_[i] / total) >= s_.top_p) {
-        kept = i + 1;
-        break;
-      }
-    total = 0;
-    for (size_t i = 0; i < kept; ++i) total += prob_[i];
+int32_t pick_code_ref(const CodeDraw &d, int group, std::span<const float> logits) {
+  if (logits.empty()) throw std::invalid_argument("code pick: an empty logits row");
+  const int n = static_cast<int>(logits.size());
+  std::vector<uint64_t> keys(logits.size());
+  for (int i = 0; i < n; ++i) keys[static_cast<size_t>(i)] = pickmath::key(logits[static_cast<size_t>(i)], i);
+  if (d.inv_t == 0) return pickmath::key_id(*std::ranges::max_element(keys));
+  std::ranges::sort(keys, std::greater<>());
+  int kept = d.top_k > 0 ? std::min(d.top_k, n) : n;
+  if (d.top_p < 1) kept = pickmath::nucleus(keys.data(), kept, d.inv_t, d.top_p);
+  const float top = pickmath::key_value(keys[0]);
+  uint64_t best = 0;
+  for (int i = 0; i < kept; ++i) {
+    const uint64_t k = keys[static_cast<size_t>(i)];
+    const int32_t id = pickmath::key_id(k);
+    best = std::max(best, pickmath::key(pickmath::score(pickmath::key_value(k), top, d.inv_t, pickmath::noise(d.key, d.draw + static_cast<uint64_t>(group), id)), id));
   }
-  const double u = std::uniform_real_distribution<double>(0.0, total)(rng_);
-  double cum = 0;
-  for (size_t i = 0; i < kept; ++i)
-    if (u < (cum += prob_[i])) return order_[i].second;
-  return order_[kept - 1].second;
+  return pickmath::key_id(best);
 }
 
 }  // namespace xenithium::arch::qwen3_tts

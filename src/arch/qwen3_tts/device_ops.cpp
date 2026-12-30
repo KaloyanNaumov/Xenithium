@@ -42,10 +42,10 @@ void bias_round_ref(int rows, int n, const float *y, const uint16_t *bias, const
     }
 }
 
-sycl::event gather_rows(sycl::queue &q, int rows, int width, const tts_bf16 *table, const int32_t *ids, int stride, int offset, tts_bf16 *out) {
+sycl::event gather_rows(sycl::queue &q, int rows, int width, const tts_bf16 *table, const int32_t *ids, GatherLayout at, tts_bf16 *out) {
   return q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(width)), [=](sycl::id<2> id) {
     const size_t r = id[0], i = id[1];
-    out[(r * stride + offset) * width + i] = table[static_cast<size_t>(ids[r]) * width + i];
+    out[(r * at.out_stride + at.out_offset) * width + i] = table[static_cast<size_t>(ids[r * at.id_stride]) * width + i];
   });
 }
 
