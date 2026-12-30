@@ -25,8 +25,10 @@
 
 namespace xenithium::arch::qwen3_tts {
 
-// An utterance's runs of frames: the first this long, each next one twice the last, up to the last size.
-inline constexpr int kFirstRunFrames = 16, kLastRunFrames = 128;
+// An utterance's runs of frames: the first this long, each next one twice the last, up to the last size. Runs stop
+// growing at 64 frames: a run's fixed cost is then spread thin, and runs of 128 cost no less a frame while holding the
+// card twice as long beside the steps.
+inline constexpr int kFirstRunFrames = 16, kLastRunFrames = 64;
 
 class CodecSpeechHook final : public server::SpeechHook {
  public:

@@ -65,7 +65,7 @@ uint64_t samples_hash(const std::vector<float> &samples) {
 }
 
 const float kPoison = -777.5f;  // a lane the op never stored reads as this, so an unread output is never accidentally right
-constexpr int kStreamFirstRun = 16, kStreamLastRun = 128;  // the stream case's runs of frames (a server's pattern)
+constexpr int kStreamFirstRun = 16, kStreamLastRun = 64;  // the stream case's runs of frames (a server's pattern)
 
 // A device block a codec op can run over: at least 64-byte aligned, with the slack the ops' tile tails read.
 class Dev {
@@ -526,7 +526,7 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
   const std::vector<float> short_cut = codec.decode(long_codes, long_frames, 96, 40);
   expect(short_cut == cut, "card: the same chunked decode twice in a row gives the same samples");
 
-  // A stream: the frames arrive in growing runs (a server's 16, 32, ... 128) and each run is decoded from its own
+  // A stream: the frames arrive in growing runs (a server's 16, 32, 64, 64, ...) and each run is decoded from its own
   // frames' codes on the utterance's stream: the runs' samples put together are the whole decode's.
   const auto codes_of = [&](const std::vector<int32_t> &all, int from, int count) {
     return std::span<const int32_t>(all).subspan(static_cast<size_t>(from) * c.quantizers, static_cast<size_t>(count) * c.quantizers);
@@ -607,7 +607,8 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
       longest_run_ms = std::max(longest_run_ms, seconds_since(r0) * 1e3);
     }
     const double ms = seconds_since(t1) * 1e3;
-    const std::string runs = fixed ? std::to_string(fixed) : "16 doubling to 128";
+    const std::string runs =
+        fixed ? std::to_string(fixed) : std::to_string(kStreamFirstRun) + " doubling to " + std::to_string(kStreamLastRun);
     std::printf("codec streamed, %d frames in runs of %s: %.2f ms per frame, longest run %.1f ms\n", kFrames, runs.c_str(), ms / kFrames,
                 longest_run_ms);
     expect(samples == static_cast<size_t>(kFrames) * c.samples_per_frame, "bound: " + std::to_string(kFrames) + " frames streamed in runs of " + runs);
