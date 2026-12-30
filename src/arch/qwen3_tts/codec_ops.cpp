@@ -145,8 +145,9 @@ sycl::event conv_general(sycl::queue &q, const CodecConv &c, const float *w, con
 // The tiled form: one hardware thread holds 16 positions x 32 output channels of one phase in registers (32 GRF of
 // sums) and walks the input channels 16 at a time: 16 block loads of a position's channels and 16 of a weight row
 // feed 512 vector fmas, the weight row's 32 channels against each position's value as a scalar operand. One tile
-// shape: a wider channel tile won some of the decoder's shapes and lost others. Every block it loads or stores is a
-// whole 64-byte-aligned run inside a row.
+// shape: a wider channel tile won some of the decoder's shapes and lost others, and a narrower one (2 positions x 16
+// channels, for the few-row latent convs of a short run) lost more on the convolutional blocks than it won there.
+// Every block it loads or stores is a whole 64-byte-aligned run inside a row.
 namespace esimd = sycl::ext::intel::esimd;
 constexpr int kTilePositions = 16, kTileChannels = 32, kTileInputs = 16;
 constexpr uintptr_t kTileAlign = 64;  // bytes: every row start, so every block of the tile is aligned too
@@ -193,6 +194,8 @@ sycl::event conv_tiled(sycl::queue &q, const CodecConv &c, const float *w, const
       const float *wtap = w + static_cast<size_t>(c.tap_slice(phase, j)) * tap_floats + o0;
       const int first = m0 - c.tap_shift(j);  // the input position row 0 of the tile reads for this tap
       for (int i0 = 0; i0 < c.in_channels; i0 += KI) {
+        // Every load of the step is issued before its first fma, so their latencies overlap instead of each weight row
+        // waiting for the fmas of the one before it.
         esimd::simd<float, P * KI> x;
 #pragma unroll
         for (int p = 0; p < P; ++p) {
@@ -201,9 +204,13 @@ sycl::event conv_tiled(sycl::queue &q, const CodecConv &c, const float *w, const
           else
             x.template select<KI, 1>(p * KI) = 0.f;
         }
+        esimd::simd<float, KI * C> wrows;
+#pragma unroll
+        for (int ii = 0; ii < KI; ++ii)
+          wrows.template select<C, 1>(ii * C) = esimd::block_load<float, C>(wtap + static_cast<size_t>(i0 + ii) * pitch);
 #pragma unroll
         for (int ii = 0; ii < KI; ++ii) {
-          const esimd::simd<float, C> wv = esimd::block_load<float, C>(wtap + static_cast<size_t>(i0 + ii) * pitch);
+          const esimd::simd<float, C> wv = wrows.template select<C, 1>(ii * C);
 #pragma unroll
           for (int p = 0; p < P; ++p)
             if (interior || first + p >= 0)
