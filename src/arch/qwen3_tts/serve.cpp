@@ -28,6 +28,9 @@ constexpr int64_t kPromptRows = 4096;
 // The warm-up's utterance: a short greedy request through the engine, then one run of the decoder.
 constexpr int kWarmFrames = 8;
 constexpr const char *kWarmText = "Hello.";
+// No event times on the compute queue: nothing here reads them, and a profiled queue stamps every launch, which costs
+// host time on each of a frame's ~1,200 launches (the code predictor's 15 passes sit between host round trips).
+constexpr bool kQueueProfiling = false;
 
 [[nodiscard]] double seconds_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -38,8 +41,8 @@ class SpeechBackend final : public serve::Backend {
   SpeechBackend(const serve::Options &o, const model::ModelConfig &cfg)
       : config_(Config::parse(cfg)),
         loader_(l0::Loader::open()),
-        ranks_(serve::cards_for(loader_, 1, "", "qwen3_tts", true)),
-        fab_(loader_, ranks_),
+        ranks_(serve::cards_for(loader_, 1, o.cards, "qwen3_tts", true)),
+        fab_(loader_, ranks_, kQueueProfiling),
         codec_queue_(fab_.card_context(0), fab_.device(0), Fabric::queue_props(false)) {
     const auto t0 = std::chrono::steady_clock::now();
     model_ = std::make_unique<SpeechModel>(fab_, cfg.dir(), model_options(o, config_));
