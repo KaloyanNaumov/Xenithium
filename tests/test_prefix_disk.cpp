@@ -1,0 +1,94 @@
+// Host gate for the prefix cache's optional disk tier (core/prefix_disk.cpp).
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include "xenithium/core/prefix_disk.hpp"
+
+namespace fs = std::filesystem;
+using xenithium::core::PrefixDiskCache;
+
+namespace {
+
+int g_failures = 0;
+void expect(bool ok, const std::string &what) {
+  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+  if (!ok) ++g_failures;
+}
+
+}  // namespace
+
+int main() {
+  const fs::path dir = fs::temp_directory_path() / ("xen-prefix-disk-test-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const std::vector<int32_t> tokens = {10, 11, 12, 13};
+  const std::vector<uint8_t> payload = {1, 2, 3, 4, 5, 6, 7, 8};
+  {
+    PrefixDiskCache cache;
+    cache.open(dir.string(), 1ull << 20, 0, "model-a");
+    expect(cache.enabled() && cache.entries().empty(), "open: empty directory, no checkpoints");
+    expect(cache.write(3, {10, 11, 12}, payload.data(), payload.size()), "write: stores a checkpoint");
+    const auto *hit = cache.find({10, 11, 12, 99});
+    expect(hit && hit->pos == 3 && hit->tokens == std::vector<int32_t>({10, 11, 12}), "find: longest token-identical prefix");
+    expect(cache.find({10, 11, 99, 4}) == nullptr, "find: a mismatching prefix is not used");
+    expect(cache.find({10, 11, 12}) == nullptr, "find: a checkpoint equal to the whole prompt is not used");
+    std::vector<uint8_t> got;
+    expect(cache.read(*hit, got) && got == payload, "read: payload verifies");
+    cache.touch(*hit);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    expect(cache.write(4, tokens, payload.data(), payload.size()), "write: stores a longer checkpoint");
+    const auto *longest = cache.find({10, 11, 12, 13, 5});
+    expect(longest && longest->pos == 4, "find: the longest matching checkpoint wins");
+    bool locked = false;
+    {
+      PrefixDiskCache second;
+      try {
+        second.open(dir.string(), 1ull << 20, 0, "model-a");
+      } catch (const std::runtime_error &) {
+        locked = true;
+      }
+    }
+    expect(locked, "open: a second server fails on an owned directory");
+  }
+  {
+    PrefixDiskCache cache;
+    cache.open(dir.string(), 1ull << 20, 0, "model-a");
+    expect(cache.entries().size() == 2, "reopen: checkpoints load from disk");
+    expect(cache.find({10, 11, 12, 13, 5}) != nullptr, "reopen: a prefix is found again");
+    std::vector<uint8_t> got;
+    expect(cache.read(*cache.find({10, 11, 12, 13, 5}), got) && got == payload, "reopen: payload reads back");
+  }
+  {
+    // A tiny cap keeps one of two checkpoints; the most recently written survives.
+    const fs::path cap_dir = dir / "cap";
+    PrefixDiskCache cache;
+    cache.open(cap_dir.string(), 150, 0, "k");
+    std::vector<uint8_t> p(80, 7);
+    expect(cache.write(1, {1}, p.data(), p.size()), "cap: first checkpoint fits");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    expect(cache.write(2, {2, 3}, p.data(), p.size()), "cap: second checkpoint evicts the older one");
+    expect(cache.entries().size() == 1 && cache.entries().front().pos == 2, "cap: oldest entry was removed");
+    expect(!cache.write(3, {4, 5, 6}, std::vector<uint8_t>(500, 1).data(), 500), "cap: a checkpoint larger than the cap is refused");
+  }
+  {
+    const fs::path age_dir = dir / "age";
+    PrefixDiskCache cache;
+    cache.open(age_dir.string(), 1ull << 20, 1, "k");
+    std::vector<uint8_t> p(16, 1);
+    expect(cache.write(1, {1}, p.data(), p.size()), "age: checkpoint written");
+    const auto old = fs::file_time_type::clock::now() - std::chrono::seconds(10);
+    fs::last_write_time(cache.entries().front().path, old);
+    cache.maintain();
+    expect(cache.entries().empty(), "age: a checkpoint past max age is removed");
+  }
+  fs::remove_all(dir);
+  std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
+  return g_failures ? 1 : 0;
+}

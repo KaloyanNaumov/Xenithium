@@ -136,6 +136,35 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (more): + conversations remembered, so fewer prompts are read again from the start (it matters with many agents at once).\n"
          "Takes (more): - host RAM. One snapshot takes roughly 60-160 MiB, depending on the model and its drafter."},
+    {.key = "XEN_PREFIX_CACHE_DISK", .flag = "--prefix-cache-disk", .label = "Prefix cache disk directory", .group = Group::prompt, .kind = Kind::path,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::prefix_cache_disk>(), .value_hint = "DIR",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused, .path = PathRole::directory,
+     .brief = "Directory for the prefix cache's second tier on disk (nemochonk): checkpoints survive a server restart. Empty = off.\n"
+         "\n"
+         "Gives: a repeated prompt or conversation can resume after a restart without reading its prefix again.\n"
+         "Takes: - disk space, capped by `XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so "
+         "protect it from other users.\n"
+         "Note: one server owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the "
+         "engine is idle and expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, a finished response's frontier is written too.",
+     .docs = "Directory for the prefix cache's second tier on disk (nemochonk): checkpoints survive a server restart. Empty = off.<br><br>Gives: a "
+        "repeated prompt or conversation can resume after a restart without reading its prefix again.<br>Takes: - disk space, capped by "
+        "`XEN_PREFIX_CACHE_DISK_GIB`; - the cache directory holds prompt tokens and KV state, so protect it from other users.<br>Note: one server "
+        "owns one directory; a second server pointed at the same directory fails at startup. Checkpoints are written while the engine is idle and "
+        "expire by `XEN_PREFIX_CACHE_DISK_MAX_AGE`. With `XEN_PREFIX_LIVE` on, a finished response's frontier is written too."},
+    {.key = "XEN_PREFIX_CACHE_DISK_GIB", .flag = "--prefix-cache-disk-gib", .label = "Prefix cache disk size", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0}, .bind = bind<&serve::Options::prefix_cache_disk_gib>(), .unit = "GiB", .value_hint = "F",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,
+     .brief = "Disk space cap for the prefix cache's disk tier. `0` disables the disk tier even when a directory is set.\n"
+         "\n"
+         "Gives (more): + checkpoints kept across restarts.\n"
+         "Takes (more): - disk space. When full, least recently used checkpoints are removed first."},
+    {.key = "XEN_PREFIX_CACHE_DISK_MAX_AGE", .flag = "--prefix-cache-disk-max-age", .label = "Prefix cache disk max age", .group = Group::prompt,
+     .kind = Kind::integer, .bounds = {.lo = 0}, .bind = bind<&serve::Options::prefix_cache_disk_max_age_s>(), .unit = "seconds", .value_hint = "S",
+     .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,
+     .brief = "Remove disk checkpoints that have not been stored or restored for this many seconds. `0` keeps them until the size cap needs the space.\n"
+         "\n"
+         "Gives (lower): + disk space returned after unused conversations.\n"
+         "Takes (lower): - a conversation can have to read its prefix again after a long pause."},
     {.key = "XEN_PREFIX_MARK_MIN", .flag = "--prefix-mark-min", .label = "Prefix cache mark from", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefixMarkMinChoices}, .bind = bind<&serve::Options::prefix_mark_min>(), .unit = "tokens", .value_hint = "N",
      .brief = "Chat prompts at least this long are split where the reply starts, so the next turn can resume exactly there.\n"

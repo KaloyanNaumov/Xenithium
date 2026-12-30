@@ -2160,6 +2160,7 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));
     metric("xenithium:prefix_cache_restores_total", "counter", "Requests continued from a snapshot on its own slot.", static_cast<double>(st.prefix_restores));
     metric("xenithium:prefix_cache_forks_total", "counter", "Requests continued from a snapshot with the KV copied to another slot.", static_cast<double>(st.prefix_forks));
+    metric("xenithium:prefix_cache_disk_restores_total", "counter", "Requests continued from a disk checkpoint.", static_cast<double>(st.prefix_disk_restores));
     metric("xenithium:prefix_cache_holds_total", "counter", "Requests that waited for a running request to prefill their common prefix.", static_cast<double>(st.prefix_holds));
     metric("xenithium:kv_lend_park_drops_total", "counter", "Parked sequences dropped by the KV-lending park timeout (their pages lent to experts again).",
            static_cast<double>(st.lend_park_drops));

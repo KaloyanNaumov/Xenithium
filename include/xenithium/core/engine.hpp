@@ -285,6 +285,7 @@ struct Stats {
   // state, in place from a snapshot, a copy into another slot); snapshots held now.
   uint64_t prefix_queries = 0, prefix_hits = 0;
   uint64_t prefix_live = 0, prefix_restores = 0, prefix_forks = 0;
+  uint64_t prefix_disk_restores = 0;  // requests continued from a disk checkpoint
   uint64_t prefix_holds = 0;  // requests that waited for a running request's prefill of their common prefix
   uint32_t prefix_snapshots = 0;
   // The pinned host RAM those snapshots fill (snapshots x StepModel::snap_host_bytes); nullopt = the model does not

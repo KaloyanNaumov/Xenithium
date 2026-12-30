@@ -1,0 +1,251 @@
+// Xenithium · the prefix cache's optional disk tier.
+#include "xenithium/core/prefix_disk.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <system_error>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+namespace xenithium::core {
+
+namespace {
+
+constexpr char kMagic[8] = {'X', 'E', 'N', 'P', 'C', 'D', '0', '1'};
+constexpr uint32_t kVersion = 1;
+constexpr char kPrefix[] = "ckpt-";
+constexpr char kSuffix[] = ".bin";
+
+struct Header {
+  char magic[8];
+  uint32_t version;
+  uint32_t key_len;
+  uint64_t pos;
+  uint64_t token_count;
+  uint64_t payload_len;
+  uint64_t checksum;
+};
+
+static_assert(sizeof(Header) == 48, "prefix disk header layout");
+
+uint64_t checksum_of(const uint8_t *p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+uint64_t token_checksum(const std::vector<int32_t> &tokens) {
+  return checksum_of(reinterpret_cast<const uint8_t *>(tokens.data()), tokens.size() * sizeof(int32_t));
+}
+
+bool is_checkpoint_file(const std::filesystem::path &p) {
+  const std::string name = p.filename().string();
+  return p.extension() == kSuffix && name.rfind(kPrefix, 0) == 0;
+}
+
+std::string checkpoint_name(const std::string &key, int64_t pos, const std::vector<int32_t> &tokens) {
+  const uint64_t a = checksum_of(reinterpret_cast<const uint8_t *>(key.data()), key.size());
+  const uint64_t b = token_checksum(tokens);
+  uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2)) ^ static_cast<uint64_t>(pos) * 0xbf58476d1ce4e5b9ull;
+  char name[64];
+  std::snprintf(name, sizeof name, "ckpt-%016llx.bin", static_cast<unsigned long long>(h));
+  return name;
+}
+
+// Reads the header, key and tokens (not the payload) of a checkpoint.
+bool read_meta(const std::filesystem::path &p, Header &h, std::string &key, std::vector<int32_t> &tokens) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return false;
+  if (!f.read(reinterpret_cast<char *>(&h), sizeof h)) return false;
+  if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kVersion) return false;
+  if (h.key_len == 0 || h.key_len > 4096 || h.token_count != static_cast<uint64_t>(h.pos) || h.pos <= 0) return false;
+  key.resize(h.key_len);
+  if (!f.read(key.data(), static_cast<std::streamsize>(key.size()))) return false;
+  tokens.resize(static_cast<size_t>(h.token_count));
+  if (h.token_count > 0 && !f.read(reinterpret_cast<char *>(tokens.data()), static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)))) return false;
+  return true;
+}
+
+std::filesystem::file_time_type mtime_of(const std::filesystem::path &p) {
+  std::error_code ec;
+  const auto t = std::filesystem::last_write_time(p, ec);
+  return ec ? std::filesystem::file_time_type::min() : t;
+}
+
+}  // namespace
+
+PrefixDiskCache::~PrefixDiskCache() {
+  if (lock_fd_ >= 0) {
+    (void)flock(lock_fd_, LOCK_UN);
+    (void)::close(lock_fd_);
+  }
+}
+
+void PrefixDiskCache::open(const std::string &dir, uint64_t cap_bytes, int64_t max_age_s, std::string key) {
+  if (lock_fd_ >= 0) throw std::logic_error("prefix disk cache: already open");
+  if (dir.empty()) throw std::invalid_argument("prefix disk cache: empty directory");
+  if (key.empty()) throw std::invalid_argument("prefix disk cache: empty model key");
+  dir_ = dir;
+  key_ = std::move(key);
+  cap_bytes_ = cap_bytes;
+  max_age_s_ = std::max<int64_t>(0, max_age_s);
+  std::error_code ec;
+  const bool existed = std::filesystem::exists(dir_, ec);
+  if (ec) throw std::runtime_error("prefix disk cache: cannot inspect " + dir_.string() + ": " + ec.message());
+  std::filesystem::create_directories(dir_, ec);
+  if (ec) throw std::runtime_error("prefix disk cache: cannot create " + dir_.string() + ": " + ec.message());
+  if (!existed) std::filesystem::permissions(dir_, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+  const std::filesystem::path lock_path = dir_ / "lock";
+  lock_fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+  if (lock_fd_ < 0) throw std::runtime_error("prefix disk cache: cannot open lock " + lock_path.string());
+  if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+    const std::error_code e(errno, std::generic_category());
+    (void)::close(lock_fd_);
+    lock_fd_ = -1;
+    throw std::runtime_error("prefix disk cache: directory is owned by another server: " + dir_.string() + " (" + e.message() + ")");
+  }
+  entries_.clear();
+  for (const auto &de : std::filesystem::directory_iterator(dir_, ec)) {
+    if (ec) break;
+    if (!de.is_regular_file(ec) || !is_checkpoint_file(de.path())) continue;
+    Header h{};
+    std::string k;
+    std::vector<int32_t> toks;
+    if (!read_meta(de.path(), h, k, toks)) continue;
+    if (k != key_) continue;
+    Entry e;
+    e.path = de.path();
+    e.pos = static_cast<int64_t>(h.pos);
+    e.tokens = std::move(toks);
+    e.bytes = de.file_size(ec);
+    if (ec) continue;
+    entries_.push_back(std::move(e));
+  }
+  if (ec) throw std::runtime_error("prefix disk cache: cannot scan " + dir_.string() + ": " + ec.message());
+  maintain();
+}
+
+uint64_t PrefixDiskCache::total_bytes() const {
+  uint64_t n = 0;
+  for (const Entry &e : entries_) n += e.bytes;
+  return n;
+}
+
+bool PrefixDiskCache::fits(uint64_t payload_bytes, uint64_t token_count) const {
+  if (!enabled()) return false;
+  const uint64_t overhead = sizeof(Header) + static_cast<uint64_t>(key_.size()) + token_count * sizeof(int32_t);
+  return payload_bytes <= cap_bytes_ && overhead <= cap_bytes_ - payload_bytes;
+}
+
+const PrefixDiskCache::Entry *PrefixDiskCache::find(const std::vector<int32_t> &prompt) const {
+  const Entry *best = nullptr;
+  for (const Entry &e : entries_) {
+    if (e.pos <= 0 || e.tokens.size() != static_cast<size_t>(e.pos) || static_cast<size_t>(e.pos) >= prompt.size()) continue;
+    if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin()) && (!best || e.pos > best->pos)) best = &e;
+  }
+  return best;
+}
+
+bool PrefixDiskCache::read(const Entry &e, std::vector<uint8_t> &payload) const {
+  std::ifstream f(e.path, std::ios::binary);
+  if (!f) return false;
+  Header h{};
+  std::string k;
+  std::vector<int32_t> toks;
+  if (!f.read(reinterpret_cast<char *>(&h), sizeof h)) return false;
+  if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kVersion) return false;
+  if (h.key_len == 0 || h.key_len > 4096 || h.payload_len > cap_bytes_ || h.pos != static_cast<uint64_t>(e.pos)) return false;
+  k.resize(h.key_len);
+  toks.resize(static_cast<size_t>(h.token_count));
+  if (!f.read(k.data(), static_cast<std::streamsize>(k.size()))) return false;
+  if (h.token_count > 0 && !f.read(reinterpret_cast<char *>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)))) return false;
+  if (k != key_ || toks != e.tokens) return false;
+  payload.resize(static_cast<size_t>(h.payload_len));
+  if (h.payload_len > 0 && !f.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) return false;
+  return checksum_of(payload.data(), payload.size()) == h.checksum;
+}
+
+bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes) {
+  if (!enabled() || pos <= 0 || tokens.size() != static_cast<size_t>(pos)) return false;
+  if (!fits(bytes, tokens.size())) return false;
+  Header h{};
+  std::memcpy(h.magic, kMagic, sizeof kMagic);
+  h.version = kVersion;
+  h.key_len = static_cast<uint32_t>(key_.size());
+  h.pos = static_cast<uint64_t>(pos);
+  h.token_count = static_cast<uint64_t>(tokens.size());
+  h.payload_len = static_cast<uint64_t>(bytes);
+  h.checksum = checksum_of(payload, bytes);
+  const uint64_t total = sizeof h + key_.size() + tokens.size() * sizeof(int32_t) + bytes;
+  const std::filesystem::path final = dir_ / checkpoint_name(key_, pos, tokens);
+  const std::filesystem::path tmp = final.string() + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char *>(&h), sizeof h);
+    f.write(key_.data(), static_cast<std::streamsize>(key_.size()));
+    if (!tokens.empty()) f.write(reinterpret_cast<const char *>(tokens.data()), static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)));
+    if (bytes > 0) f.write(reinterpret_cast<const char *>(payload), static_cast<std::streamsize>(bytes));
+    f.flush();
+    if (!f) {
+      f.close();
+      std::error_code ec;
+      std::filesystem::remove(tmp, ec);
+      return false;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp, final, ec);
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
+    return false;
+  }
+  std::filesystem::permissions(final, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &e) { return e.path == final; }), entries_.end());
+  Entry e;
+  e.path = final;
+  e.pos = pos;
+  e.tokens = tokens;
+  e.bytes = total;
+  entries_.push_back(std::move(e));
+  maintain();
+  return true;
+}
+
+void PrefixDiskCache::touch(const Entry &e) const {
+  std::error_code ec;
+  std::filesystem::last_write_time(e.path, std::filesystem::file_time_type::clock::now(), ec);
+}
+
+void PrefixDiskCache::maintain() {
+  std::error_code ec;
+  const auto now = std::filesystem::file_time_type::clock::now();
+  if (max_age_s_ > 0) {
+    const auto cutoff = now - std::chrono::seconds(max_age_s_);
+    entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &e) {
+      if (mtime_of(e.path) >= cutoff) return false;
+      std::error_code rm;
+      std::filesystem::remove(e.path, rm);
+      return true;
+    }), entries_.end());
+  }
+  while (total_bytes() > cap_bytes_ && !entries_.empty()) {
+    auto victim = std::min_element(entries_.begin(), entries_.end(),
+                                   [](const Entry &a, const Entry &b) { return mtime_of(a.path) < mtime_of(b.path); });
+    std::error_code rm;
+    std::filesystem::remove(victim->path, rm);
+    entries_.erase(victim);
+  }
+}
+
+}  // namespace xenithium::core

@@ -63,6 +63,7 @@
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/constraint_budget.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/prefix_disk.hpp"
 #include "xenithium/core/sampler.hpp"
 
 namespace xenithium::core {
@@ -347,6 +348,19 @@ class StepModel {
   virtual void snap_restore(int slot, int id) { (void)slot, (void)id; }
   virtual void snap_fork(int dst, int src, int id) { (void)dst, (void)src, (void)id; }
   virtual void snap_free(int id) { (void)id; }
+  // Optional disk tier (off unless a model names a key and the engine is given a directory). A checkpoint is the
+  // model's state at `pos` (the snapshot `snap_id` plus the slot's KV pages) in an opaque byte blob; the engine adds
+  // token matching and the file format. An empty key means the model does not support disk checkpoints.
+  virtual std::string snap_disk_key() const { return {}; }
+  virtual size_t snap_disk_bytes(int slot, int64_t pos) const { (void)slot, (void)pos; return 0; }
+  virtual bool snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, size_t bytes) {
+    (void)slot, (void)snap_id, (void)pos, (void)dst, (void)bytes;
+    return false;
+  }
+  virtual bool snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t bytes) {
+    (void)slot, (void)pos, (void)src, (void)bytes;
+    return false;
+  }
   virtual bool snap_live(int slot) const { (void)slot; return false; }
   virtual void resume(int slot) { (void)slot; }
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
@@ -453,6 +467,11 @@ struct BatchConfig {
   // the reply again (results identical to the run without the cache); true = no reply re-prefill, and the live state
   // continues a prompt however few rows follow it (no snap_align rule for it: its numerics are not a cold prefill's).
   bool prefix_live = false;
+  // Optional second prefix-cache tier: checkpoints persisted in a directory across server restarts. Empty dir / 0 GiB
+  // = off. The model must support disk checkpoints (StepModel::snap_disk_key).
+  std::string prefix_disk_dir;
+  double prefix_disk_gib = 8.0;
+  int64_t prefix_disk_max_age_s = 0;
   // Snapshot policy switches (all off = the policy above, bit for bit). The server turns prefix_mark_last and
   // prefix_slot_reserve on unless told otherwise (serve::Options::pc_mark_last / pc_slot_reserve) and takes
   // prefix_fork_unshared from XEN_PC_FORK_UNSHARED. See pc_cut / pc_free_one / place.
@@ -807,6 +826,7 @@ class BatchEngine final : public Engine {
     int64_t pos = 0;
     int id = -1;
     bool mark = false;  // at a request's cut (pc_cut) or its prompt's end (kept over the plain call-end ones)
+    uint64_t tag = 0;   // unique per snapshot, so a queued disk write cannot mistake a reused id for its own
   };
   struct SlotCache {
     std::vector<int32_t> hist;  // parked: the tokens behind the slot's state, and the one after them (pc_park)
@@ -827,7 +847,7 @@ class BatchEngine final : public Engine {
   void pc_evict(int slot);          // a free slot's cache and pages dropped
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
-  void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
+  void pc_snapshot(const Req &r, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
   bool pc_inside(const Req &r) const;  // r's cut goes inside a call (StepModel:snap_inside)
   int64_t pc_tail_rows() const;        // the prompt rows a continuation needs after it (prefill_min_rows, else snap_align)
   int pf_call_rows(const Req &r) const;  // the next prefill call's rows when nothing decodes
@@ -891,6 +911,18 @@ class BatchEngine final : public Engine {
   bool kv_shared_ = false;                   // the model's slots share a KV pool
   std::vector<int> free_slots_;
   bool pc_on_ = false;                       // the prefix cache
+  std::unique_ptr<PrefixDiskCache> disk_;    // optional disk tier (null = off)
+  bool disk_on_ = false;
+  struct DiskJob {
+    int slot = -1;
+    int snap = -1;
+    int64_t pos = 0;
+    uint64_t tag = 0;
+    std::vector<int32_t> tokens;
+  };
+  uint64_t snap_tag_ = 0;
+  std::deque<DiskJob> disk_jobs_;            // marks waiting for an idle write
+  bool disk_idle_work();                     // one unit of disk work while idle (true = more)
   int tiers_ = 1;  // the model's YaRN tiers
   std::vector<SlotCache> pc_;                // per slot
   uint64_t pc_tick_ = 0;

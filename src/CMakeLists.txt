@@ -66,7 +66,7 @@ if(XENITHIUM_XGRAMMAR)
   set_source_files_properties(text/xgrammar_constraint.cpp PROPERTIES COMPILE_DEFINITIONS XENITHIUM_HAVE_XGRAMMAR=1)
 endif()
 
-add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp
+add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp core/prefix_disk.cpp
             core/constraint_budget.cpp server/http.cpp server/server.cpp
             server/placeholder_literals.cpp server/responses.cpp server/messages.cpp  # /v1/responses, /v1/messages
             server/responses_tools.cpp  # their namespace and custom tools

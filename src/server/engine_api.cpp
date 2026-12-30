@@ -128,6 +128,7 @@ Value counters(const core::Stats &st) {
   c.set("prefix_cache_live_total", count(st.prefix_live));
   c.set("prefix_cache_restores_total", count(st.prefix_restores));
   c.set("prefix_cache_forks_total", count(st.prefix_forks));
+  c.set("prefix_cache_disk_restores_total", count(st.prefix_disk_restores));
   c.set("prefix_cache_holds_total", count(st.prefix_holds));
   c.set("kv_lend_park_drops_total", count(st.lend_park_drops));
   c.set("kv_lend_pressure_drops_total", count(st.lend_pressure_drops));
