@@ -588,7 +588,7 @@ class Backend final : public serve::Backend {
   void log_load() {
     Model &m = *model_;
     const std::string head_desc = o_.lm_head + (o_.lm_head == "int4-rescore" ? " (" + std::to_string(o_.lm_head_tiles) + " tiles)" : std::string()) + ", draft rows " + o_.draft_head;
-    const std::string tp_desc = o_.tp == 1 ? serve::tp_name(o_) : "TP" + std::to_string(o_.tp) + ", " + o_.wire + " wire";  // the wire is a two-card part; a chosen set names its cards
+    const std::string tp_desc = serve::tp_name(o_) + (o_.tp == 1 ? "" : ", " + o_.wire + " wire");  // the wire is a multi-card part; a chosen set names its cards
     std::string drafter = "no drafter";
     if (m.dflash())
       drafter = "DFlash 2 drafter " + m.dflash()->dir() + " (block " + std::to_string(m.dflash()->config().block) + ", draft vocabulary " +
