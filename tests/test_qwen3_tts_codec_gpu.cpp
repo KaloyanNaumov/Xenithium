@@ -505,15 +505,16 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
   expect(host_wav.size() == wav.size() && wav_gap <= 2.0 / 65536.0,
          "card vs host reference: every sample within one 16-bit step (max " + std::to_string(wav_gap / (2.0 / 65536.0)) + " steps)");
 
-  // The chunked decode equals the whole one bit for bit: the history, not a tolerance, is what makes them agree.
+  // The chunked decode equals the whole one bit for bit: the tails, not a tolerance, are what make them agree.
   const std::vector<float> stream = codec.decode(gold.codes, gold.frames, 25, 9);
   expect(stream == wav, "card: " + std::to_string(gold.frames) + " frames in passes of 25 and sub-chunks of 9 == one pass, bit for bit");
   const std::vector<float> mid = codec.decode(gold.codes, gold.frames, 47, 31);
   expect(mid == wav, "card: passes of 47 and sub-chunks of 31 == one pass, bit for bit");
 
-  // An utterance longer than the reach, decoded twice: once in one pass (every sample has its full history) and once
-  // in short passes (each of which must carry that history itself). This is the tight check on the reach: one frame
-  // short and the later passes' first samples come out different, however well the ops agree with the reference.
+  // An utterance longer than the whole chain's reach, decoded twice: once in one pass (every sample has its full
+  // history) and once in short passes (each of which must get that history from the tails). This is the tight check
+  // on every tail's length: one position short and the later passes' first samples come out different, however well
+  // the ops agree with the reference.
   const int long_frames = tts::codec_left_context(c) + 120;
   std::mt19937 lrng(9);
   std::vector<int32_t> long_codes(static_cast<size_t>(long_frames) * c.quantizers);
@@ -521,27 +522,59 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
   const std::vector<float> whole = codec.decode(long_codes, long_frames, long_frames);
   const std::vector<float> cut = codec.decode(long_codes, long_frames, 96, 40);
   expect(whole.size() == cut.size() && cut == whole,
-         "card: " + std::to_string(long_frames) + " frames in passes of 96 == the same in one pass, bit for bit (the reach is enough)");
+         "card: " + std::to_string(long_frames) + " frames in passes of 96 == the same in one pass, bit for bit (the tails reach far enough)");
   const std::vector<float> short_cut = codec.decode(long_codes, long_frames, 96, 40);
   expect(short_cut == cut, "card: the same chunked decode twice in a row gives the same samples");
 
-  // A stream: the frames arrive in growing runs (a server's 16, 32, ... 128) and each run is decoded from the codes
-  // seen so far, which end at that run: the runs' samples put together are the whole decode's.
+  // A stream: the frames arrive in growing runs (a server's 16, 32, ... 128) and each run is decoded from its own
+  // frames' codes on the utterance's stream: the runs' samples put together are the whole decode's.
+  const auto codes_of = [&](const std::vector<int32_t> &all, int from, int count) {
+    return std::span<const int32_t>(all).subspan(static_cast<size_t>(from) * c.quantizers, static_cast<size_t>(count) * c.quantizers);
+  };
   std::vector<float> streamed;
-  for (int done = 0, run = kStreamFirstRun; done < long_frames; run = std::min(2 * run, kStreamLastRun)) {
-    const int upto = std::min(long_frames, done + run);
-    const std::vector<float> part =
-        codec.decode_from(std::span<const int32_t>(long_codes).first(static_cast<size_t>(upto) * c.quantizers), upto, done);
-    streamed.insert(streamed.end(), part.begin(), part.end());
-    done = upto;
+  {
+    tts::CodecStream s = codec.open_stream();
+    for (int run = kStreamFirstRun; s.frames() < long_frames; run = std::min(2 * run, kStreamLastRun)) {
+      const int count = std::min(run, long_frames - s.frames());
+      const std::vector<float> part = codec.decode_next(s, codes_of(long_codes, s.frames(), count), count);
+      streamed.insert(streamed.end(), part.begin(), part.end());
+    }
   }
   expect(streamed == whole, "card: " + std::to_string(long_frames) + " frames streamed in runs of " + std::to_string(kStreamFirstRun) + " doubling to " +
-                                std::to_string(kStreamLastRun) + ", each decoded from the codes so far == the whole decode, bit for bit");
-  std::printf("card: samples hash %016llx (the golden's %d frames), %016llx (%d random frames)\n",
-              static_cast<unsigned long long>(samples_hash(wav)), gold.frames, static_cast<unsigned long long>(samples_hash(whole)), long_frames);
+                                std::to_string(kStreamLastRun) + ", each run on the stream's tails == the whole decode, bit for bit");
 
-  // The bound, both ways: one pass (the pure per-frame cost) and the shipped streaming pattern (which pays for the
-  // reach's recompute). The FLOPs are the ops' own walk.
+  // Two utterances streamed at once, their runs interleaved (a server's decoder thread over two requests), each in
+  // runs of a different length: each one's samples are its own whole decode's, so no tail leaks into the other.
+  {
+    const int other_frames = 150;
+    std::vector<int32_t> other_codes(static_cast<size_t>(other_frames) * c.quantizers);
+    for (int32_t &v : other_codes) v = static_cast<int32_t>(lrng() % c.codebook_size);
+    const std::vector<float> other_whole = codec.decode(other_codes, other_frames, other_frames);
+    tts::CodecStream a = codec.open_stream(), b = codec.open_stream();
+    std::vector<float> got_a, got_b;
+    constexpr int kRunA = 24, kRunB = 17;
+    while (a.frames() < long_frames || b.frames() < other_frames) {
+      if (a.frames() < long_frames) {
+        const int count = std::min(kRunA, long_frames - a.frames());
+        const std::vector<float> part = codec.decode_next(a, codes_of(long_codes, a.frames(), count), count);
+        got_a.insert(got_a.end(), part.begin(), part.end());
+      }
+      if (b.frames() < other_frames) {
+        const int count = std::min(kRunB, other_frames - b.frames());
+        const std::vector<float> part = codec.decode_next(b, codes_of(other_codes, b.frames(), count), count);
+        got_b.insert(got_b.end(), part.begin(), part.end());
+      }
+    }
+    expect(got_a == whole && got_b == other_whole, "card: two utterances (" + std::to_string(long_frames) + " and " + std::to_string(other_frames) +
+                                                       " frames) streamed in interleaved runs of " + std::to_string(kRunA) + " and " +
+                                                       std::to_string(kRunB) + " == each one's whole decode, bit for bit");
+  }
+  std::printf("card: samples hash %016llx (the golden's %d frames), %016llx (%d random frames); %.2f MiB of tails a stream\n",
+              static_cast<unsigned long long>(samples_hash(wav)), gold.frames, static_cast<unsigned long long>(samples_hash(whole)), long_frames,
+              static_cast<double>(codec.stream_state_bytes()) / (1 << 20));
+
+  // The bound, three ways: one pass (the pure per-frame cost), passes of 300, and streams in runs of fixed lengths and
+  // in the server's growing runs (each run pays its launches and tail copies). The FLOPs are the ops' own walk.
   std::mt19937 rng(4);
   constexpr int kFrames = 400;
   std::vector<int32_t> codes(static_cast<size_t>(kFrames) * c.quantizers);
@@ -560,6 +593,24 @@ void test_runtime(xenithium::Fabric &fab, const std::string &dir, const Golden &
                 "%.2f TFLOP/s\n",
                 kFrames, chunk, ms / kFrames, ms / audio_s, audio_s * 1e3 / ms, flops * 1e-9, flops / (ms / kFrames * 1e-3) / 1e12);
     expect(timed.size() == static_cast<size_t>(kFrames) * c.samples_per_frame, "bound: " + std::to_string(kFrames) + " frames decoded in passes of " + std::to_string(chunk));
+  }
+  constexpr int kGrowingRuns = 0;  // the server's runs: kStreamFirstRun doubling to kStreamLastRun
+  for (const int fixed : {16, 32, 64, 128, kGrowingRuns}) {
+    const auto t1 = std::chrono::steady_clock::now();
+    double longest_run_ms = 0;
+    size_t samples = 0;
+    tts::CodecStream s = codec.open_stream();
+    for (int run = fixed ? fixed : kStreamFirstRun; s.frames() < kFrames; run = fixed ? fixed : std::min(2 * run, kStreamLastRun)) {
+      const int count = std::min(run, kFrames - s.frames());
+      const auto r0 = std::chrono::steady_clock::now();
+      samples += codec.decode_next(s, codes_of(codes, s.frames(), count), count).size();
+      longest_run_ms = std::max(longest_run_ms, seconds_since(r0) * 1e3);
+    }
+    const double ms = seconds_since(t1) * 1e3;
+    const std::string runs = fixed ? std::to_string(fixed) : "16 doubling to 128";
+    std::printf("codec streamed, %d frames in runs of %s: %.2f ms per frame, longest run %.1f ms\n", kFrames, runs.c_str(), ms / kFrames,
+                longest_run_ms);
+    expect(samples == static_cast<size_t>(kFrames) * c.samples_per_frame, "bound: " + std::to_string(kFrames) + " frames streamed in runs of " + runs);
   }
 }
 

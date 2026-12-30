@@ -3,8 +3,8 @@
 //
 // The decoder runs on one thread of its own, in order over every utterance's work: frames gather per utterance and are
 // decoded in runs that grow (kFirstRunFrames, doubling to kLastRunFrames), so a client hears the first audio after a
-// short run and the per-run cost of the history (CodecDecoder::left_context frames of the latent part, recomputed per
-// run) is spread over long runs later. Each run is CodecDecoder::decode_from of the codes so far, which gives the
+// short run while later runs pay the per-run launches and tail copies over more frames. Each run is
+// CodecDecoder::decode_next on the utterance's own CodecStream, which carries the history between runs and gives the
 // whole decode's samples bit for bit, so where the runs fall changes nothing a client hears.
 #pragma once
 
@@ -52,7 +52,8 @@ class CodecSpeechHook final : public server::SpeechHook {
     std::vector<int32_t> frame{};
   };
   struct Utterance {
-    std::vector<int32_t> codes;  // [frames][code groups]
+    CodecStream stream;           // opened at the first run: an utterance waiting for its slot holds no state
+    std::vector<int32_t> codes;   // [frames not decoded yet][code groups]
     int frames = 0, decoded = 0;
     int next_run = kFirstRunFrames;
   };

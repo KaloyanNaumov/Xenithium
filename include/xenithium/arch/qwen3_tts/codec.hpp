@@ -1,23 +1,29 @@
-// Xenithium · the Qwen3-TTS codec decoder on the card: a chunk of frame codes -> that chunk's waveform.
+// Xenithium · the Qwen3-TTS codec decoder on the card: an utterance's frame codes -> its waveform, run by run.
 //
-// The decoder (codec_ref.hpp states the network) runs every op of a chunk in one pass: the split vector quantizer, the
-// pre-convolution, the sliding-window transformer and the two upsampling stages at latent rate (a chunk of `frames`
-// frames is `frames` positions there, four times that after the stages), then the convolutional blocks in sub-chunks of
-// frames, because their time resolution is 1,920 positions a frame. Every op is causal in time, so a pass that starts
-// `reach` frames before the frames it keeps gives those frames exactly the outputs a whole decode gives them: the
-// runtime feeds each pass the frames' own codes plus `left_context()` of history, and each sub-chunk the frames before
-// it up to the convolutional chain's own reach (`deep_context()`), which is why the chunked decode equals a whole one
-// bit for bit rather than only within a tolerance.
+// The decoder (codec_ref.hpp states the network) runs a pass of frames through the latent-rate part at once: the
+// split vector quantizer, the pre-convolution, the sliding-window transformer and the two upsampling stages (a pass of
+// `frames` frames is `frames` positions there, four times that after the stages), then the convolutional blocks in
+// sub-chunks of frames, because their time resolution is 1,920 positions a frame.
+//
+// Every op is causal in time, and only a few read earlier positions: the pre-convolution, each transformer layer's
+// attention (its window), each ConvNeXt depthwise conv and every convolution of the convolutional blocks with more
+// than one tap. A CodecStream keeps, per such op, the last positions of its input that the op can still reach (its
+// tail): the next pass or sub-chunk puts them in front of its new positions and runs the op over both, so each new
+// position gets exactly the sum a whole decode gives it, in the same order, and nothing before the new frames is
+// computed again. A run of frames therefore costs the same per frame whatever the utterance's length so far, and the
+// samples equal the whole decode's bit for bit wherever the runs, passes and sub-chunks fall.
 //
 // The weights are the checkpoint's F32, read through the host reference (one reading of the file for both) and
 // repacked once at load into the tap-major form the ops read (codec_ops.hpp). The ConvNeXt block's output scale
 // `gamma` is folded into its second pointwise convolution's weight rows and bias, which is the same fp32 product the
 // reference applies after the fact.
 //
-// One card. Buffers are sized for `Options::max_chunk_frames` of latent-rate positions and
-// `Options::sub_chunk_frames + deep_context()` of waveform-rate positions, allocated at construction and reused.
+// One card. Buffers are sized for `chunk_frames` of latent-rate positions and `sub_chunk_frames` of waveform-rate
+// positions, each with room in front for the longest tail read at its rate, allocated at construction and reused.
+// Stream states (stream_state_bytes() each) come from a pool that grows to the most streams open at once.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -38,6 +44,32 @@ struct CodecOptions {
   int max_positions = 8000;     // the rope table's length: the frames one utterance may span
 };
 
+class CodecDecoder;
+
+// One utterance's place in the decode: the frames decoded so far and the tails of the ops that read earlier
+// positions, in a block of card memory lent by its decoder. Move-only; it gives the block back when destroyed, so it
+// must not outlive the decoder. Used from the decoder's thread only.
+class CodecStream {
+ public:
+  CodecStream() = default;
+  CodecStream(CodecStream &&other) noexcept;
+  CodecStream &operator=(CodecStream &&other) noexcept;
+  CodecStream(const CodecStream &) = delete;
+  CodecStream &operator=(const CodecStream &) = delete;
+  ~CodecStream();
+
+  [[nodiscard]] bool open() const { return owner_ != nullptr; }
+  [[nodiscard]] int frames() const { return frames_; }  // frames decoded so far
+
+ private:
+  friend class CodecDecoder;
+  void close();
+
+  CodecDecoder *owner_ = nullptr;
+  float *state_ = nullptr;
+  int frames_ = 0;
+};
+
 class CodecDecoder {
  public:
   // Loads the speech tokenizer's decoder onto card 0 of `fab` and keeps the host reference (its tensors and its
@@ -52,28 +84,32 @@ class CodecDecoder {
   [[nodiscard]] const CodecDecoderConfig &config() const;
   [[nodiscard]] const CodecOptions &options() const;
 
-  // Frames of codes a pass needs beyond the frames it keeps, and frames a sub-chunk of the convolutional blocks needs
-  // beyond the frames it keeps. Both cover every causal reach of what they cover, so no kept sample is truncated.
-  [[nodiscard]] int left_context() const;
-  [[nodiscard]] int deep_context() const;
+  // A new utterance at frame 0, its state from the decoder's pool.
+  [[nodiscard]] CodecStream open_stream();
+  // Card memory one open stream holds: every tail, in whole rows.
+  [[nodiscard]] size_t stream_state_bytes() const;
 
-  // codes [frames][quantizers] -> samples [frames x samples_per_frame], clamped to [-1, 1] (the reference's last op).
-  // `chunk_frames` is the frames per pass and `sub_chunk_frames` the frames of the convolutional part at once; 0 takes
-  // the option's. Both may only be smaller than what the buffers were sized for. A stage report needs one pass and one
+  // The utterance's next `frames` frames: codes [frames][quantizers] (those frames' own, not the history's) ->
+  // samples [frames x samples_per_frame], clamped to [-1, 1] (the reference's last op). Bit for bit the samples a
+  // whole decode of the utterance gives those frames. `chunk_frames` is the frames per pass and `sub_chunk_frames`
+  // the frames of the convolutional part at once; 0 takes the option's; both may only be smaller than what the
+  // buffers were sized for.
+  [[nodiscard]] std::vector<float> decode_next(CodecStream &s, std::span<const int32_t> codes, int frames, int chunk_frames = 0,
+                                               int sub_chunk_frames = 0);
+  // A whole utterance: decode_next of all its frames on a fresh stream. A stage report needs one pass and one
   // sub-chunk (its shapes are then the whole decode's): on_stage sees every stage in the reference's channel-major
   // form, in the reference's names, as the decode produces it.
   [[nodiscard]] std::vector<float> decode(std::span<const int32_t> codes, int frames, int chunk_frames = 0, int sub_chunk_frames = 0,
                                          const CodecDecoderRef::StageFn &on_stage = {});
-  // The samples of frames [first, frames) of `codes` (the frames before `first` are their history): what a stream
-  // that already holds the samples before `first` needs next. Bit for bit the same samples as the whole decode's,
-  // for the reason above.
-  [[nodiscard]] std::vector<float> decode_from(std::span<const int32_t> codes, int frames, int first, int chunk_frames = 0, int sub_chunk_frames = 0);
 
   // Every stage of the last `decode`: its name and the channel-major values as read back (the gate's comparator).
   // Only when the decode ran in one pass.
   [[nodiscard]] const std::vector<std::tuple<std::string, int, int, std::vector<float>>> &stages() const;
 
  private:
+  friend class CodecStream;
+  void give_back(float *state);
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

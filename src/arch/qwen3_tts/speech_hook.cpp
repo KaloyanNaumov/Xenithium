@@ -116,7 +116,9 @@ void CodecSpeechHook::run(const Op &op) {
 
 std::vector<float> CodecSpeechHook::decode_rest(Utterance &u) {
   if (u.frames == u.decoded) return {};
-  std::vector<float> samples = codec_.decode_from(u.codes, u.frames, u.decoded, codec_.options().chunk_frames);
+  if (!u.stream.open()) u.stream = codec_.open_stream();
+  std::vector<float> samples = codec_.decode_next(u.stream, u.codes, u.frames - u.decoded, codec_.options().chunk_frames);
+  u.codes.clear();
   u.decoded = u.frames;
   return samples;
 }
