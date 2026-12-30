@@ -2401,16 +2401,16 @@ struct App::Impl {
     }
   }
 
-  // The cards this launch opens (sysfs, by the setup's card count and TP1 card) and what the server will print for them:
-  // the "card N:" lines and the launch profile under XEN_EMU_CARD / XEN_LAUNCH_PROFILE (settings.cpp cards_summary).
+  // The cards this launch opens (sysfs, by the setup's card count and XEN_CARD's spec) and what the server will print
+  // for them: the "card N:" lines and the launch profile under XEN_EMU_CARD / XEN_LAUNCH_PROFILE (settings.cpp cards_summary).
   CardsSummary setup_cards() const {
     std::string tp_key = setup_key_of(model.arch);
     if (tp_key.empty()) tp_key = "XEN_Q38_TP";  // (start-server.sh: every other model type takes XEN_Q38_TP)
     const std::string card_key = tp_key == "XEN_TP" ? "XEN_CARD" : "XEN_Q38_CARD";
-    const int cards = std::atoi(val(tp_key).c_str()), tp1_card = std::atoi(val(card_key).c_str());
-    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), cards, tp1_card);
-    const size_t first_card = cards == 1 && tp1_card > 0 ? static_cast<size_t>(tp1_card) : 0;
-    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"), first_card);
+    const int cards = std::atoi(val(tp_key).c_str());
+    const std::vector<size_t> numbers = setup_card_numbers(cards, val(card_key));
+    const std::vector<uint32_t> ids = setup_card_ids(detected_card_ids(), numbers);
+    return cards_summary(ids, val("XEN_EMU_CARD"), val("XEN_LAUNCH_PROFILE"), numbers);
   }
 
   // The model card: what is selected (line 1) and whether it is ready to launch (line 2).

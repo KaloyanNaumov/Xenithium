@@ -303,7 +303,7 @@ void test_read_available_emulated() {
   CHECK(pair.cards.size() == 2 && pair.cards[0].idle_free_gib == kB50IdleGib && pair.cards[1].idle_free_gib == kB60IdleGib &&
             pair.tightest_free_gib() == kB50IdleGib,
         "one key per card: card 0 as a B50, card 1 as a B60, the tightest is the B50");
-  const mem::Available one = mem::read_available({.cards = 1, .first_card = 1, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
+  const mem::Available one = mem::read_available({.cards = 1, .card_spec = "1", .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
   CHECK(one.cards.size() == 1 && one.cards[0].free_gib == kB60IdleGib, "a one-card setup on card 1 takes card 1's key");
   const mem::Available past = mem::read_available({.cards = 4, .emu_card = "b50,b60", .figures = mem::CardFigures::idle});
   const mem::Available plain = mem::read_available({.cards = 4, .emu_card = "off", .figures = mem::CardFigures::idle});

@@ -186,9 +186,15 @@ void log_warm_up_wire_errors(uint32_t bits);
 // The tighter card's free VRAM (sysman) in GiB, -1 when unknown.
 double vram_free_gib(const l0::Loader &loader, const Fabric &fab);
 
-// The cards of the deployment checked against the visible devices; throws OptionError. tp1_ok: the arch runs TP1 too
-// (--tp / --card); else it is TP2 on cards 0 and 1. tp4_ok: --tp 4 = cards 0-3 (qwen38, nemochonk).
-std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok = false);
+// The cards of the deployment: `cards_spec` is XEN_CARD's value expanded for tp cards (util::card_plan: empty = the
+// first tp, "N" = the block from N, tp numbers = exactly those, in rank order), each checked against the visible
+// devices; throws OptionError. tp1_ok: the arch runs TP1 too (--tp / --card); else it is TP2, on any pair.
+// tp4_ok: --tp 4 (qwen38, nemochonk, muse_glimmer) on any four cards.
+std::vector<size_t> cards_for(const l0::Loader &loader, int tp, std::string_view cards_spec, std::string_view arch, bool tp1_ok,
+                              bool tp4_ok = false);
+// The load line's name of the shape: "TP2", "TP2 on cards 2,3" (a chosen set named as specced), "TP1 on card 1"; the
+// untouched default prints what the first engines printed ("TP1 on card 0", "TP2", "TP4").
+std::string tp_name(const Options &o);
 // The fabric's cards in rank order, as the server reports them (Backend:devices).
 std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &fab);
 // The drafter a backend runs, as Backend:drafter names it: `block_dir` = a block drafter's checkpoint (empty = none; its

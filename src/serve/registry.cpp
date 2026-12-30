@@ -88,7 +88,7 @@ memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std
         check_lora(e, opt, arch_id);
         const memory::Demand demand = e.demand(opt, cfg, arch_id);
         const memory::Available available =
-            memory::read_available({.cards = demand.cards, .first_card = opt.card, .emu_card = opt.emu_card, .figures = figures});
+            memory::read_available({.cards = demand.cards, .card_spec = opt.cards, .emu_card = opt.emu_card, .figures = figures});
         memory::Plan plan = memory::fit(demand, available);
         if (settings::Finding *f = first_memory_refusal(plan); f && f->fix.empty())
           f->fix = memory::fitting_values(demand, demand_at(e, opt, cfg, arch_id), available);

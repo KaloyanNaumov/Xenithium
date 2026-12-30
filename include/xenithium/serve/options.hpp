@@ -42,7 +42,10 @@ struct Options {
   bool kv_v4_centre = true;
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   double reserve_gib = 0.25;
-  int tp = 2, card = 0;  // cards (TP1 / TP2); TP1's card
+  int tp = 2;
+  // XEN_CARD: the cards this setup runs on, tp of them in rank order (the forms: util::card_plan). Empty = the first
+  // tp cards (0 at TP1, 0 and 1 at TP2, 0-3 at TP4): the choice-free behaviour of the first engines.
+  std::string cards;
   // off | b70 | b65 | b60 | b50, one key for every card or one per card ("off,b60"): each card runs as that card
   // (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
   std::string emu_card = "off";

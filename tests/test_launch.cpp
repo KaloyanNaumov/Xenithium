@@ -492,15 +492,16 @@ void test_catalog(const std::string &root) {
                !unused_reason(*ab, "qwen38", on).empty() && !unused_reason(*ab, "llama", on).empty() && !unused_reason(*ab, "flint", on).empty(),
            "W4A8 GEMM body: a qwen35 choice auto / slm / direct, default auto, flag from the docs, shown only with XEN_PREFILL_W4=a8");
   }
-  {  // TP1 / TP2 and TP1's card (shown only with TP1); the wire is TP2's
+  {  // TP1 / TP2 and the setup's cards (XEN_CARD, any card count); the wire is TP2's
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
     expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 3 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
            "TP: a qwen35 choice (2 / 4 / 1), default 2, flag from the docs");
-    expect(cd && cd->def == "0" && cd->flag == "--card" && !unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
-           "TP1 card: default 0, flag from the docs, shown only with XEN_TP=1");
+    expect(cd && cd->def.empty() && cd->flag == "--card" && unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty() &&
+               !unused_reason(*cd, "qwen38", dv).empty(),
+           "run on cards: an empty default (the first cards), flag from the docs, shown for the dense archs at every card count, never qwen38's");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");
     const Spec *pw = cat.find("XEN_PREFILL_WIRE");
     expect(pw && pw->def == "auto" && pw->flag == "--prefill-wire" && pw->choices.size() == 3 && unused_reason(*pw, "qwen35", dv).empty() &&
@@ -543,8 +544,9 @@ void test_catalog(const std::string &root) {
     expect(t8 && t8->def == "2" && t8->flag == "--tp" && unused_reason(*t8, "qwen38", one).empty() && !unused_reason(*t8, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", one).empty(),
            "qwen38 TP: its own qwen38 setting (default 2), apart from qwen35's XEN_TP");
-    expect(c8 && c8->def == "0" && c8->flag == "--card" && !unused_reason(*c8, "qwen38", one).empty() && unused_reason(*c8, "qwen38", one8).empty(),
-           "qwen38 TP1 card: shown only with XEN_Q38_TP=1, not with qwen35's XEN_TP=1");
+    expect(c8 && c8->def.empty() && c8->flag == "--card" && unused_reason(*c8, "qwen38", one).empty() && unused_reason(*c8, "qwen38", one8).empty() &&
+               !unused_reason(*c8, "qwen35", dv).empty(),
+           "qwen38 run on cards: its own qwen38 setting, shown at every card count, never for qwen35");
   }
   const Spec *lmh = cat.find("XEN_LM_HEAD");
   expect(lmh && lmh->def == "auto" && lmh->flag == "--lm-head" && lmh->choices.size() == 4 && lmh->choices[0] == "auto" && unused_reason(*lmh, "qwen35", dv).empty() &&
@@ -1321,7 +1323,7 @@ void test_app(const std::string &root) {
   }
   expect(app.values().at("XEN_PORT") == "8000" && app.values().at("XEN_SLOTS") == "4", "a model without a settings file starts from the defaults (moe-a's port and slots stay in its file)");
   expect(app.values().at("XEN_SERVED_NAME") == "dense-b", "switching the model retakes the served name from its folder name");
-  expect(has(s, "KV pool") && has(s, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+  expect(has(s, "KV pool") && has(s, "Run on cards"), "qwen35 settings shown after the switch (the cards row lists at every card count; the drafter rows it pushes down the window are the picker's own test below)");
   expect(!has(app.preview(), "--hot-rank"), "a qwen38-only setting is left at its default (no --hot-rank) for qwen35");
   // The DFlash drafter is picked, not typed: Enter lists the DFlash 2 checkpoints under the models directory.
   s = run({ch('/'), ch('f'), ch('l'), ch('a'), Key::of(Key::Enter), Key::of(Key::Enter)});
@@ -1928,9 +1930,12 @@ void test_cards_summary() {
              has(pair, "profile: b60 derived, emulated card (XEN_EMU_CARD): 20 Xe cores") &&
              has(pair, "every card runs the launch profile of its smallest (20 Xe cores)"),
          "cards: XEN_EMU_CARD off,b60 on B70s is a B70 beside a B60, at the B60's profile with the warning line");
-  const CardsSummary second = cards_summary({kB70}, "off,b60", "auto", 1);
+  const CardsSummary second = cards_summary({kB70}, "off,b60", "auto", {1});
   expect(second.ok && has(second, "card 1: emulating Arc Pro B60") && !has(second, "card 0:"),
          "cards: a one-card setup on card 1 is named card 1 and takes card 1's key");
+  const CardsSummary chosen = cards_summary({kB70, kB60}, "off,b60", "auto", {2, 3});
+  expect(chosen.ok && has(chosen, "card 2: Arc Pro B70") && has(chosen, "card 3: Arc Pro B60") && !has(chosen, "emulating"),
+         "cards: a specced pair prints its own card numbers and reads the XEN_EMU_CARD keys by them (2,3 sit past 'off,b60')");
   const CardsSummary lp = cards_summary({kB70}, "off", "b65");
   expect(lp.ok && has(lp, "profile: b65 derived, XEN_LAUNCH_PROFILE (the card's memory unchanged): 20 Xe cores"), "cards: XEN_LAUNCH_PROFILE b65 on a B70");
   const CardsSummary refused = cards_summary({kB50}, "off", "b70");
@@ -1939,9 +1944,14 @@ void test_cards_summary() {
   expect(!bigger.ok && has(bigger, "an emulation can only take away"), "cards: emulating a B65 on a B60 is refused with the server's reason");
   expect(!cards_summary({}, "off", "auto").ok && has(cards_summary({kUnlisted}, "off", "auto"), "not in the card table"), "cards: none found, an unlisted id");
   const std::vector<uint32_t> ids{kB70, kB60, kB50, kB70};
-  expect(setup_card_ids(ids, 1, 2) == std::vector<uint32_t>{kB50} && setup_card_ids(ids, 2, 3) == std::vector<uint32_t>{kB70, kB60} &&
-             setup_card_ids(ids, 4, 0) == ids && setup_card_ids({kB70, kB60}, 4, 0).size() == 2 && setup_card_ids(ids, 1, 7).empty(),
-         "cards: TP1 opens its card, TP2 / TP4 the first two / four");
+  expect(setup_card_ids(ids, setup_card_numbers(1, "2")) == std::vector<uint32_t>{kB50} &&
+             setup_card_ids(ids, setup_card_numbers(2, "")) == std::vector<uint32_t>{kB70, kB60} &&
+             setup_card_ids(ids, setup_card_numbers(2, "2,3")) == std::vector<uint32_t>{kB50, kB70} &&
+             setup_card_ids(ids, setup_card_numbers(4, "")) == ids && setup_card_ids({kB70, kB60}, setup_card_numbers(4, "")).size() == 2 &&
+             setup_card_ids(ids, setup_card_numbers(1, "7")).empty() && setup_card_ids(ids, setup_card_numbers(2, "1")) == std::vector<uint32_t>{kB60, kB50},
+         "cards: TP1 opens its card, TP2 / TP4 the first cards, and any specced set or starting card the numbers name");
+  expect(setup_card_numbers(2, "1,2,3") == std::vector<size_t>({0, 1}) && setup_card_numbers(2, "0,0") == std::vector<size_t>({0, 1}),
+         "cards: a refused spec reads as the first cards (the refusal itself is the launcher's report)");
 
   std::string tmpl = "/tmp/xenithium-launch-drm-XXXXXX";  // owned: mkdtemp writes the name into it
   if (!mkdtemp(&tmpl[0])) {

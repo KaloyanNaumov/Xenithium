@@ -284,6 +284,23 @@ void test_refuses_and_warns() {
          "refuses: a weak admin token (5 characters), saying why without repeating the token");
   expect(!finding(check_on("qwen38", {{"XEN_ADMIN_TOKEN", "a-token-of-sixteen+"}}), "admin-token.weak") && !finding(check_on("qwen38", {}), "admin-token.weak"),
          "refuses: quiet for a token the console would take, and for none");
+  // the card list of XEN_CARD / XEN_Q38_CARD must fit the card count: the shape, not the visible devices (the load's cards rule)
+  expect(!finding(check_on("qwen35", {}), "card.shape") && !finding(check_on("qwen35", {{"XEN_CARD", "1"}}), "card.shape") &&
+             !finding(check_on("qwen35", {{"XEN_CARD", "1"}, {"XEN_TP", "1"}}), "card.shape") &&
+             !finding(check_on("qwen35", {{"XEN_CARD", "2,3"}, {"XEN_TP", "2"}}), "card.shape") &&
+             !finding(check_on("qwen35", {{"XEN_CARD", "0"}, {"XEN_TP", "2"}}), "card.shape"),
+         "card.shape: quiet for the empty default, a card at TP1, a starting card or a pair at TP2, and for the old default 0 at TP2");
+  const st::Report too_many_rep = check_on("qwen35", {{"XEN_CARD", "1,2,3"}, {"XEN_TP", "2"}});
+  const st::Finding *too_many = finding(too_many_rep, "card.shape");
+  expect(too_many && too_many->severity == st::Severity::error && too_many->message.find("'1,2,3'") != std::string::npos &&
+             too_many->message.find("TP2 runs on one starting card or the cards '1,2'") != std::string::npos,
+         "card.shape: three cards at TP2 are refused, naming the value and what TP2 takes");
+  expect(finding(check_on("qwen35", {{"XEN_CARD", "1,1"}}), "card.shape") && finding(check_on("qwen35", {{"XEN_CARD", "1,2"}, {"XEN_TP", "1"}}), "card.shape"),
+         "card.shape: a card named twice and a pair at TP1 are refused too");
+  expect(finding(check_on("qwen38", {{"XEN_Q38_CARD", "2,3,4"}, {"XEN_Q38_TP", "2"}}), "q38-card.shape") &&
+             !finding(check_on("qwen38", {{"XEN_Q38_CARD", "2,3"}, {"XEN_Q38_TP", "2"}}), "q38-card.shape") &&
+             !finding(check_on("qwen38", {{"XEN_Q38_CARD", "3"}, {"XEN_Q38_TP", "4"}}), "q38-card.shape"),
+         "q38-card.shape: the qwen38 list follows XEN_Q38_TP, its own card count");
 }
 
 void test_unsupported() {

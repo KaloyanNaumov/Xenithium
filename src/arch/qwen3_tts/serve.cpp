@@ -38,7 +38,7 @@ class SpeechBackend final : public serve::Backend {
   SpeechBackend(const serve::Options &o, const model::ModelConfig &cfg)
       : config_(Config::parse(cfg)),
         loader_(l0::Loader::open()),
-        ranks_(serve::cards_for(loader_, 1, 0, "qwen3_tts", true)),
+        ranks_(serve::cards_for(loader_, 1, "", "qwen3_tts", true)),
         fab_(loader_, ranks_),
         codec_queue_(fab_.card_context(0), fab_.device(0), Fabric::queue_props(false)) {
     const auto t0 = std::chrono::steady_clock::now();

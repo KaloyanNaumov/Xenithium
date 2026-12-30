@@ -115,9 +115,12 @@ std::string pci_text(const SysmanCard &c) {
   return b;
 }
 
-// The card indices a setup opens (serve::cards_for: TP1 the given card, else the first `cards`).
+// The card indices a setup opens: the XEN_CARD spec expanded for its card count (util::card_plan, the same expansion
+// the server's cards_for makes). A spec the settings check would refuse reads as the first cards: a refused start
+// never reaches a plan, and a front end shows the refusal rather than this fallback.
 std::vector<int> setup_cards(const ReadOptions &opt) {
-  if (opt.cards == 1) return {opt.first_card};
+  const util::CardPlan plan = util::card_plan(opt.card_spec, opt.cards);
+  if (plan.ok()) return plan.cards;
   std::vector<int> out(static_cast<size_t>(std::max(opt.cards, 1)));
   for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<int>(i);
   return out;

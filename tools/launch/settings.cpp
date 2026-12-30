@@ -273,19 +273,31 @@ std::vector<uint32_t> detected_card_ids(const std::string &drm_dir) {
   return ids;
 }
 
-std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, int cards, int tp1_card) {
-  if (cards == 1) return tp1_card >= 0 && tp1_card < static_cast<int>(ids.size()) ? std::vector<uint32_t>{ids[static_cast<size_t>(tp1_card)]} : std::vector<uint32_t>{};
-  return {ids.begin(), ids.begin() + std::min<ptrdiff_t>(std::max(cards, 0), static_cast<ptrdiff_t>(ids.size()))};
+std::vector<size_t> setup_card_numbers(int cards, std::string_view card_spec) {
+  util::CardPlan plan = util::card_plan(card_spec, cards);
+  if (!plan.ok()) {  // the launcher shows the refusal itself; the summary must still name a set (available.cpp's fallback)
+    plan.cards.clear();
+    for (int c = 0; c < std::max(cards, 1); ++c) plan.cards.push_back(c);
+  }
+  return {plan.cards.begin(), plan.cards.end()};
 }
 
-CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile, size_t first_card) {
+std::vector<uint32_t> setup_card_ids(const std::vector<uint32_t> &ids, std::span<const size_t> numbers) {
+  std::vector<uint32_t> out;
+  for (const size_t n : numbers)
+    if (n < ids.size()) out.push_back(ids[n]);
+  return out;
+}
+
+CardsSummary cards_summary(const std::vector<uint32_t> &ids, std::string_view emu_card, std::string_view launch_profile,
+                           const std::vector<size_t> &numbers) {
   namespace u = xenithium::util;
   namespace rt = xenithium::rt;
   CardsSummary out;
   std::vector<rt::FabricCard> fabric;
   try {
     for (size_t i = 0; i < ids.size(); ++i) {
-      const size_t card = first_card + i;
+      const size_t card = i < numbers.size() ? numbers[i] : i;  // the card's number on this machine (empty: its place in the list)
       const u::CardSpec *spec = u::card_by_pci(ids[i]);
       if (!spec) {  // an unlisted Battlemage id: the server identifies it by its cores and memory at start
         char b[96];
