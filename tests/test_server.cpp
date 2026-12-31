@@ -4353,6 +4353,26 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     std::string err;
     expect(!text::compile_json_constraint(s, false, cv, -1, err) && err.find("pattern") != std::string::npos, label + ": pattern is refused with a reason");
   }
+  // one anyOf branch per tool (the schema of tool_choice "required"): every branch is offered, or the list is refused
+  for (const int tools : {32, 33, 256, 257}) {
+    std::string branches;
+    for (int i = 0; i < tools; ++i)
+      branches += std::string(i ? "," : "") + R"({"properties":{"name":{"type":"string","enum":["tool_)" + std::to_string(i) + R"("]}},"required":["name"]})";
+    json::Value s;
+    json::parse(R"({"type":"array","items":{"type":"object","anyOf":[)" + branches + "]}}", s);
+    std::string err;
+    const auto spec = text::compile_json_constraint(s, false, cv, -1, err);
+    if (tools > 256) {
+      expect(!spec && err.find("anyOf") != std::string::npos, label + ": anyOf with " + std::to_string(tools) + " alternatives is refused with a reason");
+      continue;
+    }
+    int offered = 0;
+    for (int i = 0; spec && i < tools; ++i) {
+      const auto r = text::walk_constraint(*spec, tok.encode(R"([{"name":"tool_)" + std::to_string(i) + R"("}])"));
+      offered += r.first_rejected < 0 && r.complete;
+    }
+    expect(offered == tools, label + ": every one of " + std::to_string(tools) + " anyOf alternatives is offered (" + std::to_string(offered) + ")" + (spec ? "" : ": " + err));
+  }
   {  // whitespace runs are capped (a greedy model cannot stall on spaces)
     json::Value s;
     json::parse(R"({"type":"object"})", s);
