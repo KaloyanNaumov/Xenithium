@@ -35,7 +35,7 @@ enum class Delivery : uint8_t { flag, environment, front_end };
 enum class FileScope : uint8_t { setup, model };
 
 // Which picker a front end opens for a path and what "exists" means for it.
-enum class PathRole : uint8_t { none, directory, file, program, checkpoint, mtp, block_drafter, select_bank, ranking };
+enum class PathRole : uint8_t { none, directory, created_directory, file, program, checkpoint, mtp, block_drafter, select_bank, ranking };
 
 // What a runtime has that a setting may need. A capability names a feature, never a model; it exists when it gates
 // two settings or more, or two archs or more have it. `arch_listed`: no runtime has it; a setting that needs it applies

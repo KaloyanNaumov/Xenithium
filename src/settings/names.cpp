@@ -40,6 +40,7 @@ std::string_view path_role_name(PathRole p) {
   switch (p) {
     case PathRole::none: return "none";
     case PathRole::directory: return "directory";
+    case PathRole::created_directory: return "created_directory";
     case PathRole::file: return "file";
     case PathRole::program: return "program";
     case PathRole::checkpoint: return "checkpoint";

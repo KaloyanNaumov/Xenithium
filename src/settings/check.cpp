@@ -180,6 +180,12 @@ std::optional<PathVerdict> path_problem(const Setting &s, std::string_view v, co
     default: break;
   }
   const std::string path = absolute(root, v);
+  if (s.path == PathRole::created_directory) {
+    std::error_code ec;
+    const auto st = std::filesystem::status(path, ec);
+    if (std::filesystem::exists(st) && !std::filesystem::is_directory(st)) return PathVerdict{.message = "not a directory"};
+    return std::nullopt;
+  }
   if (!is_dir(path)) return PathVerdict{.message = "directory not found"};
   if (s.path == PathRole::checkpoint && !is_file(path + "/config.json") && !is_file(path + "/params.json"))
     return PathVerdict{.message = "no config.json or params.json in this directory"};
