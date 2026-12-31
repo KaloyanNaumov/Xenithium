@@ -1106,6 +1106,9 @@ void BatchEngine::think_cut(Req &r) {
   if (cfg_.thinking_end >= 0 &&
       std::find(r.think_force.begin(), r.think_force.end(), cfg_.thinking_end) == r.think_force.end())
     r.think_force.push_back(cfg_.thinking_end);
+  // A constrained request's grammar starts at the end token: what the closing string holds after it would break the document.
+  if (r.constraint)
+    r.think_force.erase(std::next(std::find(r.think_force.begin(), r.think_force.end(), cfg_.thinking_end)), r.think_force.end());
   // The drafts waiting for the next step continue the reasoning this cut abandons: they go, and the request runs one row
   // until its close is out (spec_step sizes its segment from r.drafts).
   r.drafts.clear();
