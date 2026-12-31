@@ -115,6 +115,10 @@ std::filesystem::file_time_type mtime_of(const std::filesystem::path &p) {
   return ec ? std::filesystem::file_time_type::min() : t;
 }
 
+bool expired_at(const std::filesystem::path &p, int64_t max_age_s, std::filesystem::file_time_type now) {
+  return max_age_s > 0 && mtime_of(p) < now - std::chrono::seconds(max_age_s);
+}
+
 }  // namespace
 
 PrefixDiskCache::~PrefixDiskCache() {
@@ -185,8 +189,10 @@ bool PrefixDiskCache::fits(uint64_t payload_bytes, uint64_t token_count) const {
 
 const PrefixDiskCache::Entry *PrefixDiskCache::find(const std::vector<int32_t> &prompt, bool require_guard, int tier) const {
   const Entry *best = nullptr;
+  const auto now = std::filesystem::file_time_type::clock::now();
   for (const Entry &e : entries_) {
     if (e.pos <= 0 || e.tokens.size() != static_cast<size_t>(e.pos) || static_cast<size_t>(e.pos) >= prompt.size()) continue;
+    if (expired_at(e.path, max_age_s_, now)) continue;
     if (e.tier != tier) continue;
     if (require_guard && !e.has_guard) continue;
     if (e.has_guard && prompt[static_cast<size_t>(e.pos)] != e.guard) continue;
@@ -345,13 +351,25 @@ void PrefixDiskCache::touch(const Entry &e) const {
   std::filesystem::last_write_time(e.path, std::filesystem::file_time_type::clock::now(), ec);
 }
 
+double PrefixDiskCache::next_expiry_s() const {
+  if (max_age_s_ <= 0 || entries_.empty()) return -1.0;
+  const auto now = std::filesystem::file_time_type::clock::now();
+  const auto age = std::chrono::seconds(max_age_s_);
+  double best = -1.0;
+  for (const Entry &e : entries_) {
+    const auto expires = mtime_of(e.path) + age;
+    const double left = std::max(0.0, std::chrono::duration<double>(expires - now).count());
+    if (best < 0.0 || left < best) best = left;
+  }
+  return best;
+}
+
 void PrefixDiskCache::maintain() {
   std::error_code ec;
   const auto now = std::filesystem::file_time_type::clock::now();
   if (max_age_s_ > 0) {
-    const auto cutoff = now - std::chrono::seconds(max_age_s_);
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &e) {
-      if (mtime_of(e.path) >= cutoff) return false;
+      if (!expired_at(e.path, max_age_s_, now)) return false;
       std::error_code rm;
       std::filesystem::remove(e.path, rm);
       return true;

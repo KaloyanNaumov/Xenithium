@@ -54,6 +54,8 @@ class PrefixDiskCache {
   void touch(const Entry &e) const;
   // Removes entries past the age limit and then the least recently used until the byte cap holds.
   void maintain();
+  // Seconds until the earliest live entry expires, or -1 when nothing expires.
+  [[nodiscard]] double next_expiry_s() const;
 
  private:
   std::filesystem::path dir_;

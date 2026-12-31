@@ -115,10 +115,27 @@ int main() {
     cache.open(age_dir.string(), 1ull << 20, 1, "k");
     std::vector<uint8_t> p(16, 1);
     expect(cache.write(1, {1}, p.data(), p.size()), "age: checkpoint written");
+    const fs::path old_file = cache.entries().front().path;
+    const auto old = fs::file_time_type::clock::now() - std::chrono::seconds(10);
+    fs::last_write_time(old_file, old);
+    expect(cache.find({1, 2}) == nullptr, "age: an expired checkpoint is not matched before cleanup");
+    expect(cache.next_expiry_s() == 0.0, "age: next expiry is immediate for an expired file");
+    cache.maintain();
+    expect(cache.entries().empty() && !fs::exists(old_file), "age: a checkpoint past max age is removed");
+  }
+  {
+    const fs::path touch_dir = dir / "touch";
+    PrefixDiskCache cache;
+    cache.open(touch_dir.string(), 1ull << 20, 2, "k");
+    std::vector<uint8_t> p(16, 4);
+    expect(cache.write(1, {1}, p.data(), p.size()), "touch: checkpoint written");
     const auto old = fs::file_time_type::clock::now() - std::chrono::seconds(10);
     fs::last_write_time(cache.entries().front().path, old);
-    cache.maintain();
-    expect(cache.entries().empty(), "age: a checkpoint past max age is removed");
+    expect(cache.find({1, 2}) == nullptr, "touch: old checkpoint not matched");
+    cache.touch(cache.entries().front());
+    expect(cache.find({1, 2}) != nullptr, "touch: a successful restore refreshes max age");
+    const double left = cache.next_expiry_s();
+    expect(left > 1.0 && left <= 2.0, "touch: refreshed expiry is in the future");
   }
   fs::remove_all(dir);
   std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);

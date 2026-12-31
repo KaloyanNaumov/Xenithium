@@ -112,6 +112,12 @@ std::string value_problem(const Setting &s, std::string_view v) {
       if (b.multiple_of > 0 && x % b.multiple_of) return "a multiple of " + std::to_string(b.multiple_of);
       return "";
     }
+    case Kind::duration: {
+      int64_t x = 0;
+      if (!parse_duration_seconds(v, x)) return "seconds (a whole number, optionally with s, m, h or d)";
+      if (!in_range(b, static_cast<double>(x))) return range_text(b);
+      return "";
+    }
     case Kind::real: {
       double x = 0;
       if (!parse_value(v, x)) return "a number";

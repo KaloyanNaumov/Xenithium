@@ -2621,6 +2621,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   // shared KV pool (qwen38) restore their pages through the same reservation/eviction path below.
   const PrefixDiskCache::Entry *disk_e = nullptr;
   if (use_cache && disk_on_ && pc_on_) {
+    disk_->maintain();
     if (const PrefixDiskCache::Entry *e = disk_->find(T, m_.prefix_strict(), tier)) {
       const int64_t al = pc_tail_rows(), chunk = std::max(1, m_.prefill_chunk());
       const bool ok = e->pos >= cfg_.prefix_min_tokens && e->pos < TN && e->pos % std::max(1, m_.snap_align()) == 0 &&
@@ -2803,7 +2804,11 @@ void BatchEngine::loop() {
             if (stop_ || !submits_.empty() || !cancels_.empty()) break;
             if (n <= 0 && !dw) break;
           } while (true);
-          const double w = lend_park_wait_s();
+          double w = lend_park_wait_s();
+          if (disk_on_ && disk_) {
+            const double de = disk_->next_expiry_s();
+            if (de >= 0.0 && (w < 0.0 || de < w)) w = de;
+          }
           lk.lock();
           auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
           if (w < 0) {

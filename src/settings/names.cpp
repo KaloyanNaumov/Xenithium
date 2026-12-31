@@ -7,6 +7,7 @@ namespace xenithium::settings {
 std::string_view kind_name(Kind k) {
   switch (k) {
     case Kind::integer: return "integer";
+    case Kind::duration: return "duration";
     case Kind::real: return "real";
     case Kind::toggle: return "toggle";
     case Kind::choice: return "choice";

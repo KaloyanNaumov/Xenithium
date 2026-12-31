@@ -159,9 +159,12 @@ constexpr Setting kEntries[] = {
          "Gives (more): + checkpoints kept across restarts.\n"
          "Takes (more): - disk space. When full, least recently used checkpoints are removed first."},
     {.key = "XEN_PREFIX_CACHE_DISK_MAX_AGE", .flag = "--prefix-cache-disk-max-age", .label = "Prefix cache disk max age", .group = Group::prompt,
-     .kind = Kind::integer, .bounds = {.lo = 0}, .bind = bind<&serve::Options::prefix_cache_disk_max_age_s>(), .unit = "seconds", .value_hint = "S",
+     .kind = Kind::duration, .bounds = {.lo = 0}, .bind = bind_duration<&serve::Options::prefix_cache_disk_max_age_s>(), .unit = "seconds", .value_hint = "S",
      .needs = {Capability::arch_listed}, .unsupported = Unsupported::refused,
-     .brief = "Remove disk checkpoints that have not been stored or restored for this many seconds. `0` keeps them until the size cap needs the space.\n"
+     .brief = "Remove disk checkpoints that have not been stored or restored for this long. `0` keeps them until the size cap needs the space.\n"
+         "\n"
+         "A whole number is seconds; suffixes `s`, `m`, `h` and `d` are accepted (`24h` = `86400`). Checkpoints in RAM do not expire, "
+         "and a RAM hit does not refresh the disk checkpoint.\n"
          "\n"
          "Gives (lower): + disk space returned after unused conversations.\n"
          "Takes (lower): - a conversation can have to read its prefix again after a long pause."},
