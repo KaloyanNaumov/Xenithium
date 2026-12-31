@@ -184,6 +184,7 @@ struct Options {
   // ---- prefix cache ----
   int prefix_cache = 1;
   double prefix_cache_gib = 8;
+  double kv_host_gib = 0;  // qwen38: pinned host RAM for finished conversations the KV pool has no room for (0 = drop them)
   int prefix_mark_min = 1024;
   int prefix_live = 0;
   // the snapshot store's policy (core::BatchConfig::prefix_mark_last / prefix_slot_reserve): the resume point of a

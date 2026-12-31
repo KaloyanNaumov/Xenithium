@@ -79,6 +79,10 @@ Value kv_use(const core::Stats &st) {
   Value kv = Value::object();
   kv.set("pool_tokens", Value::integer(st.kv_pool_tokens));
   kv.set("used_tokens", Value::integer(st.kv_used_tokens));
+  if (st.kv_host_tokens > 0) {  // parked conversations in host memory (XEN_KV_HOST_GIB)
+    kv.set("host_tokens", Value::integer(st.kv_host_tokens));
+    kv.set("host_used_tokens", Value::integer(st.kv_host_used_tokens));
+  }
   kv.set("lent_tokens", Value());  // KV lending's pages are not counted by the engine yet
   return kv;
 }
@@ -131,6 +135,11 @@ Value counters(const core::Stats &st) {
   c.set("prefix_cache_holds_total", count(st.prefix_holds));
   c.set("kv_lend_park_drops_total", count(st.lend_park_drops));
   c.set("kv_lend_pressure_drops_total", count(st.lend_pressure_drops));
+  if (st.kv_host_tokens > 0) {
+    c.set("kv_host_moves_out_total", count(st.kv_host_moves_out));
+    c.set("kv_host_moves_in_total", count(st.kv_host_moves_in));
+    c.set("kv_host_drops_total", count(st.kv_host_drops));
+  }
   c.set("prompt_tokens_total", count(st.prompt_tokens));
   c.set("prompt_tokens_computed_total", count(st.prompt_tokens_computed));
   c.set("generation_tokens_total", count(st.generation_tokens));

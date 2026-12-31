@@ -15,6 +15,7 @@ constexpr Choice kPrefillColdStageChoices[] = {{"0", "off"}, {"16"}, {"32"}, {"6
 constexpr Choice kPrefillFetchChoices[] = {{"auto", "auto (one card with cold experts)"}, {"0", "off"}, {"96"}, {"160"}};
 constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
+constexpr Choice kKvHostGibChoices[] = {{"0", "off"}, {"8"}, {"16"}, {"32"}};
 constexpr Choice kResumeAlignChoices[] = {{"0", "the prefill chunk"}, {"64"}, {"256"}, {"1024"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
@@ -136,6 +137,20 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (more): + conversations remembered, so fewer prompts are read again from the start (it matters with many agents at once).\n"
          "Takes (more): - host RAM. One snapshot takes roughly 60-160 MiB, depending on the model and its drafter."},
+    {.key = "XEN_KV_HOST_GIB", .flag = "--kv-host-gib", .label = "Conversations in host memory", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvHostGibChoices}, .bind = bind<&serve::Options::kv_host_gib>(), .unit = "GiB", .value_hint = "F",
+     .needs = {Capability::arch_listed}, .moves_memory = true,
+     .brief = "qwen38: host RAM for finished conversations the KV pool has no room for. Without it the least recently used one is dropped and its "
+         "next turn reads the whole prompt again; with it the conversation waits in host RAM and is copied back.\n"
+         "\n"
+         "`0`  off: conversations are dropped\n"
+         "\n"
+         "Gives (more): + time to first token of a conversation that returns after others filled the pool.\n"
+         "Takes (more): - host RAM, pinned at start and cut to what the experts and the prefix cache leave. - a short pause of the running "
+         "replies while a conversation is copied out or back.\n"
+         "Output: identical.\n"
+         "Needs: the prefix cache (XEN_PREFIX_CACHE 1), with snapshots for as many conversations (XEN_PREFIX_CACHE_GIB) and a slot for each "
+         "(XEN_SLOTS)."},
     {.key = "XEN_PREFIX_MARK_MIN", .flag = "--prefix-mark-min", .label = "Prefix cache mark from", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefixMarkMinChoices}, .bind = bind<&serve::Options::prefix_mark_min>(), .unit = "tokens", .value_hint = "N",
      .brief = "Chat prompts at least this long are split where the reply starts, so the next turn can resume exactly there.\n"

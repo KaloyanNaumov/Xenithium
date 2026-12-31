@@ -98,6 +98,7 @@ enum class EngineRule : uint8_t {
   memory,  // the memory plan does not fit the card
   host_memory,  // the host RAM the load pins (and its peak) past the free RAM: the process would be OOM-killed
   prefix_cut,  // warning: the load cuts the prefix cache to the host RAM left
+  kv_host_cut,  // warning: the load cuts the parked conversations' host memory to the host RAM left
   hot_cut,  // warning: a pinned hot-expert count past what fits is cut by the load
   cards_busy,  // warning: other processes hold VRAM on the setup's cards
   cards_unlike,  // warning: the setup's cards differ in memory; the larger cards' extra stays unused

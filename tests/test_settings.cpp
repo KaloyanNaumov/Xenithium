@@ -352,6 +352,15 @@ void test_index_split() {
   expect(!finding_on(check_on("qwen38", {}), "XEN_INDEX_SPLIT"), "XEN_INDEX_SPLIT: quiet at the defaults");
 }
 
+// XEN_KV_HOST_GIB: read by qwen38 with the prefix cache on.
+void test_kv_host_gib() {
+  expect(!finding_on(check_on("qwen38", {{"XEN_KV_HOST_GIB", "8"}}), "XEN_KV_HOST_GIB") && !finding_on(check_on("qwen38", {}), "XEN_KV_HOST_GIB"),
+         "qwen38 takes XEN_KV_HOST_GIB, quiet at the default");
+  expect(finding_on(check_on("qwen38", {{"XEN_KV_HOST_GIB", "8"}, {"XEN_PREFIX_CACHE", "0"}}), "XEN_KV_HOST_GIB") &&
+             finding_on(check_on("qwen35", {{"XEN_KV_HOST_GIB", "8"}}), "XEN_KV_HOST_GIB"),
+         "XEN_KV_HOST_GIB: a finding without the prefix cache and on an arch that does not read it");
+}
+
 // XEN_TP_SPLIT: the value's forms (one parser, serve/tp_split.hpp), the default, and who refuses what.
 void test_tp_split() {
   using xenithium::serve::TpSplit;
@@ -736,6 +745,7 @@ int main() {
   test_refuses_and_warns();
   test_unsupported();
   test_index_split();
+  test_kv_host_gib();
   test_tp_split();
   test_mtp_expert_set_rule();
   test_unread_flags();

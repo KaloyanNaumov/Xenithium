@@ -2652,6 +2652,48 @@ void test_kv_copy(xenithium::Device &dev) {
   expect(ok, "kv_copy_pages: 13 shuffled page pairs of a 32 KiB and a 512 B buffer copied byte for byte, the other pages untouched");
 }
 
+// kv_move_pages (a parked sequence out to pinned host memory and back): shuffled pool pages -> host pages -> other pool
+// pages, byte for byte; no other page of either pool written.
+void test_kv_move(xenithium::Device &dev) {
+  constexpr int kPages = 40, kMoved = 13;
+  constexpr size_t kPageBytes = 8192;
+  std::mt19937 rng(23);
+  auto shuffled = [&] {
+    std::vector<int32_t> p(kPages);
+    std::iota(p.begin(), p.end(), 0);
+    std::shuffle(p.begin(), p.end(), rng);
+    p.resize(kMoved);
+    return p;
+  };
+  const std::vector<int32_t> from = shuffled(), host_pages = shuffled(), back = shuffled();
+  std::vector<int32_t> lists(from);
+  lists.insert(lists.end(), host_pages.begin(), host_pages.end());
+  lists.insert(lists.end(), back.begin(), back.end());
+  auto *d_lists = dev.alloc<int32_t>(lists.size(), xenithium::l0::MemKind::Device);
+  dev.copy_queue().copy(d_lists, lists.data(), lists.size() * 4, true);
+  std::vector<uint8_t> pool(kPages * kPageBytes);
+  for (auto &x : pool) x = static_cast<uint8_t>(rng());
+  constexpr uint8_t kUntouched = 0xA5;
+  const std::vector<uint8_t> blank(pool.size(), kUntouched);
+  auto *d_pool = dev.alloc<uint8_t>(pool.size(), xenithium::l0::MemKind::Device), *d_back = dev.alloc<uint8_t>(pool.size(), xenithium::l0::MemKind::Device),
+       *host = dev.alloc<uint8_t>(pool.size(), xenithium::l0::MemKind::Host);
+  dev.copy_queue().copy(d_pool, pool.data(), pool.size(), true);
+  dev.copy_queue().copy(d_back, blank.data(), blank.size(), true);
+  std::memcpy(host, blank.data(), blank.size());
+  kernels::kv_move_pages(dev.compute(), {{.from = d_pool, .to = host, .page_bytes = kPageBytes}}, d_lists, d_lists + kMoved, kMoved).wait_and_throw();
+  kernels::kv_move_pages(dev.compute(), {{.from = host, .to = d_back, .page_bytes = kPageBytes}}, d_lists + kMoved, d_lists + 2 * kMoved, kMoved).wait_and_throw();
+  std::vector<uint8_t> want_host = blank, want_back = blank, got(pool.size());
+  for (size_t i = 0; i < kMoved; ++i) {
+    const uint8_t *page = pool.data() + static_cast<size_t>(from[i]) * kPageBytes;
+    std::memcpy(want_host.data() + static_cast<size_t>(host_pages[i]) * kPageBytes, page, kPageBytes);
+    std::memcpy(want_back.data() + static_cast<size_t>(back[i]) * kPageBytes, page, kPageBytes);
+  }
+  dev.copy_queue().copy(got.data(), d_back, got.size(), true);
+  const bool ok = std::memcmp(host, want_host.data(), want_host.size()) == 0 && got == want_back;
+  for (void *p : std::initializer_list<void *>{d_lists, d_pool, d_back, host}) dev.release(p);
+  expect(ok, "kv_move_pages: 13 shuffled pages to host memory and back into other pages byte for byte, the other pages untouched");
+}
+
 int run_pass() {
   try {
     test_pack_cat();
@@ -2660,6 +2702,7 @@ int run_pass() {
     if (loader.size() == 0) return 1;
     xenithium::Device dev = xenithium::Device::open(loader, 0);
     test_kv_copy(dev);
+    test_kv_move(dev);
 
     expect(tile_matches<1>(dev), "dpas tile RC=1 bit-exact");
     expect(tile_matches<2>(dev), "dpas tile RC=2 bit-exact");

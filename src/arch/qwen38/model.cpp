@@ -1053,6 +1053,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     for (int c = 0; c < nc_; ++c) one += static_cast<double>(snap_bytes(c));
     snap_cap_ = std::min(snap_cap_, util::snap_capacity(opt.snap_gib, one));
   }
+  kv_host_alloc();
   if (opt.verify_experts) ls_.blob_mismatches = experts_->verify();
   const int per = experts_->per_card();
   if (per != dims.expert_table_entries)
@@ -1200,6 +1201,7 @@ void Model::begin_sequence() {
   sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
+  kv_host_.drop(slot_);
 }
 
 // The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of the card's z.blob, the
@@ -1488,6 +1490,7 @@ Model::LendStats Model::lend_stats() const {
 void Model::kv_release(int slot) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   kvp_.release(slot);
+  kv_host_.drop(slot);
 }
 
 void Model::kv_need(int slot, int64_t tokens) {

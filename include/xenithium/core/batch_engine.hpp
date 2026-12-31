@@ -363,6 +363,18 @@ class StepModel {
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
   virtual int64_t kv_held_tokens(int slot) const { (void)slot; return 0; }
   virtual int kv_page_tokens() const { return 64; }
+  // Parked sequences in host memory. kv_host_tokens() > 0: a pool of that many tokens beside the KV pool; a parked
+  // slot's sequence may leave its KV pages for it and keeps everything else it holds (live state, snapshots).
+  //   kv_move_out(slot, tokens): positions [0, tokens) go to host memory and the slot's KV pages go back to the pool;
+  //     false = the host pool has too few free pages (nothing changed);
+  //   kv_move_in(slot, tokens): positions [0, tokens) back into the KV pages the slot reserved, the host pages freed.
+  //     Before the slot's resume / snap_restore; a snap_fork reads a source in host memory from there;
+  //   kv_host_held_tokens(slot): the positions it holds there (0: not in host memory). kv_release drops them too.
+  virtual int64_t kv_host_tokens() const { return 0; }
+  virtual int64_t kv_host_free_tokens() const { return 0; }
+  virtual int64_t kv_host_held_tokens(int slot) const { (void)slot; return 0; }
+  virtual bool kv_move_out(int slot, int64_t tokens) { (void)slot, (void)tokens; return false; }
+  virtual void kv_move_in(int slot, int64_t tokens) { (void)slot, (void)tokens; }
   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
   virtual int idle_work(int budget) { (void)budget; return 0; }
@@ -859,7 +871,11 @@ class BatchEngine final : public Engine {
   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
   bool pc_free_balanced(int current);  // the same with StepModel::prefill_min_rows
   size_t pc_victim(const SlotCache &c) const;
-  bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
+  bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot's KV pages back; false: none holds any
+  // A parked slot's KV pages back to the pool: its sequence moved to host memory when the model has room there (older
+  // ones dropped for it, never keep_a / keep_b), else dropped.
+  void pc_yield_pages(int slot, int keep_a, int keep_b);
+  bool pc_host_room(int slot, int64_t tokens, int keep_a, int keep_b);  // makes it; false (nothing dropped): cannot
   // KV lending: parked sequences above the lend keep dropped (BatchConfig::lend_park_s / lend_pressure)
   void lend_park_timeout();
   void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);

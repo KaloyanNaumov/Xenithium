@@ -231,6 +231,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
+  mo.kv_host_gib = o.prefix_cache ? o.kv_host_gib : 0;
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
   mo.rank_file = o.hot_rank;  // read when it exists (the placement), recorded while serving
   mo.moe_cpu.mode = o.moe_cpu;  // the decode MoE's CPU path for cold experts
@@ -374,6 +375,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
                                           .keep_gib = Model::drafter_warm_up_gib(mo)},
           .host = {.embed_gib = static_cast<double>(c.vocab) * c.hidden * 2 / G,
                    .prefix_gib = mo.snap_gib,
+                   .kv_host_gib = mo.kv_host_gib,
                    .process_gib = util::kLoadHostOverheadGib,
                    .keep_gib = util::kHostKeepGib,
                    // the reader holds at most kExpertReadAhead layers (fewer on a host with less than four times that free)

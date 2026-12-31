@@ -293,6 +293,10 @@ struct Stats {
   // The pinned host RAM those snapshots fill (snapshots x StepModel::snap_host_bytes); nullopt = the model does not
   // report its snapshots' bytes (no prefix cache, the stub engine).
   std::optional<uint64_t> prefix_host_bytes;
+  // Parked sequences in host memory (StepModel::kv_host_tokens; 0 = no host pool): its size, the tokens held there, the
+  // sequences moved out and back (a fork from one counts as back), and those dropped there for newer ones.
+  int64_t kv_host_tokens = 0, kv_host_used_tokens = 0;
+  uint64_t kv_host_moves_out = 0, kv_host_moves_in = 0, kv_host_drops = 0;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
   // Request timing, from submit(): time in the queue, admission to the first token

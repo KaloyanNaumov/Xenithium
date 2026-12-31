@@ -2222,6 +2222,13 @@ struct Server::Impl final : core::EventSink {
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
     }
+    if (st.kv_host_tokens > 0) {  // parked conversations in host memory
+      metric("xenithium:kv_host_tokens", "gauge", "Tokens of KV the host memory for parked conversations holds.", static_cast<double>(st.kv_host_tokens));
+      metric("xenithium:kv_host_used_tokens", "gauge", "Tokens of parked conversations in host memory.", static_cast<double>(st.kv_host_used_tokens));
+      metric("xenithium:kv_host_moves_out_total", "counter", "Parked conversations moved to host memory.", static_cast<double>(st.kv_host_moves_out));
+      metric("xenithium:kv_host_moves_in_total", "counter", "Requests continued from a conversation in host memory.", static_cast<double>(st.kv_host_moves_in));
+      metric("xenithium:kv_host_drops_total", "counter", "Conversations dropped from host memory for newer ones.", static_cast<double>(st.kv_host_drops));
+    }
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens of the requests looked up in the prefix cache.", static_cast<double>(st.prefix_queries));
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens continued from the prefix cache instead of prefilled.", static_cast<double>(st.prefix_hits));

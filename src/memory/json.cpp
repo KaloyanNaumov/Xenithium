@@ -54,6 +54,8 @@ std::string more_fields(const Plan &p) {
   o.set("card_memory", std::move(cards));
   o.set("reserve_gib", json::Value::real(p.demand.card.reserve_gib));
   o.set("prefix_pinned_gib", json::Value::real(p.prefix_gib));
+  o.set("kv_host_gib", json::Value::real(p.demand.host.kv_host_gib));
+  o.set("kv_host_pinned_gib", json::Value::real(p.kv_host_gib));
   o.set("host_peak_gib", json::Value::real(p.demand.host.load_peak_gib));
   o.set("host_ok", json::Value::boolean(p.available.host.ok));
   o.set("decode_step_bytes", p.demand.decode_step_bytes ? json::Value::real(*p.demand.decode_step_bytes) : json::Value());
@@ -193,7 +195,7 @@ bool from_json(std::string_view text, Plan &p) {
       for (const json::Value &card : per_card->arr) p.set_aside_gib.push_back(num(card, "set_aside_gib"));
   }
   if (const std::string asked = text_of(v, "tp_split"); !asked.empty()) d.split = {.requested = asked, .effective = text_of(v, "tp_split_effective")};
-  d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
+  d.host = {.embed_gib = num(v, "embed_gib"), .prefix_gib = num(v, "prefix_gib"), .kv_host_gib = num(v, "kv_host_gib"), .process_gib = num(v, "host_other_gib"), .keep_gib = num(v, "host_keep_gib"),
             .load_peak_gib = num(v, "host_peak_gib")};
   p.card_gib = num(v, "card_gib");
   p.kv_tokens = static_cast<int64_t>(num(v, "kv_tokens")), p.kv_gib = num(v, "kv_gib");
@@ -202,6 +204,7 @@ bool from_json(std::string_view text, Plan &p) {
   p.hot_experts = static_cast<int64_t>(num(v, "hot_experts")), p.hot_gib = num(v, "hot_gib"), p.cold_gib = num(v, "cold_gib");
   p.hot_fit = static_cast<int64_t>(num(v, "hot_fit", static_cast<double>(p.hot_experts)));  // (a plan from before the field)
   p.prefix_gib = num(v, "prefix_pinned_gib", d.host.prefix_gib);
+  p.kv_host_gib = num(v, "kv_host_pinned_gib");
   p.available.host = {.total_gib = num(v, "host_total_gib"), .available_gib = num(v, "host_available_gib"), .ok = num(v, "host_total_gib") > 0};
   if (const json::Value *cards = v.get_array("card_memory"))
     for (const json::Value &c : cards->arr)

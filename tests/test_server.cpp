@@ -717,12 +717,55 @@ class FakeModel final : public core::StepModel {
     else fsnaps[static_cast<size_t>(id)].used = false;
   }
   bool rows_match(int s, const std::vector<int32_t> &h) {
-    const auto &r = rows_of(s);
+    const HostSeq *moved = in_host(s) ? &host_[static_cast<size_t>(s)] : nullptr;
+    const auto &r = moved ? moved->rows : rows_of(s);
     if (r.size() < h.size()) return false;
     for (size_t p = 0; p < h.size(); ++p)
       if (r[p] != h[p]) return false;
     held_pages_.resize(hist_.size(), 0);
-    return pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(s)]) * kPage >= h.size();
+    const int held = moved ? moved->pages : held_pages_[static_cast<size_t>(s)];
+    return pool_pages <= 0 || static_cast<size_t>(held) * kPage >= h.size();
+  }
+  // Parked sequences in host memory (StepModel::kv_host_tokens): host_pages > 0 = pages of kPage tokens there. A move
+  // out takes the slot's rows with it, so a continuation without the move in finds none (an error).
+  struct HostSeq {
+    std::vector<int32_t> rows, drows;
+    int pages = 0;  // 0: not in host memory
+  };
+  int host_pages = 0, moves_out = 0, moves_in = 0;
+  std::vector<HostSeq> host_;
+  bool in_host(int s) const { return static_cast<size_t>(s) < host_.size() && host_[static_cast<size_t>(s)].pages > 0; }
+  int64_t kv_host_tokens() const override { return static_cast<int64_t>(host_pages) * kPage; }
+  int64_t kv_host_free_tokens() const override {
+    int held = 0;
+    for (const HostSeq &h : host_) held += h.pages;
+    return static_cast<int64_t>(host_pages - held) * kPage;
+  }
+  int64_t kv_host_held_tokens(int s) const override { return in_host(s) ? static_cast<int64_t>(host_[static_cast<size_t>(s)].pages) * kPage : 0; }
+  bool kv_move_out(int s, int64_t tokens) override {
+    host_.resize(hist_.size());
+    const int n = static_cast<int>((tokens + kPage - 1) / kPage);
+    if (in_host(s) || kv_held_tokens(s) < tokens || static_cast<int64_t>(rows_of(s).size()) < tokens) ++errors;
+    if (static_cast<int64_t>(n) * kPage > kv_host_free_tokens()) return false;
+    HostSeq moved{.rows = rows_of(s), .drows = drows_of(s), .pages = n};
+    moved.rows.resize(static_cast<size_t>(tokens));
+    moved.drows.resize(static_cast<size_t>(tokens), -1);
+    kv_release(s);
+    rows_of(s).clear();
+    drows_of(s).clear();
+    host_[static_cast<size_t>(s)] = std::move(moved);
+    ++moves_out;
+    return true;
+  }
+  void kv_move_in(int s, int64_t tokens) override {
+    if (!in_host(s) || kv_held_tokens(s) < tokens || static_cast<int64_t>(host_[static_cast<size_t>(s)].rows.size()) < tokens) {
+      ++errors;
+      return;
+    }
+    const HostSeq moved = std::exchange(host_[static_cast<size_t>(s)], {});
+    rows_of(s).assign(moved.rows.begin(), moved.rows.begin() + static_cast<std::ptrdiff_t>(tokens));
+    drows_of(s).assign(moved.drows.begin(), moved.drows.begin() + static_cast<std::ptrdiff_t>(tokens));
+    ++moves_in;
   }
   void snap_restore(int s, int id) override {
     const FSnap &f = fsnaps.at(static_cast<size_t>(id));
@@ -748,8 +791,10 @@ class FakeModel final : public core::StepModel {
     const bool dst_pages = pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(dst)]) * kPage >= f.hist.size();
     if (!f.used || f.slot != src || dst == src || !rows_match(src, f.hist) || !dst_pages) ++errors, ++snap_errors;
     if (!tier_limits.empty() && tier_of(dst) != f.tier) ++errors, ++tier_misses;  // the engine set dst's tier at begin
-    rows_of(dst).assign(rows_of(src).begin(), rows_of(src).begin() + static_cast<std::ptrdiff_t>(std::min(rows_of(src).size(), f.hist.size())));
-    drows_of(dst).assign(drows_of(src).begin(), drows_of(src).begin() + static_cast<std::ptrdiff_t>(std::min(drows_of(src).size(), f.hist.size())));
+    const auto &src_rows = in_host(src) ? host_[static_cast<size_t>(src)].rows : rows_of(src);
+    const auto &src_drows = in_host(src) ? host_[static_cast<size_t>(src)].drows : drows_of(src);
+    rows_of(dst).assign(src_rows.begin(), src_rows.begin() + static_cast<std::ptrdiff_t>(std::min(src_rows.size(), f.hist.size())));
+    drows_of(dst).assign(src_drows.begin(), src_drows.begin() + static_cast<std::ptrdiff_t>(std::min(src_drows.size(), f.hist.size())));
     hist_.at(static_cast<size_t>(dst)) = f.hist;
     begun_[static_cast<size_t>(dst)] = true;
     clean(dst);
@@ -760,6 +805,7 @@ class FakeModel final : public core::StepModel {
   bool snap_live(int s) const override { return live_ok && !dirty(s); }
   void resume(int s) override {
     if (!live_ok || dirty(s)) ++errors, ++snap_errors;
+    if (in_host(s) || (pool_pages > 0 && rows_of(s).size() < hist_.at(static_cast<size_t>(s)).size())) ++errors, ++snap_errors;  // its KV is elsewhere
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
     chk_[static_cast<size_t>(s)] = static_cast<int64_t>(hist_.at(static_cast<size_t>(s)).size());
@@ -839,6 +885,7 @@ class FakeModel final : public core::StepModel {
     return true;
   }
   void kv_release(int s) override {
+    if (static_cast<size_t>(s) < host_.size()) host_[static_cast<size_t>(s)] = {};
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     held_pages_.at(static_cast<size_t>(s)) = 0;
@@ -7980,6 +8027,83 @@ void test_kv_lend_park() {
          "kv lend pressure idle: only a sequence parked past the grace is dropped");
 }
 
+// Parked sequences in host memory (StepModel::kv_move_out / kv_move_in): six chats take turns over a pool that holds
+// about two of them. With room in host memory every turn continues its own chat as over a pool that holds them all;
+// without it the evicted chats are read again; the replies are the same everywhere.
+void test_kv_host_pool() {
+  constexpr int kChats = 6, kTurns = 4, kWholePool = 1024, kSmallPool = 96;  // pages of FakeModel::kPage tokens
+  struct Run {
+    std::vector<std::vector<int32_t>> replies;
+    core::Stats st;
+    int errors = 0, moves_out = 0, moves_in = 0;
+    bool ok = true;
+  };
+  auto run = [&](int pool_pages, int host_pages, bool live, int depth) {
+    FakeModel fm(kChats + 2, 2048, 16, kVocab);
+    fm.rows_max = kChats + 2;  // the engine runs no more slots than a step has rows: a slot per chat and two spare
+    fm.pool_pages = pool_pages, fm.host_pages = host_pages, fm.snap_cap = 64, fm.depth = depth;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefix_min_tokens = 16;
+    bc.prefix_live = live;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.ignore_eos = true;
+    p.max_tokens = 20;
+    Run r;
+    std::vector<std::vector<int32_t>> chats;
+    for (int k = 0; k < kChats; ++k) chats.push_back(prompt_of(k, 200));
+    uint64_t id = 0;
+    auto ask = [&](const std::vector<int32_t> &prompt) {
+      e.submit(++id, prompt, p);
+      r.ok &= c.wait(static_cast<size_t>(id), 30);
+      std::lock_guard<std::mutex> lk(c.mu);
+      r.replies.push_back(c.toks[id]);
+      return r.replies.back();
+    };
+    for (int turn = 0; turn < kTurns; ++turn) {
+      for (int k = 0; k < kChats; ++k) {
+        std::vector<int32_t> &chat = chats[static_cast<size_t>(k)];
+        const std::vector<int32_t> reply = ask(chat);
+        chat.insert(chat.end(), reply.begin(), reply.end());
+        const std::vector<int32_t> next = prompt_of(100 + kChats * turn + k, 17);
+        chat.insert(chat.end(), next.begin(), next.end());
+      }
+      if (turn > 0) continue;
+      // another chat from the head of chat 0, which is in host memory by now: a copy into another slot
+      std::vector<int32_t> branch = prompt_of(0, 100);
+      const std::vector<int32_t> tail = prompt_of(77, 60);
+      branch.insert(branch.end(), tail.begin(), tail.end());
+      ask(branch);
+    }
+    r.st = e.stats();
+    e.stop();
+    r.errors = fm.errors, r.moves_out = fm.moves_out, r.moves_in = fm.moves_in;
+    return r;
+  };
+  for (const bool live : {false, true})
+    for (const int depth : {0, 3}) {
+      const std::string name = std::string("kv host pool, ") + (live ? "live resumes" : "snapshots") + ", depth " + std::to_string(depth) + ": ";
+      const Run whole = run(kWholePool, 0, live, depth), dropped = run(kSmallPool, 0, live, depth), moved = run(kSmallPool, kWholePool, live, depth),
+                tight = run(kSmallPool, kSmallPool, live, depth);
+      expect(whole.ok && dropped.ok && moved.ok && tight.ok && whole.errors + dropped.errors + moved.errors + tight.errors == 0,
+             name + "every request ends, no model misuse");
+      expect(dropped.replies == whole.replies && moved.replies == whole.replies && tight.replies == whole.replies, name + "the replies are the same");
+      expect(moved.st.prefix_hits == whole.st.prefix_hits && dropped.st.prefix_hits < whole.st.prefix_hits,
+             name + "every turn continues as over a pool that holds them all (" + std::to_string(moved.st.prefix_hits) + " prompt tokens; dropped: " +
+                 std::to_string(dropped.st.prefix_hits) + ")");
+      expect(moved.moves_out > 0 && moved.moves_in > 0 && moved.st.kv_host_moves_out == static_cast<uint64_t>(moved.moves_out) && moved.st.kv_host_drops == 0,
+             name + "moved out and back, none dropped");
+      expect(moved.st.prefix_forks > 0 && moved.st.kv_host_moves_in > static_cast<uint64_t>(moved.moves_in), name + "a fork reads its source in host memory");
+      expect(tight.st.kv_host_drops > 0 && tight.st.kv_host_used_tokens <= tight.st.kv_host_tokens, name + "a full host pool drops its oldest sequences");
+      expect(dropped.st.kv_host_moves_out == 0 && dropped.st.kv_host_tokens == 0, name + "no host pool, no moves");
+    }
+}
+
 void test_kv_pool() {
   const int V = kVocab;
   const int N = 8;
@@ -10244,6 +10368,7 @@ int main() {
   test_prefill_merge();
   test_kv_pool();
   test_kv_lend_park();
+  test_kv_host_pool();
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();

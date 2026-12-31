@@ -1839,6 +1839,8 @@ void BatchEngine::kv_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.kv_pool_tokens = pool;
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
+  stats_.kv_host_tokens = m_.kv_host_tokens();
+  stats_.kv_host_used_tokens = stats_.kv_host_tokens - m_.kv_host_free_tokens();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -2344,7 +2346,40 @@ bool BatchEngine::pc_evict_lru(int keep_a, int keep_b) {
     if (victim < 0 || pc_[static_cast<size_t>(s)].tick < pc_[static_cast<size_t>(victim)].tick) victim = s;
   }
   if (victim < 0) return false;
-  pc_evict(victim);
+  pc_yield_pages(victim, keep_a, keep_b);
+  return true;
+}
+
+void BatchEngine::pc_yield_pages(int slot, int keep_a, int keep_b) {
+  const int64_t tip = pc_tip(slot);
+  if (tip < cfg_.prefix_min_tokens || !pc_host_room(slot, tip, keep_a, keep_b) || !m_.kv_move_out(slot, tip)) {
+    pc_evict(slot);
+    return;
+  }
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.kv_host_moves_out++;
+}
+
+bool BatchEngine::pc_host_room(int slot, int64_t tokens, int keep_a, int keep_b) {
+  if (m_.kv_host_tokens() <= 0) return false;
+  const int64_t page = std::max(1, m_.kv_page_tokens()), need = (tokens + page - 1) / page * page;
+  // least recently used first, and none used later than the sequence that asks
+  std::vector<int> older;
+  int64_t room = m_.kv_host_free_tokens();
+  for (int s : free_slots_) {
+    if (s == slot || s == keep_a || s == keep_b || m_.kv_host_held_tokens(s) <= 0) continue;
+    if (pc_[static_cast<size_t>(s)].tick >= pc_[static_cast<size_t>(slot)].tick) continue;
+    older.push_back(s);
+    room += m_.kv_host_held_tokens(s);
+  }
+  if (room < need) return false;
+  std::ranges::sort(older, {}, [&](int s) { return pc_[static_cast<size_t>(s)].tick; });
+  for (int s : older) {
+    if (m_.kv_host_free_tokens() >= need) break;
+    pc_evict(s);
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.kv_host_drops++;
+  }
   return true;
 }
 
@@ -2356,9 +2391,9 @@ void BatchEngine::lend_park_timeout() {
   for (int s : free_slots_) {
     const SlotCache &c = pc_[static_cast<size_t>(s)];
     if (m_.kv_held_tokens(s) <= 0 || !m_.kv_blocks_lend(s) || dsec(now - c.parked).count() < cfg_.lend_park_s) continue;
-    std::fprintf(stderr, "engine: KV lending: a parked sequence (slot %d, %lld tokens) dropped after %.0f s parked: its pages go back to the lent experts\n",
+    std::fprintf(stderr, "engine: KV lending: a parked sequence (slot %d, %lld tokens) out of VRAM after %.0f s parked: its pages go back to the lent experts\n",
                  s, static_cast<long long>(m_.kv_held_tokens(s)), dsec(now - c.parked).count());
-    pc_evict(s);
+    pc_yield_pages(s, -1, -1);
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.lend_park_drops++;
   }
@@ -2391,7 +2426,7 @@ void BatchEngine::lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b
       if (victim < 0 || c.tick < pc_[static_cast<size_t>(victim)].tick) victim = s;
     }
     if (victim < 0) return;
-    pc_evict(victim);
+    pc_yield_pages(victim, keep_a, keep_b);
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.lend_pressure_drops++;
   }
@@ -2550,7 +2585,9 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   // prefix_fork_unshared: a fork whose pages below R the model shares with the source (StepModel:kv_fork_shares) needs
   // free pages for [R, need) only, and takes them after the fork (today: the whole [0, need) first, then the share lets
   // [0, R) go again - a transient that can evict parked sequences or turn the fork into a cold prefill)
-  const bool fork_share = kv_shared_ && cfg_.prefix_fork_unshared && m_.kv_fork_shares();
+  // (a source in host memory has no pages to share: its fork copies them)
+  const bool from_host = best.src >= 0 && m_.kv_host_held_tokens(best.src) > 0;
+  const bool fork_share = kv_shared_ && cfg_.prefix_fork_unshared && m_.kv_fork_shares() && !from_host;
   auto fits = [&](bool ip, int d, int keep) {
     if (!kv_shared_) return true;
     const int64_t P = std::max(1, m_.kv_page_tokens());
@@ -2611,6 +2648,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   if (best.src >= 0) {
     {
       const PhaseScope restoring(*this, LoopClock::Phase::restore);
+      if (in_place && from_host) m_.kv_move_in(dst, best.R);
       if (in_place && best.snap < 0) m_.resume(dst);
       else if (in_place) m_.snap_restore(dst, pc_[static_cast<size_t>(dst)].snaps[static_cast<size_t>(best.snap)].id);
       else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
@@ -2623,6 +2661,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     stats_.prefix_queries += static_cast<uint64_t>(TN);
     stats_.prefix_hits += static_cast<uint64_t>(start);
     if (best.src >= 0) (in_place ? (best.snap < 0 ? stats_.prefix_live : stats_.prefix_restores) : stats_.prefix_forks)++;
+    if (best.src >= 0 && from_host) stats_.kv_host_moves_in++;
   }
   static const bool pc_log = util::env_flag("XEN_PF_LOG");
   if (pc_log && best.src >= 0)
@@ -3486,11 +3525,15 @@ void BatchEngine::loop() {
       if (dsec(now - log_at_).count() >= cfg_.log_interval_s && (!step_ms_.empty() || log_prefill_tokens_)) {
         std::vector<double> v = step_ms_;
         std::sort(v.begin(), v.end());
-        char kvs[96] = "", pcs[128] = "";
+        char kvs[96] = "", khs[128] = "", pcs[128] = "";
         const auto st = stats();
         if (kv_shared_)
           std::snprintf(kvs, sizeof kvs, "; KV pool %lld / %lld tokens used, %llu preemptions", static_cast<long long>(st.kv_used_tokens),
                         static_cast<long long>(st.kv_pool_tokens), static_cast<unsigned long long>(st.preemptions));
+        if (st.kv_host_tokens > 0)
+          std::snprintf(khs, sizeof khs, "; in host memory %lld / %lld tokens, %llu moved out, %llu back, %llu dropped", static_cast<long long>(st.kv_host_used_tokens),
+                        static_cast<long long>(st.kv_host_tokens), static_cast<unsigned long long>(st.kv_host_moves_out),
+                        static_cast<unsigned long long>(st.kv_host_moves_in), static_cast<unsigned long long>(st.kv_host_drops));
         if (pc_on_)  // 
           std::snprintf(pcs, sizeof pcs, "; prefix cache %llu / %llu prompt tokens hit, %u snapshots", static_cast<unsigned long long>(st.prefix_hits),
                         static_cast<unsigned long long>(st.prefix_queries), st.prefix_snapshots);
@@ -3500,11 +3543,11 @@ void BatchEngine::loop() {
         if (hm.ok)
           std::snprintf(hms, sizeof hms, "; host RSS %.1f GiB, %.1f / %.1f GiB free", static_cast<double>(util::self_rss()) / 1073741824.0,
                         static_cast<double>(hm.available) / 1073741824.0, static_cast<double>(hm.total) / 1073741824.0);
-        std::fprintf(stderr, "engine: %zu running, %zu waiting; %zu decode steps median %.2f ms p90 %.2f; prefill %llu tokens in %llu calls at %.0f tok/s%s%s%s\n",
+        std::fprintf(stderr, "engine: %zu running, %zu waiting; %zu decode steps median %.2f ms p90 %.2f; prefill %llu tokens in %llu calls at %.0f tok/s%s%s%s%s\n",
                      active_.size(), waiting_.size() + resume_.size(), v.size(), v.empty() ? 0.0 : v[v.size() / 2],
                      v.empty() ? 0.0 : v[std::min(v.size() - 1, v.size() * 9 / 10)],
                      static_cast<unsigned long long>(log_prefill_tokens_), static_cast<unsigned long long>(log_prefill_calls_),
-                     log_prefill_s_ > 0 ? static_cast<double>(log_prefill_tokens_) / log_prefill_s_ : 0.0, kvs, pcs, hms);
+                     log_prefill_s_ > 0 ? static_cast<double>(log_prefill_tokens_) / log_prefill_s_ : 0.0, kvs, khs, pcs, hms);
         if (const std::string note = m_.status_note(v.empty() ? 0.0 : v[v.size() / 2], log_gen_tokens_); !note.empty())
           std::fprintf(stderr, "engine: %s\n", note.c_str());
         step_ms_.clear();

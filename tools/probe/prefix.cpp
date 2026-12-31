@@ -3,8 +3,8 @@
 // 0. call boundaries: a prompt's last k rows in a call of their own vs inside the previous calls (which cuts keep the
 // bits: the engine only resumes at cuts that do, StepModel:snap_align);
 // 1. model level: snap_save / restore after other text over the slot / fork into another slot / the engine's order
-// (restore after the slot decoded past the snapshot) / live resume, each vs the cold prefill (bit for bit, or KL);
-// snapshot, restore and fork costs;
+// (restore after the slot decoded past the snapshot) / a sequence moved to host memory, forked from there and moved back /
+// live resume, each vs the cold prefill (bit for bit, or KL); snapshot, restore, fork and move costs;
 // 2. engine level: an agent-like session (each turn = the previous prompt + reply + 1,500 new tokens), cache off, on, on
 // with live resumes: TTFT per turn and the replies (greedy).
 #include <algorithm>
@@ -127,6 +127,7 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   mo.kv_pool_tokens = 3 * mo.context;
   mo.kv_pool_scramble = true;
   mo.snap_gib = 4;
+  mo.kv_host_gib = 1;  // room for the one sequence part 1 moves to host memory and back
   mo.mtp_dir = mtp;
   mo.mtp_vocab = g_q38_mtp_vocab;
   if (!g_dflash.empty()) {  // --dflash DIR = the DFlash 2 drafter (its rings in the snapshots) instead of --mtp
@@ -362,6 +363,30 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   const Out a2 = finish(2);
   check(same(a2, ref), "fork of slot 1's snapshot at " + std::to_string(R) + " into slot 2 (KV pages copied): == the cold prefill, bit for bit");
   std::printf("  snap_fork %.2f ms (%lld positions: target + drafter pages, the state)\n", fork_ms, static_cast<long long>(R));
+  // slot 1's pages in host memory: other sequences take its pool pages, a fork reads the host copy, then slot 1 gets it back
+  {
+    m.kv_trim(1, R);
+    t0 = clk::now();
+    const bool out = m.kv_move_out(1, R);
+    const double out_ms = ms_since(t0);
+    check(out && m.kv_held_tokens(1) == 0 && m.kv_host_held_tokens(1) >= R, "slot 1's " + std::to_string(R) + " positions moved to host memory, its pool pages free");
+    ad.begin(2);
+    calls(2, junk, 0, static_cast<int64_t>(junk.size()));  // over the freed pages
+    ad.begin(2);
+    m.kv_reserve(2, R + 64);
+    m.snap_fork(2, 1, id1);
+    calls(2, prompt, R, P);
+    check(same(finish(2), ref), "fork of a sequence in host memory: == the cold prefill, bit for bit");
+    m.kv_reserve(1, R + 64);
+    wait_all();
+    t0 = clk::now();
+    m.kv_move_in(1, R);
+    const double in_ms = ms_since(t0);
+    m.snap_restore(1, id1);
+    calls(1, prompt, R, P);
+    check(same(finish(1), ref) && m.kv_host_held_tokens(1) == 0, "a sequence moved back from host memory: == the cold prefill, bit for bit");
+    std::printf("  kv_move_out %.2f ms, kv_move_in %.2f ms (%lld positions)\n", out_ms, in_ms, static_cast<long long>(R));
+  }
   // a resume point at a multiple of 64 inside a chunk (the call before it ends there)
   {
     const int64_t R3 = R + chunk / 2 + 64;

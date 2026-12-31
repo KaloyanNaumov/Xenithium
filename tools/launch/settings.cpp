@@ -347,7 +347,7 @@ bool moves_memory(std::string_view key) {
                                      "XEN_SEG_ROWS", "XEN_DRAFT_VOCAB", "XEN_PREFILL_CHUNK", "XEN_PREFILL_GEMM", "XEN_PREFILL_W4", "XEN_PREFILL_ATTN", "XEN_ATTN_SELECT", "XEN_PREFILL_SELECT",
                                      "XEN_LM_HEAD", "XEN_VISION", "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_WARMUP", "XEN_PREFILL_COLD_STAGE", "XEN_PREFILL_FETCH",
                                      "XEN_QSA_PREFILL", "XEN_QSA_PREFILL_ROWS",
-                                     "XEN_PREFIX_CACHE", "XEN_PREFIX_CACHE_GIB"};
+                                     "XEN_PREFIX_CACHE", "XEN_PREFIX_CACHE_GIB", "XEN_KV_HOST_GIB"};
   for (const char *k : keys)
     if (key == k) return true;
   return false;
