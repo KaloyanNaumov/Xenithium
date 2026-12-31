@@ -437,7 +437,9 @@ the tool search refusal by itself; set its context window to the server's (`/v1/
 `/v1/audio/speech` is served for a speech model only (404 on a text model; a speech model answers its text routes with 400). `voice` is
 accepted and has no effect: a VoiceDesign checkpoint takes the voice as a description in `instructions`. `response_format` `wav` (the whole
 file once the utterance is decoded) or `pcm` (24 kHz mono 16-bit little-endian, sent in chunks as it is decoded); `speed` 1 only.
-`temperature`, `top_p`, `top_k` and `seed` work as on the text routes (defaults from `generation_config.json`). The model runs on card 0.
+`temperature`, `top_p`, `top_k` and `seed` work as on the text routes (defaults from `generation_config.json`). `max_duration` (seconds, in
+(0, 3600]; an extension) stops the utterance after the frames that fill it, as `max_tokens` stops a text reply; without it a request may run
+to the decoder's 8,000 frames (about 11 minutes of audio). The model runs on one card, `XEN_CARD`'s (card 0 by default).
 
 ### Example: Tool Calling & Reasoning
 
