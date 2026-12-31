@@ -690,6 +690,7 @@ bool BatchEngine::masked_cands(const uint64_t *allowed, int64_t vocab, const int
   if (need < 1 || static_cast<int>(fid.size()) < need || T < 1 || parts < 1 || n % 16 != 0 || (n / 16) % parts != 0) return false;
   const int per = n / 16 / parts;  // tiles per part
   if (per < T) return false;
+  if (selected && need <= T) return true;
   float bound = -std::numeric_limits<float>::infinity();
   std::vector<float> mx(static_cast<size_t>(per));
   for (int c = 0; c < parts; ++c) {
