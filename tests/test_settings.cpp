@@ -650,6 +650,28 @@ void test_resolve_layers() {
   expect(!bad.report.ok(), "resolve: a named settings file that is missing is an error");
 }
 
+// A max context left at its default past the model's limit becomes the limit; one a layer set is kept (the rules judge
+// it), as is a default within the limit.
+void test_resolve_context_limit() {
+  const Scratch s;
+  constexpr int64_t kLimit = 32768;
+  const st::ProfileOf limited = [](const std::string &) { return st::Profile{.arch = "speech", .max_context = kLimit}; };
+  const auto resolve = [&](std::vector<std::string> args, const st::ProfileOf &profile_of) {
+    return st::resolve({.root = s.root.string(), .settings_file = (s.root / "server.env").string(), .args = std::move(args), .profile_of = profile_of});
+  };
+  const st::Resolved fit = resolve({}, limited);
+  expect(fit.values.at("XEN_CONTEXT") == std::to_string(kLimit) && fit.options.context == kLimit &&
+             std::ranges::any_of(fit.notes, [](const std::string &n) { return n.find("max context 32768, this model's limit") != std::string::npos; }),
+         "resolve: a default context past the model's limit is the limit, with a note");
+  expect(st::command_line(fit, "x").find(" --context 32768") != std::string::npos, "resolve: the command line carries the fitted context");
+  expect(resolve({"--context", "65536"}, limited).values.at("XEN_CONTEXT") == "65536", "resolve: a context a flag sets is kept past the limit");
+  const st::ProfileOf wide = [](const std::string &) { return st::Profile{.arch = "text", .max_context = 1048576}; };
+  const st::Resolved within = resolve({}, wide);
+  expect(within.values.at("XEN_CONTEXT") == st::catalog().default_of(*st::catalog().find("XEN_CONTEXT")), "resolve: a default within the limit stays");
+  expect(!st::context_for_unset(st::Profile{}) && !st::context_for_unset(wide("")) && st::context_for_unset(limited(""))->context == kLimit,
+         "context_for_unset: the limit only where the default is past it (the server's flags-only start)");
+}
+
 void test_resolve_files() {
   const Scratch s;
   s.write("models/other.env", "XEN_MODEL=/somewhere/else\nXEN_SLOTS=7\n");
@@ -711,6 +733,7 @@ int main() {
   test_env_reads();
   test_env_file();
   test_resolve_layers();
+  test_resolve_context_limit();
   test_resolve_files();
   std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
