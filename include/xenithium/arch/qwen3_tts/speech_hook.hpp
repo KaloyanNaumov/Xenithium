@@ -40,6 +40,7 @@ class CodecSpeechHook final : public server::SpeechHook {
 
   [[nodiscard]] std::variant<std::vector<int32_t>, server::SpeechRefusal> prompt(const server::SpeechRequest &r) const override;
   [[nodiscard]] int sample_rate() const override;
+  [[nodiscard]] int samples_per_frame() const override;
   [[nodiscard]] int max_frames() const override;
   void set_deliver(Deliver deliver) override;
   void open(uint64_t id) override;

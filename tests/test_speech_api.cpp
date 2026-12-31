@@ -214,6 +214,7 @@ class FakeHook final : public server::SpeechHook {
     return p;
   }
   int sample_rate() const override { return kSampleRate; }
+  int samples_per_frame() const override { return kSamplesPerFrame; }
   int max_frames() const override { return kMaxFrames; }
   void set_deliver(Deliver d) override {
     std::lock_guard lk(deliver_mu_);
@@ -443,7 +444,31 @@ void test_sampling(Running &r, ScriptedEngine &engine) {
   expect(res.status == 200 && sp.temperature == 0.3f && sp.top_p == 0.8f && sp.top_k == 20 && sp.has_seed && sp.seed == 7,
          "sampling: the request's temperature, top_p, top_k and seed reach the engine");
   expect(sp.repetition_penalty == 1.05f, "sampling: the model's defaults stay for what the request does not set (repetition penalty)");
-  expect(sp.max_tokens == kMaxFrames, "sampling: the token budget is the hook's frames (" + std::to_string(sp.max_tokens) + ")");
+  expect(sp.max_tokens == kMaxFrames + 1,
+         "sampling: the token budget is the hook's frames and the last token, which completes none (" + std::to_string(sp.max_tokens) + ")");
+}
+
+// max_duration: the frames that fill it (rounded up) become the engine request's budget (plus the token that completes
+// no frame), under the hook's limit (the engine stops a request at its budget; the scripted one here does not model that).
+void test_max_duration(Running &r, ScriptedEngine &engine) {
+  constexpr double kFrameSeconds = static_cast<double>(kSamplesPerFrame) / kSampleRate;
+  constexpr int kWantFrames = 7;
+  const auto budget_of = [&](const std::string &body) {
+    const auto before = engine.submitted();
+    const auto res = post(r, "/v1/audio/speech", body);
+    uint64_t id = 0;
+    for (uint64_t a : engine.submitted())
+      if (std::find(before.begin(), before.end(), a) == before.end()) id = a;
+    return std::pair{res.status, id ? engine.params_of(id).max_tokens : -1};
+  };
+  char body[128];
+  std::snprintf(body, sizeof body, R"({"input":"hi","max_duration":%.9f})", 6.5 * kFrameSeconds);  // 6.5 frames of audio
+  const auto [status, tokens] = budget_of(body);
+  expect(status == 200 && tokens == kWantFrames + 1,
+         "max_duration: 6.5 frames' seconds give the engine a budget of 7 frames, 8 tokens (got " + std::to_string(tokens) + " tokens)");
+  const auto [long_status, long_tokens] = budget_of(R"({"input":"hi","max_duration":3600})");
+  expect(long_status == 200 && long_tokens == kMaxFrames + 1, "max_duration: an hour is taken, and the hook's own limit still applies (" +
+                                                                  std::to_string(long_tokens) + " tokens)");
 }
 
 void test_refusals(Running &r) {
@@ -461,6 +486,9 @@ void test_refusals(Running &r) {
       {R"({"input":"hi","stream_format":"sse"})", "stream_format", 400, "stream_format sse"},
       {R"({"input":"hi","temperature":3})", "temperature", 400, "a temperature past 2"},
       {R"({"input":"hi","top_k":1.5})", "top_k", 400, "a top_k that is not an integer"},
+      {R"({"input":"hi","max_duration":0})", "max_duration", 400, "a max_duration of 0"},
+      {R"({"input":"hi","max_duration":3601})", "max_duration", 400, "a max_duration past an hour"},
+      {R"({"input":"hi","max_duration":"5"})", "max_duration", 400, "a max_duration that is not a number"},
       {R"({"input":"hi","language":"klingon"})", "language", 400, "a language the hook refuses (its own message)"},
       {R"({"input":"hi","model":"other"})", "model", 404, "another model"},
       {R"([1,2])", "", 400, "a body that is not an object"},
@@ -551,6 +579,7 @@ int main() {
     start(r, engine, tok, &hook);
     test_audio(r, hook);
     test_sampling(r, engine);
+    test_max_duration(r, engine);
     test_refusals(r);
     test_failures(r, engine, hook);
   }

@@ -1,7 +1,9 @@
 // Xenithium · POST /v1/audio/speech's request (speech.hpp).
 #include "xenithium/server/speech.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string_view>
 
@@ -75,13 +77,20 @@ std::variant<SpeechRequest, SpeechRefusal> parse_speech_request(const json::Valu
   auto top_p = number_field(body, "top_p", 0, 1, true);
   auto top_k = number_field(body, "top_k", 0, kMaxTopK, false, true);
   auto seed = number_field(body, "seed", 0, kMaxSeed, false, true);
-  for (auto *f : {&temperature, &top_p, &top_k, &seed})
+  auto max_duration = number_field(body, "max_duration", 0, kMaxSpeechDurationSeconds, true);
+  for (auto *f : {&temperature, &top_p, &top_k, &seed, &max_duration})
     if (auto *no = std::get_if<SpeechRefusal>(f)) return *no;
   if (const auto &v = std::get<std::optional<double>>(temperature)) r.temperature = static_cast<float>(*v);
   if (const auto &v = std::get<std::optional<double>>(top_p)) r.top_p = static_cast<float>(*v);
   if (const auto &v = std::get<std::optional<double>>(top_k)) r.top_k = static_cast<int32_t>(*v);
   if (const auto &v = std::get<std::optional<double>>(seed)) r.seed = static_cast<uint64_t>(*v);
+  r.max_duration_s = std::get<std::optional<double>>(max_duration);
   return r;
+}
+
+int64_t frames_for_duration(double seconds, int sample_rate, int samples_per_frame) {
+  const double frames = std::ceil(seconds * sample_rate / samples_per_frame);
+  return std::max<int64_t>(1, static_cast<int64_t>(frames));
 }
 
 }  // namespace xenithium::server

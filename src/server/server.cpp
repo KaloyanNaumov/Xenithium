@@ -4241,7 +4241,12 @@ struct Server::Impl final : core::EventSink {
       p.sp.has_seed = true;
       p.sp.seed = *sr.seed;
     }
-    p.sp.max_tokens = static_cast<int32_t>(std::min<int64_t>(room, cfg.speech->max_frames()));
+    // The frames the utterance may have, then its tokens: an event carries the frame its fed token completed, so a
+    // request stopped at its budget ends on a token that completes none and needs one token past its frames.
+    int64_t frames = cfg.speech->max_frames();
+    if (sr.max_duration_s)
+      frames = std::min(frames, frames_for_duration(*sr.max_duration_s, cfg.speech->sample_rate(), cfg.speech->samples_per_frame()));
+    p.sp.max_tokens = static_cast<int32_t>(std::min(room, frames + 1));
     p.audio_format = sr.format;
     p.prep_s = p.seconds_preparing();
     return PrepareStep::ready;

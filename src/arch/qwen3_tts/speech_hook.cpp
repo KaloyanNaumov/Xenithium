@@ -39,6 +39,7 @@ std::variant<std::vector<int32_t>, server::SpeechRefusal> CodecSpeechHook::promp
 }
 
 int CodecSpeechHook::sample_rate() const { return codec_.config().sample_rate; }
+int CodecSpeechHook::samples_per_frame() const { return codec_.config().samples_per_frame; }
 int CodecSpeechHook::max_frames() const { return codec_.options().max_positions; }
 
 void CodecSpeechHook::set_deliver(Deliver deliver) {
