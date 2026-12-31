@@ -683,6 +683,7 @@ class BatchEngine final : public Engine {
   static std::vector<char> allowed_nodes(const Req &r, std::unique_ptr<TokenConstraint> root);
   void walk_tree(Req &r, DraftWalk &w, std::unique_ptr<TokenConstraint> root);
   static constexpr float kCandMiss = 0.15f;
+  static constexpr int kMaskedTiles = 32;  // the least T of a step with a constrained request (cands_for)
   static constexpr uint32_t kCandProbe = 16;
   static void cand_observe(const Req &r, bool decided);
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).

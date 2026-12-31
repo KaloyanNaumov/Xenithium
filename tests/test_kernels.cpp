@@ -407,7 +407,7 @@ void test_head_two_stage(xenithium::Device &dev) {
     for (int t = 0; t < 40 && t < NT; ++t) lg[static_cast<size_t>(6) * n + static_cast<size_t>(NT - 1 - t) * 16 + 3] = 50.f + static_cast<float>(t % 3);  // row 6: top in the last tiles
     auto *dl = dev.alloc<float>(lg.size(), xenithium::l0::MemKind::Device);
     void *scr = dev.alloc<uint8_t>(kernels::head_select_scratch_bytes(n), xenithium::l0::MemKind::Device);
-    auto *dt = dev.alloc<int32_t>(static_cast<size_t>(R) * kernels::kHeadTilesMax * P, xenithium::l0::MemKind::Device);
+    auto *dt = dev.alloc<int32_t>(static_cast<size_t>(R) * kernels::kHeadCandTilesMax * P, xenithium::l0::MemKind::Device);
     q.memcpy(dl, lg.data(), lg.size() * 4).wait();
     for (const int T : {1, 8, 16, 32}) {
       if (16 * T > NT) continue;
@@ -431,9 +431,9 @@ void test_head_two_stage(xenithium::Device &dev) {
           lc[static_cast<size_t>(7) * n + static_cast<size_t>(t) * 16 + j] =
               j == 5 ? 17.f + 0.001f * static_cast<float>((t * 7919) % 97) : (t % 3 == 0 ? -0.f : (t % 3 == 1 ? 0.f : -3.f));
       q.memcpy(dl, lc.data(), lc.size() * 4).wait();
-      auto *dv = dev.alloc<float>(static_cast<size_t>(R) * kernels::kHeadTilesMax * P * 16, xenithium::l0::MemKind::Device);
+      auto *dv = dev.alloc<float>(static_cast<size_t>(R) * kernels::kHeadCandTilesMax * P * 16, xenithium::l0::MemKind::Device);
       bool rounded_differs = false;
-      for (const int T : {1, 8, 20, 32}) {
+      for (const int T : {1, 8, 20, 32, 33, 64}) {
         if (16 * T > NT) continue;
         for (const int rows : {1, 2, 5, 8}) {
           kernels::head_cand_tiles(q, dl, n, rows, n, T, scr, dt, dv).wait_and_throw();
@@ -476,7 +476,7 @@ void test_head_two_stage(xenithium::Device &dev) {
           }
         auto *dm = dev.alloc<uint16_t>(mk.size(), xenithium::l0::MemKind::Device);
         q.memcpy(dm, mk.data(), mk.size() * 2).wait();
-        for (const int T : {1, 20, 32}) {
+        for (const int T : {1, 20, 32, 33, 64}) {
           if (16 * T > NT) continue;
           for (const int rows : {1, 5, 8}) {
             kernels::head_cand_tiles(q, dl, n, rows, n, T, scr, dt, dv, nullptr, dm, ML).wait_and_throw();
