@@ -127,9 +127,11 @@ bool Model::snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, s
     if (off != pb) return false;
     std::vector<int32_t> ids(pages);
     for (size_t i = 0; i < pages; ++i) ids[i] = kvp_.page(slot, static_cast<int>(i));
-    const size_t max_chunk = std::max<size_t>(1, kDiskStageBytes / std::max<size_t>(1, pb));
+    const size_t stage_pages = snap_bytes(c) / std::max<size_t>(1, pb);
+    if (!snap_stage_[c] || stage_pages == 0) return false;
+    const size_t max_chunk = std::min(stage_pages, std::max<size_t>(1, kDiskStageBytes / std::max<size_t>(1, pb)));
     const size_t chunk = std::min({pages, max_chunk, static_cast<size_t>(kvp_.slot_pages())});
-    uint8_t *stage = static_cast<uint8_t *>(fab_.alloc(static_cast<size_t>(c), chunk * pb));
+    uint8_t *stage = static_cast<uint8_t *>(snap_stage_[c]);
     auto &q = fab_.compute(static_cast<size_t>(c));
     for (size_t start = 0; start < pages; start += chunk) {
       const int count = static_cast<int>(std::min(chunk, pages - start));
@@ -138,7 +140,6 @@ bool Model::snap_disk_export(int slot, int snap_id, int64_t pos, uint8_t *dst, s
       q.memcpy(p + start * pb, stage, static_cast<size_t>(count) * pb);
       q.wait();
     }
-    fab_.release(stage);
     p += pages * pb;
   }
   return p == dst + bytes;
@@ -156,6 +157,8 @@ bool Model::snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t b
     return false;
   for (int c = 0; c < nc_; ++c)
     if (meta.state_bytes[c] != snap_bytes(c) || meta.kv_bytes[c] != kv_page_bytes(c)) return false;
+  for (int c = 0; c < nc_; ++c)
+    if (!fork_pages_[c] || !snap_stage_[c]) return false;
   if (dflash_) dflash_->settle(slot, 0);
 
   SnapRec tmp{};
@@ -188,9 +191,11 @@ bool Model::snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t b
     if (off != pb) return false;
     std::vector<int32_t> ids(pages);
     for (size_t i = 0; i < pages; ++i) ids[i] = kvp_.page(slot, static_cast<int>(i));
-    const size_t max_chunk = std::max<size_t>(1, kDiskStageBytes / std::max<size_t>(1, pb));
+    const size_t stage_pages = snap_bytes(c) / std::max<size_t>(1, pb);
+    if (!snap_stage_[c] || stage_pages == 0) return false;
+    const size_t max_chunk = std::min(stage_pages, std::max<size_t>(1, kDiskStageBytes / std::max<size_t>(1, pb)));
     const size_t chunk = std::min({pages, max_chunk, static_cast<size_t>(kvp_.slot_pages())});
-    uint8_t *stage = static_cast<uint8_t *>(fab_.alloc(static_cast<size_t>(c), chunk * pb));
+    uint8_t *stage = static_cast<uint8_t *>(snap_stage_[c]);
     auto &q = fab_.compute(static_cast<size_t>(c));
     for (size_t start = 0; start < pages; start += chunk) {
       const int count = static_cast<int>(std::min(chunk, pages - start));
@@ -199,7 +204,6 @@ bool Model::snap_disk_import(int slot, int64_t pos, const uint8_t *src, size_t b
       k::kv_unpack_pages(q, bufs, fork_pages_[c], count, stage, pb);
       q.wait();
     }
-    fab_.release(stage);
     p += pages * pb;
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();

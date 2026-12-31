@@ -401,6 +401,24 @@ void test_tp_split() {
          "the dense runtime's uneven-split refusal is a declared rule");
 }
 
+void test_created_directory_role() {
+  const st::Setting *s = st::catalog().find("XEN_PREFIX_CACHE_DISK");
+  expect(s && s->path == st::PathRole::created_directory, "created-directory role: the disk cache directory may be absent at startup");
+  const st::Profile p = xenithium::model::arch_settings("qwen38");
+  const std::filesystem::path base = std::filesystem::temp_directory_path() / ("xen-settings-created-" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(base, ec);
+  const std::string missing = (base / "nested/cache").string();
+  expect(s && !st::check_setting(*s, missing, p, ""), "created-directory role: a missing nested path is accepted");
+  std::filesystem::create_directories(base, ec);
+  const std::string file = (base / "not-a-dir").string();
+  { std::ofstream f(file); f << "x"; }
+  const auto bad = s ? st::check_setting(*s, file, p, "") : std::nullopt;
+  expect(bad && bad->rule == "model.path" && bad->message == "not a directory", "created-directory role: an existing file is refused");
+  expect(s && !st::check_setting(*s, base.string(), p, ""), "created-directory role: an existing directory is accepted");
+  std::filesystem::remove_all(base, ec);
+}
+
 void test_mtp_expert_set_rule() {
   const st::Rule &mtp_set = xenithium::arch::qwen38::backend_rule(xenithium::arch::qwen38::BackendRule::mtp_experts);
   expect(mtp_set.id == "mtp.expert-set" && mtp_set.backend_checked && mtp_set.keys.front() == "XEN_MTP",
@@ -686,6 +704,7 @@ int main() {
   test_refuses_and_warns();
   test_unsupported();
   test_tp_split();
+  test_created_directory_role();
   test_mtp_expert_set_rule();
   test_unread_flags();
   test_flag_spelling();

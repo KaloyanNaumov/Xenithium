@@ -2417,12 +2417,10 @@ bool BatchEngine::disk_idle_work() {
     if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: %lld tokens do not fit the disk cap\n", static_cast<long long>(job.pos));
     return true;
   }
-  std::vector<uint8_t> payload(bytes);
-  if (!m_.snap_disk_export(job.slot, job.snap, job.pos, payload.data(), payload.size())) {
-    if (util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: export failed for %lld tokens\n", static_cast<long long>(job.pos));
-    return true;
-  }
-  const bool wrote = disk_->write(job.pos, job.tokens, payload.data(), payload.size(), job.has_guard, job.guard, job.tier);
+  const bool wrote = disk_->write_stream(job.pos, job.tokens, bytes, [&](uint8_t *dst, size_t n) {
+    return m_.snap_disk_export(job.slot, job.snap, job.pos, dst, n);
+  }, job.has_guard, job.guard, job.tier);
+  if (!wrote && util::env_flag("XEN_PF_LOG")) std::fprintf(stderr, "engine: prefix disk cache: export or write failed for %lld tokens\n", static_cast<long long>(job.pos));
   if (util::env_flag("XEN_PF_LOG"))
     std::fprintf(stderr, "engine: prefix disk cache: %s %lld tokens (%zu bytes)\n", wrote ? "wrote" : "could not write", static_cast<long long>(job.pos), bytes);
   return true;
@@ -2622,16 +2620,12 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   // Optional disk tier: a matching disk checkpoint competes with the RAM candidates by prefix length. Models with a
   // shared KV pool (qwen38) restore their pages through the same reservation/eviction path below.
   const PrefixDiskCache::Entry *disk_e = nullptr;
-  std::vector<uint8_t> disk_payload;
   if (use_cache && disk_on_ && pc_on_) {
     if (const PrefixDiskCache::Entry *e = disk_->find(T, m_.prefix_strict(), tier)) {
       const int64_t al = pc_tail_rows(), chunk = std::max(1, m_.prefill_chunk());
       const bool ok = e->pos >= cfg_.prefix_min_tokens && e->pos < TN && e->pos % std::max(1, m_.snap_align()) == 0 &&
                       (TN - e->pos >= al || (m_.prefill_min_rows() <= 0 && e->pos == (TN - 1) / chunk * chunk));
-      if (ok && e->pos > best.R) {
-        if (disk_->read(*e, disk_payload)) disk_e = e;
-        else std::fprintf(stderr, "engine: prefix disk cache: unreadable checkpoint %s\n", e->path.c_str());
-      }
+      if (ok && e->pos > best.R) disk_e = e;
     }
   }
   if (disk_e) {
@@ -2649,7 +2643,13 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
           if (!pc_evict_lru(d, -1)) { pages_ok = false; break; }
         }
       }
-      if (pages_ok && m_.snap_disk_import(d, disk_e->pos, disk_payload.data(), disk_payload.size())) {
+      const bool imported = pages_ok && disk_->read_stream(*disk_e, [&](const uint8_t *p, size_t n) {
+        return m_.snap_disk_import(d, disk_e->pos, p, n);
+      });
+      if (!pages_ok || !imported) {
+        if (pages_ok) std::fprintf(stderr, "engine: prefix disk cache: unreadable checkpoint %s\n", disk_e->path.c_str());
+      }
+      if (imported) {
         dc.tier = tier;
         dc.tick = ++pc_tick_;
         dc.hist.clear();

@@ -1,6 +1,7 @@
 // Host gate for the prefix cache's optional disk tier (core/prefix_disk.cpp).
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -74,7 +75,7 @@ int main() {
     expect(cache.write(2, {1, 2}, p.data(), p.size(), true, 3, 1), "guard: write with guard and tier");
     expect(cache.find({1, 2, 3}, true, 1) != nullptr, "guard: matching tier and next token");
     expect(cache.find({1, 2, 9}, false, 1) == nullptr, "guard: mismatching next token is refused");
-    expect(cache.find({1, 2, 3}, true, 0) == nullptr, "guard: another tier is refused");
+    expect(cache.find({1, 2, 3}, false, 0) == nullptr, "guard: another tier is refused");
     expect(cache.find({1, 2, 3}, false, 1) != nullptr, "guard: non-strict find still checks the guard token");
     std::vector<uint8_t> got;
     expect(cache.read(*cache.find({1, 2, 3}, true, 1), got) && got == p, "guard: payload reads back");
@@ -90,6 +91,23 @@ int main() {
     expect(cache.write(2, {2, 3}, p.data(), p.size()), "cap: second checkpoint evicts the older one");
     expect(cache.entries().size() == 1 && cache.entries().front().pos == 2, "cap: oldest entry was removed");
     expect(!cache.write(3, {4, 5, 6}, std::vector<uint8_t>(500, 1).data(), 500), "cap: a checkpoint larger than the cap is refused");
+  }
+  {
+    // Streamed checkpoints map the file directly; the callback's data verifies and a false callback aborts.
+    const fs::path stream_dir = dir / "stream";
+    PrefixDiskCache cache;
+    cache.open(stream_dir.string(), 1ull << 20, 0, "k");
+    std::vector<uint8_t> p(4096);
+    for (size_t i = 0; i < p.size(); ++i) p[i] = static_cast<uint8_t>(i * 37 + 5);
+    expect(cache.write_stream(2, {1, 2}, p.size(), [&](uint8_t *dst, size_t n) { std::memcpy(dst, p.data(), n); return true; }),
+           "stream: write through a mapping");
+    std::vector<uint8_t> got;
+    expect(cache.read_stream(*cache.find({1, 2, 3}, false, 0), [&](const uint8_t *src, size_t n) { got.assign(src, src + n); return true; }) &&
+               got == p,
+           "stream: read callback receives the exact payload");
+    bool called = false;
+    expect(!cache.read_stream(*cache.find({1, 2, 3}), [&](const uint8_t *, size_t) { called = true; return false; }) && called,
+           "stream: a false callback fails the read");
   }
   {
     const fs::path age_dir = dir / "age";

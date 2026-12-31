@@ -7,11 +7,14 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace xenithium::core {
@@ -192,42 +195,103 @@ const PrefixDiskCache::Entry *PrefixDiskCache::find(const std::vector<int32_t> &
   return best;
 }
 
-bool PrefixDiskCache::read(const Entry &e, std::vector<uint8_t> &payload) const {
-  std::ifstream f(e.path, std::ios::binary);
-  if (!f) return false;
+bool PrefixDiskCache::read_stream(const Entry &e, const std::function<bool(const uint8_t *, size_t)> &use) const {
+  const int fd = ::open(e.path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  struct Close {
+    int fd;
+    ~Close() { if (fd >= 0) ::close(fd); }
+  } close{fd};
   Header h{};
-  std::string k;
-  std::vector<int32_t> toks;
-  if (!f.read(reinterpret_cast<char *>(&h.h), sizeof h.h)) return false;
+  if (::pread(fd, &h.h, sizeof h.h, 0) != static_cast<ssize_t>(sizeof h.h)) return false;
   if (std::memcmp(h.h.magic, kMagic, sizeof kMagic) != 0) return false;
+  off_t off = static_cast<off_t>(sizeof h.h);
   if (h.h.version == kVersion) {
     HeaderExtra ex{};
-    if (!f.read(reinterpret_cast<char *>(&ex), sizeof ex)) return false;
+    if (::pread(fd, &ex, sizeof ex, off) != static_cast<ssize_t>(sizeof ex)) return false;
     if (ex.flags & ~kFlagGuard) return false;
     h.flags = ex.flags;
     h.guard = ex.guard;
     h.tier = ex.tier;
+    off += static_cast<off_t>(sizeof ex);
   } else if (h.h.version == kVersion1) {
     h.flags = 0;
     h.guard = 0;
     h.tier = 0;
   } else return false;
   if (h.h.key_len == 0 || h.h.key_len > 4096 || h.h.payload_len > cap_bytes_ || h.h.pos != static_cast<uint64_t>(e.pos) ||
-      h.h.token_count != static_cast<uint64_t>(e.pos) || h.h.token_count != e.tokens.size() || static_cast<int>(h.tier) != e.tier) return false;
-  k.resize(h.h.key_len);
-  toks.resize(static_cast<size_t>(h.h.token_count));
-  if (!f.read(k.data(), static_cast<std::streamsize>(k.size()))) return false;
-  if (h.h.token_count > 0 && !f.read(reinterpret_cast<char *>(toks.data()), static_cast<std::streamsize>(toks.size() * sizeof(int32_t)))) return false;
-  if (k != key_ || toks != e.tokens || ((h.flags & kFlagGuard) != 0) != e.has_guard || (e.has_guard && h.guard != e.guard)) return false;
-  payload.resize(static_cast<size_t>(h.h.payload_len));
-  if (h.h.payload_len > 0 && !f.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) return false;
-  return checksum_of(payload.data(), payload.size()) == h.h.checksum;
+      h.h.token_count != static_cast<uint64_t>(e.pos) || h.h.token_count != e.tokens.size()) return false;
+  std::string k(h.h.key_len, '\0');
+  if (::pread(fd, k.data(), k.size(), off) != static_cast<ssize_t>(k.size())) return false;
+  off += static_cast<off_t>(k.size());
+  std::vector<int32_t> toks(static_cast<size_t>(h.h.token_count));
+  if (!toks.empty() && ::pread(fd, toks.data(), toks.size() * sizeof(int32_t), off) != static_cast<ssize_t>(toks.size() * sizeof(int32_t)))
+    return false;
+  off += static_cast<off_t>(toks.size() * sizeof(int32_t));
+  if (k != key_ || toks != e.tokens || ((h.flags & kFlagGuard) != 0) != e.has_guard || (e.has_guard && h.guard != e.guard) ||
+      static_cast<int>(h.tier) != e.tier) return false;
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<uint64_t>(st.st_size) < static_cast<uint64_t>(off) + h.h.payload_len)
+    return false;
+  const size_t total = static_cast<size_t>(off) + static_cast<size_t>(h.h.payload_len);
+  if (total == 0) return use(nullptr, 0);
+  void *map = ::mmap(nullptr, total, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (map == MAP_FAILED) return false;
+  const auto *payload = static_cast<const uint8_t *>(map) + off;
+  const bool checksum_ok = checksum_of(payload, static_cast<size_t>(h.h.payload_len)) == h.h.checksum;
+  const bool used = checksum_ok && use(payload, static_cast<size_t>(h.h.payload_len));
+  ::munmap(map, total);
+  return used;
 }
 
-bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes,
-                            bool has_guard, int32_t guard, int tier) {
+bool PrefixDiskCache::read(const Entry &e, std::vector<uint8_t> &payload) const {
+  payload.clear();
+  return read_stream(e, [&](const uint8_t *p, size_t n) {
+    if (p && n) payload.assign(p, p + n);
+    return true;
+  });
+}
+
+bool PrefixDiskCache::write_stream(int64_t pos, const std::vector<int32_t> &tokens, size_t bytes,
+                                   const std::function<bool(uint8_t *, size_t)> &fill,
+                                   bool has_guard, int32_t guard, int tier) {
   if (!enabled() || pos <= 0 || tokens.size() != static_cast<size_t>(pos)) return false;
   if (!fits(bytes, tokens.size())) return false;
+  const uint64_t total = sizeof(Header) + key_.size() + tokens.size() * sizeof(int32_t) + bytes;
+  if (total > std::numeric_limits<size_t>::max()) return false;
+  const std::filesystem::path final = dir_ / checkpoint_name(key_, pos, tokens);
+  const std::filesystem::path tmp = final.string() + ".tmp";
+  const int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
+  if (fd < 0) return false;
+  bool ok = true;
+  void *map = MAP_FAILED;
+  auto cleanup = [&] {
+    if (map != MAP_FAILED) ::munmap(map, static_cast<size_t>(total));
+    map = MAP_FAILED;
+    ::close(fd);
+    if (!ok) {
+      std::error_code ec;
+      std::filesystem::remove(tmp, ec);
+    }
+  };
+  if (::ftruncate(fd, static_cast<off_t>(total)) != 0) {
+    ok = false;
+    cleanup();
+    return false;
+  }
+  map = ::mmap(nullptr, static_cast<size_t>(total), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) {
+    ok = false;
+    cleanup();
+    return false;
+  }
+  auto *base = static_cast<uint8_t *>(map);
+  uint8_t *payload = base + sizeof(Header) + key_.size() + tokens.size() * sizeof(int32_t);
+  if (bytes > 0 && (!fill || !fill(payload, bytes))) {
+    ok = false;
+    cleanup();
+    return false;
+  }
   Header h{};
   std::memcpy(h.h.magic, kMagic, sizeof kMagic);
   h.h.version = kVersion;
@@ -239,24 +303,12 @@ bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, con
   h.flags = has_guard ? kFlagGuard : 0;
   h.guard = guard;
   h.tier = static_cast<uint32_t>(std::max(0, tier));
-  const uint64_t total = sizeof h + key_.size() + tokens.size() * sizeof(int32_t) + bytes;
-  const std::filesystem::path final = dir_ / checkpoint_name(key_, pos, tokens);
-  const std::filesystem::path tmp = final.string() + ".tmp";
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(reinterpret_cast<const char *>(&h), sizeof h);
-    f.write(key_.data(), static_cast<std::streamsize>(key_.size()));
-    if (!tokens.empty()) f.write(reinterpret_cast<const char *>(tokens.data()), static_cast<std::streamsize>(tokens.size() * sizeof(int32_t)));
-    if (bytes > 0) f.write(reinterpret_cast<const char *>(payload), static_cast<std::streamsize>(bytes));
-    f.flush();
-    if (!f) {
-      f.close();
-      std::error_code ec;
-      std::filesystem::remove(tmp, ec);
-      return false;
-    }
-  }
+  std::memcpy(base, &h, sizeof h);
+  std::memcpy(base + sizeof h, key_.data(), key_.size());
+  if (!tokens.empty()) std::memcpy(base + sizeof h + key_.size(), tokens.data(), tokens.size() * sizeof(int32_t));
+  if (::msync(map, static_cast<size_t>(total), MS_SYNC) != 0) ok = false;
+  cleanup();
+  if (!ok) return false;
   std::error_code ec;
   std::filesystem::rename(tmp, final, ec);
   if (ec) {
@@ -276,6 +328,16 @@ bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, con
   entries_.push_back(std::move(e));
   maintain();
   return true;
+}
+
+bool PrefixDiskCache::write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes,
+                            bool has_guard, int32_t guard, int tier) {
+  return write_stream(pos, tokens, bytes,
+                      [&](uint8_t *dst, size_t n) {
+                        if (n) std::memcpy(dst, payload, n);
+                        return true;
+                      },
+                      has_guard, guard, tier);
 }
 
 void PrefixDiskCache::touch(const Entry &e) const {

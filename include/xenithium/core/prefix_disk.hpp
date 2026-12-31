@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -41,9 +42,15 @@ class PrefixDiskCache {
   [[nodiscard]] const Entry *find(const std::vector<int32_t> &prompt, bool require_guard = false, int tier = 0) const;
   // Reads and verifies a checkpoint payload.
   [[nodiscard]] bool read(const Entry &e, std::vector<uint8_t> &payload) const;
+  // Streams the verified payload from a read-only mapping, so a multi-GiB checkpoint does not need a heap copy.
+  [[nodiscard]] bool read_stream(const Entry &e, const std::function<bool(const uint8_t *, size_t)> &use) const;
   // Writes an atomically replaced checkpoint. False when it cannot fit or the write fails.
   bool write(int64_t pos, const std::vector<int32_t> &tokens, const uint8_t *payload, size_t bytes,
              bool has_guard = false, int32_t guard = 0, int tier = 0);
+  // Streams the payload through a writable mapping of the temporary file, then checksums and renames atomically.
+  bool write_stream(int64_t pos, const std::vector<int32_t> &tokens, size_t bytes,
+                    const std::function<bool(uint8_t *, size_t)> &fill,
+                    bool has_guard = false, int32_t guard = 0, int tier = 0);
   void touch(const Entry &e) const;
   // Removes entries past the age limit and then the least recently used until the byte cap holds.
   void maintain();
