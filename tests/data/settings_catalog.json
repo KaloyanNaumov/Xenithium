@@ -108,7 +108,7 @@
 {"key":"XEN_ATTN_DEC_FA","flag":"--attn-dec-fa","group":"numerics","kind":"toggle","default":"1","bounds":{},"delivery":"flag","needs":["dense_step"],"output":"numerics","hidden":false},
 {"key":"XEN_FA_MUSE_WIDE","flag":"--fa-muse-wide","group":"numerics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false},
 {"key":"XEN_DEC_MUSE_WIDE","flag":"--dec-muse-wide","group":"numerics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false},
-{"key":"XEN_CODEC_CONV","flag":"--codec-conv","group":"numerics","kind":"choice","default":"fp32","bounds":{"choices":["fp32","bf16"]},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false},
+{"key":"XEN_CODEC_CONV","flag":"--codec-conv","group":"numerics","kind":"choice","default":"bf16","bounds":{"choices":["bf16","fp32"]},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false},
 {"key":"XEN_ATTN_TAIL","flag":"--attn-tail","group":"numerics","kind":"choice","default":"2","bounds":{"choices":["2","1","0"]},"delivery":"flag","needs":["gqa_prefill"],"output":"numerics","hidden":true},
 {"key":"XEN_PREFILL_SHORT","flag":"--prefill-short","group":"numerics","kind":"integer","default":"32","bounds":{"lo":0,"hi":32,"choices":["32","16","8","4","1","0"]},"delivery":"flag","needs":["int4_prefill_gemm"],"output":"same","hidden":true},
 {"key":"XEN_PREFILL_GEMM","flag":"--prefill-gemm","group":"numerics","kind":"choice","default":"onednn","bounds":{"choices":["onednn","onednn-all","esimd"]},"delivery":"flag","needs":["onednn_prefill"],"output":"numerics","moves_memory":true,"hidden":false},

@@ -439,7 +439,8 @@ accepted and has no effect: a VoiceDesign checkpoint takes the voice as a descri
 file once the utterance is decoded) or `pcm` (24 kHz mono 16-bit little-endian, sent in chunks as it is decoded); `speed` 1 only.
 `temperature`, `top_p`, `top_k` and `seed` work as on the text routes (defaults from `generation_config.json`). `max_duration` (seconds, in
 (0, 3600]; an extension) stops the utterance after the frames that fill it, as `max_tokens` stops a text reply; without it a request may run
-to the decoder's 8,000 frames (about 11 minutes of audio). The model runs on one card, `XEN_CARD`'s (card 0 by default).
+to the decoder's 8,000 frames (about 11 minutes of audio). The model runs on one card, `XEN_CARD`'s (card 0 by default). The codec's
+convolutions run in bf16 by default (`XEN_CODEC_CONV=fp32` gives the checkpoint's fp32 numbers, about half the codec's speed).
 
 ### Example: Tool Calling & Reasoning
 

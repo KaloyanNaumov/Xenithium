@@ -15,7 +15,7 @@ constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (
 constexpr Choice kPleDirNames[] = {{"", "the model's folder"}};
 constexpr Choice kWireChoices[] = {{"bf16"}, {"fp32"}, {"int8"}};
 constexpr Choice kPrefillWireChoices[] = {{"auto"}, {"bf16"}, {"fp32"}};
-constexpr Choice kCodecConvChoices[] = {{"fp32"}, {"bf16"}};
+constexpr Choice kCodecConvChoices[] = {{"bf16"}, {"fp32"}};
 constexpr Choice kYarnTiersChoices[] = {{"on"}, {"off"}};
 // suggestions: any A:B of whole card weights is a value (serve/tp_split.hpp)
 constexpr Choice kTpSplitChoices[] = {{"even", "even (each card half)"}, {"auto", "auto (by the two cards' kinds)"}, {"3:2", "3:2 (card 0 the wider part)"},
@@ -342,17 +342,18 @@ constexpr Setting kEntries[] = {
          "replies with the drafter can differ slightly from replies without it, and a stream alone from the same stream batched.\n"
          "Note: refused on four cards."},
     {.key = "XEN_CODEC_CONV", .flag = "--codec-conv", .label = "Speech codec convolutions", .group = Group::numerics, .kind = Kind::choice,
-     .bounds = {.choices = kCodecConvChoices}, .bind = bind<&serve::Options::codec_conv>(), .value_hint = "fp32|bf16",
+     .bounds = {.choices = kCodecConvChoices}, .bind = bind<&serve::Options::codec_conv>(), .value_hint = "bf16|fp32",
      .needs = {Capability::arch_listed}, .output = Output::numerics,
      .brief = "qwen3_tts: the precision of the speech codec's convolutional blocks, which turn the frames' codes into the waveform and do most "
          "of its work.\n"
          "\n"
-         "`fp32`  the default: the checkpoint's numbers and fp32 sums\n"
-         "`bf16`  the inputs and weights rounded to bf16, the sums fp32 on the matrix engines\n"
+         "`bf16`  the default: the inputs and weights rounded to bf16, the sums fp32 on the matrix engines\n"
+         "`fp32`  the checkpoint's numbers and fp32 sums\n"
          "\n"
          "Gives (bf16): + codec speed (about twice), so the steps beside it wait less and more streams fit; - half the codec's weight memory "
          "there.\n"
-         "Takes (bf16): - exactness: the waveform moves by about 45-50 dB below the signal, against the fp32 decode."},
+         "Takes (bf16): - exactness: the waveform moves by about 45-50 dB below the signal, against the fp32 decode.\n"
+         "Gives (fp32): + the waveform of the checkpoint's own numbers, for comparisons against the reference."},
     {.key = "XEN_ATTN_TAIL", .flag = "--attn-tail", .label = "Prefill attention: context splits", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kAttnTailChoices}, .bind = bind<&serve::Options::attn_tail>(), .value_hint = "0|1|2", .needs = {Capability::gqa_prefill},
      .output = Output::numerics, .hidden = true,

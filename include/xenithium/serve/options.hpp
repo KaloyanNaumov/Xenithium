@@ -77,7 +77,7 @@ struct Options {
   int attn_dec_fa = 1;  // qwen35 decode: a long chain or a wide tree on the fa attention body (0 = the segment kernels)
   int fa_muse_wide = 0;   // muse_glimmer prefill: the wide attention body (kernels::gqa_muse_wide_set)
   int dec_muse_wide = 0;  // muse_glimmer decode: a 2..16-row step shares one read of the context (kernels::gqa_muse_wide_set)
-  std::string codec_conv = "fp32";  // qwen3_tts: fp32 | bf16, the speech codec's convolutional blocks (CodecOptions::conv)
+  std::string codec_conv = "bf16";  // qwen3_tts: bf16 | fp32, the speech codec's convolutional blocks (CodecOptions::conv)
   int prefill_gemm_rows = 1024;  // qwen35: rows per call from which the wide W4A8 GEMMs take oneDNN (128..4096; below 1024 a numerics change that pays with KV lending)
   int prefill_short = 32;  // qwen35: prefill calls of <= N rows run their int4 GEMMs on the decode kernels (0 off, 1..32)
   std::string prefill_gemm = "onednn";  // onednn | onednn-all | esimd: qwen35 W4A8 prefill GEMMs n >= 6144 (onednn-all: every one) on oneDNN; qwen38 int8 trunk with chunks >= 2048
