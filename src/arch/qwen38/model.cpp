@@ -2194,8 +2194,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           qsc.sel_share = &K.own.sel;
           qsc.sel_parity = pair_parity_;
         }
+        if (kv_tier_ && c == 0 && !qst.every) kv_tier_->keep_selection(qsa_ord_[static_cast<size_t>(l)], step_parity_, rows, qsc);
         const auto e = k::qsa_decode(q, qs_.shape_of(c), rows, K.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, qst, qsc, pair_wire, pair_parity_, K.ya);
-        if (kv_tier_ && c == 0 && !qst.every) kv_tier_->record_selection(q, qsa_ord_[static_cast<size_t>(l)], step_parity_, rows, qsc);
         mark(c, StepProfile::qsa, e.qkv, e.reduce);
         dec_stamp(c, StepProfile::qsa);
       } else {

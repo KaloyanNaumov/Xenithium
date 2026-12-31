@@ -13,10 +13,10 @@ using model::KvBlockCache;
 
 namespace {
 // Blocks a round copies at most. A step of four sequences at 128K misses under 900 blocks over the 12 layers while the
-// cache holds 58 % of the old ones, and a round takes three steps.
+// cache holds 58 % of the old ones, and a round takes four steps.
 constexpr size_t kRoundFills = 4096;
 constexpr int kParities = 2;
-constexpr int kSelWords = 1 + k::kQsaTopBlocks;  // a row's selected blocks: their count, then the blocks
+constexpr size_t kLineWords = 16;  // 64 bytes: the kernels block-load a row's selected blocks
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -57,7 +57,9 @@ KvTier::KvTier(Fabric &fab, std::vector<CardLayers> cards, const Sizes &sizes, s
     staging_.push_back({.pinned = static_cast<uint8_t *>(keep(fab_.alloc_host(bytes))), .card = static_cast<uint8_t *>(keep(fab_.alloc(c, bytes)))});
   }
   forget_pages_ = static_cast<int32_t *>(keep(fab_.alloc_host(static_cast<size_t>(sizes_.host_pages) * sizeof(int32_t))));
-  selected_ = static_cast<int32_t *>(keep(fab_.alloc_host(kParities * layers * sizes_.step_rows * kSelWords * sizeof(int32_t))));
+  const size_t step_bytes = selection_words(cache_.layers(), sizes_.step_rows) * sizeof(int32_t);
+  card_selected_ = static_cast<int32_t *>(keep(fab_.alloc(0, kParities * step_bytes)));
+  selected_ = static_cast<int32_t *>(keep(fab_.alloc_host(step_bytes)));
   worker_ = std::thread([this] { work(); });
 }
 
@@ -79,20 +81,27 @@ size_t KvTier::staged_bytes(int card, size_t fills) const {
   return fills * (layout_[static_cast<size_t>(card)].block_bytes() + sizeof(k::KvBlockFill));
 }
 
-const int32_t *KvTier::selections(int parity, int layer) const {
-  return selected_ + (static_cast<size_t>(parity) * cards_[0].caches.size() + static_cast<size_t>(layer)) * sizes_.step_rows * kSelWords;
+size_t KvTier::selection_words(int layers, int rows) const {
+  const auto r = static_cast<size_t>(rows), counts = (r + kLineWords - 1) / kLineWords * kLineWords;
+  return static_cast<size_t>(layers) * (r * k::kQsaTopBlocks + counts);
 }
 
-void KvTier::record_selection(sycl::queue &q, int layer, int parity, int rows, const k::QsaScratch &sc) {
-  auto *out = const_cast<int32_t *>(selections(parity, layer));
-  const int32_t *sel = sc.sel, *sel_n = sc.sel_n;
-  q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), kSelWords), [=](sycl::item<2> it) {
-    const size_t r = it[0], w = it[1];
-    out[r * kSelWords + w] = w == 0 ? sel_n[r] : sel[r * k::kQsaTopBlocks + w - 1];
-  });
+int32_t *KvTier::step_selections(int parity) const {
+  return card_selected_ + static_cast<size_t>(parity) * selection_words(cache_.layers(), sizes_.step_rows);
+}
+
+void KvTier::keep_selection(int layer, int parity, int rows, k::QsaScratch &sc) const {
+  sc.sel = step_selections(parity) + selection_words(layer, rows);
+  sc.sel_n = sc.sel + static_cast<size_t>(rows) * k::kQsaTopBlocks;
 }
 
 void KvTier::step_done(int parity, std::span<const std::span<const int32_t>> row_pages) {
+  if (stage_ == Stage::reading) {
+    fab_.copy(0).wait();  // submitted a step ago, so it has landed; the next step writes its source again
+    start_worker();
+    ++stats_.skipped;
+    return;
+  }
   if (stage_ == Stage::picking) {
     {
       const std::lock_guard lock(mu_);
@@ -122,8 +131,13 @@ void KvTier::step_done(int parity, std::span<const std::span<const int32_t>> row
     land();
   }
   if (std::ranges::all_of(row_pages, [](const auto &pages) { return pages.empty(); })) return;
-  parity_ = parity;
   row_pages_.assign(row_pages.begin(), row_pages.end());
+  const size_t words = selection_words(cache_.layers(), static_cast<int>(row_pages_.size()));
+  fab_.copy(0).copy(selected_, step_selections(parity), words * sizeof(int32_t), false);
+  stage_ = Stage::reading;
+}
+
+void KvTier::start_worker() {
   stage_ = Stage::picking;
   {
     const std::lock_guard lock(mu_);
@@ -146,6 +160,10 @@ void KvTier::land() {
 }
 
 void KvTier::settle() {
+  if (stage_ == Stage::reading) {  // nothing is picked yet: the step's selections are not looked at
+    fab_.copy(0).wait();
+    stage_ = Stage::idle;
+  }
   if (stage_ == Stage::picking) {
     std::unique_lock lock(mu_);
     cv_.wait(lock, [&] { return picked_; });
@@ -193,13 +211,12 @@ void KvTier::work() {
 
 void KvTier::pick_fills() {
   const auto t0 = std::chrono::steady_clock::now();
-  const int layers = cache_.layers();
+  const int layers = cache_.layers(), rows = static_cast<int>(row_pages_.size());
   for (int l = 0; l < layers; ++l) {
-    const int32_t *sel = selections(parity_, l);
+    const int32_t *sel = selected_ + selection_words(l, rows), *sel_n = sel + static_cast<size_t>(rows) * k::kQsaTopBlocks;
     for (size_t r = 0; r < row_pages_.size(); ++r) {
       const std::span<const int32_t> pages = row_pages_[r];
-      const int32_t *row = sel + r * kSelWords;
-      for (const int32_t block : std::span(row + 1, static_cast<size_t>(pages.empty() ? 0 : row[0]))) {
+      for (const int32_t block : std::span(sel + r * k::kQsaTopBlocks, static_cast<size_t>(pages.empty() ? 0 : sel_n[r]))) {
         const auto page = static_cast<size_t>(block / k::kQsaPageBlocks);
         if (page >= pages.size()) break;  // the blocks ascend: the rest are in the pool
         cache_.touch(l, pages[page] * k::kQsaPageBlocks + block % k::kQsaPageBlocks);
