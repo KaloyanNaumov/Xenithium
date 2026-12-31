@@ -110,7 +110,8 @@ int cmd_slot_attn(int iters, int context) {
   xenithium::Fabric fab(loader, std::vector<size_t>{0}, false);
   const std::vector<int> contexts = context > 0 ? std::vector<int>{context} : std::vector<int>{256, 1024, 4096};
   constexpr int kPrefillRows = 64;
-  const int cap = *std::max_element(contexts.begin(), contexts.end()) + kPrefillRows + 1;
+  constexpr int kPrefillGap = 16;  // the correctness prefill call starts this far past the first context
+  const int cap = *std::max_element(contexts.begin(), contexts.end()) + kPrefillGap + kPrefillRows;
   const k::SlotAttnShape s{.q_heads = 16, .kv_heads = 8, .head_dim = 128, .capacity = cap, .eps = 1e-6f};
   std::mt19937 rng(17);
   Card card(fab, s, kPrefillRows, rng);
@@ -118,7 +119,7 @@ int cmd_slot_attn(int iters, int context) {
   {  // correctness: a decode step of every slot, then a prefill call on slot 0
     std::vector<int32_t> slot, pos, pf_slot(kPrefillRows, 0), pf_pos;
     for (int i = 0; i < kSlots; ++i) slot.push_back(i), pos.push_back(contexts.front() - 1 + i);
-    for (int i = 0; i < kPrefillRows; ++i) pf_pos.push_back(contexts.front() + 16 + i);
+    for (int i = 0; i < kPrefillRows; ++i) pf_pos.push_back(contexts.front() + kPrefillGap + i);
     const bool dec = card.check(slot, pos, random_qkv(kSlots, s, rng));
     const bool pf = card.check(pf_slot, pf_pos, random_qkv(kPrefillRows, s, rng));
     std::printf("slotattn correctness vs the host references (q, K, V, out): decode 8 rows %s, prefill %d rows %s\n", dec ? "bit-exact" : "DIFFERENT",
