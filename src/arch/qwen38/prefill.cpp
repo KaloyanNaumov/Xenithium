@@ -224,6 +224,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after) {
+  kv_return_old_pages(slot_);  // the prompt kernels read K / V in the pool only
   kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
   pf_run_ = std::make_unique<PfRun>();
   PfRun &R = *pf_run_;

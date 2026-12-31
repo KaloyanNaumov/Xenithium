@@ -3,6 +3,10 @@
 // (XEN_TEST_MODEL overrides the path; absent = those checks are skipped, not passed).
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <random>
+#include <set>
+#include <span>
 #include <stdexcept>
 #include <thread>
 #include <future>
@@ -42,6 +46,8 @@
 #include "xenithium/model/row_reader.hpp"
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/options.hpp"
+#include "xenithium/model/kv_block_cache.hpp"
+#include "xenithium/model/kv_host_pages.hpp"
 #include "xenithium/model/kv_pages.hpp"
 
 namespace fs = std::filesystem;
@@ -1387,6 +1393,105 @@ void mtp35_plan() {
   }
 }
 
+// index-only pages: a slot's old pages leave the pool for ids past it and come back (model/kv_pages.hpp), beside the host
+// pages that then hold them (model/kv_host_pages.hpp)
+void kv_index_only_pages() {
+  constexpr int kPool = 12;
+  m::KvPages p(2, 8, kPool, true);
+  m::KvHostPages host(2, 5);
+  expect(p.reserve(0, 6 * 64) && p.reserve(1, 4 * 64) && host.put(0, 2), "kv index-only: slot 0 holds 6 pages, slot 1 4; 2 host pages for slot 0");
+  std::vector<int32_t> ids;
+  for (const int32_t h : host.pages_of(0)) ids.push_back(kPool + h);
+  p.clear_dirty();
+  p.leave_pool(0, 0, ids);
+  expect(p.held_pages(0) == 6 && p.pool_pages_of(0) == 4 && p.free_tokens() == 4 * 64 && p.page(0, 0) == ids[0] && p.page(0, 1) == ids[1] && p.dirty_lo() == 0 && p.dirty_hi() == 2,
+         "kv index-only: 2 pages leave the pool: still held, their pool pages free, the entries dirty");
+  const std::span<const int32_t> more = host.grow(0, 3);
+  expect(more.size() == 3 && host.held_pages(0) == 5 && host.free_pages() == 0 && host.grow(0, 1).empty() && host.held_pages(0) == 5,
+         "kv index-only: the host pages grow behind the slot's, all or nothing");
+  bool refused = false;
+  try {
+    p.leave_pool(0, 0, ids);  // out already
+  } catch (const std::logic_error &) {
+    refused = true;
+  }
+  expect(refused && !p.share(1, 0, 1), "kv index-only: a page leaves once, and has no pool page to share");
+  expect(p.reserve(1, 8 * 64) && p.free_tokens() == 0 && !p.return_to_pool(0, 6) && p.page(0, 0) == ids[0], "kv index-only: no return without free pages (nothing changed)");
+  p.release(1);
+  expect(p.return_to_pool(0, 6) && p.pool_pages_of(0) == 6 && p.free_tokens() == 6 * 64, "kv index-only: back in the pool");
+  bool distinct = true;
+  std::vector<int> seen(kPool, 0);
+  for (int i = 0; i < 6; ++i) distinct &= seen.at(static_cast<size_t>(p.page(0, i)))++ == 0;
+  expect(distinct, "kv index-only: every page back is its own");
+  p.leave_pool(0, 0, ids);
+  p.trim(0, 64);
+  expect(p.held_pages(0) == 1 && p.pool_pages_of(0) == 0 && p.free_tokens() == kPool * 64, "kv index-only: a trim keeps the entry and frees pool pages only");
+  p.release(0);
+  const std::vector<int32_t> aside = p.set_aside(3);
+  expect(aside.size() == 3 && p.free_tokens() == (kPool - 3) * 64 && p.set_aside(kPool).empty(), "kv index-only: pages set aside leave the free list, all or nothing");
+}
+
+// The block cache (model/kv_block_cache.hpp) against a plain model of it: per layer the blocks with a place and the step
+// each was last read in; a fill takes a free place or the least recently read one's.
+void kv_block_cache() {
+  constexpr int kLayers = 3, kPages = 6, kPlaces = 20, kBlocks = kPages * m::KvBlockCache::kPageBlocks, kSteps = 400;
+  m::KvBlockCache cache(kLayers, kPages, kPlaces);
+  std::mt19937 rng(90210);
+  std::vector<std::map<int32_t, int>> last(kLayers);              // [layer] block -> the last step that read it
+  std::vector<std::map<int32_t, int32_t>> at(kLayers);            // [layer] place -> block, as the caller's entries say
+  bool places_ok = true, lru_ok = true, budget_ok = true, misses_ok = true;
+  size_t evictions = 0;
+  for (int step = 1; step <= kSteps; ++step) {
+    std::vector<std::set<int32_t>> read(kLayers), missed(kLayers);
+    for (int l = 0; l < kLayers; ++l)
+      for (int i = 0; i < 12; ++i) {
+        const auto b = static_cast<int32_t>(rng() % 3 ? rng() % 24 : rng() % kBlocks);  // some blocks are read often
+        cache.touch(l, b);
+        read[l].insert(b);
+        if (last[l].contains(b)) last[l][b] = step;
+        else missed[l].insert(b);
+      }
+    if (rng() % 5 == 0) {
+      cache.end_step();
+      continue;
+    }
+    const size_t most = 1 + rng() % 30;
+    const std::vector<m::KvBlockCache::Fill> fills = cache.take_fills(most);
+    budget_ok &= fills.size() <= most;
+    for (const auto &f : fills) {
+      auto &seen = last[static_cast<size_t>(f.layer)];
+      auto &entry = at[static_cast<size_t>(f.layer)];
+      misses_ok &= missed[static_cast<size_t>(f.layer)].erase(f.block) == 1;
+      if (f.evicted == m::KvBlockCache::kNone) {
+        lru_ok &= seen.size() < kPlaces && !entry.contains(f.place);
+      } else {
+        ++evictions;
+        const int oldest = std::ranges::min_element(seen, {}, [](const auto &x) { return x.second; })->second;
+        lru_ok &= seen.size() == kPlaces && entry[f.place] == f.evicted && seen[f.evicted] == oldest && oldest < step;
+        seen.erase(f.evicted);
+      }
+      entry[f.place] = f.block;
+      seen[f.block] = step;
+    }
+    if (step % 50 == 0) {  // a sequence ends: its host page is another's next
+      const int32_t page = static_cast<int32_t>(rng() % kPages);
+      cache.forget(std::span(&page, 1));
+      for (int l = 0; l < kLayers; ++l) {
+        std::erase_if(at[l], [&](const auto &x) { return x.second / m::KvBlockCache::kPageBlocks == page; });
+        std::erase_if(last[l], [&](const auto &x) { return x.first / m::KvBlockCache::kPageBlocks == page; });
+      }
+    }
+    for (int l = 0; l < kLayers; ++l)
+      for (int32_t b = 0; b < kBlocks; ++b) {
+        const int32_t place = cache.place_of(l, b);
+        places_ok &= place == m::KvBlockCache::kNone ? !last[l].contains(b) : at[l].contains(place) && at[l][place] == b;
+      }
+  }
+  expect(places_ok && cache.hits() > 0 && cache.misses() > 0, "kv block cache: every block's place == what its fills left, " + std::to_string(kSteps) + " steps");
+  expect(lru_ok && evictions > 100, "kv block cache: a fill takes a free place or the least recently read block's, never one of this step (" + std::to_string(evictions) + " evictions)");
+  expect(budget_ok && misses_ok, "kv block cache: fills are this step's missed blocks, once each, within the budget");
+}
+
 // the shared KV pool's host table (model/kv_pages.hpp)
 void kv_pages() {
   {  // fixed layout: the identity table, every page owned from the start, release keeps them
@@ -1895,6 +2000,8 @@ int main() {
     mtp35_plan();
     select_share();
     kv_pages();
+    kv_index_only_pages();
+    kv_block_cache();
     kv_lend();
     kv_lend_regions();
     seq_reader();

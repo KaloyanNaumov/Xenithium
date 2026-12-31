@@ -1,6 +1,7 @@
-// Xenithium · which pages of a host-memory pool hold a parked sequence's KV (the bookkeeping; the model owns the memory
-// and copies). A slot's sequence is there whole or not at all: put takes the pages of its first positions, drop returns
-// them. The host pool's pages have the VRAM pool's layout (model/kv_pages.hpp), so a move is a page copy.
+// Xenithium · which pages of a host-memory pool hold a sequence's KV (the bookkeeping; the model owns the memory and
+// copies). A slot's first positions are there, from position 0: put takes their pages, grow adds the next ones of a
+// sequence that goes on decoding with its old pages in host memory, drop returns them all. The host pool's pages have
+// the VRAM pool's layout (model/kv_pages.hpp), so a move is a page copy.
 #pragma once
 
 #include <cstdint>
@@ -32,6 +33,14 @@ class KvHostPages {
     h.assign(free_.rbegin(), free_.rbegin() + n);
     free_.resize(free_.size() - static_cast<size_t>(n));
     return true;
+  }
+  // n more pages behind the slot's; empty (nothing changed): fewer are free
+  [[nodiscard]] std::span<const int32_t> grow(int slot, int n) {
+    std::vector<int32_t> &h = held_.at(static_cast<size_t>(slot));
+    if (n > free_pages()) return {};
+    h.insert(h.end(), free_.rbegin(), free_.rbegin() + n);
+    free_.resize(free_.size() - static_cast<size_t>(n));
+    return std::span<const int32_t>(h).last(static_cast<size_t>(n));
   }
   void drop(int slot) {
     if (held_.empty()) return;  // no host pool

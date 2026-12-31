@@ -15,6 +15,7 @@
 // bit-identical, each card's attn == the one-card attn of its heads, same selection. Draft-tree steps
 // == chain steps of their paths, and qsa_kv_move (test_trees).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -2040,6 +2041,147 @@ void test_trees(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, const 
   for (auto &d : g.d) free_card(f, d);
 }
 
+// ---- index-only pages (QsaCache::tier) ----
+// The K / V of each slot's first old_pages[slot] pages leave their pool pages: half of the blocks to other places of
+// those pages (every block's place shuffled), the others to a host copy with its own page order. What a block left behind,
+// in the pool or in the host copy, is poison, so a read of the wrong memory cannot pass. Changes the rig's caches and
+// what restore() writes. Returns the blocks {in the pool, in host memory}.
+std::pair<size_t, size_t> move_old_pages(TreeRig &g, const std::array<int, kTreeSlots> &old_pages) {
+  constexpr int kB = k::kQsaPageBlocks;
+  std::mt19937 rng(4711);
+  const int first_page = static_cast<int>(g.table.size());
+  std::vector<int32_t> table = g.table, from;  // from[n]: the pool page index-only page n had
+  for (int slot = 0; slot < kTreeSlots; ++slot)
+    for (int i = 0; i < old_pages[static_cast<size_t>(slot)]; ++i) {
+      int32_t &entry = table[static_cast<size_t>(slot) * g.lp + i];
+      from.push_back(entry);
+      entry = first_page + static_cast<int32_t>(from.size()) - 1;
+    }
+  const size_t moved = from.size();
+  std::vector<int32_t> places, host_page(moved), blocks;
+  for (const int32_t p : from)
+    for (int b = 0; b < kB; ++b) places.push_back(p * kB + b);
+  std::shuffle(places.begin(), places.end(), rng);
+  std::iota(host_page.begin(), host_page.end(), 0);
+  std::shuffle(host_page.begin(), host_page.end(), rng);
+  size_t in_pool = 0;
+  for (size_t n = 0; n < moved; ++n)
+    for (int b = 0; b < kB; ++b) blocks.push_back(rng() % 2 ? places[in_pool++] : ~(host_page[n] * kB + b));
+
+  g.snap.clear();
+  for (int c = 0; c < static_cast<int>(g.d.size()); ++c) {
+    Card &d = g.d[static_cast<size_t>(c)];
+    k::QsaCache &cc = g.c[static_cast<size_t>(c)];
+    const auto &s = d.s;
+    auto keep = [&](void *live, const void *data, size_t bytes) {
+      void *copy = d.dev(*g.f, c, bytes);
+      d.q->memcpy(copy, data, bytes).wait();
+      g.snap.push_back({c, live, copy, bytes});
+    };
+    // one buffer's rows (row_bytes per token and kv head) to their new places; returns its host copy
+    auto split = [&](void *live, size_t row_bytes) {
+      const size_t block_rows = static_cast<size_t>(k::kQsaCompress / s.kv_ways()), page_rows = static_cast<size_t>(s.hkv()) * s.page_tokens();
+      const std::vector<uint8_t> was = rd(*d.q, static_cast<const uint8_t *>(live), g.table.size() * page_rows * row_bytes);
+      std::vector<uint8_t> pool = was, host(moved * page_rows * row_bytes, 0xA5);
+      for (const int32_t p : from) std::fill_n(pool.begin() + static_cast<std::ptrdiff_t>(p * page_rows * row_bytes), page_rows * row_bytes, uint8_t{0xA5});
+      auto at = [&](int place, int h) {
+        return ((static_cast<size_t>(place / kB) * s.hkv() + h) * s.page_tokens() + static_cast<size_t>(place % kB) * block_rows) * row_bytes;
+      };
+      for (size_t n = 0; n < blocks.size(); ++n)
+        for (int h = 0; h < s.hkv(); ++h) {
+          const int e = blocks[n], old_place = from[n / kB] * kB + static_cast<int>(n % kB);
+          uint8_t *to = e < 0 ? &host[at(~e, h)] : &pool[at(e, h)];
+          std::memcpy(to, &was[at(old_place, h)], block_rows * row_bytes);
+        }
+      keep(live, pool.data(), pool.size());
+      auto *pinned = static_cast<uint8_t *>(g.f->alloc_host(host.size()));
+      d.mem.push_back(pinned);
+      std::memcpy(pinned, host.data(), host.size());
+      return pinned;
+    };
+    cc.tier.first_page = first_page;
+    cc.tier.blocks = up(*g.f, c, blocks, d.mem);
+    cc.tier.host_k = split(cc.k, 256 * static_cast<size_t>(s.kv_elem()));
+    cc.tier.host_v = split(cc.v, static_cast<size_t>(s.v_row_bytes()));
+    if (k::qsa_kv_scaled(s.kv)) {
+      cc.tier.host_ks = reinterpret_cast<const float *>(split(cc.ks, sizeof(float)));
+      cc.tier.host_vs = reinterpret_cast<const float *>(split(cc.vs, static_cast<size_t>(s.v_scale_bytes())));
+    }
+    // the compressed keys: an index-only page's sit at its own id, past the pool's pages
+    const size_t page_keys = k::qsa_page_kc_elems(s);
+    std::vector<uint16_t> keys = rd(*d.q, reinterpret_cast<const uint16_t *>(cc.kc), g.table.size() * page_keys);
+    for (const int32_t p : from) {
+      const std::vector<uint16_t> page(keys.begin() + static_cast<std::ptrdiff_t>(p * page_keys), keys.begin() + static_cast<std::ptrdiff_t>((p + 1) * page_keys));
+      keys.insert(keys.end(), page.begin(), page.end());
+    }
+    cc.kc = static_cast<bf16 *>(d.dev(*g.f, c, keys.size() * 2));
+    keep(cc.kc, keys.data(), keys.size() * 2);
+    const size_t ring_values = static_cast<size_t>(kTreeSlots) * k::kQsaRing * 128;
+    keep(cc.ring, cc.ring, ring_values * 2);
+    cc.pages = up(*g.f, c, table, d.mem);
+  }
+  g.table = table;
+  return {in_pool, blocks.size() - in_pool};
+}
+
+// Steps over index-only pages == the same steps with every page in the pool, bit for bit: chains, trees and mixed segments
+// of slots with different shares of old pages.
+void test_tier(xenithium::Fabric &f, int C, const Model &m, k::QsaKv kv, const char *tag, bool split = false) {
+  TreeRig g = make_tree_rig(f, C, m, kv, split);
+  const int far = 16400, near = 3000;  // slots 0, 1 / slots 2, 3
+  const auto &shapes = tree_shapes();
+  struct Case {
+    std::vector<TreeSeg> segs;
+    int code = 0;
+    bool tree = false;
+  };
+  const std::vector<Case> cases = {
+      {{{0, far + 1, 1}}},
+      {{{1, far + 2, 4}}},
+      {{{2, near + 3, 4}}},
+      {{{3, near, 8, shapes[1]}}, 0, true},
+      {{{0, far + 3, 13, shapes[4]}}, 0, true},
+      {{{0, far, 4}, {2, near + 1, 4}, {1, far + 3, 4}, {3, near + 2, 4}}, 4},
+      {{{2, near + 3, 8, shapes[2]}, {0, far + 2, 8, shapes[0]}, {1, far, 1}, {3, near + 1, 1}}, k::seg_het(8, 2, 4), true}};
+  auto run_all = [&] {
+    std::vector<TreeOut> outs;
+    uint32_t seed = 81000;
+    for (const Case &cs : cases) {
+      XRows x;
+      for (const TreeSeg &sg : cs.segs)
+        for (int j = 0; j < sg.n; ++j) x.push_back(row_x(g.d[0].s.hidden, ++seed));
+      restore(g);
+      outs.push_back(tree_step(g, cs.segs, cs.code, x, cs.tree));
+    }
+    return outs;
+  };
+  restore(g);
+  const std::vector<TreeOut> want = run_all();
+  restore(g);
+  const auto [in_pool, in_host] = move_old_pages(g, {250, 120, 44, 20});
+  const std::vector<TreeOut> got = run_all();
+  size_t rows = 0, equal = 0;
+  for (size_t i = 0; i < cases.size(); ++i) {
+    int n = 0;
+    for (const TreeSeg &sg : cases[i].segs) n += sg.n;
+    for (int r = 0; r < n; ++r) ++rows, equal += same_row(g, got[i], r, want[i], r);
+  }
+  const std::string who = std::string(tag) + ", " + kv_name(kv) + " KV, " + std::to_string(C) + (C == 1 ? " card" : " cards");
+  expect(in_pool > 0 && in_host > 0 && equal == rows,
+         who + ": index-only pages (" + std::to_string(in_pool) + " blocks in the pool, " + std::to_string(in_host) + " in host memory) == every page in the pool: " +
+             std::to_string(equal) + " / " + std::to_string(rows) + " rows");
+  g.c[0].tier.blocks = nullptr;
+  bool refused = false;
+  try {
+    k::qsa_decode(*g.d[0].q, g.d[0].s, 1, g.d[0].x, g.d[0].w, g.c[0], g.d[0].rope, k::QsaStep{g.rec[0], 64, k::kSegRec}, g.d[0].sc, C > 1 ? &g.d[0].wire : nullptr, 0,
+                  g.d[0].out);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  expect(refused, who + ": index-only pages without block entries are refused");
+  for (auto &d : g.d) free_card(f, d);
+}
+
 // The refusals: qsa_store and over-long / tkc-less tree steps, malformed moves (one card).
 // The index keys split by blocks == replicated on `C` cards, bit for bit: the block scores, the selection, attn and out of
 // chain, multi-segment and tree steps from the same random caches (a third of the keys tied), and of the step after each
@@ -2483,6 +2625,21 @@ int main() {
       test_tree_refusals(f, model);
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
       if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
+    }
+    if (section("tier")) {  // index-only pages: K / V of old blocks anywhere in the pool or in host memory
+      const Model m8 = make_model(2048, 31, 16);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) {
+        test_tier(f, 1, model, kv, "tier");
+        test_tier(f, 1, m8, kv, "tier, group 8");
+      }
+      if (f.size() > 1) test_tier(f, 2, model, k::QsaKv::i8v4, "tier");
+      if (loader.size() >= 4) {
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) {
+          test_tier(f4, 4, model, kv, "tier");
+          test_tier(f4, 4, model, kv, "tier, KV split by tokens", true);
+        }
+      }
     }
     if (f.size() > 1 && section("cards")) {
       test_cards(f, model, k::QsaKv::i8, "int8 KV");

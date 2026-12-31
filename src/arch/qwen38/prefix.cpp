@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kv_tier.hpp"
 #include "model_internal.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
@@ -146,11 +147,14 @@ void Model::snap_fork(int dst, int src, int id) {
   if (dst == src || dst < 0 || src < 0 || dst >= slots() || src >= slots()) throw std::invalid_argument("qwen38 model: a fork takes two slots");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
   const int n = model::KvPages::pages_for(snaps_[static_cast<size_t>(id)].pos);
-  const bool from_host = kv_host_.held_pages(src) > 0;
+  const bool from_host = kv_host_held_tokens(src) > 0;
   if ((from_host ? kv_host_.held_pages(src) : kvp_.held_pages(src)) < n || kvp_.held_pages(dst) < n)
     throw std::logic_error("qwen38 model: a fork needs the snapshot's pages on both slots");
-  if (from_host) kv_copy(KvPlace::host, kv_host_.pages_of(src).first(static_cast<size_t>(n)), KvPlace::pool, pool_pages_of(dst, n));
-  else kv_copy(KvPlace::pool, pool_pages_of(src, n), KvPlace::pool, pool_pages_of(dst, n));
+  // the source's first pages may be in host memory (a parked sequence: all of them), the rest in the pool
+  const int host_n = std::min(n, kv_host_.held_pages(src));
+  const std::vector<int32_t> from = pool_pages_of(src, from_host ? 0 : n), to = pool_pages_of(dst, n);
+  if (host_n > 0) kv_copy(KvPlace::host, kv_host_.pages_of(src).first(static_cast<size_t>(host_n)), KvPlace::pool, std::span(to).first(static_cast<size_t>(host_n)));
+  if (host_n < n) kv_copy(KvPlace::pool, std::span(from).subspan(static_cast<size_t>(host_n)), KvPlace::pool, std::span(to).subspan(static_cast<size_t>(host_n)));
   snap_restore(dst, id);
 }
 
@@ -179,15 +183,15 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {
 
 void Model::kv_host_alloc() {
   if (opt_.kv_host_gib <= 0 || snap_cap_ <= 0 || !kvp_.shared()) return;
-  double page_bytes = 0, snapshots_bytes = 0;  // over every card
-  for (int c = 0; c < nc_; ++c) {
-    for (const k::KvPageBuf &b : kv_page_bufs(c)) page_bytes += static_cast<double>(b.page_bytes);
+  const double page_bytes = kv_page_bytes_all();
+  double snapshots_bytes = 0;  // over every card
+  for (int c = 0; c < nc_; ++c)
     snapshots_bytes += static_cast<double>(snap_cap_) * static_cast<double>(snap_bytes(c));  // pinned later, on first use
-  }
   double bytes = opt_.kv_host_gib * kGiB;
   if (const util::HostMem hm = util::host_mem(); hm.ok)  // the plan's cut (memory/fit.cpp): the process's own RAM still grows after the load
     bytes = std::min(bytes, static_cast<double>(hm.available) - (util::kHostKeepGib + util::kLoadHostOverheadGib) * kGiB - snapshots_bytes);
-  const double all_slots = static_cast<double>(opt_.slots) * kvp_.slot_pages();
+  double all_slots = static_cast<double>(opt_.slots) * kvp_.slot_pages();
+  if (opt_.kv_tier.on()) all_slots = std::min(all_slots, static_cast<double>(kv_index_pages_));  // an index-only id for every host page
   const int pages = static_cast<int>(std::clamp(bytes / page_bytes, 0.0, all_slots));
   if (pages > 0) {
     for (int c = 0; c < nc_; ++c)
@@ -227,8 +231,12 @@ bool Model::kv_move_out(int slot, int64_t tokens) {
   const int n = model::KvPages::pages_for(tokens);
   if (kvp_.held_pages(slot) < n) throw std::logic_error("qwen38 model: slot " + std::to_string(slot) + " holds no pages for the " + std::to_string(tokens) + " tokens to move out");
   if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a move to host memory with the slot's prefill call pending");
-  if (!kv_host_.put(slot, n)) return false;
-  kv_copy(KvPlace::pool, pool_pages_of(slot, n), KvPlace::host, kv_host_.pages_of(slot));
+  const int old = kv_old_pages_[static_cast<size_t>(slot)];  // there already
+  if (n - old > kv_host_.free_pages()) return false;
+  if (old > 0) kv_tier_->forget(kv_host_.pages_of(slot));  // a parked sequence takes no part in the block cache
+  kv_old_pages_[static_cast<size_t>(slot)] = 0;
+  const std::vector<int32_t> pages = pool_pages_of(slot, n);
+  if (n > old) kv_copy(KvPlace::pool, std::span(pages).subspan(static_cast<size_t>(old)), KvPlace::host, kv_host_.grow(slot, n - old));
   kvp_.release(slot);
   return true;
 }
@@ -251,8 +259,103 @@ bool Model::live_ok(int slot) const {
 
 void Model::kv_trim(int slot, int64_t tokens) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  kv_return_old_pages(slot);
   kvp_.trim(slot, tokens);
   kv_upload();
+}
+
+// ---- running sequences with old pages in host memory (ModelOptions::kv_tier; kv_tier.hpp) ----
+
+double Model::kv_page_bytes_all() const {
+  double bytes = 0;
+  for (int c = 0; c < nc_; ++c) bytes += static_cast<double>(kv_page_bytes(c));
+  return bytes;
+}
+
+void Model::kv_tier_setup() {
+  if (!opt_.kv_tier.on()) return;
+  if (kv_host_.pages() == 0)
+    throw std::invalid_argument("qwen38 model: decoding from host memory (" + std::to_string(opt_.kv_tier.cache_tokens) +
+                                " tokens of block copies) needs a host pool: set kv_host_gib, a prefix cache and a shared KV pool");
+  if (mtp_) throw std::invalid_argument("qwen38 model: decoding from host memory needs a drafter without KV pages (DFlash), not the MTP layer");
+  std::vector<int32_t> cache_pages = kvp_.set_aside(model::KvPages::pages_for(opt_.kv_tier.cache_tokens));
+  if (cache_pages.empty())
+    throw std::runtime_error("qwen38 model: the KV pool (" + std::to_string(kvp_.pool_tokens()) + " tokens) has no room for " +
+                             std::to_string(opt_.kv_tier.cache_tokens) + " tokens of block copies");
+  std::vector<KvTier::CardLayers> cards;
+  for (int c = 0; c < nc_; ++c) {
+    KvTier::CardLayers card{.shape = qs_.shape_of(c), .caches = {}, .host = {}};
+    size_t buf = 0;  // of kv_host_bufs_, in kv_page_bufs' order
+    for (int l : qs_.layers) {
+      k::QsaCache &cc = cards_[static_cast<size_t>(c)]->qc[static_cast<size_t>(l)];
+      card.caches.push_back(&cc);
+      k::KvBlockBufs host;
+      const size_t kv_bufs = cc.ks && cc.vs ? 4 : 2;
+      for (size_t b = 0; b < kv_bufs; ++b) host.base[b] = static_cast<uint8_t *>(kv_host_bufs_[c][buf++].base);
+      ++buf;  // the compressed keys
+      card.host.push_back(host);
+    }
+    cards.push_back(std::move(card));
+  }
+  kv_tier_ = std::make_unique<KvTier>(fab_, std::move(cards), KvTier::Sizes{.pool_pages = kvp_.pool_pages(), .host_pages = kv_host_.pages(), .step_rows = Head::kRows},
+                                      std::move(cache_pages));
+}
+
+void Model::kv_host_drop(int slot) {
+  int &old = kv_old_pages_[static_cast<size_t>(slot)];
+  if (old > 0) kv_tier_->forget(kv_host_.pages_of(slot));
+  old = 0;
+  kv_host_.drop(slot);
+}
+
+void Model::kv_move_old_pages(int slot) {
+  constexpr int kLeastPages = 16;  // 1,024 tokens at a time
+  if (!kv_tier_) return;
+  int &old = kv_old_pages_[static_cast<size_t>(slot)];
+  const int64_t behind = seqs_[static_cast<size_t>(slot)].pos - opt_.kv_tier.window_tokens;
+  const int n = std::min(static_cast<int>(std::max<int64_t>(behind, 0) / model::KvPages::kPageTokens) - old, kv_host_.free_pages());
+  if (n < kLeastPages) return;
+  kv_tier_->settle();  // the round under way reads the slot's list of host pages
+  const std::span<const int32_t> host = kv_host_.grow(slot, n);
+  const std::vector<int32_t> pages = pool_pages_of(slot, old + n), from(pages.begin() + old, pages.end());
+  kv_copy(KvPlace::pool, from, KvPlace::host, host);
+  std::vector<int32_t> ids;
+  for (const int32_t h : host) ids.push_back(kv_tier_->index_page(h));
+  std::vector<int32_t> pairs = from;
+  pairs.insert(pairs.end(), ids.begin(), ids.end());
+  for (int c = 0; c < nc_; ++c) {  // the compressed keys stay in VRAM, under the new ids
+    auto &q = fab_.compute(c);
+    q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4).wait();
+    std::vector<k::KvPageBuf> keys;
+    for (int l : qs_.layers) keys.push_back({cards_[static_cast<size_t>(c)]->qc[static_cast<size_t>(l)].kc, k::qsa_page_kc_elems(qs_.shape_of(c)) * 2});
+    k::kv_copy_pages(q, keys, fork_pages_[c], fork_pages_[c] + n, n);
+  }
+  for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
+  kvp_.leave_pool(slot, old, ids);
+  kv_upload();
+  old += n;
+}
+
+void Model::kv_return_old_pages(int slot) {
+  int &old = kv_old_pages_[static_cast<size_t>(slot)];
+  if (old == 0) return;
+  if (!kvp_.return_to_pool(slot, old))
+    throw std::runtime_error("qwen38 model: the KV pool has no room for the " + std::to_string(old * model::KvPages::kPageTokens) + " old tokens of slot " +
+                             std::to_string(slot) + " (" + std::to_string(kvp_.free_tokens()) + " free)");
+  kv_copy(KvPlace::host, kv_host_.pages_of(slot), KvPlace::pool, pool_pages_of(slot, old));
+  kv_upload();
+  kv_host_drop(slot);
+}
+
+void Model::kv_tier_step_done(std::span<const SeqRows> segs, int rows) {
+  if (!kv_tier_) return;
+  std::vector<std::span<const int32_t>> row_pages;
+  row_pages.reserve(static_cast<size_t>(rows));
+  for (const SeqRows &g : segs) {
+    const int old = kv_old_pages_[static_cast<size_t>(g.slot)];
+    row_pages.insert(row_pages.end(), static_cast<size_t>(g.rows), old > 0 ? kv_host_.pages_of(g.slot).first(static_cast<size_t>(old)) : std::span<const int32_t>{});
+  }
+  kv_tier_->step_done(step_parity_ ^ 1, row_pages);  // (the step flipped the parity it was recorded with)
 }
 
 }  // namespace xenithium::arch::qwen38

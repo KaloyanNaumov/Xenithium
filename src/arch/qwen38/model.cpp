@@ -31,6 +31,7 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "xenithium/util/host_mem.hpp"
+#include "kv_tier.hpp"
 #include "model_internal.hpp"
 #include "steer.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
@@ -1054,6 +1055,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     snap_cap_ = std::min(snap_cap_, util::snap_capacity(opt.snap_gib, one));
   }
   kv_host_alloc();
+  kv_tier_setup();
   if (opt.verify_experts) ls_.blob_mismatches = experts_->verify();
   const int per = experts_->per_card();
   if (per != dims.expert_table_entries)
@@ -1131,6 +1133,14 @@ Model::~Model() {
                  xc_->used(), xc_->slots(), static_cast<long long>(xc_st_.moves), static_cast<long long>(xc_st_.rounds), static_cast<long long>(xc_st_.deferred),
                  static_cast<long long>(xc_st_.released), xc_st_.host_ms);
   }
+  if (kv_tier_) {
+    const KvTier::Stats st = kv_tier_->stats();
+    std::fprintf(stderr, "qwen38: KV tier: %llu old blocks read from VRAM, %llu from host memory (%.2f %%); %llu copied in %llu rounds, %llu steps not looked at, "
+                 "%.2f ms of worker time a round\n", static_cast<unsigned long long>(st.hits), static_cast<unsigned long long>(st.misses),
+                 100.0 * static_cast<double>(st.misses) / static_cast<double>(std::max<uint64_t>(st.hits + st.misses, 1)), static_cast<unsigned long long>(st.fills),
+                 static_cast<unsigned long long>(st.rounds), static_cast<unsigned long long>(st.skipped), st.worker_ms / static_cast<double>(std::max<uint64_t>(st.rounds, 1)));
+    kv_tier_.reset();
+  }
   for (int c = 0; c < kMaxCards; ++c) {
     for (void *p : x_spare_mem_[c]) fab_.release(p);
     if (x_upd_[c]) fab_.release(x_upd_[c]);
@@ -1201,7 +1211,7 @@ void Model::begin_sequence() {
   sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
-  kv_host_.drop(slot_);
+  kv_host_drop(slot_);
 }
 
 // The prompt's cold-expert stage on card c (MoeRowsScratch::stage): z.stage_blobs blobs of the card's z.blob, the
@@ -1490,7 +1500,7 @@ Model::LendStats Model::lend_stats() const {
 void Model::kv_release(int slot) {
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
   kvp_.release(slot);
-  kv_host_.drop(slot);
+  kv_host_drop(slot);
 }
 
 void Model::kv_need(int slot, int64_t tokens) {
@@ -1542,8 +1552,10 @@ memory::PoolAfterExpertsPages Model::kv_pool_pages_for(const std::vector<double>
 // table, for pool_pages pages per card (the fixed layout: its identity pages, unchanged).
 void Model::kv_pool_alloc(int pool_pages) {
   const int slot_pages = static_cast<int>(cap_ / k::kQsaPage);
+  kv_old_pages_.assign(static_cast<size_t>(opt_.slots), 0);
   if (kvp_.shared() && pool_pages != kvp_.pool_pages()) kvp_ = model::KvPages(opt_.slots, slot_pages, pool_pages, true, opt_.kv_pool_scramble);
   const size_t PP = static_cast<size_t>(kvp_.pool_pages());
+  if (opt_.kv_tier.on()) kv_index_pages_ = static_cast<int>(opt_.kv_host_gib * kGiB / kv_page_bytes_all());
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     auto dev = [&](size_t bytes, std::vector<void *> &mem) {
@@ -1560,7 +1572,7 @@ void Model::kv_pool_alloc(int pool_pages) {
       cc.v = static_cast<uint8_t *>(dev(PP * k::qsa_page_v_bytes(s) + area * s.v_row_bytes(), mem));
       cc.ks = static_cast<float *>(dev((PP * k::qsa_page_scale_floats(s) + area) * 4, mem));
       cc.vs = static_cast<float *>(dev((PP * k::qsa_page_vscale_floats(s) + area * s.v_scale_bytes() / 4) * 4, mem));
-      cc.kc = static_cast<bf16 *>(dev(PP * k::qsa_page_kc_elems(s) * 2, mem));
+      cc.kc = static_cast<bf16 *>(dev((PP + static_cast<size_t>(kv_index_pages_)) * k::qsa_page_kc_elems(s) * 2, mem));
       cc.tree_row0 = area ? static_cast<int>(PP * s.hkv() * s.page_tokens()) : -1;
     };
     Card &K = *cards_[static_cast<size_t>(c)];
@@ -1619,6 +1631,8 @@ void Model::commit_rows(const std::vector<int> &n) {
     if (n[i] < 1 || n[i] > sq.run_rows) throw std::invalid_argument("qwen38 model: commit takes 1..rows of the verify");
     if (sq.run_tree && n[i] > 1) throw std::logic_error("qwen38 model: a tree segment kept past its root needs its path (commit_batch(n, paths))");
   }
+  if (kv_tier_)
+    for (const int slot : batch_slots_) kv_move_old_pages(slot);
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
     sq.path = 0, sq.run_tree = false;  // (commit_batch(n, paths) sets the path after this)
@@ -1856,6 +1870,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
   cache_tick();     // the decode expert cache's next stage (the same boundary)
+  kv_tier_step_done(segs, rows);
   if (xs_on_) {     // XEN_EXPERT_STATS: the reads histogram classed every few steps
     ++xs_pending_steps_;
     xs_pending_rows_ += static_cast<uint64_t>(rows);
@@ -2180,6 +2195,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           qsc.sel_parity = pair_parity_;
         }
         const auto e = k::qsa_decode(q, qs_.shape_of(c), rows, K.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, qst, qsc, pair_wire, pair_parity_, K.ya);
+        if (kv_tier_ && c == 0 && !qst.every) kv_tier_->record_selection(q, qsa_ord_[static_cast<size_t>(l)], step_parity_, rows, qsc);
         mark(c, StepProfile::qsa, e.qkv, e.reduce);
         dec_stamp(c, StepProfile::qsa);
       } else {

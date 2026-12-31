@@ -760,14 +760,20 @@ namespace {
 // its running state is the row's final one and goes straight to the pair, in merge_send's message layout: an own
 // head's (o, max, sum) to sc.pend, a partner's head's to its inbox slot (sc.pair, sc.pair_parity). No partials are
 // stored and no fold is launched; pair_combine follows.
-template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT>
+template <QsaKv KV, int G, int TPW, bool TREE, bool SPLIT, bool TIER>
 class QsaAttnK;
+// the bytes from a pool buffer to its host copy: one base serves both in a kernel
+int64_t far_bytes(const void *host, const void *pool) {
+  return static_cast<int64_t>(reinterpret_cast<intptr_t>(host) - reinterpret_cast<intptr_t>(pool));
+}
 
 // TPW tiles per work-group, walked in order with an online softmax (one partial per TPW tiles:
 // the merge reads ceil(tiles / TPW) partials). TPW 1 is the decode's shape and its bits (alpha = 0, beta = 1 exactly).
 // TREE: a tree row's counts from its virtual position, its path's tokens >= p0 at its ancestors'
 // row slots (decode only: TPW 1).
-template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false>
+// TIER: a page may be index-only (QsaTier): its block's entry names the pool or the host row, read in place. A token
+// row in host memory is carried as ~row.
+template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false, bool TIER = false>
 sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc) {
   constexpr bool I8 = KV != QsaKv::bf16;  // int8 K codes (V int8 or int4) + per-token scales
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
@@ -799,9 +805,13 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qb = sc.q;
   float *part = sc.part;
+  [[maybe_unused]] const QsaTier tier = c.tier;
+  const int64_t far_k = TIER ? far_bytes(tier.host_k, c.k) : 0, far_v = TIER ? far_bytes(tier.host_v, c.v) : 0;
+  [[maybe_unused]] const int64_t far_vs = TIER ? far_bytes(tier.host_vs, c.vs) : 0;
+  static_assert(!TIER || TPW == 1, "index-only pages are read by decode steps");
   static_assert(!TREE || TPW == 1, "tree rows run in decode steps (one tile per work-group)");
   static_assert(!kWhole || kQsaSplitSel <= TPW * kTile, "kWhole: one work-group holds the half's tiles");
-  return q.parallel_for<QsaAttnK<KV, G, TPW, TREE, SPLIT>>(
+  return q.parallel_for<QsaAttnK<KV, G, TPW, TREE, SPLIT, TIER>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kI}, {1, 1, kI}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -824,6 +834,36 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         // sum 0, o 0: the partner's combine waits for them)
         if (!kWhole && tg * TPW * kTile >= ntok) return;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
+        // position tok's row in k / v / ks / vs (this kv head's)
+        auto row_of = [&](int tok) SYCL_ESIMD_FUNCTION {
+          constexpr int kWays = SPLIT ? 2 : 1;
+          int page = pages[tok / kQsaPage], at = tok % kQsaPage;
+          bool in_host = false;
+          if constexpr (TIER) {
+            if (page >= tier.first_page) {
+              const int e = tier.blocks[static_cast<size_t>(page - tier.first_page) * kQsaPageBlocks + at / kQsaCompress];
+              in_host = e < 0;
+              const int place = in_host ? ~e : e;
+              page = place / kQsaPageBlocks;
+              at = place % kQsaPageBlocks * kQsaCompress + at % kQsaCompress;
+            }
+          }
+          const int row = (page * hkv + kvh) * (kQsaPage / kWays) + at / kWays;
+          return in_host ? ~row : row;
+        };
+        auto scale_at = [&](const float *pool, const float *host, int row) SYCL_ESIMD_FUNCTION {
+          if constexpr (TIER) {
+            if (row < 0) return host[~row];
+          }
+          return pool[row];
+        };
+        // the codes of a row of K or V (not int4 V's); far: the buffer's distance to its host copy
+        auto codes_at = [&](const uint8_t *pool, int64_t far, int row) SYCL_ESIMD_FUNCTION {
+          if constexpr (TIER) {
+            if (row < 0) return pool + far + static_cast<size_t>(~row) * (kD * kE);
+          }
+          return pool + static_cast<size_t>(row) * (kD * kE);
+        };
         // the DPAS split: 12 heads = 8 + 4 rows; 8 heads (Qwen4: 16 q / 2 kv) = one 8-row call; 6 heads (TP4) = one 8-row
         // call, rows 6-7 zero (a DPAS row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
         static_assert(G == 12 || G == 8 || G == 6, "attention DPAS split: 8 + 4 heads, 8, or 6 in 8 rows");
@@ -870,18 +910,18 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
               if (TREE && tr.tree && tok >= p0)  // a tree row's path: its ancestor's row in the step area
                 slot = tree_row0 + ((r - srw.j) + anc_row(tr.anc, tok - p0)) * hkv + kvh;
               else
-                slot = (pages[tok / kQsaPage] * hkv + kvh) * (kQsaPage / 2) + (tok % kQsaPage) / 2;
+                slot = row_of(tok);
             } else {
               int tok = every                       ? lt
                         : lt < nsel * kQsaCompress ? sel[r * kQsaTopBlocks + lt / kQsaCompress] * kQsaCompress + (lt % kQsaCompress)
                                                    : nblk * kQsaCompress + (lt - nsel * kQsaCompress);
               if constexpr (TREE) tok = tok >= p0 ? p0 + anc_row(tr.anc, tok - p0) : tok;  // the path's row slot
-              slot = (pages[tok / kQsaPage] * hkv + kvh) * kQsaPage + (tok % kQsaPage);
+              slot = row_of(tok);
             }
             sl[j] = slot;
             if constexpr (I8) {
-              kss[j] = ksp[slot];
-              if constexpr (!V4) vss[j] = vsp[slot];  // int8-v4: per 16-dim slot, applied per item in P V
+              kss[j] = scale_at(ksp, tier.host_ks, slot);
+              if constexpr (!V4) vss[j] = scale_at(vsp, tier.host_vs, slot);  // int8-v4: per 16-dim slot, applied per item in P V
             }
           }
           esimd::slm_block_store<int32_t, kPer>(so(kTokOff + i * kPer), sl);
@@ -890,8 +930,8 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         }
         esimd::barrier();
         // int8 codes widen to bf16 exactly (|code| <= 127 has <= 7 significant bits)
-        auto row16b = [&](const uint8_t *base, int slot) SYCL_ESIMD_FUNCTION {
-          const uint8_t *src = base + (static_cast<size_t>(slot) * kD + i * 16) * kE;
+        auto row16b = [&](const uint8_t *base, int64_t far, int slot) SYCL_ESIMD_FUNCTION {
+          const uint8_t *src = codes_at(base, far, slot) + i * 16 * kE;
           esimd::simd<bf16, 16> v;
           if constexpr (I8) {
             esimd::simd<uint8_t, 16> raw = esimd::block_load<uint8_t, 16>(src);
@@ -905,30 +945,42 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         };
         // 16 tokens' rows (this item's 16 dims each) as B operand values: int8 codes widen as one
         // 256-element batch (exact)
-        auto tile16 = [&](const uint8_t *base, esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
+        auto tile16 = [&](const uint8_t *base, int64_t far, esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
           esimd::simd<bf16, 256> out;
           if constexpr (I8) {
             esimd::simd<uint8_t, 256> raw;
 #pragma unroll
             for (int tl = 0; tl < 16; ++tl)
-              raw.template select<16, 1>(tl * 16) = esimd::block_load<uint8_t, 16>(base + static_cast<size_t>(sl[tl]) * kD + i * 16);
+              raw.template select<16, 1>(tl * 16) = esimd::block_load<uint8_t, 16>(codes_at(base, far, sl[tl]) + i * 16);
             esimd::simd<int8_t, 256> sb = raw.template bit_cast_view<int8_t>();
             const esimd::simd<float, 256> f = sb;
             out = f;
           } else {
 #pragma unroll
-            for (int tl = 0; tl < 16; ++tl) out.template select<16, 1>(tl * 16) = row16b(base, sl[tl]);
+            for (int tl = 0; tl < 16; ++tl) out.template select<16, 1>(tl * 16) = row16b(base, far, sl[tl]);
           }
           return out;
+        };
+        // 16 rows' byte offsets in a buffer of row_bytes a row (+ add); a host row's reach past the pool's 4 GiB
+        using Offset = std::conditional_t<TIER, int64_t, uint32_t>;
+        auto offsets_at = [&](esimd::simd<int32_t, 16> row, int row_bytes, int add, [[maybe_unused]] int64_t far) SYCL_ESIMD_FUNCTION {
+          if constexpr (TIER) {
+            const esimd::simd<int32_t, 16> at = row ^ (row >> 31);  // ~row where it is negative
+            esimd::simd<int64_t, 16> to_host(0);
+            to_host.merge(esimd::simd<int64_t, 16>(far), row < 0);
+            return esimd::simd<int64_t, 16>(esimd::simd<int64_t, 16>(at) * static_cast<int64_t>(row_bytes) + static_cast<int64_t>(add) + to_host);
+          } else {
+            return esimd::simd<uint32_t, 16>(esimd::simd<uint32_t, 16>(row) * static_cast<uint32_t>(row_bytes) + static_cast<uint32_t>(add));
+          }
         };
         // V's tile: int4 codes (V4) = 8 bytes of this item's 16 dims per token, one 32-dword gather; nibbles widen
         // exactly (|code| <= 7) to the same [token][dim] order as tile16's
         auto tile16v = [&](esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
           if constexpr (V4) {
-            esimd::simd<uint32_t, 32> off;
-            const esimd::simd<uint32_t, 16> rb = esimd::simd<uint32_t, 16>(sl) * static_cast<uint32_t>(kD / 2) + static_cast<uint32_t>(i * 8);
+            const auto rb = offsets_at(sl, kD / 2, i * 8, far_v);
+            esimd::simd<Offset, 32> off;
             off.template select<16, 2>(0) = rb;
-            off.template select<16, 2>(1) = rb + 4u;
+            off.template select<16, 2>(1) = rb + Offset(4);
             esimd::simd<uint32_t, 32> raw = esimd::gather<uint32_t, 32>(reinterpret_cast<const uint32_t *>(vp), off);
             const esimd::simd<int8_t, 128> sb = raw.template bit_cast_view<int8_t>();
             const esimd::simd<int32_t, 128> w = sb;  // sign-extended bytes
@@ -939,7 +991,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
             out.template select<128, 2>(1) = esimd::simd<bf16, 128>(hi);
             return out;
           } else {
-            return tile16(vp, sl);
+            return tile16(vp, far_v, sl);
           }
         };
         const float kmul = 1.f / 16.f;  // 1 / sqrt(256)
@@ -1016,7 +1068,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
             esimd::simd<uint8_t, 16 * 64> lines;  // [token][64 dims]
 #pragma unroll
             for (int tl = 0; tl < 16; ++tl)
-              lines.template select<64, 1>(tl * 64) = esimd::block_load<uint8_t, 64>(kp + static_cast<size_t>(sl[tl]) * kD + dq * 64);
+              lines.template select<64, 1>(tl * 64) = esimd::block_load<uint8_t, 64>(codes_at(kp, far_k, sl[tl]) + dq * 64);
             [[maybe_unused]] esimd::simd<float, 128> c8(0.f);  // kChain: the quarter's sums over its four dim groups
             [[maybe_unused]] esimd::simd<float, 64> c4(0.f);
 #pragma unroll
@@ -1047,7 +1099,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           for (int sub = 0; sub < kSubs; ++sub) {
             if (sub * 16 >= nt) break;
             const esimd::simd<int32_t, 16> sl = esimd::slm_block_load<int32_t, 16>(so(kTokOff + sub * 16));
-            esimd::slm_block_store<float, G * 16>(so(kSpOff + i * G * 16), partial(tile16(kp, sl), q_group(0)));
+            esimd::slm_block_store<float, G * 16>(so(kSpOff + i * G * 16), partial(tile16(kp, far_k, sl), q_group(0)));
             esimd::barrier();
             sum_scores(sub, kSpOff);
             esimd::barrier();
@@ -1115,7 +1167,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
             static_assert(kQsaV4Group % 16 == 0 && kQsaV4Scales % 2 == 0, "an item's 16 dims in one group; scales in dword pairs");
             constexpr int kIg = kQsaV4Group / 16;  // items per group
             const int gi = i / kIg;
-            const esimd::simd<uint32_t, 16> so4 = (esimd::simd<uint32_t, 16>(sl) * static_cast<uint32_t>(kQsaV4Scales / 2) + static_cast<uint32_t>(gi / 2)) * 4u;
+            const auto so4 = offsets_at(sl, kQsaV4Scales / 2 * 4, gi / 2 * 4, far_vs);
             const esimd::simd<uint32_t, 16> dw = esimd::gather<uint32_t, 16>(reinterpret_cast<const uint32_t *>(vsp), so4);
             esimd::simd<uint32_t, 16> fb = (gi & 1 ? dw >> 16 : dw & 0xFFFFu) << 16;  // the bf16 scale's bits as fp32
             const esimd::simd<float, 16> vsg = fb.template bit_cast_view<float>();
@@ -1416,6 +1468,7 @@ sycl::event attn_tpw(sycl::queue &q, const QsaShape &s, int rows, const QsaCache
     if (tpw == kPf) return attn<KV, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
   }
   if (tpw != 1) throw std::invalid_argument("qsa attention: no instance walks " + std::to_string(tpw) + " tiles per work-group here");
+  if (c.tier.first_page > 0) return attn<KV, G, 1, TREE, SPLIT, true>(q, s, rows, c, sw, sc);
   return attn<KV, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
 }
 template <int G, bool TREE, bool SPLIT = false>
@@ -1606,6 +1659,8 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
                                 "): the 16-entry raw-key ring holds the row slots and the 3 committed keys a straddling block reads");
   if (step.every && step.pos_bound > kQsaTopBlocks * kQsaCompress)
     throw std::invalid_argument("qsa_decode: a step without a select holds rows of at most kQsaTopBlocks complete blocks (pos_bound <= 2,048)");
+  if (c.tier.first_page > 0 && (!c.tier.blocks || !c.tier.host_k || !c.tier.host_v || (qsa_kv_scaled(s.kv) && (!c.tier.host_ks || !c.tier.host_vs))))
+    throw std::invalid_argument("qsa_decode: index-only pages (cache.tier) need the block entries and the host copy's buffers");
   check_pair(s, sc.pend, sc.pair, rows, "qsa_decode");
   if (!step.every) check_index(s, sc.index, rows, "qsa_decode");
   check_v_mean(s, w, "qsa_decode");

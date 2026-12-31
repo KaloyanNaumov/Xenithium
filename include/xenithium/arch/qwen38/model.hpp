@@ -186,6 +186,15 @@ struct ModelOptions {
   // layer. The same bits. The MTP layer's follow. Two or four cards.
   kernels::QsaIndexSplit index_split = kernels::QsaIndexSplit::replicated;
   double kv_host_gib = 0;  // pinned host memory for the KV of parked sequences the pool has no room for (0: none)
+  // Running sequences keep their old pages in that host memory and go on decoding (src/arch/qwen38/kv_tier.hpp).
+  // window_tokens: a sequence's newest tokens, always in the pool. cache_tokens: the pool's part that holds copies of
+  // the blocks selected most (0: the tier is off).
+  struct KvTierOptions {
+    int64_t window_tokens = 8192;
+    int64_t cache_tokens = 0;
+    [[nodiscard]] bool on() const { return cache_tokens > 0; }
+  };
+  KvTierOptions kv_tier;
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
@@ -556,6 +565,7 @@ struct ColdVram {
 struct ModelDims;
 struct MtpPassBytes;
 struct ColdBytes;
+class KvTier;
 
 class Model {
  public:
@@ -685,7 +695,10 @@ class Model {
   // ---- parked sequences in host memory (ModelOptions::kv_host_gib; core::StepModel::kv_move_out) ----
   int64_t kv_host_tokens() const { return static_cast<int64_t>(kv_host_.pages()) * model::KvPages::kPageTokens; }
   int64_t kv_host_free_tokens() const { return static_cast<int64_t>(kv_host_.free_pages()) * model::KvPages::kPageTokens; }
-  int64_t kv_host_held_tokens(int slot) const { return static_cast<int64_t>(kv_host_.held_pages(slot)) * model::KvPages::kPageTokens; }
+  // (a running sequence with only its old pages there: 0)
+  int64_t kv_host_held_tokens(int slot) const {
+    return kv_old_pages_[static_cast<size_t>(slot)] > 0 ? 0 : static_cast<int64_t>(kv_host_.held_pages(slot)) * model::KvPages::kPageTokens;
+  }
   bool kv_move_out(int slot, int64_t tokens);
   void kv_move_in(int slot, int64_t tokens);
   // ---- the prefix cache (ModelOptions:snap_gib) ----
@@ -1423,6 +1436,17 @@ class Model {
   model::KvHostPages kv_host_;
   std::vector<kernels::KvPageBuf> kv_host_bufs_[kMaxCards];
   void kv_host_alloc();
+  void kv_host_drop(int slot);  // the slot's host pages back, old pages of a running sequence too
+  // The tier (ModelOptions::kv_tier). Slot s's logical pages [0, kv_old_pages_[s]) are index-only: their K / V are on the
+  // slot's first host pages. (A sequence parked in host memory holds host pages and no old ones.)
+  std::unique_ptr<KvTier> kv_tier_;
+  std::vector<int> kv_old_pages_;
+  int kv_index_pages_ = 0;  // index-only page ids past the pool: the host pages planned before the pool is allocated
+  [[nodiscard]] double kv_page_bytes_all() const;  // one page over every card
+  void kv_tier_setup();
+  void kv_move_old_pages(int slot);    // out of the pool: the pages behind the window
+  void kv_return_old_pages(int slot);  // back into it (a prompt call reads its slot's K / V there); throws when it is full
+  void kv_tier_step_done(std::span<const SeqRows> segs, int rows);
   std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;  // every paged KV buffer of card c, the MTP layer's too
   std::vector<int32_t> pool_pages_of(int slot, int n) const;  // the pool pages of the slot's first n logical pages
   void kv_copy(KvPlace from, std::span<const int32_t> src, KvPlace to, std::span<const int32_t> dst);  // page src[i] -> dst[i] on every card; waits

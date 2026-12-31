@@ -167,6 +167,17 @@ struct QsaWeights {
 };
 
 // ---- cache --------------------------------------------------------------------------------------
+// Where the K / V of a layer's index-only pages are. A page id >= first_page has its compressed keys at kc[id] as any
+// page, but no K / V in the pool: entry blocks[(id - first_page) * kQsaPageBlocks + b] places its 4-token block b at
+// place e % kQsaPageBlocks of page e / kQsaPageBlocks, of the pool (e >= 0) or of the host copy (the entry is ~e), which
+// has the pool's page layout. Only decode steps read such pages; a prompt call needs the slot's pages in the pool.
+struct QsaTier {
+  int first_page = 0;               // 0: every page is a pool page (the kernel without the lookup runs)
+  const int32_t *blocks = nullptr;  // [index-only pages][kQsaPageBlocks] (device)
+  const uint8_t *host_k = nullptr, *host_v = nullptr;  // pinned host memory, laid out as QsaCache's k / v / ks / vs
+  const float *host_ks = nullptr, *host_vs = nullptr;
+};
+
 // The sequences' state for one layer on this card. Pools are indexed by physical page and shared
 // by every slot; each slot (rows.hpp) has its own page table row and raw-key ring.
 struct QsaCache {
@@ -186,6 +197,7 @@ struct QsaCache {
   // kQsaTreeAreaRows rows per kv head: a tree row r's K / V / scales sit at row tree_row0 + r hkv + kv head on every card
   // (its path is read from there; qsa_kv_move writes the accepted path into the owner's slots). -1 = none.
   int tree_row0 = -1;
+  QsaTier tier;  // this layer's index-only pages (decode steps)
 };
 inline constexpr size_t kQsaTreeKcElems = static_cast<size_t>(kMaxRows) * kQsaIdxDim;
 inline constexpr int kQsaTreeAreaRows = kMaxRows;  // step rows of QsaCache::tree_row0's area (per kv head)
