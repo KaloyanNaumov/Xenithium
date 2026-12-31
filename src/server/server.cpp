@@ -2626,9 +2626,16 @@ struct Server::Impl final : core::EventSink {
       }
       if (const Value* d = thinking_default(et, opt.reasoning_effort)) et = d;
       // A Jinja chat template (Muse runs with XEN_CHAT_TEMPLATE=jinja) may reject the client's
-      // reasoning_effort="none" even though thinking is off. With thinking disabled the effort is
-      // irrelevant, so drop it before rendering instead of failing the request.
-      if (et && et->type == json::Type::boolean && !et->b) opt.reasoning_effort = nullptr;
+      // reasoning_effort="none" even though thinking is off, so the request's effort is dropped before rendering
+      // instead of failing the request. Muse's template states an effort in every prompt and takes a missing one as
+      // xhigh, the most reasoning, which without a reasoning message makes answers long and repetitive: a request without
+      // tools gets its lowest. With tools the default stays: at the lowest the model calls tools that nothing asks for.
+      static const Value kLowEffort = Value::string("low");
+      if (et && et->type == json::Type::boolean && !et->b) {
+        const Value* given = r.get("tools");  // (an empty list was refused above)
+        const bool has_tools = given && !given->is_null();
+        opt.reasoning_effort = cfg.arch == "muse_glimmer" && !has_tools ? &kLowEffort : nullptr;
+      }
       // A Messages effort sets the level of a format that has levels, only where thinking stays on: Claude Code sends one
       // with every request, and it must not turn on thinking that the request or the server left off.
       static const Value kLevels[] = {Value::string("low"), Value::string("high"), Value::string("xhigh")};
