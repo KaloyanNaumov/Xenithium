@@ -30,6 +30,7 @@ target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${P
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(server LIBS xenithium_serve)
+xenithium_test(otel-host TIMEOUT 120 LIBS xenithium_serve Threads::Threads)  # request tracing: traceparent, the span, the OTLP bodies, the exporter's queue, the server end to end
 target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/vision
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)
 target_compile_definitions(xenithium-test-launch PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

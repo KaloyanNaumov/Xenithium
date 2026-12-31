@@ -232,6 +232,8 @@ struct Options {
   bool loopback_admin = true;  // a program of this machine is an admin without the token; false = the token only (a proxy here)
   std::string api_keys_file;  // the API keys file (format xenithium.keys/1); empty = no keys, every request is served
   std::string preset_name;    // the preset the launcher started from, echoed by GET /xenithium/v1/status; empty = none
+  // Request tracing (server/otel.hpp): the OTLP/HTTP URL the per-request spans go to; empty = off.
+  std::string otlp_traces_endpoint;
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)

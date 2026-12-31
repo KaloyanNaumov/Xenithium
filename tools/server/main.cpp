@@ -235,6 +235,22 @@ int server_main(int argc, char **argv) {
   xenithium::server_cli::Provenance provenance;
   if (const int rc = xenithium::server_cli::parse(argc, argv, o, command_line, provenance); rc >= 0) return rc;
   if (const int rc = xenithium::server_cli::check_settings(o, command_line); rc >= 0) return rc;
+  // --otlp-traces-endpoint, judged before anything loads: the URL, the protocol (OTEL_EXPORTER_OTLP_TRACES_PROTOCOL) and
+  // the resource's service.name (OTEL_SERVICE_NAME).
+  std::string otel_url, otel_service = "xenithium";
+  xenithium::server::otel::Protocol otel_protocol = xenithium::server::otel::Protocol::protobuf;
+  if (!o.otlp_traces_endpoint.empty()) {
+    std::string oerr;
+    const char *proto = xenithium::util::env_value("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
+    if (!xenithium::server::otel::normalize_endpoint(o.otlp_traces_endpoint, otel_url, oerr) ||
+        !xenithium::server::otel::parse_protocol(proto ? proto : "", otel_protocol, oerr)) {
+      std::fprintf(stderr, "%s\n", oerr.c_str());
+      return 2;
+    }
+    if (const char *sn = xenithium::util::env_value("OTEL_SERVICE_NAME"); sn && *sn) otel_service = sn;
+    std::fprintf(stderr, "server: request spans to %s (OTLP/%s, service.name %s; --otlp-traces-endpoint)\n", otel_url.c_str(),
+                 otel_protocol == xenithium::server::otel::Protocol::json ? "JSON" : "protobuf", otel_service.c_str());
+  }
   // --emu-card reaches the device layer and the kernels (one in a shared library) through the environment, before any
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
@@ -352,6 +368,9 @@ int server_main(int argc, char **argv) {
   scfg.tool_grammar = o.tool_grammar == "off" ? 0 : o.tool_grammar == "strict" ? 2 : 1;
   scfg.grammar_match = std::chrono::milliseconds(o.grammar_match_ms);
   scfg.eos_ids = eos;
+  scfg.otlp_traces_endpoint = otel_url;
+  scfg.otlp_protocol = otel_protocol;
+  scfg.otel_service_name = otel_service;
   if (text::xgrammar_available()) {
     std::error_code ec;
     const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
